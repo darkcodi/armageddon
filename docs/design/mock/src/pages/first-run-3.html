@@ -8,7 +8,7 @@ from: first-run-2
 attrs: data-nav="none" data-needs="none"
 -->
 <!-- @style -->
-.fr-choice { display: grid; grid-template-columns: 18px 1fr; column-gap: 10px; padding: 11px 12px; border: 1px solid var(--border); border-radius: 10px; font-size: 12.5px; color: var(--muted-foreground); line-height: 18px; }
+.fr-choice { display: grid; grid-template-columns: 18px 1fr; column-gap: 10px; padding: 12px 12px; border: 1px solid var(--border); border-radius: 10px; font-size: 12.5px; color: var(--muted-foreground); line-height: 18px; }
 .fr-choice .radio { margin-top: 2px; }
 .fr-choice b { display: block; font-size: 13px; color: var(--foreground); font-weight: 600; }
 .fr-choice.on { border-color: var(--foreground); box-shadow: inset 0 0 0 1px var(--foreground); }
@@ -51,10 +51,10 @@ attrs: data-nav="none" data-needs="none"
       <div class="fr-reads">@i(eye xs) Reading needs no approval. Agents still ask before they run a search or a command.</div>
     </div>
     <div class="fr-foot">
-      <button class="btn ghost">@i(arrow-left) Back</button>
+      <button data-go="first-run-2" class="btn ghost">@i(arrow-left) Back</button>
       <span class="grow"></span>
       <span class="t-sm">Change it any time in Settings › Autonomy</span>
-      <button class="btn primary">Start watching <kbd>⏎</kbd></button>
+      <button data-go="inbox" class="btn primary">Start watching <kbd>⏎</kbd></button>
     </div>
   </div>
 </div>

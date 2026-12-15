@@ -11,7 +11,7 @@ attrs: data-nav="agents"
   <span class="grow"></span>
   <span class="subtle t-sm mono">session 7f3c2a1e</span>
   <button class="btn ghost icon sm" title="Previous session  K">@i(chevron-up)</button>
-  <button class="btn ghost icon sm" title="Next session  J">@i(chevron-down)</button>
+  <button data-go="agent-question" class="btn ghost icon sm" title="Next session  J">@i(chevron-down)</button>
 </div>
 <div class="sess">
   <div class="sess-main">
@@ -23,7 +23,7 @@ attrs: data-nav="agents"
       </div>
       <button class="btn" title="Interrupt the current step  ⌘I">@i(circle-pause) Interrupt</button>
       <button class="btn danger-outline" title="Stop the session">@i(circle-stop) Stop</button>
-      <button class="btn" title="Open the real session in a terminal  L">@i(square-terminal) Open live</button>
+      <button data-go="agent-live" class="btn" title="Open the real session in a terminal  L">@i(square-terminal) Open live</button>
     </div>
     <div class="tx" style="justify-content:flex-end"><div class="tx-fade"></div>
       <div class="tx-day">Today · 11:06</div>
@@ -47,19 +47,19 @@ attrs: data-nav="agents"
       </div>
       <div class="tx-msg"><span class="agent">@i(radar)</span><div><div class="who">Investigator <span class="t">11:19</span></div>
         <div class="txt"><p>!121 shrank the checkout DB pool from 20 to 8 connections, and <code>/payments/authorize</code> holds a connection while it waits on the card network, so requests would queue exactly like this.</p><p>I drafted a post for #checkout-oncall suggesting a rollback. Before you send it, I'd like to confirm by comparing DB wait time per pool.</p></div></div></div>
-      <div class="tx-card">@i(send t-needs)<div class="grow"><span class="t">Post in #checkout-oncall</span> <span class="d">· proposed 11:15 · waiting in your Inbox</span></div><button class="btn sm">Open card @i(arrow-right)</button></div>
+      <div class="tx-card">@i(send t-needs)<div class="grow"><span class="t">Post in #checkout-oncall</span> <span class="d">· proposed 11:15 · waiting in your Inbox</span></div><button data-go="focus" class="btn sm">Open card @i(arrow-right)</button></div>
     </div>
     <div class="permbar">
       <div class="ph">@i(needs)<span><span class="k">Investigator</span> wants to run a Splunk search</span><span class="grow"></span><span class="w">Paused since 11:21 · waiting 3 min</span></div>
       <div class="cmd"><span class="pr">$ </span>splunk search 'index=checkout version=2.31.0 earliest=-1h | stats p95(db_wait_ms) by pool'</div>
       <div class="facts"><span>@i(eye) Read-only</span><span>@src(splunk xs) Splunk bridge, runs as @zzz</span><span>@i(timer) about 1 min of search time</span><span>Splunk search is set to <b class="fg">Ask</b> in this workstream</span></div>
       <div class="acts">
-        <button class="btn primary">Allow once <kbd>1</kbd></button>
+        <button data-go="agents" class="btn primary">Allow once <kbd>1</kbd></button>
         <button class="btn">Always allow in this workstream <kbd>2</kbd></button>
         <button class="btn">Deny <kbd>3</kbd></button>
         <button class="btn ghost">Deny and explain… <kbd>4</kbd></button>
         <span class="grow"></span>
-        <button class="btn ghost sm">@i(sparkles) Why does it need this?</button>
+        <button class="btn ghost sm">@i(message-circle-question) Why does it need this?</button>
       </div>
     </div>
     <div class="msgbar">
@@ -88,7 +88,7 @@ attrs: data-nav="agents"
         <div>@i(circle-help t-muted) Splunk search<span class="lvl">Ask each time</span></div>
         <div>@i(circle-help t-muted) Request a scan<span class="lvl">Ask each time</span></div>
         <div>@i(ban t-subtle) Post or comment anywhere<span class="lvl">Never</span></div>
-        <div class="subtle t-xs" style="padding-left:21px">Outward actions always reach you as Inbox cards.</div>
+        <div class="subtle t-xs" style="padding-left:20px">Outward actions always reach you as Inbox cards.</div>
       </div>
     </div>
     <div>

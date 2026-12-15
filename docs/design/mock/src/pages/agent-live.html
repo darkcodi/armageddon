@@ -37,7 +37,7 @@ attrs: data-nav="agents"
     <div class="paused">@i(circle-pause xs) Armageddon's driver is parked until you hand back</div>
   </div>
   <div class="live-right">
-    <div class="drive">@i(keyboard)<div class="grow"><b>You're driving this session — Armageddon paused it.</b> <span class="d">Keys go straight to the agent; its permission prompts appear here, not in the Inbox.</span></div><button class="btn primary">@i(undo-2) Hand back <kbd>⌘⇧H</kbd></button></div>
+    <div class="drive">@i(keyboard)<div class="grow"><b>You're driving this session — Armageddon paused it.</b> <span class="d">Keys go straight to the agent; its permission prompts appear here, not in the Inbox.</span></div><button data-go="agents" class="btn primary">@i(undo-2) Hand back <kbd>⌘⇧H</kbd></button></div>
     <div class="termbar">@i(square-terminal xs)<code>claude --resume c41b09d2</code><span class="sep-dot"></span><span>~/.armageddon/worktrees/billing-minor-units</span><span class="grow"></span><span class="tnum">104×33</span><button class="btn ghost icon xs" title="Find  ⌘F">@i(search)</button><button class="btn ghost icon xs" title="Copy selection">@i(copy)</button></div>
 <div class="term"><span class="w">⏺</span> <span class="w">Bash</span>(cargo test -p billing)
   <span class="d">⎿</span>  <span class="m">Compiling billing v0.14.2 (/work/pay-api/billing)</span>

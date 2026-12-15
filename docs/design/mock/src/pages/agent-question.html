@@ -10,7 +10,7 @@ attrs: data-nav="agents"
   <div class="crumbs">@i(bot)<span>Agents</span><span class="sep">/</span><b>Coder · Billing: move to minor units</b></div>
   <span class="grow"></span>
   <span class="subtle t-sm mono">session c41b09d2</span>
-  <button class="btn ghost icon sm" title="Previous session  K">@i(chevron-up)</button>
+  <button data-go="agent-session" class="btn ghost icon sm" title="Previous session  K">@i(chevron-up)</button>
   <button class="btn ghost icon sm" title="Next session  J">@i(chevron-down)</button>
 </div>
 <div class="sess">
@@ -23,7 +23,7 @@ attrs: data-nav="agents"
       </div>
       <button class="btn">@i(circle-pause) Interrupt</button>
       <button class="btn danger-outline">@i(circle-stop) Stop</button>
-      <button class="btn">@i(square-terminal) Open live</button>
+      <button data-go="agent-live" class="btn">@i(square-terminal) Open live</button>
     </div>
     <div class="tx" style="justify-content:flex-end"><div class="tx-fade"></div>
       <div class="tx-msg"><span class="agent">@i(code-xml)</span><div><div class="who">Coder <span class="t">11:12</span></div>
@@ -58,7 +58,7 @@ attrs: data-nav="agents"
       <div class="q">How should <code>prorate()</code> round?</div>
       <div class="sub">On staging data, half-even changes 312 open invoices by 1 cent each. Nothing is committed until you answer.</div>
       <div class="acts">
-        <button class="btn choice-btn"><span class="ct">Half-even, like the ledger <kbd>1</kbd></span><span class="cd">312 invoices shift by 1 cent</span></button>
+        <button data-go="agent-live" class="btn choice-btn"><span class="ct">Half-even, like the ledger <kbd>1</kbd></span><span class="cd">312 invoices shift by 1 cent</span></button>
         <button class="btn choice-btn"><span class="ct">Keep half-up <kbd>2</kbd></span><span class="cd">Change the test instead</span></button>
         <button class="btn choice-btn"><span class="ct">Ask Dana first <kbd>3</kbd></span><span class="cd">Drafts a message for you to approve</span></button>
         <span class="grow"></span>
@@ -99,7 +99,7 @@ attrs: data-nav="agents"
         <div>@i(check t-good) Run <code>cargo test</code><span class="lvl">Allowed</span></div>
         <div>@i(check t-good) Commit in its worktree<span class="lvl">Allowed</span></div>
         <div>@i(ban t-subtle) Push or open an MR<span class="lvl">Never</span></div>
-        <div class="subtle t-xs" style="padding-left:21px">Outward actions always reach you as Inbox cards.</div>
+        <div class="subtle t-xs" style="padding-left:20px">Outward actions always reach you as Inbox cards.</div>
       </div>
     </div>
     <div>

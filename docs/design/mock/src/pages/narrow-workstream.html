@@ -4,14 +4,15 @@ group: 10 Narrow & wide
 size: 1024x680
 css: work
 attrs: data-nav="workstream" data-ws="pay42" data-sidebar="rail" data-os="linux"
+askgo: narrow-ask
 -->
 <!-- @style -->
 .page-head .crumbs > span:first-of-type, .page-head .crumbs .sep { display: none; }
-.wsp-head { padding: 14px 20px 0; gap: 7px; border-bottom: 1px solid var(--border); }
+.wsp-head { padding: 14px 20px 0; gap: 8px; border-bottom: 1px solid var(--border); }
 .wsp-title { font-size: 19px; line-height: 26px; }
 .wsp-goal { display: -webkit-box; -webkit-line-clamp: 1; -webkit-box-orient: vertical; overflow: hidden; }
 .nw-sum { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
-.nw-pill { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 9px; border-radius: 999px; font-size: 12px; color: var(--muted-foreground); box-shadow: inset 0 0 0 1px var(--border); background: var(--surface); white-space: nowrap; }
+.nw-pill { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 8px; border-radius: 999px; font-size: 12px; color: var(--muted-foreground); box-shadow: inset 0 0 0 1px var(--border); background: var(--surface); white-space: nowrap; }
 .nw-pill b { color: var(--foreground); font-weight: 500; }
 .nw-pill .i { width: 13px; height: 13px; }
 .nw-pill.fail { background: var(--fail-bg); box-shadow: inset 0 0 0 1px var(--fail-border); color: var(--fail-fg); }
@@ -62,10 +63,10 @@ attrs: data-nav="workstream" data-ws="pay42" data-sidebar="rail" data-os="linux"
   <div class="wsp-grid">
     <div class="wsp-main">
       <section class="wsec">
-        <div class="wsec-head"><h3>@i(needs t-needs) Decisions <span class="count needs">2</span></h3><span class="grow"></span><button class="btn xs ghost">Open in Inbox @i(arrow-right)</button></div>
+        <div class="wsec-head"><h3>@i(needs t-needs) Decisions <span class="count needs">2</span></h3><span class="grow"></span><button data-go="narrow-inbox" class="btn xs ghost">Open in Inbox @i(arrow-right)</button></div>
         <div class="wdl">
-          <div class="wdr">@i(reply)<div><div class="dt">Reply to Dana in #team-payments</div><div class="dm">@src(slack xs) Reply in thread · v2 · posts as @zzz</div></div><div class="acts"><span class="age">6 m</span><button class="btn xs">Review</button></div></div>
-          <div class="wdr">@i(move-right)<div><div class="dt">Move PAY-42 to In Review</div><div class="dm">@src(jira xs) In Progress → In Review, with a comment</div></div><div class="acts"><span class="age">6 m</span><button class="btn xs">Review</button></div></div>
+          <div class="wdr">@i(reply)<div><div class="dt">Reply to Dana in #team-payments</div><div class="dm">@src(slack xs) Reply in thread · v2 · posts as @zzz</div></div><div class="acts"><span class="age">6 min</span><button data-go="narrow-inbox" class="btn xs">Review</button></div></div>
+          <div class="wdr">@i(move-right)<div><div class="dt">Move PAY-42 to In Review</div><div class="dm">@src(jira xs) In Progress → In Review, with a comment</div></div><div class="acts"><span class="age">6 min</span><button data-go="narrow-inbox" class="btn xs">Review</button></div></div>
         </div>
       </section>
 

@@ -9,7 +9,7 @@ attrs: data-nav="bridges"
 <!-- @overlay -->
 <div class="scrim"></div>
 <div class="dialog" style="left:370px;top:150px;width:700px">
-  <div class="dialog-head"><h2>Add bridge</h2><button class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
+  <div class="dialog-head"><h2>Add bridge</h2><button data-go="bridges" class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
   <div class="stepper">
     <span class="st done"><span class="n">@i(check)</span>Program</span><span class="line done"></span>
     <span class="st done"><span class="n">@i(check)</span>Access token</span><span class="line done"></span>
@@ -29,9 +29,9 @@ attrs: data-nav="bridges"
     <p class="t-sm muted">A bridge sends hello as soon as it starts, even before it's configured. Nothing after a minute usually means it isn't running, or has the wrong <code>ARMAGEDDON_URL</code>.</p>
   </div>
   <div class="dialog-foot">
-    <button class="btn">@i(arrow-left) Back</button>
+    <button data-go="bridge-add-2" class="btn">@i(arrow-left) Back</button>
     <span class="grow"></span>
-    <button class="btn">Cancel</button>
+    <button data-go="bridges" class="btn">Cancel</button>
     <button class="btn primary is-disabled">Done</button>
   </div>
 </div>

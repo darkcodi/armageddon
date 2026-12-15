@@ -51,7 +51,7 @@ attrs: data-nav="activity"
         <div class="act-r"><span class="badge sm st-good">@i(circle-check) done</span><span class="when">10:46</span></div></div>
 
       <div class="act-row"><span class="mk"></span><span class="act-ic">@i(list-filter)</span>
-        <div class="act-main"><div class="a1"><b>Rule applied: 2 findings hidden</b> “Naming-only review findings”</div><div class="a2">pay/api!118<span class="sep-dot"></span><a class="link">Show them</a></div></div>
+        <div class="act-main"><div class="a1"><b>Rule applied: 2 findings hidden</b> “Naming-only review findings”</div><div class="a2">pay/api!118<span class="sep-dot"></span><a data-go="settings-rules" class="link">Show them</a></div></div>
         <div class="act-r"><span class="when">10:46</span></div></div>
 
       <div class="act-row"><span class="mk"></span><span class="act-ic">@i(circle-x t-fail)</span>
@@ -109,12 +109,12 @@ attrs: data-nav="activity"
       </div>
       <div>
         <h4>Still open in this workstream</h4>
-        <div class="act-next">@i(needs t-needs)<span class="grow"><b class="w-500">Reply to Dana in #team-payments</b><span class="d">Dana waiting 2 h · in your Inbox</span></span><button class="btn sm">Open card</button></div>
+        <div class="act-next">@i(needs t-needs)<span class="grow"><b class="w-500">Reply to Dana in #team-payments</b><span class="d">Dana waiting 2 h · in your Inbox</span></span><button data-go="inbox" class="btn sm">Open card</button></div>
       </div>
     </div>
     <div class="act-prev-foot">
       <button class="btn sm">@i(external-link) View in Slack</button>
-      <button class="btn sm ghost">@i(ws-doing) PAY-42 Refund rounding</button>
+      <button data-go="workstream" class="btn sm ghost">@i(ws-doing) PAY-42 Refund rounding</button>
       <span class="grow"></span>
       <button class="btn sm ghost">@i(archive) Archive</button>
     </div>

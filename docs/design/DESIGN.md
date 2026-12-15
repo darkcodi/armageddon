@@ -155,6 +155,20 @@ Backgrounds and borders that carry alpha are tints over `background`.
 
 `solid_foreground` (text on a solid fill) and the rest are in the JSON.
 
+**Only states that ask for something are filled.** *Needs you*, *working*, *degraded* and
+*failed* badges have a tinted fill and border. *Good*, *waiting* and *quiet* (Done, Fresh,
+Sent, OK, Idle, Stopped) are a coloured icon with plain secondary text and no fill. A table of
+fresh scopes or finished agents should read as calm, with only the exception lit up.
+
+**Selection is neutral.** A selected row is a raised surface with a hairline border, nothing
+more. Amber marks needs you, never selection.
+
+**No edge bars.** Nothing in the app has a coloured or grey bar down its left edge: not rows,
+cards, pins, toasts, permission bars, quotes, diffs or log lines. State is said by the badge, the
+icon, a tinted fill or a full border. Quotes are a quiet filled block, and nested rows are
+indented without a guide line. The timeline's spine between the time column and the events is
+the one vertical line left, because it joins events rather than marking a block.
+
 ### How the library slots are used
 
 | gpui-component | Dark | Light | Notes |
@@ -199,19 +213,28 @@ identity, never as state.
 
 | Role | Size / line | Weight | Used for |
 | --- | --- | --- | --- |
-| Display | 24 / 32, −1.5 % | 600 | First run, empty-state headline |
-| Card title | 19 / 27, −1.2 % | 600 | Decision card, workstream title |
-| Page title | 15 / 22 | 600 | Page heads, dialog titles |
+| Display | 24 / 32, −1.5 % | 600 | First run, large stat figures (briefing, pins) |
+| Title | 19 / 27, −1.2 % | 600 | Decision card, workstream, bridge, briefing, settings and sheet heads; figures in stat rows |
+| Page title | 15 / 22 | 600 | Page heads, dialog titles, empty-state headlines |
 | Body large | 14 / 22 | 400 | Briefing prose |
 | **Message** | 13.5 / 21 | 400 | Payloads rendered as the target shows them |
 | **Body / UI** | **13 / 20** | 400, 500 for controls and row titles | Base |
 | Meta | 12.5 / 18 | 400–500 | Field labels, secondary rows, tables |
-| Small | 12 / 18 | 400; 600 for section labels | Section heads, list meta |
-| Tiny | 11.5 / 16 | 500 | Timestamps, counts, menu labels |
-| Eyebrow | 11 / 16, +4 %, upper-case | 600 | Rare group labels |
+| Small | 12 / 18 | 400; 500 for section labels | Section heads, list meta, the date over a briefing |
+| Tiny | 11.5 / 16 | 500 | Timestamps, counts, menu labels, chart labels |
 | Code block | Mono 12 / 19 | 400 | Diffs, queries, payload JSON |
 | Code inline | Mono 12 | 400–500 | Paths, ids, commands |
-| Badge monogram | 9.5–12 | 700 | Source badges, avatars |
+| Badge monogram | 7–17, sized to the tile | 600 | Source badges, avatars (glyphs, not text) |
+
+**Weights.** 400 for reading, 500 for controls, row titles and section labels, 600 only for
+titles (Display, Title, Page title), big figures and `<b>` in prose. Hierarchy comes from size
+and colour first. There are no upper-case labels, and nothing under 16 px is tracked tighter
+than 0. The only 700 is inside previews that copy the target (Slack names, Jira status labels,
+ANSI bold in a terminal).
+
+**Copy.** Durations are always `45 s`, `6 min`, `2 h`, `1 h 32 min`, `3 d`, with tabular figures
+and never `6 m`. Titles, labels, buttons, list rows and one-sentence hints have no full stop.
+Help text of two or more sentences keeps its full stops, and so does quoted content.
 
 Theme: `font.size` 13, `mono_font.size` 12.
 
@@ -221,7 +244,9 @@ Theme: `font.size` 13, `mono_font.size` 12.
 
 **Spacing** is on a 4 px grid, with 2 and 6 for tight inline gaps: `2 · 4 · 6 · 8 · 12 · 16 ·
 20 · 24 · 32 · 48`. Row padding is 8–10 px vertical, card sections are 20 px apart, and page
-gutters are 24 px (20 in narrow).
+gutters are 24 px (20 in narrow). No odd values: paddings, gaps and margins are even, and
+everything that isn't a tight inline gap is a multiple of 4. The one optical exception is the
+9 px dashed *degraded* ring, which matches the weight of an 8 px filled dot.
 
 **Control heights:**
 
@@ -277,9 +302,12 @@ the window, not on the main view, so it doesn't move when the sidebar collapses.
 
 ## Icon map
 
-All icons are Lucide (names as on lucide.dev, 16 px in rows and controls, 14 in badges, 2 px
-stroke) except five custom SVGs in `mock/src/icons/`. The custom SVGs follow Lucide's 24 px
-grid, 2 px stroke and round caps.
+All icons are Lucide (names as on lucide.dev) except five custom SVGs. Sizes come from one
+ladder, with the stroke set per size so lines look the same weight: **12** (stroke 2.2) in
+badges and meta, **14** (2) in buttons and row details, **16** (1.9) in nav and list rows,
+**20** (1.75), **24** and **28** (1.6), and **32** (1.5) for empty states and dialogs. There is no sparkle
+icon: AI actions are drawn as what they do (ask, walk through, suggest). The custom SVGs live
+in `mock/src/icons/` and follow Lucide's 24 px grid, 2 px stroke and round caps.
 
 | Custom | What | Where |
 | --- | --- | --- |
@@ -297,7 +325,7 @@ grid, 2 px stroke and round caps.
 | Search / palette | `search` |
 | Focus | `moon` |
 | Needs-you counter | `needs` (0 → `circle-check`) |
-| Ask | `sparkles` |
+| Ask | `message-circle-question` |
 | Nav: Inbox | `inbox` |
 | Nav: Board | `kanban` |
 | Nav: Agents | `bot` |
@@ -356,7 +384,7 @@ grid, 2 px stroke and round caps.
 | Approve | `check` |
 | Review both | `check-check` |
 | Edit | `pencil` |
-| Walk me through | `sparkles` |
+| Walk me through | `footprints` |
 | Investigate | `search` |
 | More | `ellipsis` |
 | Defer menu | `clock`, `sunrise`, `calendar`, `bell-ring` |
@@ -370,7 +398,7 @@ grid, 2 px stroke and round caps.
 | Agent: Investigator | `radar` |
 | Agent: Coder | `code-xml` |
 | Agent: Drafter | `pen-line` |
-| Agent: Assistant | `sparkles` |
+| Agent: Assistant | `message-circle-question` |
 | Re-check | `refresh-cw` |
 | Feedback | `thumbs-up`, `thumbs-down` |
 
@@ -407,7 +435,7 @@ grid, 2 px stroke and round caps.
 
 | Place | Icons |
 | --- | --- |
-| Palette groups | `needs` (decisions), `inbox`, `git-pull-request`, `message-square`, `user-round` (people), `circle-check`, `moon`, `eye` (commands), `sparkles` + `corner-down-left` (ask the assistant) |
+| Palette groups | `needs` (decisions), `inbox`, `git-pull-request`, `message-square`, `user-round` (people), `circle-check`, `moon`, `eye` (commands), `message-circle-question` + `corner-down-left` (ask the assistant) |
 | OS notification | `app-mark`; toasts: `circle-check`, `circle-x` (retry), `undo-2`, `external-link` |
 | Focus | `moon`; break-through reason `zap`; held until `clock-arrow-down`; `siren` (alert), `chevrons-down-up` (collapsed group) |
 | Offline | `server-off`, `lock` (read-only), `history` (last known), `play` (start service) |
@@ -422,7 +450,7 @@ grid, 2 px stroke and round caps.
 | Settings nav | `sliders-horizontal` (Autonomy), `brain` (Rules and memory), `bell` (Attention), `cable` (Bridges), `bot` (Agents), `palette` (Appearance), `keyboard`, `settings-2` (General) |
 | Autonomy levels | Ask `inbox`, Countdown `timer`, Auto `zap`, Never `ban` |
 | Autonomy rows | `reply`, `send`, `smile-plus`, `message-square-text`, `badge-check`, `user-round-plus`, `corner-down-right` (per-place override), `triangle-alert` (Auto warning, red) |
-| Rules and memory | `sparkles` (learned), `pencil-line` (written by you), `history`, `eye-off` (hides), `undo-2`, `notebook-pen` (memory), `trash-2` |
+| Rules and memory | `lightbulb` (learned or suggested), `pencil-line` (written by you), `history`, `eye-off` (hides), `undo-2`, `notebook-pen` (memory), `trash-2` |
 | Attention | `briefcase` (working hours), `newspaper` (briefings), `moon`, `bell-ring`, `siren`, `shield-question` |
 | Dialogs | `trash-2`, `key-round`, `zap`, `clipboard-paste`, `users` |
 
@@ -445,12 +473,12 @@ grid, 2 px stroke and round caps.
 
 | Place | Icons |
 | --- | --- |
-| Agent roles | Investigator `radar`, Coder `code-xml`, Reviewer `glasses`, Drafter `pen-line`, Assistant `sparkles` |
+| Agent roles | Investigator `radar`, Coder `code-xml`, Reviewer `glasses`, Drafter `pen-line`, Assistant `message-circle-question` |
 | Session controls | Interrupt `circle-pause`, Stop `circle-stop`, Open live `square-terminal`, Pop out `external-link` |
 | Live terminal | Driven by you `keyboard`, Hand back `undo-2`, layouts `rows-3` / `columns-2` |
 | Permission bar | `needs`, Deny `ban`, Allowed `shield-check`, Read-only `eye`, Cost `timer` |
 | Tool-call rows | `file-search`, `git-pull-request`, `file-diff`, `file-code`, `square-terminal`, running `loader-circle`, expand `chevron-right` |
-| Ask panel | `sparkles`, `history`, `square-pen` (new), Walk me through `footprints`, `circle-help` (unverified step), `paperclip`, `at-sign`, `lock`, Stop `square` |
+| Ask panel | `message-circle-question`, `history`, `square-pen` (new), Walk me through `footprints`, `circle-help` (unverified step), `paperclip`, `at-sign`, `lock`, Stop `square` |
 | Pins | `layout-dashboard` (nav), `layout-grid`, `layout-template` (block library), `refresh-cw`, `siren`, `arrow-up` / `arrow-down` (trend), `circle-dashed` (stale), `calendar`, `circle-minus` |
 | Activity | `send`, `shield-check`, `siren`, `circle-dashed`, `rocket` (deploy), `git-pull-request`, `circle-x`, `list-filter`, `archive`, `check-check` (mark all seen) |
 
@@ -656,7 +684,7 @@ ring.
 - **Everything else** keeps collecting, in order, under "Shown at 16:00".
 - **Countdowns** keep running, without toasts.
 - **The counter** keeps counting but never animates.
-- **The title bar** shows "Focus · 1 h 32 m left"; `⌘⇧F` ends focus early.
+- **The title bar** shows "Focus · 1 h 32 min left"; `⌘⇧F` ends focus early.
 
 **Offline (the background service isn't running).**
 - **Read-only**: the app shows the last known state with its time ("8 need you at 10:58").

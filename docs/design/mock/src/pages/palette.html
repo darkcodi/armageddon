@@ -25,31 +25,31 @@ attrs: data-nav="inbox" data-sel="reply"
   </div>
   <div class="gl-pal-list">
     <div class="gl-pal-sec">Decisions <span class="n">2</span></div>
-    <div class="gl-pal-row on">
+    <div data-go="inbox" class="gl-pal-row on">
       <span class="ic">@i(reply)</span>
       <span class="tt"><span class="mn">Reply to Dana in #team-payments</span><span class="sub"><span class="hit">PAY-42</span> · Slack reply</span></span>
       <span class="rt"><span class="badge sm st-needs">@i(needs) Needs you</span><kbd>⏎</kbd></span>
     </div>
-    <div class="gl-pal-row">
+    <div data-go="inbox" class="gl-pal-row">
       <span class="ic">@i(move-right)</span>
       <span class="tt"><span class="mn">Move <span class="hit">PAY-42</span> to In Review</span><span class="sub">Jira move</span></span>
       <span class="rt"><span class="badge sm st-needs">@i(needs) Needs you</span></span>
     </div>
 
     <div class="gl-pal-sec">Workstreams <span class="n">1</span></div>
-    <div class="gl-pal-row">
+    <div data-go="workstream" class="gl-pal-row">
       <span class="ic">@i(needs t-needs)</span>
       <span class="tt"><span class="mn"><span class="hit">PAY-42</span> Refund rounding</span><span class="sub">2 decisions · waiting on you · promised Dana before Thursday</span></span>
       <span class="rt">@src(jira xs)@src(gitlab xs)@src(slack xs)</span>
     </div>
 
     <div class="gl-pal-sec">Events <span class="n">14</span><span class="more">Show all · <kbd class="bare">⌘↓</kbd></span></div>
-    <div class="gl-pal-row">
+    <div data-go="inbox" class="gl-pal-row">
       <span class="ic">@src(slack)</span>
       <span class="tt"><span class="mn">Dana Kim: @zzz can you look at <span class="hit">PAY-42</span> before the release?</span></span>
       <span class="rt">#team-payments · 09:21</span>
     </div>
-    <div class="gl-pal-row">
+    <div data-go="workstream" class="gl-pal-row">
       <span class="ic">@src(gitlab)</span>
       <span class="tt"><span class="mn">pay/api!123 pipeline #4471 passed</span><span class="sub">Fixes <span class="hit">PAY-42</span></span></span>
       <span class="rt">11:10</span>
@@ -68,7 +68,7 @@ attrs: data-nav="inbox" data-sel="reply"
     </div>
 
     <div class="gl-pal-sec">Commands</div>
-    <div class="gl-pal-row">
+    <div data-go="focus" class="gl-pal-row">
       <span class="ic">@i(moon)</span>
       <span class="tt"><span class="mn">Focus on <span class="hit">PAY-42</span> for 2 h</span><span class="sub">Only PAY-42 and urgent items reach you</span></span>
       <span class="rt"><kbd>⌘⇧F</kbd></span>
@@ -79,8 +79,8 @@ attrs: data-nav="inbox" data-sel="reply"
       <span class="rt">Watch</span>
     </div>
 
-    <div class="gl-pal-row gl-askrow">
-      <span class="ic">@i(sparkles)</span>
+    <div data-go="ask-chat" class="gl-pal-row gl-askrow">
+      <span class="ic">@i(message-circle-question)</span>
       <span class="tt"><span class="mn">Ask the assistant about “pay-42”</span><span class="sub">Opens the Ask panel with this as your question</span></span>
       <span class="rt"><kbd>⌘⏎</kbd></span>
     </div>

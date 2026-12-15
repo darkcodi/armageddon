@@ -4,7 +4,7 @@ group: 04 P0 · Global
 size: 1440x900
 css: global
 attrs: data-nav="inbox" data-focus="on"
-focusleft: 1 h 32 m left
+focusleft: 1 h 32 min left
 focusstatus: Focus on until 16:00
 -->
 <!-- @main -->
@@ -25,7 +25,7 @@ focusstatus: Focus on until 16:00
   </div>
   <div class="ilist-body">
     <div class="gl-focusband" style="margin-top:10px">
-      <div class="top">@i(moon) Focus until 16:00<span class="tm">1 h 32 m left</span></div>
+      <div class="top">@i(moon) Focus until 16:00<span class="tm">1 h 32 min left</span></div>
       <div class="progress"><span style="width:23%"></span></div>
       <p>Cards keep collecting. Only these break through · <a>Edit</a></p>
       <div class="allow"><span class="badge">@i(siren) Alerts, high or critical</span><span class="badge">@i(at-sign) DMs from Dana or Priya</span></div>
@@ -36,21 +36,21 @@ focusstatus: Focus on until 16:00
         <div class="gl-bt">@i(siren) High-severity alert · checkout-p95</div>
         @i(send ki)
         <div class="it trunc">Post in #checkout-oncall</div>
-        <div class="ia">9 m</div>
+        <div class="ia">9 min</div>
         <div class="im">@src(slack xs)<span class="tg">#checkout-oncall</span><span class="urg fail">@i(siren) Alert firing 22 min</span></div>
       </div>
       <div class="irow gl-break">
         <div class="gl-bt">@i(siren) Same incident</div>
         @i(shield-question ki)
         <div class="it trunc">Investigator wants to run a Splunk search</div>
-        <div class="ia">3 m</div>
+        <div class="ia">3 min</div>
         <div class="im">@src(splunk xs)<span class="tg mono t-xs">stats p95(db_wait_ms) by pool</span><span class="urg">@i(pause) Agent paused</span></div>
       </div>
     </div>
     <div class="igroup gl-held">
       <div class="igroup-head">@i(moon t-subtle)<span class="gt">Held until focus ends</span><span class="n">6</span><span class="ga">Shown at 16:00</span></div>
-      <div class="gl-collapsed">@i(chevron-right)@i(needs t-needs)<span class="t">PAY-42 Refund rounding</span><span class="n">2</span><span class="age">6 m</span></div>
-      <div class="gl-collapsed">@i(chevron-right)@i(needs t-needs)<span class="t">Review: pay/api!118 retry budget</span><span class="n">1</span><span class="age">38 m</span></div>
+      <div class="gl-collapsed">@i(chevron-right)@i(needs t-needs)<span class="t">PAY-42 Refund rounding</span><span class="n">2</span><span class="age">6 min</span></div>
+      <div class="gl-collapsed">@i(chevron-right)@i(needs t-needs)<span class="t">Review: pay/api!118 retry budget</span><span class="n">1</span><span class="age">38 min</span></div>
       <div class="gl-collapsed">@i(chevron-right)@i(lightbulb t-subtle)<span class="t">Suggestions</span><span class="n">3</span><span class="age">2 d</span></div>
       <div class="gl-heldnote">@i(info) Nothing here is lost or sent. It waits, in order, for 16:00.</div>
     </div>
@@ -129,14 +129,14 @@ focusstatus: Focus on until 16:00
   <div class="abar">
     <div class="abar-note">@i(users) Goes to 38 people in #checkout-oncall, including Priya (on call).</div>
     <div class="abar-row">
-      <button class="btn primary">@i(check) Approve <kbd>A</kbd></button>
+      <button data-go="notifications" class="btn primary">@i(check) Approve <kbd>A</kbd></button>
       <button class="btn">Edit</button>
       <button class="btn">Reject</button>
       <button class="btn">Defer @i(chevron-down caret)</button>
       <button class="btn">Dismiss @i(chevron-down caret)</button>
       <span class="grow"></span>
-      <button class="btn ghost">@i(sparkles) Walk me through</button>
-      <button class="btn ghost">@i(search) Investigate…</button>
+      <button data-go="ask-walkthrough" class="btn ghost">@i(footprints) Walk me through</button>
+      <button data-go="agent-session" class="btn ghost">@i(search) Investigate…</button>
       <button class="btn ghost icon">@i(ellipsis)</button>
     </div>
   </div>

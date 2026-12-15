@@ -48,10 +48,10 @@ attrs: data-nav="workstream" data-ws="pay42"
       </section>
 
       <section class="wsec">
-        <div class="wsec-head"><h3>@i(needs t-needs) Decisions <span class="count needs">2</span></h3><span class="grow"></span><button class="btn xs ghost">Open in Inbox @i(arrow-right)</button></div>
+        <div class="wsec-head"><h3>@i(needs t-needs) Decisions <span class="count needs">2</span></h3><span class="grow"></span><button data-go="inbox" class="btn xs ghost">Open in Inbox @i(arrow-right)</button></div>
         <div class="wdl">
-          <div class="wdr">@i(reply)<div><div class="dt">Reply to Dana in #team-payments</div><div class="dm">@src(slack xs) Reply in thread · v2 · posts as @zzz</div></div><div class="acts"><span class="age">6 m</span><button class="btn xs">Review</button></div></div>
-          <div class="wdr">@i(move-right)<div><div class="dt">Move PAY-42 to In Review</div><div class="dm">@src(jira xs) In Progress → In Review, with comment "Fix in pay/api!123."</div></div><div class="acts"><span class="age">6 m</span><button class="btn xs">Review</button></div></div>
+          <div class="wdr">@i(reply)<div><div class="dt">Reply to Dana in #team-payments</div><div class="dm">@src(slack xs) Reply in thread · v2 · posts as @zzz</div></div><div class="acts"><span class="age">6 min</span><button data-go="inbox" class="btn xs">Review</button></div></div>
+          <div class="wdr">@i(move-right)<div><div class="dt">Move PAY-42 to In Review</div><div class="dm">@src(jira xs) In Progress → In Review, with comment "Fix in pay/api!123."</div></div><div class="acts"><span class="age">6 min</span><button data-go="inbox" class="btn xs">Review</button></div></div>
         </div>
       </section>
 
@@ -63,7 +63,7 @@ attrs: data-nav="workstream" data-ws="pay42"
           <div class="wtl-day">Today</div>
           <div class="wtl-item"><div class="wtl-time">11:18</div><div class="wtl-node"><span class="nd needs">@i(needs)</span></div><div class="wtl-body"><span class="who">2 decisions</span> waiting for you: reply to Dana, move PAY-42 to In Review<div class="meta"><span class="agent sm">@i(pen-line)</span> Drafter · Sonnet 5.5 · 1 min run · from 2 events</div></div></div>
           <div class="wtl-item"><div class="wtl-time">10:52</div><div class="wtl-node">@src(gitlab xs)</div><div class="wtl-body"><span class="who">Marco Rossi</span> was added as reviewer on pay/api!123</div></div>
-          <div class="wtl-item"><div class="wtl-time">10:51</div><div class="wtl-node"><span class="nd good">@i(check)</span></div><div class="wtl-body">Pipeline <b>#4812</b> passed on pay/api!123 <span class="tm">· 6 m 12 s</span></div></div>
+          <div class="wtl-item"><div class="wtl-time">10:51</div><div class="wtl-node"><span class="nd good">@i(check)</span></div><div class="wtl-body">Pipeline <b>#4812</b> passed on pay/api!123 <span class="tm">· 6 min 12 s</span></div></div>
           <div class="wtl-item noise"><div class="wtl-time"></div><div class="wtl-node"><span class="nd"></span></div><div class="wtl-body">@i(chevron-right xs) 4 more events: label changes, 2 CI retries, a bot comment</div></div>
           <div class="wtl-item"><div class="wtl-time">09:21</div><div class="wtl-node">@src(slack xs)</div><div class="wtl-body"><span class="who">Dana Kim</span> <span class="tm">in #team-payments thread</span><blockquote><span class="mention">@zzz</span> can you look at PAY-42 before the release?</blockquote></div></div>
           <div class="wtl-item"><div class="wtl-time">09:12</div><div class="wtl-node">@src(slack xs)</div><div class="wtl-body"><span class="who">Sam Patel</span> <span class="tm">in #team-payments</span><blockquote>Release is Thursday, anything blocking?</blockquote></div></div>
@@ -91,7 +91,7 @@ attrs: data-nav="workstream" data-ws="pay42"
       </section>
 
       <section class="pgroup">
-        <div class="pg-head"><h3>@i(bot) Agents</h3><button class="btn xs ghost">@i(plus) Start…</button></div>
+        <div class="pg-head"><h3>@i(bot) Agents</h3><button data-go="agents" class="btn xs ghost">@i(plus) Start…</button></div>
         <div class="pg-item"><span class="lead"><span class="agent">@i(pen-line)</span></span><div><div>Drafter</div><div class="sub">Drafted the reply and the ticket move</div></div><span class="right"><span class="agent-st t-good">@i(circle-check) Done</span><br><span class="subtle">11:18</span></span></div>
         <div class="pg-item"><span class="lead"><span class="agent">@i(code-xml)</span></span><div><div>Coder</div><div class="sub">Pushed the fixture fix to !123</div></div><span class="right"><span class="agent-st t-quiet">@i(circle-pause) Idle</span><br><span class="subtle">10:41</span></span></div>
       </section>

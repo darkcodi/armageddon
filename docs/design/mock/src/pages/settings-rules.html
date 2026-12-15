@@ -9,9 +9,9 @@ attrs: data-nav="settings"
 <div class="gl-set">
 <nav class="gl-setnav">
   <h2>Settings</h2>
-  <a>@i(sliders-horizontal) Autonomy</a>
-  <a class="on">@i(brain) Rules and memory</a>
-  <a>@i(bell) Attention</a>
+  <a data-go="settings-autonomy">@i(sliders-horizontal) Autonomy</a>
+  <a data-go="settings-rules" class="on">@i(brain) Rules and memory</a>
+  <a data-go="settings-attention">@i(bell) Attention</a>
   <div class="grp">More</div>
   <a>@i(bot) Agents</a>
   <a>@i(palette) Appearance</a>
@@ -33,7 +33,7 @@ attrs: data-nav="settings"
             <div class="gl-rule sel">
               <div>
                 <div class="txt">Don't bring me review findings that are only about naming.</div>
-                <div class="meta"><span class="gl-origin">@i(sparkles) Learned from 5 dismissals</span><span>·</span><span class="gl-applied">Applied 9×</span><span>·</span><a class="link">See what it hid</a></div>
+                <div class="meta"><span class="gl-origin">@i(lightbulb) Learned from 5 dismissals</span><span>·</span><span class="gl-applied">Applied 9×</span><span>·</span><a class="link">See what it hid</a></div>
               </div>
               <div class="r"><span class="switch on"></span><button class="btn ghost icon sm">@i(pencil)</button><button class="btn ghost icon sm">@i(ellipsis)</button></div>
               <div class="gl-hist">
@@ -51,14 +51,14 @@ attrs: data-nav="settings"
             <div class="gl-rule">
               <div>
                 <div class="txt">Treat DMs from Dana Kim as urgent: put them at the top, even in focus.</div>
-                <div class="meta"><span class="gl-origin">@i(sparkles) Learned from 7 quick replies</span><span>·</span><span>Inbox order</span><span>·</span><span class="gl-applied">Applied 12×</span></div>
+                <div class="meta"><span class="gl-origin">@i(lightbulb) Learned from 7 quick replies</span><span>·</span><span>Inbox order</span><span>·</span><span class="gl-applied">Applied 12×</span></div>
               </div>
               <div class="r"><span class="switch on"></span><button class="btn ghost icon sm">@i(pencil)</button><button class="btn ghost icon sm">@i(ellipsis)</button></div>
             </div>
             <div class="gl-rule">
               <div>
                 <div class="txt">Group dependency-update MRs in pay/api into one card.</div>
-                <div class="meta"><span class="gl-origin">@i(sparkles) Learned from 4 batch approvals</span><span>·</span><span>Inbox grouping</span><span>·</span><span class="gl-applied">Applied 3×</span></div>
+                <div class="meta"><span class="gl-origin">@i(lightbulb) Learned from 4 batch approvals</span><span>·</span><span>Inbox grouping</span><span>·</span><span class="gl-applied">Applied 3×</span></div>
               </div>
               <div class="r"><span class="switch on"></span><button class="btn ghost icon sm">@i(pencil)</button><button class="btn ghost icon sm">@i(ellipsis)</button></div>
             </div>
@@ -84,12 +84,12 @@ attrs: data-nav="settings"
       <aside class="gl-side">
         <div class="sh">@i(history) Naming-only findings · history</div>
         <div class="sb">
-          <div class="gl-ev">@i(sparkles t-muted)<span class="tx">Suggested after you dismissed 5 naming findings in 2 days <span class="q">(!104, !109, !112, !118 twice)</span></span><span class="tm">11 Dec</span></div>
+          <div class="gl-ev">@i(lightbulb t-muted)<span class="tx">Suggested after you dismissed 5 naming findings in 2 days <span class="q">(!104, !109, !112, !118 twice)</span></span><span class="tm">11 Dec</span></div>
           <div class="gl-ev">@i(check t-good)<span class="tx">You adopted it as written</span><span class="tm">11 Dec</span></div>
           <div class="gl-ev">@i(pencil t-muted)<span class="tx">You added "unless the name is public API"</span><span class="tm">14 Dec</span></div>
           <div class="gl-ev">@i(eye-off t-muted)<span class="tx">Hid "Rename <code>amt</code> to <code>amount</code>" on <span class="nowrap">pay/api!118</span></span><span class="tm">10:41</span></div>
           <div style="border-top:1px solid var(--border-subtle);padding-top:10px">Rules only <b>hide or order</b> cards. They never send anything and can't raise autonomy; that lives in <a class="link">Autonomy</a>.</div>
-          <div class="row gap-8"><button class="btn sm">@i(undo-2) Undo last edit</button><button class="btn sm ghost">Pause rule</button><span class="grow"></span><button class="btn sm ghost gl-dangertext">Delete</button></div>
+          <div class="row gap-8"><button class="btn sm">@i(undo-2) Undo last edit</button><button class="btn sm ghost">Pause rule</button><span class="grow"></span><button data-go="dialogs" class="btn sm ghost gl-dangertext">Delete</button></div>
         </div>
       </aside>
     </div>

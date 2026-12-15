@@ -4,6 +4,7 @@ group: 06 P1 · Agents & Ask
 size: 1440x900
 css: agents
 attrs: data-nav="inbox" data-sel="mr" data-ask="open" data-sidebar="rail"
+askgo: inbox-mr
 -->
 <!-- @style -->
 .mr-note { display: grid; grid-template-columns: 24px 1fr; column-gap: 10px; padding: 10px 2px 2px; }
@@ -73,12 +74,12 @@ attrs: data-nav="inbox" data-sel="mr" data-ask="open" data-sidebar="rail"
   </div>
   <div class="abar" style="padding-left:24px">
     <div class="abar-row">
-      <button class="btn primary">@i(check) Approve <kbd>A</kbd></button>
+      <button data-go="notifications" class="btn primary">@i(check) Approve <kbd>A</kbd></button>
       <button class="btn">Edit</button>
       <button class="btn">Reject</button>
       <button class="btn">Defer @i(chevron-down caret)</button>
       <span class="grow"></span>
-      <button class="btn walk-on">@i(sparkles) Walking through</button>
+      <button class="btn walk-on">@i(footprints) Walking through</button>
       <button class="btn ghost icon">@i(ellipsis)</button>
     </div>
   </div>
@@ -86,7 +87,7 @@ attrs: data-nav="inbox" data-sel="mr" data-ask="open" data-sidebar="rail"
 </div>
 <!-- @ask -->
 <aside class="ask">
-  <div class="ask-head"><h2>@i(sparkles) Ask</h2><button class="btn ghost icon sm" title="History">@i(history)</button><button class="btn ghost icon sm" title="New conversation">@i(square-pen)</button><button class="btn ghost icon sm" title="Close  ⌘.">@i(x)</button></div>
+  <div class="ask-head"><h2>@i(message-circle-question) Ask</h2><button class="btn ghost icon sm" title="History">@i(history)</button><button class="btn ghost icon sm" title="New conversation">@i(square-pen)</button><button data-go="inbox-mr" class="btn ghost icon sm" title="Close  ⌘.">@i(x)</button></div>
   <div class="ask-ctx">About <span class="ctx-chip">@src(gitlab xs)<span class="trunc">Comment on pay/api!118 at src/client.rs:118</span>@i(x x)</span></div>
   <div class="ask-body">
     <div class="wt-title">@i(footprints t-muted)<h3>Walk me through</h3><span class="p">Step 3 of 5 · <kbd>⏎</kbd> next</span></div>
@@ -116,7 +117,7 @@ attrs: data-nav="inbox" data-sel="mr" data-ask="open" data-sidebar="rail"
       <button class="btn sm">Show tests/retry.rs</button>
     </div>
     <div class="inv">
-      <div class="row"><div class="input"><span class="ph">What should be looked into?</span></div><button class="btn sm">@i(search) Investigate further</button></div>
+      <div class="row"><div class="input"><span class="ph">What should be looked into?</span></div><button data-go="agent-session" class="btn sm">@i(search) Investigate further</button></div>
     </div>
   </div>
   <div class="ask-foot">

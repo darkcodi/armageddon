@@ -9,7 +9,7 @@ attrs: data-nav="bridges"
 <!-- @overlay -->
 <div class="scrim"></div>
 <div class="dialog" style="left:350px;top:64px;width:740px">
-  <div class="dialog-head"><h2>Add bridge</h2><button class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
+  <div class="dialog-head"><h2>Add bridge</h2><button data-go="bridges" class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
   <div class="stepper">
     <span class="st done"><span class="n">@i(check)</span>Program</span><span class="line done"></span>
     <span class="st done"><span class="n">@i(check)</span>Access token</span><span class="line done"></span>
@@ -47,8 +47,8 @@ attrs: data-nav="bridges"
     <div class="row gap-8 t-sm muted">@i(shield-check xs)<span>Its two outward actions start at <b class="fg">Ask</b>: nothing is sent without your approval. Change it in Settings › Autonomy.</span></div>
   </div>
   <div class="dialog-foot">
-    <button class="btn">@i(settings-2) Open its settings</button>
+    <button data-go="bridge-settings" class="btn">@i(settings-2) Open its settings</button>
     <span class="grow"></span>
-    <button class="btn primary">Done <kbd>⏎</kbd></button>
+    <button data-go="bridges" class="btn primary">Done <kbd>⏎</kbd></button>
   </div>
 </div>

@@ -8,7 +8,7 @@ attrs: data-nav="inbox" data-sel="reply" data-service="offline"
 <!-- @statusbar -->
 <footer class="statusbar">
   <span class="si t-fail">@i(circle-x) Service not running</span>
-  <button class="btn xs gl-start">@i(power) Start</button>
+  <button data-go="inbox" class="btn xs gl-start">@i(power) Start</button>
   <span class="bsep"></span>
   <span class="si gl-unknown">@i(circle-help) Bridges unknown while stopped · Slack, Jira, GitLab, Splunk, Confluence</span>
   <span class="bsep"></span>
@@ -21,7 +21,7 @@ attrs: data-nav="inbox" data-sel="reply" data-service="offline"
   <div class="txt"><b>Armageddon's background service isn't running.</b> Nothing is being watched and nothing can be sent.<div class="d">You're looking at the last known state, from 10:58 today. It may be out of date.</div></div>
   <span class="gl-ro">@i(lock) Read-only</span>
   <button class="btn sm ghost">Why?</button>
-  <button class="btn primary">@i(power) Start service</button>
+  <button data-go="inbox" class="btn primary">@i(power) Start service</button>
 </div>
 <div class="inbox gl-offline">
 {{inboxlist}}
@@ -45,7 +45,7 @@ attrs: data-nav="inbox" data-sel="reply" data-service="offline"
       <button class="btn" disabled>Defer @i(chevron-down caret)</button>
       <button class="btn" disabled>Dismiss @i(chevron-down caret)</button>
       <span class="grow"></span>
-      <button class="btn ghost">@i(sparkles) Walk me through</button>
+      <button class="btn ghost">@i(footprints) Walk me through</button>
       <button class="btn ghost">@i(external-link) Open in Slack</button>
     </div>
   </div>

@@ -14,12 +14,12 @@ attrs: data-nav="board"
 .bcard.lifted .bfoot .i { display: none; }
 .dlg-new { left: 420px; top: 92px; width: 600px; }
 .dlg-new .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-.resolving { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px 0 6px; border-radius: 6px; border: 1px dashed var(--work-border); background: var(--work-bg); color: var(--work-fg); font-size: 12px; font-weight: 500; }
+.resolving { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px 0 6px; border-radius: 6px; border: 1px dashed var(--work-border); background: var(--work-bg); color: var(--work-fg); font-size: 12px; font-weight: 500; }
 .resolving .i { width: 12px; height: 12px; }
 <!-- @overlay -->
 <div class="scrim"></div>
 <div class="dialog dlg-new">
-  <div class="dialog-head"><h2>New workstream</h2><button class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
+  <div class="dialog-head"><h2>New workstream</h2><button data-go="board" class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
   <div class="dialog-body">
     <div class="field">
       <label>Title</label>
@@ -56,7 +56,7 @@ attrs: data-nav="board"
   <div class="dialog-foot">
     <span class="dlg-note">@i(lock xs) Stays on this machine. Nothing is posted.</span>
     <span class="grow"></span>
-    <button class="btn">Cancel</button>
-    <button class="btn primary">Create workstream <kbd>⌘⏎</kbd></button>
+    <button data-go="board" class="btn">Cancel</button>
+    <button data-go="board" class="btn primary">Create workstream <kbd>⌘⏎</kbd></button>
   </div>
 </div>

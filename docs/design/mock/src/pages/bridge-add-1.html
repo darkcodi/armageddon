@@ -9,7 +9,7 @@ attrs: data-nav="bridges"
 <!-- @overlay -->
 <div class="scrim"></div>
 <div class="dialog" style="left:370px;top:60px;width:700px">
-  <div class="dialog-head"><h2>Add bridge</h2><button class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
+  <div class="dialog-head"><h2>Add bridge</h2><button data-go="bridges" class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
   <div class="stepper">
     <span class="st on"><span class="n">1</span>Program</span><span class="line"></span>
     <span class="st"><span class="n">2</span>Access token</span><span class="line"></span>
@@ -56,7 +56,7 @@ attrs: data-nav="bridges"
   <div class="dialog-foot">
     <span class="t-sm muted row gap-6">@i(info xs) Nothing starts until the last step.</span>
     <span class="grow"></span>
-    <button class="btn">Cancel</button>
-    <button class="btn primary">Continue @i(arrow-right) <kbd>⏎</kbd></button>
+    <button data-go="bridges" class="btn">Cancel</button>
+    <button data-go="bridge-add-2" class="btn primary">Continue @i(arrow-right) <kbd>⏎</kbd></button>
   </div>
 </div>

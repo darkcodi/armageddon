@@ -11,9 +11,9 @@ attrs: data-nav="inbox"
     <span class="muted t-sm">4 of 8 · about 3 min left</span>
     <div class="tr-prog" title="Grouped by workstream"><i class="done"></i><i class="done"></i><span class="gap"></span><i class="done"></i><i class="now"></i><span class="gap"></span><i></i><span class="gap"></span><i></i><i></i><i></i></div>
     <span class="grow"></span>
-    <span class="muted t-sm">Approve moves on by itself</span>
-    <div class="seg"><span>@i(rows-3) List</span><span class="on">@i(square-stack) Triage</span></div>
-    <button class="btn ghost sm">Exit <kbd class="bare">Esc</kbd></button>
+    <span data-go="notifications" class="muted t-sm">Approve moves on by itself</span>
+    <div class="seg"><span data-go="inbox">@i(rows-3) List</span><span class="on">@i(square-stack) Triage</span></div>
+    <button data-go="inbox" class="btn ghost sm">Exit <kbd class="bare">Esc</kbd></button>
   </div>
   <div class="tr-body">
 {{replycard}}
@@ -26,12 +26,12 @@ attrs: data-nav="inbox"
   </div>
   <div class="tr-foot"><div class="tr-keys">
     <span class="tr-key primary">@i(check) Approve <kbd>A</kbd></span>
-    <span class="tr-key">Edit <kbd>E</kbd></span>
+    <span data-go="inbox-edit" class="tr-key">Edit <kbd>E</kbd></span>
     <span class="tr-key">Reject <kbd>R</kbd></span>
     <span class="tr-key">Defer <kbd>D</kbd></span>
     <span class="tr-key">Dismiss <kbd>X</kbd></span>
     <span class="grow"></span>
-    <span class="tr-key">@i(sparkles) Walk me through <kbd>W</kbd></span>
-    <span class="tr-key">Skip <kbd>J</kbd></span>
+    <span data-go="ask-walkthrough" class="tr-key">@i(footprints) Walk me through <kbd>W</kbd></span>
+    <span data-go="inbox-mr" class="tr-key">Skip <kbd>J</kbd></span>
   </div></div>
 </div>

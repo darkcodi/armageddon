@@ -15,7 +15,7 @@ attrs: data-nav="pins"
   <span class="grow"></span>
   <span class="badge st-needs">@i(needs) 2 wait for you</span>
   <div class="seg"><span class="on">@i(layout-grid) Grid</span><span>@i(rows-3) Stack</span></div>
-  <button class="btn">@i(plus) New pin @i(chevron-down caret)</button>
+  <button data-go="pins-blocks" class="btn">@i(plus) New pin @i(chevron-down caret)</button>
 </div>
 <div class="pins">
   <!-- My MRs -->
@@ -23,9 +23,9 @@ attrs: data-nav="pins"
     <div class="pin-head"><h3>My MRs</h3><span class="owner">@i(layout-template xs) template</span><span class="grow"></span><span class="upd">updated 1 min ago</span><button class="btn ghost icon xs">@i(refresh-cw)</button><button class="btn ghost icon xs">@i(ellipsis)</button></div>
     <table class="table" style="margin:2px 0 0">
       <tr><th style="padding-left:14px">MR</th><th>Pipeline</th><th>Approvals</th><th>Waiting on</th><th class="r" style="padding-right:14px">Updated</th></tr>
-      <tr><td style="padding-left:14px"><span class="row gap-6">@src(gitlab xs)<b class="w-500">pay/api!123</b><span class="muted trunc">Round refunds half-even</span></span></td><td><span class="t-good">@i(circle-check xs)</span> passed</td><td><span class="pips"><i class="on"></i><i></i></span>1 of 2</td><td><span class="row gap-6">@av(marco xs)Marco's review</span></td><td class="r subtle" style="padding-right:14px">14 m</td></tr>
-      <tr><td style="padding-left:14px"><span class="row gap-6">@src(gitlab xs)<b class="w-500">pay/api!120</b><span class="muted trunc">Billing: minor units</span></span></td><td><span class="t-fail">@i(circle-x xs) failed</span> <span class="muted mono t-xs">test_proration</span></td><td><span class="pips"><i></i><i></i></span>0 of 2</td><td><span class="row gap-6"><span class="agent sm">@i(code-xml)</span>Coder, fixing</span></td><td class="r subtle" style="padding-right:14px">41 m</td></tr>
-      <tr><td style="padding-left:14px"><span class="row gap-6">@src(gitlab xs)<b class="w-500">pay/web!57</b><span class="muted trunc">Refund status banner</span></span></td><td><span class="t-work">@i(loader-circle xs)</span> running 6 m</td><td><span class="pips"><i class="on"></i><i class="on"></i></span>2 of 2</td><td><span class="muted">pipeline, then merge</span></td><td class="r subtle" style="padding-right:14px">1 h</td></tr>
+      <tr><td style="padding-left:14px"><span class="row gap-6">@src(gitlab xs)<b class="w-500">pay/api!123</b><span class="muted trunc">Round refunds half-even</span></span></td><td><span class="t-good">@i(circle-check xs)</span> passed</td><td><span class="pips"><i class="on"></i><i></i></span>1 of 2</td><td><span class="row gap-6">@av(marco xs)Marco's review</span></td><td class="r subtle" style="padding-right:14px">14 min</td></tr>
+      <tr><td style="padding-left:14px"><span class="row gap-6">@src(gitlab xs)<b class="w-500">pay/api!120</b><span class="muted trunc">Billing: minor units</span></span></td><td><span class="t-fail">@i(circle-x xs) failed</span> <span class="muted mono t-xs">test_proration</span></td><td><span class="pips"><i></i><i></i></span>0 of 2</td><td><span class="row gap-6"><span class="agent sm">@i(code-xml)</span>Coder, fixing</span></td><td class="r subtle" style="padding-right:14px">41 min</td></tr>
+      <tr><td style="padding-left:14px"><span class="row gap-6">@src(gitlab xs)<b class="w-500">pay/web!57</b><span class="muted trunc">Refund status banner</span></span></td><td><span class="t-work">@i(loader-circle xs)</span> running 6 min</td><td><span class="pips"><i class="on"></i><i class="on"></i></span>2 of 2</td><td><span class="muted">pipeline, then merge</span></td><td class="r subtle" style="padding-right:14px">1 h</td></tr>
       <tr><td style="padding-left:14px"><span class="row gap-6">@src(gitlab xs)<b class="w-500">pay/api!118</b><span class="muted trunc">Retry budget · Sam's</span></span></td><td><span class="t-good">@i(circle-check xs)</span> passed</td><td><span class="pips"><i class="on"></i><i></i></span>1 of 2</td><td><span class="t-needs w-500">@i(needs xs) You: review</span></td><td class="r subtle" style="padding-right:14px">26 h</td></tr>
     </table>
     <div class="pin-foot degr">@i(circle-dashed) GitLab is rate-limited: pipeline states are from 11:09 and may be behind<span class="grow"></span><a class="w-500">Bridge</a></div>
@@ -44,7 +44,7 @@ attrs: data-nav="pins"
         <div>@i(ws-next t-quiet)<span><span class="t">Watch p95 for 30 min after</span><span class="s">Tells you when it's back under 600 ms</span></span><span></span></div>
       </div>
       <div class="b-note">@i(info) Approving the plan lets the Investigator go on. Each outward step still asks you.</div>
-      <div class="b-btns"><button class="btn primary sm">@i(check) Approve plan</button><button class="btn sm">Ask for changes…</button></div>
+      <div class="b-btns"><button data-go="agent-session" class="btn primary sm">@i(check) Approve plan</button><button class="btn sm">Ask for changes…</button></div>
     </div>
   </section>
 

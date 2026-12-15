@@ -9,6 +9,7 @@
 //! target/mockgen render inbox bridge  # only pages whose id contains one of the words
 //! target/mockgen tokens             # ../tokens/*.json from the variables in src/app.css
 //! target/mockgen frames             # the frame index at the end of ../DESIGN.md
+//! target/mockgen serve [port]       # build, then serve the clickable mock on http://127.0.0.1:8090/
 //! ```
 //!
 //! Environment: `MOCK_DIR` (default: the folder of this file), `FIREFOX` (default `firefox`),
@@ -24,6 +25,11 @@
 //! Macros, expanded everywhere: `@i(name extra-class…)` a Lucide or custom icon,
 //! `@src(name extra…)` a source badge, `@av(handle extra…)` a person's avatar.
 //! The badge and avatar colours use the hashing rule the app should use (see DESIGN.md).
+//!
+//! Clickable mock: `data-go="<frame id>"` on any element links it to that frame, in the same
+//! theme. A button gets `formaction` (plain HTML, no script), a link gets `href`, anything else
+//! gets a link stretched over it. Only `out/<frame>.<theme>.html` is linked and gets the viewer
+//! bar (`src/live.css`); the `*.x2.html` files the PNGs are taken from are left as they are.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
@@ -64,13 +70,18 @@ fn main() {
         "frames" => {
             write_frames(&dir, &pages);
         }
+        "serve" => {
+            let port: u16 = filters.first().and_then(|p| p.parse().ok()).unwrap_or(8090);
+            build(&dir, &pages, &[]);
+            serve(&dir, port);
+        }
         "render" => {
             let jobs = build(&dir, &pages, &filters);
             render(&dir, jobs);
             write_index(&dir, &pages);
         }
         _ => {
-            eprintln!("usage: mockgen [build|render|list|tokens|frames] [filter…]");
+            eprintln!("usage: mockgen [build|render|list|tokens|frames|serve] [filter…|port]");
             std::process::exit(2);
         }
     }
@@ -178,6 +189,7 @@ fn build(dir: &Path, pages: &[Page], filters: &[String]) -> Vec<(String, PathBuf
         }
     }
     let by_id: BTreeMap<&str, &Page> = pages.iter().map(|p| (p.id.as_str(), p)).collect();
+    let order = frame_order(pages);
     let out = dir.join("out");
     fs::create_dir_all(&out).unwrap();
     let mut jobs = Vec::new();
@@ -215,8 +227,9 @@ fn build(dir: &Path, pages: &[Page], filters: &[String]) -> Vec<(String, PathBuf
             let mut vars: BTreeMap<String, String> = partials.clone();
             vars.insert("attrs".into(), String::new());
             vars.insert("count".into(), "8".into());
-            vars.insert("focusleft".into(), "1 h 32 m left".into());
+            vars.insert("focusleft".into(), "1 h 32 min left".into());
             vars.insert("focusstatus".into(), "Focus off".into());
+            vars.insert("askgo".into(), "ask-chat".into());
             for (k, v) in &p.meta {
                 vars.insert(k.clone(), v.clone());
             }
@@ -244,7 +257,14 @@ fn build(dir: &Path, pages: &[Page], filters: &[String]) -> Vec<(String, PathBuf
         let themes: Vec<String> = meta(p, "themes", "dark light").split_whitespace().map(String::from).collect();
         for theme in &themes {
             for x2 in [false, true] {
-                let html = document(p, theme, w, h, &style, &body, x2).replace("<!--SPRITE-->", &sprite);
+                let html = if x2 {
+                    document(p, theme, w, h, &style, &body, None)
+                } else {
+                    let linked = link_up(&body, theme, &by_id, &p.id);
+                    let bar = live_bar(p, theme, &themes, &order);
+                    document(p, theme, w, h, &style, &linked, Some(bar))
+                };
+                let html = html.replace("<!--SPRITE-->", &sprite);
                 let name = if x2 { format!("{}.{}.x2.html", p.id, theme) } else { format!("{}.{}.html", p.id, theme) };
                 let path = out.join(&name);
                 fs::write(&path, html).unwrap();
@@ -289,18 +309,92 @@ fn substitute(s: &str, vars: &BTreeMap<String, String>) -> String {
     out
 }
 
-fn document(p: &Page, theme: &str, w: u32, h: u32, style: &str, body: &str, x2: bool) -> String {
+/// `live` is the viewer bar for the browsable copy; `None` gives the bare frame the PNG is taken from.
+fn document(p: &Page, theme: &str, w: u32, h: u32, style: &str, body: &str, live: Option<String>) -> String {
     let title = meta(p, "title", &p.id);
-    let zoom = if x2 { " style=\"zoom:2\"" } else { "" };
+    let (html_attr, live_css, pre, post) = match &live {
+        None => (" style=\"zoom:2\"".to_string(), String::new(), String::new(), String::new()),
+        Some(bar) => (
+            " class=\"live\"".to_string(),
+            "<link rel=\"stylesheet\" href=\"../src/live.css\">\n".to_string(),
+            "<input type=\"checkbox\" id=\"hs\" hidden>\n".to_string(),
+            format!("\n{bar}\n<form id=\"go\" hidden></form>"),
+        ),
+    };
     let css: String = meta(p, "css", "")
         .split_whitespace()
         .map(|c| format!("<link rel=\"stylesheet\" href=\"../src/css/{c}.css\">\n"))
         .collect();
     format!(
-        "<!doctype html>\n<html lang=\"en\" data-theme=\"{theme}\"{zoom}>\n<head>\n<meta charset=\"utf-8\">\n\
-         <title>{title} · {theme}</title>\n<link rel=\"stylesheet\" href=\"../src/app.css\">\n{css}<style>{style}</style>\n</head>\n\
-         <body class=\"frame\" style=\"width:{w}px;height:{h}px\">\n\
-         <svg class=\"sprite\" width=\"0\" height=\"0\" aria-hidden=\"true\"><!--SPRITE--></svg>\n{body}\n</body>\n</html>\n"
+        "<!doctype html>\n<html lang=\"en\" data-theme=\"{theme}\"{html_attr}>\n<head>\n<meta charset=\"utf-8\">\n\
+         <title>{title} · {theme}</title>\n<link rel=\"stylesheet\" href=\"../src/app.css\">\n{css}<style>{style}</style>\n{live_css}</head>\n\
+         <body class=\"frame\" style=\"width:{w}px;height:{h}px\">\n{pre}\
+         <svg class=\"sprite\" width=\"0\" height=\"0\" aria-hidden=\"true\"><!--SPRITE--></svg>\n{body}{post}\n</body>\n</html>\n"
+    )
+}
+
+/// Frames in index order: by group, then by id.
+fn frame_order(pages: &[Page]) -> Vec<String> {
+    let mut v: Vec<(&str, &str)> = pages.iter().map(|p| (meta(p, "group", "Other"), p.id.as_str())).collect();
+    v.sort();
+    v.into_iter().map(|(_, id)| id.to_string()).collect()
+}
+
+/// Turns `data-go="<frame>"` into navigation to `<frame>.<theme>.html`.
+fn link_up(body: &str, theme: &str, pages: &BTreeMap<&str, &Page>, from: &str) -> String {
+    const KEY: &str = " data-go=\"";
+    let mut out = String::with_capacity(body.len() + 4096);
+    let mut rest = body;
+    while let Some(i) = rest.find(KEY) {
+        let start = i + KEY.len();
+        let Some(len) = rest[start..].find('"') else { break };
+        let id = &rest[start..start + len];
+        let attr_end = start + len + 1;
+        let tag_start = rest[..i].rfind('<').unwrap_or(0);
+        let tag: String = rest[tag_start + 1..].chars().take_while(|c| c.is_ascii_alphanumeric()).collect();
+        if !pages.contains_key(id) {
+            eprintln!("warning: {from}: data-go=\"{id}\" is not a frame");
+            out.push_str(&rest[..attr_end]);
+            rest = &rest[attr_end..];
+            continue;
+        }
+        let target = format!("{id}.{theme}.html");
+        out.push_str(&rest[..attr_end]);
+        rest = &rest[attr_end..];
+        match tag.as_str() {
+            "button" => out.push_str(&format!(" form=\"go\" formaction=\"{target}\"")),
+            "a" => out.push_str(&format!(" href=\"{target}\"")),
+            _ => {
+                let Some(gt) = rest.find('>') else { continue };
+                out.push_str(&rest[..=gt]);
+                out.push_str(&format!("<a class=\"go-hit\" href=\"{target}\" aria-label=\"{id}\"></a>"));
+                rest = &rest[gt + 1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// The viewer bar of the browsable copy: frame, theme, previous / next, gallery, hotspots.
+fn live_bar(p: &Page, theme: &str, themes: &[String], order: &[String]) -> String {
+    let pos = order.iter().position(|id| *id == p.id).unwrap_or(0);
+    let prev = &order[(pos + order.len() - 1) % order.len()];
+    let next = &order[(pos + 1) % order.len()];
+    let mut t = String::new();
+    for th in themes {
+        let on = if th == theme { " class=\"on\"" } else { "" };
+        t.push_str(&format!("<a{on} href=\"{}.{th}.html\">{th}</a>", p.id));
+    }
+    format!(
+        "<nav class=\"livebar\"><a href=\"index.html\">All frames</a><a href=\"inbox.{theme}.html\">Start</a><span class=\"sep\"></span>\
+         <a href=\"{prev}.{theme}.html\" title=\"{prev}\">← Prev</a><span class=\"t\">{title} <span class=\"id\">{id} · {n} of {total}</span></span>\
+         <a href=\"{next}.{theme}.html\" title=\"{next}\">Next →</a><span class=\"sep\"></span>{t}<span class=\"sep\"></span>\
+         <label for=\"hs\">Show clickable areas</label></nav>",
+        title = meta(p, "title", &p.id),
+        id = p.id,
+        n = pos + 1,
+        total = order.len(),
     )
 }
 
@@ -461,7 +555,8 @@ fn write_index(dir: &Path, pages: &[Page]) {
     let mut html = String::from(
         "<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\"><title>Armageddon · UI mock</title>\
          <link rel=\"stylesheet\" href=\"../src/app.css\"></head><body class=\"gallery\"><header><h1>Armageddon · UI mock</h1>\
-         <p>Every frame in dark and light. Click a thumbnail for the 2× PNG, or a theme name for the HTML. No JavaScript anywhere.</p></header>",
+         <p>Every frame in dark and light. Click a thumbnail to open the clickable mock at that frame. No JavaScript anywhere.</p>\
+         <p class=\"start\"><a href=\"inbox.dark.html\">Start the clickable mock (dark) →</a> <a href=\"inbox.light.html\">light →</a></p></header>",
     );
     for (g, ps) in groups {
         html.push_str(&format!("<section><h2>{}</h2><div class=\"gallery-grid\">", g.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' ')));
@@ -470,7 +565,7 @@ fn write_index(dir: &Path, pages: &[Page]) {
             html.push_str("<figure>");
             let first = format!("{}.{}", p.id, themes[0]);
             if dir.join("png").join(format!("{first}.png")).exists() {
-                html.push_str(&format!("<a href=\"../png/{first}.png\"><img src=\"../png/{first}.png\" loading=\"lazy\" alt=\"\"></a>"));
+                html.push_str(&format!("<a href=\"{first}.html\"><img src=\"../png/{first}.png\" loading=\"lazy\" alt=\"\"></a>"));
             }
             html.push_str(&format!("<figcaption><b>{}</b> <code>{}</code> ", meta(p, "title", &p.id), p.id));
             for t in &themes {
@@ -718,4 +813,103 @@ mod tokens {
         fs::write(out.join("armageddon-states.json"), ext).unwrap();
         eprintln!("wrote tokens/armageddon-theme.json and tokens/armageddon-states.json");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// serve: a tiny static server for the clickable mock, on 127.0.0.1 only.
+
+fn serve(dir: &Path, port: u16) {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port))
+        .unwrap_or_else(|e| panic!("can't listen on 127.0.0.1:{port}: {e} (try `mockgen serve <other port>`)"));
+    eprintln!("clickable mock: http://127.0.0.1:{port}/  (Ctrl+C stops it; re-run after editing src/)");
+    for stream in listener.incoming().flatten() {
+        let dir = dir.to_path_buf();
+        thread::spawn(move || {
+            let _ = respond(&dir, stream);
+        });
+    }
+}
+
+fn respond(dir: &Path, mut stream: std::net::TcpStream) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut n = 0;
+    while n < buf.len() {
+        let got = stream.read(&mut buf[n..])?;
+        if got == 0 {
+            break;
+        }
+        n += got;
+        if buf[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let mut parts = head.lines().next().unwrap_or("").split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw = parts.next().unwrap_or("/");
+    let path = raw.split(['?', '#']).next().unwrap_or("/");
+    let path = percent_decode(path);
+
+    let send = |stream: &mut std::net::TcpStream, status: &str, kind: &str, extra: &str, body: &[u8], head_only: bool| {
+        let h = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\n{extra}Connection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(h.as_bytes());
+        if !head_only {
+            let _ = stream.write_all(body);
+        }
+    };
+    if method != "GET" && method != "HEAD" {
+        send(&mut stream, "405 Method Not Allowed", "text/plain", "", b"GET only\n", false);
+        return Ok(());
+    }
+    let head_only = method == "HEAD";
+    if path == "/" || path == "/out" || path == "/out/" {
+        send(&mut stream, "302 Found", "text/plain", "Location: /out/index.html\r\n", b"", head_only);
+        return Ok(());
+    }
+    let rel = path.trim_start_matches('/');
+    if rel.split('/').any(|seg| seg == ".." || seg.starts_with('.')) {
+        send(&mut stream, "404 Not Found", "text/plain", "", b"not found\n", head_only);
+        return Ok(());
+    }
+    let file = dir.join(rel);
+    match fs::canonicalize(&file).ok().filter(|f| f.starts_with(dir) && f.is_file()).and_then(|f| fs::read(&f).ok().map(|b| (f, b))) {
+        Some((f, bytes)) => {
+            let kind = match f.extension().and_then(|e| e.to_str()).unwrap_or("") {
+                "html" => "text/html; charset=utf-8",
+                "css" => "text/css; charset=utf-8",
+                "svg" => "image/svg+xml",
+                "png" => "image/png",
+                "woff2" => "font/woff2",
+                "json" => "application/json",
+                "md" | "txt" => "text/plain; charset=utf-8",
+                _ => "application/octet-stream",
+            };
+            send(&mut stream, "200 OK", kind, "", &bytes, head_only);
+        }
+        None => send(&mut stream, "404 Not Found", "text/plain", "", b"not found\n", head_only),
+    }
+    Ok(())
+}
+
+fn percent_decode(s: &str) -> String {
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }

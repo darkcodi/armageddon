@@ -5,13 +5,13 @@
     <button class="btn ghost icon sm tb-sidebar" title="Toggle sidebar  ⌘B">@i(panel-left)</button>
   </div>
   <div class="tb-center">
-    <button class="tb-search">@i(search)<span>Search or ask…</span><kbd>⌘K</kbd></button>
+    <button data-go="palette" class="tb-search">@i(search)<span>Search or ask…</span><kbd>⌘K</kbd></button>
   </div>
   <div class="tb-right">
-    <button class="tb-focus off" title="Focus mode  ⌘⇧F">@i(moon) Focus</button>
-    <button class="tb-focus on">@i(moon) Focus <span class="tleft">· {{focusleft}}</span></button>
-    <a class="needs-counter" title="Open the Inbox  G I">@i(needs i-needs)@i(circle-check i-clear)<span>{{count}}</span><span class="lbl">need you</span></a>
-    <button class="tb-ask" title="Toggle the Ask panel  ⌘.">@i(sparkles) Ask <kbd>⌘.</kbd></button>
+    <button data-go="focus" class="tb-focus off" title="Focus mode  ⌘⇧F">@i(moon) Focus</button>
+    <button data-go="inbox" class="tb-focus on">@i(moon) Focus <span class="tleft">· {{focusleft}}</span></button>
+    <a data-go="inbox" class="needs-counter" title="Open the Inbox  G I">@i(needs i-needs)@i(circle-check i-clear)<span>{{count}}</span><span class="lbl">need you</span></a>
+    <button data-go="{{askgo}}" class="tb-ask" title="Toggle the Ask panel  ⌘.">@i(message-circle-question) Ask <kbd>⌘.</kbd></button>
     <div class="winctl"><span>@i(minus)</span><span>@i(square)</span><span>@i(x)</span></div>
   </div>
 </header>

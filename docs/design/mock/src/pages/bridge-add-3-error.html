@@ -9,7 +9,7 @@ attrs: data-nav="bridges"
 <!-- @overlay -->
 <div class="scrim"></div>
 <div class="dialog" style="left:370px;top:132px;width:700px">
-  <div class="dialog-head"><h2>Add bridge</h2><button class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
+  <div class="dialog-head"><h2>Add bridge</h2><button data-go="bridges" class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
   <div class="stepper">
     <span class="st done"><span class="n">@i(check)</span>Program</span><span class="line done"></span>
     <span class="st done"><span class="n">@i(check)</span>Access token</span><span class="line done"></span>
@@ -28,10 +28,10 @@ attrs: data-nav="bridges"
     <div class="br-hint" style="width:auto">@i(terminal t-muted)<span>Test it from a terminal: <code>armctl bridge check http://127.0.0.1:7320</code> runs it through hello, settings, a request and an action, and says what failed.</span></div>
   </div>
   <div class="dialog-foot">
-    <button class="btn">@i(arrow-left) Edit address</button>
+    <button data-go="bridge-add-2" class="btn">@i(arrow-left) Edit address</button>
     <button class="btn ghost">@i(clipboard-copy) Copy details</button>
     <span class="grow"></span>
-    <button class="btn">Cancel</button>
-    <button class="btn primary">@i(rotate-cw) Try again</button>
+    <button data-go="bridges" class="btn">Cancel</button>
+    <button data-go="bridge-add-3" class="btn primary">@i(rotate-cw) Try again</button>
   </div>
 </div>

@@ -2,7 +2,7 @@
   <div class="ilist-head">
     <div class="ilist-title">
       <h1>Inbox</h1>
-      <div class="seg" title="T toggles triage mode"><span class="on">@i(rows-3) List</span><span>@i(square-stack) Triage</span></div>
+      <div class="seg" title="T toggles triage mode"><span class="on">@i(rows-3) List</span><span data-go="inbox-triage">@i(square-stack) Triage</span></div>
       <button class="btn ghost icon sm" title="Filter and sort">@i(list-filter)</button>
     </div>
     <div class="ilist-filters pilltabs">
@@ -25,58 +25,58 @@
     </div>
     <div class="igroup">
       <div class="igroup-head">@i(needs t-needs)<span class="gt trunc">Checkout latency after v2.31.0</span><span class="n">2</span></div>
-      <div class="irow" data-c="perm">
+      <div data-go="agent-session" class="irow" data-c="perm">
         @i(shield-question ki)
         <div class="it trunc">Investigator wants to run a Splunk search</div>
-        <div class="ia">3 m</div>
+        <div class="ia">3 min</div>
         <div class="im">@src(splunk xs)<span class="tg mono t-xs">stats p95(db_wait_ms) by pool</span><span class="urg">@i(pause) Agent paused</span></div>
       </div>
-      <div class="irow" data-c="post">
+      <div data-go="focus" class="irow" data-c="post">
         @i(send ki)
         <div class="it trunc">Post in #checkout-oncall</div>
-        <div class="ia">9 m</div>
+        <div class="ia">9 min</div>
         <div class="im">@src(slack xs)<span class="tg">#checkout-oncall</span><span class="urg fail">@i(siren) Alert firing 22 min</span></div>
       </div>
     </div>
     <div class="igroup">
       <div class="igroup-head">@i(needs t-needs)<span class="gt trunc">PAY-42 Refund rounding</span><span class="n">2</span><span class="ga">@i(check-check xs) Review both</span></div>
-      <div class="irow" data-c="reply">
+      <div data-go="inbox" class="irow" data-c="reply">
         @i(reply ki)
         <div class="it trunc">Reply to Dana in #team-payments</div>
-        <div class="ia">6 m</div>
+        <div class="ia">6 min</div>
         <div class="im">@src(slack xs)<span class="tg">#team-payments thread</span><span class="urg hot">@i(hourglass) Dana waiting 2 h</span></div>
       </div>
-      <div class="irow" data-c="move">
+      <div data-go="workstream" class="irow" data-c="move">
         @i(move-right ki)
         <div class="it trunc">Move PAY-42 to In Review</div>
-        <div class="ia">6 m</div>
+        <div class="ia">6 min</div>
         <div class="im">@src(jira xs)<span class="tg">In Progress → In Review</span><span class="urg">@i(calendar xs) Release Thu</span></div>
       </div>
     </div>
     <div class="igroup">
       <div class="igroup-head">@i(needs t-needs)<span class="gt trunc">Review: pay/api!118 retry budget</span><span class="n">1</span></div>
-      <div class="irow" data-c="mr">
+      <div data-go="inbox-mr" class="irow" data-c="mr">
         @i(message-square-code ki)
         <div class="it trunc">Comment on pay/api!118 at src/client.rs:118</div>
-        <div class="ia">38 m</div>
+        <div class="ia">38 min</div>
         <div class="im">@src(gitlab xs)<span class="tg">pay/api!118</span><span class="urg hot">@i(hourglass) Sam waiting 26 h</span></div>
       </div>
     </div>
     <div class="igroup">
       <div class="igroup-head">@i(lightbulb t-subtle)<span class="gt">Suggestions</span><span class="n">3</span><span class="ga">@i(lock xs) Nothing leaves this machine</span></div>
-      <div class="irow internal" data-c="pay57">
+      <div data-go="ws-new" class="irow internal" data-c="pay57">
         @i(folder-plus ki)
         <div class="it trunc">Start a workstream for PAY-57?</div>
-        <div class="ia">20 m</div>
+        <div class="ia">20 min</div>
         <div class="im">@src(jira xs)<span class="tg">PAY-57 Refund webhook retries · assigned by Dana</span></div>
       </div>
-      <div class="irow internal" data-c="rule">
+      <div data-go="settings-rules" class="irow internal" data-c="rule">
         @i(list-checks ki)
         <div class="it trunc">Stop bringing naming-only review findings?</div>
         <div class="ia">1 h</div>
-        <div class="im">@i(sparkles xs)<span class="tg">Suggested rule · you dismissed 5 this week</span></div>
+        <div class="im">@i(lightbulb xs)<span class="tg">Suggested rule · you dismissed 5 this week</span></div>
       </div>
-      <div class="irow internal" data-c="confluence">
+      <div data-go="bridge-add-1" class="irow internal" data-c="confluence">
         @i(cable ki)
         <div class="it trunc">Finish setting up Confluence</div>
         <div class="ia">2 d</div>

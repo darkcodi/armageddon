@@ -9,7 +9,7 @@ attrs: data-nav="bridges"
 <!-- @overlay -->
 <div class="scrim"></div>
 <div class="dialog" style="left:370px;top:96px;width:700px">
-  <div class="dialog-head"><h2>Add bridge</h2><button class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
+  <div class="dialog-head"><h2>Add bridge</h2><button data-go="bridges" class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
   <div class="stepper">
     <span class="st done"><span class="n">@i(check)</span>Program</span><span class="line done"></span>
     <span class="st on"><span class="n">2</span>Access token</span><span class="line"></span>
@@ -40,9 +40,9 @@ attrs: data-nav="bridges"
     <div class="banner info">@i(shield-alert)<span class="grow">Anyone with this token can push events as Sentry. If it leaks, regenerate it and update the bridge; the old one stops working at once.</span></div>
   </div>
   <div class="dialog-foot">
-    <button class="btn">@i(arrow-left) Back</button>
+    <button data-go="bridge-add-1" class="btn">@i(arrow-left) Back</button>
     <span class="grow"></span>
-    <button class="btn">Cancel</button>
-    <button class="btn primary">Connect @i(arrow-right) <kbd>⏎</kbd></button>
+    <button data-go="bridges" class="btn">Cancel</button>
+    <button data-go="bridge-add-3-waiting" class="btn primary">Connect @i(arrow-right) <kbd>⏎</kbd></button>
   </div>
 </div>

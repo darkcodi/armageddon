@@ -65,7 +65,7 @@ shell: bare
       <div class="cc"><div class="cc-body">
         <div class="kicker"><span class="badge st-good">@i(circle-check) Sent · 11:25</span><span>v2</span></div>
         <div class="cc-title">Reply to Dana in #team-payments</div>
-        <div class="sbanner good">@i(circle-check sm)<span class="grow"><span class="t">Posted in #team-payments as @zzz.</span> <span class="d">Moving to Decided. We'll tell you when Dana replies.</span></span></div>
+        <div class="sbanner good">@i(circle-check sm)<span class="grow">span class="t">Posted in #team-payments as @zzz</span> <span class="d">Moving to Decided. We'll tell you when Dana replies.</span></span></div>
       </div><div class="cc-act"><button class="btn sm">@i(arrow-up-right) View in Slack</button><span class="grow"></span><span class="spec-note">Commitment recorded: review by Wed</span></div></div>
       <p class="spec-note">Also confirmed by a toast; the card slides to Decided after 3 s or on J.</p>
     </div>
@@ -74,7 +74,7 @@ shell: bare
       <div class="cc"><div class="cc-body">
         <div class="kicker"><span class="badge st-fail">@i(circle-x) Not posted</span><span>Message</span><span>v1</span></div>
         <div class="cc-title">Post in #checkout-oncall</div>
-        <div class="sbanner fail">@i(circle-x sm)<span class="grow"><span class="t">Slack refused it: not_in_channel.</span> <span class="d">@zzz isn't a member of #checkout-oncall. Nothing was posted.</span></span></div>
+        <div class="sbanner fail">@i(circle-x sm)<span class="grow">span class="t">Slack refused it: not_in_channel</span> <span class="d">@zzz isn't a member of #checkout-oncall. Nothing was posted.</span></span></div>
       </div><div class="cc-act"><button class="btn sm">Try again…</button><button class="btn sm">Edit</button><button class="btn sm ghost">Dismiss</button><span class="grow"></span><span class="spec-note">Retry needs a new approval</span></div></div>
       <p class="spec-note">Says what went wrong in the source's words, and whether anything went out.</p>
     </div>
@@ -83,7 +83,7 @@ shell: bare
       <div class="cc dim"><div class="cc-body">
         <div class="kicker"><span class="badge st-quiet">@i(circle-slash) Not sent</span><span>Reply in thread</span></div>
         <div class="cc-title">Reply to Dana in #team-payments</div>
-        <div class="sbanner quiet" style="opacity:1">@i(info sm)<span class="grow"><span class="t">Not sent: you already replied in this thread at 10:04.</span> <span class="d">Checked just before sending.</span></span></div>
+        <div class="sbanner quiet" style="opacity:1">@i(info sm)<span class="grow">span class="t">Not sent: you already replied in this thread at 10:04</span> <span class="d">Checked just before sending.</span></span></div>
       </div><div class="cc-act"><button class="btn sm">View thread</button><button class="btn sm">Draft a follow-up</button><button class="btn sm ghost">Dismiss</button></div></div>
       <p class="spec-note">Preconditions (not replied since, MR head, ticket status) are checked at send time.</p>
     </div>
@@ -92,7 +92,7 @@ shell: bare
       <div class="cc"><div class="cc-body">
         <div class="kicker"><span class="badge st-needs">@i(circle-help) Outcome unknown</span><span>Message</span></div>
         <div class="cc-title">Post in #checkout-oncall</div>
-        <div class="sbanner needs">@i(circle-help sm)<span class="grow"><span class="t">Couldn't confirm whether it was posted.</span> <span class="d">The bridge accepted it at 11:26, then stopped answering. It will not be retried blindly.</span></span></div>
+        <div class="sbanner needs">@i(circle-help sm)<span class="grow">span class="t">Couldn't confirm whether it was posted</span> <span class="d">The bridge accepted it at 11:26, then stopped answering. It will not be retried blindly.</span></span></div>
       </div><div class="cc-act"><button class="btn sm">@i(arrow-up-right) Check in Slack</button><button class="btn sm">Mark as sent</button><button class="btn sm">Mark as not sent</button></div></div>
       <p class="spec-note">Amber, because only you can resolve it. Counts in the needs-you total.</p>
     </div>
@@ -101,7 +101,7 @@ shell: bare
       <div class="cc"><div class="cc-body">
         <div class="kicker"><span class="badge st-degr">@i(circle-dashed) Stale</span><span>Inline comment</span></div>
         <div class="cc-title">Comment on pay/api!118 at src/client.rs:118</div>
-        <div class="sbanner degr">@i(git-commit-horizontal sm)<span class="grow"><span class="t">The MR has new commits since this was prepared.</span> <span class="d">3f9c2ab → 9d41e07; line 118 changed.</span></span></div>
+        <div class="sbanner degr">@i(git-commit-horizontal sm)<span class="grow">span class="t">The MR has new commits since this was prepared</span> <span class="d">3f9c2ab → 9d41e07; line 118 changed.</span></span></div>
       </div><div class="cc-act"><button class="btn sm">@i(refresh-cw) Re-check</button><button class="btn sm ghost">Dismiss</button><span class="grow"></span><button class="btn sm" disabled title="Re-check first">Approve</button></div></div>
       <p class="spec-note">Violet + dashed, never amber. Re-check asks the agent to redo it against the new head.</p>
     </div>
@@ -110,7 +110,7 @@ shell: bare
       <div class="cc dim"><div class="cc-body">
         <div class="kicker"><span class="badge st-quiet">@i(timer-off) Expired</span><span>Move ticket</span></div>
         <div class="cc-title">Move PAY-42 to In Review</div>
-        <div class="sbanner quiet">@i(timer-off sm)<span class="grow"><span class="t">The approval window passed before it could be sent.</span> <span class="d">Approved 11:02; Jira was unreachable until 11:20.</span></span></div>
+        <div class="sbanner quiet">@i(timer-off sm)<span class="grow">span class="t">The approval window passed before it could be sent</span> <span class="d">Approved 11:02; Jira was unreachable until 11:20.</span></span></div>
       </div><div class="cc-act"><button class="btn sm">Approve again…</button><button class="btn sm ghost">Dismiss</button></div></div>
       <p class="spec-note">Old approvals never fire late. A fresh approval is needed.</p>
     </div>
@@ -137,7 +137,7 @@ shell: bare
       <div class="cc dim"><div class="cc-body">
         <div class="kicker"><span class="badge st-quiet">@i(eye-off) Hidden by a rule</span></div>
         <div class="cc-title">Comment on pay/api!118: rename budget to retry_budget</div>
-        <div class="sbanner quiet" style="opacity:1">@i(list-checks sm)<span class="grow"><span class="t">Rule: Don't bring me naming-only review comments.</span> <span class="d">You said it 3 days ago · applied 7 times.</span></span></div>
+        <div class="sbanner quiet" style="opacity:1">@i(list-checks sm)<span class="grow">span class="t">Rule: Don't bring me naming-only review comments</span> <span class="d">You said it 3 days ago · applied 7 times.</span></span></div>
       </div><div class="cc-act"><button class="btn sm">@i(eye) Show anyway</button><button class="btn sm">Edit rule</button></div></div>
       <p class="spec-note">Nothing disappears silently: hidden cards are one filter away.</p>
     </div>

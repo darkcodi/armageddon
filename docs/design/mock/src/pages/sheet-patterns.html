@@ -37,7 +37,7 @@ css: work bridges agents
         <div class="wtl">
           <div class="wtl-day">Today</div>
           <div class="wtl-item"><div class="wtl-time">11:18</div><div class="wtl-node"><span class="nd needs">@i(needs)</span></div><div class="wtl-body"><span class="who">2 decisions</span> waiting for you: reply to Dana, move PAY-42 to In Review<div class="meta"><span class="agent sm">@i(pen-line)</span> Drafter · Sonnet 5.5 · 1 min run · from 2 events</div></div></div>
-          <div class="wtl-item"><div class="wtl-time">10:51</div><div class="wtl-node"><span class="nd good">@i(check)</span></div><div class="wtl-body">Pipeline <b>#4812</b> passed on pay/api!123 <span class="tm">· 6 m 12 s</span></div></div>
+          <div class="wtl-item"><div class="wtl-time">10:51</div><div class="wtl-node"><span class="nd good">@i(check)</span></div><div class="wtl-body">Pipeline <b>#4812</b> passed on pay/api!123 <span class="tm">· 6 min 12 s</span></div></div>
           <div class="wtl-item noise"><div class="wtl-time"></div><div class="wtl-node"><span class="nd"></span></div><div class="wtl-body">@i(chevron-right xs) 4 more events: label changes, 2 CI retries, a bot comment</div></div>
           <div class="wtl-item"><div class="wtl-time">09:21</div><div class="wtl-node">@src(slack xs)</div><div class="wtl-body"><span class="who">Dana Kim</span> <span class="tm">in #team-payments thread</span><blockquote><span class="mention">@zzz</span> can you look at PAY-42 before the release?</blockquote></div></div>
           <div class="wtl-day">Yesterday</div>
@@ -53,8 +53,8 @@ css: work bridges agents
     <section class="csec"><h2>Empty states <span class="k">custom: EmptyState</span></h2>
       <p>A glyph, one sentence that says what's true, and what to do. Never just "no items". An empty view caused by a gap says so in violet.</p>
       <div class="pt-empty">
-        <div class="cbox"><div class="empty"><div class="glyph good">@i(check-check)</div><h2>Nothing needs you.</h2><p>Watching 4 sources, all fresh. Last checked 2 min ago.</p></div></div>
-        <div class="cbox"><div class="empty"><div class="glyph degr">@i(circle-dashed)</div><h2>Nothing needs you that we can see.</h2><p>Splunk is 25 min behind. <a class="link">Scan now</a></p></div></div>
+        <div class="cbox"><div class="empty"><div class="glyph good">@i(check-check)</div>h2>Nothing needs you</h2><p>Watching 4 sources, all fresh. Last checked 2 min ago.</p></div></div>
+        <div class="cbox"><div class="empty"><div class="glyph degr">@i(circle-dashed)</div>h2>Nothing needs you that we can see</h2><p>Splunk is 25 min behind. <a class="link">Scan now</a></p></div></div>
         <div class="cbox"><div class="empty"><div class="glyph">@i(cable)</div><h2>Connect your first source</h2><p><button class="btn sm primary">@i(plus) Add bridge</button></p></div></div>
         <div class="cbox"><div class="empty"><div class="glyph">@i(layout-dashboard)</div><h2>No pins yet</h2><p>Pin a chart, a list or a note from anywhere with <kbd>P</kbd>.</p></div></div>
         <div class="cbox"><div class="empty"><div class="glyph">@i(bot)</div><h2>No agents running</h2><p>Agents start from a card or a workstream.</p></div></div>
@@ -95,14 +95,14 @@ css: work bridges agents
 
 
     <section class="csec"><h2>Settings fields <span class="k">Form · Input · custom: SecretField</span></h2>
-      <p>Drawn from the bridge's schema: label, the schema key in mono, help. Secrets are write-only. Errors come from the bridge, with when it said so. Modified fields get a bar on the left.</p>
+      <p>Drawn from the bridge's schema: label, the schema key in mono, help. Secrets are write-only. Errors come from the bridge, with when it said so. Modified fields get a "Modified" tag next to the label.</p>
       <section class="sf-group pt">
         <div class="sf-f changed">
           <div class="l"><span class="t">GitLab URL <span class="modtag">Modified</span></span><span class="k">base_url</span></div>
           <div class="ctl"><div class="input">https://gitlab.payco.example</div><div class="row gap-6 t-sm muted">@i(rotate-ccw xs)<span>Takes effect after the bridge restarts</span></div></div>
         </div>
         <div class="sf-f">
-          <div class="l"><span class="t">Access token</span><span class="k">api_token · secret</span><span class="h">Write-only: never read back.</span></div>
+          <div class="l"><span class="t">Access token</span><span class="k">api_token · secret</span>span class="h">Write-only: never read back</span></div>
           <div class="ctl"><div class="secret"><div class="state">@i(lock t-good)<span>Set</span><span class="dots">••••••••</span><span class="w">replaced Thu 12 Nov</span></div><button class="btn">Replace…</button><button class="btn ghost">Clear</button></div></div>
         </div>
         <div class="sf-f">

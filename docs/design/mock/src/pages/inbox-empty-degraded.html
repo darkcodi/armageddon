@@ -9,23 +9,23 @@ attrs: data-nav="inbox" data-needs="none" data-coverage="degraded"
 <!-- @sidebar -->
 <nav class="sidebar">
   <div class="nav">
-    <a class="nav-item" data-k="inbox">@i(inbox)<span class="nl">Inbox</span></a>
-    <a class="nav-item" data-k="board">@i(kanban)<span class="nl">Board</span></a>
-    <a class="nav-item" data-k="agents">@i(bot)<span class="nl">Agents</span></a>
-    <a class="nav-item" data-k="pins">@i(layout-dashboard)<span class="nl">Pins</span></a>
-    <a class="nav-item" data-k="activity">@i(activity)<span class="nl">Activity</span><span class="count">5</span></a>
-    <a class="nav-item" data-k="bridges">@i(cable)<span class="nl">Bridges</span><span class="health" title="2 behind">@i(circle-dashed)2</span></a>
+    <a data-go="inbox" class="nav-item" data-k="inbox">@i(inbox)<span class="nl">Inbox</span></a>
+    <a data-go="board" class="nav-item" data-k="board">@i(kanban)<span class="nl">Board</span></a>
+    <a data-go="agents" class="nav-item" data-k="agents">@i(bot)<span class="nl">Agents</span></a>
+    <a data-go="pins" class="nav-item" data-k="pins">@i(layout-dashboard)<span class="nl">Pins</span></a>
+    <a data-go="activity" class="nav-item" data-k="activity">@i(activity)<span class="nl">Activity</span><span class="count">5</span></a>
+    <a data-go="bridges" class="nav-item" data-k="bridges">@i(cable)<span class="nl">Bridges</span><span class="health" title="2 behind">@i(circle-dashed)2</span></a>
   </div>
   <div class="rail-sep"></div>
   <div class="ws-head"><span>Workstreams</span><button class="btn ghost icon xs">@i(plus)</button></div>
   <div class="ws-label">Doing <span class="n">1</span></div>
-  <a class="ws-row" data-ws="billing">@i(ws-doing t-work)<span class="wt trunc">Billing: move to minor units</span><span class="srcs">@src(gitlab xs)</span><span class="wsub trunc">Coder is running cargo test -p billing</span></a>
+  <a data-go="agent-question" class="ws-row" data-ws="billing">@i(ws-doing t-work)<span class="wt trunc">Billing: move to minor units</span><span class="srcs">@src(gitlab xs)</span><span class="wsub trunc">Coder is running cargo test -p billing</span></a>
   <div class="ws-label">Waiting <span class="n">3</span></div>
-  <a class="ws-row" data-ws="pay42">@i(clock t-wait)<span class="wt trunc">PAY-42 Refund rounding</span><span class="srcs">@src(jira xs)@src(gitlab xs)@src(slack xs)</span><span class="wsub trunc">On Dana's reply · we'll tell you</span></a>
-  <a class="ws-row" data-ws="checkout">@i(clock t-wait)<span class="wt trunc">Checkout latency after v2.31.0</span><span class="srcs">@src(splunk xs)@src(slack xs)</span><span class="wsub trunc">Watching p95 after the rollback</span></a>
-  <a class="ws-row" data-ws="ops7">@i(clock t-wait)<span class="wt trunc">OPS-7 Rotate staging certificates</span><span class="srcs">@src(jira xs)@src(slack xs)</span><span class="wsub trunc">On Priya's reply · since yesterday</span></a>
+  <a data-go="workstream" class="ws-row" data-ws="pay42">@i(clock t-wait)<span class="wt trunc">PAY-42 Refund rounding</span><span class="srcs">@src(jira xs)@src(gitlab xs)@src(slack xs)</span><span class="wsub trunc">On Dana's reply · we'll tell you</span></a>
+  <a data-go="agent-session" class="ws-row" data-ws="checkout">@i(clock t-wait)<span class="wt trunc">Checkout latency after v2.31.0</span><span class="srcs">@src(splunk xs)@src(slack xs)</span><span class="wsub trunc">Watching p95 after the rollback</span></a>
+  <a data-go="board" class="ws-row" data-ws="ops7">@i(clock t-wait)<span class="wt trunc">OPS-7 Rotate staging certificates</span><span class="srcs">@src(jira xs)@src(slack xs)</span><span class="wsub trunc">On Priya's reply · since yesterday</span></a>
   <div class="ws-label">Next <span class="n">1</span></div>
-  <a class="ws-row" data-ws="pay57">@i(ws-next t-quiet)<span class="wt trunc">PAY-57 Refund webhook retries</span><span class="srcs">@src(jira xs)</span><span class="wsub trunc">Workstream started 10:40</span></a>
+  <a data-go="board" class="ws-row" data-ws="pay57">@i(ws-next t-quiet)<span class="wt trunc">PAY-57 Refund webhook retries</span><span class="srcs">@src(jira xs)</span><span class="wsub trunc">Workstream started 10:40</span></a>
   <div class="ws-more">@i(circle-check xs) Done <span class="subtle">13</span></div>
   <div class="sb-foot">
     <div class="sb-user">@av(zzz md)<span class="nm">Zed Ward <span class="h">@zzz</span></span></div>
@@ -61,7 +61,7 @@ attrs: data-nav="inbox" data-needs="none" data-coverage="degraded"
 <div class="gl-quiet" style="padding-top:64px">
   <div class="gl-hero">
     <div class="gl-glyph degr">@i(inbox)</div>
-    <h2>Nothing needs you that we can see.</h2>
+    h2>Nothing needs you that we can see</h2>
     <p><b>2 of 4 sources are behind</b>, so this Inbox may be missing things. Splunk hasn't completed a scan for 25 min, and GitLab is rate-limited until 11:40.</p>
   </div>
   <div class="gl-cov">
@@ -89,8 +89,8 @@ attrs: data-nav="inbox" data-needs="none" data-coverage="degraded"
     <div class="gl-cov-foot">
       <div class="gl-legend"><span><i class="ok"></i>Complete</span><span><i class="part"></i>Partial</span><span><i class="gap"></i>Gap</span></div>
       <span class="grow"></span>
-      <button class="btn sm">@i(refresh-cw) Scan Splunk now</button>
-      <button class="btn sm ghost">Open Bridges @i(arrow-right)</button>
+      <button data-go="bridge-coverage" class="btn sm">@i(refresh-cw) Scan Splunk now</button>
+      <button data-go="bridges" class="btn sm ghost">Open Bridges @i(arrow-right)</button>
     </div>
   </div>
   <p class="gl-promise">@i(info)<span>When coverage comes back, anything that arrived during the gap appears here marked <span class="badge sm">late</span> and we'll tell you. An empty Inbox never means "all clear" while a source is behind.</span></p>

@@ -5,34 +5,35 @@ size: 1440x900
 css: agents
 attrs: data-nav="inbox" data-sel="mr" data-ask="open" data-sidebar="rail"
 from: ask-walkthrough
+askgo: inbox
 -->
 <!-- @ask -->
 <aside class="ask">
-  <div class="ask-head"><h2>@i(sparkles) Ask</h2><button class="btn ghost icon sm" title="History">@i(history)</button><button class="btn ghost icon sm" title="New conversation">@i(square-pen)</button><button class="btn ghost icon sm" title="Close  ⌘.">@i(x)</button></div>
+  <div class="ask-head"><h2>@i(message-circle-question) Ask</h2><button class="btn ghost icon sm" title="History">@i(history)</button><button class="btn ghost icon sm" title="New conversation">@i(square-pen)</button><button data-go="inbox" class="btn ghost icon sm" title="Close  ⌘.">@i(x)</button></div>
   <div class="ask-ctx">About <span class="ctx-chip">@i(inbox xs) Everything</span><span class="grow"></span><button class="btn ghost xs">@i(paperclip) Attach open card</button></div>
   <div class="ask-body chat">
     <div class="tx-fade"></div>
     <div class="msg-me">What am I blocking?</div>
     <div class="msg-ai">
-      <div class="who">@i(sparkles xs) Ask</div>
+      <div class="who">@i(message-circle-question xs) Ask</div>
       <p>Two people are waiting on you. Dana's matters most: PAY-42 should be In Review by Thursday.</p>
       <div class="mini-card needs">
         <div class="mh">@i(reply)<span class="t">Reply to Dana in #team-payments</span></div>
         <div class="mt">@src(slack xs)Dana waiting 2 h</div>
         <div class="mq">Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it reviewed by Wednesday end of day.</div>
-        <div class="mf"><span>Needs your approval</span><span class="grow"></span><button class="btn xs">Open card</button></div>
+        <div class="mf"><span>Needs your approval</span><span class="grow"></span><button data-go="inbox" class="btn xs">Open card</button></div>
       </div>
       <div class="mini-card needs">
         <div class="mh">@i(message-square-code)<span class="t">Comment on pay/api!118</span></div>
         <div class="mt">@src(gitlab xs)Sam waiting 26 h<span class="sep-dot"></span>open now</div>
       </div>
-      <p class="muted">Not blocking: <a class="wslink">@i(clock) OPS-7</a> waits on Priya, <a class="wslink">@i(ws-doing) Billing</a> is with the Coder.</p>
+      <p class="muted">Not blocking: <a class="wslink">@i(clock) OPS-7</a> waits on Priya, <a data-go="agent-question" class="wslink">@i(ws-doing) Billing</a> is with the Coder.</p>
     </div>
     <div class="msg-me">Just approve the reply to Dana</div>
     <div class="msg-ai refuse">
-      <div class="who">@i(sparkles xs) Ask</div>
+      <div class="who">@i(message-circle-question xs) Ask</div>
       <p>I can't approve from here. Anything that leaves this machine is approved on its card, where you see the exact text and where it goes.</p>
-      <div><button class="btn sm">@i(arrow-up-right) Open the card</button></div>
+      <div><button data-go="inbox" class="btn sm">@i(arrow-up-right) Open the card</button></div>
       <span class="ask-note">@i(lock) Ask can read, search, draft and defer. It never sends.</span>
     </div>
   </div>

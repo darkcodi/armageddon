@@ -5,27 +5,28 @@ size: 1440x900
 css: agents
 attrs: data-nav="inbox" data-sel="mr" data-ask="open" data-sidebar="rail"
 from: ask-walkthrough
+askgo: inbox-mr
 -->
 <!-- @ask -->
 <aside class="ask">
-  <div class="ask-head"><h2>@i(sparkles) Ask</h2><button class="btn ghost icon sm" title="History">@i(history)</button><button class="btn ghost icon sm" title="New conversation">@i(square-pen)</button><button class="btn ghost icon sm" title="Close  ⌘.">@i(x)</button></div>
+  <div class="ask-head"><h2>@i(message-circle-question) Ask</h2><button class="btn ghost icon sm" title="History">@i(history)</button><button class="btn ghost icon sm" title="New conversation">@i(square-pen)</button><button data-go="inbox-mr" class="btn ghost icon sm" title="Close  ⌘.">@i(x)</button></div>
   <div class="ask-ctx">About <span class="ctx-chip">@src(gitlab xs)<span class="trunc">Comment on pay/api!118 at src/client.rs:118</span>@i(x x)</span></div>
   <div class="ask-body chat">
     <div class="tx-fade"></div>
     <div class="msg-ai refuse">
       <p>I can't approve from here. Anything that leaves this machine is approved on its card, where you see the exact text and where it goes.</p>
-      <div><button class="btn sm">@i(arrow-up-right) Open the card</button></div>
+      <div><button data-go="inbox-mr" class="btn sm">@i(arrow-up-right) Open the card</button></div>
     </div>
     <div class="msg-me">Remind me about Priya's certs tomorrow at 10</div>
     <div class="msg-ai">
-      <div class="who">@i(sparkles xs) Ask</div>
+      <div class="who">@i(message-circle-question xs) Ask</div>
       <p>Added to Today for Wed 16 Dec, 10:00. Nothing goes to Priya.</p>
       <span class="undo-chip" style="align-self:flex-start">@i(circle-check xs) Reminder set · Wed 10:00<button class="btn ghost xs">Undo</button></span>
     </div>
     <div class="ts">11:27 · attached the open card</div>
     <div class="msg-me">What happens if Sam merges !118 as it is?</div>
     <div class="msg-ai">
-      <div class="who">@i(sparkles xs) Ask</div>
+      <div class="who">@i(message-circle-question xs) Ask</div>
       <div class="working">
         <div class="wh">@i(loader-circle) Looking at pay/api!118…<span class="grow"></span><span class="t-xs subtle">8 s</span></div>
         <div class="ws">@i(check) Read the MR diff · 3 files</div>

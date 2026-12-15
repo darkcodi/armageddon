@@ -1,27 +1,27 @@
 <nav class="sidebar">
   <div class="nav">
-    <a class="nav-item" data-k="inbox">@i(inbox)<span class="nl">Inbox</span><span class="count needs">{{count}}</span></a>
-    <a class="nav-item" data-k="board">@i(kanban)<span class="nl">Board</span></a>
-    <a class="nav-item" data-k="agents">@i(bot)<span class="nl">Agents</span><span class="count needs">1</span></a>
-    <a class="nav-item" data-k="pins">@i(layout-dashboard)<span class="nl">Pins</span></a>
-    <a class="nav-item" data-k="activity">@i(activity)<span class="nl">Activity</span><span class="count">5</span></a>
-    <a class="nav-item" data-k="bridges">@i(cable)<span class="nl">Bridges</span><span class="health" title="2 degraded">@i(circle-dashed)2</span><span class="count needs">1</span></a>
+    <a data-go="inbox" class="nav-item" data-k="inbox">@i(inbox)<span class="nl">Inbox</span><span class="count needs">{{count}}</span></a>
+    <a data-go="board" class="nav-item" data-k="board">@i(kanban)<span class="nl">Board</span></a>
+    <a data-go="agents" class="nav-item" data-k="agents">@i(bot)<span class="nl">Agents</span><span class="count needs">1</span></a>
+    <a data-go="pins" class="nav-item" data-k="pins">@i(layout-dashboard)<span class="nl">Pins</span></a>
+    <a data-go="activity" class="nav-item" data-k="activity">@i(activity)<span class="nl">Activity</span><span class="count">5</span></a>
+    <a data-go="bridges" class="nav-item" data-k="bridges">@i(cable)<span class="nl">Bridges</span><span class="health" title="2 degraded">@i(circle-dashed)2</span><span class="count needs">1</span></a>
   </div>
   <div class="rail-sep"></div>
-  <div class="ws-head"><span>Workstreams</span><button class="btn ghost icon xs" title="New workstream  N">@i(plus)</button></div>
+  <div class="ws-head"><span>Workstreams</span><button data-go="ws-new" class="btn ghost icon xs" title="New workstream  N">@i(plus)</button></div>
   <div class="ws-label">Needs you <span class="n">3</span></div>
-  <a class="ws-row" data-ws="pay42">@i(needs t-needs)<span class="wt trunc">PAY-42 Refund rounding</span><span class="srcs">@src(jira xs)@src(gitlab xs)@src(slack xs)</span><span class="wsub trunc">Dana is waiting on your reply</span></a>
-  <a class="ws-row" data-ws="mr118">@i(needs t-needs)<span class="wt trunc">Review: pay/api!118 retry budget</span><span class="srcs">@src(gitlab xs)</span><span class="wsub trunc">Sam asked 26 h ago · 1 finding</span></a>
-  <a class="ws-row" data-ws="checkout">@i(needs t-needs)<span class="wt trunc">Checkout latency after v2.31.0</span><span class="srcs">@src(splunk xs)@src(slack xs)</span><span class="wsub trunc">Investigator asks to run a search</span></a>
+  <a data-go="workstream" class="ws-row" data-ws="pay42">@i(needs t-needs)<span class="wt trunc">PAY-42 Refund rounding</span><span class="srcs">@src(jira xs)@src(gitlab xs)@src(slack xs)</span><span class="wsub trunc">Dana is waiting on your reply</span></a>
+  <a data-go="inbox-mr" class="ws-row" data-ws="mr118">@i(needs t-needs)<span class="wt trunc">Review: pay/api!118 retry budget</span><span class="srcs">@src(gitlab xs)</span><span class="wsub trunc">Sam asked 26 h ago · 1 finding</span></a>
+  <a data-go="agent-session" class="ws-row" data-ws="checkout">@i(needs t-needs)<span class="wt trunc">Checkout latency after v2.31.0</span><span class="srcs">@src(splunk xs)@src(slack xs)</span><span class="wsub trunc">Investigator asks to run a search</span></a>
   <div class="ws-label">Doing <span class="n">1</span></div>
-  <a class="ws-row" data-ws="billing">@i(ws-doing t-work)<span class="wt trunc">Billing: move to minor units</span><span class="srcs">@src(gitlab xs)</span><span class="wsub trunc">Coder is fixing test_proration</span></a>
+  <a data-go="agent-question" class="ws-row" data-ws="billing">@i(ws-doing t-work)<span class="wt trunc">Billing: move to minor units</span><span class="srcs">@src(gitlab xs)</span><span class="wsub trunc">Coder is fixing test_proration</span></a>
   <div class="ws-label">Waiting <span class="n">1</span></div>
-  <a class="ws-row" data-ws="ops7">@i(clock t-wait)<span class="wt trunc">OPS-7 Rotate staging certificates</span><span class="srcs">@src(jira xs)@src(slack xs)</span><span class="wsub trunc">On Priya's reply · since yesterday</span></a>
+  <a data-go="board" class="ws-row" data-ws="ops7">@i(clock t-wait)<span class="wt trunc">OPS-7 Rotate staging certificates</span><span class="srcs">@src(jira xs)@src(slack xs)</span><span class="wsub trunc">On Priya's reply · since yesterday</span></a>
   <div class="ws-label">Next <span class="n">1</span></div>
-  <a class="ws-row" data-ws="pay57">@i(ws-next t-quiet)<span class="wt trunc">PAY-57 Refund webhook retries</span><span class="srcs">@src(jira xs)</span><span class="wsub trunc">Assigned by Dana · 20 min ago</span></a>
+  <a data-go="board" class="ws-row" data-ws="pay57">@i(ws-next t-quiet)<span class="wt trunc">PAY-57 Refund webhook retries</span><span class="srcs">@src(jira xs)</span><span class="wsub trunc">Assigned by Dana · 20 min ago</span></a>
   <div class="ws-more">@i(circle-check xs) Done <span class="subtle">12</span></div>
   <div class="sb-foot">
     <div class="sb-user">@av(zzz md)<span class="nm">Zed Ward <span class="h">@zzz</span></span></div>
-    <a class="nav-item btn ghost icon sm" title="Settings  G S">@i(settings)</a>
+    <a data-go="settings-autonomy" class="nav-item btn ghost icon sm" title="Settings  G S">@i(settings)</a>
   </div>
 </nav>

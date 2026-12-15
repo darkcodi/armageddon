@@ -14,14 +14,27 @@ target/mockgen render inbox ask  # only frames whose id contains "inbox" or "ask
 target/mockgen list              # frames, sizes and titles
 target/mockgen tokens            # ../tokens/*.json from the CSS variables in src/app.css
 target/mockgen frames            # the frame index at the end of ../DESIGN.md
+target/mockgen serve             # build, then serve the clickable mock on http://127.0.0.1:8090/
+target/mockgen serve 9000        # … on another port
 ```
+
+**Clickable mock.** `serve` listens on 127.0.0.1 only. Open <http://127.0.0.1:8090/> for the
+gallery, or *Start* for the Inbox. Buttons, rows, tabs, nav items and workstreams go to the frame
+that shows what happens next. All of it is plain links: buttons use `formaction`, and there is
+no script.
+- **Viewer bar** (above the window, not part of the design): previous / next frame, dark ↔
+  light, and **Show clickable areas**, which outlines every hotspot.
+- **Adding links**: in `src/`, put `data-go="<frame id>"` on an element. `build` warns about
+  ids that aren't frames.
+- **After editing**: re-run `serve` (or `build` and reload).
+
+The PNGs come from the `*.x2.html` copies, which have no links and no bar.
 
 `render` needs Firefox. Each worker uses its own throwaway profile, and frames are captured at
 twice their size with `zoom: 2`. Set `JOBS` to change the number of parallel workers (default
 6), and `FIREFOX` to use another binary.
 
-To look around without rendering, open `out/index.html` after `build`. Links between frames
-aren't wired up; the mock is a set of stills.
+Without a server, `out/index.html` also works straight from disk after `build`.
 
 ## Layout
 

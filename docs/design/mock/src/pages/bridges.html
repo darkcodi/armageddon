@@ -11,7 +11,7 @@ attrs: data-nav="bridges"
   <span class="br-sub">Programs that connect Armageddon to outside systems. Each one acts as you.</span>
   <span class="grow"></span>
   <button class="btn ghost sm">@i(book-open) Protocol v1</button>
-  <button class="btn primary">@i(plus) Add bridge</button>
+  <button data-go="bridge-add-1" class="btn primary">@i(plus) Add bridge</button>
 </div>
 <div class="br-scroll">
   <div class="br-summary">
@@ -29,7 +29,7 @@ attrs: data-nav="bridges"
       <span>Bridge</span><span>State</span><span>Status</span><span>Coverage, last 24 h</span><span>Scopes</span><span>Version</span><span>On</span><span></span>
     </div>
 
-    <div class="br-row">
+    <div data-go="bridge-overview" class="br-row">
       <div class="br-name">@src(slack xl)<div class="col"><b>Slack</b><span class="mode">@i(terminal)Command ·<code>armageddon-slack</code></span></div></div>
       <div><span class="badge st-good">@i(circle-check) OK</span></div>
       <div class="br-status">Watching 4 scopes<span class="when">Last complete scan 1 min ago</span></div>
@@ -51,7 +51,7 @@ attrs: data-nav="bridges"
       <span class="t-subtle">@i(chevron-right)</span>
     </div>
 
-    <div class="br-row">
+    <div data-go="bridge-settings" class="br-row">
       <div class="br-name">@src(gitlab xl)<div class="col"><b>GitLab</b><span class="mode">@i(terminal)Command ·<code>armageddon-gitlab</code></span></div></div>
       <div><span class="badge st-degr">@i(circle-dashed) Degraded</span></div>
       <div class="br-status">Rate-limited until 11:40<span class="when">Reported 10:40 · the bridge retries on its own</span></div>
@@ -62,7 +62,7 @@ attrs: data-nav="bridges"
       <span class="t-subtle">@i(chevron-right)</span>
     </div>
 
-    <div class="br-row is-hover">
+    <div data-go="bridge-coverage" class="br-row is-hover">
       <div class="br-name">@src(splunk xl)<div class="col"><b>Splunk</b><span class="mode">@i(globe)URL ·<code>http://127.0.0.1:7311</code></span></div></div>
       <div><span class="badge st-degr">@i(clock-alert) Stale</span></div>
       <div class="br-status">No complete scan for 25 min<span class="when">Last report 11:19: partial, search head timeout</span></div>
@@ -74,11 +74,11 @@ attrs: data-nav="bridges"
       <div class="acts"><button class="btn sm">@i(refresh-cw) Scan now</button><button class="btn sm">@i(activity) Test</button></div>
     </div>
 
-    <div class="br-row">
+    <div data-go="bridge-add-1" class="br-row">
       <div class="br-name">@src(confluence xl)<div class="col"><b>Confluence</b><span class="mode">@i(terminal)Command ·<code>armageddon-confluence</code></span></div></div>
       <div><span class="badge st-needs">@i(needs) Needs settings</span></div>
       <div class="br-status">Needs a base URL and an API token<span class="when">Running since Sun 13 Dec, not scanning</span></div>
-      <div><button class="btn sm needs">@i(settings-2) Finish setup</button></div>
+      <div><button data-go="bridge-add-1" class="btn sm needs">@i(settings-2) Finish setup</button></div>
       <div class="br-fresh"><span class="fr t-subtle">No scopes yet</span></div>
       <span class="br-ver">0.1.0</span>
       <span class="switch on"></span>

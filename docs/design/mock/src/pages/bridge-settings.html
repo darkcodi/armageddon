@@ -33,12 +33,12 @@ attrs: data-nav="bridges"
   </div>
 </header>
 <div class="tabs br-tabs">
-  <a class="tab">Overview</a>
-  <a class="tab on">Settings <span class="modtag">3 unsaved</span></a>
-  <a class="tab">Coverage <span class="badge sm st-degr">@i(circle-dashed) 2 stale</span></a>
+  <a data-go="bridge-overview" class="tab">Overview</a>
+  <a data-go="bridge-settings" class="tab on">Settings <span class="modtag">3 unsaved</span></a>
+  <a data-go="bridge-coverage" class="tab">Coverage <span class="badge sm st-degr">@i(circle-dashed) 2 stale</span></a>
   <a class="tab">Capabilities</a>
   <a class="tab">Requests</a>
-  <a class="tab">Log</a>
+  <a data-go="bridge-log" class="tab">Log</a>
 </div>
 <div class="br-body">
   <div class="sf">
@@ -54,11 +54,11 @@ attrs: data-nav="bridges"
         <div class="ctl"><div class="input">https://gitlab.payco.example</div><div class="row gap-6 t-sm muted">@i(rotate-ccw xs)<span>Takes effect after the bridge restarts</span></div></div>
       </div>
       <div class="sf-f">
-        <div class="l"><span class="t">Access token</span><span class="k">api_token · secret</span><span class="h">Write-only: Armageddon never reads it back.</span></div>
+        <div class="l"><span class="t">Access token</span><span class="k">api_token · secret</span>span class="h">Write-only: Armageddon never reads it back</span></div>
         <div class="ctl"><div class="secret"><div class="state">@i(lock t-good)<span>Set</span><span class="dots">••••••••</span><span class="w">replaced Thu 12 Nov</span></div><button class="btn">Replace…</button><button class="btn ghost">Clear</button></div></div>
       </div>
       <div class="sf-f">
-        <div class="l"><span class="t">Your username</span><span class="k">my_handle</span><span class="h">Cards say "Posts as @zzz".</span></div>
+        <div class="l"><span class="t">Your username</span><span class="k">my_handle</span>span class="h">Cards say "Posts as @zzz"</span></div>
         <div class="ctl"><div class="input">zzz</div></div>
       </div>
       <div class="sf-f">
@@ -70,7 +70,7 @@ attrs: data-nav="bridges"
     <section class="sf-group">
       <div class="sf-gh"><h3>What to watch</h3><p>Each project becomes a scope with its own coverage.</p></div>
       <div class="sf-f changed">
-        <div class="l"><span class="t">Projects <span class="modtag">Modified</span></span><span class="k">projects · list</span><span class="h">Group/project paths.</span></div>
+        <div class="l"><span class="t">Projects <span class="modtag">Modified</span></span><span class="k">projects · list</span>span class="h">Group/project paths</span></div>
         <div class="ctl"><div class="slist">
           <div class="sli">@i(grip-vertical grip)<span>pay/api</span><button class="btn ghost icon xs x">@i(x)</button></div>
           <div class="sli">@i(grip-vertical grip)<span>pay/web</span><button class="btn ghost icon xs x">@i(x)</button></div>
@@ -86,7 +86,7 @@ attrs: data-nav="bridges"
         </div></div>
       </div>
       <div class="sf-f">
-        <div class="l"><span class="t">Scan every</span><span class="k">interval_minutes · 1–120</span><span class="h">Stale after 3 missed scans.</span></div>
+        <div class="l"><span class="t">Scan every</span><span class="k">interval_minutes · 1–120</span>span class="h">Stale after 3 missed scans</span></div>
         <div class="ctl"><div class="row gap-8"><div class="input tnum" style="width:96px;justify-content:space-between">5 <span class="t-subtle">@i(chevrons-up-down)</span></div><span class="muted t-sm">minutes</span></div></div>
       </div>
       <div class="sf-f">
@@ -107,7 +107,7 @@ attrs: data-nav="bridges"
           <div class="ferr">@i(circle-x)<span>GitLab allows at most 100 a minute for this token. <span class="by">From the bridge, on save at 11:21</span></span></div></div>
       </div>
       <div class="sf-f">
-        <div class="l"><span class="t">Extra CA certificates</span><span class="k">ca_pem · multi-line</span><span class="h">PEM, for a GitLab behind an internal CA.</span></div>
+        <div class="l"><span class="t">Extra CA certificates</span><span class="k">ca_pem · multi-line</span>span class="h">PEM, for a GitLab behind an internal CA</span></div>
         <div class="ctl"><div class="input area pem">-----BEGIN CERTIFICATE-----
 MIIDdzCCAl+gAwIBAgIEAgAAuTANBgkqhkiG9w0BAQUFADBaMQswCQYD
 VQQGEwJJRTESMBAGA1UEChMJQmFsdGltb3JlMRMwEQYDVQQLEwpDeWJl…

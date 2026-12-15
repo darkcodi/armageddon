@@ -1,0 +1,113 @@
+<!--
+title: Agent session · Coder asks a question
+group: 06 P1 · Agents & Ask
+size: 1440x900
+css: agents
+attrs: data-nav="agents"
+-->
+<!-- @main -->
+<div class="page-head">
+  <div class="crumbs">@i(bot)<span>Agents</span><span class="sep">/</span><b>Coder · Billing: move to minor units</b></div>
+  <span class="grow"></span>
+  <span class="subtle t-sm mono">session c41b09d2</span>
+  <button class="btn ghost icon sm" title="Previous session  K">@i(chevron-up)</button>
+  <button class="btn ghost icon sm" title="Next session  J">@i(chevron-down)</button>
+</div>
+<div class="sess">
+  <div class="sess-main">
+    <div class="sess-head">
+      <span class="agent lg">@i(code-xml)</span>
+      <div class="ttl">
+        <h1>Coder <span class="badge st-needs">@i(needs) Needs you · question</span></h1>
+        <div class="meta"><span>Opus 5.5</span><span><a class="wslink">@i(ws-doing t-work)Billing: move to minor units</a></span><span>pay/api!120</span><span class="tnum">41 min · 486 k tokens · $3.62</span></div>
+      </div>
+      <button class="btn">@i(circle-pause) Interrupt</button>
+      <button class="btn danger-outline">@i(circle-stop) Stop</button>
+      <button class="btn">@i(square-terminal) Open live</button>
+    </div>
+    <div class="tx" style="justify-content:flex-end"><div class="tx-fade"></div>
+      <div class="tx-msg"><span class="agent">@i(code-xml)</span><div><div class="who">Coder <span class="t">11:12</span></div>
+        <div class="txt"><code>test_proration</code> fails on pay/api!120: it expects 1999 and gets 2000. <code>prorate()</code> goes through <code>f64</code> and rounds half-up, so 19.995 becomes 20.00.</div></div></div>
+      <div class="tx-tools">
+        <div class="tool"><div class="tool-row">@i(chevron-right chev)@i(square-terminal)<span class="sum">Ran <code>cargo test -p billing</code></span><span class="det">assertion failed: left Minor(2000), right Minor(1999)</span><span class="res t-fail">@i(x) 1 failed</span><span class="dur">38 s</span></div></div>
+        <div class="tool"><div class="tool-row">@i(chevron-right chev)@i(file-code)<span class="sum">Read src/billing/prorate.rs</span><span class="det">and src/ledger/round.rs, which already has <code>round_half_even</code></span><span class="dur">0.2 s</span></div></div>
+        <div class="tool open">
+          <div class="tool-row">@i(chevron-down chev)@i(file-diff)<span class="sum">Edited src/billing/prorate.rs</span><span class="det">in worktree billing-minor-units</span><span class="res"><span class="t-good mono t-xs">+3</span> <span class="t-fail mono t-xs">−2</span></span><span class="dur">11:19</span></div>
+          <div class="tool-body" style="padding-left:10px">
+            <div class="code">
+              <div class="code-lines">
+                <div class="ln"><span class="no">11</span><span class="mk"> </span><span><span class="c">/// Prorates `amount` over the days used, in minor units.</span></span></div>
+                <div class="ln"><span class="no">12</span><span class="mk"> </span><span><span class="k">pub fn</span> <span class="f">prorate</span><span class="p">(</span>amount<span class="p">:</span> <span class="ty">Minor</span><span class="p">,</span> used<span class="p">:</span> <span class="ty">u32</span><span class="p">,</span> period<span class="p">:</span> <span class="ty">u32</span><span class="p">) -&gt;</span> <span class="ty">Minor</span> <span class="p">{</span></span></div>
+                <div class="ln del"><span class="no">13</span><span class="mk">−</span><span>    <span class="k">let</span> share <span class="p">=</span> amount<span class="p">.</span><span class="nu">0</span> <span class="k">as</span> <span class="ty">f64</span> <span class="p">*</span> used <span class="k">as</span> <span class="ty">f64</span> <span class="p">/</span> period <span class="k">as</span> <span class="ty">f64</span><span class="p">;</span></span></div>
+                <div class="ln del"><span class="no">14</span><span class="mk">−</span><span>    <span class="ty">Minor</span><span class="p">(</span>share<span class="p">.</span><span class="f">round</span><span class="p">()</span> <span class="k">as</span> <span class="ty">i64</span><span class="p">)</span></span></div>
+                <div class="ln add"><span class="no">13</span><span class="mk">+</span><span>    <span class="k">let</span> num <span class="p">=</span> amount<span class="p">.</span><span class="nu">0</span> <span class="k">as</span> <span class="ty">i128</span> <span class="p">*</span> used <span class="k">as</span> <span class="ty">i128</span><span class="p">;</span></span></div>
+                <div class="ln add"><span class="no">14</span><span class="mk">+</span><span>    <span class="k">let</span> den <span class="p">=</span> period <span class="k">as</span> <span class="ty">i128</span><span class="p">;</span></span></div>
+                <div class="ln add"><span class="no">15</span><span class="mk">+</span><span>    <span class="ty">Minor</span><span class="p">(</span><span class="f">round_half_even</span><span class="p">(</span>num<span class="p">,</span> den<span class="p">)</span> <span class="k">as</span> <span class="ty">i64</span><span class="p">)</span></span></div>
+                <div class="ln"><span class="no">16</span><span class="mk"> </span><span><span class="p">}</span></span></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="tool"><div class="tool-row">@i(chevron-right chev)@i(square-terminal)<span class="sum">Ran <code>cargo test -p billing</code></span><span class="det">48 tests</span><span class="res t-good">@i(check) passed</span><span class="dur">41 s</span></div></div>
+      </div>
+      <div class="tx-msg"><span class="agent">@i(code-xml)</span><div><div class="who">Coder <span class="t">11:23</span></div>
+        <div class="txt">Tests pass with half-even rounding, the same rule the ledger uses. It does move some existing prorated amounts by one cent, so I'd like your call before I commit.</div></div></div>
+    </div>
+    <div class="permbar">
+      <div class="ph">@i(needs)<span><span class="k">Coder</span> asks a question</span><span class="grow"></span><span class="w">Paused since 11:23 · waiting 1 min</span></div>
+      <div class="q">How should <code>prorate()</code> round?</div>
+      <div class="sub">On staging data, half-even changes 312 open invoices by 1 cent each. Nothing is committed until you answer.</div>
+      <div class="acts">
+        <button class="btn choice-btn"><span class="ct">Half-even, like the ledger <kbd>1</kbd></span><span class="cd">312 invoices shift by 1 cent</span></button>
+        <button class="btn choice-btn"><span class="ct">Keep half-up <kbd>2</kbd></span><span class="cd">Change the test instead</span></button>
+        <button class="btn choice-btn"><span class="ct">Ask Dana first <kbd>3</kbd></span><span class="cd">Drafts a message for you to approve</span></button>
+        <span class="grow"></span>
+        <button class="btn">@i(pen-line) Write… <kbd>W</kbd></button>
+        <button class="btn ghost">Later <kbd>L</kbd></button>
+      </div>
+    </div>
+    <div class="msgbar">
+      <button class="btn ghost icon" title="Attach a file">@i(paperclip)</button>
+      <div class="input"><span class="ph">Send Coder a note. It reads it before its next step.</span></div>
+      <button class="btn">Send <kbd>⌘⏎</kbd></button>
+    </div>
+  </div>
+  <aside class="sess-side">
+    <div>
+      <div class="label">Session</div>
+      <dl class="side-kv">
+        <dt>Role</dt><dd>Coder</dd>
+        <dt>Model</dt><dd>Opus 5.5</dd>
+        <dt>Workstream</dt><dd><span class="ref">@src(gitlab xs)pay/api!120<span class="rs">@i(circle-x t-fail) failed</span></span></dd>
+        <dt>Driver</dt><dd>Armageddon (headless)</dd>
+        <dt>Worktree</dt><dd><code>billing-minor-units</code></dd>
+        <dt>Branch</dt><dd><code>zzz/minor-units</code></dd>
+        <dt>Head</dt><dd><code>a41f9c2</code> · 2 commits ahead</dd>
+      </dl>
+    </div>
+    <div>
+      <div class="label">Files changed <span class="n">2</span></div>
+      <div class="file-list">
+        <div>@i(file-code xs t-muted)<code>src/billing/prorate.rs</code><span class="d"><span class="add">+3</span> <span class="del">−2</span></span></div>
+        <div>@i(file-code xs t-muted)<code>tests/proration.rs</code><span class="d"><span class="add">+12</span> <span class="del">−0</span></span></div>
+      </div>
+    </div>
+    <div>
+      <div class="label">Can do without asking</div>
+      <div class="perm-list">
+        <div>@i(check t-good) Edit files in its worktree<span class="lvl">Allowed</span></div>
+        <div>@i(check t-good) Run <code>cargo test</code><span class="lvl">Allowed</span></div>
+        <div>@i(check t-good) Commit in its worktree<span class="lvl">Allowed</span></div>
+        <div>@i(ban t-subtle) Push or open an MR<span class="lvl">Never</span></div>
+        <div class="subtle t-xs" style="padding-left:21px">Outward actions always reach you as Inbox cards.</div>
+      </div>
+    </div>
+    <div>
+      <div class="label">Run budget</div>
+      <div class="col gap-6">
+        <div class="row t-sm"><span class="muted grow">486 k tokens</span><span class="tnum"><b>$3.62</b> <span class="muted">of $8.00</span></span></div>
+        <div class="progress neutral"><span style="width:45%"></span></div>
+      </div>
+    </div>
+  </aside>
+</div>

@@ -1,0 +1,106 @@
+<!--
+title: Workstream · PAY-42 Refund rounding
+group: 02 P0 · Workstreams
+size: 1440x900
+css: work
+attrs: data-nav="workstream" data-ws="pay42"
+-->
+<!-- @main -->
+<div class="page-head">
+  <div class="crumbs">@i(folder-kanban)<span>Workstreams</span><span class="sep">/</span><b>PAY-42 Refund rounding</b></div>
+  <span class="grow"></span>
+  <button class="btn sm ghost" title="Edit  E">@i(pencil) Edit</button>
+  <button class="btn sm ghost" title="Defer  D">@i(alarm-clock) Defer @i(chevron-down caret)</button>
+  <button class="btn sm" title="Mark done  ⌘⏎">@i(check) Mark done</button>
+  <button class="btn sm ghost icon" title="Archive">@i(archive)</button>
+  <button class="btn sm ghost icon" title="More">@i(ellipsis)</button>
+</div>
+<div class="wsp">
+  <header class="wsp-head">
+    <div class="wsp-meta">
+      <span class="badge st-needs">@i(needs) Needs you · 2 decisions</span>
+      <span class="badge">@i(chevrons-up) High priority</span>
+      <span style="margin-left:4px">Started Fri 11 Dec</span>
+      <span class="dotsep">Last activity 6 min ago</span>
+    </div>
+    <h1 class="wsp-title">PAY-42 Refund rounding</h1>
+    <p class="wsp-goal"><b>Goal:</b> partial refunds round half-even and match the ledger to the cent. Ship in <b>v2.32.0</b> on Thursday 17 Dec.</p>
+    <div class="wsp-links">
+      <span class="ref">@src(jira xs)PAY-42<span class="rs work">@i(ws-doing) In Progress</span></span>
+      <span class="ref">@src(gitlab xs)pay/api!123<span class="rs good">@i(circle-check) Pipeline passed <span class="sub">· 1 of 2 approvals</span></span></span>
+      <span class="ref">@src(slack xs)#team-payments thread<span class="rs">@i(message-square) 4 replies</span></span>
+      <span class="ref degr">@src(splunk xs)refund-mismatch search<span class="rs degr">@i(circle-dashed) Stale 25 min</span></span>
+      <button class="btn xs ghost">@i(link) Link…</button>
+    </div>
+  </header>
+
+  <div class="wsp-grid">
+    <div class="wsp-main">
+      <section class="wsec">
+        <div class="wsec-head"><h3>@i(history) Since you last looked</h3><span class="hint">yesterday 18:05</span><span class="grow"></span><button class="btn xs ghost">@i(check-check) Mark seen</button></div>
+        <div class="since">
+          <div class="since-item"><span class="new"></span>@src(slack xs)<span>Dana asked whether PAY-42 lands before Thursday's release.</span><span class="tm">09:21</span></div>
+          <div class="since-item"><span class="new"></span>@src(gitlab xs)<span>Pipeline #4812 on !123 passed after the fixture fix.</span><span class="tm">10:51</span></div>
+          <div class="since-item"><span class="new"></span>@src(gitlab xs)<span>Marco was added as reviewer on !123. No review yet.</span><span class="tm">10:52</span></div>
+          <div class="since-item"><span class="new"></span><span class="agent sm">@i(pen-line)</span><span>Drafter prepared a reply to Dana and a ticket move. Both wait for you.</span><span class="tm">11:18</span></div>
+          <div class="since-foot">@i(eye xs) Reading these marks them seen. Nothing else changed.</div>
+        </div>
+      </section>
+
+      <section class="wsec">
+        <div class="wsec-head"><h3>@i(needs t-needs) Decisions <span class="count needs">2</span></h3><span class="grow"></span><button class="btn xs ghost">Open in Inbox @i(arrow-right)</button></div>
+        <div class="wdl">
+          <div class="wdr">@i(reply)<div><div class="dt">Reply to Dana in #team-payments</div><div class="dm">@src(slack xs) Reply in thread · v2 · posts as @zzz</div></div><div class="acts"><span class="age">6 m</span><button class="btn xs">Review</button></div></div>
+          <div class="wdr">@i(move-right)<div><div class="dt">Move PAY-42 to In Review</div><div class="dm">@src(jira xs) In Progress → In Review, with comment "Fix in pay/api!123."</div></div><div class="acts"><span class="age">6 m</span><button class="btn xs">Review</button></div></div>
+        </div>
+      </section>
+
+      <section class="wsec">
+        <div class="wsec-head"><h3>@i(list) Timeline</h3><span class="grow"></span>
+          <div class="pilltabs wtl-filters"><a class="pilltab on">All</a><a class="pilltab">Messages</a><a class="pilltab">As you</a><a class="pilltab">Agents</a><a class="pilltab">Decisions</a></div>
+        </div>
+        <div class="wtl">
+          <div class="wtl-day">Today</div>
+          <div class="wtl-item"><div class="wtl-time">11:18</div><div class="wtl-node"><span class="nd needs">@i(needs)</span></div><div class="wtl-body"><span class="who">2 decisions</span> waiting for you: reply to Dana, move PAY-42 to In Review<div class="meta"><span class="agent sm">@i(pen-line)</span> Drafter · Sonnet 5.5 · 1 min run · from 2 events</div></div></div>
+          <div class="wtl-item"><div class="wtl-time">10:52</div><div class="wtl-node">@src(gitlab xs)</div><div class="wtl-body"><span class="who">Marco Rossi</span> was added as reviewer on pay/api!123</div></div>
+          <div class="wtl-item"><div class="wtl-time">10:51</div><div class="wtl-node"><span class="nd good">@i(check)</span></div><div class="wtl-body">Pipeline <b>#4812</b> passed on pay/api!123 <span class="tm">· 6 m 12 s</span></div></div>
+          <div class="wtl-item noise"><div class="wtl-time"></div><div class="wtl-node"><span class="nd"></span></div><div class="wtl-body">@i(chevron-right xs) 4 more events: label changes, 2 CI retries, a bot comment</div></div>
+          <div class="wtl-item"><div class="wtl-time">09:21</div><div class="wtl-node">@src(slack xs)</div><div class="wtl-body"><span class="who">Dana Kim</span> <span class="tm">in #team-payments thread</span><blockquote><span class="mention">@zzz</span> can you look at PAY-42 before the release?</blockquote></div></div>
+          <div class="wtl-item"><div class="wtl-time">09:12</div><div class="wtl-node">@src(slack xs)</div><div class="wtl-body"><span class="who">Sam Patel</span> <span class="tm">in #team-payments</span><blockquote>Release is Thursday, anything blocking?</blockquote></div></div>
+          <div class="wtl-day">Yesterday</div>
+          <div class="wtl-item as-you"><div class="wtl-time">17:58</div><div class="wtl-node">@av(zzz sm)</div><div class="wtl-body"><span class="badge sm st-good">@i(send) Sent as you</span> Comment on pay/api!123 <span class="tm">· approved by you 17:57 · posted 17:58</span><div class="card">Switched the rounding to half-even and added the 0.005 cases. Marco, could you take a look tomorrow?</div><div class="meta">@src(gitlab xs) GitLab · note 88213 · <a class="link">View in GitLab @i(arrow-up-right xs)</a></div></div></div>
+          <div class="wtl-item"><div class="wtl-time">17:40</div><div class="wtl-node"><span class="agent sm">@i(code-xml)</span></div><div class="wtl-body"><span class="who">Coder</span> run finished: half-even rounding, 6 tests added <div class="meta">Opus 5.5 · 18 min · 3 files changed · worktree pay-api/pay-42</div></div></div>
+          <div class="wtl-item"><div class="wtl-time">16:22</div><div class="wtl-node"><span class="nd fail">@i(x)</span></div><div class="wtl-body">Pipeline <b>#4790</b> failed on pay/api!123: <code>test_partial_refund_fixture</code></div></div>
+          <div class="wtl-item as-you"><div class="wtl-time">09:40</div><div class="wtl-node">@av(zzz sm)</div><div class="wtl-body"><span class="badge sm st-good">@i(send) Sent as you</span> Moved PAY-42 to In Progress <span class="tm">· approved by you</span><div class="meta">@src(jira xs) Jira · To Do → In Progress</div></div></div>
+        </div>
+      </section>
+    </div>
+
+    <aside class="wsp-side">
+      <section class="pgroup">
+        <div class="pg-head"><h3>@i(clock) Waiting on <span class="count">2</span></h3></div>
+        <div class="pg-item"><span class="lead">@av(marco)</span><div><div>Marco's review of !123</div><div class="watch">@i(eye) We'll tell you when Marco approves or comments</div></div><span class="right">32 min</span></div>
+        <div class="pg-item"><span class="lead">@i(git-branch t-wait)</span><div><div>Release branch cut for v2.32.0</div><div class="watch">@i(bell) We'll remind you 2 h before the cut</div></div><span class="right">Wed 12:00</span></div>
+      </section>
+
+      <section class="pgroup">
+        <div class="pg-head"><h3>@i(handshake) Commitments <span class="count">3</span></h3></div>
+        <div class="pg-item overdue"><span class="lead">@i(alarm-clock t-fail)</span><div><div>Send Dana the rounding examples</div><div class="sub">You said "I'll post examples tomorrow" · Mon 14 Dec</div></div><span class="right"><span class="badge sm st-fail">Overdue 1 d</span></span></div>
+        <div class="pg-item"><span class="lead">@av(dana)</span><div><div>PAY-42 fixed before Thursday's release</div><div class="sub">For Dana · from your Jira comment, Fri 11 Dec</div></div><span class="right">Thu 17 Dec<br><span class="subtle">in 2 d</span></span></div>
+        <div class="pg-item pending"><span class="lead">@i(circle-dashed)</span><div><div>Review of !123 by Wednesday end of day</div><div class="sub">Added if you approve the reply to Dana</div></div><span class="right">Wed 16 Dec</span></div>
+      </section>
+
+      <section class="pgroup">
+        <div class="pg-head"><h3>@i(bot) Agents</h3><button class="btn xs ghost">@i(plus) Start…</button></div>
+        <div class="pg-item"><span class="lead"><span class="agent">@i(pen-line)</span></span><div><div>Drafter</div><div class="sub">Drafted the reply and the ticket move</div></div><span class="right"><span class="agent-st t-good">@i(circle-check) Done</span><br><span class="subtle">11:18</span></span></div>
+        <div class="pg-item"><span class="lead"><span class="agent">@i(code-xml)</span></span><div><div>Coder</div><div class="sub">Pushed the fixture fix to !123</div></div><span class="right"><span class="agent-st t-quiet">@i(circle-pause) Idle</span><br><span class="subtle">10:41</span></span></div>
+      </section>
+
+      <section class="pgroup">
+        <div class="pg-head"><h3>@i(notebook-pen) Notes</h3><button class="btn xs ghost">@i(plus) Add</button></div>
+        <div class="wnote"><div class="by">@av(zzz xs) You · Fri</div>Half-even matches the ledger's <code>RoundingMode::HalfEven</code>. Don't touch currency conversion in this MR.</div>
+        <div class="wnote"><div class="by"><span class="agent sm">@i(code-xml)</span> Coder · 10:41</div>Edge cases covered: 0.005, 0.015, −0.005 (refund of a refund).</div>
+      </section>
+    </aside>
+  </div>
+</div>

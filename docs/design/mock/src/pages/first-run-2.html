@@ -1,0 +1,73 @@
+<!--
+title: First run 2 · Add your first bridge (connected)
+group: 09 P1 · First run
+size: 1440x900
+css: work
+count: 0
+from: first-run-1
+attrs: data-nav="none" data-needs="none"
+-->
+<!-- @style -->
+.fr-card.wide { width: 640px; }
+.fr-card.wide .fr-card-body { gap: 14px; padding-top: 24px; }
+.fr-tok { white-space: nowrap; display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted-foreground); }
+.fr-tok code { font-size: 11.5px; }
+.fr-env { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted-foreground); }
+.fr-env .tag { font-family: "JetBrains Mono", monospace; font-size: 11.5px; }
+.fr-scan { display: flex; align-items: center; gap: 10px; font-size: 12.5px; color: var(--muted-foreground); }
+.fr-scan .progress { flex: 1; }
+<!-- @statusbar -->
+<footer class="statusbar">
+  <span class="si"><span class="dot good"></span>Service running</span>
+  <span class="bsep"></span>
+  <a class="bridge"><span class="dot good"></span>Slack</a>
+  <span class="bsep"></span>
+  <span class="si">@i(loader-circle t-work) First scan · 3 channels</span>
+  <span class="right"><span class="si">Armageddon 0.9.0</span></span>
+</footer>
+<!-- @main -->
+<div class="fr">
+  <div class="fr-steps">
+    <span class="st done"><span class="num">@i(check)</span>Welcome</span><span class="line"></span>
+    <span class="st on"><span class="num">2</span>First bridge</span><span class="line"></span>
+    <span class="st"><span class="num">3</span>Autonomy</span>
+  </div>
+  <div class="fr-card wide">
+    <div class="fr-card-body">
+      <div>
+        <h1>Add your first bridge</h1>
+        <p class="lead">A bridge is a small program that connects one tool to Armageddon. It reports what happens there and carries out the actions you approve. Start with the one you check most.</p>
+      </div>
+      <div class="fr-modes">
+        <div class="fr-mode on"><span class="mt">@i(square-terminal) Command <span class="grow"></span><span class="radio on"></span></span>Armageddon starts it, and restarts it if it stops.</div>
+        <div class="fr-mode"><span class="mt">@i(globe) URL <span class="grow"></span><span class="radio"></span></span>It runs on its own. You give its address and copy a token into it.</div>
+      </div>
+      <div class="fr-grid2" style="grid-template-columns: 180px 1fr">
+        <div class="field"><label>Name</label><div class="input">Slack</div></div>
+        <div class="field"><label>Program</label><div class="input mono">~/.cargo/bin/armageddon-slack</div></div>
+      </div>
+      <div class="field">
+        <label>Arguments</label>
+        <div class="fr-args"><span class="tag">--workspace</span><span class="tag">acme</span><span class="tag">--log</span><span class="tag">info</span><button class="btn ghost xs">@i(plus) Add</button></div>
+      </div>
+      <div class="fr-env">@i(chevron-right xs) Environment and working folder <span class="tag">SLACK_USER_TOKEN</span><span class="badge sm">@i(lock) secret · set</span></div>
+      <div class="fr-tok">@i(key-round xs) The bridge gets its own access token in <code>ARMAGEDDON_TOKEN</code>. Nothing to copy.</div>
+      <div class="fr-connected">
+        <div class="ct">@i(circle-check) Connected · Slack bridge 0.4.2 <span class="grow"></span><span class="t-sm" style="font-weight:400;color:var(--muted-foreground)">Acts as @zzz</span></div>
+        <dl class="caps">
+          <dt>Reports</dt><dd>Messages, thread replies, mentions, DMs</dd>
+          <dt>Can do</dt><dd>Reply, post, react · <span class="subtle">only after you approve</span></dd>
+          <dt>Answers</dt><dd>Threads, people, channels</dd>
+          <dt>Watching</dt><dd>#team-payments, #checkout-oncall, #infra-deploys</dd>
+        </dl>
+        <div class="fr-scan">@i(loader-circle t-work) First scan<div class="progress"><span style="width:38%"></span></div>14 days of history · 38%</div>
+      </div>
+    </div>
+    <div class="fr-foot">
+      <button class="btn ghost">@i(arrow-left) Back</button>
+      <span class="grow"></span>
+      <span class="t-sm">You can add Jira, GitLab and Splunk later, from Bridges</span>
+      <button class="btn primary">Continue <kbd>⏎</kbd></button>
+    </div>
+  </div>
+</div>

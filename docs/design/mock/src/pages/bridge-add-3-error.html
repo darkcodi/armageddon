@@ -1,0 +1,37 @@
+<!--
+title: Add bridge · 3 Couldn't connect
+group: 03 P0 · Bridges
+size: 1440x900
+css: bridges
+from: bridges
+attrs: data-nav="bridges"
+-->
+<!-- @overlay -->
+<div class="scrim"></div>
+<div class="dialog" style="left:370px;top:132px;width:700px">
+  <div class="dialog-head"><h2>Add bridge</h2><button class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
+  <div class="stepper">
+    <span class="st done"><span class="n">@i(check)</span>Program</span><span class="line done"></span>
+    <span class="st done"><span class="n">@i(check)</span>Access token</span><span class="line done"></span>
+    <span class="st on"><span class="n">3</span>Connect</span>
+  </div>
+  <div class="dialog-body" style="padding-top:18px;gap:16px">
+    <div class="conn-hero">
+      <div class="big fail">@i(circle-x xl)</div>
+      <div class="grow"><h3>Sentry didn't connect</h3><p>No hello after 60 s. Nothing was saved except the token.</p></div>
+    </div>
+    <div class="checks">
+      <div class="ck">@i(circle-check t-good)<div>Token generated and stored in your keyring</div><span class="tm">11:23:41</span></div>
+      <div class="ck">@i(circle-x t-fail)<div>Bridge reachable at <code>http://127.0.0.1:7320</code><span class="d">Connection refused, 30 tries. Is it running, and listening on port 7320?</span></div><span class="tm">11:24:52</span></div>
+      <div class="ck">@i(circle-slash t-subtle)<div class="muted">Hello received<span class="d">Skipped: the bridge never answered</span></div><span class="tm"></span></div>
+    </div>
+    <div class="br-hint" style="width:auto">@i(terminal t-muted)<span>Test it from a terminal: <code>armctl bridge check http://127.0.0.1:7320</code> runs it through hello, settings, a request and an action, and says what failed.</span></div>
+  </div>
+  <div class="dialog-foot">
+    <button class="btn">@i(arrow-left) Edit address</button>
+    <button class="btn ghost">@i(clipboard-copy) Copy details</button>
+    <span class="grow"></span>
+    <button class="btn">Cancel</button>
+    <button class="btn primary">@i(rotate-cw) Try again</button>
+  </div>
+</div>

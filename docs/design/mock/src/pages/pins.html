@@ -1,0 +1,126 @@
+<!--
+title: Pins · live panels
+group: 07 P1 · Pins & Activity
+size: 1440x900
+css: agents pins
+attrs: data-nav="pins"
+-->
+<!-- @main -->
+<svg width="0" height="0" style="position:absolute"><defs>
+  <pattern id="hatch-degr" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="1.6" height="5" style="fill:var(--degr-solid);opacity:.45"/></pattern>
+</defs></svg>
+<div class="page-head">
+  <h1>Pins</h1>
+  <span class="subtle t-sm">6 panels · live</span>
+  <span class="grow"></span>
+  <span class="badge st-needs">@i(needs) 2 wait for you</span>
+  <div class="seg"><span class="on">@i(layout-grid) Grid</span><span>@i(rows-3) Stack</span></div>
+  <button class="btn">@i(plus) New pin @i(chevron-down caret)</button>
+</div>
+<div class="pins">
+  <!-- My MRs -->
+  <section class="pin" style="grid-area:mrs">
+    <div class="pin-head"><h3>My MRs</h3><span class="owner">@i(layout-template xs) template</span><span class="grow"></span><span class="upd">updated 1 min ago</span><button class="btn ghost icon xs">@i(refresh-cw)</button><button class="btn ghost icon xs">@i(ellipsis)</button></div>
+    <table class="table" style="margin:2px 0 0">
+      <tr><th style="padding-left:14px">MR</th><th>Pipeline</th><th>Approvals</th><th>Waiting on</th><th class="r" style="padding-right:14px">Updated</th></tr>
+      <tr><td style="padding-left:14px"><span class="row gap-6">@src(gitlab xs)<b class="w-500">pay/api!123</b><span class="muted trunc">Round refunds half-even</span></span></td><td><span class="t-good">@i(circle-check xs)</span> passed</td><td><span class="pips"><i class="on"></i><i></i></span>1 of 2</td><td><span class="row gap-6">@av(marco xs)Marco's review</span></td><td class="r subtle" style="padding-right:14px">14 m</td></tr>
+      <tr><td style="padding-left:14px"><span class="row gap-6">@src(gitlab xs)<b class="w-500">pay/api!120</b><span class="muted trunc">Billing: minor units</span></span></td><td><span class="t-fail">@i(circle-x xs) failed</span> <span class="muted mono t-xs">test_proration</span></td><td><span class="pips"><i></i><i></i></span>0 of 2</td><td><span class="row gap-6"><span class="agent sm">@i(code-xml)</span>Coder, fixing</span></td><td class="r subtle" style="padding-right:14px">41 m</td></tr>
+      <tr><td style="padding-left:14px"><span class="row gap-6">@src(gitlab xs)<b class="w-500">pay/web!57</b><span class="muted trunc">Refund status banner</span></span></td><td><span class="t-work">@i(loader-circle xs)</span> running 6 m</td><td><span class="pips"><i class="on"></i><i class="on"></i></span>2 of 2</td><td><span class="muted">pipeline, then merge</span></td><td class="r subtle" style="padding-right:14px">1 h</td></tr>
+      <tr><td style="padding-left:14px"><span class="row gap-6">@src(gitlab xs)<b class="w-500">pay/api!118</b><span class="muted trunc">Retry budget · Sam's</span></span></td><td><span class="t-good">@i(circle-check xs)</span> passed</td><td><span class="pips"><i class="on"></i><i></i></span>1 of 2</td><td><span class="t-needs w-500">@i(needs xs) You: review</span></td><td class="r subtle" style="padding-right:14px">26 h</td></tr>
+    </table>
+    <div class="pin-foot degr">@i(circle-dashed) GitLab is rate-limited: pipeline states are from 11:09 and may be behind<span class="grow"></span><a class="w-500">Bridge</a></div>
+  </section>
+
+  <!-- Plan pin: waiting for you -->
+  <section class="pin needs" style="grid-area:plan">
+    <div class="pin-head"><h3>Plan: bring checkout p95 back</h3><span class="grow"></span><span class="badge sm st-needs">@i(needs) Waiting for you</span><button class="btn ghost icon xs">@i(ellipsis)</button></div>
+    <div class="pin-body">
+      <div class="row t-sm muted" style="margin-top:-2px"><span class="agent sm">@i(radar)</span>Investigator · proposed 11:20</div>
+      <div class="b-steps">
+        <div class="done">@i(circle-check t-good)<span><span class="t">Break p95 down by endpoint</span><span class="s">/payments/authorize: 410 → 1,910 ms</span></span><span></span></div>
+        <div>@i(needs t-needs)<span><span class="t">Confirm DB wait by pool</span><span class="s">Needs your permission for a Splunk search</span></span><span></span></div>
+        <div>@i(ws-next t-quiet)<span><span class="t">Post findings in #checkout-oncall</span><span class="s">Comes to your Inbox as a card</span></span><span class="tag">outward</span></div>
+        <div>@i(ws-next t-quiet)<span><span class="t">Draft a revert of !121, pool 8 → 20</span><span class="s">In a worktree; opening the MR is a card</span></span><span class="tag">outward</span></div>
+        <div>@i(ws-next t-quiet)<span><span class="t">Watch p95 for 30 min after</span><span class="s">Tells you when it's back under 600 ms</span></span><span></span></div>
+      </div>
+      <div class="b-note">@i(info) Approving the plan lets the Investigator go on. Each outward step still asks you.</div>
+      <div class="b-btns"><button class="btn primary sm">@i(check) Approve plan</button><button class="btn sm">Ask for changes…</button></div>
+    </div>
+  </section>
+
+  <!-- Decision pin: one answered, one waiting -->
+  <section class="pin needs" style="grid-area:decide">
+    <div class="pin-head"><h3>Billing rollout: 2 questions</h3><span class="grow"></span><span class="badge sm st-needs">@i(needs) 1 left</span><button class="btn ghost icon xs">@i(ellipsis)</button></div>
+    <div class="pin-body">
+      <div class="row t-sm muted" style="margin-top:-2px"><span class="agent sm">@i(code-xml)</span>Coder · Billing: move to minor units</div>
+      <div class="b-q answered">
+        <div class="qt">1. How should prorate() round?</div>
+        <div class="chosen">@i(circle-check)<span class="grow">You chose <b>Half-even, like the ledger</b></span><span class="t">11:25</span><a class="link t-sm w-500">Change</a></div>
+      </div>
+      <div class="hr"></div>
+      <div class="b-q">
+        <div class="qt">2. Recompute open invoices that already have a prorated line?</div>
+        <div class="qs">312 invoices would change by 1 cent each.</div>
+        <div class="opts"><button class="btn sm">Yes, in a migration</button><button class="btn sm">Only new invoices</button><button class="btn sm">Ask Dana</button><button class="btn sm ghost">Write…</button></div>
+      </div>
+    </div>
+  </section>
+
+  <div class="pin-stack" style="grid-area:side">
+    <!-- On-call -->
+    <section class="pin" style="min-height:298px">
+      <div class="pin-head"><h3>On-call: checkout p95</h3><span class="owner"><span class="agent sm">@i(radar)</span>Investigator</span><span class="grow"></span><span class="upd">2 min ago</span><button class="btn ghost icon xs">@i(ellipsis)</button></div>
+      <div class="pin-body">
+        <div class="b-stats">
+          <div class="b-stat"><span class="l">p95 now <span class="badge sm st-degr">@i(circle-dashed) partial</span></span><span class="v">910<small>ms</small></span></div>
+          <div class="b-stat"><span class="d t-fail">@i(arrow-up) 117% vs 420 ms</span><span class="l">SLO 600 ms</span></div>
+        </div>
+        <div class="chart-box" style="height:118px"><svg class="chart" viewBox="0 0 330 118" style="height:118px">
+          <line class="grid" x1="0" y1="10" x2="330" y2="10"/><line class="grid" x1="0" y1="55" x2="330" y2="55"/><line class="grid" x1="0" y1="100" x2="330" y2="100"/>
+          <rect class="part" x="256" y="4" width="74" height="96"/>
+          <line class="part-edge" x1="256" y1="4" x2="256" y2="100"/>
+          <text class="part-l" x="262" y="14">partial</text>
+          <line class="thr" x1="0" y1="51" x2="330" y2="51"/>
+          <text class="thr-l" x="2" y="47">SLO 600 ms</text>
+          <line class="mark" x1="254" y1="20" x2="254" y2="100"/>
+          <text class="mark-l" x="250" y="30" text-anchor="end">v2.31.0</text>
+          <path class="line1" d="M0 66 L18 64 L36 67 L54 65 L72 63 L90 66 L108 64 L126 67 L144 65 L162 66 L180 63 L198 65 L216 66 L234 64 L252 65 L258 60 L266 31 L274 24 L282 27 L292 22 L302 26 L312 23 L322 25 L330 25"/>
+          <circle class="dotnow" cx="330" cy="25" r="3.5"/>
+          <text class="axis" x="0" y="114">09:30</text><text class="axis" x="88" y="114">10:00</text><text class="axis" x="176" y="114">10:30</text><text class="axis" x="258" y="114">11:00</text><text class="axis" x="330" y="114" text-anchor="end">now</text>
+        </svg></div>
+        <div class="alert-row">@i(siren)<span class="grow"><b class="w-600">checkout-p95 firing</b> <span class="t">since 11:02 · 22 min</span></span><a class="w-500 link t-sm">Open</a></div>
+      </div>
+    </section>
+
+    <!-- Sprint -->
+    <section class="pin">
+      <div class="pin-head"><h3>Sprint 48</h3><span class="owner">@src(jira xs) PAY board</span><span class="grow"></span><span class="upd">5 min ago</span><button class="btn ghost icon xs">@i(ellipsis)</button></div>
+      <div class="pin-body" style="gap:10px">
+        <div class="b-progress"><div class="row"><span>Issues done</span><span class="n">14 of 22 · ends Fri 18 Dec</span></div><div class="progress good"><span style="width:63.6%"></span></div></div>
+        <div class="chart-box" style="height:62px"><svg class="chart" viewBox="0 0 330 62" style="height:62px">
+          <line class="grid" x1="0" y1="50" x2="330" y2="50"/>
+          <path class="ideal" d="M0 4 L330 50"/>
+          <path class="area1" d="M0 4 L47 7 L94 7 L141 17 L188 23 L235 29 L235 50 L0 50 Z"/>
+          <path class="line1" d="M0 4 L47 7 L94 7 L141 17 L188 23 L235 29"/>
+          <circle class="dotnow" cx="235" cy="29" r="3"/>
+          <text class="axis" x="0" y="61">Mon 7</text><text class="axis" x="235" y="61" text-anchor="middle">today</text><text class="axis" x="330" y="61" text-anchor="end">Fri 18</text>
+        </svg></div>
+      </div>
+    </section>
+    <!-- Today -->
+    <section class="pin">
+      <div class="pin-head"><h3>Today</h3><span class="owner">@av(zzz xs) you</span><span class="grow"></span><span class="upd">3 of 6</span><button class="btn ghost icon xs">@i(ellipsis)</button></div>
+      <div class="pin-body" style="gap:4px;padding-top:8px">
+        <div class="b-check">
+          <div class="done"><span class="check on"></span><span class="t">1:1 with Dana</span></div>
+          <div class="done"><span class="check on"></span><span class="t">Reply about the billing migration</span></div>
+          <div class="done"><span class="check on"></span><span class="t">Allow the first checkout search</span></div>
+          <div><span class="check"></span><span class="t">Review pay/api!118 for Sam</span><span class="side">26 h</span></div>
+          <div><span class="check"></span><span class="t">PAY-42 to In Review before Thu</span><span class="side">@i(calendar) Thu</span></div>
+          <div><span class="check"></span><span class="t">Rotate staging certs</span><span class="side">@i(clock) Priya</span></div>
+        </div>
+        <div class="b-add">@i(plus) Add an item</div>
+      </div>
+    </section>
+  </div>
+</div>

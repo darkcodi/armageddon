@@ -1,0 +1,236 @@
+<!--
+title: Pin blocks
+group: 07 P1 · Pins & Activity
+size: 1440x1680
+shell: bare
+css: agents pins
+-->
+<!-- @main -->
+<svg width="0" height="0" style="position:absolute"><defs>
+  <pattern id="hatch-degr" width="5" height="5" patternUnits="userSpaceOnUse" patternTransform="rotate(45)"><rect width="1.6" height="5" style="fill:var(--degr-solid);opacity:.45"/></pattern>
+</defs></svg>
+<div class="sheetpage">
+  <header>
+    <div>
+      <h1>Pin blocks</h1>
+      <p>Pins are built only from these blocks: agents and templates fill them, people arrange them. No custom markup, no scripts. Every block shows where its data came from and how old it is through the pin's header and footer, never inside the block.</p>
+    </div>
+  </header>
+  <div class="lib-grid">
+
+    <div class="spec"><div class="spec-label">Stat<span class="grow"></span><span class="k">stat</span></div>
+      <div class="pin-body lib-box">
+        <div class="b-stats">
+          <div class="b-stat"><span class="l">p95 latency</span><span class="v">910<small>ms</small></span></div>
+          <div class="b-stat"><span class="d t-fail">@i(arrow-up) 117%</span><span class="l">vs 420 ms</span></div>
+        </div>
+        <div class="b-stats">
+          <div class="b-stat"><span class="l">Open MRs</span><span class="v" style="font-size:22px;line-height:28px">4</span></div>
+          <div class="b-stat"><span class="l">Error rate</span><span class="v" style="font-size:22px;line-height:28px">0.4<small>%</small></span></div>
+          <div class="b-stat"><span class="d t-good">@i(arrow-down) 0.2 pt</span><span class="l">today</span></div>
+        </div>
+      </div>
+      <p class="spec-note">Value, unit, optional delta. A delta is green or red only when the block says which direction is good.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">Progress<span class="grow"></span><span class="k">progress</span></div>
+      <div class="pin-body lib-box">
+        <div class="b-progress"><div class="row"><span>Issues done</span><span class="n">14 of 22</span></div><div class="progress good"><span style="width:63.6%"></span></div></div>
+        <div class="b-progress"><div class="row"><span>Backfill</span><span class="n">1,240 of 3,100 · running</span></div><div class="progress"><span style="width:40%"></span></div></div>
+        <div class="b-progress"><div class="row"><span>Run budget</span><span class="n">$1.84 of $5.00</span></div><div class="progress neutral"><span style="width:37%"></span></div></div>
+      </div>
+      <p class="spec-note">Green when done counts toward a goal, blue while work is running, neutral for budgets.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">List<span class="grow"></span><span class="k">list</span></div>
+      <div class="pin-body lib-box" style="gap:6px">
+        <div class="b-list">
+          <div>@src(gitlab xs)<span>pay/api!123</span><span class="side">Marco's review</span></div>
+          <div>@src(jira xs)<span>PAY-42 Refund rounding</span><span class="side">In Progress</span></div>
+          <div>@src(slack xs)<span>#checkout-oncall</span><span class="side">3 new</span></div>
+          <div>@src(splunk xs)<span>checkout-p95</span><span class="side t-fail">firing</span></div>
+        </div>
+      </div>
+      <p class="spec-note">One line per item, source badge first. Rows open the item or its card.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">Facts<span class="grow"></span><span class="k">facts</span></div>
+      <div class="pin-body lib-box">
+        <dl class="b-facts">
+          <dt>Service</dt><dd>checkout</dd>
+          <dt>Version</dt><dd><span class="mono t-sm">2.31.0</span> · deployed 10:58</dd>
+          <dt>On call</dt><dd><span class="row gap-6">@av(priya xs)Priya</span></dd>
+          <dt>Runbook</dt><dd><a class="link">Checkout latency</a></dd>
+        </dl>
+      </div>
+      <p class="spec-note">Label and value pairs. Values may carry an avatar, link or code.</p>
+    </div>
+
+    <div class="spec span-2"><div class="spec-label">Table<span class="grow"></span><span class="k">table</span></div>
+      <div class="pin-body lib-box" style="padding:4px 0 6px">
+        <table class="table">
+          <tr><th style="padding-left:14px">Endpoint</th><th class="r">Before</th><th class="r">After</th><th class="r" style="padding-right:14px">Change</th></tr>
+          <tr><td style="padding-left:14px" class="mono t-sm">/payments/authorize</td><td class="r">410 ms</td><td class="r w-600">1,910 ms</td><td class="r t-fail w-500" style="padding-right:14px">+366%</td></tr>
+          <tr><td style="padding-left:14px" class="mono t-sm">/payments/capture</td><td class="r">380 ms</td><td class="r">402 ms</td><td class="r muted" style="padding-right:14px">+6%</td></tr>
+          <tr><td style="padding-left:14px" class="mono t-sm">/cart</td><td class="r">120 ms</td><td class="r">118 ms</td><td class="r muted" style="padding-right:14px">−2%</td></tr>
+        </table>
+      </div>
+      <p class="spec-note">Up to 8 rows before “Show all”. Numbers right-aligned with tabular figures; one column may carry state colour.</p>
+    </div>
+
+    <div class="spec span-2"><div class="spec-label">Chart · line with threshold, marker and a partial stretch<span class="grow"></span><span class="k">chart.line</span></div>
+      <div class="pin-body lib-box">
+        <div class="chart-box" style="height:132px"><svg class="chart" viewBox="0 0 640 132" style="height:132px">
+          <line class="grid" x1="0" y1="10" x2="640" y2="10"/><line class="grid" x1="0" y1="60" x2="640" y2="60"/><line class="grid" x1="0" y1="110" x2="640" y2="110"/>
+          <text class="axis" x="0" y="22">2 s</text><text class="axis" x="0" y="56">1 s</text>
+          <rect class="part" x="500" y="4" width="140" height="106"/>
+          <line class="part-edge" x1="500" y1="4" x2="500" y2="110"/>
+          <text class="part-l" x="508" y="54">partial · Splunk 25 min behind</text>
+          <line class="thr" x1="0" y1="80" x2="640" y2="80"/>
+          <text class="thr-l" x="4" y="75">SLO 600 ms</text>
+          <line class="mark" x1="488" y1="22" x2="488" y2="110"/>
+          <text class="mark-l" x="482" y="32" text-anchor="end">deploy v2.31.0</text>
+          <path class="line2" d="M0 98 L40 97 L80 99 L120 96 L160 98 L200 97 L240 99 L280 98 L320 96 L360 97 L400 98 L440 97 L480 98 L520 96 L560 97 L600 98 L640 97" style="opacity:.75"/>
+          <path class="line1" d="M0 90 L40 88 L80 91 L120 89 L160 87 L200 90 L240 88 L280 91 L320 89 L360 90 L400 87 L440 89 L480 90 L494 80 L506 24 L520 17 L540 20 L560 15 L580 19 L600 16 L620 18 L640 16"/>
+          <circle class="dotnow" cx="640" cy="16" r="3.5"/>
+          <text class="axis" x="0" y="128">09:30</text><text class="axis" x="160" y="128">10:00</text><text class="axis" x="320" y="128">10:30</text><text class="axis" x="480" y="128">11:00</text>
+        </svg></div>
+        <div class="row t-sm muted" style="gap:14px"><span class="row gap-6"><i class="lg" style="background:var(--chart-1)"></i>p95 /payments/authorize</span><span class="row gap-6"><i class="lg" style="background:var(--chart-2)"></i>p95 /payments/capture</span></div>
+      </div>
+      <p class="spec-note">Thresholds are dashed red; events are dotted markers with a label. Data that may be incomplete is hatched violet and labelled; the line never pretends.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">Chart · bars<span class="grow"></span><span class="k">chart.bar</span></div>
+      <div class="pin-body lib-box">
+        <div class="chart-box" style="height:104px"><svg class="chart" viewBox="0 0 300 104" style="height:104px">
+          <line class="grid" x1="0" y1="88" x2="300" y2="88"/>
+          <rect class="bar1" x="6" y="56" width="26" height="32" rx="3"/><rect class="bar1" x="48" y="40" width="26" height="48" rx="3"/><rect class="bar1" x="90" y="62" width="26" height="26" rx="3"/><rect class="bar1" x="132" y="30" width="26" height="58" rx="3"/><rect class="bar1" x="174" y="48" width="26" height="40" rx="3"/>
+          <rect class="bar1" x="216" y="70" width="26" height="18" rx="3" style="opacity:.35"/><rect class="bar1" x="258" y="76" width="26" height="12" rx="3" style="opacity:.35"/>
+          <text class="axis" x="19" y="102" text-anchor="middle">M</text><text class="axis" x="61" y="102" text-anchor="middle">T</text><text class="axis" x="103" y="102" text-anchor="middle">W</text><text class="axis" x="145" y="102" text-anchor="middle">T</text><text class="axis" x="187" y="102" text-anchor="middle">F</text><text class="axis" x="229" y="102" text-anchor="middle">S</text><text class="axis" x="271" y="102" text-anchor="middle">S</text>
+        </svg></div>
+      </div>
+      <p class="spec-note">Decisions per day. One series uses chart-1; a second uses chart-2. Chart colours never mean state.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">Chart · area<span class="grow"></span><span class="k">chart.area</span></div>
+      <div class="pin-body lib-box">
+        <div class="chart-box" style="height:104px"><svg class="chart" viewBox="0 0 300 104" style="height:104px">
+          <line class="grid" x1="0" y1="88" x2="300" y2="88"/>
+          <path class="area1" d="M0 70 L30 64 L60 66 L90 52 L120 48 L150 40 L180 44 L210 30 L240 34 L270 22 L300 26 L300 88 L0 88 Z"/>
+          <path class="line1" d="M0 70 L30 64 L60 66 L90 52 L120 48 L150 40 L180 44 L210 30 L240 34 L270 22 L300 26"/>
+          <text class="axis" x="0" y="102">08:00</text><text class="axis" x="300" y="102" text-anchor="end">now</text>
+        </svg></div>
+      </div>
+      <p class="spec-note">Checkout requests per minute. Areas are for one series only.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">Text<span class="grow"></span><span class="k">text</span></div>
+      <div class="pin-body lib-box">
+        <div class="b-text">
+          <h4>What changed at 10:58</h4>
+          <p>v2.31.0 ships <code>!121</code>, which cut the DB pool from 20 to 8. Authorize waits on the pool under load.</p>
+          <ul><li>Capture is unaffected</li><li>No errors, only latency</li></ul>
+        </div>
+      </div>
+      <p class="spec-note">Plain Markdown: headings, emphasis, lists, inline code, links.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">Section<span class="grow"></span><span class="k">section</span></div>
+      <div class="pin-body lib-box" style="gap:8px">
+        <div class="b-section"><div class="sh">@i(chevron-down)Evidence<span class="n">3 blocks</span></div><div class="sb">Splunk breakdown, the !121 diff and the deploy log.</div></div>
+        <div class="b-section"><div class="sh">@i(chevron-right)Raw search output<span class="n">412 rows</span></div></div>
+        <div class="b-section"><div class="sh">@i(chevron-right)Older runs<span class="n">2</span></div></div>
+      </div>
+      <p class="spec-note">Groups blocks under a heading; collapsed state is remembered per pin.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">Button + Text field<span class="grow"></span><span class="k">button · field</span></div>
+      <div class="pin-body lib-box">
+        <div class="b-btns"><button class="btn sm">@i(refresh-cw) Re-run search</button><button class="btn sm ghost">Open in Splunk</button></div>
+        <div class="b-field"><div class="row"><div class="input"><span class="ph">Note for the Investigator…</span></div><button class="btn sm">Send</button></div></div>
+      </div>
+      <p class="spec-note">Buttons only start safe or local things. Anything outward becomes an Inbox card.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">Choice buttons · before<span class="grow"></span><span class="k">choice</span></div>
+      <div class="pin-body lib-box">
+        <div class="b-q">
+          <div class="qt">Recompute open invoices that already have a prorated line?</div>
+          <div class="qs">312 invoices would change by 1 cent each.</div>
+          <div class="opts"><button class="btn sm">Yes, in a migration</button><button class="btn sm">Only new invoices</button><button class="btn sm ghost">Write…</button></div>
+        </div>
+      </div>
+      <p class="spec-note">The pin marks itself “Waiting for you” and counts toward the amber total.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">Choice buttons · after<span class="grow"></span><span class="k">choice.answered</span></div>
+      <div class="pin-body lib-box">
+        <div class="b-q answered">
+          <div class="qt">Recompute open invoices that already have a prorated line?</div>
+          <div class="chosen">@i(circle-check)<span class="grow">You chose <b>Only new invoices</b></span><span class="t">11:31</span></div>
+          <div class="b-note">@i(undo-2) Change until the Coder uses the answer</div>
+        </div>
+      </div>
+      <p class="spec-note">The answer stays visible with its time. The agent gets it immediately.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">Checklist<span class="grow"></span><span class="k">checklist</span></div>
+      <div class="pin-body lib-box" style="gap:2px">
+        <div class="b-check">
+          <div class="done"><span class="check on"></span><span class="t">1:1 with Dana</span></div>
+          <div><span class="check"></span><span class="t">Review pay/api!118</span><span class="side">26 h</span></div>
+          <div><span class="check"></span><span class="t">Rotate staging certs</span><span class="side">@i(clock) Priya</span></div>
+        </div>
+        <div class="b-add">@i(plus) Add an item</div>
+      </div>
+      <p class="spec-note">Ticking is local. Items may show a due time or who they wait on.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">Status pills<span class="grow"></span><span class="k">status</span></div>
+      <div class="pin-body lib-box">
+        <div class="b-pills">
+          <span class="badge st-good">@i(circle-check) passed</span>
+          <span class="badge st-work">@i(loader-circle) running</span>
+          <span class="badge st-fail">@i(circle-x) failed</span>
+          <span class="badge st-wait">@i(clock) waiting on Marco</span>
+          <span class="badge st-degr">@i(circle-dashed) stale</span>
+          <span class="badge st-quiet">@i(circle-minus) skipped</span>
+          <span class="badge st-needs">@i(needs) you</span>
+        </div>
+      </div>
+      <p class="spec-note">The app's state tokens, always icon and word. Amber only when it is waiting for you.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">Image with caption<span class="grow"></span><span class="k">image</span></div>
+      <div class="pin-body lib-box">
+        <div class="b-image">
+          <div class="img"><span style="height:38%;background:var(--chart-4)"></span><span style="height:46%;background:var(--chart-4)"></span><span style="height:41%;background:var(--chart-4)"></span><span style="height:88%;background:var(--chart-1)"></span><span style="height:92%;background:var(--chart-1)"></span></div>
+          <div class="cap">Grafana · checkout DB pool wait · snapshot 11:12</div>
+        </div>
+      </div>
+      <p class="spec-note">Snapshots, never live embeds. The caption says where and when.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">Steps<span class="grow"></span><span class="k">steps</span></div>
+      <div class="pin-body lib-box" style="gap:6px">
+        <div class="b-steps">
+          <div class="done">@i(circle-check t-good)<span class="t">Break p95 down by endpoint</span><span></span></div>
+          <div>@i(needs t-needs)<span class="t">Confirm DB wait by pool</span><span></span></div>
+          <div>@i(ws-next t-quiet)<span class="t">Post findings</span><span class="tag">outward</span></div>
+        </div>
+      </div>
+      <p class="spec-note">For plans. Outward steps are tagged; approving a plan never approves them.</p>
+    </div>
+
+    <div class="spec span-4"><div class="spec-label">Pin frame · header and footer states<span class="grow"></span><span class="k">pin</span></div>
+      <div class="lib-frames">
+        <section class="pin"><div class="pin-head"><h3>My MRs</h3><span class="grow"></span><span class="upd">updated 1 min ago</span><button class="btn ghost icon xs">@i(ellipsis)</button></div><div class="pin-body"><span class="t-sm muted">Live: refreshes on every bridge change.</span></div></section>
+        <section class="pin needs"><div class="pin-head"><h3>Plan: checkout p95</h3><span class="grow"></span><span class="badge sm st-needs">@i(needs) Waiting for you</span></div><div class="pin-body"><span class="t-sm muted">Has an open choice or plan; counts in “need you”.</span></div></section>
+        <section class="pin"><div class="pin-head"><h3>On-call: checkout</h3><span class="grow"></span><span class="upd">2 min ago</span></div><div class="pin-body"><span class="t-sm muted">Some data is behind.</span></div><div class="pin-foot degr">@i(circle-dashed) Splunk stale 25 min: last 25 min partial</div></section>
+        <section class="pin"><div class="pin-head"><h3>Sprint 48</h3><span class="grow"></span><span class="upd t-fail">@i(circle-x xs) refresh failed</span></div><div class="pin-body"><span class="t-sm muted">Shows the last good data.</span></div><div class="pin-foot">Jira returned 401 at 11:20<span class="grow"></span><a class="w-500">Retry</a></div></section>
+      </div>
+      <p class="spec-note">The header always says who fills the pin and how fresh it is. Stale is violet and dashed, a failed refresh is red text but keeps the last good data, waiting for you is the only amber.</p>
+    </div>
+
+  </div>
+</div>

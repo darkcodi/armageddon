@@ -1,0 +1,128 @@
+<!--
+title: Ask panel · Walk me through (MR comment)
+group: 06 P1 · Agents & Ask
+size: 1440x900
+css: agents
+attrs: data-nav="inbox" data-sel="mr" data-ask="open" data-sidebar="rail"
+-->
+<!-- @style -->
+.mr-note { display: grid; grid-template-columns: 24px 1fr; column-gap: 10px; padding: 10px 2px 2px; }
+.mr-note .who { font-size: 13px; line-height: 18px; display: flex; gap: 6px; align-items: baseline; }
+.mr-note .who b { font-weight: 600; }
+.mr-note .who .t { font-size: 11.5px; color: var(--subtle-foreground); }
+.mr-note .txt { font-size: 13.5px; line-height: 21px; margin-top: 2px; }
+.mr-note .txt code { font-size: 12px; padding: 1px 4px; border-radius: 4px; background: var(--muted-background); border: 1px solid var(--border-subtle); }
+.xa-body .code { border-radius: 7px; }
+.xa-body .code .ln { grid-template-columns: 38px 10px 1fr; }
+.btn.walk-on { background: var(--secondary-background); color: var(--foreground); border-color: var(--border-strong); }
+<!-- @main -->
+<div class="inbox">
+{{inboxlist}}
+<section class="idetail">
+  <div class="dbar" style="padding-left:24px">
+    <div class="crumbs">@i(needs t-needs)<span class="trunc">Review: pay/api!118</span><span class="sep">/</span><b class="trunc">Comment on src/client.rs:118</b></div>
+    <span class="pos">6 of 8</span>
+    <button class="btn ghost icon sm">@i(chevron-up)</button>
+    <button class="btn ghost icon sm">@i(chevron-down)</button>
+  </div>
+  <div class="dbody" style="padding:18px 24px">
+    <div class="dcol" style="gap:18px">
+      <header class="card-head">
+        <div class="kicker">
+          <span class="badge st-needs">@i(needs) Needs your approval</span>
+          <span>Inline comment</span>
+          <span>Reviewer · 38 min ago</span>
+        </div>
+        <h1 class="card-title" style="font-size:17px;line-height:24px">Comment on pay/api!118 at src/client.rs:118</h1>
+        <p class="why">@i(clock)<b>Why now</b><span>Sam asked 26 h ago; the MR is otherwise approved.</span></p>
+      </header>
+      <section class="sec">
+        <div class="sec-head"><h3>Exact action</h3><span class="grow"></span><button class="btn ghost sm">@i(pencil) Edit <kbd>E</kbd></button></div>
+        <div class="xa">
+          <div class="xa-env">
+            <span class="dest">@src(gitlab)pay/api!118<span class="sep">›</span><span class="thin mono t-xs">src/client.rs:118</span></span>
+            <span class="as">as @av(zzz xs)<b>@zzz</b></span>
+          </div>
+          <div class="xa-body" style="padding:10px 12px 12px">
+            <div class="code">
+              <div class="code-head">@i(file-code xs)<span class="path">src/client.rs</span><span class="grow"></span><span>at <span class="mono">9f2c41e</span> · current head</span></div>
+              <div class="code-lines">
+                <div class="ln"><span class="no">114</span><span class="mk"> </span><span>        <span class="k">loop</span> <span class="p">{</span></span></div>
+                <div class="ln"><span class="no">115</span><span class="mk"> </span><span>            <span class="k">match</span> self<span class="p">.</span>http<span class="p">.</span><span class="f">post_charge</span><span class="p">(</span>req<span class="p">).</span><span class="k">await</span> <span class="p">{</span></span></div>
+                <div class="ln"><span class="no">116</span><span class="mk"> </span><span>                <span class="ty">Ok</span><span class="p">(</span>r<span class="p">) =&gt;</span> <span class="k">return</span> <span class="ty">Ok</span><span class="p">(</span>r<span class="p">),</span></span></div>
+                <div class="ln"><span class="no">117</span><span class="mk"> </span><span>                <span class="ty">Err</span><span class="p">(</span>e<span class="p">)</span> <span class="k">if</span> e<span class="p">.</span><span class="f">is_retryable</span><span class="p">() =&gt; {</span></span></div>
+                <div class="ln hl"><span class="no">118</span><span class="mk"> </span><span>                    <span class="k">if</span> <span class="p">!</span>self<span class="p">.</span>budget<span class="p">.</span><span class="f">try_take</span><span class="p">() {</span> <span class="k">return</span> <span class="ty">Err</span><span class="p">(</span>e<span class="p">); }</span></span></div>
+                <div class="ln"><span class="no">119</span><span class="mk"> </span><span>                    attempt <span class="p">+=</span> <span class="nu">1</span><span class="p">;</span></span></div>
+                <div class="ln"><span class="no">120</span><span class="mk"> </span><span>                    <span class="f">backoff</span><span class="p">(</span>attempt<span class="p">).</span><span class="k">await</span><span class="p">;</span></span></div>
+              </div>
+            </div>
+            <div class="mr-note">@av(zzz md)<div><div class="who"><b>Zed Ward</b><span class="t">@zzz · on approval</span></div>
+              <div class="txt">The retry loop in <code>PaymentClient::charge</code> has no upper bound when the budget is refilled concurrently. Could we cap attempts at <code>max_retries</code> regardless of the budget?</div></div></div>
+          </div>
+          <div class="xa-foot">@i(text xs)<span>Markdown, rendered as GitLab shows it</span><span class="grow"></span><a>Show raw</a></div>
+        </div>
+      </section>
+      <section class="sec">
+        <div class="sec-head"><h3>Uncertainty</h3></div>
+        <div class="unc">
+          <div class="unc-item"><span class="m ok">@i(circle-check) Verified</span><span>The loop's only exit on retryable errors is <code>try_take()</code> failing.</span></div>
+          <div class="unc-item"><span class="m unv">@i(circle-help) Unverified</span><span>The concurrent refill wasn't reproduced; <code>tests/retry.rs</code> covers one thread.</span></div>
+        </div>
+      </section>
+    </div>
+  </div>
+  <div class="abar" style="padding-left:24px">
+    <div class="abar-row">
+      <button class="btn primary">@i(check) Approve <kbd>A</kbd></button>
+      <button class="btn">Edit</button>
+      <button class="btn">Reject</button>
+      <button class="btn">Defer @i(chevron-down caret)</button>
+      <span class="grow"></span>
+      <button class="btn walk-on">@i(sparkles) Walking through</button>
+      <button class="btn ghost icon">@i(ellipsis)</button>
+    </div>
+  </div>
+</section>
+</div>
+<!-- @ask -->
+<aside class="ask">
+  <div class="ask-head"><h2>@i(sparkles) Ask</h2><button class="btn ghost icon sm" title="History">@i(history)</button><button class="btn ghost icon sm" title="New conversation">@i(square-pen)</button><button class="btn ghost icon sm" title="Close  ⌘.">@i(x)</button></div>
+  <div class="ask-ctx">About <span class="ctx-chip">@src(gitlab xs)<span class="trunc">Comment on pay/api!118 at src/client.rs:118</span>@i(x x)</span></div>
+  <div class="ask-body">
+    <div class="wt-title">@i(footprints t-muted)<h3>Walk me through</h3><span class="p">Step 3 of 5 · <kbd>⏎</kbd> next</span></div>
+    <div class="wt-steps">
+      <div class="wt-step"><div class="wt-step-h"><span class="wt-num read">@i(check)</span><span class="tt">What the MR changes<span class="s">A shared retry budget for PaymentClient</span></span>@i(chevron-right chev)</div></div>
+      <div class="wt-step"><div class="wt-step-h"><span class="wt-num read">@i(check)</span><span class="tt">Before and after<span class="s">Retries were capped at 3; now the budget decides</span></span>@i(chevron-right chev)</div></div>
+      <div class="wt-step open">
+        <div class="wt-step-h"><span class="wt-num cur">3</span><span class="tt">Where the problem is, and when it matters</span>@i(chevron-down chev)</div>
+        <div class="wt-step-b">
+          <p>The loop stops only when <code>try_take()</code> fails. If another task refills the budget meanwhile, one charge can retry with no limit.</p>
+          <div class="code">
+            <div class="code-lines">
+              <div class="ln"><span class="no">117</span><span class="mk"> </span><span>Err(e) if e.is_retryable() =&gt; {</span></div>
+              <div class="ln hl"><span class="no">118</span><span class="mk"> </span><span>  if !self.budget.try_take() { … }</span></div>
+              <div class="ln"><span class="no">119</span><span class="mk"> </span><span>  attempt += 1;</span></div>
+            </div>
+          </div>
+          <div class="when">@i(clock)<span><b>When it matters:</b> at settlement, when refunds refill the budget while a charge for the same merchant is retrying.</span></div>
+          <div class="srcline">@src(gitlab xs)<span>src/client.rs:118</span><span class="sep-dot"></span><span class="t-degr">@i(circle-help xs) not reproduced</span></div>
+        </div>
+      </div>
+      <div class="wt-step"><div class="wt-step-h"><span class="wt-num">4</span><span class="tt">How it was found, and what supports it</span>@i(chevron-right chev)</div></div>
+      <div class="wt-step"><div class="wt-step-h"><span class="wt-num">5</span><span class="tt">Why the comment is worth posting</span>@i(chevron-right chev)</div></div>
+    </div>
+    <div class="follow">
+      <button class="btn sm">Would a cap break idempotency?</button>
+      <button class="btn sm">Show tests/retry.rs</button>
+    </div>
+    <div class="inv">
+      <div class="row"><div class="input"><span class="ph">What should be looked into?</span></div><button class="btn sm">@i(search) Investigate further</button></div>
+    </div>
+  </div>
+  <div class="ask-foot">
+    <div class="composer">
+      <div class="ph">Ask a follow-up about this card…</div>
+      <div class="cbar"><span class="ctxl">@i(link) Attached to the card</span><span class="grow"></span><button class="btn ghost icon xs">@i(paperclip)</button><button class="btn sm">Send <kbd>⏎</kbd></button></div>
+    </div>
+  </div>
+</aside>

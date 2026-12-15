@@ -1,0 +1,77 @@
+<!--
+title: Bridge · Slack log (command mode)
+group: 03 P0 · Bridges
+size: 1440x900
+css: bridges
+from: bridge-overview
+attrs: data-nav="bridges"
+-->
+<!-- @main -->
+<div class="page-head" style="height:44px">
+  <div class="crumbs">@i(cable)<span>Bridges</span><span class="sep">/</span><b>Slack</b></div>
+  <span class="grow"></span>
+  <button class="btn ghost icon sm" title="Previous bridge  K">@i(chevron-up)</button>
+  <button class="btn ghost icon sm" title="Next bridge  J">@i(chevron-down)</button>
+</div>
+<header class="br-hero">
+  @src(slack xxl)
+  <div class="col">
+    <div class="row gap-12"><h1>Slack</h1><span class="badge lg st-good">@i(circle-check) OK</span></div>
+    <div class="stl"><span>Watching 4 scopes</span><span class="why">· last complete scan 1 min ago</span></div>
+  </div>
+  <div class="acts">
+    <button class="btn sm">@i(activity) Test</button>
+    <button class="btn sm">@i(refresh-cw) Scan now</button>
+    <button class="btn sm">@i(rotate-ccw) Restart</button>
+    <span class="en"><span class="switch on"></span>Enabled</span>
+    <button class="btn ghost icon sm">@i(ellipsis)</button>
+  </div>
+  <div class="meta">
+      <span>@i(terminal) Command · <code>~/.local/bin/armageddon-slack</code></span>
+      <span>Version <b>0.4.2</b> · protocol 1.0</span>
+      <span>Acts as @av(zzz xs) <b>@zzz</b></span>
+      <span>Up since 09:14</span>
+  </div>
+</header>
+<div class="tabs br-tabs">
+  <a class="tab">Overview</a>
+  <a class="tab">Settings</a>
+  <a class="tab">Coverage</a>
+  <a class="tab">Capabilities</a>
+  <a class="tab">Requests</a>
+  <a class="tab on">Log</a>
+</div>
+<div class="br-body" style="padding-bottom:20px">
+  <div class="log" style="flex:1">
+    <div class="log-bar">
+      <div class="input sm" style="width:300px;height:26px">@i(search)<span>restart</span><span class="grow"></span><span class="t-xs subtle">2 of 3</span></div>
+      <button class="btn ghost icon sm" title="Previous match  ⇧⏎">@i(chevron-up)</button>
+      <button class="btn ghost icon sm" title="Next match  ⏎">@i(chevron-down)</button>
+      <div class="seg"><span class="on">All</span><span>Info</span><span>Warn</span><span>Error</span></div>
+      <span class="grow"></span>
+      <span class="t-sm muted row gap-6" title="ARM lines are written by Armageddon, not the bridge">@i(circle-dot t-good xs)<span>Following stdout and stderr</span></span>
+      <button class="btn sm">@i(pause) Pause</button>
+      <button class="btn sm">@i(copy) Copy</button>
+      <button class="btn ghost icon sm" title="Save to file">@i(download)</button>
+    </div>
+    <div class="log-lines">
+<div class="logl"><span class="ts">09:13:58.112</span><span class="lv info">INFO</span><span class="msg">scan run-2281: #team-payments window 09:08:00–09:13:00 complete, 3 events</span></div>
+<div class="logl"><span class="ts">09:13:59.430</span><span class="lv warn">WARN</span><span class="msg">socket mode: connection reset by peer, reconnecting (attempt 1)</span></div>
+<div class="logl"><span class="ts">09:14:00.002</span><span class="lv err">ERROR</span><span class="msg">socket mode: invalid_auth while resuming; giving up</span></div>
+<div class="logl"><span class="ts">09:14:00.004</span><span class="lv err">ERROR</span><span class="msg">exiting with code 1</span></div>
+<div class="logl dmn hit"><span class="ts">09:14:00.310</span><span class="lv">ARM</span><span class="msg">armageddon-slack exited (code 1); <mark>restart</mark> in 3 s (backoff 1 of 6)</span></div>
+<div class="logl dmn"><span class="ts">09:14:03.318</span><span class="lv">ARM</span><span class="msg">started armageddon-slack 0.4.2 (pid 48211)</span></div>
+<div class="logl"><span class="ts">09:14:03.540</span><span class="lv info">INFO</span><span class="msg">serving bridge API on http://127.0.0.1:47900</span></div>
+<div class="logl"><span class="ts">09:14:03.601</span><span class="lv info">INFO</span><span class="msg">hello accepted: 4 scopes, 4 event kinds, 3 action kinds</span></div>
+<div class="logl"><span class="ts">09:14:04.020</span><span class="lv info">INFO</span><span class="msg">resuming from coverage: #team-payments complete_until 09:13:00</span></div>
+<div class="logl"><span class="ts">09:14:06.877</span><span class="lv info">INFO</span><span class="msg">scan run-2282: 4 scopes, window 09:13:00–09:14:00 complete, 0 events</span></div>
+<div class="logl"><span class="ts">09:21:14.250</span><span class="lv info">INFO</span><span class="msg">event message.mention slack:msg:C0123:1734254474.000200 (Dana Kim, #team-payments)</span></div>
+<div class="logl"><span class="ts">09:21:14.262</span><span class="lv dbg">DEBUG</span><span class="msg">push /v1/events: 1 accepted, 0 rejected</span></div>
+<div class="logl"><span class="ts">10:04:51.003</span><span class="lv info">INFO</span><span class="msg">request req-771 thread slack:msg:C0123:1734253920.000100 answered (6 events)</span></div>
+<div class="logl"><span class="ts">10:52:30.118</span><span class="lv warn">WARN</span><span class="msg">rate limit on conversations.history: retry after 4 s</span></div>
+<div class="logl"><span class="ts">11:18:02.441</span><span class="lv info">INFO</span><span class="msg">scan run-2343: 4 scopes, window 11:13:00–11:18:00 complete, 2 events</span></div>
+<div class="logl"><span class="ts">11:23:02.509</span><span class="lv info">INFO</span><span class="msg">scan run-2344: 4 scopes, window 11:18:00–11:23:00 complete, 1 event</span></div>
+<div class="logl"><span class="ts">11:24:00.012</span><span class="lv dbg">DEBUG</span><span class="msg">health ok (2 ms)</span></div>
+    </div>
+  </div>
+</div>

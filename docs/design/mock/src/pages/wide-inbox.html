@@ -1,0 +1,21 @@
+<!--
+title: Inbox at 1920×1080 (evidence beside the action)
+group: 10 Narrow & wide
+size: 1920x1080
+from: inbox
+attrs: data-nav="inbox" data-sel="reply"
+-->
+<!-- @style -->
+/* ≥ 1680 px of window: the card becomes two columns. The left column is what you approve,
+   the right is why you can trust it. Nothing is reordered; the reading order stays the same. */
+.inbox { grid-template-columns: 420px 1fr; }
+.dcol { max-width: none; display: grid; grid-template-columns: minmax(0, 720px) minmax(0, 440px); column-gap: 32px; row-gap: 20px; align-items: start; grid-auto-flow: row dense; }
+.dcol > * { grid-column: 1; }
+.dcol > .sec:nth-of-type(3), .dcol > .sec:nth-of-type(4), .dcol > .coll, .dcol > .sec:nth-of-type(5) { grid-column: 2; }
+.dcol > .card-head { grid-row: 1; }
+.dcol > .sec:nth-of-type(1) { grid-row: 2 / span 3; }
+.dcol > .sec:nth-of-type(2) { grid-row: 5; }
+.dcol > .sec:nth-of-type(3) { grid-row: 1 / span 2; }
+.dcol > .sec:nth-of-type(4) { grid-row: 3; }
+.dcol > .coll { grid-row: 4; }
+.dcol > .sec:nth-of-type(5) { grid-row: 5; }

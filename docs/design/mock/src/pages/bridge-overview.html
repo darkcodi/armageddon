@@ -1,0 +1,93 @@
+<!--
+title: Bridge · Slack overview (command mode)
+group: 03 P0 · Bridges
+size: 1440x900
+css: bridges
+attrs: data-nav="bridges"
+-->
+<!-- @main -->
+<div class="page-head" style="height:44px">
+  <div class="crumbs">@i(cable)<span>Bridges</span><span class="sep">/</span><b>Slack</b></div>
+  <span class="grow"></span>
+  <button class="btn ghost icon sm" title="Previous bridge  K">@i(chevron-up)</button>
+  <button class="btn ghost icon sm" title="Next bridge  J">@i(chevron-down)</button>
+</div>
+<header class="br-hero">
+  @src(slack xxl)
+  <div class="col">
+    <div class="row gap-12"><h1>Slack</h1><span class="badge lg st-good">@i(circle-check) OK</span></div>
+    <div class="stl"><span>Watching 4 scopes</span><span class="why">· last complete scan 1 min ago</span></div>
+  </div>
+  <div class="acts">
+    <button class="btn sm">@i(activity) Test</button>
+    <button class="btn sm">@i(refresh-cw) Scan now</button>
+    <button class="btn sm">@i(rotate-ccw) Restart</button>
+    <span class="en"><span class="switch on"></span>Enabled</span>
+    <button class="btn ghost icon sm" title="More: Copy token, Regenerate token, Remove bridge">@i(ellipsis)</button>
+  </div>
+  <div class="meta">
+      <span>@i(terminal) Command · <code>~/.local/bin/armageddon-slack</code></span>
+      <span>Version <b>0.4.2</b> · protocol 1.0</span>
+      <span>Acts as @av(zzz xs) <b>@zzz</b></span>
+      <span>Up since 09:14</span>
+  </div>
+</header>
+<div class="tabs br-tabs">
+  <a class="tab on">Overview</a>
+  <a class="tab">Settings</a>
+  <a class="tab">Coverage</a>
+  <a class="tab">Capabilities</a>
+  <a class="tab">Requests</a>
+  <a class="tab">Log</a>
+</div>
+<div class="br-body">
+  <div class="ov">
+    <div class="col gap-16">
+      <section class="panel">
+        <div class="panel-head"><h3>Scopes <span class="n t-sm subtle w-500">4 fresh</span></h3><a class="t-sm link">Coverage @i(arrow-right xs)</a></div>
+        <table class="table">
+          <tr><th>Scope</th><th>Kind</th><th>Every</th><th>Last complete</th><th style="width:170px">Last 24 h</th><th>State</th></tr>
+          <tr><td class="w-500">#team-payments</td><td class="muted">channel</td><td class="muted">5 min</td><td class="tnum">11:23</td><td><div class="mcov"><div class="bar"><i class="seg-ok" style="left:0;width:100%"></i></div></div></td><td><span class="badge sm st-good">@i(circle-check) Fresh</span></td></tr>
+          <tr><td class="w-500">#checkout-oncall</td><td class="muted">channel</td><td class="muted">5 min</td><td class="tnum">11:23</td><td><div class="mcov"><div class="bar"><i class="seg-ok" style="left:0;width:100%"></i></div></div></td><td><span class="badge sm st-good">@i(circle-check) Fresh</span></td></tr>
+          <tr><td class="w-500">Direct messages</td><td class="muted">dm</td><td class="muted">2 min</td><td class="tnum">11:24</td><td><div class="mcov"><div class="bar"><i class="seg-ok" style="left:0;width:100%"></i></div></div></td><td><span class="badge sm st-good">@i(circle-check) Fresh</span></td></tr>
+          <tr><td class="w-500">Mentions of @zzz</td><td class="muted">search</td><td class="muted">5 min</td><td class="tnum">11:22</td><td><div class="mcov"><div class="bar"><i class="seg-ok" style="left:0;width:100%"></i></div></div></td><td><span class="badge sm st-good">@i(circle-check) Fresh</span></td></tr>
+        </table>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h3>Actions sent as you <span class="n t-sm subtle w-500">last 7 days</span></h3><a class="t-sm link">All @i(arrow-right xs)</a></div>
+        <table class="table">
+          <tr><th>Action</th><th>Where</th><th>When</th><th>Outcome</th><th></th></tr>
+          <tr><td>@i(reply sm t-muted) Reply in thread</td><td>#team-payments</td><td class="tnum muted">Mon 17:42</td><td><span class="out-st t-good">@i(circle-check) Sent</span></td><td class="r"><a class="link t-sm">View in Slack @i(arrow-up-right xs)</a></td></tr>
+          <tr><td>@i(smile-plus sm t-muted) Reaction <code>:eyes:</code></td><td>#infra-deploys</td><td class="tnum muted">Mon 16:05</td><td><span class="out-st t-good">@i(circle-check) Sent</span></td><td class="r"><a class="link t-sm">View in Slack @i(arrow-up-right xs)</a></td></tr>
+          <tr><td>@i(send sm t-muted) Message</td><td>#checkout-oncall</td><td class="tnum muted">Fri 22:10</td><td><span class="out-st t-needs">@i(needs) Unknown: couldn't confirm</span></td><td class="r"><a class="link t-sm">Check in Slack @i(arrow-up-right xs)</a></td></tr>
+          <tr><td>@i(reply sm t-muted) Reply in thread</td><td>DM with Sam</td><td class="tnum muted">Fri 11:31</td><td><span class="out-st t-fail">@i(circle-x) Failed: not_in_channel</span></td><td class="r"><a class="link t-sm">Details</a></td></tr>
+        </table>
+      </section>
+    </div>
+    <div class="col gap-16">
+      <section class="panel">
+        <div class="panel-head"><h3>About</h3></div>
+        <div class="panel-body kvb">
+          <dl class="kv">
+            <dt>State</dt><dd><span class="out-st t-good">@i(circle-check) OK</span> <span class="muted t-sm">since 09:14</span></dd>
+            <dt>Runs as</dt><dd>Command (Armageddon starts it)</dd>
+            <dt>Arguments</dt><dd><code>--workspace payco</code></dd>
+            <dt>Folder</dt><dd><code>~/src/bridges/slack</code></dd>
+            <dt>Acts as</dt><dd class="row gap-6">@av(zzz xs) <b>@zzz</b> · Zed Ward · <code>U0ZZZ</code></dd>
+            <dt>Access token</dt><dd class="row gap-6">@i(lock sm t-good)<span>Set</span><a class="link t-sm">Regenerate…</a></dd>
+            <dt>Restarts</dt><dd>1 today <span class="muted">· exit code 1, 09:14</span></dd>
+            <dt>Last hello</dt><dd class="tnum">09:14:03 · <a class="link t-sm">View</a></dd>
+          </dl>
+        </div>
+      </section>
+      <section class="panel">
+        <div class="panel-head"><h3>Recent requests</h3><a class="t-sm link">All @i(arrow-right xs)</a></div>
+        <table class="table">
+          <tr><td><code>thread</code></td><td class="muted">Drafter</td><td><span class="out-st t-good">@i(circle-check) 2.1 s</span></td></tr>
+          <tr><td><code>scan</code></td><td class="muted">you</td><td><span class="out-st t-good">@i(circle-check) 14 s</span></td></tr>
+          <tr><td><code>search</code></td><td class="muted">Investigator</td><td><span class="out-st t-work">@i(loader-circle) waiting</span></td></tr>
+        </table>
+      </section>
+    </div>
+  </div>
+</div>

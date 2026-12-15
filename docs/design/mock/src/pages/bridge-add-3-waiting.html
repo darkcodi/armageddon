@@ -1,0 +1,37 @@
+<!--
+title: Add bridge · 3 Waiting for hello
+group: 03 P0 · Bridges
+size: 1440x900
+css: bridges
+from: bridges
+attrs: data-nav="bridges"
+-->
+<!-- @overlay -->
+<div class="scrim"></div>
+<div class="dialog" style="left:370px;top:150px;width:700px">
+  <div class="dialog-head"><h2>Add bridge</h2><button class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
+  <div class="stepper">
+    <span class="st done"><span class="n">@i(check)</span>Program</span><span class="line done"></span>
+    <span class="st done"><span class="n">@i(check)</span>Access token</span><span class="line done"></span>
+    <span class="st on"><span class="n">3</span>Connect</span>
+  </div>
+  <div class="dialog-body" style="padding-top:18px;gap:16px">
+    <div class="conn-hero">
+      <div class="big work">@i(loader-circle xl)</div>
+      <div class="grow"><h3>Waiting for Sentry to connect…</h3><p>Listening for its hello on <code>http://127.0.0.1:7300</code> · <span class="tnum">0:12</span></p></div>
+    </div>
+    <div class="checks">
+      <div class="ck">@i(circle-check t-good)<div>Token generated and stored in your keyring</div><span class="tm">11:23:41</span></div>
+      <div class="ck">@i(loader-circle t-work)<div>Bridge reachable at <code>http://127.0.0.1:7320</code><span class="d">Asking <code>GET /v1/health</code> every 2 s</span></div><span class="tm">trying</span></div>
+      <div class="ck">@i(circle t-subtle)<div class="muted">Hello received<span class="d">The bridge announces what it watches, reports and can do</span></div><span class="tm"></span></div>
+      <div class="ck">@i(circle t-subtle)<div class="muted">First scan</div><span class="tm"></span></div>
+    </div>
+    <p class="t-sm muted">A bridge sends hello as soon as it starts, even before it's configured. Nothing after a minute usually means it isn't running, or has the wrong <code>ARMAGEDDON_URL</code>.</p>
+  </div>
+  <div class="dialog-foot">
+    <button class="btn">@i(arrow-left) Back</button>
+    <span class="grow"></span>
+    <button class="btn">Cancel</button>
+    <button class="btn primary is-disabled">Done</button>
+  </div>
+</div>

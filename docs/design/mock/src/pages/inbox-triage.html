@@ -1,0 +1,37 @@
+<!--
+title: Inbox · triage mode (one card at a time)
+group: 01 P0 · Inbox
+size: 1440x900
+attrs: data-nav="inbox"
+-->
+<!-- @main -->
+<div class="triage">
+  <div class="tr-head">
+    <h1>Triage</h1>
+    <span class="muted t-sm">4 of 8 · about 3 min left</span>
+    <div class="tr-prog" title="Grouped by workstream"><i class="done"></i><i class="done"></i><span class="gap"></span><i class="done"></i><i class="now"></i><span class="gap"></span><i></i><span class="gap"></span><i></i><i></i><i></i></div>
+    <span class="grow"></span>
+    <span class="muted t-sm">Approve moves on by itself</span>
+    <div class="seg"><span>@i(rows-3) List</span><span class="on">@i(square-stack) Triage</span></div>
+    <button class="btn ghost sm">Exit <kbd class="bare">Esc</kbd></button>
+  </div>
+  <div class="tr-body">
+{{replycard}}
+    <div class="tr-next">
+      <span class="eyebrow">Up next</span>
+      <div class="nx"><b>Move PAY-42 to In Review</b><span class="row gap-4">@src(jira xs) Same workstream</span></div>
+      <div class="nx"><b>Comment on pay/api!118 at src/client.rs:118</b><span class="row gap-4">@src(gitlab xs) Sam waiting 26 h</span></div>
+      <div class="nx"><b>3 suggestions</b><span>Internal · nothing leaves this machine</span></div>
+    </div>
+  </div>
+  <div class="tr-foot"><div class="tr-keys">
+    <span class="tr-key primary">@i(check) Approve <kbd>A</kbd></span>
+    <span class="tr-key">Edit <kbd>E</kbd></span>
+    <span class="tr-key">Reject <kbd>R</kbd></span>
+    <span class="tr-key">Defer <kbd>D</kbd></span>
+    <span class="tr-key">Dismiss <kbd>X</kbd></span>
+    <span class="grow"></span>
+    <span class="tr-key">@i(sparkles) Walk me through <kbd>W</kbd></span>
+    <span class="tr-key">Skip <kbd>J</kbd></span>
+  </div></div>
+</div>

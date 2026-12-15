@@ -1,0 +1,48 @@
+<!--
+title: Add bridge · 2 Access token (URL mode)
+group: 03 P0 · Bridges
+size: 1440x900
+css: bridges
+from: bridges
+attrs: data-nav="bridges"
+-->
+<!-- @overlay -->
+<div class="scrim"></div>
+<div class="dialog" style="left:370px;top:96px;width:700px">
+  <div class="dialog-head"><h2>Add bridge</h2><button class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
+  <div class="stepper">
+    <span class="st done"><span class="n">@i(check)</span>Program</span><span class="line done"></span>
+    <span class="st on"><span class="n">2</span>Access token</span><span class="line"></span>
+    <span class="st"><span class="n">3</span>Connect</span>
+  </div>
+  <div class="dialog-body" style="padding-top:18px;gap:18px">
+    <div class="row gap-8 t-sm muted">@src(sentry)<b class="fg">Sentry</b><span class="tag">URL</span><code class="t-sm">http://127.0.0.1:7320</code><span class="grow"></span><button class="btn link t-sm">Change</button></div>
+    <p class="t-base">Sentry runs on its own, so it needs this token to talk to Armageddon. It is the bridge's only secret: Armageddon sends it when it calls the bridge, and the bridge sends it with everything it pushes.</p>
+    <div class="field">
+      <label>Access token <span class="req">· kept in your keyring</span></label>
+      <div class="token"><span class="val">arm_br_<span class="dots">••••••••••••••••••••••••••••</span>Q7fk</span>
+        <button class="btn ghost sm">@i(eye) Reveal</button>
+        <button class="btn sm is-pressed">@i(copy-check) Copied</button>
+      </div>
+      <div class="row gap-8 t-sm muted">@i(clock xs)<span>Generated 11:23 · the clipboard is cleared in 60 s</span><span class="grow"></span><button class="btn danger-outline sm">@i(refresh-ccw) Regenerate…</button></div>
+    </div>
+    <div class="field">
+      <label>Give it to the bridge</label>
+      <ol class="steps-num">
+        <li><span>Put these two values in Sentry bridge's environment or config file:</span></li>
+      </ol>
+      <div class="envblock" style="margin-left:32px"><span class="cm"># Sentry bridge</span>
+<span class="kk">ARMAGEDDON_URL</span>=http://127.0.0.1:7300<br><span class="kk">ARMAGEDDON_TOKEN</span>=arm_br_••••••••••••••••••••••••••••Q7fk<button class="btn ghost icon xs copy" title="Copy both lines">@i(copy)</button></div>
+      <ol class="steps-num" style="counter-reset: s 1">
+        <li><span>Start or restart it. Then press <b>Connect</b>: Armageddon waits for its hello.</span></li>
+      </ol>
+    </div>
+    <div class="banner info">@i(shield-alert)<span class="grow">Anyone with this token can push events as Sentry. If it leaks, regenerate it and update the bridge; the old one stops working at once.</span></div>
+  </div>
+  <div class="dialog-foot">
+    <button class="btn">@i(arrow-left) Back</button>
+    <span class="grow"></span>
+    <button class="btn">Cancel</button>
+    <button class="btn primary">Connect @i(arrow-right) <kbd>⏎</kbd></button>
+  </div>
+</div>

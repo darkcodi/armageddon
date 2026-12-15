@@ -1,0 +1,96 @@
+<!--
+title: Command palette · searching "pay-42"
+group: 04 P0 · Global
+size: 1440x900
+from: inbox
+css: global
+attrs: data-nav="inbox" data-sel="reply"
+-->
+<!-- @overlay -->
+<div class="gl-scrim-soft"></div>
+<div class="gl-palette pop">
+  <div class="gl-pal-input">
+    @i(search)
+    <div class="q">pay-42<span class="caret"></span></div>
+    <span class="tag">Ref</span>
+    <kbd>Esc</kbd>
+  </div>
+  <div class="gl-pal-scope pilltabs">
+    <a class="pilltab on">All</a>
+    <a class="pilltab">Decisions</a>
+    <a class="pilltab">Workstreams</a>
+    <a class="pilltab">Events</a>
+    <a class="pilltab">People</a>
+    <a class="pilltab">Commands <span class="n">&gt;</span></a>
+  </div>
+  <div class="gl-pal-list">
+    <div class="gl-pal-sec">Decisions <span class="n">2</span></div>
+    <div class="gl-pal-row on">
+      <span class="ic">@i(reply)</span>
+      <span class="tt"><span class="mn">Reply to Dana in #team-payments</span><span class="sub"><span class="hit">PAY-42</span> · Slack reply</span></span>
+      <span class="rt"><span class="badge sm st-needs">@i(needs) Needs you</span><kbd>⏎</kbd></span>
+    </div>
+    <div class="gl-pal-row">
+      <span class="ic">@i(move-right)</span>
+      <span class="tt"><span class="mn">Move <span class="hit">PAY-42</span> to In Review</span><span class="sub">Jira move</span></span>
+      <span class="rt"><span class="badge sm st-needs">@i(needs) Needs you</span></span>
+    </div>
+
+    <div class="gl-pal-sec">Workstreams <span class="n">1</span></div>
+    <div class="gl-pal-row">
+      <span class="ic">@i(needs t-needs)</span>
+      <span class="tt"><span class="mn"><span class="hit">PAY-42</span> Refund rounding</span><span class="sub">2 decisions · waiting on you · promised Dana before Thursday</span></span>
+      <span class="rt">@src(jira xs)@src(gitlab xs)@src(slack xs)</span>
+    </div>
+
+    <div class="gl-pal-sec">Events <span class="n">14</span><span class="more">Show all · <kbd class="bare">⌘↓</kbd></span></div>
+    <div class="gl-pal-row">
+      <span class="ic">@src(slack)</span>
+      <span class="tt"><span class="mn">Dana Kim: @zzz can you look at <span class="hit">PAY-42</span> before the release?</span></span>
+      <span class="rt">#team-payments · 09:21</span>
+    </div>
+    <div class="gl-pal-row">
+      <span class="ic">@src(gitlab)</span>
+      <span class="tt"><span class="mn">pay/api!123 pipeline #4471 passed</span><span class="sub">Fixes <span class="hit">PAY-42</span></span></span>
+      <span class="rt">11:10</span>
+    </div>
+
+    <div class="gl-pal-sec">People <span class="n">2</span></div>
+    <div class="gl-pal-row">
+      <span class="ic">@av(dana xs)</span>
+      <span class="tt"><span class="mn">Dana Kim</span><span class="sub">@dana · reporter of <span class="hit">PAY-42</span> · product manager</span></span>
+      <span class="rt">Slack · Jira</span>
+    </div>
+    <div class="gl-pal-row">
+      <span class="ic">@av(marco xs)</span>
+      <span class="tt"><span class="mn">Marco Rossi</span><span class="sub">@marco · approved pay/api!123</span></span>
+      <span class="rt">GitLab · Slack</span>
+    </div>
+
+    <div class="gl-pal-sec">Commands</div>
+    <div class="gl-pal-row">
+      <span class="ic">@i(moon)</span>
+      <span class="tt"><span class="mn">Focus on <span class="hit">PAY-42</span> for 2 h</span><span class="sub">Only PAY-42 and urgent items reach you</span></span>
+      <span class="rt"><kbd>⌘⇧F</kbd></span>
+    </div>
+    <div class="gl-pal-row">
+      <span class="ic">@i(eye)</span>
+      <span class="tt"><span class="mn">Watch <span class="hit">PAY-42</span>: tell me when it changes</span></span>
+      <span class="rt">Watch</span>
+    </div>
+
+    <div class="gl-pal-row gl-askrow">
+      <span class="ic">@i(sparkles)</span>
+      <span class="tt"><span class="mn">Ask the assistant about “pay-42”</span><span class="sub">Opens the Ask panel with this as your question</span></span>
+      <span class="rt"><kbd>⌘⏎</kbd></span>
+    </div>
+  </div>
+  <div class="gl-pal-foot">
+    <span><kbd>↑</kbd><kbd>↓</kbd> move</span>
+    <span><kbd>⏎</kbd> open</span>
+    <span><kbd>Tab</kbd> filter</span>
+    <span><kbd>&gt;</kbd> commands only</span>
+    <span class="grow"></span>
+    <span><kbd>⌘⏎</kbd> ask the assistant</span>
+  </div>
+</div>

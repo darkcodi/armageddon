@@ -1,0 +1,52 @@
+<!--
+title: Notifications · OS notification and in-app toasts
+group: 04 P0 · Global
+size: 1440x900
+from: inbox
+css: global
+attrs: data-nav="inbox" data-sel="reply"
+-->
+<!-- @overlay -->
+<div class="gl-osn-wrap">
+  <span class="gl-annot">@i(monitor) Drawn by the OS (macOS Notification Center, GNOME, KDE)</span>
+  <div class="gl-osn">
+    <div class="gl-appicon">@i(app-mark)</div>
+    <div>
+      <div class="app">Armageddon</div>
+      <div class="ttl">Dana is waiting · 2 h</div>
+      <div class="one">Reply to Dana in #team-payments is ready to approve</div>
+    </div>
+    <div class="when">now</div>
+  </div>
+  <span class="gl-annot">@i(mouse-pointer-click) Click opens this card in the Inbox. Title + one line, never the payload.</span>
+</div>
+
+<div class="gl-toasts">
+  <div class="toast neutral">
+    @i(clock-arrow-down t-muted)
+    <div class="body">
+      <div class="row"><span class="title">Deferred 2 decisions until tomorrow 09:00</span></div>
+      <div class="d">Move PAY-42 to In Review · Start a workstream for PAY-57?</div>
+      <div class="acts"><a>Undo</a><span class="gl-k"><kbd>⌘Z</kbd></span></div>
+    </div>
+    @i(x x)
+  </div>
+  <div class="toast fail">
+    @i(circle-x t-fail)
+    <div class="body">
+      <div class="row"><span class="title">Couldn't post in #checkout-oncall</span><span class="gl-toast-time">11:21</span></div>
+      <div class="d">Slack said <code>rate_limited</code>. Nothing was posted. Trying again needs a new approval.</div>
+      <div class="acts"><a>Try again</a><a>Open card</a></div>
+    </div>
+    @i(x x)
+  </div>
+  <div class="toast good">
+    @i(circle-check t-good)
+    <div class="body">
+      <div class="row"><span class="title">Reply posted in #team-payments</span><span class="gl-toast-time">11:23</span></div>
+      <div class="d">Answered Marco in the refund-flag thread, as @zzz.</div>
+      <div class="acts"><a>View in Slack</a></div>
+    </div>
+    @i(x x)
+  </div>
+</div>

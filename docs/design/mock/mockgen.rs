@@ -1,0 +1,721 @@
+//! mockgen: assembles the Armageddon HTML/CSS mock and exports its PNG frames.
+//!
+//! Zero dependencies, so it builds with plain `rustc`:
+//!
+//! ```sh
+//! rustc -O --edition 2021 docs/design/mock/mockgen.rs -o target/mockgen
+//! target/mockgen build              # src/pages/*.html -> out/<page>.<theme>.html + out/index.html
+//! target/mockgen render             # build, then png/<page>.<theme>.png at 2x (headless Firefox)
+//! target/mockgen render inbox bridge  # only pages whose id contains one of the words
+//! target/mockgen tokens             # ../tokens/*.json from the variables in src/app.css
+//! target/mockgen frames             # the frame index at the end of ../DESIGN.md
+//! ```
+//!
+//! Environment: `MOCK_DIR` (default: the folder of this file), `FIREFOX` (default `firefox`),
+//! `JOBS` (parallel renders, default 6), `LUCIDE_DIR` (optional: a `lucide-static/icons`
+//! folder; icons used by pages but missing from `vendor/lucide` are copied from it).
+//!
+//! A page is `src/pages/<id>.html`: a header comment of `key: value` lines, then sections
+//! introduced by `<!-- @name -->` (`main`, `ask`, `overlay`, `style`, …). Keys:
+//! `title`, `group`, `size` (`1440x900`), `themes` (`dark light`), `shell` (`app` or `bare`),
+//! `attrs` (attributes for the window element), `from` (take missing sections from another page).
+//! In the app shell, `{{name}}` is replaced by the section or key of that name.
+//!
+//! Macros, expanded everywhere: `@i(name extra-class…)` a Lucide or custom icon,
+//! `@src(name extra…)` a source badge, `@av(handle extra…)` a person's avatar.
+//! The badge and avatar colours use the hashing rule the app should use (see DESIGN.md).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+struct Page {
+    id: String,
+    meta: BTreeMap<String, String>,
+    sections: BTreeMap<String, String>,
+}
+
+fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let cmd = args.first().map(String::as_str).unwrap_or("build");
+    let filters: Vec<String> = args.iter().skip(1).cloned().collect();
+    let dir = env::var("MOCK_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| Path::new(file!()).parent().unwrap().to_path_buf());
+    let dir = fs::canonicalize(&dir).expect("mock dir");
+
+    let pages = load_pages(&dir);
+    match cmd {
+        "list" => {
+            for p in &pages {
+                println!("{:28} {:10} {}", p.id, meta(p, "size", "1440x900"), meta(p, "title", ""));
+            }
+        }
+        "build" => {
+            build(&dir, &pages, &filters);
+        }
+        "tokens" => {
+            tokens::write(&dir);
+        }
+        "frames" => {
+            write_frames(&dir, &pages);
+        }
+        "render" => {
+            let jobs = build(&dir, &pages, &filters);
+            render(&dir, jobs);
+            write_index(&dir, &pages);
+        }
+        _ => {
+            eprintln!("usage: mockgen [build|render|list|tokens|frames] [filter…]");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Rewrites everything after `<!-- frames -->` in ../DESIGN.md with a table of the frames.
+fn write_frames(dir: &Path, pages: &[Page]) {
+    let doc = dir.join("../DESIGN.md");
+    let text = fs::read_to_string(&doc).expect("DESIGN.md");
+    let marker = "<!-- frames -->";
+    let head = &text[..text.find(marker).expect("frames marker") + marker.len()];
+    let mut groups: BTreeMap<String, Vec<&Page>> = BTreeMap::new();
+    for p in pages {
+        groups.entry(meta(p, "group", "Other").to_string()).or_default().push(p);
+    }
+    for ps in groups.values_mut() {
+        ps.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+    let mut out = String::from(head);
+    out.push_str("\n\nEach frame is `mock/png/<frame>.dark.png` and `mock/png/<frame>.light.png`, at 2×.\n");
+    let mut total = 0;
+    for (g, ps) in &groups {
+        let name = g.trim_start_matches(|c: char| c.is_ascii_digit()).trim();
+        out.push_str(&format!("\n### {name}\n\n| Frame | Size | What it shows |\n| --- | --- | --- |\n"));
+        for p in ps {
+            let themes = meta(p, "themes", "dark light").split_whitespace().count();
+            total += themes;
+            let size = meta(p, "size", "1440x900").replace('x', "×");
+            let png = meta(p, "themes", "dark light").split_whitespace().next().unwrap_or("dark").to_string();
+            out.push_str(&format!(
+                "| [`{}`](mock/png/{}.{}.png) | {} | {} |\n",
+                p.id, p.id, png, size, meta(p, "title", "").replace('|', "\\|")
+            ));
+        }
+    }
+    out.push_str(&format!("\n{} frames, {} PNGs.\n", pages.len(), total));
+    fs::write(&doc, out).unwrap();
+    eprintln!("wrote the frame index ({} frames)", pages.len());
+}
+
+fn meta<'a>(p: &'a Page, k: &str, d: &'a str) -> &'a str {
+    p.meta.get(k).map(String::as_str).unwrap_or(d)
+}
+
+fn load_pages(dir: &Path) -> Vec<Page> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir.join("src/pages"))
+        .expect("src/pages")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().map_or(false, |e| e == "html"))
+        .collect();
+    files.sort();
+    files.iter().map(|f| parse_page(f)).collect()
+}
+
+fn parse_page(path: &Path) -> Page {
+    let id = path.file_stem().unwrap().to_string_lossy().to_string();
+    let text = fs::read_to_string(path).expect("read page");
+    let mut meta = BTreeMap::new();
+    let mut rest = text.as_str();
+    if let Some(start) = rest.find("<!--") {
+        if rest[..start].trim().is_empty() {
+            let end = rest[start..].find("-->").expect("header end") + start;
+            for line in rest[start + 4..end].lines() {
+                if let Some((k, v)) = line.split_once(':') {
+                    meta.insert(k.trim().to_string(), v.trim().to_string());
+                }
+            }
+            rest = &rest[end + 3..];
+        }
+    }
+    let mut sections = BTreeMap::new();
+    let mut name = String::from("main");
+    let mut buf = String::new();
+    let mut s = rest;
+    while let Some(pos) = s.find("<!-- @") {
+        buf.push_str(&s[..pos]);
+        let after = &s[pos + 6..];
+        let end = after.find("-->").expect("section marker end");
+        if !buf.trim().is_empty() {
+            sections.insert(name.clone(), std::mem::take(&mut buf));
+        }
+        buf.clear();
+        name = after[..end].trim().to_string();
+        s = &after[end + 3..];
+    }
+    buf.push_str(s);
+    if !buf.trim().is_empty() {
+        sections.insert(name, buf);
+    }
+    Page { id, meta, sections }
+}
+
+/// Builds every page in every theme. Returns render jobs: (out name, html path, w, h).
+fn build(dir: &Path, pages: &[Page], filters: &[String]) -> Vec<(String, PathBuf, u32, u32)> {
+    let shell = fs::read_to_string(dir.join("src/shell.html")).expect("src/shell.html");
+    // Partials: `src/partials/<name>.html` fill `{{name}}` unless a page gives a section of that name.
+    let mut partials: BTreeMap<String, String> = BTreeMap::new();
+    if let Ok(rd) = fs::read_dir(dir.join("src/partials")) {
+        for e in rd.flatten() {
+            let path = e.path();
+            if path.extension().map_or(false, |x| x == "html") {
+                let name = path.file_stem().unwrap().to_string_lossy().to_string();
+                partials.insert(name, fs::read_to_string(&path).unwrap());
+            }
+        }
+    }
+    let by_id: BTreeMap<&str, &Page> = pages.iter().map(|p| (p.id.as_str(), p)).collect();
+    let out = dir.join("out");
+    fs::create_dir_all(&out).unwrap();
+    let mut jobs = Vec::new();
+    let mut built = 0;
+
+    for p in pages {
+        if !filters.is_empty() && !filters.iter().any(|f| p.id.contains(f.as_str())) {
+            continue;
+        }
+        built += 1;
+        // Sections, with fallbacks from `from:` pages.
+        let mut sections = BTreeMap::new();
+        let mut chain = vec![p];
+        let mut cur = p;
+        while let Some(f) = cur.meta.get("from") {
+            let next = *by_id.get(f.as_str()).unwrap_or_else(|| panic!("{}: from {} not found", p.id, f));
+            chain.push(next);
+            cur = next;
+        }
+        for page in chain.iter().rev() {
+            for (k, v) in &page.sections {
+                if k == "style" {
+                    // Styles accumulate along the `from:` chain.
+                    let prev: String = sections.get("style").cloned().unwrap_or_default();
+                    sections.insert(k.clone(), prev + v);
+                } else {
+                    sections.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        let (w, h) = parse_size(meta(p, "size", "1440x900"));
+        let body = if meta(p, "shell", "app") == "app" {
+            let mut s = shell.clone();
+            // Keys first, then sections (sections win); unknown placeholders become empty.
+            let mut vars: BTreeMap<String, String> = partials.clone();
+            vars.insert("attrs".into(), String::new());
+            vars.insert("count".into(), "8".into());
+            vars.insert("focusleft".into(), "1 h 32 m left".into());
+            vars.insert("focusstatus".into(), "Focus off".into());
+            for (k, v) in &p.meta {
+                vars.insert(k.clone(), v.clone());
+            }
+            for (k, v) in &sections {
+                vars.insert(k.clone(), v.clone());
+            }
+            for _ in 0..4 {
+                let next = substitute(&s, &vars);
+                if next == s {
+                    break;
+                }
+                s = next;
+            }
+            s
+        } else {
+            sections.get("main").cloned().unwrap_or_default()
+        };
+        let body = expand_macros(&body);
+        // Each page carries its own sprite: `<use href="file.svg#id">` is blocked for file:// URLs.
+        let mut icons = BTreeSet::new();
+        collect_icons(&body, &mut icons);
+        let sprite = build_sprite(dir, &icons);
+        let body = body;
+        let style = sections.get("style").cloned().unwrap_or_default();
+        let themes: Vec<String> = meta(p, "themes", "dark light").split_whitespace().map(String::from).collect();
+        for theme in &themes {
+            for x2 in [false, true] {
+                let html = document(p, theme, w, h, &style, &body, x2).replace("<!--SPRITE-->", &sprite);
+                let name = if x2 { format!("{}.{}.x2.html", p.id, theme) } else { format!("{}.{}.html", p.id, theme) };
+                let path = out.join(&name);
+                fs::write(&path, html).unwrap();
+                if x2 {
+                    jobs.push((format!("{}.{}", p.id, theme), path, w, h));
+                }
+            }
+        }
+    }
+
+    write_index(dir, pages);
+    eprintln!("built {built} of {} pages", pages.len());
+    jobs
+}
+
+fn parse_size(s: &str) -> (u32, u32) {
+    let (w, h) = s.split_once('x').expect("size WxH");
+    (w.trim().parse().unwrap(), h.trim().parse().unwrap())
+}
+
+fn substitute(s: &str, vars: &BTreeMap<String, String>) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    let mut rest = s;
+    while let Some(pos) = rest.find("{{") {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 2..];
+        match after.find("}}") {
+            Some(end) => {
+                let key = after[..end].trim();
+                if let Some(v) = vars.get(key) {
+                    out.push_str(v);
+                }
+                rest = &after[end + 2..];
+            }
+            None => {
+                out.push_str("{{");
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn document(p: &Page, theme: &str, w: u32, h: u32, style: &str, body: &str, x2: bool) -> String {
+    let title = meta(p, "title", &p.id);
+    let zoom = if x2 { " style=\"zoom:2\"" } else { "" };
+    let css: String = meta(p, "css", "")
+        .split_whitespace()
+        .map(|c| format!("<link rel=\"stylesheet\" href=\"../src/css/{c}.css\">\n"))
+        .collect();
+    format!(
+        "<!doctype html>\n<html lang=\"en\" data-theme=\"{theme}\"{zoom}>\n<head>\n<meta charset=\"utf-8\">\n\
+         <title>{title} · {theme}</title>\n<link rel=\"stylesheet\" href=\"../src/app.css\">\n{css}<style>{style}</style>\n</head>\n\
+         <body class=\"frame\" style=\"width:{w}px;height:{h}px\">\n\
+         <svg class=\"sprite\" width=\"0\" height=\"0\" aria-hidden=\"true\"><!--SPRITE--></svg>\n{body}\n</body>\n</html>\n"
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// Macros: @i(…), @src(…), @av(…)
+
+fn expand_macros(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 2);
+    let mut rest = s;
+    loop {
+        let next = ["@i(", "@src(", "@av("]
+            .iter()
+            .filter_map(|m| rest.find(m).map(|p| (p, *m)))
+            .min_by_key(|(p, _)| *p);
+        let Some((pos, m)) = next else { break };
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + m.len()..];
+        let end = after.find(')').expect("macro close paren");
+        let args: Vec<&str> = after[..end].split_whitespace().collect();
+        let (name, extra) = (args.first().copied().unwrap_or(""), args[1.min(args.len())..].join(" "));
+        match m {
+            "@i(" => out.push_str(&format!(
+                "<svg class=\"i{}{}\" aria-hidden=\"true\"><use href=\"#i-{}\"/></svg>",
+                if extra.is_empty() { "" } else { " " },
+                extra,
+                name
+            )),
+            "@src(" => {
+                let (display, mono) = source_names(name);
+                let idx = fnv1a(&format!("s/{}", name.to_lowercase())) % 8;
+                out.push_str(&format!(
+                    "<span class=\"src id-{idx}{}{extra}\" title=\"{display}\">{mono}</span>",
+                    if extra.is_empty() { "" } else { " " }
+                ));
+            }
+            _ => {
+                let (full, initials) = person(name);
+                let idx = fnv1a(&format!("p/{}", name.to_lowercase())) % 8;
+                out.push_str(&format!(
+                    "<span class=\"av id-{idx}{}{extra}\" title=\"{full}\">{initials}</span>",
+                    if extra.is_empty() { "" } else { " " }
+                ));
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// FNV-1a, 32 bit. The app hashes `s/<bridge name>` and `p/<handle>` into the 8 identity colours.
+fn fnv1a(s: &str) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in s.bytes() {
+        h ^= b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// Display name and monogram. The monogram is the first two letters of the display name; the
+/// second is upper-case only when the display name has an inner capital (GitLab → GL).
+fn source_names(name: &str) -> (String, String) {
+    let display = match name {
+        "slack" => "Slack",
+        "jira" => "Jira",
+        "gitlab" => "GitLab",
+        "splunk" => "Splunk",
+        "confluence" => "Confluence",
+        "pagerduty" => "PagerDuty",
+        "sentry" => "Sentry",
+        "github" => "GitHub",
+        "armageddon" => "Armageddon",
+        other => other,
+    }
+    .to_string();
+    let chars: Vec<char> = display.chars().collect();
+    let inner_cap = chars.iter().skip(1).position(|c| c.is_uppercase());
+    let mono = match inner_cap {
+        Some(i) => format!("{}{}", chars[0].to_ascii_uppercase(), chars[i + 1]),
+        None => chars.iter().take(2).enumerate().map(|(i, c)| if i == 0 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect(),
+    };
+    (display, mono)
+}
+
+fn person(handle: &str) -> (String, String) {
+    let full = match handle {
+        "zzz" => "Zed Ward",
+        "dana" => "Dana Kim",
+        "sam" => "Sam Patel",
+        "priya" => "Priya Nair",
+        "marco" => "Marco Rossi",
+        "lee" => "Lee Chen",
+        "ana" => "Ana Souza",
+        other => other,
+    };
+    let initials: String = full.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect::<String>().to_uppercase();
+    (full.to_string(), initials)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Icons
+
+fn collect_icons(html: &str, set: &mut BTreeSet<String>) {
+    let mut rest = html;
+    while let Some(pos) = rest.find("href=\"#i-") {
+        let after = &rest[pos + 9..];
+        let end = after.find('"').unwrap();
+        set.insert(after[..end].to_string());
+        rest = &after[end..];
+    }
+}
+
+fn build_sprite(dir: &Path, icons: &BTreeSet<String>) -> String {
+    let lucide_src = env::var("LUCIDE_DIR").ok().map(PathBuf::from);
+    let mut out = String::new();
+    let mut missing = Vec::new();
+    for name in icons {
+        let custom = dir.join("src/icons").join(format!("{name}.svg"));
+        let vendored = dir.join("vendor/lucide").join(format!("{name}.svg"));
+        let path = if custom.exists() {
+            custom
+        } else {
+            if !vendored.exists() {
+                if let Some(src) = &lucide_src {
+                    let from = src.join(format!("{name}.svg"));
+                    if from.exists() {
+                        fs::copy(&from, &vendored).unwrap();
+                    }
+                }
+            }
+            vendored
+        };
+        let Ok(svg) = fs::read_to_string(&path) else {
+            missing.push(name.clone());
+            continue;
+        };
+        let start = svg.find("<svg").unwrap();
+        let open_end = svg[start..].find('>').unwrap() + start + 1;
+        let close = svg.rfind("</svg>").unwrap();
+        let inner: String = svg[open_end..close].lines().map(str::trim).collect::<Vec<_>>().join("");
+        out.push_str(&format!("<symbol id=\"i-{name}\" viewBox=\"0 0 24 24\">{inner}</symbol>"));
+    }
+    if !missing.is_empty() {
+        eprintln!("warning: missing icons: {}", missing.join(", "));
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// Index and rendering
+
+fn write_index(dir: &Path, pages: &[Page]) {
+    let mut groups: BTreeMap<String, Vec<&Page>> = BTreeMap::new();
+    for p in pages {
+        groups.entry(meta(p, "group", "Other").to_string()).or_default().push(p);
+    }
+    let mut html = String::from(
+        "<!doctype html><html lang=\"en\" data-theme=\"dark\"><head><meta charset=\"utf-8\"><title>Armageddon · UI mock</title>\
+         <link rel=\"stylesheet\" href=\"../src/app.css\"></head><body class=\"gallery\"><header><h1>Armageddon · UI mock</h1>\
+         <p>Every frame in dark and light. Click a thumbnail for the 2× PNG, or a theme name for the HTML. No JavaScript anywhere.</p></header>",
+    );
+    for (g, ps) in groups {
+        html.push_str(&format!("<section><h2>{}</h2><div class=\"gallery-grid\">", g.trim_start_matches(|c: char| c.is_ascii_digit() || c == ' ')));
+        for p in ps {
+            let themes: Vec<&str> = meta(p, "themes", "dark light").split_whitespace().collect();
+            html.push_str("<figure>");
+            let first = format!("{}.{}", p.id, themes[0]);
+            if dir.join("png").join(format!("{first}.png")).exists() {
+                html.push_str(&format!("<a href=\"../png/{first}.png\"><img src=\"../png/{first}.png\" loading=\"lazy\" alt=\"\"></a>"));
+            }
+            html.push_str(&format!("<figcaption><b>{}</b> <code>{}</code> ", meta(p, "title", &p.id), p.id));
+            for t in &themes {
+                html.push_str(&format!("<a href=\"{}.{t}.html\">{t}</a> ", p.id));
+                if dir.join("png").join(format!("{}.{t}.png", p.id)).exists() {
+                    html.push_str(&format!("<a href=\"../png/{}.{t}.png\">png</a> ", p.id));
+                }
+            }
+            html.push_str("</figcaption></figure>");
+        }
+        html.push_str("</div></section>");
+    }
+    html.push_str("</body></html>\n");
+    fs::write(dir.join("out/index.html"), html).unwrap();
+}
+
+fn render(dir: &Path, jobs: Vec<(String, PathBuf, u32, u32)>) {
+    let firefox = env::var("FIREFOX").unwrap_or_else(|_| "firefox".into());
+    let n: usize = env::var("JOBS").ok().and_then(|s| s.parse().ok()).unwrap_or(6);
+    let png_dir = dir.join("png");
+    fs::create_dir_all(&png_dir).unwrap();
+    let total = jobs.len();
+    let queue = Arc::new(Mutex::new(jobs));
+    let failed = Arc::new(Mutex::new(Vec::new()));
+    let mut handles = Vec::new();
+    for worker in 0..n {
+        let queue = Arc::clone(&queue);
+        let failed = Arc::clone(&failed);
+        let firefox = firefox.clone();
+        let png_dir = png_dir.clone();
+        handles.push(thread::spawn(move || {
+            let profile = env::temp_dir().join(format!("mockgen-firefox-{}-{worker}", std::process::id()));
+            fs::create_dir_all(&profile).unwrap();
+            fs::write(
+                profile.join("user.js"),
+                "user_pref(\"browser.shell.checkDefaultBrowser\", false);\n\
+                 user_pref(\"datareporting.policy.dataSubmissionEnabled\", false);\n\
+                 user_pref(\"toolkit.telemetry.reportingpolicy.firstRun\", false);\n\
+                 user_pref(\"ui.prefersReducedMotion\", 1);\n",
+            )
+            .unwrap();
+            loop {
+                let job = queue.lock().unwrap().pop();
+                let Some((name, html, w, h)) = job else { break };
+                let png = png_dir.join(format!("{name}.png"));
+                let _ = fs::remove_file(&png);
+                let status = Command::new(&firefox)
+                    .args(["--headless", "--no-remote", "--profile"])
+                    .arg(&profile)
+                    .arg("--screenshot")
+                    .arg(&png)
+                    .arg(format!("--window-size={},{}", w * 2, h * 2))
+                    .arg(format!("file://{}", html.display()))
+                    .output();
+                match status {
+                    Ok(o) if png.exists() => {
+                        let _ = o;
+                        eprintln!("  {name}.png");
+                    }
+                    _ => failed.lock().unwrap().push(name),
+                }
+            }
+            let _ = fs::remove_dir_all(&profile);
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let failed = failed.lock().unwrap();
+    eprintln!("rendered {}/{} frames", total - failed.len(), total);
+    if !failed.is_empty() {
+        eprintln!("failed: {}", failed.join(", "));
+        std::process::exit(1);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tokens: src/app.css is the single source; this writes the JSON the app loads.
+
+mod tokens {
+    use std::collections::BTreeMap;
+    use std::fs;
+    use std::path::Path;
+
+    /// The custom properties of the first rule whose selector starts with `selector`.
+    fn block(css: &str, selector: &str) -> BTreeMap<String, String> {
+        let start = css.find(selector).unwrap_or_else(|| panic!("selector {selector}"));
+        let open = css[start..].find('{').unwrap() + start + 1;
+        let close = css[open..].find('}').unwrap() + open;
+        let mut vars = BTreeMap::new();
+        for decl in css[open..close].split(';') {
+            let decl = match decl.find("*/") {
+                Some(i) if decl.contains("/*") || i > 0 => &decl[i + 2..],
+                _ => decl,
+            };
+            if let Some((k, v)) = decl.trim().split_once(':') {
+                let k = k.trim();
+                if let Some(name) = k.strip_prefix("--") {
+                    vars.insert(name.to_string(), v.trim().to_string());
+                }
+            }
+        }
+        vars
+    }
+
+    // gpui-component ThemeConfigColors key → CSS variable (or a literal starting with '#').
+    const MAP: &[(&str, &str)] = &[
+        ("background", "background"), ("foreground", "foreground"), ("border", "border"),
+        ("input.border", "input-border"), ("ring", "ring"), ("caret", "foreground"),
+        ("selection.background", "selection-background"),
+        ("accent.background", "accent-background"), ("accent.foreground", "accent-foreground"),
+        ("primary.background", "primary-background"), ("primary.foreground", "primary-foreground"),
+        ("primary.hover.background", "primary-hover-background"), ("primary.active.background", "primary-active-background"),
+        ("secondary.background", "secondary-background"), ("secondary.foreground", "secondary-foreground"),
+        ("secondary.hover.background", "secondary-hover-background"), ("secondary.active.background", "secondary-active-background"),
+        ("muted.background", "muted-background"), ("muted.foreground", "muted-foreground"),
+        ("danger.background", "danger-background"), ("danger.foreground", "danger-foreground"),
+        ("danger.hover.background", "danger-hover-background"), ("danger.active.background", "fail-solid"),
+        ("success.background", "success-background"), ("success.foreground", "#ffffff"),
+        ("success.hover.background", "good-solid"), ("success.active.background", "good-solid"),
+        ("info.background", "info-background"), ("info.foreground", "#ffffff"),
+        ("info.hover.background", "work-solid"), ("info.active.background", "work-solid"),
+        ("warning.background", "warning-background"), ("warning.foreground", "#ffffff"),
+        ("warning.hover.background", "degr-solid"), ("warning.active.background", "degr-solid"),
+        ("popover.background", "popover-background"), ("popover.foreground", "foreground"),
+        ("sidebar.background", "chrome"), ("sidebar.foreground", "sidebar-foreground"), ("sidebar.border", "chrome"),
+        ("sidebar.accent.background", "sidebar-accent-background"), ("sidebar.accent.foreground", "foreground"),
+        ("sidebar.primary.background", "sidebar-active-background"), ("sidebar.primary.foreground", "foreground"),
+        ("title_bar.background", "chrome"), ("title_bar.border", "title-bar-border"),
+        ("tab.background", "background"), ("tab.foreground", "muted-foreground"),
+        ("tab.active.background", "background"), ("tab.active.foreground", "foreground"),
+        ("tab_bar.background", "background"), ("tab_bar.segmented.background", "muted-background"),
+        ("list.background", "background"), ("list.even.background", "background"), ("list.head.background", "background"),
+        ("list.hover.background", "list-hover-background"), ("list.active.background", "list-active-background"),
+        ("list.active.border", "list-active-border"), ("list.highlight.foreground", "foreground"),
+        ("table.background", "background"), ("table.even.background", "background"),
+        ("table.head.background", "background"), ("table.head.foreground", "table-head-foreground"),
+        ("table.foot.background", "background"), ("table.foot.foreground", "muted-foreground"),
+        ("table.hover.background", "list-hover-background"), ("table.active.background", "list-active-background"),
+        ("table.active.border", "list-active-border"), ("table.row.border", "table-row-border"),
+        ("chart.1", "chart-1"), ("chart.2", "chart-2"), ("chart.3", "chart-3"), ("chart.4", "chart-4"), ("chart.5", "chart-5"),
+        ("chart.grid", "chart-grid"), ("chart.bullish", "good-solid"), ("chart.bearish", "fail-solid"),
+        ("scrollbar.background", "#00000000"), ("scrollbar.thumb.background", "scrollbar-thumb"),
+        ("scrollbar.thumb.hover.background", "border-strong"),
+        ("skeleton.background", "skeleton-background"), ("progress.bar.background", "work-solid"),
+        ("link", "link"), ("link.hover", "link"), ("link.active", "link"),
+        ("overlay", "overlay"), ("window.border", "border-strong"),
+        ("switch.background", "primary-background"), ("switch.thumb.background", "primary-foreground"),
+        ("slider.background", "primary-background"), ("slider.thumb.background", "primary-foreground"),
+        ("accordion.background", "background"), ("accordion.hover.background", "list-hover-background"),
+        ("group_box.background", "surface"), ("group_box.foreground", "foreground"), ("group_box.title.foreground", "muted-foreground"),
+        ("description_list.label.background", "muted-background"), ("description_list.label.foreground", "muted-foreground"),
+        ("drag.border", "ring"), ("drop_target.background", "selection-background"),
+        ("base.blue", "work-solid"), ("base.blue.light", "work-bg"), ("base.green", "good-solid"), ("base.green.light", "good-bg"),
+        ("base.red", "fail-solid"), ("base.red.light", "fail-bg"), ("base.yellow", "needs-solid"), ("base.yellow.light", "needs-bg"),
+        ("base.magenta", "degr-solid"), ("base.magenta.light", "degr-bg"), ("base.cyan", "chart-2"), ("base.cyan.light", "work-bg"),
+    ];
+
+    const SYNTAX: &[(&str, &str)] = &[
+        ("keyword", "syn-keyword"), ("function", "syn-fn"), ("type", "syn-type"), ("string", "syn-string"),
+        ("number", "syn-number"), ("comment", "syn-comment"), ("punctuation", "syn-punct"), ("operator", "syn-punct"),
+        ("constant", "syn-number"), ("boolean", "syn-number"), ("property", "foreground"), ("variable", "foreground"),
+    ];
+
+    const STATES: &[(&str, &str)] = &[
+        ("needs_you", "needs"), ("working", "work"), ("good", "good"), ("waiting", "wait"),
+        ("degraded", "degr"), ("failed", "fail"), ("quiet", "quiet"),
+    ];
+
+    fn val(vars: &BTreeMap<String, String>, key: &str) -> String {
+        if key.starts_with('#') {
+            return key.to_string();
+        }
+        let v = vars.get(key).unwrap_or_else(|| panic!("missing --{key}"));
+        if v.starts_with('#') { v.to_lowercase() } else { panic!("--{key} is not a hex colour: {v}") }
+    }
+
+    fn theme(name: &str, mode: &str, vars: &BTreeMap<String, String>) -> String {
+        let mut colors = Vec::new();
+        for (k, v) in MAP {
+            colors.push(format!("        \"{k}\": \"{}\"", val(vars, v)));
+        }
+        let mut syntax = Vec::new();
+        for (k, v) in SYNTAX {
+            let style = if *k == "comment" { ", \"font_style\": \"italic\"" } else { "" };
+            syntax.push(format!("          \"{k}\": {{ \"color\": \"{}\"{style} }}", val(vars, v)));
+        }
+        format!(
+            "    {{\n      \"name\": \"{name}\",\n      \"mode\": \"{mode}\",\n      \"font.family\": \"Inter\",\n      \"font.size\": 13,\n\
+             \x20     \"mono_font.family\": \"JetBrains Mono\",\n      \"mono_font.size\": 12,\n      \"radius\": 6,\n      \"radius.lg\": 10,\n\
+             \x20     \"window.radius\": 10,\n      \"shadow\": false,\n      \"colors\": {{\n{}\n      }},\n      \"highlight\": {{\n\
+             \x20       \"editor.background\": \"{}\",\n        \"editor.foreground\": \"{}\",\n        \"editor.line_number\": \"{}\",\n\
+             \x20       \"editor.active_line.background\": \"{}\",\n        \"syntax\": {{\n{}\n        }}\n      }}\n    }}",
+            colors.join(",\n"),
+            val(vars, "code-background"), val(vars, "foreground"), val(vars, "subtle-foreground"), val(vars, "line-highlight"),
+            syntax.join(",\n")
+        )
+    }
+
+    fn armageddon(vars: &BTreeMap<String, String>) -> String {
+        let mut out = Vec::new();
+        let mut states = Vec::new();
+        for (name, p) in STATES {
+            states.push(format!(
+                "      \"state.{name}\": {{ \"background\": \"{}\", \"foreground\": \"{}\", \"border\": \"{}\", \"solid\": \"{}\", \"solid_foreground\": \"{}\" }}",
+                val(vars, &format!("{p}-bg")), val(vars, &format!("{p}-fg")), val(vars, &format!("{p}-border")),
+                val(vars, &format!("{p}-solid")), val(vars, &format!("{p}-solid-fg"))
+            ));
+        }
+        out.push(states.join(",\n"));
+        let extra: &[(&str, &str)] = &[
+            ("chrome", "chrome"), ("surface", "surface"), ("code.background", "code-background"),
+            ("foreground.subtle", "subtle-foreground"), ("border.subtle", "border-subtle"), ("border.strong", "border-strong"),
+            ("input.background", "input-background"), ("status_bar.background", "chrome"), ("status_bar.foreground", "muted-foreground"),
+            ("diff.add.background", "diff-add-bg"), ("diff.del.background", "diff-del-bg"),
+            ("diff.add.foreground", "diff-add-fg"), ("diff.del.foreground", "diff-del-fg"), ("line.highlight", "line-highlight"),
+        ];
+        out.push(extra.iter().map(|(k, v)| format!("      \"{k}\": \"{}\"", val(vars, v))).collect::<Vec<_>>().join(",\n"));
+        out.push(format!(
+            "      \"identity\": [{}]",
+            (0..8).map(|i| format!("\"{}\"", val(vars, &format!("id-{i}")))).collect::<Vec<_>>().join(", ")
+        ));
+        out.join(",\n")
+    }
+
+    pub fn write(dir: &Path) {
+        let css = fs::read_to_string(dir.join("src/app.css")).expect("app.css");
+        let dark = block(&css, ":root, [data-theme=\"dark\"]");
+        let light = block(&css, "[data-theme=\"light\"] {");
+        let mut light_full = dark.clone();
+        light_full.extend(light.clone());
+        let out = dir.join("../tokens");
+        fs::create_dir_all(&out).unwrap();
+        let themes = format!(
+            "{{\n  \"$schema\": \"https://github.com/longbridge/gpui-component/raw/refs/heads/main/.theme-schema.json\",\n  \"name\": \"Armageddon\",\n  \"author\": \"Armageddon design\",\n  \"themes\": [\n{},\n{}\n  ]\n}}\n",
+            theme("Armageddon Dark", "dark", &dark),
+            theme("Armageddon Light", "light", &light_full)
+        );
+        fs::write(out.join("armageddon-theme.json"), themes).unwrap();
+        let ext = format!(
+            "{{\n  \"name\": \"Armageddon extension tokens\",\n  \"note\": \"Colours gpui-component has no slot for. Generated from docs/design/mock/src/app.css by `mockgen tokens`.\",\n  \"dark\": {{\n{}\n  }},\n  \"light\": {{\n{}\n  }}\n}}\n",
+            armageddon(&dark),
+            armageddon(&light_full)
+        );
+        fs::write(out.join("armageddon-states.json"), ext).unwrap();
+        eprintln!("wrote tokens/armageddon-theme.json and tokens/armageddon-states.json");
+    }
+}

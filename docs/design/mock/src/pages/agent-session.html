@@ -1,0 +1,110 @@
+<!--
+title: Agent session · Investigator asks permission
+group: 06 P1 · Agents & Ask
+size: 1440x900
+css: agents
+attrs: data-nav="agents"
+-->
+<!-- @main -->
+<div class="page-head">
+  <div class="crumbs">@i(bot)<span>Agents</span><span class="sep">/</span><b>Investigator · Checkout latency after v2.31.0</b></div>
+  <span class="grow"></span>
+  <span class="subtle t-sm mono">session 7f3c2a1e</span>
+  <button class="btn ghost icon sm" title="Previous session  K">@i(chevron-up)</button>
+  <button class="btn ghost icon sm" title="Next session  J">@i(chevron-down)</button>
+</div>
+<div class="sess">
+  <div class="sess-main">
+    <div class="sess-head">
+      <span class="agent lg">@i(radar)</span>
+      <div class="ttl">
+        <h1>Investigator <span class="badge st-needs">@i(needs) Needs you · permission</span></h1>
+        <div class="meta"><span>Opus 5.5</span><span><a class="wslink">@i(needs t-needs)Checkout latency after v2.31.0</a></span><span class="tnum">18 min · 212 k tokens · $1.84</span></div>
+      </div>
+      <button class="btn" title="Interrupt the current step  ⌘I">@i(circle-pause) Interrupt</button>
+      <button class="btn danger-outline" title="Stop the session">@i(circle-stop) Stop</button>
+      <button class="btn" title="Open the real session in a terminal  L">@i(square-terminal) Open live</button>
+    </div>
+    <div class="tx" style="justify-content:flex-end"><div class="tx-fade"></div>
+      <div class="tx-day">Today · 11:06</div>
+      <div class="tx-sys">@i(siren t-fail) Started by an alert: @src(splunk xs) <b class="fg">checkout-p95</b> fired at 11:02 — p95 910 ms, SLO 600 ms</div>
+      <div class="tx-msg"><span class="agent">@i(radar)</span><div><div class="who">Investigator <span class="t">11:06</span></div>
+        <div class="txt">Checkout p95 went from 420 ms to 910 ms at 11:02, four minutes after v2.31.0 reached production. First I'll break p95 down by endpoint for the last hour.</div></div></div>
+      <div class="tx-tools">
+        <div class="tool open">
+          <div class="tool-row">@i(chevron-down chev)@src(splunk xs)<span class="sum">Searched Splunk</span><span class="det"><code>index=checkout earliest=-1h | stats p95(duration) by endpoint</code></span><span class="tool-grant">@i(shield-check) Allowed once by you</span><span class="res t-good">@i(check) 14 rows</span><span class="dur">3.2 s</span></div>
+          <div class="tool-body">
+            <table class="table">
+              <tr><th>endpoint</th><th class="r">p95 10:00–10:58</th><th class="r">p95 since 11:02</th><th class="r">change</th></tr>
+              <tr class="hot"><td class="mono">/payments/authorize</td><td class="r">410 ms</td><td class="r"><b>1,910 ms</b></td><td class="r t-fail">+366%</td></tr>
+              <tr><td class="mono">/payments/capture</td><td class="r">380 ms</td><td class="r">460 ms</td><td class="r">+21%</td></tr>
+              <tr><td class="muted" colspan="4">+ 12 more rows, all under +10%</td></tr>
+            </table>
+          </div>
+        </div>
+        <div class="tool"><div class="tool-row">@i(chevron-right chev)@i(git-pull-request)<span class="sum">Read pay/api!121 diff</span><span class="det">config/db.toml: checkout pool <code>max_connections</code> 20 → 8 · 3 files, +12 −4</span><span class="dur">0.4 s</span></div></div>
+        <div class="tool"><div class="tool-row">@i(chevron-right chev)@i(file-search)<span class="sum">Searched stored events</span><span class="det">deploys in the last 2 h · 1 result: v2.31.0 to production at 10:58</span><span class="dur">0.1 s</span></div></div>
+      </div>
+      <div class="tx-msg"><span class="agent">@i(radar)</span><div><div class="who">Investigator <span class="t">11:19</span></div>
+        <div class="txt"><p>!121 shrank the checkout DB pool from 20 to 8 connections, and <code>/payments/authorize</code> holds a connection while it waits on the card network, so requests would queue exactly like this.</p><p>I drafted a post for #checkout-oncall suggesting a rollback. Before you send it, I'd like to confirm by comparing DB wait time per pool.</p></div></div></div>
+      <div class="tx-card">@i(send t-needs)<div class="grow"><span class="t">Post in #checkout-oncall</span> <span class="d">· proposed 11:15 · waiting in your Inbox</span></div><button class="btn sm">Open card @i(arrow-right)</button></div>
+    </div>
+    <div class="permbar">
+      <div class="ph">@i(needs)<span><span class="k">Investigator</span> wants to run a Splunk search</span><span class="grow"></span><span class="w">Paused since 11:21 · waiting 3 min</span></div>
+      <div class="cmd"><span class="pr">$ </span>splunk search 'index=checkout version=2.31.0 earliest=-1h | stats p95(db_wait_ms) by pool'</div>
+      <div class="facts"><span>@i(eye) Read-only</span><span>@src(splunk xs) Splunk bridge, runs as @zzz</span><span>@i(timer) about 1 min of search time</span><span>Splunk search is set to <b class="fg">Ask</b> in this workstream</span></div>
+      <div class="acts">
+        <button class="btn primary">Allow once <kbd>1</kbd></button>
+        <button class="btn">Always allow in this workstream <kbd>2</kbd></button>
+        <button class="btn">Deny <kbd>3</kbd></button>
+        <button class="btn ghost">Deny and explain… <kbd>4</kbd></button>
+        <span class="grow"></span>
+        <button class="btn ghost sm">@i(sparkles) Why does it need this?</button>
+      </div>
+    </div>
+    <div class="msgbar">
+      <button class="btn ghost icon" title="Attach a file">@i(paperclip)</button>
+      <div class="input"><span class="ph">Send Investigator a note. It reads it before its next step.</span></div>
+      <button class="btn">Send <kbd>⌘⏎</kbd></button>
+    </div>
+  </div>
+  <aside class="sess-side">
+    <div>
+      <div class="label">Session</div>
+      <dl class="side-kv">
+        <dt>Role</dt><dd>Investigator</dd>
+        <dt>Model</dt><dd>Opus 5.5</dd>
+        <dt>Workstream</dt><dd><span class="ref">@src(splunk xs)Checkout latency</span></dd>
+        <dt>Driver</dt><dd>Armageddon (headless)</dd>
+        <dt>Started</dt><dd>11:06 · by checkout-p95</dd>
+        <dt>Worktree</dt><dd class="muted">none, read-only role</dd>
+      </dl>
+    </div>
+    <div>
+      <div class="label">Can do without asking</div>
+      <div class="perm-list">
+        <div>@i(check t-good) Read stored events<span class="lvl">Allowed</span></div>
+        <div>@i(check t-good) Read MRs and diffs<span class="lvl">Allowed</span></div>
+        <div>@i(circle-help t-muted) Splunk search<span class="lvl">Ask each time</span></div>
+        <div>@i(circle-help t-muted) Request a scan<span class="lvl">Ask each time</span></div>
+        <div>@i(ban t-subtle) Post or comment anywhere<span class="lvl">Never</span></div>
+        <div class="subtle t-xs" style="padding-left:21px">Outward actions always reach you as Inbox cards.</div>
+      </div>
+    </div>
+    <div>
+      <div class="label">Produced</div>
+      <div class="perm-list">
+        <div>@i(send t-needs) Post in #checkout-oncall<span class="lvl">In Inbox</span></div>
+        <div>@i(notebook-pen t-muted) Findings note, 3 lines<span class="lvl">Workstream</span></div>
+        <div>@i(layout-dashboard t-muted) On-call: checkout p95<span class="lvl">Pin updated</span></div>
+      </div>
+    </div>
+    <div>
+      <div class="label">Run budget</div>
+      <div class="col gap-6">
+        <div class="row t-sm"><span class="muted grow">212 k tokens</span><span class="tnum"><b>$1.84</b> <span class="muted">of $5.00</span></span></div>
+        <div class="progress neutral"><span style="width:37%"></span></div>
+      </div>
+    </div>
+  </aside>
+</div>

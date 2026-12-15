@@ -1,0 +1,62 @@
+<!--
+title: Add bridge · 1 Program (command mode)
+group: 03 P0 · Bridges
+size: 1440x900
+css: bridges
+from: bridges
+attrs: data-nav="bridges"
+-->
+<!-- @overlay -->
+<div class="scrim"></div>
+<div class="dialog" style="left:370px;top:60px;width:700px">
+  <div class="dialog-head"><h2>Add bridge</h2><button class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
+  <div class="stepper">
+    <span class="st on"><span class="n">1</span>Program</span><span class="line"></span>
+    <span class="st"><span class="n">2</span>Access token</span><span class="line"></span>
+    <span class="st"><span class="n">3</span>Connect</span>
+  </div>
+  <div class="dialog-body" style="padding-top:18px">
+    <div class="fgrid">
+      <div class="fl">Name</div>
+      <div><div class="input">PagerDuty</div></div>
+
+      <div class="fl">How it runs</div>
+      <div class="modecard">
+        <div class="mc on"><span class="radio on"></span><b>Command</b><span class="d">Armageddon starts it, restarts it if it exits, stops it when you turn it off.</span></div>
+        <div class="mc"><span class="radio"></span><b>URL</b><span class="d">It runs on its own, as a service or in a container. You give its address.</span></div>
+      </div>
+
+      <div class="fl">Program</div>
+      <div><div class="row gap-6"><div class="input mono grow is-focus">~/.local/bin/armageddon-pagerduty</div><button class="btn">@i(folder-open) Browse…</button></div></div>
+
+      <div class="fl">Arguments<span class="sub">One per line, passed as is</span></div>
+      <div class="slist">
+        <div class="sli">@i(grip-vertical grip)<span>--config</span><button class="btn ghost icon xs x">@i(x)</button></div>
+        <div class="sli">@i(grip-vertical grip)<span>~/.config/armageddon/pagerduty.toml</span><button class="btn ghost icon xs x">@i(x)</button></div>
+        <div class="sli">@i(grip-vertical grip)<span>--log-level=info</span><button class="btn ghost icon xs x">@i(x)</button></div>
+        <div class="add">@i(plus) Add argument</div>
+      </div>
+
+      <div class="fl">Environment<span class="sub">Secret values go to your keyring</span></div>
+      <div>
+        <div class="envt">
+          <div class="er h"><span>Name</span><span>Value</span><span>Secret</span><span></span></div>
+          <div class="er"><span class="k">PD_API_TOKEN</span><span class="v masked">••••••••••••••••</span><span class="secf on"><span class="switch on"></span>Secret</span><button class="btn ghost icon xs x">@i(x)</button></div>
+          <div class="er"><span class="k">PD_SERVICE_IDS</span><span class="v">P4X2K9Q,PQ7R1MZ</span><span class="secf"><span class="switch"></span>Plain</span><button class="btn ghost icon xs x">@i(x)</button></div>
+          <div class="er"><span class="k">PD_ESCALATION_ME</span><span class="v">zward@payco.example</span><span class="secf"><span class="switch"></span>Plain</span><button class="btn ghost icon xs x">@i(x)</button></div>
+          <div class="add">@i(plus) Add variable</div>
+        </div>
+        <div class="autoenv">@i(lock xs) Also set for it:<code>ARMAGEDDON_URL</code><code>ARMAGEDDON_BRIDGE_ID</code><code>ARMAGEDDON_TOKEN</code></div>
+      </div>
+
+      <div class="fl">Working folder<span class="sub">Optional</span></div>
+      <div><div class="row gap-6"><div class="input mono grow">~/src/bridges/pagerduty</div><button class="btn">@i(folder-open) Browse…</button></div></div>
+    </div>
+  </div>
+  <div class="dialog-foot">
+    <span class="t-sm muted row gap-6">@i(info xs) Nothing starts until the last step.</span>
+    <span class="grow"></span>
+    <button class="btn">Cancel</button>
+    <button class="btn primary">Continue @i(arrow-right) <kbd>⏎</kbd></button>
+  </div>
+</div>

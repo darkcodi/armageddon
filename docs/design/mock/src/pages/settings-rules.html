@@ -1,0 +1,98 @@
+<!--
+title: Settings · Rules and memory
+group: 08 P1 · Settings
+size: 1440x900
+css: global
+attrs: data-nav="settings"
+-->
+<!-- @main -->
+<div class="gl-set">
+<nav class="gl-setnav">
+  <h2>Settings</h2>
+  <a>@i(sliders-horizontal) Autonomy</a>
+  <a class="on">@i(brain) Rules and memory</a>
+  <a>@i(bell) Attention</a>
+  <div class="grp">More</div>
+  <a>@i(bot) Agents</a>
+  <a>@i(palette) Appearance</a>
+  <a>@i(keyboard) Keyboard</a>
+  <a>@i(settings-2) General</a>
+</nav>
+<div class="gl-setbody">
+  <div class="gl-setcol" style="max-width:1080px">
+    <div class="gl-sethead">
+      <div><h1>Rules and memory</h1><p>What Armageddon has learned from your decisions, in plain words. Every rule can be read, edited, paused or undone; nothing is learned silently.</p></div>
+      <span class="grow"></span>
+      <div class="input gl-search">@i(search)<span class="ph">Filter rules and memory</span></div>
+    </div>
+    <div class="gl-rulesgrid">
+      <div class="col" style="gap:20px">
+        <div class="gl-group">
+          <div class="gh"><h2>@i(list-checks) Rules</h2><span class="d">5 · 4 on</span><span class="grow"></span><button class="btn sm">@i(plus) Write a rule</button></div>
+          <div class="gl-card">
+            <div class="gl-rule sel">
+              <div>
+                <div class="txt">Don't bring me review findings that are only about naming.</div>
+                <div class="meta"><span class="gl-origin">@i(sparkles) Learned from 5 dismissals</span><span>·</span><span class="gl-applied">Applied 9×</span><span>·</span><a class="link">See what it hid</a></div>
+              </div>
+              <div class="r"><span class="switch on"></span><button class="btn ghost icon sm">@i(pencil)</button><button class="btn ghost icon sm">@i(ellipsis)</button></div>
+              <div class="gl-hist">
+                <div class="hrow"><span class="v">v2</span><span>Don't bring me review findings that are only about naming<ins>, unless the name is public API</ins>.</span><span class="w">You edited · 14 Dec</span></div>
+                <div class="hrow"><span class="v">v1</span><span>Don't bring me review findings that are only about naming.</span><span class="w">Adopted by you · 11 Dec · <a class="link">Restore</a></span></div>
+              </div>
+            </div>
+            <div class="gl-rule">
+              <div>
+                <div class="txt">Never suggest replies in #random.</div>
+                <div class="meta"><span class="gl-origin">@i(pencil-line) Written by you</span><span>·</span><span>Any agent</span><span>·</span><span class="gl-applied">Applied 31×</span></div>
+              </div>
+              <div class="r"><span class="switch on"></span><button class="btn ghost icon sm">@i(pencil)</button><button class="btn ghost icon sm">@i(ellipsis)</button></div>
+            </div>
+            <div class="gl-rule">
+              <div>
+                <div class="txt">Treat DMs from Dana Kim as urgent: put them at the top, even in focus.</div>
+                <div class="meta"><span class="gl-origin">@i(sparkles) Learned from 7 quick replies</span><span>·</span><span>Inbox order</span><span>·</span><span class="gl-applied">Applied 12×</span></div>
+              </div>
+              <div class="r"><span class="switch on"></span><button class="btn ghost icon sm">@i(pencil)</button><button class="btn ghost icon sm">@i(ellipsis)</button></div>
+            </div>
+            <div class="gl-rule">
+              <div>
+                <div class="txt">Group dependency-update MRs in pay/api into one card.</div>
+                <div class="meta"><span class="gl-origin">@i(sparkles) Learned from 4 batch approvals</span><span>·</span><span>Inbox grouping</span><span>·</span><span class="gl-applied">Applied 3×</span></div>
+              </div>
+              <div class="r"><span class="switch on"></span><button class="btn ghost icon sm">@i(pencil)</button><button class="btn ghost icon sm">@i(ellipsis)</button></div>
+            </div>
+            <div class="gl-rule off">
+              <div>
+                <div class="txt">Skip pipeline failures on draft MRs.</div>
+                <div class="meta"><span class="gl-origin">@i(pencil-line) Written by you</span><span>·</span><span>Paused by you, 9 Dec</span><span>·</span><span>Hid a real failure on !112</span></div>
+              </div>
+              <div class="r"><span class="switch"></span><button class="btn ghost icon sm">@i(pencil)</button><button class="btn ghost icon sm">@i(ellipsis)</button></div>
+            </div>
+          </div>
+        </div>
+        <div class="gl-group">
+          <div class="gh"><h2>@i(notebook-pen) Memory</h2><span class="d">What agents may assume about you and your team</span><span class="grow"></span><button class="btn sm">@i(plus) Add</button></div>
+          <div class="gl-card">
+            <div class="gl-mem">@i(message-square-text)<div><div class="txt">Prefers short Slack replies: two or three sentences, no greeting, no sign-off.</div><div class="meta">From 23 edits you made to drafts · used in 41 drafts</div></div><div class="r"><button class="btn ghost icon sm">@i(pencil)</button><button class="btn ghost icon sm">@i(trash-2)</button></div></div>
+            <div class="gl-mem">@i(user-round)<div><div class="txt">Dana Kim is the product manager for PAY. Priya Nair is on call for checkout this week.</div><div class="meta">From Jira and the on-call schedule · Priya's entry ends Sun 20 Dec</div></div><div class="r"><button class="btn ghost icon sm">@i(pencil)</button><button class="btn ghost icon sm">@i(trash-2)</button></div></div>
+            <div class="gl-mem">@i(git-pull-request)<div><div class="txt">Usual reviewers for pay/api are Marco Rossi and Sam Lee.</div><div class="meta">From the last 30 MRs · written by you</div></div><div class="r"><button class="btn ghost icon sm">@i(pencil)</button><button class="btn ghost icon sm">@i(trash-2)</button></div></div>
+            <div class="gl-mem">@i(code)<div><div class="txt">Money is in minor units (integer cents) in new code; <code>Decimal</code> only at the edges.</div><div class="meta">From the Billing workstream · written by you</div></div><div class="r"><button class="btn ghost icon sm">@i(pencil)</button><button class="btn ghost icon sm">@i(trash-2)</button></div></div>
+          </div>
+        </div>
+      </div>
+      <aside class="gl-side">
+        <div class="sh">@i(history) Naming-only findings · history</div>
+        <div class="sb">
+          <div class="gl-ev">@i(sparkles t-muted)<span class="tx">Suggested after you dismissed 5 naming findings in 2 days <span class="q">(!104, !109, !112, !118 twice)</span></span><span class="tm">11 Dec</span></div>
+          <div class="gl-ev">@i(check t-good)<span class="tx">You adopted it as written</span><span class="tm">11 Dec</span></div>
+          <div class="gl-ev">@i(pencil t-muted)<span class="tx">You added "unless the name is public API"</span><span class="tm">14 Dec</span></div>
+          <div class="gl-ev">@i(eye-off t-muted)<span class="tx">Hid "Rename <code>amt</code> to <code>amount</code>" on <span class="nowrap">pay/api!118</span></span><span class="tm">10:41</span></div>
+          <div style="border-top:1px solid var(--border-subtle);padding-top:10px">Rules only <b>hide or order</b> cards. They never send anything and can't raise autonomy; that lives in <a class="link">Autonomy</a>.</div>
+          <div class="row gap-8"><button class="btn sm">@i(undo-2) Undo last edit</button><button class="btn sm ghost">Pause rule</button><span class="grow"></span><button class="btn sm ghost gl-dangertext">Delete</button></div>
+        </div>
+      </aside>
+    </div>
+  </div>
+</div>
+</div>

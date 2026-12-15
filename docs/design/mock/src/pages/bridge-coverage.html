@@ -1,0 +1,209 @@
+<!--
+title: Bridge · Splunk coverage (stale, with a gap)
+group: 03 P0 · Bridges
+size: 1440x900
+css: bridges
+attrs: data-nav="bridges"
+-->
+<!-- @main -->
+<div class="page-head" style="height:44px">
+  <div class="crumbs">@i(cable)<span>Bridges</span><span class="sep">/</span><b>Splunk</b></div>
+  <span class="grow"></span>
+  <button class="btn ghost icon sm" title="Previous bridge  K">@i(chevron-up)</button>
+  <button class="btn ghost icon sm" title="Next bridge  J">@i(chevron-down)</button>
+</div>
+<header class="br-hero">
+  @src(splunk xxl)
+  <div class="col">
+    <div class="row gap-12"><h1>Splunk</h1><span class="badge lg st-degr">@i(clock-alert) Stale</span></div>
+    <div class="stl"><span>No complete scan for 25 min</span><span class="why">· its last 5 reports were partial or failed: search head timeout</span></div>
+  </div>
+  <div class="acts">
+    <button class="btn sm">@i(activity) Test</button>
+    <button class="btn sm">@i(refresh-cw) Scan now</button>
+    <span class="en"><span class="switch on"></span>Enabled</span>
+    <button class="btn ghost icon sm" title="More: Copy token, Regenerate token, Remove bridge">@i(ellipsis)</button>
+  </div>
+  <div class="meta">
+      <span>@i(globe) URL · <code>http://127.0.0.1:7311</code></span>
+      <span>Version <b>0.2.3</b> · protocol 1.0</span>
+      <span>Acts as @av(zzz xs) <b>@zzz</b></span>
+      <span>Last hello 09:01</span>
+  </div>
+</header>
+<div class="tabs br-tabs">
+  <a class="tab">Overview</a>
+  <a class="tab">Settings</a>
+  <a class="tab on">Coverage <span class="badge sm st-degr">@i(clock-alert) 2 stale</span></a>
+  <a class="tab">Capabilities</a>
+  <a class="tab">Requests</a>
+</div>
+<div class="br-body" style="gap:14px">
+  <div class="banner degr">@i(clock-alert)<span class="grow"><b>Splunk is behind.</b> The newest complete scan ended at 10:59. Anything after that may be missing, so a quiet Inbox doesn't mean checkout is quiet.</span><button class="btn sm">@i(refresh-cw) Scan now</button></div>
+
+  <div class="cov-stats">
+    <div class="cov-stat"><span class="k">@i(radar) Scopes</span><span class="v">3 <small>2 scanned · 1 on events</small></span></div>
+    <div class="cov-stat"><span class="k"><span class="dot good"></span>Fresh</span><span class="v">0</span></div>
+    <div class="cov-stat degr"><span class="k">@i(clock-alert) Stale</span><span class="v">2 <small>since 11:14</small></span></div>
+    <div class="cov-stat"><span class="k">@i(circle-slash) Gaps, 24 h</span><span class="v">1 <small>40 min · 02:10–02:50</small></span></div>
+    <div class="cov-stat"><span class="k">@i(history) Late events</span><span class="v">3 <small>payments-5xx</small></span></div>
+  </div>
+
+  <section class="covp cgrid">
+    <div class="covp-head">
+      <h3>Coverage</h3>
+      <div class="seg"><span class="on">24 h</span><span>7 d</span></div>
+      <div class="legend">
+        <span><i class="sw seg-ok"></i>Complete</span>
+        <span><i class="sw seg-part"></i>Partial</span>
+        <span><i class="sw seg-fail"></i>Failed</span>
+        <span><i class="sw seg-gap"></i>No report</span>
+        <span><i class="sw seg-scan"></i>Scanning</span>
+        <span><i class="tk"></i>Late event</span>
+        <span><i class="ev"></i>Event</span>
+      </div>
+    </div>
+
+    <div class="crow axis">
+      <span class="t-sm muted w-500">Scope</span>
+      <div class="tl2">
+        <div class="axisz">
+          <span class="ttl">Last 24 h</span>
+          <span class="tick" style="left:2.61%">12:00</span>
+          <span class="tick" style="left:15.65%">15:00</span>
+          <span class="tick" style="left:28.70%">18:00</span>
+          <span class="tick" style="left:41.74%">21:00</span>
+          <span class="tick day" style="left:54.78%">Tue 15</span>
+          <span class="tick" style="left:67.83%">03:00</span>
+          <span class="tick" style="left:80.87%">06:00</span>
+          <span class="tick" style="left:93.91%">09:00</span>
+        </div>
+        <span></span>
+        <div class="axisz">
+          <span class="ttl">Last hour</span>
+          <span class="tick" style="left:10%">10:30</span>
+          <span class="tick" style="left:35%">10:45</span>
+          <span class="tick" style="left:60%">11:00</span>
+          <span class="tick now" style="left:100%">now 11:24</span>
+        </div>
+      </div>
+      <span class="t-sm muted w-500" style="padding-bottom:2px">24 h</span>
+    </div>
+
+    <div class="crow">
+      <div class="sc">
+        <span class="nm"><code>checkout-p95</code><span class="badge sm st-degr">@i(clock-alert) Stale</span></span>
+        <span class="kd">Saved search · every 5 min</span>
+        <span class="lc">Last complete <b>10:59</b> · 25 min ago</span>
+      </div>
+      <div class="tl2">
+        <div class="tlz">
+          <span class="gaplbl" style="left:65.65%">@i(circle-slash) 02:10–02:50 · no reports</span>
+          <div class="track">
+            <i class="seg-ok" style="left:0;width:64.20%"></i>
+            <i class="seg-gap" style="left:64.20%;width:2.90%"></i>
+            <i class="seg-ok" style="left:67.10%;width:20.65%"></i>
+            <i class="seg-part" style="left:87.75%;width:1.09%"></i>
+            <i class="seg-ok" style="left:88.84%;width:11.16%"></i>
+          </div>
+        </div>
+        <div class="tl-break"></div>
+        <div class="tlz">
+          <div class="track">
+            <i class="seg-ok" style="left:0;width:58.33%"></i>
+            <i class="seg-part" style="left:58.33%;width:21.67%"></i>
+            <i class="seg-fail" style="left:80%;width:8.33%;box-shadow:inset 0 0 0 2px var(--foreground)"></i>
+            <i class="seg-part" style="left:88.33%;width:8.34%"></i>
+            <i class="seg-scan" style="left:96.67%;width:3.33%"></i>
+          </div>
+          <span class="mk l" style="left:75%"><span>stale from 11:14</span></span>
+          <span class="nowl"></span>
+        </div>
+      </div>
+      <div class="st">
+        <span class="sv"><span>Events</span><b>412</b></span>
+        <span class="sv"><span>Late</span><b>0</b></span>
+      </div>
+    </div>
+
+    <div class="crow">
+      <div class="sc">
+        <span class="nm"><code>payments-5xx</code><span class="badge sm st-degr">@i(clock-alert) Stale</span></span>
+        <span class="kd">Saved search · every 5 min</span>
+        <span class="lc">Last complete <b>10:59</b> · 25 min ago</span>
+      </div>
+      <div class="tl2">
+        <div class="tlz">
+          <div class="track">
+            <i class="seg-ok" style="left:0;width:64.20%"></i>
+            <i class="seg-gap" style="left:64.20%;width:2.90%"></i>
+            <i class="seg-ok" style="left:67.10%;width:32.90%"></i>
+          </div>
+          <span class="late" style="left:73.62%"></span>
+          <span class="late" style="left:96.81%"></span>
+          <span class="late" style="left:99.35%"></span>
+        </div>
+        <div class="tl-break"></div>
+        <div class="tlz">
+          <div class="track">
+            <i class="seg-ok" style="left:0;width:58.33%"></i>
+            <i class="seg-part" style="left:58.33%;width:35%"></i>
+            <i class="seg-scan" style="left:93.33%;width:6.67%"></i>
+          </div>
+          <span class="mk l" style="left:75%"><span>stale from 11:14</span></span>
+          <span class="nowl"></span>
+        </div>
+      </div>
+      <div class="st">
+        <span class="sv"><span>Events</span><b>118</b></span>
+        <span class="sv"><span>Late</span><b class="degr">3</b></span>
+      </div>
+    </div>
+
+    <div class="crow">
+      <div class="sc">
+        <span class="nm">Triggered alerts <span class="badge sm st-wait">@i(zap) On events</span></span>
+        <span class="kd">Alert queue · pushed when alerts fire</span>
+        <span class="lc">Never stale: not scanned on a schedule</span>
+      </div>
+      <div class="tl2">
+        <div class="tlz">
+          <span class="evline"></span>
+          <span class="evt" style="left:12.17%" title="14:12 alert.resolved"></span>
+          <span class="evt fail" style="left:70.07%" title="03:31 alert.fired payments-5xx"></span>
+          <span class="evt" style="left:75.80%" title="04:50 alert.resolved"></span>
+        </div>
+        <div class="tl-break"></div>
+        <div class="tlz">
+          <span class="evline"></span>
+          <span class="evt fail" style="left:63.33%"></span>
+          <span class="gaplbl r" style="left:61%;top:30px">checkout p95 &gt; 600 ms</span>
+          <span class="nowl"></span>
+        </div>
+      </div>
+      <div class="st">
+        <span class="sv"><span>Events</span><b>4</b></span>
+        <span class="sv"><span>Late</span><b>0</b></span>
+      </div>
+    </div>
+
+    <div class="cov-foot" style="background:var(--muted-background);border-radius:0;">
+      @i(mouse-pointer-click)
+      <span><b>checkout-p95, 11:12–11:17 · Failed.</b> 1 report (<code>s-9918</code>): search head timeout, code <code>timeout</code>, after 60 s. Nothing reliable was learned for these 5 minutes.</span>
+    </div>
+    <div class="cov-foot">
+      @i(info)
+      <span><b>Fresh</b> means a complete scan within 3 × the scope's interval; <b>stale</b> means none for longer (here 15 min); <b>broken</b> means its last 3 scans failed. Coverage is the union of complete windows: anything outside it may be missing. Late events arrived for a window already reported complete, so that bridge's "complete" may be optimistic.</span>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="panel-head"><h3>Recent scan reports</h3><span class="t-sm subtle">From <code>POST /v1/scans</code></span></div>
+    <table class="table">
+      <tr><th>Report</th><th>Scope</th><th>Window</th><th>Status</th><th class="r">Events</th><th class="r">Took</th><th>Note</th></tr>
+      <tr><td><code>s-9921</code></td><td><code>checkout-p95</code></td><td class="tnum">11:14–11:19</td><td><span class="badge sm st-degr">@i(circle-dashed) Partial</span></td><td class="r">12</td><td class="r">41 s</td><td class="muted">search head timeout</td></tr>
+      <tr><td><code>s-9920</code></td><td><code>payments-5xx</code></td><td class="tnum">11:14–11:19</td><td><span class="badge sm st-degr">@i(circle-dashed) Partial</span></td><td class="r">3</td><td class="r">38 s</td><td class="muted">search head timeout</td></tr>
+      <tr><td><code>s-9918</code></td><td><code>checkout-p95</code></td><td class="tnum">11:09–11:14</td><td><span class="badge sm st-fail">@i(circle-x) Failed</span></td><td class="r">—</td><td class="r">60 s</td><td class="muted">timeout</td></tr>
+    </table>
+  </section>
+</div>

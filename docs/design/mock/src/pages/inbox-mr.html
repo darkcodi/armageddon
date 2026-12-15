@@ -1,0 +1,112 @@
+<!--
+title: Inbox · MR inline comment (pending)
+group: 01 P0 · Inbox
+size: 1440x900
+attrs: data-nav="inbox" data-sel="mr"
+-->
+<!-- @main -->
+<div class="inbox">
+{{inboxlist}}
+<section class="idetail">
+  <div class="dbar">
+    <div class="crumbs">@i(needs t-needs)<span>Review: pay/api!118 retry budget</span><span class="sep">/</span><b>Comment at src/client.rs:118</b></div>
+    <span class="pos">6 of 8</span>
+    <button class="btn ghost icon sm" title="Previous  K">@i(chevron-up)</button>
+    <button class="btn ghost icon sm" title="Next  J">@i(chevron-down)</button>
+    <button class="btn ghost icon sm" title="More">@i(ellipsis)</button>
+  </div>
+  <div class="dbody">
+    <div class="dcol">
+      <header class="card-head">
+        <div class="kicker">
+          <span class="badge st-needs">@i(needs) Needs your approval</span>
+          <span>Inline comment on MR</span>
+          <span class="ver">Version 1</span>
+          <span>Reviewer · 38 min ago</span>
+        </div>
+        <h1 class="card-title">Comment on pay/api!118 at src/client.rs:118</h1>
+        <p class="why">@i(clock)<b>Why now</b><span>Sam asked for this review 26 h ago, and the MR already has one approval.</span></p>
+      </header>
+
+      <section class="sec">
+        <div class="sec-head"><h3>Exact action</h3><span class="grow"></span><button class="btn ghost sm">@i(pencil) Edit <kbd>E</kbd></button></div>
+        <div class="xa">
+          <div class="xa-env">
+            <span class="dest">@src(gitlab)GitLab<span class="sep">›</span>pay/api!118<span class="sep">›</span><span class="thin mono t-sm">src/client.rs:118 (new)</span></span>
+            <span class="as">Posts as @av(zzz xs)<b>@zzz</b></span>
+          </div>
+          <div class="xa-body">
+            <div class="pv-head"><span class="t">Add retry budget to PaymentClient</span><span class="mono">sam/retry-budget → main</span><span class="sep-dot"></span><span class="row gap-4">@i(git-commit-horizontal sm) <span class="mono">3f9c2ab</span> latest</span></div>
+            <div class="pv-gap"></div>
+            <div class="code">
+              <div class="code-head">@i(file-code sm)<span class="path">src/client.rs</span><span class="grow"></span><span>+38 −4</span></div>
+              <div class="code-lines">
+                <div class="ln fold"><span class="no"></span><span class="mk"></span><span>@@ −108,6 +108,20 @@ impl PaymentClient</span></div>
+                <div class="ln"><span class="no">110</span><span class="mk"> </span><span>    <span class="k">pub async fn</span> <span class="f">charge</span><span class="p">(&amp;</span><span class="k">self</span><span class="p">,</span> req<span class="p">: &amp;</span><span class="ty">ChargeRequest</span><span class="p">) -&gt;</span> <span class="ty">Result</span><span class="p">&lt;</span><span class="ty">Receipt</span><span class="p">,</span> <span class="ty">PayError</span><span class="p">&gt; {</span></span></div>
+                <div class="ln add"><span class="no">111</span><span class="mk">+</span><span>        <span class="k">let mut</span> attempts <span class="p">=</span> <span class="nu">0</span><span class="p">;</span></span></div>
+                <div class="ln add"><span class="no">112</span><span class="mk">+</span><span>        <span class="k">loop</span> <span class="p">{</span></span></div>
+                <div class="ln add"><span class="no">113</span><span class="mk">+</span><span>            <span class="k">match</span> <span class="k">self</span><span class="p">.</span><span class="f">send</span><span class="p">(</span>req<span class="p">).</span><span class="k">await</span> <span class="p">{</span></span></div>
+                <div class="ln add"><span class="no">114</span><span class="mk">+</span><span>                <span class="ty">Ok</span><span class="p">(</span>receipt<span class="p">) =&gt;</span> <span class="k">return</span> <span class="ty">Ok</span><span class="p">(</span>receipt<span class="p">),</span></span></div>
+                <div class="ln add"><span class="no">115</span><span class="mk">+</span><span>                <span class="ty">Err</span><span class="p">(</span>e<span class="p">)</span> <span class="k">if</span> e<span class="p">.</span><span class="f">is_retryable</span><span class="p">() =&gt; {</span></span></div>
+                <div class="ln add"><span class="no">116</span><span class="mk">+</span><span>                    attempts <span class="p">+=</span> <span class="nu">1</span><span class="p">;</span></span></div>
+                <div class="ln add"><span class="no">117</span><span class="mk">+</span><span>                    <span class="c">// keep going while the shared budget allows it</span></span></div>
+                <div class="ln add hl"><span class="no">118</span><span class="mk">+</span><span>                    <span class="k">if</span> <span class="p">!</span><span class="k">self</span><span class="p">.</span>budget<span class="p">.</span><span class="f">try_acquire</span><span class="p">() {</span></span></div>
+                <div class="ln add"><span class="no">119</span><span class="mk">+</span><span>                        <span class="k">return</span> <span class="ty">Err</span><span class="p">(</span><span class="ty">PayError</span><span class="p">::</span><span class="ty">RetryBudgetExhausted</span> <span class="p">{</span> attempts <span class="p">});</span></span></div>
+                <div class="ln add"><span class="no">120</span><span class="mk">+</span><span>                    <span class="p">}</span></span></div>
+              </div>
+            </div>
+            <div class="pv-gap"></div>
+            <div class="note mine">@av(zzz)<div><div class="who"><b>Zed Ward</b><span class="h">@zzz</span><span class="draft">· @i(pencil-line xs) Your comment on line 118</span></div><div class="txt">The retry loop in <code>PaymentClient::charge</code> has no upper bound when the budget is refilled concurrently. Could we cap attempts at <code>max_retries</code> regardless of the budget?</div></div></div>
+          </div>
+          <div class="xa-foot">@i(file-text xs)<span>Markdown, shown as GitLab renders it · anchored to commit 3f9c2ab</span><span class="grow"></span><a>Show raw</a></div>
+        </div>
+      </section>
+
+      <section class="sec">
+        <div class="sec-head"><h3>Summary</h3></div>
+        <p>One correctness comment. The loop only stops when the budget runs out, so a concurrent refill can keep it retrying forever. Two naming nitpicks were held back.</p>
+      </section>
+
+      <section class="sec">
+        <div class="sec-head"><h3>Uncertainty</h3></div>
+        <div class="unc">
+          <div class="unc-item"><span class="m ok">@i(circle-check) Verified</span><span>The only exit on a retryable error is <code>try_acquire()</code> failing (read at 3f9c2ab).</span></div>
+          <div class="unc-item"><span class="m unv">@i(circle-help) Unverified</span><span>The concurrent refill wasn't reproduced; no test was run for it.</span></div>
+          <div class="unc-item"><span class="m asm">@i(info) Assumption</span><span><code>refill()</code> can run while <code>charge()</code> loops: it is spawned on a timer in src/budget.rs.</span></div>
+          <div class="unc-item"><span class="m nc">@i(circle-slash) Not checked</span><span>Retry counts in production (Splunk).</span></div>
+        </div>
+      </section>
+
+      <section class="sec">
+        <div class="sec-head"><h3>Evidence <span class="n">3</span></h3></div>
+        <div class="ev">
+          <div class="ev-item"><span class="ic">@i(file-code t-muted)</span><div class="et">The budget is refilled from a timer task<div class="code"><div class="code-head"><span class="path">src/budget.rs:41</span></div><div class="code-lines"><div class="ln"><span class="no">40</span><span class="mk"> </span><span>    <span class="c">// called every 250 ms by the refill task</span></span></div><div class="ln hl"><span class="no">41</span><span class="mk"> </span><span>    <span class="k">pub fn</span> <span class="f">refill</span><span class="p">(&amp;</span><span class="k">self</span><span class="p">) {</span> <span class="k">self</span><span class="p">.</span>tokens<span class="p">.</span><span class="f">store</span><span class="p">(</span><span class="k">self</span><span class="p">.</span>capacity<span class="p">,</span> <span class="ty">Ordering</span><span class="p">::</span><span class="ty">Release</span><span class="p">) }</span></span></div></div></div></div><a class="open">Open @i(arrow-up-right)</a></div>
+          <div class="ev-item"><span class="ic">@i(flask-conical t-muted)</span><div class="et">tests/retry.rs covers one thread only<div class="es"><span class="badge sm st-good">@i(circle-check) 4 passed</span><span>No test refills the budget while a charge is in flight</span></div></div><a class="open">Open @i(arrow-up-right)</a></div>
+          <div class="ev-item"><span class="ic">@src(gitlab)</span><div class="et"><span class="muted">Sam Patel requested your review · yesterday 09:20</span><blockquote>Could you look at the retry budget? Want this in before Thursday.</blockquote></div><a class="open">Open @i(arrow-up-right)</a></div>
+        </div>
+      </section>
+
+      <div class="coll">@i(chevron-right chev)<span class="h">Risk and alternatives</span><span class="s">Low risk · post as a suggestion instead · 2 nitpicks held back</span><span class="grow"></span><kbd>Space</kbd></div>
+
+      <section class="sec">
+        <div class="sec-head"><h3>Where it came from</h3></div>
+        <div class="prov"><span class="agent sm">@i(glasses)</span><span><b class="fg">Reviewer</b> · Opus 5.5 · 4 min run, 10:42</span><span class="sep-dot"></span><span>read the diff in an isolated worktree</span><span class="sep-dot"></span><span>from Sam's review request</span><span class="grow"></span><a class="link">View agent session →</a></div>
+      </section>
+    </div>
+    <div class="scrollbar" style="top:8px;height:260px"></div>
+  </div>
+  <div class="abar">
+    <div class="abar-row">
+      <button class="btn primary">@i(check) Approve <kbd>A</kbd></button>
+      <button class="btn">Edit</button>
+      <button class="btn">Reject</button>
+      <button class="btn">Defer @i(chevron-down caret)</button>
+      <button class="btn">Dismiss @i(chevron-down caret)</button>
+      <span class="grow"></span>
+      <button class="btn ghost">@i(sparkles) Walk me through</button>
+      <button class="btn ghost">@i(search) Investigate…</button>
+      <button class="btn ghost icon" title="Feedback">@i(ellipsis)</button>
+    </div>
+  </div>
+</section>
+</div>

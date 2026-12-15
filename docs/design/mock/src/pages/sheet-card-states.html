@@ -1,0 +1,154 @@
+<!--
+title: Card states
+group: 11 Sheets
+size: 1440x1560
+shell: bare
+-->
+<!-- @main -->
+<div class="sheetpage">
+  <header>
+    <div>
+      <h1>Decision card states</h1>
+      <p>Every state a decision passes through, shown compactly. In the Inbox the same banner sits between the header and the exact action, and the action bar changes as shown here. State always comes as icon + words; colour only repeats it.</p>
+    </div>
+  </header>
+  <div class="grid3">
+
+    <div class="spec"><div class="spec-label">1 · Pending<span class="grow"></span><span class="k">ask</span></div>
+      <div class="cc"><div class="cc-body">
+        <div class="kicker"><span class="badge st-needs">@i(needs) Needs your approval</span><span>Reply in thread</span><span>v2</span></div>
+        <div class="cc-title">Reply to Dana in #team-payments</div>
+        <div class="cc-pay"><div class="env">@src(slack xs)<b>#team-payments</b> › thread<span class="as">Posts as @av(zzz xs) <b>@zzz</b></span></div><div class="q">Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it reviewed by Wednesday end of day.</div></div>
+      </div><div class="cc-act"><button class="btn sm primary">@i(check) Approve <kbd>A</kbd></button><button class="btn sm">Edit</button><button class="btn sm">Reject</button><button class="btn sm">Defer @i(chevron-down caret)</button><button class="btn sm">Dismiss @i(chevron-down caret)</button></div></div>
+      <p class="spec-note">The normal card. Amber appears only in its badge and in the list's selection mark.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">2 · Editing<span class="grow"></span><span class="k">edit → new revision</span></div>
+      <div class="cc"><div class="cc-body">
+        <div class="kicker"><span class="badge st-work">@i(pencil) Editing · becomes v3</span><span>Reply in thread</span></div>
+        <div class="cc-title">Reply to Dana in #team-payments</div>
+        <div class="cc-pay" style="border-color:var(--ring)"><div class="env">@src(slack xs)<b>#team-payments</b> › thread<span class="as">Posts as @av(zzz xs) <b>@zzz</b></span></div><div class="q">Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it <span class="etext chg" style="padding:0 2px">merged</span><span class="tcaret" style="height:14px"></span> by Wednesday end of day.</div></div>
+        <div class="sbanner work">@i(info sm)<span class="grow">Saving creates <b>version 3</b>, which needs your approval.</span></div>
+      </div><div class="cc-act"><button class="btn sm primary">Save as v3 <kbd>⌘⏎</kbd></button><button class="btn sm">Cancel <kbd class="bare">Esc</kbd></button><span class="grow"></span><button class="btn sm ghost" disabled>@i(check) Approve</button></div></div>
+      <p class="spec-note">Approve is off until the new version is saved: approval is always bound to one exact revision.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">3 · Countdown<span class="grow"></span><span class="k">autonomy: countdown 20 s</span></div>
+      <div class="cc"><div class="cc-body">
+        <div class="kicker"><span class="badge st-work">@i(timer) Auto-send armed</span><span>Reaction</span></div>
+        <div class="cc-title">React <i class="emoji">👀</i> to Priya's deploy message</div>
+        <div class="cc-pay"><div class="env">@src(slack xs)<b>#infra-deploys</b><span class="as">Reacts as @av(zzz xs) <b>@zzz</b></span></div><div class="q">@av(priya xs) <b>Priya</b> Rolling the new staging certs now, ~10 min.</div></div>
+        <div class="row"><span class="countdown"><span class="ring" style="--p:62%"></span><span>Sending in <span class="tm">0:12</span></span><button class="btn sm">Cancel <kbd class="bare">C</kbd></button></span><span class="spec-note">Paused while you hover or read it.</span></div>
+      </div><div class="cc-act"><button class="btn sm">Send now</button><button class="btn sm ghost">Always ask for reactions</button></div></div>
+      <p class="spec-note">Blue, not amber: it will proceed on its own. Cancel turns it back into a pending card.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">4 · Approved, grace period<span class="grow"></span><span class="k">proposal</span></div>
+      <div class="cc"><div class="cc-body">
+        <div class="kicker"><span class="badge st-work">@i(check) Approved by you · 11:24</span><span>v2</span></div>
+        <div class="cc-title">Reply to Dana in #team-payments</div>
+        <div class="sbanner work">@i(timer sm)<span class="grow"><span class="t">Sending in 0:04</span> <span class="d">· a 5-second grace on every approval, so a slip of the A key is undoable.</span></span></div>
+      </div><div class="cc-act"><button class="btn sm">@i(undo-2) Undo <kbd>⌘Z</kbd></button><span class="grow"></span><span class="spec-note">Next card already selected</span></div></div>
+      <p class="spec-note">Single-key approval is fast; this keeps it safe. The executor fires only after the grace ends.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">5 · Sending<span class="grow"></span><span class="k">sent → accepted</span></div>
+      <div class="cc"><div class="cc-body">
+        <div class="kicker"><span class="badge st-work">@i(loader-circle) Sending</span><span>v2</span></div>
+        <div class="cc-title">Reply to Dana in #team-payments</div>
+        <div class="sbanner work">@i(send sm)<span class="grow"><span class="t">Sending to Slack…</span> <span class="d">Accepted by the bridge 2 s ago; waiting for its receipt.</span><div class="progress" style="margin-top:8px"><span style="width:70%"></span></div></span></div>
+      </div><div class="cc-act"><button class="btn sm" disabled>Approve</button><span class="spec-note">Nothing to decide right now</span></div></div>
+      <p class="spec-note">The card leaves the Needs-you count as soon as it is approved.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">6 · Sent<span class="grow"></span><span class="k">succeeded</span></div>
+      <div class="cc"><div class="cc-body">
+        <div class="kicker"><span class="badge st-good">@i(circle-check) Sent · 11:25</span><span>v2</span></div>
+        <div class="cc-title">Reply to Dana in #team-payments</div>
+        <div class="sbanner good">@i(circle-check sm)<span class="grow"><span class="t">Posted in #team-payments as @zzz.</span> <span class="d">Moving to Decided. We'll tell you when Dana replies.</span></span></div>
+      </div><div class="cc-act"><button class="btn sm">@i(arrow-up-right) View in Slack</button><span class="grow"></span><span class="spec-note">Commitment recorded: review by Wed</span></div></div>
+      <p class="spec-note">Also confirmed by a toast; the card slides to Decided after 3 s or on J.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">7 · Failed<span class="grow"></span><span class="k">failed</span></div>
+      <div class="cc"><div class="cc-body">
+        <div class="kicker"><span class="badge st-fail">@i(circle-x) Not posted</span><span>Message</span><span>v1</span></div>
+        <div class="cc-title">Post in #checkout-oncall</div>
+        <div class="sbanner fail">@i(circle-x sm)<span class="grow"><span class="t">Slack refused it: not_in_channel.</span> <span class="d">@zzz isn't a member of #checkout-oncall. Nothing was posted.</span></span></div>
+      </div><div class="cc-act"><button class="btn sm">Try again…</button><button class="btn sm">Edit</button><button class="btn sm ghost">Dismiss</button><span class="grow"></span><span class="spec-note">Retry needs a new approval</span></div></div>
+      <p class="spec-note">Says what went wrong in the source's words, and whether anything went out.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">8 · Not sent: conditions changed<span class="grow"></span><span class="k">precondition</span></div>
+      <div class="cc dim"><div class="cc-body">
+        <div class="kicker"><span class="badge st-quiet">@i(circle-slash) Not sent</span><span>Reply in thread</span></div>
+        <div class="cc-title">Reply to Dana in #team-payments</div>
+        <div class="sbanner quiet" style="opacity:1">@i(info sm)<span class="grow"><span class="t">Not sent: you already replied in this thread at 10:04.</span> <span class="d">Checked just before sending.</span></span></div>
+      </div><div class="cc-act"><button class="btn sm">View thread</button><button class="btn sm">Draft a follow-up</button><button class="btn sm ghost">Dismiss</button></div></div>
+      <p class="spec-note">Preconditions (not replied since, MR head, ticket status) are checked at send time.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">9 · Unknown outcome<span class="grow"></span><span class="k">unknown → needs you</span></div>
+      <div class="cc"><div class="cc-body">
+        <div class="kicker"><span class="badge st-needs">@i(circle-help) Outcome unknown</span><span>Message</span></div>
+        <div class="cc-title">Post in #checkout-oncall</div>
+        <div class="sbanner needs">@i(circle-help sm)<span class="grow"><span class="t">Couldn't confirm whether it was posted.</span> <span class="d">The bridge accepted it at 11:26, then stopped answering. It will not be retried blindly.</span></span></div>
+      </div><div class="cc-act"><button class="btn sm">@i(arrow-up-right) Check in Slack</button><button class="btn sm">Mark as sent</button><button class="btn sm">Mark as not sent</button></div></div>
+      <p class="spec-note">Amber, because only you can resolve it. Counts in the needs-you total.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">10 · Stale<span class="grow"></span><span class="k">source moved on</span></div>
+      <div class="cc"><div class="cc-body">
+        <div class="kicker"><span class="badge st-degr">@i(circle-dashed) Stale</span><span>Inline comment</span></div>
+        <div class="cc-title">Comment on pay/api!118 at src/client.rs:118</div>
+        <div class="sbanner degr">@i(git-commit-horizontal sm)<span class="grow"><span class="t">The MR has new commits since this was prepared.</span> <span class="d">3f9c2ab → 9d41e07; line 118 changed.</span></span></div>
+      </div><div class="cc-act"><button class="btn sm">@i(refresh-cw) Re-check</button><button class="btn sm ghost">Dismiss</button><span class="grow"></span><button class="btn sm" disabled title="Re-check first">Approve</button></div></div>
+      <p class="spec-note">Violet + dashed, never amber. Re-check asks the agent to redo it against the new head.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">11 · Expired<span class="grow"></span><span class="k">deadline passed</span></div>
+      <div class="cc dim"><div class="cc-body">
+        <div class="kicker"><span class="badge st-quiet">@i(timer-off) Expired</span><span>Move ticket</span></div>
+        <div class="cc-title">Move PAY-42 to In Review</div>
+        <div class="sbanner quiet">@i(timer-off sm)<span class="grow"><span class="t">The approval window passed before it could be sent.</span> <span class="d">Approved 11:02; Jira was unreachable until 11:20.</span></span></div>
+      </div><div class="cc-act"><button class="btn sm">Approve again…</button><button class="btn sm ghost">Dismiss</button></div></div>
+      <p class="spec-note">Old approvals never fire late. A fresh approval is needed.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">12 · Deferred<span class="grow"></span><span class="k">Deferred filter</span></div>
+      <div class="cc"><div class="cc-body">
+        <div class="kicker"><span class="badge st-wait">@i(clock) Deferred until tomorrow 09:00</span></div>
+        <div class="cc-title">Start a workstream for PAY-57?</div>
+        <div class="spec-note">Comes back to Needs you at 09:00, or earlier if Dana comments on PAY-57.</div>
+      </div><div class="cc-act"><button class="btn sm">@i(undo-2) Restore now</button><button class="btn sm">Change… @i(chevron-down caret)</button></div></div>
+      <p class="spec-note">Defer options: 1 h · tomorrow 9:00 · Monday · until something happens…</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">13 · Dismissed<span class="grow"></span><span class="k">Decided filter</span></div>
+      <div class="cc dim"><div class="cc-body">
+        <div class="kicker"><span class="badge st-quiet">@i(x) Dismissed by you · 10:51</span></div>
+        <div class="cc-title">Rename amt to amount in src/refund.rs</div>
+        <div class="spec-note" style="opacity:1">You also said: don't bring me things like this.</div>
+      </div><div class="cc-act"><button class="btn sm">@i(undo-2) Restore</button><button class="btn sm">Undo the rule</button></div></div>
+      <p class="spec-note">Dismiss is local; Reject tells the agent no. Both can teach a rule.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">14 · Hidden by a rule<span class="grow"></span><span class="k">Hidden filter</span></div>
+      <div class="cc dim"><div class="cc-body">
+        <div class="kicker"><span class="badge st-quiet">@i(eye-off) Hidden by a rule</span></div>
+        <div class="cc-title">Comment on pay/api!118: rename budget to retry_budget</div>
+        <div class="sbanner quiet" style="opacity:1">@i(list-checks sm)<span class="grow"><span class="t">Rule: Don't bring me naming-only review comments.</span> <span class="d">You said it 3 days ago · applied 7 times.</span></span></div>
+      </div><div class="cc-act"><button class="btn sm">@i(eye) Show anyway</button><button class="btn sm">Edit rule</button></div></div>
+      <p class="spec-note">Nothing disappears silently: hidden cards are one filter away.</p>
+    </div>
+
+    <div class="spec"><div class="spec-label">State badges, side by side</div>
+      <div class="cc"><div class="cc-body" style="gap:8px">
+        <div class="row wrap gap-6"><span class="badge st-needs">@i(needs) Needs your approval</span><span class="badge st-needs">@i(circle-help) Outcome unknown</span></div>
+        <div class="row wrap gap-6"><span class="badge st-work">@i(timer) Auto-send armed</span><span class="badge st-work">@i(loader-circle) Sending</span><span class="badge st-work">@i(pencil) Editing</span></div>
+        <div class="row wrap gap-6"><span class="badge st-good">@i(circle-check) Sent</span><span class="badge st-fail">@i(circle-x) Not posted</span><span class="badge st-degr">@i(circle-dashed) Stale</span></div>
+        <div class="row wrap gap-6"><span class="badge st-wait">@i(clock) Deferred</span><span class="badge st-quiet">@i(circle-slash) Not sent</span><span class="badge st-quiet">@i(timer-off) Expired</span><span class="badge st-quiet">@i(eye-off) Hidden</span></div>
+      </div></div>
+    </div>
+  </div>
+</div>

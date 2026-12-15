@@ -1,0 +1,162 @@
+<!--
+title: Action previews, every kind
+group: 11 Sheets
+size: 1440x1740
+shell: bare
+-->
+<!-- @main -->
+<div class="sheetpage">
+  <header>
+    <div>
+      <h1>Exact action previews</h1>
+      <p>The most important block on a card. Each kind is drawn the way the target system will show it, under one envelope that always says where it goes and as whom. What you see is byte-for-byte what is sent: no link previews or auto-formatting that the target wouldn't do.</p>
+    </div>
+  </header>
+  <div class="cols2">
+
+    <div class="spec"><div class="spec-label">Slack · reply in thread<span class="grow"></span><span class="k">message.reply</span></div>
+      <div class="xa">
+        <div class="xa-env"><span class="dest">@src(slack)Slack<span class="sep">›</span>#team-payments<span class="sep">›</span><span class="thin">Reply in Sam's thread</span></span><span class="as">Posts as @av(zzz xs)<b>@zzz</b></span></div>
+        <div class="xa-body"><div class="sl-thread">
+          <div class="sl-msg">@av(sam)<div><div class="who"><b>Sam Patel</b><span class="t">09:12</span></div><div class="txt">Release is Thursday, anything blocking?</div></div></div>
+          <div class="sl-more">@i(chevrons-up-down) 2 more replies · Marco, Priya</div>
+          <div class="sl-msg">@av(dana)<div><div class="who"><b>Dana Kim</b><span class="t">09:21</span></div><div class="txt"><span class="mention">@zzz</span> can you look at PAY-42 before the release?</div></div></div>
+          <div class="sl-msg mine">@av(zzz)<div><div class="who"><b>Zed Ward</b><span class="t">on approval</span><span class="draft">@i(pencil-line xs) Your reply</span></div><div class="txt">Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it reviewed by Wednesday end of day.</div></div></div>
+        </div></div>
+        <div class="xa-foot">@i(text xs)<span>Last 2–3 messages; older ones fold</span><span class="grow"></span><a>Show raw</a></div>
+      </div>
+    </div>
+
+    <div class="spec"><div class="spec-label">Slack · message, raw view on<span class="grow"></span><span class="k">message.send</span></div>
+      <div class="xa">
+        <div class="xa-env"><span class="dest">@src(slack)Slack<span class="sep">›</span>#checkout-oncall<span class="sep">›</span><span class="thin">New message · 14 members</span></span><span class="as">Posts as @av(zzz xs)<b>@zzz</b></span></div>
+        <div class="xa-body">
+          <div class="sl-thread">
+            <div class="sl-msg" style="opacity:.75">@av(priya)<div><div class="who"><b>Priya Nair</b><span class="t">11:03 · last message</span></div><div class="txt">Checkout p95 alert firing, anyone looking?</div></div></div>
+            <div class="sl-msg mine">@av(zzz)<div><div class="who"><b>Zed Ward</b><span class="t">on approval</span><span class="draft">@i(pencil-line xs) Your message</span></div>
+              <div class="seg" style="margin:6px 0 8px"><span>Rendered</span><span class="on">Raw</span></div>
+              <pre class="code" style="padding:8px 10px;white-space:pre-wrap">Checkout p95 rose from 420 ms to 910 ms at 11:02, 4 min after *v2.31.0* reached prod. Top contributor: `/payments/authorize`. Suggest rolling back v2.31.0; I'm checking the DB pool change in !121.</pre>
+            </div></div>
+          </div>
+        </div>
+        <div class="xa-foot">@i(code xs)<span>Slack mrkdwn · 214 characters</span><span class="grow"></span><a>Show rendered</a></div>
+      </div>
+    </div>
+
+    <div class="spec"><div class="spec-label">Slack · reaction<span class="grow"></span><span class="k">message.react</span></div>
+      <div class="xa">
+        <div class="xa-env"><span class="dest">@src(slack)Slack<span class="sep">›</span>#infra-deploys</span><span class="as">Reacts as @av(zzz xs)<b>@zzz</b></span></div>
+        <div class="xa-body">
+          <div class="sl-msg">@av(priya)<div><div class="who"><b>Priya Nair</b><span class="t">11:21</span></div><div class="txt">Rolling the new staging certs now, ~10 min. Shout if anything 503s.</div>
+            <div class="row gap-6" style="margin-top:8px"><span class="reaction old"><i class="emoji">✅</i> 2</span><span class="reaction"><i class="emoji">👀</i> 1 · you</span><span class="t-sm muted">← added on approval</span></div></div></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="spec"><div class="spec-label">Jira · comment<span class="grow"></span><span class="k">ticket.comment</span></div>
+      <div class="xa">
+        <div class="xa-env"><span class="dest">@src(jira)Jira<span class="sep">›</span>PAY-42</span><span class="as">Comments as @av(zzz xs)<b>Zed Ward</b></span></div>
+        <div class="xa-body">
+          <div class="ticket"><span class="key">PAY-42</span><span class="sum">Refund rounding</span><span class="jstatus prog">In Progress</span><div class="meta"><span>Bug · High</span><span>Assignee Zed Ward</span><span>Fix version v2.32.0</span></div></div>
+          <div class="pv-gap"></div>
+          <div class="note mine">@av(zzz)<div><div class="who"><b>Zed Ward</b><span class="t">on approval</span></div><div class="txt">Fix is in pay/api!123: refunds now round half-even, matching the ledger. Waiting on a second approval; it should land before Thursday's release.</div></div></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="spec"><div class="spec-label">Jira · move<span class="grow"></span><span class="k">ticket.transition</span></div>
+      <div class="xa">
+        <div class="xa-env"><span class="dest">@src(jira)Jira<span class="sep">›</span>PAY-42 Refund rounding</span><span class="as">As @av(zzz xs)<b>Zed Ward</b></span></div>
+        <div class="xa-body">
+          <div class="status-move"><span class="jstatus prog">In Progress</span>@i(arrow-right t-muted)<span class="jstatus rev">In Review</span><span class="t-sm muted">· workflow "PAY dev"</span></div>
+          <div class="pv-gap"></div>
+          <div class="note mine">@av(zzz)<div><div class="who"><b>With a comment</b><span class="t">optional</span></div><div class="txt">Fix in pay/api!123.</div></div></div>
+        </div>
+        <div class="xa-foot">@i(shield-check xs)<span>Only if PAY-42 is still In Progress when sent</span></div>
+      </div>
+    </div>
+
+    <div class="spec"><div class="spec-label">Jira · assign<span class="grow"></span><span class="k">ticket.assign</span></div>
+      <div class="xa">
+        <div class="xa-env"><span class="dest">@src(jira)Jira<span class="sep">›</span>OPS-7 Rotate staging certificates</span><span class="as">As @av(zzz xs)<b>Zed Ward</b></span></div>
+        <div class="xa-body">
+          <div class="row gap-12"><span class="t-sm muted" style="width:64px">Assignee</span><span class="person" style="text-decoration:line-through;opacity:.7">@av(zzz xs) Zed Ward</span>@i(arrow-right t-muted)<span class="person">@av(priya xs) Priya Nair</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="spec"><div class="spec-label">GitLab · inline comment<span class="grow"></span><span class="k">change.comment + position</span></div>
+      <div class="xa">
+        <div class="xa-env"><span class="dest">@src(gitlab)GitLab<span class="sep">›</span>pay/api!118<span class="sep">›</span><span class="thin mono t-sm">src/client.rs:118</span></span><span class="as">Posts as @av(zzz xs)<b>@zzz</b></span></div>
+        <div class="xa-body">
+          <div class="pv-head"><span class="t">Add retry budget to PaymentClient</span>@i(git-commit-horizontal sm)<span class="mono">3f9c2ab</span><span>latest</span></div>
+          <div class="pv-gap"></div>
+          <div class="code"><div class="code-lines">
+            <div class="ln add"><span class="no">116</span><span class="mk">+</span><span>                    attempts <span class="p">+=</span> <span class="nu">1</span><span class="p">;</span></span></div>
+            <div class="ln add"><span class="no">117</span><span class="mk">+</span><span>                    <span class="c">// keep going while the shared budget allows it</span></span></div>
+            <div class="ln add hl"><span class="no">118</span><span class="mk">+</span><span>                    <span class="k">if</span> <span class="p">!</span><span class="k">self</span><span class="p">.</span>budget<span class="p">.</span><span class="f">try_acquire</span><span class="p">() {</span></span></div>
+            <div class="ln add"><span class="no">119</span><span class="mk">+</span><span>                        <span class="k">return</span> <span class="ty">Err</span><span class="p">(</span><span class="ty">PayError</span><span class="p">::</span><span class="ty">RetryBudgetExhausted</span> <span class="p">{ .. });</span></span></div>
+          </div></div>
+          <div class="pv-gap"></div>
+          <div class="note mine">@av(zzz)<div><div class="who"><b>Zed Ward</b><span class="h">@zzz</span></div><div class="txt">The retry loop in <code>PaymentClient::charge</code> has no upper bound when the budget is refilled concurrently. Could we cap attempts at <code>max_retries</code> regardless of the budget?</div></div></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="spec"><div class="spec-label">GitLab · reply in a discussion<span class="grow"></span><span class="k">change.comment + in_reply_to</span></div>
+      <div class="xa">
+        <div class="xa-env"><span class="dest">@src(gitlab)GitLab<span class="sep">›</span>pay/api!118<span class="sep">›</span><span class="thin">Discussion on src/budget.rs</span></span><span class="as">Posts as @av(zzz xs)<b>@zzz</b></span></div>
+        <div class="xa-body"><div class="sl-thread">
+          <div class="note">@av(sam)<div><div class="who"><b>Sam Patel</b><span class="h">@sam · yesterday</span></div><div class="txt">I went with one shared budget so a burst can't hammer the PSP.</div></div></div>
+          <div class="note">@av(marco)<div><div class="who"><b>Marco Rossi</b><span class="h">@marco · 10:31</span></div><div class="txt">Makes sense. LGTM once the cap question is settled.</div></div></div>
+          <div class="note mine">@av(zzz)<div><div class="who"><b>Zed Ward</b><span class="h">@zzz</span><span class="draft">· @i(pencil-line xs) Your reply</span></div><div class="txt">Agreed on the shared budget. A per-call cap on top would cover the refill race; happy to pair on it.</div></div></div>
+        </div></div>
+      </div>
+    </div>
+
+    <div class="spec"><div class="spec-label">GitLab · approve<span class="grow"></span><span class="k">change.approve</span></div>
+      <div class="xa">
+        <div class="xa-env"><span class="dest">@src(gitlab)GitLab<span class="sep">›</span>pay/web!88</span><span class="as">Approves as @av(zzz xs)<b>@zzz</b></span></div>
+        <div class="xa-body">
+          <div class="mr-card"><span class="tt">Show refund rounding in receipts</span><span class="badge st-good">@i(circle-check) Pipeline passed</span>
+            <span class="br"><span class="b">marco/receipt-rounding</span>→<span class="b">main</span> @i(git-commit-horizontal xs) 7c1e0d4 · latest · by @av(marco xs) Marco</span><span class="t-sm muted">1 of 2 approvals</span></div>
+          <div class="pv-gap"></div>
+          <div class="approve-as">@i(badge-check lg)<span><b>Approve as @zzz</b> <span class="muted">· approvals become 2 of 2, so Marco can merge</span></span></div>
+        </div>
+        <div class="xa-foot">@i(shield-check xs)<span>Only if the MR head is still 7c1e0d4 when sent</span></div>
+      </div>
+    </div>
+
+    <div class="spec"><div class="spec-label">Unknown kind, from a new bridge<span class="grow"></span><span class="k">x.pagerduty.acknowledge</span></div>
+      <div class="xa">
+        <div class="xa-env"><span class="dest">@src(pagerduty)PagerDuty<span class="sep">›</span><span class="thin mono t-sm">x.pagerduty.acknowledge</span></span><span class="as">Acts as @av(zzz xs)<b>@zzz</b></span></div>
+        <div class="xa-body" style="padding:4px 4px">
+          <table class="kvt">
+            <tr><td>incident</td><td class="v">PD-48213 · Checkout p95 &gt; 600 ms</td></tr>
+            <tr><td>service</td><td class="v">checkout-api (production)</td></tr>
+            <tr><td>note</td><td class="v">Investigating; likely v2.31.0. Rollback being discussed in #checkout-oncall.</td></tr>
+            <tr><td>snooze_minutes</td><td class="v">30</td></tr>
+          </table>
+        </div>
+        <div class="xa-foot">@i(info xs)<span>Armageddon doesn't know this kind: fields are shown exactly as the bridge declared them</span></div>
+      </div>
+    </div>
+
+    <div class="spec"><div class="spec-label">Long payload: folded, approval waits for the end<span class="grow"></span><span class="k">message.send · 38 lines</span></div>
+      <div class="xa">
+        <div class="xa-env"><span class="dest">@src(slack)Slack<span class="sep">›</span>#checkout-oncall</span><span class="as">Posts as @av(zzz xs)<b>@zzz</b></span></div>
+        <div class="xa-body" style="position:relative">
+          <div class="note mine" style="max-height:206px;overflow:hidden">@av(zzz)<div><div class="who"><b>Zed Ward</b><span class="t">on approval</span></div><div class="txt">
+            <b>Incident summary: checkout latency after v2.31.0</b><br>
+            <b>What happened.</b> At 11:02 checkout p95 rose from 420 ms to 910 ms, four minutes after v2.31.0 reached production. Error rates stayed flat.<br>
+            <b>Cause.</b> !121 cut the DB pool from 20 to 8 connections per pod. Under lunch traffic /payments/authorize queued on the pool: db_wait p95 went from 12 ms to 640 ms.<br>
+            <b>What we did.</b> Rolled back to v2.30.4 at 11:41; p95 back to 430 ms by 11:48…</div></div></div>
+          <div style="position:absolute;left:0;right:0;bottom:12px;height:48px;background:linear-gradient(transparent,var(--surface))"></div>
+        </div>
+        <div class="xa-foot"><span class="row gap-6 fg w-500">@i(chevrons-down xs) Read all 38 lines <kbd>Space</kbd></span><span class="grow"></span><span>Seen 9 of 38 lines</span></div>
+      </div>
+      <div class="row gap-8" style="margin-top:4px"><button class="btn sm primary" disabled>@i(check) Approve</button><span class="spec-note">Approve unlocks once every line has been on screen. Code payloads use the diff viewer with folded context instead.</span></div>
+    </div>
+
+  </div>
+</div>

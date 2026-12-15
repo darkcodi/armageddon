@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- Armageddon app icon. 1024 canvas, 824 tile (macOS grid); on Linux the tile may fill the canvas. -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#26282e"/>
+      <stop offset="1" stop-color="#141518"/>
+    </linearGradient>
+    <filter id="drop" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#000" flood-opacity=".28"/>
+    </filter>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="186" fill="url(#tile)" filter="url(#drop)"/>
+  <rect x="101.5" y="101.5" width="821" height="821" rx="184.5" fill="none" stroke="#ffffff" stroke-opacity=".09" stroke-width="3"/>
+  <g transform="translate(512 520) scale(23) translate(-12 -12.25)" fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M4 19.5 12 5l8 14.5" stroke="#eceef2" stroke-width="2.3"/>
+    <path d="M8.2 15.5h7.6" stroke="#eceef2" stroke-width="2.3"/>
+    <circle cx="12" cy="12.3" r="1.35" fill="#f5a524" stroke="none"/>
+  </g>
+</svg>

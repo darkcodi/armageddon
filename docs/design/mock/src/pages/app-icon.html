@@ -1,64 +1,50 @@
 <!--
-title: App icon proposal
+title: App icon
 group: 12 Extras
 size: 1440x900
 shell: bare
 -->
-<!-- @style -->
-.iconpage { padding: 48px 56px; display: grid; grid-template-columns: 560px 1fr; gap: 56px; height: 100%; }
-.iconpage h1 { font-size: 24px; line-height: 32px; font-weight: 600; letter-spacing: -0.015em; }
-.iconpage p { color: var(--muted-foreground); max-width: 520px; }
-.hero { display: flex; align-items: center; justify-content: center; background: var(--muted-background); border: 1px solid var(--border); border-radius: 14px; height: 560px; }
-.hero img { width: 440px; height: 440px; }
-.sizes { display: flex; align-items: flex-end; gap: 28px; padding: 24px; border: 1px solid var(--border); border-radius: 12px; }
-.sizes figure { display: flex; flex-direction: column; align-items: center; gap: 8px; margin: 0; }
-.sizes figcaption { font-size: 11.5px; color: var(--subtle-foreground); font-variant-numeric: tabular-nums; }
-.desk { display: flex; gap: 16px; }
-.dock { flex: 1; border-radius: 12px; padding: 18px; display: flex; align-items: center; gap: 14px; }
-.dock.dk { background: #2b2d33; } .dock.lt { background: #dfe1e6; }
-.dock img { width: 56px; height: 56px; }
-.dock .other { width: 46px; height: 46px; border-radius: 11px; background: #ffffff1a; }
-.dock.lt .other { background: #00000014; }
-.tray { display: flex; gap: 16px; }
-.bar { flex: 1; height: 30px; border-radius: 8px; display: flex; align-items: center; justify-content: flex-end; gap: 14px; padding: 0 12px; font-size: 12px; font-weight: 500; }
-.bar.dk { background: #1d1e22; color: #e6e7eb; } .bar.lt { background: #f1f1f3; color: #17181c; border: 1px solid var(--border); }
-.bar img { width: 16px; height: 16px; }
-.bar.dk img { filter: invert(1); }
-.bar .tn { position: relative; display: inline-flex; align-items: center; gap: 4px; }
-.bar .tn b { font-weight: 600; color: var(--needs-fg); }
-.bar.lt .tn b { color: #985600; }
-.bar.dk .tn b { color: #f5b544; }
-.col-r { display: flex; flex-direction: column; gap: 22px; }
-<!-- @main -->
 <div class="iconpage">
-  <div class="col gap-16">
-    <div class="hero"><img src="../../icon/armageddon-app.svg" alt=""></div>
-    <div class="row gap-8 t-sm muted">@i(file-code) docs/design/icon/armageddon-app.svg · armageddon-small.svg · armageddon-symbolic.svg</div>
-  </div>
-  <div class="col-r">
-    <div>
-      <h1>A watchtower with one light on</h1>
-      <p style="margin-top:8px">The mark is the "A" from the title bar, drawn as a peak with a crossbar. The dot is the one thing worth your attention, in the app's amber. The icon is the only place amber is used for brand, and it still means "needs you". The tile is the app's chrome graphite. There are no gradients beyond a faint top light, so it holds up on both desktops.</p>
-    </div>
+  <div class="hero"><img src="../../icon/armageddon-app.svg" alt=""></div>
+  <div class="side">
+    <h1 class="title">One light on</h1>
+    <p class="t2">A peak with a crossbar, and one amber dot: the thing that needs you</p>
     <div class="sizes">
       <figure><img src="../../icon/armageddon-app.svg" width="128" height="128" alt=""><figcaption>128</figcaption></figure>
       <figure><img src="../../icon/armageddon-app.svg" width="64" height="64" alt=""><figcaption>64</figcaption></figure>
-      <figure><img src="../../icon/armageddon-app.svg" width="48" height="48" alt=""><figcaption>48</figcaption></figure>
-      <figure><img src="../../icon/armageddon-small.svg" width="32" height="32" alt=""><figcaption>32 · small</figcaption></figure>
-      <figure><img src="../../icon/armageddon-small.svg" width="24" height="24" alt=""><figcaption>24 · small</figcaption></figure>
-      <figure><img src="../../icon/armageddon-small.svg" width="16" height="16" alt=""><figcaption>16 · small</figcaption></figure>
+      <figure><img src="../../icon/armageddon-small.svg" width="32" height="32" alt=""><figcaption>32</figcaption></figure>
+      <figure><img src="../../icon/armageddon-small.svg" width="16" height="16" alt=""><figcaption>16</figcaption></figure>
     </div>
-    <div class="desk">
-      <div class="dock dk"><span class="other"></span><img src="../../icon/armageddon-app.svg" alt=""><span class="other"></span><span class="other"></span><span class="t-sm" style="color:#c8cad1">Dock / dash, dark</span></div>
-      <div class="dock lt"><span class="other"></span><img src="../../icon/armageddon-app.svg" alt=""><span class="other"></span><span class="other"></span><span class="t-sm" style="color:#3b3d44">Light</span></div>
+    <div class="docks">
+      <div class="dock dk"><i></i><img src="../../icon/armageddon-app.svg" alt=""><i></i><i></i></div>
+      <div class="dock lt"><i></i><img src="../../icon/armageddon-app.svg" alt=""><i></i><i></i></div>
     </div>
-    <div class="col gap-8">
-      <span class="label">Menu bar / tray (optional): symbolic, follows the system's foreground</span>
-      <div class="tray">
-        <div class="bar dk"><span class="tn"><img src="../../icon/armageddon-symbolic.svg" alt=""><b>3</b></span><span>Tue 11:24</span></div>
-        <div class="bar lt"><span class="tn"><img src="../../icon/armageddon-symbolic.svg" alt=""></span><span>Tue 11:24</span></div>
-      </div>
-      <p class="t-sm">With something waiting, the count sits beside the mark. With nothing waiting, it's the bare mark. Linux trays get the same as a symbolic icon.</p>
+    <div class="trays">
+      <div class="tray dk"><span class="tn"><img src="../../icon/armageddon-symbolic.svg" alt="">3</span><span>Tue 11:24</span></div>
+      <div class="tray lt"><span class="tn"><img src="../../icon/armageddon-symbolic.svg" alt=""></span><span>Tue 11:24</span></div>
     </div>
+    <p class="s12 t3">Menu bar and tray: the symbolic mark, with the needs-you count beside it when there is one</p>
   </div>
 </div>
+<!-- @style -->
+.iconpage { height: 100%; display: grid; grid-template-columns: 640px 1fr; gap: 64px; padding: 64px; align-items: center; background: var(--background); }
+.hero { height: 640px; border-radius: 20px; background: var(--surface); display: grid; place-items: center; }
+.hero img { width: 440px; height: 440px; }
+.side { display: flex; flex-direction: column; gap: 32px; }
+.side .title + p { margin-top: -24px; }
+.sizes { display: flex; align-items: flex-end; gap: 32px; }
+.sizes figure { display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.sizes figcaption { font-size: 12px; color: var(--subtle-foreground); font-variant-numeric: tabular-nums; }
+.docks { display: flex; gap: 16px; }
+.dock { flex: 1; height: 88px; border-radius: 20px; display: flex; align-items: center; justify-content: center; gap: 12px; }
+.dock.dk { background: #2c2c2f; } .dock.lt { background: #e4e4e8; }
+.dock img { width: 64px; height: 64px; }
+.dock i { width: 52px; height: 52px; border-radius: 12px; background: #ffffff14; }
+.dock.lt i { background: #00000010; }
+.trays { display: flex; gap: 16px; }
+.tray { flex: 1; height: 32px; border-radius: 8px; display: flex; align-items: center; justify-content: flex-end; gap: 16px; padding: 0 12px; font-size: 12px; font-weight: 500; font-variant-numeric: tabular-nums; }
+.tray.dk { background: #1c1c1e; color: #ececee; } .tray.lt { background: #f2f2f4; color: #1d1d1f; }
+.tray img { width: 16px; height: 16px; }
+.tray.dk img { filter: invert(1); }
+.tray .tn { display: inline-flex; align-items: center; gap: 4px; }
+.tray.dk .tn { color: #ffb340; } .tray.lt .tn { color: #a05300; }

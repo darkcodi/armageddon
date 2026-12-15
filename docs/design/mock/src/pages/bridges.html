@@ -1,111 +1,25 @@
 <!--
 title: Bridges · list
 group: 03 P0 · Bridges
-size: 1440x900
 css: bridges
-attrs: data-nav="bridges"
+attrs: data-snav="bridges"
 -->
-<!-- @main -->
-<div class="page-head">
-  <h1>@i(cable) Bridges</h1>
-  <span class="br-sub">Programs that connect Armageddon to outside systems. Each one acts as you.</span>
-  <span class="grow"></span>
-  <button class="btn ghost sm">@i(book-open) Protocol v1</button>
-  <button data-go="bridge-add-1" class="btn primary">@i(plus) Add bridge</button>
-</div>
-<div class="br-scroll">
-  <div class="br-summary">
-    <span class="sum"><b>6</b> bridges</span><span class="vsep"></span>
-    <span class="sum"><span class="dot good"></span><b>2</b> OK</span>
-    <span class="sum"><span class="dot degr"></span><b>2</b> degraded</span>
-    <span class="sum"><span class="dot needs"></span><b>1</b> needs settings</span>
-    <span class="sum"><span class="dot quiet"></span><b>1</b> stopped</span>
-    <span class="vsep"></span>
-    <span class="sum">@i(scan-search xs) Last 24 h: <b>1</b> coverage gap, Splunk 02:10–02:50</span>
-  </div>
-
-  <div class="br-table">
-    <div class="br-row head">
-      <span>Bridge</span><span>State</span><span>Status</span><span>Coverage, last 24 h</span><span>Scopes</span><span>Version</span><span>On</span><span></span>
+<section class="pane grow">
+  <header class="bar"><h1 class="bar-title">Bridges</h1></header>
+  <div class="scroll"><div class="set">
+    <div class="group">
+      <a data-go="bridge-overview" class="gr br-row">@src(slack lg)<div class="gl"><b>Slack</b><div class="st">4 scopes, all fresh</div></div><span class="ver">Command · 1.4.2</span><span class="switch on"></span></a>
+      <a data-go="bridges" class="gr br-row">@src(jira lg)<div class="gl"><b>Jira</b><div class="st">2 projects, fresh</div></div><span class="ver">Command · 0.9.3</span><span class="switch on"></span></a>
+      <a data-go="bridge-settings" class="gr br-row">@src(gitlab lg)<div class="gl"><b>GitLab</b><div class="st">@i(circle-dashed sm t-degr)<span class="t-degr">Rate-limited until 11:40</span></div></div><span class="ver">Command · 2.1.0</span><span class="switch on"></span></a>
+      <a data-go="bridge-coverage" class="gr br-row">@src(splunk lg)<div class="gl"><b>Splunk</b><div class="st">@i(circle-dashed sm t-degr)<span class="t-degr">No complete scan for 25 min</span></div></div><span class="ver">URL · 1.0.4</span><span class="switch on"></span></a>
+      <a data-go="bridge-add-1" class="gr br-row off">@src(confluence lg)<div class="gl"><b>Confluence</b><div class="st"><span class="glyph sm"><span class="dot needs"></span></span><span class="t-needs">Needs settings</span></div></div><span class="ver">Command · 0.3.1</span><span class="switch"></span></a>
     </div>
-
-    <div data-go="bridge-overview" class="br-row">
-      <div class="br-name">@src(slack xl)<div class="col"><b>Slack</b><span class="mode">@i(terminal)Command ·<code>armageddon-slack</code></span></div></div>
-      <div><span class="badge st-good">@i(circle-check) OK</span></div>
-      <div class="br-status">Watching 4 scopes<span class="when">Last complete scan 1 min ago</span></div>
-      <div class="mcov"><div class="bar"><i class="seg-ok" style="left:0;width:100%"></i></div><div class="lbl"><span>11:24 yesterday</span><span>now</span></div></div>
-      <div class="br-fresh"><span class="fr"><span class="dot good"></span>4 fresh</span></div>
-      <span class="br-ver">0.4.2</span>
-      <span class="switch on"></span>
-      <span class="t-subtle">@i(chevron-right)</span>
-    </div>
-
-    <div class="br-row">
-      <div class="br-name">@src(jira xl)<div class="col"><b>Jira</b><span class="mode">@i(terminal)Command ·<code>armageddon-jira</code></span></div></div>
-      <div><span class="badge st-good">@i(circle-check) OK</span></div>
-      <div class="br-status">Watching projects PAY and OPS<span class="when">Last complete scan 3 min ago</span></div>
-      <div class="mcov"><div class="bar"><i class="seg-ok" style="left:0;width:100%"></i></div><div class="lbl"><span>11:24 yesterday</span><span>now</span></div></div>
-      <div class="br-fresh"><span class="fr"><span class="dot good"></span>2 fresh</span></div>
-      <span class="br-ver">0.3.0</span>
-      <span class="switch on"></span>
-      <span class="t-subtle">@i(chevron-right)</span>
-    </div>
-
-    <div data-go="bridge-settings" class="br-row">
-      <div class="br-name">@src(gitlab xl)<div class="col"><b>GitLab</b><span class="mode">@i(terminal)Command ·<code>armageddon-gitlab</code></span></div></div>
-      <div><span class="badge st-degr">@i(circle-dashed) Degraded</span></div>
-      <div class="br-status">Rate-limited until 11:40<span class="when">Reported 10:40 · the bridge retries on its own</span></div>
-      <div class="mcov"><div class="bar"><i class="seg-ok" style="left:0;width:96.9%"></i><i class="seg-part" style="left:96.9%;width:3.1%"></i></div><div class="lbl"><span>11:24 yesterday</span><span>now</span></div></div>
-      <div class="br-fresh"><span class="fr"><span class="dot good"></span>1 fresh</span><span class="fr"><span class="dot degr"></span>2 stale</span></div>
-      <span class="br-ver">0.4.2</span>
-      <span class="switch on"></span>
-      <span class="t-subtle">@i(chevron-right)</span>
-    </div>
-
-    <div data-go="bridge-coverage" class="br-row is-hover">
-      <div class="br-name">@src(splunk xl)<div class="col"><b>Splunk</b><span class="mode">@i(globe)URL ·<code>http://127.0.0.1:7311</code></span></div></div>
-      <div><span class="badge st-degr">@i(clock-alert) Stale</span></div>
-      <div class="br-status">No complete scan for 25 min<span class="when">Last report 11:19: partial, search head timeout</span></div>
-      <div class="mcov"><div class="bar"><i class="seg-ok" style="left:0;width:61.5%"></i><i class="seg-gap" style="left:61.5%;width:2.8%"></i><i class="seg-ok" style="left:64.3%;width:19.8%"></i><i class="seg-part" style="left:84.1%;width:1%"></i><i class="seg-ok" style="left:85.1%;width:13.1%"></i><i class="seg-part" style="left:98.2%;width:1.8%"></i></div><div class="lbl"><span>gap 02:10–02:50</span><span>now</span></div></div>
-      <div class="br-fresh"><span class="fr"><span class="dot degr"></span>2 stale</span><span class="fr t-subtle">1 on events</span></div>
-      <span class="br-ver">0.2.3</span>
-      <span class="switch on"></span>
-      <span class="t-subtle">@i(chevron-right)</span>
-      <div class="acts"><button class="btn sm">@i(refresh-cw) Scan now</button><button class="btn sm">@i(activity) Test</button></div>
-    </div>
-
-    <div data-go="bridge-add-1" class="br-row">
-      <div class="br-name">@src(confluence xl)<div class="col"><b>Confluence</b><span class="mode">@i(terminal)Command ·<code>armageddon-confluence</code></span></div></div>
-      <div><span class="badge st-needs">@i(needs) Needs settings</span></div>
-      <div class="br-status">Needs a base URL and an API token<span class="when">Running since Sun 13 Dec, not scanning</span></div>
-      <div><button data-go="bridge-add-1" class="btn sm needs">@i(settings-2) Finish setup</button></div>
-      <div class="br-fresh"><span class="fr t-subtle">No scopes yet</span></div>
-      <span class="br-ver">0.1.0</span>
-      <span class="switch on"></span>
-      <span class="t-subtle">@i(chevron-right)</span>
-    </div>
-
-    <div class="br-row off">
-      <div class="br-name">@src(github xl)<div class="col"><b>GitHub</b><span class="mode">@i(globe)URL ·<code>http://127.0.0.1:7340</code></span></div></div>
-      <div><span class="badge st-quiet">@i(circle-pause) Stopped</span></div>
-      <div class="br-status">Turned off by you on Wed 2 Dec<span class="when">3 scopes paused · not counted as stale</span></div>
-      <div class="mcov"><div class="bar"><i class="seg-off" style="left:0;width:100%"></i></div><div class="lbl"><span>off</span><span>now</span></div></div>
-      <div class="br-fresh"><span class="fr t-subtle">—</span></div>
-      <span class="br-ver">0.2.0</span>
-      <span class="switch"></span>
-      <span class="t-subtle">@i(chevron-right)</span>
-    </div>
-  </div>
-
-  <div class="panel">
-    <div class="panel-head"><h3>@i(history t-muted) Health changes</h3><span class="t-sm subtle">Also in Activity</span></div>
-    <div class="br-feed">
-      <div class="fi"><span class="t">11:19</span>@i(circle-dashed t-degr)<span>Splunk scan of <code>checkout-p95</code> was partial: search head timeout</span><span class="x">scan s-9921</span></div>
-      <div class="fi"><span class="t">11:14</span>@i(clock-alert t-degr)<span>Splunk went stale: no complete scan for 15 min (3 × its 5 min interval)</span><span class="x">2 scopes</span></div>
-      <div class="fi"><span class="t">10:40</span>@i(circle-dashed t-degr)<span>GitLab is degraded: rate-limited until 11:40</span><span class="x">said by the bridge</span></div>
-      <div class="fi"><span class="t">09:14</span>@i(rotate-ccw t-muted)<span>Slack exited with code 1 and was restarted; back after 3 s</span><span class="x">no events lost</span></div>
-      <div class="fi"><span class="t">02:50</span>@i(circle-dashed t-degr)<span>Splunk resumed after 40 min without reports (02:10–02:50); the gap was not backfilled</span><span class="x">see Coverage</span></div>
-      <div class="fi"><span class="t">Sun 13 Dec</span>@i(needs t-needs)<span>Confluence was added and needs settings: a base URL and an API token</span><span class="x">still open</span></div>
-    </div>
-  </div>
-</div>
+    {{listacts}}
+  </div></div>
+</section>
+<!-- @listacts -->
+<div class="row-acts end" style="margin-top:12px"><button data-go="bridge-add-1" class="btn" title="Add bridge  ⌘N">Add bridge…</button></div>
+<!-- @sidebar -->
+{{settingsnav}}
+<!-- @tools -->
+{{settingstools}}

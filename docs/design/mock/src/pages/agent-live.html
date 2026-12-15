@@ -1,74 +1,45 @@
 <!--
 title: Agent session · Open live (you're driving)
 group: 06 P1 · Agents & Ask
-size: 1440x900
 css: agents
-attrs: data-nav="agents"
+attrs: data-nav="agents" data-ws="billing"
 -->
-<!-- @main -->
-<div class="page-head">
-  <div class="crumbs">@i(bot)<span>Agents</span><span class="sep">/</span><span>Coder · Billing: move to minor units</span><span class="sep">/</span><b>Live</b></div>
-  <span class="grow"></span>
-  <div class="seg"><span>@i(rows-3) Structured</span><span class="on">@i(columns-2) Split</span><span>@i(square-terminal) Terminal</span></div>
-</div>
-<div class="sess-head">
-  <span class="agent lg">@i(code-xml)</span>
-  <div class="ttl">
-    <h1>Coder <span class="badge st-work">@i(keyboard) Driven by you</span></h1>
-    <div class="meta"><span>Opus 5.5</span><span><a class="wslink">@i(ws-doing t-work)Billing: move to minor units</a></span><span>live since 11:26</span><span class="tnum">44 min · 503 k tokens · $3.79</span></div>
-  </div>
-  <button class="btn" title="Open in your own terminal">@i(external-link) Pop out</button>
-  <button class="btn danger-outline">@i(circle-stop) Stop</button>
-</div>
-<div class="live">
-  <div class="live-left">
-    <div class="tx">
-      <div class="tx-msg"><span class="agent">@i(code-xml)</span><div><div class="who">Coder <span class="t">11:23</span></div>
-        <div class="txt">Tests pass with half-even rounding, the same rule the ledger uses. It moves some prorated amounts by one cent, so I'd like your call before I commit.</div></div></div>
-      <div class="tx-sys">@i(circle-check t-good) You answered: Half-even, like the ledger · 11:25</div>
-      <div class="tx-sys">@i(square-terminal) You opened the live session · 11:26</div>
-      <div class="tx-tools">
-        <div class="tool"><div class="tool-row">@i(chevron-right chev)@i(file-diff)<span class="sum">Edited src/billing/money.rs</span><span class="res"><span class="t-good mono t-xs">+14</span></span></div></div>
-        <div class="tool"><div class="tool-row">@i(chevron-right chev)@i(file-diff)<span class="sum">Edited tests/proration.rs</span><span class="res"><span class="t-good mono t-xs">+9</span></span></div></div>
-        <div class="tool"><div class="tool-row">@i(loader-circle t-work)<span class="sum">Running <code>cargo test -p billing</code></span><span class="det"></span><span class="dur">12 s</span></div></div>
+<section class="pane grow">
+  <header class="bar"></header>
+  <div class="live-wrap">
+    <div class="ses-head">
+      <div class="grow">
+        <h1 class="title">Coder</h1>
+        <p class="meta"><a data-go="board">Billing: move to minor units</a><span class="sep"></span>Opus 5.5<span class="sep"></span><span class="st">@i(circle-pause sm)Paused</span></p>
       </div>
-      <div class="tx-sys">@i(info) Your messages in the terminal are kept in this transcript.</div>
+      <div class="acts"><button class="btn icon" title="Stop">@i(ellipsis)</button></div>
     </div>
-    <div class="paused">@i(circle-pause xs) Armageddon's driver is parked until you hand back</div>
+    <div class="banner">@i(keyboard)<span class="grow"><b>You're driving</b> · the agent is paused</span><button data-go="agent-question" class="btn primary" title="Hand back  ⌘↩">Hand back</button></div>
+<div class="term"><span class="d">coder · ~/src/pay/api · fix/minor-units</span>
+
+<span class="hi">›</span> cargo test -p billing
+<span class="d">   Compiling billing v0.14.0 (~/src/pay/api/billing)
+    Finished test profile [unoptimized + debuginfo] target(s) in 4.81s
+     Running unittests src/lib.rs</span>
+
+running 42 tests
+test invoice::tests::totals_match ... <span class="ok">ok</span>
+test proration::tests::test_full_month ... <span class="ok">ok</span>
+test proration::tests::test_partial_month ... <span class="ok">ok</span>
+test proration::tests::test_proration ... <span class="no">FAILED</span>
+
+failures:
+
+---- proration::tests::test_proration stdout ----
+thread 'proration::tests::test_proration' panicked at src/billing/proration.rs:112:9:
+assertion `left == right` failed
+  left: 9999
+ right: 10000
+
+test result: <span class="no">FAILED</span>. 41 passed; 1 failed; 0 ignored; finished in 0.04s
+
+<span class="hi">›</span> <span class="d">Paused by Armageddon: you're driving</span>
+
+<span class="ok">$</span> cargo test -p billing proration -- --nocapture<span class="cur"></span></div>
   </div>
-  <div class="live-right">
-    <div class="drive">@i(keyboard)<div class="grow"><b>You're driving this session — Armageddon paused it.</b> <span class="d">Keys go straight to the agent; its permission prompts appear here, not in the Inbox.</span></div><button data-go="agents" class="btn primary">@i(undo-2) Hand back <kbd>⌘⇧H</kbd></button></div>
-    <div class="termbar">@i(square-terminal xs)<code>claude --resume c41b09d2</code><span class="sep-dot"></span><span>~/.armageddon/worktrees/billing-minor-units</span><span class="grow"></span><span class="tnum">104×33</span><button class="btn ghost icon xs" title="Find  ⌘F">@i(search)</button><button class="btn ghost icon xs" title="Copy selection">@i(copy)</button></div>
-<div class="term"><span class="w">⏺</span> <span class="w">Bash</span>(cargo test -p billing)
-  <span class="d">⎿</span>  <span class="m">Compiling billing v0.14.2 (/work/pay-api/billing)</span>
-     <span class="m">running 48 tests</span>
-     test proration::test_proration ... <span class="g">ok</span>
-     test proration::test_zero_days ... <span class="g">ok</span>
-     <span class="d">… +45 lines (ctrl+r to expand)</span>
-     test result: <span class="g">ok</span>. 48 passed; 0 failed; 0 ignored; finished in 0.42s
-
-<span class="w">⏺</span> All 48 tests pass. <span class="b">prorate()</span> now goes through <span class="b">round_half_even</span>, the helper
-  the ledger uses. Waiting for your call on whether to keep it.
-
-<span class="y">&gt;</span> Keep half-even, but move the helper into billing::money so both crates
-  share it, and add a test for 0 used days.
-
-<span class="w">⏺</span> <span class="w">Update</span>(src/billing/money.rs)
-  <span class="d">⎿</span>  Updated src/billing/money.rs with <span class="g">14 additions</span>
-<span class="ad">      1 + //! Money helpers shared by billing and the ledger.</span>
-<span class="ad">      2 +</span>
-<span class="ad">      3 + /// Rounds num / den to the nearest integer, ties to even.</span>
-<span class="ad">      4 + pub fn round_half_even(num: i128, den: i128) -&gt; i128 {</span>
-<span class="ad">      5 +     let (q, r) = (num.div_euclid(den), num.rem_euclid(den));</span>
-     <span class="d">… +9 lines (ctrl+r to expand)</span>
-
-<span class="w">⏺</span> <span class="w">Update</span>(tests/proration.rs)
-  <span class="d">⎿</span>  Updated tests/proration.rs with <span class="g">9 additions</span>
-<span class="y">✻</span> Running cargo test -p billing… <span class="d">(12s · ↓ 2.1k tokens · esc to interrupt)</span>
-
-<span class="bx">╭────────────────────────────────────────────────────────────────────────────────────────────────╮</span>
-<span class="bx">│</span> <span class="y">&gt;</span> also check that the ledger crate still builds<span class="cur"></span>                                               <span class="bx">│</span>
-<span class="bx">╰────────────────────────────────────────────────────────────────────────────────────────────────╯</span>
-  <span class="d">⏵⏵ accept edits on (shift+tab to cycle)                                          Context left: 61%</span></div>
-  </div>
-</div>
+</section>

@@ -1,90 +1,21 @@
 <!--
 title: Confirmation dialogs
 group: 11 Sheets
-size: 1440x900
 shell: bare
-css: global
+css: settings
 -->
-<!-- @main -->
-<div class="sheetpage">
-  <header>
-    <div>
-      <h1>Confirmation dialogs</h1>
-      <p>Only for things that can't be taken back or that let Armageddon act as you without asking. Each one says what will happen, in numbers, and offers the safer choice. Focus starts on Cancel; Enter never confirms a red button.</p>
-    </div>
-  </header>
-  <div class="grid3">
-
-    <div class="spec">
-      <div class="spec-label">1 · Remove a bridge<span class="grow"></span><span class="k">bridges / gitlab / remove</span></div>
-      <div class="gl-dlgstage">
-        <div class="dialog gl-dlg">
-          <div class="dialog-head gl-top"><span class="gl-dlg-ic fail">@i(trash-2)</span><h2>Remove the GitLab bridge?</h2><button class="btn ghost icon sm">@i(x)</button></div>
-          <div class="dialog-body">
-            <p>Armageddon stops watching <b>pay/api</b> and <b>pay/web</b>, and nothing more can be sent to GitLab.</p>
-            <ul class="gl-facts">
-              <li>@i(inbox t-muted)<span><b>2 waiting cards</b> that would act in GitLab are withdrawn, not sent: a comment on <span class="nowrap">pay/api!118</span> and a review on <span class="nowrap">pay/web!88</span>.</span></li>
-              <li>@i(git-pull-request t-muted)<span>PAY-42 and Billing keep their history but stop getting MR and pipeline updates.</span></li>
-              <li>@i(bot t-muted)<span>Reviewer loses GitLab access. Coder can still work locally.</span></li>
-              <li>@i(key-round t-muted)<span>Your GitLab token stays valid. Revoke it in GitLab if you no longer need it.</span></li>
-            </ul>
-            <div class="gl-chkline"><span class="check"></span><div>Also delete 2,314 stored GitLab events<div class="help">Kept by default, so Activity and workstream history still make sense.</div></div></div>
-            <div class="field gl-confirm">
-              <span class="field-label">Type <code>gitlab</code> to confirm</span>
-              <div class="input is-ok">gitlab</div>
-            </div>
-          </div>
-          <div class="dialog-foot"><span class="gl-esc"><kbd>Esc</kbd> cancels</span><span class="grow"></span><button class="btn is-focus">Cancel</button><button class="btn danger">@i(trash-2) Remove bridge</button></div>
-        </div>
-      </div>
-      <p class="spec-note">Typing the bridge's name is asked only when cards would be withdrawn. Stored events are kept unless ticked.</p>
-    </div>
-
-    <div class="spec">
-      <div class="spec-label">2 · Regenerate a token<span class="grow"></span><span class="k">bridges / splunk / token</span></div>
-      <div class="gl-dlgstage">
-        <div class="dialog gl-dlg">
-          <div class="dialog-head gl-top"><span class="gl-dlg-ic fail">@i(key-round)</span><h2>Regenerate the Splunk token?</h2><button class="btn ghost icon sm">@i(x)</button></div>
-          <div class="dialog-body">
-            <p>Splunk sends alerts to Armageddon's webhook using this token (URL mode).</p>
-            <div class="field">
-              <label>Current token</label>
-              <div class="gl-token">arm_spl_<s>••••••••••••••••••</s>7f3c<span class="grow"></span><span class="subtle" style="font-family:Inter">last used 10:59</span></div>
-            </div>
-            <ul class="gl-facts">
-              <li>@i(circle-x t-fail)<span>The current token <b>stops working immediately</b>. Splunk's requests with it are refused.</span></li>
-              <li>@i(clipboard-paste t-muted)<span>Paste the new token into <b>2 alert actions</b> in Splunk: <code>checkout-p95</code> and <code>payments-5xx</code>.</span></li>
-              <li>@i(circle-dashed t-degr)<span>Until you do, Splunk alerts don't arrive and the bridge shows as behind.</span></li>
-            </ul>
-            <div class="gl-alt" style="background:var(--muted-background);border-color:var(--border)">@i(info t-muted)<span>Splunk is already behind: nothing has arrived since 10:59. If you suspect the token leaked, regenerate. If not, <a class="link">check the alert actions</a> first.</span></div>
-          </div>
-          <div class="dialog-foot"><span class="gl-esc"><kbd>Esc</kbd> cancels</span><span class="grow"></span><button class="btn is-focus">Cancel</button><button class="btn danger">@i(refresh-cw) Regenerate token</button></div>
-        </div>
-      </div>
-      <p class="spec-note">The new token is shown once, with Copy, in the bridge page's settings form. It is never shown again.</p>
-    </div>
-
-    <div class="spec">
-      <div class="spec-label">3 · Auto for an outward action<span class="grow"></span><span class="k">settings / autonomy</span></div>
-      <div class="gl-dlgstage">
-        <div class="dialog gl-dlg">
-          <div class="dialog-head gl-top"><span class="gl-dlg-ic fail">@i(zap)</span><h2>Reply in #team-payments without asking you?</h2><button class="btn ghost icon sm">@i(x)</button></div>
-          <div class="dialog-body">
-            <div class="gl-change">@src(slack xs)<span class="lbl">Reply in thread<div class="d">#team-payments</div></span><span class="gl-levels"><span class="on cd">Countdown 30 s</span></span>@i(arrow-right arrow)<span class="gl-levels"><span class="on auto-out">@i(triangle-alert) Auto</span></span></div>
-            <ul class="gl-facts">
-              <li>@i(send t-fail)<span>Replies an agent drafts here are <b>posted as @zzz at once</b>. No card, no countdown.</span></li>
-              <li>@i(users t-muted)<span>#team-payments has <b>24 members</b>, including Dana Kim and Marco Rossi.</span></li>
-              <li>@i(activity t-muted)<span>You see each reply only afterwards, in Activity. You can delete it in Slack, but it may already have been read.</span></li>
-              <li>@i(pencil t-muted)<span>In the last 30 days you edited <b>4 of 11</b> drafted replies here before they went out.</span></li>
-            </ul>
-            <div class="gl-alt">@i(timer)<span><b>Countdown 30 s</b>, what you have now, is just as fast unless you step in.</span></div>
-            <div class="gl-chkline"><span class="check on"></span><div>I understand replies here will be sent as me without review.</div></div>
-          </div>
-          <div class="dialog-foot"><span class="gl-esc"><kbd>Esc</kbd> cancels</span><span class="grow"></span><button class="btn is-focus">Keep Countdown</button><button class="btn danger">Set to Auto</button></div>
-        </div>
-      </div>
-      <p class="spec-note">Red, never amber: amber means a decision is waiting for you. Set to Auto stays disabled until the box is ticked.</p>
-    </div>
-
+<div class="sheet dlg-sheet">
+  <h1>Confirmation dialogs</h1>
+  <p class="lead">Short title, one sentence, Cancel and the action. The action names what happens.</p>
+  <div class="dlg-canvas">
+    <div><p class="spec-label">Remove a bridge</p>
+      <div class="dialog"><p class="dt">Remove GitLab?</p><p class="db">Armageddon stops watching pay/api and pay/web and deletes the bridge's settings and token.</p>
+        <div class="acts"><button class="btn">Cancel</button><button class="btn danger">Remove</button></div></div></div>
+    <div><p class="spec-label">Regenerate a token</p>
+      <div class="dialog"><p class="dt">Regenerate the Splunk token?</p><p class="db">The current token stops working at once, so Splunk disconnects until you paste the new one into it.</p>
+        <div class="acts"><button class="btn">Cancel</button><button class="btn danger">Regenerate</button></div></div></div>
+    <div><p class="spec-label">Set an outward action to Auto</p>
+      <div class="dialog"><p class="dt">Move tickets without asking?</p><p class="db">Armageddon will move Jira tickets as @zzz without showing them to you first.</p>
+        <div class="acts"><button class="btn">Cancel</button><button class="btn danger">Set to Auto</button></div></div></div>
   </div>
 </div>

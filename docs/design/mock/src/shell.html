@@ -1,10 +1,11 @@
 <div class="win" {{attrs}} data-os="mac">
-{{titlebar}}
-<div class="wbody">
+<div class="traffic"><i data-go="{{closego}}" title="Close"></i><i></i><i></i></div>
+<button class="btn icon sbtoggle" title="Show or hide the sidebar  ⌘⌥S">@i(panel-left)</button>
+{{tools}}
 {{sidebar}}
-<main class="main">{{main}}</main>
-{{ask}}
+<div class="content">
+{{main}}
 </div>
-{{statusbar}}
+{{ask}}
 {{overlay}}
 </div>

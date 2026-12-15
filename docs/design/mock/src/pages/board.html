@@ -1,86 +1,44 @@
 <!--
 title: Board · dragging PAY-57 into Doing
 group: 05 P1 · Board & Briefing
-size: 1440x900
 css: work
 attrs: data-nav="board"
 -->
-<!-- @style -->
-.bcol { width: 258px; }
-.bcard.lifted { width: 246px; left: 281px; top: 200px; }
-.drag-hint { left: 281px; top: 344px; }
-.still-only { display: none; }
-<!-- @main -->
-<div class="page-head">
-  <h1>Board</h1>
-  <span class="subtle t-sm">6 active · 5 decisions waiting</span>
-  <span class="grow"></span>
-  <div class="seg"><span class="on">@i(kanban) Board</span><span>@i(rows-3) List</span></div>
-  <button class="btn sm ghost">@i(filter) Filter</button>
-  <button data-go="ws-new" class="btn sm">@i(plus) New workstream <kbd>N</kbd></button>
-</div>
-<div class="board">
-  <div class="bcol">
-    <div class="bcol-head">@i(needs t-needs) Needs you <span class="n">3</span><span class="grow"></span><span class="hint t-needs">5 decisions</span></div>
-    <div data-go="workstream" class="bcard">
-      <div class="bt">PAY-42 Refund rounding</div>
-      <div class="bchips"><span class="ref">@src(jira xs)PAY-42<span class="rs work">In Progress</span></span><span class="ref">@src(gitlab xs)!123<span class="rs good">@i(circle-check) passed</span></span></div>
-      <div class="bwait">@i(hourglass) Dana is waiting on your reply · 2 h</div>
-      <div class="bfoot"><span class="bagents"><span class="agent sm">@i(pen-line)<span class="badge-mini">@i(circle-check t-good)</span></span> Drafter done</span><span class="grow"></span><span class="bdec">@i(needs) 2</span></div>
+<section class="pane grow">
+  <header class="bar"></header>
+  <div class="scroll"><div class="board">
+    <div class="board-head">
+      <h1 class="title grow">Workstreams</h1>
+      <button data-go="ws-new" class="btn icon lg filled" title="New workstream  N">@i(plus)</button>
     </div>
-    <div data-go="inbox-mr" class="bcard">
-      <div class="bt">Review: pay/api!118 retry budget</div>
-      <div class="bchips"><span class="ref">@src(gitlab xs)!118<span class="rs">review requested</span></span></div>
-      <div class="bwait">@i(hourglass) Sam asked 26 h ago</div>
-      <div class="bfoot"><span class="bagents"><span class="agent sm">@i(glasses)<span class="badge-mini">@i(circle-check t-good)</span></span> Reviewer · 1 finding</span><span class="grow"></span><span class="bdec">@i(needs) 1</span></div>
+    <div class="cols" style="position: relative">
+      <div>
+        <div class="colh"><span class="glyph"><span class="dot needs"></span></span>Needs you<span class="n">3</span></div>
+        <div class="cards">
+          <a data-go="workstream" class="card"><div class="ct">PAY-42 Refund rounding</div><div class="cs">Dana is waiting on your reply</div><div class="cf"><span class="needs"><span class="dot needs"></span>2 decisions</span></div></a>
+          <a data-go="inbox-mr" class="card"><div class="ct">Review: pay/api!118 retry budget</div><div class="cs">Sam asked 26 h ago</div><div class="cf"><span class="needs"><span class="dot needs"></span>1 decision</span></div></a>
+          <a data-go="agent-session" class="card"><div class="ct">Checkout latency after v2.31.0</div><div class="cs">Investigator asks to run a search</div><div class="cf"><span class="needs"><span class="dot needs"></span>2 decisions</span><span>@i(square-terminal)Paused</span></div></a>
+        </div>
+      </div>
+      <div>
+        <div class="colh">@i(ws-doing t-work)Doing<span class="n">1</span></div>
+        <div class="cards">
+          <a data-go="agent-question" class="card"><div class="ct">Billing: move to minor units</div><div class="cs">Coder is fixing test_proration</div><div class="cf"><span class="work"><span class="spin sm"></span>Coder working</span></div></a>
+          <div class="slot"></div>
+        </div>
+      </div>
+      <div>
+        <div class="colh">@i(clock)Waiting<span class="n">1</span></div>
+        <div class="cards">
+          <div class="card"><div class="ct">OPS-7 Rotate staging certificates</div><div class="cs">On Priya's reply since yesterday</div></div>
+        </div>
+      </div>
+      <div>
+        <div class="colh">@i(circle)Next<span class="n">0</span></div>
+        <div class="cards"></div>
+      </div>
+      <div class="card lifted" style="left: 296px; top: 146px"><div class="ct">PAY-57 Refund webhook retries</div><div class="cs">Assigned by Dana · 20 min ago</div></div>
     </div>
-    <div data-go="agent-session" class="bcard">
-      <div class="bt">Checkout latency after v2.31.0</div>
-      <div class="bchips"><span class="ref">@src(splunk xs)checkout p95<span class="rs fail">@i(siren) firing</span></span><span class="ref">@src(slack xs)#checkout-oncall</span></div>
-      <div class="bwait">@i(pause) Investigator paused: asks to run a Splunk search</div>
-      <div class="bfoot"><span class="bagents"><span class="agent sm">@i(radar)<span class="badge-mini">@i(needs t-needs)</span></span> Waiting for you</span><span class="grow"></span><span class="bdec">@i(needs) 2</span></div>
-    </div>
-  </div>
-
-  <div class="bcol drop">
-    <div class="bcol-head">@i(ws-doing t-work) Doing <span class="n">1</span><span class="grow"></span></div>
-    <div data-go="agent-question" class="bcard">
-      <div class="bt">Billing: move to minor units</div>
-      <div class="bchips"><span class="ref">@src(gitlab xs)!120<span class="rs fail">@i(circle-x) pipeline failed</span></span></div>
-      <div class="bwait">@i(wrench) Coder is fixing <code>test_proration</code></div>
-      <div class="bfoot"><span class="bagents"><span class="agent sm">@i(code-xml)<span class="badge-mini">@i(loader-circle t-work)</span></span> <span class="trunc">Running cargo test -p billing</span></span></div>
-    </div>
-    <div class="bslot target" style="height:132px">@i(arrow-down-to-line) Drop to move to Doing</div>
-  </div>
-
-  <div class="bcol">
-    <div class="bcol-head">@i(clock t-wait) Waiting <span class="n">1</span></div>
-    <div class="bcard">
-      <div class="bt">OPS-7 Rotate staging certificates</div>
-      <div class="bchips"><span class="ref">@src(jira xs)OPS-7<span class="rs work">In Progress</span></span><span class="ref">@src(slack xs)#infra-deploys</span></div>
-      <div class="bwait">@i(clock) Priya's reply · since yesterday 16:40</div>
-      <div class="bwait">@i(eye) We'll tell you when Priya replies</div>
-      <div class="bfoot"><span class="bagents subtle">No agents</span><span class="grow"></span><span class="subtle" style="display:inline-flex;gap:4px;align-items:center">@i(bell xs) Nudge at 14:00</span></div>
-    </div>
-  </div>
-
-  <div class="bcol">
-    <div class="bcol-head">@i(ws-next t-quiet) Next <span class="n"><span class="drag-only">0</span><span class="still-only">1</span></span><span class="grow"></span><span class="hint subtle drag-only">1 moving</span></div>
-    <div class="bslot" style="height:118px;flex-direction:column;gap:2px"><span>PAY-57 Refund webhook retries</span><span class="t-xs">was here</span></div>
-  </div>
-
-  <div class="bcol done">
-    @i(circle-check t-quiet)
-    <span class="n">12</span>
-    <span class="lbl">Done</span>
-    <button class="btn ghost icon xs" title="Show Done">@i(chevron-left)</button>
-  </div>
-
-  <div class="bcard lifted">
-    <div class="bt">PAY-57 Refund webhook retries</div>
-    <div class="bchips"><span class="ref">@src(jira xs)PAY-57<span class="rs">To Do</span></span></div>
-    <div class="bwait">@i(user-round) Assigned by Dana · 20 min ago</div>
-    <div class="bfoot"><span class="bagents subtle">No agents yet</span><span class="grow"></span>@i(grip-vertical t-subtle)</div>
-  </div>
-  <div class="drag-hint tooltip">@i(info xs) Moves to Doing here only. Jira isn't changed. <kbd>Esc</kbd> cancels</div>
-</div>
+    <a class="done-line">@i(circle-check)12 done this week@i(chevron-right)</a>
+  </div></div>
+</section>

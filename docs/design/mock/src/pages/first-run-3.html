@@ -1,60 +1,19 @@
 <!--
 title: First run 3 · Autonomy starts at Ask
 group: 09 P1 · First run
-size: 1440x900
 css: work
-count: 0
 from: first-run-2
 attrs: data-nav="none" data-needs="none"
 -->
-<!-- @style -->
-.fr-choice { display: grid; grid-template-columns: 18px 1fr; column-gap: 10px; padding: 12px 12px; border: 1px solid var(--border); border-radius: 10px; font-size: 12.5px; color: var(--muted-foreground); line-height: 18px; }
-.fr-choice .radio { margin-top: 2px; }
-.fr-choice b { display: block; font-size: 13px; color: var(--foreground); font-weight: 600; }
-.fr-choice.on { border-color: var(--foreground); box-shadow: inset 0 0 0 1px var(--foreground); }
-.fr-choices { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.fr-lvl .badge { min-width: 44px; justify-content: center; }
-.fr-levels-head { display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--subtle-foreground); padding: 0 2px; }
-.fr-reads { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--muted-foreground); }
-<!-- @main -->
-<div class="fr">
-  <div class="fr-steps">
-    <span class="st done"><span class="num">@i(check)</span>Welcome</span><span class="line"></span>
-    <span class="st done"><span class="num">@i(check)</span>First bridge</span><span class="line"></span>
-    <span class="st on"><span class="num">3</span>Autonomy</span>
-  </div>
-  <div class="fr-card wide">
-    <div class="fr-card-body">
-      <div>
-        <h1>Start by asking for everything</h1>
-        <p class="lead">Agents draft and look things up on their own. Anything that writes to another system waits for you. When a kind of action has earned your trust, give it a countdown or let it run.</p>
-      </div>
-      <div class="fr-choices">
-        <div class="fr-choice on"><span class="radio on"></span><div><b>Ask for everything</b>Recommended. Every outward action is a card you approve.</div></div>
-        <div class="fr-choice"><span class="radio"></span><div><b>Choose now</b>Set a level for each kind of action before you start.</div></div>
-      </div>
-      <div style="display:flex;flex-direction:column;gap:6px">
-        <div class="fr-levels-head"><span>What the Slack bridge can do</span><span>Level</span></div>
-        <div class="fr-levels">
-          <div class="fr-lvl">@i(reply)<span>Reply in a thread<span class="k">message.reply</span></span><span class="badge">Ask</span></div>
-          <div class="fr-lvl">@i(send)<span>Post a new message<span class="k">message.send</span></span><span class="badge">Ask</span></div>
-          <div class="fr-lvl">@i(smile-plus)<span>React to a message<span class="k">message.react</span></span><span class="badge">Ask</span></div>
-        </div>
-        <div class="fr-levels-head" style="margin-top:6px"><span>Bridges you add later start here too</span></div>
-        <div class="fr-levels">
-          <div class="fr-lvl">@i(message-square-text)<span>Comment on a ticket<span class="k">ticket.comment</span></span><span class="badge">Ask</span></div>
-          <div class="fr-lvl">@i(move-right)<span>Move a ticket<span class="k">ticket.transition</span></span><span class="badge">Ask</span></div>
-          <div class="fr-lvl">@i(message-square-code)<span>Comment on a merge request<span class="k">change.comment</span></span><span class="badge">Ask</span></div>
-          <div class="fr-lvl">@i(check-check)<span>Approve a merge request<span class="k">change.approve</span></span><span class="badge">Ask</span></div>
-        </div>
-      </div>
-      <div class="fr-reads">@i(eye xs) Reading needs no approval. Agents still ask before they run a search or a command.</div>
-    </div>
-    <div class="fr-foot">
-      <button data-go="first-run-2" class="btn ghost">@i(arrow-left) Back</button>
-      <span class="grow"></span>
-      <span class="t-sm">Change it any time in Settings › Autonomy</span>
-      <button data-go="inbox" class="btn primary">Start watching <kbd>⏎</kbd></button>
-    </div>
-  </div>
+<!-- @frbody -->
+<div class="fr-mark">@i(shield-check)</div>
+<h1 class="title">Nothing goes out without you</h1>
+<p class="lead">Every reply, comment and ticket change waits for your approval. You can relax this later in Settings.</p>
+<div class="group">
+  <div class="gr"><div class="gl">Messages and replies</div><span class="t2">Ask</span></div>
+  <div class="gr"><div class="gl">Comments on merge requests</div><span class="t2">Ask</span></div>
+  <div class="gr"><div class="gl">Ticket changes</div><span class="t2">Ask</span></div>
 </div>
+<div class="acts"><button data-go="inbox" class="btn lg primary" title="Open Inbox  ↩">Open Inbox</button></div>
+<!-- @frdots -->
+<i></i><i></i><i class="on"></i>

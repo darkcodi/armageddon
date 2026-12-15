@@ -1,7 +1,36 @@
 <!--
-title: Inbox · MR comment card, full length
+title: Inbox · MR comment, details open
 group: 01 P0 · Inbox
-size: 1440x1720
 from: inbox-mr
+size: 1440x1120
 attrs: data-nav="inbox" data-sel="mr"
 -->
+<!-- @acts -->
+<div class="acts">
+  <button data-go="inbox-more" class="btn icon lg" title="More">@i(ellipsis)</button>
+  <button data-go="inbox-mr" class="btn lg" title="Edit  E">Edit</button>
+  <button data-go="notifications" class="btn lg primary" title="Approve  A">Approve</button>
+</div>
+<button data-go="inbox-mr" class="disc open">@i(chevron-right)Details</button>
+<div class="det">
+  <section><h3>Why now</h3><p>Sam asked for your review 26 h ago</p></section>
+  <section><h3>Summary</h3><p>One real issue: if another request refills the budget while this one retries, the loop never ends. Two naming nitpicks were held back.</p></section>
+  <section><h3>Sources</h3>
+    <div class="srcs">
+      <a class="li hoverable">@src(gitlab md)<span class="grow">src/client.rs:113–121</span><span class="end mono">a41c9e2</span>@i(arrow-up-right sm)</a>
+      <a class="li hoverable">@src(gitlab md)<span class="grow">tests/retry.rs</span><span class="end">Single-threaded only</span>@i(arrow-up-right sm)</a>
+      <a class="li hoverable">@src(gitlab md)<span class="grow">pay/api!118 Retry budget for PaymentClient</span><span class="end">Pipeline passed</span>@i(arrow-up-right sm)</a>
+    </div>
+  </section>
+  <section><h3>Checked</h3>
+    <ul class="claims">
+      <li class="ok">@i(check)<span>The loop ends only on success, on a hard error, or when the budget is empty</span></li>
+      <li class="ok">@i(check)<span>Every test in tests/retry.rs runs on one thread</span></li>
+      <li class="unv">@i(circle-dashed)<span>Not reproduced: a concurrent refill keeping the loop alive</span></li>
+    </ul>
+  </section>
+  <section>
+    <button class="disc">@i(chevron-right)Risk and alternatives</button>
+  </section>
+  <p class="origin">Found by Reviewer 4 min ago<span>·</span><a data-go="agent-session" class="link">View session</a></p>
+</div>

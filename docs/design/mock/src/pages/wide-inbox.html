@@ -1,21 +1,45 @@
 <!--
-title: Inbox at 1920×1080 (evidence beside the action)
+title: Inbox at 1920 × 1080 · details beside the card
 group: 10 Narrow & wide
 size: 1920x1080
 from: inbox
+css: global
 attrs: data-nav="inbox" data-sel="reply"
 -->
-<!-- @style -->
-/* ≥ 1680 px of window: the card becomes two columns. The left column is what you approve,
-   the right is why you can trust it. Nothing is reordered; the reading order stays the same. */
-.inbox { grid-template-columns: 420px 1fr; }
-.dcol { max-width: none; display: grid; grid-template-columns: minmax(0, 720px) minmax(0, 440px); column-gap: 32px; row-gap: 20px; align-items: start; grid-auto-flow: row dense; }
-.dcol > * { grid-column: 1; }
-.dcol > .sec:nth-of-type(3), .dcol > .sec:nth-of-type(4), .dcol > .coll, .dcol > .sec:nth-of-type(5) { grid-column: 2; }
-.dcol > .card-head { grid-row: 1; }
-.dcol > .sec:nth-of-type(1) { grid-row: 2 / span 3; }
-.dcol > .sec:nth-of-type(2) { grid-row: 5; }
-.dcol > .sec:nth-of-type(3) { grid-row: 1 / span 2; }
-.dcol > .sec:nth-of-type(4) { grid-row: 3; }
-.dcol > .coll { grid-row: 4; }
-.dcol > .sec:nth-of-type(5) { grid-row: 5; }
+{{inboxlist}}
+<section class="pane grow">
+  <header class="bar"></header>
+  <div class="scroll"><article class="doc decision">
+    <h1 class="title">Reply to Dana</h1>
+    <p class="meta">Slack<span class="sep"></span>#team-payments<span class="sep"></span>as @zzz</p>
+    <div class="pv">
+      <div class="msg ctx">@av(sam)<div><div class="mh"><b>Sam Patel</b><time>09:12</time></div><p>Release is Thursday, anything blocking?</p></div></div>
+      <div class="msg ctx">@av(dana)<div><div class="mh"><b>Dana Kim</b><time>09:21</time></div><p><span class="mention">@zzz</span> can you look at PAY-42 before the release?</p></div></div>
+      <div class="msg-sep"></div>
+      <div class="msg mine">@av(zzz)<div><div class="mh"><b>Zed Ward</b></div>{{draft}}</div></div>
+    </div>
+    <div class="acts">
+      <button data-go="inbox-more" class="btn icon lg" title="More">@i(ellipsis)</button>
+      <button data-go="inbox-edit" class="btn lg" title="Edit  E">Edit</button>
+      <button data-go="notifications" class="btn lg primary" title="Approve  A">Approve</button>
+    </div>
+  </article></div>
+</section>
+<aside class="pane inspector">
+  <header class="bar"></header>
+  <div class="scroll"><div class="det">
+    <section><h3>Why now</h3><p>Dana asked 2 h ago. The release is Thursday.</p></section>
+    <section><h3>Summary</h3><p class="t2">Tells Dana you're on it, points to the fix in <span style="white-space:nowrap">pay/api!123</span> and commits to a review by Wednesday, a day before the release.</p></section>
+    <section><h3>Sources</h3><div class="srcs">
+      <a class="li">@src(slack)<span class="grow trunc">Dana in #team-payments</span><span class="end">09:21</span>@i(arrow-up-right sm)</a>
+      <a class="li">@src(jira)<span class="grow trunc">PAY-42 · In Progress</span>@i(arrow-up-right sm)</a>
+      <a class="li">@src(gitlab)<span class="grow trunc">pay/api!123 · pipeline passed</span>@i(arrow-up-right sm)</a>
+    </div></section>
+    <section><h3>Checked</h3><ul class="claims">
+      <li class="ok">@i(check)<span>The fix is in pay/api!123</span></li>
+      <li class="ok">@i(check)<span>The release is Thursday 17 Dec</span></li>
+      <li class="unv">@i(circle-dashed)<span class="t2">Sam hasn't confirmed he can review by Wednesday</span></li>
+    </ul></section>
+    <p class="origin">Prepared by Drafter · 6 min ago<span class="grow"></span><a data-go="agents" class="link">View session</a></p>
+  </div></div>
+</aside>

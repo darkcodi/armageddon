@@ -1,58 +1,8 @@
 <!--
-title: Ask panel at 1024×680 (overlay over the detail)
+title: Ask panel at 1024×680 (over the card)
 group: 10 Narrow & wide
 size: 1024x680
 css: agents
-attrs: data-nav="inbox" data-sel="reply" data-sidebar="rail" data-os="linux" data-ask="open"
 from: ask-chat
-askgo: narrow-inbox
+attrs: data-nav="inbox" data-sel="mr" data-ask="open" data-sidebar="hidden" data-os="linux" data-narrow="1"
 -->
-<!-- @style -->
-.win[data-sidebar="rail"] .inbox { grid-template-columns: 316px 1fr; }
-.win[data-sidebar="rail"] .ilist-title .seg span:not(.on) { display: none; }
-.win[data-sidebar="rail"] .ilist-title .seg { display: none; }
-.win[data-sidebar="rail"] .igroup-head .ga { display: none; }
-.win[data-sidebar="rail"] .ilist-filters .pilltab:last-child { display: none; }
-.win[data-sidebar="rail"] .ilist-filters { margin-left: -8px; }
-.win[data-sidebar="rail"] .dbody { padding: 16px 20px; }
-.win[data-sidebar="rail"] .dbar { padding-left: 20px; }
-.win[data-sidebar="rail"] .abar { padding: 10px 12px 12px 20px; }
-.win[data-sidebar="rail"] .abar-note { display: none; }
-.win[data-sidebar="rail"] .abar .wl, .win[data-sidebar="rail"] .abar .inv { display: none; }
-.win[data-sidebar="rail"] .card-title { font-size: 17px; line-height: 24px; }
-.win[data-sidebar="rail"] .kicker > span:nth-child(4) { display: none; }
-.win[data-sidebar="rail"] .statusbar .bridge .st, .win[data-sidebar="rail"] .statusbar .right { display: none; }
-.win[data-sidebar="rail"] .tb-ask kbd, .win[data-sidebar="rail"] .needs-counter .lbl, .win[data-sidebar="rail"] .tb-focus { display: none; }
-.win[data-sidebar="rail"] .xa-env .thin { display: none; }
-/* Below 1280 px the Ask panel floats over the detail pane; the list stays live and undimmed. */
-.win[data-ask="open"] .wbody { position: relative; }
-.win[data-ask="open"] .main { margin-right: 8px; }
-.win[data-ask="open"] .ask { position: absolute; right: 14px; top: 6px; bottom: 6px; width: 380px; z-index: 30; margin: 0; border-color: var(--border-strong); box-shadow: var(--shadow-popover); }
-.win[data-ask="open"] .idetail { position: relative; }
-.win[data-ask="open"] .idetail::after { content: ""; position: absolute; inset: 0; background: color-mix(in srgb, var(--chrome) 55%, transparent); z-index: 5; }
-<!-- @main -->
-<div class="inbox">
-{{inboxlist}}
-<section class="idetail">
-  <div class="dbar">
-    <div class="crumbs">@i(needs t-needs)<span class="trunc">PAY-42 Refund rounding</span></div>
-    <span class="pos">4 of 8</span>
-    <button class="btn ghost icon sm">@i(chevron-up)</button>
-    <button class="btn ghost icon sm">@i(chevron-down)</button>
-  </div>
-  <div class="dbody">
-{{replycard}}
-  </div>
-  <div class="abar">
-    <div class="abar-row">
-      <button class="btn primary">@i(check) Approve <kbd>A</kbd></button>
-      <button class="btn">Edit</button>
-      <button class="btn">Reject</button>
-      <button class="btn">Defer @i(chevron-down caret)</button>
-      <span class="grow"></span>
-      <button class="btn ghost icon" title="Walk me through  W">@i(footprints)</button>
-      <button class="btn ghost icon" title="Dismiss, Investigate, Feedback">@i(ellipsis)</button>
-    </div>
-  </div>
-</section>
-</div>

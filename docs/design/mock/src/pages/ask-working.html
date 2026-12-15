@@ -1,45 +1,26 @@
 <!--
 title: Ask panel · working and streaming
 group: 06 P1 · Agents & Ask
-size: 1440x900
 css: agents
-attrs: data-nav="inbox" data-sel="mr" data-ask="open" data-sidebar="rail"
-from: ask-walkthrough
+from: inbox-mr
 askgo: inbox-mr
+attrs: data-nav="inbox" data-sel="mr" data-ask="open" data-sidebar="hidden"
 -->
 <!-- @ask -->
 <aside class="ask">
-  <div class="ask-head"><h2>@i(message-circle-question) Ask</h2><button class="btn ghost icon sm" title="History">@i(history)</button><button class="btn ghost icon sm" title="New conversation">@i(square-pen)</button><button data-go="inbox-mr" class="btn ghost icon sm" title="Close  ⌘.">@i(x)</button></div>
-  <div class="ask-ctx">About <span class="ctx-chip">@src(gitlab xs)<span class="trunc">Comment on pay/api!118 at src/client.rs:118</span>@i(x x)</span></div>
-  <div class="ask-body chat">
-    <div class="tx-fade"></div>
-    <div class="msg-ai refuse">
-      <p>I can't approve from here. Anything that leaves this machine is approved on its card, where you see the exact text and where it goes.</p>
-      <div><button data-go="inbox-mr" class="btn sm">@i(arrow-up-right) Open the card</button></div>
-    </div>
-    <div class="msg-me">Remind me about Priya's certs tomorrow at 10</div>
-    <div class="msg-ai">
-      <div class="who">@i(message-circle-question xs) Ask</div>
-      <p>Added to Today for Wed 16 Dec, 10:00. Nothing goes to Priya.</p>
-      <span class="undo-chip" style="align-self:flex-start">@i(circle-check xs) Reminder set · Wed 10:00<button class="btn ghost xs">Undo</button></span>
-    </div>
-    <div class="ts">11:27 · attached the open card</div>
-    <div class="msg-me">What happens if Sam merges !118 as it is?</div>
-    <div class="msg-ai">
-      <div class="who">@i(message-circle-question xs) Ask</div>
-      <div class="working">
-        <div class="wh">@i(loader-circle) Looking at pay/api!118…<span class="grow"></span><span class="t-xs subtle">8 s</span></div>
-        <div class="ws">@i(check) Read the MR diff · 3 files</div>
-        <div class="ws">@i(check) Searched stored events for retry storms</div>
-        <div class="ws fg">@i(loader-circle) Reading tests/retry.rs</div>
-      </div>
-      <p>Most charges behave the same. The risk is at settlement: refunds refill the retry budget while a charge for the same merchant is still retrying, so that charge never runs out of attempts<span class="stream-caret"></span></p>
+  <header class="bar"><h2 class="bar-title">Ask</h2></header>
+  <div class="ask-body">
+    <div class="ctx-chip" title="Answers are about what you have selected">@i(git-pull-request)<span>Comment on src/client.rs:118</span>@i(x x)</div>
+    <div class="bub">Is the retry cap tested anywhere?</div>
+    <div class="say">
+      <div class="done-step">@i(check)Read tests/retry.rs</div>
+      <div class="done-step">@i(check)Searched pay/api for max_retries</div>
+      <div class="working"><span class="spin"></span>Looking at pay/api!118…</div>
+      <p><code>tests/retry.rs</code> covers the budget with one thread only. Nothing refills the budget while <code>charge</code> is retrying, so the case in your comment isn't tested<span class="caret"></span></p>
     </div>
   </div>
-  <div class="ask-foot">
-    <div class="composer">
-      <div class="ph">Ask a follow-up about this card…</div>
-      <div class="cbar"><span class="ctxl">@i(link) Attached to the card</span><span class="grow"></span><button class="btn sm">@i(square) Stop <kbd>Esc</kbd></button></div>
-    </div>
-  </div>
+  <div class="ask-foot"><div class="ask-in"><span class="ph">Ask a follow-up</span><span class="send on" title="Stop  Esc">@i(square stopi)</span></div></div>
 </aside>
+<!-- @style -->
+.say code { font-size: 12px; }
+.send .stopi { width: 10px; height: 10px; fill: currentColor; stroke-width: 0; }

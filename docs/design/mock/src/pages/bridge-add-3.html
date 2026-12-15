@@ -1,54 +1,23 @@
 <!--
 title: Add bridge · 3 Connected
 group: 03 P0 · Bridges
-size: 1440x900
 css: bridges
 from: bridges
-attrs: data-nav="bridges"
+attrs: data-snav="bridges"
 -->
 <!-- @overlay -->
 <div class="scrim"></div>
-<div class="dialog" style="left:350px;top:64px;width:740px">
-  <div class="dialog-head"><h2>Add bridge</h2><button data-go="bridges" class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
-  <div class="stepper">
-    <span class="st done"><span class="n">@i(check)</span>Program</span><span class="line done"></span>
-    <span class="st done"><span class="n">@i(check)</span>Access token</span><span class="line done"></span>
-    <span class="st on"><span class="n">3</span>Connect</span>
+<div class="dialog add">
+  <div class="dh"><h2 class="dt">Add bridge</h2><span class="step">3 of 3</span></div>
+  <div class="center">
+    @i(circle-check xl t-good)
+    <h3 class="h2">Confluence is connected</h3>
+    <p>Version 0.3.1 · acts as @zzz</p>
   </div>
-  <div class="dialog-body" style="padding-top:18px;gap:14px">
-    <div class="conn-hero">
-      <div class="big good">@i(circle-check xl)</div>
-      <div class="grow"><h3>Sentry is connected</h3><p>Hello received 11:24:07 · sentry-bridge 0.2.0 · protocol 1.0 · acts as @av(zzz xs) <b class="fg">@zzz</b> (Zed Ward)</p></div>
-    </div>
-    <div class="banner work">@i(loader-circle)<span class="grow">First scan running: <b>1 of 3</b> scopes complete</span><span class="progress" style="width:140px"><span style="width:34%"></span></span></div>
-    <div class="caps">
-      <div class="cap"><div class="ch">@i(radar) Watches <span class="n">3 scopes</span></div><ul>
-        <li>@i(dot t-good xs)<span>Issues in pay-api</span><span class="sp"></span><span class="m">project · every 5 min</span></li>
-        <li>@i(loader-circle t-work xs)<span>Issues in pay-web</span><span class="sp"></span><span class="m">project · every 5 min</span></li>
-        <li>@i(loader-circle t-work xs)<span>Alerts assigned to me</span><span class="sp"></span><span class="m">queue · on events only</span></li>
-      </ul></div>
-      <div class="cap"><div class="ch">@i(inbox) Reports <span class="n">3 event kinds</span></div><ul>
-        <li><code>alert.fired</code><span class="sp"></span><span class="m">standard</span></li>
-        <li><code>alert.resolved</code><span class="sp"></span><span class="m">standard</span></li>
-        <li><code>x.sentry.issue_regressed</code><span class="sp"></span><span class="m">stored, shown as fields</span></li>
-      </ul></div>
-      <div class="cap"><div class="ch">@i(send) Can do, as you <span class="n">3 actions</span></div><ul>
-        <li>Comment on issue <code>x.sentry.comment</code><span class="sp"></span><span class="badge sm">Ask</span></li>
-        <li>Resolve issue <code>x.sentry.resolve</code><span class="sp"></span><span class="badge sm">Ask</span></li>
-        <li>Test <code>test.echo</code><span class="sp"></span><span class="m">does nothing outside</span></li>
-      </ul></div>
-      <div class="cap"><div class="ch">@i(message-square-reply) Answers <span class="n">4 requests</span></div><ul>
-        <li><code>scan</code><span class="sp"></span><span class="m">scan now</span></li>
-        <li><code>object</code><span class="sp"></span><span class="m">an issue's current state</span></li>
-        <li><code>search</code> · <code>test.ping</code><span class="sp"></span><span class="m">search, liveness</span></li>
-      </ul></div>
-    </div>
-    <div class="banner info">@i(info)<span class="grow"><b>1 note from its hello:</b> <code>x.sentry.issue_regressed</code> isn't a standard kind. Its events are kept and searchable, but built-in playbooks won't act on them.</span></div>
-    <div class="row gap-8 t-sm muted">@i(shield-check xs)<span>Its two outward actions start at <b class="fg">Ask</b>: nothing is sent without your approval. Change it in Settings › Autonomy.</span></div>
-  </div>
-  <div class="dialog-foot">
-    <button data-go="bridge-settings" class="btn">@i(settings-2) Open its settings</button>
-    <span class="grow"></span>
-    <button data-go="bridges" class="btn primary">Done <kbd>⏎</kbd></button>
-  </div>
+  <dl class="can">
+    <div><dt>Reports</dt><dd>Page comments, mentions of @zzz</dd></div>
+    <div><dt>Can do</dt><dd>Comment on a page, reply to a comment</dd></div>
+    <div><dt>Answers</dt><dd>Search pages, read a page</dd></div>
+  </dl>
+  <div class="acts"><button data-go="bridges" class="btn primary" title="↩">Done</button></div>
 </div>

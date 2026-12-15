@@ -1,119 +1,56 @@
 <!--
-title: Inbox · 54 cards, grouped, batch approve
+title: Inbox · 54 decisions, approving a group at once
 group: 01 P0 · Inbox
-size: 1440x900
 css: global
 count: 54
 attrs: data-nav="inbox"
 -->
-<!-- @main -->
-<div class="inbox">
-<section class="ilist">
-  <div class="ilist-head">
-    <div class="ilist-title">
-      <h1>Inbox</h1>
-      <div class="seg"><span class="on">@i(rows-3) List</span><span>@i(square-stack) Triage</span></div>
-      <button class="btn ghost icon sm">@i(list-filter)</button>
-    </div>
-    <div class="ilist-filters pilltabs">
-      <a class="pilltab on">Needs you <span class="n needs">54</span></a>
-      <a class="pilltab">Deferred <span class="n">7</span></a>
-      <a class="pilltab" title="Hidden by rules">Hidden <span class="n">31</span></a>
-      <a class="pilltab">Decided</a>
-    </div>
-  </div>
-  <div class="ilist-body" style="padding-top:6px">
-    <div class="igroup-head" style="padding-left:8px">@i(arrow-down-wide-narrow)<span>Grouped by workstream · most urgent first</span><span class="ga">@i(chevrons-down-up xs) Collapse all</span></div>
-    <div class="gl-gh">@i(chevron-right chev)@i(needs st t-needs)<span class="t">Checkout latency after v2.31.0</span><span class="kinds">@i(send)@i(shield-question)</span><span class="count">2</span><span class="age">9 min</span></div>
-    <div class="gl-gh">@i(chevron-right chev)@i(needs st t-needs)<span class="t">PAY-42 Refund rounding</span><span class="kinds">@i(reply)@i(move-right)</span><span class="count">2</span><span class="age">6 min</span></div>
-    <div class="gl-gh on">@i(chevron-down chev)@i(needs st t-needs)<span class="t">Review: pay/web!88 checkout copy</span><span class="kinds">@i(message-square-code)</span><span class="count">4</span><span class="age">12 min</span></div>
-    <div class="gl-sub">
-      <div class="irow gl-chk"><span class="check on"></span>@i(message-square-code ki)<div class="it trunc">Comment at CheckoutSummary.tsx:42</div><div class="ia">12 min</div><div class="im">@src(gitlab xs)<span class="tg">Missing VAT line for EU cards</span></div></div>
-      <div class="irow gl-chk"><span class="check on"></span>@i(message-square-code ki)<div class="it trunc">Comment at CheckoutSummary.tsx:57</div><div class="ia">12 min</div><div class="im">@src(gitlab xs)<span class="tg">Hard-coded "€" ignores currency</span></div></div>
-      <div class="irow gl-chk"><span class="check on"></span>@i(message-square-code ki)<div class="it trunc">Comment at copy/en.json:118</div><div class="ia">12 min</div><div class="im">@src(gitlab xs)<span class="tg">"Charged" should be "Authorized"</span></div></div>
-      <div class="irow gl-chk"><span class="check"></span>@i(message-square-code ki)<div class="it trunc" style="color:var(--muted-foreground)">Comment at copy/en.json:121</div><div class="ia">12 min</div><div class="im">@src(gitlab xs)<span class="tg">Wording nit · unchecked</span></div></div>
-    </div>
-    <div class="gl-gh">@i(chevron-right chev)@i(needs st t-needs)<span class="t">Review: pay/api!118 retry budget</span><span class="kinds">@i(message-square-code)</span><span class="count">1</span><span class="age">38 min</span></div>
-    <div class="gl-gh">@i(chevron-right chev)@i(needs st t-needs)<span class="t">Release v2.32.0: close shipped tickets</span><span class="kinds">@i(move-right)</span><span class="count">12</span><span class="age">1 h</span></div>
-    <div class="gl-gh">@i(chevron-right chev)@i(needs st t-needs)<span class="t">Review: pay/web!91 nitpicks</span><span class="kinds">@i(message-square-code)</span><span class="count">14</span><span class="age">2 h</span></div>
-    <div class="gl-gh">@i(chevron-right chev)@i(needs st t-needs)<span class="t">Dependency updates in pay/api</span><span class="kinds">@i(git-merge)</span><span class="count">4</span><span class="age">3 h</span></div>
-    <div class="gl-gh low">@i(chevron-right chev)@i(at-sign st t-subtle)<span class="t">Mentions in #random</span><span class="kinds">@i(reply)@i(smile-plus)</span><span class="count">9</span><span class="age">5 h</span></div>
-    <div class="gl-gh low">@i(chevron-right chev)@i(lightbulb st t-subtle)<span class="t">Suggestions</span><span class="kinds">@i(folder-plus)@i(list-checks)</span><span class="count">6</span><span class="age">1 d</span></div>
-    <div class="gl-heldnote" style="margin-top:10px">@i(lightbulb) 9 mentions in #random look low-value. <a class="link">Stop bringing these?</a></div>
-  </div>
+<section class="pane inbox-list">
+  <header class="bar"><h1 class="bar-title">Inbox</h1><span class="grow"></span><button data-go="inbox-filter" class="btn icon" title="Show deferred, hidden or decided">@i(list-filter)</button></header>
+  <div class="scroll"><div class="ilist">
+    <div class="igroup gc">Checkout latency after v2.31.0<span class="n">2</span></div>
+    <a data-go="agent-session" class="irow"><span class="it">Allow a Splunk search</span><span class="ia">3 min</span><span class="is">Investigator is waiting for you</span></a>
+    <a data-go="inbox-post" class="irow"><span class="it">Post in #checkout-oncall</span><span class="ia">9 min</span><span class="is">Alert firing for 22 min</span></a>
+    <div class="igroup gc sel">PAY-42 Refund rounding<span class="n">3</span></div>
+    <a data-go="inbox" class="irow ingroup"><span class="it">Reply to Dana</span><span class="ia">6 min</span><span class="is">#team-payments · Dana waiting 2 h</span></a>
+    <a data-go="inbox-move" class="irow ingroup"><span class="it">Move PAY-42 to In Review</span><span class="ia">6 min</span><span class="is">Jira · release is Thursday</span></a>
+    <a class="irow ingroup last"><span class="it">Reply on pay/api!123</span><span class="ia">12 min</span><span class="is">Sam asked about the rounding mode</span></a>
+    <div class="igroup gc">Review: pay/api!118 retry budget<span class="n">1</span></div>
+    <a data-go="inbox-mr" class="irow"><span class="it">Comment on src/client.rs:118</span><span class="ia">38 min</span><span class="is">pay/api!118 · Sam waiting 26 h</span></a>
+    <div class="igroup gc">Billing: move to minor units<span class="n">4</span></div>
+    <a data-go="agent-question" class="irow"><span class="it">Answer Coder: keep the old column?</span><span class="ia">14 min</span><span class="is">Coder is waiting for you</span></a>
+    <a class="irow"><span class="it">Comment on pay/api!120</span><span class="ia">40 min</span><span class="is">Explains the test_proration fix</span></a>
+    <a class="irow"><span class="it">Move PAY-31 to In Review</span><span class="ia">40 min</span><span class="is">Jira · after the pipeline passes</span></a>
+    <a class="irow"><span class="it">Reply to Marco in #billing-dev</span><span class="ia">1 h</span><span class="is">#billing-dev · Marco waiting 1 h</span></a>
+    <div class="igroup gc">Release v2.32.0<span class="n">6</span></div>
+    <a class="irow"><span class="it">Approve pay/web!88</span><span class="ia">2 h</span><span class="is">pay/web!88 · pipeline passed</span></a>
+    <a class="irow"><span class="it">Post the release notes in #payments</span><span class="ia">2 h</span><span class="is">#payments · due today</span></a>
+  </div></div>
 </section>
-<section class="idetail">
-  <div class="dbar">
-    <div class="crumbs">@i(needs t-needs)<span>Review: pay/web!88 checkout copy</span><span class="sep">/</span><b>4 decisions</b></div>
-    <span class="pos">3 of 9 groups</span>
-    <button class="btn ghost icon sm">@i(chevron-up)</button>
-    <button class="btn ghost icon sm">@i(chevron-down)</button>
-  </div>
-  <div class="dbody">
-    <div class="dcol" style="gap:16px">
-      <header class="card-head">
-        <div class="kicker">
-          <span class="badge st-needs">@i(needs) 4 need your approval</span>
-          <span>Comments on an MR</span>
-          <span>Reviewer · 12 min ago</span>
-        </div>
-        <h1 class="card-title">Post 3 review comments on pay/web!88</h1>
-        <p class="why">@i(clock)<b>Why now</b><span>Ana asked for your review this morning; the EU checkout ships with Thursday's release.</span></p>
-      </header>
-      <div class="xa">
-        <div class="xa-env">
-          <span class="dest">@src(gitlab)GitLab<span class="sep">›</span>pay/web!88<span class="sep">›</span><span class="thin">at head <code>7c1e9a2</code> · Checkout copy for EU cards</span></span>
-          <span class="as">Posts as @av(zzz xs)<b>@zzz</b></span>
-        </div>
-        <div class="gl-batch" style="border:0;border-radius:0">
-          <div class="gl-bitem">
-            <span class="check on"></span>
-            <div>
-              <div class="loc">src/checkout/CheckoutSummary.tsx:42 <span class="muted">· inline, new line</span></div>
-              <div class="snip"><div class="ln hl"><span class="no">42</span><span class="mk"> </span><span>  {lines.map(l =&gt; &lt;Line key={l.id} {...l} /&gt;)}</span></div></div>
-              <div class="cmt">@av(zzz xs)<span>EU cards need the VAT line even when it's 0. Could we render it whenever <code>region === "EU"</code>?</span></div>
-            </div>
-          </div>
-          <div class="gl-bitem">
-            <span class="check on"></span>
-            <div>
-              <div class="loc">src/checkout/CheckoutSummary.tsx:57 <span class="muted">· inline, new line</span></div>
-              <div class="snip"><div class="ln hl"><span class="no">57</span><span class="mk"> </span><span>  &lt;Total&gt;€{formatAmount(total)}&lt;/Total&gt;</span></div></div>
-              <div class="cmt">@av(zzz xs)<span>This hard-codes "€". <code>formatMoney(total, currency)</code> already handles the symbol and its position.</span></div>
-            </div>
-          </div>
-          <div class="gl-bitem">
-            <span class="check on"></span>
-            <div>
-              <div class="loc">copy/en.json:118 <span class="muted">· inline, new line</span></div>
-              <div class="snip"><div class="ln hl"><span class="no">118</span><span class="mk"> </span><span>  "summary.charged": "Charged to your card",</span></div></div>
-              <div class="cmt">@av(zzz xs)<span>At this point the card is only authorized, not charged. "Authorized on your card"?</span></div>
-            </div>
-          </div>
-          <div class="gl-bitem off">
-            <span class="check"></span>
-            <div>
-              <div class="loc">copy/en.json:121 <span class="muted">· inline, new line</span></div>
-              <div class="cmt">@av(zzz xs)<span>Nit: "Pay now" reads better than "Complete payment".</span></div>
-              <div class="wont">@i(circle-minus) Unchecked: stays in the Inbox, not posted</div>
-            </div>
-          </div>
-        </div>
-      </div>
+<section class="pane grow">
+  <header class="bar"></header>
+  <div class="scroll"><article class="doc decision batch">
+    <h1 class="title">PAY-42 Refund rounding</h1>
+    <p class="meta">3 decisions<span class="sep"></span>Slack, Jira and GitLab<span class="sep"></span>as @zzz</p>
+    <div class="pv">
+      <div class="pv-head">Reply in #team-payments</div>
+      <div class="msg mine">@av(zzz)<div><div class="mh"><b>Zed Ward</b></div><p>Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it reviewed by Wednesday end of day.</p></div></div>
     </div>
-    <div class="scrollbar" style="top:8px;height:420px"></div>
-  </div>
-  <div class="abar">
-    <div class="abar-note">@i(info) Each comment is its own exact payload and is approved as shown. If the MR gets new commits first, none are posted.</div>
-    <div class="abar-row">
-      <button data-go="notifications" class="btn primary">@i(check-check) Approve 3 <kbd>⇧A</kbd></button>
-      <button data-go="inbox-mr" class="btn">Review one by one</button>
-      <button class="btn">Defer all @i(chevron-down caret)</button>
-      <button class="btn">Dismiss all @i(chevron-down caret)</button>
-      <span class="grow"></span>
-      <button class="btn ghost">@i(footprints) Walk me through</button>
-      <button class="btn ghost icon">@i(ellipsis)</button>
+    <div class="pv jira">
+      <div class="pv-head">Move PAY-42 Refund rounding</div>
+      <div class="move-row"><span class="lozenge">In Progress</span>@i(arrow-right sm)<span class="lozenge blue">In Review</span></div>
+      <div class="msg-sep"></div>
+      <div class="msg mine">@av(zzz)<div><div class="mh"><b>Zed Ward</b></div><p>Fix in pay/api!123.</p></div></div>
     </div>
-  </div>
+    <div class="pv gl">
+      <div class="pv-head">Reply on pay/api!123</div>
+      <div class="msg ctx">@av(sam)<div><div class="mh"><b>Sam Patel</b><time>09:40</time></div><p>Is the rounding mode half-even on purpose?</p></div></div>
+      <div class="msg-sep"></div>
+      <div class="msg mine">@av(zzz)<div><div class="mh"><b>Zed Ward</b></div><p>Yes, half-even matches the ledger. I added a test for it in 4f2a9c1.</p></div></div>
+    </div>
+    <div class="acts">
+      <button data-go="inbox" class="btn icon lg" title="More">@i(ellipsis)</button>
+      <button data-go="notifications" class="btn lg primary" title="Approve all  ⇧A">Approve all 3</button>
+    </div>
+  </article></div>
 </section>
-</div>

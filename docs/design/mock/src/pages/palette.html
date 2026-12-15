@@ -1,96 +1,27 @@
 <!--
 title: Command palette · searching "pay-42"
 group: 04 P0 · Global
-size: 1440x900
 from: inbox
 css: global
 attrs: data-nav="inbox" data-sel="reply"
 -->
 <!-- @overlay -->
-<div class="gl-scrim-soft"></div>
-<div class="gl-palette pop">
-  <div class="gl-pal-input">
-    @i(search)
-    <div class="q">pay-42<span class="caret"></span></div>
-    <span class="tag">Ref</span>
-    <kbd>Esc</kbd>
+<div class="scrim"></div>
+<div class="pop palette">
+  <div class="pal-input">@i(search)<span>pay-42<span class="caret"></span></span><span class="kbd" title="Close">esc</span></div>
+  <div class="pal-list">
+    <div class="mhead">Workstreams</div>
+    <a data-go="workstream" class="pal-row on"><span class="glyph"><span class="dot needs"></span></span><span class="grow trunc"><b>PAY-42</b> Refund rounding</span><span class="end">Needs you</span><span class="kbd">↩</span></a>
+    <div class="mhead">Decisions</div>
+    <a data-go="inbox" class="pal-row">@i(reply)<span class="grow trunc">Reply to Dana</span><span class="end">#team-payments</span></a>
+    <a data-go="inbox-move" class="pal-row">@i(arrow-right)<span class="grow trunc">Move <b>PAY-42</b> to In Review</span><span class="end">Jira</span></a>
+    <div class="mhead">Events</div>
+    <a class="pal-row">@src(slack)<span class="grow trunc">Dana Kim <span class="t2">@zzz can you look at <b>PAY-42</b> before the release?</span></span><span class="end">09:21</span></a>
+    <a class="pal-row">@src(gitlab)<span class="grow trunc">pay/api!123 <span class="t2">Fix refund rounding (<b>PAY-42</b>) · pipeline passed</span></span><span class="end">08:47</span></a>
+    <a class="pal-row">@src(jira)<span class="grow trunc"><b>PAY-42</b> <span class="t2">moved to In Progress by you</span></span><span class="end">Mon</span></a>
+    <div class="mhead">Commands</div>
+    <a class="pal-row">@i(external-link)<span class="grow">Open <b>PAY-42</b> in Jira</span></a>
+    <a class="pal-row">@i(eye)<span class="grow">Watch <b>PAY-42</b> for status changes</span></a>
   </div>
-  <div class="gl-pal-scope pilltabs">
-    <a class="pilltab on">All</a>
-    <a class="pilltab">Decisions</a>
-    <a class="pilltab">Workstreams</a>
-    <a class="pilltab">Events</a>
-    <a class="pilltab">People</a>
-    <a class="pilltab">Commands <span class="n">&gt;</span></a>
-  </div>
-  <div class="gl-pal-list">
-    <div class="gl-pal-sec">Decisions <span class="n">2</span></div>
-    <div data-go="inbox" class="gl-pal-row on">
-      <span class="ic">@i(reply)</span>
-      <span class="tt"><span class="mn">Reply to Dana in #team-payments</span><span class="sub"><span class="hit">PAY-42</span> · Slack reply</span></span>
-      <span class="rt"><span class="badge sm st-needs">@i(needs) Needs you</span><kbd>⏎</kbd></span>
-    </div>
-    <div data-go="inbox" class="gl-pal-row">
-      <span class="ic">@i(move-right)</span>
-      <span class="tt"><span class="mn">Move <span class="hit">PAY-42</span> to In Review</span><span class="sub">Jira move</span></span>
-      <span class="rt"><span class="badge sm st-needs">@i(needs) Needs you</span></span>
-    </div>
-
-    <div class="gl-pal-sec">Workstreams <span class="n">1</span></div>
-    <div data-go="workstream" class="gl-pal-row">
-      <span class="ic">@i(needs t-needs)</span>
-      <span class="tt"><span class="mn"><span class="hit">PAY-42</span> Refund rounding</span><span class="sub">2 decisions · waiting on you · promised Dana before Thursday</span></span>
-      <span class="rt">@src(jira xs)@src(gitlab xs)@src(slack xs)</span>
-    </div>
-
-    <div class="gl-pal-sec">Events <span class="n">14</span><span class="more">Show all · <kbd class="bare">⌘↓</kbd></span></div>
-    <div data-go="inbox" class="gl-pal-row">
-      <span class="ic">@src(slack)</span>
-      <span class="tt"><span class="mn">Dana Kim: @zzz can you look at <span class="hit">PAY-42</span> before the release?</span></span>
-      <span class="rt">#team-payments · 09:21</span>
-    </div>
-    <div data-go="workstream" class="gl-pal-row">
-      <span class="ic">@src(gitlab)</span>
-      <span class="tt"><span class="mn">pay/api!123 pipeline #4471 passed</span><span class="sub">Fixes <span class="hit">PAY-42</span></span></span>
-      <span class="rt">11:10</span>
-    </div>
-
-    <div class="gl-pal-sec">People <span class="n">2</span></div>
-    <div class="gl-pal-row">
-      <span class="ic">@av(dana xs)</span>
-      <span class="tt"><span class="mn">Dana Kim</span><span class="sub">@dana · reporter of <span class="hit">PAY-42</span> · product manager</span></span>
-      <span class="rt">Slack · Jira</span>
-    </div>
-    <div class="gl-pal-row">
-      <span class="ic">@av(marco xs)</span>
-      <span class="tt"><span class="mn">Marco Rossi</span><span class="sub">@marco · approved pay/api!123</span></span>
-      <span class="rt">GitLab · Slack</span>
-    </div>
-
-    <div class="gl-pal-sec">Commands</div>
-    <div data-go="focus" class="gl-pal-row">
-      <span class="ic">@i(moon)</span>
-      <span class="tt"><span class="mn">Focus on <span class="hit">PAY-42</span> for 2 h</span><span class="sub">Only PAY-42 and urgent items reach you</span></span>
-      <span class="rt"><kbd>⌘⇧F</kbd></span>
-    </div>
-    <div class="gl-pal-row">
-      <span class="ic">@i(eye)</span>
-      <span class="tt"><span class="mn">Watch <span class="hit">PAY-42</span>: tell me when it changes</span></span>
-      <span class="rt">Watch</span>
-    </div>
-
-    <div data-go="ask-chat" class="gl-pal-row gl-askrow">
-      <span class="ic">@i(message-circle-question)</span>
-      <span class="tt"><span class="mn">Ask the assistant about “pay-42”</span><span class="sub">Opens the Ask panel with this as your question</span></span>
-      <span class="rt"><kbd>⌘⏎</kbd></span>
-    </div>
-  </div>
-  <div class="gl-pal-foot">
-    <span><kbd>↑</kbd><kbd>↓</kbd> move</span>
-    <span><kbd>⏎</kbd> open</span>
-    <span><kbd>Tab</kbd> filter</span>
-    <span><kbd>&gt;</kbd> commands only</span>
-    <span class="grow"></span>
-    <span><kbd>⌘⏎</kbd> ask the assistant</span>
-  </div>
+  <div class="pal-ask"><a data-go="ask-chat" class="pal-row">@i(message-circle)<span class="grow">Ask about “pay-42”</span><span class="keys"><span class="kbd">⌘</span><span class="kbd">↩</span></span></a></div>
 </div>

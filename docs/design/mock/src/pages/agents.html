@@ -1,111 +1,40 @@
 <!--
 title: Agents · sessions
 group: 06 P1 · Agents & Ask
-size: 1440x900
 css: agents
 attrs: data-nav="agents"
 -->
-<!-- @main -->
-<div class="page-head">
-  <h1>Agents</h1>
-  <div class="pilltabs" style="margin-left:12px">
-    <a class="pilltab on">All <span class="n">9</span></a>
-    <a class="pilltab">Needs you <span class="n needs">1</span></a>
-    <a class="pilltab">Working <span class="n">1</span></a>
-    <a class="pilltab">Idle <span class="n">1</span></a>
-    <a class="pilltab">Finished today <span class="n">6</span></a>
-  </div>
-  <span class="grow"></span>
-  <div class="input" style="width:220px">@i(search)<span class="ph">Filter by role or workstream</span></div>
-  <button class="btn">@i(plus) Start agent @i(chevron-down caret)</button>
-</div>
-<div class="ag-summary">
-  <div class="ag-stat"><span class="v">@i(needs t-needs)1</span><span class="l">needs you</span></div>
-  <div class="ag-stat"><span class="v">@i(loader-circle t-work)1</span><span class="l">working</span></div>
-  <div class="ag-stat"><span class="v">2 of 4</span><span class="l">slots in use</span></div>
-  <div class="ag-stat"><span class="v">990 k</span><span class="l">tokens today</span></div>
-  <div class="ag-stat"><span class="v">$7.48</span><span class="l">spent today</span></div>
-  <div class="ag-budget">
-    <div class="row"><span>Daily budget</span><span><b>$7.48</b> of $25.00</span></div>
-    <div class="progress neutral"><span style="width:30%"></span></div>
-  </div>
-</div>
-<div class="ag-list">
-  <div class="ag-grid ag-headrow">
-    <span></span><span>Agent · workstream</span><span>Status</span><span>Now</span><span class="r">Elapsed</span><span class="r">Tokens</span><span class="r">Cost</span><span></span>
-  </div>
-  <div class="ag-sec">Running <span class="n">3</span></div>
-  <div data-go="agent-session" class="ag-grid ag-row needs">
-    <span class="agent md">@i(radar)</span>
-    <div class="ag-name"><span class="n">Investigator <span class="m">Opus 5.5</span></span><span class="w">Checkout latency after v2.31.0</span></div>
-    <span><span class="badge st-needs">@i(needs) Needs you</span></span>
-    <div class="ag-act"><span class="a">Wants to run a Splunk search: <code>stats p95(db_wait_ms) by pool</code></span><span class="b">Paused 3 min · asked 11:21</span></div>
-    <span class="r">18 min</span><span class="r">212 k</span><span class="r cost">$1.84</span>
-    <div class="acts"><button data-go="agent-session" class="btn sm needs">Review @i(arrow-right)</button></div>
-  </div>
-  <div data-go="agent-question" class="ag-grid ag-row">
-    <span class="agent md">@i(code-xml)</span>
-    <div class="ag-name"><span class="n">Coder <span class="m">Opus 5.5</span></span><span class="w">Billing: move to minor units · pay/api!120</span></div>
-    <span><span class="badge st-work">@i(loader-circle) Working</span></span>
-    <div class="ag-act"><span class="a">Running <code>cargo test -p billing</code></span><span class="b">Fixing test_proration · worktree billing-minor-units</span></div>
-    <span class="r">41 min</span><span class="r">486 k</span><span class="r cost">$3.62</span>
-    <div class="acts"><button data-go="agent-live" class="btn ghost icon sm" title="Open live  ⌘⇧L">@i(square-terminal)</button><button class="btn ghost icon sm" title="More">@i(ellipsis)</button></div>
-  </div>
-  <div data-go="ask-chat" class="ag-grid ag-row quiet">
-    <span class="agent md">@i(message-circle-question)</span>
-    <div class="ag-name"><span class="n">Assistant <span class="m">Sonnet 5.5</span></span><span class="w">Ask panel · all workstreams</span></div>
-    <span><span class="badge st-quiet">@i(circle-pause) Idle</span></span>
-    <div class="ag-act"><span class="a">Last asked: "What am I blocking?"</span><span class="b">10:58 · wakes when you ask</span></div>
-    <span class="r">—</span><span class="r">38 k</span><span class="r cost">$0.09</span>
-    <div class="acts"><button data-go="ask-chat" class="btn ghost sm">Open Ask <kbd>⌘.</kbd></button></div>
-  </div>
-  <div class="ag-sec">Finished today <span class="n">6</span></div>
-  <div data-go="inbox" class="ag-grid ag-row">
-    <span class="agent md">@i(pen-line)</span>
-    <div class="ag-name"><span class="n">Drafter <span class="m">Sonnet 5.5</span></span><span class="w">PAY-42 Refund rounding</span></div>
-    <span><span class="badge st-good">@i(circle-check) Done</span></span>
-    <div class="ag-act"><span class="a">Drafted a reply to Dana, version 2</span><span class="b">Finished 11:18 · 1 decision in your Inbox</span></div>
-    <span class="r">52 s</span><span class="r">18 k</span><span class="r cost">$0.05</span>
-    <div class="acts"><button class="btn ghost sm">Transcript</button></div>
-  </div>
-  <div data-go="focus" class="ag-grid ag-row">
-    <span class="agent md">@i(pen-line)</span>
-    <div class="ag-name"><span class="n">Drafter <span class="m">Sonnet 5.5</span></span><span class="w">Checkout latency after v2.31.0</span></div>
-    <span><span class="badge st-good">@i(circle-check) Done</span></span>
-    <div class="ag-act"><span class="a">Drafted a post for #checkout-oncall with the p95 chart</span><span class="b">Finished 11:15 · 1 decision in your Inbox</span></div>
-    <span class="r">41 s</span><span class="r">12 k</span><span class="r cost">$0.03</span>
-    <div class="acts"><button class="btn ghost sm">Transcript</button></div>
-  </div>
-  <div data-go="inbox-mr" class="ag-grid ag-row">
-    <span class="agent md">@i(glasses)</span>
-    <div class="ag-name"><span class="n">Reviewer <span class="m">Opus 5.5</span></span><span class="w">Review: pay/api!118 retry budget</span></div>
-    <span><span class="badge st-good">@i(circle-check) Done</span></span>
-    <div class="ag-act"><span class="a">1 finding posted for review · 2 nitpicks held back</span><span class="b">Finished 10:46 · read 6 files in an isolated worktree</span></div>
-    <span class="r">4 min</span><span class="r">96 k</span><span class="r cost">$0.71</span>
-    <div class="acts"><button class="btn ghost sm">Transcript</button></div>
-  </div>
-  <div class="ag-grid ag-row">
-    <span class="agent md">@i(glasses)</span>
-    <div class="ag-name"><span class="n">Reviewer <span class="m">Opus 5.5</span></span><span class="w">Review: pay/web!57 refund status banner</span></div>
-    <span><span class="badge st-fail">@i(circle-x) Failed</span></span>
-    <div class="ag-act"><span class="a">Couldn't create a worktree: <code>pay/web</code> checkout is locked</span><span class="b">Failed 09:40 · nothing was posted</span></div>
-    <span class="r">12 s</span><span class="r">3 k</span><span class="r cost">$0.01</span>
-    <div class="acts"><button class="btn sm">@i(rotate-ccw) Retry</button></div>
-  </div>
-  <div class="ag-grid ag-row quiet">
-    <span class="agent md">@i(code-xml)</span>
-    <div class="ag-name"><span class="n">Coder <span class="m">Opus 5.5</span></span><span class="w">OPS-7 Rotate staging certificates</span></div>
-    <span><span class="badge st-quiet">@i(circle-stop) Stopped</span></span>
-    <div class="ag-act"><span class="a">Stopped by you: waiting for Priya's answer first</span><span class="b">08:52 · resumable</span></div>
-    <span class="r">6 min</span><span class="r">54 k</span><span class="r cost">$0.38</span>
-    <div class="acts"><button class="btn ghost sm">@i(play) Resume</button></div>
-  </div>
-  <div class="ag-grid ag-row quiet">
-    <span class="agent md">@i(radar)</span>
-    <div class="ag-name"><span class="n">Investigator <span class="m">Opus 5.5</span></span><span class="w">Overnight: Splunk source gap 02:10–02:50</span></div>
-    <span><span class="badge st-good">@i(circle-check) Done</span></span>
-    <div class="ag-act"><span class="a">The gap was the bridge's token expiring; 112 events backfilled</span><span class="b">Finished 08:31 · summary in your briefing</span></div>
-    <span class="r">3 min</span><span class="r">71 k</span><span class="r cost">$0.75</span>
-    <div class="acts"><button class="btn ghost sm">Transcript</button></div>
-  </div>
-</div>
+<section class="pane grow">
+  <header class="bar"></header>
+  <div class="scroll"><div class="doc wide">
+    <div class="page-head" style="padding-top:28px"><h1 class="title">Agents</h1></div>
+    <div class="ag-list">
+      <a data-go="agent-session" class="ag-row"><span class="glyph"><span class="dot needs"></span></span>
+        <div><div class="t">Investigator <span class="ws">· Checkout latency after v2.31.0</span></div><div class="s"><span class="t-needs">Needs you</span> · wants to run a Splunk search</div></div>
+        <span class="el">12 min</span><span class="cost">$0.38</span></a>
+      <a data-go="agent-question" class="ag-row"><span class="glyph"><span class="spin"></span></span>
+        <div><div class="t">Coder <span class="ws">· Billing: move to minor units</span></div><div class="s"><span class="t-work">Working</span> · running <code>cargo test -p billing</code></div></div>
+        <span class="el">8 min</span><span class="cost">$0.42</span></a>
+      <a data-go="ask-chat" class="ag-row"><span class="glyph"><span class="dot quiet"></span></span>
+        <div><div class="t">Assistant</div><div class="s">Idle</div></div>
+        <span class="el"></span><span class="cost">$0.06</span></a>
+    </div>
+    <div class="ag-label">Earlier today</div>
+    <div class="ag-list">
+      <a data-go="inbox-mr" class="ag-row past"><span class="glyph">@i(circle-check t-good)</span>
+        <div><div class="t">Reviewer <span class="ws">· Review: pay/api!118 retry budget</span></div><div class="s">Done · 1 finding, 2 nitpicks held back</div></div>
+        <span class="el">4 min</span><span class="cost">$0.21</span></a>
+      <a data-go="inbox" class="ag-row past"><span class="glyph">@i(circle-check t-good)</span>
+        <div><div class="t">Drafter <span class="ws">· PAY-42 Refund rounding</span></div><div class="s">Done · drafted the reply to Dana</div></div>
+        <span class="el">1 min</span><span class="cost">$0.03</span></a>
+      <a data-go="agent-question" class="ag-row past"><span class="glyph">@i(circle-x t-fail)</span>
+        <div><div class="t">Coder <span class="ws">· Billing: move to minor units</span></div><div class="s"><span class="t-fail">Failed</span> · the build broke after a rebase · <span class="link">Retry</span></div></div>
+        <span class="el">6 min</span><span class="cost">$0.35</span></a>
+      <a data-go="workstream" class="ag-row past"><span class="glyph"><span class="dot quiet"></span></span>
+        <div><div class="t">Investigator <span class="ws">· OPS-7 Rotate staging certificates</span></div><div class="s">Stopped by you</div></div>
+        <span class="el">2 min</span><span class="cost">$0.04</span></a>
+    </div>
+  </div></div>
+</section>
+<!-- @style -->
+.ag-row .s code { font-size: 12px; }

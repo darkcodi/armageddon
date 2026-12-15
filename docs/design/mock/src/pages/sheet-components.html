@@ -1,160 +1,132 @@
 <!--
 title: Components and their states
 group: 11 Sheets
-size: 1440x2080
 shell: bare
+size: 1440x2020
+css: sheets
 -->
-<!-- @main -->
-<div class="sheetpage">
-  <header>
+<div class="sheet">
+  <h1>Components</h1>
+  <p class="lead">Every control in default, hover, pressed, focused, disabled and loading. Built from gpui-component parts with these tokens.</p>
+
+  <h2>Buttons</h2>
+  <div class="cgrid">
+    <span></span><span class="h">Default</span><span class="h">Hover</span><span class="h">Pressed</span><span class="h">Focused</span><span class="h">Disabled · loading</span>
+    <span class="rl">Primary · one per view</span><button class="btn primary">Approve</button><button class="btn primary hover">Approve</button><button class="btn primary pressed">Approve</button><button class="btn primary focus">Approve</button><span class="crow"><button class="btn primary" disabled>Approve</button><button class="btn primary"><span class="spin sm" style="color:#fff"></span>Sending</button></span>
+    <span class="rl">Secondary</span><button class="btn">Edit</button><button class="btn hover">Edit</button><button class="btn pressed">Edit</button><button class="btn focus">Edit</button><span class="crow"><button class="btn" disabled>Edit</button><button class="btn"><span class="spin sm"></span>Testing</button></span>
+    <span class="rl">Plain</span><button class="btn plain">Not now</button><button class="btn plain hover">Not now</button><button class="btn plain hover pressed">Not now</button><button class="btn plain focus">Not now</button><button class="btn plain" disabled>Not now</button>
+    <span class="rl">Icon</span><button class="btn icon">@i(ellipsis)</button><button class="btn icon hover">@i(ellipsis)</button><button class="btn icon filled">@i(ellipsis)</button><button class="btn icon focus">@i(ellipsis)</button><button class="btn icon" disabled>@i(ellipsis)</button>
+    <span class="rl">Destructive</span><button class="btn danger">Remove</button><button class="btn danger" style="background:var(--danger-hover-background)">Remove</button><button class="btn danger" style="filter:brightness(.92)">Remove</button><button class="btn danger focus">Remove</button><button class="btn danger" disabled>Remove</button>
+    <span class="rl">Sizes</span><span class="crow"><button class="btn sm">Small 24</button></span><button class="btn">Regular 28</button><button class="btn lg">Card 32</button><button class="btn link">Link</button><span></span>
+  </div>
+
+  <h2>Fields</h2>
+  <div class="cgrid">
+    <span></span><span class="h">Empty</span><span class="h">Filled</span><span class="h">Focused</span><span class="h">Error</span><span class="h">Disabled</span>
+    <span class="rl">Text</span><span class="input"><span class="ph">Title</span></span><span class="input">Refund rounding</span><span class="input focus">Refund rounding<span class="caret"></span></span><span class="input error">https://wiki.</span><span class="input" style="opacity:.4">Read only</span>
+    <span class="rl">Secret</span><span class="input"><span class="ph">Not set</span></span><span class="input mono">••••••••••••</span><span class="input focus mono">glpat-<span class="caret"></span></span><span class="input error mono">••••</span><span class="input mono" style="opacity:.4">••••••••</span>
+    <span class="rl">Select</span><span class="input select"><span class="ph">Choose</span></span><span class="input select">Every 5 min</span><span class="input select focus">Every 5 min</span><span class="input select error">Every 5 min</span><span class="input select" style="opacity:.4">Every 5 min</span>
+    <span class="rl">Search</span><span class="input">@i(search sm)<span class="ph">Search</span></span><span class="input">@i(search sm)pay-42</span><span class="input focus">@i(search sm)pay-42<span class="caret"></span></span><span></span><span></span>
+  </div>
+  <p class="s12 t2" style="margin-top:12px">An error reads under its field in 12 px red text: <span class="t-fail">Must start with https://</span></p>
+
+  <div class="cols2">
     <div>
-      <h1>Components</h1>
-      <p>Built on gpui-component primitives with Armageddon tokens. States: default, hover, pressed, focused (2 px ring, 2 px offset, on everything focusable), disabled (45% opacity, no hover), loading. Composite pieces (timeline, coverage, agent bars, settings fields) are on the Patterns sheet.</p>
-    </div>
-  </header>
-
-  <div class="grid2" style="grid-template-columns: 1.25fr 1fr; gap: 28px">
-  <div>
-
-  <section class="csec"><h2>Buttons <span class="k">Button · ButtonVariant</span></h2>
-    <p>One primary per view (Approve, Save, Allow once). Primary is neutral high-contrast, so hue stays semantic. Danger is red; there is no amber button except inside amber bars.</p>
-    <div class="cbox smatrix">
-      <span></span><span class="h">Default</span><span class="h">Hover</span><span class="h">Pressed</span><span class="h">Focused</span><span class="h">Disabled</span><span class="h">Loading</span>
-      <span class="rl">Primary</span><button class="btn primary">@i(check) Approve</button><button class="btn primary is-hover">@i(check) Approve</button><button class="btn primary is-pressed">@i(check) Approve</button><button class="btn primary is-focus">@i(check) Approve</button><button class="btn primary" disabled>@i(check) Approve</button><button class="btn primary is-loading">@i(check) Approve</button>
-      <span class="rl">Secondary</span><button class="btn">Edit</button><button class="btn is-hover">Edit</button><button class="btn is-pressed">Edit</button><button class="btn is-focus">Edit</button><button class="btn" disabled>Edit</button><button class="btn is-loading">Edit</button>
-      <span class="rl">Outline</span><button class="btn outline">Test</button><button class="btn outline is-hover">Test</button><button class="btn outline is-pressed">Test</button><button class="btn outline is-focus">Test</button><button class="btn outline" disabled>Test</button><button class="btn outline is-loading">Test</button>
-      <span class="rl">Ghost</span><button class="btn ghost">@i(footprints) Walk me</button><button class="btn ghost is-hover">@i(footprints) Walk me</button><button class="btn ghost is-pressed">@i(footprints) Walk me</button><button class="btn ghost is-focus">@i(footprints) Walk me</button><button class="btn ghost" disabled>@i(footprints) Walk me</button><button class="btn ghost is-loading">@i(footprints) Walk me</button>
-      <span class="rl">Danger</span><button class="btn danger">Remove</button><button class="btn danger is-hover">Remove</button><button class="btn danger is-pressed">Remove</button><button class="btn danger is-focus">Remove</button><button class="btn danger" disabled>Remove</button><button class="btn danger is-loading">Remove</button>
-      <span class="rl">Icon</span><button class="btn ghost icon">@i(ellipsis)</button><button class="btn ghost icon is-hover">@i(ellipsis)</button><button class="btn ghost icon is-pressed">@i(ellipsis)</button><button class="btn ghost icon is-focus">@i(ellipsis)</button><button class="btn ghost icon" disabled>@i(ellipsis)</button><button class="btn ghost icon is-loading">@i(ellipsis)</button>
-      <span class="rl">Sizes</span><span class="row gap-6" style="grid-column: 2 / 8"><button class="btn xs">XS 20</button><button class="btn sm">Small 24</button><button class="btn">Default 28</button><button class="btn lg">Large 32</button><button class="btn primary">Approve <kbd>A</kbd></button><span class="btn-group"><button class="btn">Defer</button><button class="btn icon">@i(chevron-down)</button></span><button class="btn needs">Allow once</button></span>
-    </div>
-  </section>
-
-  <section class="csec"><h2>Inputs <span class="k">Input · Select · Checkbox · Radio · Switch · TabBar</span></h2>
-    <div class="cbox" style="display:grid;grid-template-columns:repeat(3,1fr);gap:14px 16px">
-      <div class="field"><label>Default</label><div class="input"><span class="ph">What should be looked into?</span></div></div>
-      <div class="field"><label>Focused</label><div class="input is-focus">Check the DB pool change<span class="tcaret" style="height:15px"></span></div></div>
-      <div class="field"><label>Error <span class="req">from the bridge</span></label><div class="input is-error">C0123,#random</div><div class="err">@i(circle-x xs) "#random" isn't a channel id</div></div>
-      <div class="field"><label>Disabled</label><div class="input is-disabled">pay/api</div></div>
-      <div class="field"><label>Select</label><div class="input select">Countdown · 30 s</div></div>
-      <div class="field"><label>Search</label><div class="input">@i(search)<span class="ph">Filter rules</span><span class="grow"></span><kbd>/</kbd></div></div>
-      <div class="field" style="grid-column: span 3"><label>Text area</label><div class="input area">Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it reviewed by Wednesday end of day.</div></div>
-      <div class="col gap-8"><span class="choice"><span class="check on"></span>Checked</span><span class="choice"><span class="check"></span>Unchecked</span><span class="choice muted" style="opacity:.5"><span class="check"></span>Disabled</span><span class="choice"><span class="check on is-focus"></span>Focused</span></div>
-      <div class="col gap-8"><span class="choice"><span class="radio on"></span>Ask</span><span class="choice"><span class="radio"></span>Countdown</span><span class="choice"><span class="radio"></span>Auto</span><span class="choice"><span class="radio"></span>Never</span></div>
-      <div class="col gap-8"><span class="choice"><span class="switch on"></span>On</span><span class="choice"><span class="switch"></span>Off</span><span class="choice muted"><span class="switch is-disabled"></span>Disabled</span><span class="choice"><span class="switch on is-focus"></span>Focused</span></div>
-      <div style="grid-column: span 3" class="row gap-16 wrap"><div class="seg"><span class="on">@i(rows-3) List</span><span>@i(square-stack) Triage</span></div><div class="pilltabs"><a class="pilltab on">Needs you <span class="n needs">8</span></a><a class="pilltab">Deferred <span class="n">2</span></a><a class="pilltab">Hidden <span class="n">3</span></a></div></div>
-      <div style="grid-column: span 3" class="tabs"><a class="tab on">Overview</a><a class="tab">Settings</a><a class="tab">Coverage <span class="count degr">1</span></a><a class="tab">Capabilities</a><a class="tab">Log</a></div>
-    </div>
-  </section>
-
-  <section class="csec"><h2>Decision list rows <span class="k">custom: DecisionRow</span></h2>
-    <p>Kind icon, title, age; then source badge, target and urgency. Selection is the fill and a hairline, never a bar or amber; keyboard focus adds the ring.</p>
-    <div class="row gap-16" style="align-items:flex-start">
-      <div class="mini-list">
-        <div class="irow">@i(reply ki)<div class="it trunc">Reply to Dana in #team-payments</div><div class="ia">6 min</div><div class="im">@src(slack xs)<span class="tg">#team-payments</span><span class="urg hot">@i(hourglass) Dana waiting 2 h</span></div></div>
-        <div class="irow is-hover">@i(move-right ki)<div class="it trunc">Move PAY-42 to In Review <span class="subtle t-xs">hover</span></div><div class="ia">6 min</div><div class="im">@src(jira xs)<span class="tg">In Progress → In Review</span></div></div>
-        <div class="irow on">@i(message-square-code ki)<div class="it trunc">Comment on src/client.rs:118 <span class="subtle t-xs">selected</span></div><div class="ia">38 min</div><div class="im">@src(gitlab xs)<span class="tg">pay/api!118</span><span class="urg hot">@i(hourglass) Sam waiting 26 h</span></div></div>
-        <div class="irow is-focus-inset">@i(send ki)<div class="it trunc">Post in #checkout-oncall <span class="subtle t-xs">focused</span></div><div class="ia">9 min</div><div class="im">@src(slack xs)<span class="tg">#checkout-oncall</span><span class="urg fail">@i(siren) Alert firing</span></div></div>
+      <h2>Choices</h2>
+      <div class="cgrid" style="grid-template-columns: 120px repeat(4, auto); justify-content:start">
+        <span></span><span class="h">Off</span><span class="h">On</span><span class="h">Focused</span><span class="h">Disabled</span>
+        <span class="rl">Switch</span><span class="switch"></span><span class="switch on"></span><span class="switch on focus-ring"></span><span class="switch on" style="opacity:.4"></span>
+        <span class="rl">Checkbox</span><span class="check"></span><span class="check on"></span><span class="check on focus-ring"></span><span class="check on" style="opacity:.4"></span>
+        <span class="rl">Radio</span><span class="radio"></span><span class="radio on"></span><span class="radio on focus-ring"></span><span class="radio on" style="opacity:.4"></span>
       </div>
-      <div class="mini-list">
-        <div class="irow cd">@i(smile-plus ki)<div class="it trunc">React <i class="emoji">👀</i> to Priya's message</div><div class="cdtime">0:18</div><div class="im">@src(slack xs)<span class="tg">#infra-deploys</span><span class="grow"></span><button class="btn xs outline">Cancel</button></div><div class="cdbar"><span style="width:62%"></span></div></div>
-        <div class="irow stale">@i(message-square-code ki)<div class="it trunc">Comment on src/client.rs:118</div><div class="ia">2 h</div><div class="im">@src(gitlab xs)<span class="badge sm st-degr">@i(circle-dashed) Stale</span><span class="tg">MR has new commits</span></div></div>
-        <div class="irow internal">@i(folder-plus ki)<div class="it trunc">Start a workstream for PAY-57?</div><div class="ia">20 min</div><div class="im">@src(jira xs)<span class="tg">Internal · nothing leaves this machine</span></div></div>
-        <div class="irow" style="opacity:.6">@i(clock ki)<div class="it trunc">Reply to Priya about certs</div><div class="ia">1 d</div><div class="im"><span class="badge sm st-wait">@i(clock) Until tomorrow 09:00</span></div></div>
+      <div class="crow" style="margin-top:24px"><span class="seg"><span class="on">Command</span><span>URL</span></span><span class="seg"><span class="on">All</span><span>Messages</span><span>As you</span></span></div>
+    </div>
+    <div>
+      <h2>States</h2>
+      <div class="states-tbl">
+        <span class="glyph"><span class="dot needs"></span></span><span class="t-needs w5">Needs you</span><span class="t2">Filled amber dot. Decisions, questions, permissions, settings</span>
+        @i(ws-doing t-work)<span class="t-work w5">Working</span><span class="t2">Half-filled circle, or a spinner while it runs</span>
+        @i(circle-check t-good)<span class="t-good w5">Good</span><span class="t2">Check. Sent, fresh, OK</span>
+        @i(clock t-wait)<span class="t-wait w5">Waiting</span><span class="t2">Clock. On a person or an event</span>
+        @i(circle-dashed t-degr)<span class="t-degr w5">Degraded</span><span class="t2">Dashed ring. Stale, partial, not checked</span>
+        @i(circle-x t-fail)<span class="t-fail w5">Failed</span><span class="t2">Cross. Failed, broken</span>
+        @i(circle t-quiet)<span class="t-quiet w5">Quiet</span><span class="t2">Hollow ring. Next, done, dismissed</span>
       </div>
     </div>
-  </section>
+  </div>
 
-  <section class="csec"><h2>Menus, popovers, tooltips <span class="k">PopupMenu · Popover · Tooltip</span></h2>
-    <div class="row gap-16" style="align-items:flex-start">
-      <div class="pop menu" style="width:230px">
-        <div class="menu-label">Defer</div>
-        <div class="menu-item on">@i(clock) For 1 hour<kbd>1</kbd></div>
-        <div class="menu-item">@i(sunrise) Tomorrow 9:00<kbd>2</kbd></div>
-        <div class="menu-item">@i(calendar) Monday 9:00<kbd>3</kbd></div>
-        <div class="menu-sep"></div>
-        <div class="menu-item">@i(bell-ring) Until something happens…<kbd>4</kbd></div>
-      </div>
-      <div class="pop" style="width:300px;padding:12px;display:flex;flex-direction:column;gap:10px">
-        <div class="w-600 t-sm">Dismiss</div>
-        <div class="input area" style="min-height:52px"><span class="ph">Why? (optional, helps next time)</span></div>
-        <span class="choice t-sm"><span class="check on"></span>Don't bring me things like this</span>
-        <div class="spec-note" style="margin-left:24px">Suggests a rule: naming-only review comments on pay/api. You can review it before it applies.</div>
-        <div class="row" style="justify-content:flex-end"><button class="btn sm">Cancel</button><button class="btn sm primary">Dismiss <kbd>⏎</kbd></button></div>
-      </div>
-      <div class="col gap-12">
-        <span class="tooltip">Approve and send <kbd>A</kbd></span>
-        <span class="tooltip">Walk me through <kbd>W</kbd></span>
-        <span class="tooltip">Needs a re-check first</span>
-        <div class="pop menu" style="width:200px">
-          <div class="menu-label">Feedback</div>
-          <div class="menu-item">@i(thumbs-up) Useful</div>
-          <div class="menu-item">@i(thumbs-down) Not useful</div>
-          <div class="menu-item">@i(message-square) Tell the agent…</div>
+  <div class="cols3">
+    <div>
+      <h2>Sidebar rows</h2>
+      <div class="specimen-side">
+        <div class="nav">
+          <a class="nav-item">@i(inbox)<span>Inbox</span><span class="n needs">8</span></a>
+          <a class="nav-item" style="background:var(--sidebar-accent-background)">@i(square-terminal)<span>Agents</span><span class="n">hover</span></a>
+          <a class="nav-item" style="background:var(--sidebar-active-background)">@i(layout-grid)<span>Pins</span><span class="n">selected</span></a>
         </div>
+        <div class="sb-head">Workstreams</div>
+        <div class="nav">
+          <a class="ws-row"><span class="glyph"><span class="dot needs"></span></span><span class="wt">PAY-42 Refund rounding</span></a>
+          <a class="ws-row">@i(ws-doing t-work)<span class="wt">Billing: move to minor units</span></a>
+          <a class="ws-row">@i(clock)<span class="wt">OPS-7 Rotate staging certificates</span></a>
+          <a class="ws-row">@i(circle)<span class="wt">PAY-57 Refund webhook retries</span></a>
+        </div>
+        <div class="sb-foot" style="margin-top:12px"><a class="sb-health">@i(circle-dashed)GitLab and Splunk are behind</a></div>
       </div>
     </div>
-  </section>
-
-  </div>
-  <div>
-
-  <section class="csec"><h2>Source badges <span class="k">custom: SourceBadge</span></h2>
-    <p>The app only knows a bridge's name. Monogram = first two letters of the display name (second upper-case only for an inner capital: GitLab → GL). Colour = FNV-1a("s/" + name) mod 8 over the identity palette, which has no amber. A logo, when a bridge ships one, replaces the letters in the same square.</p>
-    <div class="cbox">
-      <div class="chiprow"><span class="rlbl">Known (sizes)</span>@src(slack xs)@src(slack)@src(slack lg)@src(slack xl)@src(slack xxl)</div>
-      <div class="chiprow"><span class="rlbl">Our bridges</span><span class="row gap-4">@src(slack lg) Slack</span><span class="row gap-4">@src(jira lg) Jira</span><span class="row gap-4">@src(gitlab lg) GitLab</span><span class="row gap-4">@src(splunk lg) Splunk</span><span class="row gap-4">@src(confluence lg) Confluence</span></div>
-      <div class="chiprow"><span class="rlbl">Never heard of</span><span class="row gap-4">@src(pagerduty lg) PagerDuty</span><span class="row gap-4">@src(sentry lg) Sentry</span><span class="row gap-4">@src(github lg) GitHub</span><span class="row gap-4">@src(opsgenie lg) opsgenie</span><span class="row gap-4">@src(linear lg) linear</span></div>
-      <div class="chiprow"><span class="rlbl">Identity palette</span><span class="src lg id-0">0</span><span class="src lg id-1">1</span><span class="src lg id-2">2</span><span class="src lg id-3">3</span><span class="src lg id-4">4</span><span class="src lg id-5">5</span><span class="src lg id-6">6</span><span class="src lg id-7">7</span><span class="src lg unknown">?</span><span class="t-sm muted">? = no name yet</span></div>
-    </div>
-  </section>
-
-  <section class="csec"><h2>People, agents, refs <span class="k">Avatar · custom: RefChip</span></h2>
-    <div class="cbox">
-      <div class="chiprow"><span class="rlbl">Avatars</span>@av(zzz xs)@av(zzz sm)@av(zzz)@av(zzz md)@av(zzz lg)@av(zzz xl)<span class="row gap-4">@av(dana md)@av(sam md)@av(priya md)@av(marco md)</span></div>
-      <div class="chiprow"><span class="rlbl">Person chips</span><span class="person">@av(dana xs) Dana Kim</span><span class="person">@av(priya xs) Priya Nair</span><span class="person">@av(zzz xs) You</span></div>
-      <div class="chiprow"><span class="rlbl">Agents (squares)</span><span class="row gap-6"><span class="agent md">@i(glasses)</span>Reviewer</span><span class="row gap-6"><span class="agent md">@i(radar)</span>Investigator</span><span class="row gap-6"><span class="agent md">@i(code-xml)</span>Coder</span><span class="row gap-6"><span class="agent md">@i(pen-line)</span>Drafter</span><span class="row gap-6"><span class="agent md">@i(message-circle-question)</span>Assistant</span></div>
-      <div class="chiprow"><span class="rlbl">Ref chips</span><span class="ref">@src(jira xs)PAY-42<span class="rs">@i(ws-doing t-work) In Progress</span></span><span class="ref">@src(gitlab xs)pay/api!118<span class="rs">@i(circle-check t-good) passed · 1/2</span></span><span class="ref">@src(gitlab xs)pay/api!120<span class="rs">@i(circle-x t-fail) failed</span></span></div>
-      <div class="chiprow"><span class="rlbl"></span><span class="ref">@src(slack xs)#team-payments thread<span class="rs">@i(clock t-wait) awaiting Dana</span></span><span class="ref">@src(splunk xs)checkout p95 alert<span class="rs">@i(siren t-fail) firing</span></span><span class="ref">@src(splunk xs)payments-5xx<span class="rs">@i(circle-dashed t-degr) stale</span></span></div>
-    </div>
-  </section>
-
-  <section class="csec"><h2>State badges <span class="k">Badge + state tokens</span></h2>
-    <p>Icon + words, always. Degraded is the only dashed one.</p>
-    <div class="cbox">
-      <div class="chiprow"><span class="rlbl">Workstreams</span><span class="badge st-needs">@i(needs) Needs you</span><span class="badge st-work">@i(ws-doing) Doing</span><span class="badge st-wait">@i(clock) Waiting</span><span class="badge st-quiet">@i(ws-next) Next</span><span class="badge st-quiet">@i(circle-check) Done</span></div>
-      <div class="chiprow"><span class="rlbl">Agents</span><span class="badge st-work">@i(loader-circle) Working</span><span class="badge st-needs">@i(needs) Needs you</span><span class="badge st-quiet">@i(circle-pause) Idle</span><span class="badge st-good">@i(circle-check) Done</span><span class="badge st-fail">@i(circle-x) Failed</span><span class="badge st-quiet">@i(circle-stop) Stopped</span></div>
-      <div class="chiprow"><span class="rlbl">Bridges</span><span class="badge st-good">@i(circle-check) OK</span><span class="badge st-degr">@i(circle-dashed) Degraded</span><span class="badge st-needs">@i(needs) Needs settings</span><span class="badge st-fail">@i(circle-x) Error</span><span class="badge st-fail">@i(unplug) Unreachable</span><span class="badge st-work">@i(loader-circle) Starting</span><span class="badge st-quiet">@i(circle-stop) Stopped</span></div>
-      <div class="chiprow"><span class="rlbl">Scope freshness</span><span class="badge st-good">@i(circle-check) Fresh</span><span class="badge st-degr">@i(circle-dashed) Stale · 25 min</span><span class="badge st-fail">@i(circle-x) Broken</span></div>
-      <div class="chiprow"><span class="rlbl">Claims</span><span class="badge plain t-good">@i(circle-check) Verified</span><span class="badge plain t-degr">@i(circle-help) Unverified</span><span class="badge plain t-wait">@i(info) Assumption</span><span class="badge plain t-subtle">@i(circle-slash) Not checked</span></div>
-      <div class="chiprow"><span class="rlbl">Health dots</span><span class="row gap-6"><span class="dot good"></span>OK</span><span class="row gap-6"><span class="dot degr"></span>Degraded</span><span class="row gap-6"><span class="dot needs"></span>Needs you</span><span class="row gap-6"><span class="dot fail"></span>Failing</span><span class="row gap-6"><span class="dot wait"></span>Waiting</span><span class="row gap-6"><span class="dot quiet"></span>Off</span></div>
-    </div>
-  </section>
-
-  <section class="csec"><h2>Needs-you counter, focus, countdown <span class="k">custom</span></h2>
-    <div class="cbox">
-      <div class="chiprow"><span class="rlbl">Counter</span><a class="needs-counter zero">@i(circle-check t-good)<span>0</span><span class="lbl">need you</span></a><a data-go="inbox" class="needs-counter">@i(needs)<span>3</span><span class="lbl">need you</span></a><a data-go="inbox" class="needs-counter">@i(needs)<span>12</span></a><a data-go="inbox" class="needs-counter">@i(needs)<span>99+</span></a><a class="needs-counter is-focus">@i(needs)<span>8</span></a></div>
-      <div class="chiprow"><span class="rlbl">Counts</span><span class="count needs">8</span><span class="count">5</span><span class="count degr">2</span><span class="count fail">1</span><span class="count solid-needs">3</span></div>
-      <div class="chiprow"><span class="rlbl">Focus toggle</span><button class="tb-focus">@i(moon) Focus</button><button class="tb-focus" style="color:var(--foreground);background:var(--secondary-background);box-shadow:inset 0 0 0 1px var(--border-strong)">@i(moon) Focus <span class="muted">· 1 h 32 min left</span></button></div>
-      <div class="chiprow"><span class="rlbl">Countdown</span><span class="countdown"><span class="ring" style="--p:62%"></span><span>Sending in <span class="tm">0:18</span></span><button class="btn sm">Cancel</button></span><span class="countdown" style="background:var(--muted-background);border-color:var(--border)"><span class="ring" style="--p:62%;filter:grayscale(1)"></span><span>Paused at <span class="tm" style="color:var(--muted-foreground)">0:18</span></span><button class="btn sm">Cancel</button></span></div>
-      <div class="chiprow"><span class="rlbl">Keyboard hints</span><kbd>⌘K</kbd><kbd>⌘.</kbd><span class="kbds"><kbd>G</kbd><kbd>I</kbd></span><kbd>J</kbd><kbd>K</kbd><kbd>A</kbd><kbd>⌘⏎</kbd><kbd>Esc</kbd><kbd>Ctrl+K</kbd><span class="t-sm muted">Linux shows Ctrl</span></div>
-    </div>
-  </section>
-
-  <section class="csec"><h2>Banners and toasts <span class="k">Alert · Notification</span></h2>
-    <div class="col gap-8">
-      <div class="banner info">@i(info)<span class="grow">Splunk's overnight gap (02:10–02:50) has been backfilled; 3 events arrived late.</span><button class="btn sm ghost">Details</button></div>
-      <div class="banner degr">@i(circle-dashed)<span class="grow"><b>GitLab is rate-limited until 11:40.</b> MR updates may arrive late.</span><button class="btn sm ghost">Open GitLab</button></div>
-      <div class="banner needs">@i(needs)<span class="grow"><b>Confluence needs settings.</b> It isn't watching anything yet.</span><button class="btn sm">Finish setup</button></div>
-      <div class="banner fail">@i(circle-x)<span class="grow"><b>The Jira bridge exited</b> (code 1) and is restarting in 30 s.</span><button class="btn sm ghost">View log</button></div>
-      <div class="banner offline">@i(plug-zap)<span class="grow"><b>Armageddon's background service isn't running.</b> You're looking at the last known state, from 10:58.</span><button class="btn sm primary">Start</button></div>
-      <div class="row gap-12" style="align-items:flex-start;margin-top:6px">
-        <div class="toast">@i(circle-check t-good)<div class="body"><div class="title">Reply posted in #team-payments</div><div class="acts"><a>View</a></div></div>@i(x x sm)</div>
+    <div>
+      <h2>Inbox rows</h2>
+      <div class="specimen-list ilist" style="padding:0">
+        <div class="igroup" style="padding-top:0">PAY-42 Refund rounding</div>
+        <a class="irow"><span class="it">Move PAY-42 to In Review</span><span class="ia">6 min</span><span class="is">Jira · release is Thursday</span></a>
+        <a class="irow hover"><span class="it">Comment on src/client.rs:118</span><span class="ia">38 min</span><span class="is">Hover</span></a>
+        <a class="irow on"><span class="it">Reply to Dana</span><span class="ia">6 min</span><span class="is">#team-payments · Dana waiting 2 h</span></a>
+        <a class="irow countdown"><span class="it">React 👀 to Priya's deploy message</span><span class="ia"><span class="ring" style="--p:40%"></span>0:18</span><span class="is">#infra-deploys</span><button class="btn sm cancel">Cancel</button></a>
       </div>
-      <div class="toast">@i(undo-2 t-muted)<div class="body"><div class="title">Deferred 2 decisions until Monday</div><div class="acts"><a>Undo</a></div></div>@i(x x sm)</div>
     </div>
-  </section>
-
+    <div>
+      <h2>People, sources, references</h2>
+      <div class="crow">@av(zzz sm)@av(dana)@av(sam md)@av(priya lg)</div>
+      <div class="crow" style="margin-top:16px">@src(slack)@src(jira md)@src(gitlab lg)@src(splunk xl)@src(pagerduty xl)</div>
+      <div class="crow" style="margin-top:16px; gap:8px"><span class="ref"><span class="dot work"></span>PAY-42<span class="t2">In Progress</span></span><span class="ref">@i(check sm t-good)pay/api!123<span class="t2">passed</span></span></div>
+      <div class="crow" style="margin-top:8px; gap:8px"><span class="ref">@i(hash sm t2)team-payments thread</span><span class="ref"><span class="dot fail"></span>checkout p95 alert</span></div>
+      <p class="s12 t3" style="margin-top:16px">Monograms: first two letters, the second capitalised only when the name has an inner capital (GitLab → GL). Colour: FNV-1a of the name into eight identity colours</p>
+    </div>
   </div>
+
+  <div class="cols3">
+    <div class="rel">
+      <h2>Menu</h2>
+      <div class="pop menu" style="width:240px">
+        <a class="mi">@i(footprints)Walk me through<span class="k">W</span></a>
+        <a class="mi on">@i(clock)Defer<span class="k">@i(chevron-right sm)</span></a>
+        <a class="mi">@i(x)Reject<span class="k">R</span></a>
+        <div class="msep"></div>
+        <a class="mi dim">@i(eye-off)Don't bring me things like this</a>
+      </div>
+    </div>
+    <div class="rel">
+      <h2>Toast, tooltip, keys</h2>
+      <div class="toast">@i(circle-check t-good)<span>Reply posted in #team-payments</span><button class="btn sm plain fg">View</button></div>
+      <div class="crow" style="margin-top:16px"><span class="tip">Approve<span class="t3">A</span></span><span class="keys"><span class="kbd">⌘</span><span class="kbd">K</span></span><span class="keys"><span class="kbd">G</span><span class="kbd">I</span></span></div>
+      <h2>Banner</h2>
+      <div class="banner">@i(power t2)<span class="grow"><b>Armageddon isn't running</b> · showing 10:58</span><button class="btn sm primary">Start</button></div>
+    </div>
+    <div>
+      <h2>Progress</h2>
+      <div class="crow"><span class="spin t-work"></span><span class="ring" style="--p:65%"></span><span class="ring" style="--p:20%; --c: var(--needs-solid)"></span><span class="grow"><span class="prog" style="--p:64%; display:block"><i></i></span></span></div>
+      <div style="margin-top:20px; display:flex; flex-direction:column; gap:8px"><span class="skel" style="width:60%"></span><span class="skel" style="width:90%; height:8px"></span><span class="skel" style="width:40%; height:8px"></span></div>
+      <h2>Disclosure</h2>
+      <div class="crow"><button class="disc">@i(chevron-right)Details<span class="hint">1 claim not checked</span></button><button class="disc open">@i(chevron-right)Details</button></div>
+    </div>
+  </div>
+
+  <h2>Dialog</h2>
+  <div class="rel" style="width:440px">
+    <div class="dialog">
+      <div class="dt">Remove GitLab?</div>
+      <div class="db">Its scopes stop being watched. Decisions it prepared stay in the history.</div>
+      <div class="acts"><button class="btn">Cancel</button><button class="btn danger">Remove</button></div>
+    </div>
   </div>
 </div>

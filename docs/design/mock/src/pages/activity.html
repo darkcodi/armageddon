@@ -1,122 +1,37 @@
 <!--
 title: Activity · what happened
 group: 07 P1 · Pins & Activity
-size: 1440x900
-css: agents pins
+css: pins
 attrs: data-nav="activity"
 -->
-<!-- @main -->
-<div class="page-head">
-  <h1>Activity</h1>
-  <div class="pilltabs" style="margin-left:12px">
-    <a class="pilltab on">All</a>
-    <a class="pilltab">Sent as you <span class="n">4</span></a>
-    <a class="pilltab">Decisions</a>
-    <a class="pilltab">Agents</a>
-    <a class="pilltab">Bridges</a>
-    <a class="pilltab">Rules</a>
-  </div>
-  <span class="grow"></span>
-  <div class="input" style="width:220px">@i(search)<span class="ph">Search activity</span></div>
-  <button class="btn ghost icon">@i(list-filter)</button>
-</div>
-<div class="act">
-  <section class="act-feed">
-    <div class="act-tools"><span class="newdot"></span><span><b class="fg w-600">5 new</b> since you looked at 10:44</span><span class="grow"></span><span class="row gap-6"><span class="check on"></span>Show archived</span><button class="btn ghost sm">@i(check-check) Mark all seen</button></div>
-    <div class="act-list">
-      <div class="act-day">Today<span class="n">Tue 15 Dec</span></div>
-
-      <div class="act-row new"><span class="mk"></span><span class="act-ic">@i(pause t-needs)</span>
-        <div class="act-main"><div class="a1"><b>Investigator paused for your permission</b> to run a Splunk search</div><div class="a2">@src(splunk xs)<span class="mono">stats p95(db_wait_ms) by pool</span><span class="sep-dot"></span>Checkout latency after v2.31.0</div></div>
-        <div class="act-r"><span class="badge sm st-needs">@i(needs) waiting for you</span><span class="when">11:21</span></div></div>
-
-      <div class="act-row"><span class="mk"></span><span class="act-ic">@i(shield-check)</span>
-        <div class="act-main"><div class="a1"><b>You allowed a Splunk search once</b> for the Investigator</div><div class="a2">@src(splunk xs)<span class="mono">stats p95(duration) by endpoint</span><span class="sep-dot"></span>read-only</div></div>
-        <div class="act-r"><span class="when">11:06</span></div></div>
-
-      <div class="act-row new"><span class="mk"></span><span class="act-ic">@i(siren t-fail)</span>
-        <div class="act-main"><div class="a1"><b>Alert fired: checkout-p95</b> above 600 ms for 5 min</div><div class="a2">@src(splunk xs)Splunk<span class="sep-dot"></span>started the Investigator</div></div>
-        <div class="act-r"><span class="badge sm st-fail">@i(circle-x) firing</span><span class="when">11:02</span></div></div>
-
-      <div class="act-row new"><span class="mk"></span><span class="act-ic">@i(circle-dashed t-degr)</span>
-        <div class="act-main"><div class="a1"><b>Splunk is stale</b>: searches are 25 min behind</div><div class="a2">@src(splunk xs)Bridge<span class="sep-dot"></span>Pins using Splunk show “partial”</div></div>
-        <div class="act-r"><span class="badge sm st-degr">@i(circle-dashed) stale</span><span class="when">10:59</span></div></div>
-
-      <div class="act-row new"><span class="mk"></span><span class="act-ic">@i(rocket)</span>
-        <div class="act-main"><div class="a1"><b>Deployed checkout v2.31.0</b> to production</div><div class="a2">@src(gitlab xs)pipeline #88412<span class="sep-dot"></span>includes pay/api!121</div></div>
-        <div class="act-r"><span class="when">10:58</span></div></div>
-
-      <div class="act-row new"><span class="mk"></span><span class="act-ic">@i(git-pull-request)</span>
-        <div class="act-main"><div class="a1"><b>Reviewer finished pay/api!118</b>: 1 comment proposed</div><div class="a2"><span class="agent sm">@i(glasses)</span>Reviewer<span class="sep-dot"></span>2 naming findings hidden by a rule</div></div>
-        <div class="act-r"><span class="badge sm st-good">@i(circle-check) done</span><span class="when">10:46</span></div></div>
-
-      <div class="act-row"><span class="mk"></span><span class="act-ic">@i(list-filter)</span>
-        <div class="act-main"><div class="a1"><b>Rule applied: 2 findings hidden</b> “Naming-only review findings”</div><div class="a2">pay/api!118<span class="sep-dot"></span><a data-go="settings-rules" class="link">Show them</a></div></div>
-        <div class="act-r"><span class="when">10:46</span></div></div>
-
-      <div class="act-row"><span class="mk"></span><span class="act-ic">@i(circle-x t-fail)</span>
-        <div class="act-main"><div class="a1"><b>pay/api!120 pipeline failed</b> at <span class="mono t-xs">test_proration</span></div><div class="a2">@src(gitlab xs)expected 1999, got 2000<span class="sep-dot"></span>Coder picked it up</div></div>
-        <div class="act-r"><span class="badge sm st-fail">@i(circle-x) failed</span><span class="when">10:31</span></div></div>
-
-      <div class="act-row on"><span class="mk"></span><span class="act-ic">@i(send)</span>
-        <div class="act-main"><div class="a1"><b>Reply posted in #team-payments</b> to Marco</div><div class="a2">@src(slack xs)Sent as you<span class="sep-dot"></span>approved 10:11<span class="sep-dot"></span>Marco answered</div></div>
-        <div class="act-r"><span class="badge sm st-good">@i(circle-check) delivered</span><span class="when">10:12</span></div></div>
-
-      <div class="act-row"><span class="mk"></span><span class="act-ic">@i(x)</span>
-        <div class="act-main"><div class="a1"><b>You dismissed “Rename amt to amount”</b> as not useful</div><div class="a2">@src(gitlab xs)pay/api!118 review<span class="sep-dot"></span>5th naming finding this week</div></div>
-        <div class="act-r"><span class="when">09:58</span></div></div>
-
-      <div class="act-day">Yesterday<span class="n">Mon 14 Dec</span></div>
-
-      <div class="act-row archived"><span class="mk"></span><span class="act-ic">@i(archive)</span>
-        <div class="act-main"><div class="a1"><b>Comment posted on pay/web!57</b> “LGTM once the banner copy …”</div><div class="a2">@src(gitlab xs)Sent as you<span class="sep-dot"></span>archived</div></div>
-        <div class="act-r"><span class="when">18:05</span></div></div>
+<section class="pane act-list">
+  <header class="bar"><h1 class="bar-title">Activity</h1><span class="grow"></span><button class="btn icon" title="Show: all, sent as you, agents, bridges, rules · archived">@i(list-filter)</button></header>
+  <div class="scroll"><div class="ilist">
+    <div class="igroup">Today</div>
+    <a data-go="agent-question" class="arow new">@i(circle-x t-fail)<span class="at">pay/api!120 pipeline failed</span><span class="aw">11:18</span><span class="as">GitLab · test_proration</span><span class="ast">Coder is fixing</span></a>
+    <a data-go="bridge-overview" class="arow new">@i(circle-dashed t-degr)<span class="at">Splunk is stale</span><span class="aw">11:06</span><span class="as">No complete scan for 25 min</span><span class="ast">Still stale</span></a>
+    <a data-go="agent-session" class="arow new">@i(bell-ring)<span class="at">Checkout p95 alert fired</span><span class="aw">11:02</span><span class="as">Splunk · checkout-p95</span><span class="ast">Investigating</span></a>
+    <a data-go="activity" class="arow on">@i(send)<span class="at">Reply posted in #team-payments</span><span class="aw">10:41</span><span class="as">You · Slack</span><span class="ast">Answered by Marco</span></a>
+    <a data-go="settings-rules" class="arow">@i(eye-off)<span class="at">Rule applied: 2 findings hidden</span><span class="aw">10:12</span><span class="as">Reviewer · pay/api!118</span><span class="ast">Hidden</span></a>
+    <a data-go="inbox-mr" class="arow">@i(circle-check t-good)<span class="at">Reviewer finished pay/api!118</span><span class="aw">09:58</span><span class="as">4 min · 1 finding</span><span class="ast">Waiting for you</span></a>
+    <a data-go="activity" class="arow">@i(x)<span class="at">You dismissed “Rename amt to amount”</span><span class="aw">09:40</span><span class="as">You · pay/api!118</span><span class="ast">Dismissed</span></a>
+    <div class="igroup">Yesterday</div>
+    <a data-go="inbox" class="arow">@i(message-circle)<span class="at">Dana asked about PAY-42</span><span class="aw">18:20</span><span class="as">Dana · #team-payments</span><span class="ast">Reply drafted</span></a>
+    <a data-go="workstream" class="arow">@i(arrow-right)<span class="at">Moved OPS-7 to Waiting</span><span class="aw">17:32</span><span class="as">You · Jira</span><span class="ast">Waiting on Priya</span></a>
+    <a data-go="bridge-overview" class="arow">@i(circle-dashed)<span class="at">GitLab was rate-limited</span><span class="aw">16:05</span><span class="as">GitLab · 35 min</span><span class="ast">Recovered</span></a>
+  </div></div>
+</section>
+<section class="pane grow">
+  <header class="bar"></header>
+  <div class="scroll"><article class="doc decision">
+    <h1 class="title">Reply posted in #team-payments</h1>
+    <p class="meta">Slack<span class="sep"></span>#team-payments<span class="sep"></span>as @zzz</p>
+    <div class="pv">
+      <div class="msg ctx">@av(marco)<div><div class="mh"><b>Marco Rossi</b><time>10:30</time></div><p>Is the refund test still flaky on main?</p></div></div>
+      <div class="msg mine">@av(zzz)<div><div class="mh"><b>Zed Ward</b><time>10:41</time></div><p>Not anymore, pay/api!119 fixed it this morning. Rebase and it should pass.</p></div></div>
+      <div class="msg ctx">@av(marco)<div><div class="mh"><b>Marco Rossi</b><time>10:52</time></div><p>Rebased, green now, thanks</p></div></div>
     </div>
-  </section>
-
-  <aside class="act-prev">
-    <div class="act-prev-head">
-      <div class="act-kick"><span class="badge sm st-good">@i(circle-check) Delivered</span><span>Sent as you</span><span class="sep-dot"></span><span>Today 10:12</span><span class="grow"></span><button class="btn ghost icon xs">@i(archive)</button><button class="btn ghost icon xs">@i(ellipsis)</button></div>
-      <h2>Reply to Marco in #team-payments</h2>
-    </div>
-    <div class="act-prev-body">
-      <div>
-        <h4>Exactly what was sent<span class="grow"></span><a>View in Slack</a></h4>
-        <div class="xa">
-          <div class="xa-env"><span class="dest">@src(slack xs)#team-payments<span class="sep">›</span><span class="thin">thread</span></span><span class="as">as @av(zzz xs)<b>@zzz</b></span></div>
-          <div class="sent-note">
-            <div class="note">@av(zzz md)<div><div class="who"><b>Zed Ward</b><span class="t">10:12</span></div>
-              <div class="txt">Thanks Marco! pay/api!123 is ready for you. It only touches refund rounding; the ledger side is in !120 and isn't ready yet.</div></div></div>
-          </div>
-          <div class="xa-foot">@i(circle-check xs)<span>Same text you approved · v1, not edited</span></div>
-        </div>
-      </div>
-      <div>
-        <h4>Receipt</h4>
-        <div class="receipt">
-          @i(circle-check)<span>Drafted by the Drafter<span class="d">from Marco's question at 09:52</span></span><span class="t">10:05</span>
-          @i(circle-check)<span>Approved by you in the Inbox</span><span class="t">10:11</span>
-          @i(circle-check)<span>Sent after the 5 s undo window<span class="d">Slack bridge, posting as @zzz</span></span><span class="t">10:12</span>
-          @i(circle-check)<span>Slack confirmed the message<span class="d mono">ts 1765793522.441709</span></span><span class="t">10:12</span>
-        </div>
-      </div>
-      <div>
-        <h4>In the thread since<span class="grow"></span><a>Open thread</a></h4>
-        <div class="later">
-          <div class="note">@av(marco md)<div><div class="who"><b>Marco Rossi</b><span class="t">10:20</span></div>
-            <div class="txt">Great, I'll take it after standup.</div></div></div>
-        </div>
-      </div>
-      <div>
-        <h4>Still open in this workstream</h4>
-        <div class="act-next">@i(needs t-needs)<span class="grow"><b class="w-500">Reply to Dana in #team-payments</b><span class="d">Dana waiting 2 h · in your Inbox</span></span><button data-go="inbox" class="btn sm">Open card</button></div>
-      </div>
-    </div>
-    <div class="act-prev-foot">
-      <button class="btn sm">@i(external-link) View in Slack</button>
-      <button data-go="workstream" class="btn sm ghost">@i(ws-doing) PAY-42 Refund rounding</button>
-      <span class="grow"></span>
-      <button class="btn sm ghost">@i(archive) Archive</button>
-    </div>
-  </aside>
-</div>
+    <div class="sent-line">@i(circle-check t-good)<span class="grow"><b>Sent at 10:41</b> · answered by Marco</span><button class="btn">View in Slack @i(arrow-up-right)</button></div>
+    <p class="origin" style="margin-top:32px">Drafted by Drafter · approved by you</p>
+  </article></div>
+</section>

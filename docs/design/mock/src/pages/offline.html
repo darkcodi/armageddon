@@ -1,53 +1,47 @@
 <!--
 title: Service offline · read-only last known state
 group: 04 P0 · Global
-size: 1440x900
+from: inbox
 css: global
-attrs: data-nav="inbox" data-sel="reply" data-service="offline"
+attrs: data-nav="inbox" data-sel="reply" data-service="offline" data-health="ok"
 -->
-<!-- @statusbar -->
-<footer class="statusbar">
-  <span class="si t-fail">@i(circle-x) Service not running</span>
-  <button data-go="inbox" class="btn xs gl-start">@i(power) Start</button>
-  <span class="bsep"></span>
-  <span class="si gl-unknown">@i(circle-help) Bridges unknown while stopped · Slack, Jira, GitLab, Splunk, Confluence</span>
-  <span class="bsep"></span>
-  <span class="si gl-unknown">@i(bot) No agents running</span>
-  <span class="right"><span class="si">@i(history) Last known state 10:58 · 26 min ago</span></span>
-</footer>
-<!-- @main -->
-<div class="gl-offbar">
-  <span class="ic">@i(server-off)</span>
-  <div class="txt"><b>Armageddon's background service isn't running.</b> Nothing is being watched and nothing can be sent.<div class="d">You're looking at the last known state, from 10:58 today. It may be out of date.</div></div>
-  <span class="gl-ro">@i(lock) Read-only</span>
-  <button class="btn sm ghost">Why?</button>
-  <button data-go="inbox" class="btn primary">@i(power) Start service</button>
-</div>
-<div class="inbox gl-offline">
+<div class="offline-banner offline-pill">@i(circle-pause)<span>Armageddon isn't running</span><span class="t2">· showing 10:58</span><button data-go="inbox" class="btn sm primary" title="Start the background service">Start</button></div>
 {{inboxlist}}
-<section class="idetail">
-  <div class="dbar">
-    <div class="crumbs">@i(needs t-needs)<span>PAY-42 Refund rounding</span><span class="sep">/</span><b>Reply to Dana</b></div>
-    <span class="gl-ro">@i(history) As of 10:58</span>
-    <span class="pos">4 of 8</span>
-    <button class="btn ghost icon sm">@i(chevron-up)</button>
-    <button class="btn ghost icon sm">@i(chevron-down)</button>
-  </div>
-  <div class="dbody">
-{{replycard}}
-  </div>
-  <div class="abar">
-    <div class="gl-abar-lock">@i(lock) Start the service to approve, edit or defer. A decision made now couldn't be sent or checked against the current thread.</div>
-    <div class="abar-row">
-      <button class="btn primary" disabled>@i(check) Approve <kbd>A</kbd></button>
-      <button class="btn" disabled>Edit</button>
-      <button class="btn" disabled>Reject</button>
-      <button class="btn" disabled>Defer @i(chevron-down caret)</button>
-      <button class="btn" disabled>Dismiss @i(chevron-down caret)</button>
-      <span class="grow"></span>
-      <button class="btn ghost">@i(footprints) Walk me through</button>
-      <button class="btn ghost">@i(external-link) Open in Slack</button>
+<section class="pane grow">
+  <header class="bar"></header>
+  <div class="scroll"><article class="doc decision">
+    <h1 class="title">Reply to Dana</h1>
+    <p class="meta">Slack<span class="sep"></span>#team-payments<span class="sep"></span>as @zzz</p>
+    <div class="pv">
+      <div class="msg ctx">@av(sam)<div><div class="mh"><b>Sam Patel</b><time>09:12</time></div><p>Release is Thursday, anything blocking?</p></div></div>
+      <div class="msg ctx">@av(dana)<div><div class="mh"><b>Dana Kim</b><time>09:21</time></div><p><span class="mention">@zzz</span> can you look at PAY-42 before the release?</p></div></div>
+      <div class="msg-sep"></div>
+      <div class="msg mine">@av(zzz)<div><div class="mh"><b>Zed Ward</b></div>{{draft}}</div></div>
     </div>
-  </div>
+    <div class="acts">
+      <button class="btn icon lg disabled">@i(ellipsis)</button>
+      <button class="btn lg disabled">Edit</button>
+      <button class="btn lg primary disabled" title="Start Armageddon to approve">Approve</button>
+    </div>
+    <button data-go="inbox-full" class="disc">@i(chevron-right)Details</button>
+  </article></div>
 </section>
-</div>
+<!-- @inboxlist -->
+<section class="pane inbox-list">
+  <header class="bar"><h1 class="bar-title">Inbox</h1></header>
+  <div class="scroll"><div class="ilist">
+    <a class="irow countdown" data-k="react"><span class="it">React 👀 to Priya's deploy message</span><span class="ia paused">Paused</span><span class="is">#infra-deploys</span></a>
+    <div class="igroup">Checkout latency after v2.31.0</div>
+    <a class="irow" data-k="perm"><span class="it">Allow a Splunk search</span><span class="ia">3 min</span><span class="is">Investigator is waiting for you</span></a>
+    <a class="irow" data-k="post"><span class="it">Post in #checkout-oncall</span><span class="ia">9 min</span><span class="is">Alert firing for 22 min</span></a>
+    <div class="igroup">PAY-42 Refund rounding</div>
+    <a class="irow" data-k="reply"><span class="it">Reply to Dana</span><span class="ia">6 min</span><span class="is">#team-payments · Dana waiting 2 h</span></a>
+    <a class="irow" data-k="move"><span class="it">Move PAY-42 to In Review</span><span class="ia">6 min</span><span class="is">Jira · release is Thursday</span></a>
+    <div class="igroup">Review: pay/api!118 retry budget</div>
+    <a class="irow" data-k="mr"><span class="it">Comment on src/client.rs:118</span><span class="ia">38 min</span><span class="is">pay/api!118 · Sam waiting 26 h</span></a>
+    <div class="igroup">Suggestions</div>
+    <a class="irow" data-k="pay57"><span class="it">Start a workstream for PAY-57?</span><span class="ia">20 min</span><span class="is">Assigned to you by Dana</span></a>
+    <a class="irow" data-k="rule"><span class="it">Stop showing naming-only findings?</span><span class="ia">1 h</span><span class="is">You dismissed 5 this week</span></a>
+    <a class="irow" data-k="conf"><span class="it">Finish setting up Confluence</span><span class="ia">2 d</span><span class="is">Needs a base URL and a token</span></a>
+  </div></div>
+</section>

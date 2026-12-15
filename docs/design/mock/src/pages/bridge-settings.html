@@ -1,138 +1,41 @@
 <!--
-title: Bridge · GitLab settings (generated form)
+title: Bridge · GitLab settings (a generated form)
 group: 03 P0 · Bridges
-size: 1440x900
 css: bridges
-attrs: data-nav="bridges"
+attrs: data-snav="gitlab"
 -->
-<!-- @main -->
-<div class="page-head" style="height:44px">
-  <div class="crumbs">@i(cable)<span>Bridges</span><span class="sep">/</span><b>GitLab</b></div>
-  <span class="grow"></span>
-  <button class="btn ghost icon sm" title="Previous bridge  K">@i(chevron-up)</button>
-  <button class="btn ghost icon sm" title="Next bridge  J">@i(chevron-down)</button>
+<section class="pane grow">
+  <header class="bar scrolled"><h1 class="bar-title">GitLab</h1></header>
+  <div class="scroll"><div class="set" style="padding-top:16px">
+    {{form}}
+  </div></div>
+</section>
+<!-- @form -->
+{{notice}}
+<h3 class="group-label">Server</h3>
+<div class="group form">
+  <div class="gr"><div class="gl">Base URL</div><div class="fc"><div class="input">https://gitlab.acme.dev</div></div></div>
+  <div class="gr"><div class="gl">Access token<div class="t2">A personal token with the api scope</div></div><div class="fc auto"><div class="secret"><span class="set">@i(lock sm)Set</span><button class="btn sm">Replace…</button><button class="btn sm">Clear</button></div></div></div>
 </div>
-<header class="br-hero">
-  @src(gitlab xxl)
-  <div class="col">
-    <div class="row gap-12"><h1>GitLab</h1><span class="badge lg st-degr">@i(circle-dashed) Degraded</span></div>
-    <div class="stl"><span>Rate-limited until 11:40</span><span class="why">· said by the bridge at 10:40; it retries on its own</span></div>
-  </div>
-  <div class="acts">
-    <button class="btn sm">@i(activity) Test</button>
-    <button class="btn sm">@i(refresh-cw) Scan now</button>
-    <button class="btn sm">@i(rotate-ccw) Restart</button>
-    <span class="en"><span class="switch on"></span>Enabled</span>
-    <button class="btn ghost icon sm" title="More: Copy token, Regenerate token, Remove bridge">@i(ellipsis)</button>
-  </div>
-  <div class="meta">
-      <span>@i(terminal) Command · <code>~/.local/bin/armageddon-gitlab</code></span>
-      <span>Version <b>0.4.2</b> · protocol 1.0</span>
-      <span>Acts as @av(zzz xs) <b>@zzz</b></span>
-      <span>Up 3 d 4 h</span>
-  </div>
-</header>
-<div class="tabs br-tabs">
-  <a data-go="bridge-overview" class="tab">Overview</a>
-  <a data-go="bridge-settings" class="tab on">Settings <span class="modtag">3 unsaved</span></a>
-  <a data-go="bridge-coverage" class="tab">Coverage <span class="badge sm st-degr">@i(circle-dashed) 2 stale</span></a>
-  <a class="tab">Capabilities</a>
-  <a class="tab">Requests</a>
-  <a data-go="bridge-log" class="tab">Log</a>
+<h3 class="group-label">Watching</h3>
+<div class="group form">
+  <div class="gr"><div class="gl">Projects</div><div class="fc"><div class="strlist"><div class="input">pay/api<button class="btn icon" title="Remove">@i(x)</button></div><div class="input">pay/web<button class="btn icon" title="Remove">@i(x)</button></div></div><button class="addlink">@i(plus)Add project</button></div></div>
+  <div class="gr"><div class="gl">Events</div><div class="fc"><div class="checks-row"><label><span class="check on"></span>Merge requests</label><label><span class="check on"></span>Pipelines</label><label><span class="check on"></span>Comments</label><label><span class="check"></span>Issues</label></div></div></div>
+  <div class="gr"><div class="gl">Include draft MRs</div><div class="fc auto"><span class="switch on"></span></div></div>
+  <div class="gr"><div class="gl">Review requests</div><div class="fc"><div class="input select">Only when I'm a reviewer</div></div></div>
 </div>
-<div class="br-body">
-  <div class="sf">
-    <div class="sf-top">
-      <div class="banner degr">@i(refresh-ccw-dot)<span class="grow"><b>Changed elsewhere.</b> These settings were changed outside this form at 11:22 (<code>armctl bridge settings gitlab</code>). Reload before saving, or your save will replace them.</span><button class="btn sm">@i(refresh-cw) Reload</button></div>
-      <div class="sf-meta">@i(file-json xs)<span>Built from the settings schema GitLab declared in its hello at 09:02 · 13 fields · the bridge checks every value when you save</span></div>
-    </div>
-
-    <section class="sf-group">
-      <div class="sf-gh"><h3>Connection</h3><p>Where your GitLab is and who the bridge acts as.</p></div>
-      <div class="sf-f changed">
-        <div class="l"><span class="t">GitLab URL <span class="modtag">Modified</span></span><span class="k">base_url</span></div>
-        <div class="ctl"><div class="input">https://gitlab.payco.example</div><div class="row gap-6 t-sm muted">@i(rotate-ccw xs)<span>Takes effect after the bridge restarts</span></div></div>
-      </div>
-      <div class="sf-f">
-        <div class="l"><span class="t">Access token</span><span class="k">api_token · secret</span>span class="h">Write-only: Armageddon never reads it back</span></div>
-        <div class="ctl"><div class="secret"><div class="state">@i(lock t-good)<span>Set</span><span class="dots">••••••••</span><span class="w">replaced Thu 12 Nov</span></div><button class="btn">Replace…</button><button class="btn ghost">Clear</button></div></div>
-      </div>
-      <div class="sf-f">
-        <div class="l"><span class="t">Your username</span><span class="k">my_handle</span>span class="h">Cards say "Posts as @zzz"</span></div>
-        <div class="ctl"><div class="input">zzz</div></div>
-      </div>
-      <div class="sf-f">
-        <div class="l"><span class="t">Webhook secret <span class="req">· optional</span></span><span class="k">webhook_secret · secret</span></div>
-        <div class="ctl"><div class="secret"><div class="state">@i(lock-open t-subtle)<span class="muted">Not set</span><span class="w">scans only, no webhooks</span></div><button class="btn">Set…</button></div></div>
-      </div>
-    </section>
-
-    <section class="sf-group">
-      <div class="sf-gh"><h3>What to watch</h3><p>Each project becomes a scope with its own coverage.</p></div>
-      <div class="sf-f changed">
-        <div class="l"><span class="t">Projects <span class="modtag">Modified</span></span><span class="k">projects · list</span>span class="h">Group/project paths</span></div>
-        <div class="ctl"><div class="slist">
-          <div class="sli">@i(grip-vertical grip)<span>pay/api</span><button class="btn ghost icon xs x">@i(x)</button></div>
-          <div class="sli">@i(grip-vertical grip)<span>pay/web</span><button class="btn ghost icon xs x">@i(x)</button></div>
-          <div class="sli editing">@i(grip-vertical grip)<span>pay/ledger<span class="t-subtle">|</span></span><button class="btn ghost icon xs x">@i(x)</button></div>
-          <div class="add">@i(plus) Add project</div>
-        </div></div>
-      </div>
-      <div class="sf-f">
-        <div class="l"><span class="t">Report these</span><span class="k">events · multi-select</span></div>
-        <div class="ctl"><div class="chips">
-          <span class="chip">Review requests @i(x)</span><span class="chip">Comments on my MRs @i(x)</span><span class="chip">Pipeline results @i(x)</span><span class="chip">Approvals @i(x)</span>
-          <span class="more">@i(chevron-down)</span>
-        </div></div>
-      </div>
-      <div class="sf-f">
-        <div class="l"><span class="t">Scan every</span><span class="k">interval_minutes · 1–120</span>span class="h">Stale after 3 missed scans</span></div>
-        <div class="ctl"><div class="row gap-8"><div class="input tnum" style="width:96px;justify-content:space-between">5 <span class="t-subtle">@i(chevrons-up-down)</span></div><span class="muted t-sm">minutes</span></div></div>
-      </div>
-      <div class="sf-f">
-        <div class="l"><span class="t">Include draft merge requests</span><span class="k">include_drafts</span></div>
-        <div class="ctl"><div class="choice"><span class="switch on"></span><span>On</span></div></div>
-      </div>
-      <div class="sf-f">
-        <div class="l"><span class="t">Pipeline failures</span><span class="k">pipelines · choice</span></div>
-        <div class="ctl"><div class="input select" style="width:280px">Only on my merge requests</div></div>
-      </div>
-    </section>
-
-    <section class="sf-group">
-      <div class="sf-gh"><h3>Limits and network</h3><p>Advanced. Defaults work for gitlab.com.</p></div>
-      <div class="sf-f err changed">
-        <div class="l"><span class="t">Max requests per minute <span class="modtag">Modified</span></span><span class="k">max_rpm · 1–600</span></div>
-        <div class="ctl"><div class="input tnum" style="width:96px;justify-content:space-between">150 <span class="t-subtle">@i(chevrons-up-down)</span></div>
-          <div class="ferr">@i(circle-x)<span>GitLab allows at most 100 a minute for this token. <span class="by">From the bridge, on save at 11:21</span></span></div></div>
-      </div>
-      <div class="sf-f">
-        <div class="l"><span class="t">Extra CA certificates</span><span class="k">ca_pem · multi-line</span>span class="h">PEM, for a GitLab behind an internal CA</span></div>
-        <div class="ctl"><div class="input area pem">-----BEGIN CERTIFICATE-----
-MIIDdzCCAl+gAwIBAgIEAgAAuTANBgkqhkiG9w0BAQUFADBaMQswCQYD
-VQQGEwJJRTESMBAGA1UEChMJQmFsdGltb3JlMRMwEQYDVQQLEwpDeWJl…
------END CERTIFICATE-----</div></div>
-      </div>
-      <div class="sf-f">
-        <div class="l"><span class="t">Label rules</span><span class="k">label_rules · edited as JSON</span><span class="h">This field is a list of objects, which the form can't draw. Edit it as JSON; the bridge checks it.</span></div>
-        <div class="ctl"><div class="json"><span class="pp">[</span>
-  <span class="pp">{</span> <span class="kk">"label"</span>: <span class="ss">"needs-review"</span>, <span class="kk">"notify"</span>: <span class="bb">true</span> <span class="pp">}</span>,
-  <span class="pp">{</span> <span class="kk">"label"</span>: <span class="ss">"wip"</span>, <span class="kk">"notify"</span>: <span class="bb">false</span> <span class="pp">}</span>
-<span class="pp">]</span></div><div class="row gap-6 t-sm muted">@i(circle-check t-good xs)<span>Valid JSON</span></div></div>
-      </div>
-      <div class="sf-f">
-        <div class="l"><span class="t">Bridge id</span><span class="k">bridge_id · read-only</span></div>
-        <div class="ctl"><div class="ro">@i(lock)gitlab</div></div>
-      </div>
-    </section>
-    <div style="height:72px"></div>
-  </div>
-  <div class="savebar">
-    <span class="chg">@i(circle-dot)<span><b>3 unsaved changes</b> · 1 error from the bridge</span></span>
-    <span class="bsep" style="width:1px;height:14px;background:var(--border)"></span>
-    <span class="rr">@i(rotate-ccw)<span>Saving restarts GitLab: <b class="fg">GitLab URL</b> changed</span></span>
-    <span class="grow"></span>
-    <button class="btn">Discard</button>
-    <button class="btn primary">Save and restart <kbd>⌘S</kbd></button>
-  </div>
+<h3 class="group-label">Advanced</h3>
+<div class="group form">
+  <div class="gr"><div class="gl">Ignore authors<div class="t2">One per line</div></div><div class="fc"><div class="input textarea">renovate-bot<br>gitlab-ci-bot</div></div></div>
+  <div class="gr"><div class="gl">Request budget</div><div class="fc"><div class="unit"><div class="input num error">600</div>per minute</div><p class="ferr">@i(circle-alert)This GitLab allows at most 300 per minute</p></div></div>
 </div>
+<div class="save-row"><span class="grow"></span><button class="btn">Revert</button><button class="btn primary" title="⌘S">Save</button></div>
+<!-- @notice -->
+<div class="banner notice">@i(rotate-cw t2)<span class="grow"><b>Restart required</b> · the new base URL is used after a restart</span><button class="btn sm">Restart</button></div>
+<!-- @sidebar -->
+{{settingsnav}}
+<!-- @tools -->
+{{settingstools}}
+<!-- @style -->
+.notice { margin-bottom: 24px; }
+.form .input.num { font-variant-numeric: tabular-nums; }

@@ -1,0 +1,28 @@
+<!--
+title: Inbox · move a Jira ticket
+group: 01 P0 · Inbox
+attrs: data-nav="inbox" data-sel="move"
+-->
+{{inboxlist}}
+<section class="pane grow">
+  <header class="bar"></header>
+  <div class="scroll"><article class="doc decision">
+    <h1 class="title">Move PAY-42 to In Review</h1>
+    <p class="meta">Jira<span class="sep"></span>PAY-42<span class="sep"></span>as @zzz</p>
+    <div class="pv">
+      <div class="ticket">@src(jira md)<span class="key">PAY-42</span><span class="grow trunc">Refund rounding</span></div>
+      <div class="transition"><span class="lozenge blue">IN PROGRESS</span>@i(arrow-right)<span class="lozenge green">IN REVIEW</span></div>
+      <div class="msg mine">@av(zzz)<div><div class="mh"><b>Zed Ward</b></div><p>Fix in pay/api!123</p></div></div>
+    </div>
+    <div class="acts">
+      <button data-go="inbox-more" class="btn icon lg" title="More">@i(ellipsis)</button>
+      <button class="btn lg" title="Edit  E">Edit</button>
+      <button data-go="notifications" class="btn lg primary" title="Approve  A">Approve</button>
+    </div>
+    <button class="disc">@i(chevron-right)Details</button>
+  </article></div>
+</section>
+<!-- @style -->
+.transition { display: flex; align-items: center; gap: 12px; margin: 20px 0; }
+.transition .i { color: var(--subtle-foreground); }
+.ticket { padding-bottom: 20px; border-bottom: 1px solid var(--border); }

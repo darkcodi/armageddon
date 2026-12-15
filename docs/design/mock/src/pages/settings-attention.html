@@ -1,81 +1,39 @@
 <!--
 title: Settings · Attention
 group: 08 P1 · Settings
-size: 1440x900
-css: global
-attrs: data-nav="settings"
+css: settings
+attrs: data-snav="attention" data-needs="none"
 -->
-<!-- @main -->
-<div class="gl-set">
-<nav class="gl-setnav">
-  <h2>Settings</h2>
-  <a data-go="settings-autonomy">@i(sliders-horizontal) Autonomy</a>
-  <a data-go="settings-rules">@i(brain) Rules and memory</a>
-  <a data-go="settings-attention" class="on">@i(bell) Attention</a>
-  <div class="grp">More</div>
-  <a>@i(bot) Agents</a>
-  <a>@i(palette) Appearance</a>
-  <a>@i(keyboard) Keyboard</a>
-  <a>@i(settings-2) General</a>
-</nav>
-<div class="gl-setbody">
-  <div class="gl-setcol">
-    <div class="gl-sethead">
-      <div><h1>Attention</h1><p>When Armageddon may interrupt you, and how. Cards always collect in the Inbox; these settings only decide what pings you.</p></div>
+<section class="pane grow">
+  <header class="bar"><h1 class="bar-title">Attention</h1></header>
+  <div class="scroll"><div class="doc set">
+    <h2 class="group-label">Working hours</h2>
+    <div class="group">
+      <div class="gr"><div class="gl">Hours</div><span class="popup">Mon–Fri, 09:00–18:00 @i(chevrons-up-down)</span></div>
+      <div class="gr"><div class="gl">Outside them</div><span class="popup">Collect quietly @i(chevrons-up-down)</span></div>
     </div>
-    <div class="gl-twocol">
-      <div class="col" style="gap:20px">
-        <div class="gl-group">
-          <div class="gh"><h2>@i(briefcase) Working hours</h2></div>
-          <div class="gl-card">
-            <div class="gl-srow"><div class="l"><div class="t">Days</div></div><div class="r gl-hours"><span class="gl-day on">Mon</span><span class="gl-day on">Tue</span><span class="gl-day on">Wed</span><span class="gl-day on">Thu</span><span class="gl-day on">Fri</span><span class="gl-day">Sat</span><span class="gl-day">Sun</span></div></div>
-            <div class="gl-srow"><div class="l"><div class="t">Hours</div><div class="d">Europe/Berlin · from the system clock</div></div><div class="r"><span class="gl-time">@i(clock) 09:00</span><span class="subtle">to</span><span class="gl-time">@i(clock) 17:30</span></div></div>
-            <div class="gl-srow" style="grid-template-columns:1fr"><div>
-              <div class="gl-week" style="width:100%"><span style="left:37.5%;width:35.4%"></span></div>
-              <div class="gl-weeklab" style="width:100%"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
-              <div class="d t-sm muted" style="margin-top:8px">Outside these hours nothing pings you. Cards wait for the morning briefing, except alerts you let break through.</div>
-            </div></div>
-          </div>
-        </div>
-        <div class="gl-group">
-          <div class="gh"><h2>@i(newspaper) Briefings</h2></div>
-          <div class="gl-card">
-            <div class="gl-srow"><div class="l"><div class="t">Morning briefing</div><div class="d">What happened overnight and what needs you first</div></div><div class="r"><span class="gl-time">@i(clock) 08:45</span><span class="switch on"></span></div></div>
-            <div class="gl-srow"><div class="l"><div class="t">End of day</div><div class="d">What was decided, what's still moving, what's waiting on others</div></div><div class="r"><span class="gl-time">@i(clock) 17:30</span><span class="switch on"></span></div></div>
-          </div>
-        </div>
-      </div>
-      <div class="gl-group">
-        <div class="gh"><h2>@i(moon) Focus</h2><span class="d">Default for ⌘⇧F</span></div>
-        <div class="gl-card">
-          <div class="gl-srow"><div class="l"><div class="t">Default length</div><div class="d">You can change it each time you start focus</div></div><div class="r"><span class="input select" style="width:110px">2 hours</span></div></div>
-          <div class="gl-srow" style="grid-template-columns:1fr;padding-bottom:4px"><div class="l"><div class="t">What breaks through</div><div class="d">Everything else keeps collecting, in order, and is shown when focus ends. Nothing is sent or dropped.</div></div></div>
-          <div class="gl-bt-list">
-            <div class="gl-bt-item"><span class="check on"></span><div><div class="t">Alerts, high or critical</div><div class="d">From Splunk saved searches you watch</div></div><span class="badge sm">@i(zap) 1 today</span></div>
-            <div class="gl-bt-item"><span class="check on"></span><div><div class="t">Direct messages from these people</div><div class="d">Slack DMs only, not channel mentions</div>
-              <div class="people"><span class="gl-pchip">@av(dana xs) Dana Kim @i(x)</span><span class="gl-pchip">@av(priya xs) Priya Nair @i(x)</span><button class="btn ghost xs">@i(plus) Add person</button></div></div><span></span></div>
-            <div class="gl-bt-item"><span class="check"></span><div><div class="t">Mentions with a deadline today</div><div class="d">When the message or ticket names a time before your hours end</div></div><span></span></div>
-            <div class="gl-bt-item"><span class="check"></span><div><div class="t">Someone has waited more than 4 hours</div><div class="d">On a reply or review you were asked for</div></div><span></span></div>
-          </div>
-        </div>
-      </div>
+    <h2 class="group-label">Focus</h2>
+    <div class="group">
+      <div class="gr"><div class="gl">Length</div><span class="popup">2 h @i(chevrons-up-down)</span></div>
+      <div class="gr"><div class="gl"><div>Let high-severity alerts through</div><div class="t2">Splunk severity 1 and 2</div></div><span class="switch on"></span></div>
+      <div class="gr"><div class="gl"><div>Let direct messages through</div><div class="t2">From Dana and Priya</div></div><span class="switch on"></span></div>
+      <div class="gr"><div class="gl">Let promises due today through</div><span class="switch"></span></div>
     </div>
-    <div class="gl-group">
-      <div class="gh"><h2>@i(bell-ring) System notifications</h2><span class="d">Drawn by macOS or your Linux desktop. Title and one line, never the payload.</span></div>
-      <div class="gl-card">
-        <table class="gl-aut gl-ntab">
-          <tr><th>When</th><th>Notify</th><th>Sound</th><th>During focus</th></tr>
-          <tr><td><div class="gl-k">@i(needs t-needs)Someone is waiting on you <span class="d">a reply, review or answer you were asked for</span></div></td><td><span class="switch on"></span></td><td><span class="switch"></span></td><td><span class="gl-heldc">@i(clock) Held</span></td></tr>
-          <tr><td><div class="gl-k">@i(siren t-fail)Alert fired <span class="d">Splunk, high or critical</span></div></td><td><span class="switch on"></span></td><td><span class="switch on"></span></td><td><span class="gl-bthru">@i(zap) Breaks through</span></td></tr>
-          <tr><td><div class="gl-k">@i(shield-question t-needs)An agent asks permission <span class="d">to run a command or read a new source</span></div></td><td><span class="switch on"></span></td><td><span class="switch"></span></td><td><span class="gl-heldc">@i(clock) Held</span></td></tr>
-          <tr><td><div class="gl-k">@i(timer t-work)A countdown is about to send <span class="d">10 s before</span></div></td><td><span class="switch on"></span></td><td><span class="switch"></span></td><td><span class="gl-bthru">@i(zap) Breaks through</span></td></tr>
-          <tr><td><div class="gl-k">@i(circle-x t-fail)Something failed to send</div></td><td><span class="switch on"></span></td><td><span class="switch on"></span></td><td><span class="gl-bthru">@i(zap) Breaks through</span></td></tr>
-          <tr><td><div class="gl-k">@i(circle-dashed t-degr)A source falls behind <span class="d">stale or rate-limited for more than 15 min</span></div></td><td><span class="switch"></span></td><td><span class="na">—</span></td><td><span class="gl-heldc">@i(clock) Held</span></td></tr>
-          <tr><td><div class="gl-k">@i(circle-check t-good)Something was sent <span class="d">shown as a toast in the app instead</span></div></td><td><span class="switch"></span></td><td><span class="na">—</span></td><td><span class="na">—</span></td></tr>
-        </table>
-      </div>
+    <h2 class="group-label">Notifications</h2>
+    <div class="group">
+      <div class="gr"><div class="gl">Decisions</div><span class="popup">Banner @i(chevrons-up-down)</span></div>
+      <div class="gr"><div class="gl">Agent questions and permissions</div><span class="popup">Banner and sound @i(chevrons-up-down)</span></div>
+      <div class="gr"><div class="gl">Sent and failed actions</div><span class="popup">In the app @i(chevrons-up-down)</span></div>
+      <div class="gr"><div class="gl">Bridge health</div><span class="popup">In the app @i(chevrons-up-down)</span></div>
     </div>
-  </div>
-  <div class="scrollbar" style="top:8px;height:600px"></div>
-</div>
-</div>
+    <h2 class="group-label">Briefing</h2>
+    <div class="group">
+      <div class="gr"><div class="gl">Morning</div><span class="val">08:45</span><span class="switch on"></span></div>
+      <div class="gr"><div class="gl">End of day</div><span class="val">17:30</span><span class="switch on"></span></div>
+    </div>
+  </div></div>
+</section>
+<!-- @sidebar -->
+{{settingsnav}}
+<!-- @tools -->
+{{settingstools}}

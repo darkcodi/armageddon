@@ -1,87 +1,18 @@
-<section class="ilist">
-  <div class="ilist-head">
-    <div class="ilist-title">
-      <h1>Inbox</h1>
-      <div class="seg" title="T toggles triage mode"><span class="on">@i(rows-3) List</span><span data-go="inbox-triage">@i(square-stack) Triage</span></div>
-      <button class="btn ghost icon sm" title="Filter and sort">@i(list-filter)</button>
-    </div>
-    <div class="ilist-filters pilltabs">
-      <a class="pilltab on">Needs you <span class="n needs">8</span></a>
-      <a class="pilltab">Deferred <span class="n">2</span></a>
-      <a class="pilltab" title="Hidden by rules">Hidden <span class="n">3</span></a>
-      <a class="pilltab">Decided</a>
-    </div>
-  </div>
-  <div class="ilist-body">
-    <div class="igroup">
-      <div class="igroup-head">@i(timer t-work)<span class="gt">Sending soon</span><span class="ga">Sends unless you cancel</span></div>
-      <div class="irow cd" data-c="cd">
-        @i(smile-plus ki)
-        <div class="it trunc">React <i class="emoji">👀</i> to Priya's deploy message</div>
-        <div class="cdtime">0:18</div>
-        <div class="im">@src(slack xs)<span class="tg">#infra-deploys · OPS-7</span><span class="grow"></span><button class="btn xs outline">Cancel <kbd class="bare">C</kbd></button></div>
-        <div class="cdbar"><span style="width:62%"></span></div>
-      </div>
-    </div>
-    <div class="igroup">
-      <div class="igroup-head">@i(needs t-needs)<span class="gt trunc">Checkout latency after v2.31.0</span><span class="n">2</span></div>
-      <div data-go="agent-session" class="irow" data-c="perm">
-        @i(shield-question ki)
-        <div class="it trunc">Investigator wants to run a Splunk search</div>
-        <div class="ia">3 min</div>
-        <div class="im">@src(splunk xs)<span class="tg mono t-xs">stats p95(db_wait_ms) by pool</span><span class="urg">@i(pause) Agent paused</span></div>
-      </div>
-      <div data-go="focus" class="irow" data-c="post">
-        @i(send ki)
-        <div class="it trunc">Post in #checkout-oncall</div>
-        <div class="ia">9 min</div>
-        <div class="im">@src(slack xs)<span class="tg">#checkout-oncall</span><span class="urg fail">@i(siren) Alert firing 22 min</span></div>
-      </div>
-    </div>
-    <div class="igroup">
-      <div class="igroup-head">@i(needs t-needs)<span class="gt trunc">PAY-42 Refund rounding</span><span class="n">2</span><span class="ga">@i(check-check xs) Review both</span></div>
-      <div data-go="inbox" class="irow" data-c="reply">
-        @i(reply ki)
-        <div class="it trunc">Reply to Dana in #team-payments</div>
-        <div class="ia">6 min</div>
-        <div class="im">@src(slack xs)<span class="tg">#team-payments thread</span><span class="urg hot">@i(hourglass) Dana waiting 2 h</span></div>
-      </div>
-      <div data-go="workstream" class="irow" data-c="move">
-        @i(move-right ki)
-        <div class="it trunc">Move PAY-42 to In Review</div>
-        <div class="ia">6 min</div>
-        <div class="im">@src(jira xs)<span class="tg">In Progress → In Review</span><span class="urg">@i(calendar xs) Release Thu</span></div>
-      </div>
-    </div>
-    <div class="igroup">
-      <div class="igroup-head">@i(needs t-needs)<span class="gt trunc">Review: pay/api!118 retry budget</span><span class="n">1</span></div>
-      <div data-go="inbox-mr" class="irow" data-c="mr">
-        @i(message-square-code ki)
-        <div class="it trunc">Comment on pay/api!118 at src/client.rs:118</div>
-        <div class="ia">38 min</div>
-        <div class="im">@src(gitlab xs)<span class="tg">pay/api!118</span><span class="urg hot">@i(hourglass) Sam waiting 26 h</span></div>
-      </div>
-    </div>
-    <div class="igroup">
-      <div class="igroup-head">@i(lightbulb t-subtle)<span class="gt">Suggestions</span><span class="n">3</span><span class="ga">@i(lock xs) Nothing leaves this machine</span></div>
-      <div data-go="ws-new" class="irow internal" data-c="pay57">
-        @i(folder-plus ki)
-        <div class="it trunc">Start a workstream for PAY-57?</div>
-        <div class="ia">20 min</div>
-        <div class="im">@src(jira xs)<span class="tg">PAY-57 Refund webhook retries · assigned by Dana</span></div>
-      </div>
-      <div data-go="settings-rules" class="irow internal" data-c="rule">
-        @i(list-checks ki)
-        <div class="it trunc">Stop bringing naming-only review findings?</div>
-        <div class="ia">1 h</div>
-        <div class="im">@i(lightbulb xs)<span class="tg">Suggested rule · you dismissed 5 this week</span></div>
-      </div>
-      <div data-go="bridge-add-1" class="irow internal" data-c="confluence">
-        @i(cable ki)
-        <div class="it trunc">Finish setting up Confluence</div>
-        <div class="ia">2 d</div>
-        <div class="im">@src(confluence xs)<span class="tg">Needs a base URL and an API token</span></div>
-      </div>
-    </div>
-  </div>
+<section class="pane inbox-list">
+  <header class="bar"><h1 class="bar-title">Inbox</h1><span class="grow"></span><button data-go="inbox-filter" class="btn icon" title="Show deferred, hidden or decided">@i(list-filter)</button></header>
+  <div class="scroll"><div class="ilist">
+    <a data-go="inbox-countdown" class="irow countdown" data-k="react"><span class="it">React 👀 to Priya's deploy message</span><span class="ia"><span class="ring" style="--p:40%"></span>0:18</span><span class="is">#infra-deploys</span><button class="btn sm cancel">Cancel</button></a>
+    <div class="igroup">Checkout latency after v2.31.0</div>
+    <a data-go="agent-session" class="irow" data-k="perm"><span class="it">Allow a Splunk search</span><span class="ia">3 min</span><span class="is">Investigator is waiting for you</span></a>
+    <a data-go="inbox-post" class="irow" data-k="post"><span class="it">Post in #checkout-oncall</span><span class="ia">9 min</span><span class="is">Alert firing for 22 min</span></a>
+    <div class="igroup">PAY-42 Refund rounding</div>
+    <a data-go="inbox" class="irow" data-k="reply"><span class="it">Reply to Dana</span><span class="ia">6 min</span><span class="is">#team-payments · Dana waiting 2 h</span></a>
+    <a data-go="inbox-move" class="irow" data-k="move"><span class="it">Move PAY-42 to In Review</span><span class="ia">6 min</span><span class="is">Jira · release is Thursday</span></a>
+    <div class="igroup">Review: pay/api!118 retry budget</div>
+    <a data-go="inbox-mr" class="irow" data-k="mr"><span class="it">Comment on src/client.rs:118</span><span class="ia">38 min</span><span class="is">pay/api!118 · Sam waiting 26 h</span></a>
+    <div class="igroup">Suggestions</div>
+    <a data-go="inbox-suggestion" class="irow" data-k="pay57"><span class="it">Start a workstream for PAY-57?</span><span class="ia">20 min</span><span class="is">Assigned to you by Dana</span></a>
+    <a data-go="inbox-suggestion" class="irow" data-k="rule"><span class="it">Stop showing naming-only findings?</span><span class="ia">1 h</span><span class="is">You dismissed 5 this week</span></a>
+    <a data-go="bridge-add-1" class="irow" data-k="conf"><span class="it">Finish setting up Confluence</span><span class="ia">2 d</span><span class="is">Needs a base URL and a token</span></a>
+  </div></div>
 </section>

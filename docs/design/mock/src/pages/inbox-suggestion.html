@@ -1,0 +1,28 @@
+<!--
+title: Inbox · a suggestion (nothing leaves this machine)
+group: 01 P0 · Inbox
+attrs: data-nav="inbox" data-sel="pay57"
+-->
+{{inboxlist}}
+<section class="pane grow">
+  <header class="bar"></header>
+  <div class="scroll"><article class="doc decision">
+    <h1 class="title">Start a workstream for PAY-57?</h1>
+    <p class="meta">Suggestion<span class="sep"></span>stays on this machine</p>
+    <div class="pv">
+      <div class="row ws-sugg">@i(circle)<span class="w5">PAY-57 Refund webhook retries</span></div>
+      <dl class="kv">
+        <dt>Goal</dt><dd>Retry failed refund webhooks with backoff and a dead-letter queue</dd>
+        <dt>Links</dt><dd class="row">@src(jira)PAY-57<span class="t3">· assigned to you by Dana 20 min ago</span></dd>
+        <dt>State</dt><dd>Next</dd>
+      </dl>
+    </div>
+    <div class="acts">
+      <button data-go="inbox" class="btn lg" title="Not now  X">Not now</button>
+      <button data-go="board" class="btn lg primary" title="Start  A">Start workstream</button>
+    </div>
+  </article></div>
+</section>
+<!-- @style -->
+.ws-sugg { font-size: 15px; line-height: 22px; margin-bottom: 16px; }
+.ws-sugg .i { color: var(--muted-foreground); }

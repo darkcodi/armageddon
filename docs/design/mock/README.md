@@ -40,30 +40,32 @@ Without a server, `out/index.html` also works straight from disk after `build`.
 
 | Path | What |
 | --- | --- |
-| `src/app.css` | Tokens (CSS variables, dark and light) and every shared component. **The source of the token JSON** |
-| `src/css/*.css` | Styles for one area: bridges, work (workstreams, board, briefing, first run), agents and pins, global (palette, settings, overlays) |
-| `src/shell.html` | The window: title bar, sidebar, main view, Ask panel, status bar |
-| `src/partials/` | Pieces several frames share (`{{name}}`) |
-| `src/pages/` | One file per frame. A header (`title`, `group`, `size`, `attrs`, `from`, `css`, `shell`), then `<!-- @main -->`, `<!-- @ask -->`, `<!-- @overlay -->`, `<!-- @style -->` sections |
-| `src/icons/` | The custom icons (24 px grid, 2 px stroke, like Lucide) |
+| `src/app.css` | Tokens (CSS variables, dark and light), the window, and every shared component. **The source of the token JSON** |
+| `src/css/*.css` | Styles for one area: `global` (Inbox states, palette, focus, offline), `work` (workstreams, board, briefing, first run), `bridges`, `agents` (agents and the Ask panel), `pins`, `settings`, `sheets` |
+| `src/shell.html` | The window: traffic lights, sidebar toggle, tools, sidebar, content, Ask panel, overlay. No title strip, no status bar |
+| `src/partials/` | Pieces several frames share (`{{name}}`): `sidebar`, `tools`, `inboxlist`, and the Settings window's `settingsnav` and `settingstools` |
+| `src/pages/` | One file per frame. A header (`title`, `group`, `size`, `attrs`, `from`, `css`, `shell`), then `<!-- @main -->`, `<!-- @ask -->`, `<!-- @overlay -->`, `<!-- @style -->` and any named sections. A section with the name of a partial replaces it for that page |
+| `src/icons/` | The custom icons (24 px grid, like Lucide) |
 | `vendor/fonts/` | Inter 4.1 and JetBrains Mono 2.304, both SIL OFL (licences beside them) |
 | `vendor/lucide/` | The Lucide icons the frames use (ISC licence) |
 | `out/` | Generated HTML (ignored by git) |
 | `png/` | The exported frames |
 
-Window state is set with attributes on the window element. That way one page can show focus
-mode, the offline state, a rail sidebar or Linux window controls without copying markup:
+Window state is set with attributes on the window element, so one page can show focus mode,
+the offline state, a hidden sidebar or Linux window controls without copying markup:
 
 | Attribute | Values |
 | --- | --- |
-| `data-nav` | The active nav item |
-| `data-ws` | The active workstream |
+| `data-nav` | The selected place: `inbox`, `agents`, `pins`, `activity`, `board` |
+| `data-ws` | The selected workstream |
 | `data-sel` | The selected Inbox row |
-| `data-focus` | `on` |
+| `data-snav` | The selected item in the Settings window (`bridges`, `slack`, …, `autonomy`, `rules`, `attention`) |
+| `data-focus` | `on`: the tools show the time left |
 | `data-ask` | `open` |
-| `data-os` | `mac` / `linux` |
-| `data-sidebar` | `rail` |
+| `data-os` | `mac` (default) / `linux` |
+| `data-sidebar` | `hidden` |
 | `data-service` | `offline` |
-| `data-needs` | `none` |
+| `data-needs` | `none`: no amber count |
+| `data-health` | `ok`: no health line in the sidebar |
 
 Sample data follows BRIEF.md §10. "Now" is Tue 15 Dec 2026, 11:24.

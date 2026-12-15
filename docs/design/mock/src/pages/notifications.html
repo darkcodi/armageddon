@@ -1,52 +1,46 @@
 <!--
-title: Notifications · OS notification and in-app toasts
+title: Notifications · after approving: toast and system banner
 group: 04 P0 · Global
-size: 1440x900
-from: inbox
 css: global
-attrs: data-nav="inbox" data-sel="reply"
+count: 7
+attrs: data-nav="inbox" data-sel="move"
 -->
+<section class="pane inbox-list">
+  <header class="bar"><h1 class="bar-title">Inbox</h1><span class="grow"></span><button data-go="inbox-filter" class="btn icon" title="Show deferred, hidden or decided">@i(list-filter)</button></header>
+  <div class="scroll"><div class="ilist">
+    <a data-go="inbox-countdown" class="irow countdown" data-k="react"><span class="it">React 👀 to Priya's deploy message</span><span class="ia"><span class="ring" style="--p:75%"></span>0:09</span><span class="is">#infra-deploys</span><button class="btn sm cancel">Cancel</button></a>
+    <div class="igroup">Checkout latency after v2.31.0</div>
+    <a data-go="agent-session" class="irow" data-k="perm"><span class="it">Allow a Splunk search</span><span class="ia">3 min</span><span class="is">Investigator is waiting for you</span></a>
+    <a data-go="focus" class="irow" data-k="post"><span class="it">Post in #checkout-oncall</span><span class="ia">9 min</span><span class="is">Alert firing for 22 min</span></a>
+    <div class="igroup">PAY-42 Refund rounding</div>
+    <a data-go="notifications" class="irow" data-k="move"><span class="it">Move PAY-42 to In Review</span><span class="ia">6 min</span><span class="is">Jira · release is Thursday</span></a>
+    <div class="igroup">Review: pay/api!118 retry budget</div>
+    <a data-go="inbox-mr" class="irow" data-k="mr"><span class="it">Comment on src/client.rs:118</span><span class="ia">38 min</span><span class="is">pay/api!118 · Sam waiting 26 h</span></a>
+    <div class="igroup">Suggestions</div>
+    <a data-go="inbox-suggestion" class="irow" data-k="pay57"><span class="it">Start a workstream for PAY-57?</span><span class="ia">20 min</span><span class="is">Assigned to you by Dana</span></a>
+    <a data-go="inbox-suggestion" class="irow" data-k="rule"><span class="it">Stop showing naming-only findings?</span><span class="ia">1 h</span><span class="is">You dismissed 5 this week</span></a>
+    <a data-go="bridge-add-1" class="irow" data-k="conf"><span class="it">Finish setting up Confluence</span><span class="ia">2 d</span><span class="is">Needs a base URL and a token</span></a>
+  </div></div>
+</section>
+<section class="pane grow">
+  <header class="bar"></header>
+  <div class="scroll"><article class="doc decision">
+    <h1 class="title">Move PAY-42 to In Review</h1>
+    <p class="meta">Jira<span class="sep"></span>PAY-42<span class="sep"></span>as @zzz</p>
+    <div class="pv jira">
+      <div class="ticket">@src(jira md)<span class="key">PAY-42</span><span class="trunc">Refund rounding</span></div>
+      <div class="move-row" style="margin-top:16px"><span class="lozenge">In Progress</span>@i(arrow-right sm)<span class="lozenge blue">In Review</span></div>
+      <div class="msg-sep"></div>
+      <div class="msg mine">@av(zzz)<div><div class="mh"><b>Zed Ward</b></div><p>Fix in pay/api!123.</p></div></div>
+    </div>
+    <div class="acts">
+      <button data-go="inbox-more" class="btn icon lg" title="More">@i(ellipsis)</button>
+      <button data-go="inbox-move" class="btn lg" title="Edit  E">Edit</button>
+      <button data-go="inbox-mr" class="btn lg primary" title="Approve  A">Approve</button>
+    </div>
+    <button data-go="inbox-full" class="disc">@i(chevron-right)Details</button>
+  </article></div>
+</section>
 <!-- @overlay -->
-<div class="gl-osn-wrap">
-  <span class="gl-annot">@i(monitor) Drawn by the OS (macOS Notification Center, GNOME, KDE)</span>
-  <div class="gl-osn">
-    <div class="gl-appicon">@i(app-mark)</div>
-    <div>
-      <div class="app">Armageddon</div>
-      <div class="ttl">Dana is waiting · 2 h</div>
-      <div class="one">Reply to Dana in #team-payments is ready to approve</div>
-    </div>
-    <div class="when">now</div>
-  </div>
-  <span class="gl-annot">@i(mouse-pointer-click) Click opens this card in the Inbox. Title + one line, never the payload.</span>
-</div>
-
-<div class="gl-toasts">
-  <div class="toast neutral">
-    @i(clock-arrow-down t-muted)
-    <div class="body">
-      <div class="row"><span class="title">Deferred 2 decisions until tomorrow 09:00</span></div>
-      <div class="d">Move PAY-42 to In Review · Start a workstream for PAY-57?</div>
-      <div class="acts"><a data-go="inbox">Undo</a><span class="gl-k"><kbd>⌘Z</kbd></span></div>
-    </div>
-    @i(x x)
-  </div>
-  <div class="toast fail">
-    @i(circle-x t-fail)
-    <div class="body">
-      <div class="row"><span class="title">Couldn't post in #checkout-oncall</span><span class="gl-toast-time">11:21</span></div>
-      <div class="d">Slack said <code>rate_limited</code>. Nothing was posted. Trying again needs a new approval.</div>
-      <div class="acts"><a>Try again</a><a data-go="inbox">Open card</a></div>
-    </div>
-    @i(x x)
-  </div>
-  <div class="toast good">
-    @i(circle-check t-good)
-    <div class="body">
-      <div class="row"><span class="title">Reply posted in #team-payments</span><span class="gl-toast-time">11:23</span></div>
-      <div class="d">Answered Marco in the refund-flag thread, as @zzz.</div>
-      <div class="acts"><a>View in Slack</a></div>
-    </div>
-    @i(x x)
-  </div>
-</div>
+<div class="toast posted">@i(circle-check)<span>Reply posted in #team-payments</span><button data-go="inbox" class="btn sm">View</button></div>
+<div class="osn"><span class="appicon">@i(app-mark)</span><div><div class="oh"><b>Allow a Splunk search?</b><span>now</span></div><p>Investigator is paused until you answer</p></div></div>

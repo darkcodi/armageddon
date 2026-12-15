@@ -1,144 +1,49 @@
 <!--
-title: Focus mode · an urgent card breaks through
+title: Focus · an urgent card breaks through
 group: 04 P0 · Global
-size: 1440x900
 css: global
-attrs: data-nav="inbox" data-focus="on"
-focusleft: 1 h 32 min left
-focusstatus: Focus on until 16:00
+count: 7
+attrs: data-nav="inbox" data-sel="post" data-focus="on"
 -->
-<!-- @main -->
-<div class="inbox">
-<section class="ilist">
-  <div class="ilist-head">
-    <div class="ilist-title">
-      <h1>Inbox</h1>
-      <div class="seg"><span class="on">@i(rows-3) List</span><span>@i(square-stack) Triage</span></div>
-      <button class="btn ghost icon sm">@i(list-filter)</button>
-    </div>
-    <div class="ilist-filters pilltabs">
-      <a class="pilltab on">Needs you <span class="n needs">8</span></a>
-      <a class="pilltab">Deferred <span class="n">2</span></a>
-      <a class="pilltab" title="Hidden by rules">Hidden <span class="n">3</span></a>
-      <a class="pilltab">Decided</a>
-    </div>
-  </div>
-  <div class="ilist-body">
-    <div class="gl-focusband" style="margin-top:10px">
-      <div class="top">@i(moon) Focus until 16:00<span class="tm">1 h 32 min left</span></div>
-      <div class="progress"><span style="width:23%"></span></div>
-      <p>Cards keep collecting. Only these break through · <a>Edit</a></p>
-      <div class="allow"><span class="badge">@i(siren) Alerts, high or critical</span><span class="badge">@i(at-sign) DMs from Dana or Priya</span></div>
-    </div>
-    <div class="igroup">
-      <div class="igroup-head">@i(zap t-needs)<span class="gt">Breaking through</span><span class="n">2</span><span class="ga">Checkout latency after v2.31.0</span></div>
-      <div class="irow gl-break gl-sel">
-        <div class="gl-bt">@i(siren) High-severity alert · checkout-p95</div>
-        @i(send ki)
-        <div class="it trunc">Post in #checkout-oncall</div>
-        <div class="ia">9 min</div>
-        <div class="im">@src(slack xs)<span class="tg">#checkout-oncall</span><span class="urg fail">@i(siren) Alert firing 22 min</span></div>
-      </div>
-      <div class="irow gl-break">
-        <div class="gl-bt">@i(siren) Same incident</div>
-        @i(shield-question ki)
-        <div class="it trunc">Investigator wants to run a Splunk search</div>
-        <div class="ia">3 min</div>
-        <div class="im">@src(splunk xs)<span class="tg mono t-xs">stats p95(db_wait_ms) by pool</span><span class="urg">@i(pause) Agent paused</span></div>
-      </div>
-    </div>
-    <div class="igroup gl-held">
-      <div class="igroup-head">@i(moon t-subtle)<span class="gt">Held until focus ends</span><span class="n">6</span><span class="ga">Shown at 16:00</span></div>
-      <div class="gl-collapsed">@i(chevron-right)@i(needs t-needs)<span class="t">PAY-42 Refund rounding</span><span class="n">2</span><span class="age">6 min</span></div>
-      <div class="gl-collapsed">@i(chevron-right)@i(needs t-needs)<span class="t">Review: pay/api!118 retry budget</span><span class="n">1</span><span class="age">38 min</span></div>
-      <div class="gl-collapsed">@i(chevron-right)@i(lightbulb t-subtle)<span class="t">Suggestions</span><span class="n">3</span><span class="age">2 d</span></div>
-      <div class="gl-heldnote">@i(info) Nothing here is lost or sent. It waits, in order, for 16:00.</div>
-    </div>
-    <div class="igroup">
-      <div class="igroup-head">@i(timer t-work)<span class="gt">Sending soon</span><span class="ga">Countdowns keep running in focus</span></div>
-      <div class="irow cd">
-        @i(smile-plus ki)
-        <div class="it trunc">React <i class="emoji">👀</i> to Priya's deploy message</div>
-        <div class="cdtime">0:18</div>
-        <div class="im">@src(slack xs)<span class="tg">#infra-deploys · OPS-7</span><span class="grow"></span><button class="btn xs outline">Cancel <kbd class="bare">C</kbd></button></div>
-        <div class="cdbar"><span style="width:62%"></span></div>
-      </div>
-    </div>
-  </div>
+<section class="pane inbox-list">
+  <header class="bar"><h1 class="bar-title">Inbox</h1><span class="grow"></span><button data-go="inbox-filter" class="btn icon" title="Show deferred, hidden or decided">@i(list-filter)</button></header>
+  <div class="scroll"><div class="ilist">
+    <a data-go="focus" class="irow" data-k="post"><span class="it">Post in #checkout-oncall</span><span class="ia">9 min</span><span class="is">Urgent · alert firing for 22 min</span></a>
+    <a data-go="inbox" class="held">@i(moon sm)6 held until 15:56</a>
+  </div></div>
 </section>
-<section class="idetail">
-  <div class="dbar">
-    <div class="crumbs">@i(needs t-needs)<span>Checkout latency after v2.31.0</span><span class="sep">/</span><b>Post in #checkout-oncall</b></div>
-    <span class="pos">1 of 2 breaking through</span>
-    <button class="btn ghost icon sm">@i(chevron-up)</button>
-    <button class="btn ghost icon sm">@i(chevron-down)</button>
-    <button class="btn ghost icon sm">@i(ellipsis)</button>
-  </div>
-  <div class="dbody">
-    <div class="dcol">
-      <header class="card-head">
-        <div class="kicker">
-          <span class="badge st-needs">@i(zap) Broke through focus</span>
-          <span>Slack message</span>
-          <span class="ver">Version 1</span>
-          <span>Investigator · 9 min ago</span>
+<section class="pane grow">
+  <header class="bar"></header>
+  <div class="scroll"><article class="doc decision">
+    <p class="through">@i(bell-ring sm)Broke through focus</p>
+    <h1 class="title">Post in #checkout-oncall</h1>
+    <p class="meta">Slack<span class="sep"></span>#checkout-oncall<span class="sep"></span>as @zzz</p>
+    <div class="pv">
+      <div class="msg mine">@av(zzz)<div><div class="mh"><b>Zed Ward</b></div>
+        <p>Checkout p95 rose from 420 ms to 910 ms at 11:02, 4 min after v2.31.0 reached prod. Top contributor: /payments/authorize. Suggest rolling back v2.31.0; I'm checking the DB pool change in !121.</p>
+        <div class="attach">
+          <div class="cap">checkout p95 · last 50 min</div>
+          <svg class="chart" width="570" height="148" viewBox="0 0 570 148" aria-label="Checkout p95 rising from 420 ms to 910 ms after the v2.31.0 deploy">
+            <line class="grid" x1="0" y1="124.5" x2="570" y2="124.5"/>
+            <line class="thr" x1="0" y1="34.5" x2="570" y2="34.5"/>
+            <text class="thr-l" x="0" y="28">800 ms alert</text>
+            <line class="deploy" x1="319.5" y1="4" x2="319.5" y2="124"/>
+            <text x="314" y="14" text-anchor="end">v2.31.0</text>
+            <polyline class="line" points="0,78 40,76 80,79 120,77 160,78 200,76 240,78 280,77 319,78 342,76 365,66 385,44 405,30 430,24 460,22 500,23 535,21 566,22"/>
+            <circle class="end" cx="566" cy="22" r="3"/>
+            <text class="end-l" x="556" y="12" text-anchor="end">910 ms</text>
+            <text x="0" y="142">10:30</text>
+            <text x="342" y="142" text-anchor="middle">11:00</text>
+            <text x="570" y="142" text-anchor="end">11:20</text>
+          </svg>
         </div>
-        <h1 class="card-title">Post in #checkout-oncall</h1>
-        <p class="why">@i(clock)<b>Why now</b><span>The checkout-p95 alert has fired for 22 min and nobody has posted an update in #checkout-oncall.</span></p>
-      </header>
-      <section class="sec">
-        <div class="sec-head"><h3>Exact action</h3><span class="grow"></span><button class="btn ghost sm">@i(pencil) Edit <kbd>E</kbd></button></div>
-        <div class="xa">
-          <div class="xa-env">
-            <span class="dest">@src(slack)Slack<span class="sep">›</span>#checkout-oncall<span class="sep">›</span><span class="thin">New message · 38 members</span></span>
-            <span class="as">Posts as @av(zzz xs)<b>@zzz</b></span>
-          </div>
-          <div class="xa-body">
-            <div class="sl-msg mine" style="margin:0 -6px">@av(zzz)<div><div class="who"><b>Zed Ward</b><span class="t">on approval</span><span class="draft">@i(pencil-line xs) Your message · v1</span></div>
-              <div class="txt">Checkout p95 rose from 420 ms to 910 ms at 11:02, 4 min after v2.31.0 reached prod. Top contributor: <code>/payments/authorize</code>. Suggest rolling back v2.31.0; I'm checking the DB pool change in !121.</div>
-              <div class="gl-attach">
-                <div class="gl-attach-head">@i(image xs)<b>checkout-p95.png</b><span>· p95 latency, last 50 min · from Splunk</span></div>
-                <svg class="gl-chart" viewBox="0 0 520 132" preserveAspectRatio="none">
-                  <line class="grid" x1="30" y1="12" x2="510" y2="12"/><line class="grid" x1="30" y1="37" x2="510" y2="37"/><line class="grid" x1="30" y1="62" x2="510" y2="62"/><line class="grid" x1="30" y1="87" x2="510" y2="87"/><line class="grid" x1="30" y1="112" x2="510" y2="112"/>
-                  <path class="area" d="M30 71 L78 69.5 L126 70.5 L174 70 L222 70.2 L270 69 L318 60 L337 34 L356 21 L395 23 L433 19 L472 21.5 L510 21 L510 112 L30 112 Z"/>
-                  <line class="thr" x1="30" y1="52" x2="510" y2="52"/>
-                  <line class="dep" x1="299" y1="12" x2="299" y2="112"/>
-                  <path class="line" d="M30 71 L78 69.5 L126 70.5 L174 70 L222 70.2 L270 69 L318 60 L337 34 L356 21 L395 23 L433 19 L472 21.5 L510 21"/>
-                  <circle class="pt" cx="356" cy="21" r="3.5"/>
-                  <text x="4" y="15">1 s</text><text x="4" y="65">500</text><text x="4" y="114">0</text>
-                  <text x="294" y="22" text-anchor="end">v2.31.0 deployed 10:58</text>
-                  <text class="tl-thr" x="436" y="47">600 ms threshold</text>
-                  <text x="30" y="128">10:30</text><text x="166" y="128">10:45</text><text x="306" y="128">11:00</text><text x="452" y="128">11:15</text>
-                </svg>
-              </div>
-            </div></div>
-          </div>
-          <div class="xa-foot">@i(text xs)<span>Slack formatting, rendered · 1 image</span><span class="grow"></span><a>Show raw</a></div>
-        </div>
-      </section>
-      <section class="sec">
-        <div class="sec-head"><h3>Evidence <span class="n">3</span></h3></div>
-        <div class="ev">
-          <div class="ev-item"><span class="ic">@src(splunk)</span><div class="et">Alert checkout-p95 fired at 11:02<div class="es"><span class="badge sm st-fail">@i(siren) Firing</span><span>910 ms against a 600 ms threshold · severity high</span></div></div><a class="open">Open @i(arrow-up-right)</a></div>
-          <div class="ev-item"><span class="ic">@src(gitlab)</span><div class="et">v2.31.0 reached production at 10:58<div class="es"><span>pay/api · pipeline #4462 · includes !121 "Shrink DB pool to 20"</span></div></div><a class="open">Open @i(arrow-up-right)</a></div>
-        </div>
-      </section>
+      </div></div>
     </div>
-    <div class="scrollbar" style="top:8px;height:260px"></div>
-  </div>
-  <div class="abar">
-    <div class="abar-note">@i(users) Goes to 38 people in #checkout-oncall, including Priya (on call).</div>
-    <div class="abar-row">
-      <button data-go="notifications" class="btn primary">@i(check) Approve <kbd>A</kbd></button>
-      <button class="btn">Edit</button>
-      <button class="btn">Reject</button>
-      <button class="btn">Defer @i(chevron-down caret)</button>
-      <button class="btn">Dismiss @i(chevron-down caret)</button>
-      <span class="grow"></span>
-      <button data-go="ask-walkthrough" class="btn ghost">@i(footprints) Walk me through</button>
-      <button data-go="agent-session" class="btn ghost">@i(search) Investigate…</button>
-      <button class="btn ghost icon">@i(ellipsis)</button>
+    <div class="acts">
+      <button data-go="inbox-more" class="btn icon lg" title="More">@i(ellipsis)</button>
+      <button data-go="focus" class="btn lg" title="Edit  E">Edit</button>
+      <button data-go="notifications" class="btn lg primary" title="Approve  A">Approve</button>
     </div>
-  </div>
+    <button data-go="inbox-full" class="disc">@i(chevron-right)Details</button>
+  </article></div>
 </section>
-</div>

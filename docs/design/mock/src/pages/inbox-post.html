@@ -1,0 +1,52 @@
+<!--
+title: Inbox · post in a channel, with a chart
+group: 01 P0 · Inbox
+attrs: data-nav="inbox" data-sel="post"
+-->
+{{inboxlist}}
+<section class="pane grow">
+  <header class="bar"></header>
+  <div class="scroll"><article class="doc decision">
+    <h1 class="title">Post in #checkout-oncall</h1>
+    <p class="meta">Slack<span class="sep"></span>#checkout-oncall<span class="sep"></span>as @zzz</p>
+    <div class="pv">
+      <div class="msg mine">@av(zzz)<div><div class="mh"><b>Zed Ward</b></div>
+        <p>Checkout p95 rose from 420 ms to 910 ms at 11:02, 4 min after v2.31.0 reached prod. Top contributor: /payments/authorize. Suggest rolling back v2.31.0; I'm checking the DB pool change in !121.</p>
+        <figure class="chart-att">
+          <figcaption><span class="w5">checkout p95</span><span class="t3">Splunk · last 2 h</span></figcaption>
+          <svg viewBox="0 0 520 168" class="p95" aria-label="p95 latency over the last two hours">
+            <g class="grid"><line x1="40" x2="520" y1="16" y2="16"/><line x1="40" x2="520" y1="60" y2="60"/><line x1="40" x2="520" y1="104" y2="104"/><line x1="40" x2="520" y1="148" y2="148"/></g>
+            <g class="ylab"><text x="32" y="20">1 s</text><text x="32" y="64">750</text><text x="32" y="108">500</text><text x="32" y="152">250</text></g>
+            <line class="thr" x1="40" x2="520" y1="51" y2="51"/>
+            <text class="thr-l" x="46" y="46">800 ms</text>
+            <line class="deploy" x1="326" x2="326" y1="16" y2="148"/>
+            <text class="deploy-l" x="330" y="160">v2.31.0</text>
+            <path class="area" d="M40,118 L70,115 L100,117 L130,113 L160,116 L190,114 L220,117 L250,115 L280,116 L310,114 L326,115 L342,70 L358,36 L374,34 L390,31 L406,35 L422,30 L438,33 L454,29 L470,32 L486,30 L502,33 L520,31 L520,148 L40,148 Z"/>
+            <path class="line" d="M40,118 L70,115 L100,117 L130,113 L160,116 L190,114 L220,117 L250,115 L280,116 L310,114 L326,115 L342,70 L358,36 L374,34 L390,31 L406,35 L422,30 L438,33 L454,29 L470,32 L486,30 L502,33 L520,31"/>
+            <circle class="now" cx="520" cy="31" r="3.5"/>
+            <g class="xlab"><text x="40" y="164">09:30</text><text x="200" y="164">10:15</text></g>
+          </svg>
+        </figure>
+      </div></div>
+    </div>
+    <div class="acts">
+      <button data-go="inbox-more" class="btn icon lg" title="More">@i(ellipsis)</button>
+      <button class="btn lg" title="Edit  E">Edit</button>
+      <button data-go="notifications" class="btn lg primary" title="Approve  A">Approve</button>
+    </div>
+    <button class="disc">@i(chevron-right)Details</button>
+  </article></div>
+</section>
+<!-- @style -->
+.chart-att { margin-top: 12px; border-radius: 8px; background: var(--background); padding: 12px 16px 8px; box-shadow: inset 0 0 0 1px var(--border); }
+.chart-att figcaption { display: flex; gap: 8px; font-size: 12px; line-height: 16px; margin-bottom: 8px; }
+.p95 { display: block; width: 100%; height: auto; overflow: visible; }
+.p95 .grid line { stroke: var(--chart-grid); stroke-width: 1; }
+.p95 text { font: 400 10px "Inter", sans-serif; fill: var(--subtle-foreground); font-variant-numeric: tabular-nums; }
+.p95 .ylab text { text-anchor: end; }
+.p95 .thr { stroke: var(--fail-solid); stroke-width: 1; stroke-dasharray: 3 3; opacity: .7; }
+.p95 .thr-l { fill: var(--fail-fg); }
+.p95 .deploy { stroke: var(--muted-foreground); stroke-width: 1; stroke-dasharray: 2 3; }
+.p95 .area { fill: var(--chart-1); opacity: .12; }
+.p95 .line { fill: none; stroke: var(--chart-1); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.p95 .now { fill: var(--chart-1); stroke: var(--background); stroke-width: 2; }

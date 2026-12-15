@@ -1,58 +1,25 @@
 <!--
 title: First run 1 · Welcome
 group: 09 P1 · First run
-size: 1440x900
 css: work
-count: 0
 attrs: data-nav="none" data-needs="none"
 -->
-<!-- @style -->
-.main { margin: 0 8px 0 8px; }
-.titlebar.fr-tb { display: flex; }
-.fr { overflow: hidden; }
-.fr-help { font-size: 12.5px; color: var(--subtle-foreground); display: inline-flex; align-items: center; gap: 6px; }
-<!-- @titlebar -->
-<header class="titlebar fr-tb">
-  <div class="traffic"><i></i><i></i><i></i></div>
-  <div class="fr-tb-mid">@i(app-mark) Armageddon</div>
-  <span class="grow"></span>
-  <div class="winctl"><span>@i(minus)</span><span>@i(square)</span><span>@i(x)</span></div>
-</header>
+<div class="fr">
+  <div class="fr-col">
+    {{frbody}}
+  </div>
+  <div class="fr-dots">{{frdots}}</div>
+</div>
+<!-- @frbody -->
+<div class="fr-mark">@i(app-mark)</div>
+<h1 class="title">Welcome to Armageddon</h1>
+<p class="lead">It watches Slack, Jira, GitLab and more, prepares the next step, and sends nothing until you approve it</p>
+<div class="acts"><button data-go="first-run-2" class="btn lg primary" title="Get started  ↩">Get started</button></div>
+<!-- @frdots -->
+<i class="on"></i><i></i><i></i>
 <!-- @sidebar -->
 <span hidden></span>
-<!-- @statusbar -->
-<footer class="statusbar">
-  <span class="si"><span class="dot good"></span>Service running</span>
-  <span class="bsep"></span>
-  <span class="si">No bridges yet</span>
-  <span class="right"><span class="si">Armageddon 0.9.0</span></span>
-</footer>
-<!-- @main -->
-<div class="fr">
-  <div class="fr-steps">
-    <span class="st on"><span class="num">1</span>Welcome</span><span class="line"></span>
-    <span class="st"><span class="num">2</span>First bridge</span><span class="line"></span>
-    <span class="st"><span class="num">3</span>Autonomy</span>
-  </div>
-  <div class="fr-card">
-    <div class="fr-card-body">
-      <div class="fr-mark">@i(app-mark)</div>
-      <div>
-        <h1>Your work tools, read for you</h1>
-        <p class="lead">Armageddon watches Slack, Jira, GitLab, Splunk and the rest. It brings you only what needs you, with a draft ready. Your other work goes on in the background.</p>
-      </div>
-      <div class="fr-promises">
-        <div class="fr-promise"><span class="pi">@i(shield-check)</span><div><b>Nothing is sent without you</b><span>Replies, comments and ticket moves wait for your approval. You can loosen this later, one kind of action at a time.</span></div></div>
-        <div class="fr-promise"><span class="pi">@i(hard-drive)</span><div><b>Your data stays on this computer</b><span>Messages, tickets and logs are stored locally. An agent sends the model only what its task needs, and you can see what it read.</span></div></div>
-        <div class="fr-promise"><span class="pi">@i(circle-dashed)</span><div><b>It says what it can't see</b><span>When a source is late, rate-limited or broken, you are told, instead of being shown an empty list.</span></div></div>
-        <div class="fr-promise"><span class="pi">@i(bell-off)</span><div><b>Quiet by default</b><span>Only decisions interrupt you. Everything else waits in Activity.</span></div></div>
-      </div>
-    </div>
-    <div class="fr-foot">
-      <span class="t-sm">@i(timer xs) About 3 minutes</span>
-      <span class="grow"></span>
-      <button data-go="first-run-2" class="btn primary">Get started <kbd>⏎</kbd></button>
-    </div>
-  </div>
-  <span class="fr-help">@i(keyboard xs) The rest of Armageddon works from the keyboard too. Press <kbd>⌘K</kbd> once you're in.</span>
-</div>
+<!-- @tools -->
+{{settingstools}}
+<!-- @style -->
+.sbtoggle { display: none; }

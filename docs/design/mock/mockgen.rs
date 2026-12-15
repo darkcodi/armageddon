@@ -227,9 +227,9 @@ fn build(dir: &Path, pages: &[Page], filters: &[String]) -> Vec<(String, PathBuf
             let mut vars: BTreeMap<String, String> = partials.clone();
             vars.insert("attrs".into(), String::new());
             vars.insert("count".into(), "8".into());
-            vars.insert("focusleft".into(), "1 h 32 min left".into());
-            vars.insert("focusstatus".into(), "Focus off".into());
+            vars.insert("focusleft".into(), "1 h 32 min".into());
             vars.insert("askgo".into(), "ask-chat".into());
+            vars.insert("closego".into(), "inbox".into());
             for (k, v) in &p.meta {
                 vars.insert(k.clone(), v.clone());
             }
@@ -245,7 +245,20 @@ fn build(dir: &Path, pages: &[Page], filters: &[String]) -> Vec<(String, PathBuf
             }
             s
         } else {
-            sections.get("main").cloned().unwrap_or_default()
+            // Bare pages (sheets) can still use their own sections and the partials.
+            let mut s = sections.get("main").cloned().unwrap_or_default();
+            let mut vars: BTreeMap<String, String> = partials.clone();
+            for (k, v) in &sections {
+                vars.insert(k.clone(), v.clone());
+            }
+            for _ in 0..4 {
+                let next = substitute(&s, &vars);
+                if next == s {
+                    break;
+                }
+                s = next;
+            }
+            s
         };
         let body = expand_macros(&body);
         // Each page carries its own sprite: `<use href="file.svg#id">` is blocked for file:// URLs.
@@ -755,8 +768,8 @@ mod tokens {
         }
         format!(
             "    {{\n      \"name\": \"{name}\",\n      \"mode\": \"{mode}\",\n      \"font.family\": \"Inter\",\n      \"font.size\": 13,\n\
-             \x20     \"mono_font.family\": \"JetBrains Mono\",\n      \"mono_font.size\": 12,\n      \"radius\": 6,\n      \"radius.lg\": 10,\n\
-             \x20     \"window.radius\": 10,\n      \"shadow\": false,\n      \"colors\": {{\n{}\n      }},\n      \"highlight\": {{\n\
+             \x20     \"mono_font.family\": \"JetBrains Mono\",\n      \"mono_font.size\": 12,\n      \"radius\": 8,\n      \"radius.lg\": 12,\n\
+             \x20     \"window.radius\": 12,\n      \"shadow\": true,\n      \"colors\": {{\n{}\n      }},\n      \"highlight\": {{\n\
              \x20       \"editor.background\": \"{}\",\n        \"editor.foreground\": \"{}\",\n        \"editor.line_number\": \"{}\",\n\
              \x20       \"editor.active_line.background\": \"{}\",\n        \"syntax\": {{\n{}\n        }}\n      }}\n    }}",
             colors.join(",\n"),

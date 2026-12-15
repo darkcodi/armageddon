@@ -1,97 +1,13 @@
 <!--
-title: Inbox · editing a draft (creates v3)
+title: Inbox · editing the reply
 group: 01 P0 · Inbox
-size: 1440x900
+from: inbox
 attrs: data-nav="inbox" data-sel="reply"
 -->
-<!-- @main -->
-<div class="inbox">
-{{inboxlist}}
-<section class="idetail">
-  <div class="dbar">
-    <div class="crumbs">@i(needs t-needs)<span>PAY-42 Refund rounding</span><span class="sep">/</span><b>Reply to Dana</b></div>
-    <span class="pos">4 of 8</span>
-    <button class="btn ghost icon sm" title="Previous  K">@i(chevron-up)</button>
-    <button class="btn ghost icon sm" title="Next  J">@i(chevron-down)</button>
-    <button class="btn ghost icon sm" title="More">@i(ellipsis)</button>
-  </div>
-  <div class="dbody">
-    <div class="dcol">
-      <header class="card-head">
-        <div class="kicker">
-          <span class="badge lg st-work">@i(pencil) Editing · becomes version 3</span>
-          <span>Reply in thread</span>
-          <span class="ver">Version 2 by Drafter, 6 min ago</span>
-        </div>
-        <h1 class="card-title">Reply to Dana in #team-payments</h1>
-        <p class="why">@i(clock)<b>Why now</b><span>Dana asked 2 h ago; the release is Thursday.</span></p>
-      </header>
-
-      <section class="sec">
-        <div class="sec-head"><h3>Exact action</h3><span class="grow"></span><div class="seg"><span class="on">Edit</span><span>Preview</span><span>Changes</span></div></div>
-        <div class="xa editing">
-          <div class="xa-env">
-            <span class="dest">@src(slack)Slack<span class="sep">›</span>#team-payments<span class="sep">›</span><span class="thin">Reply in Sam's thread</span></span>
-            <span class="as">Posts as @av(zzz xs)<b>@zzz</b></span>
-          </div>
-          <div class="xa-body">
-            <div class="sl-thread">
-              <div class="sl-msg">@av(sam)<div><div class="who"><b>Sam Patel</b><span class="t">09:12</span></div><div class="txt">Release is Thursday, anything blocking?</div></div></div>
-              <div class="sl-more">@i(chevrons-up-down) 2 more replies · Marco, Priya</div>
-              <div class="sl-msg">@av(dana)<div><div class="who"><b>Dana Kim</b><span class="t">09:21</span></div><div class="txt"><span class="mention">@zzz</span> can you look at PAY-42 before the release?</div></div></div>
-              <div class="sl-msg mine edit">@av(zzz)<div><div class="who"><b>Zed Ward</b><span class="t">on approval</span><span class="draft">@i(pencil-line xs) Editing · v3 draft</span></div>
-                <div class="editor"><div class="etool"><button class="btn ghost icon xs" title="Bold  ⌘B">@i(bold)</button><button class="btn ghost icon xs" title="Italic  ⌘I">@i(italic)</button><button class="btn ghost icon xs" title="Code">@i(code)</button><button class="btn ghost icon xs" title="Link">@i(link)</button><span class="grow"></span><span class="subtle t-xs">Slack formatting · 116 / 40,000</span></div>
-                <div class="etext">Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it <span class="chg">merged</span><span class="tcaret"></span> by Wednesday end of day.</div></div>
-                <div class="diffline">@i(git-compare xs) 1 change from v2: <del>reviewed</del> <ins>merged</ins></div>
-                </div></div>
-            </div>
-          </div>
-          <div class="xa-foot edit">@i(info xs)<span>Saving creates <b class="fg">version 3</b>, which needs your approval. Version 2 stays in the history.</span></div>
-        </div>
-      </section>
-
-      <section class="sec">
-        <div class="sec-head"><h3>Summary</h3></div>
-        <p>Tells Dana you're on it, points to the fix in pay/api!123, and commits to a review by Wednesday, a day before the release.</p>
-      </section>
-
-      <section class="sec">
-        <div class="sec-head"><h3>Evidence <span class="n">4</span></h3></div>
-        <div class="ev">
-          <div class="ev-item"><span class="ic">@src(slack)</span><div class="et"><span class="muted">Dana Kim in #team-payments · 09:21</span><blockquote><span class="mention">@zzz</span> can you look at PAY-42 before the release?</blockquote></div><a class="open">Open @i(arrow-up-right)</a></div>
-          <div class="ev-item"><span class="ic">@src(jira)</span><div class="et">PAY-42 Refund rounding<div class="es"><span class="badge sm st-work">@i(ws-doing) In Progress</span><span>Assigned to you · due Thu 17 Dec</span></div></div><a class="open">Open @i(arrow-up-right)</a></div>
-          <div class="ev-item"><span class="ic">@src(gitlab)</span><div class="et">pay/api!123 Round refunds half-even<div class="es"><span class="badge sm st-good">@i(circle-check) Pipeline passed</span><span>1 of 2 approvals · updated 14 min ago</span></div></div><a class="open">Open @i(arrow-up-right)</a></div>
-          <div class="ev-item"><span class="ic">@i(calendar t-muted)</span><div class="et">Release v2.32.0 is on Thursday 17 Dec<div class="es">From Sam's message in #team-payments · 09:12</div></div><a class="open">Open @i(arrow-up-right)</a></div>
-        </div>
-      </section>
-
-      <section class="sec">
-        <div class="sec-head"><h3>Uncertainty</h3></div>
-        <div class="unc">
-          <div class="unc-item"><span class="m ok">@i(circle-check) Verified</span><span>The fix is in pay/api!123 and its pipeline passed (GitLab, 14 min ago).</span></div>
-          <div class="unc-item"><span class="m unv">@i(circle-help) Unverified</span><span>"Reviewed by Wednesday": nobody has been asked yet, and !123 still needs a second approval.</span></div>
-          <div class="unc-item"><span class="m asm">@i(info) Assumption</span><span>"The release" means v2.32.0 on Thursday.</span></div>
-        </div>
-      </section>
-
-      <div class="coll">@i(chevron-right chev)<span class="h">Risk and alternatives</span><span class="s">Low risk · 2 alternatives</span><span class="grow"></span><kbd>Space</kbd></div>
-
-      <section class="sec">
-        <div class="sec-head"><h3>Where it came from</h3></div>
-        <div class="prov"><span class="agent sm">@i(pen-line)</span><span><b class="fg">Drafter</b> · Sonnet 5.5 · 6 min ago</span><span class="sep-dot"></span><span>from 2 events: Dana's mention, Sam's thread</span><span class="sep-dot"></span><span>v1 was shorter; v2 adds the date</span><span class="grow"></span><a class="link">View agent session →</a></div>
-      </section>
-    </div>
-    <div class="scrollbar" style="top:8px;height:300px"></div>
-  </div>
-  <div class="abar">
-    <div class="abar-note">@i(handshake) The commitment it records changes too: <b class="fg">!123 merged by Wed 16 Dec</b> (was: reviewed).</div>
-    <div class="abar-row">
-      <button data-go="inbox" class="btn primary">Save as version 3 <kbd>⌘⏎</kbd></button>
-      <button data-go="inbox" class="btn">Cancel <kbd class="bare">Esc</kbd></button>
-      <span class="choice t-sm muted"><span class="check"></span>Tell the Drafter why (improves later drafts)</span>
-      <span class="grow"></span>
-      <button class="btn ghost" disabled>@i(check) Approve</button>
-    </div>
-  </div>
-</section>
+<!-- @draft -->
+<div class="edit-field"><p>Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it merged<span class="caret"></span> by Wednesday end of day.</p></div>
+<!-- @acts -->
+<div class="acts">
+  <button data-go="inbox" class="btn lg" title="Cancel  Esc">Cancel</button>
+  <button data-go="notifications" class="btn lg primary" title="Approve  ⌘↩">Approve</button>
 </div>

@@ -1,75 +1,31 @@
 <!--
 title: Settings · Autonomy
 group: 08 P1 · Settings
-size: 1440x900
-css: global
-attrs: data-nav="settings"
+css: settings
+attrs: data-snav="autonomy" data-needs="none"
 -->
-<!-- @main -->
-<div class="gl-set">
-<nav class="gl-setnav">
-  <h2>Settings</h2>
-  <a data-go="settings-autonomy" class="on">@i(sliders-horizontal) Autonomy</a>
-  <a data-go="settings-rules">@i(brain) Rules and memory</a>
-  <a data-go="settings-attention">@i(bell) Attention</a>
-  <div class="grp">More</div>
-  <a>@i(bot) Agents</a>
-  <a>@i(palette) Appearance</a>
-  <a>@i(keyboard) Keyboard</a>
-  <a>@i(settings-2) General</a>
-</nav>
-<div class="gl-setbody">
-  <div class="gl-setcol">
-    <div class="gl-sethead">
-      <div><h1>Autonomy</h1><p>What Armageddon may do without asking you first, per kind of action and where it goes. Everything starts at <b class="fg">Ask</b>; you relax it one kind and one place at a time.</p></div>
-      <span class="grow"></span>
-      <button class="btn sm">@i(rotate-ccw) Reset all to Ask</button>
+<section class="pane grow">
+  <header class="bar"><h1 class="bar-title">Autonomy</h1></header>
+  <div class="scroll"><div class="doc set">
+    <p class="lead">Everything starts at Ask, so nothing is sent without you.</p>
+    <h2 class="group-label">Outward actions</h2>
+    <div class="group">
+      <div class="gr"><div class="gl"><div>Reply in a thread</div><div class="t2">Slack</div></div><span class="popup">Ask @i(chevrons-up-down)</span></div>
+      <div class="gr"><div class="gl"><div>Post a message</div><div class="t2">Slack</div></div><span class="popup">Ask @i(chevrons-up-down)</span></div>
+      <div class="gr"><div class="gl"><div>Add a reaction</div><div class="t2">Slack</div></div><span class="popup">Countdown 30 s @i(chevrons-up-down)</span></div>
+      <div class="gr"><div class="gl"><div>Comment on an MR</div><div class="t2">GitLab</div></div><span class="popup">Ask @i(chevrons-up-down)</span></div>
+      <div class="gr"><div class="gl"><div>Approve an MR</div><div class="t2">GitLab</div></div><span class="popup">Never @i(chevrons-up-down)</span></div>
+      <div class="gr"><div class="gl"><div>Move a ticket</div><div class="t2 warn">@i(triangle-alert sm)Moves Jira tickets as @zzz without asking</div></div><span data-go="dialogs" class="popup auto">Auto @i(chevrons-up-down)</span></div>
     </div>
-    <div class="gl-lvls">
-      <div class="gl-lvl"><div class="h">@i(inbox) Ask<span class="def">default</span></div><p>A card in your Inbox. Nothing happens until you approve the exact payload.</p></div>
-      <div class="gl-lvl"><div class="h">@i(timer t-work) Countdown</div><p>The card shows a timer and sends when it runs out, unless you cancel. Hovering pauses it.</p></div>
-      <div class="gl-lvl auto"><div class="h">@i(zap t-fail) Auto</div><p>Sent at once, as you. You see it afterwards, in Activity. For outward actions, use with care.</p></div>
-      <div class="gl-lvl"><div class="h">@i(ban) Never</div><p>Refused outright, whatever an agent proposes. No card is shown.</p></div>
+    <p class="group-note">Countdown sends when the timer runs out unless you cancel. Never stops Armageddon from preparing it.</p>
+    <h2 class="group-label">Overrides</h2>
+    <div class="group">
+      <div class="gr"><div class="gl"><div>Reply in #team-payments</div><div class="t2">Slack</div></div><span class="popup">Countdown 30 s @i(chevrons-up-down)</span><button class="btn icon sm" title="Remove override">@i(circle-minus)</button></div>
+      <div class="gr add">@i(plus)<span>Add override</span></div>
     </div>
-    <div class="gl-group">
-      <div class="gh"><h2>@i(send) Outward actions</h2><span class="d">Posted by the bridge as @zzz</span><span class="grow"></span><button class="btn sm">@i(plus) Add override</button></div>
-      <div class="gl-card">
-        <table class="gl-aut">
-          <tr><th style="width:280px">Action</th><th style="width:130px">Bridge</th><th>Level</th><th>Where it applies</th></tr>
-          <tr><td><div class="kind">@i(reply)<span class="gl-k">Reply in thread</span><code>message.reply</code></div></td><td><span class="where">@src(slack xs) Slack</span></td><td><span class="gl-levels"><span class="on">Ask</span><span>Countdown</span><span>Auto</span><span>Never</span></span></td><td class="ovr">Everywhere · 1 override</td></tr>
-          <tr class="sub"><td><div class="kind">@i(corner-down-right) in #team-payments</div></td><td></td><td><span class="gl-levels"><span>Ask</span><span class="on cd">Countdown <span class="secs">30 s</span></span><span>Auto</span><span>Never</span></span></td><td class="ovr">Added by you, 3 Dec · <a class="rm">Remove</a></td></tr>
-          <tr><td><div class="kind">@i(send)<span class="gl-k">Send a message</span><code>message.send</code></div></td><td><span class="where">@src(slack xs) Slack</span></td><td><span class="gl-levels"><span class="on">Ask</span><span>Countdown</span><span>Auto</span><span>Never</span></span></td><td class="ovr">Everywhere · 1 override</td></tr>
-          <tr class="sub"><td><div class="kind">@i(corner-down-right) in #general</div></td><td></td><td><span class="gl-levels"><span>Ask</span><span>Countdown</span><span>Auto</span><span class="on never">Never</span></span></td><td class="ovr">Added by you, 1 Dec · <a class="rm">Remove</a></td></tr>
-          <tr><td><div class="kind">@i(smile-plus)<span class="gl-k">React</span><code>message.react</code></div></td><td><span class="where">@src(slack xs) Slack</span></td><td><span class="gl-levels"><span class="on">Ask</span><span>Countdown</span><span>Auto</span><span>Never</span></span></td><td class="ovr">Everywhere · 1 override</td></tr>
-          <tr class="sub"><td><div class="kind">@i(corner-down-right) in #infra-deploys</div></td><td></td><td><span class="gl-levels"><span>Ask</span><span class="on cd">Countdown <span class="secs">20 s</span></span><span>Auto</span><span>Never</span></span></td><td class="ovr">Added by you, 9 Dec · <a class="rm">Remove</a></td></tr>
-          <tr><td><div class="kind">@i(message-square-code)<span class="gl-k">Comment on MR</span><code>change.comment</code></div></td><td><span class="where">@src(gitlab xs) GitLab</span></td><td><span class="gl-levels"><span class="on">Ask</span><span>Countdown</span><span>Auto</span><span>Never</span></span></td><td class="ovr">Everywhere</td></tr>
-          <tr><td><div class="kind">@i(badge-check)<span class="gl-k">Approve MR</span><code>change.approve</code></div></td><td><span class="where">@src(gitlab xs) GitLab</span></td><td><span class="gl-levels"><span class="on">Ask</span><span>Countdown</span><span>Auto</span><span>Never</span></span></td><td class="ovr">Everywhere</td></tr>
-          <tr class="warn"><td><div class="kind">@i(message-square-text)<span class="gl-k">Comment on ticket</span><code>ticket.comment</code></div></td><td><span class="where">@src(jira xs) Jira</span></td><td><span class="gl-levels"><span>Ask</span><span>Countdown</span><span class="on auto-out">@i(triangle-alert) Auto</span><span>Never</span></span></td><td class="ovr">PAY, OPS · not saved yet</td></tr>
-          <tr><td colspan="4" class="full">
-            <div class="gl-autowarn" style="background:var(--background)">
-              @i(triangle-alert)
-              <div>
-                div class="t">Auto posts Jira comments as @zzz without asking you</div>
-                <ul><li>Any comment an agent proposes on PAY or OPS tickets is sent the moment it's ready.</li><li>There is no card to read first. You'll see each one afterwards, in Activity.</li><li>Countdown 30 s gives you the same speed with a window to cancel.</li></ul>
-                <div class="acts"><button class="btn sm">Keep Ask</button><button class="btn sm work">@i(timer) Use Countdown 30 s</button><button data-go="dialogs" class="btn sm danger">Set to Auto…</button></div>
-              </div>
-            </div>
-          </td></tr>
-          <tr><td><div class="kind">@i(move-right)<span class="gl-k">Move ticket</span><code>ticket.transition</code></div></td><td><span class="where">@src(jira xs) Jira</span></td><td><span class="gl-levels"><span class="on">Ask</span><span>Countdown</span><span>Auto</span><span>Never</span></span></td><td class="ovr">Everywhere</td></tr>
-          <tr><td><div class="kind">@i(user-round-plus)<span class="gl-k">Assign ticket</span><code>ticket.assign</code></div></td><td><span class="where">@src(jira xs) Jira</span></td><td><span class="gl-levels"><span class="on">Ask</span><span>Countdown</span><span>Auto</span><span>Never</span></span></td><td class="ovr">Everywhere</td></tr>
-        </table>
-      </div>
-    </div>
-    <div class="gl-group">
-      <div class="gh"><h2>@i(lock) Internal suggestions</h2><span class="d">Nothing leaves this machine, so Auto needs no warning</span></div>
-      <div class="gl-card">
-        <table class="gl-aut">
-          <tr><td style="width:280px"><div class="kind">@i(folder-plus)<span class="gl-k">Start a workstream</span></div></td><td style="width:130px"><span class="where">For tickets assigned to you</span></td><td><span class="gl-levels"><span>Ask</span><span>Countdown</span><span class="on">Auto</span><span>Never</span></span></td><td class="ovr">Changed by you, 2 Dec</td></tr>
-          <tr><td><div class="kind">@i(list-checks)<span class="gl-k">Adopt a rule</span></div></td><td><span class="where">Learned rules</span></td><td><span class="gl-levels"><span class="on">Ask</span><span>Countdown</span><span>Auto</span><span>Never</span></span></td><td class="ovr">Everywhere</td></tr>
-        </table>
-      </div>
-    </div>
-  </div>
-  <div class="scrollbar" style="top:8px;height:560px"></div>
-</div>
-</div>
+  </div></div>
+</section>
+<!-- @sidebar -->
+{{settingsnav}}
+<!-- @tools -->
+{{settingstools}}

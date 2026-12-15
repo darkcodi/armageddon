@@ -1,62 +1,22 @@
 <!--
-title: New workstream dialog
+title: New workstream
 group: 05 P1 · Board & Briefing
-size: 1440x900
 css: work
 from: board
 attrs: data-nav="board"
 -->
-<!-- @style -->
-.bcard.lifted { left: 790px; top: 52px; box-shadow: none; outline: none; border-color: var(--border); }
-.drag-hint, .bslot, .drag-only { display: none; }
-.still-only { display: inline; }
-.bcol.drop { background: none; box-shadow: none; }
-.bcard.lifted .bfoot .i { display: none; }
-.dlg-new { left: 420px; top: 92px; width: 600px; }
-.dlg-new .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
-.resolving { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px 0 6px; border-radius: 6px; border: 1px dashed var(--work-border); background: var(--work-bg); color: var(--work-fg); font-size: 12px; font-weight: 500; }
-.resolving .i { width: 12px; height: 12px; }
 <!-- @overlay -->
 <div class="scrim"></div>
-<div class="dialog dlg-new">
-  <div class="dialog-head"><h2>New workstream</h2><button data-go="board" class="btn ghost icon sm" title="Close  Esc">@i(x)</button></div>
-  <div class="dialog-body">
-    <div class="field">
-      <label>Title</label>
-      <div class="input lg">DB pool sizing after the v2.31.0 rollback</div>
-    </div>
-    <div class="field">
-      <label>Goal <span class="req">optional</span></label>
-      <div class="input area">Find a pool size that keeps checkout p95 under 450 ms, then re-release the change from pay/api!121.</div>
-      <div class="help">Agents read the goal to decide what matters. One or two sentences is enough.</div>
-    </div>
-    <div class="field">
-      <label>Links</label>
-      <div class="chipfield is-focus">
-        <span class="ref">@src(gitlab xs)pay/api!121<span class="rs">Raise DB pool to 64 · open</span><span class="x">@i(x)</span></span>
-        <span class="ref">@src(splunk xs)checkout-p95<span class="rs fail">@i(siren) firing</span><span class="x">@i(x)</span></span>
-        <span class="ref">@src(slack xs)#checkout-oncall thread<span class="x">@i(x)</span></span>
-        <span class="resolving">@i(loader-circle) OPS-12 · looking it up in Jira…</span>
-        <span class="tcaret"></span>
-      </div>
-      <div class="help">Paste a URL or type a ref: <code>PAY-57</code>, <code>pay/api!118</code>, <code>#channel</code>. Each link becomes a chip with its live status.</div>
-    </div>
-    <div class="row2">
-      <div class="field">
-        <label>Priority</label>
-        <div class="seg" style="align-self:flex-start"><span>Low</span><span>Normal</span><span class="on">@i(chevrons-up) High</span><span>Urgent</span></div>
-      </div>
-      <div class="field">
-        <label>Start in</label>
-        <div class="seg" style="align-self:flex-start"><span class="on">@i(ws-next) Next</span><span>@i(ws-doing) Doing</span><span>@i(clock) Waiting</span></div>
-      </div>
-    </div>
-    <label class="choice"><span class="check on"></span> Ask the Investigator to propose a plan <span class="subtle">· it will show up as a card</span></label>
+<div class="dialog wide">
+  <div class="dt">New workstream</div>
+  <div class="fields">
+    <label class="field"><span class="label">Title</span><div class="input lg focus"><span>PAY-57 Refund webhook retries<span class="caret"></span></span></div></label>
+    <label class="field"><span class="label">Goal</span><div class="input textarea"><span class="ph">What does done look like?</span></div></label>
+    <label class="field"><span class="label">Links</span><div class="input chips-input"><span class="ref"><span class="dot quiet"></span>PAY-57<span class="t2">To Do</span></span><span class="typing ph">Paste a URL or a key like PAY-42</span></div></label>
+    <div class="field"><span class="label">Priority</span><span class="seg"><span>Low</span><span class="on">Normal</span><span>High</span></span></div>
   </div>
-  <div class="dialog-foot">
-    <span class="dlg-note">@i(lock xs) Stays on this machine. Nothing is posted.</span>
-    <span class="grow"></span>
-    <button data-go="board" class="btn">Cancel</button>
-    <button data-go="board" class="btn primary">Create workstream <kbd>⌘⏎</kbd></button>
+  <div class="acts">
+    <button data-go="board" class="btn" title="Cancel  Esc">Cancel</button>
+    <button data-go="board" class="btn primary" title="Create  ⌘↩">Create</button>
   </div>
 </div>

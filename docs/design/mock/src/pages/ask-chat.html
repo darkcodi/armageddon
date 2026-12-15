@@ -1,46 +1,43 @@
 <!--
 title: Ask panel · what am I blocking
 group: 06 P1 · Agents & Ask
-size: 1440x900
 css: agents
-attrs: data-nav="inbox" data-sel="mr" data-ask="open" data-sidebar="rail"
-from: ask-walkthrough
-askgo: inbox
+from: inbox-mr
+count: 5
+askgo: inbox-mr
+attrs: data-nav="inbox" data-sel="mr" data-ask="open" data-sidebar="hidden"
 -->
+<!-- @inboxlist -->
+<section class="pane inbox-list">
+  <header class="bar"><h1 class="bar-title">Inbox</h1><span class="grow"></span><button class="btn icon" title="Show deferred, hidden or decided">@i(list-filter)</button></header>
+  <div class="scroll"><div class="ilist">
+    <a data-go="inbox" class="irow countdown" data-k="react"><span class="it">React 👀 to Priya's deploy message</span><span class="ia"><span class="ring" style="--p:40%"></span>0:18</span><span class="is">#infra-deploys</span><button class="btn sm cancel">Cancel</button></a>
+    <div class="igroup">Checkout latency after v2.31.0</div>
+    <a data-go="agent-session" class="irow" data-k="perm"><span class="it">Allow a Splunk search</span><span class="ia">3 min</span><span class="is">Investigator is waiting for you</span></a>
+    <a data-go="inbox" class="irow" data-k="post"><span class="it">Post in #checkout-oncall</span><span class="ia">9 min</span><span class="is">Alert firing for 22 min</span></a>
+    <div class="igroup">PAY-42 Refund rounding</div>
+    <a data-go="inbox" class="irow" data-k="reply"><span class="it">Reply to Dana</span><span class="ia">6 min</span><span class="is">#team-payments · Dana waiting 2 h</span></a>
+    <a data-go="inbox" class="irow" data-k="move"><span class="it">Move PAY-42 to In Review</span><span class="ia">6 min</span><span class="is">Jira · release is Thursday</span></a>
+    <div class="igroup">Review: pay/api!118 retry budget</div>
+    <a data-go="inbox-mr" class="irow" data-k="mr"><span class="it">Comment on src/client.rs:118</span><span class="ia">38 min</span><span class="is">pay/api!118 · Sam waiting 26 h</span></a>
+  </div></div>
+</section>
 <!-- @ask -->
 <aside class="ask">
-  <div class="ask-head"><h2>@i(message-circle-question) Ask</h2><button class="btn ghost icon sm" title="History">@i(history)</button><button class="btn ghost icon sm" title="New conversation">@i(square-pen)</button><button data-go="inbox" class="btn ghost icon sm" title="Close  ⌘.">@i(x)</button></div>
-  <div class="ask-ctx">About <span class="ctx-chip">@i(inbox xs) Everything</span><span class="grow"></span><button class="btn ghost xs">@i(paperclip) Attach open card</button></div>
-  <div class="ask-body chat">
-    <div class="tx-fade"></div>
-    <div class="msg-me">What am I blocking?</div>
-    <div class="msg-ai">
-      <div class="who">@i(message-circle-question xs) Ask</div>
-      <p>Two people are waiting on you. Dana's matters most: PAY-42 should be In Review by Thursday.</p>
-      <div class="mini-card needs">
-        <div class="mh">@i(reply)<span class="t">Reply to Dana in #team-payments</span></div>
-        <div class="mt">@src(slack xs)Dana waiting 2 h</div>
-        <div class="mq">Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it reviewed by Wednesday end of day.</div>
-        <div class="mf"><span>Needs your approval</span><span class="grow"></span><button data-go="inbox" class="btn xs">Open card</button></div>
-      </div>
-      <div class="mini-card needs">
-        <div class="mh">@i(message-square-code)<span class="t">Comment on pay/api!118</span></div>
-        <div class="mt">@src(gitlab xs)Sam waiting 26 h<span class="sep-dot"></span>open now</div>
-      </div>
-      <p class="muted">Not blocking: <a class="wslink">@i(clock) OPS-7</a> waits on Priya, <a data-go="agent-question" class="wslink">@i(ws-doing) Billing</a> is with the Coder.</p>
+  <header class="bar"><h2 class="bar-title">Ask</h2></header>
+  <div class="ask-body">
+    <div class="ctx-chip" title="Answers are about what you have selected">@i(git-pull-request)<span>Comment on src/client.rs:118</span>@i(x x)</div>
+    <div class="bub">What am I blocking?</div>
+    <div class="say">
+      <p>Two people are waiting on you:</p>
+      <a data-go="inbox" class="mini"><div class="t">Reply to Dana</div><div class="s">#team-payments · waiting 2 h</div>@i(chevron-right)</a>
+      <a data-go="inbox-mr" class="mini"><div class="t">Review pay/api!118 for Sam</div><div class="s">Asked 26 h ago · your comment is ready</div>@i(chevron-right)</a>
+      <p>Sam has waited longer. Dana's reply takes a minute.</p>
     </div>
-    <div class="msg-me">Just approve the reply to Dana</div>
-    <div class="msg-ai refuse">
-      <div class="who">@i(message-circle-question xs) Ask</div>
-      <p>I can't approve from here. Anything that leaves this machine is approved on its card, where you see the exact text and where it goes.</p>
-      <div><button data-go="inbox" class="btn sm">@i(arrow-up-right) Open the card</button></div>
-      <span class="ask-note">@i(lock) Ask can read, search, draft and defer. It never sends.</span>
-    </div>
+    <div class="bub">Defer the suggestions until Monday</div>
+    <div class="undo">@i(check)Deferred 3 suggestions until Monday<button data-go="ask-working" class="btn sm plain fg">Undo</button></div>
   </div>
-  <div class="ask-foot">
-    <div class="composer">
-      <div class="ph">Ask about your work…</div>
-      <div class="cbar"><span class="ctxl">@i(at-sign) mention a card, MR or person</span><span class="grow"></span><button class="btn ghost icon xs">@i(paperclip)</button><button class="btn sm">Send <kbd>⏎</kbd></button></div>
-    </div>
-  </div>
+  <div class="ask-foot"><div class="ask-in"><span class="ph">Ask anything</span><span class="send" title="Send  ↩">@i(arrow-up)</span></div></div>
 </aside>
+<!-- @style -->
+.mini .t, .mini .s { grid-column: 1; }

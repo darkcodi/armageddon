@@ -268,7 +268,12 @@ in thread"), and `ask` stays the default until you change it.
 
 ## UI (GPUI + gpui-component)
 
-Window: a **sidebar** of workstreams (grouped Needs you · Waiting · Doing · Next, with amber
+The full screen-by-screen spec for the designer is [design/BRIEF.md](design/BRIEF.md).
+
+Window: a title bar (search and ask, focus mode, the needs-you counter), an **Ask panel** on
+the right (the assistant conversation, aware of what is selected, where Walk me through
+happens), a status bar (service, per-bridge health, agents working), and a **sidebar** of
+workstreams (grouped Needs you · Waiting · Doing · Next, with amber
 badges) and **tabs**:
 
 - **Inbox**: decision cards (exact action preview, why now, evidence, uncertainty), with
@@ -293,8 +298,11 @@ badges) and **tabs**:
     - pending requests and recent outcomes
     - its process log for command bridges
 
-Also: a command palette, desktop notifications for "needs you", and a morning briefing and
-end-of-day summary.
+- **Settings**: autonomy per action kind and scope, rules and memory, attention (working
+  hours, focus, notifications, briefing times), agents' models, appearance.
+
+Also: a command palette, desktop notifications for "needs you", focus mode, a morning briefing
+and end-of-day summary, and a three-step first run.
 
 ## Taken from each
 

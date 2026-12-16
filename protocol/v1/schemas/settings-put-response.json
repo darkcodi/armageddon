@@ -11,7 +11,7 @@
   "properties": {
     "restart_required": {
       "default": false,
-      "description": "Asks the daemon to restart a command-mode bridge.",
+      "description": "The new values take effect only after the bridge restarts, which the user starts.",
       "type": [
         "boolean",
         "null"

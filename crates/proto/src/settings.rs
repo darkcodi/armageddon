@@ -49,7 +49,7 @@ pub struct SettingsPut {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SettingsPutReply {
     pub revision: Revision,
-    /// Asks the daemon to restart a command-mode bridge.
+    /// The new values take effect only after the bridge restarts, which the user starts.
     #[serde(default, deserialize_with = "or_default")]
     #[schemars(with = "Option<bool>")]
     pub restart_required: bool,

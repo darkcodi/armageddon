@@ -505,8 +505,10 @@ Request:
 Response `200`: `{ "revision": "r18", "restart_required": false }`
 
 - After answering, the bridge MUST send hello again (§7.5).
-- `restart_required: true` asks the daemon to restart a command-mode bridge. For a URL-mode
-  bridge, the app tells the user to restart it.
+- `restart_required: true` means the new values take effect only after the bridge restarts.
+  The app tells the user. For a command-mode bridge it offers Restart, which the daemon
+  carries out. For a URL-mode bridge, the user restarts it. The daemon never restarts a
+  bridge on its own for this.
 - The daemon does not store secret values. It forwards them once and forgets them.
 
 ### 9.4 `POST /v1/actions`

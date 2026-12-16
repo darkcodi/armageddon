@@ -70,7 +70,7 @@ impl Sheet {
         // A row M3 has no button for: its name, and nothing in its cells.
         let blank = |name: &'static str, h: f32| row(h, vec![label(name)]);
         let primary = |id: &'static str, label: &'static str| {
-            ui::button(id, label, ui::ButtonHeight::Regular)
+            ui::button(id, label, ui::ButtonHeight::Regular, cx)
                 .primary()
                 .tab_stop(false)
         };

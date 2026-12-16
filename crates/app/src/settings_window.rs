@@ -297,7 +297,7 @@ fn no_bridges(cx: &App) -> impl IntoElement {
         )
         .child(
             div().mt(px(16.)).child(
-                ui::button("add-bridge", "Add bridge", ui::ButtonHeight::Main).primary(),
+                ui::button("add-bridge", "Add bridge", ui::ButtonHeight::Main, cx).primary(),
             ),
         )
 }

@@ -8,7 +8,7 @@ use gpui::{
     Styled, div, point, px, svg,
 };
 use gpui_component::button::Button;
-use gpui_component::{ActiveTheme as _, Sizable as _, Size};
+use gpui_component::{ActiveTheme as _, FocusableExt, Sizable as _, Size};
 
 use crate::assets::{DISPLAY, SANS, icon_path};
 use crate::identity;
@@ -186,22 +186,25 @@ pub enum ButtonHeight {
 
 /// A labelled button as DESIGN draws it: 13 px medium text, 28 tall with 12 a side, or 32 with
 /// 16. The library sizes buttons in rem (13 px here) and sets a medium button's label at 0.875
-/// rem; its large size has 1 rem text, and the height and padding are set over it.
+/// rem; its large size has 1 rem text, and the height and padding are set over it. Its focus
+/// ring is DESIGN's, as on every other control, in place of the library's own.
 pub fn button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
     height: ButtonHeight,
+    cx: &App,
 ) -> Button {
     let (h, side) = match height {
         ButtonHeight::Regular => (28., 12.),
         ButtonHeight::Main => (32., 16.),
     };
-    Button::new(id)
+    let button = Button::new(id)
         .label(label)
         .with_size(Size::Large)
         .font_weight(FontWeight::MEDIUM)
         .h(px(h))
-        .px(px(side))
+        .px(px(side));
+    StyledExt::focus_ring(FocusableExt::focus_ring(button, false), cx)
 }
 
 /// A sidebar row (both windows' sidebars): 28 high, its icon or glyph and its words 8 apart,
@@ -285,9 +288,10 @@ mod tests {
                 .flex()
                 .items_start()
                 .child(
-                    fit("regular").child(button("r", "Approve", ButtonHeight::Regular).primary()),
+                    fit("regular")
+                        .child(button("r", "Approve", ButtonHeight::Regular, cx).primary()),
                 )
-                .child(fit("main").child(button("m", "Approve", ButtonHeight::Main).primary()))
+                .child(fit("main").child(button("m", "Approve", ButtonHeight::Main, cx).primary()))
                 .child(fit("label").child(text(13., 500, fg, "Approve")))
         }
     }
@@ -309,6 +313,18 @@ mod tests {
         let main = bounds(cx, "main");
         assert_eq!(main.height, px(32.));
         assert_eq!(main.width, label.width + px(2. * 16.));
+    }
+
+    #[gpui::test]
+    fn buttons_draw_designs_focus_ring_not_the_librarys(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx).unwrap();
+            for height in [ButtonHeight::Regular, ButtonHeight::Main] {
+                let b = button("b", "Approve", height, cx).primary();
+                assert!(!b.is_focus_ring_enabled(), "{height:?}");
+            }
+        });
     }
 
     #[gpui::test]

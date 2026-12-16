@@ -445,9 +445,7 @@ impl Render for Shell {
             }))
             .relative()
             .size_full()
-            .font_family(crate::assets::SANS)
-            .text_size(px(13.))
-            .text_color(cx.theme().foreground)
+            .window_text(cx)
             .bg(cx.theme().background);
         let root = if narrow {
             // Over the content, and a click outside closes it.

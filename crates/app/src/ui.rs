@@ -48,6 +48,14 @@ pub fn icon(name: &str, size: u32, color: Hsla) -> gpui::Svg {
 }
 
 pub trait StyledExt: Styled + Sized {
+    /// A window's text: Inter 13, the theme's foreground, and the emoji font behind it.
+    fn window_text(mut self, cx: &App) -> Self {
+        self.text_style().font_fallbacks = Some(crate::assets::fallbacks());
+        self.font_family(SANS)
+            .text_size(px(13.))
+            .text_color(cx.theme().foreground)
+    }
+
     /// Tabular figures, for numbers that line up.
     fn tabular(self) -> Self {
         self.font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))

@@ -4,6 +4,7 @@ pub mod app;
 pub mod assets;
 pub mod chrome;
 pub mod clock;
+pub mod emoji;
 pub mod fixture;
 pub mod identity;
 pub mod keys;

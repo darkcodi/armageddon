@@ -20,11 +20,30 @@ hashes are also the ones Homebrew's casks `font-inter` 4.1 and
 | `Inter-OFL.txt` | `LICENSE.txt` | the same bytes as `docs/design/mock/vendor/fonts/Inter-OFL.txt` |
 | `JetBrainsMono-OFL.txt` | `OFL.txt` | the same bytes as `docs/design/mock/vendor/fonts/JetBrainsMono-OFL.txt` |
 
-Both families are under the SIL Open Font License 1.1, which allows bundling
-them in the app as long as the licence goes with them.
+Inter and JetBrains Mono are under the SIL Open Font License 1.1, which allows
+bundling them in the app as long as the licence goes with them.
 
 Static files, not `InterVariable.ttf`: GPUI 0.3.0's Linux text system opens
 every face at weight 400, so the variable font's weight axis is never set and
 500 and 600 draw as 400.
 
-The app embeds them from here (`crates/app/src/assets.rs`).
+## Emoji (Linux)
+
+| File | From | SHA-256 |
+| --- | --- | --- |
+| `NotoColorEmoji.ttf` | <https://raw.githubusercontent.com/googlefonts/noto-emoji/v2.047/fonts/NotoColorEmoji.ttf> (Noto Emoji 2.047, the CBDT build) | `39ee3c587e10e89669b9ff32703261d10d5f9c4dd5ad147b6b5a1c5200591817` |
+| `NotoColorEmoji-OFL.txt` | <https://raw.githubusercontent.com/googlefonts/noto-emoji/v2.047/fonts/LICENSE> | `6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2` |
+
+Under the SIL Open Font License 1.1, with no Reserved Font Name. The file is
+unchanged here. As it loads it on Linux, the app changes its copy in memory:
+the family is renamed "Armageddon Emoji" and "m" is mapped to the blank space
+glyph, so that GPUI 0.3.0 uses it as a fallback
+(`crates/app/src/emoji.rs` says why). macOS draws emoji with Apple Color
+Emoji and doesn't load it.
+
+The CBDT build, not the COLRv1 one many distributions ship: GPUI's
+rasteriser draws CBDT bitmaps and COLRv0, and COLRv1 glyphs draw as nothing.
+It covers current Unicode (15.1), so emoji in real messages, like 🫠 or 🫨,
+don't vanish.
+
+The app embeds them from here (`crates/app/src/assets.rs`, `emoji.rs`).

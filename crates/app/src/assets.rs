@@ -145,10 +145,27 @@ pub const FONT_FILES: &[&[u8]] = &[
     include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
 ];
 
+/// The bundled fonts as GPUI takes them: on Linux, the emoji font too.
+pub fn fonts() -> Vec<Cow<'static, [u8]>> {
+    #[allow(unused_mut, reason = "only Linux adds the emoji font")]
+    let mut fonts: Vec<_> = FONT_FILES.iter().map(|f| Cow::Borrowed(*f)).collect();
+    #[cfg(target_os = "linux")]
+    fonts.push(crate::emoji::prepare(crate::emoji::NOTO_COLOR_EMOJI));
+    fonts
+}
+
+/// Fonts to try, in order, for a character the text's own font has no glyph for.
+pub fn fallbacks() -> gpui::FontFallbacks {
+    let mut families = Vec::new();
+    if cfg!(target_os = "linux") {
+        families.push(crate::emoji::FAMILY.to_string());
+    }
+    gpui::FontFallbacks::from_fonts(families)
+}
+
 /// Adds the bundled fonts to GPUI's text system. Call once, before the first window.
 pub fn load_fonts(cx: &mut App) -> Result<()> {
-    cx.text_system()
-        .add_fonts(FONT_FILES.iter().map(|f| Cow::Borrowed(*f)).collect())
+    cx.text_system().add_fonts(fonts())
 }
 
 #[cfg(test)]

@@ -68,7 +68,10 @@ pub(crate) async fn pusher(shared: Arc<Shared>) {
             return;
         }
         let outbox = shared.outbox.clone();
-        let batch = match tokio::task::spawn_blocking(move || outbox.next_batch()).await {
+        let next = tokio::task::spawn_blocking(move || outbox.next_batch()).await;
+        // A read again, here or by a push since the last batch, may have lost items.
+        shared.set_outbox_lost(shared.outbox.lost());
+        let batch = match next {
             Ok(Ok(Some(batch))) => batch,
             Ok(Ok(None)) => {
                 shared.wake.notified().await;
@@ -135,7 +138,10 @@ pub(crate) async fn pusher(shared: Arc<Shared>) {
                 unreadable = batch.first_item();
                 shared.set_sent_unreadable(true);
                 let outbox = shared.outbox.clone();
-                match tokio::task::spawn_blocking(move || outbox.reload_after_unreadable()).await {
+                let reloaded =
+                    tokio::task::spawn_blocking(move || outbox.reload_after_unreadable()).await;
+                shared.set_outbox_lost(shared.outbox.lost());
+                match reloaded {
                     Ok(Ok(())) => {}
                     Ok(Err(e)) => shared
                         .log
@@ -147,9 +153,8 @@ pub(crate) async fn pusher(shared: Arc<Shared>) {
             Answer::Refused { status, error } => {
                 unreadable = None;
                 shared.log.error(format!(
-                    "the daemon refused {} {} ({status}): {error}; they are dropped",
-                    batch.entries.len(),
-                    batch.kind.field()
+                    "the daemon refused {} ({status}): {error}; they are dropped",
+                    batch.described()
                 ));
                 let tainted = batch
                     .entries

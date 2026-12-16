@@ -52,7 +52,7 @@ pub(crate) struct Described {
 }
 
 /// The bridge's own state, as health, hello and status show it.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct Own {
     /// What the last configure said; `None` until the first one finishes.
     configured: Option<Configured>,
@@ -69,6 +69,8 @@ struct Own {
     /// The daemon couldn't read a batch this bridge sent (`400 invalid_json`), and none has been
     /// taken since.
     sent_unreadable: bool,
+    /// Items the outbox accepted and then lost, unreadable on disk, since the bridge started.
+    outbox_lost: u64,
     /// What the daemon last heard: hello's state, or the last status push.
     told: Option<StatusPush>,
 }
@@ -163,6 +165,7 @@ impl Shared {
                 outbox_full: false,
                 act_overdue: false,
                 sent_unreadable: false,
+                outbox_lost: 0,
                 told: None,
             }),
             status_changed: watch::Sender::new(0),
@@ -183,7 +186,7 @@ impl Shared {
     }
 
     /// The bridge's state as the bridge itself sees it: what configure or the bridge's last
-    /// status said, `degraded` while the outbox is full.
+    /// status said, `degraded` while the outbox is full, or once it has lost an item.
     fn own_status(own: &Own) -> StatusPush {
         let mut current = own.status.clone().unwrap_or_else(|| match &own.configured {
             Some(configured) => StatusPush {
@@ -195,6 +198,18 @@ impl Shared {
         });
         if own.act_overdue && current.state == BridgeState::Ok {
             current = status(BridgeState::Degraded, "An action has run past its deadline");
+        }
+        if own.outbox_lost > 0 && current.state == BridgeState::Ok {
+            let items = match own.outbox_lost {
+                1 => "1 item".to_owned(),
+                n => format!("{n} items"),
+            };
+            current = status(
+                BridgeState::Degraded,
+                format!(
+                    "This bridge lost {items} it had accepted, before sending them; its log names them"
+                ),
+            );
         }
         if own.sent_unreadable && current.state == BridgeState::Ok {
             current = status(
@@ -297,6 +312,14 @@ impl Shared {
     }
 
     /// The daemon couldn't read a batch (`true`), or took one (`false`).
+    /// How many items the outbox has lost since the bridge started: `degraded` from the first.
+    pub(crate) fn set_outbox_lost(&self, lost: u64) {
+        let was = std::mem::replace(&mut self.own().outbox_lost, lost);
+        if was != lost {
+            self.changed();
+        }
+    }
+
     pub(crate) fn set_sent_unreadable(&self, unreadable: bool) {
         let was = std::mem::replace(&mut self.own().sent_unreadable, unreadable);
         if was != unreadable {
@@ -470,4 +493,41 @@ fn bounded<T, const MAX: usize>(
             format!("{count} declared; a bridge declares at most {MAX} (SPEC §8.1)"),
         )]
     })
+}
+
+#[cfg(test)]
+mod lost_tests {
+    use super::*;
+
+    /// The status says how many items the outbox lost in all, over `ok` only.
+    #[test]
+    fn the_status_says_every_item_lost() {
+        let said = |lost: u64, state: BridgeState| {
+            Shared::own_status(&Own {
+                status: Some(status(state, "fine")),
+                outbox_lost: lost,
+                ..Own::default()
+            })
+        };
+        assert_eq!(said(0, BridgeState::Ok).state, BridgeState::Ok);
+        let one = said(1, BridgeState::Ok);
+        assert_eq!(one.state, BridgeState::Degraded);
+        assert_eq!(
+            one.message.as_deref(),
+            Some(
+                "This bridge lost 1 item it had accepted, before sending them; its log names them"
+            )
+        );
+        assert_eq!(
+            said(5, BridgeState::Ok).message.as_deref(),
+            Some(
+                "This bridge lost 5 items it had accepted, before sending them; its log names them"
+            )
+        );
+        let error = said(5, BridgeState::Error);
+        assert_eq!(
+            (error.state, error.message.as_deref()),
+            (BridgeState::Error, Some("fine"))
+        );
+    }
 }

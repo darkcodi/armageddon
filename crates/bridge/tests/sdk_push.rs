@@ -371,7 +371,8 @@ async fn a_refused_batch_is_dropped_logged_and_taints_its_scan() {
             .lines
             .at(Level::Error)
             .iter()
-            .any(|l| l.contains("refused 1 events (413)")),
+            .any(|l| l
+                .contains("refused 1 event (seq 1 to 1, the first in segment 1 at byte 21) (413)")),
         "{}",
         started.lines.text()
     );
@@ -986,7 +987,7 @@ async fn a_400_invalid_json_is_an_error_says_degraded_and_sends_again() {
     let errors = started.lines.at(Level::Error);
     let said: Vec<&String> = errors
         .iter()
-        .filter(|l| l.contains("couldn't read 1 scans"))
+        .filter(|l| l.contains("couldn't read 1 scan (seq"))
         .collect();
     assert_eq!(said.len(), 1, "{}", started.lines.text());
     assert!(said[0].contains("400 invalid_json"), "{}", said[0]);
@@ -1025,6 +1026,56 @@ async fn a_400_invalid_json_twice_for_one_batch_drops_it_and_goes_on() {
     assert_eq!(daemon.of("/v1/scans").len(), 2);
     assert_eq!(daemon.event_ids(), ["echo:msg:ops:9"]);
     let text = started.lines.text();
-    assert!(text.contains("refused 1 scans (400)"), "{text}");
+    // Named as the first refusal names it: by seq and place, never by content.
+    assert!(
+        text.contains("refused 1 scan (seq 1 to 1, the first in segment 1 at byte "),
+        "{text}"
+    );
     assert!(text.contains("they are dropped"), "{text}");
 }
+
+/// An item the outbox accepted and can no longer read is lost: an error line names it, and the
+/// bridge says `degraded` until it restarts, since an event outside any scan has no report
+/// to go `partial`.
+#[tokio::test]
+async fn an_item_lost_from_the_outbox_is_named_and_says_degraded() {
+    let dir = tempfile::tempdir().unwrap();
+    let segment = dir.path().join("outbox").join("00000001.seg");
+    let spoil = segment.clone();
+    let daemon = FakeDaemon::start(move |seen, n| match (seen.path.as_str(), n) {
+        ("/v1/events", 0) => {
+            // The record's last byte, in its body: it fails its check, and is lost.
+            let mut bytes = std::fs::read(&spoil).unwrap();
+            *bytes.last_mut().unwrap() ^= 0xff;
+            std::fs::write(&spoil, &bytes).unwrap();
+            Reply::Error(503, "unavailable", None)
+        }
+        _ => Reply::Default,
+    })
+    .await;
+    let started = configured(&daemon, dir.path()).await;
+    started.ctx().push_events(vec![event(9)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter()
+                .any(|s| s.path == "/v1/status" && s.body["message"] == LOST_ONE)
+        })
+        .await;
+    let said = daemon
+        .of("/v1/status")
+        .into_iter()
+        .find(|s| s.body["message"] == LOST_ONE)
+        .unwrap();
+    assert_eq!(said.body["state"], "degraded", "{}", said.body);
+    assert_eq!(daemon.of("/v1/events").len(), 1);
+    let errors = started.lines.at(Level::Error);
+    let lost: Vec<&String> = errors
+        .iter()
+        .filter(|l| l.contains("no longer readable"))
+        .collect();
+    assert_eq!(lost.len(), 1, "{}", started.lines.text());
+    assert!(lost[0].contains("(event)"), "{}", lost[0]);
+}
+
+const LOST_ONE: &str =
+    "This bridge lost 1 item it had accepted, before sending them; its log names them";

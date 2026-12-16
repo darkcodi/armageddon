@@ -327,7 +327,10 @@ fn check(number: u8, verdict: Verdict) -> Check {
         .find(|(n, _)| *n == number)
         .map_or("run", |(_, name)| name);
     let verdict = match (verdict, section(number)) {
-        (Verdict::Fail(why), Some(section)) => Verdict::Fail(format!("{why} (SPEC {section})")),
+        // A quoted line may already end with the section (the SDK names it): once is enough.
+        (Verdict::Fail(why), Some(section)) if !why.ends_with(&format!("(SPEC {section})")) => {
+            Verdict::Fail(format!("{why} (SPEC {section})"))
+        }
         (verdict, _) => verdict,
     };
     Check {
@@ -458,4 +461,27 @@ async fn all(
     done.push(check(12, run.scan_request().await));
     done.push(check(13, run.stable_ids().await));
     done.push(check(14, run.retries().await));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failed(why: &str) -> String {
+        match check(1, Verdict::Fail(why.to_owned())).verdict {
+            Verdict::Fail(said) => said,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// QA 32b4e40/01: a failure quoting the bridge's line, which already names the check's
+    /// section, names it once; one without it gains it, and one naming another gains its own.
+    #[test]
+    fn a_failure_names_its_section_once() {
+        let quoted = "the bridge ended before its hello: exit status 78; its log ends: event_kinds: \
+                      101 declared; a bridge declares at most 100 (SPEC §8.1)";
+        assert_eq!(failed(quoted), quoted);
+        assert_eq!(failed("no hello"), "no hello (SPEC §8.1)");
+        assert_eq!(failed("labels (SPEC §4)"), "labels (SPEC §4) (SPEC §8.1)");
+    }
 }

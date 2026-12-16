@@ -44,6 +44,16 @@
 //! a mismatch reads the outbox again from disk: that catches anything else that changes a
 //! segment under a running outbox.
 //!
+//! # Bytes it didn't write
+//!
+//! Before each append, the active segment must end where this bridge's last record ended (one
+//! `fstat`). If it doesn't, the segment changed under it: that is logged, the outbox is read
+//! again from disk, and the append goes to a new segment, so every record sits where its entry
+//! says. A read again compares what it read back with what was waiting: each item that was
+//! waiting and can't be read back is lost, named in one error line, never sent; a lost event
+//! taints its scan's report (`partial`, §11.2), and the bridge shows `degraded` until it
+//! restarts. At open, bytes past the active segment's last whole record are cut, as above.
+//!
 //! # The cap
 //!
 //! At [`Outbox::cap`] bytes waiting, a call with events is refused whole ([`PushError::Full`]),
@@ -80,7 +90,10 @@ const FLOOR: u8 = 5;
 const DELIVERED: &str = "delivered";
 
 /// What a tainted report says in its `error`.
-pub(crate) const TAINT_MESSAGE: &str = "the daemon rejected events of this scan";
+pub(crate) const TAINT_MESSAGE: &str =
+    "events of this scan were rejected by the daemon or lost before they were sent";
+/// How many lost items the line naming them lists before "and N more".
+const LOST_NAMED: usize = 10;
 
 /// What an item is, and so where it is pushed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -114,6 +127,15 @@ impl Kind {
             Self::Event => "/v1/events",
             Self::Scan => "/v1/scans",
             Self::Outcome => "/v1/outcomes",
+        }
+    }
+
+    /// What it is, in a log line.
+    fn noun(self) -> &'static str {
+        match self {
+            Self::Event => "event",
+            Self::Scan => "scan report",
+            Self::Outcome => "outcome",
         }
     }
 
@@ -195,10 +217,15 @@ impl Batch {
         let (Some(first), Some(last)) = (self.entries.first(), self.entries.last()) else {
             return format!("an empty batch of {}", self.kind.field());
         };
+        let field = self.kind.field();
+        let what = if self.entries.len() == 1 {
+            field.strip_suffix('s').unwrap_or(field)
+        } else {
+            field
+        };
         format!(
-            "{} {} (seq {} to {}, the first in segment {} at byte {})",
+            "{} {what} (seq {} to {}, the first in segment {} at byte {})",
             self.entries.len(),
-            self.kind.field(),
             first.seq,
             last.seq,
             first.segment,
@@ -249,6 +276,11 @@ struct Inner {
     /// Scans with a rejected event whose report hasn't been delivered yet.
     taints: BTreeSet<ScanId>,
     pending_bytes: u64,
+    /// Items accepted and then lost, unreadable on disk, since this process opened the outbox.
+    lost: u64,
+    /// The next look at the active segment's length fails, in tests.
+    #[cfg(test)]
+    stat_fails: bool,
 }
 
 /// A failure for the next append, in tests: its first `written` bytes reach the file, then the
@@ -313,6 +345,9 @@ impl Outbox {
                 delivered,
                 taints: loaded.taints,
                 pending_bytes: loaded.pending_bytes,
+                lost: 0,
+                #[cfg(test)]
+                stat_fails: false,
             }),
         };
         {
@@ -326,9 +361,21 @@ impl Outbox {
     /// process holds, so another copy may be writing the folder. As [`Outbox::open`] reads it,
     /// but never cutting a torn tail (another copy may be mid-append: this one starts a new
     /// segment instead), with this copy's own `delivered` (another copy writes the note too),
-    /// and deleting nothing. `next_seq` never goes back. Nothing waiting is dropped for it.
+    /// and deleting nothing. `next_seq` never goes back.
+    ///
+    /// Each item that was waiting and isn't read back is lost: it is named in one error line,
+    /// counted in [`Outbox::lost`], and a lost event taints its scan's report, which goes as
+    /// `partial`, since an event goes before its report.
     fn reload(&self, inner: &mut Inner) -> io::Result<()> {
         let loaded = load(&self.dir, inner.delivered, &self.log, Mode::Reload)?;
+        let found: BTreeSet<(u64, journal::Check)> =
+            loaded.queue.iter().map(|e| (e.seq, e.check)).collect();
+        let lost: Vec<Entry> = inner
+            .queue
+            .iter()
+            .filter(|e| !found.contains(&(e.seq, e.check)))
+            .cloned()
+            .collect();
         inner.file = open_append(&segment_path(&self.dir, loaded.last))?;
         inner.active = loaded.last;
         inner.active_len = loaded.active_len;
@@ -338,6 +385,112 @@ impl Outbox {
         inner.taints = loaded.taints;
         inner.pending_bytes = loaded.pending_bytes;
         inner.next_seq = inner.next_seq.max(loaded.max_seq + 1);
+        if !lost.is_empty() {
+            self.name_lost(inner, &lost);
+        }
+        Ok(())
+    }
+
+    /// `lost` were accepted and can't be read back: says which, and taints the scans of the
+    /// lost events whose report still waits.
+    fn name_lost(&self, inner: &mut Inner, lost: &[Entry]) {
+        let mut named: Vec<String> = lost
+            .iter()
+            .take(LOST_NAMED)
+            .map(|e| match &e.scan {
+                Some(scan) => format!("seq {} ({}, scan {})", e.seq, e.kind.noun(), scan.as_str()),
+                None => format!("seq {} ({})", e.seq, e.kind.noun()),
+            })
+            .collect();
+        if lost.len() > LOST_NAMED {
+            named.push(format!("and {} more", lost.len() - LOST_NAMED));
+        }
+        let (count, are) = match lost.len() {
+            1 => ("1 item".to_owned(), "is"),
+            n => (format!("{n} items"), "are"),
+        };
+        self.log.error(format!(
+            "outbox: {count} this bridge accepted {are} no longer readable, so never sent: {}",
+            named.join(", ")
+        ));
+        inner.lost += lost.len() as u64;
+
+        let reported: BTreeSet<&ScanId> = inner
+            .queue
+            .iter()
+            .filter(|e| e.kind == Kind::Scan)
+            .filter_map(|e| e.scan.as_ref())
+            .collect();
+        let scans: BTreeSet<ScanId> = lost
+            .iter()
+            .filter(|e| e.kind == Kind::Event)
+            .filter_map(|e| e.scan.as_ref())
+            .filter(|scan| reported.contains(scan) && !inner.taints.contains(*scan))
+            .cloned()
+            .collect();
+        if scans.is_empty() {
+            return;
+        }
+        if let Err(e) = self.note_taints(inner, scans.iter().cloned().collect()) {
+            self.log.error(format!(
+                "outbox: the scans of the lost events can't be noted ({e}); their reports go \
+                 partial until the bridge restarts"
+            ));
+            inner.taints.extend(scans);
+        }
+    }
+
+    /// Before an append: the active segment must end where this bridge's last record did. If it
+    /// doesn't, bytes this bridge didn't write are there (or its own are gone): the outbox is
+    /// read again, and the segment takes nothing more, so the append goes to a new one.
+    fn ends_where_it_wrote(&self, inner: &mut Inner) -> io::Result<()> {
+        if inner.spoiled {
+            return Ok(());
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut inner.stat_fails) {
+            return Err(io::Error::other(
+                "injected: the segment's length can't be read",
+            ));
+        }
+        let len = inner.file.metadata()?.len();
+        if len == inner.active_len {
+            return Ok(());
+        }
+        let why = format!(
+            "segment {} ends at byte {len}, where this bridge's last record ended at byte {}",
+            inner.active, inner.active_len
+        );
+        self.changed(inner, &why)?;
+        inner.spoiled = true;
+        Ok(())
+    }
+
+    /// Notes durably that `scans`' reports go `partial`: a taint record each.
+    fn note_taints(&self, inner: &mut Inner, scans: Vec<ScanId>) -> io::Result<()> {
+        if scans.is_empty() {
+            return Ok(());
+        }
+        let mut buffer = Vec::new();
+        for scan in &scans {
+            let id = scan.as_str().as_bytes();
+            let mut payload = vec![TAINT];
+            payload.extend_from_slice(
+                &u16::try_from(id.len())
+                    .map_err(io::Error::other)?
+                    .to_le_bytes(),
+            );
+            payload.extend_from_slice(id);
+            journal::frame(&payload, &mut buffer)?;
+        }
+        self.ends_where_it_wrote(inner)?;
+        self.roll_if_needed(inner)?;
+        self.append(inner, &buffer)?;
+        let active = inner.active;
+        if let Some(segment) = inner.segments.get_mut(&active) {
+            segment.taints.extend(scans.iter().cloned());
+        }
+        inner.taints.extend(scans);
         Ok(())
     }
 
@@ -360,6 +513,16 @@ impl Outbox {
     #[cfg(test)]
     fn fail_next_append(&self, written: usize) {
         self.lock().fault = Some(Fault { written });
+    }
+
+    #[cfg(test)]
+    fn fail_next_stat(&self) {
+        self.lock().stat_fails = true;
+    }
+
+    /// How many items this process accepted and then lost, unreadable on disk.
+    pub(crate) fn lost(&self) -> u64 {
+        self.lock().lost
     }
 
     pub(crate) fn cap(&self) -> u64 {
@@ -387,6 +550,7 @@ impl Outbox {
         }
         let incoming: u64 = items.iter().map(|i| i.body.len() as u64).sum();
         let mut inner = self.lock();
+        self.ends_where_it_wrote(&mut inner)?;
         if items.iter().any(|i| i.kind == Kind::Event)
             && inner.pending_bytes.saturating_add(incoming) > self.cap
         {
@@ -668,33 +832,12 @@ impl Outbox {
                 .into_iter()
                 .collect()
         };
-        if !new_taints.is_empty() {
-            let mut buffer = Vec::new();
-            for scan in &new_taints {
-                let id = scan.as_str().as_bytes();
-                let mut payload = vec![TAINT];
-                payload.extend_from_slice(
-                    &u16::try_from(id.len())
-                        .map_err(io::Error::other)?
-                        .to_le_bytes(),
-                );
-                payload.extend_from_slice(id);
-                journal::frame(&payload, &mut buffer)?;
-            }
-            self.roll_if_needed(&mut inner)
-                .and_then(|()| self.append(&mut inner, &buffer))
-                .map_err(|e| {
-                    io::Error::new(
-                        e.kind(),
-                        format!("the rejected scans can't be noted ({e}); the batch goes again"),
-                    )
-                })?;
-            let active = inner.active;
-            if let Some(segment) = inner.segments.get_mut(&active) {
-                segment.taints.extend(new_taints.iter().cloned());
-            }
-            inner.taints.extend(new_taints);
-        }
+        self.note_taints(&mut inner, new_taints).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("the rejected scans can't be noted ({e}); the batch goes again"),
+            )
+        })?;
 
         // Exactly the batch's items: two copies of a bridge can give two items one `seq`, and
         // the other may not be sent yet.
@@ -1669,13 +1812,15 @@ mod tests {
         }
         let union: BTreeSet<&str> = sent_a.iter().chain(&sent_b).map(String::as_str).collect();
         assert_eq!(union, all);
-        assert_eq!(changed_lines(&a_lines), 1, "{:?}", a_lines.lock().unwrap());
+        // B finds A's first item at its first push, reads again and goes to segment 2; A never
+        // writes after B's bytes, so it has nothing to find.
+        assert_eq!(changed_lines(&a_lines), 0, "{:?}", a_lines.lock().unwrap());
         assert_eq!(changed_lines(&b_lines), 1, "{:?}", b_lines.lock().unwrap());
     }
 
-    /// Bytes appended to the active segment by another writer: the outbox's own later items are
-    /// no longer where it counted them. It finds that out before sending, reads itself again,
-    /// and sends its own and the other's, each whole.
+    /// A record appended to the active segment by another writer: the outbox finds it before
+    /// its next append, reads itself again, and appends in a new segment, past every `seq` on
+    /// disk; it sends its own and the other's, each whole.
     #[test]
     fn bytes_appended_under_a_running_outbox_are_found_and_nothing_is_lost() {
         let dir = tempfile::tempdir().unwrap();
@@ -1687,42 +1832,46 @@ mod tests {
         let sent = items_of(&drain(&outbox));
         assert_eq!(
             sent,
-            [r#"{"id":"e1"}"#, r#"{"id":"e2"}"#, r#"{"id":"x77"}"#]
+            [r#"{"id":"e1"}"#, r#"{"id":"x77"}"#, r#"{"id":"e2"}"#]
         );
         assert_eq!(changed_lines(&lines), 1, "{:?}", lines.lock().unwrap());
         assert!(outbox.is_empty());
         // Its next push is past every seq on disk.
         outbox.push(vec![event(3)]).unwrap();
-        assert_eq!(outbox.queue()[0].seq, 78);
+        assert_eq!(outbox.queue()[0].seq, 79);
     }
 
-    /// Two copies gave an event and a report one `seq`. Delivering the event never marks the
-    /// report delivered, in memory or in the note a later open reads.
+    /// Two copies gave an event and a report one `seq`: another copy's append raced this one's,
+    /// past the length check. Delivering the one never marks the other delivered, in memory or
+    /// in the note a later open reads.
     #[test]
     fn a_repeated_seq_never_marks_an_undelivered_item_delivered() {
         let dir = tempfile::tempdir().unwrap();
-        let a = open(dir.path());
         let b = open(dir.path());
-        a.push(vec![event(1)]).unwrap();
         b.push(vec![item(Kind::Scan, Some("s-1"), r#"{"scan_id":"s-1"}"#)])
             .unwrap();
-        // B's report is where A's event is: B reads itself again, and holds both.
+        append_foreign(dir.path(), &record(Kind::Event, 1, "", r#"{"id":"e1"}"#));
+        b.reload_after_unreadable().unwrap();
         let batch = b.next_batch().unwrap().unwrap();
-        assert_eq!(batch.kind, Kind::Event);
         assert_eq!(batch.entries.len(), 1);
         assert_eq!(batch.entries[0].seq, 1);
+        let other = if batch.kind == Kind::Scan {
+            Kind::Event
+        } else {
+            Kind::Scan
+        };
         b.delivered(&batch, &[]).unwrap();
         let waiting = b.queue();
         assert_eq!(waiting.len(), 1, "{waiting:?}");
-        assert_eq!((waiting[0].kind, waiting[0].seq), (Kind::Scan, 1));
+        assert_eq!((waiting[0].kind, waiting[0].seq), (other, 1));
         assert_eq!(fs::read_to_string(dir.path().join(DELIVERED)).unwrap(), "0");
-        drop((a, b));
+        drop(b);
         let reopened = open(dir.path());
         assert!(
             reopened
                 .queue()
                 .iter()
-                .any(|e| e.kind == Kind::Scan && e.seq == 1),
+                .any(|e| e.kind == other && e.seq == 1),
             "{:?}",
             reopened.queue()
         );
@@ -1866,5 +2015,322 @@ mod tests {
             sent,
             [r#"{"id":"e1"}"#, r#"{"id":"e2"}"#, r#"{"id":"x50"}"#]
         );
+    }
+
+    /// Every item waiting is still in a segment on disk, and reads back as itself.
+    fn waiting_kept(outbox: &Outbox, step: &str) {
+        let mut files = HashMap::new();
+        for entry in outbox.queue() {
+            assert!(
+                outbox.read_item(&mut files, &entry).is_ok(),
+                "{step}: item {} (segment {}) can't be read back",
+                entry.seq,
+                entry.segment
+            );
+        }
+    }
+
+    /// The error lines naming lost items.
+    fn lost_lines(lines: &Lines) -> Vec<String> {
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(level, text)| *level == Level::Error && text.contains("no longer readable"))
+            .map(|(_, text)| text.clone())
+            .collect()
+    }
+
+    /// Spoils `entry`'s record in place, its length kept: the reader frames it as damage, and
+    /// goes on.
+    fn spoil_in_place(dir: &Path, entry: &Entry) {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .open(segment_path(dir, entry.segment))
+            .unwrap();
+        let at = entry.at + journal::HEADER as u64 + 1;
+        let mut byte = [0u8];
+        File::open(segment_path(dir, entry.segment))
+            .unwrap()
+            .read_exact_at(&mut byte, at)
+            .unwrap();
+        file.write_all_at(&[byte[0] ^ 0xff], at).unwrap();
+    }
+
+    /// QA cd8ee99/01: 30 bytes that aren't a record, appended after a delivered item, with
+    /// items still waiting before them. The next item goes to a new segment, where its entry
+    /// says, and is sent. Compaction removes the spoiled segment once what waits in it is
+    /// delivered, and later the new one; never, at any step, a segment holding an item that
+    /// still waits.
+    #[test]
+    fn foreign_bytes_after_a_delivered_item_never_take_the_next_one() {
+        let big = format!("{{\"id\":\"e3\",\"text\":\"{}\"}}", "b".repeat(400));
+        let before = |outbox: &Outbox| {
+            outbox.push(vec![event(1)]).unwrap();
+            let a = outbox.next_batch().unwrap().unwrap();
+            outbox.delivered(&a, &[]).unwrap();
+            outbox.push(vec![event(2)]).unwrap();
+            outbox
+                .push(vec![item(Kind::Outcome, None, r#"{"o":1}"#)])
+                .unwrap();
+        };
+        // Segments roll one byte past what segment 1 holds before the foreign bytes: never
+        // before them, always at the push after B's.
+        let len = {
+            let probe = tempfile::tempdir().unwrap();
+            before(&open(probe.path()));
+            fs::metadata(segment_path(probe.path(), 1)).unwrap().len()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (log, lines) = logged();
+        let outbox = Outbox::open_with(dir.path(), DEFAULT_CAP, len + 1, log).unwrap();
+        before(&outbox);
+        assert_eq!(outbox.segments(), [1]);
+
+        append_foreign(dir.path(), b"QA-NOT-A-RECORD-QA-NOT-A-RECOR");
+        waiting_kept(&outbox, "after the foreign bytes");
+        outbox.push(vec![item(Kind::Event, None, &big)]).unwrap();
+        waiting_kept(&outbox, "after B's push");
+        let waiting: Vec<(u64, u32)> = outbox.queue().iter().map(|e| (e.seq, e.segment)).collect();
+        assert_eq!(waiting, [(2, 1), (3, 1), (4, 2)]);
+        let errors: Vec<String> = lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(level, _)| *level == Level::Error)
+            .map(|(_, text)| text.clone())
+            .collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].contains(&format!(
+                "segment 1 ends at byte {}, where this bridge's last record ended at byte {len}",
+                len + 30
+            )),
+            "{errors:?}"
+        );
+
+        // The spoiled segment stays while an item waits in it.
+        let mut sent = Vec::new();
+        let mut step = |outbox: &Outbox, what: &str| {
+            let batch = outbox.next_batch().unwrap().unwrap();
+            sent.extend(items_of(&[(
+                batch.kind,
+                String::from_utf8(batch.body.clone()).unwrap(),
+            )]));
+            outbox.delivered(&batch, &[]).unwrap();
+            waiting_kept(outbox, what);
+            segment_numbers(dir.path()).unwrap()
+        };
+        assert_eq!(step(&outbox, "after the event before B"), [1, 2]);
+        assert_eq!(step(&outbox, "after the outcome before B"), [2]);
+        assert_eq!(step(&outbox, "after B's delivery"), [2]);
+        assert_eq!(outbox.segments(), [2]);
+
+        outbox.push(vec![event(4)]).unwrap();
+        waiting_kept(&outbox, "after the next push");
+        assert_eq!(outbox.segments(), [2, 3]);
+        assert_eq!(step(&outbox, "after the next delivery"), [3]);
+        assert_eq!(
+            sent,
+            [
+                r#"{"id":"e2"}"#.to_owned(),
+                r#"{"o":1}"#.to_owned(),
+                big,
+                r#"{"id":"e4"}"#.to_owned()
+            ]
+        );
+        assert!(lost_lines(&lines).is_empty());
+        assert_eq!(outbox.lost(), 0);
+    }
+
+    /// Bytes over waiting records, mid-segment: each item lost is named in one line, never sent;
+    /// a lost event's report goes `partial`, also after a restart; the items around them go.
+    #[test]
+    fn records_spoiled_under_a_running_outbox_are_named_and_their_report_goes_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, lines) = logged();
+        let outbox = Outbox::open(dir.path(), DEFAULT_CAP, log).unwrap();
+        outbox
+            .push(vec![
+                item(Kind::Event, Some("s-1"), r#"{"id":"e1"}"#),
+                item(Kind::Event, Some("s-1"), r#"{"id":"e2"}"#),
+            ])
+            .unwrap();
+        outbox
+            .push(vec![item(Kind::Outcome, None, r#"{"o":1}"#)])
+            .unwrap();
+        outbox
+            .push(vec![item(
+                Kind::Scan,
+                Some("s-1"),
+                r#"{"scan_id":"s-1","status":"complete"}"#,
+            )])
+            .unwrap();
+        outbox.push(vec![event(3)]).unwrap();
+        let waiting = outbox.queue();
+        spoil_in_place(dir.path(), &waiting[1]);
+        spoil_in_place(dir.path(), &waiting[2]);
+
+        let first = outbox.next_batch().unwrap().unwrap();
+        assert_eq!(
+            items_of(&[(first.kind, String::from_utf8(first.body.clone()).unwrap())]),
+            [r#"{"id":"e1"}"#]
+        );
+        outbox.delivered(&first, &[]).unwrap();
+        assert_eq!(
+            lost_lines(&lines),
+            [
+                "outbox: 2 items this bridge accepted are no longer readable, so never sent: seq 2 \
+              (event, scan s-1), seq 3 (outcome)"
+            ]
+        );
+        assert_eq!(outbox.lost(), 2);
+        drop(outbox);
+
+        let outbox = open(dir.path());
+        let sent = drain(&outbox);
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        let report: Value = serde_json::from_str(&sent[0].1).unwrap();
+        assert_eq!(report["scans"][0]["status"], "partial");
+        assert_eq!(report["scans"][0]["error"]["message"], TAINT_MESSAGE);
+        assert_eq!(items_of(&sent[1..]), [r#"{"id":"e3"}"#]);
+    }
+
+    /// Past ten, the line naming the lost says how many more.
+    #[test]
+    fn a_loss_past_ten_names_ten_and_counts_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, lines) = logged();
+        let outbox = Outbox::open(dir.path(), DEFAULT_CAP, log).unwrap();
+        outbox.push((1..=12).map(event).collect()).unwrap();
+        for entry in outbox.queue() {
+            spoil_in_place(dir.path(), &entry);
+        }
+        assert!(outbox.next_batch().unwrap().is_none());
+        let said = lost_lines(&lines);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("outbox: 12 items"), "{}", said[0]);
+        assert!(
+            said[0].ends_with("seq 10 (event), and 2 more"),
+            "{}",
+            said[0]
+        );
+        assert!(!said[0].contains("seq 11"), "{}", said[0]);
+        assert_eq!(outbox.lost(), 12);
+    }
+
+    /// A restart after foreign bytes at the active segment's end, with nothing pushed since:
+    /// open cuts them, nothing waiting is lost, and the next item lands where its entry says.
+    #[test]
+    fn foreign_bytes_at_the_end_are_cut_at_open_and_nothing_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let len = {
+            let outbox = open(dir.path());
+            outbox.push(vec![event(1)]).unwrap();
+            fs::metadata(segment_path(dir.path(), 1)).unwrap().len()
+        };
+        append_foreign(dir.path(), b"QA-NOT-A-RECORD-QA-NOT-A-RECOR");
+        let (log, lines) = logged();
+        let outbox = Outbox::open(dir.path(), DEFAULT_CAP, log).unwrap();
+        assert_eq!(
+            fs::metadata(segment_path(dir.path(), 1)).unwrap().len(),
+            len
+        );
+        outbox.push(vec![event(2)]).unwrap();
+        assert_eq!(outbox.segments(), [1]);
+        assert_eq!(bodies(&outbox), [r#"{"id":"e1"}"#, r#"{"id":"e2"}"#]);
+        assert!(lost_lines(&lines).is_empty());
+        assert_eq!(changed_lines(&lines), 0, "{:?}", lines.lock().unwrap());
+        assert_eq!(outbox.lost(), 0);
+    }
+
+    /// The active segment's length that can't be read fails the push as a failed write does:
+    /// nothing of it is taken, and the next push goes.
+    #[test]
+    fn a_length_that_cant_be_read_fails_the_push() {
+        let dir = tempfile::tempdir().unwrap();
+        let outbox = open(dir.path());
+        outbox.push(vec![event(1)]).unwrap();
+        outbox.fail_next_stat();
+        let refused = outbox.push(vec![event(2)]).unwrap_err();
+        assert!(matches!(refused, PushError::Io(_)), "{refused:?}");
+        assert!(
+            refused
+                .to_string()
+                .starts_with("the outbox couldn't be written: "),
+            "{refused}"
+        );
+        assert_eq!(bodies(&outbox), [r#"{"id":"e1"}"#]);
+        outbox.push(vec![event(3)]).unwrap();
+        assert_eq!(
+            items_of(&drain(&outbox)),
+            [r#"{"id":"e1"}"#, r#"{"id":"e3"}"#]
+        );
+    }
+
+    /// Foreign bytes at the active segment's end, then the daemon rejects an event whose report
+    /// waits: the taint goes to a new segment, never after the bytes, so the report goes
+    /// `partial` also after a restart; the batch is marked delivered once, read again or not.
+    #[test]
+    fn a_taint_after_foreign_bytes_goes_to_a_new_segment_and_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, lines) = logged();
+        let outbox = Outbox::open(dir.path(), DEFAULT_CAP, log).unwrap();
+        outbox
+            .push(vec![
+                item(Kind::Event, Some("s-1"), r#"{"id":"e1"}"#),
+                item(
+                    Kind::Scan,
+                    Some("s-1"),
+                    r#"{"scan_id":"s-1","status":"complete"}"#,
+                ),
+            ])
+            .unwrap();
+        let events = outbox.next_batch().unwrap().unwrap();
+        assert_eq!(events.kind, Kind::Event);
+        append_foreign(dir.path(), b"QA-NOT-A-RECORD-QA-NOT-A-RECOR");
+        outbox
+            .delivered(&events, &[ScanId::try_from("s-1").unwrap()])
+            .unwrap();
+        assert_eq!(changed_lines(&lines), 1, "{:?}", lines.lock().unwrap());
+        assert_eq!(outbox.segments(), [1, 2]);
+        assert!(outbox.lock().segments[&2].taints.contains("s-1"));
+        let waiting: Vec<Kind> = outbox.queue().iter().map(|e| e.kind).collect();
+        assert_eq!(waiting, [Kind::Scan]);
+        drop(outbox);
+
+        let outbox = open(dir.path());
+        let sent = drain(&outbox);
+        assert_eq!(sent.len(), 1, "nothing sent twice: {sent:?}");
+        let report: Value = serde_json::from_str(&sent[0].1).unwrap();
+        assert_eq!(report["scans"][0]["status"], "partial");
+        assert_eq!(report["scans"][0]["error"]["message"], TAINT_MESSAGE);
+    }
+
+    /// Losses found by two reads add up.
+    #[test]
+    fn losses_found_by_two_reads_add_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, lines) = logged();
+        let outbox = Outbox::open(dir.path(), DEFAULT_CAP, log).unwrap();
+        outbox.push((1..=2).map(event).collect()).unwrap();
+        outbox
+            .push(vec![item(Kind::Outcome, None, r#"{"o":1}"#)])
+            .unwrap();
+        for entry in &outbox.queue()[..2] {
+            spoil_in_place(dir.path(), entry);
+        }
+        let outcome = outbox.next_batch().unwrap().unwrap();
+        assert_eq!(outcome.kind, Kind::Outcome);
+        outbox.delivered(&outcome, &[]).unwrap();
+        assert_eq!(outbox.lost(), 2);
+
+        outbox.push((3..=5).map(event).collect()).unwrap();
+        for entry in outbox.queue() {
+            spoil_in_place(dir.path(), &entry);
+        }
+        assert!(outbox.next_batch().unwrap().is_none());
+        assert_eq!(lost_lines(&lines).len(), 2);
+        assert_eq!(outbox.lost(), 5);
     }
 }

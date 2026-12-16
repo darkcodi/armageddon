@@ -190,7 +190,7 @@ impl JsonSchema for Preconditions {
 }
 
 /// A bridge's answer to `POST /v1/actions` and `GET /v1/actions/{key}` (SPEC §9.4, §9.5). An
-/// error (`409`, `422`, `404`) is an [`crate::error::ErrorBody`] instead.
+/// error (`409`, `422`, `404`) is an error body (SPEC §16.1) instead.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum ActionReply {
@@ -203,7 +203,7 @@ pub enum ActionReply {
 }
 
 /// The result of an action (SPEC §12.5), pushed as an outcome with `"type": "action"`
-/// ([`crate::outcomes::Outcome`]).
+/// (SPEC §8.4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ActionOutcome {
     pub idempotency_key: IdempotencyKey,

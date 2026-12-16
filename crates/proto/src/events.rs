@@ -30,7 +30,7 @@ pub struct Event {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observed_at: Option<Timestamp>,
     /// The declared scope it was found through. Required unless `request_id` is set or the event
-    /// is a tombstone ([`Event::check`]).
+    /// is a tombstone (SPEC §10.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<ScopeId>,
     /// The item this event belongs to: the thread root, the issue, the MR, the alert.

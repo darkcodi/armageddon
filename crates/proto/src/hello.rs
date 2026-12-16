@@ -38,12 +38,11 @@ pub struct Hello {
     pub scopes: Bounded<Scope, MAX_SCOPES>,
     /// The kinds it may emit.
     pub event_kinds: Vec<EventKind>,
-    /// The actions it performs. `test.echo` must be one ([`Hello::check`]).
+    /// The actions it performs. `test.echo` must be one (SPEC §8.1).
     pub action_kinds: Vec<ActionKindDecl>,
     /// The requests it answers. `test.ping` must be one.
     pub request_kinds: Vec<RequestKindDecl>,
-    /// The bridge's settings as a JSON Schema (SPEC §14), read by
-    /// [`crate::settings::SettingsSchema::read`]. Absent: nothing the app can edit.
+    /// The bridge's settings as a JSON Schema (SPEC §14). Absent: nothing the app can edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,7 +173,7 @@ pub struct Scope {
     pub label: String,
     /// Free-form: `channel`, `search`, `project`, `queue`, …
     pub kind: String,
-    /// How often it is scanned. `None` means on events only, which is never counted as stale.
+    /// How often it is scanned. `null` means on events only, which is never counted as stale.
     #[serde(default)]
     pub interval_seconds: Option<u32>,
 }
@@ -184,7 +183,7 @@ pub struct Scope {
 pub struct ActionKindDecl {
     pub kind: ActionKind,
     pub label: String,
-    /// A JSON Schema for the payload; `None` for a standard kind, whose schema is SPEC's.
+    /// A JSON Schema for the payload; `null` for a standard kind, whose schema is SPEC's.
     #[serde(default)]
     pub payload_schema: Option<Value>,
     /// The preconditions the bridge checks for this kind (SPEC §12.4).

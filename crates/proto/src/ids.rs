@@ -23,7 +23,8 @@ pub(crate) fn is_key_char(c: char) -> bool {
 
 /// [`is_key_char`] as a regular expression class that ECMAScript and the `regex` crate read alike:
 /// the control characters, and Unicode's `White_Space` spelled out.
-const KEY_CHAR_CLASS: &str = r"[^\x00-\x20\x7f-\xa0  -     　﻿]";
+const KEY_CHAR_CLASS: &str =
+    r"[^\x00-\x20\x7f-\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]";
 
 /// Checks an ASCII grammar of the form `first rest*`, with a length in bytes.
 fn ascii_grammar(
@@ -289,7 +290,12 @@ checked_string! {
     /// a source's user id. 1 to 512 bytes (SPEC §18), no control characters.
     pub struct OpaqueId;
     check = |value| check_free(value, "id", not_control, MAX_ID_BYTES);
-    schema = {"type": "string", "pattern": r"^[^\x00-\x1f\x7f-\x9f]+$", "maxLength": MAX_ID_BYTES};
+    schema = {
+        "type": "string",
+        "pattern": r"^[^\x00-\x1f\x7f-\x9f]+$",
+        "maxLength": MAX_ID_BYTES,
+        "description": "At most 512 bytes of UTF-8, no control characters"
+    };
 }
 
 checked_string! {
@@ -297,14 +303,24 @@ checked_string! {
     /// status. 1 to 512 bytes, no control characters.
     pub struct Name;
     check = |value| check_free(value, "name", not_control, MAX_ID_BYTES);
-    schema = {"type": "string", "pattern": r"^[^\x00-\x1f\x7f-\x9f]+$", "maxLength": MAX_ID_BYTES};
+    schema = {
+        "type": "string",
+        "pattern": r"^[^\x00-\x1f\x7f-\x9f]+$",
+        "maxLength": MAX_ID_BYTES,
+        "description": "At most 512 bytes of UTF-8, no control characters"
+    };
 }
 
 checked_string! {
     /// A git branch name: 1 to 512 bytes, no whitespace or control characters.
     pub struct BranchName;
     check = |value| check_free(value, "branch name", is_key_char, MAX_ID_BYTES);
-    schema = {"type": "string", "pattern": format!("^{KEY_CHAR_CLASS}+$"), "maxLength": MAX_ID_BYTES};
+    schema = {
+        "type": "string",
+        "pattern": format!("^{KEY_CHAR_CLASS}+$"),
+        "maxLength": MAX_ID_BYTES,
+        "description": "At most 512 bytes of UTF-8, no whitespace or control characters"
+    };
 }
 
 checked_string! {

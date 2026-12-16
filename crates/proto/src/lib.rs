@@ -26,6 +26,7 @@
 //! | §16 errors | [`error`] |
 //! | §18 limits | [`limits`], [`text`] |
 //! | §12.2 canonical JSON | [`jcs`] |
+//! | `protocol/v1/schemas/` | [`schemas`] |
 
 mod macros;
 mod serde_util;
@@ -42,6 +43,7 @@ pub mod outcomes;
 pub mod payloads;
 pub mod requests;
 pub mod scans;
+pub mod schemas;
 pub mod settings;
 pub mod text;
 pub mod time;

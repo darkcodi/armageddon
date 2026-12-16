@@ -203,8 +203,7 @@ pub struct ErrorDetail {
     /// The field at fault, where there is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
-    /// Whether trying again might work. Absent, the code's default holds
-    /// ([`ErrorDetail::is_retryable`]).
+    /// Whether trying again might work. Absent, the code's default holds (SPEC §16.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retryable: Option<bool>,
     /// Every problem a `422` found.

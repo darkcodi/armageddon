@@ -161,8 +161,8 @@ pub struct PingResult {
     pub pong: bool,
 }
 
-/// A bridge's answer to `POST /v1/requests` (SPEC §9.6). A refusal is an
-/// [`crate::error::ErrorBody`] instead.
+/// A bridge's answer to `POST /v1/requests` (SPEC §9.6). A refusal is an error body
+/// (SPEC §16.1) instead.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum RequestReply {
@@ -175,7 +175,7 @@ pub enum RequestReply {
 }
 
 /// The end of a request (SPEC §13.3), pushed as an outcome with `"type": "request"`
-/// ([`crate::outcomes::Outcome`]).
+/// (SPEC §8.4).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RequestOutcome {
     pub request_id: RequestId,

@@ -22,21 +22,21 @@ checked_string! {
     /// `truncated`.
     pub struct Text;
     check = |value| bytes_at_most(value, "text", MAX_TEXT_BYTES);
-    schema = {"type": "string", "maxLength": MAX_TEXT_BYTES, "description": "At most 64 KiB of UTF-8"};
+    schema = {"type": "string", "maxLength": MAX_TEXT_BYTES, "description": "At most 64 KiB (65,536 bytes) of UTF-8"};
 }
 
 checked_string! {
     /// The `text` of one `context` entry: at most 8 KiB (SPEC §10.1).
     pub struct ContextText;
     check = |value| bytes_at_most(value, "context text", MAX_CONTEXT_TEXT_BYTES);
-    schema = {"type": "string", "maxLength": MAX_CONTEXT_TEXT_BYTES, "description": "At most 8 KiB of UTF-8"};
+    schema = {"type": "string", "maxLength": MAX_CONTEXT_TEXT_BYTES, "description": "At most 8 KiB (8,192 bytes) of UTF-8"};
 }
 
 checked_string! {
     /// A string in an event's `fields`: at most 4 KiB (SPEC §18).
     pub struct FieldString;
     check = |value| bytes_at_most(value, "field string", MAX_FIELD_STRING_BYTES);
-    schema = {"type": "string", "maxLength": MAX_FIELD_STRING_BYTES, "description": "At most 4 KiB of UTF-8"};
+    schema = {"type": "string", "maxLength": MAX_FIELD_STRING_BYTES, "description": "At most 4 KiB (4,096 bytes) of UTF-8"};
 }
 
 checked_string! {
@@ -49,7 +49,7 @@ checked_string! {
         }
         Ok(())
     };
-    schema = {"type": "string", "maxLength": MAX_ACTION_TEXT_CHARS};
+    schema = {"type": "string", "maxLength": MAX_ACTION_TEXT_CHARS, "description": "At most 40,000 characters"};
 }
 
 fn bytes_at_most(value: &str, what: &str, limit: usize) -> Result<(), InvalidValue> {

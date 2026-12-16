@@ -24,7 +24,7 @@ pub struct ScanReport {
     pub events: u32,
     pub started_at: Timestamp,
     pub finished_at: Timestamp,
-    /// Required unless the status is `complete` ([`ScanReport::check`]).
+    /// Required unless the status is `complete` (SPEC §11.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<ErrorDetail>,
     /// One line for the user.

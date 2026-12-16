@@ -269,7 +269,12 @@ checked_string! {
     /// standard one it is; a bridge refuses any it doesn't check.
     pub struct PreconditionName;
     check = |value| crate::ids::Name::try_from(value).map(drop);
-    schema = {"type": "string", "pattern": r"^[^\x00-\x1f\x7f-\x9f]+$", "maxLength": crate::limits::MAX_ID_BYTES};
+    schema = {
+        "type": "string",
+        "pattern": r"^[^\x00-\x1f\x7f-\x9f]+$",
+        "maxLength": crate::limits::MAX_ID_BYTES,
+        "description": "At most 512 bytes of UTF-8, no control characters"
+    };
 }
 
 /// The preconditions SPEC §12.4 names.

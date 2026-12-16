@@ -421,7 +421,7 @@ there are many (`system/thinking_tokens`, `rate_limit_event`, and others).
 | # | Milestone | Ends with | Status |
 | --- | --- | --- | --- |
 | M0 | Groundwork and spikes | A workspace with CI on both OSes; the four riskiest unknowns answered | In progress: the workspace, F1, F2, F4, F7, S1, S3 and S4 have landed; S2 comes after M3 |
-| M1 | Protocol v1 in code | `armctl bridge check` passes against `armctl bridge mock`; bridges can be built elsewhere | In progress: M1-proto (the wire types, JCS, F3, F5, F6), M1-schemas and M1-client have landed |
+| M1 | Protocol v1 in code | `armctl bridge check` passes against `armctl bridge mock`; bridges can be built elsewhere | In progress: M1-proto (the wire types, JCS, F3, F5, F6), M1-schemas, M1-client and M1-sdk-push (the bridge SDK's push half: hello, settings, health, and events and scans through an outbox on disk) have landed |
 | M2 | Daemon core | Bridges connect; events, coverage and requests are stored and live over the API | In progress: M2-supervisor (command-mode bridges, SPEC §7.2), M2-store (events, scans, coverage and search in SQLite), M2-api-types (the local API's contract and its fixtures), M2-registry (bridges, their tokens in the keyring, the store's writer thread) and M2-ingest (the HTTP server for bridges, SPEC §8) have landed |
 | M3 | App shell and bridges | The app runs, and its Settings window manages real bridges | In progress: M3-shell (the main window's shell, the Settings window, the theme, fonts and icons, fixture mode and the component sheet) has landed |
 | M4 | The decision loop | Approve, send and outcome, end to end, with no agent | Not started |

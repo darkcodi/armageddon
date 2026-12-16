@@ -18,8 +18,16 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 
-/// The most events the checker keeps: past it, a push is refused and the run fails.
-pub(crate) const MAX_EVENTS: usize = 50_000;
+/// The most items (events, reports and outcomes, taken or refused) and pushes the checker
+/// keeps: past either, a push is refused with `413` and the run fails. A run sends a few
+/// thousand at most.
+pub(crate) const MAX_ITEMS: usize = 50_000;
+/// The most hellos it keeps, each up to SPEC §18's hello limit: past it, `413` too.
+pub(crate) const MAX_HELLOS: usize = 100;
+/// The most outcomes it keeps, each up to SPEC §18's result limit.
+const MAX_OUTCOMES: usize = 200;
+/// The most refusals of events it keeps the words of; the rest are counted.
+const MAX_REFUSALS_KEPT: usize = 100;
 
 /// A hello as it came, and the checker's answer.
 #[derive(Clone, Debug)]
@@ -37,8 +45,8 @@ pub(crate) struct Delivery {
     pub(crate) scan_id: Option<String>,
     pub(crate) scope: Option<String>,
     pub(crate) occurred_at: jiff::Timestamp,
-    /// `text`, `title` and `deleted`: what an edit changes (SPEC §10.3).
-    pub(crate) content: Value,
+    /// A hash of its `text`, `title` and `deleted`: what an edit changes (SPEC §10.3).
+    pub(crate) content: u64,
 }
 
 /// A scan report the checker accepted.
@@ -65,7 +73,12 @@ pub(crate) struct Seen {
     pub(crate) hellos: Vec<HelloSeen>,
     pub(crate) deliveries: Vec<Delivery>,
     /// The latest content of each event, by id.
-    latest: HashMap<String, Value>,
+    latest: HashMap<String, u64>,
+    /// Items taken or refused, toward [`MAX_ITEMS`].
+    items: usize,
+    /// How many events were refused; the words of the first [`MAX_REFUSALS_KEPT`] are in
+    /// `refused_events`.
+    pub(crate) refused_count: usize,
     /// Events refused as invalid: `id: problem`.
     pub(crate) refused_events: Vec<String>,
     pub(crate) reports: Vec<ReportSeen>,
@@ -79,7 +92,24 @@ pub(crate) struct Seen {
     pub(crate) over: bool,
 }
 
+/// A hash of what an edit changes: `text`, `title` and `deleted`.
+pub(crate) fn content_hash(item: &Value) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    [&item["text"], &item["title"], &item["deleted"]]
+        .iter()
+        .for_each(|v| v.to_string().hash(&mut hasher));
+    hasher.finish()
+}
+
 impl Seen {
+    fn refuse_event(&mut self, words: String) {
+        self.refused_count += 1;
+        if self.refused_events.len() < MAX_REFUSALS_KEPT {
+            self.refused_events.push(words);
+        }
+    }
+
     /// The report each event belongs to, as an index into `reports`: the one with its
     /// `scan_id`, or, for an event without one, the next report of its scope to come.
     pub(crate) fn ties(&self) -> Vec<Option<usize>> {
@@ -296,6 +326,14 @@ fn hello(state: &State, bytes: &[u8]) -> Response {
         }
     };
     let mut seen = state.seen();
+    if seen.hellos.len() >= MAX_HELLOS {
+        seen.over = true;
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "the checker keeps at most 100 hellos",
+        );
+    }
     seen.seq += 1;
     seen.hellos.push(HelloSeen {
         at: Instant::now(),
@@ -333,6 +371,18 @@ fn push(
         .get_mut(path)
         .and_then(VecDeque::pop_front);
     let mut seen = state.seen();
+    if seen.items + items.len() > MAX_ITEMS
+        || seen.pushes.len() >= MAX_ITEMS
+        || (path == "/v1/outcomes" && seen.outcomes.len() + items.len() > MAX_OUTCOMES)
+    {
+        seen.over = true;
+        return error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+            "past what the checker keeps: a run sends a few thousand items",
+        );
+    }
+    seen.items += items.len();
     seen.seq += 1;
     let at = Instant::now();
     if let Some((status, retry_after)) = scripted {
@@ -395,14 +445,6 @@ fn rejected(index: usize, id: &str, message: &str) -> Value {
 }
 
 fn events(seen: &mut Seen, items: &[Value]) -> Result<Taken, Response> {
-    if seen.deliveries.len() + items.len() > MAX_EVENTS {
-        seen.over = true;
-        return Err(error(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "too_large",
-            "the checker keeps at most 50000 events",
-        ));
-    }
     let (mut accepted, mut duplicates, mut updated) = (0, 0, 0);
     let mut refused = Vec::new();
     let seq = seen.seq;
@@ -411,20 +453,19 @@ fn events(seen: &mut Seen, items: &[Value]) -> Result<Taken, Response> {
         let event = match serde_json::from_value::<Event>(item.clone()) {
             Ok(event) => event,
             Err(e) => {
-                seen.refused_events.push(format!("{id}: {e}"));
+                seen.refuse_event(format!("{id}: {e}"));
                 refused.push(rejected(index, &id, &e.to_string()));
                 continue;
             }
         };
         if let Some(problem) = event.check().first() {
             let message = format!("{}: {}", problem.path, problem.message);
-            seen.refused_events.push(format!("{id}: {message}"));
+            seen.refuse_event(format!("{id}: {message}"));
             refused.push(rejected(index, &id, &message));
             continue;
         }
-        let content = json!({"text": item["text"], "title": item["title"],
-            "deleted": item["deleted"]});
-        match seen.latest.insert(id.clone(), content.clone()) {
+        let content = content_hash(item);
+        match seen.latest.insert(id.clone(), content) {
             None => accepted += 1,
             Some(before) if before == content => duplicates += 1,
             Some(_) => updated += 1,
@@ -524,4 +565,88 @@ fn coverage(state: &State) -> Response {
         .map(|(scope, to)| json!({"scope": scope, "complete_until": to}))
         .collect();
     reply(StatusCode::OK, json!({"scopes": scopes}))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn state() -> State {
+        State {
+            token: "t".to_owned(),
+            mode: Mode::Url("http://127.0.0.1:9".try_into().unwrap()),
+            seen: Mutex::default(),
+            script: Mutex::default(),
+            changed: Notify::new(),
+        }
+    }
+
+    fn outcome(_: usize) -> Value {
+        json!({"type": "request", "request_id": "req_01JFAX7Z9Y8X7W6V5U4T3S2R1Q",
+            "status": "completed", "at": "2026-12-15T11:00:00Z"})
+    }
+
+    #[test]
+    fn past_what_it_keeps_a_push_is_refused_and_the_run_marked() {
+        let state = state();
+        let body = |items: Vec<Value>| serde_json::to_vec(&json!({"outcomes": items})).unwrap();
+        let first = push(
+            &state,
+            "/v1/outcomes",
+            &body((0..MAX_OUTCOMES).map(outcome).collect()),
+            outcomes,
+        );
+        assert_eq!(first.status(), 200);
+        assert!(!state.seen().over);
+        let past = push(&state, "/v1/outcomes", &body(vec![outcome(0)]), outcomes);
+        assert_eq!(past.status(), 413);
+        assert!(state.seen().over);
+        assert_eq!(state.seen().outcomes.len(), MAX_OUTCOMES);
+
+        let state2 = self::state();
+        state2.seen().items = MAX_ITEMS - 1;
+        let events = serde_json::to_vec(&json!({"events": [{}, {}]})).unwrap();
+        assert_eq!(
+            push(&state2, "/v1/events", &events, super::events).status(),
+            413
+        );
+        assert!(state2.seen().deliveries.is_empty() && state2.seen().refused_count == 0);
+    }
+
+    #[test]
+    fn past_a_hundred_hellos_the_next_is_refused() {
+        let state = state();
+        for _ in 0..MAX_HELLOS {
+            assert_eq!(hello(&state, b"{}").status(), 422);
+        }
+        assert_eq!(hello(&state, b"{}").status(), 413);
+        assert_eq!(state.seen().hellos.len(), MAX_HELLOS);
+        assert!(state.seen().over);
+    }
+
+    #[test]
+    fn only_the_first_refusals_words_are_kept_and_all_are_counted() {
+        let mut seen = Seen::default();
+        for n in 0..MAX_REFUSALS_KEPT + 5 {
+            seen.refuse_event(format!("e{n}: bad"));
+        }
+        assert_eq!(seen.refused_events.len(), MAX_REFUSALS_KEPT);
+        assert_eq!(seen.refused_count, MAX_REFUSALS_KEPT + 5);
+    }
+
+    #[test]
+    fn an_edit_changes_the_hash_and_other_fields_dont() {
+        let a = json!({"id": "x", "text": "hi", "observed_at": "2026-12-15T11:00:00Z"});
+        let b = json!({"id": "x", "text": "hi", "observed_at": "2026-12-15T11:05:00Z"});
+        assert_eq!(content_hash(&a), content_hash(&b));
+        for edit in [
+            json!({"text": "hi!"}),
+            json!({"text": "hi", "title": "t"}),
+            json!({"text": "hi", "deleted": true}),
+        ] {
+            assert_ne!(content_hash(&a), content_hash(&edit), "{edit}");
+        }
+    }
 }

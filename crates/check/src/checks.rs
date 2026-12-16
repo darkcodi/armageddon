@@ -362,7 +362,10 @@ impl Run {
                 (values.clone(), set)
             }
         };
-        let hellos = self.state.seen().accepted();
+        let (hellos, before) = {
+            let seen = self.state.seen();
+            (seen.accepted(), seen.hellos.len())
+        };
         let put_at = Instant::now();
         let put = json!({"base_revision": got.revision, "values": put_values,
             "secrets": put_secrets});
@@ -397,10 +400,7 @@ impl Run {
             .wait_for(HELLO_AFTER_PUT, |s| s.accepted() > hellos)
             .await;
         if !followed {
-            wrong.push(format!(
-                "no new hello within {} s of the PUT",
-                HELLO_AFTER_PUT.as_secs()
-            ));
+            wrong.push(no_hello_after(&self.state.seen(), before));
         }
         let early = early(&self.state.seen(), put_at);
         if !early.is_empty() {
@@ -670,7 +670,7 @@ impl Run {
         if !seen.refused_events.is_empty() {
             wrong.push(format!(
                 "{} events don't validate (SPEC §10): {}",
-                seen.refused_events.len(),
+                seen.refused_count,
                 list(&seen.refused_events)
             ));
         }
@@ -816,12 +816,38 @@ fn early(seen: &Seen, put: Instant) -> Vec<String> {
         .collect()
 }
 
-/// Whether what `p` held came again in a push the checker took.
+/// Why no hello followed the `PUT`: the ones that came since the `before`th were refused, or
+/// none came.
+fn no_hello_after(seen: &Seen, before: usize) -> String {
+    let refused: Vec<String> = seen
+        .hellos
+        .get(before..)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|h| h.outcome.as_ref().err())
+        .flatten()
+        .cloned()
+        .collect();
+    if refused.is_empty() {
+        format!(
+            "no new hello within {} s of the PUT",
+            HELLO_AFTER_PUT.as_secs()
+        )
+    } else {
+        format!("the hello after the PUT is invalid: {}", list(&refused))
+    }
+}
+
+/// Whether all that `p` held came again, in one push or several, and was taken.
 fn redelivered(seen: &Seen, p: &crate::daemon::PushSeen) -> bool {
-    seen.pushes
+    let taken: Vec<&crate::daemon::PushSeen> = seen
+        .pushes
         .iter()
         .filter(|q| q.status == 200 && q.path == p.path && q.at > p.at)
-        .any(|q| p.ids.iter().all(|id| q.ids.contains(id)))
+        .collect();
+    p.ids
+        .iter()
+        .all(|id| taken.iter().any(|q| q.ids.contains(id)))
 }
 
 /// The value at a dotted path: `api_token`, or `auth.token` in a group.
@@ -927,13 +953,13 @@ pub(crate) fn compare_overlaps(seen: &Seen) -> (usize, Vec<String>) {
             if from >= to {
                 continue;
             }
-            let inside = |r: usize| -> BTreeMap<String, Value> {
+            let inside = |r: usize| -> BTreeMap<String, u64> {
                 by_report
                     .get(&r)
                     .into_iter()
                     .flatten()
                     .filter(|d| d.occurred_at >= from && d.occurred_at < to)
-                    .map(|d| (d.id.clone(), d.content.clone()))
+                    .map(|d| (d.id.clone(), d.content))
                     .collect()
             };
             let (left, right) = (inside(*ia), inside(*ib));
@@ -991,7 +1017,7 @@ mod tests {
             scan_id: scan_id.map(str::to_owned),
             scope: Some("dms".to_owned()),
             occurred_at: format!("2026-12-15T{at}:00Z").parse().unwrap(),
-            content: json!({"text": text, "title": null, "deleted": null}),
+            content: crate::daemon::content_hash(&json!({"text": text})),
         }
     }
 
@@ -1036,6 +1062,55 @@ mod tests {
         crate::daemon::scans(&mut seen, &[bad]).unwrap();
         assert_eq!(seen.refused_reports.len(), 3);
         assert_eq!(early(&seen, put).len(), 1);
+    }
+
+    #[test]
+    fn a_refused_hello_after_the_put_is_named_with_its_problems() {
+        let mut seen = Seen::default();
+        let hello = |outcome| crate::daemon::HelloSeen {
+            at: Instant::now(),
+            outcome,
+        };
+        seen.hellos
+            .push(hello(Err(vec!["before: the PUT".to_owned()])));
+        assert_eq!(
+            no_hello_after(&seen, 1),
+            "no new hello within 30 s of the PUT"
+        );
+        seen.hellos
+            .push(hello(Err(vec!["scopes[0].id: too long".to_owned()])));
+        assert_eq!(
+            no_hello_after(&seen, 1),
+            "the hello after the PUT is invalid: scopes[0].id: too long"
+        );
+        assert_eq!(
+            no_hello_after(&seen, 9),
+            "no new hello within 30 s of the PUT"
+        );
+    }
+
+    #[test]
+    fn a_refused_push_counts_as_sent_again_when_its_items_come_in_several() {
+        let at = Instant::now();
+        let push = |after: u64, ids: &[&str], status: u16| crate::daemon::PushSeen {
+            at: at + Duration::from_millis(after),
+            path: "/v1/scans".to_owned(),
+            ids: ids.iter().map(|s| (*s).to_owned()).collect(),
+            status,
+        };
+        let mut seen = Seen::default();
+        seen.pushes = vec![
+            push(0, &["s-1", "s-2"], 503),
+            push(1000, &["s-1"], 200),
+            push(1100, &["s-3"], 503),
+        ];
+        assert!(!redelivered(&seen, &seen.pushes[0].clone()));
+        seen.pushes.push(push(1200, &["s-2", "s-3"], 200));
+        assert!(redelivered(&seen, &seen.pushes[0].clone()));
+        // What came before the refusal doesn't count.
+        seen.pushes.insert(0, push(0, &["s-9"], 200));
+        seen.pushes.push(push(1300, &["s-9"], 503));
+        assert!(!redelivered(&seen, &seen.pushes[5].clone()));
     }
 
     #[test]

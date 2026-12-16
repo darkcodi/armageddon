@@ -112,7 +112,7 @@ impl Report {
             };
             let _ = writeln!(out, "{status:<9}{:>2}  {:<16}{why}", c.number, c.name);
         }
-        let _ = writeln!(out, "{} of {} passed", self.passed(), self.checks.len());
+        let _ = writeln!(out, "{} of {} passed", self.passed(), CHECKS.len());
         if let Some(kept) = &self.kept {
             let _ = writeln!(
                 out,
@@ -194,8 +194,10 @@ pub async fn run(
         Target::Command(_) => Duration::from_secs(30),
         Target::Url(_) => Duration::from_secs(5 * 60),
     });
-    let checks = match tokio::time::timeout(
-        wait + AFTER_HELLO,
+    let mut checks = Vec::new();
+    let deadline = wait + AFTER_HELLO;
+    let finished = tokio::time::timeout(
+        deadline,
         all(
             &served,
             &token,
@@ -203,20 +205,41 @@ pub async fn run(
             wait,
             started_at,
             &mut bridge,
+            &mut checks,
         ),
     )
     .await
-    {
-        Ok(checks) => checks,
-        Err(_) => vec![Check {
-            number: 0,
-            name: "run",
-            verdict: Verdict::Fail(format!(
+    .is_ok();
+    if !finished {
+        for (number, _) in CHECKS {
+            if !checks.iter().any(|c| c.number == number) {
+                checks.push(check(
+                    number,
+                    Verdict::NotRun("the run went past its deadline".to_owned()),
+                ));
+            }
+        }
+        checks.push(check(
+            0,
+            Verdict::Fail(format!(
                 "the run went past its deadline of {} s",
-                (wait + AFTER_HELLO).as_secs()
+                deadline.as_secs()
             )),
-        }],
-    };
+        ));
+    }
+    if served.state.seen().over {
+        checks.push(check(
+            0,
+            Verdict::Fail(format!(
+                "the bridge pushed more than the checker keeps ({} items or pushes, {} \
+                 hellos): it refused the rest",
+                daemon::MAX_ITEMS,
+                daemon::MAX_HELLOS
+            )),
+        ));
+    }
+    // In number order, what concerns the whole run last.
+    checks.sort_by_key(|c| if c.number == 0 { u8::MAX } else { c.number });
     if let Some(bridge) = bridge {
         bridge.stop().await;
     }
@@ -231,7 +254,7 @@ fn check(number: u8, verdict: Verdict) -> Check {
     let name = CHECKS
         .iter()
         .find(|(n, _)| *n == number)
-        .map_or("?", |(_, name)| name);
+        .map_or("run", |(_, name)| name);
     Check {
         number,
         name,
@@ -246,7 +269,8 @@ async fn all(
     wait: Duration,
     started_at: Instant,
     bridge: &mut Option<process::Started>,
-) -> Vec<Check> {
+    done: &mut Vec<Check>,
+) {
     let state = served.state.clone();
     let not_run = |why: &str, from: usize| -> Vec<Check> {
         CHECKS[from..]
@@ -261,32 +285,32 @@ async fn all(
             .and_then(process::Started::ended)
             .map(|status| format!(" (the bridge ended: {status})"))
             .unwrap_or_default();
-        let mut checks = vec![check(
+        done.push(check(
             1,
             Verdict::Fail(format!("no hello within {} s{ended}", wait.as_secs())),
-        )];
-        checks.extend(not_run("no hello", 1));
-        return checks;
+        ));
+        done.extend(not_run("no hello", 1));
+        return;
     }
     let first = state.seen().hellos[0].clone();
     let elapsed = first.at.duration_since(started_at).as_secs_f64();
     let hello = match first.outcome {
         Err(problems) => {
-            let mut checks = vec![check(
+            done.push(check(
                 1,
                 Verdict::Fail(format!("the hello is invalid: {}", problems.join("; "))),
-            )];
-            checks.extend(not_run("no valid hello", 1));
-            return checks;
+            ));
+            done.extend(not_run("no valid hello", 1));
+            return;
         }
         Ok(hello) => hello,
     };
     let client = match BridgeClient::new(hello.base_url.clone(), token) {
         Ok(client) => client,
         Err(e) => {
-            let mut checks = vec![check(1, Verdict::Fail(format!("its base_url: {e}")))];
-            checks.extend(not_run("no client for its base_url", 1));
-            return checks;
+            done.push(check(1, Verdict::Fail(format!("its base_url: {e}"))));
+            done.extend(not_run("no client for its base_url", 1));
+            return;
         }
     };
     let one = match client.health().await.result {
@@ -302,9 +326,9 @@ async fn all(
     let raw = match checks::Raw::new(hello.base_url.as_str(), token) {
         Ok(raw) => raw,
         Err(e) => {
-            let mut checks = vec![check(1, Verdict::Fail(e))];
-            checks.extend(not_run("no client", 1));
-            return checks;
+            done.push(check(1, Verdict::Fail(e)));
+            done.extend(not_run("no client", 1));
+            return;
         }
     };
     let run = checks::Run {
@@ -314,10 +338,10 @@ async fn all(
         hello,
         settings,
     };
-    let mut done = vec![check(1, one)];
+    done.push(check(1, one));
     done.push(check(2, run.token().await));
     done.push(check(3, run.health().await));
-    let eleven = run.unknown_fields().await;
+    done.push(check(11, run.unknown_fields().await));
     done.push(check(4, run.settings().await));
     done.push(check(5, run.ping().await));
     let (six, seven) = run.echo_and_conflict().await;
@@ -326,18 +350,7 @@ async fn all(
     done.push(check(8, run.expired().await));
     done.push(check(9, run.precondition().await));
     done.push(check(10, run.never_sent().await));
-    done.push(check(11, eleven));
     done.push(check(12, run.scan_request().await));
     done.push(check(13, run.stable_ids().await));
     done.push(check(14, run.retries().await));
-    if served.state.seen().over {
-        done.push(check(
-            0,
-            Verdict::Fail(format!(
-                "the bridge pushed more than {} events: the checker stopped keeping them",
-                daemon::MAX_EVENTS
-            )),
-        ));
-    }
-    done
 }

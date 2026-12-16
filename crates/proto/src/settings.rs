@@ -262,8 +262,22 @@ impl SettingsSchema {
 /// The keywords whose values are data, not schemas.
 const DATA_KEYWORDS: [&str; 5] = ["const", "enum", "default", "examples", "x-enum-labels"];
 
+/// The keywords whose values map names to schemas: every entry is a schema, whatever its name.
+const SCHEMA_MAPS: [&str; 5] = [
+    "properties",
+    "patternProperties",
+    "$defs",
+    "definitions",
+    "dependentSchemas",
+];
+
 /// Calls `found` with the place of every schema object in `value` whose `format` is `secret`.
 fn find_secrets(value: &Value, place: &str, found: &mut impl FnMut(&str)) {
+    find_in(value, place, false, found);
+}
+
+/// `value` is a schema, or with `map` an object whose every value is one.
+fn find_in(value: &Value, place: &str, map: bool, found: &mut impl FnMut(&str)) {
     let below = |key: &str| {
         if place.is_empty() {
             key.to_owned()
@@ -272,19 +286,29 @@ fn find_secrets(value: &Value, place: &str, found: &mut impl FnMut(&str)) {
         }
     };
     match value {
+        Value::Object(object) if map => {
+            for (name, schema) in object {
+                find_in(schema, &below(name), false, found);
+            }
+        }
         Value::Object(object) => {
             if object.get("format").and_then(Value::as_str) == Some("secret") {
                 found(place);
             }
             for (key, inner) in object {
                 if !DATA_KEYWORDS.contains(&key.as_str()) {
-                    find_secrets(inner, &below(key), found);
+                    find_in(
+                        inner,
+                        &below(key),
+                        SCHEMA_MAPS.contains(&key.as_str()),
+                        found,
+                    );
                 }
             }
         }
         Value::Array(items) => {
             for (i, inner) in items.iter().enumerate() {
-                find_secrets(inner, &format!("{place}[{i}]"), found);
+                find_in(inner, &format!("{place}[{i}]"), false, found);
             }
         }
         _ => {}
@@ -493,6 +517,34 @@ mod tests {
 
     fn read(schema: Value) -> SettingNode {
         SettingsSchema::read(&schema).root
+    }
+
+    #[test]
+    fn a_property_named_as_a_data_keyword_is_a_schema_like_any_other() {
+        let schema = json!({"type": "object", "properties": {
+            "default": {"type": "array", "items": {"type": "string", "format": "secret"}},
+            "examples": {"type": "object",
+                "additionalProperties": {"type": "string", "format": "secret"}},
+            "const": {"oneOf": [{"type": "string", "format": "secret"}]},
+            "enum": {"type": "string", "enum": [{"format": "secret"}]}
+        }, "$defs": {"x-enum-labels": {"type": "string", "format": "secret"}}});
+        assert_eq!(
+            SettingsSchema::hidden_secrets(&schema),
+            [
+                "$defs.x-enum-labels",
+                "properties.const.oneOf[0]",
+                "properties.default.items",
+                "properties.examples.additionalProperties",
+            ]
+        );
+        // A top-level field named so is reached, as any other.
+        let reached = json!({"type": "object", "properties": {
+            "default": {"type": "string", "format": "secret"}}});
+        assert_eq!(
+            SettingsSchema::hidden_secrets(&reached),
+            Vec::<String>::new()
+        );
+        assert_eq!(SettingsSchema::read(&reached).secret_paths(), ["default"]);
     }
 
     #[test]

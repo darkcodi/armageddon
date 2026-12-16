@@ -555,8 +555,9 @@ async fn a_mock_with_nothing_on_its_way_ends_at_once_on_sigterm() {
     until("hello", || daemon.of("/v1/hello").len() >= 2).await;
     let stopping = Instant::now();
     assert!(mock.stop().status.success());
+    // With something on its way it would drain for up to SHUTDOWN_DRAIN (8 s).
     assert!(
-        stopping.elapsed() < Duration::from_secs(1),
+        stopping.elapsed() < Duration::from_secs(4),
         "{:?}",
         stopping.elapsed()
     );

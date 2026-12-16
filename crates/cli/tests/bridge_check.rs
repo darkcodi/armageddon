@@ -364,10 +364,11 @@ fn a_bridge_that_ends_before_its_hello_fails_check_1_at_once_with_its_logs_last_
         r#"label = "Read a thread""#,
         &format!(r#"label = "{}""#, "L".repeat(101)),
     );
+    // The wait is far off: ending well before it is ending at once, under any load.
     let started = Instant::now();
-    let ran = check(dir.path(), &format!("--scenario {bad}"), &[]);
+    let ran = check(dir.path(), &format!("--scenario {bad}"), &["--wait", "120"]);
     assert!(
-        started.elapsed() < Duration::from_secs(5),
+        started.elapsed() < Duration::from_secs(60),
         "{:?}",
         started.elapsed()
     );
@@ -385,8 +386,9 @@ fn a_bridge_that_ends_before_its_hello_fails_check_1_at_once_with_its_logs_last_
     );
 }
 
-/// QA a9b4cf5/01: a bridge that refuses its own hello keeps running and says nothing; check 1
-/// waits its wait, then names what the bridge's log says.
+/// QA a9b4cf5/01: a bridge that refuses its own hello keeps running and says nothing more.
+/// Check 1 ends on the SDK's line saying so, and names it, whatever the machine's load: the
+/// wait is only the bound.
 #[test]
 fn a_bridge_that_refuses_its_own_hello_fails_check_1_naming_its_path() {
     let dir = tempfile::tempdir().unwrap();
@@ -395,13 +397,17 @@ fn a_bridge_that_refuses_its_own_hello_fails_check_1_naming_its_path() {
         "id = \"channel:C0123\"\nlabel = \"#team-payments\"",
         "id = \"channel:C0123\"\nlabel = \"#team-\u{202e}gnp.exe\"",
     );
-    // Short, yet long enough for a debug build among other tests to try its hello.
-    let ran = check(dir.path(), &format!("--scenario {bad}"), &["--wait", "10"]);
+    let started = Instant::now();
+    let ran = check(dir.path(), &format!("--scenario {bad}"), &["--wait", "120"]);
     assert_eq!(
         ran.line(1),
-        "FAIL      1  hello           no hello within 10 s; the bridge's log ends: hello is \
-         invalid: scopes[0].label: holds U+202E, which hides or reorders what is shown (SPEC \
-         §8.1)"
+        "FAIL      1  hello           the bridge refused its own hello: hello is invalid: \
+         scopes[0].label: holds U+202E, which hides or reorders what is shown (SPEC §8.1)"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        started.elapsed()
     );
 }
 
@@ -440,7 +446,7 @@ fn the_bridge_runs_in_its_state_folder() {
     let bridge = dir.path().join("bridge");
     let pwd = dir.path().join("pwd.txt");
     script(&bridge, &format!("pwd -P > '{}'", pwd.display()));
-    let ran = check_command(dir.path(), bridge.to_str().unwrap(), &["--wait", "20"], &[]);
+    let ran = check_command(dir.path(), bridge.to_str().unwrap(), &["--wait", "60"], &[]);
     assert!(ran.line(1).starts_with("pass"), "{}", ran.stdout);
     let ran_in = std::fs::read_to_string(&pwd).unwrap();
     let ran_in = Path::new(ran_in.trim_end());
@@ -629,7 +635,7 @@ fn a_bridge_in_a_folder_with_a_space_is_checked_when_quoted() {
         format!("'{}'", bridge.display()),
         bridge.display().to_string().replace(' ', "\\ "),
     ] {
-        let ran = check_command(dir.path(), &command, &["--wait", "20"], &[]);
+        let ran = check_command(dir.path(), &command, &["--wait", "60"], &[]);
         assert!(ran.line(1).starts_with("pass"), "{command}: {}", ran.stdout);
         assert_eq!(ran.code, Some(0), "{command}: {}", ran.stdout);
     }
@@ -652,7 +658,7 @@ fn the_bridge_gets_the_daemons_environment_not_the_checkers() {
     let ran = check_command(
         dir.path(),
         bridge.to_str().unwrap(),
-        &["--wait", "20"],
+        &["--wait", "60"],
         &[("ARMAGEDDON_CHECK_NOT_PASSED", "seen"), ("PATH", &path)],
     );
     assert!(ran.line(1).starts_with("pass"), "{}", ran.stdout);

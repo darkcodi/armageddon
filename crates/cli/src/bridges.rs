@@ -29,10 +29,10 @@ fn list(target: &Target) -> Result<(), Failure> {
     }
     let bridges = raw["bridges"].as_array().cloned().unwrap_or_default();
     if bridges.is_empty() {
-        println!("no bridges");
+        outln!("no bridges");
     }
     for bridge in &bridges {
-        println!("{}", line(bridge));
+        outln!("{}", line(bridge));
     }
     Ok(())
 }

@@ -80,7 +80,7 @@ pub fn run(args: Args) -> ExitCode {
     let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     let width = terminal_width(&env);
     if !args.probe {
-        print!("{}", plan(width));
+        out!("{}", plan(width));
         return ExitCode::SUCCESS;
     }
     let Some(data_dir) = args.data_dir.clone().or_else(|| default_data_dir(&env)) else {
@@ -146,11 +146,11 @@ pub fn run(args: Args) -> ExitCode {
     }
     if args.json {
         match serde_json::to_string_pretty(&report) {
-            Ok(j) => println!("{j}"),
+            Ok(j) => outln!("{j}"),
             Err(e) => eprintln!("armctl: {e}"),
         }
     } else {
-        print!("{}", lines(&report, width));
+        out!("{}", lines(&report, width));
     }
     exit_code(&report)
 }

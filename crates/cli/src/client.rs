@@ -156,7 +156,7 @@ pub fn params<C: Call>(value: Value) -> Result<C, Failure> {
 /// Prints `value` as `--json` does: pretty, once.
 pub fn print_json(value: &Value) {
     match serde_json::to_string_pretty(value) {
-        Ok(text) => println!("{text}"),
+        Ok(text) => outln!("{text}"),
         Err(e) => eprintln!("armctl: {e}"),
     }
 }

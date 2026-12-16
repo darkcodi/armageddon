@@ -210,7 +210,7 @@ fn check(
                     format!("{name}={value}")
                 })
                 .collect();
-            println!(
+            outln!(
                 "the checker listens at {}: start the bridge with {}",
                 listening.url,
                 vars.join(" ")
@@ -219,7 +219,7 @@ fn check(
     }));
     match report {
         Ok(report) => {
-            print!("{}", report.lines());
+            out!("{}", report.lines());
             if report.failed() {
                 ExitCode::FAILURE
             } else {
@@ -274,7 +274,7 @@ fn mock_next(state_dir: &std::path::Path, kind: &str, outcome: &Outcome) -> Exit
     }
     match queue(state_dir, kind, outcome) {
         Ok(()) => {
-            println!("{kind}'s next call {}", outcome.describe());
+            outln!("{kind}'s next call {}", outcome.describe());
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -355,6 +355,10 @@ fn mock(
     }
     if faults.contains(&Fault::UnstableIds) {
         mock = mock.unstable_ids();
+    }
+    if let Some(at) = clock {
+        // The story's history at its own times, however long the start takes.
+        mock = mock.story_at(at);
     }
     for fault in faults {
         log.warn(format!(

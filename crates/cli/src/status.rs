@@ -28,7 +28,7 @@ fn status(target: &Target) -> Result<(), Failure> {
         return Ok(());
     }
     for line in lines(&raw) {
-        println!("{line}");
+        outln!("{line}");
     }
     Ok(())
 }

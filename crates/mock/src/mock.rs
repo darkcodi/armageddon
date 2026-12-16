@@ -42,6 +42,8 @@ pub struct Mock {
     /// The unstable-ids fault: each scan's ids end with its number, so the same happening comes
     /// with another id each time. `None` without it.
     unstable_ids: Option<Arc<std::sync::atomic::AtomicU64>>,
+    /// The story's now, when it is given (`--now`): else the clock's at the first start.
+    story_at: Option<Timestamp>,
 }
 
 impl Mock {
@@ -54,7 +56,17 @@ impl Mock {
             recovered: Arc::default(),
             options: Options::default(),
             unstable_ids: None,
+            story_at: None,
         }
+    }
+
+    /// Plays the story with its now at `at`, exactly, whatever the clock says by the time the
+    /// world first opens: every time before it is the story's own. What is still to come
+    /// follows the clock. What `--now` sets, with a clock that starts at `at`
+    /// ([`StoryClock`](crate::StoryClock)).
+    pub fn story_at(mut self, at: Timestamp) -> Self {
+        self.story_at = Some(at);
+        self
     }
 
     /// How the SDK runs the mock: a small outbox, say, to see what a full one does.
@@ -82,7 +94,8 @@ impl Mock {
     fn with_world<R>(&self, ctx: &Ctx, f: impl FnOnce(&mut World) -> R) -> io::Result<R> {
         let mut world = self.world.lock().unwrap_or_else(PoisonError::into_inner);
         if world.is_none() {
-            *world = Some(World::open(ctx.state_dir(), &self.story, ctx.now())?);
+            let now = self.story_at.unwrap_or_else(|| ctx.now());
+            *world = Some(World::open(ctx.state_dir(), &self.story, now)?);
         }
         match world.as_mut() {
             Some(world) => Ok(f(world)),

@@ -372,7 +372,7 @@ async fn a_refused_batch_is_dropped_logged_and_taints_its_scan() {
             .at(Level::Error)
             .iter()
             .any(|l| l
-                .contains("refused 1 event (seq 1 to 1, the first in segment 1 at byte 21) (413)")),
+                .contains("refused 1 event (seq 1 to 1, the first in segment 1 at byte 21) (413): too_large: too_large (fake); it is dropped")),
         "{}",
         started.lines.text()
     );
@@ -1031,7 +1031,7 @@ async fn a_400_invalid_json_twice_for_one_batch_drops_it_and_goes_on() {
         text.contains("refused 1 scan (seq 1 to 1, the first in segment 1 at byte "),
         "{text}"
     );
-    assert!(text.contains("they are dropped"), "{text}");
+    assert!(text.contains("; it is dropped"), "{text}");
 }
 
 /// An item the outbox accepted and can no longer read is lost: an error line names it, and the

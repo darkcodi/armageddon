@@ -15,6 +15,62 @@ const TAIL_BYTES: u64 = 64 * 1024;
 /// The most characters of a log line a report shows.
 pub(crate) const TAIL_CHARS: usize = 200;
 
+/// The bridge's log as it grows, a whole line at a time: what the checker waits on beside a
+/// hello and the bridge's end.
+pub(crate) struct LogWatch {
+    path: PathBuf,
+    read: u64,
+    /// The end of what was read that isn't a whole line yet.
+    partial: Vec<u8>,
+}
+
+impl LogWatch {
+    pub(crate) fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            read: 0,
+            partial: Vec::new(),
+        }
+    }
+
+    /// The SDK's refusal of the bridge's own hello, if a whole line of it came since the last
+    /// look: the line's message, as [`log_tail`] gives a line. Reads at most [`TAIL_BYTES`] a
+    /// look.
+    pub(crate) fn refused_hello(&mut self) -> Option<String> {
+        let mut file = std::fs::File::open(&self.path).ok()?;
+        file.seek(SeekFrom::Start(self.read)).ok()?;
+        let mut bytes = Vec::new();
+        file.take(TAIL_BYTES).read_to_end(&mut bytes).ok()?;
+        self.read += bytes.len() as u64;
+        self.partial.extend_from_slice(&bytes);
+        let mut found = None;
+        while let Some(end) = self.partial.iter().position(|b| *b == b'\n') {
+            let line: Vec<u8> = self.partial.drain(..=end).collect();
+            if found.is_none() {
+                found = refusal(&line);
+            }
+        }
+        // A line that long without its end is no line of the SDK's.
+        if self.partial.len() as u64 > TAIL_BYTES {
+            self.partial.clear();
+        }
+        found
+    }
+}
+
+/// `line`'s message, if it is the SDK's refusal of its own hello: an `error` line whose message
+/// begins with [`armageddon_bridge::HELLO_REFUSED`], never one that quotes the words later on.
+fn refusal(line: &[u8]) -> Option<String> {
+    let text = armageddon_proto::text::cleaned(
+        &without_sequences(&String::from_utf8_lossy(line)),
+        usize::MAX,
+    );
+    let message = text.strip_prefix("error ")?;
+    message
+        .starts_with(armageddon_bridge::HELLO_REFUSED)
+        .then(|| armageddon_proto::text::cleaned(message, TAIL_CHARS))
+}
+
 /// The bridge's process. It is ended when dropped, if the checker hasn't ended it.
 pub(crate) struct Started {
     child: Option<Child>,
@@ -209,5 +265,41 @@ mod tests {
         long.push_str("\nerror the end\n");
         std::fs::write(&log, long).unwrap();
         assert_eq!(log_tail(&log).unwrap(), "the end");
+    }
+
+    /// The SDK's refusal of its own hello ends the wait, a whole line at a time; an error that
+    /// quotes the words, or another level, doesn't.
+    #[test]
+    fn the_watch_finds_the_sdks_refusal_of_its_own_hello_only() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bridge.log");
+        std::fs::write(&path, "").unwrap();
+        let mut watch = LogWatch::new(&path);
+        assert_eq!(watch.refused_hello(), None);
+        let mut log = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        log.write_all(
+            b"info listening on http://127.0.0.1:1\n\
+              error the daemon said: hello is invalid: no\n\
+              warn hello is invalid: scopes[0].label: not an error\n",
+        )
+        .unwrap();
+        assert_eq!(watch.refused_hello(), None);
+        log.write_all(b"error hello is invalid: scopes[0].la")
+            .unwrap();
+        assert_eq!(watch.refused_hello(), None, "half a line");
+        log.write_all(
+            b"bel: holds U+202E, which hides or reorders what is shown\r\n\
+              error hello is invalid: scopes[1].label: second\n",
+        )
+        .unwrap();
+        assert_eq!(
+            watch.refused_hello().unwrap(),
+            "hello is invalid: scopes[0].label: holds U+202E, which hides or reorders what is shown"
+        );
+        assert_eq!(watch.refused_hello(), None, "each line once");
     }
 }

@@ -211,9 +211,9 @@ impl Service {
             (Change::Same, Some("running")) => "is installed and running",
             (Change::Same, _) => "was stopped, and is started",
         };
-        println!("{name} {did}: it runs {}", daemon.display());
+        outln!("{name} {did}: it runs {}", daemon.display());
         if self.os == Os::Linux {
-            println!(
+            outln!(
                 "It runs while you're logged in. `loginctl enable-linger` keeps it running after \
                  you log out."
             );
@@ -224,7 +224,7 @@ impl Service {
     fn uninstall(&self) -> Result<(), String> {
         match self.read()? {
             None => {
-                println!("{} isn't installed", self.name());
+                outln!("{} isn't installed", self.name());
                 return Ok(());
             }
             Some(old) if !ours(self.os, &old) => return Err(self.not_ours()),
@@ -244,7 +244,7 @@ impl Service {
                 self.remove()?;
             }
         }
-        println!(
+        outln!(
             "{name} stopped and removed. The data folder, the socket's folder and the keyring are \
              as they were."
         );
@@ -261,7 +261,7 @@ impl Service {
             return;
         }
         for line in report.lines() {
-            println!("{line}");
+            outln!("{line}");
         }
     }
 

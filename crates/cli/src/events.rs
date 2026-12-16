@@ -60,13 +60,13 @@ fn search(target: &Target, query: Value) -> Result<(), Failure> {
     }
     let events = raw["events"].as_array().cloned().unwrap_or_default();
     if events.is_empty() {
-        println!("no events");
+        outln!("no events");
     }
     for event in &events {
-        println!("{}", line(event));
+        outln!("{}", line(event));
     }
     if raw["more"] == true {
-        println!("… more: narrow the search or raise --limit");
+        outln!("… more: narrow the search or raise --limit");
     }
     Ok(())
 }

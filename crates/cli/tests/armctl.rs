@@ -335,6 +335,60 @@ fn each_command_s_plain_form_is_a_line_each() {
     assert_eq!(ran.stdout.lines().count(), 1, "{}", ran.stdout);
 }
 
+/// armctl with `args`, its stdout `stdout`: its exit code and its stderr.
+fn armctl_to(args: &[&str], stdout: impl Into<std::process::Stdio>) -> (Option<i32>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_armctl"))
+        .args(args)
+        .stdout(stdout)
+        .output()
+        .unwrap();
+    (out.status.code(), String::from_utf8(out.stderr).unwrap())
+}
+
+/// QA 13101f2's NOTE: `armctl events search | head -1` panicked, exit 101. A reader that stops
+/// reading ends each command that prints quietly: exit 0, nothing on stderr.
+#[test]
+fn a_reader_that_stops_reading_ends_armctl_quietly() {
+    let s = setup();
+    let socket = s.socket.to_str().unwrap();
+    let commands: [&[&str]; 7] = [
+        &["status"],
+        &["bridges"],
+        &["bridges", "--json"],
+        &["events", "search", "p95"],
+        &["coverage", "splunk"],
+        &["scan", "splunk"],
+        &["doctor"],
+    ];
+    for args in commands {
+        let mut args = args.to_vec();
+        if args[0] != "doctor" {
+            args.extend(["--socket", socket]);
+        }
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let (code, stderr) = armctl_to(&args, writer);
+        assert_eq!(code, Some(0), "{args:?}: {stderr}");
+        assert_eq!(stderr, "", "{args:?}");
+    }
+}
+
+/// Another stdout error is named once, and armctl exits 74.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_stdout_that_fails_otherwise_is_named_once_exit_74() {
+    let full = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/full")
+        .unwrap();
+    let (code, stderr) = armctl_to(&["doctor"], full);
+    assert_eq!(code, Some(74));
+    assert_eq!(
+        stderr,
+        "armctl: stdout: No space left on device (os error 28)\n"
+    );
+}
+
 #[test]
 fn a_refusal_exits_1_with_its_code_and_no_daemon_exits_69() {
     let s = setup();

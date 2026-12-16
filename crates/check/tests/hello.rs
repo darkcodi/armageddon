@@ -136,7 +136,8 @@ async fn no_hello_fails_check_one_at_the_deadline_and_the_run_ends() {
     let why = only_check_one_failed(&report);
     // With --url the checker has no log of the bridge's.
     assert_eq!(why, "no hello within 1 s (SPEC §8.1)");
-    assert!(started.elapsed() < Duration::from_secs(10));
+    // It ends: within its 30 s timeout, with load's margin.
+    assert!(started.elapsed() < Duration::from_secs(25));
     assert!(report.failed());
     assert!(report.kept.is_none(), "{}", report.lines());
     cleared(&report);

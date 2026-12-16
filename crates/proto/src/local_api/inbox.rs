@@ -126,8 +126,10 @@ pub struct Watching {
 pub enum InboxChange {
     /// A row came, or changed: replace the one held.
     Row { row: Box<ProposalBrief> },
-    /// A row left the Inbox, in its final state: decided, deferred or hidden. The card shown
-    /// keeps it ("Sent at 11:24").
+    /// A row left the Inbox. Either it is in its final state (decided, deferred or hidden), and
+    /// the card shown keeps it ("Sent at 11:24"); or newer rows moved it past
+    /// [`MAX_INBOX_ROWS`] while it still needs you, and it leaves the
+    /// list with no card keeping it.
     Removed { row: Box<ProposalBrief> },
     /// The needs-you count, the counts, what is behind or what is watched changed.
     Summary { summary: Summary },

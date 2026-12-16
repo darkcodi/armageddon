@@ -42,10 +42,10 @@ fn coverage(target: &Target, query: Value) -> Result<(), Failure> {
     }
     let scopes = raw["scopes"].as_array().cloned().unwrap_or_default();
     if scopes.is_empty() {
-        println!("no scopes");
+        outln!("no scopes");
     }
     for scope in &scopes {
-        println!("{}", line(scope));
+        outln!("{}", line(scope));
     }
     Ok(())
 }

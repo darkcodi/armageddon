@@ -167,7 +167,7 @@ pub enum Suggestion {
     /// "Finish setting up Confluence": the bridge needs settings. Accepting opens them.
     #[serde(rename = "bridge.setup")]
     BridgeSetup { bridge: BridgeId },
-    /// "Stop showing naming-only findings?" Accepting records the rule; rules apply from M9.
+    /// "Hide findings like these?" Accepting records the rule; rules apply from M9.
     #[serde(rename = "rule.add")]
     RuleAdd {
         /// Agent text: the kind of finding it would hide.

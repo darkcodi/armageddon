@@ -152,8 +152,13 @@ pub(crate) async fn pusher(shared: Arc<Shared>) {
             }
             Answer::Refused { status, error } => {
                 unreadable = None;
+                let dropped = if batch.entries.len() == 1 {
+                    "it is dropped"
+                } else {
+                    "they are dropped"
+                };
                 shared.log.error(format!(
-                    "the daemon refused {} ({status}): {error}; they are dropped",
+                    "the daemon refused {} ({status}): {error}; {dropped}",
                     batch.described()
                 ));
                 let tainted = batch

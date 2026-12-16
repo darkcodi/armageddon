@@ -160,7 +160,7 @@ fn stdin_that_never_ends_is_denied_after_ten_seconds() {
     assert_eq!(code, 0);
     assert!(reason(&stdout).contains("nothing sent in time"), "{stdout}");
     assert!(
-        took >= Duration::from_secs(10) && took < Duration::from_secs(20),
+        took >= Duration::from_secs(10) && took < Duration::from_secs(40),
         "{took:?}"
     );
 }

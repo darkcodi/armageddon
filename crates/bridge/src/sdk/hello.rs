@@ -95,10 +95,7 @@ pub(crate) async fn announcer<B: Bridge>(shared: Arc<Shared>, bridge: Arc<B>) {
             Ok(hello) => hello,
             Err(problems) => {
                 for problem in &problems {
-                    shared.log.error(format!(
-                        "hello is invalid: {}: {}",
-                        problem.path, problem.message
-                    ));
+                    shared.log.error(refusal_line(problem));
                 }
                 shared.set_hello_refused(problems.first().map(|p| p.message.clone()));
                 shared.gate.send_replace(false);
@@ -177,5 +174,34 @@ pub(crate) async fn announcer<B: Bridge>(shared: Arc<Shared>, bridge: Arc<B>) {
                 Sent::Wait(after.unwrap_or_else(|| backoff.next()))
             }
         }
+    }
+}
+
+/// The log line for one problem of the bridge's own hello, which it refuses to send.
+fn refusal_line(problem: &armageddon_proto::Problem) -> String {
+    format!(
+        "{}{}: {}",
+        crate::HELLO_REFUSED,
+        problem.path,
+        problem.message
+    )
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::*;
+
+    /// `armctl bridge check` ends its wait for a hello on these words.
+    #[test]
+    fn the_refusal_of_its_own_hello_reads_as_the_checker_waits_for() {
+        let problem = armageddon_proto::Problem::new(
+            "scopes[0].label",
+            "holds U+202E, which hides or reorders what is shown",
+        );
+        assert_eq!(
+            refusal_line(&problem),
+            "hello is invalid: scopes[0].label: holds U+202E, which hides or reorders what is \
+             shown"
+        );
     }
 }

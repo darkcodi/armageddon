@@ -13,6 +13,11 @@ pub const PROTOCOL_HEADER: &str = "armageddon-protocol";
 
 pub use pacer::{Pacer, TokioPacer};
 
+/// How the SDK's log line begins when the bridge refuses its own hello, before the problem's
+/// path and words: `error hello is invalid: scopes[0].label: …`. The bridge then holds, saying
+/// nothing more, and `armctl bridge check` ends its wait for a hello on this line.
+pub const HELLO_REFUSED: &str = "hello is invalid: ";
+
 #[cfg(feature = "client")]
 pub mod client;
 

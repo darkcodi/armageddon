@@ -31,7 +31,7 @@ fn scan(target: &Target, query: Value) -> Result<(), Failure> {
     if target.json {
         print_json(&raw);
     } else {
-        println!("{}", started.request_id.as_str());
+        outln!("{}", started.request_id.as_str());
     }
     Ok(())
 }

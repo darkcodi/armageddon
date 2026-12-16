@@ -61,6 +61,35 @@ async fn on_another_clock_the_story_moves_with_it() {
     assert_eq!(begun.scenario.as_deref(), Some("slack"));
 }
 
+/// Given its now (`--now`), the story's history is at its own times however long the start
+/// takes: the clock has run 2 s past 11:24 by the time the world first opens, as on a loaded
+/// machine, and Dana is still 09:21:00 to the second.
+#[tokio::test]
+async fn a_story_given_its_now_keeps_its_times_through_a_slow_start() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual_at(now());
+    clock.advance(Duration::from_secs(2));
+    let _played = play(
+        Mock::new(Scenario::named("slack").unwrap()).story_at(now()),
+        &daemon,
+        dir.path(),
+        &clock,
+    )
+    .await;
+    until("the history", || history_ids(&daemon).len() == 120).await;
+    assert_eq!(
+        dana(&daemon).unwrap()["occurred_at"],
+        "2026-12-15T09:21:00Z"
+    );
+    let last = reports(&daemon)
+        .into_iter()
+        .rfind(|r| r["scan_id"] == "h0-24")
+        .unwrap();
+    assert_eq!(last["window"]["to"], "2026-12-15T11:23:00Z");
+    assert_eq!(story_in(dir.path()).unwrap().unwrap().started_at, now());
+}
+
 /// A restart later keeps the first start's shift and what the actions did, and sends no
 /// history again.
 #[tokio::test]

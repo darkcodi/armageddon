@@ -348,6 +348,24 @@ async fn ended(bridge: &mut Option<process::Started>) -> std::process::ExitStatu
     }
 }
 
+/// How often the bridge's log is looked at while the checker waits for its hello.
+const LOOK_EVERY: Duration = Duration::from_millis(100);
+
+/// When the bridge's log says it refuses its own hello (the SDK's words), that line; never,
+/// without a log.
+async fn refused_hello(log: Option<&Path>) -> String {
+    let Some(log) = log else {
+        return std::future::pending().await;
+    };
+    let mut watch = process::LogWatch::new(log);
+    loop {
+        if let Some(line) = watch.refused_hello() {
+            return line;
+        }
+        tokio::time::sleep(LOOK_EVERY).await;
+    }
+}
+
 /// Check 1's words when no hello came: the bridge ended first, or the wait ran out; then how
 /// the bridge's log ends, if the checker has it.
 fn no_hello(ended: Option<std::process::ExitStatus>, wait: Duration, log: Option<&Path>) -> String {
@@ -389,14 +407,20 @@ async fn all(
             .map(|(n, _)| check(*n, Verdict::NotRun(why.to_owned())))
             .collect()
     };
-    // The first of a hello, the bridge's end, or the wait's.
-    let ended = tokio::select! {
-        _ = state.wait_for(wait, |s| !s.hellos.is_empty()) => None,
-        status = ended(bridge) => Some(status),
+    // The first of a hello, the bridge's end, the bridge refusing its own hello, or the
+    // wait's end: the deadline only for a bridge that never speaks.
+    let log = bridge.as_ref().map(|b| b.log().to_owned());
+    let (ended, refused) = tokio::select! {
+        _ = state.wait_for(wait, |s| !s.hellos.is_empty()) => (None, None),
+        status = ended(bridge) => (Some(status), None),
+        line = refused_hello(log.as_deref()) => (None, Some(line)),
     };
     if state.seen().hellos.is_empty() {
-        let log = bridge.as_ref().map(process::Started::log);
-        done.push(check(1, Verdict::Fail(no_hello(ended, wait, log))));
+        let why = match refused {
+            Some(line) => format!("the bridge refused its own hello: {line}"),
+            None => no_hello(ended, wait, log.as_deref()),
+        };
+        done.push(check(1, Verdict::Fail(why)));
         done.extend(not_run("no hello", 1));
         return;
     }

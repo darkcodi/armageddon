@@ -2,6 +2,7 @@
 //! and the bridge dialogs): the list, a bridge's page, its coverage, and every word they say
 //! (DESIGN, Bridge states).
 
+pub mod add;
 pub mod timeline;
 pub mod token;
 pub mod words;

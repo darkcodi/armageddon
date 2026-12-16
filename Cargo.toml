@@ -7,8 +7,9 @@
 [workspace]
 resolver = "3"
 members = ["crates/*", "xtask"]
-# Spikes (M0) are throwaway Cargo workspaces of their own.
-exclude = ["spikes"]
+# Spikes (M0) are throwaway Cargo workspaces of their own. third_party holds
+# copies of upstream crates, kept as upstream wrote them (no fmt, no clippy).
+exclude = ["spikes", "third_party"]
 
 [workspace.package]
 version = "0.1.0"
@@ -125,6 +126,11 @@ unreachable = "deny"
 string_slice = "deny"
 exit = "deny"
 undocumented_unsafe_blocks = "deny"
+
+# Upstream crates we carry a fix in until upstream ships it; each has a
+# README.md saying what changed and when the copy goes.
+[patch.crates-io]
+gpui_platform_linux = { path = "third_party/gpui_platform_linux" }
 
 # Dependencies optimised, our code not: GPUI and SQLite are slow unoptimised.
 [profile.dev.package."*"]

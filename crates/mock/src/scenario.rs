@@ -16,12 +16,25 @@ use serde_json::{Map, Value, json};
 use crate::outcome::Outcome;
 
 /// The scenarios built in, by name: `--scenario slack`.
-pub const NAMES: [&str; 2] = ["slack", "confluence"];
+pub const NAMES: [&str; 5] = ["slack", "jira", "gitlab", "splunk", "confluence"];
 
-const BUILT_IN: [(&str, &str); 2] = [
+/// The built-in scenarios, compiled in so `--scenario slack` works from any folder.
+const BUILT_IN: [(&str, &str); 5] = [
     (
         "slack",
         include_str!("../../../fixtures/scenarios/slack.toml"),
+    ),
+    (
+        "jira",
+        include_str!("../../../fixtures/scenarios/jira.toml"),
+    ),
+    (
+        "gitlab",
+        include_str!("../../../fixtures/scenarios/gitlab.toml"),
+    ),
+    (
+        "splunk",
+        include_str!("../../../fixtures/scenarios/splunk.toml"),
     ),
     (
         "confluence",
@@ -44,6 +57,36 @@ pub enum ScenarioError {
     Invalid { path: String, message: String },
 }
 
+/// A value of the wrong shape, at its path: "bridge.colour: unknown field; it has name, …".
+/// The path ends in the field itself; `.` is the file as a whole.
+fn shape_error(path: &str, message: &str) -> ScenarioError {
+    if path == "." {
+        return ScenarioError::Toml(message.to_owned());
+    }
+    // serde's words for a field not in the struct, as every deserializer gives them.
+    let fields = message
+        .strip_prefix("unknown field `")
+        .and_then(|rest| rest.split_once("`, "))
+        .map(|(_, expected)| {
+            expected
+                .strip_prefix("expected one of ")
+                .or_else(|| expected.strip_prefix("expected "))
+                .unwrap_or(expected)
+                .replace('`', "")
+        });
+    match fields {
+        Some(names) => invalid(path, format!("unknown field; it has {names}")),
+        None => invalid(path, message),
+    }
+}
+
+/// FNV-1a, 64-bit: a hash that is the same in every build, for knowing a scenario's text again.
+fn fnv1a(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, b| {
+        (hash ^ u64::from(*b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 fn invalid(path: impl Into<String>, message: impl Into<String>) -> ScenarioError {
     ScenarioError::Invalid {
         path: path.into(),
@@ -62,14 +105,14 @@ impl Scenario {
             .iter()
             .find(|(n, _)| *n == name)
             .ok_or_else(|| ScenarioError::Unknown(name.to_owned()))?;
-        Self::parse(text)
+        Self::parse_as(text, (*name).to_owned())
     }
 
     /// A scenario in a file of its own.
     pub fn read(path: &Path) -> Result<Self, ScenarioError> {
         let text =
             std::fs::read_to_string(path).map_err(|e| ScenarioError::Io(path.to_owned(), e))?;
-        Self::parse(&text)
+        Self::parse_as(&text, format!("file:{:016x}", fnv1a(text.as_bytes())))
     }
 
     /// `NAME` of a built-in scenario, or else the path of one.
@@ -83,9 +126,31 @@ impl Scenario {
         }
     }
 
+    /// A scenario given as text. It is known by its text's hash, so a state folder keeps the
+    /// story it began with.
     pub fn parse(text: &str) -> Result<Self, ScenarioError> {
-        let raw: Raw = toml::from_str(text).map_err(|e| ScenarioError::Toml(e.to_string()))?;
-        Ok(Self(Arc::new(Story::resolve(raw)?)))
+        Self::parse_as(text, format!("text:{:016x}", fnv1a(text.as_bytes())))
+    }
+
+    fn parse_as(text: &str, id: String) -> Result<Self, ScenarioError> {
+        // TOML's own mistakes keep the parser's words, lines and all; the scenario's shape is
+        // checked after, so a mistake in it is told at its path.
+        let table: toml::Table = text
+            .parse()
+            .map_err(|e: toml::de::Error| ScenarioError::Toml(e.to_string()))?;
+        let raw: Raw =
+            serde_path_to_error::deserialize(toml::Value::Table(table)).map_err(|e| {
+                let path = e.path().to_string();
+                let message = e.into_inner().message().to_owned();
+                shape_error(&path, &message)
+            })?;
+        Ok(Self(Arc::new(Story::resolve(raw, id)?)))
+    }
+
+    /// What the scenario is known by in a state folder: a built-in one's name, or its text's
+    /// hash.
+    pub fn id(&self) -> &str {
+        &self.0.id
     }
 
     /// The story's now: what its times are written against.
@@ -160,6 +225,12 @@ struct RawSettings {
     #[serde(default)]
     needs: Vec<String>,
     needs_message: Option<String>,
+    /// What the bridge says of a value outside its property's `minimum` or `maximum`.
+    #[serde(default)]
+    out_of_range: BTreeMap<String, String>,
+    /// The values whose change takes a restart (SPEC §9.3).
+    #[serde(default)]
+    restart_required: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -271,6 +342,8 @@ struct RawObject {
 /// valid SPEC §10 event in each of its scopes.
 #[derive(Debug)]
 pub(crate) struct Story {
+    /// What it is known by: see [`Scenario::id`].
+    pub(crate) id: String,
     pub(crate) now: Timestamp,
     /// How far back the first start's history begins.
     pub(crate) history: SignedDuration,
@@ -284,6 +357,8 @@ pub(crate) struct Story {
     pub(crate) schema: Value,
     pub(crate) needs: Vec<String>,
     pub(crate) needs_message: String,
+    pub(crate) out_of_range: BTreeMap<String, String>,
+    pub(crate) restart_required: Vec<String>,
     pub(crate) health: Option<HealthDef>,
     pub(crate) scopes: Vec<ScopeDef>,
     pub(crate) events: Vec<Item>,
@@ -377,7 +452,7 @@ pub(crate) struct ObjectDef {
 }
 
 impl Story {
-    fn resolve(raw: Raw) -> Result<Self, ScenarioError> {
+    fn resolve(raw: Raw, id: String) -> Result<Self, ScenarioError> {
         let now = Timestamp::parse(&raw.now).map_err(|e| invalid("now", e.to_string()))?;
         let history = match &raw.history {
             Some(text) => duration(text).map_err(|e| invalid("history", e))?,
@@ -526,6 +601,16 @@ impl Story {
             for (j, scope) in raw_event.scopes.iter().enumerate() {
                 known_scope(format!("{path}.in[{j}]"), scope)?;
             }
+            // What hello declares is all the bridge may emit (SPEC §8.1).
+            if !bridge.event_kinds.contains(&raw_event.kind) {
+                return Err(invalid(
+                    format!("{path}.kind"),
+                    format!(
+                        "{} isn't in bridge.event_kinds, the kinds the bridge may emit",
+                        raw_event.kind
+                    ),
+                ));
+            }
             let mut body = Map::new();
             body.insert("id".into(), json!(raw_event.id));
             body.insert("kind".into(), json!(raw_event.kind));
@@ -612,8 +697,17 @@ impl Story {
             ))
             .map_err(|e| invalid(path.clone(), format!("isn't a valid object: {e}")))?;
             if let Some(diff) = &raw_object.diff {
-                serde_json::from_value::<ChangeDiffResult>(diff.clone())
+                let diff = serde_json::from_value::<ChangeDiffResult>(diff.clone())
                     .map_err(|e| invalid(format!("{path}.diff"), e.to_string()))?;
+                // change_head_sha reads the fields; change.diff answers the diff.
+                if let Some(head) = raw_object.fields.get("head_sha")
+                    && head.as_str() != Some(diff.head_sha.as_str())
+                {
+                    return Err(invalid(
+                        format!("{path}.diff.head_sha"),
+                        format!("{} isn't fields.head_sha, {head}", diff.head_sha),
+                    ));
+                }
             }
             objects.insert(
                 raw_object.r#ref.clone(),
@@ -628,7 +722,32 @@ impl Story {
         if !raw.settings.schema.is_object() {
             return Err(invalid("settings.schema", "a JSON Schema object"));
         }
+        let properties = raw
+            .settings
+            .schema
+            .get("properties")
+            .and_then(Value::as_object);
+        let property = |path: String, name: &str| -> Result<(), ScenarioError> {
+            if properties.is_some_and(|p| p.contains_key(name)) {
+                Ok(())
+            } else {
+                Err(invalid(
+                    path,
+                    format!("settings.schema has no property {name}"),
+                ))
+            }
+        };
+        for (j, name) in raw.settings.needs.iter().enumerate() {
+            property(format!("settings.needs[{j}]"), name)?;
+        }
+        for (j, name) in raw.settings.restart_required.iter().enumerate() {
+            property(format!("settings.restart_required[{j}]"), name)?;
+        }
+        for name in raw.settings.out_of_range.keys() {
+            property(format!("settings.out_of_range.{name}"), name)?;
+        }
         Ok(Self {
+            id,
             now,
             history,
             name: bridge.name.clone(),
@@ -648,6 +767,8 @@ impl Story {
                 .settings
                 .needs_message
                 .unwrap_or_else(|| "Needs its settings".to_owned()),
+            out_of_range: raw.settings.out_of_range,
+            restart_required: raw.settings.restart_required,
             health,
             scopes,
             events,
@@ -787,8 +908,24 @@ fn error_detail(text: &str) -> Result<ErrorDetail, String> {
 
 /// A §16 code this crate knows, by its name.
 pub(crate) fn error_code(name: &str) -> Result<ErrorCode, String> {
+    let known = || {
+        ErrorCode::KNOWN
+            .iter()
+            .map(ErrorCode::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if name.is_empty() {
+        return Err(format!(
+            "the SPEC §16 code is missing: it is one of {}",
+            known()
+        ));
+    }
     match serde_json::from_value(Value::String(name.to_owned())) {
-        Ok(ErrorCode::Other(_)) | Err(_) => Err(format!("{name} isn't a SPEC §16 code")),
+        Ok(ErrorCode::Other(_)) | Err(_) => Err(format!(
+            "{name} isn't a SPEC §16 code: it is one of {}",
+            known()
+        )),
         Ok(code) => Ok(code),
     }
 }
@@ -938,6 +1075,50 @@ text = "hello"
         Scenario::parse(&edit(text))
     }
 
+    /// What the bridge says of itself holds: an event's kind is one it may emit, a diff is of
+    /// the head the change has, and settings name properties the schema has.
+    #[test]
+    fn a_scenario_that_contradicts_itself_is_refused_at_its_path() {
+        let refused = |from: &str, to: &str| -> String {
+            small(|t| t.replacen(from, to, 1)).unwrap_err().to_string()
+        };
+        assert_eq!(
+            refused(
+                "kind = \"message.channel\"\nin",
+                "kind = \"message.dm\"\nin"
+            ),
+            "event[0].kind: message.dm isn't in bridge.event_kinds, the kinds the bridge may emit"
+        );
+        let schema =
+            "schema = { type = \"object\", properties = { base_url = { type = \"string\" } } }";
+        small(|t| t.replacen("schema = { type = \"object\" }", schema, 1)).unwrap();
+        for (key, value) in [
+            ("needs", "[\"projects\"]"),
+            ("restart_required", "[\"projects\"]"),
+            ("out_of_range", "{ projects = \"too many\" }"),
+        ] {
+            let said = refused(
+                "schema = { type = \"object\" }",
+                &format!("{schema}\n{key} = {value}"),
+            );
+            assert!(said.starts_with(&format!("settings.{key}")), "{said}");
+            assert!(
+                said.ends_with("settings.schema has no property projects"),
+                "{said}"
+            );
+        }
+        let object = |head: &str| {
+            format!(
+                "[[object]]\nref = \"gitlab:mr:pay/api!1\"\nfields = {{ head_sha = \"{A}\" }}\n\
+                 diff = {{ head_sha = \"{head}\", base_sha = \"{A}\", files = [] }}\n[[event]]",
+                A = "a".repeat(40)
+            )
+        };
+        small(|t| t.replacen("[[event]]", &object(&"a".repeat(40)), 1)).unwrap();
+        let said = refused("[[event]]", &object(&"b".repeat(40)));
+        assert!(said.starts_with("object[0].diff.head_sha: "), "{said}");
+    }
+
     #[test]
     fn a_scenario_that_refers_to_what_isnt_there_is_refused_at_its_path() {
         small(str::to_owned).unwrap();
@@ -966,6 +1147,44 @@ text = "hello"
         );
         assert!(refused("every = \"1m\"", "every = \"soon\"").starts_with("scope[0].every: "));
         assert!(refused("text = \"hello\"", "txt = \"hello\"").contains("unknown field"));
+    }
+
+    /// A field the scenario doesn't have is refused at its path, with the fields there are; a
+    /// mistake in the TOML itself keeps the parser's words on their lines.
+    #[test]
+    fn a_mistake_in_the_shape_is_told_at_its_path() {
+        let refused = |from: &str, to: &str| -> String {
+            small(|t| t.replacen(from, to, 1)).unwrap_err().to_string()
+        };
+        assert_eq!(
+            refused("[bridge]\n", "[bridge]\ncolour = \"blue\"\n"),
+            "bridge.colour: unknown field; it has name, version, system, account, event_kinds, \
+             requests"
+        );
+        let event = refused("text = \"hello\"", "txt = \"hello\"");
+        assert!(
+            event.starts_with("event[0].txt: unknown field; it has id, kind, in, "),
+            "{event}"
+        );
+        assert!(
+            refused("every = \"1m\"", "every = 60").starts_with("scope[0].every: "),
+            "a wrong type at its path too"
+        );
+        let top = refused("now = ", "colour = \"blue\"\nnow = ");
+        assert!(
+            top.starts_with("colour: unknown field; it has now, history, "),
+            "{top}"
+        );
+        assert_eq!(
+            small(|t| t.replacen("now = \"2026-12-15T11:24:00Z\"\n", "", 1))
+                .unwrap_err()
+                .to_string(),
+            "missing field `now`",
+            "a mistake of the whole file, with no path"
+        );
+        let syntax = refused("now = ", "now = = ");
+        assert!(syntax.contains("TOML parse error at line"), "{syntax}");
+        assert!(syntax.contains('\n'), "on its lines: {syntax}");
     }
 
     /// The mock declares only preconditions it checks, and for a standard kind only those

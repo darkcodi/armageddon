@@ -7,10 +7,11 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use armageddon_bridge::sdk::{Running, Sdk};
+use armageddon_bridge::sdk::{Bridge, Running, Scanned, Sdk};
 use armageddon_bridge::testing::{FakeClock, FakeDaemon, Lines, Seen, TOKEN, env};
 use armageddon_mock::{Mock, Scenario};
-use armageddon_proto::Timestamp;
+use armageddon_proto::hello::Scope;
+use armageddon_proto::{Timestamp, Window};
 use serde_json::{Value, json};
 
 pub const WITHIN: Duration = Duration::from_secs(30);
@@ -190,4 +191,117 @@ pub fn window(report: &Value) -> String {
             .to_owned()
     };
     format!("{}..{}", at("from"), at("to"))
+}
+
+/// Asks the mock, as the daemon would, and waits for the outcome: it and the events pushed for
+/// the request.
+pub async fn ask(
+    played: &Played,
+    daemon: &FakeDaemon,
+    kind: &str,
+    params: Value,
+) -> (Value, Vec<Value>) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let id = format!(
+        "req_01JFAX3K6Q0W8M9V2B7N4C{:04}",
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    );
+    let body = json!({
+        "request_id": id,
+        "kind": kind,
+        "params": params,
+        "deadline": "2099-01-01T00:00:00Z"
+    });
+    let (status, answer) = call(
+        http()
+            .post(played.url("/v1/requests"))
+            .body(serde_json::to_vec(&body).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 202, "{answer}");
+    let mut found = None;
+    until("the request's outcome", || {
+        found = daemon
+            .outcomes()
+            .into_iter()
+            .find(|o| o["request_id"] == id.as_str());
+        found.is_some()
+    })
+    .await;
+    let events = events(daemon)
+        .into_iter()
+        .filter(|e| e["request_id"] == id.as_str())
+        .collect();
+    (found.unwrap(), events)
+}
+
+pub fn ids(events: &[Value]) -> Vec<&str> {
+    events.iter().map(|e| e["id"].as_str().unwrap()).collect()
+}
+
+/// The events a scan of `id` from `from` to `to` finds, complete or partial.
+pub async fn scan(mock: &Mock, played: &Played, id: &str, from: &str, to: &str) -> Vec<Value> {
+    let scope = Scope {
+        id: id.parse().unwrap(),
+        label: id.into(),
+        kind: "channel".into(),
+        interval_seconds: Some(60),
+    };
+    let window = Window::new(
+        Timestamp::parse(from).unwrap(),
+        Timestamp::parse(to).unwrap(),
+    )
+    .unwrap();
+    let events = match mock.scan(&scope, window, played.running.ctx()).await {
+        Scanned::Complete(events) | Scanned::Partial(events, _) => events,
+        Scanned::Failed(e) => panic!("failed: {e:?}"),
+    };
+    events
+        .into_iter()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .collect()
+}
+
+/// The mock started on a manual clock at the story's now.
+pub async fn at_now(mock: Mock, daemon: &FakeDaemon, dir: &std::path::Path) -> (Played, FakeClock) {
+    let clock = FakeClock::manual_at(now());
+    (play(mock, daemon, dir, &clock).await, clock)
+}
+
+/// One span of a scope's coverage: `(from, to, status)`, as the coverage golden writes it.
+pub type Span = (String, String, String);
+
+/// A scope's history as the daemon would draw it: its reports' windows, adjacent ones of one
+/// status joined, and the gaps between them.
+pub fn timeline(reports: &[Value], scope: &str) -> (Vec<Span>, Vec<(String, String)>) {
+    let mut windows: Vec<Span> = reports
+        .iter()
+        .filter(|r| r["scope"] == scope && r["scan_id"].as_str().unwrap().starts_with('h'))
+        .map(|r| {
+            let at = |f: &str| r["window"][f].as_str().unwrap().to_owned();
+            (
+                at("from"),
+                at("to"),
+                r["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    windows.sort();
+    windows.dedup();
+    let mut spans: Vec<Span> = Vec::new();
+    let mut gaps = Vec::new();
+    for (from, to, status) in windows {
+        match spans.last_mut() {
+            Some(last) if last.1 == from && last.2 == status => last.1 = to,
+            Some(last) => {
+                if last.1 < from {
+                    gaps.push((last.1.clone(), from.clone()));
+                }
+                spans.push((from, to, status));
+            }
+            None => spans.push((from, to, status)),
+        }
+    }
+    (spans, gaps)
 }

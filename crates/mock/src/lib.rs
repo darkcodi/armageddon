@@ -45,4 +45,4 @@ pub use clock::StoryClock;
 pub use mock::Mock;
 pub use outcome::{Outcome, executions, queue};
 pub use scenario::{NAMES, Scenario, ScenarioError};
-pub use world::story_in;
+pub use world::{Begun, story_in};

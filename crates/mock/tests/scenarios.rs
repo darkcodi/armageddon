@@ -34,6 +34,21 @@ async fn slack_agrees_with_its_golden() {
 }
 
 #[tokio::test]
+async fn jira_agrees_with_its_golden() {
+    agrees_with_its_golden("jira").await;
+}
+
+#[tokio::test]
+async fn gitlab_agrees_with_its_golden() {
+    agrees_with_its_golden("gitlab").await;
+}
+
+#[tokio::test]
+async fn splunk_agrees_with_its_golden() {
+    agrees_with_its_golden("splunk").await;
+}
+
+#[tokio::test]
 async fn confluence_agrees_with_its_golden() {
     agrees_with_its_golden("confluence").await;
 }

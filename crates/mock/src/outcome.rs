@@ -82,6 +82,18 @@ impl FromStr for Outcome {
     }
 }
 
+impl Outcome {
+    /// How a call ends, in words: "fails with upstream_error".
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Succeeded => "succeeds".to_owned(),
+            Self::Failed { code, .. } => format!("fails with {}", code.as_str()),
+            Self::Unknown { .. } => "ends unknown".to_owned(),
+            Self::Hold { seconds, then } => format!("waits {seconds} s, then {}", then.describe()),
+        }
+    }
+}
+
 impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -118,7 +130,7 @@ pub fn queue(state_dir: &Path, kind: &str, outcome: &Outcome) -> io::Result<()> 
         ));
     }
     let dir = next_dir(state_dir, kind);
-    std::fs::create_dir_all(&dir)?;
+    files::create_dir(&dir)?;
     let text = serde_json::to_vec(&outcome.to_string()).map_err(io::Error::other)?;
     // A name of this writer's own: its process, its count in the process, and the time, for
     // what a crashed writer left behind under the same process id.
@@ -226,6 +238,37 @@ pub(crate) fn count_execution(state_dir: &Path, key: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A code that isn't one lists those there are; an empty one is named so.
+    #[test]
+    fn a_code_that_isnt_one_lists_the_codes() {
+        let said = "failed:x".parse::<Outcome>().unwrap_err();
+        assert!(
+            said.starts_with("x isn't a SPEC §16 code: it is one of invalid_json, unauthorized, "),
+            "{said}"
+        );
+        assert!(said.ends_with(", upstream_error, internal"), "{said}");
+        let said = "failed:".parse::<Outcome>().unwrap_err();
+        assert!(
+            said.starts_with("the SPEC §16 code is missing: it is one of invalid_json, "),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn outcomes_say_how_the_call_ends() {
+        for (text, words) in [
+            ("succeeded", "succeeds"),
+            ("failed:upstream_error:boom", "fails with upstream_error"),
+            ("unknown", "ends unknown"),
+            (
+                "hold:30:failed:expired",
+                "waits 30 s, then fails with expired",
+            ),
+        ] {
+            assert_eq!(text.parse::<Outcome>().unwrap().describe(), words);
+        }
+    }
 
     #[test]
     fn outcomes_read_as_written_and_write_as_read() {

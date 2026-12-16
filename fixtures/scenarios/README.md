@@ -5,8 +5,14 @@ file is one bridge's story at the goldens' moment, 11:24 on 2026-12-15, and agre
 bridge in `fixtures/local_api/`: the same name, version, account, scopes, kinds and labels, and
 the same events where the goldens show them. A test checks it.
 
-The built-in ones are compiled into the mock: `slack`, `confluence`. A file of your own runs
-with `--scenario path/to/it.toml`.
+The built-in ones are compiled into the mock: `slack`, `jira`, `gitlab`, `splunk` and
+`confluence`. A file of your own runs with `--scenario path/to/it.toml`. It reads
+`ARMAGEDDON_URL`, `ARMAGEDDON_BRIDGE_ID`, `ARMAGEDDON_TOKEN`, `ARMAGEDDON_PROTOCOL` and
+`ARMAGEDDON_STATE_DIR` as any bridge does; `--port PORT` serves on that port, as a URL-mode
+bridge.
+
+A state folder keeps the story it began with: another scenario there is refused, as a file
+whose text has changed is. Use a fresh folder for each.
 
 ## Time
 
@@ -33,6 +39,8 @@ requests = [{ kind = "thread", label = "Read a thread" }]
 schema = { type = "object", properties = { … } }   # values are checked against it
 needs = ["base_url", "api_token"]                    # needs_settings until each has a value
 needs_message = "Needs a base URL and a token"
+restart_required = ["base_url"]                      # a change to these restarts the bridge
+out_of_range = { budget = "At most 300 per minute" } # the words for a minimum or maximum missed
 
 [health]                       # degraded with this message, until this time
 message = "Rate-limited"
@@ -91,7 +99,8 @@ diff = { head_sha = "…", base_sha = "…", files = [] }
 ```
 
 Unknown fields are refused, and so is a reference to a person, location, scope or kind that
-isn't there, each at its path. An action declares only preconditions the mock checks
+isn't there, an event of a kind `event_kinds` doesn't list, a diff of a head the object's
+`head_sha` isn't, and a setting the schema has no property for, each at its path. An action declares only preconditions the mock checks
 (`exists`, `not_replied_since`, `ticket_status`, `change_head_sha`), and for a standard kind
 only those SPEC §15.2 lists for it.
 
@@ -114,6 +123,8 @@ mock can't read is `precondition_failed`, never passed. Then it ends as, in orde
 SPEC is `succeeded`, `failed:<code>[:<words>]`, `unknown[:<words>]` or
 `hold:<seconds>[:<then>]`. A succeeded or unknown action changes the world: a reply is a
 message by the account in the thread, a comment one on the ticket or change, an approval one
-more approval. `test.echo` is the SDK's own and can't be steered.
+more approval. A change that would be an event of a kind `event_kinds` doesn't list (an
+approval, for GitLab's) changes the world without one. `test.echo` is the SDK's own and can't
+be steered. `mock-next` needs a folder a mock has run in, and says what it queued.
 
 The state folder's `mock/executions.json` counts how many times each key was executed.

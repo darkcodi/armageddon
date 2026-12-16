@@ -56,10 +56,9 @@ async fn on_another_clock_the_story_moves_with_it() {
         .rfind(|r| r["scan_id"] == "h0-24")
         .unwrap();
     assert_eq!(last["window"]["to"], "2027-01-10T14:59:00Z");
-    assert_eq!(
-        story_in(dir.path()).unwrap(),
-        Some(at("2027-01-10T15:00:00Z"))
-    );
+    let begun = story_in(dir.path()).unwrap().unwrap();
+    assert_eq!(begun.started_at, at("2027-01-10T15:00:00Z"));
+    assert_eq!(begun.scenario.as_deref(), Some("slack"));
 }
 
 /// A restart later keeps the first start's shift and what the actions did, and sends no
@@ -115,7 +114,7 @@ async fn a_restart_carries_on_the_story() {
         .unwrap();
     assert_eq!(reply["occurred_at"], "2026-12-15T11:24:00Z");
     drop(played);
-    assert_eq!(story_in(dir.path()).unwrap(), Some(now()));
+    assert_eq!(story_in(dir.path()).unwrap().unwrap().started_at, now());
 }
 
 /// The history is marked played only once it is all in the outbox: one that didn't fit plays
@@ -174,4 +173,127 @@ async fn a_history_that_didnt_fit_plays_again_with_the_same_ids() {
         dana_at.iter().all(|t| t == "2026-12-15T10:00:00Z"),
         "{dana_at:?}"
     );
+}
+
+/// A state folder keeps the story it began with: another scenario there is refused, and says
+/// whose story it is, rather than push one story's events as another's.
+#[tokio::test]
+async fn another_scenario_on_a_folder_with_a_story_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = FakeDaemon::accepting().await;
+    let (played, _clock) = story("slack", &first, dir.path()).await;
+    until("slack's history", || history_ids(&first).len() == 96).await;
+    played.running.stop(Duration::from_millis(500)).await;
+
+    let second = FakeDaemon::accepting().await;
+    let (_played, _clock) = story("jira", &second, dir.path()).await;
+    until("hello", || !hellos(&second).is_empty()).await;
+    let hello = &hellos(&second)[0].body;
+    assert_eq!(hello["state"], "error", "{hello}");
+    let said = hello["message"].as_str().unwrap();
+    assert!(
+        said.contains("this state folder has the story of slack"),
+        "{said}"
+    );
+    assert!(history_ids(&second).is_empty());
+}
+
+/// The mock's folders are for the person's account alone, as the SDK's are.
+#[tokio::test]
+async fn the_mocks_folders_are_its_accounts_alone() {
+    use std::os::unix::fs::PermissionsExt;
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (_played, _clock) = story("slack", &daemon, dir.path()).await;
+    until("the history", || history_ids(&daemon).len() == 96).await;
+    armageddon_mock::queue(
+        dir.path(),
+        "message.reply",
+        &armageddon_mock::Outcome::Succeeded,
+    )
+    .unwrap();
+    let mode = |path: &str| {
+        std::fs::metadata(dir.path().join(path))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777
+    };
+    for folder in ["mock", "mock/next", "mock/next/message.reply"] {
+        assert_eq!(mode(folder), 0o700, "{folder}");
+    }
+    assert_eq!(mode("mock/world.json"), 0o600);
+}
+
+/// Started on another day, every time of the story moves by as much: Splunk's spans and gaps
+/// are the coverage golden's, moved, and GitLab's `until` is 11:40 moved.
+#[tokio::test]
+async fn on_another_day_the_timelines_and_untils_move_together() {
+    let start = at("2027-03-02T09:00:00Z");
+    let shift = start.as_jiff().duration_since(now().as_jiff());
+    let moved = |t: &str| {
+        armageddon_proto::Timestamp::from(at(t).as_jiff().checked_add(shift).unwrap()).to_string()
+    };
+
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual_at(start);
+    let mock = Mock::new(Scenario::named("splunk").unwrap());
+    let _played = play(mock, &daemon, dir.path(), &clock).await;
+    let golden = golden("methods/coverage.json")["response"]["result"]["scopes"].clone();
+    until("the history", || {
+        golden.as_array().unwrap().iter().all(|s| {
+            let id = s["scope"].as_str().unwrap();
+            timeline(&reports(&daemon), id)
+                .0
+                .last()
+                .map(|l| l.1.clone())
+                == Some(moved("2026-12-15T11:23:00Z"))
+        })
+    })
+    .await;
+    for scope in golden.as_array().unwrap() {
+        let id = scope["scope"].as_str().unwrap();
+        let (spans, gaps) = timeline(&reports(&daemon), id);
+        let want: Vec<Span> = scope["timeline"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| {
+                let at = |f: &str| moved(t[f].as_str().unwrap());
+                (
+                    at("from"),
+                    at("to"),
+                    t["status"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(spans, want, "{id}");
+        let want_gaps: Vec<(String, String)> = scope["gaps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|g| g["from"] != "2026-12-15T11:23:00Z")
+            .map(|g| {
+                (
+                    moved(g["from"].as_str().unwrap()),
+                    moved(g["to"].as_str().unwrap()),
+                )
+            })
+            .collect();
+        assert_eq!(gaps, want_gaps, "{id}");
+    }
+
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual_at(start);
+    let mock = Mock::new(Scenario::named("gitlab").unwrap());
+    let _played = play(mock, &daemon, dir.path(), &clock).await;
+    let status = daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/status"))
+        .await
+        .into_iter()
+        .find(|s| s.path == "/v1/status")
+        .unwrap();
+    assert_eq!(status.body["until"], moved("2026-12-15T11:40:00Z"));
 }

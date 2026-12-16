@@ -7,7 +7,7 @@ use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use armageddon_bridge::testing::{FakeDaemon, TOKEN};
+use armageddon_bridge::testing::{FakeDaemon, Reply, TOKEN};
 use serde_json::{Value, json};
 
 const DANA: &str = "slack:msg:C0123:1734259200.000100";
@@ -103,23 +103,34 @@ fn at(value: &Value) -> jiff::Timestamp {
     value.as_str().unwrap().parse().unwrap()
 }
 
+fn mock_next(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_armctl"))
+        .args(["bridge", "mock-next", "--state-dir"])
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap()
+}
+
 /// On the system clock the story is moved to now; a queued outcome is taken; `SIGTERM` ends
 /// it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_mock_runs_as_a_bridge_until_sigterm() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let queued = Command::new(env!("CARGO_BIN_EXE_armctl"))
-        .args(["bridge", "mock-next", "--state-dir"])
-        .arg(dir.path())
-        .args(["message.reply", "failed:upstream_error:Slack answered 500"])
-        .output()
-        .unwrap();
-    assert!(queued.status.success(), "{queued:?}");
-
     let started = jiff::Timestamp::now();
     let mock = Running::start(&daemon, dir.path(), &["--scenario", "slack"]);
     until("the history", || history(&daemon).len() == 96).await;
+    let queued = mock_next(
+        dir.path(),
+        &["message.reply", "failed:upstream_error:Slack answered 500"],
+    );
+    assert!(queued.status.success(), "{queued:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&queued.stdout),
+        "message.reply's next call fails with upstream_error\n",
+        "what was queued, so a typo shows"
+    );
     let hello = daemon.of("/v1/hello").remove(0).body;
     assert_eq!(hello["bridge"]["name"], "slack-bridge");
     // Dana's 10:00 is 1 h 24 min before the story's now, which is the start.
@@ -200,36 +211,146 @@ async fn with_now_the_story_plays_at_its_times_on_a_fresh_folder_only() {
     );
 }
 
-/// An unknown scenario is refused with the built-in names.
+/// An unknown scenario is refused with the built-in names, once; a mistake in a file is about
+/// that file, with no names, and the parser's lines stay lines.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_scenario_is_refused_with_the_names_there_are() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
     let refused = Running::start(&daemon, dir.path(), &["--scenario", "nope"]).ended();
     assert_eq!(refused.status.code(), Some(78));
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        "error there is no scenario nope: the built-in ones are slack, jira, gitlab, splunk, \
+         confluence\n"
+    );
+
+    let slack = include_str!("../../../fixtures/scenarios/slack.toml");
+    let file = dir.path().join("colour.toml");
+    std::fs::write(
+        &file,
+        slack.replacen("[bridge]\n", "[bridge]\ncolour = \"blue\"\n", 1),
+    )
+    .unwrap();
+    let refused =
+        Running::start(&daemon, dir.path(), &["--scenario", file.to_str().unwrap()]).ended();
+    assert_eq!(refused.status.code(), Some(78));
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        "error bridge.colour: unknown field; it has name, version, system, account, \
+         event_kinds, requests\n"
+    );
+
+    std::fs::write(&file, slack.replacen("now = ", "now = = ", 1)).unwrap();
+    let refused =
+        Running::start(&daemon, dir.path(), &["--scenario", file.to_str().unwrap()]).ended();
+    assert_eq!(refused.status.code(), Some(78));
     let said = String::from_utf8_lossy(&refused.stderr);
-    assert!(said.contains("slack, confluence"), "{said}");
+    let lines: Vec<&str> = said.lines().collect();
+    assert!(lines.len() > 2, "{said}");
+    assert!(
+        lines.iter().all(|l| l.starts_with("error ")),
+        "each a line of the log: {said}"
+    );
+    assert!(!said.contains("built-in"), "{said}");
     assert!(daemon.seen().is_empty());
 }
 
-/// An outcome for an action the scenario doesn't declare would never be used: refused, with
-/// the kinds it has.
+/// A state folder keeps its story: another scenario there is refused, with where the story is.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_outcome_for_an_undeclared_kind_is_refused() {
+async fn another_scenario_on_a_folder_with_a_story_is_refused() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let args = [
-        "--scenario",
-        "slack",
-        "--outcome",
-        "message.rpely=failed:upstream_error",
-    ];
-    let refused = Running::start(&daemon, dir.path(), &args).ended();
+    let mock = Running::start(&daemon, dir.path(), &["--scenario", "slack"]);
+    until("the history", || history(&daemon).len() == 96).await;
+    assert!(mock.stop().status.success());
+
+    let other = FakeDaemon::accepting().await;
+    let refused = Running::start(&other, dir.path(), &["--scenario", "confluence"]).ended();
     assert_eq!(refused.status.code(), Some(78), "{refused:?}");
-    let said = String::from_utf8_lossy(&refused.stderr);
-    assert!(
-        said.contains("--outcome message.rpely: the scenario declares no such action; it has message.reply, message.react"),
-        "{said}"
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        format!(
+            "error --scenario confluence: this state folder has the story of slack at {}: play \
+             that scenario, or use a fresh folder\n",
+            dir.path().join("mock").display()
+        )
     );
-    assert!(daemon.seen().is_empty());
+    assert!(other.seen().is_empty());
+}
+
+/// mock-next where no mock has run is refused, and makes nothing.
+#[test]
+fn mock_next_where_no_mock_has_run_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let nope = dir.path().join("nope-dir");
+    let refused = mock_next(&nope, &["message.reply", "succeeded"]);
+    assert_eq!(refused.status.code(), Some(78), "{refused:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&refused.stderr),
+        format!(
+            "armctl: no mock has run in {}: start it first, or check --state-dir\n",
+            nope.display()
+        )
+    );
+    assert!(!nope.exists());
+    let refused = mock_next(dir.path(), &["message.reply", "succeeded"]);
+    assert_eq!(refused.status.code(), Some(78));
+    assert!(!dir.path().join("mock").exists());
+}
+
+/// test.echo is the SDK's: an outcome for it is refused in those words, whatever its SPEC.
+#[test]
+fn an_outcome_for_test_echo_is_refused_as_the_sdks() {
+    for spec in ["succeeded", "failed:x"] {
+        let refused = Command::new(env!("CARGO_BIN_EXE_armctl"))
+            .args(["bridge", "mock", "--scenario", "slack", "--outcome"])
+            .arg(format!("test.echo={spec}"))
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        let said = String::from_utf8_lossy(&refused.stderr);
+        assert!(
+            said.contains("test.echo always succeeds: the SDK performs it, not the mock"),
+            "{said}"
+        );
+    }
+}
+
+/// `--port` serves on that port, as a URL-mode bridge does.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_port_it_serves_there() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mock = Running::start(
+        &daemon,
+        dir.path(),
+        &["--scenario", "slack", "--port", &port.to_string()],
+    );
+    until("hello", || !daemon.of("/v1/hello").is_empty()).await;
+    let hello = daemon.of("/v1/hello").remove(0).body;
+    assert_eq!(hello["base_url"], format!("http://127.0.0.1:{port}"));
+    assert!(mock.stop().status.success());
+}
+
+/// With nothing on its way (the daemon isn't taking its history), a `SIGTERM` ends the mock at
+/// once; what it holds waits for the next start.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mock_with_nothing_on_its_way_ends_at_once_on_sigterm() {
+    let daemon = FakeDaemon::start(|_, _| Reply::Error(503, "unavailable", None)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Running::start(&daemon, dir.path(), &["--scenario", "slack"]);
+    until("hello", || daemon.of("/v1/hello").len() >= 2).await;
+    let stopping = Instant::now();
+    assert!(mock.stop().status.success());
+    assert!(
+        stopping.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        stopping.elapsed()
+    );
 }

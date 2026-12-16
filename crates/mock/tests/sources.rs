@@ -1,0 +1,362 @@
+//! GitLab, Jira and Splunk as BRIEF §10 tells them: their health, their actions on the world,
+//! and what their requests answer.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::time::Duration;
+
+use armageddon_bridge::testing::FakeDaemon;
+use armageddon_mock::{Mock, Scenario};
+use common::*;
+use serde_json::{Value, json};
+
+const MR118: &str = "gitlab:mr:pay/api!118";
+const MR123: &str = "gitlab:mr:pay/api!123";
+const HEAD118: &str = "a3f9c2e7d41b08f6e5c9a2b7d3e18f4c6a0b5d92";
+
+fn live(daemon: &FakeDaemon, scope: &str) -> Vec<Value> {
+    reports(daemon)
+        .into_iter()
+        .filter(|r| r["scope"] == scope && !r["scan_id"].as_str().unwrap().starts_with('h'))
+        .collect()
+}
+
+async fn object(played: &Played, daemon: &FakeDaemon, r#ref: &str) -> Value {
+    let (outcome, _) = ask(played, daemon, "object", json!({"ref": r#ref})).await;
+    assert_eq!(outcome["status"], "completed", "{outcome}");
+    outcome["result"].clone()
+}
+
+/// GitLab is rate-limited until 11:40: degraded with that `until`, its live scans partial
+/// `rate_limited`. Its 30 h history holds Sam's 26 h-old review request. Past 11:40 it is ok,
+/// and a scan is complete.
+#[tokio::test]
+async fn gitlab_is_rate_limited_until_11_40() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (_played, clock) = story("gitlab", &daemon, dir.path()).await;
+    until("a live scan of pay/api", || {
+        !live(&daemon, "project:pay/api").is_empty()
+    })
+    .await;
+    let hello = &hellos(&daemon)[0].body;
+    assert_eq!(
+        (&hello["state"], &hello["message"]),
+        (&json!("degraded"), &json!("Rate-limited"))
+    );
+    let status = daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/status"))
+        .await
+        .into_iter()
+        .find(|s| s.path == "/v1/status")
+        .unwrap();
+    assert_eq!(status.body["until"], "2026-12-15T11:40:00Z");
+    let first = &live(&daemon, "project:pay/api")[0];
+    assert_eq!(first["status"], "partial");
+    assert_eq!(first["error"]["code"], "rate_limited");
+    let asked = events(&daemon)
+        .into_iter()
+        .find(|e| e["kind"] == "change.review_requested")
+        .unwrap();
+    assert_eq!(asked["subject"], MR118);
+    assert_eq!(asked["occurred_at"], "2026-12-14T09:24:00Z");
+
+    for _ in 0..4 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        clock.advance(Duration::from_secs(300));
+    }
+    until("an ok hello and a complete scan", || {
+        hellos(&daemon).iter().any(|h| h.body["state"] == "ok")
+            && live(&daemon, "project:pay/api")
+                .iter()
+                .any(|r| r["status"] == "complete")
+    })
+    .await;
+}
+
+/// `change.diff` answers !118's files, the loop at `src/client.rs:118` among them; a comment
+/// on that line at the MR's head is a note the next scan finds; one at another head is
+/// refused with what it found.
+#[tokio::test]
+async fn a_comment_on_a_line_of_118_is_a_note_at_its_head() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::new(Scenario::named("gitlab").unwrap());
+    let (played, clock) = at_now(mock.clone(), &daemon, dir.path()).await;
+    let (diff, _) = ask(&played, &daemon, "change.diff", json!({"ref": MR118})).await;
+    assert_eq!(diff["status"], "completed", "{diff}");
+    let diff = &diff["result"];
+    assert_eq!(diff["head_sha"], HEAD118);
+    let files: Vec<&str> = diff["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(files, ["src/client.rs", "tests/retry.rs"]);
+    assert!(
+        diff["files"][0]["diff"]
+            .as_str()
+            .unwrap()
+            .contains("+        loop {")
+    );
+
+    let comment = |text: &str| {
+        json!({
+            "change": MR118,
+            "text": text,
+            "in_reply_to": null,
+            "position": {"path": "src/client.rs", "line": 118, "side": "new"}
+        })
+    };
+    let at_head = |sha: &str| json!({"change_head_sha": sha});
+    let stale = "0000000000000000000000000000000000000000";
+    act(
+        &played,
+        1,
+        "change.comment",
+        comment("old head"),
+        at_head(stale),
+    )
+    .await;
+    let refused = outcome(&daemon, 1).await;
+    assert_eq!(refused["status"], "rejected", "{refused}");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(HEAD118),
+        "{refused}"
+    );
+
+    let text = "The retry loop has no upper bound when the budget is refilled concurrently.";
+    act(
+        &played,
+        2,
+        "change.comment",
+        comment(text),
+        at_head(HEAD118),
+    )
+    .await;
+    let done = outcome(&daemon, 2).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let made = done["receipt"]["ref"].as_str().unwrap().to_owned();
+    let n = made.rsplit(':').next().unwrap();
+    assert_eq!(made, format!("gitlab:note:pay/api!118:{n}"));
+    assert_eq!(
+        done["receipt"]["url"],
+        format!("https://gitlab.acme.dev/pay/api/-/merge_requests/118#note_{n}")
+    );
+    clock.advance(Duration::from_secs(1));
+    let (from, to) = ("2026-12-15T11:20:00Z", "2026-12-15T11:25:00Z");
+    let found = scan(&mock, &played, "project:pay/api", from, to).await;
+    assert_eq!(ids(&found), [made.as_str()]);
+    assert_eq!(found[0]["kind"], "change.commented");
+    assert_eq!(
+        found[0]["fields"],
+        json!({"path": "src/client.rs", "line": 118})
+    );
+    assert_eq!(found[0]["text"], text);
+}
+
+/// An approval adds one to the MR's approvals, which `object` then answers. GitLab declares no
+/// `change.approved`, so it emits nothing.
+#[tokio::test]
+async fn an_approval_counts_on_the_mr_and_emits_nothing() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::new(Scenario::named("gitlab").unwrap());
+    let (played, clock) = at_now(mock.clone(), &daemon, dir.path()).await;
+    assert_eq!(
+        object(&played, &daemon, MR123).await["fields"]["approvals"],
+        1
+    );
+    let head = "f04d7b2c9e1a38f5b6c0d2e7a9f13b4c8d5e6a71";
+    act(
+        &played,
+        1,
+        "change.approve",
+        json!({"change": MR123}),
+        json!({"change_head_sha": head}),
+    )
+    .await;
+    let done = outcome(&daemon, 1).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    assert!(done["receipt"].get("ref").is_none(), "{done}");
+    assert_eq!(
+        done["receipt"]["url"],
+        "https://gitlab.acme.dev/pay/api/-/merge_requests/123"
+    );
+    assert_eq!(
+        object(&played, &daemon, MR123).await["fields"]["approvals"],
+        2
+    );
+    clock.advance(Duration::from_secs(1));
+    let (from, to) = ("2026-12-15T11:20:00Z", "2026-12-15T11:25:00Z");
+    assert!(
+        scan(&mock, &played, "project:pay/api", from, to)
+            .await
+            .is_empty()
+    );
+    let pipeline = object(&played, &daemon, "gitlab:pipeline:pay/api#5512").await;
+    assert_eq!(pipeline["fields"]["failed_jobs"], json!(["test_proration"]));
+}
+
+/// GitLab's settings: a budget over 300 is refused in its words; a change of URL or projects
+/// takes a restart, as the goldens' PUTs show.
+#[tokio::test]
+async fn gitlabs_settings_answer_as_the_goldens() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (played, _clock) = story("gitlab", &daemon, dir.path()).await;
+    let refused_put = golden("errors/invalid_settings.json")["request"]["params"]["put"].clone();
+    let mut put = refused_put.clone();
+    put["base_revision"] = json!("r0");
+    let (status, refused) = put_settings(&played, &put).await;
+    assert_eq!(status, 422, "{refused}");
+    let want = &golden("errors/invalid_settings.json")["response"]["error"]["problems"];
+    assert_eq!(&refused["error"]["problems"], want);
+
+    let mut put = golden("methods/bridges.settings_put.json")["request"]["params"]["put"].clone();
+    put["base_revision"] = json!("r0");
+    let (status, taken) = put_settings(&played, &put).await;
+    assert_eq!(status, 200, "{taken}");
+    assert_eq!(taken["restart_required"], true);
+    put["base_revision"] = taken["revision"].clone();
+    put["values"]["request_budget_per_min"] = json!(200);
+    put.as_object_mut().unwrap().remove("secrets");
+    let (status, taken) = put_settings(&played, &put).await;
+    assert_eq!(status, 200, "{taken}");
+    assert_eq!(taken["restart_required"], false, "the budget alone");
+    assert!(!played.lines.text().contains("test-secret-value"));
+}
+
+/// Without the scenario's words, a value out of range is told its bound.
+#[tokio::test]
+async fn a_value_out_of_range_is_told_its_bound() {
+    let text = include_str!("../../../fixtures/scenarios/gitlab.toml");
+    let line = "out_of_range = { request_budget_per_min = \"This GitLab allows at most 300 per minute\" }\n";
+    assert!(text.contains(line));
+    let mock = Mock::new(Scenario::parse(&text.replacen(line, "", 1)).unwrap());
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (played, _clock) = at_now(mock, &daemon, dir.path()).await;
+    let mut put = golden("methods/bridges.settings_put.json")["request"]["params"]["put"].clone();
+    put["base_revision"] = json!("r0");
+    for (budget, words) in [(0, "at least 1"), (301, "at most 300")] {
+        put["values"]["request_budget_per_min"] = json!(budget);
+        let (status, refused) = put_settings(&played, &put).await;
+        assert_eq!(status, 422, "{refused}");
+        let problems = refused["error"]["problems"].as_array().unwrap();
+        assert!(
+            problems
+                .iter()
+                .any(|p| p["path"] == "request_budget_per_min" && p["message"] == words),
+            "{refused}"
+        );
+    }
+}
+
+/// Jira: a comment on PAY-42 while it is In Progress is a comment the next scan of PAY finds;
+/// one that expects In Review is refused with what it found. `object` answers OPS-7, which
+/// no scope watches, and Dana's assignment of PAY-57 is in the history.
+#[tokio::test]
+async fn jira_comments_on_an_issue_in_the_status_it_expects() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::new(Scenario::named("jira").unwrap());
+    let (played, clock) = at_now(mock.clone(), &daemon, dir.path()).await;
+    let comment = json!({"ticket": "jira:issue:PAY-42", "text": "Fix in pay/api!123.", "text_format": "plain"});
+    act(
+        &played,
+        1,
+        "ticket.comment",
+        comment.clone(),
+        json!({"ticket_status": "In Review"}),
+    )
+    .await;
+    let refused = outcome(&daemon, 1).await;
+    assert_eq!(refused["status"], "rejected", "{refused}");
+    assert_eq!(
+        refused["error"]["message"],
+        "ticket_status: found In Progress"
+    );
+
+    act(
+        &played,
+        2,
+        "ticket.comment",
+        comment,
+        json!({"ticket_status": "In Progress"}),
+    )
+    .await;
+    let done = outcome(&daemon, 2).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let made = done["receipt"]["ref"].as_str().unwrap().to_owned();
+    let n = made.rsplit(':').next().unwrap();
+    assert_eq!(made, format!("jira:comment:PAY-42:{n}"));
+    assert_eq!(
+        done["receipt"]["url"],
+        format!("https://acme.atlassian.net/browse/PAY-42?focusedCommentId={n}")
+    );
+    clock.advance(Duration::from_secs(1));
+    let (from, to) = ("2026-12-15T11:20:00Z", "2026-12-15T11:25:00Z");
+    let found = scan(&mock, &played, "project:PAY", from, to).await;
+    assert_eq!(ids(&found), [made.as_str()]);
+    assert_eq!(found[0]["kind"], "ticket.commented");
+    assert_eq!(found[0]["subject_title"], "PAY-42 Refund rounding");
+    assert!(
+        scan(&mock, &played, "project:CHK", from, to)
+            .await
+            .is_empty()
+    );
+
+    let ops = object(&played, &daemon, "jira:issue:OPS-7").await;
+    assert_eq!(ops["fields"]["assignee"], "priya");
+    let (missing, _) = ask(
+        &played,
+        &daemon,
+        "object",
+        json!({"ref": "jira:issue:OPS-8"}),
+    )
+    .await;
+    assert_eq!(missing["error"]["code"], "not_found", "{missing}");
+    until("the history", || {
+        events(&daemon)
+            .iter()
+            .any(|e| e["kind"] == "ticket.assigned")
+    })
+    .await;
+    let assigned = events(&daemon)
+        .into_iter()
+        .find(|e| e["kind"] == "ticket.assigned")
+        .unwrap();
+    assert_eq!(assigned["subject"], "jira:issue:PAY-57");
+    assert_eq!(assigned["actor"]["display_name"], "Dana Kim");
+}
+
+/// Splunk: the 11:02 alert comes through though every scan since 10:59 is partial, and a
+/// live scan is partial with the search head's error.
+#[tokio::test]
+async fn splunks_alert_comes_through_its_partial_scans() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (_played, _clock) = story("splunk", &daemon, dir.path()).await;
+    until("a live scan", || {
+        !live(&daemon, "saved:checkout-p95").is_empty()
+    })
+    .await;
+    let scan = &live(&daemon, "saved:checkout-p95")[0];
+    assert_eq!(scan["status"], "partial");
+    assert_eq!(scan["error"]["message"], "The search head timed out");
+    assert_eq!(window(scan), "10:54..11:24");
+    let alert: Vec<Value> = events(&daemon)
+        .into_iter()
+        .filter(|e| e["kind"] == "alert.fired" && e["occurred_at"] == "2026-12-15T11:02:00Z")
+        .collect();
+    assert!(!alert.is_empty());
+    assert_eq!(alert[0]["fields"]["value"], 910);
+    assert_eq!(alert[0]["subject"], "splunk:search:search/checkout-p95");
+}

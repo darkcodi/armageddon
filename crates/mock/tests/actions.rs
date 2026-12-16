@@ -7,11 +7,8 @@ mod common;
 
 use std::time::Duration;
 
-use armageddon_bridge::sdk::{Bridge, Scanned};
-use armageddon_bridge::testing::{FakeClock, FakeDaemon};
+use armageddon_bridge::testing::FakeDaemon;
 use armageddon_mock::{Mock, Outcome, Scenario, executions, queue};
-use armageddon_proto::hello::Scope;
-use armageddon_proto::{Timestamp, Window};
 use common::*;
 use serde_json::{Value, json};
 
@@ -37,79 +34,6 @@ async fn thread(played: &Played, daemon: &FakeDaemon, of: &str) -> Vec<Value> {
     events
 }
 
-/// Asks the mock, as the daemon would, and waits for the outcome: it and the events pushed for
-/// the request.
-async fn ask(
-    played: &Played,
-    daemon: &FakeDaemon,
-    kind: &str,
-    params: Value,
-) -> (Value, Vec<Value>) {
-    use std::sync::atomic::{AtomicU32, Ordering};
-    static NEXT: AtomicU32 = AtomicU32::new(1);
-    let id = format!(
-        "req_01JFAX3K6Q0W8M9V2B7N4C{:04}",
-        NEXT.fetch_add(1, Ordering::SeqCst)
-    );
-    let body = json!({
-        "request_id": id,
-        "kind": kind,
-        "params": params,
-        "deadline": "2099-01-01T00:00:00Z"
-    });
-    let (status, answer) = call(
-        http()
-            .post(played.url("/v1/requests"))
-            .body(serde_json::to_vec(&body).unwrap()),
-    )
-    .await;
-    assert_eq!(status, 202, "{answer}");
-    let mut found = None;
-    until("the request's outcome", || {
-        found = daemon
-            .outcomes()
-            .into_iter()
-            .find(|o| o["request_id"] == id.as_str());
-        found.is_some()
-    })
-    .await;
-    let events = events(daemon)
-        .into_iter()
-        .filter(|e| e["request_id"] == id.as_str())
-        .collect();
-    (found.unwrap(), events)
-}
-
-fn ids(events: &[Value]) -> Vec<&str> {
-    events.iter().map(|e| e["id"].as_str().unwrap()).collect()
-}
-
-async fn scan(mock: &Mock, played: &Played, id: &str, from: &str, to: &str) -> Vec<Value> {
-    let scope = Scope {
-        id: id.parse().unwrap(),
-        label: id.into(),
-        kind: "channel".into(),
-        interval_seconds: Some(60),
-    };
-    let window = Window::new(
-        Timestamp::parse(from).unwrap(),
-        Timestamp::parse(to).unwrap(),
-    )
-    .unwrap();
-    let Scanned::Complete(events) = mock.scan(&scope, window, played.running.ctx()).await else {
-        panic!("not complete");
-    };
-    events
-        .into_iter()
-        .map(|e| serde_json::to_value(e).unwrap())
-        .collect()
-}
-
-async fn slack(mock: Mock, daemon: &FakeDaemon, dir: &std::path::Path) -> (Played, FakeClock) {
-    let clock = FakeClock::manual_at(now());
-    (play(mock, daemon, dir, &clock).await, clock)
-}
-
 /// A reply is a message by the account in the thread: its receipt names it, the next scan of
 /// its channel finds it (not the mentions scope, a search for mentions), and so does `thread`.
 #[tokio::test]
@@ -117,7 +41,7 @@ async fn a_reply_is_in_the_world_as_its_receipt_says() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
     let mock = Mock::new(Scenario::named("slack").unwrap());
-    let (played, clock) = slack(mock.clone(), &daemon, dir.path()).await;
+    let (played, clock) = at_now(mock.clone(), &daemon, dir.path()).await;
     assert_eq!(ids(&thread(&played, &daemon, DANA).await), [SAM, DANA]);
 
     let (status, _) = act(&played, 1, "message.reply", reply("Looking now"), json!({})).await;
@@ -169,7 +93,7 @@ async fn a_reply_is_in_the_world_as_its_receipt_says() {
 async fn not_replied_since_is_checked_against_the_world() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let (played, _clock) = slack(
+    let (played, _clock) = at_now(
         Mock::new(Scenario::named("slack").unwrap()),
         &daemon,
         dir.path(),
@@ -227,7 +151,7 @@ async fn not_replied_since_is_checked_against_the_world() {
 async fn a_queued_outcome_is_for_the_next_call_alone() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let (played, _clock) = slack(
+    let (played, _clock) = at_now(
         Mock::new(Scenario::named("slack").unwrap()),
         &daemon,
         dir.path(),
@@ -265,7 +189,7 @@ async fn a_set_outcome_holds_for_every_call_and_unknown_did_post() {
         "message.reply",
         "unknown:the answer never came".parse().unwrap(),
     );
-    let (played, _clock) = slack(mock, &daemon, dir.path()).await;
+    let (played, _clock) = at_now(mock, &daemon, dir.path()).await;
     queue(dir.path(), "message.reply", &Outcome::Succeeded).unwrap();
     for n in 1..=3 {
         act(
@@ -294,7 +218,7 @@ async fn a_set_outcome_holds_for_every_call_and_unknown_did_post() {
 async fn a_held_action_ends_once_its_time_has_passed() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let (played, clock) = slack(
+    let (played, clock) = at_now(
         Mock::new(Scenario::named("slack").unwrap()),
         &daemon,
         dir.path(),
@@ -326,7 +250,7 @@ async fn a_held_action_ends_once_its_time_has_passed() {
 async fn executions_are_counted_per_key() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let (played, _clock) = slack(
+    let (played, _clock) = at_now(
         Mock::new(Scenario::named("slack").unwrap()),
         &daemon,
         dir.path(),
@@ -355,7 +279,7 @@ async fn executions_are_counted_per_key() {
 async fn requests_are_answered_from_the_world() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let (played, _clock) = slack(
+    let (played, _clock) = at_now(
         Mock::new(Scenario::named("slack").unwrap()),
         &daemon,
         dir.path(),
@@ -389,7 +313,7 @@ async fn a_reply_to_a_page_comment_shows_where_the_comment_was() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
     let mock = Mock::new(Scenario::named("confluence").unwrap());
-    let (played, clock) = slack(mock.clone(), &daemon, dir.path()).await;
+    let (played, clock) = at_now(mock.clone(), &daemon, dir.path()).await;
     let set = json!({
         "base_revision": "r0",
         "values": {"base_url": "https://acme.atlassian.net/wiki"},
@@ -432,7 +356,7 @@ async fn a_reply_to_a_page_comment_shows_where_the_comment_was() {
 async fn a_precondition_the_mock_cant_read_is_refused() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let (played, _clock) = slack(
+    let (played, _clock) = at_now(
         Mock::new(Scenario::named("slack").unwrap()),
         &daemon,
         dir.path(),

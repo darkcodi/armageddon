@@ -4,7 +4,7 @@
 use std::process::ExitCode;
 
 use armageddon_bridge::sdk::{Env, Log, Sdk};
-use armageddon_mock::{Mock, NAMES, Outcome, Scenario, StoryClock, queue, story_in};
+use armageddon_mock::{Begun, Mock, Outcome, Scenario, StoryClock, queue, story_in};
 use clap::Subcommand;
 
 /// The exit code for what a restart can't mend (SPEC §7.2).
@@ -18,9 +18,12 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run the mock bridge, as the daemon runs a bridge: `ARMAGEDDON_*` say where.
+    /// Run the mock bridge, as the daemon runs a bridge. It reads ARMAGEDDON_URL (the
+    /// daemon's), ARMAGEDDON_BRIDGE_ID, ARMAGEDDON_TOKEN, ARMAGEDDON_PROTOCOL (1) and
+    /// ARMAGEDDON_STATE_DIR (its own folder, which keeps its story).
     Mock {
-        /// A built-in scenario's name, or a scenario file's path.
+        /// A built-in scenario's name (slack, jira, gitlab, splunk, confluence), or a scenario
+        /// file's path.
         #[arg(long, value_name = "NAME|PATH")]
         scenario: String,
         /// Play the story from this time rather than now: RFC 3339, or a time of the story's
@@ -31,19 +34,28 @@ enum Command {
         /// `unknown[:<words>]` or `hold:<seconds>[:<then>]`.
         #[arg(long, value_name = "KIND=SPEC", value_parser = outcome_for_kind)]
         outcome: Vec<(String, Outcome)>,
+        /// Serve on this port, as a URL-mode bridge the person registered (SPEC §7.3), rather
+        /// than on one the system picks.
+        #[arg(long, value_name = "PORT")]
+        port: Option<u16>,
     },
-    /// Queue how the mock's next call of action KIND ends, as `--outcome`'s SPEC. KIND must be
-    /// one the mock's scenario declares: one it doesn't is never called, and its outcome waits
-    /// unused.
+    /// Queue how a running mock's next call of an action ends.
     MockNext {
-        /// The mock's state folder: its `ARMAGEDDON_STATE_DIR`.
+        /// The mock's state folder: its ARMAGEDDON_STATE_DIR.
         #[arg(long, value_name = "DIR")]
         state_dir: std::path::PathBuf,
+        /// The action kind, one the mock's scenario declares (message.reply, say): a kind it
+        /// doesn't declare is never called, and its outcome waits unused.
         kind: String,
+        /// How that call ends: `succeeded`, `failed:<code>[:<words>]`, `unknown[:<words>]` or
+        /// `hold:<seconds>[:<then>]`.
         #[arg(value_parser = parse_outcome)]
         outcome: Outcome,
     },
 }
+
+/// What a test.echo outcome is refused with: the mock never sees the kind.
+const ECHO_IS_THE_SDKS: &str = "test.echo always succeeds: the SDK performs it, not the mock";
 
 fn parse_outcome(text: &str) -> Result<Outcome, String> {
     text.parse()
@@ -53,6 +65,9 @@ fn outcome_for_kind(text: &str) -> Result<(String, Outcome), String> {
     let (kind, outcome) = text
         .split_once('=')
         .ok_or_else(|| format!("{text}: KIND=SPEC, as message.reply=unknown"))?;
+    if kind == "test.echo" {
+        return Err(ECHO_IS_THE_SDKS.to_owned());
+    }
     Ok((kind.to_owned(), outcome.parse()?))
 }
 
@@ -62,37 +77,87 @@ pub fn run(args: Args) -> ExitCode {
             scenario,
             now,
             outcome,
-        } => mock(&scenario, now.as_deref(), outcome),
+            port,
+        } => mock(&scenario, now.as_deref(), outcome, port),
         Command::MockNext {
             state_dir,
             kind,
             outcome,
-        } => match queue(&state_dir, &kind, &outcome) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("armctl: {kind}'s next outcome can't be queued: {e}");
-                ExitCode::FAILURE
-            }
-        },
+        } => mock_next(&state_dir, &kind, &outcome),
     }
 }
 
-fn mock(scenario: &str, now: Option<&str>, outcomes: Vec<(String, Outcome)>) -> ExitCode {
+/// Queues an outcome where a mock has run, and says what it queued, so a typo shows.
+fn mock_next(state_dir: &std::path::Path, kind: &str, outcome: &Outcome) -> ExitCode {
+    match story_in(state_dir) {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            eprintln!(
+                "armctl: no mock has run in {}: start it first, or check --state-dir",
+                state_dir.display()
+            );
+            return ExitCode::from(EX_CONFIG);
+        }
+        Err(e) => {
+            eprintln!("armctl: the mock's state can't be read: {e}");
+            return ExitCode::from(EX_CONFIG);
+        }
+    }
+    match queue(state_dir, kind, outcome) {
+        Ok(()) => {
+            println!("{kind}'s next call {}", outcome.describe());
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("armctl: {kind}'s next outcome can't be queued: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn mock(
+    name: &str,
+    now: Option<&str>,
+    outcomes: Vec<(String, Outcome)>,
+    port: Option<u16>,
+) -> ExitCode {
     let log = Log::stderr();
+    // A parser's mistake comes on several lines: each is a line of the log.
     let refuse = |message: String| {
-        log.error(message);
+        for line in message.lines() {
+            log.error(line);
+        }
         ExitCode::from(EX_CONFIG)
     };
-    let scenario = match Scenario::find(scenario) {
+    // An unknown name says which there are; a mistake in a file is about that file.
+    let scenario = match Scenario::find(name) {
         Ok(scenario) => scenario,
-        Err(e) => {
-            return refuse(format!("{e} (built in: {})", NAMES.join(", ")));
-        }
+        Err(e) => return refuse(e.to_string()),
     };
-    let env = match Env::from_process() {
+    let mut env = match Env::from_process() {
         Ok(env) => env,
         Err(e) => return refuse(e.to_string()),
     };
+    if let Some(port) = port {
+        env.port = port;
+    }
+    let begun = match story_in(&env.state_dir) {
+        Ok(begun) => begun,
+        Err(e) => return refuse(format!("the mock's state can't be read: {e}")),
+    };
+    if let Some(Begun {
+        scenario: Some(theirs),
+        at,
+        ..
+    }) = &begun
+        && theirs != scenario.id()
+    {
+        return refuse(format!(
+            "--scenario {name}: this state folder has the story of {theirs} at {}: play that \
+             scenario, or use a fresh folder",
+            at.display()
+        ));
+    }
     let clock = match now {
         None => None,
         Some(text) => {
@@ -101,15 +166,11 @@ fn mock(scenario: &str, now: Option<&str>, outcomes: Vec<(String, Outcome)>) -> 
                 Err(e) => return refuse(format!("--now {e}")),
             };
             // On a story already played, the clock would go back to before what it holds.
-            match story_in(&env.state_dir) {
-                Ok(None) => {}
-                Ok(Some(_)) => {
-                    return refuse(format!(
-                        "--now needs a fresh state folder; this one has a story at {}",
-                        env.state_dir.join("mock").display()
-                    ));
-                }
-                Err(e) => return refuse(format!("the mock's state can't be read: {e}")),
+            if let Some(begun) = &begun {
+                return refuse(format!(
+                    "--now needs a fresh state folder; this one has a story at {}",
+                    begun.at.display()
+                ));
             }
             Some(at)
         }

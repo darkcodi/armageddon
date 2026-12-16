@@ -16,6 +16,10 @@ use crate::scenario::{Item, ObjectDef, Story, later};
 /// What persists of a world.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Saved {
+    /// The scenario whose story this is ([`Scenario::id`](crate::Scenario::id)). Absent in a
+    /// folder from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    scenario: Option<String>,
     /// The clock's time at the first start, when the story's now was set to it.
     started_at: Timestamp,
     /// How far every story time is moved: the first start's time less the story's now.
@@ -39,16 +43,40 @@ fn path_in(state_dir: &Path) -> PathBuf {
     state_dir.join("mock").join("world.json")
 }
 
-/// When the story in `state_dir` first started, if there is one.
-pub fn story_in(state_dir: &Path) -> io::Result<Option<Timestamp>> {
+/// A story a state folder holds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Begun {
+    /// When it first started.
+    pub started_at: Timestamp,
+    /// Its scenario ([`Scenario::id`](crate::Scenario::id)), when the folder says.
+    pub scenario: Option<String>,
+    /// Where it is kept: the state folder's `mock/`.
+    pub at: PathBuf,
+}
+
+/// The story in `state_dir`, if there is one.
+pub fn story_in(state_dir: &Path) -> io::Result<Option<Begun>> {
     match std::fs::read(path_in(state_dir)) {
         Ok(bytes) => {
             let saved: Saved = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
-            Ok(Some(saved.started_at))
+            Ok(Some(Begun {
+                started_at: saved.started_at,
+                scenario: saved.scenario,
+                at: state_dir.join("mock"),
+            }))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Why a scenario can't play in a folder that holds `theirs`.
+pub(crate) fn another_story(theirs: &str, state_dir: &Path) -> String {
+    format!(
+        "this state folder has the story of {theirs} at {}: play that scenario, or use a fresh \
+         folder",
+        state_dir.join("mock").display()
+    )
 }
 
 impl World {
@@ -57,9 +85,15 @@ impl World {
         let path = path_in(state_dir);
         match std::fs::read(&path) {
             Ok(bytes) => {
-                let saved = serde_json::from_slice(&bytes).map_err(|e| {
+                let saved: Saved = serde_json::from_slice(&bytes).map_err(|e| {
                     io::Error::other(format!("{} can't be read: {e}", path.display()))
                 })?;
+                // Another scenario's story would push its events as this one's.
+                if let Some(theirs) = &saved.scenario
+                    && *theirs != story.id
+                {
+                    return Err(io::Error::other(another_story(theirs, state_dir)));
+                }
                 Ok(Self { path, saved })
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -67,6 +101,7 @@ impl World {
                 let world = Self {
                     path,
                     saved: Saved {
+                        scenario: Some(story.id.clone()),
                         started_at: now,
                         shift_seconds: shift.as_secs(),
                         played: false,

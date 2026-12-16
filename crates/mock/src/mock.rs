@@ -345,6 +345,18 @@ impl Mock {
         let Some((id, scopes, mut body, url)) = added else {
             return Ok(Receipt::default());
         };
+        // A bridge emits only the kinds its hello declares: GitLab's approval shows on the MR
+        // and in nothing else.
+        let declared = body
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|kind| story.event_kinds.iter().any(|k| k == kind));
+        if !declared {
+            return Ok(Receipt {
+                url: url.and_then(|u| u.parse().ok()),
+                ..Receipt::default()
+            });
+        }
         body.insert("id".into(), json!(id));
         if let Some(url) = &url {
             body.insert("url".into(), json!(url));
@@ -510,14 +522,35 @@ impl Bridge for Mock {
                 problems.push(Problem::new(name.clone(), format!("must be a {wanted}")));
                 continue;
             }
-            let minimum = property.get("minimum").and_then(Value::as_f64);
-            if let (Some(minimum), Some(n)) = (minimum, value.as_f64())
-                && n < minimum
-            {
-                problems.push(Problem::new(name.clone(), format!("at least {minimum}")));
+            // Out of range: in the bridge's own words where the scenario gives them.
+            let bound = |key: &str| property.get(key).and_then(Value::as_f64);
+            let said = |words: String| {
+                Problem::new(
+                    name.clone(),
+                    self.story.out_of_range.get(name).cloned().unwrap_or(words),
+                )
+            };
+            if let Some(n) = value.as_f64() {
+                if let Some(minimum) = bound("minimum")
+                    && n < minimum
+                {
+                    problems.push(said(format!("at least {minimum}")));
+                } else if let Some(maximum) = bound("maximum")
+                    && n > maximum
+                {
+                    problems.push(said(format!("at most {maximum}")));
+                }
             }
         }
         problems
+    }
+
+    /// A change to one of the scenario's `restart_required` values.
+    fn restart_required(&self, old: &Settings, new: &Settings) -> bool {
+        self.story
+            .restart_required
+            .iter()
+            .any(|name| old.values().get(name) != new.values().get(name))
     }
 
     async fn configure(&self, settings: &Settings, ctx: &Ctx) -> Configured {

@@ -170,13 +170,12 @@ impl Scenario {
     }
 
     /// The bridge's own name, as hello gives it.
-    /// Whether the story holds `r#ref`: an event's id or subject, an object's ref, or the ref of
-    /// a place its events are in.
+    /// Whether the story holds `r#ref`: an event's id, an object's ref, or the ref of a place
+    /// its events are in.
     pub fn holds(&self, r#ref: &str) -> bool {
         self.0.objects.contains_key(r#ref)
             || self.0.events.iter().any(|e| {
                 e.id == r#ref
-                    || e.subject() == r#ref
                     || e.body
                         .get("location")
                         .and_then(|l| l.get("ref"))

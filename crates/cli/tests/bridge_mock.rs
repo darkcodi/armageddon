@@ -259,6 +259,20 @@ async fn another_process_queues_and_counts_and_a_reply_comes_back_as_mine() {
     assert!(output.status.success(), "{output:?}");
 }
 
+/// The help names what a test in another process reads and writes in the state folder.
+#[test]
+fn the_help_names_the_mocks_files() {
+    let help = Command::new(env!("CARGO_BIN_EXE_armctl"))
+        .args(["bridge", "mock", "--help"])
+        .output()
+        .unwrap();
+    assert!(help.status.success(), "{help:?}");
+    let help = String::from_utf8_lossy(&help.stdout);
+    for named in ["mock/", "executions.json", "next/<kind>/", "mock-next"] {
+        assert!(help.contains(named), "{named} in {help}");
+    }
+}
+
 /// With `--now`, the story is played at its own times; and `--now` again on that folder is
 /// refused, in words, as what a restart can't mend.
 #[tokio::test(flavor = "multi_thread")]

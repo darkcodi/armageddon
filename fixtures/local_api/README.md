@@ -31,6 +31,7 @@ and the OPS-7 investigator you stopped. Their asks are in the Inbox beside the p
 | `objects/agent-states.json` | Every session state, each way the governor holds one and each way one fails |
 | `objects/transcript.json` | Every transcript entry and every tool call, each with the glyph its row draws (`null` for an entry that isn't a call) |
 | `objects/asks.json` | Every permission request's call and rule, every question, every ask state and every answer; `agent-question`'s question |
+| `objects/source-lapses.json` | Activity's `source` items: a lapse still behind, one recovered, and one that ended when its source stopped being watched |
 
 Every file is in canonical form: read as its type and written back, it gives the same JSON. The
 tests in `crates/proto/tests/local_api.rs` check that, and that unknown fields added anywhere

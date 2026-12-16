@@ -528,8 +528,14 @@ async fn one_timer_follows_the_next_wake_across_calls() {
     let s = setup().await;
     let data = s.data.path();
     unheard(&s.d, "b2").await;
-    assert_eq!(armed(&s.d, |_| true).await, None);
-    assert_eq!(s.clock.sleepers(), 0);
+    // With no action yet, the one timer is set for when the bridges' scopes, scanned every 5
+    // minutes, go stale with no complete scan (core opens their lapses then).
+    let stale = s.d.store.call(|s| s.next_wake()).await.unwrap().unwrap();
+    assert_eq!(
+        armed(&s.d, |at| at == Some(stale.as_jiff())).await,
+        Some(stale.as_jiff())
+    );
+    assert_eq!(s.clock.sleepers(), 1);
 
     let first = approved(&s.d, &s.clock, data, "b2", 1).await;
     idle(&s.d).await;
@@ -561,7 +567,13 @@ async fn one_timer_follows_the_next_wake_across_calls() {
         );
     }
     let next = s.d.store.call(|s| s.next_wake()).await.unwrap().unwrap();
-    assert_eq!(later, Some(next.as_jiff()));
+    assert!(later.is_some());
+    // While their calls are in flight the timer may stand at the scopes' time to go stale;
+    // once they are answered, it is at their next wakes.
+    assert_eq!(
+        armed(&s.d, |at| at == Some(next.as_jiff())).await,
+        Some(next.as_jiff())
+    );
     assert_eq!(s.clock.sleepers(), 1);
     s.d.close().await;
 }

@@ -52,9 +52,14 @@ pub enum Happened {
         scope: Option<ScopeId>,
         lag: Lag,
         from: Timestamp,
-        /// When it recovered; `None`: still behind.
+        /// When it ended; `None`: still behind. [`unwatched`](Happened::Source::unwatched) says
+        /// how.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         until: Option<Timestamp>,
+        /// It ended because its source stopped being watched, not because it recovered: its
+        /// bridge turned off or removed, or its scope no longer declared by the bridge's hello.
+        #[serde(default, skip_serializing_if = "is_default")]
+        unwatched: bool,
     },
 }
 

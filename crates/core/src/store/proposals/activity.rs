@@ -7,10 +7,11 @@
 //!   action gives (a retry's earlier key keeps its own), and who answered its result first
 //!   ([`results::answered`](super::results)).
 //! - **`disposition`**: a reject or a dismissal. Its proposal's brief as it now stands.
+//! - **`source`**: a source fallen behind, its lapse as it now stands: still behind, or ended,
+//!   recovered or unwatched (`store::lapses`). It belongs to no workstream.
 //!
-//! Nothing writes `event` or `source` items yet: an event worth a line comes with triage (M6),
-//! a source falling behind with the scheduler's health loop. `Bridges` lists `source` items and
-//! `Rules` the rules applied (M9), so both are empty for now.
+//! Nothing writes `event` items yet: an event worth a line comes with triage (M6). `Bridges`
+//! lists `source` items, and `Rules` the rules applied (M9), empty for now.
 //!
 //! An item of an archived workstream is listed only with `archived`.
 
@@ -20,7 +21,7 @@ use armageddon_proto::local_api::activity::{
 };
 use armageddon_proto::local_api::proposals::page_limit;
 use armageddon_proto::local_api::{ActivityId, Cursor, ProposalId, WorkstreamId};
-use rusqlite::params;
+use rusqlite::{Connection, params};
 
 use super::executor::card_of;
 use super::results::answered;
@@ -52,6 +53,71 @@ pub(super) fn filter(filter: ActivityFilter) -> &'static str {
     }
 }
 
+/// One item by its id, as [`ITEMS`] reads it, unless its workstream is archived.
+pub(super) const ITEM: &str =
+    "SELECT v.seq, v.id, v.at, v.type, v.proposal_id, v.workstream_id, v.idempotency_key
+     FROM activity v LEFT JOIN workstreams w ON w.id = v.workstream_id
+     WHERE v.id = ?1 AND w.state IS NOT 'archived'";
+
+/// Every item of one proposal, by `activity_by_proposal`, unless its workstream is archived.
+pub(super) const OF_PROPOSAL: &str =
+    "SELECT v.seq, v.id, v.at, v.type, v.proposal_id, v.workstream_id, v.idempotency_key
+     FROM activity v LEFT JOIN workstreams w ON w.id = v.workstream_id
+     WHERE v.proposal_id = ?1 AND w.state IS NOT 'archived'";
+
+/// One row of [`ITEMS`], [`ITEM`] or [`OF_PROPOSAL`] as its item now stands, with its seq: an action's or a
+/// disposition's proposal as it is now, a source's lapse as it is now.
+fn read_item(
+    conn: &Connection,
+    row: &rusqlite::Row<'_>,
+) -> Result<(i64, ActivityItem), StoreError> {
+    let seq: i64 = row.get(0)?;
+    let id: ActivityId = checked("activity id", row.get(1)?)?;
+    let at = from_ns(row.get(2)?);
+    let kind: String = row.get(3)?;
+    let proposal: Option<String> = row.get(4)?;
+    let workstream: Option<String> = row.get(5)?;
+    let key: Option<String> = row.get(6)?;
+    let workstream: Option<WorkstreamId> = workstream
+        .map(|w| checked("workstream id", w))
+        .transpose()?;
+    let item = if kind == "source" {
+        crate::store::lapses::item(conn, &id)?
+    } else {
+        let Some(proposal) = proposal else {
+            return Err(StoreError::decode("activity", "an item with no proposal"));
+        };
+        let proposal: ProposalId = checked("proposal id", proposal)?;
+        let row = load(conn, &proposal)?
+            .ok_or_else(|| StoreError::decode("activity", "its proposal is gone"))?;
+        let mut brief = brief(conn, &row)?;
+        match (kind.as_str(), key) {
+            ("action", Some(key)) => {
+                let key: IdempotencyKey = checked("idempotency key", key)?;
+                if let Some(state) = card_of(conn, &key)? {
+                    brief.needs_you = state.needs_you();
+                    brief.state = state;
+                }
+                Happened::Action {
+                    proposal: brief,
+                    answered: answered(conn, &key)?,
+                }
+            }
+            ("disposition", None) => Happened::Disposition { proposal: brief },
+            _ => return Err(StoreError::decode("activity", kind)),
+        }
+    };
+    Ok((
+        seq,
+        ActivityItem {
+            id,
+            at,
+            workstream: workstream_title(conn, workstream.as_ref())?,
+            item,
+        },
+    ))
+}
+
 /// A page's cursor: the last item's seq.
 fn cursor(seq: i64) -> Result<Cursor, StoreError> {
     Cursor::try_from(seq.to_string().as_str()).map_err(|e| StoreError::decode("cursor", e))
@@ -76,45 +142,9 @@ impl Store {
         let mut seqs = Vec::new();
         let mut items = Vec::new();
         while let Some(row) = rows.next()? {
-            let seq: i64 = row.get(0)?;
-            let id: ActivityId = checked("activity id", row.get(1)?)?;
-            let at = from_ns(row.get(2)?);
-            let kind: String = row.get(3)?;
-            let proposal: Option<String> = row.get(4)?;
-            let workstream: Option<String> = row.get(5)?;
-            let key: Option<String> = row.get(6)?;
-            let workstream: Option<WorkstreamId> = workstream
-                .map(|w| checked("workstream id", w))
-                .transpose()?;
-            let Some(proposal) = proposal else {
-                return Err(StoreError::decode("activity", "an item with no proposal").into());
-            };
-            let proposal: ProposalId = checked("proposal id", proposal)?;
-            let row = load(conn, &proposal)?
-                .ok_or_else(|| StoreError::decode("activity", "its proposal is gone"))?;
-            let mut brief = brief(conn, &row)?;
-            let item = match (kind.as_str(), key) {
-                ("action", Some(key)) => {
-                    let key: IdempotencyKey = checked("idempotency key", key)?;
-                    if let Some(state) = card_of(conn, &key)? {
-                        brief.needs_you = state.needs_you();
-                        brief.state = state;
-                    }
-                    Happened::Action {
-                        proposal: brief,
-                        answered: answered(conn, &key)?,
-                    }
-                }
-                ("disposition", None) => Happened::Disposition { proposal: brief },
-                _ => return Err(StoreError::decode("activity", kind).into()),
-            };
+            let (seq, item) = read_item(conn, row)?;
             seqs.push(seq);
-            items.push(ActivityItem {
-                id,
-                at,
-                workstream: workstream_title(conn, workstream.as_ref())?,
-                item,
-            });
+            items.push(item);
         }
         let more = items.len() > usize::try_from(limit).unwrap_or(usize::MAX);
         if more {
@@ -132,5 +162,41 @@ impl Store {
                 .transpose()?;
         }
         Ok(page)
+    }
+
+    /// One item of Activity by its id, as a page has it (fit to its bounds): what the
+    /// `activity` topic pushes when [`Executed::activity`](crate::effects::Executed::activity)
+    /// names it. `None` when there is no such item, or its workstream is archived: the topic's
+    /// snapshot leaves those out, and an item it doesn't have is never pushed.
+    pub fn activity_item(&self, id: &ActivityId) -> Result<Option<ActivityItem>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(ITEM)?;
+        let mut rows = stmt.query([id.as_str()])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let (_, mut item) = read_item(&self.conn, row)?;
+        item.fit();
+        Ok(Some(item))
+    }
+
+    /// Every item of Activity of `proposals`, newest first, each as a page has it: what the
+    /// `activity` topic pushes for the proposals a change marked, whose items change with them
+    /// (an action's state, a disposition's brief). An archived workstream's items are left out,
+    /// as [`Store::activity_item`] leaves them; a proposal asked twice is read once.
+    pub fn activity_of(&self, proposals: &[ProposalId]) -> Result<Vec<ActivityItem>, StoreError> {
+        let asked: std::collections::BTreeSet<&str> =
+            proposals.iter().map(ProposalId::as_str).collect();
+        let mut stmt = self.conn.prepare_cached(OF_PROPOSAL)?;
+        let mut found = Vec::new();
+        for proposal in asked {
+            let mut rows = stmt.query([proposal])?;
+            while let Some(row) = rows.next()? {
+                let (seq, mut item) = read_item(&self.conn, row)?;
+                item.fit();
+                found.push((seq, item));
+            }
+        }
+        found.sort_by_key(|(seq, _)| std::cmp::Reverse(*seq));
+        Ok(found.into_iter().map(|(_, item)| item).collect())
     }
 }

@@ -101,6 +101,8 @@ fn a_version_9_database_keeps_every_row() {
     let mut want = Vec::new();
     {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(super::sources_migration::UNDO_V11)
+            .unwrap();
         conn.execute_batch(&undo_v10()).unwrap();
         let fresh = Connection::open_in_memory().unwrap();
         for step in &MIGRATIONS[..9] {
@@ -155,7 +157,10 @@ fn a_version_9_database_keeps_every_row() {
         .pragma_query_value(None, "integrity_check", |r| r.get(0))
         .unwrap();
     assert_eq!(ok, "ok");
-    assert_eq!(store.schema_version().unwrap(), 10);
+    assert_eq!(
+        store.schema_version().unwrap(),
+        i64::try_from(MIGRATIONS.len()).unwrap()
+    );
 }
 
 /// A row that refers to nothing is found before the rebuild commits: the database stays as it
@@ -169,6 +174,8 @@ fn a_rebuild_that_leaves_a_row_referring_to_nothing_is_refused() {
     std::fs::copy(&source, &path).unwrap();
     {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(super::sources_migration::UNDO_V11)
+            .unwrap();
         conn.execute_batch(&undo_v10()).unwrap();
         conn.execute_batch(
             "PRAGMA foreign_keys = OFF;

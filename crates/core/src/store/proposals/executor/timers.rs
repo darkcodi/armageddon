@@ -13,7 +13,8 @@ use crate::store::{Store, StoreError};
 
 impl Store {
     /// The earliest wake of any action with no call in flight, a live countdown's end, a
-    /// deferral's time or a live watch's expiry: when to call [`Store::wake`].
+    /// deferral's time, a live watch's expiry or a watched scope's time to go stale: when to
+    /// call [`Store::wake`].
     pub fn next_wake(&self) -> Result<Option<Timestamp>, StoreError> {
         let action: Option<i64> = self.conn.query_row(
             "SELECT min(wake_at) FROM actions WHERE wake_at IS NOT NULL AND calling IS NULL",
@@ -24,6 +25,7 @@ impl Store {
             action,
             countdown::next(&self.conn)?,
             workstreams::next(&self.conn)?,
+            crate::store::lapses::next(&self.conn)?,
         ]
         .into_iter()
         .flatten()
@@ -34,9 +36,9 @@ impl Store {
     /// Every wake due at `now`. First each countdown whose `sends_at` has passed, the earliest
     /// first: it is reserved under its approval and sent, or `expired` past its deadline. Then
     /// each deferral whose time has come and each watch past its expiry: a deferral back to
-    /// pending, never sent by it. Then the actions with no call in flight: Post again after one
-    /// that never connected, ask again after a Get with no answer, or ask 15 minutes after the
-    /// deadline.
+    /// pending, never sent by it. Then each scope whose time to go stale has come: its stale
+    /// lapse opens. Then the actions with no call in flight: Post again after one that never
+    /// connected, ask again after a Get with no answer, or ask 15 minutes after the deadline.
     pub fn wake(&mut self, now: jiff::Timestamp) -> Result<Executed, CallError> {
         let tx = self
             .conn
@@ -44,6 +46,7 @@ impl Store {
         let mut out = Executed::default();
         countdown::due(&tx, now, &mut out)?;
         workstreams::due(&tx, now, &mut out)?;
+        crate::store::lapses::due(&tx, now, &mut out)?;
         let now = Timestamp::from(now);
         let due = keys(
             &tx,

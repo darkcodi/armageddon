@@ -220,12 +220,22 @@ mod bridges {
         );
 
         let gitlab = BridgeId::try_from("gitlab").unwrap();
-        assert!(store.set_bridge_enabled(&gitlab, true).unwrap());
+        assert!(
+            store
+                .set_bridge_enabled(&gitlab, true, jiff::Timestamp::UNIX_EPOCH)
+                .unwrap()
+                .is_some()
+        );
         assert!(store.mark_bridge_removing(&gitlab).unwrap());
         let got = store.bridges().unwrap();
         assert!(got[1].enabled && got[1].removing);
         let nobody = BridgeId::try_from("nobody").unwrap();
-        assert!(!store.set_bridge_enabled(&nobody, true).unwrap());
+        assert!(
+            store
+                .set_bridge_enabled(&nobody, true, jiff::Timestamp::UNIX_EPOCH)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

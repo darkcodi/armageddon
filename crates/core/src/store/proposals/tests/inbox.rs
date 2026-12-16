@@ -124,6 +124,13 @@ fn the_inbox_holds_what_waits_and_counts_the_rest() {
 #[test]
 fn a_scope_behind_is_named_with_why_and_since_when() {
     let mut store = world();
+    store
+        .set_hello(
+            &bridge("slack"),
+            &hello_with("slack", world_kinds("slack"), &[("c", "c")]),
+            t("08:00"),
+        )
+        .unwrap();
     let complete: PerItem<ScanReport> = serde_json::from_value(json!({
         "scan_id": "s1", "scope": "c",
         "window": {"from": "2026-12-15T09:00:00Z", "to": "2026-12-15T10:00:00Z"},

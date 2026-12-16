@@ -51,9 +51,14 @@ async fn setup_with(links: LinksConfig) -> Setup {
     }
 }
 
-/// A hello for `url` that declares settings, `object`, `scan`, a vendor kind and `extra`.
+/// A hello for `url` that declares settings, `object`, `scan`, a vendor kind and `extra`. Its
+/// scopes are scanned on events only: on a timer, the executor's would wait for their time to
+/// go stale beside the sweeper and the bridge's loop, which these tests count.
 fn full_hello(url: &str, extra: impl FnOnce(&mut Value)) -> Value {
     let mut h = hello(url);
+    for scope in h["scopes"].as_array_mut().unwrap() {
+        scope["interval_seconds"] = Value::Null;
+    }
     h["settings_schema"] = json!({"type": "object", "properties": {
         "channel": {"type": "string"},
         "api_token": {"type": "string", "format": "secret"}

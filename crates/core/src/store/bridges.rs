@@ -214,13 +214,33 @@ impl Store {
         Ok(out)
     }
 
-    /// Sets whether the bridge runs. `false` when there is no such bridge.
-    pub fn set_bridge_enabled(&mut self, id: &BridgeId, enabled: bool) -> Result<bool, StoreError> {
-        let changed = self.conn.execute(
+    /// Sets whether the bridge runs; `None` when there is no such bridge. Turned off, it is no
+    /// longer watched: its open lapses end, unwatched. Turned on, each of its scopes' health is
+    /// kept again: one stale or failing by now opens its lapse at once.
+    pub fn set_bridge_enabled(
+        &mut self,
+        id: &BridgeId,
+        enabled: bool,
+        now: jiff::Timestamp,
+    ) -> Result<Option<Executed>, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = tx.execute(
             "UPDATE bridges SET enabled = ?2 WHERE bridge_id = ?1",
             params![id.as_str(), enabled],
         )?;
-        Ok(changed == 1)
+        if changed != 1 {
+            return Ok(None);
+        }
+        let mut out = Executed::default();
+        if enabled {
+            super::lapses::sync_bridge(&tx, id, now, &mut out)?;
+        } else {
+            super::lapses::close_bridge(&tx, id, now, &mut out)?;
+        }
+        tx.commit()?;
+        Ok(Some(out))
     }
 
     /// Marks the bridge as being removed: from now on it is never mapped or started again.
@@ -248,7 +268,8 @@ impl Store {
     /// overrides, so a bridge added again under the id starts at *Ask*. Its events and scan
     /// reports stay; with no declared scopes, its coverage is archived. Every live countdown of
     /// its proposals, yours too, goes back to pending, since nothing was sent: `changed` names
-    /// them. A suggestion to finish setting it up, if undecided, is withdrawn: `withdrawn`.
+    /// them. A suggestion to finish setting it up, if undecided, is withdrawn: `withdrawn`. Its
+    /// open lapses end, unwatched: `activity`.
     pub fn forget_bridge(
         &mut self,
         id: &BridgeId,
@@ -260,6 +281,7 @@ impl Store {
         let mut out = Executed::default();
         super::proposals::forget_countdowns(&tx, id, now, &mut out)?;
         super::proposals::needs_settings(&tx, id, false, now, &mut out)?;
+        super::lapses::close_bridge(&tx, id, now, &mut out)?;
         for table in ["bridges", "hellos", "scopes"] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE bridge_id = ?1"),

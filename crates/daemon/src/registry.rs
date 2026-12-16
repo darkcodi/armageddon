@@ -606,8 +606,9 @@ impl Registry {
         let _guard = lock.lock().await;
         let bridge = self.live(id)?;
         let row = id.clone();
+        let now = self.clock.now();
         self.store
-            .call(move |s| s.set_bridge_enabled(&row, enabled))
+            .call(move |s| s.set_bridge_enabled(&row, enabled, now))
             .await?;
         self.modify(id, |b| b.registration.enabled = enabled);
         let command = matches!(bridge.registration.mode, Mode::Command(_));

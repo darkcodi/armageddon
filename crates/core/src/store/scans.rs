@@ -10,9 +10,11 @@ use armageddon_proto::{
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
+use super::lapses;
 use super::time::{from_ns, seconds, to_ns};
 use super::{Store, StoreError, now_ns};
 use crate::coverage::{self, Health, HealthInput, Interval, Span};
+use crate::effects::Executed;
 
 /// How far ahead of the daemon's clock a window may end before it is clamped (SPEC §11.2).
 pub const CLAMP_AHEAD_SECONDS: u64 = 5 * 60;
@@ -24,6 +26,8 @@ pub struct ScansReceipt {
     pub response: PushResponse,
     /// The indexes, in the batch, of the reports whose `window.to` was clamped to now.
     pub clamped: Vec<u32>,
+    /// Activity's lapses the reports opened or ended: a scope failing, or fresh again.
+    pub executed: Executed,
 }
 
 /// One scope's coverage (SPEC §11.3).
@@ -116,13 +120,15 @@ pub struct StoredHello {
 impl Store {
     /// Keeps `hello` as `bridge`'s current one, with its scopes: a scope keeps the time it was
     /// first declared for as long as each hello declares it. The caller has checked the hello
-    /// ([`Hello::check`]).
+    /// ([`Hello::check`]). Each scope's health is kept again (its interval may have changed),
+    /// and a scope the hello no longer declares ends its lapse, unwatched.
     pub fn set_hello(
         &mut self,
         bridge: &BridgeId,
         hello: &Hello,
         now: jiff::Timestamp,
-    ) -> Result<(), StoreError> {
+    ) -> Result<Executed, StoreError> {
+        let at = now;
         let now = now_ns(now)?;
         let json = serde_json::to_string(hello).map_err(|e| StoreError::decode("hello", e))?;
         let tx = self
@@ -159,25 +165,30 @@ impl Store {
             .into_iter()
             .filter(|scope| !declared.contains(scope.as_str()))
             .collect();
+        let mut out = Executed::default();
         for scope in gone {
             tx.prepare_cached("DELETE FROM scopes WHERE bridge_id = ?1 AND scope = ?2")?
                 .execute(params![bridge.as_str(), scope])?;
+            lapses::dropped(&tx, bridge, &scope, at, &mut out)?;
         }
+        lapses::sync_bridge(&tx, bridge, at, &mut out)?;
         tx.commit()?;
-        Ok(())
+        Ok(out)
     }
 
     /// Takes a batch of scan reports from `bridge` (SPEC §8.3). A report is rejected by its
     /// index when it is invalid, fails [`ScanReport::check`], or names a scope the current hello
     /// doesn't declare. A window ending more than 5 minutes after `now` ends at `now` instead
     /// (SPEC §11.2). A `scan_id` already stored is accepted and not stored again: the first copy
-    /// wins.
+    /// wins. Each scope with a report newly stored has its health kept: its lapse opens when it
+    /// is failing, and ends when it is fresh again.
     pub fn ingest_scans(
         &mut self,
         bridge: &BridgeId,
         items: &[PerItem<ScanReport>],
         now: jiff::Timestamp,
     ) -> Result<ScansReceipt, StoreError> {
+        let at = now;
         let now = now_ns(now)?;
         let limit = now.saturating_add(seconds(CLAMP_AHEAD_SECONDS));
         let tx = self
@@ -188,6 +199,7 @@ impl Store {
             .query_map([bridge.as_str()], |row| row.get(0))?
             .collect::<Result<_, _>>()?;
         let mut receipt = ScansReceipt::default();
+        let mut touched = BTreeSet::new();
         for (index, item) in (0u32..).zip(items) {
             let report = match item {
                 PerItem::Valid(report) => report,
@@ -242,10 +254,16 @@ impl Store {
                     report.request_id.as_ref().map(|r| r.as_str()),
                     json,
                 ])?;
-            if inserted == 1 && clamped {
-                receipt.clamped.push(index);
+            if inserted == 1 {
+                touched.insert(report.scope.as_str().to_owned());
+                if clamped {
+                    receipt.clamped.push(index);
+                }
             }
             receipt.response.accepted = receipt.response.accepted.saturating_add(1);
+        }
+        for scope in touched {
+            lapses::sync_scope(&tx, bridge, &scope, at, &mut receipt.executed)?;
         }
         tx.commit()?;
         Ok(receipt)

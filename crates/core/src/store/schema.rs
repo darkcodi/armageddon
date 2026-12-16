@@ -3,7 +3,7 @@
 //! a change is a new step at the end.
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
 /// (<https://sqlite.org/lang_altertable.html#otheralter>): `migrate` runs them with
@@ -786,4 +786,55 @@ CREATE UNIQUE INDEX proposals_by_suggestion_key ON proposals (suggestion_key)
 CREATE TRIGGER proposals_suggestion_key_released BEFORE UPDATE OF suggestion_key ON proposals
 WHEN NEW.suggestion_key IS NOT NULL
 BEGIN SELECT RAISE(ABORT, 'a suggestion''s key is only ever released'); END;
+"#;
+
+/// Version 11 (M4-core-sources): sources falling behind, as Activity tells it.
+/// - `lapses`: one episode of a source being behind: a scope of a bridge (stale or failing,
+///   core's own) or the bridge itself (`scope` NULL: degraded or failed, as the daemon says).
+///   Its `lag` is the worst so far, and `until` is set when it ends, `unwatched` when it ended
+///   because its source stopped being watched rather than recovering. One Activity row, type
+///   `source`, is appended when it opens (`activity_id`); the item reads the lapse as it now
+///   stands. At most one is open per source (`lapses_open`); a source and its start never
+///   change (`lapses_never_change`).
+/// - `scopes.stale_at`: when a watched scope that is fresh goes stale by time alone, as
+///   [`crate::coverage::stale_at`] has it, for `next_wake` (`scopes_by_stale_at`). Each scope
+///   with an interval of an enabled bridge gets its time here, `coalesce(the end of its complete
+///   coverage, when it was declared) + 3 × interval + 1 ns`, saturating at the largest time as
+///   `stale_at` does; one already past makes the first wake open the lapse that stands now.
+const V11: &str = r#"
+CREATE TABLE lapses (
+  seq         INTEGER PRIMARY KEY,
+  activity_id TEXT NOT NULL UNIQUE REFERENCES activity (id),
+  bridge_id   TEXT NOT NULL,
+  scope       TEXT,
+  lag         TEXT NOT NULL CHECK (lag IN ('degraded', 'stale', 'failing', 'failed')),
+  from_at     INTEGER NOT NULL,
+  until       INTEGER,
+  unwatched   INTEGER NOT NULL DEFAULT 0 CHECK (unwatched IN (0, 1)),
+  CHECK (until IS NULL OR until >= from_at),
+  CHECK ((scope IS NULL) = (lag IN ('degraded', 'failed'))),
+  CHECK (unwatched = 0 OR until IS NOT NULL)
+) STRICT;
+CREATE UNIQUE INDEX lapses_open ON lapses (bridge_id, ifnull(scope, '')) WHERE until IS NULL;
+CREATE INDEX lapses_by_source ON lapses (bridge_id, scope, seq);
+CREATE TRIGGER lapses_never_change
+BEFORE UPDATE OF seq, activity_id, bridge_id, scope, from_at ON lapses
+BEGIN SELECT RAISE(ABORT, 'a lapse is the same source from the same time'); END;
+CREATE TRIGGER lapses_stay BEFORE DELETE ON lapses
+BEGIN SELECT RAISE(ABORT, 'a lapse is Activity, never removed'); END;
+
+ALTER TABLE scopes ADD COLUMN stale_at INTEGER;
+UPDATE scopes SET stale_at =
+  CASE WHEN interval_seconds * 3 > (9223372036854775806 - c.base) / 1000000000
+       THEN 9223372036854775807
+       ELSE c.base + interval_seconds * 3000000000 + 1 END
+FROM (SELECT s.bridge_id AS bridge_id, s.scope AS scope,
+        coalesce((SELECT max(r.window_to) FROM scan_reports r
+                  WHERE r.bridge_id = s.bridge_id AND r.scope = s.scope
+                    AND r.status = 'complete'), s.declared_at) AS base
+      FROM scopes s) AS c
+WHERE c.bridge_id = scopes.bridge_id AND c.scope = scopes.scope
+  AND scopes.interval_seconds IS NOT NULL
+  AND scopes.bridge_id IN (SELECT bridge_id FROM bridges WHERE enabled = 1 AND removing = 0);
+CREATE INDEX scopes_by_stale_at ON scopes (stale_at) WHERE stale_at IS NOT NULL;
 "#;

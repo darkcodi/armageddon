@@ -12,6 +12,7 @@
 
 mod bridges;
 mod events;
+mod lapses;
 mod proposals;
 mod report;
 mod requests;
@@ -28,6 +29,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 pub use events::{Revision, StoredEvent};
+pub use lapses::{BridgeLag, FLAP_NS};
 pub use proposals::{Approved, CallError, PayloadCheck, WATCH_GRACE, WATCH_LIFE};
 pub use report::ScopeNow;
 pub use requests::{NewRequest, Recorded, RequestState, ResultCheck, StoredOutcome, StoredRequest};

@@ -12,9 +12,11 @@ mod edits;
 mod groups;
 mod inbox;
 mod invariants;
+mod lapses;
 mod migration;
 mod propose;
 mod results;
+mod sources_migration;
 mod stale;
 mod suggest;
 mod suggest_migration;
@@ -84,16 +86,30 @@ pub(super) fn bridge(id: &str) -> BridgeId {
     BridgeId::try_from(id).unwrap()
 }
 
+/// The world's hello: one scope, `c`, scanned on events only, so time alone never makes it
+/// stale and puts nothing in `next_wake`. A test of staleness gives it an interval
+/// ([`hello_with`]).
 fn hello(system: &str, kinds: Value) -> Hello {
-    hello_with(system, kinds, &[("c", "c")])
+    hello_every(system, kinds, &[("c", "c")], None)
 }
 
-/// A hello declaring `kinds` and `scopes`, each an id and its label.
+/// A hello declaring `kinds` and `scopes`, each an id and its label, scanned every 5 minutes.
 pub(super) fn hello_with(system: &str, kinds: Value, scopes: &[(&str, &str)]) -> Hello {
+    hello_every(system, kinds, scopes, Some(300))
+}
+
+/// A hello declaring `kinds` and `scopes`, each scanned every `interval` seconds, or on events
+/// only.
+pub(super) fn hello_every(
+    system: &str,
+    kinds: Value,
+    scopes: &[(&str, &str)],
+    interval: Option<u32>,
+) -> Hello {
     let scopes: Vec<Value> = scopes
         .iter()
         .map(|(id, label)| {
-            json!({"id": id, "label": label, "kind": "channel", "interval_seconds": 300})
+            json!({"id": id, "label": label, "kind": "channel", "interval_seconds": interval})
         })
         .collect();
     serde_json::from_value(json!({

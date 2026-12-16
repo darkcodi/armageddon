@@ -735,6 +735,9 @@ fn unknown_fields_are_ignored_everywhere() {
             "objects/transcript.json"
         );
     }
+    each_with_unknown::<armageddon_proto::local_api::activity::ActivityItem>(
+        "objects/source-lapses.json",
+    );
 }
 
 /// Plan §3.3's table: read for what you can see; operate for scan now, test, restart and

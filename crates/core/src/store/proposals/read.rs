@@ -180,14 +180,9 @@ impl Store {
     /// When a broken scope's run of failed reports began: the oldest of its latest three, which
     /// are all `failed` when it is broken.
     fn failing_since(&self, bridge: &BridgeId, scope: &str) -> Result<Timestamp, StoreError> {
-        let ns: i64 = self
-            .conn
-            .prepare_cached(
-                "SELECT min(received_at) FROM (SELECT received_at FROM scan_reports
-                 WHERE bridge_id = ?1 AND scope = ?2 ORDER BY seq DESC LIMIT 3)",
-            )?
-            .query_row(params![bridge.as_str(), scope], |row| row.get(0))?;
-        Ok(from_ns(ns))
+        Ok(from_ns(crate::store::report::failing_since(
+            &self.conn, bridge, scope,
+        )?))
     }
 
     /// "Watching 5 sources · checked 2 min ago": the enabled bridges, and when the latest

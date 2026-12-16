@@ -643,3 +643,239 @@ fn each_lookup_uses_its_index() {
         }
     }
 }
+
+/// One item by its id is the item a page has, for an action (sent, then answered), a
+/// disposition and a source; an archived workstream's item and an unknown id are `None`.
+#[test]
+fn one_item_by_id_is_the_item_on_a_page() {
+    let mut store = world();
+    let (_, key, call) = approved(&mut store, "sent");
+    succeed(&mut store, &key, call);
+    push(&mut store, "slack", vec![my_reply()], t("11:26"));
+    let marco = super::results::message(
+        "slack:msg:C0123:1734261120.000420",
+        "11:28",
+        &[],
+        "U0MARCO",
+        "thanks",
+    );
+    push(&mut store, "slack", vec![marco], t("11:26"));
+    let gone = reply(&mut store, "gone");
+    store
+        .dismiss(&DismissProposal { id: gone }, t("11:27"))
+        .unwrap();
+    store
+        .bridge_behind(
+            &bridge("gitlab"),
+            Some(crate::store::BridgeLag::Degraded),
+            t("11:28"),
+            t("11:28"),
+        )
+        .unwrap();
+    let page = activity(&store);
+    let kinds: Vec<&str> = page
+        .iter()
+        .map(|i| match &i.item {
+            Happened::Action { .. } => "action",
+            Happened::Disposition { .. } => "disposition",
+            Happened::Source { .. } => "source",
+            Happened::Event { .. } => "event",
+        })
+        .collect();
+    assert_eq!(kinds, ["source", "disposition", "action"]);
+    assert!(
+        matches!(
+            &page[2].item,
+            Happened::Action {
+                answered: Some(_),
+                ..
+            }
+        ),
+        "the action as it now stands: answered"
+    );
+    for item in &page {
+        assert_eq!(store.activity_item(&item.id).unwrap().as_ref(), Some(item));
+    }
+    let unknown =
+        armageddon_proto::local_api::ActivityId::try_from("actv_01JFA00000000000000000NONE")
+            .unwrap();
+    assert_eq!(store.activity_item(&unknown).unwrap(), None);
+
+    // In a workstream, then archived: gone from the topic's snapshot, so never pushed.
+    let ws = WorkstreamId::try_from("ws_01JFAX7Z9Y8X7W6V5U4T3S2R01").unwrap();
+    store
+        .connection()
+        .execute(
+            "INSERT INTO workstreams (id, title, state, created_at, updated_at)
+             VALUES (?1, ?2, 'doing', 0, 0)",
+            [ws.as_str(), &"x".repeat(300)],
+        )
+        .unwrap();
+    let mut params = dev(&previews()[0], "in-ws");
+    params.workstream = Target::Existing { id: ws.clone() };
+    let inside = store
+        .propose(&params, &Author::Dev, &Accept, t("11:30"))
+        .unwrap()
+        .0
+        .proposal;
+    store
+        .dismiss(&DismissProposal { id: inside }, t("11:31"))
+        .unwrap();
+    let item = activity(&store).remove(0);
+    let title = &item.workstream.as_ref().unwrap().title;
+    assert_eq!(title.chars().count(), 200, "fit, as a page fits it");
+    assert_eq!(store.activity_item(&item.id).unwrap(), Some(item.clone()));
+    store
+        .set_workstream_state(
+            &SetWorkstreamState {
+                id: ws,
+                state: WorkstreamState::Archived,
+            },
+            t("11:32"),
+        )
+        .unwrap();
+    assert_eq!(store.activity_item(&item.id).unwrap(), None);
+}
+
+/// The by-id read is a SEARCH on the id's index, never a SCAN.
+#[test]
+fn one_item_by_id_uses_its_index() {
+    let store = world();
+    let conn = store.connection();
+    let mut stmt = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::super::activity::ITEM
+        ))
+        .unwrap();
+    let plan: Vec<String> = stmt
+        .query_map([Sql::Text("actv_x".into())], |r| r.get(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(!plan.is_empty());
+    for step in &plan {
+        assert!(!step.contains("SCAN"), "{plan:?}");
+    }
+}
+
+/// The items of the proposals asked, newest first, each as a page has it: an action approved
+/// then sent, a dismissal, two at once; an archived workstream's left out; a proposal with no
+/// item, none.
+#[test]
+fn the_items_of_proposals_are_the_items_on_a_page() {
+    let mut store = world();
+    let (sent, key, call) = approved(&mut store, "sent");
+    let approved_now = store.activity_of(std::slice::from_ref(&sent)).unwrap();
+    assert_eq!(approved_now.len(), 1);
+    succeed(&mut store, &key, call);
+    let page = activity(&store);
+    assert_eq!(
+        store.activity_of(std::slice::from_ref(&sent)).unwrap(),
+        page
+    );
+    assert_ne!(approved_now, page, "the item as it now stands: sent");
+
+    let gone = reply(&mut store, "gone");
+    let pending = reply(&mut store, "pending");
+    assert!(
+        store
+            .activity_of(std::slice::from_ref(&gone))
+            .unwrap()
+            .is_empty(),
+        "nothing yet"
+    );
+    store
+        .dismiss(&DismissProposal { id: gone.clone() }, t("11:27"))
+        .unwrap();
+    let page = activity(&store);
+    assert_eq!(page.len(), 2);
+    assert_eq!(
+        store.activity_of(std::slice::from_ref(&gone)).unwrap(),
+        vec![page[0].clone()]
+    );
+    assert_eq!(
+        store
+            .activity_of(&[sent.clone(), gone.clone(), pending, sent.clone()])
+            .unwrap(),
+        page,
+        "both, newest first, each once"
+    );
+
+    // Newest first whatever order the ids sort in: the smaller id dismissed first.
+    let mut pair = [reply(&mut store, "one"), reply(&mut store, "two")];
+    pair.sort();
+    for (id, at) in pair.iter().zip(["11:28", "11:29"]) {
+        store
+            .dismiss(&DismissProposal { id: id.clone() }, t(at))
+            .unwrap();
+    }
+    let page = activity(&store);
+    let newest: Vec<_> = store
+        .activity_of(&pair)
+        .unwrap()
+        .into_iter()
+        .map(|i| i.id)
+        .collect();
+    assert_eq!(newest, vec![page[0].id.clone(), page[1].id.clone()]);
+
+    let ws = WorkstreamId::try_from("ws_01JFAX7Z9Y8X7W6V5U4T3S2R01").unwrap();
+    store
+        .connection()
+        .execute(
+            "INSERT INTO workstreams (id, title, state, created_at, updated_at)
+             VALUES (?1, ?2, 'doing', 0, 0)",
+            [ws.as_str(), &"x".repeat(300)],
+        )
+        .unwrap();
+    let mut params = dev(&previews()[0], "in-ws");
+    params.workstream = Target::Existing { id: ws.clone() };
+    let inside = store
+        .propose(&params, &Author::Dev, &Accept, t("11:30"))
+        .unwrap()
+        .0
+        .proposal;
+    store
+        .dismiss(&DismissProposal { id: inside.clone() }, t("11:31"))
+        .unwrap();
+    assert_eq!(
+        store.activity_of(std::slice::from_ref(&inside)).unwrap(),
+        vec![activity(&store).remove(0)],
+        "fit, as a page fits it"
+    );
+    store
+        .set_workstream_state(
+            &SetWorkstreamState {
+                id: ws,
+                state: WorkstreamState::Archived,
+            },
+            t("11:32"),
+        )
+        .unwrap();
+    assert!(store.activity_of(&[inside]).unwrap().is_empty());
+}
+
+/// The read by proposal is a SEARCH on `activity_by_proposal`.
+#[test]
+fn the_items_of_a_proposal_use_their_index() {
+    let store = world();
+    let conn = store.connection();
+    let mut stmt = conn
+        .prepare(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            super::super::activity::OF_PROPOSAL
+        ))
+        .unwrap();
+    let plan: Vec<String> = stmt
+        .query_map([Sql::Text("prop_x".into())], |r| r.get(3))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert!(
+        plan.iter().any(|s| s.contains("activity_by_proposal")),
+        "{plan:?}"
+    );
+    for step in &plan {
+        assert!(!step.contains("SCAN"), "{plan:?}");
+    }
+}

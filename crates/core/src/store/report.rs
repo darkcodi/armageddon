@@ -22,10 +22,10 @@ pub struct ScopeNow {
 
 /// A scope of a bridge: declared by its current hello, or archived (reports, but no longer
 /// declared).
-struct Place {
-    scope: ScopeId,
+pub(super) struct Place {
+    pub(super) scope: ScopeId,
     /// Its interval and when it was first declared; `None` when archived.
-    declared: Option<(Option<u32>, i64)>,
+    pub(super) declared: Option<(Option<u32>, i64)>,
 }
 
 fn decode<T: std::fmt::Display>(what: &'static str) -> impl Fn(T) -> StoreError {
@@ -75,8 +75,24 @@ fn places(conn: &Connection, bridge: &BridgeId) -> Result<Vec<Place>, StoreError
     Ok(out)
 }
 
-/// The place's summary now, and when it goes stale.
-fn summary(
+/// When a broken scope's run of failed reports began: the oldest of its latest three, which
+/// are all `failed` when it is broken.
+pub(super) fn failing_since(
+    conn: &Connection,
+    bridge: &BridgeId,
+    scope: &str,
+) -> Result<i64, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT min(received_at) FROM (SELECT received_at FROM scan_reports
+             WHERE bridge_id = ?1 AND scope = ?2 ORDER BY seq DESC LIMIT 3)",
+        )?
+        .query_row(params![bridge.as_str(), scope], |row| row.get(0))?)
+}
+
+/// The place's summary now, and when it goes stale: the one reading of a scope's health, for
+/// `status`, coverage and Activity's lapses.
+pub(super) fn summary(
     conn: &Connection,
     bridge: &BridgeId,
     place: &Place,

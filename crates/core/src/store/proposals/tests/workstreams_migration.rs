@@ -122,6 +122,8 @@ fn a_version_7_database_keeps_every_row() {
     let mut want = Vec::new();
     {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(super::sources_migration::UNDO_V11)
+            .unwrap();
         conn.execute_batch(&super::suggest_migration::undo_v10())
             .unwrap();
         conn.execute_batch(super::activity_migration::UNDO_V9)

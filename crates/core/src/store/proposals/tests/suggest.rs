@@ -17,8 +17,13 @@ const PAY57: &str = "jira:issue:PAY-57";
 /// The world, its jira bridge acting as Zed (`557058:zed`, `zed`).
 fn jira_as_zed() -> Store {
     let mut store = world();
-    let mut hello =
-        serde_json::to_value(hello_with("jira", world_kinds("jira"), &[("c", "c")])).unwrap();
+    let mut hello = serde_json::to_value(hello_every(
+        "jira",
+        world_kinds("jira"),
+        &[("c", "c")],
+        None,
+    ))
+    .unwrap();
     hello["account"] = json!({"id": "557058:zed", "name": "zed", "display_name": "Zed Zed"});
     let hello: Hello = serde_json::from_value(hello).unwrap();
     store

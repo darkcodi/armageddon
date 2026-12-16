@@ -108,7 +108,9 @@ protocol/v1/schemas/   generated from proto, committed, checked in CI
 | `armctl` | stdio, when Claude Code runs it as our MCP server or a hook | The daemon |
 
 - **Data**: `$XDG_DATA_HOME/armageddon/` on Linux, `~/Library/Application Support/Armageddon/` on
-  macOS: the database, `bridges/<id>/` (SPEC §7.2), `worktrees/`, `logs/`.
+  macOS: the database, `bridges/<id>/` (SPEC §7.2), `worktrees/`, `logs/`. On macOS a coder's
+  worktrees live apart, in `~/.armageddon/worktrees/`: a coder works there as you do in a checkout,
+  and that path has no space, where Application Support's has one.
 - **Secrets**: the keyring only.
 - **Settings** live in the database and are edited in the Settings window. `config.toml` holds
   only what is needed before the database opens (data directory, port).

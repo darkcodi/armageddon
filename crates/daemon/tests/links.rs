@@ -139,6 +139,33 @@ fn in_(timer: &ManualTimer, d: Duration) -> jiff::Timestamp {
         .unwrap()
 }
 
+// Last heard from ---------------------------------------------------------------
+
+async fn heard(d: &Daemon) -> Vec<(armageddon_proto::BridgeId, armageddon_proto::Timestamp)> {
+    d.store.call(|s| s.heard()).await.unwrap()
+}
+
+/// What the keeper hadn't written yet when the daemon stops is written as it stops. On one
+/// thread, nothing runs between `heard` and the stop, so only the stop can write it.
+#[tokio::test]
+async fn the_last_time_heard_is_kept_as_the_daemon_stops() {
+    let s = setup().await;
+    url_bridge(&s, |_| {}).await;
+    // The hello is heard on the ingest's clock (the system's here), then kept by the keeper.
+    for _ in 0..1000 {
+        if !heard(&s.d).await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let kept = heard(&s.d).await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let later = kept[0].1.as_jiff() + jiff::SignedDuration::from_mins(1);
+    s.d.links.heard(&id("slack"), later);
+    s.d.links.shutdown().await;
+    assert_eq!(heard(&s.d).await, [(id("slack"), later.into())]);
+}
+
 // Health ------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread")]

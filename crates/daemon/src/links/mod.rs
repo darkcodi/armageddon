@@ -26,6 +26,7 @@
 
 mod calls;
 mod health;
+mod heard;
 mod requests;
 
 use std::collections::{HashMap, HashSet};
@@ -201,13 +202,18 @@ pub struct Links {
     bridges: Mutex<HashMap<BridgeId, Link>>,
     /// The state each bridge was last given, for its `since`.
     previous: Mutex<HashMap<BridgeId, BridgeStatus>>,
-    /// The latest time each bridge was heard from, as last given: "last heard from" never goes
-    /// back, though what it is the latest of can be forgotten (a regenerate resets the health,
-    /// an update the hello and the pushes). Each of those times is the daemon's own clock when it
-    /// heard, so a bridge's clock can't push it ahead. Kept until the bridge is removed, in
-    /// memory only: after the daemon restarts it starts again from what the store holds, and the
-    /// first health answer brings it to the present.
+    /// The latest time each bridge was heard from: a hello, a push of any kind (events, scans,
+    /// outcomes, status) or a health answer. "Last heard from" never goes back, though what it
+    /// is the latest of can be forgotten (a regenerate resets the health, an update the hello and
+    /// the pushes). Each of those times is the daemon's own clock when it
+    /// heard, so a bridge's clock can't push it ahead. Kept until the bridge is removed, and in
+    /// the store's `bridges.last_heard_at` (written by the [`heard`] keeper), which
+    /// [`Links::restore`] reads back: a restart never shows an older time.
     seen: Mutex<HashMap<BridgeId, Timestamp>>,
+    /// The times heard not yet in the store, and the task that writes them ([`heard`]).
+    unkept: heard::Pending,
+    keep: Arc<Notify>,
+    keeper: Mutex<Option<JoinHandle<()>>>,
     /// Wakes the sweeper: a request with an earlier deadline than it sleeps for.
     sweep: Arc<Notify>,
     sweeper: Mutex<Option<JoinHandle<()>>>,
@@ -258,6 +264,9 @@ impl Links {
             bridges: Mutex::new(HashMap::new()),
             previous: Mutex::new(HashMap::new()),
             seen: Mutex::new(HashMap::new()),
+            unkept: heard::Pending::default(),
+            keep: Arc::new(Notify::new()),
+            keeper: Mutex::new(None),
             sweep: Arc::new(Notify::new()),
             sweeper: Mutex::new(None),
             tasks: Arc::new(AtomicUsize::new(0)),
@@ -269,6 +278,12 @@ impl Links {
             links.sweep.clone(),
         ));
         *lock(&links.sweeper) = Some(sweeper);
+        let keeper = links.runtime.spawn(heard::keeper(
+            links.store.clone(),
+            links.unkept.clone(),
+            links.keep.clone(),
+        ));
+        *lock(&links.keeper) = Some(keeper);
         links
     }
 
@@ -277,6 +292,11 @@ impl Links {
     /// hold the store's handle.
     pub async fn shutdown(&self) {
         self.closed.store(true, Ordering::SeqCst);
+        // Ended first, before anything here waits: what it hasn't written yet the end writes.
+        let keeper = lock(&self.keeper).take();
+        if let Some(task) = &keeper {
+            task.abort();
+        }
         let sweeper = lock(&self.sweeper).take();
         let mut health = Vec::new();
         let mut requests = Vec::new();
@@ -292,6 +312,12 @@ impl Links {
             set.abort_all();
             while set.join_next().await.is_some() {}
         }
+        // The last times heard, written once more, within a bound: a stalled store doesn't
+        // hold the stop.
+        if let Some(task) = keeper {
+            let _ = task.await;
+        }
+        let _ = tokio::time::timeout(heard::FLUSH, heard::flush(&self.store, &self.unkept)).await;
     }
 
     fn closed(&self) -> bool {
@@ -337,6 +363,19 @@ impl Links {
     /// The hellos on record at start, with their schemas compiled: what a URL bridge is called
     /// by until it says hello again. One that no longer passes the daemon's checks is left out.
     pub async fn restore(&self, registered: Vec<(BridgeId, armageddon_core::store::Mode)>) {
+        match self.store.call(|s| s.heard()).await {
+            Ok(heard) => {
+                let mut seen = lock(&self.seen);
+                for (bridge, at) in heard {
+                    let at = at.as_jiff();
+                    let latest = seen.get(&bridge).map_or(at, |was| (*was).max(at));
+                    seen.insert(bridge, latest);
+                }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "couldn't read when the bridges were last heard from")
+            }
+        }
         let hellos = match self.store.call(|s| s.hellos()).await {
             Ok(hellos) => hellos,
             Err(e) => {
@@ -415,6 +454,24 @@ impl Links {
         if let Some(task) = task {
             task.abort();
             let _ = task.await;
+        }
+    }
+
+    /// The daemon heard from `id` at `at`, its own clock at receipt: a hello, a push of any kind
+    /// or a health answer. "Last heard from" moves to it, and never back; when it moves, the
+    /// keeper writes it to the store, and the caller doesn't wait for that.
+    pub fn heard(&self, id: &BridgeId, at: Timestamp) {
+        let moved = {
+            let mut seen = lock(&self.seen);
+            let moved = seen.get(id).is_none_or(|was| *was < at);
+            if moved {
+                seen.insert(id.clone(), at);
+            }
+            moved
+        };
+        if moved {
+            heard::add(&self.unkept, id, at);
+            self.keep.notify_one();
         }
     }
 
@@ -660,14 +717,9 @@ impl Links {
         .into_iter()
         .flatten()
         .max();
-        let last_seen_at = {
-            let mut seen = lock(&self.seen);
-            let latest = heard.max(seen.get(id).copied());
-            if let Some(at) = latest {
-                seen.insert(id.clone(), at);
-            }
-            latest
-        };
+        // Read only: each of these went through `heard`, which keeps the time; moving `seen`
+        // here would let `heard` see no move, and the store never get it.
+        let last_seen_at = heard.max(lock(&self.seen).get(id).copied());
         let mut previous = lock(&self.previous);
         let status = bridge_state::status(&facts, previous.get(id));
         previous.insert(id.clone(), status.clone());
@@ -692,6 +744,9 @@ impl Drop for Links {
     fn drop(&mut self) {
         if let Some(sweeper) = lock(&self.sweeper).take() {
             sweeper.abort();
+        }
+        if let Some(keeper) = lock(&self.keeper).take() {
+            keeper.abort();
         }
         for link in lock(&self.bridges).values_mut() {
             if let Some(task) = link.health_task.take() {

@@ -147,6 +147,7 @@ pub async fn hello(State(ingest): State<Ingest>, request: Request) -> Response {
 
 async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse, usize), Stop> {
     let push = ingest.push(request).await?;
+    ingest.links.heard(&push.caller, ingest.clock.now());
     let size = push.bytes.len();
     let stop = |error: ApiError| Stop {
         error,
@@ -236,6 +237,7 @@ pub async fn events(State(ingest): State<Ingest>, request: Request) -> Response 
     answer(
         async {
             let push = ingest.push(request).await?;
+            ingest.links.heard(&push.caller, ingest.clock.now());
             let size = push.bytes.len();
             let parsed: EventsPush =
                 from_slice(&push.bytes).map_err(|e| sized(ApiError::body(&e), size))?;
@@ -260,6 +262,7 @@ pub async fn scans(State(ingest): State<Ingest>, request: Request) -> Response {
     answer(
         async {
             let push = ingest.push(request).await?;
+            ingest.links.heard(&push.caller, ingest.clock.now());
             let size = push.bytes.len();
             let parsed: ScansPush =
                 from_slice(&push.bytes).map_err(|e| sized(ApiError::body(&e), size))?;
@@ -304,6 +307,7 @@ pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Respons
     answer(
         async {
             let push = ingest.push(request).await?;
+            ingest.links.heard(&push.caller, ingest.clock.now());
             let size = push.bytes.len();
             let parsed: OutcomesPush =
                 from_slice(&push.bytes).map_err(|e| sized(ApiError::body(&e), size))?;
@@ -441,6 +445,7 @@ fn not_found(index: u32, message: &str) -> Rejection {
 pub async fn status(State(ingest): State<Ingest>, request: Request) -> Response {
     let result: Result<usize, Stop> = async {
         let push = ingest.push(request).await?;
+        ingest.links.heard(&push.caller, ingest.clock.now());
         let size = push.bytes.len();
         let parsed: StatusPush =
             from_slice(&push.bytes).map_err(|e| sized(ApiError::body(&e), size))?;

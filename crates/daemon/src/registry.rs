@@ -36,7 +36,7 @@ use armageddon_proto::{BridgeId, LoopbackUrl};
 
 use crate::links::{LinkStatus, Links, Registered};
 use crate::store::{StoreCallError, StoreHandle};
-use crate::supervisor::{BridgeCommand, Launch, Supervisor, SupervisorError};
+use crate::supervisor::{BridgeCommand, Launch, RunState, Supervisor, SupervisorError};
 
 /// How long a keyring call the daemon makes on its own may take before it counts as failed.
 pub const DEFAULT_KEYRING_TIMEOUT: Duration = Duration::from_secs(10);
@@ -748,6 +748,14 @@ impl Registry {
     /// The bridges' calls: health, settings, requests.
     pub fn links(&self) -> &Arc<Links> {
         &self.links
+    }
+
+    /// A command bridge's process id while it runs: a diagnostic, off the wire.
+    pub fn bridge_pid(&self, id: &BridgeId) -> Option<u32> {
+        match self.supervisor.status(id)? {
+            RunState::Running { pid, .. } => Some(pid),
+            _ => None,
+        }
     }
 
     /// A URL bridge's token, for the person to copy into it. A command bridge's is never shown.

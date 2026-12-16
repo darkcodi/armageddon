@@ -72,6 +72,9 @@ impl Links {
         let took = started.elapsed();
         drop(permit);
         self.record_health(id, client, at, &check);
+        if check.result.is_ok() {
+            self.heard(id, at);
+        }
         (at, took, check)
     }
 

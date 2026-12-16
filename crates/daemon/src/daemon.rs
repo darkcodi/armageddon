@@ -528,6 +528,11 @@ impl Running {
         &self.parts.store
     }
 
+    /// A command bridge's process id while it runs: a diagnostic, off the wire.
+    pub fn bridge_pid(&self, id: &armageddon_proto::BridgeId) -> Option<u32> {
+        self.registry.bridge_pid(id)
+    }
+
     pub async fn stop(self) {
         let Self {
             api,

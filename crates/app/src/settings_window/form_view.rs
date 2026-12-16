@@ -171,10 +171,20 @@ pub struct FormView {
     /// bridge (10 s, SPEC §17.3), and the client ends every pending call on a disconnect.
     asking: bool,
     /// The next read of a form the bridge didn't answer for, [`RETRY`] after it: set only after
-    /// a failed answer, so there is one tick at a time and never two reads (QA 34da21f/02). It
-    /// asks through `ask_again`, which does nothing once the form is read or while a read is in
-    /// flight; leaving the answering states drops it, and so does the view, dropped.
+    /// a failed answer, or once the daemon answers again after a read that timed out. Setting it
+    /// replaces the one before, so there is one tick at a time and never two reads (QA 34da21f/02,
+    /// e420403/01). It asks through `ask_again`, which does nothing once the form is read or
+    /// while a read is in flight; leaving the answering states drops it, and so does the view,
+    /// dropped.
     retry: Option<Task<()>>,
+    /// Whether `retry` is set and hasn't fired.
+    tick_pending: bool,
+    /// The last read that reached the daemon timed out (QA e420403/01). The daemon was hung,
+    /// and the client closed the connection; the read is still in that connection's socket,
+    /// and a resumed daemon runs it. Until a read is answered, the reads the app starts by
+    /// itself wait for a tick 30 s after the daemon answers again, longer than the 12 s the
+    /// daemon gives that stale read (SPEC §17.3), so the bridge never gets two at once.
+    timed_out: bool,
     /// Whether the connection was live when the store last changed.
     live: bool,
     _store: Option<Subscription>,
@@ -211,6 +221,8 @@ impl FormView {
             _task: None,
             asking: false,
             retry: None,
+            tick_pending: false,
+            timed_out: false,
             live: false,
             _store: None,
         };
@@ -223,7 +235,11 @@ impl FormView {
                 let came = live && !this.live;
                 this.live = live;
                 if came && this.form.is_none() {
-                    this.reload(window, cx);
+                    if this.timed_out {
+                        this.arm(window, cx);
+                    } else {
+                        this.reload(window, cx);
+                    }
                 }
             }));
         }
@@ -270,9 +286,22 @@ impl FormView {
             this.update_in(cx, |this, window, cx| {
                 this.asking = false;
                 match answer {
-                    Ok(settings) => this.build(settings, seen, window, cx),
+                    Ok(settings) => {
+                        this.timed_out = false;
+                        this.build(settings, seen, window, cx);
+                    }
+                    Err(CallError::Timeout) => {
+                        this.timed_out = true;
+                        this.load =
+                            Load::Unreadable(words::settings_unreadable(&this.bridge.name, true));
+                        // The client closed the connection with it: the tick is armed once the
+                        // daemon answers again.
+                    }
                     Err(e) => {
                         let running = !matches!(e, CallError::Offline);
+                        if running {
+                            this.timed_out = false;
+                        }
                         this.load = Load::Unreadable(words::settings_unreadable(
                             &this.bridge.name,
                             running,
@@ -281,11 +310,7 @@ impl FormView {
                         // in a while, as a short outage keeps its state (the daemon's reconnect
                         // covers an offline one).
                         if running && answers(&this.bridge.status) {
-                            this.retry = Some(cx.spawn_in(window, async move |this, cx| {
-                                cx.background_executor().timer(RETRY).await;
-                                this.update_in(cx, |this, window, cx| this.ask_again(window, cx))
-                                    .ok();
-                            }));
+                            this.arm(window, cx);
                         }
                     }
                 }
@@ -294,6 +319,23 @@ impl FormView {
             .ok();
         }));
         cx.notify();
+    }
+
+    /// Sets the tick: [`RETRY`] from now, in place of any tick set before, so there is one.
+    fn arm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tick_pending = true;
+        self.retry = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(RETRY).await;
+            this.update_in(cx, |this, window, cx| this.tick(window, cx))
+                .ok();
+        }));
+    }
+
+    /// The tick: asks again. Offline, after a read that timed out, it sends nothing (the call
+    /// fails at once), and the daemon answering again arms the next.
+    fn tick(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.tick_pending = false;
+        self.ask_again(window, cx);
     }
 
     /// A form that couldn't be read asks again: once, while no read is in flight, and keeping
@@ -611,6 +653,7 @@ impl FormView {
         let came_back = answers(&bridge.status) && !answers(&self.bridge.status);
         if !answers(&bridge.status) {
             self.retry = None;
+            self.tick_pending = false;
         }
         self.bridge = bridge.clone();
         if self.restart.is_some()
@@ -627,6 +670,13 @@ impl FormView {
             self.restart_seen_required = true;
         }
         match self.load {
+            // After a read that timed out, the tick asks: one is armed, or set here.
+            Load::Unreadable(_) if (hello_came || came_back) && self.timed_out => {
+                if !self.tick_pending {
+                    self.arm(window, cx);
+                }
+                return;
+            }
             Load::Unreadable(_) if hello_came || came_back => return self.ask_again(window, cx),
             Load::Ready => {}
             _ => return,
@@ -3043,6 +3093,111 @@ mod tests {
         wait(cx, 1);
         until(&open.form, cx, |f| f.form.is_some()).await;
         assert_eq!(reads(&open), 2);
+    }
+
+    /// What a hung daemon (SIGSTOP) leaves unanswered: everything.
+    const HUNG: [&str; 4] = ["hello", "bridges.settings_get", "subscribe", "unsubscribe"];
+
+    fn hang(open: &Open) {
+        for method in HUNG {
+            open.daemon.silence(method);
+        }
+    }
+
+    /// The daemon answers again, the settings with them, and the client is live. A resumed
+    /// daemon answers the hello its connection waits on; the fake ends that connection, and
+    /// answers the next at once. Only the reconnect's backoff (250 ms here) is on the clock:
+    /// the answers come in real time, so the clock stands still while they do.
+    async fn resume(open: &Open, cx: &mut VisualTestContext) {
+        for method in HUNG {
+            open.daemon.speak(method);
+        }
+        open.daemon
+            .answer_with("bridges.settings_get", the_settings());
+        open.daemon.hang_up();
+        until(&open.store, cx, |s| !s.client().connected()).await;
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(250));
+        until(&open.store, cx, |s| s.client().live()).await;
+    }
+
+    /// No `n`th read comes, though the fake is given its whole patience to see one.
+    fn no_read(open: &Open, n: usize) -> bool {
+        !open.daemon.wait_for("bridges.settings_get", n)
+    }
+
+    /// QA e420403/01: a hung daemon gets one read, however long it hangs. Once it answers
+    /// again, the next read waits 30 s: the read the closed connection left in its socket runs
+    /// as it resumes, and is over by then (12 s at most, SPEC §17.3).
+    #[gpui::test]
+    async fn a_hung_daemon_gets_one_read_then_one_30_s_after_it_answers(cx: &mut TestAppContext) {
+        let (open, cx) = unread_slack(cx).await;
+        with_status(&open, degraded(), cx);
+        hang(&open);
+        wait(cx, 30);
+        assert!(
+            open.daemon.wait_for("bridges.settings_get", 2),
+            "the tick's"
+        );
+        // It times out at 50 s, closing the connection; the reconnects meet silence.
+        for _ in 0..70 {
+            wait(cx, 1);
+        }
+        assert_eq!(reads(&open), 2, "one read into the hang");
+        assert!(open.form.read_with(cx, |f, _| f.timed_out));
+        resume(&open, cx).await;
+        wait(cx, 29);
+        assert!(no_read(&open, 3), "nothing at once, nothing before 30 s");
+        wait(cx, 1);
+        assert!(open.daemon.wait_for("bridges.settings_get", 3));
+        until(&open.form, cx, |f| f.form.is_some()).await;
+        assert_eq!(reads(&open), 3);
+    }
+
+    /// The bridge coming back after a read that timed out waits for the tick too.
+    #[gpui::test]
+    async fn a_bridge_back_after_a_timeout_waits_for_the_tick(cx: &mut TestAppContext) {
+        let (open, cx) = unread_slack(cx).await;
+        with_status(&open, degraded(), cx);
+        hang(&open);
+        wait(cx, 30);
+        assert!(open.daemon.wait_for("bridges.settings_get", 2));
+        wait(cx, 20);
+        resume(&open, cx).await;
+        with_status(&open, unreachable(), cx);
+        with_status(&open, degraded(), cx);
+        wait(cx, 29);
+        assert!(no_read(&open, 3), "not at once as it comes back");
+        wait(cx, 1);
+        assert!(open.daemon.wait_for("bridges.settings_get", 3));
+        until(&open.form, cx, |f| f.form.is_some()).await;
+    }
+
+    /// One tick at a time: a tick set before the read that timed out doesn't fire after the
+    /// daemon answers again. The tick armed then replaces it, and its read is the only one.
+    #[gpui::test]
+    async fn the_tick_after_a_timeout_is_the_only_one(cx: &mut TestAppContext) {
+        let (open, cx) = unread_slack(cx).await;
+        with_status(&open, degraded(), cx);
+        // The first read's tick is due at 30 s. At 1 s the page opens into a hung daemon.
+        wait(cx, 1);
+        hang(&open);
+        cx.update(|window, cx| {
+            open.view
+                .update(cx, |v, cx| v.show(Page::Bridge(id("slack")), window, cx))
+        });
+        cx.run_until_parked();
+        assert!(open.daemon.wait_for("bridges.settings_get", 2));
+        // It times out at 21 s, and the daemon answers again at 21.25 s.
+        wait(cx, 20);
+        assert!(open.form.read_with(cx, |f, _| f.timed_out));
+        resume(&open, cx).await;
+        wait(cx, 9);
+        assert!(no_read(&open, 3), "the tick due at 30 s is gone");
+        wait(cx, 21);
+        assert!(open.daemon.wait_for("bridges.settings_get", 3));
+        until(&open.form, cx, |f| f.form.is_some()).await;
+        assert_eq!(reads(&open), 3);
     }
 
     /// Unreachable, the tick set before goes, and a read failing meanwhile sets none.

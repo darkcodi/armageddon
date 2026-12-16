@@ -295,6 +295,12 @@ impl FakeDaemon {
         self.shared.state().silent.push(method.to_owned());
     }
 
+    /// Answers requests of `method` again, as before [`FakeDaemon::silence`]: a hung daemon,
+    /// resumed.
+    pub fn speak(&self, method: &str) {
+        self.shared.state().silent.retain(|m| m != method);
+    }
+
     /// Writes `line` as it is on the open connection.
     pub fn send(&self, line: &[u8]) -> io::Result<()> {
         let conn = self

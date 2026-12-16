@@ -6,6 +6,7 @@ use std::sync::Arc;
 use armageddon_proto::actions::{ActionReply, ActionRequest};
 use armageddon_proto::error::from_slice;
 use armageddon_proto::limits::MAX_CALL_BODY_BYTES;
+use armageddon_proto::requests::{RequestCall, RequestReply};
 use armageddon_proto::{ErrorBody, ErrorCode, ErrorDetail, Health, SettingsPut, SettingsPutReply};
 use axum::Router;
 use axum::body::Bytes;
@@ -21,6 +22,7 @@ use serde::Serialize;
 use super::actions;
 use super::auth::TokenCheck;
 use super::keys::Accept;
+use super::requests;
 use super::settings::{PutError, Settings};
 use super::shared::Shared;
 
@@ -29,6 +31,7 @@ pub(crate) trait Hooks: Send + Sync + 'static {
     fn validate(&self, settings: &Settings) -> Vec<armageddon_proto::Problem>;
     fn restart_required(&self, old: &Settings, new: &Settings) -> bool;
     fn check_payload(&self, action: &ActionRequest) -> Vec<armageddon_proto::Problem>;
+    fn check_params(&self, call: &RequestCall) -> Vec<armageddon_proto::Problem>;
 }
 
 impl<B: super::Bridge> Hooks for B {
@@ -42,6 +45,10 @@ impl<B: super::Bridge> Hooks for B {
 
     fn check_payload(&self, action: &ActionRequest) -> Vec<armageddon_proto::Problem> {
         super::Bridge::check_payload(self, action)
+    }
+
+    fn check_params(&self, call: &RequestCall) -> Vec<armageddon_proto::Problem> {
+        super::Bridge::check_params(self, call)
     }
 }
 
@@ -62,7 +69,7 @@ pub(crate) fn router(shared: Arc<Shared>, hooks: Arc<dyn Hooks>, token: TokenChe
         .route("/v1/settings", get(settings_get).put(settings_put))
         .route("/v1/actions", post(action_post))
         .route("/v1/actions/{key}", get(action_get))
-        .route("/v1/requests", post(not_yet))
+        .route("/v1/requests", post(request_post))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
         .layer(DefaultBodyLimit::max(MAX_CALL_BODY_BYTES))
@@ -310,12 +317,58 @@ async fn action_get(State(app): State<Arc<App>>, Path(key): Path<String>) -> Res
     }
 }
 
-async fn not_yet(_body: Result<Bytes, BytesRejection>) -> Response {
-    error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        ErrorCode::Unavailable,
-        "this bridge doesn't take requests yet",
-    )
+async fn request_post(
+    State(app): State<Arc<App>>,
+    bytes: Result<Bytes, BytesRejection>,
+) -> Response {
+    let bytes = match body(bytes) {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    let call: RequestCall = match from_slice(&bytes) {
+        Ok(call) => call,
+        Err(e) => return detail(StatusCode::BAD_REQUEST, e.to_detail()),
+    };
+    let now = app.shared.clock.now();
+    let refusal = requests::check(&app.shared, app.hooks.as_ref(), &call, now);
+    let store = app.shared.requests.clone();
+    let most = app.shared.described.max_in_flight;
+    let accepted =
+        tokio::task::spawn_blocking(move || store.accept(call, refusal, most, now)).await;
+    match accepted {
+        Ok(Ok(requests::Accept::Taken)) => json(StatusCode::ACCEPTED, &RequestReply::Accepted),
+        Ok(Ok(requests::Accept::Seen(reply))) => json(StatusCode::OK, &reply),
+        Ok(Ok(requests::Accept::Refused(refusal))) => {
+            detail(StatusCode::UNPROCESSABLE_ENTITY, refusal)
+        }
+        Ok(Ok(requests::Accept::Busy)) => {
+            let mut response = error(
+                StatusCode::TOO_MANY_REQUESTS,
+                ErrorCode::RateLimited,
+                format!("{most} requests are running: ask again shortly"),
+            );
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(requests::RETRY_AFTER.as_secs()),
+            );
+            response
+        }
+        Ok(Err(e)) => {
+            app.shared
+                .log
+                .error(format!("requests: a request can't be recorded: {e}"));
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                "the request can't be recorded",
+            )
+        }
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "the request can't be recorded",
+        ),
+    }
 }
 
 async fn not_found() -> Response {

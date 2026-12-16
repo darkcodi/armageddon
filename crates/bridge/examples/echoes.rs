@@ -1,11 +1,12 @@
 //! A bridge as its author writes it with the SDK: a room to watch, set from the app, with a
-//! token kept as a secret. `M1-mock` grows it into the mock bridge.
+//! token kept as a secret, scanned on an interval. `M1-mock` grows it into the mock bridge.
 //!
 //! Run by the daemon (SPEC §7.2), or by hand with the five `ARMAGEDDON_*` variables set.
 
-use armageddon_bridge::sdk::{self, Bridge, Configured, Ctx, Describe, Settings};
+use armageddon_bridge::sdk::{self, Bridge, Configured, Ctx, Describe, Scanned, Settings};
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::Scope;
+use armageddon_proto::{ErrorCode, Event, Window};
 use serde_json::json;
 
 struct Echoes;
@@ -50,6 +51,38 @@ impl Bridge for Echoes {
             interval_seconds: Some(minutes * 60),
         })
     }
+
+    // One window of one scope: every message posted in it, or the truth about what's missing.
+    // The SDK picks the windows, pushes the events before the report, and asks again for a
+    // window that wasn't complete.
+    async fn scan(&self, scope: &Scope, window: Window, _ctx: &Ctx) -> Scanned {
+        match fetch(scope, window).await {
+            Ok(Page {
+                events,
+                more: false,
+            }) => Scanned::complete(events),
+            Ok(Page { events, more: true }) => Scanned::partial(
+                events,
+                ErrorCode::RateLimited,
+                "the room has more than a page in this window",
+            ),
+            Err(why) => Scanned::failed(ErrorCode::UpstreamError, why),
+        }
+    }
+}
+
+struct Page {
+    events: Vec<Event>,
+    more: bool,
+}
+
+/// Where a real bridge calls its source, with the token from the settings. This one's room is
+/// always quiet.
+async fn fetch(_scope: &Scope, _window: Window) -> Result<Page, String> {
+    Ok(Page {
+        events: Vec::new(),
+        more: false,
+    })
 }
 
 #[tokio::main]

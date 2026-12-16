@@ -3,12 +3,13 @@
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use armageddon_proto::hello::{ActionKindDecl, BridgeInfo, HelloLimits, RequestKindDecl};
+use armageddon_proto::hello::{ActionKindDecl, BridgeInfo, HelloLimits, RequestKindDecl, Scope};
 use armageddon_proto::limits::MAX_SCOPES;
 use armageddon_proto::text::Bounded;
+use armageddon_proto::vocab::StandardRequestKind;
 use armageddon_proto::{
-    BridgeState, Event, EventKind, Hello, LoopbackUrl, ProtocolVersion, ScanReport, StatusPush,
-    System,
+    BridgeState, Event, EventKind, Hello, LoopbackUrl, ProtocolVersion, RequestKind, ScanReport,
+    StatusPush, System,
 };
 use serde_json::Value;
 use tokio::sync::{Notify, watch};
@@ -20,6 +21,8 @@ use super::keys::KeyStore;
 use super::log::Log;
 use super::outbox::{Kind, NewItem, Outbox, PushError};
 use super::points::Points;
+use super::requests::RequestStore;
+use super::scans::Scans;
 use super::settings::SettingsStore;
 
 /// What the announcer has been asked to do: configure again (then hello), or hello alone.
@@ -39,6 +42,8 @@ pub(crate) struct Described {
     pub(crate) action_kinds: Vec<ActionKindDecl>,
     pub(crate) request_kinds: Vec<RequestKindDecl>,
     pub(crate) max_in_flight: u32,
+    pub(crate) scan_overlap: std::time::Duration,
+    pub(crate) scan_step: std::time::Duration,
 }
 
 /// The bridge's own state, as health, hello and status show it.
@@ -68,6 +73,8 @@ pub(crate) struct Shared {
     pub(crate) daemon: Daemon,
     pub(crate) settings: SettingsStore,
     pub(crate) keys: Arc<KeyStore>,
+    pub(crate) requests: Arc<RequestStore>,
+    pub(crate) scans: Scans,
     pub(crate) points: Points,
     pub(crate) described: Described,
     pub(crate) base_url: LoopbackUrl,
@@ -109,6 +116,8 @@ impl Shared {
         daemon: Daemon,
         settings: SettingsStore,
         keys: Arc<KeyStore>,
+        requests: Arc<RequestStore>,
+        scans: Scans,
         points: Points,
         described: Described,
         base_url: LoopbackUrl,
@@ -121,6 +130,8 @@ impl Shared {
             daemon,
             settings,
             keys,
+            requests,
+            scans,
             points,
             described,
             base_url,
@@ -261,6 +272,32 @@ impl Shared {
         self.own().outbox_full
     }
 
+    /// The scopes the last configure declared.
+    pub(crate) fn scopes(&self) -> Vec<Scope> {
+        self.own()
+            .configured
+            .as_ref()
+            .map(|c| c.scopes.clone())
+            .unwrap_or_default()
+    }
+
+    /// Whether scopes are scanned on their intervals: configured, and `ok` or `degraded`.
+    pub(crate) fn scans_now(&self) -> bool {
+        let own = self.own();
+        own.configured.is_some()
+            && matches!(
+                Self::own_status(&own).state,
+                BridgeState::Ok | BridgeState::Degraded
+            )
+    }
+
+    /// Whether hello declares `kind`: one the bridge described, `test.ping`, or `scan` once
+    /// there is a scope.
+    pub(crate) fn declares_request(&self, kind: &RequestKind) -> bool {
+        self.described.request_kinds.iter().any(|d| &d.kind == kind)
+            || (*kind == StandardRequestKind::Scan && !self.scopes().is_empty())
+    }
+
     /// Run configure again, then hello.
     pub(crate) fn request_configure(&self) {
         self.trigger.send_modify(|t| t.configure += 1);
@@ -279,6 +316,18 @@ impl Shared {
             (own.configured.clone(), Self::own_status(&own))
         };
         let configured = configured.unwrap_or_else(Configured::ok);
+        let mut request_kinds = self.described.request_kinds.clone();
+        if !configured.scopes.is_empty()
+            && !request_kinds
+                .iter()
+                .any(|d| d.kind == StandardRequestKind::Scan)
+        {
+            request_kinds.push(RequestKindDecl {
+                kind: StandardRequestKind::Scan.into(),
+                params_schema: None,
+                result_schema: None,
+            });
+        }
         let mut scopes = Bounded::new();
         for scope in configured.scopes {
             if scopes.try_push(scope).is_err() {
@@ -300,7 +349,7 @@ impl Shared {
             scopes,
             event_kinds: d.event_kinds.clone(),
             action_kinds: d.action_kinds.clone(),
-            request_kinds: d.request_kinds.clone(),
+            request_kinds,
             settings_schema: d.settings_schema.clone(),
             limits: Some(HelloLimits {
                 max_in_flight: Some(d.max_in_flight),

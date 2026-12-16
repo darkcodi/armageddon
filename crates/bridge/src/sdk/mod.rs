@@ -5,7 +5,11 @@
 //! - keeps the settings and their secrets (§9.2, §9.3, §14);
 //! - pushes through a durable outbox, at least once and in order (§17.1);
 //! - performs actions at most once per key, across restarts too, never after their deadline,
-//!   and `test.echo` itself (§9.4, §9.5, §12).
+//!   and `test.echo` itself (§9.4, §9.5, §12);
+//! - answers requests, up to `max_in_flight` at once, and `scan` and `test.ping` itself (§9.6,
+//!   §13);
+//! - scans each scope on its interval, picking the windows and resuming where the last
+//!   complete one ended (§11, §21.6).
 //!
 //! ```no_run
 //! use armageddon_bridge::sdk::{self, Bridge, Configured, Ctx, Describe, Settings};
@@ -32,8 +36,8 @@
 //!
 //! # Its own state
 //!
-//! In `ARMAGEDDON_STATE_DIR`: `settings.json`, `secrets.json`, `outbox/` and `actions/`, all
-//! owner-only.
+//! In `ARMAGEDDON_STATE_DIR`: `settings.json`, `secrets.json`, `outbox/`, `actions/`,
+//! `requests/` and `scans.json`, all owner-only.
 //!
 //! # Its log
 //!
@@ -55,6 +59,8 @@ mod log;
 mod outbox;
 mod points;
 mod push;
+mod requests;
+mod scans;
 mod server;
 mod settings;
 mod shared;
@@ -76,6 +82,8 @@ pub use env::{
 pub use log::{Level, Log};
 pub use outbox::{DEFAULT_CAP, MAX_ITEM_BYTES, PushError};
 pub use points::{CrashPoint, PAUSE_VAR};
+pub use requests::Answered;
+pub use scans::Scanned;
 pub use settings::{FileSecrets, SecretStore, Settings};
 
 use auth::TokenCheck;
@@ -84,6 +92,8 @@ use daemon::Daemon;
 use keys::KeyStore;
 use outbox::Outbox;
 use points::Points;
+use requests::RequestStore;
+use scans::Scans;
 use settings::SettingsStore;
 use shared::Shared;
 
@@ -106,6 +116,8 @@ pub enum StartError {
     Outbox(std::io::Error),
     #[error("the actions' journal can't be opened: {0}")]
     Actions(std::io::Error),
+    #[error("the requests' journal can't be opened: {0}")]
+    Requests(std::io::Error),
     #[error("the daemon's client can't be made: {0}")]
     Client(String),
     #[error("can't serve on 127.0.0.1:{port}: {error}")]
@@ -126,7 +138,11 @@ impl StartError {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Env(_) | Self::Describe(_) | Self::StateDir(_) | Self::Settings(_) => EX_CONFIG,
-            Self::Outbox(_) | Self::Actions(_) | Self::Client(_) | Self::Bind { .. } => 1,
+            Self::Outbox(_)
+            | Self::Actions(_)
+            | Self::Requests(_)
+            | Self::Client(_)
+            | Self::Bind { .. } => 1,
         }
     }
 }
@@ -256,6 +272,21 @@ impl<B: Bridge> Sdk<B> {
         .await
         .map_err(|e| StartError::Actions(std::io::Error::other(e)))?
         .map_err(StartError::Actions)?;
+        let (asked, asks) = tokio::sync::mpsc::unbounded_channel();
+        let (requests, scans) = tokio::task::spawn_blocking({
+            let dir = state_dir.clone();
+            let log = log.clone();
+            let outbox = outbox.clone();
+            let now = clock.now();
+            move || {
+                let scans = Scans::open(&dir, &log);
+                RequestStore::open(&dir.join("requests"), log, outbox, asked, now)
+                    .map(|requests| (requests, scans))
+            }
+        })
+        .await
+        .map_err(|e| StartError::Requests(std::io::Error::other(e)))?
+        .map_err(StartError::Requests)?;
         let daemon = Daemon::new(env.daemon.clone(), &env.token).map_err(StartError::Client)?;
 
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", env.port))
@@ -282,6 +313,8 @@ impl<B: Bridge> Sdk<B> {
             daemon,
             settings,
             Arc::new(keys),
+            Arc::new(requests),
+            scans,
             points,
             described,
             base_url.clone(),
@@ -306,7 +339,12 @@ impl<B: Bridge> Sdk<B> {
         log.info(format!("listening on {base_url}"));
 
         shared.request_configure();
-        let executor = tokio::spawn(actions::executor(shared.clone(), bridge.clone(), queued));
+        // Each of these finishes its running work within the drain when the bridge stops.
+        let draining = vec![
+            tokio::spawn(actions::executor(shared.clone(), bridge.clone(), queued)),
+            tokio::spawn(requests::runner(shared.clone(), bridge.clone(), asks)),
+            tokio::spawn(scans::scheduler(shared.clone(), bridge.clone())),
+        ];
         let tasks = vec![
             tokio::spawn(hello::announcer(shared.clone(), bridge)),
             tokio::spawn(push::pusher(shared.clone())),
@@ -317,7 +355,7 @@ impl<B: Bridge> Sdk<B> {
             ctx: Ctx(shared),
             server: Some(server),
             stop_serving: Some(stop_serving),
-            executor: Some(executor),
+            draining,
             tasks,
         })
     }
@@ -329,7 +367,8 @@ pub struct Running {
     ctx: Ctx,
     server: Option<JoinHandle<()>>,
     stop_serving: Option<tokio::sync::oneshot::Sender<()>>,
-    executor: Option<JoinHandle<()>>,
+    /// The actions' executor, the requests' runner and the scan scheduler.
+    draining: Vec<JoinHandle<()>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -351,10 +390,11 @@ impl Running {
         &self.ctx
     }
 
-    /// Stops serving and takes no new action. Within `drain`, an action running finishes,
-    /// and what waits in the outbox is pushed; then it stops. An action still running then is
-    /// cut off (`unknown` at the next start); actions not begun, and what the outbox still
-    /// holds, wait for the next start.
+    /// Stops serving, and begins no new action, request or scan. Within `drain`, those running
+    /// finish and what waits in the outbox is pushed; then it stops. What still runs then is
+    /// cut off: an action is `unknown` at the next start, a request runs again, a scan's
+    /// window comes again. Actions and requests not begun, and what the outbox still holds,
+    /// wait for the next start.
     pub async fn stop(mut self, drain: Duration) {
         if let Some(stop) = self.stop_serving.take() {
             let _ = stop.send(());
@@ -362,13 +402,13 @@ impl Running {
         let shared = &self.ctx.0;
         let deadline = tokio::time::Instant::now() + drain;
         shared.stopping.send_replace(true);
-        if let Some(executor) = self.executor.as_mut() {
-            let _ = tokio::time::timeout_at(deadline, executor).await;
+        for worker in &mut self.draining {
+            let _ = tokio::time::timeout_at(deadline, worker).await;
         }
         while !shared.outbox.is_empty() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        // An action still running is cut off when `self` drops, below.
+        // Work still running is cut off when `self` drops, below.
         for task in &self.tasks {
             task.abort();
         }
@@ -380,10 +420,7 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        if let Some(executor) = &self.executor {
-            executor.abort();
-        }
-        for task in &self.tasks {
+        for task in self.draining.iter().chain(&self.tasks) {
             task.abort();
         }
         if let Some(server) = &self.server {

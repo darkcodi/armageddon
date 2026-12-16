@@ -77,6 +77,20 @@ impl Daemon {
             .header(crate::PROTOCOL_HEADER, self.protocol.clone())
             .header(CONTENT_TYPE, "application/json")
             .body(body);
+        self.send(request).await
+    }
+
+    /// `GET path` (SPEC §8.6), its answer sorted as a push's is.
+    pub(crate) async fn get(&self, path: &str) -> Answer {
+        let request = self
+            .http
+            .get(self.base.endpoint(path))
+            .header(AUTHORIZATION, self.authorization.clone())
+            .header(crate::PROTOCOL_HEADER, self.protocol.clone());
+        self.send(request).await
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> Answer {
         let mut response = match request.send().await {
             Ok(response) => response,
             Err(e) => {

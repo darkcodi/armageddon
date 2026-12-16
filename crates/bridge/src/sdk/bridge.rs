@@ -4,21 +4,25 @@
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use armageddon_proto::actions::ActionRequest;
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::{Account, ActionKindDecl, BridgeInfo, RequestKindDecl, Scope};
 use armageddon_proto::limits::DEFAULT_MAX_IN_FLIGHT;
+use armageddon_proto::requests::RequestCall;
 use armageddon_proto::vocab::{StandardActionKind, StandardRequestKind};
 use armageddon_proto::{
     ActionKind, BridgeState, ErrorCode, Event, EventKind, PreconditionName, RequestKind,
-    ScanReport, StatusPush, System, Timestamp,
+    ScanReport, StatusPush, System, Timestamp, Window,
 };
 use serde_json::Value;
 
 use super::actions::Acted;
 use super::log::Level;
 use super::outbox::{DEFAULT_CAP, Kind, NewItem, PushError};
+use super::requests::Answered;
+use super::scans::Scanned;
 use super::settings::{SecretStore, Settings};
 use super::shared::{Described, Shared};
 
@@ -65,6 +69,45 @@ pub trait Bridge: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// Scans one scope over one window, half-open by `occurred_at` (SPEC §11): every event in
+    /// it, and the truth about it. Answer [`Scanned::complete`] only when nothing in the window
+    /// can be missing; when unsure, [`Scanned::partial`] (SPEC §11.2).
+    ///
+    /// The SDK picks the windows: from where the scope's last complete window ended, less
+    /// [`Options::scan_overlap`], to now, at most [`Options::scan_step`] long, so a bridge
+    /// that slept catches up in steps (SPEC §21.6). Each scope with an interval is scanned on
+    /// it while the bridge is `ok` or `degraded`; a `scan` request scans now. One scan runs at
+    /// a time. The events are pushed before the report, and a window comes again until it is
+    /// complete.
+    fn scan(
+        &self,
+        scope: &Scope,
+        window: Window,
+        ctx: &Ctx,
+    ) -> impl Future<Output = Scanned> + Send {
+        let _ = (scope, window, ctx);
+        async { Scanned::failed(ErrorCode::Unavailable, "this bridge doesn't scan") }
+    }
+
+    /// Answers a request of a kind [`Describe::request`] declared (SPEC §13): never `scan` or
+    /// `test.ping`, which the SDK answers. Requests are read-only: change nothing outside to
+    /// answer one. `thread` and `search` answer [`Answered::events`]; `object` and
+    /// `change.diff` a result of their shape. Several may run at once, up to
+    /// [`Options::max_in_flight`]. The SDK sets each event's `request_id`, and pushes the
+    /// events before the outcome.
+    fn request(&self, call: &RequestCall, ctx: &Ctx) -> impl Future<Output = Answered> + Send {
+        let _ = (call, ctx);
+        async { Answered::failed(ErrorCode::Internal, "this bridge answers no requests") }
+    }
+
+    /// Problems with a request's params, beyond what its kind's schema says: each one's path
+    /// below `params`. Any problem refuses the request with `422 invalid_params` (SPEC §9.6). A
+    /// standard kind's params are already read by its schema; a vendor kind's are checked only
+    /// here. Never called for `scan` or `test.ping`.
+    fn check_params(&self, _call: &RequestCall) -> Vec<Problem> {
+        Vec::new()
+    }
+
     /// How the SDK runs this bridge.
     fn options(&self) -> Options {
         Options::default()
@@ -84,6 +127,11 @@ pub struct Options {
     pub max_in_flight: u32,
     /// How many bytes may wait in the outbox before events are refused.
     pub outbox_cap: u64,
+    /// How far back each window starts before the last complete one ended, for events the
+    /// source indexes late (SPEC §11.2).
+    pub scan_overlap: Duration,
+    /// The longest window: a scope far behind is caught up in steps this long.
+    pub scan_step: Duration,
 }
 
 impl Default for Options {
@@ -91,6 +139,8 @@ impl Default for Options {
         Self {
             max_in_flight: DEFAULT_MAX_IN_FLIGHT,
             outbox_cap: DEFAULT_CAP,
+            scan_overlap: Duration::from_secs(5 * 60),
+            scan_step: Duration::from_secs(60 * 60),
         }
     }
 }
@@ -105,7 +155,7 @@ pub struct Describe {
     settings_schema: Option<Value>,
     event_kinds: Vec<String>,
     actions: Vec<(String, String, Option<Value>, Vec<String>)>,
-    requests: Vec<String>,
+    requests: Vec<(String, Option<Value>, Option<Value>)>,
 }
 
 impl Describe {
@@ -172,9 +222,23 @@ impl Describe {
         self
     }
 
-    /// A request kind it answers (SPEC §13).
+    /// A standard request kind it answers (SPEC §13.4). `scan` and `test.ping` are the SDK's:
+    /// `scan` is declared once the bridge has a scope.
     pub fn request(mut self, kind: impl Into<String>) -> Self {
-        self.requests.push(kind.into());
+        self.requests.push((kind.into(), None, None));
+        self
+    }
+
+    /// A vendor request kind (`x.<system>.<name>`), with the schemas of its params and result
+    /// (SPEC §13.4).
+    pub fn vendor_request(
+        mut self,
+        kind: impl Into<String>,
+        params_schema: Value,
+        result_schema: Value,
+    ) -> Self {
+        self.requests
+            .push((kind.into(), Some(params_schema), Some(result_schema)));
         self
     }
 
@@ -236,12 +300,12 @@ impl Describe {
             });
         }
         let mut request_kinds = Vec::new();
-        for (i, kind) in self.requests.iter().enumerate() {
+        for (i, (kind, params_schema, result_schema)) in self.requests.into_iter().enumerate() {
             match RequestKind::try_from(kind.as_str()) {
                 Ok(kind) => request_kinds.push(RequestKindDecl {
                     kind,
-                    params_schema: None,
-                    result_schema: None,
+                    params_schema,
+                    result_schema,
                 }),
                 Err(e) => problems.push(Problem::new(format!("request_kinds[{i}]"), e.to_string())),
             }
@@ -258,6 +322,12 @@ impl Describe {
         }
         if options.max_in_flight == 0 {
             problems.push(Problem::new("limits.max_in_flight", "at least 1"));
+        }
+        if options.scan_step <= options.scan_overlap {
+            problems.push(Problem::new(
+                "options.scan_step",
+                "longer than options.scan_overlap, or scans never catch up",
+            ));
         }
         let Ok(system) = system else {
             return Err(problems);
@@ -276,6 +346,8 @@ impl Describe {
             action_kinds,
             request_kinds,
             max_in_flight: options.max_in_flight,
+            scan_overlap: options.scan_overlap,
+            scan_step: options.scan_step,
         })
     }
 }
@@ -452,6 +524,7 @@ mod tests {
             .request("Bad Request")
             .check(&Options {
                 max_in_flight: 0,
+                scan_step: Duration::from_secs(300),
                 ..Options::default()
             })
             .unwrap_err();
@@ -463,7 +536,8 @@ mod tests {
                 "event_kinds[1]",
                 "action_kinds[0].preconditions[0]",
                 "request_kinds[0]",
-                "limits.max_in_flight"
+                "limits.max_in_flight",
+                "options.scan_step"
             ]
         );
     }

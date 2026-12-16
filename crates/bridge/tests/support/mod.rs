@@ -238,6 +238,7 @@ fn default_answer(method: &Method, seen: &Seen) -> Response {
         ("POST", "/v1/scans") => json!({"accepted": count("scans"), "rejected": []}),
         ("POST", "/v1/outcomes") => json!({"accepted": count("outcomes"), "rejected": []}),
         ("POST", "/v1/status") => return StatusCode::NO_CONTENT.into_response(),
+        ("GET", "/v1/coverage") => json!({"scopes": []}),
         _ => return error(404, "not_found", None),
     };
     json_response(200, &body)
@@ -343,7 +344,8 @@ impl Lines {
     }
 }
 
-/// A small bridge: a room to watch, a token as a secret.
+/// A small bridge: a room to watch, a token as a secret. Its scope is watched by events alone,
+/// so it is never scanned on an interval.
 #[derive(Clone, Default)]
 pub struct Room {
     pub options: Option<Options>,
@@ -384,7 +386,7 @@ impl Bridge for Room {
                 id: format!("room:{room}").parse().unwrap(),
                 label: format!("#{room}"),
                 kind: "room".into(),
-                interval_seconds: Some(300),
+                interval_seconds: None,
             }),
             None => Configured::needs_settings("Set a room"),
         }

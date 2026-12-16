@@ -188,6 +188,10 @@ event ─▶ ingest: validate, dedupe, revisions, late ─▶ correlate: subject
 - **Inference** goes through Claude Code too: `claude -p --json-schema --tools "" --restricted
   --no-session-persistence`. That means one sign-in and no API key. Another implementation (the
   API, Ollama) can replace it behind the trait.
+- **No auto-memory**: every `claude` the daemon starts gets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`
+  and `"autoMemoryEnabled": false` in its `--settings`. `--restricted` ignores your settings
+  files, so auto-memory would otherwise be on, and no run may leave memories for a later one to
+  read.
 - **Permission prompts** go to the daemon, which shows each one as an Inbox card and as a bar
   under the session.
 - **MCP tools**, served by the daemon through `armctl mcp`: `events.search`, `events.get`,
@@ -276,7 +280,7 @@ when it is done.
 | --- | --- | --- |
 | S1 UI stack | Do GPUI 0.3.0 and gpui-component 1.0.0 (or gpui-kit) build and run on Fedora, under Wayland and X11, and on macOS, with our theme, fonts and icons? | A window shows the sidebar, a virtual list, a dialog and a settings page, in both themes, following the system, with drawn window controls on Linux. The exact crates and features are recorded |
 | S2 Terminal | Can our own GPUI element host a full-screen TUI through `alacritty_terminal`, or is one of the other candidates vision names better? | `claude --resume <id>` is usable in the app: colours, cursor, resize, scrollback, selection and copy, paste, mouse, the alternate screen |
-| S3 Claude driver | Does the stream-json driver do everything §3.5 needs? | A scripted session calls our MCP tool; hits a tool outside its list and has the prompt answered by our host; returns `--json-schema` output; is interrupted mid-turn; resumes with the same id after an interactive `claude --resume` in between; reports usage and cost; and has exactly the tools `--tools` names. S3 also records whether Claude Code's own Bash sandbox setting can fence the coder at the OS level |
+| S3 Claude driver | Does the stream-json driver do everything §3.5 needs? | A scripted session calls our MCP tool; hits a tool outside its list and has the prompt answered by our host; returns `--json-schema` output; is interrupted mid-turn; resumes with the same id after an interactive `claude --resume` in between; reports usage and cost; has exactly the tools `--tools` names; and keeps no auto-memory. S3 also records whether Claude Code's own Bash sandbox setting can fence the coder at the OS level |
 | S4 API and service | Does newline-delimited JSON over a Unix socket feed GPUI smoothly without tokio, and does the service work on both OSes? | The app takes 50 pushes a second with no dropped frames; the peer check tells the app from `armctl`; the daemon, run as a systemd user unit and as a launchd agent, reads and writes a keyring item without a prompt |
 
 **Done when** CI is green on both OSes and S1–S4 have written answers: the UI crates, the

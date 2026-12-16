@@ -64,8 +64,10 @@ pub trait StyledExt: Styled + Sized {
         self.font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
     }
 
-    /// DESIGN §Accessibility's focus ring, 2 px of `ring` outside a 2 px gap, shown while the
-    /// element has keyboard focus (focus that came from a click shows none).
+    /// DESIGN §Accessibility's focus ring for a filled control (a labelled button), 2 px of
+    /// `ring` outside a 2 px gap, as shadows, shown while the element has keyboard focus (focus
+    /// that came from a click shows none). A shadow fills under the control, so a control with no
+    /// fill of its own takes [`focus_ring_over`] instead.
     fn focus_ring(self, cx: &App) -> Self
     where
         Self: gpui::InteractiveElement,
@@ -290,17 +292,21 @@ pub fn spinner(id: impl Into<gpui::ElementId>, color: Hsla) -> impl IntoElement 
 }
 
 /// A sidebar row (both windows' sidebars): 28 high, its icon or glyph and its words 8 apart,
-/// the selected colour when selected and the hover colour under the pointer, and the focus ring.
-/// `focus` is the row's place in the tab order.
+/// the selected colour when selected and the hover colour under the pointer, and the focus ring
+/// over the sidebar's chrome. `focus` is the row's place in the tab order; `radius` its corners,
+/// 6 for a row and 8 for an icon in a row's place (Settings).
 pub fn nav_row(
     id: impl Into<gpui::ElementId>,
     focus: &gpui::FocusHandle,
     selected: bool,
+    radius: f32,
+    window: &gpui::Window,
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
     use gpui::{InteractiveElement as _, prelude::FluentBuilder as _};
     let theme = cx.theme();
     let (active, hover) = (theme.sidebar_primary, theme.sidebar_accent);
+    let chrome = States::current(cx).chrome.0;
     div()
         .id(id)
         .track_focus(focus)
@@ -310,21 +316,27 @@ pub fn nav_row(
         .items_center()
         .gap(px(8.))
         .px(px(8.))
-        .rounded(px(6.))
+        .rounded(px(radius))
         .min_w_0()
         .when(selected, |s| s.bg(active))
         .when(!selected, |s| s.hover(move |s| s.bg(hover)))
-        .focus_ring(cx)
+        .when(ring_shown(focus, window), |s| {
+            s.child(focus_ring_over(radius, chrome, cx))
+        })
 }
 
 /// A 28 px icon button (the sidebar toggle, Settings): muted, the accent under the pointer and
-/// the pressed colour while held, as the mock's `.btn.icon`.
+/// the pressed colour while held, as the mock's `.btn.icon`, with the focus ring over
+/// `surface`, what the button sits on.
 pub fn icon_button(
     id: impl Into<gpui::ElementId>,
     name: &str,
     focus: &gpui::FocusHandle,
+    surface: Hsla,
+    window: &gpui::Window,
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
+    use gpui::prelude::FluentBuilder as _;
     use gpui::{InteractiveElement as _, StatefulInteractiveElement as _};
     let theme = cx.theme();
     let (hover, pressed) = (theme.accent, theme.secondary_active);
@@ -333,7 +345,42 @@ pub fn icon_button(
         .track_focus(focus)
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(pressed))
-        .focus_ring(cx)
+        .when(ring_shown(focus, window), |s| {
+            s.child(focus_ring_over(8., surface, cx))
+        })
+}
+
+/// Whether `focus`'s element shows the focus ring now: it has the focus, and the keyboard gave
+/// it (a click shows none).
+pub fn ring_shown(focus: &gpui::FocusHandle, window: &gpui::Window) -> bool {
+    focus.is_focused(window) && window.last_input_was_keyboard()
+}
+
+/// DESIGN §Accessibility's focus ring for a control with no fill of its own (rows, icon
+/// buttons), as a child of the control: 2 px of `ring` outside a 2 px gap of `surface`, what
+/// the control sits on, both hollow, so the control's own fill shows through unchanged. It is
+/// painted after everything else in the window, so a neighbour drawn later (the selected row
+/// below) can't cover its edge. `radius` is the control's corner radius.
+pub fn focus_ring_over(radius: f32, surface: Hsla, cx: &App) -> impl IntoElement {
+    let ring = cx.theme().ring;
+    gpui::deferred(
+        div()
+            .absolute()
+            .top(px(-4.))
+            .left(px(-4.))
+            .right(px(-4.))
+            .bottom(px(-4.))
+            .rounded(px(radius + 4.))
+            .border_2()
+            .border_color(ring)
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(radius + 2.))
+                    .border_2()
+                    .border_color(surface),
+            ),
+    )
 }
 
 /// The icon button, disabled: as it is enabled, at [`DISABLED_OPACITY`]. A plain `Div` with no
@@ -360,7 +407,7 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    use gpui::{Context, InteractiveElement as _, Pixels, Render, Window};
+    use gpui::{Context, Entity, InteractiveElement as _, Pixels, Render, Window};
     use gpui_component::{Theme, ThemeMode};
 
     use super::*;
@@ -608,5 +655,150 @@ mod tests {
                 }
             }
         });
+    }
+
+    /// Two touching sidebar rows on the chrome, as in the sidebar: Agents, then Pins, selected.
+    struct Rows {
+        agents: gpui::FocusHandle,
+        pins: gpui::FocusHandle,
+    }
+
+    impl Render for Rows {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            window.set_rem_size(cx.theme().font_size);
+            let fg = cx.theme().sidebar_foreground;
+            div().p(px(40.)).bg(States::current(cx).chrome.0).child(
+                div()
+                    .w(px(220.))
+                    .flex()
+                    .flex_col()
+                    .child(
+                        nav_row("agents", &self.agents, false, 6., window, cx)
+                            .debug_selector(|| "agents".into())
+                            .child(text(13., 400, fg, "Agents")),
+                    )
+                    .child(
+                        nav_row("pins", &self.pins, true, 6., window, cx)
+                            .debug_selector(|| "pins".into())
+                            .child(text(13., 400, fg, "Pins")),
+                    ),
+            )
+        }
+    }
+
+    fn rows(cx: &mut gpui::TestAppContext) -> (Entity<Rows>, &mut gpui::VisualTestContext) {
+        init(cx);
+        let (rows, cx) = cx.add_window_view(|_, cx| Rows {
+            agents: cx.focus_handle(),
+            pins: cx.focus_handle(),
+        });
+        cx.run_until_parked();
+        (rows, cx)
+    }
+
+    /// Focuses a row as the keyboard does.
+    fn key_focus(cx: &mut gpui::VisualTestContext, focus: gpui::FocusHandle) {
+        cx.update(|window, cx| window.focus(&focus, cx));
+        cx.simulate_keystrokes("x");
+        cx.run_until_parked();
+    }
+
+    /// The hollow quad painted `by` pixels outside `selector`'s bounds: its border colour,
+    /// border widths, and its place in the drawing. Quads are drawn by draw order, and those
+    /// sharing one in the order of the scene's list, which is the order compared here.
+    fn outline(
+        cx: &mut gpui::VisualTestContext,
+        selector: &'static str,
+        by: f32,
+    ) -> Option<(Hsla, [f32; 4], (u32, usize))> {
+        let at = bounds(cx, selector).dilate(px(by));
+        cx.update(|window, _| {
+            let at = at.scale(window.scale_factor());
+            let scale = window.scale_factor();
+            window
+                .painted_quads()
+                .iter()
+                .enumerate()
+                .find(|(_, q)| q.bounds == at && q.background.as_solid().is_none_or(|c| c.a == 0.))
+                .map(|(ix, q)| {
+                    let w = q.border_widths;
+                    (
+                        q.border_color,
+                        [w.top, w.right, w.bottom, w.left].map(|w| w.0 / scale),
+                        (q.order, ix),
+                    )
+                })
+        })
+    }
+
+    /// The place in the drawing of the solid fill painted exactly over `selector`.
+    fn fill_order(
+        cx: &mut gpui::VisualTestContext,
+        selector: &'static str,
+    ) -> Option<(u32, usize)> {
+        let at = bounds(cx, selector);
+        cx.update(|window, _| {
+            let at = at.scale(window.scale_factor());
+            window
+                .painted_quads()
+                .iter()
+                .enumerate()
+                .find(|(_, q)| q.bounds == at && q.background.as_solid().is_some_and(|c| c.a > 0.))
+                .map(|(ix, q)| (q.order, ix))
+        })
+    }
+
+    #[gpui::test]
+    fn a_focused_row_keeps_its_own_fill_and_a_whole_ring_over_its_neighbour(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (rows, cx) = rows(cx);
+        let (ring, chrome, selected) = cx.update(|_, cx| {
+            (
+                cx.theme().ring,
+                States::current(cx).chrome.0,
+                cx.theme().sidebar_primary,
+            )
+        });
+        let agents = cx.update(|_, cx| rows.read(cx).agents.clone());
+        key_focus(cx, agents);
+
+        // No fill of its own, focused or not: only Pins, selected, is filled.
+        assert_eq!(fill(cx, "agents"), None);
+        assert_eq!(fill(cx, "pins"), Some(selected));
+        // 2 px of ring outside 2 px of the chrome it sits on, both whole on all four sides, and
+        // painted after the selected row below, whose fill would otherwise cover their bottom.
+        let (colour, widths, ring_order) = outline(cx, "agents", 4.).expect("the ring");
+        assert_eq!((colour, widths), (ring, [2.; 4]));
+        let (colour, widths, gap_order) = outline(cx, "agents", 2.).expect("the gap");
+        assert_eq!((colour, widths), (chrome, [2.; 4]));
+        let pins = fill_order(cx, "pins").expect("Pins' fill");
+        assert!(
+            ring_order > pins && gap_order > pins,
+            "{ring_order:?} {gap_order:?} {pins:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_focused_selected_row_keeps_the_selected_fill(cx: &mut gpui::TestAppContext) {
+        let (rows, cx) = rows(cx);
+        let selected = cx.update(|_, cx| cx.theme().sidebar_primary);
+        let pins = cx.update(|_, cx| rows.read(cx).pins.clone());
+        key_focus(cx, pins);
+        assert_eq!(fill(cx, "pins"), Some(selected));
+        assert!(outline(cx, "pins", 4.).is_some());
+    }
+
+    #[gpui::test]
+    fn a_click_gives_the_focus_and_no_ring(cx: &mut gpui::TestAppContext) {
+        let (rows, cx) = rows(cx);
+        let agents = cx.update(|_, cx| rows.read(cx).agents.clone());
+        key_focus(cx, agents.clone());
+        assert!(outline(cx, "agents", 4.).is_some());
+        let at = bounds(cx, "agents").center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| agents.is_focused(window)));
+        assert_eq!(outline(cx, "agents", 4.), None);
     }
 }

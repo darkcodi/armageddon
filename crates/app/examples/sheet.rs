@@ -54,7 +54,7 @@ impl Sheet {
         }
     }
 
-    fn buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn buttons(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let quiet: Vec<FocusHandle> = (0..3).map(|_| cx.focus_handle().tab_stop(false)).collect();
         let subtle = States::current(cx).foreground_subtle.0;
         let muted = cx.theme().muted_foreground;
@@ -84,7 +84,8 @@ impl Sheet {
         };
         let placed = |e: AnyElement| cell().child(e).into_any_element();
         let dots = |id: &'static str, focus: &FocusHandle| {
-            ui::icon_button(id, "ellipsis", focus, cx).into_any_element()
+            ui::icon_button(id, "ellipsis", focus, cx.theme().background, window, cx)
+                .into_any_element()
         };
         v_flex()
             .gap(px(16.))
@@ -138,18 +139,18 @@ impl Sheet {
             .child(blank("Sizes", 32.))
     }
 
-    fn sidebar_rows(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn sidebar_rows(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let quiet: Vec<FocusHandle> = (0..6).map(|_| cx.focus_handle().tab_stop(false)).collect();
         let theme = cx.theme();
         let states = States::current(cx);
         let (fg, muted) = (theme.sidebar_foreground, theme.muted_foreground);
         let place = |id: &'static str, name: &str, label: &'static str, selected, focus| {
-            ui::nav_row(id, focus, selected, cx)
+            ui::nav_row(id, focus, selected, 6., window, cx)
                 .child(icon(name, 16, muted))
                 .child(text(13., 400, fg, label).flex_1())
         };
         let ws = |id: &'static str, state, title: &'static str, focus| {
-            ui::nav_row(id, focus, false, cx)
+            ui::nav_row(id, focus, false, 6., window, cx)
                 .child(state_glyph(state, cx))
                 .child(text(13., 400, fg, title).flex_1().min_w_0().truncate())
         };
@@ -310,9 +311,9 @@ impl Sheet {
 }
 
 impl Render for Sheet {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let buttons = self.buttons(cx).into_any_element();
-        let sidebar_rows = self.sidebar_rows(cx).into_any_element();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let buttons = self.buttons(window, cx).into_any_element();
+        let sidebar_rows = self.sidebar_rows(window, cx).into_any_element();
         let theme = cx.theme();
         let (fg, muted) = (theme.foreground, theme.muted_foreground);
         let h2 = |s: &'static str| text(15., 600, fg, s).mt(px(40.)).mb(px(16.));

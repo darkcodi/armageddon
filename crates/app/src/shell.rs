@@ -199,7 +199,9 @@ impl Shell {
         };
         let foreground = cx.theme().sidebar_foreground;
         let rows = self.rows();
-        let row_el = |ix: usize, this: &Self, cx: &Context<Self>| this.row(ix, rows[ix], cx);
+        let window: &Window = window;
+        let row_el =
+            |ix: usize, this: &Self, cx: &Context<Self>| this.row(ix, rows[ix], window, cx);
 
         let mut places = v_flex();
         let mut workstreams = v_flex();
@@ -250,14 +252,14 @@ impl Shell {
                     .child(drag),
             )
             .child(places)
-            .child(self.row(head_ix, Row::Place(Place::Workstreams), cx))
+            .child(self.row(head_ix, Row::Place(Place::Workstreams), window, cx))
             .child(workstreams)
             .child(foot)
             .text_color(foreground)
             .into_any_element()
     }
 
-    fn row(&self, ix: usize, row: Row, cx: &Context<Self>) -> AnyElement {
+    fn row(&self, ix: usize, row: Row, window: &Window, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let states = States::current(cx);
         let muted = theme.muted_foreground;
@@ -266,7 +268,8 @@ impl Shell {
             .clone()
             .tab_index(ix as isize)
             .tab_stop(true);
-        let base = ui::nav_row(("sidebar-row", ix), &focus, selected, cx)
+        let radius = if row == Row::Settings { 8. } else { 6. };
+        let base = ui::nav_row(("sidebar-row", ix), &focus, selected, radius, window, cx)
             .on_click(cx.listener(move |this, _, window, cx| this.choose(row, window, cx)));
         let place = |name: &'static str, label: &'static str| {
             (
@@ -330,7 +333,6 @@ impl Shell {
                 .px_0()
                 .ml_auto()
                 .justify_center()
-                .rounded(px(8.))
                 .child(icon("settings", 16, muted))
                 .into_any_element(),
         }
@@ -339,9 +341,15 @@ impl Shell {
     // ---- The window -------------------------------------------------------------------------
 
     /// The sidebar toggle, in the top bar: after the traffic lights on macOS, at the edge on Linux.
-    fn toggle_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn toggle_button(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focus = self.toggle.clone().tab_index(1).tab_stop(true);
-        ui::icon_button("sidebar-toggle", "panel-left", &focus, cx)
+        // It sits on the sidebar while that shows, and on the content when it's hidden.
+        let surface = if self.sidebar_visible(window) {
+            States::current(cx).chrome.0
+        } else {
+            cx.theme().background
+        };
+        ui::icon_button("sidebar-toggle", "panel-left", &focus, surface, window, cx)
             .absolute()
             .top(px(12.))
             .left(px(if cfg!(target_os = "macos") { 84. } else { 12. }))
@@ -434,7 +442,7 @@ impl Render for Shell {
         } else {
             root.children(sidebar).child(content)
         };
-        root.child(self.toggle_button(cx)).children(tools)
+        root.child(self.toggle_button(window, cx)).children(tools)
     }
 }
 

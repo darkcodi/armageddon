@@ -126,7 +126,7 @@ impl SettingsWindow {
             .position(|p| *p == Page::Autonomy)
             .unwrap_or(pages.len());
         let rows = |range: std::ops::Range<usize>| {
-            v_flex().children(range.map(|ix| self.row(ix, pages[ix], cx)))
+            v_flex().children(range.map(|ix| self.row(ix, pages[ix], window, cx)))
         };
         v_flex()
             .id("settings-nav")
@@ -161,7 +161,7 @@ impl SettingsWindow {
             .child(rows(rest_from..pages.len()).mt(px(20.)))
     }
 
-    fn row(&self, ix: usize, page: Page, cx: &Context<Self>) -> AnyElement {
+    fn row(&self, ix: usize, page: Page, window: &Window, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let states = States::current(cx);
         let muted = theme.muted_foreground;
@@ -170,7 +170,7 @@ impl SettingsWindow {
             .clone()
             .tab_index(ix as isize)
             .tab_stop(true);
-        let row = ui::nav_row(("settings-row", ix), &focus, selected, cx)
+        let row = ui::nav_row(("settings-row", ix), &focus, selected, 6., window, cx)
             .on_click(cx.listener(move |this, _, window, cx| this.show(page, window, cx)));
         let label = |s: SharedString| {
             text(13., 400, theme.sidebar_foreground, s)

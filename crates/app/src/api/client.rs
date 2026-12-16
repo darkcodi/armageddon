@@ -10,8 +10,14 @@
 //!   over a gap: until the fresh snapshot comes, the old one stays and takes no pushes.
 //! - **Offline keeps what it knew.** When the connection ends, the data stays as it was then,
 //!   with that time, and every call fails until hello again.
+//! - **Answers in time.** Hello, and each subscribe the client sends on its own, is answered
+//!   within [`ANSWER_PATIENCE`] or the connection is closed as offline: a daemon that accepts
+//!   and never answers (wedged, or stopped with its socket still listening) shows the pill, not
+//!   old data as if it were current. Calls get their own deadlines per method, with the first
+//!   the UI makes (M3-bridges): the daemon holds a keyring call up to 120 s.
 
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::bridges::{LOG_PAGE, LogPage};
@@ -71,6 +77,12 @@ pub enum CallError {
     TooLarge,
 }
 
+/// How long hello, and a subscribe the client sent on its own, may wait for its answer.
+pub const ANSWER_PATIENCE: Duration = Duration::from_secs(10);
+
+/// The client's monotonic clock: the executor's in the app, so tests can advance it.
+pub type Monotonic = Box<dyn Fn() -> Instant>;
+
 /// Whether the connection is still open after an event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Flow {
@@ -98,6 +110,9 @@ struct Watch {
 
 pub struct Client {
     version: String,
+    clock: Monotonic,
+    /// When each hello and subscribe still waiting was sent, by request id.
+    asked: HashMap<u64, Instant>,
     conn: Option<Conn>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
@@ -120,6 +135,11 @@ pub struct Client {
 impl Client {
     /// A client that knows nothing yet, saying hello as `version`.
     pub fn new(version: impl Into<String>) -> Self {
+        Self::with_clock(version, Box::new(Instant::now))
+    }
+
+    /// A client that knows nothing yet, timing its answers by `clock`.
+    pub fn with_clock(version: impl Into<String>, clock: Monotonic) -> Self {
         // Always watched: the bridges, for the sidebar's health line and Settings' nav, and
         // every scope's coverage; both are what the cache keeps.
         let watched = [Topic::Bridges, Topic::Coverage]
@@ -136,6 +156,8 @@ impl Client {
             .collect();
         Self {
             version: version.into(),
+            clock,
+            asked: HashMap::new(),
             conn: None,
             next_id: 1,
             pending: HashMap::new(),
@@ -258,8 +280,37 @@ impl Client {
         self.hello = None;
         // Every waiting caller gets `Disconnected` as its sender goes.
         self.pending.clear();
+        self.asked.clear();
         for watch in self.watched.values_mut() {
             watch.seq = None;
+        }
+    }
+
+    /// When the oldest hello or subscribe still waiting runs out of patience, if one is waiting.
+    pub fn due(&self) -> Option<Instant> {
+        self.asked
+            .values()
+            .min()
+            .map(|asked| *asked + ANSWER_PATIENCE)
+    }
+
+    /// Closes the connection as offline, at `now`, if an answer is overdue. What was known is
+    /// kept, with the time it was last true.
+    pub fn expire(&mut self, now: Timestamp) -> Flow {
+        if self.conn.is_none() {
+            return Flow::Closed;
+        }
+        match self.due() {
+            Some(due) if due <= (self.clock)() => {
+                let what = if self.live() { "a subscribe" } else { "hello" };
+                super::log(format_args!(
+                    "the daemon didn't answer {what} within {} s",
+                    ANSWER_PATIENCE.as_secs()
+                ));
+                self.close(now);
+                Flow::Closed
+            }
+            _ => Flow::Open,
         }
     }
 
@@ -326,6 +377,9 @@ impl Client {
             SendError::Full => CallError::Busy,
             SendError::Closed => CallError::Offline,
         })?;
+        if matches!(pending, Pending::Hello | Pending::Subscribe(_)) {
+            self.asked.insert(id, (self.clock)());
+        }
         self.pending.insert(id, pending);
         Ok(())
     }
@@ -352,6 +406,7 @@ impl Client {
     }
 
     fn reply(&mut self, response: Response, now: Timestamp) -> Flow {
+        self.asked.remove(&response.id);
         let Some(pending) = self.pending.remove(&response.id) else {
             return Flow::Open;
         };

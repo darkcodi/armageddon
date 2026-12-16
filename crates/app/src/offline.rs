@@ -6,11 +6,8 @@
 //! - Not running: "Armageddon isn't running · showing 10:58", and *Start*.
 //! - Start didn't work: "Armageddon couldn't start · showing 10:58", and *Start* again.
 //! - Updated (the app's binary changed, or the daemon speaks another API version): "Armageddon
-//!   was updated", and nothing to press.
-//!
-//! No *Restart* yet: GPUI's restart on Linux runs `current_exe()` again once the app has
-//! ended, and after the binary is replaced that path ends in " (deleted)", so the app ends and
-//! nothing starts. The lead decides how Restart comes back.
+//!   was updated", and *Restart* once restarting would run a new binary
+//!   ([`crate::api::restart`]); before that, the words alone.
 
 use gpui::{
     AnyElement, App, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
@@ -39,6 +36,7 @@ pub struct Words {
 pub enum Action {
     Start(ui::ButtonState),
     StartAgain,
+    Restart,
 }
 
 impl Action {
@@ -46,6 +44,7 @@ impl Action {
         match self {
             Action::Start(_) => "Start",
             Action::StartAgain => "Start again",
+            Action::Restart => "Restart",
         }
     }
 }
@@ -53,10 +52,10 @@ impl Action {
 /// The pill's words, with `now` and the zone it is read in.
 pub fn words(pill: Pill, now: Timestamp, tz: &TimeZone) -> Words {
     match pill {
-        Pill::Updated => Words {
+        Pill::Updated { restart } => Words {
             says: "Armageddon was updated",
             showing: None,
-            action: None,
+            action: restart.then_some(Action::Restart),
         },
         Pill::Offline { known_at, start } => Words {
             says: match start {
@@ -94,7 +93,7 @@ pub fn pill(cx: &App) -> Option<AnyElement> {
     let button = words.action.map(|action| {
         let state = match action {
             Action::Start(state) => state,
-            Action::StartAgain => ui::ButtonState::Ready,
+            Action::StartAgain | Action::Restart => ui::ButtonState::Ready,
         };
         let label: SharedString = action.label().into();
         ui::button(
@@ -105,8 +104,12 @@ pub fn pill(cx: &App) -> Option<AnyElement> {
             state,
             cx,
         )
-        .on_click(move |_, _, cx| {
-            store.update(cx, |store, cx| store.start_daemon(cx));
+        .on_click(move |_, _, cx| match action {
+            // The binary's path is GPUI's to run (set at start, `app::start`).
+            Action::Restart => cx.restart(),
+            Action::Start(_) | Action::StartAgain => {
+                store.update(cx, |store, cx| store.start_daemon(cx));
+            }
         })
     });
     // A button sits 4 from the end, as the mock's; words alone keep the 12 they start with.
@@ -169,6 +172,7 @@ mod tests {
                 backoff: vec![Duration::from_secs(3600)],
                 start_patience: Duration::from_secs(10),
                 starter: Arc::new(|| Err(std::io::Error::other("no daemon here"))),
+                binary: None,
             };
             let store = cx.new(|cx| Store::live(config, cx));
             cx.set_global(StoreHandle(store));
@@ -269,12 +273,16 @@ mod tests {
             Some(Action::Start(ui::ButtonState::Busy))
         );
         assert_eq!(
-            words(Pill::Updated, now, &tz),
+            words(Pill::Updated { restart: false }, now, &tz),
             Words {
                 says: "Armageddon was updated",
                 showing: None,
                 action: None,
             }
+        );
+        assert_eq!(
+            words(Pill::Updated { restart: true }, now, &tz).action,
+            Some(Action::Restart)
         );
     }
 

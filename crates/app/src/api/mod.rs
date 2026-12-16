@@ -6,15 +6,16 @@
 //!   capabilities, snapshots applied by seq, offline keeping the last known state.
 //! - [`store`]: the client as a GPUI entity, with the task that connects, pumps and reconnects,
 //!   the cache on disk, and Start.
-//! - [`cache`]: the last known state on disk. [`start`]: starting the daemon. [`words`]: the
-//!   app's words for errors. [`dev`]: debug builds' overrides. [`fake`]: a fake daemon for tests
-//!   and pictures.
+//! - [`cache`]: the last known state on disk. [`start`]: starting the daemon. [`restart`]: the
+//!   app's binary, for Restart. [`words`]: the app's words for errors. [`dev`]: debug builds'
+//!   overrides. [`fake`]: a fake daemon for tests and pictures.
 
 pub mod cache;
 pub mod client;
 pub mod conn;
 pub mod dev;
 pub mod fake;
+pub mod restart;
 pub mod start;
 pub mod store;
 pub mod words;

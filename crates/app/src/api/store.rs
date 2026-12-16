@@ -24,6 +24,7 @@ use jiff::Timestamp;
 
 use super::client::{self, CallError, Client, Flow, Updated};
 use super::conn::{Conn, Event};
+use super::restart::{self, Binary};
 use super::{cache, dev, start};
 use crate::clock::Clock;
 use crate::model;
@@ -63,6 +64,8 @@ pub struct Config {
     pub backoff: Vec<Duration>,
     pub start_patience: Duration,
     pub starter: Starter,
+    /// The app's binary as it started, for Restart; `None` offers no Restart.
+    pub binary: Option<Binary>,
 }
 
 impl Config {
@@ -78,6 +81,7 @@ impl Config {
             backoff: BACKOFF.to_vec(),
             start_patience: START_PATIENCE,
             starter: Arc::new(start::start_daemon),
+            binary: Binary::at_start(),
         }
     }
 }
@@ -101,13 +105,14 @@ pub enum Pill {
         known_at: Option<Timestamp>,
         start: Starting,
     },
-    /// The app or the daemon was updated: Restart.
-    Updated,
+    /// The app or the daemon was updated. `restart`: restarting would run a new binary, so the
+    /// pill offers it ([`super::restart`]).
+    Updated { restart: bool },
 }
 
 enum Mode {
     Live,
-    /// Fixture mode: no daemon, nothing acts, nothing is offline.
+    /// Fixture mode: no daemon, and nothing offline; everything acts, as the frames draw it.
     Fixture,
 }
 
@@ -124,6 +129,11 @@ pub struct Store {
     /// The client's generation last drawn.
     seen: u64,
     was_live: bool,
+    binary: Option<Binary>,
+    /// Whether restarting would run a new binary, as last looked.
+    restart: bool,
+    /// Looks at the binary while the pill says updated.
+    looking: Option<Task<()>>,
     _supervisor: Option<Task<()>>,
     _starting: Option<Task<()>>,
 }
@@ -136,7 +146,9 @@ impl Global for StoreHandle {}
 impl Store {
     /// The live store: starts from the cache, and connects.
     pub fn live(config: Config, cx: &mut Context<Self>) -> Self {
-        let mut client = Client::new(env!("CARGO_PKG_VERSION"));
+        let executor = cx.background_executor().clone();
+        let mut client =
+            Client::with_clock(env!("CARGO_PKG_VERSION"), Box::new(move || executor.now()));
         if let Some(cached) = config.cache.as_deref().and_then(cache::read) {
             client.restore(cached.data, cached.known_at);
         }
@@ -166,6 +178,9 @@ impl Store {
             cache: config.cache,
             caching: None,
             was_live: false,
+            binary: config.binary,
+            restart: false,
+            looking: None,
             _supervisor: supervisor,
             _starting: None,
         }
@@ -184,6 +199,9 @@ impl Store {
             caching: None,
             seen: 0,
             was_live: false,
+            binary: None,
+            restart: false,
+            looking: None,
             _supervisor: None,
             _starting: None,
         }
@@ -212,7 +230,9 @@ impl Store {
             return None;
         }
         if self.client.updated().is_some() {
-            return Some(Pill::Updated);
+            return Some(Pill::Updated {
+                restart: self.restart,
+            });
         }
         self.client.offline().then(|| Pill::Offline {
             known_at: self
@@ -321,7 +341,38 @@ impl Store {
             self.keep(cx);
         }
         self.was_live = live;
+        self.look_at_binary(cx);
         cx.notify();
+    }
+
+    /// While the pill says updated, looks at the app's binary every [`restart::LOOK_EVERY`]:
+    /// Restart shows once a new one is in place.
+    fn look_at_binary(&mut self, cx: &mut Context<Self>) {
+        let replaced = |this: &Self| this.binary.as_ref().is_some_and(Binary::replaced);
+        if self.client.updated().is_none() {
+            self.looking = None;
+            self.restart = false;
+            return;
+        }
+        if self.looking.is_some() {
+            return;
+        }
+        self.restart = replaced(self);
+        self.looking = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(restart::LOOK_EVERY).await;
+                let looked = this.update(cx, |this, cx| {
+                    let now = replaced(this);
+                    if now != this.restart {
+                        this.restart = now;
+                        cx.notify();
+                    }
+                });
+                if looked.is_err() {
+                    return;
+                }
+            }
+        }));
     }
 
     /// Writes the cache, at most once every [`CACHE_EVERY`], always with the latest state.
@@ -407,9 +458,28 @@ async fn supervise(
                     return;
                 }
                 let mut was_live = false;
-                while let Ok(first) = events.recv_async().await {
-                    let batch: Vec<Event> =
-                        std::iter::once(first).chain(events.try_iter()).collect();
+                loop {
+                    // The next event, or the oldest unanswered hello or subscribe running out
+                    // of patience, whichever comes first.
+                    let Ok(due) = this.update(cx, |this, _| this.client.due()) else {
+                        return;
+                    };
+                    let executor = cx.background_executor().clone();
+                    let deadline = match due {
+                        Some(due) => Either::Left(
+                            executor.timer(due.saturating_duration_since(executor.now())),
+                        ),
+                        None => Either::Right(futures::future::pending::<()>()),
+                    };
+                    let next = events.recv_async();
+                    futures::pin_mut!(next, deadline);
+                    let batch: Vec<Event> = match futures::future::select(next, deadline).await {
+                        Either::Left((Ok(first), _)) => {
+                            std::iter::once(first).chain(events.try_iter()).collect()
+                        }
+                        Either::Left((Err(_), _)) => break,
+                        Either::Right(_) => Vec::new(),
+                    };
                     let Ok(flow) = this.update(cx, |this, cx| {
                         let now = Clock::current(cx);
                         let mut flow = Flow::Open;
@@ -418,6 +488,9 @@ async fn supervise(
                             if flow == Flow::Closed {
                                 break;
                             }
+                        }
+                        if flow == Flow::Open {
+                            flow = this.client.expire(now);
                         }
                         was_live |= this.client.live();
                         this.changed(cx);
@@ -500,6 +573,7 @@ mod tests {
             backoff: vec![Duration::from_millis(250), Duration::from_millis(500)],
             start_patience: START_PATIENCE,
             starter,
+            binary: None,
         }
     }
 
@@ -535,6 +609,82 @@ mod tests {
     fn live(store: &Store) -> bool {
         let data = store.client().data();
         store.client().live() && data.bridges.len() == 5 && data.coverage.len() == 8
+    }
+
+    /// The API examples' bridges and coverage in the cache at `dir`, true at `at`.
+    fn cached(dir: &Path, at: Timestamp) {
+        let goldens = super::super::fake::Goldens::repo().unwrap();
+        let snapshot = |topic| goldens.snapshot(topic).unwrap().snapshot.clone();
+        let data = super::super::client::Data {
+            bridges: serde_json::from_value(snapshot("bridges")).unwrap(),
+            coverage: serde_json::from_value(snapshot("coverage")).unwrap(),
+            logs: Default::default(),
+        };
+        let path = dir.join("cache").join(cache::FILE);
+        cache::write(&path, &cache::encode(&data, at).unwrap()).unwrap();
+    }
+
+    #[gpui::test]
+    async fn a_daemon_that_never_answers_hello_is_offline_once_its_patience_runs_out(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let nine: Timestamp = "2026-12-15T09:00:00Z".parse().unwrap();
+        cached(dir.path(), nine);
+        // It listens and never accepts: the kernel takes the connection into its backlog, as
+        // for a wedged daemon.
+        let _wedged = std::os::unix::net::UnixListener::bind(dir.path().join("api.sock")).unwrap();
+        let store = open(config(dir.path(), never()), cx);
+        cx.run_until_parked();
+        store.read_with(cx, |s, _| {
+            assert!(s.client().connected() && !s.client().live());
+            assert_eq!(s.pill(), None, "waiting for hello, within its patience");
+        });
+        cx.executor()
+            .advance_clock(client::ANSWER_PATIENCE - Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(store.read_with(cx, |s, _| s.pill()), None);
+
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        let pill = store.read_with(cx, |s, _| s.pill());
+        assert_eq!(
+            pill,
+            Some(Pill::Offline {
+                known_at: Some(nine),
+                start: Starting::Idle
+            })
+        );
+        let words = crate::offline::words(pill.unwrap(), now(), &jiff::tz::TimeZone::UTC);
+        assert_eq!(words.showing.as_deref(), Some("· showing 09:00"));
+        assert_eq!(
+            store.read_with(cx, |s, _| s.client().data().bridges.len()),
+            5
+        );
+    }
+
+    #[gpui::test]
+    async fn a_subscribe_never_answered_leaves_it_offline_not_half_live(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        fake.silence("subscribe");
+        let store = open(config(dir.path(), never()), cx);
+        until(&store, cx, |s| s.client().live()).await;
+        assert!(fake.wait_for("subscribe", 2));
+        assert_eq!(store.read_with(cx, |s, _| s.pill()), None);
+
+        cx.executor().advance_clock(client::ANSWER_PATIENCE);
+        cx.run_until_parked();
+        store.read_with(cx, |s, _| {
+            assert!(!s.client().connected());
+            assert_eq!(
+                s.pill(),
+                Some(Pill::Offline {
+                    known_at: Some(now()),
+                    start: Starting::Idle
+                })
+            );
+        });
     }
 
     #[gpui::test]
@@ -712,7 +862,54 @@ mod tests {
             cx.update(|cx| acting("add-bridge", cx)),
             ButtonState::Disabled
         );
-        assert_eq!(store.read_with(cx, |s, _| s.pill()), Some(Pill::Updated));
+        assert_eq!(
+            store.read_with(cx, |s, _| s.pill()),
+            Some(Pill::Updated { restart: false })
+        );
+    }
+
+    #[gpui::test]
+    async fn restart_is_offered_once_a_new_binary_is_in_place(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("armageddon");
+        std::fs::write(&exe, b"the app as it started").unwrap();
+        let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        fake.set_hello(Response {
+            id: 0,
+            outcome: Ok(json!({
+                "daemon_version": "0.1.0",
+                "api_version": 1,
+                "capabilities": ["read", "operate"],
+                "decide_refused": "binary_changed",
+            })),
+        });
+        let config = Config {
+            binary: Binary::of(exe.clone()),
+            ..config(dir.path(), never())
+        };
+        let store = open(config, cx);
+        until(&store, cx, |s| s.updated().is_some()).await;
+        // The same file: a restart would come back to the same answer.
+        assert_eq!(
+            store.read_with(cx, |s, _| s.pill()),
+            Some(Pill::Updated { restart: false })
+        );
+        cx.executor().advance_clock(restart::LOOK_EVERY);
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(cx, |s, _| s.pill()),
+            Some(Pill::Updated { restart: false })
+        );
+
+        // An install puts a new file at the path.
+        std::fs::write(dir.path().join("new"), b"the app as installed").unwrap();
+        std::fs::rename(dir.path().join("new"), &exe).unwrap();
+        cx.executor().advance_clock(restart::LOOK_EVERY);
+        cx.run_until_parked();
+        assert_eq!(
+            store.read_with(cx, |s, _| s.pill()),
+            Some(Pill::Updated { restart: true })
+        );
     }
 
     #[gpui::test]

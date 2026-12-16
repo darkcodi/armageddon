@@ -106,7 +106,14 @@ pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
     let store = if fixture {
         cx.new(|_| Store::fixture())
     } else {
-        cx.new(|cx| Store::live(store::Config::host(), cx))
+        let config = store::Config::host();
+        // Linux's GPUI would read the path again at restart, when an install has made it
+        // " (deleted)"; macOS's opens the app's bundle, which an update keeps (api::restart).
+        #[cfg(target_os = "linux")]
+        if let Some(binary) = &config.binary {
+            cx.set_restart_path(binary.path().to_owned());
+        }
+        cx.new(|cx| Store::live(config, cx))
     };
     cx.set_global(StoreHandle(store));
     cx.set_global(Windows {

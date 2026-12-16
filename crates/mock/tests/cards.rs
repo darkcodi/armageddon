@@ -4,10 +4,14 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
-use armageddon_mock::Scenario;
+use armageddon_bridge::testing::FakeDaemon;
+use armageddon_mock::{Mock, Scenario};
 use armageddon_proto::local_api::dev::{DevPropose, Target};
+use common::*;
 use serde_json::Value;
 
 /// The cards: every preview kind of sheet-previews but pagerduty's, which no scenario has.
@@ -141,4 +145,37 @@ fn the_cards_are_these_and_each_has_its_own_key() {
     expected.push("README.md".into());
     expected.sort();
     assert_eq!(found, expected);
+}
+
+/// The daemon takes a card's place from the events it holds, never from the proposer's words:
+/// each Slack card's place is in an event the mock reports in its first start's history (the
+/// last 24 h), as the place where the message is, or where what it answers is.
+#[tokio::test]
+async fn each_slack_cards_place_is_in_an_event_of_the_history() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::new(Scenario::named("slack").unwrap());
+    let (played, _clock) = at_now(mock.clone(), &daemon, dir.path()).await;
+    for (name, field, scope, place) in [
+        ("post-oncall", "to", "channel:C0456", "#checkout-oncall"),
+        ("reply-dana", "in", "channel:C0123", "#team-payments"),
+        ("react-priya", "on", "channel:C0789", "#infra-deploys"),
+    ] {
+        let path = root().join(format!("fixtures/cards/{name}.json"));
+        let card: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let named = card["payload"][field].as_str().unwrap();
+        let history = scan(
+            &mock,
+            &played,
+            scope,
+            "2026-12-14T11:24:00Z",
+            "2026-12-15T11:24:00Z",
+        )
+        .await;
+        let found = history
+            .iter()
+            .find(|e| e["id"] == named || e["location"]["ref"] == named)
+            .unwrap_or_else(|| panic!("{name}: no event in {scope}'s history places {named}"));
+        assert_eq!(found["location"]["label"], place, "{name}");
+    }
 }

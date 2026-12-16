@@ -429,7 +429,7 @@ there are many (`system/thinking_tokens`, `rate_limit_event`, and others).
 | M3 | App shell and bridges | The app runs, and its Settings window manages real bridges | In progress: M3-shell (the main window's shell, the Settings window, the theme, fonts and icons, fixture mode and the component sheet) and M3-client (the local API client, the cache of what was last known, the offline pill with Start and Restart) have landed |
 | M4 | The decision loop | Approve, send and outcome, end to end, with no agent | Not started |
 | M5 | Attention | Palette, focus, briefings, first run | Not started |
-| M6 | Agents | Claude Code drafts the cards; sessions you can watch, answer and take over | In progress: M6-runtime (the runtime traits, the Claude Code driver, roles as data, and fakes), M6-json (canonical JSON arguments to claude) and M6-probe (`armctl doctor --probe`: twelve live checks of the installed Claude Code) have landed |
+| M6 | Agents | Claude Code drafts the cards; sessions you can watch, answer and take over | In progress: M6-runtime (the runtime traits, the Claude Code driver, roles as data, and fakes), M6-json (canonical JSON arguments to claude), M6-probe (`armctl doctor --probe`: twelve live checks of the installed Claude Code) and M6-triage (rules, then one model call per burst, its prompt keeping event text as data) have landed |
 | M7 | Ask | The assistant panel and Walk me through | Not started |
 | M8 | Playbooks | GitLab review, Jira and Slack, Splunk, then the coder | Not started |
 | M9 | Board, pins, learning | The board, pins, and rules and memory from your feedback | Not started |

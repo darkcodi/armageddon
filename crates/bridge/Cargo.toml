@@ -14,5 +14,10 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
+[dev-dependencies]
+axum.workspace = true
+futures-core.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
 [lints]
 workspace = true

@@ -24,6 +24,10 @@ armageddon-core = { path = "crates/core" }
 armageddon-proto = { path = "crates/proto" }
 
 # Theirs.
+# Dev-only: the fake bridge in the bridge client's tests, and later the daemon's HTTP.
+axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+# Dev-only: a streamed body in the bridge client's tests.
+futures-core = "=0.3.34"
 jiff = { version = "=1.1.1", default-features = false, features = ["std", "serde"] }
 # Dev-only, for proto's tests: no HTTP or file resolution.
 jsonschema = { version = "=0.66.1", default-features = false }

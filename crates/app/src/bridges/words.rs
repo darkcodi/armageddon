@@ -300,17 +300,187 @@ pub fn head_line(bridge: &Bridge, at: At) -> Line {
         BridgeStatus::Removing { .. } => Line::new(G::Failed, "Removing it didn't finish"),
         _ => list_line(bridge, at),
     };
-    if let Some(account) = bridge.hello.as_ref().and_then(|h| h.account.as_ref())
-        && let Some(name) = account.name.as_deref().or(account.display_name.as_deref())
-    {
-        let at_sign = if account.name.is_some() && !name.starts_with('@') {
-            "@"
-        } else {
-            ""
-        };
-        line.after = format!(" · acts as {at_sign}{name}");
+    if let Some(who) = acts_as(bridge) {
+        line.after = format!(" · acts as {who}");
     }
     line
+}
+
+/// Who the bridge acts as, "@zzz", when its hello named an account.
+fn acts_as(bridge: &Bridge) -> Option<String> {
+    let account = bridge.hello.as_ref()?.account.as_ref()?;
+    let name = account
+        .name
+        .as_deref()
+        .or(account.display_name.as_deref())?;
+    let at_sign = if account.name.is_some() && !name.starts_with('@') {
+        "@"
+    } else {
+        ""
+    };
+    Some(format!("{at_sign}{name}"))
+}
+
+/// The last step of Add bridge (frames `bridge-add-3*`): its glyph, its title and the line under
+/// it (DESIGN, Bridge states: the last step's column). `None` before the bridge shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Last {
+    pub glyph: Glyph,
+    pub title: String,
+    pub line: String,
+}
+
+impl Last {
+    fn new(glyph: Glyph, title: String, line: impl Into<String>) -> Self {
+        Self {
+            glyph,
+            title,
+            line: line.into(),
+        }
+    }
+}
+
+/// The last step's words for `bridge` as it stands.
+pub fn last_step(bridge: &Bridge) -> Last {
+    use Glyph as G;
+    let name = &bridge.name;
+    let failed = |line: String| Last::new(G::Failed, format!("Couldn't connect to {name}"), line);
+    let connected = |glyph, line: String| Last::new(glyph, format!("{name} is connected"), line);
+    let version = bridge
+        .hello
+        .as_ref()
+        .map(|h| format!("Version {}", h.version))
+        .unwrap_or_default();
+    match &bridge.status {
+        BridgeStatus::NeedsSettings { .. } if bridge.hello.is_some() => {
+            connected(G::Needs, format!("{version} · it needs its settings"))
+        }
+        BridgeStatus::Ok { .. } | BridgeStatus::Degraded { .. } if bridge.hello.is_some() => {
+            let line = match acts_as(bridge) {
+                Some(who) => format!("{version} · acts as {who}"),
+                None => version,
+            };
+            connected(G::Good, line)
+        }
+        BridgeStatus::Error { message, .. } => failed(
+            message
+                .clone()
+                .unwrap_or_else(|| "It says it isn't working".into()),
+        ),
+        BridgeStatus::Unreachable { .. } => failed("It stopped answering".into()),
+        BridgeStatus::Exited {
+            exit, said_hello, ..
+        } => failed(exited(bridge, exit, *said_hello).1),
+        BridgeStatus::Blocked { reason, .. } => match reason {
+            BlockedReason::TokenMissing => failed("Its token is gone from the keyring".into()),
+            BlockedReason::KeyringUnavailable => Last::new(
+                G::Degraded,
+                "Waiting for the keyring to unlock".into(),
+                "It goes on by itself once the keyring opens",
+            ),
+        },
+        BridgeStatus::Removing { .. } => failed("Removing it didn't finish".into()),
+        _ => Last::new(
+            G::Working,
+            format!("Waiting for {name} to connect…"),
+            match bridge.mode {
+                Mode::Command(_) => "This usually takes a few seconds",
+                Mode::Url { .. } => "It connects once it has the token",
+            },
+        ),
+    }
+}
+
+/// How the program ended, as the last step says it under its log: "exited with status 2 after
+/// 0.4 s", "ended by signal 9 after 1 h 9 min", or the system's own words when it couldn't be
+/// started.
+pub fn ended(status: &BridgeStatus) -> Option<String> {
+    use armageddon_proto::local_api::bridges::{DaemonEvent, Event, LogLine};
+    let BridgeStatus::Exited {
+        since,
+        exit,
+        started_at,
+        last_lines,
+        ..
+    } = status
+    else {
+        return None;
+    };
+    let after = duration(since.as_jiff().duration_since(started_at.as_jiff()));
+    Some(match exit {
+        Exit::Code { code } => format!("exited with status {code} after {after}"),
+        Exit::Signal { signal } => format!("ended by signal {signal} after {after}"),
+        Exit::SpawnFailed { .. } => last_lines.iter().rev().find_map(|line| match line {
+            LogLine::Daemon(d) => match &d.event {
+                Event::Known(DaemonEvent::SpawnFailed { os_error, .. }) => Some(os_error.clone()),
+                _ => None,
+            },
+            _ => None,
+        })?,
+    })
+}
+
+/// Joins a bridge's labels as one sentence: the first as it is, the rest with a small first
+/// letter unless the next is a capital too ("Page comments, mentions of @zzz", "Find MRs").
+fn sentence(labels: impl IntoIterator<Item = String>) -> Option<String> {
+    let mut out = String::new();
+    for (i, label) in labels.into_iter().enumerate() {
+        if i == 0 {
+            out.push_str(&label);
+            continue;
+        }
+        out.push_str(", ");
+        let mut chars = label.chars();
+        let first = chars.next();
+        let second = chars.clone().next();
+        match first {
+            Some(c) if !second.is_some_and(char::is_uppercase) => {
+                out.extend(c.to_lowercase());
+                out.push_str(chars.as_str());
+            }
+            _ => out.push_str(&label),
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// The last step's facts (frame `bridge-add-3`): what it reports (its scopes), what it can do
+/// (its action kinds) and what it answers (its request kinds: a label when it gave one, else
+/// the app's words for a standard kind; `scan` and `test.ping` are the daemon's, and a vendor
+/// kind without a label is left out). A row with nothing in it isn't drawn.
+pub fn facts(bridge: &Bridge) -> Vec<(&'static str, String)> {
+    use armageddon_proto::vocab::StandardRequestKind as K;
+    let Some(hello) = &bridge.hello else {
+        return Vec::new();
+    };
+    let reports = sentence(hello.scopes.iter().map(|s| s.label.clone()));
+    let can_do = sentence(hello.action_kinds.iter().map(|a| a.label.clone()));
+    let answers = sentence(hello.request_kinds.iter().filter_map(|r| {
+        let standard = K::parse(r.kind.as_str());
+        if matches!(standard, Some(K::Scan | K::TestPing)) {
+            return None;
+        }
+        r.label.clone().or_else(|| {
+            Some(
+                match standard? {
+                    K::Search => "Search",
+                    K::Thread => "Read a thread",
+                    K::Object => "Read an item",
+                    K::ChangeDiff => "Read a change",
+                    K::Scan | K::TestPing => return None,
+                }
+                .to_owned(),
+            )
+        })
+    }));
+    [
+        ("Reports", reports),
+        ("Can do", can_do),
+        ("Answers", answers),
+    ]
+    .into_iter()
+    .filter_map(|(what, words)| Some((what, words?)))
+    .collect()
 }
 
 /// What the state asks of the person, if anything, beyond the page's usual buttons.
@@ -1095,5 +1265,146 @@ mod tests {
             health_line(&names(&["GitLab", "Splunk", "Jira"])).as_deref(),
             Some("3 sources are behind")
         );
+    }
+
+    /// The last step's column of DESIGN's table, for each state the fixture has.
+    #[test]
+    fn the_last_step_says_each_state_as_the_table_does() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
+        let fixture = crate::fixture::load(&dir.join("bridge-states.json")).unwrap();
+        let said = |id: &str| {
+            let bridge = fixture
+                .api
+                .bridges
+                .iter()
+                .find(|b| b.id.as_str() == id)
+                .unwrap();
+            let last = last_step(bridge);
+            format!("{:?} {} / {}", last.glyph, last.title, last.line)
+        };
+        for (id, words) in [
+            (
+                "starting",
+                "Working Waiting for Starting to connect… / This usually takes a few seconds",
+            ),
+            (
+                "waiting",
+                "Working Waiting for Waiting to connect… / It connects once it has the token",
+            ),
+            (
+                "fresh",
+                "Good All fresh is connected / Version 1.4.2 · acts as @zzz",
+            ),
+            (
+                "needs",
+                "Needs Needs settings is connected / Version 1.4.2 · it needs its settings",
+            ),
+            ("error", "Failed Couldn't connect to Error / Token expired"),
+            (
+                "unreachable",
+                "Failed Couldn't connect to Unreachable / It stopped answering",
+            ),
+            (
+                "before-hello",
+                "Failed Couldn't connect to Before hello / The program stopped before it said hello",
+            ),
+            (
+                "status",
+                "Failed Couldn't connect to Status 2 / The program stopped with status 2",
+            ),
+            (
+                "config",
+                "Failed Couldn't connect to Exit 78 / The program says it isn't set up right",
+            ),
+            (
+                "signal",
+                "Failed Couldn't connect to Signal / The program was ended by signal 9",
+            ),
+            (
+                "not-found",
+                "Failed Couldn't connect to Not found / Armageddon couldn't find not-found-bridge",
+            ),
+            (
+                "token-missing",
+                "Failed Couldn't connect to Token missing / Its token is gone from the keyring",
+            ),
+            (
+                "keyring",
+                "Degraded Waiting for the keyring to unlock / It goes on by itself once the keyring opens",
+            ),
+        ] {
+            assert_eq!(said(id), words, "{id}");
+        }
+    }
+
+    #[test]
+    fn how_the_program_ended_is_said_under_its_log() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
+        let fixture = crate::fixture::load(&dir.join("bridge-states.json")).unwrap();
+        let ended_of = |id: &str| {
+            let bridge = fixture
+                .api
+                .bridges
+                .iter()
+                .find(|b| b.id.as_str() == id)
+                .unwrap();
+            ended(&bridge.status)
+        };
+        assert_eq!(
+            ended_of("before-hello").as_deref(),
+            Some("exited with status 2 after 0.4 s")
+        );
+        assert!(
+            ended_of("signal")
+                .unwrap()
+                .starts_with("ended by signal 9 after ")
+        );
+        assert_eq!(ended_of("fresh"), None);
+    }
+
+    /// Reports are the scopes' labels, Can do the action kinds', Answers the request kinds' own
+    /// labels or the app's words; scan and test.ping are the daemon's, and a vendor kind with no
+    /// label is left out.
+    #[test]
+    fn the_connected_step_lists_what_it_reports_does_and_answers() {
+        let mut b = bridge(
+            serde_json::json!({"state": "ok", "since": "2026-12-15T08:02:06Z"}),
+            serde_json::json!({"hello": {"at": "2026-12-15T08:02:06Z", "protocol": "1.0",
+                "name": "confluence-bridge", "version": "0.3.1", "system": "confluence",
+                "scopes": [], "event_kinds": [], "action_kinds": [], "request_kinds": [],
+                "has_settings": false}}),
+        );
+        let hello = b.hello.as_mut().unwrap();
+        hello.scopes = serde_json::from_value(serde_json::json!([
+            {"id": "comments", "kind": "space", "label": "Page comments"},
+            {"id": "mentions", "kind": "mentions", "label": "Mentions of @zzz"},
+            {"id": "mrs", "kind": "project", "label": "MRs assigned"},
+        ]))
+        .unwrap();
+        hello.action_kinds = serde_json::from_value(serde_json::json!([
+            {"kind": "comment", "label": "Comment on a page"},
+            {"kind": "reply", "label": "Reply to a comment"},
+        ]))
+        .unwrap();
+        hello.request_kinds = serde_json::from_value(serde_json::json!([
+            {"kind": "scan"}, {"kind": "search", "label": "Search pages"}, {"kind": "object"},
+            {"kind": "test.ping"}, {"kind": "x.confluence.audit"},
+        ]))
+        .unwrap();
+        assert_eq!(
+            facts(&b),
+            [
+                (
+                    "Reports",
+                    "Page comments, mentions of @zzz, MRs assigned".to_owned()
+                ),
+                ("Can do", "Comment on a page, reply to a comment".to_owned()),
+                ("Answers", "Search pages, read an item".to_owned()),
+            ]
+        );
+        let hello = b.hello.as_mut().unwrap();
+        hello.action_kinds.clear();
+        hello.request_kinds.retain(|r| r.kind.as_str() == "scan");
+        assert_eq!(facts(&b).len(), 1, "rows with nothing are left out");
     }
 }

@@ -11,6 +11,10 @@ fn previews() -> Vec<Proposal> {
     .unwrap()
 }
 
+fn bridge(id: &str) -> BridgeId {
+    BridgeId::try_from(id).unwrap()
+}
+
 fn names(names: &[&str]) -> Vec<PreconditionName> {
     names
         .iter()
@@ -47,8 +51,14 @@ fn each_cards_preconditions_come_from_its_context() {
         } else {
             declared(brief.kind.as_str())
         };
-        let fixed = preconditions(&brief.kind, &detail.payload, &declared, &detail.context)
-            .unwrap_or_else(|p| panic!("{}: {p:?}", brief.kind));
+        let fixed = preconditions(
+            &brief.bridge,
+            &brief.kind,
+            &detail.payload,
+            &declared,
+            &detail.context,
+        )
+        .unwrap_or_else(|p| panic!("{}: {p:?}", brief.kind));
         assert_eq!(
             serde_json::to_string(&fixed).unwrap(),
             serde_json::to_string(&detail.preconditions).unwrap(),
@@ -84,16 +94,25 @@ fn a_targets_place_is_its_key_and_its_objects_link() {
         };
         let detail = card.action.as_ref().unwrap();
         let target = target(&brief.kind, &detail.payload).unwrap();
-        let place = target_place(&target, &detail.context);
+        let place = target_place(&brief.bridge, &target, &detail.context);
         assert_eq!(place.label, label);
         assert_eq!(Some(&place), card.brief.place.as_ref(), "{kind}");
     }
     let change = &cards[2];
     let detail = change.action.as_ref().unwrap();
     let target = Ref::try_from("gitlab:mr:pay/api!118").unwrap();
-    assert_eq!(author(&target, &detail.context).as_deref(), Some("sam"));
+    assert_eq!(
+        author(&bridge("gitlab"), &target, &detail.context).as_deref(),
+        Some("sam")
+    );
     // With nothing about it in the context, the place is the bare key.
+    assert_eq!(
+        author(&bridge("gitlab-2"), &target, &detail.context),
+        None,
+        "another bridge's object says nothing of the target"
+    );
     let place = target_place(
+        &bridge("slack"),
         &Ref::try_from("slack:channel:C0456").unwrap(),
         &Context::default(),
     );
@@ -108,6 +127,7 @@ fn a_declared_precondition_without_its_basis_is_refused() {
     let kind = |k: &str| ActionKind::try_from(k).unwrap();
     let reply = json!({"in": "slack:msg:C0123:1734259200.000100", "text": "On it"});
     let problems = preconditions(
+        &bridge("slack"),
         &kind("message.reply"),
         &reply,
         &names(&["exists", "not_replied_since"]),
@@ -128,6 +148,7 @@ fn a_declared_precondition_without_its_basis_is_refused() {
 
     let transition = json!({"ticket": "jira:issue:PAY-42", "to_status": "In Review"});
     let problems = preconditions(
+        &bridge("jira"),
         &kind("ticket.transition"),
         &transition,
         &names(&["ticket_status"]),
@@ -139,6 +160,7 @@ fn a_declared_precondition_without_its_basis_is_refused() {
 
     let approve = json!({"change": "gitlab:mr:pay/api!118"});
     let problems = preconditions(
+        &bridge("gitlab"),
         &kind("change.approve"),
         &approve,
         &names(&["change_head_sha"]),
@@ -148,6 +170,7 @@ fn a_declared_precondition_without_its_basis_is_refused() {
     assert_eq!(problems[0].path, "context.objects");
 
     let vendor = preconditions(
+        &bridge("slack"),
         &kind("x.slack.pin"),
         &json!({"on": "slack:msg:C0123:1"}),
         &names(&["exists", "ticket_status", "x_own"]),
@@ -160,7 +183,14 @@ fn a_declared_precondition_without_its_basis_is_refused() {
     );
 
     // Declaring nothing fixes nothing.
-    let none = preconditions(&kind("message.reply"), &reply, &[], &Context::default()).unwrap();
+    let none = preconditions(
+        &bridge("slack"),
+        &kind("message.reply"),
+        &reply,
+        &[],
+        &Context::default(),
+    )
+    .unwrap();
     assert!(none.is_empty());
 }
 
@@ -199,5 +229,54 @@ fn each_standard_kind_names_its_target() {
     for (kind, payload, want) in cases {
         let got = target(&ActionKind::try_from(kind).unwrap(), &payload);
         assert_eq!(got.as_ref().map(Ref::as_str), want, "{kind}");
+    }
+}
+
+/// Only the proposal's own bridge fixes a precondition: the same event, object or diff held by
+/// another bridge is context, and the precondition is refused as if it weren't there.
+#[test]
+fn another_bridges_basis_fixes_nothing() {
+    let cards = previews();
+    for (n, card) in cards.iter().enumerate().filter(|(_, c)| c.action.is_some()) {
+        let armageddon_proto::local_api::What::Action(brief) = &card.brief.what else {
+            panic!("unexpected")
+        };
+        let detail = card.action.as_ref().unwrap();
+        if detail.preconditions.names().all(|p| p.as_str() == "exists") {
+            continue;
+        }
+        let mut theirs = detail.context.clone();
+        for e in &mut theirs.events {
+            e.bridge = bridge("elsewhere");
+        }
+        for o in &mut theirs.objects {
+            o.bridge = bridge("elsewhere");
+        }
+        if let Some(d) = &mut theirs.diff {
+            d.bridge = bridge("elsewhere");
+        }
+        let declared = declared(brief.kind.as_str());
+        let problems = preconditions(
+            &brief.bridge,
+            &brief.kind,
+            &detail.payload,
+            &declared,
+            &theirs,
+        )
+        .expect_err(&format!("card {n}: {}", brief.kind));
+        assert!(
+            problems.iter().all(|p| p.path.starts_with("context.")),
+            "{problems:?}"
+        );
+        assert!(
+            preconditions(
+                &brief.bridge,
+                &brief.kind,
+                &detail.payload,
+                &declared,
+                &detail.context
+            )
+            .is_ok()
+        );
     }
 }

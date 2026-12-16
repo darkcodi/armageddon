@@ -111,8 +111,24 @@ impl Run {
 
     /// Every new key is new: no approval reuses one (I2).
     fn take(&mut self, effects: &[Effect]) {
-        for Effect::Post { key, .. } in effects {
+        for Effect::Post { key, bridge, body } in effects {
             assert!(self.keys.insert(key.clone()), "{key} was used before");
+            let (theirs, stored): (String, Vec<u8>) = self
+                .store
+                .connection()
+                .query_row(
+                    "SELECT p.bridge_id, a.body FROM actions a
+                     JOIN proposals p ON p.id = a.proposal_id WHERE a.idempotency_key = ?1",
+                    [key.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(
+                bridge.as_str(),
+                theirs,
+                "the Post goes to the proposal's bridge"
+            );
+            assert_eq!(*body, stored, "the Post carries the stored bytes");
         }
     }
 
@@ -245,7 +261,7 @@ impl Run {
             .prepare(
                 "SELECT a.idempotency_key, a.proposal_id, a.revision, a.body,
                         ap.idempotency_key, ap.revision, r.payload, r.preconditions,
-                        r.payload_hash, p.kind
+                        r.payload_hash, p.kind, a.bridge_id, p.bridge_id
                  FROM actions a
                  LEFT JOIN approvals ap ON ap.idempotency_key = a.idempotency_key
                    AND ap.proposal_id = a.proposal_id
@@ -277,6 +293,9 @@ impl Run {
             let preconditions: String = row.get(7).unwrap();
             let hash: String = row.get(8).unwrap();
             let kind: String = row.get(9).unwrap();
+            let to: String = row.get(10).unwrap();
+            let theirs: Option<String> = row.get(11).unwrap();
+            assert_eq!(Some(to), theirs, "an action goes to its proposal's bridge");
 
             let text = std::str::from_utf8(&body).unwrap();
             let value: Value = serde_json::from_str(text).unwrap();

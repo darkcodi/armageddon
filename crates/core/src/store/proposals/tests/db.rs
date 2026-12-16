@@ -152,3 +152,53 @@ fn a_proposal_names_a_revision_that_exists() {
         .unwrap_err();
     assert!(error.to_string().contains("FOREIGN KEY"), "{error}");
 }
+
+/// An action goes to its proposal's bridge, and what a proposal is never changes under its
+/// revisions and approvals.
+#[test]
+fn an_action_goes_to_its_proposals_bridge_and_a_proposal_stays_what_it_is() {
+    let (store, id, _) = approved();
+    let spare = "act_01JFK000000000000000000075";
+    store
+        .connection()
+        .execute(
+            "INSERT INTO approvals (idempotency_key, proposal_id, revision, by, at, deadline)
+             VALUES (?1, ?2, 1, 'you', 0, 0)",
+            rusqlite::params![spare, id.as_str()],
+        )
+        .unwrap();
+    refused_by_db(
+        &store,
+        "INSERT INTO actions
+           (idempotency_key, proposal_id, revision, bridge_id, body, state, reserved_at)
+         VALUES (?1, ?2, 1, 'jira', x'7b7d', 'reserved', 0)",
+        rusqlite::params![spare, id.as_str()],
+        "an action to another bridge",
+    );
+    for (sql, why) in [
+        (
+            "UPDATE proposals SET bridge_id = 'jira'",
+            "a proposal's bridge",
+        ),
+        (
+            "UPDATE proposals SET kind = 'message.send'",
+            "a proposal's kind",
+        ),
+        (
+            "UPDATE proposals SET created_at = 1",
+            "a proposal's creation",
+        ),
+        ("UPDATE proposals SET dev_key = 'other'", "a proposal's key"),
+        (
+            "UPDATE proposals SET id = 'prop_01JFP000000000000000000098'",
+            "a proposal's id",
+        ),
+    ] {
+        refused_by_db(&store, sql, [], why);
+    }
+    // Its state and revision move as the calls move them.
+    store
+        .connection()
+        .execute("UPDATE proposals SET state_at = 1", [])
+        .unwrap();
+}

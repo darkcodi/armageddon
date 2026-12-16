@@ -21,14 +21,15 @@ impl Store {
     ///
     /// - `params.key` makes it safe to repeat: a key seen before answers the proposal made
     ///   then, `created: false`, and nothing else is read.
-    /// - The bridge must be registered (`not_found`) and its stored hello must declare the
-    ///   kind (`invalid_params` at `kind`).
+    /// - The bridge must be registered and not being removed (`not_found`), and its stored hello
+    ///   must declare the kind (`invalid_params` at `kind`).
     /// - The workstream: an existing one (`not_found` otherwise), a new stub, or none. A new
     ///   one's links come with M4-core-workstreams: `invalid_params` at `workstream.links`.
     /// - Each event named in the context is embedded from the store, without `raw`.
     /// - The payload goes through `check`, then the packet and the context through theirs.
-    /// - The preconditions are fixed from the context ([`basis::preconditions`]); "about whom"
-    ///   and "where" are derived from what the store holds, never taken from the proposer.
+    /// - The preconditions are fixed from what the proposal's own bridge holds in the context
+    ///   ([`basis::preconditions`]); "about whom" and "where" are derived from what the store
+    ///   holds of that bridge, never taken from the proposer.
     pub fn propose(
         &mut self,
         params: &DevPropose,
@@ -52,7 +53,7 @@ impl Store {
         }
 
         let registered = tx
-            .prepare_cached("SELECT 1 FROM bridges WHERE bridge_id = ?1")?
+            .prepare_cached("SELECT 1 FROM bridges WHERE bridge_id = ?1 AND removing = 0")?
             .exists([params.bridge.as_str()])?;
         if !registered {
             return Err(not_found(format!("no bridge {}", params.bridge)));
@@ -104,9 +105,14 @@ impl Store {
             cut: false,
         };
         context.check().map_err(invalid_all)?;
-        let preconditions =
-            basis::preconditions(&params.kind, &params.payload, &declared, &context)
-                .map_err(invalid_all)?;
+        let preconditions = basis::preconditions(
+            &params.bridge,
+            &params.kind,
+            &params.payload,
+            &declared,
+            &context,
+        )
+        .map_err(invalid_all)?;
         let hash = PayloadHash::of(
             params.kind.as_str(),
             &params.payload,
@@ -284,6 +290,8 @@ fn one_event(
 /// - else the target itself, labelled with its key and linked as the context's object is;
 /// - for whom, else the change's author, as an event on the change names them.
 ///
+/// Only the proposal's own bridge says what its target is: another bridge's event with the same
+/// id, or in a place with the same ref, stays context (ids are unique per bridge, SPEC §6.2).
 /// Neither for a kind with no target.
 fn party(
     conn: &Connection,
@@ -295,11 +303,8 @@ fn party(
     let Some(target) = basis::target(kind, payload) else {
         return Ok((None, None));
     };
-    let as_event = match context
-        .events
-        .iter()
-        .find(|e| e.event.id.as_str() == target.as_str())
-    {
+    let own = || context.events.iter().filter(|e| e.bridge == *bridge);
+    let as_event = match basis::event(context, bridge, &target) {
         Some(found) => Some(found.event.clone()),
         None => one_event(
             conn,
@@ -311,7 +316,7 @@ fn party(
     let mut about = as_event.as_ref().and_then(|e| e.actor.clone());
     let mut place = as_event.and_then(|e| e.location);
     if place.is_none() {
-        place = match context.events.iter().find(|e| {
+        place = match own().find(|e| {
             e.event
                 .location
                 .as_ref()
@@ -331,7 +336,7 @@ fn party(
             .and_then(|e| e.location),
         };
     }
-    let place = place.unwrap_or_else(|| basis::target_place(&target, context));
+    let place = place.unwrap_or_else(|| basis::target_place(bridge, &target, context));
     if about.is_none() {
         about = author_of(conn, bridge, &target, context)?;
     }
@@ -346,11 +351,12 @@ fn author_of(
     target: &Ref,
     context: &Context,
 ) -> Result<Option<Actor>, StoreError> {
-    let Some(name) = basis::author(target, context) else {
+    let Some(name) = basis::author(bridge, target, context) else {
         return Ok(None);
     };
     if let Some(found) = context.events.iter().find(|e| {
-        e.event.subject.as_str() == target.as_str()
+        e.bridge == *bridge
+            && e.event.subject.as_str() == target.as_str()
             && e.event.actor.as_ref().is_some_and(|a| a.name == name)
     }) {
         return Ok(found.event.actor.clone());

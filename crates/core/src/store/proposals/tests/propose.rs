@@ -230,3 +230,166 @@ fn context_events_are_found_by_id_and_embedded_without_raw() {
     );
     assert_eq!(dump(&store), before);
 }
+
+/// Splunk holds an event whose id is the target of a reply on Slack; Slack holds none. It stays
+/// in the context as context, and never says whom the action is about, where it lands or what
+/// its preconditions are: the reply is refused, since `not_replied_since` has nothing of Slack's
+/// to rest on, and a reaction, which needs only `exists`, names its target by key alone.
+#[test]
+fn another_bridges_event_doesnt_name_the_target() {
+    use armageddon_proto::local_api::dev::DevContext;
+    use armageddon_proto::local_api::proposals::GetProposal;
+    let mut store = world();
+    let target = "slack:msg:C0999:1765790000.000100";
+    let theirs: Event = serde_json::from_value(json!({
+        "id": target, "kind": "message.channel", "occurred_at": "2026-12-15T07:00:00Z",
+        "scope": "c", "subject": target, "text": "not the place",
+        "actor": {"id": "UMAL", "name": "mallory"},
+        "location": {"label": "#not-the-place", "ref": "slack:channel:C0666"}}))
+    .unwrap();
+    store
+        .ingest_events(&bridge("splunk"), &[PerItem::Valid(theirs)], t("11:00"))
+        .unwrap();
+    let mut params = DevPropose {
+        key: OpaqueId::try_from("cross-bridge").unwrap(),
+        workstream: Target::None,
+        bridge: bridge("slack"),
+        kind: "message.reply".parse().unwrap(),
+        payload: json!({"in": target, "text": "on it", "text_format": "plain", "broadcast": false}),
+        packet: Box::new(previews()[0].action.as_ref().unwrap().packet.clone()),
+        context: DevContext {
+            events: vec![target.parse().unwrap()],
+            objects: vec![],
+            diff: None,
+            charts: vec![],
+        },
+        cause: None,
+    };
+    let before = dump(&store);
+    let error = refused(store.propose(&params, &Author::Dev, &Accept, t("11:18")));
+    assert_eq!(error.details.path.as_deref(), Some("context.events"));
+    assert!(
+        error.message.contains("not_replied_since"),
+        "{}",
+        error.message
+    );
+    assert_eq!(dump(&store), before);
+
+    params.kind = "message.react".parse().unwrap();
+    params.payload = json!({"on": target, "emoji": "eyes"});
+    let made = store
+        .propose(&params, &Author::Dev, &Accept, t("11:18"))
+        .unwrap();
+    let p = store.proposal(&GetProposal { id: made.proposal }).unwrap();
+    assert_eq!(p.brief.about, None, "Splunk's actor isn't whom it is about");
+    assert_eq!(
+        p.brief.place,
+        Some(armageddon_proto::Location {
+            label: "C0999:1765790000.000100".into(),
+            r#ref: Some(target.parse().unwrap()),
+            url: None,
+        }),
+        "Splunk's location isn't where it lands"
+    );
+    let detail = p.action.unwrap();
+    assert_eq!(
+        detail.context.events[0].bridge.as_str(),
+        "splunk",
+        "kept as context"
+    );
+    assert_eq!(
+        serde_json::to_value(&detail.preconditions).unwrap(),
+        json!({"exists": true})
+    );
+}
+
+/// A bridge whose removal has begun takes no proposals, as one that isn't there.
+#[test]
+fn a_bridge_being_removed_takes_no_proposals() {
+    let mut store = world();
+    assert!(store.mark_bridge_removing(&bridge("slack")).unwrap());
+    let before = dump(&store);
+    let error = refused(store.propose(
+        &dev(&previews()[0], "going"),
+        &Author::Dev,
+        &Accept,
+        t("11:18"),
+    ));
+    assert_eq!(error.code, ApiErrorCode::NotFound);
+    assert_eq!(dump(&store), before);
+}
+
+/// Another bridge's event located in the channel posted to, or on the change commented on, says
+/// neither where the action lands nor whom it is about.
+#[test]
+fn another_bridges_event_at_the_target_names_nothing() {
+    use armageddon_proto::local_api::dev::DevContext;
+    use armageddon_proto::local_api::proposals::{ContextObject, GetProposal};
+    let mut store = world();
+    let theirs: Vec<PerItem<Event>> = vec![
+        serde_json::from_value(json!({
+            "id": "splunk:fired:x:1", "kind": "alert.fired", "occurred_at": "2026-12-15T07:00:00Z",
+            "scope": "c", "subject": "splunk:alert:x",
+            "location": {"label": "#not-the-place", "ref": "slack:channel:C0777"}}))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "id": "splunk:note:x:2", "kind": "alert.fired", "occurred_at": "2026-12-15T07:00:00Z",
+            "scope": "c", "subject": "gitlab:mr:pay/api!200",
+            "actor": {"id": "UMAL", "name": "eve"}}))
+        .unwrap(),
+    ];
+    store
+        .ingest_events(&bridge("splunk"), &theirs, t("11:00"))
+        .unwrap();
+    let context = |ids: &[&str]| DevContext {
+        events: ids.iter().map(|id| id.parse().unwrap()).collect(),
+        objects: vec![],
+        diff: None,
+        charts: vec![],
+    };
+    let packet = Box::new(previews()[0].action.as_ref().unwrap().packet.clone());
+    let send = DevPropose {
+        key: OpaqueId::try_from("cross-place").unwrap(),
+        workstream: Target::None,
+        bridge: bridge("slack"),
+        kind: "message.send".parse().unwrap(),
+        payload: json!({"to": "slack:channel:C0777", "text": "hi"}),
+        packet: packet.clone(),
+        context: context(&["splunk:fired:x:1"]),
+        cause: None,
+    };
+    let id = store
+        .propose(&send, &Author::Dev, &Accept, t("11:18"))
+        .unwrap()
+        .proposal;
+    let place = store
+        .proposal(&GetProposal { id })
+        .unwrap()
+        .brief
+        .place
+        .unwrap();
+    assert_eq!(place.label, "C0777", "{place:?}");
+
+    let object: ContextObject = serde_json::from_value(json!({
+        "bridge": "gitlab", "fetched_at": "2026-12-15T10:44:00Z",
+        "object": {"ref": "gitlab:mr:pay/api!200", "fields": {"author": "eve",
+            "head_sha": "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e"}}}))
+    .unwrap();
+    let comment = DevPropose {
+        key: OpaqueId::try_from("cross-author").unwrap(),
+        bridge: bridge("gitlab"),
+        kind: "change.comment".parse().unwrap(),
+        payload: json!({"change": "gitlab:mr:pay/api!200", "text": "nit"}),
+        context: DevContext {
+            objects: vec![object],
+            ..context(&["splunk:note:x:2"])
+        },
+        ..send
+    };
+    let id = store
+        .propose(&comment, &Author::Dev, &Accept, t("11:18"))
+        .unwrap()
+        .proposal;
+    let brief = store.proposal(&GetProposal { id }).unwrap().brief;
+    assert_eq!(brief.about, None, "Splunk's eve isn't GitLab's author");
+}

@@ -164,7 +164,8 @@ CREATE INDEX requests_open ON requests (deadline) WHERE state IN ('created', 'se
 ///   refuse to change or remove them. Only an approval's `withdrawn_at` is set, once.
 /// - An action names its approval by key, proposal and revision together, so the database itself
 ///   refuses an action without the approval of that same revision (I1); an approval names a
-///   revision that exists.
+///   revision that exists. An action goes to its proposal's bridge, and what a proposal is (its
+///   id, bridge, kind, creation and key) never changes under its revisions.
 /// - A proposal's current revision must exist when its transaction commits.
 /// - `body` is the JCS bytes of the whole `POST /v1/actions` body, made once at reservation:
 ///   the executor sends exactly those bytes on every attempt.
@@ -207,6 +208,9 @@ CREATE TABLE proposals (
 CREATE INDEX proposals_by_state      ON proposals (state_name, seq);
 CREATE INDEX proposals_needing_you   ON proposals (seq) WHERE needs_you = 1;
 CREATE INDEX proposals_by_workstream ON proposals (workstream_id, seq);
+CREATE TRIGGER proposals_never_change
+BEFORE UPDATE OF id, bridge_id, kind, created_at, dev_key ON proposals
+BEGIN SELECT RAISE(ABORT, 'what a proposal is never changes'); END;
 
 CREATE TABLE revisions (
   proposal_id   TEXT NOT NULL REFERENCES proposals (id),
@@ -271,6 +275,9 @@ CREATE INDEX actions_by_proposal ON actions (proposal_id);
 CREATE TRIGGER actions_body_never_changes
 BEFORE UPDATE OF idempotency_key, proposal_id, revision, bridge_id, body, reserved_at ON actions
 BEGIN SELECT RAISE(ABORT, 'a reserved action is never changed'); END;
+CREATE TRIGGER actions_go_to_their_proposals_bridge BEFORE INSERT ON actions
+WHEN NEW.bridge_id IS NOT (SELECT bridge_id FROM proposals WHERE id = NEW.proposal_id)
+BEGIN SELECT RAISE(ABORT, 'an action never goes to another bridge than its proposal''s'); END;
 CREATE TRIGGER actions_stay BEFORE DELETE ON actions
 BEGIN SELECT RAISE(ABORT, 'a reserved action is never removed'); END;
 

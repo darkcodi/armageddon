@@ -9,6 +9,10 @@
 //! - `change_head_sha` is the head of the change as the context's object has it, or else the
 //!   context's diff.
 //!
+//! **Only the proposal's own bridge says what its target is.** Event ids and refs are unique per
+//! bridge (SPEC §6.2), so an event, object or diff another bridge holds stays in the context as
+//! context, and never fixes a precondition, names the place or says whom it is about.
+//!
 //! A declared precondition with nothing in the context to fix it from is refused, at the path
 //! that lacks it, naming the precondition: dropping it would send a weaker approval than the
 //! bridge offers. A vendor kind gets only `exists`, since nothing says what else it rests on.
@@ -17,9 +21,10 @@
 
 use armageddon_proto::error::Problem;
 use armageddon_proto::local_api::Context;
+use armageddon_proto::local_api::events::FoundEvent;
 use armageddon_proto::requests::ObjectResult;
 use armageddon_proto::{
-    ActionKind, FieldValue, Location, Precondition, PreconditionName, Preconditions, Ref,
+    ActionKind, BridgeId, FieldValue, Location, Precondition, PreconditionName, Preconditions, Ref,
     StandardActionKind,
 };
 use serde_json::Value;
@@ -42,9 +47,11 @@ pub fn target(kind: &ActionKind, payload: &Value) -> Option<Ref> {
     Ref::try_from(payload.get(field)?.as_str()?).ok()
 }
 
-/// The preconditions of a revision of `kind` with `payload`, fixed from `context`: those
-/// `declared` for the kind in the bridge's hello, each from what it answers.
+/// The preconditions of a revision of `kind` with `payload` for `bridge`, fixed from what
+/// `bridge` holds in `context`: those `declared` for the kind in its hello, each from what it
+/// answers.
 pub fn preconditions(
+    bridge: &BridgeId,
     kind: &ActionKind,
     payload: &Value,
     declared: &[PreconditionName],
@@ -69,7 +76,7 @@ pub fn preconditions(
         if !standard {
             continue;
         }
-        match basis(which, target.as_ref(), context) {
+        match basis(which, target.as_ref(), bridge, context) {
             Ok(value) => fixed.set(which, value),
             Err(problem) => problems.push(problem),
         }
@@ -82,53 +89,65 @@ pub fn preconditions(
 }
 
 /// One precondition's value from the context, or the problem at the path that lacks it.
-fn basis(which: Precondition, target: Option<&Ref>, context: &Context) -> Result<Value, Problem> {
+fn basis(
+    which: Precondition,
+    target: Option<&Ref>,
+    bridge: &BridgeId,
+    context: &Context,
+) -> Result<Value, Problem> {
     let named = target.map_or_else(|| "its target".to_owned(), |t| t.as_str().to_owned());
     match which {
         Precondition::NotRepliedSince => target
-            .and_then(|t| {
-                context
-                    .events
-                    .iter()
-                    .find(|e| e.event.id.as_str() == t.as_str())
-            })
+            .and_then(|t| event(context, bridge, t))
             .and_then(|e| serde_json::to_value(e.event.occurred_at).ok())
             .ok_or_else(|| {
                 Problem::new(
                     "context.events",
-                    format!("not_replied_since needs the message answered, {named}, among them"),
+                    format!(
+                        "not_replied_since needs the message answered, {named} of {bridge}, among them"
+                    ),
                 )
             }),
         Precondition::TicketStatus => target
-            .and_then(|t| object(context, t))
+            .and_then(|t| object(context, bridge, t))
             .and_then(|o| field(o, "status"))
             .ok_or_else(|| {
                 Problem::new(
                     "context.objects",
-                    format!("ticket_status needs {named} with its status among them"),
+                    format!("ticket_status needs {named} of {bridge} with its status among them"),
                 )
             }),
         Precondition::ChangeHeadSha => target
-            .and_then(|t| object(context, t))
+            .and_then(|t| object(context, bridge, t))
             .and_then(|o| field(o, "head_sha"))
             .or_else(|| {
-                let diff = context.diff.as_ref()?;
+                let diff = context.diff.as_ref().filter(|d| d.bridge == *bridge)?;
                 Some(Value::String(diff.diff.head_sha.as_str().to_owned()))
             })
             .ok_or_else(|| {
                 Problem::new(
                     "context.objects",
-                    format!("change_head_sha needs {named} with its head_sha among them"),
+                    format!("change_head_sha needs {named} of {bridge} with its head_sha among them"),
                 )
             }),
         Precondition::Exists => Ok(Value::Bool(true)),
     }
 }
 
-fn object<'a>(context: &'a Context, target: &Ref) -> Option<&'a ObjectResult> {
+/// The context's event `target` of `bridge`: the message answered, reacted to.
+pub fn event<'a>(context: &'a Context, bridge: &BridgeId, target: &Ref) -> Option<&'a FoundEvent> {
+    context
+        .events
+        .iter()
+        .find(|e| e.bridge == *bridge && e.event.id.as_str() == target.as_str())
+}
+
+/// The context's object `target` of `bridge`: the ticket, the change.
+fn object<'a>(context: &'a Context, bridge: &BridgeId, target: &Ref) -> Option<&'a ObjectResult> {
     context
         .objects
         .iter()
+        .filter(|o| o.bridge == *bridge)
         .map(|o| &o.object)
         .find(|o| o.r#ref.as_str() == target.as_str())
 }
@@ -142,18 +161,20 @@ fn field(object: &ObjectResult, key: &str) -> Option<Value> {
 }
 
 /// Where an action lands when no event names its target's place: the target itself, labelled
-/// with its key ("PAY-42", "pay/api!118", "C0456"), with the link the context's object gives.
-pub fn target_place(target: &Ref, context: &Context) -> Location {
+/// with its key ("PAY-42", "pay/api!118", "C0456"), with the link `bridge`'s object in the
+/// context gives.
+pub fn target_place(bridge: &BridgeId, target: &Ref, context: &Context) -> Location {
     Location {
         label: target.key().to_owned(),
         r#ref: Some(target.clone()),
-        url: object(context, target).and_then(|o| o.url.clone()),
+        url: object(context, bridge, target).and_then(|o| o.url.clone()),
     }
 }
 
-/// The `author` the context's object of `target` names: whom a change's review is about.
-pub fn author(target: &Ref, context: &Context) -> Option<String> {
-    match object(context, target)?.fields.get("author")? {
+/// The `author` `bridge`'s object of `target` in the context names: whom a change's review is
+/// about.
+pub fn author(bridge: &BridgeId, target: &Ref, context: &Context) -> Option<String> {
+    match object(context, bridge, target)?.fields.get("author")? {
         FieldValue::String(name) => Some(name.as_str().to_owned()),
         _ => None,
     }

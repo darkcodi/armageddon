@@ -109,7 +109,8 @@ decoration, never a fill behind text, and never a stripe: a dot, a count, or a w
 ## Type
 
 Inter for text (static Regular, Medium and SemiBold, up to 15 px) and Inter Display SemiBold from
-20 px; JetBrains Mono for code, paths and IDs. Static faces, not the variable font: GPUI can't set
+20 px; JetBrains Mono for code, paths and IDs, with its ligatures off, so `>=` and `->` read as
+typed. Static faces, not the variable font: GPUI can't set
 a variable font's axes, so its weights would all draw as 400. The mock pins the same optical
 sizes, so its frames set text as the app does.
 

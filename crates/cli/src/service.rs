@@ -9,7 +9,8 @@
 //! - **uninstall** stops it and removes the file. The data folder, the socket and the keyring
 //!   are left alone.
 //! - **status** says whether it's installed and running, what it runs, and whether the socket
-//!   answers.
+//!   answers. Stopped, it says what to do next: a 78 or a 69 is mended first (its reason from
+//!   the daemon's exit file when there's one, else where its log is), then installed again.
 //!
 //! The service runs the `armageddond` beside armctl, by its real path, with no flags (config.toml
 //! says the rest) and no environment beyond the service manager's. On Linux it runs while you're
@@ -25,6 +26,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
 
 use armageddon_proto::local_api::paths::{self, LABEL, Os, UNIT};
+use armageddond::config;
+use armageddond::daemon::{DEFAULT_DAEMON_PORT, default_data_dir_on};
+use armageddond::service_exit::{self, ExitNote};
 use serde::Serialize;
 
 use crate::client::{Client, Target, print_json};
@@ -268,10 +272,46 @@ impl Service {
             .as_deref()
             .filter(|_| ours)
             .and_then(|t| daemon_in(self.os, t));
-        let (state, last_exit) = if text.is_some() {
+        let (state, raw) = if text.is_some() {
             self.state()
         } else {
             ("not installed".to_owned(), None)
+        };
+        let stopped = state == "stopped";
+        // The daemon's own reason, when the file is for how it last stopped: under systemd the
+        // same exit; under launchd an exit 0 the daemon chose after a 78 or a 69.
+        let note = ours.then(|| self.exit_note()).flatten().filter(|note| {
+            stopped
+                && match self.os {
+                    Os::Linux => raw == Some(i32::from(note.exit)),
+                    Os::MacOs => raw == Some(0),
+                }
+        });
+        let last_exit = match &note {
+            Some(note) => Some(i32::from(note.exit)),
+            None => raw.filter(|code| *code != 0 && stopped),
+        };
+        let why = note.map(|note| {
+            let masked = armageddon_core::token::mask_all(&note.why).into_owned();
+            armageddon_proto::text::cleaned(&masked, armageddon_proto::limits::MAX_MESSAGE_CHARS)
+        });
+        let meaning = last_exit.and_then(|code| self.meaning(code));
+        let next = match last_exit {
+            _ if !matches!(state.as_str(), "stopped" | "not loaded") || !ours => None,
+            Some(78) => Some(format!(
+                "{}. Mend it, then `armctl service install`",
+                why.clone()
+                    .unwrap_or_else(|| format!("{} says why", self.log_pointer(text.as_deref())))
+            )),
+            Some(69) => Some(format!(
+                "{}. Once it's free, `armctl service install`",
+                why.clone()
+                    .unwrap_or_else(|| format!("{} says which", self.log_pointer(text.as_deref())))
+            )),
+            Some(203) if self.os == Os::Linux => {
+                Some("`armctl service install` points it at the daemon beside armctl".to_owned())
+            }
+            _ => Some("`armctl service install` starts it".to_owned()),
         };
         let socket = match &target.socket {
             Some(socket) => Some(socket.clone()),
@@ -289,13 +329,67 @@ impl Service {
             daemon: daemon.map(|d| d.display().to_string()),
             state,
             last_exit,
-            meaning: last_exit.and_then(meaning),
+            meaning,
+            why,
+            next,
             socket: socket.map(|s| s.display().to_string()),
             answers,
         }
     }
 
-    /// What the service manager says: running, stopped and how it last exited, and so on.
+    /// The daemon's note of why its last start failed, if it left one.
+    fn exit_note(&self) -> Option<ExitNote> {
+        let data = default_data_dir_on(self.os, |name| std::env::var_os(name))?;
+        service_exit::read(&service_exit::file_in(&data))
+    }
+
+    /// Where the daemon's log is: the journal, or the file the plist names.
+    fn log_pointer(&self, text: Option<&str>) -> String {
+        match self.os {
+            Os::Linux => format!("`journalctl --user -u {UNIT}`"),
+            Os::MacOs => text
+                .and_then(log_in)
+                .or_else(|| self.agent_log().ok())
+                .map_or_else(
+                    || "its log".to_owned(),
+                    |log| format!("`{}`", log.display()),
+                ),
+        }
+    }
+
+    /// What the daemon's exit code means (its `--help` lists them), or systemd's own.
+    fn meaning(&self, code: i32) -> Option<String> {
+        Some(match code {
+            64 => "its flags are wrong".to_owned(),
+            69 => match self.port() {
+                Some(port) => {
+                    format!("another daemon has its data folder or socket, or port {port} is taken")
+                }
+                None => {
+                    "another daemon has its data folder or socket, or its port is taken".to_owned()
+                }
+            },
+            70 => "something else went wrong (its log says what)".to_owned(),
+            78 => "a configuration it can't use".to_owned(),
+            // systemd's EXIT_EXEC.
+            203 if self.os == Os::Linux => "systemd couldn't run the program".to_owned(),
+            _ => return None,
+        })
+    }
+
+    /// The port the daemon takes, from its config.toml as it reads it; `None` if that can't be
+    /// read.
+    fn port(&self) -> Option<u16> {
+        let var = |name: &str| std::env::var_os(name);
+        let file = match config::default_file(self.os, var) {
+            Some(file) => config::read(&file, false, self.home.as_deref()).ok()?,
+            None => config::FileConfig::default(),
+        };
+        Some(file.port.unwrap_or(DEFAULT_DAEMON_PORT))
+    }
+
+    /// What the service manager says: running, stopped and how it last exited (as it says,
+    /// 0 included), and so on.
     fn state(&self) -> (String, Option<i32>) {
         let unknown = || ("unknown".to_owned(), None);
         match self.os {
@@ -323,9 +417,7 @@ impl Service {
                     Some("inactive" | "failed") => "stopped",
                     _ => return unknown(),
                 };
-                let code = field("ExecMainStatus")
-                    .and_then(|c| c.parse().ok())
-                    .filter(|c| *c != 0 && state == "stopped");
+                let code = field("ExecMainStatus").and_then(|c| c.parse().ok());
                 (state.to_owned(), code)
             }
             Os::MacOs => {
@@ -348,8 +440,7 @@ impl Service {
                 };
                 let code = field("last exit code")
                     .and_then(|c| c.split(|ch: char| !ch.is_ascii_digit()).next())
-                    .and_then(|c| c.parse().ok())
-                    .filter(|c| *c != 0 && state == "stopped");
+                    .and_then(|c| c.parse().ok());
                 (state.to_owned(), code)
             }
         }
@@ -417,7 +508,7 @@ impl Service {
             why.push_str(said.trim());
         }
         why.push_str(&format!(
-            "). The file is at {}; `armctl service uninstall`, then `install`, starts over.",
+            "). The file is at {}; `armctl service install` tries again.",
             self.file.display()
         ));
         Err(why)
@@ -450,9 +541,14 @@ struct Report {
     daemon_exists: Option<bool>,
     /// running, starting, stopping, stopped, not loaded, not installed or unknown.
     state: String,
-    /// How it last exited, when it's stopped and that wasn't 0.
+    /// How it last exited, when it's stopped and that wasn't 0 (or, under launchd, the 78 or
+    /// 69 the daemon's exit file holds).
     last_exit: Option<i32>,
-    meaning: Option<&'static str>,
+    meaning: Option<String>,
+    /// The daemon's own reason, from its exit file: cleaned, tokens masked.
+    why: Option<String>,
+    /// What to do next, when it isn't running.
+    next: Option<String>,
     socket: Option<String>,
     answers: bool,
 }
@@ -468,17 +564,18 @@ impl Report {
         } else if !self.ours {
             format!("{} has a file armctl didn't write", self.name)
         } else {
-            let exit = match (self.last_exit, self.meaning) {
+            let exit = match (self.last_exit, &self.meaning) {
                 (Some(code), Some(meaning)) => format!(": it exited {code}, {meaning}"),
                 (Some(code), None) => format!(": it exited {code}"),
                 _ => String::new(),
             };
-            let start = if matches!(self.state.as_str(), "stopped" | "not loaded") {
-                "; `armctl service install` starts it"
-            } else {
-                ""
+            // A reason follows a colon; a plain step, a semicolon.
+            let next = match &self.next {
+                Some(next) if matches!(self.last_exit, Some(69 | 78)) => format!(": {next}"),
+                Some(next) => format!("; {next}"),
+                None => String::new(),
             };
-            format!("installed, {}{exit} ({}){start}", self.state, self.name)
+            format!("installed, {}{exit} ({}){next}", self.state, self.name)
         };
         lines.push(format!("service  {service}"));
         if self.installed {
@@ -500,17 +597,6 @@ impl Report {
         });
         lines
     }
-}
-
-/// What the daemon's exit code means (its `--help` lists them).
-fn meaning(code: i32) -> Option<&'static str> {
-    Some(match code {
-        64 => "its flags are wrong",
-        69 => "another daemon runs on its data folder or socket, or its port is taken",
-        70 => "something else went wrong (its log says what)",
-        78 => "a configuration it can't use",
-        _ => return None,
-    })
 }
 
 fn file_name(os: Os) -> String {
@@ -587,9 +673,10 @@ fn unit_word(path: &str) -> String {
     format!("\"{}\"", path.replace('%', "%%"))
 }
 
-/// The launchd agent. launchd's `KeepAlive` can't tell one exit code from another: a daemon
-/// that exits 78 is started again every `ThrottleInterval`, so that's 30 s, not 10. `armctl
-/// service status` says how it last exited.
+/// The launchd agent. launchd's `KeepAlive` can't tell one exit code from another, so the
+/// daemon, run as this agent, exits 0 after a 78 or a 69 and leaves why in its exit file, which
+/// `armctl service status` reads. A start that fails otherwise is tried again every
+/// `ThrottleInterval`, 30 s, not 10.
 fn plist(daemon: &Path, log: &Path) -> String {
     let daemon = xml(&daemon.display().to_string());
     let log = xml(&log.display().to_string());
@@ -636,6 +723,14 @@ fn unxml(text: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&apos;", "'")
         .replace("&amp;", "&")
+}
+
+/// The log a plist armctl wrote names.
+fn log_in(text: &str) -> Option<PathBuf> {
+    let (_, after) = text.split_once("<key>StandardErrorPath</key>")?;
+    let (_, after) = after.split_once("<string>")?;
+    let (path, _) = after.split_once("</string>")?;
+    Some(PathBuf::from(unxml(path)))
 }
 
 /// The binary a file armctl wrote runs.

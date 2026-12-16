@@ -14,6 +14,7 @@ pub mod notify;
 pub mod pause;
 pub mod registry;
 pub mod schema;
+pub mod service_exit;
 pub mod store;
 pub mod supervisor;
 pub mod timer;

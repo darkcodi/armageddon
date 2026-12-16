@@ -175,6 +175,48 @@ exit 0
         self.ok("one", &args)
     }
 
+    /// Where status says the daemon's log is.
+    fn log_pointer(&self) -> String {
+        match self.os {
+            Os::Linux => format!("`journalctl --user -u {UNIT}`"),
+            Os::Macos => format!(
+                "`{}`",
+                self.home()
+                    .join("Library/Application Support/Armageddon/logs/armageddond.log")
+                    .display()
+            ),
+        }
+    }
+
+    /// The daemon's default data folder, as the service runs it.
+    fn data(&self) -> PathBuf {
+        self.home().join(match self.os {
+            Os::Linux => ".local/share/armageddon",
+            Os::Macos => "Library/Application Support/Armageddon",
+        })
+    }
+
+    /// Its config.toml, where the daemon reads it.
+    fn config(&self) -> PathBuf {
+        match self.os {
+            Os::Linux => self.home().join(".config/armageddon/config.toml"),
+            Os::Macos => self.data().join("config.toml"),
+        }
+    }
+
+    /// The daemon's note of why its last start failed.
+    fn exit_note(&self, text: &str) {
+        let file = self.data().join("logs/armageddond.exit");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, text).unwrap();
+    }
+
+    /// The first line status prints.
+    fn service_line(&self) -> String {
+        let plain = self.status(&self.path("nobody.sock"), false);
+        plain.lines().next().unwrap().to_owned()
+    }
+
     /// What installing the same file again asks the manager, in order, when the service
     /// `runs` or isn't loaded.
     fn ensures(&self, runs: bool) -> Vec<String> {
@@ -218,6 +260,20 @@ fn running(os: Os) -> &'static str {
             "gui/501/armageddon.daemon = {\n\tstate = running\n\tlast exit code = (never exited)\n}\n"
         }
     }
+}
+
+/// What the manager says of a service that stopped, having last exited `code`.
+fn stopped(os: Os, code: i32) -> String {
+    match os {
+        Os::Linux => format!("ExecMainStatus={code}\nActiveState=failed\n"),
+        Os::Macos => format!(
+            "gui/501/armageddon.daemon = {{\n\tstate = not running\n\tlast exit code = {code}: X\n}}\n"
+        ),
+    }
+}
+
+fn note(exit: u8, why: &str) -> String {
+    serde_json::json!({"exit": exit, "why": why, "at": "2026-12-16T10:00:00Z"}).to_string()
 }
 
 fn executable(path: &Path, text: &str) {
@@ -441,7 +497,8 @@ fn a_manager_call_that_fails_is_named_and_a_unit_systemd_doesn_t_know_is_stopped
             "`{} --user enable --now {UNIT}` failed",
             manager.display()
         )) && said.contains("it failed")
-            && said.contains("`armctl service uninstall`, then `install`, starts over"),
+            && said.contains("`armctl service install` tries again")
+            && !said.contains("uninstall"),
         "{said}"
     );
     // systemd doesn't know the unit (5): it isn't running, so uninstall goes on.
@@ -517,11 +574,12 @@ fn status_says_whether_it_is_installed_and_running_and_the_socket_answers() {
         assert_eq!(
             plain,
             format!(
-                "service  installed, stopped: it exited 78, a configuration it can't use ({name}); \
-                 `armctl service install` starts it\n\
+                "service  installed, stopped: it exited 78, a configuration it can't use ({name}): \
+                 {} says why. Mend it, then `armctl service install`\n\
                  file     {}\n\
                  daemon   {}\n\
                  socket   doesn't answer ({})\n",
+                place.log_pointer(),
                 place.file().display(),
                 daemon.display(),
                 nobody.display()
@@ -531,6 +589,14 @@ fn status_says_whether_it_is_installed_and_running_and_the_socket_answers() {
         assert_eq!(json["state"], "stopped");
         assert_eq!(json["last_exit"], 78);
         assert_eq!(json["meaning"], "a configuration it can't use");
+        assert_eq!(json["why"], Value::Null);
+        assert_eq!(
+            json["next"],
+            format!(
+                "{} says why. Mend it, then `armctl service install`",
+                place.log_pointer()
+            )
+        );
         // Running, its socket answering.
         place.set_state(match os {
             Os::Linux => "ExecMainStatus=0\nActiveState=active\n",
@@ -547,6 +613,7 @@ fn status_says_whether_it_is_installed_and_running_and_the_socket_answers() {
             "{plain}"
         );
         let json: Value = serde_json::from_str(&place.status(&socket, true)).unwrap();
+        assert_eq!(json["next"], Value::Null);
         assert_eq!(json["installed"], true);
         assert_eq!(json["ours"], true);
         assert_eq!(json["name"], name.as_str());
@@ -608,4 +675,200 @@ fn which(name: &str) -> Result<PathBuf, ()> {
         .map(|folder| folder.join(name))
         .find(|path| path.is_file())
         .ok_or(())
+}
+
+#[test]
+fn status_says_what_helps_next_for_each_way_it_stopped() {
+    for os in [Os::Linux, Os::Macos] {
+        let place = Place::new(os);
+        place.ok("one", &["install"]);
+        let name = os.name();
+        let log = place.log_pointer();
+        // 69, with no config.toml: the default port.
+        place.set_state(&stopped(os, 69));
+        assert_eq!(
+            place.service_line(),
+            format!(
+                "service  installed, stopped: it exited 69, another daemon has its data folder or \
+                 socket, or port 47821 is taken ({name}): {log} says which. Once it's free, \
+                 `armctl service install`"
+            )
+        );
+        // The port config.toml names.
+        std::fs::create_dir_all(place.config().parent().unwrap()).unwrap();
+        std::fs::write(place.config(), "port = 47999\n").unwrap();
+        let line = place.service_line();
+        assert!(line.contains("or port 47999 is taken"), "{line}");
+        // A config.toml it can't read: no port named.
+        std::fs::write(place.config(), "colour = 1\n").unwrap();
+        let line = place.service_line();
+        assert!(line.contains("or its port is taken"), "{line}");
+        let json: Value = serde_json::from_str(&place.status(&place.path("x"), true)).unwrap();
+        assert_eq!(
+            json["next"],
+            format!("{log} says which. Once it's free, `armctl service install`")
+        );
+        // 203: systemd's own, on Linux.
+        place.set_state(&stopped(os, 203));
+        let line = place.service_line();
+        match os {
+            Os::Linux => assert_eq!(
+                line,
+                format!(
+                    "service  installed, stopped: it exited 203, systemd couldn't run the program \
+                     ({name}); `armctl service install` points it at the daemon beside armctl"
+                )
+            ),
+            Os::Macos => assert_eq!(
+                line,
+                format!(
+                    "service  installed, stopped: it exited 203 ({name}); `armctl service \
+                     install` starts it"
+                )
+            ),
+        }
+        // 70: starting it again may help.
+        place.set_state(&stopped(os, 70));
+        let line = place.service_line();
+        assert!(
+            line.ends_with("; `armctl service install` starts it"),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn status_gives_the_daemon_s_own_reason_from_its_exit_file_cleaned_and_masked() {
+    for os in [Os::Linux, Os::Macos] {
+        let place = Place::new(os);
+        place.ok("one", &["install"]);
+        let name = os.name();
+        let token = armageddon_core::token::Token::generate().unwrap();
+        let why = format!(
+            "/x/config.toml: `colour` isn't a key it knows\u{1b}[2J\nnext {}{}",
+            token.expose(),
+            "y".repeat(400)
+        );
+        place.exit_note(&note(78, &why));
+        // How the service records the stop: the same 78 under systemd; under launchd the 0 the
+        // daemon chose.
+        place.set_state(&stopped(os, if os == Os::Linux { 78 } else { 0 }));
+        let line = place.service_line();
+        assert!(
+            line.starts_with(&format!(
+                "service  installed, stopped: it exited 78, a configuration it can't use ({name}): \
+                 /x/config.toml: `colour` isn't a key it knows"
+            )),
+            "{line}"
+        );
+        assert!(
+            line.ends_with(". Mend it, then `armctl service install`"),
+            "{line}"
+        );
+        assert!(!line.contains('\u{1b}'), "{line:?}");
+        assert!(!line.contains(token.expose()), "{line}");
+        assert!(line.contains("armb_[redacted]"), "{line}");
+        let json: Value = serde_json::from_str(&place.status(&place.path("x"), true)).unwrap();
+        assert_eq!(json["last_exit"], 78);
+        let shown = json["why"].as_str().unwrap();
+        assert!(shown.chars().count() <= 300, "{shown}");
+        assert!(!shown.contains(token.expose()), "{shown}");
+        // 69 from the file.
+        place.exit_note(&note(
+            69,
+            "another daemon is running: /d/armageddon.lock is held",
+        ));
+        place.set_state(&stopped(os, if os == Os::Linux { 69 } else { 0 }));
+        assert_eq!(
+            place.service_line(),
+            format!(
+                "service  installed, stopped: it exited 69, another daemon has its data folder or \
+                 socket, or port 47821 is taken ({name}): another daemon is running: \
+                 /d/armageddon.lock is held. Once it's free, `armctl service install`"
+            )
+        );
+        // Half written, a field missing, or not 78 or 69: as if there were none.
+        for broken in [
+            r#"{"exit":78,"why":"half"#.to_owned(),
+            r#"{"exit":78,"at":"2026-12-16T10:00:00Z"}"#.to_owned(),
+            note(70, "x"),
+        ] {
+            place.exit_note(&broken);
+            place.set_state(&stopped(os, if os == Os::Linux { 78 } else { 0 }));
+            let line = place.service_line();
+            match os {
+                Os::Linux => assert!(
+                    line.ends_with(&format!(
+                        "({name}): {} says why. Mend it, then `armctl service install`",
+                        place.log_pointer()
+                    )),
+                    "{broken}: {line}"
+                ),
+                // launchd's 0 with no note: a stop, nothing more.
+                Os::Macos => assert_eq!(
+                    line,
+                    format!(
+                        "service  installed, stopped ({name}); `armctl service install` starts it"
+                    ),
+                    "{broken}"
+                ),
+            }
+        }
+    }
+}
+
+#[test]
+fn an_exit_file_from_an_earlier_failure_is_never_the_reason_for_a_later_stop() {
+    for os in [Os::Linux, Os::Macos] {
+        let place = Place::new(os);
+        place.ok("one", &["install"]);
+        let name = os.name();
+        place.exit_note(&note(78, "/x/config.toml: `colour` isn't a key it knows"));
+        let plain_stop =
+            format!("service  installed, stopped ({name}); `armctl service install` starts it");
+        // Stopped by a signal since: systemd's 0, or launchd's word for the signal.
+        place.set_state(&match os {
+            Os::Linux => "ExecMainStatus=0\nActiveState=inactive\n".to_owned(),
+            Os::Macos => stopped(os, 15),
+        });
+        let line = place.service_line();
+        assert!(!line.contains("colour"), "{line}");
+        if os == Os::Linux {
+            assert_eq!(line, plain_stop);
+        }
+        // Another failure since, of another code: its own words, not the file's.
+        place.set_state(&match os {
+            Os::Linux => stopped(os, 69),
+            Os::Macos => stopped(os, 70),
+        });
+        let line = place.service_line();
+        assert!(!line.contains("colour"), "{line}");
+        // Running: no reason, no step.
+        place.set_state(running(os));
+        let line = place.service_line();
+        assert_eq!(line, format!("service  installed, running ({name})"));
+        // Started again since, its last exit the file's own: systemd starting it after the 78,
+        // or launchd running it after the 0.
+        place.set_state(match os {
+            Os::Linux => "ExecMainStatus=78\nActiveState=activating\n",
+            Os::Macos => {
+                "gui/501/armageddon.daemon = {\n\tstate = running\n\tlast exit code = 0\n}\n"
+            }
+        });
+        let line = place.service_line();
+        let state = if os == Os::Linux {
+            "starting"
+        } else {
+            "running"
+        };
+        assert_eq!(line, format!("service  installed, {state} ({name})"));
+        // Uninstalled: not installed, and nothing of the file.
+        place.ok("one", &["uninstall"]);
+        place.set_state(&stopped(os, if os == Os::Linux { 78 } else { 0 }));
+        let line = place.service_line();
+        assert_eq!(
+            line,
+            format!("service  not installed ({name}): `armctl service install` sets it up")
+        );
+    }
 }

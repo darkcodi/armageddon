@@ -146,13 +146,10 @@ fn stderr(daemon: &mut Daemon) -> String {
     text
 }
 
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+#[path = "common/port.rs"]
+mod port;
+
+use port::free_port;
 
 #[test]
 fn config_toml_in_its_folder_is_over_the_defaults() {
@@ -265,6 +262,86 @@ fn a_config_it_can_t_use_exits_78_naming_the_key() {
             .unwrap(),
     );
     assert_eq!(daemon.wait().code(), Some(78), "{}", stderr(&mut daemon));
+    // It's named as given, not as config.toml.
+    let said = stderr(&mut daemon);
+    assert!(said.contains("missing.toml can't be used"), "{said}");
+    assert!(!said.contains("config.toml"), "{said}");
+}
+
+/// The exit file under the default data folder of a run whose XDG_DATA_HOME is `data`.
+fn exit_file(data: &Path) -> PathBuf {
+    data.join("armageddon/logs/armageddond.exit")
+}
+
+#[test]
+fn as_launchd_s_agent_a_78_or_69_leaves_why_and_exits_0_and_a_start_clears_it() {
+    let place = Place::new();
+    let data = place.path("data");
+    let label = Path::new("armageddon.daemon");
+    let as_agent = [
+        ("XPC_SERVICE_NAME", label),
+        ("XDG_DATA_HOME", data.as_path()),
+    ];
+    let config = place.path("config.toml");
+    std::fs::write(&config, "colour = \"blue\"\n").unwrap();
+    let config = config.display().to_string();
+    // 78: exits 0, so launchd's KeepAlive doesn't start it again, and says why in the file.
+    let mut daemon = Daemon(
+        place
+            .command(&["--config", &config, "--port", "0"], &as_agent)
+            .spawn()
+            .unwrap(),
+    );
+    let status = daemon.wait();
+    let said = stderr(&mut daemon);
+    assert_eq!(status.code(), Some(0), "{said}");
+    assert!(said.contains("so launchd doesn't start it again"), "{said}");
+    let note: Value = serde_json::from_slice(&std::fs::read(exit_file(&data)).unwrap()).unwrap();
+    assert_eq!(note["exit"], 78, "{note}");
+    let why = note["why"].as_str().unwrap();
+    assert!(why.contains("`colour`") && why.contains(&config), "{why}");
+    assert!(
+        note["at"]
+            .as_str()
+            .unwrap()
+            .parse::<jiff::Timestamp>()
+            .is_ok()
+    );
+    // Another job's label: not our service, so 78 and no file.
+    std::fs::remove_file(exit_file(&data)).unwrap();
+    let other = [
+        ("XPC_SERVICE_NAME", Path::new("com.example.other")),
+        ("XDG_DATA_HOME", data.as_path()),
+    ];
+    let mut daemon = Daemon(
+        place
+            .command(&["--config", &config, "--port", "0"], &other)
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(daemon.wait().code(), Some(78), "{}", stderr(&mut daemon));
+    assert!(!exit_file(&data).exists());
+    // 69: its port is taken.
+    let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let mut daemon = Daemon(
+        place
+            .command(&["--port", &port], &as_agent)
+            .spawn()
+            .unwrap(),
+    );
+    assert_eq!(daemon.wait().code(), Some(0), "{}", stderr(&mut daemon));
+    let note: Value = serde_json::from_slice(&std::fs::read(exit_file(&data)).unwrap()).unwrap();
+    assert_eq!(note["exit"], 69, "{note}");
+    assert!(note["why"].as_str().unwrap().contains(&port), "{note}");
+    drop(taken);
+    // A start removes an earlier start's reason, so a later stop never shows it.
+    let (daemon, _) = running(
+        &mut place.command(&["--port", "0"], &as_agent),
+        &place.socket(),
+    );
+    assert!(!exit_file(&data).exists());
+    drop(daemon);
 }
 
 #[test]

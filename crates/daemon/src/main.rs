@@ -13,6 +13,9 @@
 //! | 78 | a configuration it can't use: config.toml can't be read or names a key or value it can't use, no folder for its data or its socket, a folder open to other accounts, a port that isn't loopback |
 //! | 69 | another daemon runs on this data folder or socket, or the port is taken |
 //! | 70 | anything else |
+//!
+//! Run by launchd as Armageddon's agent, it exits 0 after a 78 or a 69, having written why
+//! (see `service_exit`): `KeepAlive` would otherwise start it again every 30 s for ever.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -24,6 +27,7 @@ use armageddond::config;
 use armageddond::daemon::{Config, DEFAULT_DAEMON_PORT, Daemon, Tuning, default_data_dir};
 use armageddond::keyring::{DEFAULT_SERVICE, KeyringSecrets};
 use armageddond::notify::Notifier;
+use armageddond::service_exit::{self, ExitNote, Manager};
 use armageddond::timer::SystemTimer;
 use clap::Parser;
 use tokio::signal::unix::{SignalKind, signal};
@@ -93,6 +97,7 @@ fn main() -> ExitCode {
         eprintln!("armageddond: couldn't start its log: {e}");
         return ExitCode::from(EX_SOFTWARE);
     }
+    let failing = Failing::new(&var);
     let home = var("HOME")
         .map(PathBuf::from)
         .filter(|home| home.is_absolute());
@@ -104,16 +109,22 @@ fn main() -> ExitCode {
         Some(file) => match config::read(&file, flags.config.is_some(), home.as_deref()) {
             Ok(file) => file,
             Err(e) => {
-                tracing::error!(error = %e, "config.toml can't be used");
-                return ExitCode::from(EX_CONFIG);
+                // The file's own name: --config may name another.
+                let name = file.file_name().map_or_else(
+                    || file.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                tracing::error!(error = %e, "{name} can't be used");
+                return failing.exit(EX_CONFIG, &e.to_string());
             }
         },
         None => config::FileConfig::default(),
     };
     let Some(data_dir) = config::choose(flags.data_dir, file.data_dir, || default_data_dir(var))
     else {
-        tracing::error!("no data folder: HOME isn't set; give --data-dir");
-        return ExitCode::from(EX_CONFIG);
+        let why = "no data folder: HOME isn't set; give --data-dir";
+        tracing::error!("{why}");
+        return failing.exit(EX_CONFIG, why);
     };
     let port = config::choose(flags.port, file.port, || None).unwrap_or(DEFAULT_DAEMON_PORT);
     let socket = match flags.socket {
@@ -122,7 +133,7 @@ fn main() -> ExitCode {
             Ok(socket) => socket,
             Err(e) => {
                 tracing::error!(error = %e, "no socket path; give --socket");
-                return ExitCode::from(EX_CONFIG);
+                return failing.exit(EX_CONFIG, &format!("no socket path: {e}"));
             }
         },
     };
@@ -148,12 +159,12 @@ fn main() -> ExitCode {
     let notifier = Notifier::from_env(var);
     armageddond::daemon::run_on(
         runtime,
-        run(config, notifier),
+        run(config, notifier, failing),
         armageddond::daemon::RUNTIME_END,
     )
 }
 
-async fn run(config: Config, notifier: Notifier) -> ExitCode {
+async fn run(config: Config, notifier: Notifier, failing: Failing) -> ExitCode {
     let (mut term, mut int) = match (
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
@@ -168,7 +179,7 @@ async fn run(config: Config, notifier: Notifier) -> ExitCode {
         Ok(running) => running,
         Err(e) => {
             tracing::error!(error = %e, "the daemon didn't start");
-            return ExitCode::from(e.exit_code());
+            return failing.exit(e.exit_code(), &e.to_string());
         }
     };
     // Its API serves: a `systemctl start` waiting on it may return.
@@ -180,4 +191,48 @@ async fn run(config: Config, notifier: Notifier) -> ExitCode {
     notifier.stopping();
     running.stop().await;
     ExitCode::SUCCESS
+}
+
+/// How a start that fails ends: run as Armageddon's service, a 78 or a 69 leaves why in the exit
+/// file for `armctl service status`, and under launchd ends 0 so it isn't started again.
+struct Failing {
+    manager: Option<Manager>,
+    file: Option<PathBuf>,
+}
+
+impl Failing {
+    /// Removes an earlier start's note: a stop from here on never shows its reason.
+    fn new(var: &impl Fn(&str) -> Option<std::ffi::OsString>) -> Self {
+        let manager =
+            service_exit::manager(var, || std::fs::read_to_string("/proc/self/cgroup").ok());
+        let file = manager
+            .and_then(|_| default_data_dir(var))
+            .map(|data| service_exit::file_in(&data));
+        if let Some(file) = &file {
+            service_exit::remove(file);
+        }
+        Self { manager, file }
+    }
+
+    fn exit(&self, code: u8, why: &str) -> ExitCode {
+        let Some(file) = self.file.as_ref().filter(|_| matches!(code, 69 | 78)) else {
+            return ExitCode::from(code);
+        };
+        let note = ExitNote {
+            exit: code,
+            why: armageddon_core::token::mask_all(why).into_owned(),
+            at: jiff::Timestamp::now().to_string(),
+        };
+        if let Err(e) = service_exit::write(file, &note) {
+            tracing::warn!(error = %e, file = %file.display(), "couldn't write why it stopped");
+            return ExitCode::from(code);
+        }
+        if self.manager == Some(Manager::Launchd) {
+            tracing::info!(
+                "exited 0 so launchd doesn't start it again; `armctl service status` says why"
+            );
+            return ExitCode::SUCCESS;
+        }
+        ExitCode::from(code)
+    }
 }

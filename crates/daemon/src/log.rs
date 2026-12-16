@@ -293,7 +293,8 @@ impl LogFile {
         self.writer.seek(SeekFrom::Start(0))?;
         self.writer.write_all(kept)?;
         let note = format!(
-            "{}  INFO the log passed {}: what's above is its newest {}, and the rest was removed\n",
+            // Microseconds, as the formatter's own lines have.
+            "{:.6}  INFO the log passed {}: what's above is its newest {}, and the rest was removed\n",
             jiff::Timestamp::now(),
             size(self.cap.limit),
             size(self.cap.keep),
@@ -505,6 +506,14 @@ mod tests {
                     "INFO the log passed 1000 bytes: what's above is its newest 300 bytes, and the rest was removed"
                 ),
                 "{text}"
+            );
+            // Its time to the microsecond, as the formatter's lines have: 2026-12-16T10:00:00.123456Z.
+            let time = lines.get(note).unwrap().split_whitespace().next().unwrap();
+            let fraction = time.split_once('.').unwrap().1;
+            assert_eq!(fraction.len(), 7, "{time}");
+            assert!(
+                fraction.ends_with('Z') && time.parse::<jiff::Timestamp>().is_ok(),
+                "{time}"
             );
             // What came before the note: whole lines, the newest, in order, at most 300 bytes.
             let kept: Vec<&str> = lines.get(..note).unwrap().to_vec();

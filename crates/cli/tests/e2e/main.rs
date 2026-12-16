@@ -4,6 +4,10 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
+// Ports from outside the ephemeral range, shared with the daemon's own tests.
+#[path = "../../../daemon/tests/common/port.rs"]
+mod port;
+
 mod backoff;
 mod backstop;
 mod crashed;

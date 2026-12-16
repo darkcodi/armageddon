@@ -10,6 +10,9 @@ publish.workspace = true
 armageddon-agents.workspace = true
 armageddon-bridge = { workspace = true, features = ["sdk", "faults"] }
 armageddon-check = { path = "../check" }
+# `service status`: the exit file, config.toml's port, and tokens masked in what it prints.
+armageddon-core.workspace = true
+armageddond = { path = "../daemon" }
 armageddon-mock.workspace = true
 armageddon-proto.workspace = true
 clap.workspace = true

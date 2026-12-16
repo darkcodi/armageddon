@@ -165,17 +165,26 @@ fn data_folder(dir: &Path) -> Result<(), StartError> {
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(config)
 }
 
-/// The data folder when no flag names one: `~/Library/Application Support/Armageddon` on macOS;
-/// `$XDG_DATA_HOME/armageddon`, else `~/.local/share/armageddon`, elsewhere. `None` without a
-/// HOME (or an absolute XDG_DATA_HOME).
+/// The data folder when no flag names one, on this host: see [`default_data_dir_on`].
 pub fn default_data_dir(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    default_data_dir_on(armageddon_proto::local_api::paths::Os::HOST, var)
+}
+
+/// The data folder when no flag names one: `~/Library/Application Support/Armageddon` on macOS;
+/// `$XDG_DATA_HOME/armageddon`, else `~/.local/share/armageddon`, on Linux. `None` without a
+/// HOME (or an absolute XDG_DATA_HOME).
+pub fn default_data_dir_on(
+    os: armageddon_proto::local_api::paths::Os,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    use armageddon_proto::local_api::paths::Os;
     let absolute = |name: &str| var(name).map(PathBuf::from).filter(|p| p.is_absolute());
-    if cfg!(target_os = "macos") {
-        return absolute("HOME").map(|h| h.join("Library/Application Support/Armageddon"));
+    match os {
+        Os::MacOs => absolute("HOME").map(|h| h.join("Library/Application Support/Armageddon")),
+        Os::Linux => absolute("XDG_DATA_HOME")
+            .map(|d| d.join("armageddon"))
+            .or_else(|| absolute("HOME").map(|h| h.join(".local/share/armageddon"))),
     }
-    absolute("XDG_DATA_HOME")
-        .map(|d| d.join("armageddon"))
-        .or_else(|| absolute("HOME").map(|h| h.join(".local/share/armageddon")))
 }
 
 /// How long the process waits, after the daemon has stopped, for its runtime's threads.

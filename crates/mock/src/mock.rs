@@ -850,10 +850,18 @@ impl Bridge for Mock {
                     ctx.sleep(Duration::from_secs(seconds)).await;
                     outcome = *then;
                 }
-                Outcome::Failed { code, message } => return Acted::failed(code, message),
+                Outcome::Failed {
+                    code,
+                    message,
+                    retryable,
+                } => return failed(code, message, retryable),
                 Outcome::Settle { seconds, then } => {
                     let settled = match *then {
-                        Outcome::Failed { code, message } => Acted::failed(code, message),
+                        Outcome::Failed {
+                            code,
+                            message,
+                            retryable,
+                        } => failed(code, message, retryable),
                         _ => {
                             let now = ctx.now();
                             match self.with_world(ctx, |w| self.apply(action, w, now)) {
@@ -972,4 +980,9 @@ impl Bridge for Mock {
             Answered::failed(ErrorCode::Internal, format!("the mock's state: {e}"))
         })
     }
+}
+
+/// A failed action, with `retryable` said (SPEC §12.5).
+fn failed(code: ErrorCode, message: String, retryable: bool) -> Acted {
+    Acted::Failed(ErrorDetail::new(code, message).with_retryable(retryable))
 }

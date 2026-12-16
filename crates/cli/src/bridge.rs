@@ -70,8 +70,9 @@ enum Command {
         #[arg(long, value_name = "TIME")]
         now: Option<String>,
         /// End every call of action KIND as SPEC says: `succeeded`, `failed:<code>[:<words>]`,
-        /// `unknown[:<words>]`, `hold:<seconds>[:<then>]`, or `settle:<seconds>:<then>`
-        /// (unknown, then settled as `then`, succeeded or failed, while the mock runs).
+        /// `retryable:<code>[:<words>]` (failed, worth trying again), `unknown[:<words>]`,
+        /// `hold:<seconds>[:<then>]`, or `settle:<seconds>:<then>` (unknown, then settled as
+        /// `then`, succeeded, failed or retryable, while the mock runs).
         #[arg(long, value_name = "KIND=SPEC", value_parser = outcome_for_kind)]
         outcome: Vec<(String, Outcome)>,
         /// Serve on this port, as a URL-mode bridge the person registered (SPEC §7.3), rather
@@ -92,8 +93,9 @@ enum Command {
         /// The action kind, one the mock's scenario declares (message.reply, say): a kind it
         /// doesn't declare is never called, and its outcome waits unused.
         kind: String,
-        /// How that call ends: `succeeded`, `failed:<code>[:<words>]`, `unknown[:<words>]`,
-        /// `hold:<seconds>[:<then>]` or `settle:<seconds>:<then>`.
+        /// How that call ends: `succeeded`, `failed:<code>[:<words>]`,
+        /// `retryable:<code>[:<words>]`, `unknown[:<words>]`, `hold:<seconds>[:<then>]` or
+        /// `settle:<seconds>:<then>`.
         #[arg(value_parser = parse_outcome)]
         outcome: Outcome,
     },

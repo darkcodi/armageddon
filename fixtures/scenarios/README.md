@@ -24,7 +24,7 @@ whose text has changed is, each told by its name or its file. Use a fresh folder
 Every time is the story's: `10:00` is on the story's day, `-1d 17:20` the day before, or a
 whole RFC 3339 time. At the first start in a state folder the story's `now` becomes the
 clock's, and every time moves by as much; ids never move. `--now 11:24` (on a fresh state
-folder only) plays the story at its own times.
+folder only) plays the story at its own times, so a live run with it looks stale by design.
 
 ## The file
 
@@ -128,10 +128,11 @@ mock can't read is `precondition_failed`, never passed. Then it ends as, in orde
 2. one set for every call: `--outcome KIND=SPEC`, for a kind the scenario declares;
 3. the scenario's `outcome`, or `succeeded`.
 
-SPEC is `succeeded`, `failed:<code>[:<words>]`, `unknown[:<words>]`,
-`hold:<seconds>[:<then>]` or `settle:<seconds>:<then>`. A settle ends `unknown` at once, then,
-`seconds` later on the SDK's clock, settles it once as `then`, `succeeded` or
-`failed:<code>[:<words>]` (SPEC §12.5). The wait lives in the running mock: a settle still
+SPEC is `succeeded`, `failed:<code>[:<words>]`, `retryable:<code>[:<words>]`,
+`unknown[:<words>]`, `hold:<seconds>[:<then>]` or `settle:<seconds>:<then>`. `failed` says
+trying again won't help (`retryable: false`); `retryable` fails too, saying it might. A settle
+ends `unknown` at once, then, `seconds` later on the SDK's clock, settles it once as `then`,
+`succeeded`, `failed:…` or `retryable:…` (SPEC §12.5). The wait lives in the running mock: a settle still
 waiting when it stops is lost, and the action stays `unknown`. A succeeded or unknown action,
 and one that settles as succeeded, changes the world, and what it adds is the account's own
 (`actor.is_me`), its id the receipt's `ref`: a reply is a message in the thread, a sent message

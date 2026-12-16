@@ -25,8 +25,13 @@ use crate::scenario::error_code;
 pub enum Outcome {
     /// Done, and the world changed.
     Succeeded,
-    /// Not done: the world is as it was.
-    Failed { code: ErrorCode, message: String },
+    /// Not done: the world is as it was. `retryable` is the error's: whether a new attempt
+    /// might work (SPEC §12.5).
+    Failed {
+        code: ErrorCode,
+        message: String,
+        retryable: bool,
+    },
     /// Done, but the answer was lost: the world changed, and the outcome is `unknown`, as when
     /// a source's reply never comes back.
     Unknown { why: String },
@@ -40,8 +45,9 @@ pub enum Outcome {
     Settle { seconds: u64, then: Box<Outcome> },
 }
 
-/// `succeeded`, `failed:<code>[:<words>]`, `unknown[:<words>]`, `hold:<seconds>[:<then>]` or
-/// `settle:<seconds>:<then>`, whose `then` is `succeeded` or `failed:<code>[:<words>]`.
+/// `succeeded`, `failed:<code>[:<words>]` (not retryable), `retryable:<code>[:<words>]` (failed,
+/// retryable), `unknown[:<words>]`, `hold:<seconds>[:<then>]` or `settle:<seconds>:<then>`, whose
+/// `then` is `succeeded`, `failed:…` or `retryable:…`.
 impl FromStr for Outcome {
     type Err = String;
 
@@ -52,7 +58,7 @@ impl FromStr for Outcome {
         };
         match (head, rest) {
             ("succeeded", None) => Ok(Self::Succeeded),
-            ("failed", Some(rest)) => {
+            (head @ ("failed" | "retryable"), Some(rest)) => {
                 let (code, words) = rest.split_once(':').unwrap_or((rest, ""));
                 let code = error_code(code)?;
                 let message = if words.is_empty() {
@@ -60,7 +66,11 @@ impl FromStr for Outcome {
                 } else {
                     words.to_owned()
                 };
-                Ok(Self::Failed { code, message })
+                Ok(Self::Failed {
+                    code,
+                    message,
+                    retryable: head == "retryable",
+                })
             }
             ("unknown", why) => Ok(Self::Unknown {
                 why: why
@@ -83,7 +93,10 @@ impl FromStr for Outcome {
             }
             ("settle", Some(rest)) => {
                 let (seconds, then) = rest.split_once(':').ok_or_else(|| {
-                    format!("{text}: settle:<seconds>:<then>, then succeeded or failed:<code>")
+                    format!(
+                        "{text}: settle:<seconds>:<then>, then succeeded, failed:<code> or \
+                         retryable:<code>"
+                    )
                 })?;
                 let seconds = seconds
                     .parse()
@@ -91,7 +104,8 @@ impl FromStr for Outcome {
                 let then: Self = then.parse()?;
                 if !matches!(then, Self::Succeeded | Self::Failed { .. }) {
                     return Err(format!(
-                        "{text}: an unknown is settled only as succeeded or failed:<code>"
+                        "{text}: an unknown is settled only as succeeded, failed:<code> or \
+                         retryable:<code>"
                     ));
                 }
                 Ok(Self::Settle {
@@ -100,8 +114,8 @@ impl FromStr for Outcome {
                 })
             }
             _ => Err(format!(
-                "{text}: succeeded, failed:<code>[:<words>], unknown[:<words>], \
-                 hold:<seconds>[:<then>] or settle:<seconds>:<then>"
+                "{text}: succeeded, failed:<code>[:<words>], retryable:<code>[:<words>], \
+                 unknown[:<words>], hold:<seconds>[:<then>] or settle:<seconds>:<then>"
             )),
         }
     }
@@ -112,7 +126,16 @@ impl Outcome {
     pub fn describe(&self) -> String {
         match self {
             Self::Succeeded => "succeeds".to_owned(),
-            Self::Failed { code, .. } => format!("fails with {}", code.as_str()),
+            Self::Failed {
+                code,
+                retryable: false,
+                ..
+            } => format!("fails with {}", code.as_str()),
+            Self::Failed {
+                code,
+                retryable: true,
+                ..
+            } => format!("fails with {}, retryable", code.as_str()),
             Self::Unknown { .. } => "ends unknown".to_owned(),
             Self::Hold { seconds, then } => format!("waits {seconds} s, then {}", then.describe()),
             Self::Settle { seconds, then } => format!(
@@ -127,7 +150,14 @@ impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Succeeded => f.write_str("succeeded"),
-            Self::Failed { code, message } => write!(f, "failed:{}:{message}", code.as_str()),
+            Self::Failed {
+                code,
+                message,
+                retryable,
+            } => {
+                let head = if *retryable { "retryable" } else { "failed" };
+                write!(f, "{head}:{}:{message}", code.as_str())
+            }
             Self::Unknown { why } => write!(f, "unknown:{why}"),
             Self::Hold { seconds, then } => write!(f, "hold:{seconds}:{then}"),
             Self::Settle { seconds, then } => write!(f, "settle:{seconds}:{then}"),
@@ -290,6 +320,10 @@ mod tests {
         for (text, words) in [
             ("succeeded", "succeeds"),
             ("failed:upstream_error:boom", "fails with upstream_error"),
+            (
+                "retryable:upstream_error",
+                "fails with upstream_error, retryable",
+            ),
             ("unknown", "ends unknown"),
             (
                 "hold:30:failed:expired",
@@ -313,6 +347,15 @@ mod tests {
                 Outcome::Failed {
                     code: ErrorCode::UpstreamError,
                     message: "Slack answered 500".into(),
+                    retryable: false,
+                },
+            ),
+            (
+                "retryable:upstream_error:Slack answered 503",
+                Outcome::Failed {
+                    code: ErrorCode::UpstreamError,
+                    message: "Slack answered 503".into(),
+                    retryable: true,
                 },
             ),
             (
@@ -335,6 +378,18 @@ mod tests {
                     then: Box::new(Outcome::Failed {
                         code: ErrorCode::NotFound,
                         message: "the thread is gone".into(),
+                        retryable: false,
+                    }),
+                },
+            ),
+            (
+                "settle:30:retryable:rate_limited:slow down",
+                Outcome::Settle {
+                    seconds: 30,
+                    then: Box::new(Outcome::Failed {
+                        code: ErrorCode::RateLimited,
+                        message: "slow down".into(),
+                        retryable: true,
                     }),
                 },
             ),

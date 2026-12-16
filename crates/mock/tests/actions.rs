@@ -212,14 +212,24 @@ async fn a_queued_outcome_is_for_the_next_call_alone() {
     assert_eq!(first["status"], "failed", "{first}");
     assert_eq!(first["error"]["code"], "upstream_error");
     assert_eq!(first["error"]["message"], "Slack answered 500");
+    assert_eq!(first["error"]["retryable"], false, "{first}");
     assert_eq!(
         thread(&played, &daemon, DANA).await.len(),
         2,
         "nothing happened"
     );
 
+    let retryable: Outcome = "retryable:rate_limited".parse().unwrap();
+    queue(dir.path(), "message.reply", &retryable).unwrap();
     act(&played, 2, "message.reply", reply("two"), json!({})).await;
-    assert_eq!(outcome(&daemon, 2).await["status"], "succeeded");
+    let second = outcome(&daemon, 2).await;
+    assert_eq!(second["status"], "failed", "{second}");
+    assert_eq!(second["error"]["code"], "rate_limited");
+    assert_eq!(second["error"]["retryable"], true, "{second}");
+    assert_eq!(thread(&played, &daemon, DANA).await.len(), 2);
+
+    act(&played, 3, "message.reply", reply("three"), json!({})).await;
+    assert_eq!(outcome(&daemon, 3).await["status"], "succeeded");
     assert_eq!(thread(&played, &daemon, DANA).await.len(), 3);
     assert!(
         queue(dir.path(), "test.echo", &failed).is_err(),
@@ -264,9 +274,15 @@ async fn a_set_outcome_holds_for_every_call_and_unknown_did_post() {
 /// in the world from the start, or as failed with the world unchanged.
 #[tokio::test]
 async fn a_settled_action_ends_unknown_then_as_it_says() {
-    for (then, status, posted) in [
-        ("succeeded", "succeeded", 3),
-        ("failed:not_found:the thread is gone", "failed", 2),
+    for (then, status, posted, retryable) in [
+        ("succeeded", "succeeded", 3, None),
+        (
+            "failed:not_found:the thread is gone",
+            "failed",
+            2,
+            Some(false),
+        ),
+        ("retryable:unavailable", "failed", 2, Some(true)),
     ] {
         let daemon = FakeDaemon::accepting().await;
         let dir = tempfile::tempdir().unwrap();
@@ -299,7 +315,9 @@ async fn a_settled_action_ends_unknown_then_as_it_says() {
         assert_eq!(of_key(&daemon).len(), 1, "not before its time");
         clock.advance(Duration::from_secs(30));
         until("the settled outcome", || of_key(&daemon).len() == 2).await;
-        assert_eq!(of_key(&daemon)[1]["status"], status, "{then}");
+        let settled = &of_key(&daemon)[1];
+        assert_eq!(settled["status"], status, "{then}");
+        assert_eq!(settled["error"]["retryable"].as_bool(), retryable, "{then}");
         assert_eq!(thread(&played, &daemon, DANA).await.len(), posted, "{then}");
         assert_eq!(executions(dir.path()).unwrap()[&key(1)], 1);
     }

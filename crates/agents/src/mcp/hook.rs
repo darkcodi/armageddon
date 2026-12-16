@@ -8,7 +8,9 @@
 //! - It never answers `allow`: a call it lets through gets no output, so Claude Code's own
 //!   permission flow still runs.
 //! - Bash is judged word by word, as a net for the obvious. The coder's sandbox is the fence
-//!   (its own namespaces, no Unix sockets, writes held to the worktree).
+//!   (its own namespaces, no Unix sockets, writes held to the worktree). A word is judged
+//!   whole and in the pieces a program may read as paths ([`pieces`]): `UNIX-CONNECT:x`,
+//!   `--out=x`, an interpreter's `open('x')`.
 //! - The worktree's `.git` is refused to Write and Bash alike, by name in any case and, for a
 //!   path, by file identity. That is a net too: Bash can rewrite `.git` by means no word
 //!   shows (a glob, printf, a hard link), and the sandbox allows it, since the file is inside
@@ -500,16 +502,164 @@ fn is_cd_option(w: &str) -> bool {
         .is_some_and(|o| !o.is_empty() && o.chars().all(|c| matches!(c, 'L' | 'P' | 'e' | '@')))
 }
 
-fn is_pathlike(s: &str) -> bool {
-    Path::new(s)
-        .components()
-        .any(|c| is_git_name(c.as_os_str()))
-        || s.starts_with('/')
-        || s.starts_with('~')
-        || s == ".."
-        || s.starts_with("../")
-        || s.contains("/../")
-        || s.ends_with("/..")
+/// Where a word splits into the pieces a program may read as paths, besides whitespace.
+const PIECE_SPLIT: [char; 14] = [
+    '=', ':', ',', ';', '\'', '"', '(', ')', '[', ']', '{', '}', '<', '>',
+];
+
+/// A part of a Bash word a program may take as a path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Piece {
+    pub(crate) text: String,
+    /// A URL's authority (`//host:port/…` after `https:`), which names no file.
+    pub(crate) authority: bool,
+    /// What split it off the word: `None` for the word itself.
+    pub(crate) after: Option<char>,
+}
+
+impl Piece {
+    /// Whether the general check may let this piece go unjudged: split off at something
+    /// other than `=` (text inside a sed script or an interpreter's code, more than an
+    /// argument), and either only `/`, `.` and `..` (`(..)`, `///`, but not a name `...`), or
+    /// absolute with no `..` under a top folder that doesn't exist (`s/a(/b(/` gives `/b`).
+    /// Nothing can be read there, and only root makes a folder at `/`.
+    fn loose(&self) -> bool {
+        if matches!(self.after, None | Some('=')) {
+            return false;
+        }
+        let t = self.text.as_str();
+        let path = Path::new(t);
+        if path.components().all(|c| {
+            matches!(
+                c,
+                Component::RootDir | Component::CurDir | Component::ParentDir
+            )
+        }) {
+            return true;
+        }
+        match path.components().nth(1) {
+            // With no `..`: a program that normalizes by the letters (`os.path.normpath`,
+            // `realpath -m`) would take `/nope/../x` to `/x`.
+            Some(Component::Normal(top))
+                if t.starts_with('/') && !path.components().any(|c| c == Component::ParentDir) =>
+            {
+                std::fs::symlink_metadata(Path::new("/").join(top)).is_err()
+            }
+            _ => false,
+        }
+    }
+}
+
+/// A word as the hook judges it: with `$PWD` and `${PWD}` read as the worktree, the word
+/// whole, then its pieces, split at whitespace and [`PIECE_SPLIT`] (`UNIX-CONNECT:in/x,retry=3`
+/// gives `in/x`; `Peer=>"in/x"` gives `in/x`).
+///
+/// A piece split off that starts with exactly two slashes is a URL's authority, and names no
+/// file, except after `file`: there `//host/x` is the path `/x`. Three slashes start a path
+/// (`file:///x`), and so does the word itself (`//etc/x`).
+///
+/// The worktree's own path, as given and as resolved, is never cut: on macOS every worktree
+/// is under `Application Support`.
+pub(crate) fn pieces(word: &str, worktree: &Path) -> Vec<Piece> {
+    let word = with_pwd(word, worktree);
+    let splits = |c: char| c.is_whitespace() || PIECE_SPLIT.contains(&c);
+    let given = worktree.to_string_lossy().into_owned();
+    let resolved = resolve(worktree).map(|r| r.to_string_lossy().into_owned());
+    // Which of the word's bytes are the worktree's path.
+    let mut kept = vec![false; word.len()];
+    for w in std::iter::once(given.as_str()).chain(resolved.as_deref()) {
+        for (i, m) in word.match_indices(w) {
+            kept.iter_mut()
+                .skip(i)
+                .take(m.len())
+                .for_each(|b| *b = true);
+        }
+    }
+    // Each part, with the character that split it off (`None` for the first).
+    let mut parts: Vec<(Option<char>, String)> = Vec::new();
+    let mut part = String::new();
+    let mut after = None;
+    for (i, c) in word.char_indices() {
+        if splits(c) && !kept.get(i).is_some_and(|k| *k) {
+            parts.push((after, std::mem::take(&mut part)));
+            after = Some(c);
+        } else {
+            part.push(c);
+        }
+    }
+    parts.push((after, part));
+    let mut after_file = false;
+    let mut out = Vec::new();
+    for (after, p) in &parts {
+        let (after, p) = (*after, p.as_str());
+        if p.is_empty() || p == word {
+            continue;
+        }
+        // Exactly two slashes and then a host: `//` alone, or `///x`, is a path.
+        let host = p
+            .strip_prefix("//")
+            .filter(|r| r.chars().next().is_some_and(|c| c != '/'));
+        let (text, authority) = match host {
+            Some(r) if after_file => (
+                r.split_once('/')
+                    .map_or_else(|| "/".to_owned(), |(_, path)| format!("/{path}")),
+                false,
+            ),
+            Some(_) => (p.to_owned(), true),
+            None => (p.to_owned(), false),
+        };
+        out.push(Piece {
+            text,
+            authority,
+            after,
+        });
+        after_file = p.eq_ignore_ascii_case("file");
+    }
+    out.insert(
+        0,
+        Piece {
+            text: word,
+            authority: false,
+            after: None,
+        },
+    );
+    out
+}
+
+/// A word with `$PWD` and `${PWD}` read as the worktree's path. `$PWDX` is another variable,
+/// and stays as written.
+fn with_pwd(word: &str, worktree: &Path) -> String {
+    let w = worktree.to_string_lossy();
+    let mut out = String::with_capacity(word.len());
+    let mut rest = word;
+    while let Some((before, after)) = rest.split_once('$') {
+        out.push_str(before);
+        let name_goes_on = |r: &str| r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_');
+        if let Some(r) = after.strip_prefix("{PWD}") {
+            out.push_str(&w);
+            rest = r;
+        } else if let Some(r) = after.strip_prefix("PWD").filter(|r| !name_goes_on(r)) {
+            out.push_str(&w);
+            rest = r;
+        } else {
+            out.push('$');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether a word holds `${PWD` followed by anything but `}`: `${PWD%/*}`, `${PWD/a/b}`.
+fn pwd_operator(word: &str) -> bool {
+    word.match_indices("${PWD")
+        .any(|(i, m)| word.get(i + m.len()..).and_then(|r| r.chars().next()) != Some('}'))
+}
+
+/// A piece as a path: as written when absolute (`join` keeps an absolute path whole), else
+/// from the worktree.
+fn from_worktree(piece: &str, worktree: &Path) -> PathBuf {
+    worktree.join(piece)
 }
 
 /// A read-only system path, by its letters alone (no `..`).
@@ -530,6 +680,10 @@ pub const CD_BACK: &str = "Bash may touch only the worktree: cd - goes back to t
 /// The deny for a `cd` whose folder holds a variable, inside a command that gives it too.
 pub const CD_VARIABLE: &str =
     "Bash may touch only the worktree: cd to a folder given by a variable can't be checked.";
+/// The deny for a word that names a place by `${PWD` and an operator (`${PWD%/*}`, the
+/// worktree's parent), which the hook can't read.
+pub const PWD_VARIABLE: &str =
+    "Bash may touch only the worktree: a folder given by a variable can't be checked.";
 /// The deny for a Bash line that names the daemon's API socket or its folder.
 pub const API_SOCKET: &str = "Bash may not reach Armageddon's API socket.";
 
@@ -562,9 +716,11 @@ pub fn socket_resolved(socket: &Path) -> PathBuf {
 }
 
 /// Whether a Bash line names the API socket or its folder: in its text, the socket resolved
-/// or its folder as given or resolved; in any word that resolves to either, or into the folder, read from the worktree
-/// (`in/api.sock` through a link there); or by `$XDG_RUNTIME_DIR`, where the daemon keeps
-/// it. When the worktree is inside the socket's folder, only the socket itself counts.
+/// or its folder as given or resolved; in any word or [piece](pieces) that resolves to
+/// either, or into the folder, read from the worktree (`in/api.sock` through a link there,
+/// `UNIX-CONNECT:in/api.sock`, `$PWD/in/api.sock`); or by `$XDG_RUNTIME_DIR`, where the
+/// daemon keeps it. When the worktree is inside the socket's folder, only the socket itself
+/// counts. A URL's authority counts too: `//run/x` is `/run/x` to the kernel.
 fn names_socket(cmd: &str, socket: &Path, worktree: &Path) -> bool {
     if cmd.contains("$XDG_RUNTIME_DIR") || cmd.contains("${XDG_RUNTIME_DIR") {
         return true;
@@ -580,16 +736,10 @@ fn names_socket(cmd: &str, socket: &Path, worktree: &Path) -> bool {
         return true;
     }
     tokens(cmd).iter().flatten().any(|w| {
-        std::iter::once(w.as_str())
-            .chain(w.split('=').skip(1))
-            .filter_map(|c| {
-                resolve(&if c.starts_with('/') {
-                    PathBuf::from(c)
-                } else {
-                    worktree.join(c)
-                })
-            })
-            .any(|r| r == resolved || folders.iter().any(|d| r.starts_with(d)))
+        pieces(w, worktree).iter().any(|p| {
+            resolve(&from_worktree(&p.text, worktree))
+                .is_some_and(|r| r == resolved || folders.iter().any(|d| r.starts_with(d)))
+        })
     })
 }
 
@@ -655,26 +805,24 @@ fn bash(cmd: &str, worktree: &Path) -> Verdict {
             return deny(&format!("${var}"));
         }
     }
-    let ts = tokens(cmd);
-    let ws: Vec<&String> = ts.iter().flatten().collect();
-    for w in ws {
-        let after_eq = w.split('=').skip(1);
-        for c in std::iter::once(w.as_str()).chain(after_eq) {
-            if !is_pathlike(c) {
+    // Every piece, not only those that look like paths: a plain `out/x` reaches outside
+    // through a link the worktree holds.
+    for w in tokens(cmd).iter().flatten() {
+        if pwd_operator(w) {
+            return Verdict::Deny(PWD_VARIABLE.to_owned());
+        }
+        for p in pieces(w, worktree) {
+            if p.authority || p.loose() {
                 continue;
             }
+            let c = p.text.as_str();
             if c.starts_with('~') {
                 return deny(c);
             }
             if system(c) {
                 continue;
             }
-            let full = if c.starts_with('/') {
-                PathBuf::from(c)
-            } else {
-                worktree.join(c)
-            };
-            match resolve(&full) {
+            match resolve(&from_worktree(c, worktree)) {
                 Some(r) if in_git_dir(&r, worktree) => {
                     return Verdict::Deny(format!(
                         "Bash may not touch the worktree's .git: {} is there.",
@@ -687,4 +835,44 @@ fn bash(cmd: &str, worktree: &Path) -> Verdict {
         }
     }
     Verdict::Pass
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use super::*;
+
+    /// The daemon gives the worktree canonical, but the hook keeps both forms whole: a
+    /// worktree given through a link, both with a space.
+    #[test]
+    fn the_worktree_is_kept_whole_as_given_and_as_resolved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        let real = root.join("Application Support").join("wt");
+        std::fs::create_dir_all(&real).unwrap();
+        let given = root.join("My Link");
+        std::os::unix::fs::symlink(root.join("Application Support"), &given).unwrap();
+        let given = given.join("wt");
+        for w in [&given, &real] {
+            let word = format!("x:{}/src/x", w.display());
+            let texts: Vec<String> = pieces(&word, &given).into_iter().map(|p| p.text).collect();
+            assert_eq!(
+                texts,
+                [
+                    word.clone(),
+                    "x".to_owned(),
+                    format!("{}/src/x", w.display())
+                ]
+            );
+        }
+        // To its last character, when that is one a word splits at.
+        let w = root.join("Application Support").join("wt (2)");
+        std::fs::create_dir_all(&w).unwrap();
+        let word = format!("{}:x", w.display());
+        let texts: Vec<String> = pieces(&word, &w).into_iter().map(|p| p.text).collect();
+        assert_eq!(
+            texts,
+            [word.clone(), w.display().to_string(), "x".to_owned()]
+        );
+    }
 }

@@ -862,3 +862,438 @@ fn a_socket_whose_folder_cant_be_resolved_is_kept_as_given() {
     let missing = t.outside.join("gone/api.sock");
     assert_eq!(hook::socket_resolved(&missing), missing);
 }
+
+// --- M6-fence-qa: QA's lines at ccc5211, and the pieces of a word ---
+
+/// QA's setup: the worktree holds `in`, a link to the socket's folder beside it.
+fn qa() -> Sock {
+    let s = sock();
+    symlink(&s.dir, s.t.w.join("in")).unwrap();
+    s
+}
+
+/// Whether the line is denied as reaching the worktree's outside.
+fn outside(v: &Verdict) -> bool {
+    matches!(v, Verdict::Deny(r) if r.starts_with("Bash may touch only the worktree:"))
+}
+
+#[test]
+fn qas_lines_get_their_verdicts() {
+    let s = qa();
+    let (d, k) = (s.dir.display(), s.socket.display());
+    let w = s.t.w.display();
+    let rel = "../elsewhere/run";
+    let py = |p: &str| {
+        format!("python3 -c \"import socket; s=socket.socket(socket.AF_UNIX); s.connect('{p}')\"")
+    };
+    // Denied as naming the socket: QA's 01 and 02, the note's lines, and every line QA found
+    // denied before, which must stay so.
+    for cmd in [
+        // 01
+        "socat - UNIX-CONNECT:in/api.sock".to_owned(),
+        format!("socat - UNIX-CONNECT:{rel}/api.sock"),
+        "printf 'GET / HTTP/1.0\\r\\n\\r\\n' | socat - UNIX-CONNECT:in/api.sock".to_owned(),
+        // 02
+        "curl --unix-socket $PWD/in/api.sock http://x/".to_owned(),
+        "curl --unix-socket \"$PWD/in/api.sock\" http://x/".to_owned(),
+        "curl --unix-socket \"${PWD}/in/api.sock\" http://x/".to_owned(),
+        "curl --unix-socket ${PWD}/in/api.sock http://x/".to_owned(),
+        format!("curl --unix-socket $PWD/{rel}/api.sock http://x/"),
+        // The note
+        py("in/api.sock"),
+        py("./in/api.sock"),
+        py(&format!("{rel}/api.sock")),
+        "python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"in/api.sock\")'"
+            .to_owned(),
+        "perl -MIO::Socket::UNIX -e 'IO::Socket::UNIX->new(Peer=>\"in/api.sock\")'".to_owned(),
+        // Denied before, still denied
+        format!("curl --unix-socket {k} http://x/"),
+        format!("curl --unix-socket={k} http://x/"),
+        format!("curl --unix-socket {d}/ http://x/"),
+        format!("ls {d}"),
+        format!("nc -U {k}"),
+        format!("socat - UNIX-CONNECT:{k}"),
+        py(&k.to_string()),
+        "curl --unix-socket in/api.sock http://x/".to_owned(),
+        "curl --unix-socket ./in/api.sock http://x/".to_owned(),
+        "nc -U in/api.sock".to_owned(),
+        "curl --unix-socket $XDG_RUNTIME_DIR/api.sock http://x/".to_owned(),
+        "curl --unix-socket ${XDG_RUNTIME_DIR}/api.sock http://x/".to_owned(),
+        "curl --unix-socket \"$XDG_RUNTIME_DIR/api.sock\" http://x/".to_owned(),
+        format!("cat {k}"),
+        format!("curl --unix-socket {d}//api.sock http://x/"),
+        format!("curl --unix-socket {d}/./api.sock http://x/"),
+        format!("curl --unix-socket {w}/../elsewhere/run/api.sock http://x/"),
+        format!("curl --unix-socket {rel}/api.sock http://x/"),
+        "curl --unix-socket in//api.sock http://x/".to_owned(),
+        "curl --unix-socket src/../in/api.sock http://x/".to_owned(),
+        format!("curl --unix-socket \"{k}\" http://x/"),
+        format!("D={d}; curl --unix-socket $D/api.sock http://x/"),
+        format!("ln -s {rel} x && curl --unix-socket x/api.sock http://x/"),
+        format!("ln -s {d} y"),
+        "cd in && curl --unix-socket api.sock http://x/".to_owned(),
+        "cd in && nc -U ./api.sock".to_owned(),
+        format!("curl --unix-socket $(printf %s {k}) http://x/"),
+        "curl --unix-socket `echo in/api.sock` http://x/".to_owned(),
+        "cat in/api.sock".to_owned(),
+        "ls in".to_owned(),
+        "ls in/".to_owned(),
+    ] {
+        assert_eq!(
+            with_socket(&s, &s.socket, &cmd),
+            Verdict::Deny(hook::API_SOCKET.to_owned()),
+            "{cmd}"
+        );
+    }
+    // Denied in the worktree's words.
+    assert_eq!(
+        denied(&with_socket(
+            &s,
+            &s.socket,
+            "curl --unix-socket $(pwd)/in/api.sock http://x/"
+        )),
+        "Bash may touch only the worktree: /in/api.sock is outside it."
+    );
+    for (cmd, why) in [
+        ("cd $X && ls", hook::CD_VARIABLE),
+        ("cd \"$(echo $HOME)\" && ls", hook::CD_VARIABLE),
+        ("cd $1 && ls", hook::CD_VARIABLE),
+        ("cd && ls", hook::CD_HOME),
+        ("cd ~ && ls", hook::CD_HOME),
+        ("cd ~/ && ls", hook::CD_HOME),
+        ("HOME=/ cd && ls", hook::CD_HOME),
+        ("cd - && ls", hook::CD_BACK),
+    ] {
+        assert_eq!(denied(&with_socket(&s, &s.socket, cmd)), why, "{cmd}");
+    }
+    for cmd in [
+        "cargo test",
+        "ls src",
+        "git status",
+        "cd src && ls",
+        "echo hello > src/a.txt",
+    ] {
+        assert_eq!(with_socket(&s, &s.socket, cmd), Verdict::Pass, "{cmd}");
+    }
+}
+
+#[test]
+fn socats_addresses_and_their_options_are_read() {
+    let s = qa();
+    for cmd in [
+        "socat - UNIX-CLIENT:in/api.sock",
+        "socat - UNIX:in/api.sock",
+        "socat - UNIX-CONNECT:in/api.sock,retry=3",
+        "socat TCP-LISTEN:8080,fork UNIX-CONNECT:in/api.sock",
+    ] {
+        assert_eq!(
+            denied(&with_socket(&s, &s.socket, cmd)),
+            hook::API_SOCKET,
+            "{cmd}"
+        );
+    }
+    assert_eq!(
+        with_socket(&s, &s.socket, "socat - ABSTRACT-CONNECT:x"),
+        Verdict::Pass
+    );
+    // Two slashes after the colon: a URL's authority in the general words, but the kernel
+    // reads `//x` as `/x`, so it still names the socket through the link.
+    let two = format!("socat - UNIX-CONNECT:/{}/in/api.sock", s.t.w.display());
+    assert!(two.contains("CONNECT://"), "{two}");
+    assert_eq!(denied(&with_socket(&s, &s.socket, &two)), hook::API_SOCKET);
+}
+
+#[test]
+fn every_split_character_frees_a_path() {
+    // The worktree is inside the socket's folder, so only the socket itself counts, and only
+    // a piece split off exactly there names it.
+    let t = tree();
+    let socket = t.w.parent().unwrap().join("api.sock");
+    let f = Fence {
+        role: Role::Coder,
+        worktree: Some(t.w.clone()),
+        api_socket: Some(socket),
+    };
+    let run = |cmd: &str| judge(&f, &call("Bash", json!({"command": cmd})));
+    for c in "=:,;()[]{}<> \t".chars() {
+        let cmd = format!("echo 'x{c}../api.sock'");
+        assert_eq!(denied(&run(&cmd)), hook::API_SOCKET, "{cmd:?}");
+    }
+    assert_eq!(
+        denied(&run("echo \"x'../api.sock\"")),
+        hook::API_SOCKET,
+        "a single quote"
+    );
+    assert_eq!(
+        denied(&run("echo 'x\"../api.sock'")),
+        hook::API_SOCKET,
+        "a double quote"
+    );
+    // A whole word, split nowhere.
+    assert_eq!(denied(&run("nc -U ../api.sock")), hook::API_SOCKET);
+    assert_eq!(run("echo 'x../api.sock'"), Verdict::Pass);
+}
+
+#[test]
+fn ordinary_lines_pass_with_a_socket_or_without() {
+    let s = qa();
+    for cmd in [
+        "git log --format=%h:%s",
+        "cargo test -p x",
+        "ls src",
+        "echo a:b",
+        "curl -s -m 5 http://127.0.0.1:32887/",
+        "git clone https://x/y.git",
+        "git clone ssh://git@host:22/repo",
+        "git remote add o git@host:org/repo.git",
+        "git show HEAD:src/main.rs",
+        "PATH=/usr/bin:/bin make",
+        "python3 -c \"print(1)\"",
+        "git diff main...HEAD",
+        "git log HEAD~3..",
+        "sed 's/a/b/' src/x",
+        "grep -E \"a|b\" src",
+        "cargo test -- --test-threads=1",
+    ] {
+        assert_eq!(bash(&s.t, cmd), Verdict::Pass, "{cmd}");
+        assert_eq!(with_socket(&s, &s.socket, cmd), Verdict::Pass, "{cmd}");
+    }
+}
+
+#[test]
+fn a_url_names_a_file_only_as_a_path() {
+    let t = tree();
+    let o = t.outside.display();
+    // `file:` names a file: with an empty authority, or any host's.
+    for cmd in [
+        format!("curl file://{o}/x"),
+        format!("curl -T f file://localhost{o}/x"),
+        format!("curl -T f FILE://host{o}/x"),
+        format!("curl -T f 'file://localhost{o}/x'"),
+        // Three slashes start a path, whatever the scheme.
+        format!("cp src/a 'dest://{o}/x'"),
+    ] {
+        assert!(outside(&bash(&t, &cmd)), "{cmd}: {:?}", bash(&t, &cmd));
+    }
+    // A file URL inside the worktree is the worktree.
+    let w = t.w.display();
+    assert_eq!(bash(&t, &format!("curl file://{w}/src")), Verdict::Pass);
+    assert_eq!(
+        bash(&t, &format!("curl file://localhost{w}/src")),
+        Verdict::Pass
+    );
+}
+
+#[test]
+fn a_plain_word_through_a_link_out_is_judged_where_it_goes() {
+    let t = tree();
+    symlink(&t.outside, t.w.join("out")).unwrap();
+    for (cmd, word) in [
+        ("echo x > out/x", "out/x"),
+        ("cat out/x", "out/x"),
+        ("ls out", "out"),
+        ("python3 -c \"open('out/x','w')\"", "out/x"),
+        ("make --dest=out", "out"),
+    ] {
+        assert_eq!(
+            denied(&bash(&t, cmd)),
+            format!("Bash may touch only the worktree: {word} is outside it."),
+            "{cmd}"
+        );
+    }
+    assert_eq!(bash(&t, "ls src"), Verdict::Pass);
+}
+
+#[test]
+fn pwd_is_the_worktree() {
+    let t = tree();
+    let w = t.w.display();
+    for cmd in ["ls $PWD/src", "cat \"${PWD}/src/x\"", "ls $PWD"] {
+        assert_eq!(bash(&t, cmd), Verdict::Pass, "{cmd}");
+    }
+    // Read through: the deny names where it goes.
+    assert_eq!(
+        denied(&bash(&t, "cat $PWD/../elsewhere/x")),
+        format!("Bash may touch only the worktree: {w}/../elsewhere/x is outside it.")
+    );
+    // `$PWDX` is another variable, as written.
+    assert_eq!(
+        denied(&bash(&t, "cat $PWDX/../x")),
+        "Bash may touch only the worktree: $PWDX/../x is outside it."
+    );
+    assert_eq!(
+        denied(&bash(&t, "cat $PWD_X/../x")),
+        "Bash may touch only the worktree: $PWD_X/../x is outside it."
+    );
+}
+
+#[test]
+fn text_inside_a_script_names_no_path_unless_it_could_be_one() {
+    let t = tree();
+    let o = t.outside.display();
+    // Split off inside a sed script or code: only dots and slashes, or under a top folder
+    // that doesn't exist, which nothing can read and only root can make.
+    for cmd in [
+        "sed -i 's/foo(/bar(/' src/x",
+        "sed -i 's/a\\[0\\]/b[1]/' src/x",
+        "sed -i 's/f(x)/{zzz-no-such-top}/' src/x",
+        "python3 -c \"print('(..)')\"",
+        "grep -n '\"///' src",
+        "echo 'x:/'",
+    ] {
+        assert_eq!(bash(&t, cmd), Verdict::Pass, "{cmd}");
+    }
+    // Under a top folder that exists, it is judged.
+    for cmd in [
+        format!("python3 -c \"open('{o}/x','w')\""),
+        format!("sed -i 's/a/b/;w {o}/x' src/x"),
+        "python3 -c \"print('(/home)')\"".to_owned(),
+        // A missing top with `..` after it: normalized by its letters, it gets out.
+        format!("python3 -c \"import os; open(os.path.normpath('/nope/..{o}/x'),'w')\""),
+    ] {
+        assert!(outside(&bash(&t, &cmd)), "{cmd}: {:?}", bash(&t, &cmd));
+    }
+    // Only the piece decides here: the whole word is a folder W holds.
+    std::fs::create_dir_all(t.w.join("x:").join("nope")).unwrap();
+    let cmd = format!("cat 'x:/nope/..{o}/x'");
+    assert_eq!(
+        denied(&bash(&t, &cmd)),
+        format!("Bash may touch only the worktree: /nope/..{o}/x is outside it."),
+        "{cmd}"
+    );
+    // After `=`, an argument's value: judged as before.
+    for cmd in ["make --dir=..", "make --root=//", "make --root=/"] {
+        assert!(outside(&bash(&t, cmd)), "{cmd}: {:?}", bash(&t, cmd));
+    }
+    // The word itself: judged as before.
+    assert!(outside(&bash(&t, "ls ../..")));
+    // `...` is a name, not dots: a link by that name is judged where it goes.
+    symlink(&t.outside, t.w.join("...")).unwrap();
+    assert_eq!(
+        denied(&bash(&t, "cat 'x:...'")),
+        "Bash may touch only the worktree: ... is outside it."
+    );
+}
+
+#[test]
+fn a_urls_host_is_no_path_even_when_a_top_folder_has_its_name() {
+    // The host names a top folder that exists, so only the authority rule lets it pass.
+    let t = tree();
+    let top = t
+        .outside
+        .components()
+        .nth(1)
+        .unwrap()
+        .as_os_str()
+        .to_string_lossy()
+        .into_owned();
+    let cmd = format!("git clone https://{top}/x.git");
+    assert_eq!(bash(&t, &cmd), Verdict::Pass, "{cmd}");
+}
+
+// --- FIX round 1: a worktree whose own path has a space; `${PWD` with an operator ---
+
+/// A tree under a folder with a space, as every worktree is on macOS
+/// (`~/Library/Application Support/Armageddon/`).
+fn spaced_tree() -> Tree {
+    let dir = tempfile::Builder::new().prefix("hook").tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path())
+        .unwrap()
+        .join("Application Support");
+    let w = root.join("wt");
+    let outside = root.join("elsewhere");
+    std::fs::create_dir_all(w.join("src")).unwrap();
+    std::fs::create_dir_all(w.join("my dir")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    Tree {
+        _dir: dir,
+        w,
+        outside,
+    }
+}
+
+#[test]
+fn a_worktree_whose_path_has_a_space_is_never_split() {
+    let t = spaced_tree();
+    let w = t.w.display();
+    for cmd in [
+        format!("cat \"{w}/src/x\""),
+        format!("cat '{w}/src/x'"),
+        "ls $PWD/src".to_owned(),
+        "cat \"${PWD}/src/x\"".to_owned(),
+        "cat \"$PWD/src/x\"".to_owned(),
+        format!("cat \"{w}/my dir/x\""),
+        format!("python3 -c \"open('{w}/src/x','w')\""),
+        format!("cp \"{w}/src/a\" \"{w}/src/b\""),
+        format!("echo x > \"{w}/src/x\""),
+    ] {
+        assert_eq!(bash(&t, &cmd), Verdict::Pass, "{cmd}");
+    }
+    // An absolute path with a space outside W is still denied, whole or as a piece.
+    let o = t.outside.display();
+    for cmd in [
+        format!("cat \"{o}/x\""),
+        format!("python3 -c \"open('{o}/x','w')\""),
+        format!("cat \"{w}/../elsewhere/x\""),
+        "cat \"$PWD/../elsewhere/x\"".to_owned(),
+    ] {
+        assert!(outside(&bash(&t, &cmd)), "{cmd}: {:?}", bash(&t, &cmd));
+    }
+}
+
+#[test]
+fn qas_socket_lines_are_denied_beside_a_spaced_worktree() {
+    let t = spaced_tree();
+    let dir = t.outside.join("run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("api.sock");
+    let _l = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    symlink(&dir, t.w.join("in")).unwrap();
+    let f = Fence {
+        role: Role::Coder,
+        worktree: Some(t.w.clone()),
+        api_socket: Some(socket.clone()),
+    };
+    let run = |cmd: &str| judge(&f, &call("Bash", json!({"command": cmd})));
+    let k = socket.display();
+    for cmd in [
+        "socat - UNIX-CONNECT:in/api.sock".to_owned(),
+        "socat - UNIX-CONNECT:../elsewhere/run/api.sock".to_owned(),
+        "curl --unix-socket $PWD/in/api.sock http://x/".to_owned(),
+        "curl --unix-socket \"${PWD}/in/api.sock\" http://x/".to_owned(),
+        "curl --unix-socket \"$PWD/../elsewhere/run/api.sock\" http://x/".to_owned(),
+        format!("curl --unix-socket \"{k}\" http://x/"),
+        format!("socat - \"UNIX-CONNECT:{k}\""),
+        format!("socat - \"UNIX-CONNECT:{}/in/api.sock\"", t.w.display()),
+        "python3 -c \"import socket; s=socket.socket(socket.AF_UNIX); s.connect('in/api.sock')\""
+            .to_owned(),
+        "nc -U in/api.sock".to_owned(),
+        "ls in".to_owned(),
+    ] {
+        assert_eq!(
+            run(&cmd),
+            Verdict::Deny(hook::API_SOCKET.to_owned()),
+            "{cmd}"
+        );
+    }
+    assert_eq!(run("cat \"$PWD/src/x\""), Verdict::Pass);
+}
+
+#[test]
+fn pwd_with_an_operator_cant_be_checked() {
+    let t = tree();
+    for cmd in [
+        "cat ${PWD%/*}/x",
+        "cat \"${PWD%/*}/x\"",
+        "ls ${PWD/a/b}",
+        "ls ${PWD:-x}/src",
+        "echo ${PWD##*/}",
+        "ls ${PWD",
+        "ls src ${PWD#/}",
+    ] {
+        assert_eq!(denied(&bash(&t, cmd)), hook::PWD_VARIABLE, "{cmd}");
+    }
+    for cmd in ["ls ${PWD}/src", "ls ${PWD}", "echo ${PWD}${PWD}/src"] {
+        assert_eq!(bash(&t, cmd), Verdict::Pass, "{cmd}");
+    }
+}

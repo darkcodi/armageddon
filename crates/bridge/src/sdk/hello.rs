@@ -37,6 +37,10 @@ pub(crate) async fn announcer<B: Bridge>(shared: Arc<Shared>, bridge: Arc<B>) {
         let want = *trigger.borrow_and_update();
         if want.configure > done.configure {
             done.configure = want.configure;
+            // What configure makes is of the hello that follows it: nothing is pushed until
+            // that hello is accepted, or the daemon would read it against the one before
+            // (a scope it doesn't declare yet). The outbox keeps it until then.
+            shared.gate.send_replace(false);
             let configured = match shared.settings.current() {
                 Ok(settings) => match guarded(bridge.configure(&settings, &ctx)).await {
                     Ok(configured) => configured,

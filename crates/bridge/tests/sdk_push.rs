@@ -767,3 +767,72 @@ async fn an_unreachable_daemon_is_named_and_stopping_waits_for_nothing() {
         stopping.elapsed()
     );
 }
+
+/// A bridge that pushes from configure, as the mock plays its history once its settings are
+/// set: what configure makes under new settings goes only after the hello that declares them is
+/// accepted, so the daemon never refuses it as "not a scope of the current hello".
+#[derive(Clone, Default)]
+struct Plays(Room);
+
+impl armageddon_bridge::sdk::Bridge for Plays {
+    fn describe(&self) -> armageddon_bridge::sdk::Describe {
+        self.0.describe()
+    }
+
+    fn validate(
+        &self,
+        settings: &armageddon_bridge::sdk::Settings,
+    ) -> Vec<armageddon_proto::Problem> {
+        self.0.validate(settings)
+    }
+
+    async fn configure(
+        &self,
+        settings: &armageddon_bridge::sdk::Settings,
+        ctx: &armageddon_bridge::sdk::Ctx,
+    ) -> armageddon_bridge::sdk::Configured {
+        let configured = self.0.configure(settings, ctx).await;
+        if settings.value::<String>("room").is_some() {
+            ctx.push_scan(vec![event(1), event(2)], report("s-1", 2))
+                .await
+                .unwrap();
+        }
+        configured
+    }
+}
+
+#[tokio::test]
+async fn what_configure_pushes_after_a_put_goes_only_after_the_hello_that_follows() {
+    // The hello after the PUT is answered 503 once: until the next one is accepted, the daemon
+    // still holds the hello without the scope.
+    let daemon = FakeDaemon::start(|seen, n| match (seen.path.as_str(), n) {
+        ("/v1/hello", 1) => Reply::Error(503, "unavailable", None),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Plays::default(), &daemon, dir.path()).await;
+    daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/hello"))
+        .await;
+    let (status, _) = put_settings(
+        started.running.base_url().as_ref(),
+        &json!({"base_revision": "r0", "values": {"room": "ops"}}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/scans"))
+        .await;
+    let calls: Vec<String> = daemon
+        .seen()
+        .iter()
+        .map(|s| s.path.clone())
+        .filter(|p| p != "/v1/status")
+        .collect();
+    assert_eq!(
+        calls,
+        ["/v1/hello", "/v1/hello", "/v1/hello", "/v1/events", "/v1/scans"],
+        "the history went before the hello that declares its scope"
+    );
+}

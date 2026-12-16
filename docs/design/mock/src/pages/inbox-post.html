@@ -12,29 +12,29 @@ attrs: data-nav="inbox" data-sel="post"
     <div class="pv">
       <div class="msg mine">@av(zzz)<div><div class="mh"><b>Zed Ward</b></div>
         <p>Checkout p95 rose from 420 ms to 910 ms at 11:02, 4 min after v2.31.0 reached prod. Top contributor: /payments/authorize. Suggest rolling back v2.31.0; I'm checking the DB pool change in !121.</p>
-        <figure class="chart-att">
-          <figcaption><span class="w5">checkout p95</span><span class="t3">Splunk · last 2 h</span></figcaption>
-          <svg viewBox="0 0 520 168" class="p95" aria-label="p95 latency over the last two hours">
-            <g class="grid"><line x1="40" x2="520" y1="16" y2="16"/><line x1="40" x2="520" y1="60" y2="60"/><line x1="40" x2="520" y1="104" y2="104"/><line x1="40" x2="520" y1="148" y2="148"/></g>
-            <g class="ylab"><text x="32" y="20">1 s</text><text x="32" y="64">750</text><text x="32" y="108">500</text><text x="32" y="152">250</text></g>
-            <line class="thr" x1="40" x2="520" y1="51" y2="51"/>
-            <text class="thr-l" x="46" y="46">800 ms</text>
-            <line class="deploy" x1="326" x2="326" y1="16" y2="148"/>
-            <text class="deploy-l" x="330" y="160">v2.31.0</text>
-            <path class="area" d="M40,118 L70,115 L100,117 L130,113 L160,116 L190,114 L220,117 L250,115 L280,116 L310,114 L326,115 L342,70 L358,36 L374,34 L390,31 L406,35 L422,30 L438,33 L454,29 L470,32 L486,30 L502,33 L520,31 L520,148 L40,148 Z"/>
-            <path class="line" d="M40,118 L70,115 L100,117 L130,113 L160,116 L190,114 L220,117 L250,115 L280,116 L310,114 L326,115 L342,70 L358,36 L374,34 L390,31 L406,35 L422,30 L438,33 L454,29 L470,32 L486,30 L502,33 L520,31"/>
-            <circle class="now" cx="520" cy="31" r="3.5"/>
-            <g class="xlab"><text x="40" y="164">09:30</text><text x="200" y="164">10:15</text></g>
-          </svg>
-        </figure>
       </div></div>
     </div>
+    <figure class="chart-att">
+          <figcaption><span class="w5">checkout p95</span><span class="t3">Splunk · last 2 h</span></figcaption>
+          <svg viewBox="0 0 646 168" class="p95" aria-label="p95 latency over the last two hours">
+            <g class="grid"><line x1="40" x2="646" y1="16" y2="16"/><line x1="40" x2="646" y1="60" y2="60"/><line x1="40" x2="646" y1="104" y2="104"/><line x1="40" x2="646" y1="148" y2="148"/></g>
+            <g class="ylab"><text x="32" y="20">1 s</text><text x="32" y="64">750</text><text x="32" y="108">500</text><text x="32" y="152">250</text></g>
+            <line class="thr" x1="40" x2="646" y1="51" y2="51"/>
+            <text class="thr-l" x="47.6" y="46">800 ms</text>
+            <line class="deploy" x1="401.1" x2="401.1" y1="16" y2="148"/>
+            <text class="deploy-l" x="406.1" y="160">v2.31.0</text>
+            <path class="area" d="M40,118 L77.9,115 L115.8,117 L153.6,113 L191.5,116 L229.4,114 L267.2,117 L305.1,115 L343,116 L380.9,114 L401.1,115 L421.3,70 L441.5,36 L461.7,34 L481.9,31 L502.1,35 L522.3,30 L542.5,33 L562.7,29 L582.9,32 L603.1,30 L623.3,33 L646,31 L646,148 L40,148 Z"/>
+            <path class="line" d="M40,118 L77.9,115 L115.8,117 L153.6,113 L191.5,116 L229.4,114 L267.2,117 L305.1,115 L343,116 L380.9,114 L401.1,115 L421.3,70 L441.5,36 L461.7,34 L481.9,31 L502.1,35 L522.3,30 L542.5,33 L562.7,29 L582.9,32 L603.1,30 L623.3,33 L646,31"/>
+            <circle class="now" cx="646" cy="31" r="3.5"/>
+            <g class="xlab"><text x="40" y="164">09:30</text><text x="242" y="164">10:15</text></g>
+          </svg>
+    </figure>
     <div class="acts">
       <button data-go="inbox-more" class="btn icon lg" title="More">@i(ellipsis)</button>
       <button class="btn lg" title="Edit  E">Edit</button>
       <button data-go="notifications" class="btn lg primary" title="Approve  A">Approve</button>
     </div>
-    <button class="disc">@i(chevron-right)Details</button>
+    <button class="disc">@i(chevron-right)Details<span class="hint">1 claim not checked</span></button>
   </article></div>
 </section>
 <!-- @style -->

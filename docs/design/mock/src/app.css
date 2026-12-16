@@ -497,6 +497,7 @@ code, .mono, pre { font-family: "JetBrains Mono", ui-monospace, monospace; font-
 .msg p { margin-top: 2px; }
 .msg + .msg { margin-top: 16px; }
 .msg.ctx p { color: var(--muted-foreground); }
+.msg.mine code { font-size: 13px; padding: 1px 4px; border-radius: 4px; background: var(--code-background); }
 .msg.mine p { font-size: 15px; line-height: 22px; }
 .msg-sep { height: 1px; background: var(--border); margin: 20px 0; }
 .mention { color: var(--link); background: var(--work-bg); border-radius: 4px; padding: 0 2px; }

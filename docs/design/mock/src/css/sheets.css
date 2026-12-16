@@ -9,7 +9,7 @@
 .pv.sm .msg.mine p { font-size: 13px; line-height: 20px; }
 .pv .fade { position: relative; max-height: 120px; overflow: hidden; }
 .pv .fade::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 48px; background: linear-gradient(to bottom, transparent, var(--surface)); }
-.pv .more { margin-top: 8px; font-size: 12px; color: var(--link); }
+.pv .msg .more { margin-top: 8px; font-size: 12px; line-height: 16px; color: var(--link); }
 .raw { font: 400 12px/20px "JetBrains Mono", monospace; white-space: pre-wrap; color: var(--muted-foreground); }
 .assign { display: flex; align-items: center; gap: 12px; margin-top: 16px; }
 .assign .who { display: flex; align-items: center; gap: 8px; }

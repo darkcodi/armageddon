@@ -194,6 +194,19 @@ On Linux, `⌘` is `Ctrl` and `⌥` is `Alt`.
 
 ## Behaviour
 
+**Titles.** A card's title is the app's words over what the card does: its kind, whom it
+answers, where it lands and the payload's target ("Reply to Dana", "Move PAY-42 to In Review",
+"Comment on src/client.rs:118"). Never words a model wrote, so a title can't describe anything
+but what is approved. A kind the app doesn't know takes the bridge's own label for it, as text.
+
+**Previews.** Every text that came from an event or an agent is drawn as text: nothing in it is
+markup, a link or a command. The one exception is a body written as Markdown for a target that
+renders it: an MR's comment always, a ticket's comment or a message when its `text_format` is
+`markdown`. Its bold, italic, inline code and code blocks are drawn as the target will draw
+them, and everything else, links and HTML included, stays literal. Nothing
+in a preview is clickable, and ⋯ › *Show raw* shows the source. Your own @handle is tinted where
+it appears; no other mention is.
+
 **Approve.** Approves exactly what is on screen. If the kind is set to *Countdown*, the card
 shows `Sends in 0:24 unless you cancel` with a ring; otherwise it sends at once, shows
 *Sending…*, then *Sent* with a link, and moves to Decided. A toast confirms it.
@@ -460,7 +473,7 @@ Each frame is `mock/png/<frame>.dark.png` and `mock/png/<frame>.light.png`, at 2
 | [`inbox-move`](mock/png/inbox-move.dark.png) | 1440×900 | Inbox · move a Jira ticket |
 | [`inbox-mr`](mock/png/inbox-mr.dark.png) | 1440×900 | Inbox · comment on an MR line |
 | [`inbox-mr-full`](mock/png/inbox-mr-full.dark.png) | 1440×1120 | Inbox · MR comment, details open |
-| [`inbox-post`](mock/png/inbox-post.dark.png) | 1440×900 | Inbox · post in a channel, with a chart: the chart is the proposal's evidence, shown under the message and not sent |
+| [`inbox-post`](mock/png/inbox-post.dark.png) | 1440×900 | Inbox · post in a channel, with a chart |
 | [`inbox-quiet`](mock/png/inbox-quiet.dark.png) | 1440×900 | Inbox · all quiet |
 | [`inbox-suggestion`](mock/png/inbox-suggestion.dark.png) | 1440×900 | Inbox · a suggestion (nothing leaves this machine) |
 | [`inbox-triage`](mock/png/inbox-triage.dark.png) | 1440×900 | Inbox · one card at a time |

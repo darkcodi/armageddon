@@ -7,7 +7,7 @@ css: sheets
 -->
 <div class="sheet">
   <h1>Action previews</h1>
-  <p class="lead">Each preview shows the action as it will look where it lands. Your part is at full contrast; context is quieter. Markdown is rendered; ⋯ › Show raw shows the source.</p>
+  <p class="lead">Each preview shows the action as it will look where it lands. Your part is at full contrast; context is quieter. A body written as Markdown is drawn as its target draws it; ⋯ › Show raw shows the source.</p>
   <div class="specs" style="margin-top:40px">
 
     <div class="spec"><div class="spec-label"><b>Slack reply in thread</b>#team-payments as @zzz</div>
@@ -27,13 +27,13 @@ css: sheets
     <div class="spec"><div class="spec-label"><b>Slack reaction</b>#infra-deploys as @zzz</div>
       <div class="pv">
         <div class="msg ctx">@av(priya)<div><div class="mh"><b>Priya Nair</b><time>11:20</time></div><p>v2.31.1 is rolling out to prod. Watch #checkout-oncall for the next 15 min</p>
-          <div class="reacts"><span class="react">🚀 3</span><span class="react mine add">👀 1</span></div></div></div>
+          <div class="reacts"><span class="react">🚀 3</span><span class="react mine add">👀 2</span></div></div></div>
       </div></div>
 
     <div class="spec"><div class="spec-label"><b>Jira comment</b>PAY-42 as @zzz</div>
       <div class="pv">
         <div class="ticket ticket-c">@src(jira md)<span class="key">PAY-42</span><span class="grow trunc">Refund rounding</span><span class="lozenge blue">IN PROGRESS</span></div>
-        <div class="msg mine">@av(zzz)<div><div class="mh"><b>Zed Ward</b></div><p>The fix is in pay/api!123. Refunds now round half-even at the minor-unit boundary, and the 0.005 cases have tests.</p></div></div>
+        <div class="msg mine">@av(zzz)<div><div class="mh"><b>Zed Ward</b></div><p>The fix is in <b>pay/api!123</b>. Refunds now round half-even at the minor-unit boundary, and the <code>0.005</code> cases have tests.</p></div></div>
       </div></div>
 
     <div class="spec"><div class="spec-label"><b>Jira move</b>PAY-42 as @zzz</div>
@@ -82,8 +82,8 @@ css: sheets
       <div class="pv">
         <dl class="kv">
           <dt>incident</dt><dd class="mono">P4F2K1</dd>
-          <dt>service</dt><dd>checkout</dd>
           <dt>note</dt><dd>Looking into it, rolling back v2.31.0</dd>
+          <dt>service</dt><dd>checkout</dd>
           <dt>as</dt><dd>@zzz</dd>
         </dl>
       </div></div>
@@ -91,8 +91,8 @@ css: sheets
     <div class="spec"><div class="spec-label"><b>Long message</b>it folds; the full text is one click away</div>
       <div class="pv">
         <div class="msg mine">@av(zzz)<div><div class="mh"><b>Zed Ward</b></div>
-          <div class="fade"><p>Postmortem draft for the checkout latency spike on 15 Dec. Impact: p95 above 800 ms for 26 min, no failed payments. Cause: v2.31.0 halved the DB pool for /payments/authorize. Detection: the p95 alert fired at 11:02. Mitigation: rollback to v2.30.4 at 11:31. Follow-ups: a pool-size check in CI, a canary for authorize, and an alert on pool saturation.</p></div>
-          <p class="more">Show all 14 lines</p></div></div>
+          <div class="fade"><p>Postmortem draft for the checkout latency spike on 15 Dec. Impact: p95 above 800 ms for 26 min, no failed payments. Cause: v2.31.0 halved the DB pool for /payments/authorize. Detection: the p95 alert fired at 11:02. Mitigation: rollback to v2.30.4 at 11:31. Follow-ups: a pool-size check in CI, a canary for authorize, and an alert on pool saturation.<br><br>Timeline<br>11:00 v2.31.0 reaches prod<br>11:02 p95 alert fires<br>11:06 Investigator links the deploy<br>11:31 rollback to v2.30.4<br>11:38 p95 back under 450 ms<br><br>Owners<br>Pool-size check in CI: Marco<br>Canary for authorize: Priya<br>Pool saturation alert: Sam<br>Review by Friday</p></div>
+          <p class="more">Show all 18 lines</p></div></div>
       </div></div>
 
     <div class="spec"><div class="spec-label"><b>Markdown, raw</b>⋯ › Show raw</div>

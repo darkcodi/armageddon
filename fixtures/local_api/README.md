@@ -44,7 +44,6 @@ each.
 | --- | --- | --- |
 | "Allow a Splunk search" and "Answer Coder" rows; Needs you 8 (inbox-filter); Checkout latency's 2 decisions (board); inbox-many's 54 | `needs_you` 7, Checkout latency 1, inbox-many 52 | Agents' asks are M6's sessions, not proposals |
 | Drafter idle (workstream), "Coder finished the rounding fix" (workstream-full), "Reviewer finished pay/api!118" (activity) | Nothing | Agents' sessions are M6's |
-| Titles "Rename amt to amount", "Post the release notes in #payments", "Priya's deploy message" | No title | A proposal has none: the app names a card from its kind, who and where |
 | "Drafter prepared a reply to Dana · 09:15", before she asked at 09:21 (workstream-full) | 11:18, as inbox-full's "6 min ago" | The frames disagree |
 | "Mon 14 Dec" below "Yesterday" (workstream-full) | Dana assigned PAY-42 at 15:30 on Mon 14 Dec, yesterday | The frames disagree |
 | "Fix in pay/api!123" (inbox-move, sheet-previews) and "Fix in pay/api!123." (inbox-many, notifications) | With the period | The frames disagree |
@@ -54,7 +53,7 @@ each.
 | Four Slack scopes (bridge-overview) | Five in Slack's hello: #infra-deploys too, where Priya posted | The app's M3 frames render from its own fixtures (`fixtures/app`), which keep four |
 | Four Slack scopes (bridge-coverage) | Four in `topics/coverage.json` | It draws the coverage as that frame does |
 | Slack's last scan "214 events / 58 / 31 / 9" (bridge-overview) | The story's own counts, a few per scope | The frame counts a day's traffic; the story holds what the cards need |
-| The reviewer's card 38 min old, its packet "4 min ago", "Rename amt to amount" dismissed at 09:40 | Created 10:46, prepared 11:20, the nit made at 09:36 | Each as its own frame tells it |
+| The reviewer's card 38 min old, its packet "4 min ago", "Comment on src/client.rs:102" dismissed at 09:40 | Created 10:46, prepared 11:20, the nit made at 09:36 | Each as its own frame tells it |
 
 Slack ids carry their message's time. Those new in M4 (Priya's, Marco's in #billing-dev) follow
 2026-12-15. Older ones, such as Dana's `1734259200.000100`, are the scenarios' and the M1–M3

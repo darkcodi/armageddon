@@ -8,7 +8,7 @@ attrs: data-nav="inbox" data-sel="move"
 <section class="pane inbox-list">
   <header class="bar"><h1 class="bar-title">Inbox</h1><span class="grow"></span><button data-go="inbox-filter" class="btn icon" title="Show deferred, hidden or decided">@i(list-filter)</button></header>
   <div class="scroll"><div class="ilist">
-    <a data-go="inbox-countdown" class="irow countdown" data-k="react"><span class="it">React 👀 to Priya's deploy message</span><span class="ia"><span class="ring" style="--p:75%"></span>0:09</span><span class="is">#infra-deploys</span><button class="btn sm cancel">Cancel</button></a>
+    <a data-go="inbox-countdown" class="irow countdown" data-k="react"><span class="it">React 👀 to Priya</span><span class="ia"><span class="ring" style="--p:75%"></span>0:09</span><span class="is">#infra-deploys</span><button class="btn sm cancel">Cancel</button></a>
     <div class="igroup">Checkout latency after v2.31.0</div>
     <a data-go="agent-session" class="irow" data-k="perm"><span class="it">Allow a Splunk search</span><span class="ia">3 min</span><span class="is">Investigator is waiting for you</span></a>
     <a data-go="focus" class="irow" data-k="post"><span class="it">Post in #checkout-oncall</span><span class="ia">9 min</span><span class="is">Alert firing for 22 min</span></a>
@@ -38,7 +38,7 @@ attrs: data-nav="inbox" data-sel="move"
       <button data-go="inbox-move" class="btn lg" title="Edit  E">Edit</button>
       <button data-go="inbox-mr" class="btn lg primary" title="Approve  A">Approve</button>
     </div>
-    <button data-go="inbox-full" class="disc">@i(chevron-right)Details</button>
+    <button data-go="inbox-full" class="disc">@i(chevron-right)Details<span class="hint">1 claim not checked</span></button>
   </article></div>
 </section>
 <!-- @overlay -->

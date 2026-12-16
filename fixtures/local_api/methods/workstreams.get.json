@@ -36,7 +36,8 @@
           "fields": {
             "state": "opened",
             "approvals": 1,
-            "approvals_required": 2
+            "approvals_required": 2,
+            "pipeline_status": "success"
           }
         },
         {
@@ -140,8 +141,8 @@
             },
             "mentions_me": true,
             "location": {
-              "label": "#team-payments",
               "ref": "slack:channel:C0123",
+              "label": "#team-payments",
               "url": "https://acme.slack.com/archives/C0123"
             },
             "url": "https://acme.slack.com/archives/C0123/p1734259200000100",
@@ -165,6 +166,11 @@
             "subject": "gitlab:pipeline:pay/api#5531",
             "subject_title": "!123 Fix refund rounding",
             "title": "Pipeline #5531 passed",
+            "location": {
+              "ref": "gitlab:project:pay/api",
+              "label": "pay/api",
+              "url": "https://gitlab.acme.dev/pay/api"
+            },
             "url": "https://gitlab.acme.dev/pay/api/-/pipelines/5531",
             "refs": [
               "gitlab:mr:pay/api!123"
@@ -193,6 +199,11 @@
               "id": "1012",
               "name": "sam",
               "display_name": "Sam Patel"
+            },
+            "location": {
+              "ref": "gitlab:project:pay/api",
+              "label": "pay/api",
+              "url": "https://gitlab.acme.dev/pay/api"
             },
             "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/123#note_88160",
             "fields": {
@@ -322,8 +333,8 @@
               },
               "mentions_me": true,
               "location": {
-                "label": "#team-payments",
                 "ref": "slack:channel:C0123",
+                "label": "#team-payments",
                 "url": "https://acme.slack.com/archives/C0123"
               },
               "url": "https://acme.slack.com/archives/C0123/p1734259200000100",
@@ -350,6 +361,11 @@
               "subject": "gitlab:pipeline:pay/api#5531",
               "subject_title": "!123 Fix refund rounding",
               "title": "Pipeline #5531 passed",
+              "location": {
+                "ref": "gitlab:project:pay/api",
+                "label": "pay/api",
+                "url": "https://gitlab.acme.dev/pay/api"
+              },
               "url": "https://gitlab.acme.dev/pay/api/-/pipelines/5531",
               "refs": [
                 "gitlab:mr:pay/api!123"
@@ -381,6 +397,11 @@
                 "id": "1012",
                 "name": "sam",
                 "display_name": "Sam Patel"
+              },
+              "location": {
+                "ref": "gitlab:project:pay/api",
+                "label": "pay/api",
+                "url": "https://gitlab.acme.dev/pay/api"
               },
               "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/123#note_88160",
               "fields": {
@@ -455,10 +476,15 @@
               "text": "Refunds round half to even in minor units, per currency. Closes PAY-42.",
               "text_format": "plain",
               "actor": {
-                "id": "zzz",
+                "id": "U0ZZZ",
                 "name": "zzz",
                 "display_name": "Zed Ward",
                 "is_me": true
+              },
+              "location": {
+                "ref": "gitlab:project:pay/api",
+                "label": "pay/api",
+                "url": "https://gitlab.acme.dev/pay/api"
               },
               "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/123",
               "refs": [
@@ -489,8 +515,8 @@
                 "display_name": "Dana Kim"
               },
               "location": {
-                "label": "#team-payments",
                 "ref": "slack:channel:C0123",
+                "label": "#team-payments",
                 "url": "https://acme.slack.com/archives/C0123"
               },
               "url": "https://acme.slack.com/archives/C0123/p1734199920000300"
@@ -518,6 +544,11 @@
                 "id": "557058:dana",
                 "name": "dana",
                 "display_name": "Dana Kim"
+              },
+              "location": {
+                "ref": "jira:project:PAY",
+                "label": "PAY",
+                "url": "https://acme.atlassian.net/jira/software/projects/PAY"
               },
               "url": "https://acme.atlassian.net/browse/PAY-42",
               "fields": {

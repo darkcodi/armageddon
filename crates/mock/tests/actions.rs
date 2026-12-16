@@ -67,7 +67,10 @@ async fn a_reply_is_in_the_world_as_its_receipt_says() {
     assert_eq!(made["subject"], SAM);
     assert_eq!(made["subject_title"], "#team-payments: release planning");
     assert_eq!(made["actor"]["id"], "U0ZZZ");
-    assert_eq!(made["actor"]["is_me"], true, "the account's own (SPEC §21.3)");
+    assert_eq!(
+        made["actor"]["is_me"], true,
+        "the account's own (SPEC §21.3)"
+    );
     assert_eq!(made["text"], "Looking now");
     assert_eq!(made["occurred_at"], "2026-12-15T11:24:00Z");
     assert_eq!(made["scope"], "channel:C0123");
@@ -87,6 +90,49 @@ async fn a_reply_is_in_the_world_as_its_receipt_says() {
         [SAM, DANA, r#ref.as_str()]
     );
     assert_eq!(executions(dir.path()).unwrap()[&key(1)], 1);
+}
+
+/// A message sent to a channel is the account's own in that channel: its receipt names it,
+/// and the next scan of the channel finds it.
+#[tokio::test]
+async fn a_sent_message_is_in_its_channel_as_its_receipt_says() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::new(Scenario::named("slack").unwrap());
+    let (played, clock) = at_now(mock.clone(), &daemon, dir.path()).await;
+    let text = "Rolling back v2.31.1: p95 is over 800 ms";
+    act(
+        &played,
+        1,
+        "message.send",
+        json!({"to": "slack:channel:C0456", "text": text, "text_format": "plain"}),
+        json!({}),
+    )
+    .await;
+    let sent = outcome(&daemon, 1).await;
+    assert_eq!(sent["status"], "succeeded", "{sent}");
+    let secs = now().as_jiff().as_second();
+    assert_eq!(
+        sent["receipt"]["ref"],
+        format!("slack:msg:C0456:{secs}.000000")
+    );
+    assert_eq!(
+        sent["receipt"]["url"],
+        format!("https://acme.slack.com/archives/C0456/p{secs}000000")
+    );
+    clock.advance(Duration::from_secs(1));
+    let (from, to) = ("2026-12-15T11:20:00Z", "2026-12-15T11:25:00Z");
+    let found = scan(&mock, &played, "channel:C0456", from, to).await;
+    assert_eq!(ids(&found), [sent["receipt"]["ref"].as_str().unwrap()]);
+    assert_eq!(found[0]["kind"], "message.channel");
+    assert_eq!(found[0]["text"], text);
+    assert_eq!(found[0]["actor"]["is_me"], true);
+    assert_eq!(found[0]["location"]["label"], "#checkout-oncall");
+    assert!(
+        scan(&mock, &played, "channel:C0123", from, to)
+            .await
+            .is_empty()
+    );
 }
 
 /// `not_replied_since` holds until the account replies in the thread after that time.

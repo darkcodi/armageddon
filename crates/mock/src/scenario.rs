@@ -637,7 +637,12 @@ impl Story {
                 let actor = people.get(by).ok_or_else(|| {
                     invalid(format!("{path}.by"), format!("there is no person {by}"))
                 })?;
-                body.insert("actor".into(), json!(actor));
+                let mut actor = json!(actor);
+                // The account's own (SPEC §10.1).
+                if by == "me" {
+                    actor["is_me"] = json!(true);
+                }
+                body.insert("actor".into(), actor);
             }
             if let Some(name) = &raw_event.location {
                 let location = locations.get(name).ok_or_else(|| {

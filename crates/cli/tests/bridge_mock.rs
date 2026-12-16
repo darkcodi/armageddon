@@ -120,7 +120,7 @@ async fn the_mock_runs_as_a_bridge_until_sigterm() {
     let dir = tempfile::tempdir().unwrap();
     let started = jiff::Timestamp::now();
     let mock = Running::start(&daemon, dir.path(), &["--scenario", "slack"]);
-    until("the history", || history(&daemon).len() == 96).await;
+    until("the history", || history(&daemon).len() == 120).await;
     let queued = mock_next(
         dir.path(),
         &["message.reply", "failed:upstream_error:Slack answered 500"],
@@ -133,14 +133,14 @@ async fn the_mock_runs_as_a_bridge_until_sigterm() {
     );
     let hello = daemon.of("/v1/hello").remove(0).body;
     assert_eq!(hello["bridge"]["name"], "slack-bridge");
-    // Dana's 10:00 is 1 h 24 min before the story's now, which is the start.
+    // Dana's 09:21 is 2 h 3 min before the story's now, which is the start.
     let dana = items(&daemon, "/v1/events", "events")
         .into_iter()
         .find(|e| e["id"] == DANA)
         .unwrap();
     let before = started.duration_since(at(&dana["occurred_at"]));
     assert!(
-        (before.as_secs() - 84 * 60).abs() < 60,
+        (before.as_secs() - 123 * 60).abs() < 60,
         "{} before the start",
         before.as_secs()
     );
@@ -173,6 +173,92 @@ async fn the_mock_runs_as_a_bridge_until_sigterm() {
     assert!(output.status.success(), "{output:?}");
 }
 
+/// What M4-e2e does from its own process while `armctl bridge mock` runs: it queues the next
+/// outcome and reads the execution count in the state folder, and a reply that succeeded comes
+/// back at the next scan as the account's own message, whose id is the receipt's ref (SPEC
+/// §21.3). The scenario is slack's with #team-payments scanned every 2 s, so the next scan
+/// comes soon.
+#[tokio::test(flavor = "multi_thread")]
+async fn another_process_queues_and_counts_and_a_reply_comes_back_as_mine() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let scenario = dir.path().join("slack-fast.toml");
+    let slack = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/scenarios/slack.toml"),
+    )
+    .unwrap();
+    let fast = slack.replacen(
+        "label = \"#team-payments\"\nkind = \"channel\"\nevery = \"1m\"",
+        "label = \"#team-payments\"\nkind = \"channel\"\nevery = \"2s\"",
+        1,
+    );
+    assert_ne!(
+        fast, slack,
+        "the scope's interval is in the scenario as written"
+    );
+    std::fs::write(&scenario, fast).unwrap();
+    let mock = Running::start(&daemon, &state, &["--scenario", scenario.to_str().unwrap()]);
+    until("hello", || !daemon.of("/v1/hello").is_empty()).await;
+
+    armageddon_mock::queue(
+        &state,
+        "message.reply",
+        &armageddon_mock::Outcome::Succeeded,
+    )
+    .unwrap();
+    let key = "act_01JFAX3K6Q0W8M9V2B7N4C0002";
+    let url = daemon.of("/v1/hello").remove(0).body["base_url"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let body = json!({
+        "idempotency_key": key,
+        "kind": "message.reply",
+        "payload": {"in": DANA, "text": "Looking now", "text_format": "plain"},
+        "preconditions": {},
+        "deadline": "2099-01-01T00:00:00Z"
+    });
+    let answer = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{url}/v1/actions"))
+        .bearer_auth(TOKEN)
+        .body(serde_json::to_vec(&body).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status().as_u16(), 202);
+    until("the outcome", || !daemon.outcomes().is_empty()).await;
+    let outcome = daemon.outcomes().remove(0);
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
+    let made = outcome["receipt"]["ref"].as_str().unwrap().to_owned();
+    let counted = armageddon_mock::executions(&state).unwrap();
+    assert_eq!(counted.get(key), Some(&1), "{counted:?}");
+
+    let mut found = None;
+    until("the reply at the next scan", || {
+        found = items(&daemon, "/v1/events", "events")
+            .into_iter()
+            .find(|e| e["id"] == made.as_str());
+        found.is_some()
+    })
+    .await;
+    let found = found.unwrap();
+    assert_eq!(found["kind"], "message.thread_reply");
+    assert_eq!(found["scope"], "channel:C0123");
+    assert_eq!(found["actor"]["is_me"], true, "{found}");
+    assert_eq!(found["text"], "Looking now");
+    assert_eq!(
+        armageddon_mock::executions(&state).unwrap().get(key),
+        Some(&1)
+    );
+
+    let output = mock.stop();
+    assert!(output.status.success(), "{output:?}");
+}
+
 /// With `--now`, the story is played at its own times; and `--now` again on that folder is
 /// refused, in words, as what a restart can't mend.
 #[tokio::test(flavor = "multi_thread")]
@@ -184,12 +270,12 @@ async fn with_now_the_story_plays_at_its_times_on_a_fresh_folder_only() {
         dir.path(),
         &["--scenario", "slack", "--now", "11:24"],
     );
-    until("the history", || history(&daemon).len() == 96).await;
+    until("the history", || history(&daemon).len() == 120).await;
     let dana = items(&daemon, "/v1/events", "events")
         .into_iter()
         .find(|e| e["id"] == DANA)
         .unwrap();
-    assert_eq!(dana["occurred_at"], "2026-12-15T10:00:00Z");
+    assert_eq!(dana["occurred_at"], "2026-12-15T09:21:00Z");
     assert!(
         history(&daemon)
             .iter()
@@ -262,7 +348,7 @@ async fn another_scenario_on_a_folder_with_a_story_is_refused() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
     let mock = Running::start(&daemon, dir.path(), &["--scenario", "slack"]);
-    until("the history", || history(&daemon).len() == 96).await;
+    until("the history", || history(&daemon).len() == 120).await;
     assert!(mock.stop().status.success());
 
     let other = FakeDaemon::accepting().await;
@@ -371,7 +457,7 @@ async fn an_outcome_for_an_undeclared_kind_is_refused() {
     assert_eq!(refused.status.code(), Some(78), "{refused:?}");
     let said = String::from_utf8_lossy(&refused.stderr);
     assert!(
-        said.contains("--outcome message.rpely: the scenario declares no such action; it has message.reply, message.react"),
+        said.contains("--outcome message.rpely: the scenario declares no such action; it has message.reply, message.send, message.react"),
         "{said}"
     );
     assert!(daemon.seen().is_empty());

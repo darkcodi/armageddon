@@ -33,14 +33,20 @@ async fn slack_plays_its_last_24_hours_then_scans_on_its_intervals() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
     let (_played, _clock) = story("slack", &daemon, dir.path()).await;
-    let scopes = ["channel:C0123", "channel:C0456", "dms", "mentions"];
+    let scopes = [
+        "channel:C0123",
+        "channel:C0456",
+        "channel:C0789",
+        "dms",
+        "mentions",
+    ];
     until("the history and a live scan of each scope", || {
         let reports = reports(&daemon);
         reports
             .iter()
             .filter(|r| scan_id(r).starts_with('h'))
             .count()
-            == 96
+            == 120
             && scopes.iter().all(|s| {
                 reports
                     .iter()

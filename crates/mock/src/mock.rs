@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_bridge::sdk::{
-    Acted, Answered, Bridge, Configured, Ctx, Describe, Level, Options, Scanned, SettleError,
-    Settings,
+    Acted, Answered, Bridge, Configured, Ctx, Describe, Level, Options, Scanned, Settings,
+    SettleError,
 };
 use armageddon_proto::actions::{ActionRequest, Receipt};
 use armageddon_proto::error::{ErrorDetail, Problem};
@@ -21,7 +21,7 @@ use jiff::SignedDuration;
 use serde_json::{Map, Value, json};
 
 use crate::outcome::{self, Outcome};
-use crate::scenario::{Item, Scenario, Story, later};
+use crate::scenario::{Item, ObjectDef, Scenario, Story, later};
 use crate::world::World;
 
 /// The longest window a history report covers, as the SDK's own scans.
@@ -322,16 +322,68 @@ impl Mock {
                     (id, scopes, body, url)
                 })
             }
+            "message.send" => text("to").and_then(|to| {
+                // Where the story's own messages in that channel are: its scopes and location.
+                let place = world
+                    .items(story)
+                    .find(|i| {
+                        i.body
+                            .get("location")
+                            .and_then(|l| l.get("ref"))
+                            .is_some_and(|r| r == to)
+                    })?
+                    .clone();
+                let ts = now.as_jiff();
+                let (secs, micros) = (ts.as_second(), ts.subsec_microsecond());
+                let channel = to.rsplit_once(':').map_or(to, |(_, c)| c);
+                let id = format!("{}:msg:{channel}:{secs}.{micros:06}", story.system);
+                let mut body = Map::new();
+                body.insert("kind".into(), json!("message.channel"));
+                // A message that starts a conversation is its own subject.
+                body.insert("subject".into(), json!(id));
+                let location = place.body.get("location").cloned();
+                let url = location
+                    .as_ref()
+                    .and_then(|l| l.get("url")?.as_str())
+                    .map(|url| format!("{url}/p{secs}{micros:06}"));
+                if let Some(location) = location {
+                    body.insert("location".into(), location);
+                }
+                Some((id, self.watching(&place), body, url))
+            }),
+            "ticket.transition" | "ticket.assign" => {
+                let made = text("ticket").and_then(|target| {
+                    let object = world.object(story, target)?;
+                    ticket_change(story, action.kind.as_str(), payload, target, object, n)
+                });
+                match made {
+                    Some((made, set)) => {
+                        let target = text("ticket").unwrap_or_default();
+                        for (name, value) in set {
+                            world.set_field(target, name, value)?;
+                        }
+                        Some(made)
+                    }
+                    None => None,
+                }
+            }
             "change.approve" => match text("change") {
                 Some(target) => {
+                    let mut fields = Map::new();
                     if let Some(object) = world.object(story, target) {
-                        let approvals = object
-                            .body
-                            .get("fields")
-                            .and_then(|f| f.get("approvals"))
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0);
-                        world.set_field(target, "approvals", json!(approvals + 1))?;
+                        let field = |name: &str| {
+                            object
+                                .body
+                                .get("fields")
+                                .and_then(|f| f.get(name))
+                                .and_then(Value::as_u64)
+                        };
+                        let approvals = field("approvals").unwrap_or(0) + 1;
+                        world.set_field(target, "approvals", json!(approvals))?;
+                        fields.insert("approvals".into(), json!(approvals));
+                        if let Some(required) = field("approvals_required") {
+                            fields.insert("approvals_required".into(), json!(required));
+                        }
                     }
                     let key = target.splitn(3, ':').nth(2).unwrap_or(target);
                     let who = story.account.as_ref().map_or("me", |a| a.id.as_str());
@@ -339,6 +391,7 @@ impl Mock {
                     let mut body = Map::new();
                     body.insert("kind".into(), json!("change.approved"));
                     body.insert("subject".into(), json!(target));
+                    body.insert("fields".into(), Value::Object(fields));
                     let object = world.object(story, target);
                     let url = object
                         .as_ref()
@@ -470,6 +523,72 @@ fn history(
     Ok(reports)
 }
 
+/// What a ticket's transition or assignment adds, and the fields it sets on the ticket.
+#[allow(clippy::type_complexity)]
+fn ticket_change(
+    story: &Story,
+    kind: &str,
+    payload: &Value,
+    target: &str,
+    object: ObjectDef,
+    n: usize,
+) -> Option<(
+    (String, Vec<String>, Map<String, Value>, Option<String>),
+    Vec<(&'static str, Value)>,
+)> {
+    let text = |field: &str| payload.get(field).and_then(Value::as_str);
+    let field = |name: &str| {
+        object
+            .body
+            .get("fields")
+            .and_then(|f| f.get(name))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let mut body = Map::new();
+    let mut fields = Map::new();
+    let set;
+    if kind == "ticket.transition" {
+        let to = text("to_status")?;
+        let from = field("status");
+        body.insert("kind".into(), json!("ticket.transitioned"));
+        let words = from
+            .as_deref()
+            .map_or_else(|| to.to_owned(), |f| format!("{f} → {to}"));
+        body.insert("text".into(), json!(words));
+        if let Some(from) = from {
+            fields.insert("from_status".into(), json!(from));
+        }
+        fields.insert("to_status".into(), json!(to));
+        set = vec![("status", json!(to))];
+    } else {
+        // `me` is the account; anyone else as the source names them.
+        let who = match text("assignee")? {
+            "me" => story.account.as_ref()?.name.clone()?,
+            name => name.to_owned(),
+        };
+        body.insert("kind".into(), json!("ticket.assigned"));
+        body.insert("text".into(), json!(format!("Assigned to {who}")));
+        fields.insert("assignee".into(), json!(who));
+        set = vec![("assignee", json!(who))];
+    }
+    body.insert("text_format".into(), json!("plain"));
+    body.insert("subject".into(), json!(target));
+    if let Some(title) = object.body.get("title") {
+        body.insert("subject_title".into(), title.clone());
+    }
+    body.insert("fields".into(), Value::Object(fields));
+    let key = target.splitn(3, ':').nth(2).unwrap_or(target);
+    let id = format!("{}:changelog:{key}:{n}", story.system);
+    let url = object
+        .body
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let scopes = object.scope.into_iter().collect();
+    Some(((id, scopes, body, url), set))
+}
+
 /// After `seconds` on the SDK's clock, settles `key`'s `unknown` as `settled`. A task of the
 /// running mock: a settle still waiting when it stops is lost.
 fn settle_later(ctx: Ctx, key: IdempotencyKey, seconds: u64, settled: Acted) {
@@ -486,7 +605,10 @@ fn settle_later(ctx: Ctx, key: IdempotencyKey, seconds: u64, settled: Acted) {
                 }
             }
         }
-        ctx.log(Level::Error, format!("mock: {key} never finished, so it isn't settled"));
+        ctx.log(
+            Level::Error,
+            format!("mock: {key} never finished, so it isn't settled"),
+        );
     });
 }
 
@@ -718,7 +840,12 @@ impl Bridge for Mock {
                             }
                         }
                     };
-                    settle_later(ctx.clone(), action.idempotency_key.clone(), seconds, settled);
+                    settle_later(
+                        ctx.clone(),
+                        action.idempotency_key.clone(),
+                        seconds,
+                        settled,
+                    );
                     return Acted::unknown(format!("the mock finds out in {seconds} s"));
                 }
                 Outcome::Succeeded | Outcome::Unknown { .. } => {

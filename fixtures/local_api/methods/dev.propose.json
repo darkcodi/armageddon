@@ -38,10 +38,10 @@
               "text_format": "plain",
               "fields": {
                 "status": "In Progress",
-                "priority": "High",
                 "assignee": "zed",
-                "project": "PAY",
-                "summary": "Refund rounding"
+                "reporter": "dana",
+                "priority": "High",
+                "fix_version": "v2.32.0"
               }
             }
           }

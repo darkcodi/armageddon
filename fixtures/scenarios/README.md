@@ -2,8 +2,9 @@
 
 What the mock bridge plays (`crates/mock`, `armctl bridge mock --scenario NAME|PATH`). Each
 file is one bridge's story at the goldens' moment, 11:24 on 2026-12-15, and agrees with that
-bridge in `fixtures/local_api/`: the same name, version, account, scopes, kinds and labels, and
-the same events where the goldens show them. A test checks it.
+bridge in `fixtures/local_api/`: the same name, version, account, scopes, kinds and labels,
+the same events where the goldens show them, and the same objects in their contexts. Tests
+check each (`crates/mock/tests/scenarios.rs`, `fixtures_tie.rs`).
 
 The built-in ones are compiled into the mock: `slack`, `jira`, `gitlab`, `splunk` and
 `confluence`. A file of your own runs with `--scenario path/to/it.toml`. It reads
@@ -31,7 +32,7 @@ history = "24h"                # how far back the first start's history goes (de
 name = "slack-bridge"
 version = "1.4.2"
 system = "slack"
-account = { id = "U0ZZZ", name = "zzz", display_name = "Zed" }
+account = { id = "U0ZZZ", name = "zzz", display_name = "Zed Ward" }
 event_kinds = ["message.mention", "message.thread_reply"]
 requests = [{ kind = "thread", label = "Read a thread" }]
 
@@ -66,7 +67,7 @@ history = [                    # spans, in order, from now − history
 live = { from = "10:35", until = "11:40", status = "partial", error = "rate_limited: Rate-limited" }
 
 [people]                       # who `by` names; `me` is the account
-dana = { id = "U0DANA", name = "dana", display_name = "Dana K." }
+dana = { id = "U0DANA", name = "dana", display_name = "Dana Kim" }
 
 [locations]                    # what `location` names
 team-payments = { ref = "slack:channel:C0123", label = "#team-payments", url = "https://…" }
@@ -75,7 +76,7 @@ team-payments = { ref = "slack:channel:C0123", label = "#team-payments", url = "
 id = "slack:msg:C0123:1734259200.000100"
 kind = "message.mention"
 in = ["channel:C0123", "mentions"]
-at = "10:00"
+at = "09:21"
 by = "dana"
 subject = "slack:msg:C0123:1734259000.000050"   # the conversation's root; itself if none
 subject_title = "#team-payments: release planning"
@@ -125,10 +126,12 @@ SPEC is `succeeded`, `failed:<code>[:<words>]`, `unknown[:<words>]`,
 `seconds` later on the SDK's clock, settles it once as `then`, `succeeded` or
 `failed:<code>[:<words>]` (SPEC §12.5). The wait lives in the running mock: a settle still
 waiting when it stops is lost, and the action stays `unknown`. A succeeded or unknown action,
-and one that settles as succeeded, changes the world: a reply is a message by the account
-(`actor.is_me`) in the thread, whose id is the receipt's `ref`, a comment one on the ticket or
-change, an approval one more approval. A change that would be an event of a kind `event_kinds` doesn't list (an
-approval, for GitLab's) changes the world without one. `test.echo` is the SDK's own and can't
+and one that settles as succeeded, changes the world, and what it adds is the account's own
+(`actor.is_me`), its id the receipt's `ref`: a reply is a message in the thread, a sent message
+one in its channel, a comment one on the ticket or change, an approval one more approval, a
+transition the ticket's new status, an assignment its new assignee (`me` is the account). A
+change that would be an event of a kind `event_kinds` doesn't list changes the world without
+one. `test.echo` is the SDK's own and can't
 be steered. `mock-next` needs a folder a mock has run in, and says what it queued.
 
 The state folder's `mock/executions.json` counts how many times each key was executed.

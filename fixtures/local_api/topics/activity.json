@@ -34,6 +34,11 @@
                   "title": "Pipeline #5520 failed",
                   "text": "test_proration failed: assertion `left == right` failed, left: 1666, right: 1667",
                   "text_format": "plain",
+                  "location": {
+                    "ref": "gitlab:project:pay/api",
+                    "label": "pay/api",
+                    "url": "https://gitlab.acme.dev/pay/api"
+                  },
                   "url": "https://gitlab.acme.dev/pay/api/-/pipelines/5520",
                   "refs": [
                     "gitlab:mr:pay/api!120"
@@ -88,8 +93,18 @@
                     "severity": "high",
                     "alert_name": "checkout-p95",
                     "value": 910,
-                    "threshold": 800
-                  }
+                    "threshold": 800,
+                    "query": "index=checkout sourcetype=nginx | timechart span=1m p95(latency_ms)"
+                  },
+                  "location": {
+                    "ref": "splunk:search:search/checkout-p95",
+                    "label": "checkout-p95",
+                    "url": "https://splunk.acme.dev/en-US/app/search/alert?s=checkout-p95"
+                  },
+                  "url": "https://splunk.acme.dev/en-US/app/search/search?sid=scheduler__zzz__search__RMD5a71c_at_1765796520_4466",
+                  "refs": [
+                    "url:https://gitlab.acme.dev/pay/api/-/releases/v2.31.0"
+                  ]
                 },
                 "observed_at": "2026-12-15T11:02:00Z",
                 "received_at": "2026-12-15T11:02:20Z",
@@ -316,8 +331,8 @@
                   },
                   "mentions_me": true,
                   "location": {
-                    "label": "#team-payments",
                     "ref": "slack:channel:C0123",
+                    "label": "#team-payments",
                     "url": "https://acme.slack.com/archives/C0123"
                   },
                   "url": "https://acme.slack.com/archives/C0123/p1734207600000400",

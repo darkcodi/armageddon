@@ -1,0 +1,199 @@
+//! The local API's fixtures and the mock tell one story: every scenario event a fixture shows
+//! (`{"bridge": …, "event": {…}}`) is the event its bridge's scenario reports, and every object
+//! a fixture's context holds is what the scenario's `object` answers. Only what a scan sets
+//! differs: `observed_at` and `scan_id`. The fixtures are on the story's clock, so the mock is
+//! played at the story's now, unshifted.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use armageddon_bridge::testing::FakeDaemon;
+use armageddon_mock::{Mock, Scenario};
+use common::*;
+use serde_json::Value;
+
+/// Where in the fixtures something was found: the file, and the path in it.
+type Place = String;
+
+#[derive(Default)]
+struct Found {
+    /// Per bridge: the events, with their place.
+    events: BTreeMap<String, Vec<(Place, Value)>>,
+    /// Per bridge: the context objects, with their place.
+    objects: BTreeMap<String, Vec<(Place, Value)>>,
+}
+
+fn walk(value: &Value, place: &str, found: &mut Found) {
+    match value {
+        Value::Object(map) => {
+            if let (Some(Value::String(bridge)), Some(event @ Value::Object(e))) =
+                (map.get("bridge"), map.get("event"))
+                && e.contains_key("id")
+            {
+                found
+                    .events
+                    .entry(bridge.clone())
+                    .or_default()
+                    .push((place.to_owned(), event.clone()));
+            }
+            if let (Some(Value::String(bridge)), Some(object @ Value::Object(_))) =
+                (map.get("bridge"), map.get("object"))
+            {
+                found
+                    .objects
+                    .entry(bridge.clone())
+                    .or_default()
+                    .push((place.to_owned(), object.clone()));
+            }
+            for (key, inner) in map {
+                walk(inner, &format!("{place}.{key}"), found);
+            }
+        }
+        Value::Array(items) => {
+            for (i, inner) in items.iter().enumerate() {
+                walk(inner, &format!("{place}[{i}]"), found);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files(&path, out);
+        } else if path.extension().is_some_and(|e| e == "json") {
+            out.push(path);
+        }
+    }
+}
+
+/// What the fixtures in `dir` show of the scenarios.
+fn found_in(dir: &Path) -> Found {
+    let mut paths = Vec::new();
+    files(dir, &mut paths);
+    paths.sort();
+    let mut found = Found::default();
+    for path in paths {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let name = path.strip_prefix(dir).unwrap().display().to_string();
+        walk(&value, &name, &mut found);
+    }
+    found
+}
+
+fn strip(mut event: Value) -> Value {
+    let object = event.as_object_mut().unwrap();
+    object.remove("observed_at");
+    object.remove("scan_id");
+    event
+}
+
+/// The fields of `a` and `b` that differ, each as `key: a ≠ b`.
+fn differences(a: &Value, b: &Value) -> Vec<String> {
+    let (Value::Object(a), Value::Object(b)) = (a, b) else {
+        return vec![format!("{a} ≠ {b}")];
+    };
+    let mut keys: Vec<&String> = a.keys().chain(b.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    keys.into_iter()
+        .filter(|k| a.get(*k) != b.get(*k))
+        .map(|k| {
+            let show = |v: Option<&Value>| v.map_or("(none)".to_owned(), Value::to_string);
+            format!("{k}: {} ≠ {}", show(a.get(k)), show(b.get(k)))
+        })
+        .collect()
+}
+
+/// Each of `bridge`'s found events against its scenario's, and each object against its
+/// answer: what differs, said in words.
+async fn tie(bridge: &str, found: &Found) -> Vec<String> {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::new(Scenario::named(bridge).unwrap());
+    let (played, _clock) = at_now(mock.clone(), &daemon, dir.path()).await;
+    let mut wrong = Vec::new();
+    // Per scope, the scenario's events of the last two days, by id.
+    let mut scanned: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    for (place, event) in found.events.get(bridge).into_iter().flatten() {
+        let id = event["id"].as_str().unwrap();
+        let Some(scope) = event["scope"].as_str() else {
+            wrong.push(format!("{place}: {id} has no scope"));
+            continue;
+        };
+        if !scanned.contains_key(scope) {
+            let events = scan(
+                &mock,
+                &played,
+                scope,
+                "2026-12-13T11:24:00Z",
+                "2026-12-15T11:25:00Z",
+            )
+            .await;
+            let events = events
+                .into_iter()
+                .map(|e| (e["id"].as_str().unwrap().to_owned(), strip(e)))
+                .collect();
+            scanned.insert(scope.to_owned(), events);
+        }
+        match scanned[scope].get(id) {
+            None => wrong.push(format!("{place}: {bridge} has no {id} in {scope}")),
+            Some(own) => {
+                let theirs = strip(event.clone());
+                for difference in differences(&theirs, own) {
+                    wrong.push(format!("{place}: {id}: {difference}"));
+                }
+            }
+        }
+    }
+    for (place, object) in found.objects.get(bridge).into_iter().flatten() {
+        let r#ref = object["ref"].as_str().unwrap();
+        let (answer, _) = ask(
+            &played,
+            &daemon,
+            "object",
+            serde_json::json!({"ref": r#ref}),
+        )
+        .await;
+        if answer["status"] != "completed" {
+            wrong.push(format!("{place}: {bridge} can't answer {ref}: {answer}"));
+            continue;
+        }
+        for difference in differences(object, &answer["result"]) {
+            wrong.push(format!("{place}: {ref}: {difference}"));
+        }
+    }
+    wrong
+}
+
+#[tokio::test]
+async fn the_fixtures_show_the_scenarios_own_events_and_objects() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/local_api");
+    let found = found_in(&dir);
+    let bridges: Vec<&String> = found.events.keys().chain(found.objects.keys()).collect();
+    assert!(
+        found.events.values().map(Vec::len).sum::<usize>() >= 20,
+        "the fixtures show the story's events"
+    );
+    assert!(
+        !found.objects.is_empty(),
+        "the fixtures hold the story's objects"
+    );
+    let mut wrong = Vec::new();
+    let mut done = Vec::new();
+    for bridge in bridges {
+        if done.contains(&bridge) {
+            continue;
+        }
+        done.push(bridge);
+        wrong.extend(tie(bridge, &found).await);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 const MR118: &str = "gitlab:mr:pay/api!118";
 const MR123: &str = "gitlab:mr:pay/api!123";
-const HEAD118: &str = "a3f9c2e7d41b08f6e5c9a2b7d3e18f4c6a0b5d92";
+const HEAD118: &str = "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e";
 
 fn live(daemon: &FakeDaemon, scope: &str) -> Vec<Value> {
     reports(daemon)
@@ -161,10 +161,10 @@ async fn a_comment_on_a_line_of_118_is_a_note_at_its_head() {
     assert_eq!(found[0]["text"], text);
 }
 
-/// An approval adds one to the MR's approvals, which `object` then answers. GitLab declares no
-/// `change.approved`, so it emits nothing.
+/// An approval adds one to the MR's approvals, which `object` then answers, and the next scan
+/// finds it as the account's own `change.approved`, which the receipt names.
 #[tokio::test]
-async fn an_approval_counts_on_the_mr_and_emits_nothing() {
+async fn an_approval_counts_on_the_mr_and_comes_back_as_the_accounts_own() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
     let mock = Mock::new(Scenario::named("gitlab").unwrap());
@@ -173,7 +173,7 @@ async fn an_approval_counts_on_the_mr_and_emits_nothing() {
         object(&played, &daemon, MR123).await["fields"]["approvals"],
         1
     );
-    let head = "f04d7b2c9e1a38f5b6c0d2e7a9f13b4c8d5e6a71";
+    let head = "9f2e1b7c4d8a0e3f6b1c5d9a2e7f4b0c8d3a6e15";
     act(
         &played,
         1,
@@ -184,7 +184,6 @@ async fn an_approval_counts_on_the_mr_and_emits_nothing() {
     .await;
     let done = outcome(&daemon, 1).await;
     assert_eq!(done["status"], "succeeded", "{done}");
-    assert!(done["receipt"].get("ref").is_none(), "{done}");
     assert_eq!(
         done["receipt"]["url"],
         "https://gitlab.acme.dev/pay/api/-/merge_requests/123"
@@ -195,13 +194,77 @@ async fn an_approval_counts_on_the_mr_and_emits_nothing() {
     );
     clock.advance(Duration::from_secs(1));
     let (from, to) = ("2026-12-15T11:20:00Z", "2026-12-15T11:25:00Z");
-    assert!(
-        scan(&mock, &played, "project:pay/api", from, to)
-            .await
-            .is_empty()
+    let found = scan(&mock, &played, "project:pay/api", from, to).await;
+    assert_eq!(ids(&found), [done["receipt"]["ref"].as_str().unwrap()]);
+    assert_eq!(found[0]["kind"], "change.approved");
+    assert_eq!(found[0]["subject"], MR123);
+    assert_eq!(found[0]["actor"]["is_me"], true);
+    assert_eq!(
+        found[0]["fields"],
+        json!({"approvals": 2, "approvals_required": 2})
     );
-    let pipeline = object(&played, &daemon, "gitlab:pipeline:pay/api#5512").await;
+    let pipeline = object(&played, &daemon, "gitlab:pipeline:pay/api#5520").await;
     assert_eq!(pipeline["fields"]["failed_jobs"], json!(["test_proration"]));
+}
+
+/// Moving PAY-42 and taking PAY-57 change the issues, which `object` and `ticket_status` then
+/// read, and come back at the next scan as the account's own changes, as their receipts name.
+#[tokio::test]
+async fn jira_moves_and_assigns_issues_as_the_account() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::new(Scenario::named("jira").unwrap());
+    let (played, clock) = at_now(mock.clone(), &daemon, dir.path()).await;
+    act(
+        &played,
+        1,
+        "ticket.transition",
+        json!({"ticket": "jira:issue:PAY-42", "to_status": "In Review"}),
+        json!({"ticket_status": "In Progress"}),
+    )
+    .await;
+    act(
+        &played,
+        2,
+        "ticket.assign",
+        json!({"ticket": "jira:issue:PAY-57", "assignee": "me"}),
+        json!({"ticket_status": "To Do"}),
+    )
+    .await;
+    let (moved, assigned) = (outcome(&daemon, 1).await, outcome(&daemon, 2).await);
+    assert_eq!(moved["status"], "succeeded", "{moved}");
+    assert_eq!(assigned["status"], "succeeded", "{assigned}");
+    let pay42 = object(&played, &daemon, "jira:issue:PAY-42").await;
+    assert_eq!(pay42["fields"]["status"], "In Review");
+    let pay57 = object(&played, &daemon, "jira:issue:PAY-57").await;
+    assert_eq!(pay57["fields"]["assignee"], "zed");
+
+    clock.advance(Duration::from_secs(1));
+    let (from, to) = ("2026-12-15T11:20:00Z", "2026-12-15T11:25:00Z");
+    let found = scan(&mock, &played, "project:PAY", from, to).await;
+    let receipts = [&moved, &assigned].map(|o| o["receipt"]["ref"].as_str().unwrap());
+    assert_eq!(ids(&found), receipts);
+    assert_eq!(found[0]["kind"], "ticket.transitioned");
+    assert_eq!(found[0]["text"], "In Progress → In Review");
+    assert_eq!(
+        found[0]["fields"],
+        json!({"from_status": "In Progress", "to_status": "In Review"})
+    );
+    assert_eq!(found[1]["kind"], "ticket.assigned");
+    assert_eq!(found[1]["subject_title"], "PAY-57 Refund webhook retries");
+    assert_eq!(found[1]["fields"], json!({"assignee": "zed"}));
+    assert!(found.iter().all(|e| e["actor"]["is_me"] == true));
+
+    // PAY-42 has moved: a transition expecting where it was is refused.
+    act(
+        &played,
+        3,
+        "ticket.transition",
+        json!({"ticket": "jira:issue:PAY-42", "to_status": "Done"}),
+        json!({"ticket_status": "In Progress"}),
+    )
+    .await;
+    assert_eq!(outcome(&daemon, 3).await["status"], "rejected");
 }
 
 /// GitLab's settings: a budget over 300 is refused in its words; a change of URL or projects
@@ -331,9 +394,9 @@ async fn jira_comments_on_an_issue_in_the_status_it_expects() {
     .await;
     let assigned = events(&daemon)
         .into_iter()
-        .find(|e| e["kind"] == "ticket.assigned")
+        .find(|e| e["kind"] == "ticket.assigned" && e["subject"] == "jira:issue:PAY-57")
         .unwrap();
-    assert_eq!(assigned["subject"], "jira:issue:PAY-57");
+    assert_eq!(assigned["occurred_at"], "2026-12-15T11:04:00Z");
     assert_eq!(assigned["actor"]["display_name"], "Dana Kim");
 }
 

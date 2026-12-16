@@ -33,7 +33,7 @@ fn history_ids(daemon: &FakeDaemon) -> Vec<String> {
         .collect()
 }
 
-/// Started at 15:00 on another day, the story's 11:24 is 15:00: Dana's 10:00 is 13:36, and
+/// Started at 15:00 on another day, the story's 11:24 is 15:00: Dana's 09:21 is 12:57, and
 /// its id is the source's, unmoved.
 #[tokio::test]
 async fn on_another_clock_the_story_moves_with_it() {
@@ -49,8 +49,8 @@ async fn on_another_clock_the_story_moves_with_it() {
     .await;
     until("Dana's mention", || dana(&daemon).is_some()).await;
     let event = dana(&daemon).unwrap();
-    assert_eq!(event["occurred_at"], "2027-01-10T13:36:00Z");
-    until("the history", || history_ids(&daemon).len() == 96).await;
+    assert_eq!(event["occurred_at"], "2027-01-10T12:57:00Z");
+    until("the history", || history_ids(&daemon).len() == 120).await;
     let last = reports(&daemon)
         .into_iter()
         .rfind(|r| r["scan_id"] == "h0-24")
@@ -68,7 +68,7 @@ async fn a_restart_carries_on_the_story() {
     let dir = tempfile::tempdir().unwrap();
     let first = FakeDaemon::accepting().await;
     let (played, _clock) = story("slack", &first, dir.path()).await;
-    until("the history", || history_ids(&first).len() == 96).await;
+    until("the history", || history_ids(&first).len() == 120).await;
     act(
         &played,
         1,
@@ -155,12 +155,12 @@ async fn a_history_that_didnt_fit_plays_again_with_the_same_ids() {
         let mut ids = history_ids(&second);
         ids.sort();
         ids.dedup();
-        ids.len() == 96
+        ids.len() == 120
     })
     .await;
     let ids = history_ids(&second);
     assert!(
-        ids.len() > 96,
+        ids.len() > 120,
         "the first run's queued reports came too: {}",
         ids.len()
     );
@@ -170,7 +170,7 @@ async fn a_history_that_didnt_fit_plays_again_with_the_same_ids() {
         .map(|e| e["occurred_at"].clone())
         .collect();
     assert!(
-        dana_at.iter().all(|t| t == "2026-12-15T10:00:00Z"),
+        dana_at.iter().all(|t| t == "2026-12-15T09:21:00Z"),
         "{dana_at:?}"
     );
 }
@@ -182,7 +182,7 @@ async fn another_scenario_on_a_folder_with_a_story_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let first = FakeDaemon::accepting().await;
     let (played, _clock) = story("slack", &first, dir.path()).await;
-    until("slack's history", || history_ids(&first).len() == 96).await;
+    until("slack's history", || history_ids(&first).len() == 120).await;
     played.running.stop(Duration::from_millis(500)).await;
 
     let second = FakeDaemon::accepting().await;
@@ -205,7 +205,7 @@ async fn the_mocks_folders_are_its_accounts_alone() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
     let (_played, _clock) = story("slack", &daemon, dir.path()).await;
-    until("the history", || history_ids(&daemon).len() == 96).await;
+    until("the history", || history_ids(&daemon).len() == 120).await;
     armageddon_mock::queue(
         dir.path(),
         "message.reply",

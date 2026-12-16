@@ -32,8 +32,8 @@
               },
               "mentions_me": true,
               "location": {
-                "label": "#team-payments",
                 "ref": "slack:channel:C0123",
+                "label": "#team-payments",
                 "url": "https://acme.slack.com/archives/C0123"
               },
               "url": "https://acme.slack.com/archives/C0123/p1734207600000400",
@@ -65,8 +65,8 @@
                 "display_name": "Dana Kim"
               },
               "location": {
-                "label": "#team-payments",
                 "ref": "slack:channel:C0123",
+                "label": "#team-payments",
                 "url": "https://acme.slack.com/archives/C0123"
               },
               "url": "https://acme.slack.com/archives/C0123/p1734199920000300"

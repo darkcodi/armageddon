@@ -26,6 +26,16 @@ label = "Comment on an issue"
 preconditions = ["ticket_status"]
 
 [[action]]
+kind = "ticket.transition"
+label = "Move an issue"
+preconditions = ["ticket_status"]
+
+[[action]]
+kind = "ticket.assign"
+label = "Assign an issue"
+preconditions = ["ticket_status"]
+
+[[action]]
 kind = "test.echo"
 label = "Echo"
 
@@ -100,6 +110,20 @@ fields = { status = "In Progress", assignee = "priya", reporter = "zed", priorit
 # Yesterday.
 
 [[event]]
+id = "jira:changelog:PAY-42:40210"
+kind = "ticket.assigned"
+in = ["project:PAY"]
+at = "-1d 15:30"
+by = "dana"
+subject = "jira:issue:PAY-42"
+subject_title = "PAY-42 Refund rounding"
+text = "Assigned to zed"
+text_format = "plain"
+location = "pay"
+url = "https://acme.atlassian.net/browse/PAY-42"
+fields = { assignee = "zed" }
+
+[[event]]
 id = "jira:changelog:CHK-308:40211"
 kind = "ticket.transitioned"
 in = ["project:CHK"]
@@ -117,7 +141,7 @@ fields = { from_status = "In Review", to_status = "Done" }
 id = "jira:changelog:PAY-42:40230"
 kind = "ticket.transitioned"
 in = ["project:PAY"]
-at = "-1d 16:05"
+at = "-1d 18:02"
 by = "me"
 subject = "jira:issue:PAY-42"
 subject_title = "PAY-42 Refund rounding"
@@ -175,7 +199,7 @@ refs = ["gitlab:mr:pay/api!123"]
 id = "jira:changelog:PAY-57:40277"
 kind = "ticket.assigned"
 in = ["project:PAY"]
-at = "11:15"
+at = "11:04"
 by = "dana"
 subject = "jira:issue:PAY-57"
 subject_title = "PAY-57 Refund webhook retries"

@@ -63,12 +63,12 @@ in = ["saved:checkout-p95"]
 at = "-1d 16:20"
 subject = "splunk:search:search/checkout-p95"
 subject_title = "checkout-p95"
-title = "checkout-p95 above 600 ms"
-text = "p95 latency on /checkout is 640 ms (threshold 600 ms)."
+title = "checkout-p95 above 800 ms"
+text = "p95 latency on /checkout is 840 ms (threshold 800 ms)."
 text_format = "plain"
 location = "checkout-p95"
 url = "https://splunk.acme.dev/en-US/app/search/search?sid=scheduler__zzz__search__RMD5a71c_at_1765815600_3104"
-fields = { severity = "medium", alert_name = "checkout-p95", value = 640, threshold = 600 }
+fields = { severity = "medium", alert_name = "checkout-p95", value = 840, threshold = 800 }
 
 [[event]]
 id = "splunk:resolved:search/checkout-p95:scheduler__zzz__search__RMD5a71c_at_1765817100_3119"
@@ -77,12 +77,12 @@ in = ["saved:checkout-p95"]
 at = "-1d 16:45"
 subject = "splunk:search:search/checkout-p95"
 subject_title = "checkout-p95"
-title = "checkout-p95 back under 600 ms"
+title = "checkout-p95 back under 800 ms"
 text = "p95 latency on /checkout is 430 ms."
 text_format = "plain"
 location = "checkout-p95"
 url = "https://splunk.acme.dev/en-US/app/search/search?sid=scheduler__zzz__search__RMD5a71c_at_1765817100_3119"
-fields = { severity = "info", alert_name = "checkout-p95", value = 430, threshold = 600 }
+fields = { severity = "info", alert_name = "checkout-p95", value = 430, threshold = 800 }
 
 # This morning: 5xx after the 503s, and the latency after v2.31.0.
 
@@ -107,10 +107,10 @@ in = ["saved:checkout-p95"]
 at = "11:02"
 subject = "splunk:search:search/checkout-p95"
 subject_title = "checkout-p95"
-title = "checkout-p95 above 600 ms"
+title = "checkout-p95 above 800 ms"
 text = "p95 latency on /checkout rose from 420 ms to 910 ms, 4 min after v2.31.0 reached production. Top contributor: /payments/authorize."
 text_format = "plain"
 location = "checkout-p95"
 url = "https://splunk.acme.dev/en-US/app/search/search?sid=scheduler__zzz__search__RMD5a71c_at_1765796520_4466"
 refs = ["url:https://gitlab.acme.dev/pay/api/-/releases/v2.31.0"]
-fields = { severity = "high", alert_name = "checkout-p95", value = 910, threshold = 600, query = "index=checkout sourcetype=nginx | timechart span=1m p95(latency_ms)" }
+fields = { severity = "high", alert_name = "checkout-p95", value = 910, threshold = 800, query = "index=checkout sourcetype=nginx | timechart span=1m p95(latency_ms)" }

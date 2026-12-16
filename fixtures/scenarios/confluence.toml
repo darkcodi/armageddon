@@ -9,7 +9,7 @@ history = "24h"
 name = "confluence-bridge"
 version = "0.3.1"
 system = "confluence"
-account = { id = "557058:zzz", name = "zzz", display_name = "Zed" }
+account = { id = "557058:zzz", name = "zzz", display_name = "Zed Ward" }
 event_kinds = ["message.mention", "message.thread_reply"]
 requests = [
     { kind = "search", label = "Search pages" },

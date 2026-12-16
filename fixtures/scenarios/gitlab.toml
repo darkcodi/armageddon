@@ -10,8 +10,8 @@ history = "30h"
 name = "gitlab-bridge"
 version = "2.1.0"
 system = "gitlab"
-account = { id = "U0ZZZ", name = "zzz", display_name = "Zed" }
-event_kinds = ["change.opened", "change.updated", "change.commented", "change.review_requested", "pipeline.failed"]
+account = { id = "U0ZZZ", name = "zzz", display_name = "Zed Ward" }
+event_kinds = ["change.opened", "change.updated", "change.commented", "change.review_requested", "change.approved", "pipeline.failed", "pipeline.succeeded"]
 requests = [
     { kind = "object", label = "Pipeline status" },
     { kind = "change.diff", label = "Read a file" },
@@ -82,10 +82,10 @@ title = "!118 Retry budget for the payment client"
 url = "https://gitlab.acme.dev/pay/api/-/merge_requests/118"
 text = "Retries in PaymentClient::charge now draw on a shared budget that refills every second, so a burst of failures can't multiply the load on the processor."
 text_format = "plain"
-fields = { state = "opened", author = "sam", source_branch = "retry-budget", target_branch = "main", head_sha = "a3f9c2e7d41b08f6e5c9a2b7d3e18f4c6a0b5d92", pipeline = "passed", approvals = 0, approvals_required = 2, reviewers = ["zzz"] }
+fields = { state = "opened", author = "sam", source_branch = "retry-budget", target_branch = "main", head_sha = "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e", pipeline_status = "success", approvals = 0, approvals_required = 2, reviewers = ["zzz"] }
 
 [object.diff]
-head_sha = "a3f9c2e7d41b08f6e5c9a2b7d3e18f4c6a0b5d92"
+head_sha = "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e"
 base_sha = "5d0e8b31c7a94f26e1b3d8c05a7f9e24b6c1d307"
 
 [[object.diff.files]]
@@ -145,7 +145,7 @@ title = "!120 Billing: move to minor units"
 url = "https://gitlab.acme.dev/pay/api/-/merge_requests/120"
 text = "Amounts are i64 minor units from the API to the ledger; f64 is gone from billing."
 text_format = "plain"
-fields = { state = "opened", author = "zzz", source_branch = "billing-minor-units", target_branch = "main", head_sha = "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018", pipeline = "failed", failed_jobs = ["test_proration"], approvals = 0, approvals_required = 2 }
+fields = { state = "opened", author = "zzz", source_branch = "billing-minor-units", target_branch = "main", head_sha = "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018", pipeline_status = "failed", failed_jobs = ["test_proration"], approvals = 0, approvals_required = 2 }
 
 [object.diff]
 head_sha = "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018"
@@ -166,10 +166,10 @@ diff = '''
 '''
 
 [[object]]
-ref = "gitlab:pipeline:pay/api#5512"
+ref = "gitlab:pipeline:pay/api#5520"
 scope = "project:pay/api"
-title = "Pipeline #5512 on billing-minor-units"
-url = "https://gitlab.acme.dev/pay/api/-/pipelines/5512"
+title = "Pipeline #5520 on billing-minor-units"
+url = "https://gitlab.acme.dev/pay/api/-/pipelines/5520"
 text = "test_proration failed: assertion `left == right` failed, left: 1666, right: 1667"
 text_format = "plain"
 fields = { status = "failed", ref = "billing-minor-units", sha = "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018", failed_jobs = ["test_proration"], duration_seconds = 412 }
@@ -181,7 +181,7 @@ title = "!121 DB pool: raise max connections to 64"
 url = "https://gitlab.acme.dev/pay/api/-/merge_requests/121"
 text = "The checkout path waits on the pool under load; 64 matches the primary's limit per service."
 text_format = "plain"
-fields = { state = "merged", author = "sam", source_branch = "db-pool-64", target_branch = "main", head_sha = "e2b7a95c0d4f18e3b6a2c9d07f5e1b84a3c6d290", pipeline = "passed", approvals = 2, approvals_required = 2, released_in = "v2.31.0" }
+fields = { state = "merged", author = "sam", source_branch = "db-pool-64", target_branch = "main", head_sha = "e2b7a95c0d4f18e3b6a2c9d07f5e1b84a3c6d290", pipeline_status = "success", approvals = 2, approvals_required = 2, released_in = "v2.31.0" }
 
 [object.diff]
 head_sha = "e2b7a95c0d4f18e3b6a2c9d07f5e1b84a3c6d290"
@@ -206,10 +206,10 @@ title = "!123 Fix refund rounding"
 url = "https://gitlab.acme.dev/pay/api/-/merge_requests/123"
 text = "Refunds round half to even in minor units, per currency. Closes PAY-42."
 text_format = "plain"
-fields = { state = "opened", author = "zzz", source_branch = "pay-42-refund-rounding", target_branch = "main", head_sha = "f04d7b2c9e1a38f5b6c0d2e7a9f13b4c8d5e6a71", pipeline = "passed", approvals = 1, approvals_required = 2, reviewers = ["marco", "sam"] }
+fields = { state = "opened", author = "zzz", source_branch = "fix/refund-rounding", target_branch = "main", head_sha = "9f2e1b7c4d8a0e3f6b1c5d9a2e7f4b0c8d3a6e15", pipeline_status = "success", approvals = 1, approvals_required = 2, reviewers = ["marco", "sam"] }
 
 [object.diff]
-head_sha = "f04d7b2c9e1a38f5b6c0d2e7a9f13b4c8d5e6a71"
+head_sha = "9f2e1b7c4d8a0e3f6b1c5d9a2e7f4b0c8d3a6e15"
 base_sha = "5d0e8b31c7a94f26e1b3d8c05a7f9e24b6c1d307"
 
 [[object.diff.files]]
@@ -232,7 +232,7 @@ title = "!77 Show refund amounts in minor units"
 url = "https://gitlab.acme.dev/pay/web/-/merge_requests/77"
 text = "The refund dialog formats amounts from minor units with the currency's own digits."
 text_format = "plain"
-fields = { state = "opened", author = "marco", source_branch = "refund-minor-units", target_branch = "main", head_sha = "3b8e1d6f0a92c47e5d1b3f8a2c6e09d4b7f5a183", pipeline = "passed", approvals = 0, approvals_required = 1 }
+fields = { state = "opened", author = "marco", source_branch = "refund-minor-units", target_branch = "main", head_sha = "3b8e1d6f0a92c47e5d1b3f8a2c6e09d4b7f5a183", pipeline_status = "success", approvals = 0, approvals_required = 1 }
 
 # Yesterday.
 
@@ -260,6 +260,19 @@ text = "requested review from @zzz"
 text_format = "plain"
 location = "api"
 url = "https://gitlab.acme.dev/pay/api/-/merge_requests/118#note_88101"
+
+[[event]]
+id = "gitlab:note:pay/api!118:88090"
+kind = "change.commented"
+in = ["project:pay/api"]
+at = "-1d 11:30"
+by = "sam"
+subject = "gitlab:mr:pay/api!118"
+subject_title = "!118 Retry budget for the payment client"
+text = "Should the retry budget be per client or global?"
+text_format = "plain"
+location = "api"
+url = "https://gitlab.acme.dev/pay/api/-/merge_requests/118#note_88090"
 
 [[event]]
 id = "gitlab:mr:pay/web!77"
@@ -298,13 +311,13 @@ text_format = "plain"
 location = "api"
 url = "https://gitlab.acme.dev/pay/api/-/merge_requests/121#note_88140"
 
-# This morning.
+# !123 opened last night; this morning, Sam's approval and its green pipeline, then his question.
 
 [[event]]
 id = "gitlab:mr:pay/api!123"
 kind = "change.opened"
 in = ["project:pay/api"]
-at = "08:40"
+at = "-1d 17:40"
 by = "me"
 title = "!123 Fix refund rounding"
 text = "Refunds round half to even in minor units, per currency. Closes PAY-42."
@@ -317,7 +330,7 @@ refs = ["jira:issue:PAY-42"]
 id = "gitlab:note:pay/api!123:88177"
 kind = "change.updated"
 in = ["project:pay/api"]
-at = "09:05"
+at = "08:20"
 by = "me"
 subject = "gitlab:mr:pay/api!123"
 subject_title = "!123 Fix refund rounding"
@@ -325,34 +338,45 @@ text = "added 1 commit"
 text_format = "plain"
 location = "api"
 url = "https://gitlab.acme.dev/pay/api/-/merge_requests/123#note_88177"
-fields = { head_sha = "f04d7b2c9e1a38f5b6c0d2e7a9f13b4c8d5e6a71" }
+fields = { head_sha = "9f2e1b7c4d8a0e3f6b1c5d9a2e7f4b0c8d3a6e15" }
 
 [[event]]
-id = "gitlab:note:pay/api!123:88190"
+id = "gitlab:note:pay/api!123:88160"
+kind = "change.approved"
+in = ["project:pay/api"]
+at = "08:40"
+by = "sam"
+subject = "gitlab:mr:pay/api!123"
+subject_title = "!123 Fix refund rounding"
+location = "api"
+url = "https://gitlab.acme.dev/pay/api/-/merge_requests/123#note_88160"
+fields = { approvals = 1, approvals_required = 2 }
+
+[[event]]
+id = "gitlab:pipeline:pay/api#5531"
+kind = "pipeline.succeeded"
+in = ["project:pay/api"]
+at = "08:58"
+subject = "gitlab:pipeline:pay/api#5531"
+subject_title = "!123 Fix refund rounding"
+title = "Pipeline #5531 passed"
+location = "api"
+url = "https://gitlab.acme.dev/pay/api/-/pipelines/5531"
+refs = ["gitlab:mr:pay/api!123"]
+fields = { status = "success", ref = "fix/refund-rounding", sha = "9f2e1b7c4d8a0e3f6b1c5d9a2e7f4b0c8d3a6e15" }
+
+[[event]]
+id = "gitlab:note:pay/api!123:88175"
 kind = "change.commented"
 in = ["project:pay/api"]
 at = "09:40"
-by = "marco"
+by = "sam"
 subject = "gitlab:mr:pay/api!123"
 subject_title = "!123 Fix refund rounding"
-text = "Approved: checked the JPY case by hand, half to even is right there too."
+text = "Is the rounding mode half-even on purpose?"
 text_format = "plain"
 location = "api"
-url = "https://gitlab.acme.dev/pay/api/-/merge_requests/123#note_88190"
-
-[[event]]
-id = "gitlab:pipeline:pay/api#5512"
-kind = "pipeline.failed"
-in = ["project:pay/api"]
-at = "10:12"
-subject = "gitlab:pipeline:pay/api#5512"
-subject_title = "!120 Billing: move to minor units"
-title = "Pipeline #5512 failed"
-text = "test_proration failed: assertion `left == right` failed, left: 1666, right: 1667"
-text_format = "plain"
-location = "api"
-url = "https://gitlab.acme.dev/pay/api/-/pipelines/5512"
-refs = ["gitlab:mr:pay/api!120"]
+url = "https://gitlab.acme.dev/pay/api/-/merge_requests/123#note_88175"
 
 [[event]]
 id = "gitlab:note:pay/web!77:88201"
@@ -382,3 +406,18 @@ text_format = "plain"
 mentions_me = true
 location = "api"
 url = "https://gitlab.acme.dev/pay/api/-/merge_requests/118#note_88215"
+
+[[event]]
+id = "gitlab:pipeline:pay/api#5520"
+kind = "pipeline.failed"
+in = ["project:pay/api"]
+at = "11:18"
+subject = "gitlab:pipeline:pay/api#5520"
+subject_title = "!120 Billing: move to minor units"
+title = "Pipeline #5520 failed"
+text = "test_proration failed: assertion `left == right` failed, left: 1666, right: 1667"
+text_format = "plain"
+location = "api"
+url = "https://gitlab.acme.dev/pay/api/-/pipelines/5520"
+refs = ["gitlab:mr:pay/api!120"]
+fields = { status = "failed", failed_jobs = ["test_proration"] }

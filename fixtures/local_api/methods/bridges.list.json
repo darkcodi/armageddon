@@ -34,7 +34,7 @@
             "account": {
               "id": "U0ZZZ",
               "name": "zzz",
-              "display_name": "Zed"
+              "display_name": "Zed Ward"
             },
             "scopes": [
               {
@@ -46,6 +46,12 @@
               {
                 "id": "channel:C0456",
                 "label": "#checkout-oncall",
+                "kind": "channel",
+                "interval_seconds": 60
+              },
+              {
+                "id": "channel:C0789",
+                "label": "#infra-deploys",
                 "kind": "channel",
                 "interval_seconds": 60
               },
@@ -75,6 +81,11 @@
                 "preconditions": [
                   "not_replied_since"
                 ]
+              },
+              {
+                "kind": "message.send",
+                "label": "Post in a channel",
+                "preconditions": []
               },
               {
                 "kind": "message.react",
@@ -182,6 +193,20 @@
                 ]
               },
               {
+                "kind": "ticket.transition",
+                "label": "Move an issue",
+                "preconditions": [
+                  "ticket_status"
+                ]
+              },
+              {
+                "kind": "ticket.assign",
+                "label": "Assign an issue",
+                "preconditions": [
+                  "ticket_status"
+                ]
+              },
+              {
                 "kind": "test.echo",
                 "label": "Echo",
                 "preconditions": []
@@ -244,7 +269,7 @@
             "account": {
               "id": "U0ZZZ",
               "name": "zzz",
-              "display_name": "Zed"
+              "display_name": "Zed Ward"
             },
             "scopes": [
               {
@@ -265,7 +290,9 @@
               "change.updated",
               "change.commented",
               "change.review_requested",
-              "pipeline.failed"
+              "change.approved",
+              "pipeline.failed",
+              "pipeline.succeeded"
             ],
             "action_kinds": [
               {

@@ -214,6 +214,10 @@ row says so: `Details · 1 claim not checked`.
 **Unknown outcome.** The card asks *Did it post?* with *Check in Slack* and No / Yes. It counts
 as needing you (amber) until answered.
 
+**Defer.** A deferred card comes back to the Inbox, needing you, with its draft and never sent
+by it: a defer until a time at that time, and a defer until something happens when it happens,
+or after 14 days.
+
 **Focus.** On for a duration. The tools show the time left. Cards keep arriving; only what
 matches the break-through rules (high-severity alerts, DMs from chosen people) appears, the
 rest is held behind one line with a count.

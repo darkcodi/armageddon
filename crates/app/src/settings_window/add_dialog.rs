@@ -452,10 +452,18 @@ impl AddDialog {
         }
     }
 
-    /// Cancel, Escape: the dialog closes at once, and a bridge it registered is removed.
+    /// Cancel: the dialog closes at once, and a bridge it registered is removed.
     pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let (_, live) = self.known(cx);
         let effects = self.add.cancel(live);
+        self.run(effects, window, cx);
+    }
+
+    /// Escape: Close. A bridge that has connected is kept; before, as Cancel.
+    pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (known, live) = self.known(cx);
+        let needs_settings = self.needs_settings(cx);
+        let effects = self.add.escape(&known, needs_settings, live);
         self.run(effects, window, cx);
     }
 
@@ -1625,7 +1633,7 @@ fn open(view: Entity<AddDialog>, window: &mut Window, cx: &mut App) {
                 false
             })
             .on_cancel(move |_, window, cx| {
-                escape.update(cx, |view, cx| view.cancel(window, cx));
+                escape.update(cx, |view, cx| view.escape(window, cx));
                 false
             })
             .child(view.clone())
@@ -2315,6 +2323,84 @@ pub(crate) mod tests {
         assert!(!has_dialog(cx));
         assert!(a.daemon.wait_for("bridges.remove", 1));
         assert_eq!(sent(&a.daemon, "bridges.remove")[0]["id"], "confluence-2");
+    }
+
+    /// Whatever could still send `bridges.remove` has had its moment.
+    fn settle(cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        cx.run_until_parked();
+    }
+
+    /// Escape while the last step waits is Cancel: the bridge is removed.
+    #[gpui::test]
+    async fn escape_while_waiting_removes_what_it_registered(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, command);
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| d.add.step == Step::Connect).await;
+        assert_eq!(flow(&a.dialog, cx, |d, cx| d.outcome(cx)), Outcome::Waiting);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!has_dialog(cx));
+        assert!(a.daemon.wait_for("bridges.remove", 1));
+        assert_eq!(sent(&a.daemon, "bridges.remove")[0]["id"], "confluence-2");
+    }
+
+    /// Escape once connected is Close, as Done: the bridge stays, and Settings shows its page.
+    #[gpui::test]
+    async fn escape_once_connected_keeps_the_bridge(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, command);
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| d.add.registered().is_some()).await;
+        let ok = json!({"state": "ok", "since": "2026-12-15T11:24:01Z"});
+        push(&a.daemon, 413, confluence_2(command_mode(), ok, true));
+        until(&a.store, cx, |s| {
+            s.bridges()
+                .iter()
+                .any(|b| b.hello.is_some() && b.id == id("confluence-2"))
+        })
+        .await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("add-done").is_some());
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(!has_dialog(cx));
+        assert_eq!(sent(&a.daemon, "bridges.remove").len(), 0);
+        let page = cx.update(|_, cx| a.view.read(cx).page.clone());
+        assert_eq!(page, Page::Bridge(id("confluence-2")));
+    }
+
+    /// Escape on a connected bridge that needs its settings is Close, never Open settings: the
+    /// bridge stays, and Settings stays on the Bridges list.
+    #[gpui::test]
+    async fn escape_needing_settings_keeps_the_bridge_on_the_list(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        a.daemon
+            .answer_with("bridges.settings_get", confluence_settings());
+        fill(&a.dialog, cx, command);
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| d.add.registered().is_some()).await;
+        let needs = json!({"state": "needs_settings", "since": "2026-12-15T11:24:01Z",
+            "message": "Needs a base URL and a token"});
+        let mut bridge = confluence_2(command_mode(), needs, true);
+        bridge["hello"]["has_settings"] = json!(true);
+        push(&a.daemon, 413, bridge);
+        until(&a.store, cx, |s| {
+            s.bridges()
+                .iter()
+                .any(|b| b.hello.is_some() && b.id == id("confluence-2"))
+        })
+        .await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("add-open-settings").is_some());
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        assert!(!has_dialog(cx));
+        assert_eq!(sent(&a.daemon, "bridges.remove").len(), 0);
+        let page = cx.update(|_, cx| a.view.read(cx).page.clone());
+        assert_eq!(page, Page::Bridges);
     }
 
     /// The last step holds a failure, with the end of the log; Try again restarts a command

@@ -766,6 +766,21 @@ impl Add {
         effects
     }
 
+    /// Escape: Close, never the main action. Once the bridge has connected (Done or Open
+    /// settings shows), it is kept: Done's own close, or with settings to fill in, Settings stays
+    /// on the Bridges list. Before that, Cancel's: what the flow registered is removed.
+    pub fn escape(&mut self, known: &[Bridge], needs_settings: bool, live: bool) -> Vec<Effect> {
+        if self.step == Step::Connect && self.outcome(known) == Outcome::Connected {
+            let page = if needs_settings {
+                None
+            } else {
+                self.registered().cloned()
+            };
+            return vec![Effect::Close(page)];
+        }
+        self.cancel(live)
+    }
+
     /// A call's answer.
     pub fn answered(
         &mut self,
@@ -1331,6 +1346,64 @@ mod tests {
         assert!(c.env[1].secret);
         add.answered(Called::Update, Answer::Done, &known, now());
         assert_eq!(add.step, Step::Connect);
+    }
+
+    /// The command flow's bridge, connected, as the daemon shows it.
+    fn connected() -> Bridge {
+        let mut ok =
+            confluence(serde_json::json!({"state": "ok", "since": "2026-12-16T09:00:01Z"}));
+        ok.hello = Some(
+            serde_json::from_value(serde_json::json!({"at": "2026-12-16T09:00:01Z",
+                "protocol": "1.0", "name": "confluence-bridge", "version": "0.3.1",
+                "system": "confluence", "scopes": [], "event_kinds": [], "action_kinds": [],
+                "request_kinds": [], "has_settings": false}))
+            .unwrap(),
+        );
+        ok
+    }
+
+    /// Escape is Close: once connected it keeps the bridge (Done's close, or Settings left on
+    /// the Bridges list when settings are wanted); before, it is Cancel, removing it.
+    #[test]
+    fn escape_keeps_a_connected_bridge_and_cancels_before() {
+        let remove_then_close = [
+            Effect::Remove(RemoveBridge {
+                id: id("confluence"),
+            }),
+            Effect::Close(None),
+        ];
+        // The form: nothing registered, nothing to remove.
+        let mut add = command();
+        assert_eq!(add.escape(&[], false, true), [Effect::Close(None)]);
+        // Waiting.
+        let mut add = command();
+        registered(add.next(&[]));
+        add.answered(Called::Register, Answer::Done, &[], now());
+        assert_eq!(add.step, Step::Connect);
+        let waiting = [confluence(starting())];
+        assert_eq!(add.outcome(&waiting), Outcome::Waiting);
+        assert_eq!(add.escape(&waiting, false, true), remove_then_close);
+        // Failed.
+        add.held = true;
+        assert_eq!(add.outcome(&waiting), Outcome::Failed);
+        assert_eq!(add.escape(&waiting, false, true), remove_then_close);
+        // Connected: Done's close, or with settings wanted, the Bridges list. No Remove.
+        let known = [connected()];
+        assert_eq!(add.outcome(&known), Outcome::Connected);
+        assert_eq!(
+            add.escape(&known, false, true),
+            [Effect::Close(Some(id("confluence")))]
+        );
+        assert_eq!(add.escape(&known, true, true), [Effect::Close(None)]);
+        // The token step: what the URL flow registered is removed.
+        let mut add = url();
+        registered(add.next(&[]));
+        add.answered(Called::Register, Answer::Done, &[], now());
+        assert_eq!(add.step, Step::Token);
+        let mut url_bridge = connected();
+        url_bridge.id = id("confluence");
+        let escaped = add.escape(&[url_bridge], false, true);
+        assert!(matches!(escaped[0], Effect::Remove(_)), "{escaped:?}");
     }
 
     #[test]

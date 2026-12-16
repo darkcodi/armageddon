@@ -244,6 +244,13 @@ pub fn avatar(handle: &str, full_name: &str, side: f32, cx: &App) -> gpui::Div {
     badge(identity::initials(full_name), colour, side, side / 2., font)
 }
 
+/// A person's initials on their identity colour as a message shows them (the mock's
+/// `.msg .av`): 32 px, 8 round, 11 px letters.
+pub fn message_avatar(handle: &str, full_name: &str, cx: &App) -> gpui::Div {
+    let colour = States::current(cx).identity[identity::person_colour(handle)].0;
+    badge(identity::initials(full_name), colour, 32., 8., 11.)
+}
+
 fn badge(letters: String, colour: Hsla, side: f32, radius: f32, font: f32) -> gpui::Div {
     div()
         .size(px(side))
@@ -499,6 +506,8 @@ pub fn icon_button(
 /// An icon button's size: the mock's `.btn.icon` and `.btn.icon.sm`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IconSize {
+    /// 32 square, rounded 8, a 16 px icon: a card's ⋯ (`.btn.icon.lg`).
+    Large,
     /// 28 square, rounded 8, a 16 px icon.
     Regular,
     /// 24 square, rounded 6, a 14 px icon.
@@ -511,6 +520,7 @@ impl IconSize {
     /// Its side, its corners' radius and its icon's size.
     fn metrics(self) -> (f32, f32, u32) {
         match self {
+            IconSize::Large => (32., 8., 16),
             IconSize::Regular => (28., 8., 16),
             IconSize::Small => (24., 6., 14),
             IconSize::InField => (20., 6., 14),
@@ -1191,10 +1201,28 @@ pub fn disclosure(
     window: &gpui::Window,
     cx: &App,
 ) -> gpui::AnyElement {
+    use gpui::StatefulInteractiveElement as _;
+    disclosure_hinted(id, label, None, open, focus, window, cx)
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .into_any_element()
+}
+
+/// [`disclosure`] with a quieter hint after its label (`.disc .hint`: "· 1 claim not checked"),
+/// for its caller to give a click.
+pub fn disclosure_hinted(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    hint: Option<String>,
+    open: bool,
+    focus: &gpui::FocusHandle,
+    window: &gpui::Window,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
     use gpui::prelude::FluentBuilder as _;
     use gpui::{InteractiveElement as _, StatefulInteractiveElement as _};
     let theme = cx.theme();
     let (muted, hover) = (theme.muted_foreground, theme.accent);
+    let subtle = States::current(cx).foreground_subtle.0;
     let ring = ring_shown(focus, window);
     h_flex()
         .id(id)
@@ -1218,11 +1246,14 @@ pub fn disclosure(
             muted,
         ))
         .child(text(13., 500, muted, label))
-        .on_click(move |_, window, cx| on_click(window, cx))
+        .when_some(hint, |s, hint| {
+            s.child(text(13., 400, subtle, "·"))
+                .child(text(13., 400, subtle, hint))
+        })
         .when(ring, |s| {
             s.child(focus_ring_over(6., States::current(cx).surface.0, cx))
         })
-        .into_any_element()
+        .on_click(|_, _, _| {})
 }
 
 #[cfg(test)]

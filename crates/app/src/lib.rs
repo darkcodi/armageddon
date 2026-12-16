@@ -10,6 +10,7 @@ pub mod dialogs;
 pub mod emoji;
 pub mod fixture;
 pub mod identity;
+pub mod inbox;
 pub mod keys;
 pub mod menus;
 pub mod model;

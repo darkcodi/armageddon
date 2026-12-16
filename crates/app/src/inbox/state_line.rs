@@ -1,0 +1,477 @@
+//! Where a card is, in place of its buttons (frame `sheet-card-states`): one line says what
+//! happened, one button does the next thing. Amber only where you are needed (I6).
+
+use armageddon_proto::local_api::proposals::{Defer, ProposalState, What};
+use gpui::{
+    AnyElement, App, FontWeight, Hsla, IntoElement, ParentElement as _, PathBuilder, Pixels, Point,
+    SharedString, Styled as _, StyledText, TextRun, Window, canvas, div, point, px,
+};
+use gpui_component::{ActiveTheme as _, h_flex};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+
+use crate::assets::SANS;
+use crate::identity;
+use crate::inbox::preview::Facts;
+use crate::inbox::title::first_name;
+use crate::theme::States;
+use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, glyph_box, icon};
+
+/// A state's colour, by what it means.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tone {
+    Good,
+    Failed,
+    Degraded,
+    Subtle,
+    Working,
+    /// Amber: you are needed.
+    NeedsYou,
+}
+
+/// What stands before the words.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Mark {
+    /// The countdown's ring: how much of its window has gone.
+    Ring {
+        gone: f32,
+    },
+    Spinner,
+    Icon(&'static str, Tone),
+    Dot(Tone),
+}
+
+/// One state's line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Line {
+    pub mark: Mark,
+    /// At full contrast: "Sends in 0:24".
+    pub bold: String,
+    /// Quieter: " unless you cancel".
+    pub rest: String,
+    /// A link at its end: "Check in Slack".
+    pub link: Option<String>,
+    /// Its buttons, left to right.
+    pub buttons: Vec<(String, ButtonKind)>,
+    /// "View in Slack": a button that opens the sent message.
+    pub opens: bool,
+}
+
+impl Line {
+    fn new(mark: Mark, bold: impl Into<String>, rest: impl Into<String>) -> Self {
+        Self {
+            mark,
+            bold: bold.into(),
+            rest: rest.into(),
+            link: None,
+            buttons: Vec::new(),
+            opens: false,
+        }
+    }
+
+    fn button(mut self, label: impl Into<String>) -> Self {
+        self.buttons.push((label.into(), ButtonKind::Secondary));
+        self
+    }
+}
+
+/// The line for the proposal's state; `None` while it waits for you, when the buttons show.
+pub fn line(f: &Facts) -> Option<Line> {
+    let brief = &f.proposal.brief;
+    let source = identity::source_display_name(match &brief.what {
+        What::Action(a) => a.bridge.as_str(),
+        What::Suggestion(_) => "",
+    });
+    let at = |t: &armageddon_proto::Timestamp| hm(t.as_jiff(), f.tz);
+    let message = matches!(&brief.what, What::Action(a) if a.kind.as_str().starts_with("message."));
+    Some(match &brief.state {
+        ProposalState::Pending => return None,
+        ProposalState::CountingDown { approval, sends_at } => {
+            let (start, end) = (
+                approval.at.as_jiff().as_second(),
+                sends_at.as_jiff().as_second(),
+            );
+            let left = (end - f.now.as_second()).max(0);
+            let gone = if end > start {
+                ((f.now.as_second() - start) as f32 / (end - start) as f32).clamp(0., 1.)
+            } else {
+                1.
+            };
+            Line::new(
+                Mark::Ring { gone },
+                format!("Sends in {}:{:02}", left / 60, left % 60),
+                " unless you cancel",
+            )
+            .button("Cancel")
+        }
+        ProposalState::Sending { .. } => {
+            Line::new(Mark::Spinner, "", format!("Sending to {source}…"))
+        }
+        ProposalState::Sent {
+            at: when, receipt, ..
+        } => {
+            let mut line = Line::new(
+                Mark::Icon("circle-check", Tone::Good),
+                "Sent",
+                format!(" at {}", at(when)),
+            );
+            if receipt.as_ref().is_some_and(|r| r.url.is_some()) {
+                line.buttons
+                    .push((format!("View in {source}"), ButtonKind::PlainForeground));
+                line.opens = true;
+            }
+            line
+        }
+        ProposalState::Failed { error, .. } => {
+            let bold = if message { "Not posted:" } else { "Not done:" };
+            let why = match error {
+                Some(e) => format!(" {}", e.message),
+                None => " you said it didn't go through".to_owned(),
+            };
+            Line::new(Mark::Icon("circle-x", Tone::Failed), bold, why).button("Try again")
+        }
+        ProposalState::NotSent {
+            precondition,
+            found,
+            changed_at,
+            ..
+        } => {
+            let reason = match precondition.as_str() {
+                "not_replied_since" => match changed_at {
+                    Some(t) => format!(" you replied in this thread at {}", at(t)),
+                    None => " you replied in this thread".to_owned(),
+                },
+                "ticket_status" => match found {
+                    Some(status) => format!(" the ticket is {status} now"),
+                    None => " the ticket's status changed".to_owned(),
+                },
+                "change_head_sha" => " the MR has new commits".to_owned(),
+                "exists" => " it isn't there any more".to_owned(),
+                other => format!(" {other} changed"),
+            };
+            Line::new(
+                Mark::Icon("circle-slash", Tone::Subtle),
+                "Not sent:",
+                reason,
+            )
+            .button("Dismiss")
+        }
+        ProposalState::Unknown { .. } => {
+            let mut line = Line::new(
+                Mark::Dot(Tone::NeedsYou),
+                "Did it post?",
+                format!(" {source} didn't confirm · "),
+            );
+            line.link = Some(format!("Check in {source}"));
+            line.button("No").button("Yes")
+        }
+        ProposalState::Stale { changed, .. } => {
+            let what = match changed.ref_type() {
+                "mr" | "pr" | "change" => "The MR",
+                "issue" | "ticket" => "The ticket",
+                "msg" | "thread" => "The thread",
+                _ => "What it rests on",
+            };
+            Line::new(
+                Mark::Icon("circle-dashed", Tone::Degraded),
+                format!("{what} changed"),
+                " since this was prepared",
+            )
+            .button("Re-check")
+        }
+        ProposalState::Expired { .. } => Line::new(
+            Mark::Icon("timer-off", Tone::Subtle),
+            "Expired",
+            " before it could be sent",
+        )
+        .button("Prepare again"),
+        ProposalState::Deferred { until } => {
+            let rest = match until {
+                Defer::Time { at: t } => {
+                    format!(" until {}", day_and_time(t.as_jiff(), f.now, f.tz))
+                }
+                Defer::Event(watch) => match &watch.by {
+                    Some(by) => format!(" until {} answers", first_name(by)),
+                    None => format!(" until {} changes", watch.subject.key()),
+                },
+            };
+            Line::new(Mark::Icon("clock", Tone::Subtle), "Deferred", rest).button("Restore")
+        }
+        ProposalState::Hidden { rule } => {
+            let mut line = Line::new(
+                Mark::Icon("eye-off", Tone::Subtle),
+                "Hidden",
+                format!(" by your rule “{}” · ", rule.name),
+            );
+            line.link = Some("Edit rule".to_owned());
+            line.button("Show anyway")
+        }
+        ProposalState::Rejected { at: when, reason } => {
+            let why = reason
+                .as_ref()
+                .map(|r| format!(" · {r}"))
+                .unwrap_or_default();
+            Line::new(
+                Mark::Icon("circle-slash", Tone::Subtle),
+                "Rejected",
+                format!(" at {}{why}", at(when)),
+            )
+            .button("Restore")
+        }
+        ProposalState::Dismissed { at: when } => Line::new(
+            Mark::Icon("circle-slash", Tone::Subtle),
+            "Dismissed",
+            format!(" at {}", at(when)),
+        )
+        .button("Restore"),
+        ProposalState::Accepted { at: when, .. } => Line::new(
+            Mark::Icon("circle-check", Tone::Good),
+            "Accepted",
+            format!(" at {}", at(when)),
+        ),
+    })
+}
+
+fn hm(t: Timestamp, tz: &TimeZone) -> String {
+    t.to_zoned_datetime(tz.clone())
+        .strftime("%H:%M")
+        .to_string()
+}
+
+/// "15:00" today, "tomorrow 9:00", else "17 Dec, 9:00".
+fn day_and_time(t: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
+    let at = t.to_zoned_datetime(tz.clone());
+    let today = now.to_zoned_datetime(tz.clone()).date();
+    let time = at.strftime("%-H:%M").to_string();
+    if at.date() == today {
+        time
+    } else if today.tomorrow().ok() == Some(at.date()) {
+        format!("tomorrow {time}")
+    } else {
+        format!("{}, {time}", at.strftime("%-d %b"))
+    }
+}
+
+pub fn tone(tone: Tone, cx: &App) -> Hsla {
+    let states = States::current(cx);
+    match tone {
+        Tone::Good => states.good.foreground.0,
+        Tone::Failed => states.failed.foreground.0,
+        Tone::Degraded => states.degraded.foreground.0,
+        Tone::Subtle => states.foreground_subtle.0,
+        Tone::Working => states.working.solid.0,
+        Tone::NeedsYou => states.needs_you.solid.0,
+    }
+}
+
+/// The line, drawn: its mark, its words, its buttons. `id` keys its buttons.
+pub fn draw(line: &Line, id: &str, compact: bool, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let states = States::current(cx);
+    let mark: AnyElement = match line.mark {
+        Mark::Ring { gone } => ring(gone, states.working.solid.0, states.border_strong.0),
+        Mark::Spinner => glyph_box()
+            .child(ui::spinner(
+                SharedString::from(format!("{id}-spin")),
+                states.working.solid.0,
+            ))
+            .into_any_element(),
+        Mark::Icon(name, t) => icon(name, 16, tone(t, cx)).into_any_element(),
+        Mark::Dot(t) => glyph_box().child(ui::dot(tone(t, cx))).into_any_element(),
+    };
+    let mut words = String::new();
+    let mut runs = Vec::new();
+    let mut add = |s: &str, weight: FontWeight, color: Hsla| {
+        if s.is_empty() {
+            return;
+        }
+        words.push_str(s);
+        let mut font = gpui::font(SANS);
+        font.weight = weight;
+        font.fallbacks = Some(crate::assets::fallbacks());
+        runs.push(TextRun {
+            len: s.len(),
+            font,
+            color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+    };
+    add(&line.bold, FontWeight::MEDIUM, theme.foreground);
+    add(&line.rest, FontWeight::NORMAL, theme.muted_foreground);
+    if let Some(link) = &line.link {
+        add(link, FontWeight::NORMAL, theme.link);
+    }
+    let buttons = line.buttons.iter().enumerate().map(|(i, (label, kind))| {
+        let b = ui::button(
+            SharedString::from(format!("{id}-act-{i}")),
+            label.clone(),
+            *kind,
+            ButtonHeight::Main,
+            ButtonState::Ready,
+            cx,
+        );
+        if line.opens && *kind == ButtonKind::PlainForeground {
+            b.child(icon("arrow-up-right", 14, theme.foreground))
+                .into_any_element()
+        } else {
+            b.into_any_element()
+        }
+    });
+    h_flex()
+        .w_full()
+        .mt(px(if compact { 12. } else { 16. }))
+        .min_h(px(32.))
+        .gap(px(10.))
+        .child(mark)
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(13.))
+                .line_height(px(20.))
+                .child(StyledText::new(SharedString::from(words)).with_runs(runs)),
+        )
+        .children(buttons)
+        .into_any_element()
+}
+
+/// The countdown's ring, 16 across: what has gone in the working colour from the top, clockwise,
+/// the rest in the strong border's.
+fn ring(gone: f32, done: Hsla, rest: Hsla) -> AnyElement {
+    div()
+        .size(px(16.))
+        .flex_none()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, _| {
+                    let c = bounds.center();
+                    arc(window, c, 7., 0., 1., rest);
+                    if gone > 0. {
+                        arc(window, c, 7., 0., gone, done);
+                    }
+                },
+            )
+            .size_full(),
+        )
+        .into_any_element()
+}
+
+/// A 2 px arc of radius `r` from `from` to `to`, as fractions of a turn from the top.
+fn arc(window: &mut Window, c: Point<Pixels>, r: f32, from: f32, to: f32, color: Hsla) {
+    let at = |turn: f32| {
+        let a = (turn * 360. - 90.).to_radians();
+        point(c.x + px(r * a.cos()), c.y + px(r * a.sin()))
+    };
+    let mut path = PathBuilder::stroke(px(2.));
+    path.move_to(at(from));
+    // Two halves at most, so no arc is ambiguous.
+    let mid = (from + to) / 2.;
+    for (a, b) in [(from, mid), (mid, to)] {
+        path.arc_to(point(px(r), px(r)), px(0.), (b - a) > 0.5, true, at(b));
+    }
+    if let Ok(path) = path.build() {
+        window.paint_path(path, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use armageddon_proto::local_api::proposals::Proposal;
+
+    use super::*;
+
+    fn states() -> Vec<Proposal> {
+        let text = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/app/card-states.json"
+        ))
+        .unwrap();
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        serde_json::from_value(file["proposals"].clone()).unwrap()
+    }
+
+    fn lines() -> Vec<(String, Option<Line>, bool)> {
+        let now: Timestamp = "2026-12-15T11:24:00Z".parse().unwrap();
+        states()
+            .iter()
+            .map(|p| {
+                let f = Facts {
+                    proposal: p,
+                    hello: None,
+                    now,
+                    tz: &TimeZone::UTC,
+                };
+                let name = serde_json::to_value(&p.brief.state).unwrap()["state"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                (name, line(&f), p.brief.needs_you)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn amber_is_only_where_you_are_needed() {
+        let lines = lines();
+        assert!(lines.len() >= 13, "every state: {}", lines.len());
+        for (state, line, needs_you) in &lines {
+            let amber = matches!(
+                line.as_ref().map(|l| l.mark),
+                Some(Mark::Dot(Tone::NeedsYou) | Mark::Icon(_, Tone::NeedsYou))
+            );
+            assert!(
+                !amber || *needs_you,
+                "{state} draws amber but doesn't need you"
+            );
+            assert_eq!(
+                amber,
+                state == "unknown",
+                "amber exactly on the Unknown dot: {state}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_state_says_what_happened() {
+        let words: Vec<(String, String)> = lines()
+            .into_iter()
+            .filter_map(|(state, line, _)| {
+                line.map(|l| {
+                    (
+                        state,
+                        format!("{}{}{}", l.bold, l.rest, l.link.unwrap_or_default()),
+                    )
+                })
+            })
+            .collect();
+        let want = [
+            ("counting_down", "Sends in 0:24 unless you cancel"),
+            ("sending", "Sending to Slack…"),
+            ("sent", "Sent at 11:24"),
+            ("failed", "Not posted: the thread was archived"),
+            ("not_sent", "Not sent: you replied in this thread at 10:04"),
+            (
+                "unknown",
+                "Did it post? Slack didn't confirm · Check in Slack",
+            ),
+            ("expired", "Expired before it could be sent"),
+            ("deferred", "Deferred until tomorrow 9:00"),
+            ("rejected", "Rejected at 11:24"),
+            ("dismissed", "Dismissed at 11:24"),
+            ("stale", "The MR changed since this was prepared"),
+            (
+                "hidden",
+                "Hidden by your rule “Naming-only review findings” · Edit rule",
+            ),
+        ];
+        for (state, text) in want {
+            assert!(
+                words.iter().any(|(s, w)| s == state && w == text),
+                "{state}: {words:?}"
+            );
+        }
+    }
+}

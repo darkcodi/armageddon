@@ -73,10 +73,14 @@ fn span_words(from: Timestamp, to: Timestamp) -> String {
     }
 }
 
-/// Ticks for `lo..=hi`: a round step of 1, 2.5 or 5 a power of ten, three or four of them.
+/// Ticks for `lo..=hi`: a round step of 1, 2.5 or 5 a power of ten, three or four of them,
+/// and never under a thousandth of the axis's largest value (a hundredth from 1e15), so each
+/// label is short and distinct ([`labels`]).
 pub fn ticks(lo: f64, hi: f64) -> (f64, f64, f64) {
     let span = (hi - lo).max(1.);
-    let raw = span / 3.;
+    let m = lo.abs().max(hi.abs());
+    let floor = if m >= EXPONENT { m / 100. } else { m / 1000. };
+    let raw = (span / 3.).max(floor);
     let power = 10f64.powf(raw.log10().floor());
     let step = [1., 2.5, 5., 10.]
         .iter()
@@ -93,9 +97,13 @@ const GRID_MAX: usize = 8;
 /// could overflow (QA e32006a/01). A value beyond it sits at the axis's edge.
 const REACH: f64 = f64::MAX / 4.;
 
+/// The most characters a y label has: what its column holds.
+const WIDEST: usize = 8;
+
 /// The value axis for `values` (the points and the threshold): its round ends and step, or
-/// 0 to 1 when there is nothing finite to scale.
-pub fn axis(values: impl Iterator<Item = f64>) -> (f64, f64, f64) {
+/// 0 to 1 when there is nothing finite to scale. The step is the finest round one whose
+/// labels ([`labels`], in `unit`) fit their column.
+pub fn axis(values: impl Iterator<Item = f64>, unit: Option<&str>) -> (f64, f64, f64) {
     let (lo, hi) = values
         .filter(|v| v.is_finite())
         .map(|v| v.clamp(-REACH, REACH))
@@ -105,11 +113,36 @@ pub fn axis(values: impl Iterator<Item = f64>) -> (f64, f64, f64) {
     if !lo.is_finite() {
         return (0., 1., 1.);
     }
-    let (lo, hi, step) = ticks(lo, hi);
-    if lo.is_finite() && hi.is_finite() && step.is_finite() && step > 0. {
-        (lo, hi, step)
+    let (mut a, mut b, mut step) = ticks(lo, hi);
+    // Each coarser step shortens the labels; a dozen reach one line.
+    for _ in 0..12 {
+        let fit = labels(&grid(a, b, step), a, b, step, unit)
+            .iter()
+            .all(|w| w.chars().count() <= WIDEST);
+        let next = coarser(step);
+        if fit || !next.is_finite() {
+            break;
+        }
+        step = next;
+        (a, b) = ((lo / step).floor() * step, (hi / step).ceil() * step);
+    }
+    if a.is_finite() && b.is_finite() && step.is_finite() && step > 0. {
+        (a, b, step)
     } else {
         (0., 1., 1.)
+    }
+}
+
+/// The next round step up: 1 → 2.5 → 5 → 10, a power of ten.
+fn coarser(step: f64) -> f64 {
+    let power = 10f64.powf(step.log10().floor());
+    let m = step / power;
+    if m < 2. {
+        2.5 * power
+    } else if m < 4. {
+        5. * power
+    } else {
+        10. * power
     }
 }
 
@@ -129,11 +162,136 @@ pub fn grid(lo: f64, hi: f64, step: f64) -> Vec<f64> {
     (0..=n).map(|i| lo + i as f64 * step).collect()
 }
 
-/// A tick's words: ms past a second as seconds ("1 s"), else the number.
-fn tick_words(value: f64, unit: Option<&str>) -> String {
-    match unit {
-        Some("ms") if value.abs() >= 1000. => format!("{} s", compact(value / 1000.)),
-        _ => compact(value),
+/// From here up, numbers are written with their exponent ("2.5e306").
+const EXPONENT: f64 = 1e15;
+/// The letters a label can take, largest first.
+const LETTERS: [(f64, &str); 4] = [(1e12, "T"), (1e9, "B"), (1e6, "M"), (1e3, "k")];
+
+/// The grid's words, one for each of `values` (the lines of an axis from `lo` to `hi`, `step`
+/// apart): each as precise as the step needs and no more, so no two read the same and each
+/// states its own line. One way of writing for the whole axis; ms past a second as seconds
+/// ("1 s"), as the frame has them.
+pub fn labels(values: &[f64], lo: f64, hi: f64, step: f64, unit: Option<&str>) -> Vec<String> {
+    let m = lo.abs().max(hi.abs());
+    let ms = unit == Some("ms");
+    let numbers = Way::of(m, step);
+    let seconds = Way::of(m / 1000., step / 1000.);
+    values
+        .iter()
+        .map(|&v| {
+            // A line at 0, or within its rounding, is "0" however the axis is written:
+            // never "0k", "-0" or "0.00M".
+            if v.abs() <= step * 1e-6 {
+                "0".to_owned()
+            } else if ms && v.abs() >= 1000. {
+                format!("{} s", seconds.write(v / 1000.))
+            } else if ms {
+                Way::Plain(decimals(step)).write(v)
+            } else {
+                numbers.write(v)
+            }
+        })
+        .collect()
+}
+
+/// How an axis's numbers are written.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Way {
+    /// As they are, to so many decimals: "417.5".
+    Plain(usize),
+    /// In a letter's size, to so many decimals: "1.25M".
+    Letter(f64, &'static str, usize),
+    /// Whole, their thousands set apart: "10,025".
+    Grouped,
+    /// With an exponent, the figures the step needs: "2.5e306".
+    Exponent(f64),
+}
+
+impl Way {
+    /// For an axis reaching `m` either side of zero, its lines `step` apart: plain below
+    /// 10 000; then the largest letter `m` reaches, or a smaller one when the step needs more
+    /// than two decimals of it, or else grouped; past 1e15, the exponent.
+    fn of(m: f64, step: f64) -> Way {
+        if m < 10_000. {
+            return Way::Plain(decimals(step));
+        }
+        if m >= EXPONENT {
+            return Way::Exponent(step);
+        }
+        LETTERS
+            .iter()
+            .filter(|(size, _)| *size <= m)
+            .map(|&(size, letter)| (size, letter, decimals(step / size)))
+            .find(|(_, _, d)| *d <= 2)
+            .map_or(Way::Grouped, |(size, letter, d)| {
+                Way::Letter(size, letter, d)
+            })
+    }
+
+    fn write(self, v: f64) -> String {
+        let words = match self {
+            Way::Plain(d) => fixed(v, d),
+            Way::Letter(size, letter, d) => format!("{}{letter}", fixed(v / size, d)),
+            Way::Grouped => {
+                let whole = crate::bridges::words::count(v.abs().round() as u64);
+                if v.round() < 0. {
+                    format!("-{whole}")
+                } else {
+                    whole
+                }
+            }
+            Way::Exponent(step) => {
+                if v == 0. {
+                    return "0".to_owned();
+                }
+                // The exponent the number is written with, then the step's decimals at it.
+                let e: i32 = format!("{v:e}")
+                    .rsplit('e')
+                    .next()
+                    .and_then(|e| e.parse().ok())
+                    .unwrap_or(0);
+                let d = decimals(step / 10f64.powi(e));
+                let s = format!("{v:.d$e}");
+                match s.split_once('e') {
+                    Some((mantissa, e)) => format!("{}e{e}", trim_zeros(mantissa)),
+                    None => s,
+                }
+            }
+        };
+        // Never "-0".
+        if words
+            .trim_start_matches('-')
+            .chars()
+            .all(|c| c == '0' || c == '.')
+        {
+            "0".to_owned()
+        } else {
+            words
+        }
+    }
+}
+
+/// The fewest decimals that write `x` whole (to a billionth), at most 16.
+fn decimals(x: f64) -> usize {
+    let x = x.abs();
+    (0..16)
+        .find(|&d| {
+            let scaled = x * 10f64.powi(d as i32);
+            (scaled - scaled.round()).abs() <= 1e-9 * scaled.max(1.)
+        })
+        .unwrap_or(16)
+}
+
+/// `v` to `d` decimals, its trailing zeros trimmed.
+fn fixed(v: f64, d: usize) -> String {
+    trim_zeros(&format!("{v:.d$}")).to_owned()
+}
+
+fn trim_zeros(s: &str) -> &str {
+    if s.contains('.') {
+        s.trim_end_matches('0').trim_end_matches('.')
+    } else {
+        s
     }
 }
 
@@ -196,20 +354,22 @@ struct Colors {
 impl Plot {
     fn new(chart: &Chart, _now: Timestamp, tz: &TimeZone, cx: &App) -> Self {
         let secs = |t: Timestamp| t.as_second() as f64;
+        let (from, to) = (secs(chart.from.as_jiff()), secs(chart.to.as_jiff()));
+        // A point outside the span is left out, as a mark is: it would name a time the chart
+        // doesn't show, and its value would set the axis.
         let points: Vec<(f64, f64)> = chart
             .points
             .iter()
             .filter_map(|p| Some((secs(p.at.as_jiff()), p.value.as_f64()?)))
-            .filter(|p| p.1.is_finite())
+            .filter(|p| p.1.is_finite() && (from..=to).contains(&p.0))
             .collect();
         let threshold = chart
             .threshold
             .as_ref()
             .and_then(|t| t.as_f64())
             .filter(|v| v.is_finite());
-        let (lo, hi, step) = axis(points.iter().map(|p| p.1).chain(threshold));
         let unit = chart.unit.clone();
-        let (from, to) = (secs(chart.from.as_jiff()), secs(chart.to.as_jiff()));
+        let (lo, hi, step) = axis(points.iter().map(|p| p.1).chain(threshold), unit.as_deref());
         // Times at round quarter hours, three or so across.
         let quarter = 900.;
         let every = (((to - from) / 3.) / quarter).ceil().max(1.) * quarter;
@@ -236,13 +396,18 @@ impl Plot {
                 };
                 (v, words)
             }),
-            marks: chart
-                .marks
-                .iter()
-                .map(|m| (secs(m.at.as_jiff()), m.label.clone()))
-                // A mark at its edge would name a time the chart doesn't show.
-                .filter(|m| (from..=to).contains(&m.0))
-                .collect(),
+            marks: {
+                let mut marks: Vec<(f64, String)> = chart
+                    .marks
+                    .iter()
+                    .map(|m| (secs(m.at.as_jiff()), m.label.clone()))
+                    // A mark at its edge would name a time the chart doesn't show.
+                    .filter(|m| (from..=to).contains(&m.0))
+                    .collect();
+                // In time order: of two whose words would touch, the earlier keeps them.
+                marks.sort_by(|a, b| a.0.total_cmp(&b.0));
+                marks
+            },
             points,
             from,
             to,
@@ -264,8 +429,9 @@ impl Plot {
     }
 
     /// Every coordinate it hands GPUI is a number inside the figure, whatever the bridge sent
-    /// (QA e32006a/01): a value past the axis or a time past the span sits at its edge, and
-    /// every label is clipped to the figure, the y labels to their column.
+    /// (QA e32006a/01): a value past the axis sits at its edge (a point or a mark past the
+    /// span is left out before), and every label is clipped to the figure, the y labels to
+    /// their column. No two labels under the plot touch ([`bottom_row`]).
     fn paint(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
         #[cfg(test)]
         drawn::with(|d| d.canvas = Some(bounds));
@@ -285,10 +451,12 @@ impl Plot {
         let column = Bounds::from_corners(figure.origin, point(left - px(4.), o.y + px(HEIGHT)));
         let c = &self.colors;
         // The grid and the y labels.
-        for v in grid(self.lo, self.hi, self.step) {
+        let lines = grid(self.lo, self.hi, self.step);
+        let words = labels(&lines, self.lo, self.hi, self.step, self.unit.as_deref());
+        for (v, words) in lines.into_iter().zip(words) {
             let Some(at) = y(v) else { continue };
             line(window, point(left, at), point(right, at), 1., c.grid);
-            let words = shape(window, &tick_words(v, self.unit.as_deref()), c.label);
+            let words = shape(window, &words, c.label);
             let start = o.x + px(LEFT - 8.) - words.width;
             put(window, cx, &words, point(start, at + px(4.)), column);
         }
@@ -303,17 +471,38 @@ impl Plot {
                 figure,
             );
         }
-        for (at, words) in &self.marks {
-            let Some(at) = x(*at) else { continue };
-            dashed_v(window, at, o.y + px(TOP), o.y + px(BOTTOM), 2., 3., c.mark);
-            let words = shape(window, words, c.label);
-            // Left of its line when it wouldn't fit right of it.
-            let start = if at + px(5.) + words.width > right {
-                at - px(5.) - words.width
-            } else {
-                at + px(5.)
-            };
-            put(window, cx, &words, point(start, o.y + px(160.)), figure);
+        // Under the plot: the marks' words and the times, laid out so none touch.
+        let marks: Vec<(Pixels, ShapedLine, &str)> = self
+            .marks
+            .iter()
+            .filter_map(|(at, words)| {
+                Some((x(*at)?, shape(window, words, c.label), words.as_str()))
+            })
+            .collect();
+        let times: Vec<(Pixels, ShapedLine, &str)> = self
+            .times
+            .iter()
+            .filter_map(|(at, words)| {
+                Some((x(*at)?, shape(window, words, c.label), words.as_str()))
+            })
+            .collect();
+        let row = bottom_row(
+            &marks
+                .iter()
+                .map(|(at, w, _)| (f32::from(*at), f32::from(w.width)))
+                .collect::<Vec<_>>(),
+            &times
+                .iter()
+                .map(|(at, w, _)| (f32::from(*at), f32::from(w.width)))
+                .collect::<Vec<_>>(),
+            (f32::from(left), f32::from(right)),
+        );
+        for ((at, words, said), start) in marks.iter().zip(&row.marks) {
+            dashed_v(window, *at, o.y + px(TOP), o.y + px(BOTTOM), 2., 3., c.mark);
+            match start {
+                Some(start) => put(window, cx, words, point(px(*start), o.y + px(160.)), figure),
+                None => left_out(said),
+            }
         }
         let line_points: Vec<Point<Pixels>> = self
             .points
@@ -321,6 +510,8 @@ impl Plot {
             .filter_map(|(t, v)| Some(point(x(*t)?, y(*v)?)))
             .collect();
         if let (Some(first), Some(last)) = (line_points.first(), line_points.last()) {
+            #[cfg(test)]
+            drawn::with(|d| d.line = Some((*first, *last)));
             let bottom = o.y + px(BOTTOM);
             let mut area = PathBuilder::fill();
             area.move_to(seen(point(first.x, bottom)));
@@ -343,12 +534,66 @@ impl Plot {
             dot(window, *last, 4.5, c.background);
             dot(window, *last, 2.5, c.line);
         }
-        for (at, words) in &self.times {
-            let Some(at) = x(*at) else { continue };
-            let words = shape(window, words, c.label);
-            put(window, cx, &words, point(at, o.y + px(164.)), figure);
+        for ((at, words, said), kept) in times.iter().zip(&row.times) {
+            if *kept {
+                put(window, cx, words, point(*at, o.y + px(164.)), figure);
+            } else {
+                left_out(said);
+            }
         }
     }
+}
+
+/// Labels under the plot closer than this touch.
+const GAP: f32 = 8.;
+/// A mark's words start this far from its line.
+const BESIDE: f32 = 5.;
+
+/// Where the words under the plot go: each mark's start, or None when they are left out;
+/// whether each time is kept.
+#[derive(Debug, PartialEq)]
+struct Row {
+    marks: Vec<Option<f32>>,
+    times: Vec<bool>,
+}
+
+/// Lays out the row under the plot, whose labels share one height. `marks`: each mark's line
+/// and its words' width, in time order; `times`: each time's start and width; `plot`: its
+/// left and right. A mark's words go right of its line, or left of it when they would pass the
+/// plot's right; if they fit neither side, or would touch an earlier mark's, they are left out
+/// whole (its line stays). A time a mark's words would touch is left out: a mark names an
+/// event, and the time axis can spare a label.
+fn bottom_row(marks: &[(f32, f32)], times: &[(f32, f32)], plot: (f32, f32)) -> Row {
+    let touch = |a: (f32, f32), b: (f32, f32)| a.0 < b.1 + GAP && b.0 < a.1 + GAP;
+    let (left, right) = plot;
+    let mut placed: Vec<(f32, f32)> = Vec::new();
+    let marks = marks
+        .iter()
+        .map(|&(at, width)| {
+            let start = if at + BESIDE + width <= right {
+                at + BESIDE
+            } else {
+                at - BESIDE - width
+            };
+            let words = (start, start + width);
+            let fits = start >= left && words.1 <= right;
+            (fits && !placed.iter().any(|p| touch(*p, words))).then(|| {
+                placed.push(words);
+                start
+            })
+        })
+        .collect();
+    let times = times
+        .iter()
+        .map(|&(at, width)| !placed.iter().any(|p| touch(*p, (at, at + width))))
+        .collect();
+    Row { marks, times }
+}
+
+/// Words under the plot left out, so none touch: what the chart's tests see of them.
+fn left_out(_words: &str) {
+    #[cfg(test)]
+    drawn::with(|d| d.left_out.push(_words.to_owned()));
 }
 
 /// A point on its way into a path: what the chart's tests see of it.
@@ -500,6 +745,10 @@ pub(super) mod drawn {
         pub canvas: Option<Bounds<Pixels>>,
         pub points: Vec<Point<Pixels>>,
         pub labels: Vec<Label>,
+        /// The words under the plot left out, so none touch.
+        pub left_out: Vec<String>,
+        /// The line's first and last point, when there is one.
+        pub line: Option<(Point<Pixels>, Point<Pixels>)>,
     }
 
     thread_local! {
@@ -673,10 +922,6 @@ mod tests {
         for (v, words) in cases {
             assert_eq!(compact(v), words, "{v}");
         }
-        assert_eq!(tick_words(1.5e6, Some("ms")), "1500 s");
-        assert_eq!(tick_words(1.5e7, Some("ms")), "15k s");
-        assert_eq!(tick_words(-1500., Some("ms")), "-1.5 s");
-        assert_eq!(tick_words(5e307, None), "5e307");
     }
 
     /// A position is a fraction of its axis, kept to 0..=1; what isn't a number has none.
@@ -699,7 +944,7 @@ mod tests {
             vec![f64::MAX],
             vec![1.7e308, 0.],
         ] {
-            let (lo, hi, step) = axis(values.iter().copied());
+            let (lo, hi, step) = axis(values.iter().copied(), None);
             assert!(
                 lo.is_finite() && hi.is_finite() && step.is_finite(),
                 "{values:?}"
@@ -737,7 +982,7 @@ mod tests {
             let grids: Vec<Vec<f64>> = cases
                 .into_iter()
                 .map(|values| {
-                    let (lo, hi, step) = axis(values.into_iter());
+                    let (lo, hi, step) = axis(values.into_iter(), None);
                     grid(lo, hi, step)
                 })
                 .collect();
@@ -751,7 +996,7 @@ mod tests {
             assert!(g.iter().all(|v| v.is_finite()), "{g:?}");
         }
         // A usual series keeps its round grid.
-        let (lo, hi, step) = axis([417., 912.].into_iter());
+        let (lo, hi, step) = axis([417., 912.].into_iter(), None);
         assert_eq!(grid(lo, hi, step), vec![250., 500., 750., 1000.]);
     }
 
@@ -759,8 +1004,10 @@ mod tests {
     fn ticks_are_round() {
         assert_eq!(ticks(417., 912.), (250., 1000., 250.));
         assert_eq!(ticks(0., 9.), (0., 10., 5.));
-        assert_eq!(tick_words(1000., Some("ms")), "1 s");
-        assert_eq!(tick_words(750., Some("ms")), "750");
+        assert_eq!(
+            labels(&[750., 1000.], 0., 1000., 250., Some("ms")),
+            ["750", "1 s"]
+        );
         assert_eq!(
             span_words(
                 "2026-12-15T09:24:00Z".parse().unwrap(),
@@ -768,5 +1015,341 @@ mod tests {
             ),
             "last 2 h"
         );
+    }
+
+    // ---- Part 1: the axis's words ------------------------------------------------------------
+
+    /// The words of the axis `values` make, line by line.
+    fn axis_words(values: &[f64], unit: Option<&str>) -> Vec<String> {
+        let (lo, hi, step) = axis(values.iter().copied(), unit);
+        labels(&grid(lo, hi, step), lo, hi, step, unit)
+    }
+
+    /// QA 27455bc/01: each line's words state its own value, however close the lines.
+    #[test]
+    fn each_label_states_its_own_line() {
+        let cases: [(&[f64], Option<&str>, &[&str]); 11] = [
+            (
+                &[10_000., 10_060.],
+                None,
+                &["10,000", "10,025", "10,050", "10,075"],
+            ),
+            (&[1e6, 1.6e6], None, &["1M", "1.25M", "1.5M", "1.75M"]),
+            (
+                &[10_000., 10_600.],
+                None,
+                &["10k", "10.25k", "10.5k", "10.75k"],
+            ),
+            (
+                &[10_000., 10_060.],
+                Some("ms"),
+                &["10 s", "10.025 s", "10.05 s", "10.075 s"],
+            ),
+            (&[0., 7.5e304], None, &["0", "2.5e304", "5e304", "7.5e304"]),
+            (&[0., 4e307], None, &["0", "2.5e307", "5e307"]),
+            (&[417., 912.], Some("ms"), &["250", "500", "750", "1 s"]),
+            (&[-500., 1000.], None, &["-500", "0", "500", "1000"]),
+            // From 0, in letters: 0 is "0".
+            (&[0., 15_000.], None, &["0", "5k", "10k", "15k"]),
+            (&[0., 1.6e6], None, &["0", "1M", "2M"]),
+            // Under a thousandth of its level, the step is the next round one past it.
+            (
+                &[999_999.5, 1_000_000.5],
+                None,
+                &["997.5k", "1000k", "1002.5k"],
+            ),
+        ];
+        for (values, unit, want) in cases {
+            assert_eq!(axis_words(values, unit), want, "{values:?} {unit:?}");
+        }
+    }
+
+    /// A label read back: its letter, exponent, thousands and seconds undone.
+    fn read_back(words: &str) -> f64 {
+        let (words, scale) = match words.strip_suffix(" s") {
+            Some(w) => (w, 1000.),
+            None => (words, 1.),
+        };
+        let (words, size) = LETTERS
+            .iter()
+            .find_map(|(size, letter)| words.strip_suffix(letter).map(|w| (w, *size)))
+            .unwrap_or((words, 1.));
+        words.replace(',', "").parse::<f64>().unwrap() * size * scale
+    }
+
+    /// A small generator, the same each run.
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> f64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (self.0 >> 11) as f64 / (1u64 << 53) as f64
+        }
+    }
+
+    /// Over ranges of every size, level and sign: an axis's labels are distinct, short, and
+    /// each read back is its line's value.
+    #[test]
+    fn every_axis_reads_true() {
+        let mut rng = Lcg(27455);
+        for case in 0..20_000 {
+            // A level from 1 to 1e307, a span a fraction of it, either side of zero.
+            let level = 10f64.powf(rng.next() * 307.);
+            let span = level * 10f64.powf(-rng.next() * 5.);
+            let a = match case % 4 {
+                0 => level,
+                1 => -level - span,
+                2 => -span * rng.next(),
+                // From 0: a line at 0 in whatever way the axis is written.
+                _ => 0.,
+            };
+            let values = [a, a + span];
+            for unit in [None, Some("ms")] {
+                let (lo, hi, step) = axis(values.iter().copied(), unit);
+                let lines = grid(lo, hi, step);
+                let words = labels(&lines, lo, hi, step, unit);
+                let mut seen = words.clone();
+                seen.sort();
+                seen.dedup();
+                assert_eq!(seen.len(), words.len(), "{values:?} {unit:?}: {words:?}");
+                for (v, w) in lines.iter().zip(&words) {
+                    if v.abs() <= step * 1e-6 {
+                        assert_eq!(w, "0", "{values:?} {unit:?}: {words:?}");
+                    }
+                    let back = read_back(w);
+                    assert!(
+                        (back - v).abs() <= step / 1000. + v.abs() * 1e-12,
+                        "{values:?} {unit:?}: {w} for {v} (step {step})"
+                    );
+                    assert!(w.chars().count() <= WIDEST, "{values:?}: {w}");
+                }
+            }
+        }
+    }
+
+    // ---- Part 2: the row under the plot -------------------------------------------------------
+
+    /// The labels under the plot: none closer than GAP to another.
+    fn apart(d: &drawn::Drawn) {
+        let c = the_canvas(d);
+        let row: Vec<&drawn::Label> = d
+            .labels
+            .iter()
+            .filter(|l| l.baseline >= c.origin.y + px(156.))
+            .collect();
+        for (i, a) in row.iter().enumerate() {
+            for b in &row[i + 1..] {
+                // The agreed gap, 8 px, not the constant: a smaller one must fail here.
+                let touch = a.left < b.right + px(8.) && b.left < a.right + px(8.);
+                assert!(!touch, "{a:?} touches {b:?}");
+            }
+        }
+    }
+
+    fn with_marks(cx: &mut TestAppContext, marks: Value) -> drawn::Drawn {
+        drawn_chart(cx, |c| c["marks"] = marks)
+    }
+
+    /// A UTC time as the chart writes it, in the zone the card is drawn in.
+    fn hm(utc: &str) -> String {
+        utc.parse::<Timestamp>()
+            .unwrap()
+            .to_zoned_datetime(TimeZone::system())
+            .strftime("%H:%M")
+            .to_string()
+    }
+
+    /// QA 27455bc/02: a mark's words over a time, or over another mark's. Each case in an app
+    /// of its own: a card left open from another would paint into the recorder.
+    #[test]
+    fn labels_under_the_plot_never_touch() {
+        let cases = [
+            (
+                json!([{"at": "2026-12-15T10:30:00Z", "label": "v2.32.0"}]),
+                vec![hm("2026-12-15T10:30:00Z")],
+            ),
+            // The test's font is 6 px a character: "rollback" doesn't fit right of 11:14, so
+            // it goes left of its line, clear of 11:15. At 11:12 it fits right, over 11:15.
+            (
+                json!([{"at": "2026-12-15T11:14:00Z", "label": "rollback"}]),
+                vec![],
+            ),
+            (
+                json!([{"at": "2026-12-15T11:12:00Z", "label": "rollback"}]),
+                vec![hm("2026-12-15T11:15:00Z")],
+            ),
+            (
+                json!([{"at": "2026-12-15T10:01:00Z", "label": "v2.31.1"},
+                    {"at": "2026-12-15T10:00:00Z", "label": "v2.31.0"}]),
+                vec!["v2.31.1".to_owned()],
+            ),
+            (
+                json!([{"at": "2026-12-15T11:24:00Z", "label": "at to"}]),
+                vec![hm("2026-12-15T11:15:00Z")],
+            ),
+        ];
+        for (marks, out) in cases {
+            let d = with_marks(&mut TestAppContext::single(), marks.clone());
+            apart(&d);
+            inside(&d, true);
+            assert_eq!(d.left_out, out, "{marks}");
+            for m in marks.as_array().unwrap() {
+                let words = m["label"].as_str().unwrap();
+                assert!(
+                    out.iter().any(|o| o == words) || d.labels.iter().any(|l| l.words == words),
+                    "{words} drawn"
+                );
+            }
+        }
+    }
+
+    /// Words wider than the plot either side of their line are left out whole.
+    #[gpui::test]
+    fn words_that_fit_nowhere_are_left_out(cx: &mut TestAppContext) {
+        let long =
+            "a deploy whose name runs on and on past the whole width of the chart ".repeat(2);
+        let d = with_marks(cx, json!([{"at": "2026-12-15T10:20:00Z", "label": long}]));
+        assert_eq!(d.left_out, [long.as_str()]);
+        assert!(!d.labels.iter().any(|l| l.words == long));
+    }
+
+    /// Any marks, any widths: what is drawn under the plot never touches and stays on the
+    /// plot; every mark's words are drawn or left out.
+    #[test]
+    fn the_row_never_touches() {
+        let mut rng = Lcg(2);
+        let plot = (40., 646.);
+        for _ in 0..5_000 {
+            let mut marks: Vec<(f32, f32)> = (0..(rng.next() * 7.) as usize)
+                .map(|_| {
+                    let at = plot.0 + (plot.1 - plot.0) * rng.next() as f32;
+                    (at, 8. + 120. * rng.next() as f32)
+                })
+                .collect();
+            marks.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let every = 60. + 200. * rng.next() as f32;
+            let times: Vec<(f32, f32)> = (0..)
+                .map(|i| plot.0 + every * i as f32)
+                .take_while(|t| *t < plot.1)
+                .map(|t| (t, 25.))
+                .collect();
+            let row = bottom_row(&marks, &times, plot);
+            assert_eq!(row.marks.len(), marks.len());
+            assert_eq!(row.times.len(), times.len());
+            let mut drawn: Vec<(f32, f32)> = marks
+                .iter()
+                .zip(&row.marks)
+                .filter_map(|((_, w), s)| s.map(|s| (s, s + w)))
+                .collect();
+            for (m, s) in drawn.iter().zip(row.marks.iter().flatten()) {
+                assert!(m.0 >= plot.0 && m.1 <= plot.1, "{s} {m:?}");
+            }
+            drawn.extend(
+                times
+                    .iter()
+                    .zip(&row.times)
+                    .filter(|(_, kept)| **kept)
+                    .map(|((t, w), _)| (*t, t + w)),
+            );
+            for (i, a) in drawn.iter().enumerate() {
+                for b in &drawn[i + 1..] {
+                    assert!(!(a.0 < b.1 + 8. && b.0 < a.1 + 8.), "{a:?} {b:?}");
+                }
+            }
+        }
+    }
+
+    /// The same, as the chart paints it, over random marks and spans, each in an app of its
+    /// own.
+    #[test]
+    fn random_marks_never_touch() {
+        let mut rng = Lcg(39);
+        for _ in 0..60 {
+            let hours = 1 + (rng.next() * 23.) as i64;
+            let to: Timestamp = "2026-12-15T11:24:00Z".parse().unwrap();
+            let from = to - jiff::SignedDuration::from_hours(hours);
+            let marks: Vec<Value> = (0..(rng.next() * 6.) as usize)
+                .map(|i| {
+                    let at = from.as_second()
+                        + ((to.as_second() - from.as_second()) as f64 * rng.next()) as i64;
+                    json!({"at": Timestamp::from_second(at).unwrap().to_string(),
+                        "label": format!("m{i}{}", "x".repeat((rng.next() * 12.) as usize))})
+                })
+                .collect();
+            let d = drawn_chart(&mut TestAppContext::single(), |c| {
+                c["from"] = json!(from.to_string());
+                c["marks"] = json!(marks);
+            });
+            apart(&d);
+            inside(&d, true);
+            for m in &marks {
+                let words = m["label"].as_str().unwrap();
+                assert!(
+                    d.left_out.iter().any(|w| w == words)
+                        || d.labels.iter().any(|l| l.words == words),
+                    "{words}"
+                );
+            }
+        }
+    }
+
+    // ---- Part 3: points outside the span ------------------------------------------------------
+
+    fn y_words(d: &drawn::Drawn) -> Vec<String> {
+        let c = the_canvas(d);
+        d.labels
+            .iter()
+            .filter(|l| l.right <= c.origin.x + px(LEFT))
+            .map(|l| l.words.clone())
+            .collect()
+    }
+
+    /// QA 27455bc: a point an hour before `from`, a hundred times the rest, is left out: the
+    /// axis is the span's, and nothing is pinned at the left edge.
+    #[test]
+    fn a_point_before_the_span_is_left_out() {
+        let plain = drawn_chart(&mut TestAppContext::single(), |_| {});
+        let d = drawn_chart(&mut TestAppContext::single(), |c| {
+            c["points"][0]["at"] = json!("2026-12-15T08:24:00Z");
+            c["points"][0]["value"] = json!(91_200);
+        });
+        assert_eq!(y_words(&d), y_words(&plain));
+        let (first, _) = d.line.unwrap();
+        let left = the_canvas(&d).origin.x + px(LEFT);
+        assert!(first.x > left + px(1.), "{first:?}");
+    }
+
+    /// A point after `to`, the same.
+    #[test]
+    fn a_point_after_the_span_is_left_out() {
+        let plain = drawn_chart(&mut TestAppContext::single(), |_| {});
+        let d = drawn_chart(&mut TestAppContext::single(), |c| {
+            let last = c["points"].as_array().unwrap().len() - 1;
+            c["points"][last]["at"] = json!("2026-12-15T12:30:00Z");
+            c["points"][last]["value"] = json!(91_200);
+        });
+        assert_eq!(y_words(&d), y_words(&plain));
+        let (_, last) = d.line.unwrap();
+        let c = the_canvas(&d);
+        assert!(last.x < c.origin.x + c.size.width - px(1.), "{last:?}");
+    }
+
+    /// No point inside the span: the grid, the threshold and the marks, and no line.
+    #[gpui::test]
+    fn no_point_in_the_span_draws_no_line(cx: &mut TestAppContext) {
+        let d = drawn_chart(cx, |c| {
+            for p in c["points"].as_array_mut().unwrap() {
+                p["at"] = json!("2026-12-15T08:00:00Z");
+            }
+        });
+        assert!(d.line.is_none());
+        let words: Vec<&str> = d.labels.iter().map(|l| l.words.as_str()).collect();
+        assert!(
+            words.contains(&"800 ms") && words.contains(&"v2.31.0"),
+            "{words:?}"
+        );
+        assert!(!y_words(&d).is_empty());
     }
 }

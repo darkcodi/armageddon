@@ -32,7 +32,7 @@ use armageddon_proto::local_api::coverage::{CoverageReport, DEFAULT_RANGE};
 use armageddon_proto::local_api::events::{FoundEvent, SearchResult};
 use armageddon_proto::local_api::status::Status;
 use armageddon_proto::local_api::{
-    API_VERSION, ApiError, ApiErrorCode, Empty, MAX_LINE, NewMode, Params,
+    API_VERSION, ApiError, ApiErrorCode, Empty, KeyringFailure, MAX_LINE, NewMode, Params,
 };
 use armageddon_proto::{BridgeId, Timestamp};
 use serde::Serialize;
@@ -106,7 +106,7 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             ctx.registry
                 .update(changed(p))
                 .await
-                .map_err(registry_error)?;
+                .map_err(registry_error("bridges.update"))?;
             spawned(ctx, &id).await;
             ok(&bridge(ctx, &id).await?)
         }
@@ -114,7 +114,7 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             ctx.registry
                 .set_enabled(&p.id, p.enabled)
                 .await
-                .map_err(registry_error)?;
+                .map_err(registry_error("bridges.set_enabled"))?;
             spawned(ctx, &p.id).await;
             ok(&bridge(ctx, &p.id).await?)
         }
@@ -122,16 +122,23 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             ctx.registry
                 .regenerate(&p.id)
                 .await
-                .map_err(registry_error)?;
+                .map_err(registry_error("bridges.regenerate_token"))?;
             ok(&Empty {})
         }
         Params::BridgesRemove(p) => {
-            ctx.registry.remove(&p.id).await.map_err(registry_error)?;
+            ctx.registry
+                .remove(&p.id)
+                .await
+                .map_err(registry_error("bridges.remove"))?;
             ctx.status_board.forget(&p.id);
             ok(&Empty {})
         }
         Params::BridgesToken(p) => {
-            let token = ctx.registry.token(&p.id).await.map_err(registry_error)?;
+            let token = ctx
+                .registry
+                .token(&p.id)
+                .await
+                .map_err(registry_error("bridges.token"))?;
             ok(&TokenReveal {
                 token: BridgeToken::new(token.expose()),
             })
@@ -146,7 +153,10 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             ok(&ScanStarted { request_id })
         }
         Params::BridgesRestart(p) => {
-            ctx.registry.restart(&p.id).await.map_err(registry_error)?;
+            ctx.registry
+                .restart(&p.id)
+                .await
+                .map_err(registry_error("bridges.restart"))?;
             ok(&Empty {})
         }
         Params::BridgesLog(p) => {
@@ -298,7 +308,11 @@ async fn register(ctx: &Ctx, p: RegisterBridge) -> Result<BridgeId, ApiError> {
         mode: new_mode(p.mode),
         enabled: p.enabled,
     };
-    let bridge = ctx.registry.register(new).await.map_err(registry_error)?;
+    let bridge = ctx
+        .registry
+        .register(new)
+        .await
+        .map_err(registry_error("bridges.register"))?;
     let id = bridge.registration.id;
     spawned(ctx, &id).await;
     Ok(id)
@@ -350,32 +364,55 @@ fn new_mode(mode: NewMode) -> RegistryMode {
     }
 }
 
-/// A registry error on the wire: its code, and for a refusal the field's path. The message is
-/// for logs and armctl, and never holds a value.
-pub fn registry_error(e: RegistryError) -> ApiError {
-    use ApiErrorCode as C;
-    let message = e.to_string();
-    let code = match e {
-        RegistryError::Invalid { path, .. } => {
-            return ApiError::invalid_params(Some(path), message);
+/// What the keyring did, when it is why a registry call failed. A gone item or a missing
+/// secret is no keyring failure: the keyring answered.
+fn keyring_failure(e: &RegistryError) -> Option<KeyringFailure> {
+    match e {
+        RegistryError::Keyring(e) => Some(e.failure()),
+        RegistryError::KeyringTimeout => Some(KeyringFailure::NoAnswer),
+        RegistryError::BadItem(_) => Some(KeyringFailure::Unreadable),
+        _ => None,
+    }
+}
+
+/// A registry error on the wire, for `method`: its code, and for a refusal the field's path; for
+/// one the keyring caused, what it did, logged at warn with why. The message is for logs and
+/// armctl, and never holds a value.
+pub fn registry_error(method: &'static str) -> impl Fn(RegistryError) -> ApiError {
+    move |e| {
+        use ApiErrorCode as C;
+        let message = e.to_string();
+        if let Some(failure) = keyring_failure(&e) {
+            tracing::warn!(
+                method,
+                keyring = %failure,
+                error = %message,
+                "a call failed for the keyring"
+            );
+            return ApiError::keyring(failure, message);
         }
-        RegistryError::NotRevealed(_) | RegistryError::NotCommand(_) => {
-            return ApiError::invalid_params(Some("id".into()), message);
-        }
-        RegistryError::Exists(_) | RegistryError::Removing(_) => C::Conflict,
-        RegistryError::Unknown(_) => C::NotFound,
-        RegistryError::Disabled(_)
-        | RegistryError::TokenMissing(_)
-        | RegistryError::SecretMissing(_)
-        | RegistryError::Keyring(_)
-        | RegistryError::KeyringTimeout
-        | RegistryError::BadItem(_) => C::Unavailable,
-        RegistryError::Random(_)
-        | RegistryError::Store(_)
-        | RegistryError::Supervisor(_)
-        | RegistryError::StateDir(_) => C::Internal,
-    };
-    ApiError::new(code, message)
+        let code = match e {
+            RegistryError::Invalid { path, .. } => {
+                return ApiError::invalid_params(Some(path), message);
+            }
+            RegistryError::NotRevealed(_) | RegistryError::NotCommand(_) => {
+                return ApiError::invalid_params(Some("id".into()), message);
+            }
+            RegistryError::Exists(_) | RegistryError::Removing(_) => C::Conflict,
+            RegistryError::Unknown(_) => C::NotFound,
+            RegistryError::Disabled(_)
+            | RegistryError::TokenMissing(_)
+            | RegistryError::SecretMissing(_)
+            | RegistryError::Keyring(_)
+            | RegistryError::KeyringTimeout
+            | RegistryError::BadItem(_) => C::Unavailable,
+            RegistryError::Random(_)
+            | RegistryError::Store(_)
+            | RegistryError::Supervisor(_)
+            | RegistryError::StateDir(_) => C::Internal,
+        };
+        ApiError::new(code, message)
+    }
 }
 
 fn store_error(e: StoreCallError) -> ApiError {
@@ -384,4 +421,92 @@ fn store_error(e: StoreCallError) -> ApiError {
 
 fn stopping(e: super::topics::Stopping) -> ApiError {
     ApiError::new(ApiErrorCode::Unavailable, e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+
+    use armageddon_core::secrets::{BridgeSecrets, SecretsError};
+
+    use super::*;
+
+    #[derive(Clone, Default)]
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The error `registry_error` gives for `bridges.token`, and what it logged.
+    fn answered(e: RegistryError) -> (ApiError, String) {
+        let capture = Capture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer({
+                let capture = capture.clone();
+                move || capture.clone()
+            })
+            .with_ansi(false)
+            .finish();
+        let error =
+            tracing::subscriber::with_default(subscriber, || registry_error("bridges.token")(e));
+        let logged = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        (error, logged)
+    }
+
+    #[test]
+    fn a_call_the_keyring_failed_says_what_it_did_and_is_logged_at_warn() {
+        let bad_item = BridgeSecrets::from_json("not an item").unwrap_err();
+        let cases = [
+            (
+                RegistryError::Keyring(SecretsError::Absent("no secret service".into())),
+                KeyringFailure::Absent,
+            ),
+            (
+                RegistryError::Keyring(SecretsError::NoAccess("dismissed".into())),
+                KeyringFailure::Refused,
+            ),
+            (
+                RegistryError::Keyring(SecretsError::Failed("odd".into())),
+                KeyringFailure::Failed,
+            ),
+            (RegistryError::KeyringTimeout, KeyringFailure::NoAnswer),
+            (RegistryError::BadItem(bad_item), KeyringFailure::Unreadable),
+        ];
+        for (e, failure) in cases {
+            let why = e.to_string();
+            let (error, logged) = answered(e);
+            assert_eq!(error.code, ApiErrorCode::Unavailable);
+            assert_eq!(error.keyring_failure(), Some(&failure), "{why}");
+            assert!(logged.contains("WARN"), "{logged}");
+            assert!(logged.contains("a call failed for the keyring"), "{logged}");
+            assert!(logged.contains("method=\"bridges.token\""), "{logged}");
+            assert!(logged.contains(&format!("keyring={failure}")), "{logged}");
+            assert!(logged.contains(&why), "the reason: {logged}");
+        }
+    }
+
+    #[test]
+    fn a_gone_item_or_secret_is_no_keyring_failure() {
+        let slack: BridgeId = "slack".parse().unwrap();
+        for e in [
+            RegistryError::TokenMissing(slack.clone()),
+            RegistryError::SecretMissing("SLACK_TOKEN".into()),
+            RegistryError::Disabled(slack),
+        ] {
+            let (error, logged) = answered(e);
+            assert_eq!(error.code, ApiErrorCode::Unavailable);
+            assert_eq!(error.keyring_failure(), None);
+            assert!(!logged.contains("keyring="), "{logged}");
+        }
+    }
 }

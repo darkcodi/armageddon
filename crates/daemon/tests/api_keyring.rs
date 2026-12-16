@@ -1,0 +1,138 @@
+//! What the keyring did, through the local API: each failure on the calls that reach it, and a
+//! bridge the keyring stops, with what it did beside its state. The keyring is a fake: the
+//! person's own is never reached.
+
+#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+
+mod common;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use armageddon_core::secrets::{MemorySecrets, Secrets, SecretsError};
+use common::api::{Harness, Options, url};
+use serde_json::{Value, json};
+
+/// A keyring that fails as it is told, or hangs past the daemon's wait.
+struct Failing {
+    inner: MemorySecrets,
+    error: Mutex<Option<SecretsError>>,
+    hang: AtomicBool,
+}
+
+impl Failing {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: MemorySecrets::default(),
+            error: Mutex::new(None),
+            hang: AtomicBool::new(false),
+        })
+    }
+
+    fn fail(&self, error: Option<SecretsError>) {
+        *self.error.lock().unwrap() = error;
+    }
+
+    fn failed(&self) -> Result<(), SecretsError> {
+        if self.hang.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_secs(3));
+        }
+        match self.error.lock().unwrap().clone() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Secrets for Failing {
+    fn get(&self, user: &str) -> Result<Option<String>, SecretsError> {
+        self.failed()?;
+        self.inner.get(user)
+    }
+    fn set(&self, user: &str, secret: &str) -> Result<(), SecretsError> {
+        self.failed()?;
+        self.inner.set(user, secret)
+    }
+    fn delete(&self, user: &str) -> Result<(), SecretsError> {
+        self.failed()?;
+        self.inner.delete(user)
+    }
+}
+
+async fn started(keyring: Arc<Failing>) -> Harness {
+    let mut h = Harness::prepare(Options {
+        interactive_timeout: Duration::from_secs(1),
+        ..Options::default()
+    });
+    h.set_secrets(keyring);
+    h.restart().await;
+    h
+}
+
+fn keyring(error: &Value) -> &Value {
+    &error["keyring"]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_keyring_failure_says_what_the_keyring_did_on_register_and_regenerate() {
+    let fake = Failing::new();
+    let h = started(fake.clone()).await;
+    let mut app = h.app().await;
+    app.ok(
+        "bridges.register",
+        url("wiki", "Wiki", "http://127.0.0.1:9"),
+    )
+    .await;
+
+    let cases = [
+        (SecretsError::Absent("no secret service".into()), "absent"),
+        (SecretsError::Unavailable("no session bus".into()), "absent"),
+        (SecretsError::NoAccess("prompt dismissed".into()), "refused"),
+        (SecretsError::Unreadable("not UTF-8".into()), "unreadable"),
+        (SecretsError::Failed("the keyring failed".into()), "failed"),
+    ];
+    for (error, said) in cases {
+        fake.fail(Some(error.clone()));
+        let refused = app
+            .err(
+                "bridges.register",
+                url("jira", "Jira", "http://127.0.0.1:9"),
+            )
+            .await;
+        assert_eq!(refused["code"], "unavailable", "{error:?}: {refused}");
+        assert_eq!(keyring(&refused), said, "{error:?}: {refused}");
+        let refused = app
+            .err("bridges.regenerate_token", json!({"id": "wiki"}))
+            .await;
+        assert_eq!(refused["code"], "unavailable", "{error:?}: {refused}");
+        assert_eq!(keyring(&refused), said, "{error:?}: {refused}");
+    }
+
+    // It hangs past the daemon's wait: no answer.
+    fake.fail(None);
+    fake.hang.store(true, Ordering::SeqCst);
+    let refused = app
+        .err(
+            "bridges.register",
+            url("jira", "Jira", "http://127.0.0.1:9"),
+        )
+        .await;
+    assert_eq!(keyring(&refused), "no_answer", "{refused}");
+    let refused = app
+        .err("bridges.regenerate_token", json!({"id": "wiki"}))
+        .await;
+    assert_eq!(keyring(&refused), "no_answer", "{refused}");
+    fake.hang.store(false, Ordering::SeqCst);
+
+    // The keyring answers again: the calls go through. (The hung register's write landed late,
+    // and the daemon is undoing it: jira is being removed.)
+    let registered = app
+        .ok(
+            "bridges.register",
+            url("confluence", "Confluence", "http://127.0.0.1:9"),
+        )
+        .await;
+    assert_eq!(registered["id"], "confluence");
+    h.stop_now().await;
+}

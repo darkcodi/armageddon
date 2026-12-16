@@ -463,6 +463,8 @@ dependencies = [
  "regex-syntax",
  "reqwest 0.13.5",
  "rusqlite",
+ "secret-service",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2",
@@ -474,6 +476,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "zbus 5.19.0",
  "zbus-secret-service-keyring-store",
 ]
 

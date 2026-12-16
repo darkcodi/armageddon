@@ -80,6 +80,10 @@ resvg = { version = "=0.49.0", default-features = false }
 rusqlite = { version = "=0.44.0", features = ["bundled"] }
 ryu-js = "=1.0.4"
 schemars = "=1.2.3"
+# The stores' own error types, at the stores' versions: the daemon reads what the keyring did
+# from them (M3-status-why).
+secret-service = { version = "=5.2.0", default-features = false }
+security-framework = { version = "=3.7.0", default-features = false }
 serde = { version = "=1.0.230", features = ["derive"] }
 # `float_roundtrip` reads every number as the nearest double: without it, a number can come out
 # one unit off, and its JCS form and payload hash with it (RFC 8785 §3.2.2 example).
@@ -102,6 +106,7 @@ tracing-subscriber = { version = "=0.3.24", default-features = false, features =
 # The app's tests read fonts with it; the same version GPUI's text stack uses.
 ttf-parser = "=0.25.1"
 uuid = { version = "=1.29.3", features = ["v4"] }
+zbus = { version = "=5.19.0", default-features = false }
 zbus-secret-service-keyring-store = { version = "=1.0.1", features = ["crypto-rust"] }
 # Wipes the bridge token the app holds once it goes (M3-bridges, decision E).
 zeroize = { version = "=1.9.2", default-features = false }

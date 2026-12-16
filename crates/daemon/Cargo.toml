@@ -37,9 +37,14 @@ tracing-subscriber.workspace = true
 # The keyring's store for each OS, linked directly (the S4 answer).
 [target.'cfg(target_os = "macos")'.dependencies]
 apple-native-keyring-store.workspace = true
+# The Keychain's error inside a PlatformFailure: its OSStatus says what it did.
+security-framework.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 zbus-secret-service-keyring-store.workspace = true
+# The Secret Service's error inside a PlatformFailure: no provider is "absent".
+secret-service.workspace = true
+zbus.workspace = true
 
 [dev-dependencies]
 regex.workspace = true

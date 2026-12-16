@@ -370,8 +370,11 @@ there are many (`system/thinking_tokens`, `rate_limit_event`, and others).
   `analytics_disabled: true`, and all twelve checks pass. `doctor --probe` runs with the
   daemon's exact environment, so a change in behaviour shows there.
 - **The coder needs socat on Linux.** You installed it on 2026-12-15 (socat 1.8.1.3), so the
-  coder can run sandboxed here. Whether the sandbox, once it runs, blocks the four escapes above
-  is M6's to prove, with `doctor --probe`.
+  coder can run sandboxed here. M6-probe tested the four escapes above with `doctor --probe` on
+  2026-12-15 (Claude Code 2.1.348, Linux). The sandbox stopped the write outside the worktree,
+  the Unix socket and the loopback port. A read outside the worktree got through, since the
+  coder's sandbox settings deny no reads. What the coder may read is yours to decide
+  (the decisions pin, `coder-reads`). macOS is still untested.
 
 ### 3.6 The app
 
@@ -426,7 +429,7 @@ there are many (`system/thinking_tokens`, `rate_limit_event`, and others).
 | M3 | App shell and bridges | The app runs, and its Settings window manages real bridges | In progress: M3-shell (the main window's shell, the Settings window, the theme, fonts and icons, fixture mode and the component sheet) has landed |
 | M4 | The decision loop | Approve, send and outcome, end to end, with no agent | Not started |
 | M5 | Attention | Palette, focus, briefings, first run | Not started |
-| M6 | Agents | Claude Code drafts the cards; sessions you can watch, answer and take over | In progress: M6-runtime (the runtime traits, the Claude Code driver, roles as data, and fakes) and M6-json (canonical JSON arguments to claude) have landed |
+| M6 | Agents | Claude Code drafts the cards; sessions you can watch, answer and take over | In progress: M6-runtime (the runtime traits, the Claude Code driver, roles as data, and fakes), M6-json (canonical JSON arguments to claude) and M6-probe (`armctl doctor --probe`: twelve live checks of the installed Claude Code) have landed |
 | M7 | Ask | The assistant panel and Walk me through | Not started |
 | M8 | Playbooks | GitLab review, Jira and Slack, Splunk, then the coder | Not started |
 | M9 | Board, pins, learning | The board, pins, and rules and memory from your feedback | Not started |

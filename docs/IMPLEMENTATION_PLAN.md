@@ -89,7 +89,7 @@ protocol/v1/schemas/   generated from proto, committed, checked in CI
 
 | Need | Choice | Note |
 | --- | --- | --- |
-| UI | `gpui-kit` 1.0.0 (GPUI 0.3.0, gpui-base, gpui-component and assets in one crate), or `gpui` =0.3.0 with `gpui-component` =1.0.0 | S1 picks. gpui-kit's features name `x11` but not `wayland`, so S1 proves a native Wayland window |
+| UI | `gpui` =0.3.0 (no default features; `font-kit`), `gpui_platform` =0.3.0 (Linux: `wayland`, `x11`; macOS: `font-kit`, `runtime_shaders`), `gpui-component` =1.0.0, `gpui-kit-assets` =1.0.0 | S1's answer (§4 M0). Not `gpui-kit`: it builds the same graph behind one more crate |
 | Async | `tokio` | Daemon, CLI, bridge SDK. Not the app: GPUI has its own executor |
 | HTTP | `axum` 0.8 with `tower-http` (gzip, limits, timeouts); `reqwest` (rustls) for calls to bridges | |
 | Storage | `rusqlite`, bundled, with FTS5 | One writer |
@@ -230,8 +230,13 @@ event ─▶ ingest: validate, dedupe, revisions, late ─▶ correlate: subject
   embedded string. `armageddon-states.json` (states, identity palette, chrome, surface, diff)
   becomes an app global. The app follows the system's light or dark setting.
 - **Fonts**: Inter and JetBrains Mono, bundled as TTF (the mock's WOFF2 copies are for browsers).
-  Tabular figures through font features.
-- **Icons**: gpui-component's Lucide set, plus the custom SVGs in `design/mock/src/icons/`.
+  Static files: Inter Regular, Medium and SemiBold up to 15 px, Inter Display SemiBold from 20 px,
+  since GPUI can't set a variable font's axes (S1). Tabular figures through font features.
+- **Icons**: gpui-kit-assets' Lucide set, plus the custom SVGs in `design/mock/src/icons/`. Nine of
+  the mock's Lucide names have changed since (S1 lists them). Each size gets its own stroke width,
+  rewritten as the SVG loads.
+- **Sizes in pixels**: gpui-component sets the rem to the theme's font size (13 px), so its `h_8`
+  is 26 px. Our components give heights in pixels, as DESIGN does.
 - **Our own components**, where the library has nothing:
   - state glyphs;
   - the source monogram: FNV-1a into the identity palette, ported from `mockgen.rs` so the app and
@@ -257,7 +262,7 @@ event ─▶ ingest: validate, dedupe, revisions, late ─▶ correlate: subject
 | Service | systemd user unit, `WantedBy=default.target`, no socket activation; the bus is found at `$XDG_RUNTIME_DIR/bus` | launchd agent, `RunAtLoad`, `KeepAlive` on failure, Aqua session |
 | Keyring | Secret Service over D-Bus, through zbus (no libdbus); `keyring-core` with its store built on demand | Keychain, through `apple-native-keyring-store` |
 | Notifications | `org.freedesktop.Notifications` | `UNUserNotificationCenter`, which needs an app bundle |
-| Window | Wayland and X11; the app draws its own window controls (frame `inbox-linux`) | Traffic lights inset into the sidebar |
+| Window | Wayland and X11; the app draws its own window controls (frame `inbox-linux`) when the compositor leaves decorations to it (GNOME). KDE and others that draw their own get no second set | Traffic lights inset into the sidebar |
 | Peer check | `SO_PEERCRED`, `/proc/<pid>/exe`, `SO_PEERPIDFD` against pid reuse | `getpeereid`, `LOCAL_PEERPID` (not tokio's `LOCAL_PEEREPID`), `proc_pidpath` |
 | Install | `cargo xtask install`: binaries, unit, `.desktop` file, icon | `cargo xtask bundle`: `Armageddon.app` and the launch agent |
 
@@ -436,6 +441,128 @@ What to look for:
   does, every rebuilt or reinstalled daemon will ask once per item, and M3 signs local builds
   with a stable identity.
 - A "Background Items Added" notice is expected.
+
+#### S1 answer: the UI stack
+
+The code is in [`spikes/s1-ui/`](../spikes/s1-ui/). Run on 2026-12-15 on the Fedora host
+(Linux 7.2, AMD Radeon through RADV), on an Agent Screen at 2×.
+
+**Yes, on Wayland; X11 is still to run; macOS checks.** A window draws frame `inbox-linux` from
+fixtures: the sidebar, a 10,000-row virtual list, the card, a dialog and a settings page, in both
+themes. It follows the system: flipping the screen's appearance re-themed the open window.
+
+| Crate | Version | Features |
+| --- | --- | --- |
+| `gpui` | =0.3.0 | default off; `font-kit` |
+| `gpui_platform`, Linux | =0.3.0 | default off; `wayland`, and `x11` (below) |
+| `gpui_platform`, macOS | =0.3.0 | default off; `font-kit`, `runtime_shaders` |
+| `gpui-component` | =1.0.0 | default |
+| `gpui-kit-assets` | =1.0.0 | default (Lucide 1.43.0) |
+| `flume` | =0.12.0 | default off; `async` |
+
+- **Wayland is native.** With `DISPLAY` unset and `WAYLAND_DEBUG=1`, the window is an
+  `xdg_toplevel` with our app id, at a fractional scale of 2. With `x11` off, `cargo tree` has no
+  `x11rb` and the binary links no X library.
+- **X11 isn't run yet.** The `x11` feature needs `libxkbcommon-x11-devel`, which the host lacks.
+- **macOS:** `cargo check` and clippy pass for `aarch64-apple-darwin`, with one placeholder:
+  `gpui_platform_apple`'s build script tests `cfg(target_os = "macos")`, which in a build script
+  is the host, so from Linux it writes no shader file (the spike's README says how). That's a
+  cross-check limit, not a missing SDK. `runtime_shaders` compiles the Metal shaders at start, so
+  a build needs no Xcode; M3 can switch to precompiled shaders, since CI's macOS image has Xcode.
+  Unverified until a Mac runs it: the window, the traffic-light inset, fonts and appearance.
+- **gpui-kit** 1.0.0 builds the same graph: a test crate with defaults off and `gpui-pre`,
+  `component`, `assets` resolved to our 649 packages plus itself. It changes the import paths,
+  its defaults add `x11` and `web-threads`, and it puts 43 more packages (the optional `gpui-fast`
+  family) into `Cargo.lock`. The direct crates are simpler.
+- **Window controls.** The app asks for client-side decorations and draws the three controls of
+  `inbox-linux` only when it gets them. Olo's compositor answers server-side, so on an Agent
+  Screen they're drawn only when forced. GNOME (no `xdg-decoration`) gets ours; KDE honours a
+  client-side request. Neither was run.
+
+**The theme loads as it is.** `armageddon-theme.json` goes into the registry from an embedded
+string, and `armageddon-states.json` becomes a global (parsed with `deny_unknown_fields`). A test
+holds F1's values. Measured on the frame, every surface colour matches the PNG exactly, in both
+themes. Two things to know:
+- gpui-component caps `list.active.background`'s alpha at 0.2 as it loads a theme, so an opaque
+  selected row comes out as a faint tint. The app reads that value from the theme file itself.
+- `switch.background` is the *off* track in gpui-component (on is `primary`). Our theme sets it
+  to the accent, so an off switch looks on (`settings.*.png`). `mockgen.rs` should map it to
+  `secondary-active-background`, as the mock's CSS draws it.
+
+**Fonts.**
+- Static Inter, not the variable file. GPUI's Linux text system opens every face at weight 400,
+  so a variable font's weight axis is never set and 500 and 600 draw as 400. The variable file's
+  family is "Inter Variable", too. The nearest to DESIGN's "variable, optical sizes on" is Inter
+  for text and Inter Display from 20 px, which DESIGN should then say.
+- Tabular figures work: font features reach the shaper.
+- At 13 px our text sets about 5% wider than the frames, and HarfBuzz agrees with us (136.9 px for
+  "Allow a Splunk search"). The frames' 129 px is Inter's optical size 26: Chrome took `opsz` from
+  device pixels at 2×. The layout boxes match exactly; the frames' text is the narrower one.
+- Emoji don't draw. Fedora ships Noto Color Emoji as COLRv1 only, and GPUI's rasteriser (swash)
+  draws COLRv0 and bitmaps. M3 bundles a CBDT or COLRv0 emoji font, or a monochrome fallback.
+- The files to vendor, their URLs and hashes are in the spike's
+  [`assets/fonts/SOURCES.md`](../spikes/s1-ui/assets/fonts/SOURCES.md). M3 copies the seven files to
+  `crates/app/assets/fonts/`.
+
+**Icons.** gpui-kit-assets' `icon_assets!` embeds only the Lucide icons named, beside the 101 the
+components draw. Nine of the mock's names are renamed in Lucide 1.43: `history` →
+`rotate-ccw-clock`, `filter` → `funnel`, `file-json` → `file-braces`, `trash-2` → `trash`, `text` →
+`text-align-start`, `circle-help` → `circle-question-mark`, `message-circle-question` →
+`message-circle-question-mark`, `shield-question` → `shield-question-mark`, `smile-plus` →
+`face-slightly-smiling-plus`. Six were matched by their paths, the last three by name only. Our
+five SVGs load from `design/mock/src/icons/`. Stroke width per size (2.5 at 12, 2 at 14, 1.75 at
+16, 1.5 at 20, 1.25 at 28) is rewritten as each SVG loads.
+
+**Not drawn in the spike** and left to M3's components: the countdown ring (a plain circle here),
+the @mention chip, and the titles' −0.01 em letter-spacing.
+
+**`cargo deny`** against the spike's lockfile with our `deny.toml` fails on licences and
+advisories, all deep in GPUI's tree. M3 needs these entries, each with its reason:
+
+```toml
+[licenses]
+exceptions = [
+  # Build tool of gpui_platform_apple: writes a C header at build time; nothing of it ships.
+  { allow = ["MPL-2.0"], crate = "cbindgen" },
+  # Through dirs-sys (rust-embed, font-kit), unmodified. MPL-2.0 is copyleft per file.
+  { allow = ["MPL-2.0"], crate = "option-ext" },
+]
+
+[advisories]
+ignore = [
+  { id = "RUSTSEC-2024-0436", reason = "paste, unmaintained: a macro of gpui-component" },
+  { id = "RUSTSEC-2026-0192", reason = "ttf-parser, unmaintained: fontdb, under GPUI's text system" },
+  { id = "RUSTSEC-2026-0370", reason = "zvariant: merged into zbus 6; accesskit's AT-SPI is on zbus 5" },
+  { id = "RUSTSEC-2026-0371", reason = "zbus_names: as zvariant" },
+  { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: as zvariant" },
+]
+```
+
+Thirty-four crates come in two or three versions (`multiple-versions` warns).
+
+#### S4 answer: the app half
+
+Pushes of about 1 KB went through a Unix socket pair to a reader thread that parses the NDJSON
+into a bounded flume channel (1,024). A GPUI task awaits `recv_async`, drains the rest with
+`try_iter`, and inserts the cards into the 10,000-row virtual list; the window is asked to draw
+every frame. Release build, 30 s a run, figures in ms:
+
+| Pushes a second | Frame interval p50 / p99 | Work per frame p50 / p99 | Push to view p50 / p99 |
+| --- | --- | --- | --- |
+| none | 33.3 / 52.4 | 0.84 / 1.12 | |
+| 50 | 33.3 / 52.0 | 1.08 / 1.58 | 0.05 / 0.34 |
+| 1,000 | 33.3 / 53.3 | 1.30 / 4.79 | 0.02 / 2.25 |
+| 1,000, scrolling 4 px a frame | 33.3 / 57.2 | 1.36 / 5.67 | 0.02 / 2.77 |
+
+- **No frame was dropped for the pushes.** The interval is the Agent Screen's pacing (about
+  30 Hz, though its output says 120), and it's the same with no pushes at all.
+- **Work** runs from our render to the end of our paint, on the main thread. Only two frames in
+  each run passed 16.7 ms, the same two with no pushes: the window's first frames (about 30 ms).
+  At 1,000 a second the p99 is 4.8 ms, inside a 120 Hz frame.
+- **Latency** is from the writer stamping a push to the view taking it, so it leaves out the wait
+  for the next frame. The maximum, about 65 ms, is the first pushes, before the window's first
+  frame.
+- Not measured: a real 60 or 120 Hz display, and macOS.
 
 **Done when** CI is green on both OSes and S1–S4 have written answers: the UI crates, the
 terminal approach, the API framing, and the Claude flags per role.
@@ -763,6 +890,7 @@ comment you approve.
 | Risk | Answer |
 | --- | --- |
 | GPUI is pre-1.0, and gpui-component pins `gpui =0.3.0` | Exact pins and a committed lockfile. Upgrades are deliberate, one change at a time, and re-checked against the frames |
+| GPUI's Linux text system can't set font axes or draw COLRv1 emoji | Static Inter (S1). Emoji need a font we bundle, checked on a Fedora desktop in M3 |
 | Embedding a terminal costs more than expected | S2 decides early. Open live is P1; the fallback opens `claude --resume <id>` in your own terminal |
 | Claude Code's stream-json or permission protocol changes | The driver sits behind `AgentRuntime`, and `doctor --probe` runs after each update. The tested version is recorded |
 | The keyring is locked or missing | It's detected and shown as a bridge error. There's never a silent plaintext fallback |

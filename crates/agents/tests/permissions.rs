@@ -28,7 +28,7 @@ fn run(role: Role, ws: &str, worktree: Option<&Path>) -> RunFacts {
     RunFacts {
         session: SessionId::random(),
         role,
-        workstream: WorkstreamId::try_from(ws).unwrap(),
+        workstream: Some(WorkstreamId::try_from(ws).unwrap()),
         worktree: worktree.map(Path::to_owned),
         api_socket: None,
     }
@@ -448,6 +448,14 @@ fn a_rule_answers_only_its_workstreams_runs_of_its_role() {
         rules.answer(&run(Role::Reviewer, WS_A, Some(&wt)), &call),
         None
     );
+    // A run in no workstream: no rule covers it, and none is made for it.
+    let mut loose = run(Role::Coder, WS_A, Some(&wt));
+    loose.workstream = None;
+    assert_eq!(rules.answer(&loose, &call), None);
+    assert!(matches!(
+        Rule::for_request(&loose, &call, now()),
+        Err(NoRule::Loose)
+    ));
     // And never a deny: what no rule covers is for the person.
     assert_eq!(rules.answer(&a, &bash("rm -rf ~")), None);
 }

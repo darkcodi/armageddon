@@ -1,0 +1,607 @@
+//! The intake (M6-host-intake): stored events read by a cursor, triaged once in bursts, and
+//! a thread's asks drafted by its one drafter. On a MemoryStore holding the events, a
+//! FakeInference answering triage, FakeRuntime drafters, FakeTools making the cards, and
+//! tokio's clock paused, so the collector's minute passes at once.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+mod intake_world;
+
+use intake_world::*;
+
+// ---------------------------------------------------------------- a burst to a reply
+
+#[tokio::test(start_paused = true)]
+async fn a_burst_gives_each_thread_one_drafter_whose_proposal_is_filed_under_its_record() {
+    let (ga, gb) = (Gate::new(), Gate::new());
+    let x = world(
+        MemoryStore::default(),
+        vec![drafter(&ga), drafter(&gb)],
+        vec![asks(3)],
+    )
+    .await;
+    x.add(ask(10, THREAD_A));
+    x.add(ask(12, THREAD_A));
+    x.add(ask(14, THREAD_B));
+    x.until("two drafters working", |x| {
+        x.drafters().iter().filter(|r| working(r)).count() == 2
+    })
+    .await;
+    // One call for the burst, its record kept with the cursor at its last seq.
+    assert_eq!(x.inference.requests().len(), 1);
+    let t = x.store.triages();
+    assert_eq!(t.len(), 1);
+    assert_eq!((t[0].through, t[0].events.clone()), (3, vec![1, 2, 3]));
+    assert_eq!(x.store.cursor(), Some(3));
+    let mut drafters = x.drafters();
+    drafters.sort_by_key(|r| r.given_through);
+    let (a, b) = (&drafters[0], &drafters[1]);
+    assert_eq!(a.setup.role, Role::Drafter);
+    assert_eq!(a.setup.thread, Some(thread(THREAD_A)));
+    assert_eq!(a.setup.workstream, Some(ws()));
+    assert_eq!(a.given_through, Some(2));
+    assert_eq!(
+        a.setup.proposes,
+        Proposes::Reply {
+            bridge: slack(),
+            r#in: "slack:msg:C0123:1734259012.000100".try_into().unwrap(),
+        }
+    );
+    assert_eq!(b.setup.thread, Some(thread(THREAD_B)));
+    assert_eq!(b.given_through, Some(3));
+    // The first turn holds the thread in its data block.
+    assert!(x.sent().iter().any(|s| s.contains("question 12?")));
+    // Proposed with a workstream of the model's: filed under the record's.
+    let run_a = x
+        .launcher
+        .launched()
+        .iter()
+        .position(|(l, _)| l.session == a.id)
+        .unwrap();
+    assert_eq!(
+        x.propose(run_a, "slack:msg:C0123:1734259012.000100", "On it.")
+            .await,
+        DoneWords::ProposalSaved
+    );
+    let cards = x.store.cards();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].workstream.as_deref(), Some(WS));
+    assert_eq!(cards[0].session, a.id);
+    ga.open();
+    gb.open();
+    x.until("both done", |x| {
+        x.drafters()
+            .iter()
+            .all(|r| matches!(r.state, SessionState::Done { .. }))
+    })
+    .await;
+    let a = x.store.record(&a.id).unwrap();
+    assert_eq!(
+        a.state,
+        SessionState::Done {
+            summary: Some("Drafted the reply.".into())
+        }
+    );
+    // Each run through the governor, and charged.
+    x.until("both charged", |x| {
+        x.ledger
+            .entries()
+            .iter()
+            .filter(|e| e.charge.is_some())
+            .count()
+            == 2
+    })
+    .await;
+}
+
+/// A loose drafter, for an event in no workstream: its proposal is filed loose, whatever
+/// the model wrote.
+#[tokio::test(start_paused = true)]
+async fn a_drafter_for_an_event_in_no_workstream_files_its_proposal_loose() {
+    let g = Gate::new();
+    let x = world(MemoryStore::default(), vec![drafter(&g)], vec![asks(1)]).await;
+    let mut e = ask(10, THREAD_A);
+    e.workstream = None;
+    x.add(e);
+    x.until("working", |x| x.drafters().iter().any(working))
+        .await;
+    assert_eq!(x.drafters()[0].setup.workstream, None);
+    let (run, tools) = x.run_tools(0);
+    assert_eq!(w(tools.run(&run)).await.unwrap().workstream, None);
+    x.propose(0, "slack:msg:C0123:1734259010.000100", "On it.")
+        .await;
+    assert_eq!(x.store.cards()[0].workstream, None);
+    g.open();
+}
+
+// ---------------------------------------------------------------- the cursor
+
+#[tokio::test(start_paused = true)]
+async fn the_first_start_begins_at_the_newest_event() {
+    let store = MemoryStore::default();
+    store.store_event(ask(1, THREAD_A));
+    store.store_event(ask(2, THREAD_A));
+    let g = Gate::new();
+    let x = world(store, vec![drafter(&g)], vec![asks(1)]).await;
+    x.add(ask(3, THREAD_B));
+    x.until("one drafter", |x| x.drafters().len() == 1).await;
+    let t = x.store.triages();
+    assert_eq!((t[0].through, t[0].events.clone()), (3, vec![3]));
+    assert_eq!(x.store.reads()[0].0, 2, "read from the newest at the start");
+    g.open();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_the_rules_drop_whole_moves_the_cursor_and_is_never_read_again() {
+    let x = world(MemoryStore::default(), vec![], vec![]).await;
+    for n in 1..=3 {
+        let mut e = ask(n, THREAD_A);
+        e.history = true;
+        x.add(e);
+    }
+    x.until("recorded", |x| x.store.cursor() == Some(3)).await;
+    let t = x.store.triages();
+    assert_eq!((t[0].through, t[0].events.clone()), (3, vec![]));
+    let mut mine = ask(4, THREAD_A);
+    mine.event.actor =
+        serde_json::from_value(json!({"id": "U0Z", "name": "zzz", "is_me": true})).unwrap();
+    x.add(mine);
+    x.until("recorded again", |x| x.store.cursor() == Some(4))
+        .await;
+    // Each seq read once: nothing at or below a recorded cursor again.
+    let mut read: Vec<i64> = x.store.reads().into_iter().flat_map(|(_, s)| s).collect();
+    read.sort_unstable();
+    assert_eq!(read, vec![1, 2, 3, 4]);
+    assert!(x.inference.requests().is_empty());
+    assert!(x.drafters().is_empty());
+}
+
+/// History is stored and never triaged; an event after its scope's line is, even late.
+#[tokio::test(start_paused = true)]
+async fn a_new_bridges_backfill_is_recorded_untriaged_and_what_follows_is_triaged() {
+    let g = Gate::new();
+    let x = world(MemoryStore::default(), vec![drafter(&g)], vec![asks(2)]).await;
+    for n in 1..=4 {
+        let mut e = ask(n, THREAD_A);
+        e.history = true;
+        x.add(e);
+    }
+    x.until("the backfill recorded", |x| x.store.cursor() == Some(4))
+        .await;
+    assert_eq!(x.store.triages()[0].events, Vec::<i64>::new());
+    assert!(x.inference.requests().is_empty());
+    // After the line: triaged. The late one occurred before the other, and is triaged too.
+    x.add(ask(20, THREAD_B));
+    x.add(ask(15, THREAD_B));
+    x.until("triaged", |x| x.store.cursor() == Some(6)).await;
+    assert_eq!(x.store.triages()[1].events, vec![5, 6]);
+    assert_eq!(x.inference.requests().len(), 1);
+    assert_eq!(x.drafters().len(), 1);
+    g.open();
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_event_edited_before_its_burst_is_triaged_once() {
+    let x = world(
+        MemoryStore::default(),
+        vec![],
+        vec![json!({"verdicts": []})],
+    )
+    .await;
+    let mut e = stored(message(10, THREAD_A, "message.channel", "lunch?"));
+    x.add(e.clone());
+    e.event.text = Some("lunch at 1?".try_into().unwrap());
+    x.add(e);
+    x.until("recorded", |x| x.store.cursor() == Some(2)).await;
+    assert_eq!(x.store.triages()[0].events, vec![1, 2]);
+    let (req, _) = &x.inference.requests()[0];
+    assert!(req.prompt.contains("\"lunch at 1?\""));
+    assert!(!req.prompt.contains("\"lunch?\""));
+}
+
+/// The collector holds 10 when 25 more are stored: it reads only its room, so the burst
+/// fills at the batch's end and the record holds every event to `through`. The 10 left are
+/// triaged once by the next daemon.
+#[tokio::test(start_paused = true)]
+async fn a_burst_filled_mid_batch_then_a_restart_triages_the_rest_once() {
+    let quiet = json!({"verdicts": []});
+    let x = world(MemoryStore::default(), vec![], vec![quiet.clone(); 3]).await;
+    let chat = |n: u32| stored(message(n, THREAD_A, "message.channel", "chat"));
+    for n in 1..=10 {
+        x.add(chat(n));
+    }
+    x.until("ten read", |x| {
+        x.store.reads().iter().map(|(_, s)| s.len()).sum::<usize>() == 10
+    })
+    .await;
+    for n in 11..=35 {
+        x.store.store_event(chat(n));
+    }
+    x.signal();
+    x.until("the full burst recorded", |x| !x.store.triages().is_empty())
+        .await;
+    // With 10 waiting, it read only the 15 that fit.
+    let after_ten = x.store.reads().into_iter().find(|(from, _)| *from == 10);
+    assert_eq!(after_ten.unwrap().1, (11..=25).collect::<Vec<i64>>());
+    let t = x.store.triages();
+    assert_eq!(t[0].through, 25);
+    assert_eq!(t[0].events, (1..=25).collect::<Vec<i64>>());
+    // The daemon dies before the next burst: a new one on what the store holds.
+    let y = world(x.store.copy(), vec![], vec![quiet]).await;
+    y.until("the rest recorded", |y| y.store.cursor() == Some(35))
+        .await;
+    let t = y.store.triages();
+    assert_eq!(t.len(), 2);
+    assert_eq!(t[1].events, (26..=35).collect::<Vec<i64>>());
+}
+
+/// The daemon dies after the drafter started and before the record: the next one triages
+/// the burst again, finds the drafter, and gives it nothing twice.
+#[tokio::test(start_paused = true)]
+async fn a_restart_between_a_bursts_drafter_and_its_record_triages_it_once() {
+    let g = Gate::new();
+    let store = MemoryStore::default();
+    store.refuse_records();
+    let x = world(store, vec![drafter(&g)], vec![asks(2)]).await;
+    x.add(ask(10, THREAD_A));
+    x.add(ask(12, THREAD_A));
+    x.until("the drafter working", |x| x.drafters().iter().any(working))
+        .await;
+    // Its thread and what it was given were written before its run was admitted.
+    let first = x
+        .store
+        .log()
+        .into_iter()
+        .find_map(|w| match w {
+            armageddon_agents::host::memory::Write::Saved(r) => Some(r),
+            _ => None,
+        })
+        .unwrap();
+    assert!(matches!(first.state, SessionState::Queued { .. }));
+    assert_eq!(first.setup.thread, Some(thread(THREAD_A)));
+    assert_eq!(first.given_through, Some(2));
+    assert!(x.store.triages().is_empty());
+    let g2 = Gate::new();
+    let y = world(x.store.copy(), vec![drafter(&g2)], vec![asks(2)]).await;
+    y.until("recorded", |y| y.store.cursor() == Some(2)).await;
+    assert_eq!(y.store.triages().len(), 1);
+    assert_eq!(y.inference.requests().len(), 1, "triaged again, once");
+    assert_eq!(y.drafters().len(), 1, "no second drafter");
+    // The restart resumed the drafter; it was sent the restart's line, never the thread
+    // again.
+    y.until("resumed", |y| !y.sent().is_empty()).await;
+    assert!(
+        y.sent().iter().all(|s| !s.contains("New messages")),
+        "{:?}",
+        y.sent()
+    );
+    g.open();
+    g2.open();
+}
+
+// ---------------------------------------------------------------- one drafter per thread
+
+/// Two asks in one thread a minute apart: one session, and one card, revised.
+#[tokio::test(start_paused = true)]
+async fn two_asks_in_one_thread_a_minute_apart_make_one_session_and_one_card() {
+    let (g1, g2) = (Gate::new(), Gate::new());
+    let x = world(
+        MemoryStore::default(),
+        vec![drafter(&g1), drafter(&g2)],
+        vec![asks(1), asks(1)],
+    )
+    .await;
+    let first_in = "slack:msg:C0123:1734259010.000100";
+    x.add(ask(10, THREAD_A));
+    x.until("working", |x| x.drafters().iter().any(working))
+        .await;
+    x.propose(0, first_in, "Thursday.").await;
+    g1.open();
+    x.until("done", |x| {
+        matches!(x.drafters()[0].state, SessionState::Done { .. })
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    x.add(ask(11, THREAD_A));
+    x.until("resumed", |x| x.starts() == [false, true]).await;
+    assert_eq!(x.drafters().len(), 1);
+    let more = x.sent().last().unwrap().clone();
+    assert!(
+        more.starts_with("New messages came in this thread."),
+        "{more}"
+    );
+    assert!(more.contains("question 11?"));
+    // Its second proposal revises the card: one card.
+    assert_eq!(
+        x.propose(1, first_in, "Thursday, and the notes Friday.")
+            .await,
+        DoneWords::ProposalRevised
+    );
+    let cards = x.store.cards();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0].revisions, 1);
+    assert_eq!(x.drafters()[0].given_through, Some(2));
+    g2.open();
+}
+
+/// Once its card is settled, a Done drafter is no longer its thread's: the next ask gets a
+/// new one.
+#[tokio::test(start_paused = true)]
+async fn a_settled_card_lets_the_next_ask_have_a_new_drafter() {
+    let (g1, g2) = (Gate::new(), Gate::new());
+    let x = world(
+        MemoryStore::default(),
+        vec![drafter(&g1), drafter(&g2)],
+        vec![asks(1), asks(1)],
+    )
+    .await;
+    x.add(ask(10, THREAD_A));
+    x.until("working", |x| x.drafters().iter().any(working))
+        .await;
+    x.propose(0, "slack:msg:C0123:1734259010.000100", "Thursday.")
+        .await;
+    g1.open();
+    x.until("done", |x| {
+        matches!(x.drafters()[0].state, SessionState::Done { .. })
+    })
+    .await;
+    x.store.settle(0);
+    x.add(ask(11, THREAD_A));
+    x.until("a second drafter", |x| x.drafters().len() == 2)
+        .await;
+    assert_eq!(x.starts(), [false, false]);
+    g2.open();
+}
+
+/// A person's Retry of the thread's old drafter races the intake: the store refuses the new
+/// one as busy, and the asks go to the old one, never dropped.
+#[tokio::test(start_paused = true)]
+async fn a_drafter_the_store_refuses_as_busy_gives_its_asks_to_the_current_one() {
+    let (g1, g2) = (Gate::new(), Gate::new());
+    let x = world(
+        MemoryStore::default(),
+        vec![drafter(&g1), drafter(&g2)],
+        vec![asks(1), asks(1)],
+    )
+    .await;
+    x.add(ask(10, THREAD_A));
+    x.until("working", |x| x.drafters().iter().any(working))
+        .await;
+    g1.open();
+    x.until("done", |x| {
+        matches!(x.drafters()[0].state, SessionState::Done { .. })
+    })
+    .await;
+    let old: HostSessionId = x.drafters()[0].id.clone();
+    x.store.busy_once(old.clone());
+    x.add(ask(11, THREAD_A));
+    x.until("the old one resumed", |x| x.starts() == [false, true])
+        .await;
+    assert_eq!(x.drafters().len(), 1);
+    assert!(x.sent().last().unwrap().contains("question 11?"));
+    assert_eq!(x.store.record(&old).unwrap().given_through, Some(2));
+    g2.open();
+}
+
+/// A thread's new ask while its drafter works goes to the same process.
+#[tokio::test(start_paused = true)]
+async fn a_new_ask_while_its_drafter_works_goes_to_the_same_process() {
+    let g = Gate::new();
+    let x = world(
+        MemoryStore::default(),
+        vec![drafter(&g)],
+        vec![asks(1), asks(1)],
+    )
+    .await;
+    x.add(ask(10, THREAD_A));
+    x.until("working", |x| x.drafters().iter().any(working))
+        .await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    x.add(ask(11, THREAD_A));
+    // Given to it (the record says so before it is sent); the fake reads its input past
+    // the gate.
+    x.until("given", |x| x.drafters()[0].given_through == Some(2))
+        .await;
+    g.open();
+    x.until("sent to it", |x| x.sent().len() == 2).await;
+    assert!(x.sent()[1].starts_with("New messages came in this thread."));
+    assert_eq!(x.starts(), [false]);
+    assert_eq!(x.drafters().len(), 1);
+}
+
+/// Every tool but `run` and `propose_action` goes to the daemon's tools unchanged, with the
+/// run as the host knows it; a run that has ended serves nothing.
+#[tokio::test(start_paused = true)]
+async fn the_daemons_tools_get_the_run_and_an_ended_run_serves_nothing() {
+    let g = Gate::new();
+    let x = world(MemoryStore::default(), vec![drafter(&g)], vec![asks(1)]).await;
+    x.add(ask(10, THREAD_A));
+    x.until("working", |x| x.drafters().iter().any(working))
+        .await;
+    let (run, tools) = x.run_tools(0);
+    let rec = w(tools.run(&run)).await.unwrap();
+    assert_eq!(
+        (rec.role, rec.live, rec.worktree.clone()),
+        (Role::Drafter, true, None)
+    );
+    let search = serde_json::from_value(json!({"query": "PAY-42"})).unwrap();
+    w(tools.events_search(&run, search)).await.unwrap();
+    let calls = x.tools.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, McpTool::EventsSearch);
+    assert_eq!(calls[0].0.session, x.drafters()[0].id);
+    assert_eq!(calls[0].0.run, run);
+    assert_eq!(calls[0].0.record, rec);
+    g.open();
+    x.until("done", |x| {
+        matches!(x.drafters()[0].state, SessionState::Done { .. })
+    })
+    .await;
+    assert_eq!(w(tools.run(&run)).await, None);
+}
+
+/// The store keeps one drafter to a thread: the host refuses a second, naming the first, and
+/// launches nothing for it.
+#[tokio::test(start_paused = true)]
+async fn the_host_refuses_a_second_drafter_for_a_thread() {
+    let g = Gate::new();
+    let x = world(MemoryStore::default(), vec![drafter(&g)], vec![asks(1)]).await;
+    x.add(ask(10, THREAD_A));
+    x.until("working", |x| x.drafters().iter().any(working))
+        .await;
+    let first = x.drafters()[0].clone();
+    let err = w(x.host.start_given(first.setup.clone(), Some(9)))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, HostError::DrafterBusy { current } if *current == first.id),
+        "{err:?}"
+    );
+    assert_eq!(x.drafters().len(), 1);
+    assert_eq!(x.launcher.launched().len(), 1);
+    g.open();
+}
+
+// ---------------------------------------------------------------- ended drafters
+
+/// A drafter's run that waits until it is stopped.
+fn hanging() -> Script {
+    Script {
+        on_start: vec![],
+        turns: vec![vec![Step::Hang]],
+    }
+}
+
+fn stopped(r: &SessionRecord) -> bool {
+    r.state == SessionState::Stopped
+}
+
+/// The intake's More never runs a stopped or failed session again: it answers Ended, launches
+/// nothing and changes nothing.
+#[tokio::test(start_paused = true)]
+async fn more_for_a_stopped_or_failed_session_is_refused_and_changes_nothing() {
+    let failing = Script {
+        on_start: vec![],
+        turns: vec![vec![Step::Exit(1)]],
+    };
+    let x = world(
+        MemoryStore::default(),
+        vec![hanging(), failing],
+        vec![asks(1), asks(1)],
+    )
+    .await;
+    x.add(ask(10, THREAD_A));
+    x.until("working", |x| x.drafters().iter().any(working))
+        .await;
+    let a = x.drafters()[0].id.clone();
+    w(x.host.stop(&a)).await.unwrap();
+    x.until("stopped", |x| {
+        x.store.record(&a).is_some_and(|r| stopped(&r))
+    })
+    .await;
+    x.add(ask(10, THREAD_B));
+    x.until("failed", |x| {
+        x.drafters()
+            .iter()
+            .any(|r| matches!(r.state, SessionState::Failed { .. }))
+    })
+    .await;
+    let b = x
+        .drafters()
+        .into_iter()
+        .find(|r| matches!(r.state, SessionState::Failed { .. }))
+        .unwrap()
+        .id;
+    for id in [a, b] {
+        let before = x.store.record(&id).unwrap();
+        let err = w(x
+            .host
+            .more(&id, Turn::more(String::from("New messages.")), 99))
+        .await
+        .unwrap_err();
+        assert!(matches!(err, HostError::Ended), "{err:?}");
+        assert_eq!(x.store.record(&id).unwrap(), before);
+    }
+    assert_eq!(x.launcher.launched().len(), 2);
+}
+
+/// The person stops a thread's drafter after the store named it and before its new asks go:
+/// they go to a new drafter, and the stopped one stays stopped.
+#[tokio::test(start_paused = true)]
+async fn a_drafter_stopped_before_its_new_asks_go_leaves_them_to_a_new_one() {
+    let g = Gate::new();
+    let x = world(
+        MemoryStore::default(),
+        vec![hanging(), drafter(&g)],
+        vec![asks(1), asks(1)],
+    )
+    .await;
+    x.add(ask(10, THREAD_A));
+    x.until("working", |x| x.drafters().iter().any(working))
+        .await;
+    let first = x.drafters()[0].id.clone();
+    let (reached, go) = x.store.hold_drafter_of();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    x.add(ask(11, THREAD_A));
+    within(PAUSED_BOUND, "the store named it", reached.notified()).await;
+    w(x.host.stop(&first)).await.unwrap();
+    x.until("stopped", |x| {
+        x.store.record(&first).is_some_and(|r| stopped(&r))
+    })
+    .await;
+    go.notify_one();
+    x.until("a new drafter", |x| x.drafters().len() == 2).await;
+    let second = x.drafters().into_iter().find(|r| r.id != first).unwrap();
+    assert_eq!(second.setup.thread, Some(thread(THREAD_A)));
+    assert_eq!(second.given_through, Some(2));
+    assert!(stopped(&x.store.record(&first).unwrap()));
+    assert_eq!(x.launcher.launched().len(), 2);
+    g.open();
+}
+
+// ---------------------------------------------------------------- run names
+
+/// A run's name is its own for all time: the same session's first run after a restart is
+/// named otherwise, so the daemon's tools never take its calls for the earlier run's.
+#[tokio::test(start_paused = true)]
+async fn a_sessions_run_after_a_restart_has_a_name_no_earlier_run_had() {
+    let x = world(MemoryStore::default(), vec![hanging()], vec![asks(1)]).await;
+    x.add(ask(10, THREAD_A));
+    x.until("working", |x| x.drafters().iter().any(working))
+        .await;
+    let y = world(x.store.copy(), vec![hanging()], vec![]).await;
+    y.until("resumed", |y| y.starts() == [true]).await;
+    let (before, after) = (x.run_tools(0).0, y.run_tools(0).0);
+    assert_eq!(
+        x.launcher.launched()[0].0.session,
+        y.launcher.launched()[0].0.session
+    );
+    assert_ne!(before, after);
+    let args = json!({"text": "On it."});
+    assert_ne!(
+        CallKey::of(&before, McpTool::ProposeAction, &args).unwrap(),
+        CallKey::of(&after, McpTool::ProposeAction, &args).unwrap()
+    );
+}
+
+/// The wait doubles to five minutes, no more: seven refused records, then one that lands.
+#[tokio::test(start_paused = true)]
+async fn an_intake_whose_records_keep_failing_waits_five_minutes_at_most() {
+    let store = MemoryStore::default();
+    store.refuse_records_times(7);
+    let quiet = json!({"verdicts": []});
+    let x = world(store, vec![], vec![quiet; 8]).await;
+    x.add(stored(message(10, THREAD_A, "message.channel", "lunch?")));
+    // Longer than `until`'s bound: 685 s of the paused clock.
+    within(Duration::from_secs(900), "recorded", async {
+        while x.store.cursor() != Some(1) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let at = x.store.record_attempts();
+    // Each wait, then the collector's 10 s quiet.
+    let gaps: Vec<u64> = at.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
+    assert_eq!(gaps, [15, 20, 30, 50, 90, 170, 310]);
+}

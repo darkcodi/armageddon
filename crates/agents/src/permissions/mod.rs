@@ -124,7 +124,9 @@ impl fmt::Display for PromptId {
 pub struct RunFacts {
     pub session: SessionId,
     pub role: Role,
-    pub workstream: WorkstreamId,
+    /// `None`: a loose run, in no workstream. Its prompts offer no "Always allow", since
+    /// a rule is a workstream's, and no rule answers it.
+    pub workstream: Option<WorkstreamId>,
     /// The coder's and the reviewer's worktree, canonical: the hook's `--worktree`.
     pub worktree: Option<PathBuf>,
     /// The daemon's API socket: the hook's `--api-socket`.

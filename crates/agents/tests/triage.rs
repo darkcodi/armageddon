@@ -88,6 +88,18 @@ fn decided(t: &TriageEvent) -> (Kind, bool, Option<Playbook>, Rule) {
 // ---- the rules -----------------------------------------------------------------------------
 
 #[test]
+fn history_is_skipped_before_anything_else() {
+    let mut t = te(
+        1,
+        "message.dm",
+        json!({"deleted": true,
+        "actor": {"id": "U0Z", "name": "zzz", "is_me": true}}),
+    );
+    t.history = true;
+    assert_eq!(rule(&t), Ruled::Skip(Skip::History));
+}
+
+#[test]
 fn a_tombstone_is_skipped_before_anything_else() {
     let t = te(
         1,

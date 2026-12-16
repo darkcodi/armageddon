@@ -14,11 +14,12 @@ use std::time::Duration;
 use armageddon_agents::claude::argv::{Start, session_args};
 use armageddon_agents::fake::{FakeRuntime, HostAction, ManualWall, Record, Script, Step};
 use armageddon_agents::governor::{GovernedRuntime, Governor, Limit, Limits, MemoryLedger};
-use armageddon_agents::host::memory::{FakeLauncher, FakeRequests, MemoryStore, Write};
+use armageddon_agents::host::memory::{FakeLauncher, FakeRequests, FakeTools, MemoryStore, Write};
 use armageddon_agents::host::{
     ANSWER_LOST, BridgeWait, Ends, GO_ON, Host, HostError, HostSessionId, OpenTool, Parts,
     RESTARTED, Reasked, SessionRecord, SessionSetup, TRY_AGAIN, Turn, TurnKind,
 };
+use armageddon_agents::mcp::Proposes;
 use armageddon_agents::{AgentEvent, Role, RunResult, SessionId};
 use armageddon_proto::local_api::agents::asks::{
     AskBrief, AskWhat, Call, Cut, Permission, Question,
@@ -27,6 +28,7 @@ use armageddon_proto::local_api::agents::transcript::{
     EntryWhat, OutcomeStatus, ResumedWhy, ToolCall,
 };
 use armageddon_proto::local_api::agents::{Failure, Held, SessionState};
+use armageddon_proto::local_api::ids::WorkstreamId;
 use common::*;
 use jiff::tz::TimeZone;
 use serde_json::json;
@@ -71,6 +73,7 @@ async fn world_with(
         launcher: launcher.clone(),
         requests: requests.clone(),
         wall: Arc::new(wall),
+        tools: Arc::new(FakeTools::new(store.clone())),
     }))
     .await
     .unwrap();
@@ -96,12 +99,15 @@ fn setup(ends: Ends) -> SessionSetup {
         model: None,
         prompt: Some("PROMPT".into()),
         budget_usd: Some(0.5),
-        workstream: Some("ws_1".into()),
+        workstream: Some(WorkstreamId::try_from("ws_01JFZ0000000000000000000WS").unwrap()),
         first: Turn {
             text: "FIRST".into(),
             kind: TurnKind::First,
         },
         ends,
+        proposes: Proposes::Any,
+        thread: None,
+        nonce: None,
     }
 }
 
@@ -683,9 +689,9 @@ async fn a_stop_the_store_refuses_still_ends_the_process_and_its_task() {
     x.store.refuse("the disk is full");
     assert_eq!(
         w(x.host.stop(&id)).await,
-        Err(HostError::Store(armageddon_agents::host::StoreError(
-            "the disk is full".into()
-        )))
+        Err(HostError::Store(
+            armageddon_agents::host::StoreError::Failed("the disk is full".into())
+        ))
     );
     assert!(x.actions().contains(&HostAction::Stopped));
     x.no_tasks().await;
@@ -785,6 +791,7 @@ fn left(
         queued_turn: None,
         bridge_wait: None,
         open_tools: Vec::new(),
+        given_through: None,
     };
     f(&mut r);
     let id = r.id.clone();

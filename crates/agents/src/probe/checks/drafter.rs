@@ -175,6 +175,7 @@ impl ToolHost for DrafterHost {
             live: true,
             worktree: None,
             proposes: self.proposes.clone(),
+            workstream: None,
         };
         Box::pin(async move { Some(r) })
     }

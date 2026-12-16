@@ -10,12 +10,14 @@
 //!   a task's end and the next. No lock is held across an await.
 //! - **Every state is written before it is shown** (I5): a reply comes after the write.
 
+pub mod intake;
 pub mod launch;
 #[cfg(any(test, feature = "fake"))]
 pub mod memory;
 mod restart;
 mod session;
 pub mod store;
+pub mod tools;
 pub mod transcript;
 
 use std::collections::HashMap;
@@ -25,12 +27,15 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, oneshot};
 
+pub use intake::{DrafterConfig, Intake, IntakeParts};
 pub use launch::{Launch, LaunchFor, Launcher};
 pub use restart::{Reasked, Requests};
 pub use store::{
-    ANSWER_LOST, BridgeWait, Ends, GO_ON, HostSessionId, HostStore, OpenTool, RESTARTED,
-    SessionRecord, SessionSetup, StoreError, TRY_AGAIN, Turn, TurnKind,
+    ANSWER_LOST, BridgeWait, Ends, EventWorkstream, GO_ON, HostSessionId, HostStore, IntakeStore,
+    MAX_EVENTS_AFTER, OpenTool, RESTARTED, SessionRecord, SessionSetup, StoreError, StoredEvent,
+    TRY_AGAIN, ThreadKey, TriageWrite, Turn, TurnKind,
 };
+pub use tools::{DaemonTools, HostRun, HostTools};
 
 use armageddon_proto::local_api::agents::transcript::MAX_MESSAGE_CHARS;
 use armageddon_proto::local_api::agents::{Held, SessionState};
@@ -45,6 +50,8 @@ pub struct Parts {
     pub launcher: Arc<dyn Launcher>,
     pub requests: Arc<dyn Requests>,
     pub wall: Arc<dyn Wall>,
+    /// What the daemon does for a run's tools.
+    pub tools: Arc<dyn DaemonTools>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -58,10 +65,26 @@ pub enum HostError {
     Invalid(&'static str),
     #[error("the session has too many commands waiting")]
     Busy,
+    /// The thread has a current drafter: a second can't run.
+    #[error("the thread already has a drafter")]
+    DrafterBusy { current: HostSessionId },
     #[error(transparent)]
-    Store(#[from] StoreError),
+    Store(StoreError),
     #[error("the session's task ended before it answered")]
     Gone,
+    /// The intake's new asks for a drafter that has failed or been stopped: they are for a
+    /// new one, never a reason to run it again.
+    #[error("the session has ended")]
+    Ended,
+}
+
+impl From<StoreError> for HostError {
+    fn from(e: StoreError) -> Self {
+        match e {
+            StoreError::DrafterBusy { current } => Self::DrafterBusy { current },
+            e => Self::Store(e),
+        }
+    }
 }
 
 /// The agent host: a cheap handle to clone.
@@ -72,6 +95,8 @@ pub(crate) struct Shared {
     parts: Parts,
     tasks: Mutex<HashMap<HostSessionId, mpsc::Sender<Cmd>>>,
     running: AtomicUsize,
+    /// The ToolHost every run is served by.
+    tools: Arc<HostTools>,
 }
 
 pub(crate) type Reply = oneshot::Sender<Result<(), HostError>>;
@@ -80,12 +105,14 @@ pub(crate) enum Cmd {
     Stop(Reply),
     Retry(Reply),
     Message(String, Reply),
+    /// A drafter's thread has new events: the turn, and the last seq it gives.
+    More(Turn, i64, Reply),
 }
 
 impl Cmd {
     fn reply(self, r: Result<(), HostError>) {
         let tx = match self {
-            Cmd::Stop(tx) | Cmd::Retry(tx) | Cmd::Message(_, tx) => tx,
+            Cmd::Stop(tx) | Cmd::Retry(tx) | Cmd::Message(_, tx) | Cmd::More(_, _, tx) => tx,
         };
         let _ = tx.send(r);
     }
@@ -108,10 +135,12 @@ impl Shared {
 impl Host {
     /// The host, after the restart rule has run over every session left open.
     pub async fn open(parts: Parts) -> Result<Self, HostError> {
+        let tools = Arc::new(HostTools::new(Arc::clone(&parts.tools)));
         let host = Host(Arc::new(Shared {
             parts,
             tasks: Mutex::default(),
             running: AtomicUsize::new(0),
+            tools,
         }));
         restart::run(&host.0).await?;
         Ok(host)
@@ -119,6 +148,16 @@ impl Host {
 
     /// Starts a session: Queued (written before this answers), then its first run.
     pub async fn start(&self, setup: SessionSetup) -> Result<HostSessionId, HostError> {
+        self.start_given(setup, None).await
+    }
+
+    /// [`Self::start`] for a drafter given the events up to seq `given_through`: its record
+    /// keeps that, with its thread, before its run is admitted.
+    pub async fn start_given(
+        &self,
+        setup: SessionSetup,
+        given_through: Option<i64>,
+    ) -> Result<HostSessionId, HostError> {
         let p = &self.0.parts;
         let at = p.wall.now();
         let model = setup.model.clone().unwrap_or_default();
@@ -142,6 +181,7 @@ impl Host {
             resumed_after_restart: false,
             bridge_wait: None,
             open_tools: Vec::new(),
+            given_through,
         };
         p.store.save(record.clone()).await?;
         let id = record.id.clone();
@@ -169,6 +209,18 @@ impl Host {
         }
         let text = text.to_owned();
         self.command(id, |r| Cmd::Message(text, r)).await
+    }
+
+    /// A drafter's thread has new events, up to seq `given_through`: `turn` goes to its
+    /// process, joins its queued turn, or resumes it.
+    pub async fn more(
+        &self,
+        id: &HostSessionId,
+        turn: Turn,
+        given_through: i64,
+    ) -> Result<(), HostError> {
+        self.command(id, |r| Cmd::More(turn, given_through, r))
+            .await
     }
 
     /// How many session tasks run, and how many senders the map holds.

@@ -180,7 +180,8 @@ impl Facts {
 pub struct Prompt {
     pub id: PromptId,
     pub role: Role,
-    pub workstream: WorkstreamId,
+    /// `None` for a loose run: its card offers no "Always allow".
+    pub workstream: Option<WorkstreamId>,
     /// The tool's name on the wire (`Bash`, `mcp__armageddon__bridge_request`).
     pub tool: Cut,
     /// Claude Code's name for it, when it gives one.

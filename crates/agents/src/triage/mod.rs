@@ -44,6 +44,9 @@ pub struct TriageEvent {
     pub workstream: Option<String>,
     /// You replied in its subject after it (SPEC §10.1).
     pub answered: bool,
+    /// It occurred before its scope was first declared, or, with no scope, before its
+    /// bridge was added: history, never triaged ([`rules`], rule 0).
+    pub history: bool,
 }
 
 impl TriageEvent {
@@ -52,6 +55,7 @@ impl TriageEvent {
             event,
             workstream: None,
             answered: false,
+            history: false,
         }
     }
 }
@@ -156,6 +160,8 @@ pub enum Skip {
     Tombstone,
     /// Your own (SPEC §10.1): it closes loops.
     Mine,
+    /// It occurred before its scope was first declared: a bridge's backfill.
+    History,
 }
 
 /// Why an event has no verdict of the model's.

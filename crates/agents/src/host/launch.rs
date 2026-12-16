@@ -5,22 +5,45 @@
 use std::any::Any;
 use std::path::PathBuf;
 
+use std::sync::Arc;
+
+use armageddon_proto::local_api::ids::WorkstreamId;
+
 use super::store::HostSessionId;
 use crate::mcp::endpoint::ParentPid;
+use crate::mcp::{RunRef, ToolHost};
 use crate::model::{Role, SessionId};
 use crate::runtime::BoxFuture;
 use crate::spec::HookCommand;
 
 /// The run a launch is for.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone)]
 pub struct LaunchFor {
     pub session: HostSessionId,
     pub claude: SessionId,
     pub role: Role,
-    pub workstream: Option<String>,
+    pub workstream: Option<WorkstreamId>,
     pub cwd: PathBuf,
     /// Whether the run resumes Claude Code's session.
     pub resumed: bool,
+    /// The run, as its endpoint's server names it.
+    pub run: RunRef,
+    /// What the endpoint serves: `Server::new(tools, run, bounds)`.
+    pub tools: Arc<dyn ToolHost>,
+}
+
+impl std::fmt::Debug for LaunchFor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LaunchFor")
+            .field("session", &self.session)
+            .field("claude", &self.claude)
+            .field("role", &self.role)
+            .field("workstream", &self.workstream)
+            .field("cwd", &self.cwd)
+            .field("resumed", &self.resumed)
+            .field("run", &self.run)
+            .finish_non_exhaustive()
+    }
 }
 
 /// A run's launch: kept for as long as its process runs, and dropped once it has exited.

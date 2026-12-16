@@ -78,7 +78,7 @@ fn run_of(role: Role, wt: &Path) -> RunFacts {
     RunFacts {
         session: spec(role, wt).id,
         role,
-        workstream: WorkstreamId::try_from(WS).unwrap(),
+        workstream: Some(WorkstreamId::try_from(WS).unwrap()),
         worktree: (role == Role::Coder).then(|| wt.to_owned()),
         api_socket: None,
     }
@@ -716,4 +716,39 @@ proptest! {
             wire_has_no_updated_permissions(&a);
         }
     }
+}
+
+/// A loose run, in no workstream: no rule answers it (rules are a workstream's), and its
+/// prompt offers no "Always allow".
+#[tokio::test]
+async fn a_loose_run_is_answered_by_no_rule_and_offered_no_always_allow() {
+    let (_dir, wt) = worktree();
+    let host = ScriptedHost::new(reads());
+    let in_ws = run_of(Role::Coder, &wt);
+    host.add_rule(rule(&in_ws, "Bash", json!({"command": "touch"})));
+    let loose = RunFacts {
+        workstream: None,
+        ..in_ws
+    };
+    let perms = Permissions::new(Arc::new(host.clone()), PermissionConfig::new(HOUR));
+    host.attach(&perms);
+    host.answer("Bash", Choice::AllowOnce);
+    let rt = FakeRuntime::new([Script {
+        on_start: vec![],
+        turns: vec![vec![bash("touch made.txt")]],
+    }]);
+    let h = rt.start(spec(Role::Coder, &wt)).await.unwrap();
+    let mut h = perms.wrap(h, loose);
+    h.send("go").await.unwrap();
+    while let Some(ev) = next(&mut h).await {
+        if matches!(ev, AgentEvent::Result(_) | AgentEvent::Exited { .. }) {
+            break;
+        }
+    }
+    let shown = host.shown();
+    assert_eq!(shown.len(), 1, "the person is asked, not the rule");
+    assert_eq!(shown[0].workstream, None);
+    assert_eq!(shown[0].rule, None);
+    let by: Vec<By> = host.recorded().into_iter().map(|(_, o)| o.by).collect();
+    assert_eq!(by, [By::Person]);
 }

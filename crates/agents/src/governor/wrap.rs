@@ -8,7 +8,7 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::day::{Micros, micros};
-use super::{Governor, Outcome, Permit, Waiting};
+use super::{Governor, Outcome, Permit, RunId, Waiting};
 use crate::model::{AgentEvent, Role, RuntimeCaps, SessionId};
 use crate::runtime::{
     AgentRuntime, BoxFuture, Generated, Inference, InferenceError, RuntimeError, SessionHandle,
@@ -128,6 +128,11 @@ impl std::fmt::Debug for Admitted {
 }
 
 impl Admitted {
+    /// The run's id in the ledger, which no other run ever had: `None` once started.
+    pub fn run(&self) -> Option<&RunId> {
+        self.permit.as_ref().map(Permit::id)
+    }
+
     /// Starts (or resumes) the session, its permit held until it exits. A start that fails
     /// charges what ran: nothing for a spec or program that couldn't start, or for a spec that
     /// isn't the one the ticket admitted.

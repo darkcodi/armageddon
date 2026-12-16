@@ -92,7 +92,7 @@ pub(super) async fn permission_rules(ctx: &Ctx) -> Result<(), String> {
         let run = RunFacts {
             session: p.spec.id.clone(),
             role: Role::Coder,
-            workstream: WorkstreamId::try_from(WORKSTREAM).map_err(s)?,
+            workstream: Some(WorkstreamId::try_from(WORKSTREAM).map_err(s)?),
             worktree: Some(work.clone()),
             api_socket: None,
         };

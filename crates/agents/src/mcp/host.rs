@@ -21,10 +21,11 @@
 //!     pending answers "sent" with the same request. Once it has been answered, the same
 //!     arguments make a new request, since the answer may have changed.
 //!   - After a resume the model doesn't always repeat a call byte for byte. A second
-//!     proposal from the same run, of the same kind and for the same target, while the first
-//!     is pending, is a **revision** of it: one card with the newer payload, never a second
-//!     card, since two cards could both be approved. (The daemon builds this with M4's
-//!     proposals.)
+//!     proposal from the same session, of the same kind and for the same target, while the
+//!     first is pending, is a **revision** of it: one card with the newer payload, never a
+//!     second card, since two cards could both be approved. A session, not a run: a resumed
+//!     session is a new run, and its proposal still revises the card. (The daemon builds
+//!     this with M4's proposals.)
 //! - **No tool approves** (I1). `propose_action` makes a proposal that a person approves in
 //!   the app; nothing a host returns may say otherwise.
 //! - **What others wrote is data** (I4). A host returns [`Data`], which the server only ever
@@ -36,6 +37,7 @@
 use std::path::PathBuf;
 
 use armageddon_proto::ids::{BridgeId, EventId};
+use armageddon_proto::local_api::ids::WorkstreamId;
 use armageddon_proto::vocab::StandardActionKind;
 use serde::Serialize;
 use serde_json::Value;
@@ -62,6 +64,9 @@ pub struct RunRecord {
     pub worktree: Option<PathBuf>,
     /// What its `propose_action` may propose. Required, so no record leaves it out.
     pub proposes: Proposes,
+    /// Its workstream, from the daemon's record: where its proposals are filed, whatever the
+    /// model wrote. `None`: a loose run, filed loose.
+    pub workstream: Option<WorkstreamId>,
 }
 
 /// What a run may propose.

@@ -151,6 +151,27 @@ impl ReplyRun {
     pub fn built(&self) -> &Built {
         &self.built
     }
+
+    /// The turn for a drafter already running for `group`'s thread: the thread again, with
+    /// its new asks, in a data block with the drafter's own `nonce`, which its instructions
+    /// name. Its proposal stays the first one's (`in` names the thread), and a second
+    /// proposal revises the card.
+    pub fn more(
+        group: &ReplyGroup,
+        thread: &[Event],
+        me: &[(BridgeId, Account)],
+        workstream: Option<&str>,
+        now: Timestamp,
+        nonce: Nonce,
+    ) -> Result<String, PromptError> {
+        let data = ReplyData::new(group, thread, me, workstream, now);
+        let built = PromptBuilder::new(nonce)
+            .system(ROLE)
+            .user(USER_MORE)
+            .data(&data)?
+            .build()?;
+        Ok(built.user().to_owned())
+    }
 }
 
 /// The data block: the thread, and which messages ask and which one is answered.
@@ -439,3 +460,9 @@ person decide. Leave workstream out: the reply belongs to this thread.\n\
 5. Then end your turn, and don't propose again.";
 
 const USER: &str = "Draft a reply to the message that the data block's answer names.";
+
+const USER_MORE: &str = "New messages came in this thread. The data block below has the thread \
+again, between markers with the same n as before; answer names the newest message that asks the \
+person something. If the reply you proposed no longer answers every asking message, call \
+propose_action again as before, with the same bridge, kind and in, and a reply that does: it \
+replaces your proposal. Then end your turn.";

@@ -310,6 +310,8 @@ pub enum NoRule {
     NotInRole { role: Role, tool: String },
     #[error("no rule could cover this call")]
     Uncoverable,
+    #[error("a run in no workstream has no rules")]
+    Loose,
     #[error("a prefix is plain words, the first naming a command of its own: {0:?}")]
     BadPrefix(String),
 }
@@ -380,6 +382,7 @@ impl Rule {
         req: &PermissionRequest,
         made_at: Timestamp,
     ) -> Result<Self, NoRule> {
+        let workstream = run.workstream.clone().ok_or(NoRule::Loose)?;
         let tool = req.tool_name.as_str();
         let matcher = if tool == BuiltinTool::Bash.name() {
             let prefix = req
@@ -403,7 +406,7 @@ impl Rule {
         } else {
             return Err(NoRule::NoMatcher(tool.to_owned()));
         };
-        let rule = Self::new(run.workstream.clone(), run.role, matcher, made_at)?;
+        let rule = Self::new(workstream, run.role, matcher, made_at)?;
         if !rule.covers(run, req) {
             return Err(NoRule::Uncoverable);
         }
@@ -429,7 +432,9 @@ impl Rule {
     /// Whether this rule answers `req` in `run`: the same workstream, the same role, and a
     /// matcher that covers it.
     pub fn covers(&self, run: &RunFacts, req: &PermissionRequest) -> bool {
-        self.workstream == run.workstream && self.role == run.role && self.matcher.covers(run, req)
+        run.workstream.as_ref() == Some(&self.workstream)
+            && self.role == run.role
+            && self.matcher.covers(run, req)
     }
 }
 

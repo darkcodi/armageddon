@@ -1,6 +1,10 @@
 //! Triage's rules (plan §3.4): what SPEC's own fields settle, with no call.
 //!
 //! In order, the first that applies wins:
+//! 0. history: it occurred before its scope was first declared (or, with no scope, before
+//!    its bridge was added). A bridge's backfill is stored and searchable, never triaged,
+//!    so a bridge added later doesn't wake a week of old messages. A late event that
+//!    occurred after that line is triaged: a catch-up is what you'd want to hear about;
 //! 1. a tombstone (`deleted`): skipped, the daemon handles it (SPEC §10.3);
 //! 2. your own message or action (`actor.is_me`): skipped, it closes loops (SPEC §10.1);
 //! 3. you replied in its subject after it (`answered`): Update, not needing you;
@@ -42,6 +46,9 @@ fn decided(rule: Rule, kind: Kind, needs_you: bool, playbook: Option<Playbook>) 
 
 pub fn rule(te: &TriageEvent) -> Ruled {
     let e = &te.event;
+    if te.history {
+        return Ruled::Skip(Skip::History);
+    }
     if e.deleted {
         return Ruled::Skip(Skip::Tombstone);
     }

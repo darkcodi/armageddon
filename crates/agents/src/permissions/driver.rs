@@ -280,13 +280,16 @@ impl Driver {
         if let Some(a) = builtin::answer(&self.run, &req, &pre) {
             return self.send(&id, &req, a, By::Builtin, None).await;
         }
-        // Rules that can't be read answer nothing: the person is asked.
-        let rules = self.host().rules(&self.run.workstream, self.run.role).await;
-        if let Some(a) = rules
-            .ok()
-            .and_then(|r| Rules::new(r).answer(&self.run, &req))
-        {
-            return self.send(&id, &req, a, By::Rule, None).await;
+        // Rules that can't be read answer nothing: the person is asked. A loose run has
+        // none to read.
+        if let Some(ws) = &self.run.workstream {
+            let rules = self.host().rules(ws, self.run.role).await;
+            if let Some(a) = rules
+                .ok()
+                .and_then(|r| Rules::new(r).answer(&self.run, &req))
+            {
+                return self.send(&id, &req, a, By::Rule, None).await;
+            }
         }
         let prompt = Prompt::new(&self.run, &req, (self.perms.0.config.now)());
         let (tx, rx) = oneshot::channel();

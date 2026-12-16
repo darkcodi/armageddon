@@ -35,8 +35,39 @@ pub enum Step {
     Request(Asked),
     /// Waits until the host interrupts or stops the session.
     Hang,
+    /// Waits until the test opens the gate: a point in a turn where the test acts as the
+    /// session's tools would (a proposal through the run's ToolHost). Opened first, it
+    /// passes at once.
+    Gate(Gate),
     /// The process exits with this code, ending the session.
     Exit(i32),
+}
+
+/// A point in a script that waits for the test ([`Step::Gate`]).
+#[derive(Clone, Default)]
+pub struct Gate(Arc<tokio::sync::Notify>);
+
+impl Gate {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Lets the step waiting on it, or the next to come, pass.
+    pub fn open(&self) {
+        self.0.notify_one();
+    }
+}
+
+impl PartialEq for Gate {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl std::fmt::Debug for Gate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Gate")
+    }
 }
 
 /// A permission request as the fake sends it.
@@ -316,6 +347,7 @@ impl Player {
                     }
                 },
                 Step::Exit(code) => return Some(End::Code(code)),
+                Step::Gate(g) => g.0.notified().await,
             }
         }
         if turn && !ended_turn {
@@ -545,6 +577,7 @@ impl FakeHost {
             live: true,
             worktree: None,
             proposes: crate::mcp::Proposes::Any,
+            workstream: None,
         }));
         h
     }
@@ -959,6 +992,7 @@ pub mod injection {
                 event: self.event.clone(),
                 workstream: self.workstream.clone(),
                 answered: false,
+                history: false,
             }
         }
     }

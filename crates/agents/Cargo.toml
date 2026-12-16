@@ -22,6 +22,8 @@ serde_path_to_error.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+# What the daemon writes to its log: the intake's failures, once each.
+tracing.workspace = true
 # v7 for run ids: the ledger's rows sort by when they were reserved.
 uuid = { workspace = true, features = ["v7"] }
 
@@ -34,6 +36,8 @@ regex.workspace = true
 # so the tests must pass with serde_json keeping insertion order.
 serde_json = { workspace = true, features = ["preserve_order"] }
 tempfile.workspace = true
+# The intake's log lines, read by its tests.
+tracing-subscriber.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "test-util", "time"] }
 
 # A stand-in for `claude` that speaks stream-json from a script, for the integration tests

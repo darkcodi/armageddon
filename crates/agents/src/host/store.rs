@@ -6,13 +6,19 @@
 
 use std::path::PathBuf;
 
+use armageddon_proto::Event;
+use armageddon_proto::hello::Account;
+use armageddon_proto::ids::{BridgeId, Ref};
 use armageddon_proto::local_api::agents::SessionState;
 use armageddon_proto::local_api::agents::transcript::{EntryWhat, ToolCall};
+use armageddon_proto::local_api::ids::WorkstreamId;
 use armageddon_proto::time::Timestamp;
 
+use crate::mcp::Proposes;
 use crate::model::{Role, SessionId};
-
+use crate::prompt::Nonce;
 use crate::runtime::BoxFuture;
+
 /// A session: `ses_` and a ULID, made by the store. Claude Code's own id for the
 /// conversation is [`SessionRecord::claude`].
 pub use armageddon_proto::local_api::ids::SessionId as HostSessionId;
@@ -37,11 +43,26 @@ pub struct SessionSetup {
     pub prompt: Option<String>,
     /// Each run's most, in US dollars; `None` when the person set no budget.
     pub budget_usd: Option<f64>,
-    /// The workstream, from the daemon's own record: never from the model.
-    pub workstream: Option<String>,
+    /// The workstream, from the daemon's own record: never from the model. `None`: a loose
+    /// session, whose proposals are filed loose.
+    pub workstream: Option<WorkstreamId>,
     /// The first turn: the playbook's message, or yours.
     pub first: Turn,
     pub ends: Ends,
+    /// What its runs may propose ([`crate::mcp::RunRecord::proposes`]).
+    pub proposes: Proposes,
+    /// A drafter's thread: one drafter per thread ([`HostStore::drafter_of`]).
+    pub thread: Option<ThreadKey>,
+    /// A playbook's nonce, kept so a later message's data block has the same markers as the
+    /// first's, which the instructions name.
+    pub nonce: Option<Nonce>,
+}
+
+/// A thread: its bridge and its subject.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ThreadKey {
+    pub bridge: BridgeId,
+    pub subject: Ref,
 }
 
 /// A message to send as a run's turn.
@@ -65,6 +86,8 @@ pub enum TurnKind {
     Restarted,
     /// The daemon's own line: an answer the session waited for was lost in a restart.
     Lost,
+    /// A drafter's thread has new events: our words and a data block, never yours.
+    More,
 }
 
 /// Every run is sent a turn: Claude Code, started or resumed headless, runs one only for a
@@ -115,6 +138,22 @@ impl Turn {
         }
     }
 
+    pub fn more(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            kind: TurnKind::More,
+        }
+    }
+
+    /// `next` after this one, in one turn: a turn waiting is never replaced. It keeps this
+    /// one's kind.
+    pub fn join(self, next: Turn) -> Turn {
+        Turn {
+            text: format!("{}\n\n{}", self.text, next.text),
+            kind: self.kind,
+        }
+    }
+
     pub fn lost() -> Self {
         Self {
             text: ANSWER_LOST.into(),
@@ -162,6 +201,9 @@ pub struct SessionRecord {
     /// The tool rows still open, written with the state at each call and result: a restart
     /// closes them as cut.
     pub open_tools: Vec<OpenTool>,
+    /// A drafter's: the last event seq it was given. An event at or below it is never
+    /// given again, whatever a re-triage after a restart says.
+    pub given_through: Option<i64>,
 }
 
 /// A tool call under way: its transcript row.
@@ -172,8 +214,13 @@ pub struct OpenTool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("the agents' store: {0}")]
-pub struct StoreError(pub String);
+pub enum StoreError {
+    #[error("the agents' store: {0}")]
+    Failed(String),
+    /// The write would make a second current drafter for a thread: `current` is the one.
+    #[error("the thread already has a drafter")]
+    DrafterBusy { current: HostSessionId },
+}
 
 /// The daemon's store, for the host. Each call is one write or one read; none waits on
 /// anything but the store.
@@ -202,4 +249,78 @@ pub trait HostStore: Send + Sync {
     ) -> BoxFuture<'_, Result<(), StoreError>>;
     /// Every session that hasn't ended, for the restart.
     fn open_sessions(&self) -> BoxFuture<'_, Result<Vec<SessionRecord>, StoreError>>;
+    /// The thread's current drafter:
+    /// - a session with this thread that hasn't ended (Done, Failed and Stopped have);
+    /// - or a Done one whose proposal still waits in the Inbox: the agents screen shows it
+    ///   Done with its card pending, and a new message revises that card.
+    ///
+    /// A save that would make a second one is refused, [`StoreError::DrafterBusy`].
+    fn drafter_of(
+        &self,
+        thread: ThreadKey,
+    ) -> BoxFuture<'_, Result<Option<HostSessionId>, StoreError>>;
+}
+
+/// A stored event, with what the intake needs to know of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredEvent {
+    pub bridge: BridgeId,
+    pub event: Event,
+    /// The workstream it was matched to.
+    pub workstream: Option<EventWorkstream>,
+    /// You replied in its subject after it (SPEC §10.1).
+    pub answered: bool,
+    /// It occurred before its scope was first declared (or, with no scope, before its
+    /// bridge was added): never triaged.
+    pub history: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventWorkstream {
+    pub id: WorkstreamId,
+    pub title: String,
+}
+
+/// One burst's triage, kept with the cursor in one transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TriageWrite {
+    pub at: Timestamp,
+    /// The last seq the intake read for it. The cursor moves here even when the rules
+    /// settled every event: a batch they drop whole is never read again.
+    pub through: i64,
+    /// The seqs triaged (in the burst); may be empty.
+    pub events: Vec<i64>,
+    /// The [`crate::triage::TriageRecord`] as JSON, which the store keeps and never reads.
+    pub record: String,
+}
+
+/// The most events [`IntakeStore::events_after`] answers.
+pub const MAX_EVENTS_AFTER: usize = 500;
+
+/// The daemon's stored events, for the intake. It mirrors core's store.
+pub trait IntakeStore: Send + Sync {
+    /// The cursor. With none yet, it is set to the newest event's seq (0 with none), so the
+    /// first start triages nothing from before it; afterwards it is answered unchanged.
+    fn begin_intake(&self) -> BoxFuture<'_, Result<i64, StoreError>>;
+    /// The events after `cursor`, by seq: at most `limit` (≤ [`MAX_EVENTS_AFTER`]) and
+    /// 8 MiB, and at least one when there is one. A seq is a revision's: each new revision of
+    /// an event (an edit, a deletion) takes a new seq, higher than every seq before it, and an
+    /// event is read with its latest content, at its latest seq.
+    fn events_after(
+        &self,
+        cursor: i64,
+        limit: usize,
+    ) -> BoxFuture<'_, Result<Vec<(i64, StoredEvent)>, StoreError>>;
+    /// Keeps the triage and moves the cursor to `through`, in one transaction. Refused:
+    /// `through` at or below the cursor, an event above `through` or at or below the
+    /// cursor, or no cursor.
+    fn record_triage(&self, write: TriageWrite) -> BoxFuture<'_, Result<(), StoreError>>;
+    /// The thread as stored, any order.
+    fn thread(
+        &self,
+        bridge: BridgeId,
+        subject: Ref,
+    ) -> BoxFuture<'_, Result<Vec<Event>, StoreError>>;
+    /// The person's account on each bridge.
+    fn me(&self) -> BoxFuture<'_, Result<Vec<(BridgeId, Account)>, StoreError>>;
 }

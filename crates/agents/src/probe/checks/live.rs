@@ -80,6 +80,7 @@ impl ToolHost for ProbeHost {
                 live: true,
                 worktree: None,
                 proposes: Proposes::Any,
+                workstream: None,
             })
         })
     }

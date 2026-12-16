@@ -1,0 +1,275 @@
+//! The intake's test world, shared by the intake's test binaries: a daemon's host and intake
+//! on a MemoryStore, with FakeRuntime drafters, FakeInference and FakeTools.
+#![allow(
+    dead_code,
+    unused_imports,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic
+)]
+
+pub use std::sync::Arc;
+pub use std::time::Duration;
+
+pub use crate::common::*;
+pub use armageddon_agents::fake::{
+    FakeInference, FakeRuntime, Gate, HostAction, ManualWall, Record, Script, Step,
+};
+pub use armageddon_agents::governor::{GovernedRuntime, Governor, Limit, Limits, MemoryLedger};
+pub use armageddon_agents::host::memory::{FakeLauncher, FakeRequests, FakeTools, MemoryStore};
+pub use armageddon_agents::host::{
+    DrafterConfig, EventWorkstream, Host, HostError, HostSessionId, Intake, IntakeParts, Parts,
+    Reasked, SessionRecord, StoredEvent, ThreadKey, Turn,
+};
+pub use armageddon_agents::mcp::catalogue::ProposeAction;
+pub use armageddon_agents::mcp::{CallKey, DoneWords, Proposes, RunRef, ToolHost};
+pub use armageddon_agents::model::McpTool;
+pub use armageddon_agents::triage::TriageConfig;
+pub use armageddon_agents::{AgentEvent, Role, RunResult};
+pub use armageddon_proto::Event;
+pub use armageddon_proto::ids::{BridgeId, Ref};
+pub use armageddon_proto::local_api::agents::SessionState;
+pub use armageddon_proto::local_api::ids::WorkstreamId;
+pub use jiff::tz::TimeZone;
+pub use serde_json::{Value, json};
+
+pub const PAUSED_BOUND: Duration = Duration::from_secs(600);
+pub const WS: &str = "ws_01JFZ0000000000000000000WS";
+pub const THREAD_A: &str = "slack:thread:C0123:1734259000.000050";
+pub const THREAD_B: &str = "slack:thread:C0123:1734260000.000050";
+
+pub struct World {
+    pub host: Host,
+    pub intake: Intake,
+    pub store: MemoryStore,
+    pub record: Record,
+    pub ledger: MemoryLedger,
+    pub launcher: Arc<FakeLauncher>,
+    pub inference: FakeInference,
+    pub tools: FakeTools,
+    pub _dir: tempfile::TempDir,
+}
+
+pub fn roomy() -> Limits {
+    Role::ALL
+        .iter()
+        .fold(Limits::new(Limit::new(6).per_day(25.0)), |l, r| {
+            l.with(*r, Limit::new(3).per_day(10.0))
+        })
+}
+
+/// A daemon on `store`: its host (the restart rule run) and its intake, told how far the
+/// store's events go.
+pub async fn world(store: MemoryStore, scripts: Vec<Script>, answers: Vec<Value>) -> World {
+    let wall = ManualWall::new("2026-12-15T09:30:00Z".parse().unwrap(), TimeZone::UTC);
+    let ledger = MemoryLedger::default();
+    let gov = Governor::open(roomy(), Arc::new(ledger.clone()), Arc::new(wall.clone()))
+        .await
+        .unwrap();
+    let fake = FakeRuntime::new(scripts);
+    let record = fake.record();
+    let dir = tempfile::tempdir().unwrap();
+    let launcher = Arc::new(FakeLauncher::new(dir.path()));
+    let tools = FakeTools::new(store.clone());
+    let host = w(Host::open(Parts {
+        store: Arc::new(store.clone()),
+        runtime: Arc::new(GovernedRuntime::new(fake, gov)),
+        launcher: launcher.clone(),
+        requests: Arc::new(FakeRequests::new(Reasked::Lost)),
+        wall: Arc::new(wall.clone()),
+        tools: Arc::new(tools.clone()),
+    }))
+    .await
+    .unwrap();
+    let inference = FakeInference::new(answers.into_iter().map(FakeInference::value));
+    let intake = Intake::start(
+        host.clone(),
+        IntakeParts {
+            store: Arc::new(store.clone()),
+            inference: Arc::new(inference.clone()),
+            triage: TriageConfig::new(dir.path().to_owned()),
+            drafter: DrafterConfig {
+                cwd: "/data/drafters".into(),
+                model: None,
+                budget_usd: Some(0.5),
+            },
+            wall: Arc::new(wall),
+        },
+    );
+    // Its cursor set: events stored from here on are after it.
+    within(BOUND, "the intake to begin", async {
+        while store.cursor().is_none() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+    let x = World {
+        host,
+        intake,
+        store,
+        record,
+        ledger,
+        launcher,
+        inference,
+        tools,
+        _dir: dir,
+    };
+    x.signal();
+    x
+}
+
+impl World {
+    /// The daemon says how far the stored events go.
+    pub fn signal(&self) {
+        let newest = self.store.store_event_count();
+        self.intake.stored(newest);
+    }
+
+    pub fn add(&self, e: StoredEvent) -> i64 {
+        let seq = self.store.store_event(e);
+        self.intake.stored(seq);
+        seq
+    }
+
+    pub fn sent(&self) -> Vec<String> {
+        self.record
+            .actions()
+            .into_iter()
+            .filter_map(|a| match a {
+                HostAction::Sent(t) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn starts(&self) -> Vec<bool> {
+        self.record
+            .actions()
+            .into_iter()
+            .filter_map(|a| match a {
+                HostAction::Started { resumed, .. } => Some(resumed),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn drafters(&self) -> Vec<SessionRecord> {
+        self.store.sessions()
+    }
+
+    /// Waits for `done`, up to ten minutes of the paused clock: past the collector's quiet
+    /// and its oldest event's minute, and still a few milliseconds of real time.
+    pub async fn until(&self, what: &str, done: impl Fn(&World) -> bool) {
+        within(PAUSED_BOUND, what, async {
+            while !done(self) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+    }
+
+    /// The `n`th run's tools, as its endpoint's server would call them.
+    pub fn run_tools(&self, n: usize) -> (RunRef, Arc<dyn ToolHost>) {
+        let l = &self.launcher.launched()[n].0;
+        (l.run.clone(), Arc::clone(&l.tools))
+    }
+
+    /// Run `n` proposes a reply in `in_`, naming a workstream of the model's own.
+    pub async fn propose(&self, n: usize, in_: &str, text: &str) -> DoneWords {
+        let (run, tools) = self.run_tools(n);
+        let a: ProposeAction = serde_json::from_value(json!({
+            "bridge": "slack",
+            "kind": "message.reply",
+            "payload": {"in": in_, "text": text},
+            "why_now": "Dana asked.",
+            "sources": [{"bridge": "slack", "id": in_}],
+            "workstream": "elsewhere",
+        }))
+        .unwrap();
+        let key = CallKey::of(&run, McpTool::ProposeAction, &json!({"text": text})).unwrap();
+        w(tools.propose_action(&run, key, a)).await.unwrap().words
+    }
+}
+
+pub fn slack() -> BridgeId {
+    BridgeId::try_from("slack").unwrap()
+}
+
+pub fn ws() -> WorkstreamId {
+    WorkstreamId::try_from(WS).unwrap()
+}
+
+/// A message in `thread`, `n` minutes after 09:00.
+pub fn message(n: u32, thread: &str, kind: &str, text: &str) -> Event {
+    serde_json::from_value(json!({
+        "id": format!("slack:msg:C0123:17342590{n:02}.000100"),
+        "kind": kind,
+        "occurred_at": format!("2026-12-15T09:{n:02}:00Z"),
+        "scope": "channel:C0123",
+        "subject": thread,
+        "text": text,
+        "actor": {"id": "U0D", "name": "dana"},
+        "mentions_me": true,
+    }))
+    .unwrap()
+}
+
+pub fn stored(event: Event) -> StoredEvent {
+    StoredEvent {
+        bridge: slack(),
+        event,
+        workstream: Some(EventWorkstream {
+            id: ws(),
+            title: "Release 2.31".into(),
+        }),
+        answered: false,
+        history: false,
+    }
+}
+
+pub fn ask(n: u32, thread: &str) -> StoredEvent {
+    stored(message(
+        n,
+        thread,
+        "message.mention",
+        &format!("question {n}?"),
+    ))
+}
+
+/// Triage's answer: every ref asks, with the reply playbook.
+pub fn asks(refs: usize) -> Value {
+    let verdicts: Vec<Value> = (1..=refs)
+        .map(|i| {
+            json!({"event": format!("e{i}"), "kind": "ask", "needs_you": true,
+                "playbook": "reply", "why_now": "asked"})
+        })
+        .collect();
+    json!({ "verdicts": verdicts })
+}
+
+/// A drafter's run: it waits at `gate` (where the test proposes), then ends its turn.
+pub fn drafter(gate: &Gate) -> Script {
+    Script {
+        on_start: vec![],
+        turns: vec![vec![
+            Step::Gate(gate.clone()),
+            Step::Emit(AgentEvent::Result(RunResult {
+                subtype: "success".into(),
+                cost_usd: Some(0.02),
+                result: Some("Drafted the reply.".into()),
+                ..RunResult::default()
+            })),
+        ]],
+    }
+}
+
+pub fn thread(subject: &str) -> ThreadKey {
+    ThreadKey {
+        bridge: slack(),
+        subject: Ref::try_from(subject).unwrap(),
+    }
+}
+
+pub fn working(r: &SessionRecord) -> bool {
+    matches!(r.state, SessionState::Working { .. })
+}

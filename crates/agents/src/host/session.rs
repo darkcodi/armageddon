@@ -13,11 +13,14 @@ use tokio::time::Instant;
 
 use super::launch::LaunchFor;
 use super::store::{Ends, HostSessionId, OpenTool, SessionRecord, StoreError, Turn};
+use super::tools::HostRun;
 use super::transcript::{cut, cut_short, outcome, tool_call, words};
 use super::{Begin, Cmd, HostError, Reply, Shared};
 use crate::governor::day::micros;
-use crate::governor::{Ticket, Waiting};
+use crate::governor::{RunId, Ticket, Waiting};
+use crate::mcp::{RunRecord, RunRef};
 use crate::model::{AgentEvent, RunResult};
+use crate::roles::{DirKind, RoleSpec};
 use crate::runtime::SessionHandle;
 use crate::spec::{Budget, SessionSpec};
 use armageddon_proto::local_api::agents::transcript::{EntryWhat, ResumedWhy, ToolCall};
@@ -89,6 +92,20 @@ fn open_rows(run: &Running) -> Vec<OpenTool> {
             call: call.clone(),
         })
         .collect()
+}
+
+/// `next` after the turn waiting, if one does.
+fn joined(waiting: Option<Turn>, next: Turn) -> Turn {
+    match waiting {
+        Some(t) => t.join(next),
+        None => next,
+    }
+}
+
+/// A drafter's new events into the record: joined to the turn its next run sends.
+fn give(rec: &mut SessionRecord, turn: Turn, through: i64) {
+    rec.queued_turn = Some(joined(rec.queued_turn.take(), turn));
+    rec.given_through = Some(rec.given_through.map_or(through, |g| g.max(through)));
 }
 
 fn held(w: Option<Waiting>) -> Held {
@@ -184,6 +201,31 @@ impl Task {
     /// A command to a session with no process.
     async fn at_rest(&mut self, mut rec: SessionRecord, cmd: Cmd) -> Option<SessionRecord> {
         match cmd {
+            Cmd::More(turn, through, reply) => {
+                // Run again only while it may still be its thread's drafter: never over a
+                // person's Stop, nor after a failure.
+                if matches!(
+                    rec.state,
+                    SessionState::Failed { .. } | SessionState::Stopped
+                ) {
+                    let _ = reply.send(Err(HostError::Ended));
+                    return Some(rec);
+                }
+                give(&mut rec, turn, through);
+                match &rec.state {
+                    // Kept for its next run: after your answer, or once handed back.
+                    SessionState::NeedsYou { .. }
+                    | SessionState::Live { .. }
+                    | SessionState::Queued { .. }
+                    | SessionState::Working { .. } => {
+                        let saved = self.save(&rec).await;
+                        let ok = saved.is_ok();
+                        let _ = reply.send(saved);
+                        ok.then_some(rec)
+                    }
+                    _ => self.run(rec, Some(reply)).await,
+                }
+            }
             Cmd::Stop(reply) => match &rec.state {
                 SessionState::Live { .. } => {
                     let _ = reply.send(Err(HostError::Conflict("it's live: hand it back first")));
@@ -346,6 +388,16 @@ impl Task {
                             None => After::Lost,
                         };
                     }
+                    Some(Cmd::More(turn, through, r)) => {
+                        // Joined to the turn its run will send.
+                        give(&mut rec, turn, through);
+                        let saved = self.save(&rec).await;
+                        let ok = saved.is_ok();
+                        let _ = r.send(saved);
+                        if !ok {
+                            return After::Lost;
+                        }
+                    }
                     Some(c) => c.reply(Err(HostError::Conflict("it's queued"))),
                     // Not reached: the map holds a sender while the task runs.
                     None => return After::Lost,
@@ -370,6 +422,23 @@ impl Task {
                 return self.fail(rec, Failure::Error { text }, true).await;
             }
         };
+        // Served from here until the process has ended: an ended run serves nothing. Named by
+        // its ledger id, which no other run ever had, in this daemon or any before it: the
+        // daemon's tools key what a run files by it.
+        let ledger = admitted.run().cloned().unwrap_or_else(RunId::random);
+        let serving_run = RunRef(format!("{}/{}", rec.id, ledger.as_str()));
+        let serving = self.shared.tools.serve(HostRun {
+            session: rec.id.clone(),
+            run: serving_run.clone(),
+            record: RunRecord {
+                role: rec.setup.role,
+                live: true,
+                worktree: (RoleSpec::of(rec.setup.role).dir == DirKind::Worktree)
+                    .then(|| rec.setup.cwd.clone()),
+                proposes: rec.setup.proposes.clone(),
+                workstream: rec.setup.workstream.clone(),
+            },
+        });
         let launch = self
             .shared
             .parts
@@ -381,6 +450,8 @@ impl Task {
                 workstream: rec.setup.workstream.clone(),
                 cwd: rec.setup.cwd.clone(),
                 resumed,
+                run: serving_run.clone(),
+                tools: Arc::clone(&self.shared.tools) as Arc<dyn crate::mcp::ToolHost>,
             })
             .await;
         let launch = match launch {
@@ -453,6 +524,10 @@ impl Task {
                         let sent = self.message(&mut run, &handle, text).await;
                         let _ = r.send(sent);
                     }
+                    Some(Cmd::More(turn, through, r)) => {
+                        let sent = self.more(&mut rec, &mut run, &handle, turn, through).await;
+                        let _ = r.send(sent);
+                    }
                     Some(Cmd::Retry(r)) => {
                         let _ = r.send(Err(HostError::Conflict("it's working")));
                     }
@@ -462,6 +537,7 @@ impl Task {
         };
         drop(handle);
         drop(launch);
+        drop(serving);
         // A row still open says the run ended before its call did.
         for (_, n, call, began) in run.tools.drain(..) {
             let took = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -562,7 +638,27 @@ impl Task {
         if !run.closing && handle.send(text.clone()).await.is_ok() {
             run.turns_out += 1;
         } else {
-            run.next = Some(Turn::you(text));
+            run.next = Some(joined(run.next.take(), Turn::you(text)));
+        }
+        Ok(())
+    }
+
+    /// A drafter's new events while its process runs: its next turn, or, once its input is
+    /// closed, the next run's. The record says what it was given before it is sent.
+    async fn more(
+        &self,
+        rec: &mut SessionRecord,
+        run: &mut Running,
+        handle: &SessionHandle,
+        turn: Turn,
+        through: i64,
+    ) -> Result<(), HostError> {
+        rec.given_through = Some(rec.given_through.map_or(through, |g| g.max(through)));
+        self.save(rec).await?;
+        if !run.closing && handle.send(turn.text.clone()).await.is_ok() {
+            run.turns_out += 1;
+        } else {
+            run.next = Some(joined(run.next.take(), turn));
         }
         Ok(())
     }

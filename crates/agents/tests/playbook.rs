@@ -427,3 +427,47 @@ fn the_instructions_say_who_the_person_is() {
     let bare = ReplyRun::new(g, &[], &[], None, now(), Nonce::fixed(FIXED)).unwrap();
     assert!(data(&bare).get("me").is_none());
 }
+
+/// A thread's new asks for its running drafter: our words, then the thread in a data block
+/// marked with the drafter's own nonce, which its instructions name. What the thread says
+/// stays inside the block.
+#[test]
+fn a_threads_new_asks_go_to_its_drafter_in_a_block_with_its_own_nonce() {
+    let later = in_thread(15, "and the release notes too?", true);
+    let g = &group(vec![ask(dana()), ask(later.clone())])[0];
+    let more = ReplyRun::more(
+        g,
+        &[sam(), dana(), later.clone()],
+        &me(),
+        Some("Release 2.31"),
+        now(),
+        Nonce::fixed(FIXED),
+    )
+    .unwrap();
+    let first = dana_run();
+    let nonce = first.built().nonce().to_string();
+    assert!(
+        more.starts_with("New messages came in this thread."),
+        "{more}"
+    );
+    assert!(more.contains(&format!("<<<DATA {nonce}>>>")));
+    assert!(
+        more.trim_end()
+            .ends_with(&format!("<<<END DATA {nonce}>>>"))
+    );
+    let (before, block) = more.split_once("<<<DATA").unwrap();
+    // The thread's words only after the block opens.
+    assert!(!before.contains("release notes"));
+    let block: Value = serde_json::from_str(
+        block
+            .split_once('\n')
+            .unwrap()
+            .1
+            .rsplit_once("\n<<<END DATA")
+            .unwrap()
+            .0,
+    )
+    .unwrap();
+    assert_eq!(block["asking"], json!(["e2", "e3"]));
+    assert_eq!(block["answer"], json!("e3"));
+}

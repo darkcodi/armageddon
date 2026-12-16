@@ -77,6 +77,8 @@ pub(crate) struct Shared {
     /// `true` while an accepted hello stands: nothing is pushed otherwise (SPEC §7.4).
     pub(crate) gate: watch::Sender<bool>,
     pub(crate) trigger: watch::Sender<Trigger>,
+    /// Set once the bridge begins to stop.
+    pub(crate) stopping: watch::Sender<bool>,
     /// Something was pushed to the outbox.
     pub(crate) wake: Notify,
 }
@@ -134,6 +136,7 @@ impl Shared {
             status_changed: watch::Sender::new(0),
             gate: watch::Sender::new(false),
             trigger: watch::Sender::new(Trigger::default()),
+            stopping: watch::Sender::new(false),
             wake: Notify::new(),
         }
     }

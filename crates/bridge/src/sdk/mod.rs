@@ -47,6 +47,7 @@ mod clock;
 mod daemon;
 mod env;
 mod fsutil;
+mod guard;
 mod hello;
 mod journal;
 mod keys;
@@ -305,8 +306,8 @@ impl<B: Bridge> Sdk<B> {
         log.info(format!("listening on {base_url}"));
 
         shared.request_configure();
+        let executor = tokio::spawn(actions::executor(shared.clone(), bridge.clone(), queued));
         let tasks = vec![
-            tokio::spawn(actions::executor(shared.clone(), bridge.clone(), queued)),
             tokio::spawn(hello::announcer(shared.clone(), bridge)),
             tokio::spawn(push::pusher(shared.clone())),
             tokio::spawn(push::status_pusher(shared.clone())),
@@ -316,6 +317,7 @@ impl<B: Bridge> Sdk<B> {
             ctx: Ctx(shared),
             server: Some(server),
             stop_serving: Some(stop_serving),
+            executor: Some(executor),
             tasks,
         })
     }
@@ -327,6 +329,7 @@ pub struct Running {
     ctx: Ctx,
     server: Option<JoinHandle<()>>,
     stop_serving: Option<tokio::sync::oneshot::Sender<()>>,
+    executor: Option<JoinHandle<()>>,
     tasks: Vec<JoinHandle<()>>,
 }
 
@@ -348,17 +351,24 @@ impl Running {
         &self.ctx
     }
 
-    /// Stops serving, keeps pushing for up to `drain` while anything waits, then stops. What
-    /// is still waiting stays in the outbox.
+    /// Stops serving and takes no new action. Within `drain`, an action running finishes,
+    /// and what waits in the outbox is pushed; then it stops. An action still running then is
+    /// cut off (`unknown` at the next start); actions not begun, and what the outbox still
+    /// holds, wait for the next start.
     pub async fn stop(mut self, drain: Duration) {
         if let Some(stop) = self.stop_serving.take() {
             let _ = stop.send(());
         }
         let shared = &self.ctx.0;
         let deadline = tokio::time::Instant::now() + drain;
+        shared.stopping.send_replace(true);
+        if let Some(executor) = self.executor.as_mut() {
+            let _ = tokio::time::timeout_at(deadline, executor).await;
+        }
         while !shared.outbox.is_empty() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
+        // An action still running is cut off when `self` drops, below.
         for task in &self.tasks {
             task.abort();
         }
@@ -370,6 +380,9 @@ impl Running {
 
 impl Drop for Running {
     fn drop(&mut self) {
+        if let Some(executor) = &self.executor {
+            executor.abort();
+        }
         for task in &self.tasks {
             task.abort();
         }

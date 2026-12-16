@@ -291,9 +291,15 @@ async fn action_post(
 
 /// `GET /v1/actions/{idempotency_key}` (SPEC §9.5).
 async fn action_get(State(app): State<Arc<App>>, Path(key): Path<String>) -> Response {
-    let reply = armageddon_proto::IdempotencyKey::try_from(key.as_str())
-        .ok()
-        .and_then(|key| app.shared.keys.get(&key));
+    let keys = app.shared.keys.clone();
+    let reply = tokio::task::spawn_blocking(move || {
+        armageddon_proto::IdempotencyKey::try_from(key.as_str())
+            .ok()
+            .and_then(|key| keys.get(&key))
+    })
+    .await
+    .ok()
+    .flatten();
     match reply {
         Some(reply) => json(StatusCode::OK, &reply),
         None => error(

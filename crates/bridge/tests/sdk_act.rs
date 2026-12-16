@@ -35,6 +35,8 @@ struct Actor {
     /// `hold` waits here until the test lets it go.
     gate: Arc<Notify>,
     holding: Arc<AtomicU32>,
+    /// `hold`s let go and finished.
+    released: Arc<AtomicU32>,
 }
 
 impl Actor {
@@ -83,6 +85,7 @@ impl Bridge for Actor {
             "hold" => {
                 self.holding.fetch_add(1, Ordering::SeqCst);
                 self.gate.notified().await;
+                self.released.fetch_add(1, Ordering::SeqCst);
                 Acted::succeeded(Receipt::default())
             }
             "fail" => Acted::Failed(
@@ -90,6 +93,7 @@ impl Bridge for Actor {
                     .with_retryable(true),
             ),
             "unknown" => Acted::unknown("the source timed out"),
+            "panic" => panic!("the author's own words: secret-ish"),
             "precondition" => Acted::precondition_failed("exists", "nothing"),
             _ => Acted::succeeded(Receipt {
                 r#ref: Some(Ref::try_from("echo:msg:ops:9").unwrap()),
@@ -547,4 +551,159 @@ async fn calls_with_one_key_at_once_take_it_once() {
     assert!(statuses.iter().all(|s| *s == 202 || *s == 200));
     outcome(&daemon, &key(1)).await;
     assert_eq!(actor.acts_of(&key(1)), 1);
+}
+
+/// A panic in `act` ends that action as `unknown`, in fixed words; the next one still runs.
+#[tokio::test]
+async fn a_panic_in_act_makes_that_action_unknown_and_the_next_still_runs() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let actor = Actor::default();
+    let started = start(actor.clone(), &daemon, dir.path()).await;
+    assert_eq!(post(&started, &mark(1, "panic")).await.0, 202);
+    assert_eq!(post(&started, &mark(2, "succeed")).await.0, 202);
+
+    let unknown = outcome(&daemon, &key(1)).await;
+    assert_eq!(unknown["status"], "unknown");
+    assert_eq!(unknown["error"]["code"], "internal");
+    assert!(!unknown.to_string().contains("secret-ish"), "{unknown}");
+    assert_eq!(outcome(&daemon, &key(2)).await["status"], "succeeded");
+    assert_eq!(
+        get(&started, &key(1)).await.1["outcome"]["status"],
+        "unknown"
+    );
+    assert_eq!((actor.acts_of(&key(1)), actor.acts_of(&key(2))), (1, 1));
+    let errors = started.lines.at(Level::Error);
+    assert_eq!(
+        errors.iter().filter(|l| l.contains(&key(1))).count(),
+        1,
+        "{errors:?}"
+    );
+    assert!(!started.lines.text().contains("secret-ish"));
+}
+
+/// A bridge whose `configure` panics the first time only.
+#[derive(Clone, Default)]
+struct Flaky {
+    panicked: Arc<AtomicBool>,
+    runs: Arc<AtomicU32>,
+}
+
+impl Bridge for Flaky {
+    fn describe(&self) -> Describe {
+        Describe::new("Flaky", "1.0.0", "echo").event_kinds(["message.channel"])
+    }
+
+    async fn configure(&self, _settings: &Settings, _ctx: &Ctx) -> Configured {
+        self.runs.fetch_add(1, Ordering::SeqCst);
+        if !self.panicked.swap(true, Ordering::SeqCst) {
+            panic!("configure fell over");
+        }
+        Configured::ok()
+    }
+}
+
+/// A panic in `configure` is the bridge's error state, said in hello; the next change runs
+/// `configure` again.
+#[tokio::test]
+async fn a_panic_in_configure_is_an_error_state_until_configure_runs_again() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let flaky = Flaky::default();
+    let started = start(flaky.clone(), &daemon, dir.path()).await;
+    let seen = daemon
+        .wait_for(WITHIN, |s| {
+            s.iter()
+                .any(|s| s.path == "/v1/hello" && s.body["state"] == "error")
+        })
+        .await;
+    let hello = seen.iter().rfind(|s| s.path == "/v1/hello").unwrap();
+    assert_eq!(hello.body["message"], "The bridge failed while configuring");
+    assert_eq!(health(&started).await["state"], "error");
+
+    started.ctx().reconfigure();
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter()
+                .any(|s| s.path == "/v1/hello" && s.body["state"] == "ok")
+        })
+        .await;
+    assert_eq!(flaky.runs.load(Ordering::SeqCst), 2);
+    assert_eq!(health(&started).await["state"], "ok");
+}
+
+/// Stopping lets an action that is running finish within the drain, and its outcome is pushed;
+/// an action not yet begun waits for the next start.
+#[tokio::test]
+async fn stopping_lets_the_running_action_finish_and_leaves_the_rest_for_the_next_start() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let actor = Actor::default();
+    let Started { running, .. } = start(actor.clone(), &daemon, dir.path()).await;
+    let base = running.base_url().clone();
+    let call = |body: Value| {
+        let base = base.clone();
+        async move {
+            http()
+                .post(base.endpoint("/v1/actions"))
+                .bearer_auth(TOKEN)
+                .body(serde_json::to_vec(&body).unwrap())
+                .send()
+                .await
+                .unwrap()
+                .status()
+                .as_u16()
+        }
+    };
+    assert_eq!(call(mark(1, "hold")).await, 202);
+    wait_until("the action to hold", || {
+        actor.holding.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    assert_eq!(call(mark(2, "succeed")).await, 202);
+
+    let stopping = tokio::spawn(running.stop(Duration::from_secs(10)));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    actor.gate.notify_one();
+    stopping.await.unwrap();
+    assert_eq!(outcome(&daemon, &key(1)).await["status"], "succeeded");
+    assert_eq!(actor.acts_of(&key(2)), 0, "not begun once stopping");
+
+    let again = Actor::default();
+    let _restarted = start(again.clone(), &daemon, dir.path()).await;
+    assert_eq!(outcome(&daemon, &key(2)).await["status"], "succeeded");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let of_1: Vec<Value> = daemon
+        .outcomes()
+        .into_iter()
+        .filter(|o| o["idempotency_key"] == key(1).as_str())
+        .collect();
+    assert_eq!(of_1.len(), 1, "nothing more for the finished one");
+    assert_eq!(again.acts_of(&key(1)), 0);
+}
+
+/// An action still running when the drain ends is cut off: `unknown` at the next start.
+#[tokio::test]
+async fn an_action_running_past_the_drain_is_unknown_at_the_next_start() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let actor = Actor::default();
+    let started = start(actor.clone(), &daemon, dir.path()).await;
+    assert_eq!(post(&started, &mark(1, "hold")).await.0, 202);
+    wait_until("the action to hold", || {
+        actor.holding.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    started.running.stop(Duration::from_millis(300)).await;
+    assert!(daemon.outcomes().is_empty());
+    // Cut off: let go now, it never goes on.
+    actor.gate.notify_one();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(actor.released.load(Ordering::SeqCst), 0);
+
+    let again = Actor::default();
+    let _restarted = start(again.clone(), &daemon, dir.path()).await;
+    let unknown = outcome(&daemon, &key(1)).await;
+    assert_eq!(unknown["status"], "unknown");
+    assert_eq!(again.acts_of(&key(1)), 0);
 }

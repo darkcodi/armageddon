@@ -9,6 +9,7 @@ use armageddon_proto::{ErrorCode, HelloResponse, StatusPush};
 
 use super::bridge::{Bridge, Configured, Ctx};
 use super::daemon::Answer;
+use super::guard::{Panicked, guarded};
 use super::push::Backoff;
 use super::shared::{Shared, Trigger};
 use crate::Pacer;
@@ -37,7 +38,15 @@ pub(crate) async fn announcer<B: Bridge>(shared: Arc<Shared>, bridge: Arc<B>) {
         if want.configure > done.configure {
             done.configure = want.configure;
             let configured = match shared.settings.current() {
-                Ok(settings) => bridge.configure(&settings, &ctx).await,
+                Ok(settings) => match guarded(bridge.configure(&settings, &ctx)).await {
+                    Ok(configured) => configured,
+                    Err(Panicked) => {
+                        shared
+                            .log
+                            .error("configure panicked; it runs again at the next change");
+                        Configured::error("The bridge failed while configuring")
+                    }
+                },
                 Err(e) => {
                     shared.log.error(format!("the settings can't be read: {e}"));
                     Configured::error("The bridge's settings can't be read")

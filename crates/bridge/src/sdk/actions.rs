@@ -17,6 +17,7 @@ use armageddon_proto::{ErrorCode, ErrorDetail, IdempotencyKey, Timestamp};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::bridge::{Bridge, Ctx};
+use super::guard::{Panicked, guarded};
 use super::keys::{Begin, elapsed, outcome};
 use super::points::CrashPoint;
 use super::server::Hooks;
@@ -137,16 +138,30 @@ fn expired(deadline: Timestamp) -> ErrorDetail {
     )
 }
 
-/// Runs each queued key, one at a time.
+/// Runs each queued key, one at a time, until the bridge stops: from then on it takes no new
+/// key (those stay `received`, and run at the next start), and the one running finishes.
 pub(crate) async fn executor<B: Bridge>(
     shared: Arc<Shared>,
     bridge: Arc<B>,
     mut queue: UnboundedReceiver<IdempotencyKey>,
 ) {
-    while let Some(key) = queue.recv().await {
+    let mut stopping = shared.stopping.subscribe();
+    loop {
+        let key = tokio::select! {
+            biased;
+            _ = stopping.wait_for(|stopping| *stopping) => return,
+            key = queue.recv() => match key {
+                Some(key) => key,
+                None => return,
+            },
+        };
         run(&shared, bridge.as_ref(), key).await;
     }
 }
+
+/// The outcome of an `act` that panicked: fixed words, never the panic's own.
+const ACT_PANICKED: &str =
+    "the bridge failed while performing this action: it may or may not have happened";
 
 async fn run<B: Bridge>(shared: &Arc<Shared>, bridge: &B, key: IdempotencyKey) {
     let keys = shared.keys.clone();
@@ -187,6 +202,21 @@ async fn run<B: Bridge>(shared: &Arc<Shared>, bridge: &B, key: IdempotencyKey) {
     shared.points.at(CrashPoint::ActionActed);
 
     let at = shared.clock.now();
+    let acted = match acted {
+        Ok(acted) => acted,
+        Err(Panicked) => {
+            shared.log.error(format!(
+                "actions: {key} panicked in act; its outcome is unknown"
+            ));
+            let unknown = outcome(
+                &key,
+                ActionStatus::Unknown,
+                at,
+                Some(ErrorDetail::new(ErrorCode::Internal, ACT_PANICKED)),
+            );
+            return finish(shared, key, unknown).await;
+        }
+    };
     let done = match acted {
         Acted::Succeeded(receipt) => ActionOutcome {
             receipt: Some(receipt),
@@ -211,13 +241,13 @@ async fn watched<B: Bridge>(
     action: &ActionRequest,
     starts: u32,
     now: Timestamp,
-) -> Acted {
+) -> Result<Acted, Panicked> {
     let ctx = Ctx(shared.clone());
     let acting = async {
         if action.kind == StandardActionKind::TestEcho {
-            echo(starts)
+            Ok(echo(starts))
         } else {
-            bridge.act(action, &ctx).await
+            guarded(bridge.act(action, &ctx)).await
         }
     };
     tokio::pin!(acting);

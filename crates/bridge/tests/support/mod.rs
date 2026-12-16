@@ -130,7 +130,6 @@ impl FakeDaemon {
         self.seen().into_iter().filter(|s| s.path == path).collect()
     }
 
-    /// The ids of every event pushed, in the order the pushes came.
     /// Every outcome pushed, in order.
     pub fn outcomes(&self) -> Vec<Value> {
         self.of("/v1/outcomes")
@@ -139,6 +138,7 @@ impl FakeDaemon {
             .collect()
     }
 
+    /// The ids of every event pushed, in the order the pushes came.
     pub fn event_ids(&self) -> Vec<String> {
         self.of("/v1/events")
             .iter()

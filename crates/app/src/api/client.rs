@@ -24,14 +24,17 @@ use armageddon_proto::local_api::topics::{Subscribe, Unsubscribe};
 use armageddon_proto::local_api::wire::{
     ApiError, ApiErrorCode, EncodeError, Incoming, Lagged, Push, Request, Response, encode_line,
 };
+use armageddon_proto::local_api::workstreams::WorkstreamList;
 use armageddon_proto::local_api::{
     Bridge, BridgesChange, Call, Capability, ClientHello, ClientKind, CoverageChange,
-    DecideRefused, HelloResult, Method, PushData, ScopeSummary, Snapshot, Subscribed, Topic,
+    DecideRefused, HelloResult, Method, ProposalBrief, PushData, ScopeSummary, Snapshot,
+    Subscribed, Topic, WorkstreamsChange,
 };
 use futures::channel::oneshot;
 use jiff::Timestamp;
 
 use super::conn::{Conn, Event, SendError, Why};
+use super::inbox::InboxState;
 
 /// What the daemon last said, as the app shows it.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -40,6 +43,10 @@ pub struct Data {
     pub coverage: Vec<ScopeSummary>,
     /// Each watched bridge's log, its lines as they came (M3-bridges words them).
     pub logs: HashMap<BridgeId, LogPage>,
+    /// The Inbox, once its snapshot came. Never cached: its rows hold a source's words.
+    pub inbox: Option<InboxState>,
+    /// The workstreams' heads, once their snapshot came. Never cached, as the Inbox.
+    pub workstreams: Option<WorkstreamList>,
 }
 
 /// Why the app and the daemon don't fit: one of them was updated.
@@ -133,6 +140,23 @@ struct Watch {
     seq: Option<u64>,
 }
 
+/// How long after a refused subscribe it is asked again, by default: as reconnects go.
+const RETRY: [Duration; 4] = [
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(10),
+];
+
+/// A subscribe the daemon refused.
+struct Refusal {
+    error: ApiError,
+    /// Refusals in a row.
+    tries: usize,
+    /// When to ask again; `None` while asked.
+    again: Option<Instant>,
+}
+
 pub struct Client {
     version: String,
     clock: Monotonic,
@@ -161,6 +185,10 @@ pub struct Client {
     /// How many times each bridge's log has been replaced by a snapshot: a `lagged` one shows
     /// as a new count, and a log view shows that snapshot in place of what it showed.
     log_snapshots: HashMap<BridgeId, u64>,
+    /// Topics whose subscribe the daemon refused, until their snapshot comes.
+    refused: HashMap<Topic, Refusal>,
+    /// [`RETRY`], or the store's backoff.
+    retry: Vec<Duration>,
 }
 
 impl Client {
@@ -172,19 +200,25 @@ impl Client {
     /// A client that knows nothing yet, timing its answers by `clock`.
     pub fn with_clock(version: impl Into<String>, clock: Monotonic) -> Self {
         // Always watched: the bridges, for the sidebar's health line and Settings' nav, and
-        // every scope's coverage; both are what the cache keeps.
-        let watched = [Topic::Bridges, Topic::Coverage]
-            .into_iter()
-            .map(|topic| {
-                (
-                    topic,
-                    Watch {
-                        count: 1,
-                        seq: None,
-                    },
-                )
-            })
-            .collect();
+        // every scope's coverage, both of which the cache keeps; the Inbox and the
+        // workstreams, for the main window.
+        let watched = [
+            Topic::Bridges,
+            Topic::Coverage,
+            Topic::Inbox,
+            Topic::Workstreams,
+        ]
+        .into_iter()
+        .map(|topic| {
+            (
+                topic,
+                Watch {
+                    count: 1,
+                    seq: None,
+                },
+            )
+        })
+        .collect();
         Self {
             version: version.into(),
             clock,
@@ -203,6 +237,28 @@ impl Client {
             known: false,
             generation: 0,
             log_snapshots: HashMap::new(),
+            refused: HashMap::new(),
+            retry: RETRY.to_vec(),
+        }
+    }
+
+    /// How long after a refused subscribe it is asked again: each in turn, then the last.
+    pub fn set_retry(&mut self, retry: Vec<Duration>) {
+        self.retry = retry;
+    }
+
+    /// The daemon's error, while it refuses `topic`'s subscribe (an Inbox it can't read).
+    pub fn refused(&self, topic: &Topic) -> Option<&ApiError> {
+        self.refused.get(topic).map(|r| &r.error)
+    }
+
+    /// An action's answer, for a call sent when the Inbox's [`InboxState::mark`] was `mark`:
+    /// it replaces its row unless the daemon said something newer of it.
+    pub fn answer_row(&mut self, brief: ProposalBrief, mark: u64) {
+        if let Some(inbox) = &mut self.data.inbox
+            && inbox.answer(brief, mark)
+        {
+            self.generation += 1;
         }
     }
 
@@ -337,9 +393,12 @@ impl Client {
         }
     }
 
-    /// When the first request still waiting runs out of time, if one is waiting.
+    /// When the first request still waiting runs out of time, or a refused subscribe is to be
+    /// asked again, whichever is first.
     pub fn due(&self) -> Option<Instant> {
-        self.asked.values().map(|(_, due)| *due).min()
+        let asked = self.asked.values().map(|(_, due)| *due);
+        let again = self.refused.values().filter_map(|r| r.again);
+        asked.chain(again).min()
     }
 
     /// Closes the connection as offline, at `now`, if an answer is overdue: the calls past their
@@ -350,6 +409,7 @@ impl Client {
             return Flow::Closed;
         }
         let at = (self.clock)();
+        self.ask_again(at);
         let overdue: Vec<(u64, Method)> = self
             .asked
             .iter()
@@ -371,6 +431,24 @@ impl Client {
         }
         self.close(now);
         Flow::Closed
+    }
+
+    /// Subscribes again to each refused topic whose wait is over.
+    fn ask_again(&mut self, at: Instant) {
+        if !self.live() {
+            return;
+        }
+        let due: Vec<Topic> = self
+            .refused
+            .iter()
+            .filter(|(topic, r)| {
+                r.again.is_some_and(|t| t <= at) && self.watched.contains_key(*topic)
+            })
+            .map(|(topic, _)| topic.clone())
+            .collect();
+        for topic in due {
+            self.subscribe(topic);
+        }
     }
 
     /// A page shows `topic`: subscribe, if it's the first.
@@ -395,6 +473,7 @@ impl Client {
             return;
         }
         self.watched.remove(topic);
+        self.refused.remove(topic);
         if let Topic::BridgeLog(id) = topic {
             self.data.logs.remove(id);
             self.generation += 1;
@@ -454,6 +533,10 @@ impl Client {
     fn subscribe(&mut self, topic: Topic) {
         if let Some(watch) = self.watched.get_mut(&topic) {
             watch.seq = None;
+        }
+        // Asked now: a refusal's wait is over.
+        if let Some(refusal) = self.refused.get_mut(&topic) {
+            refusal.again = None;
         }
         if let Err(e) = self.send(
             &Subscribe {
@@ -530,9 +613,25 @@ impl Client {
             Ok(subscribed) => subscribed,
             Err(e) => {
                 super::log(format_args!("couldn't subscribe to {topic}: {}", e.code));
+                let tries = self.refused.get(&topic).map_or(0, |r| r.tries);
+                let wait = self
+                    .retry
+                    .get(tries.min(self.retry.len().saturating_sub(1)))
+                    .copied()
+                    .unwrap_or(Duration::from_secs(10));
+                self.refused.insert(
+                    topic,
+                    Refusal {
+                        error: e,
+                        tries: tries + 1,
+                        again: Some((self.clock)() + wait),
+                    },
+                );
+                self.generation += 1;
                 return;
             }
         };
+        self.refused.remove(&topic);
         let snapshot = match subscribed.snapshot() {
             Ok(snapshot) => snapshot,
             Err(e) => {
@@ -547,10 +646,12 @@ impl Client {
                 *self.log_snapshots.entry(id.clone()).or_default() += 1;
                 self.data.logs.insert(id, page);
             }
-            // M4's and M6's topics: the app doesn't watch them yet.
-            Snapshot::Inbox(_)
-            | Snapshot::Workstreams(_)
-            | Snapshot::Activity(_)
+            Snapshot::Inbox(inbox) => {
+                self.data.inbox = Some(InboxState::snapshot(*inbox, self.data.inbox.as_ref()));
+            }
+            Snapshot::Workstreams(list) => self.data.workstreams = Some(list),
+            // M4's other topics and M6's: the app doesn't watch them yet.
+            Snapshot::Activity(_)
             | Snapshot::Notifications(_)
             | Snapshot::Agents(_)
             | Snapshot::Agent(..) => {}
@@ -629,10 +730,28 @@ fn apply(data: &mut Data, change: PushData) {
                 }
             }
         }
-        // M4's and M6's topics: the app doesn't watch them yet.
-        PushData::Inbox(_)
-        | PushData::Workstreams(_)
-        | PushData::Activity(_)
+        PushData::Inbox(change) => {
+            if let Some(inbox) = &mut data.inbox {
+                inbox.apply(change);
+            }
+        }
+        PushData::Workstreams(change) => {
+            if let Some(list) = &mut data.workstreams {
+                match change {
+                    WorkstreamsChange::Changed { workstream } => {
+                        match list.workstreams.iter_mut().find(|w| w.id == workstream.id) {
+                            Some(known) => *known = workstream,
+                            None => list.workstreams.push(workstream),
+                        }
+                    }
+                    WorkstreamsChange::Removed { id } => {
+                        list.workstreams.retain(|w| w.id != id);
+                    }
+                }
+            }
+        }
+        // M4's other topics and M6's: the app doesn't watch them yet.
+        PushData::Activity(_)
         | PushData::Notifications(_)
         | PushData::Agents(_)
         | PushData::Agent(..) => {}
@@ -909,6 +1028,98 @@ mod tests {
             5,
             "414's removal wasn't applied"
         );
+    }
+
+    /// The Inbox: its snapshot, then its pushes in order (the reaction sending, sent and
+    /// removed, Dana's reply sending, the Splunk ask leaving and coming back, a summary after
+    /// each count).
+    #[test]
+    fn the_inbox_snapshot_then_its_pushes() {
+        let mut rig = Rig::new();
+        assert!(rig.settled());
+        let inbox = rig.client.data().inbox.as_ref().unwrap();
+        assert_eq!(inbox.rows.len(), 8);
+        assert_eq!(inbox.asks.len(), 1);
+        assert_eq!(inbox.summary.needs_you, 8, "seven rows and the ask");
+        assert_eq!(
+            rig.client
+                .data()
+                .workstreams
+                .as_ref()
+                .unwrap()
+                .workstreams
+                .len(),
+            5
+        );
+        for line in rig.fake.goldens().pushes("inbox") {
+            rig.fake.send(&line).unwrap();
+        }
+        assert!(rig.pump_until(|c| c.watched[&Topic::Inbox].seq == Some(5129)));
+        let inbox = rig.client.data().inbox.as_ref().unwrap();
+        let reaction = "prop_01JFP000000000000000000005".parse().unwrap();
+        assert!(!inbox.rows.iter().any(|r| r.id == reaction), "removed");
+        assert!(inbox.find(&reaction).is_some(), "kept for its card");
+        assert_eq!(inbox.rows.len(), 7);
+        assert_eq!(inbox.asks.len(), 1);
+        assert_eq!(inbox.summary.needs_you, 7);
+        assert!(matches!(
+            inbox
+                .rows
+                .iter()
+                .find(|r| r.id.as_str() == "prop_01JFP000000000000000000001")
+                .unwrap()
+                .state,
+            armageddon_proto::local_api::ProposalState::Sending { .. }
+        ));
+    }
+
+    /// A gap in the Inbox's pushes takes its snapshot again, with nothing patched over it.
+    #[test]
+    fn an_inbox_seq_gap_takes_a_fresh_snapshot() {
+        let mut rig = Rig::new();
+        assert!(rig.settled());
+        let pushes = rig.fake.goldens().pushes("inbox");
+        // 5122 without 5121.
+        rig.fake.send(&pushes[1]).unwrap();
+        assert!(rig.pump_until(|c| c.watched[&Topic::Inbox].seq.is_none()));
+        assert!(rig.settled());
+        assert_eq!(subscribes(&rig.fake, "inbox"), 2);
+        assert_eq!(rig.client.data().inbox.as_ref().unwrap().rows.len(), 8);
+    }
+
+    /// The daemon refuses the Inbox's subscribe while it can't read its store: the client keeps
+    /// its words and no Inbox, and asks again once its wait is over; the next snapshot fills it.
+    #[test]
+    fn a_refused_inbox_subscribe_is_asked_again() {
+        let refusals = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = refusals.clone();
+        let mut rig = Rig::with(move |fake| {
+            fake.handle("subscribe", move |request| {
+                let first = request.params["topic"] == "inbox"
+                    && counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+                first.then(|| {
+                    let refused =
+                        ApiError::new(ApiErrorCode::Internal, "the Inbox couldn't be read");
+                    (Response::error(request.id, refused), Vec::new())
+                })
+            });
+        });
+        rig.client.set_retry(vec![Duration::from_millis(20)]);
+        assert!(rig.pump_until(|c| c.refused(&Topic::Inbox).is_some()));
+        assert_eq!(
+            rig.client.refused(&Topic::Inbox).unwrap().message,
+            "the Inbox couldn't be read"
+        );
+        assert!(
+            rig.client.data().inbox.is_none(),
+            "no Inbox, not an empty one"
+        );
+        let again = rig.client.due().unwrap();
+        std::thread::sleep(again.saturating_duration_since(Instant::now()));
+        assert_eq!(rig.client.expire(now()), Flow::Open);
+        assert!(rig.pump_until(|c| c.data().inbox.is_some()));
+        assert!(rig.client.refused(&Topic::Inbox).is_none());
+        assert_eq!(subscribes(&rig.fake, "inbox"), 2);
     }
 
     #[test]

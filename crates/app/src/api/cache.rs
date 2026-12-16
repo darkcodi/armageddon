@@ -135,7 +135,7 @@ fn try_read(path: &Path) -> Result<Option<Cached>, String> {
         data: Data {
             bridges: stored.bridges,
             coverage: stored.coverage,
-            logs: Default::default(),
+            ..Data::default()
         },
         known_at: stored.known_at,
     }))
@@ -196,7 +196,7 @@ mod tests {
         Data {
             bridges: list.bridges,
             coverage: serde_json::from_value(coverage).unwrap(),
-            logs: Default::default(),
+            ..Data::default()
         }
     }
 

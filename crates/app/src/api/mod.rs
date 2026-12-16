@@ -2,6 +2,7 @@
 //! which every window reads.
 //!
 //! - [`conn`]: the socket, its reader and writer threads, and their bounded channels.
+//! - [`inbox`]: the Inbox's rows and summary, pushes and answers applied.
 //! - [`client`]: what the daemon said, and the rules that keep it true: hello and its
 //!   capabilities, snapshots applied by seq, offline keeping the last known state.
 //! - [`store`]: the client as a GPUI entity, with the task that connects, pumps and reconnects,
@@ -15,6 +16,7 @@ pub mod client;
 pub mod conn;
 pub mod dev;
 pub mod fake;
+pub mod inbox;
 pub mod restart;
 pub mod start;
 pub mod store;

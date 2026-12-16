@@ -258,7 +258,7 @@ mod tests {
         let data = crate::api::client::Data {
             bridges: vec![bridge.clone()],
             coverage: Vec::new(),
-            logs: Default::default(),
+            ..Default::default()
         };
         let cache = dir.path().join("last-state.json");
         std::fs::write(

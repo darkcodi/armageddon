@@ -122,7 +122,7 @@ fn data(goldens: &Goldens) -> Data {
     client::Data {
         bridges: serde_json::from_value(bridges.snapshot).unwrap(),
         coverage: serde_json::from_value(coverage.snapshot).unwrap(),
-        logs: Default::default(),
+        ..Default::default()
     }
 }
 

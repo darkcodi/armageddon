@@ -36,6 +36,57 @@ pub struct Workstream {
     pub state: WorkstreamState,
 }
 
+impl Workstream {
+    /// The sidebar's rows from the daemon's heads: those needing you first, most decisions
+    /// first, then the one waiting longest; then working, waiting, next and done. Archived ones
+    /// aren't shown.
+    pub fn sidebar(
+        heads: &[armageddon_proto::local_api::workstreams::WorkstreamHead],
+    ) -> Vec<Self> {
+        use armageddon_proto::local_api::workstreams::WorkstreamState as S;
+        let mut rows: Vec<(
+            u32,
+            &armageddon_proto::local_api::workstreams::WorkstreamHead,
+            WorkstreamState,
+        )> = heads
+            .iter()
+            .filter_map(|head| {
+                let state = if head.needs_you > 0 {
+                    WorkstreamState::NeedsYou
+                } else {
+                    match head.state {
+                        S::Doing => WorkstreamState::Working,
+                        S::Waiting => WorkstreamState::Waiting,
+                        S::Next => WorkstreamState::Next,
+                        S::Done => WorkstreamState::Done,
+                        S::Archived => return None,
+                    }
+                };
+                let rank = match state {
+                    WorkstreamState::NeedsYou => 0,
+                    WorkstreamState::Working => 1,
+                    WorkstreamState::Waiting => 2,
+                    WorkstreamState::Next => 3,
+                    WorkstreamState::Done => 4,
+                };
+                Some((rank, head, state))
+            })
+            .collect();
+        rows.sort_by(|(ra, a, _), (rb, b, _)| {
+            ra.cmp(rb)
+                .then(b.needs_you.cmp(&a.needs_you))
+                .then(a.updated_at.cmp(&b.updated_at))
+        });
+        rows.into_iter()
+            .map(|(_, head, state)| Self {
+                id: head.id.to_string(),
+                title: head.title.clone(),
+                state,
+            })
+            .collect()
+    }
+}
+
 /// A workstream's state, drawn as its glyph (DESIGN §Icons, Workstream states).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -231,5 +282,41 @@ mod tests {
             ..two_behind
         };
         assert_eq!(offline.health_line(), None);
+    }
+}
+
+#[cfg(test)]
+mod sidebar_tests {
+    use std::path::Path;
+
+    use super::*;
+
+    /// The daemon's heads as the sidebar shows them: needing you first, most decisions first,
+    /// then the one waiting longest; then working, then waiting. Checkout needs you twice (a
+    /// proposal and the Splunk ask), as PAY-42 does, and has waited since 11:15, PAY-42 since
+    /// 11:18: Checkout first.
+    #[test]
+    fn the_sidebar_orders_the_workstreams_needing_you_first() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/local_api/topics/workstreams.json");
+        let golden: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let list: armageddon_proto::local_api::workstreams::WorkstreamList =
+            serde_json::from_value(golden["response"]["result"]["snapshot"].clone()).unwrap();
+        let rows = Workstream::sidebar(&list.workstreams);
+        let titles: Vec<&str> = rows.iter().map(|w| w.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Checkout latency after v2.31.0",
+                "PAY-42 Refund rounding",
+                "Review: pay/api!118 retry budget",
+                "Billing: move to minor units",
+                "OPS-7 Rotate staging certificates",
+            ]
+        );
+        assert_eq!(rows[0].state, WorkstreamState::NeedsYou);
+        assert_eq!(rows[3].state, WorkstreamState::Working);
+        assert_eq!(rows[4].state, WorkstreamState::Waiting);
     }
 }

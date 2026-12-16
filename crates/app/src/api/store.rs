@@ -21,7 +21,9 @@ use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::bridges::{GetSettings, LogPage, PutSettings, Settings};
 use armageddon_proto::local_api::coverage::{CoverageReport, GetCoverage};
 use armageddon_proto::local_api::paths::{self, PathError};
-use armageddon_proto::local_api::{ApiError, ApiErrorCode, Call, Capability, Method, Topic};
+use armageddon_proto::local_api::{
+    ApiError, ApiErrorCode, Call, Capability, Method, ProposalBrief, Topic,
+};
 use armageddon_proto::settings::{SettingsPut, SettingsPutReply};
 use futures::future::Either;
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Global, Task, WeakEntity};
@@ -29,6 +31,7 @@ use jiff::Timestamp;
 
 use super::client::{self, CallError, Client, Flow, Updated};
 use super::conn::{Conn, Event};
+use super::inbox::InboxState;
 use super::restart::{self, Binary};
 use super::{cache, dev, start};
 use crate::clock::Clock;
@@ -188,6 +191,8 @@ impl Store {
         if let Some(cached) = config.cache.as_deref().and_then(cache::read) {
             client.restore(cached.data, cached.known_at);
         }
+        // A refused subscribe is asked again as a lost connection is.
+        client.set_retry(config.backoff.clone());
         let (wake, woken) = flume::bounded(1);
         let (rearm, rearmed) = flume::bounded(1);
         let supervisor = match config.socket {
@@ -253,7 +258,7 @@ impl Store {
             client::Data {
                 bridges: api.bridges,
                 coverage,
-                logs: Default::default(),
+                ..client::Data::default()
             },
             now,
         );
@@ -332,11 +337,39 @@ impl Store {
             };
         }
         let data = self.client.data();
+        let inbox = match &data.inbox {
+            Some(inbox) => model::Inbox {
+                needs_you: inbox.summary.needs_you,
+            },
+            None => base.inbox.clone(),
+        };
+        let workstreams = match &data.workstreams {
+            Some(list) => model::Workstream::sidebar(&list.workstreams),
+            None => base.workstreams.clone(),
+        };
         model::Snapshot {
             bridges: data.bridges.iter().map(model::Bridge::from_api).collect(),
+            inbox,
+            workstreams,
             offline,
             ..base.clone()
         }
+    }
+
+    /// The Inbox, once its snapshot came: live, or the fixture's.
+    pub fn inbox(&self) -> Option<&InboxState> {
+        self.client.data().inbox.as_ref()
+    }
+
+    /// The daemon's words while it refuses the Inbox's subscribe.
+    pub fn inbox_refused(&self) -> Option<&ApiError> {
+        self.client.refused(&Topic::Inbox)
+    }
+
+    /// An action's answer, for a call sent at the Inbox's `mark`.
+    pub fn answer_row(&mut self, brief: ProposalBrief, mark: u64, cx: &mut Context<Self>) {
+        self.client.answer_row(brief, mark);
+        self.changed(cx);
     }
 
     /// A bridge's coverage over the last 24 hours, as last fetched.
@@ -837,7 +870,7 @@ pub(crate) mod tests {
         let data = super::super::client::Data {
             bridges: serde_json::from_value(snapshot("bridges")).unwrap(),
             coverage: serde_json::from_value(snapshot("coverage")).unwrap(),
-            logs: Default::default(),
+            ..Default::default()
         };
         let path = dir.join("cache").join(cache::FILE);
         cache::write(&path, &cache::encode(&data, at).unwrap()).unwrap();

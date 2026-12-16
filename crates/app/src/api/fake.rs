@@ -118,6 +118,12 @@ fn empty(topic: &Topic) -> Subscribed {
         seq: 0,
         snapshot: match topic {
             Topic::BridgeLog(_) => serde_json::json!({"lines": [], "more": false}),
+            Topic::Inbox => serde_json::json!({
+                "needs_you": 0,
+                "counts": {"deferred": 0, "hidden": 0, "decided_today": 0},
+                "watching": {"bridges": 0}
+            }),
+            Topic::Workstreams => serde_json::json!({"workstreams": []}),
             _ => serde_json::json!([]),
         },
     }

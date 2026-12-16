@@ -497,6 +497,7 @@ dependencies = [
  "shlex",
  "tempfile",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

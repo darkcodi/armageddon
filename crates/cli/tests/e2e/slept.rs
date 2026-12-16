@@ -1,0 +1,379 @@
+//! SPEC §21.6, the laptop slept: one clock for the daemon and an in-process mock, stopped at
+//! 19:00 and started again at 08:30. The bridge is stale until the catch-up arrives; the
+//! catch-up comes in steps of at most an hour, each overlapping the last; then the night's gap
+//! is closed and the night's events are there.
+//!
+//! The scenario is the test's own: a DM scope every 5 minutes, with a message at 18:10 (in its
+//! history), one at 22:00 and one at 07:00. Where it differs from SPEC's words: one scope, not
+//! the slack scenario's five, and the times are the story's, on 2026-12-15 and 16.
+
+use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use armageddon_bridge::Pacer;
+use armageddon_bridge::sdk::{
+    Acted, Answered, Bridge, Clock, Configured, Ctx, Describe, Env, Options, Scanned, SecretStore,
+    Settings,
+};
+use armageddon_core::clock::Clock as _;
+use armageddon_mock::{Mock, Scenario};
+use armageddon_proto::hello::Scope;
+use armageddon_proto::requests::RequestCall;
+use armageddon_proto::{ActionRequest, Problem, Window};
+use armageddond::timer::{ManualTimer, Timer as _};
+use jiff::Timestamp;
+use serde_json::json;
+use tokio::sync::watch;
+
+use crate::harness::{DEADLINE, E2e, history_played, register_url, time};
+
+const SCENARIO: &str = r#"
+now = "2026-12-15T18:30:00Z"
+history = "1h"
+
+[bridge]
+name = "slept"
+version = "1.0.0"
+system = "slack"
+account = { id = "U0ZZZ", name = "zzz" }
+event_kinds = ["message.dm"]
+
+[settings]
+schema = { type = "object" }
+
+[[action]]
+kind = "test.echo"
+label = "Echo"
+
+[[scope]]
+id = "dms"
+label = "Direct messages"
+kind = "dms"
+every = "5m"
+history = [{ until = "18:30" }]
+
+[people]
+dana = { id = "U0DANA", name = "dana" }
+
+[[event]]
+id = "slack:msg:D1:1.0"
+kind = "message.dm"
+in = ["dms"]
+at = "18:10"
+by = "dana"
+text = "Before you go: PAY-42?"
+
+[[event]]
+id = "slack:msg:D1:2.0"
+kind = "message.dm"
+in = ["dms"]
+at = "2026-12-15T22:00:00Z"
+by = "dana"
+text = "Prod is fine, go to bed"
+
+[[event]]
+id = "slack:msg:D1:3.0"
+kind = "message.dm"
+in = ["dms"]
+at = "2026-12-16T07:00:00Z"
+by = "dana"
+text = "Morning: standup moved"
+"#;
+
+/// The daemon's test clock, as the SDK's: its sleeps are the timer's, and end only while the
+/// gate is open, so the test can move the time while the bridge waits to see it.
+#[derive(Clone)]
+struct Shared {
+    timer: Arc<ManualTimer>,
+    start: Timestamp,
+    open: watch::Receiver<bool>,
+    sleeping: Sleeping,
+}
+
+/// The SDK's sleeps going on, by when each ends. A sleep begun after the clock moved would
+/// count from the new time, so the test moves it only once the sleep it means to end is there.
+#[derive(Clone)]
+struct Sleeping {
+    ends: Arc<Mutex<Vec<(u64, Timestamp)>>>,
+    next: Arc<std::sync::atomic::AtomicU64>,
+    told: watch::Sender<u64>,
+}
+
+impl Sleeping {
+    fn new() -> Self {
+        Self {
+            ends: Arc::default(),
+            next: Arc::default(),
+            told: watch::channel(0).0,
+        }
+    }
+
+    /// Notes a sleep to `end`; it is forgotten when the guard is dropped.
+    fn begin(&self, end: Timestamp) -> Asleep {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        lock(&self.ends).push((id, end));
+        self.told.send_replace(id);
+        Asleep {
+            ends: self.ends.clone(),
+            id,
+        }
+    }
+
+    /// Waits, within the deadline, for a sleep that ends by `by`.
+    async fn until_one_ends_by(&self, by: Timestamp) {
+        let mut told = self.told.subscribe();
+        let wait = async {
+            while !lock(&self.ends).iter().any(|(_, end)| *end <= by) {
+                if told.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        tokio::time::timeout(DEADLINE, wait)
+            .await
+            .unwrap_or_else(|_| panic!("the bridge never slept until {by}"));
+    }
+}
+
+struct Asleep {
+    ends: Arc<Mutex<Vec<(u64, Timestamp)>>>,
+    id: u64,
+}
+
+impl Drop for Asleep {
+    fn drop(&mut self) {
+        lock(&self.ends).retain(|(id, _)| *id != self.id);
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Pacer for Shared {
+    fn elapsed(&self) -> Duration {
+        Duration::try_from(self.timer.now().duration_since(self.start)).unwrap_or_default()
+    }
+
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
+        let end = self.timer.now() + jiff::SignedDuration::try_from(duration).unwrap_or_default();
+        let slept = self.timer.sleep(duration);
+        let asleep = self.sleeping.begin(end);
+        let mut open = self.open.clone();
+        async move {
+            let _asleep = asleep;
+            slept.await;
+            let _ = open.wait_for(|open| *open).await;
+        }
+    }
+}
+
+impl Clock for Shared {
+    fn now(&self) -> armageddon_proto::Timestamp {
+        armageddon_proto::Timestamp::from(self.timer.now())
+    }
+}
+
+/// The mock, with each window it was asked to scan written down.
+struct Recorder {
+    mock: Mock,
+    windows: Arc<Mutex<Vec<Window>>>,
+}
+
+impl Bridge for Recorder {
+    fn describe(&self) -> Describe {
+        self.mock.describe()
+    }
+
+    fn validate(&self, settings: &Settings) -> Vec<Problem> {
+        self.mock.validate(settings)
+    }
+
+    fn restart_required(&self, old: &Settings, new: &Settings) -> bool {
+        self.mock.restart_required(old, new)
+    }
+
+    fn configure(&self, settings: &Settings, ctx: &Ctx) -> impl Future<Output = Configured> + Send {
+        self.mock.configure(settings, ctx)
+    }
+
+    fn act(&self, action: &ActionRequest, ctx: &Ctx) -> impl Future<Output = Acted> + Send {
+        self.mock.act(action, ctx)
+    }
+
+    fn check_payload(&self, action: &ActionRequest) -> Vec<Problem> {
+        self.mock.check_payload(action)
+    }
+
+    fn scan(
+        &self,
+        scope: &Scope,
+        window: Window,
+        ctx: &Ctx,
+    ) -> impl Future<Output = Scanned> + Send {
+        self.windows
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(window);
+        self.mock.scan(scope, window, ctx)
+    }
+
+    fn request(&self, call: &RequestCall, ctx: &Ctx) -> impl Future<Output = Answered> + Send {
+        self.mock.request(call, ctx)
+    }
+
+    fn check_params(&self, call: &RequestCall) -> Vec<Problem> {
+        self.mock.check_params(call)
+    }
+
+    fn options(&self) -> Options {
+        Bridge::options(&self.mock)
+    }
+
+    fn secrets(&self) -> Option<Box<dyn SecretStore>> {
+        self.mock.secrets()
+    }
+}
+
+fn at(text: &str) -> Timestamp {
+    text.parse().unwrap()
+}
+
+/// `dms`'s coverage, as the daemon tells it.
+async fn dms(api: &mut crate::harness::Api) -> serde_json::Value {
+    let coverage = api.ok("coverage", json!({"bridge": "slept"})).await;
+    coverage["scopes"][0].clone()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_laptop_slept_from_19_00_to_08_30() {
+    let evening = at("2026-12-15T18:30:00Z");
+    let timer = Arc::new(ManualTimer::new(evening));
+    let mut e2e = E2e::start_on(timer.clone()).await;
+    let mut api = e2e.api().await;
+    let (port, token) = register_url(&mut api, "slept").await;
+    let (gate, open) = watch::channel(true);
+    let windows = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Recorder {
+        mock: Mock::new(Scenario::parse(SCENARIO).unwrap()),
+        windows: windows.clone(),
+    };
+    let env = Env {
+        daemon: e2e.base().as_str().try_into().unwrap(),
+        bridge_id: "slept".try_into().unwrap(),
+        token: armageddon_bridge::sdk::Token::new(&token).unwrap(),
+        state_dir: e2e.path("url-bridges/slept"),
+        port,
+    };
+    std::fs::create_dir_all(&env.state_dir).unwrap();
+    let sleeping = Sleeping::new();
+    let shared = Shared {
+        timer: timer.clone(),
+        start: evening,
+        open,
+        sleeping: sleeping.clone(),
+    };
+    let bridge = armageddon_bridge::sdk::Sdk::new(recorder, env)
+        .clock(shared)
+        .log(armageddon_bridge::sdk::Log::to(|_, _| {}))
+        .start()
+        .await
+        .unwrap();
+
+    // The evening: the history, then scans every 5 minutes to 19:00.
+    e2e.until("coverage", "the history played", async |api| {
+        history_played(api, "slept").await.then_some(())
+    })
+    .await;
+    let seven = at("2026-12-15T19:00:00Z");
+    while timer.now() < seven {
+        let step = timer.now() + jiff::SignedDuration::from_mins(5);
+        sleeping.until_one_ends_by(step).await;
+        timer.advance(Duration::from_secs(5 * 60));
+        let now = timer.now();
+        e2e.until("coverage", "the scan up to now", async |api| {
+            (time(&dms(api).await["complete_until"]) == Some(now)).then_some(())
+        })
+        .await;
+    }
+
+    // The lid closes at 19:00 and opens at 08:30. The bridge hasn't seen the time move yet.
+    let morning = at("2026-12-16T08:30:00Z");
+    sleeping.until_one_ends_by(morning).await;
+    gate.send_replace(false);
+    timer.set(morning);
+    let night = windows.lock().unwrap().len();
+    let scope = dms(&mut api).await;
+    assert_eq!(scope["health"]["state"], "stale", "{scope}");
+    assert_eq!(time(&scope["complete_until"]), Some(seven), "{scope}");
+    let bridge_now = api.ok("bridges.get", json!({"id": "slept"})).await;
+    assert_eq!(bridge_now["coverage"]["stale"], 1, "{bridge_now}");
+    let gap = scope["gaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| time(&g["from"]) == Some(seven))
+        .cloned();
+    assert_eq!(
+        gap.as_ref().and_then(|g| time(&g["to"])),
+        Some(morning),
+        "the night is a gap: {scope}"
+    );
+
+    // It sees the time: the catch-up.
+    gate.send_replace(true);
+    e2e.until("coverage", "the catch-up to 08:30", async |api| {
+        (time(&dms(api).await["complete_until"]) == Some(morning)).then_some(())
+    })
+    .await;
+    let scope = dms(&mut api).await;
+    assert_eq!(scope["health"]["state"], "fresh", "{scope}");
+    for gap in scope["gaps"].as_array().unwrap() {
+        let (from, to) = (time(&gap["from"]).unwrap(), time(&gap["to"]).unwrap());
+        assert!(
+            to <= evening || from >= morning,
+            "a gap left: {gap} in {scope}"
+        );
+    }
+
+    // In steps: each at most an hour, each from 5 minutes before where the last ended.
+    let steps: Vec<(Timestamp, Timestamp)> = windows.lock().unwrap()[night..]
+        .iter()
+        .map(|w| (w.from().as_jiff(), w.to().as_jiff()))
+        .collect();
+    let overlap = jiff::SignedDuration::from_mins(5);
+    let hour = jiff::SignedDuration::from_hours(1);
+    assert_eq!(
+        steps.first().map(|s| s.0),
+        Some(seven - overlap),
+        "{steps:?}"
+    );
+    assert_eq!(steps.last().map(|s| s.1), Some(morning), "{steps:?}");
+    assert!(steps.len() >= 14, "{} steps: {steps:?}", steps.len());
+    for pair in steps.windows(2) {
+        let ((_, to), (from, _)) = (pair[0], pair[1]);
+        assert_eq!(from, to - overlap, "{steps:?}");
+    }
+    for (from, to) in &steps {
+        assert!(to.duration_since(*from) <= hour, "{steps:?}");
+    }
+
+    // The night's events.
+    let found = api
+        .ok("events.search", json!({"text": "", "bridge": "slept"}))
+        .await;
+    let mut ids: Vec<&str> = found["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["event"]["id"].as_str().unwrap())
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        ["slack:msg:D1:1.0", "slack:msg:D1:2.0", "slack:msg:D1:3.0"]
+    );
+    bridge.stop(Duration::from_secs(5)).await;
+    e2e.stop().await;
+}

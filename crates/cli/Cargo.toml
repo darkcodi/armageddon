@@ -33,6 +33,8 @@ armageddon-bridge = { workspace = true, features = ["sdk", "testing"] }
 reqwest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+# The end-to-end tests read the daemon's log.
+tracing.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
 
 # agents' stand-in for `claude`, built here too so armctl's own tests can run `doctor

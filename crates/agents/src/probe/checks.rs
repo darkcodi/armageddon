@@ -679,7 +679,7 @@ async fn schema(ctx: &Ctx) -> Result<(), String> {
     ctx.fact(
         "product",
         "transcript_folder_made",
-        json!(projects.join(cleanup::slug(&cwd)).exists()),
+        json!(cleanup::any_named_by(&projects, &cleanup::slug(&cwd))),
     );
     let mut control = launch;
     set_flag(
@@ -924,6 +924,13 @@ async fn memory(ctx: &Ctx) -> Result<(), String> {
         .claude_home()
         .join("projects")
         .join(cleanup::slug(&cwd));
+    // Past the longest slug, the folder's name ends in a hash of the path, which can't be
+    // known before Claude Code makes it.
+    let too_long = cleanup::slug(&cwd).len() > cleanup::SLUG_MAX;
+    ctx.fact("product", "slug_too_long", json!(too_long));
+    if too_long {
+        return Ok(());
+    }
     // Only into a folder that is the probe's alone.
     if slug_dir.exists() {
         ctx.fact("product", "slug_existed", json!(true));
@@ -965,6 +972,12 @@ async fn memory(ctx: &Ctx) -> Result<(), String> {
 
 fn judge_memory(ev: &Evidence) -> Verdict {
     let run = tri!(need(ev, "product"));
+    if fact_bool(run, "slug_too_long") == Some(true) {
+        return Verdict::untested(
+            "the work folder's slug is over 200 characters, so its memory folder's name can't be \
+             known beforehand",
+        );
+    }
     if fact_bool(run, "slug_existed") != Some(false) {
         return Verdict::untested(
             "Claude Code already had a folder for the probe's cwd, so the probe seeded nothing",

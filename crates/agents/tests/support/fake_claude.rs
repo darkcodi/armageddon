@@ -7,7 +7,9 @@
 //!   (its own) and `child.pid` for a child it starts.
 //! - `CLAUDE_CONFIG_DIR`, when it names a folder that exists: a session writes its transcript where Claude Code does,
 //!   `projects/<the cwd's slug>/<id>.jsonl`, and, with `flush_on_term_ms`, once more when
-//!   it is sent SIGTERM.
+//!   it is sent SIGTERM. A slug over 200 characters is cut to 200 and given `-` and
+//!   `FAKE_CLAUDE_SLUG_SUFFIX` (`abc123` by default), as Claude Code gives it 1 to 6
+//!   characters of a hash.
 //!
 //! It writes nothing anywhere else, its working folder included. `--version` alone prints a
 //! version.
@@ -230,11 +232,18 @@ fn run() -> Res<u8> {
     if let Some(home) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|h| Path::new(h).is_dir())
         && !session.is_empty()
     {
-        let slug: String = fs::canonicalize(std::env::current_dir()?)?
+        let mut slug: String = fs::canonicalize(std::env::current_dir()?)?
             .to_string_lossy()
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
             .collect();
+        // As Claude Code: past 200 characters, the first 200, `-` and 1 to 6 of a hash.
+        if slug.len() > 200 {
+            slug.truncate(200);
+            let suffix =
+                std::env::var("FAKE_CLAUDE_SLUG_SUFFIX").unwrap_or_else(|_| "abc123".into());
+            slug = format!("{slug}-{suffix}");
+        }
         let dir = PathBuf::from(home).join("projects").join(slug);
         fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{session}.jsonl"));

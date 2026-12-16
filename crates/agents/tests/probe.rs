@@ -267,7 +267,7 @@ async fn a_transcript_not_where_the_slug_rule_says_fails_cleanup() {
         r.cleanup
             .problems
             .iter()
-            .any(|p| p.contains("no transcript at")),
+            .any(|p| p.contains("no transcript ")),
         "{:?}",
         r.cleanup
     );
@@ -498,6 +498,148 @@ async fn an_endpoint_folder_under_the_data_folder_is_seen() {
         product.facts.get("endpoint_folder_left"),
         Some(&json!(false))
     );
+}
+
+/// A data folder sized so that `check`'s work folder, `<data>/probe/run/<check>/work`, is
+/// `cwd_len` characters long.
+fn sized(p: &mut Probe, check: &str, cwd_len: usize) {
+    let tail = format!("/probe/run/{check}/work").len();
+    let base = p.base();
+    let data = base.join("d".repeat(cwd_len - tail - base.as_os_str().len() - 1));
+    p.root = data.join("probe");
+    assert_eq!(
+        p.root
+            .join("run")
+            .join(check)
+            .join("work")
+            .as_os_str()
+            .len(),
+        cwd_len
+    );
+}
+
+/// The slug of the folder that will be `cwd`.
+fn slug_of(cwd: &Path) -> String {
+    cwd.display()
+        .to_string()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_long_cwds_transcript_is_found_and_cleaned_by_the_slug_rule() {
+    let mut p = Probe::new(&paid(0.001));
+    sized(&mut p, "endpoint", 250);
+    let slug = slug_of(&p.root.join("run/endpoint/work"));
+    let head = slug.get(..200).unwrap();
+    // The person's, which the rule names too: never touched, never shown.
+    let decoy = format!("{head}-zzz999");
+    fs::create_dir_all(p.projects().join(&decoy)).unwrap();
+    let r = run(p.config(&["endpoint"])).await;
+    assert!(r.cleanup.ok(), "{:?}", r.cleanup);
+    assert!(r.cleanup.transcripts_removed >= 1, "{:?}", r.cleanup);
+    let ours = p.projects().join(format!("{head}-abc123"));
+    assert_eq!(
+        r.cleanup.transcript_folders,
+        [ours.display().to_string()],
+        "{:?}",
+        r.cleanup
+    );
+    assert!(!ours.exists());
+    assert!(p.projects().join(&decoy).is_dir());
+    let c = &r.checks[0];
+    let product = c.evidence.run("product").expect("the product run");
+    assert_eq!(
+        product.facts.get("transcript_found"),
+        Some(&json!(true)),
+        "{c:?}"
+    );
+    assert!(product.facts.contains_key("transcript_folder"), "{c:?}");
+    let shown = serde_json::to_string(&r).unwrap();
+    assert!(
+        !shown.contains("zzz999"),
+        "the decoy's name is in the report"
+    );
+}
+
+#[tokio::test]
+async fn with_a_long_cwd_memory_seeds_nothing_and_says_why() {
+    let mut p = Probe::new(&paid(0.001));
+    sized(&mut p, "memory", 250);
+    let r = run(p.config(&["memory"])).await;
+    let c = &r.checks[0];
+    assert_eq!(c.verdict.status, Status::Untested, "{c:?}");
+    assert!(c.verdict.why.contains("over 200 characters"), "{c:?}");
+    let product = c.evidence.run("product").expect("the product run");
+    assert_eq!(product.facts.get("slug_too_long"), Some(&json!(true)));
+    assert!(
+        listing(&p.projects()).is_empty(),
+        "{:?}",
+        listing(&p.projects())
+    );
+    // Nothing was seeded and no session ran, so cleanup had nothing to remove.
+    assert_eq!(
+        (r.cleanup.files_removed, r.cleanup.transcripts_removed),
+        (0, 0),
+        "{:?}",
+        r.cleanup
+    );
+}
+
+#[tokio::test]
+async fn a_cut_folder_left_by_a_structured_call_is_seen() {
+    let mut p = Probe::new(&paid(0.001));
+    sized(&mut p, "schema", 250);
+    let slug = slug_of(&p.root.join("run/schema/work"));
+    // As if Claude Code had made the call's folder under the cut name.
+    fs::create_dir_all(
+        p.projects()
+            .join(format!("{}-q1w2e3", slug.get(..200).unwrap())),
+    )
+    .unwrap();
+    let r = run(p.config(&["schema"])).await;
+    let product = r.checks[0]
+        .evidence
+        .run("product")
+        .expect("the product run");
+    assert_eq!(
+        product.facts.get("transcript_folder_made"),
+        Some(&json!(true)),
+        "{:?}",
+        r.checks[0]
+    );
+}
+
+#[tokio::test]
+async fn cwds_of_200_and_201_characters_are_both_cleaned() {
+    // A suffix shorter than 6, as Claude Code gave one (kb72k, 2.1.348).
+    for (n, suffix) in [(200, None), (201, Some("kb72k")), (201, Some("abc123"))] {
+        let mut p = Probe::new(&paid(0.001));
+        sized(&mut p, "mcp", n);
+        let slug = slug_of(&p.root.join("run/mcp/work"));
+        let folder = match suffix {
+            Some(x) => format!("{}-{x}", slug.get(..200).unwrap()),
+            None => slug.clone(),
+        };
+        let mut cfg = p.config(&["mcp"]);
+        if let Some(x) = suffix {
+            cfg.parent_env
+                .push(("FAKE_CLAUDE_SLUG_SUFFIX".into(), x.into()));
+        }
+        let r = run(cfg).await;
+        assert!(r.cleanup.ok(), "{n}: {:?}", r.cleanup);
+        assert_eq!(
+            r.cleanup.transcript_folders,
+            [p.projects().join(&folder).display().to_string()],
+            "{n}"
+        );
+        assert!(
+            listing(&p.projects()).is_empty(),
+            "{n}: {:?}",
+            listing(&p.projects())
+        );
+    }
 }
 
 #[tokio::test]

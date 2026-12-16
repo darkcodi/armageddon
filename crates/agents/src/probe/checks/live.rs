@@ -359,23 +359,35 @@ pub(super) async fn endpoint(ctx: &Ctx) -> Result<(), String> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
-    let transcript = ctx
-        .cfg()
-        .claude_home()
-        .join("projects")
-        .join(cleanup::slug(&cwd))
-        .join(format!("{}.jsonl", p.spec.id));
+    let id = p.spec.id.to_string();
+    let projects = ctx.cfg().claude_home().join("projects");
+    let transcript = match cleanup::transcript(&projects, &cleanup::slug(&cwd), &id) {
+        Ok(Some(dir)) => {
+            ctx.fact(
+                "product",
+                "transcript_folder",
+                json!(dir.display().to_string()),
+            );
+            Some(dir.join(format!("{id}.jsonl")))
+        }
+        Ok(None) => None,
+        Err(e) => {
+            ctx.fact("product", "transcript_error", json!(e));
+            None
+        }
+    };
     let run_dir = ctx.dir.parent().unwrap_or(&ctx.dir).to_owned();
     ctx.fact("product", "marker", json!(marker));
     ctx.fact("product", "connected", json!(connected));
     ctx.fact("product", "rpc", Value::Array(rpc));
-    ctx.fact("product", "transcript_found", json!(transcript.is_file()));
+    ctx.fact("product", "transcript_found", json!(transcript.is_some()));
     ctx.fact(
         "product",
         "secret_in_transcript",
         json!(
-            std::fs::read(&transcript)
-                .is_ok_and(|b| b.windows(secret.len()).any(|w| w == secret.as_bytes()))
+            transcript
+                .and_then(|t| std::fs::read(t).ok())
+                .is_some_and(|b| b.windows(secret.len()).any(|w| w == secret.as_bytes()))
         ),
     );
     ctx.fact(
@@ -439,6 +451,9 @@ pub(super) fn judge_endpoint(ev: &Evidence) -> Verdict {
     }
     if fact_bool(run, "endpoint_folder_left") == Some(true) {
         fails.push("the endpoint's folder was left behind".to_owned());
+    }
+    if let Some(e) = fact_str(run, "transcript_error") {
+        fails.push(e.to_owned());
     }
     if fact_bool(run, "secret_in_transcript") == Some(true) {
         fails.push("the secret is in the transcript".to_owned());

@@ -566,6 +566,20 @@ fn endpoint_fails_when_it_bound_in_the_data_folder_or_left_its_folder() {
 }
 
 #[test]
+fn endpoint_fails_when_two_folders_hold_its_transcript() {
+    let mut ev = recorded("endpoint").evidence;
+    endpoint_run(&mut ev).facts.insert(
+        "transcript_error".into(),
+        json!("x.jsonl is in 2 folders the slug rule names: a, b"),
+    );
+    fails(
+        "endpoint",
+        &ev,
+        "x.jsonl is in 2 folders the slug rule names",
+    );
+}
+
+#[test]
 fn endpoint_is_untested_when_the_transcript_wasnt_searched() {
     let mut ev = recorded("endpoint").evidence;
     endpoint_run(&mut ev)

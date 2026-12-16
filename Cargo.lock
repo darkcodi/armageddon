@@ -94,7 +94,9 @@ dependencies = [
  "armageddon-proto",
  "jiff",
  "libc",
+ "serde_json",
  "tempfile",
+ "thiserror",
  "tokio",
 ]
 

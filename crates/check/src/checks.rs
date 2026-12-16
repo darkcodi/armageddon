@@ -141,9 +141,14 @@ fn code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or("")
 }
 
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 fn list(items: &[String]) -> String {
     match items.len() {
-        0..=3 => items.join(", "),
+        0 => "nothing".to_owned(),
+        1..=3 => items.join(", "),
         n => format!("{}, and {} more", items[..3].join(", "), n - 3),
     }
 }
@@ -688,8 +693,9 @@ impl Run {
         }
         if wrong.is_empty() {
             Pass(format!(
-                "{} scopes reported, {events} events, each before its report",
-                ours.len()
+                "{} reported, {}, each before its report",
+                plural(ours.len(), "scope", "scopes"),
+                plural(events, "event", "events")
             ))
         } else {
             Fail(list(&wrong))
@@ -800,7 +806,8 @@ impl Run {
         }
         if wrong.is_empty() {
             Pass(format!(
-                "{refused} pushes refused with 503 or 429, each sent again after its backoff; nothing lost"
+                "{} refused with 503 or 429, each sent again after its backoff; nothing lost",
+                plural(refused, "push", "pushes")
             ))
         } else {
             Fail(list(&wrong))
@@ -957,4 +964,92 @@ pub(crate) fn compare_overlaps(seen: &Seen) -> (usize, Vec<String>) {
         }
     }
     (compared, wrong)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::daemon::Delivery;
+
+    fn report(seq: u64, scan_id: &str, scope: &str, from: &str, to: &str) -> ReportSeen {
+        let report = serde_json::from_value(json!({
+            "scan_id": scan_id, "scope": scope, "status": "complete", "events": 1,
+            "window": {"from": format!("2026-12-15T{from}:00Z"), "to": format!("2026-12-15T{to}:00Z")},
+            "started_at": "2026-12-15T11:00:00Z", "finished_at": "2026-12-15T11:00:01Z"
+        }))
+        .unwrap();
+        ReportSeen { seq, report }
+    }
+
+    fn delivery(seq: u64, id: &str, scan_id: Option<&str>, at: &str, text: &str) -> Delivery {
+        Delivery {
+            seq,
+            id: id.to_owned(),
+            scan_id: scan_id.map(str::to_owned),
+            scope: Some("dms".to_owned()),
+            occurred_at: format!("2026-12-15T{at}:00Z").parse().unwrap(),
+            content: json!({"text": text, "title": null, "deleted": null}),
+        }
+    }
+
+    #[test]
+    fn an_event_is_tied_by_its_scan_id_or_else_to_the_next_report_of_its_scope() {
+        let mut seen = Seen::default();
+        seen.reports = vec![
+            report(2, "s-1", "dms", "10:00", "10:10"),
+            report(4, "s-2", "mentions", "10:00", "10:10"),
+            report(5, "s-3", "dms", "10:05", "10:15"),
+        ];
+        seen.deliveries = vec![
+            delivery(1, "a", Some("s-3"), "10:06", "x"),
+            delivery(1, "b", None, "10:06", "x"),
+            delivery(3, "c", None, "10:06", "x"),
+            delivery(6, "d", None, "10:06", "x"),
+            delivery(6, "e", Some("s-9"), "10:06", "x"),
+        ];
+        assert_eq!(seen.ties(), [Some(2), Some(0), Some(2), None, None]);
+    }
+
+    #[test]
+    fn overlapping_reports_must_agree_on_ids_and_content_in_the_overlap() {
+        let two = |second: Vec<Delivery>| {
+            let mut seen = Seen::default();
+            seen.reports = vec![
+                report(2, "s-1", "dms", "10:00", "10:10"),
+                report(4, "s-2", "dms", "10:05", "10:15"),
+                // Another scope's report over the same window is never compared.
+                report(5, "s-3", "mentions", "10:00", "10:15"),
+            ];
+            seen.deliveries = vec![
+                delivery(1, "early", None, "10:01", "x"),
+                delivery(1, "a", None, "10:06", "x"),
+            ];
+            seen.deliveries.extend(second);
+            compare_overlaps(&seen)
+        };
+        let same = two(vec![
+            delivery(3, "a", None, "10:06", "x"),
+            delivery(3, "late", None, "10:12", "y"),
+        ]);
+        assert_eq!(same, (1, Vec::new()));
+
+        let (_, wrong) = two(vec![delivery(3, "a:s2", None, "10:06", "x")]);
+        assert_eq!(wrong.len(), 1);
+        assert!(
+            wrong[0].contains("s-1 sent a and s-2 sent a:s2"),
+            "{wrong:?}"
+        );
+
+        let (_, wrong) = two(vec![delivery(3, "a", None, "10:06", "edited")]);
+        assert_eq!(wrong.len(), 1);
+        assert!(wrong[0].starts_with("a: s-1 and s-2 differ"), "{wrong:?}");
+
+        let (_, wrong) = two(Vec::new());
+        assert!(
+            wrong[0].ends_with("s-1 sent a and s-2 sent nothing"),
+            "{wrong:?}"
+        );
+    }
 }

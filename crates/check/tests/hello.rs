@@ -1,0 +1,124 @@
+//! Check 1 judges a hello by the daemon's own check, and a bridge that never says hello fails
+//! it at the deadline while the run still ends.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::time::{Duration, Instant};
+
+use armageddon_check::{Options, Report, Target, Verdict};
+use serde_json::{Value, json};
+
+/// Where the hello says the bridge serves; nothing does, and check 1 needn't call it.
+const BASE_URL: &str = "http://127.0.0.1:9";
+
+fn options(wait: Duration) -> Options {
+    Options {
+        target: Target::Url(BASE_URL.try_into().unwrap()),
+        settings: None,
+        token: None,
+        port: 0,
+        wait: Some(wait),
+    }
+}
+
+fn hello() -> Value {
+    json!({
+        "protocol": "1.0",
+        "bridge": {"name": "Test", "version": "0.1.0"},
+        "base_url": BASE_URL,
+        "system": "slack",
+        "state": "ok",
+        "scopes": [{"id": "dms", "label": "DMs", "kind": "search", "interval_seconds": 300}],
+        "event_kinds": ["message.dm"],
+        "action_kinds": [{"kind": "test.echo", "label": "Test", "payload_schema": null,
+            "preconditions": []}],
+        "request_kinds": [{"kind": "test.ping"}]
+    })
+}
+
+/// Runs the checker, says `hello` to it as a bridge would, and returns the report.
+async fn checked(hello: Value) -> Report {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let run = tokio::spawn(armageddon_check::run(
+        options(Duration::from_secs(20)),
+        move |address, token| {
+            let _ = tx.send((address.to_owned(), token.to_owned()));
+        },
+    ));
+    let (address, token) = rx.await.unwrap();
+    let answer = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{address}/v1/hello"))
+        .bearer_auth(token)
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(&hello).unwrap())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), 422);
+    tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+}
+
+fn only_check_one_failed(report: &Report) -> String {
+    let Verdict::Fail(why) = &report.checks[0].verdict else {
+        panic!("{}", report.lines());
+    };
+    assert_eq!(report.checks.len(), 14, "{}", report.lines());
+    assert!(
+        report.checks[1..]
+            .iter()
+            .all(|c| matches!(c.verdict, Verdict::NotRun(_))),
+        "{}",
+        report.lines()
+    );
+    why.clone()
+}
+
+#[tokio::test]
+async fn a_secret_the_form_cant_reach_fails_check_one_at_its_path() {
+    let mut hello = hello();
+    hello["settings_schema"] = json!({"type": "object", "properties": {"servers": {
+        "type": "array",
+        "items": {"type": "object", "properties": {
+            "token": {"type": "string", "format": "secret"}}}}}});
+    let why = only_check_one_failed(&checked(hello).await);
+    assert!(
+        why.contains("settings_schema.properties.servers.items.properties.token"),
+        "{why}"
+    );
+}
+
+#[tokio::test]
+async fn a_pattern_that_needs_backtracking_fails_check_one_at_its_path() {
+    let mut hello = hello();
+    hello["settings_schema"] = json!({"type": "object", "properties": {
+        "handle": {"type": "string", "pattern": "^(?=.*[a-z])\\w+$"}}});
+    let why = only_check_one_failed(&checked(hello).await);
+    assert!(
+        why.contains("settings_schema.properties.handle.pattern"),
+        "{why}"
+    );
+}
+
+#[tokio::test]
+async fn no_hello_fails_check_one_at_the_deadline_and_the_run_ends() {
+    let started = Instant::now();
+    let report = tokio::time::timeout(
+        Duration::from_secs(30),
+        armageddon_check::run(options(Duration::from_secs(1)), |_, _| {}),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let why = only_check_one_failed(&report);
+    assert_eq!(why, "no hello within 1 s");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(report.failed());
+    assert!(report.kept.is_none(), "a URL-mode run keeps no folder");
+}

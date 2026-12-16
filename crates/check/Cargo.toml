@@ -22,7 +22,6 @@ tempfile.workspace = true
 tokio = { workspace = true, features = ["fs", "macros", "net", "process", "rt", "sync", "time"] }
 
 [dev-dependencies]
-armageddon-bridge = { workspace = true, features = ["client", "sdk"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]

@@ -32,8 +32,11 @@ use crate::ui::{self, FieldLook, icon, text};
 /// The dialog's size, as the mock's `.dialog.log`.
 const WIDTH: f32 = 880.;
 const HEIGHT: f32 = 600.;
-/// A line's height: 12/20 mono.
+/// A row's height: 12/20 mono. A long line wraps to more rows.
 const LINE: f32 = 20.;
+/// The message column's width: the dialog's, less a line's 24 each side, the time's 112 and the
+/// level's 52. Lines wrap at it.
+const MESSAGE: f32 = WIDTH - 48. - 112. - 52.;
 /// The body's padding above its first line and below its last.
 const PAD: f32 = 12.;
 
@@ -46,6 +49,8 @@ pub struct Shown {
     /// The level's word, or nothing.
     pub level: &'static str,
     pub message: String,
+    /// How many rows the message wraps to, once measured (0 before).
+    pub rows: usize,
 }
 
 impl Shown {
@@ -68,6 +73,7 @@ impl Shown {
             time,
             level,
             message,
+            rows: 0,
         }
     }
 
@@ -106,14 +112,43 @@ pub fn find(lines: &[Shown], query: &str) -> Vec<(usize, Range<usize>)> {
     found
 }
 
+/// The height of `lines`, each by its rows (one before it is measured).
+fn tall(lines: &[Shown]) -> gpui::Pixels {
+    px(LINE * lines.iter().map(|l| l.rows.max(1)).sum::<usize>() as f32)
+}
+
+/// `message` shaped as the log draws it: 12 mono, wrapped at the message column.
+fn shaped(message: &str, window: &Window) -> Option<Vec<gpui::WrappedLine>> {
+    let font = gpui::font(MONO);
+    let run = gpui::TextRun {
+        len: message.len(),
+        font,
+        color: gpui::black(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_text(
+            SharedString::from(message.to_owned()),
+            px(12.),
+            &[run],
+            Some(px(MESSAGE)),
+            None,
+        )
+        .ok()
+        .map(|lines| lines.into_vec())
+}
+
 /// The most lines the view holds, and the most text: the daemon's ring for a bridge's log
 /// (`crates/core/src/bridge_run/log.rs`, `MAX_LINES` and `MAX_BYTES`), so a view left open on
 /// a busy bridge holds no more than the daemon could give it. Text counts each message's bytes.
 const MAX_LINES: usize = 10_000;
 const MAX_BYTES: usize = 5 * 1024 * 1024;
 
-/// Drops the oldest lines until `lines` is within the bounds; how many went.
-fn bound(lines: &mut Vec<Shown>) -> usize {
+/// How many of the oldest lines are past the bounds: they go.
+fn excess(lines: &[Shown]) -> usize {
     let mut bytes: usize = lines.iter().map(|l| l.message.len()).sum();
     let mut drop = lines.len().saturating_sub(MAX_LINES);
     bytes -= lines
@@ -125,7 +160,6 @@ fn bound(lines: &mut Vec<Shown>) -> usize {
         bytes -= lines[drop].message.len();
         drop += 1;
     }
-    lines.drain(..drop);
     drop
 }
 
@@ -168,6 +202,9 @@ pub struct LogView {
     focus: [FocusHandle; 2],
     _subscriptions: Vec<Subscription>,
     _older: Option<Task<()>>,
+    /// Lines put in front since the last draw: the view moves down by their rows once they
+    /// are measured.
+    added: usize,
 }
 
 impl LogView {
@@ -212,6 +249,7 @@ impl LogView {
             focus: [cx.focus_handle(), cx.focus_handle()],
             _subscriptions: subscriptions,
             _older: None,
+            added: 0,
         };
         this.take_lines(cx);
         this
@@ -271,12 +309,13 @@ impl LogView {
             self.stick |= self.at_bottom();
             self.lines.extend(new);
             // Past the bounds the oldest go, to be asked for again; what is shown stays put.
-            let dropped = bound(&mut self.lines);
+            let dropped = excess(&self.lines);
+            let gone = tall(&self.lines[..dropped]);
+            self.lines.drain(..dropped);
             if dropped > 0 {
                 self.more = true;
                 if !self.stick {
                     let offset = self.scroll.offset();
-                    let gone = px(LINE * dropped as f32);
                     self.scroll
                         .set_offset(point(offset.x, (offset.y + gone).min(px(0.))));
                 }
@@ -297,6 +336,7 @@ impl LogView {
             time: String::new(),
             level: "",
             message: String::new(),
+            rows: 0,
         };
         if room(&self.lines, std::slice::from_ref(&probe)) == 0 {
             return;
@@ -338,11 +378,9 @@ impl LogView {
                 older.drain(..older.len() - fit);
                 // Cut at the bounds, there are more, though the view goes back no further.
                 this.more = cut || (page.more && !older.is_empty());
-                // What was shown stays where it was.
-                let offset = this.scroll.offset();
-                let added = px(LINE * older.len() as f32);
+                // What was shown stays where it was, once the new lines are measured.
+                this.added += older.len();
                 this.lines.splice(0..0, older);
-                this.scroll.set_offset(point(offset.x, offset.y - added));
                 this.refind();
                 cx.notify();
             })
@@ -422,16 +460,47 @@ impl LogView {
         window.close_dialog(cx);
     }
 
+    /// Measures the lines not yet measured, at the message column's width as they draw, and
+    /// keeps what was shown in place over lines put in front of it.
+    fn measure(&mut self, window: &Window) {
+        for line in self.lines.iter_mut().filter(|l| l.rows == 0) {
+            line.rows = shaped(&line.message, window).map_or(1, |shaped| {
+                shaped
+                    .iter()
+                    .map(|l| l.wrap_boundaries.len() + 1)
+                    .sum::<usize>()
+                    .max(1)
+            });
+        }
+        let added = std::mem::take(&mut self.added).min(self.lines.len());
+        if added > 0 {
+            let offset = self.scroll.offset();
+            let shift = tall(&self.lines[..added]);
+            self.scroll.set_offset(point(offset.x, offset.y - shift));
+        }
+    }
+
     /// Scrolls the current match to the view's middle, or the view to its bottom.
-    fn place(&mut self) {
+    fn place(&mut self, window: &Window) {
         let view = self.scroll.bounds().size.height;
         if view <= px(0.) {
             return;
         }
         if self.reveal
-            && let Some((line, _)) = self.current.and_then(|c| self.found.get(c))
+            && let Some((line, range)) = self.current.and_then(|c| self.found.get(c))
         {
-            let top = px(PAD + LINE * *line as f32);
+            // The row the match starts on, in a line that wraps.
+            let within = self
+                .lines
+                .get(*line)
+                .and_then(|l| shaped(&l.message, window))
+                .and_then(|shaped| {
+                    shaped
+                        .first()
+                        .and_then(|l| l.position_for_index(range.start, px(LINE)))
+                })
+                .map_or(px(0.), |at| at.y);
+            let top = px(PAD) + tall(&self.lines[..*line]) + within;
             let want = -(top - (view - px(LINE)) / 2.);
             let max = self.scroll.max_offset().y;
             let y = want.min(px(0.)).max(-max);
@@ -474,8 +543,11 @@ impl LogView {
             .collect();
         let message =
             StyledText::new(SharedString::from(line.message.clone())).with_highlights(marks);
+        // Its rows' height, never shrunk to one row when the lines overflow the view.
         h_flex()
-            .h(px(LINE))
+            .flex_none()
+            .min_h(px(LINE))
+            .items_start()
             .px(px(24.))
             .when(current == Some(ix), |s| s.bg(states.line_highlight.0))
             .debug_selector(move || format!("log-line-{ix}"))
@@ -484,6 +556,7 @@ impl LogView {
                     .w(px(112.))
                     .flex_none()
                     .text_color(subtle)
+                    .debug_selector(move || format!("log-time-{ix}"))
                     .child(line.time.clone()),
             )
             .child(
@@ -494,11 +567,10 @@ impl LogView {
                     .child(line.level),
             )
             .child(
+                // A long line wraps; time and level keep their place at its top.
                 div()
                     .flex_1()
                     .min_w_0()
-                    .whitespace_nowrap()
-                    .overflow_hidden()
                     .text_color(theme.foreground)
                     .child(message),
             )
@@ -508,15 +580,15 @@ impl LogView {
 
 impl Render for LogView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // At the top, or all of it fits: what is before is asked for. Every line is as tall, so
-        // whether they fit needs no layout.
-        let tall = px(PAD * 2. + LINE * self.lines.len() as f32);
-        let fits = tall <= self.scroll.bounds().size.height;
+        self.measure(window);
+        // At the top, or all of it fits: what is before is asked for. Every line's rows are
+        // measured, so whether they fit needs no layout.
+        let fits = px(PAD * 2.) + tall(&self.lines) <= self.scroll.bounds().size.height;
         let at_top = self.scroll.offset().y >= px(0.) || fits;
         if at_top && self.more && !self.loading && !self.lines.is_empty() {
             self.older(cx);
         }
-        self.place();
+        self.place(window);
         let theme = cx.theme();
         let (fg, subtle, border) = (
             theme.foreground,
@@ -659,6 +731,7 @@ mod tests {
             time: String::new(),
             level: "",
             message: message.into(),
+            rows: 0,
         }
     }
 
@@ -692,6 +765,7 @@ mod tests {
                 time: "11:24:02.300".into(),
                 level: "",
                 message: "Killed 5 s after it was asked to stop".into(),
+                rows: 0,
             }
         );
         let cut = read(
@@ -866,6 +940,7 @@ mod tests {
                     time: String::new(),
                     level: "info",
                     message: format!("line {seq}"),
+                    rows: 0,
                 })
                 .collect();
             l.more = true;
@@ -896,9 +971,11 @@ mod tests {
             time: String::new(),
             level: "",
             message: "x".repeat(1024 * 1024),
+            rows: 0,
         };
         let mut lines: Vec<Shown> = (0..7).map(line).collect();
-        assert_eq!(bound(&mut lines), 2);
+        assert_eq!(excess(&lines), 2);
+        lines.drain(..2);
         assert_eq!(lines[0].seq, 2);
         assert_eq!(room(&lines, &[line(9)]), 0);
         lines.pop();
@@ -942,6 +1019,173 @@ mod tests {
                 .filter(|p| p["topic"] == "bridge_log:slack")
                 .count(),
             2
+        );
+    }
+
+    /// QA 86b5b95/03: a long line wraps, every word drawn, its time keeping its place at the
+    /// line's top; each line's rows, as counted, are the rows laid out. A match on a later row
+    /// is put in view, and lines put in front, wrapped ones among them, keep what is shown.
+    #[gpui::test]
+    async fn a_long_line_wraps_and_its_rows_are_what_is_drawn(cx: &mut TestAppContext) {
+        let (open, cx) = slack_log(cx).await;
+        until(&open.log, cx, |l| {
+            l.lines.len() == 6 && !l.loading && !l.more
+        })
+        .await;
+        // QA's line, many times over: taller than the view, its match on its last row.
+        let words = "the daemon rejected scan report 0 of the batch: invalid_field: mentions is \
+                     not a scope of the current hello (at scope); it won't be sent again, and the \
+                     next scan starts from the cursor before it so nothing is lost; ";
+        let long = format!("{}TAILWORD", words.repeat(12));
+        send(
+            &open.daemon,
+            json!({"topic": "bridge_log:slack", "seq": 9121, "data": {
+                "seq": 9121, "at": "2026-12-15T11:24:02.3Z", "stream": "stdout",
+                "level": "warn", "text": long,
+            }}),
+        );
+        until(&open.log, cx, |l| l.lines.len() == 7).await;
+        cx.run_until_parked();
+        let rows: Vec<(usize, usize)> = open.log.read_with(cx, |l, _| {
+            l.lines
+                .iter()
+                .map(|l| (l.message.chars().count(), l.rows))
+                .collect()
+        });
+        for (ix, (chars, rows)) in rows.iter().enumerate() {
+            let line = cx
+                .debug_bounds(Box::leak(format!("log-line-{ix}").into_boxed_str()))
+                .expect("the line");
+            assert_eq!(
+                line.size.height,
+                px(LINE * *rows as f32),
+                "line {ix}, {chars} characters: {rows} rows counted, {line:?} laid out"
+            );
+        }
+        let (chars, wrapped) = rows[6];
+        let view = cx.debug_bounds("log-body").expect("the body").size.height;
+        assert!(
+            px(LINE * wrapped as f32) > view,
+            "{chars} characters in {wrapped} rows, taller than the view's {view}"
+        );
+        let line = cx.debug_bounds("log-line-6").unwrap();
+        let time = cx.debug_bounds("log-time-6").unwrap();
+        assert_eq!(time.top(), line.top(), "the time at the line's top");
+        assert_eq!(time.size.height, px(LINE));
+
+        // The match on the last row, scrolled away from: put in view.
+        open.log.update(cx, |l, cx| {
+            l.scroll.set_offset(point(px(0.), px(0.)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let search = open.log.read_with(cx, |l, _| l.search.clone());
+        cx.update(|window, cx| search.update(cx, |s, cx| s.focus(window, cx)));
+        cx.simulate_input("TAILWORD");
+        cx.run_until_parked();
+        let body = cx.debug_bounds("log-body").expect("the body");
+        let line = cx.debug_bounds("log-line-6").unwrap();
+        let last_row = line.bottom() - px(LINE);
+        assert!(
+            body.top() <= last_row && line.bottom() <= body.bottom(),
+            "its last row in view: {line:?} in {body:?}"
+        );
+
+        // Enough lines to scroll, scrolled up from the bottom; then wrapped lines put in
+        // front: line 30, in view, (now 33) stays where it was.
+        push(&open.daemon, 9122..9162);
+        until(&open.log, cx, |l| l.lines.len() == 47).await;
+        cx.run_until_parked();
+        let max = open.log.read_with(cx, |l, _| l.scroll.max_offset().y);
+        assert!(max > px(200.), "the lines overflow the view");
+        open.log.update(cx, |l, cx| {
+            l.scroll.set_offset(point(px(0.), -max + px(200.)));
+            l.stick = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let before = cx.debug_bounds("log-line-30").unwrap().top();
+        open.log.update(cx, |l, cx| {
+            let older: Vec<Shown> = (0..3)
+                .map(|n| Shown {
+                    seq: 9100 + n,
+                    time: String::new(),
+                    level: "",
+                    message: long.clone(),
+                    rows: 0,
+                })
+                .collect();
+            l.lines.splice(0..0, older);
+            l.added += 3;
+            l.refind();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let after = cx.debug_bounds("log-line-33").unwrap();
+        assert_eq!(after.top(), before);
+        let grown = open.log.read_with(cx, |l, _| l.scroll.max_offset().y) - max;
+        assert_eq!(grown, px(LINE * 3. * wrapped as f32), "laid out as counted");
+        let body = cx.debug_bounds("log-body").unwrap();
+        assert!(
+            body.contains(&after.center()),
+            "a line in view: {after:?} in {body:?}"
+        );
+    }
+
+    /// Wrapped lines dropped at the bounds, with the view scrolled up: what is shown stays put,
+    /// moved by the rows that went, not the lines.
+    #[gpui::test]
+    async fn dropped_wrapped_lines_keep_what_is_shown(cx: &mut TestAppContext) {
+        let (open, cx) = slack_log(cx).await;
+        until(&open.log, cx, |l| {
+            l.lines.len() == 6 && !l.loading && !l.more
+        })
+        .await;
+        // Full, up to 9120: two live lines join, and the first two, wrapped, go.
+        let long = "the daemon rejected scan report 0 of the batch: ".repeat(5);
+        open.log.update(cx, |l, cx| {
+            l.lines = (0..MAX_LINES)
+                .map(|n| Shown {
+                    seq: 9120,
+                    time: String::new(),
+                    level: "",
+                    message: if n < 3 {
+                        long.clone()
+                    } else {
+                        format!("line {n}")
+                    },
+                    rows: 0,
+                })
+                .collect();
+            l.stick = false;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let rows = open.log.read_with(cx, |l, _| l.lines[0].rows);
+        assert!(rows >= 2, "the first lines wrap: {rows} rows");
+        // Scrolled to line 5000, which stays where it is.
+        let top = cx.debug_bounds("log-line-5000").unwrap().top();
+        let body = cx.debug_bounds("log-body").unwrap();
+        open.log.update(cx, |l, cx| {
+            let offset = l.scroll.offset().y;
+            l.scroll
+                .set_offset(point(px(0.), offset - (top - body.top()) + px(200.)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let before = cx.debug_bounds("log-line-5000").unwrap().top();
+        push(&open.daemon, 9121..9123);
+        until(&open.log, cx, |l| {
+            l.lines.last().map(|x| x.seq) == Some(9122)
+        })
+        .await;
+        cx.run_until_parked();
+        assert_eq!(open.log.read_with(cx, |l, _| l.lines.len()), MAX_LINES);
+        let after = cx.debug_bounds("log-line-4998").unwrap();
+        assert_eq!(after.top(), before, "line 5000, now 4998, stays put");
+        assert!(
+            body.contains(&after.center()),
+            "in view: {after:?} in {body:?}"
         );
     }
 

@@ -381,7 +381,8 @@ kinds left out, and a vendor kind as its id.
 milliseconds, level and message in mono, warn and error in their state colours. The daemon's
 own lines have no level: "Started", "Stopping (restart)", "Killed 5 s after it was asked to
 stop", "Exited with status 2 after 0.4 s", "Ended by signal 9 after 1 h 9 min", "Starting again
-at 11:40", "Couldn't start: {os_error}". A line cut short ends with "…". Search marks every
+at 11:40", "Couldn't start: {os_error}". A long line wraps, its time and level at its top; one
+the daemon cut short ends with "…". Search marks every
 match and says "2 of 3"; Enter and ⇧Enter move between them. Copy all copies what is shown.
 
 **Add bridge's Open settings** opens the page with its first empty field that needs a value

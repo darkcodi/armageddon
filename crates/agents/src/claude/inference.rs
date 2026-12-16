@@ -19,6 +19,11 @@ use crate::spec::{InferenceRequest, SpecError};
 
 /// How much of stderr an error keeps.
 const STDERR_TAIL: usize = 2048;
+/// The most of a call's stdout kept: its one result object, capped as a session caps a
+/// line. A result cut short doesn't parse, and the call ends as `Exit`.
+const MAX_STDOUT: usize = 32 << 20;
+/// The most of a call's stderr kept: its end, where an error is.
+const MAX_STDERR: usize = 64 << 10;
 
 #[derive(Debug, Clone)]
 pub struct ClaudeInference {
@@ -52,67 +57,127 @@ impl ClaudeInference {
         schema: Value,
     ) -> Result<Generated<Value>, InferenceError> {
         let launch = self.launch(&req, &schema)?;
-        let mut child = Process::new(&launch.program)
-            .args(&launch.args)
-            .env_clear()
-            .envs(launch.env.iter().map(|(k, v)| (k, v)))
-            .current_dir(&launch.cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .kill_on_drop(false)
-            .spawn()
-            .map_err(|e| InferenceError::Spawn(e.to_string()))?;
-        let pgid = child.id();
-        let (Some(mut stdin), Some(mut stdout), Some(mut stderr)) =
-            (child.stdin.take(), child.stdout.take(), child.stderr.take())
-        else {
-            if let Some(p) = pgid {
-                group::kill(p);
-            }
-            return Err(InferenceError::Spawn("no pipes to claude".into()));
-        };
-        let prompt = req.prompt.into_bytes();
-        let work = async {
-            let write = async {
-                // A claude that exits before reading it all is reported by its exit.
-                let _ = stdin.write_all(&prompt).await;
-                drop(stdin);
-            };
-            let mut out = Vec::new();
-            let mut err = Vec::new();
-            let (_, o, e, status) = tokio::join!(
-                write,
-                stdout.read_to_end(&mut out),
-                stderr.read_to_end(&mut err),
-                child.wait(),
-            );
-            let _ = (o, e);
-            (out, err, status)
-        };
-        let (out, err, status) = match tokio::time::timeout(req.timeout, work).await {
-            Ok(r) => r,
-            Err(_) => {
-                if let Some(p) = pgid {
-                    group::kill(p);
-                }
-                let _ = child.wait().await;
-                return Err(InferenceError::Timeout(req.timeout));
-            }
-        };
-        if let Some(p) = pgid
-            && group::alive(p)
-        {
-            group::kill(p);
-        }
-        let code = status.ok().and_then(|s| s.code());
-        read_result(&out, &err, code)
+        let raw = run_launch(&launch, req.prompt.into_bytes(), req.timeout).await?;
+        read_result(&raw.stdout, &raw.stderr, raw.code)
     }
 }
 
+/// What a call's process gave back, as it came.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct RawCall {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub code: Option<i32>,
+}
+
+/// Runs one call's process: the prompt on stdin, both outputs read to the end, the group
+/// ended on `timeout`. Crate-private: the probe runs controls with an edited argv through it.
+pub(crate) async fn run_launch(
+    launch: &LaunchSpec,
+    prompt: Vec<u8>,
+    timeout: std::time::Duration,
+) -> Result<RawCall, InferenceError> {
+    let mut child = Process::new(&launch.program)
+        .args(&launch.args)
+        .env_clear()
+        .envs(launch.env.iter().map(|(k, v)| (k, v)))
+        .current_dir(&launch.cwd)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(false)
+        .spawn()
+        .map_err(|e| InferenceError::Spawn(e.to_string()))?;
+    let pgid = child.id();
+    let (Some(mut stdin), Some(mut stdout), Some(mut stderr)) =
+        (child.stdin.take(), child.stdout.take(), child.stderr.take())
+    else {
+        if let Some(p) = pgid {
+            group::kill(p);
+        }
+        return Err(InferenceError::Spawn("no pipes to claude".into()));
+    };
+    let work = async {
+        let write = async {
+            // A claude that exits before reading it all is reported by its exit.
+            let _ = stdin.write_all(&prompt).await;
+            drop(stdin);
+        };
+        let (_, out, err, status) = tokio::join!(
+            write,
+            read_capped(&mut stdout, MAX_STDOUT, Keep::Head),
+            read_capped(&mut stderr, MAX_STDERR, Keep::Tail),
+            child.wait(),
+        );
+        (out, err, status)
+    };
+    let (out, err, status) = match tokio::time::timeout(timeout, work).await {
+        Ok(r) => r,
+        Err(_) => {
+            if let Some(p) = pgid {
+                group::kill(p);
+            }
+            let _ = child.wait().await;
+            return Err(InferenceError::Timeout(timeout));
+        }
+    };
+    if let Some(p) = pgid
+        && group::alive(p)
+    {
+        group::kill(p);
+    }
+    Ok(RawCall {
+        stdout: out,
+        stderr: err,
+        code: status.ok().and_then(|s| s.code()),
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Keep {
+    Head,
+    Tail,
+}
+
+/// Reads `r` to its end, keeping at most `cap` bytes: the first or the last. The rest is
+/// read and dropped, so the process never blocks on a full pipe.
+async fn read_capped<R: tokio::io::AsyncRead + Unpin>(
+    r: &mut R,
+    cap: usize,
+    keep: Keep,
+) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        let n = match r.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let chunk = buf.get(..n).unwrap_or_default();
+        match keep {
+            Keep::Head => {
+                let room = cap.saturating_sub(kept.len());
+                kept.extend_from_slice(chunk.get(..room.min(n)).unwrap_or_default());
+            }
+            Keep::Tail => {
+                kept.extend_from_slice(chunk);
+                if kept.len() > 2 * cap {
+                    kept.drain(..kept.len() - cap);
+                }
+            }
+        }
+    }
+    if let Keep::Tail = keep
+        && kept.len() > cap
+    {
+        kept.drain(..kept.len() - cap);
+    }
+    kept
+}
+
 /// Reads a call's stdout: one JSON `result` object.
-fn read_result(
+pub(crate) fn read_result(
     stdout: &[u8],
     stderr: &[u8],
     code: Option<i32>,
@@ -161,5 +226,30 @@ impl Inference for ClaudeInference {
         schema: Value,
     ) -> BoxFuture<'_, Result<Generated<Value>, InferenceError>> {
         Box::pin(self.call(req, schema))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reads_are_capped_but_drained_to_the_end() {
+        let mut big = tokio::io::repeat(b'x').take(1_000_000);
+        let head = read_capped(&mut big, 1000, Keep::Head).await;
+        assert_eq!(head.len(), 1000);
+        // Read to the end, so the writer never blocks.
+        assert_eq!(big.read(&mut [0u8; 8]).await.unwrap(), 0);
+        let mut chatty = (&b"FIRST"[..])
+            .chain(tokio::io::repeat(b'x').take(1_000_000))
+            .chain(&b"LAST"[..]);
+        let tail = read_capped(&mut chatty, 1000, Keep::Tail).await;
+        assert_eq!(tail.len(), 1000);
+        assert!(tail.ends_with(b"LAST"));
+        let mut small = &b"all of it"[..];
+        assert_eq!(
+            read_capped(&mut small, 1000, Keep::Tail).await,
+            b"all of it"
+        );
     }
 }

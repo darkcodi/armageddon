@@ -51,6 +51,8 @@ pub struct ClaudeRuntime {
     program: PathBuf,
     parent_env: Vec<(OsString, OsString)>,
     grace: Duration,
+    /// Where each session's raw wire goes, for the probe's evidence. Never the run's cwd.
+    wire_log: Option<PathBuf>,
 }
 
 impl ClaudeRuntime {
@@ -64,12 +66,25 @@ impl ClaudeRuntime {
             program: program.into(),
             parent_env: parent_env.into_iter().collect(),
             grace: DEFAULT_GRACE,
+            wire_log: None,
         }
     }
 
     pub fn with_grace(mut self, grace: Duration) -> Self {
         self.grace = grace;
         self
+    }
+
+    /// Copies every session's raw lines into `dir`: `<id>.out.jsonl` (stdout),
+    /// `<id>.in.jsonl` (what was sent) and `<id>.err.txt`. Only the probe may: nothing
+    /// outside the crate can log a real session's wire.
+    pub(crate) fn with_wire_log(mut self, dir: PathBuf) -> Self {
+        self.wire_log = Some(dir);
+        self
+    }
+
+    pub(crate) fn grace(&self) -> Duration {
+        self.grace
     }
 
     /// The headless command for a session.
@@ -89,7 +104,11 @@ impl ClaudeRuntime {
 
     async fn run(&self, spec: SessionSpec, start: Start) -> Result<SessionHandle, RuntimeError> {
         let launch = self.launch(&spec, start)?;
-        spawn(&launch, self.grace)
+        let tap = match &self.wire_log {
+            Some(dir) => Some(WireTap::open(dir, spec.id.as_str()).map_err(RuntimeError::Spawn)?),
+            None => None,
+        };
+        spawn(&launch, self.grace, tap)
     }
 }
 
@@ -116,7 +135,11 @@ impl AgentRuntime for ClaudeRuntime {
 }
 
 /// Starts `launch` and the task that drives it. The process leads a group of its own.
-pub fn spawn(launch: &LaunchSpec, grace: Duration) -> Result<SessionHandle, RuntimeError> {
+pub(crate) fn spawn(
+    launch: &LaunchSpec,
+    grace: Duration,
+    tap: Option<WireTap>,
+) -> Result<SessionHandle, RuntimeError> {
     let mut child = Process::new(&launch.program)
         .args(&launch.args)
         .env_clear()
@@ -143,9 +166,9 @@ pub fn spawn(launch: &LaunchSpec, grace: Duration) -> Result<SessionHandle, Runt
     let (err_tx, err_rx) = mpsc::channel(DIAGNOSTICS);
     let (write_tx, write_rx) = mpsc::unbounded_channel();
     let tasks = vec![
-        tokio::spawn(read_stdout(BufReader::new(stdout), in_tx)),
-        tokio::spawn(read_stderr(BufReader::new(stderr), err_tx)),
-        tokio::spawn(write_stdin(stdin, write_rx)),
+        tokio::spawn(read_stdout(BufReader::new(stdout), in_tx, tap.clone())),
+        tokio::spawn(read_stderr(BufReader::new(stderr), err_tx, tap.clone())),
+        tokio::spawn(write_stdin(stdin, write_rx, tap)),
     ];
 
     let (cmd_tx, cmd_rx) = mpsc::channel(16);
@@ -425,8 +448,15 @@ impl State {
     }
 }
 
-async fn write_stdin(mut stdin: ChildStdin, mut lines: mpsc::UnboundedReceiver<Vec<u8>>) {
+async fn write_stdin(
+    mut stdin: ChildStdin,
+    mut lines: mpsc::UnboundedReceiver<Vec<u8>>,
+    tap: Option<WireTap>,
+) {
     while let Some(line) = lines.recv().await {
+        if let Some(t) = &tap {
+            t.write(Stream::In, &line);
+        }
         if stdin.write_all(&line).await.is_err() || stdin.flush().await.is_err() {
             return;
         }
@@ -434,10 +464,19 @@ async fn write_stdin(mut stdin: ChildStdin, mut lines: mpsc::UnboundedReceiver<V
     // The sender is gone: closing stdin tells `claude` no more is coming.
 }
 
-async fn read_stdout<R: AsyncBufRead + Unpin>(mut r: R, out: mpsc::Sender<Vec<Inbound>>) {
+async fn read_stdout<R: AsyncBufRead + Unpin>(
+    mut r: R,
+    out: mpsc::Sender<Vec<Inbound>>,
+    tap: Option<WireTap>,
+) {
     loop {
         let items = match read_line_capped(&mut r, MAX_LINE).await {
-            Ok(Some(Ok(line))) => wire::parse_line(&String::from_utf8_lossy(&line)),
+            Ok(Some(Ok(line))) => {
+                if let Some(t) = &tap {
+                    t.write(Stream::Out, &line);
+                }
+                wire::parse_line(&String::from_utf8_lossy(&line))
+            }
             Ok(Some(Err(len))) => vec![Inbound::Event(AgentEvent::Diagnostic {
                 line: format!("[a stdout line of {len} bytes, not read]"),
             })],
@@ -449,18 +488,72 @@ async fn read_stdout<R: AsyncBufRead + Unpin>(mut r: R, out: mpsc::Sender<Vec<In
     }
 }
 
-async fn read_stderr<R: AsyncBufRead + Unpin>(mut r: R, out: mpsc::Sender<String>) {
+async fn read_stderr<R: AsyncBufRead + Unpin>(
+    mut r: R,
+    out: mpsc::Sender<String>,
+    tap: Option<WireTap>,
+) {
     loop {
         let line = match read_line_capped(&mut r, MAX_STDERR_LINE).await {
-            Ok(Some(Ok(line))) => String::from_utf8_lossy(&line)
-                .trim_end_matches(['\r', '\n'])
-                .to_owned(),
+            Ok(Some(Ok(line))) => {
+                if let Some(t) = &tap {
+                    t.write(Stream::Err, &line);
+                }
+                String::from_utf8_lossy(&line)
+                    .trim_end_matches(['\r', '\n'])
+                    .to_owned()
+            }
             Ok(Some(Err(len))) => format!("[a stderr line of {len} bytes]"),
             Ok(None) | Err(_) => return,
         };
         // Never waits: a full channel drops the line, so stderr can't hold up the rest.
         if let Err(mpsc::error::TrySendError::Closed(_)) = out.try_send(line) {
             return;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Stream {
+    In,
+    Out,
+    Err,
+}
+
+/// A session's raw lines, appended to three files (a resume adds to the same ones).
+#[derive(Clone)]
+pub(crate) struct WireTap(Arc<[Mutex<std::fs::File>; 3]>);
+
+impl WireTap {
+    pub(crate) fn open(dir: &std::path::Path, id: &str) -> std::io::Result<Self> {
+        std::fs::create_dir_all(dir)?;
+        let f = |name: String| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join(name))
+                .map(Mutex::new)
+        };
+        Ok(Self(Arc::new([
+            f(format!("{id}.in.jsonl"))?,
+            f(format!("{id}.out.jsonl"))?,
+            f(format!("{id}.err.txt"))?,
+        ])))
+    }
+
+    fn write(&self, stream: Stream, line: &[u8]) {
+        use std::io::Write;
+        let i = match stream {
+            Stream::In => 0,
+            Stream::Out => 1,
+            Stream::Err => 2,
+        };
+        let mut f = self.0[i]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = f.write_all(line);
+        if !line.ends_with(b"\n") {
+            let _ = f.write_all(b"\n");
         }
     }
 }

@@ -1,0 +1,418 @@
+//! The probe's verdicts, on recordings of a real run.
+//!
+//! `tests/fixtures/probe/<check>.json` is each check's report from one live run of
+//! `armctl doctor --probe --evidence DIR` (Claude Code 2.1.348, haiku), scrubbed by the probe
+//! itself. A recording gets the verdict it got live. Each failing case is made here, in code,
+//! from a recording: most are the check's own control put where the product's run was
+//! (the control is the product minus the protection, so its evidence is what a failure looks
+//! like); the rest are one named edit. To record again, run the live test in
+//! `crates/cli/tests/probe_live.rs` with `ARMAGEDDON_PROBE_RECORD=DIR` and copy the files.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::fs;
+use std::path::PathBuf;
+
+use armageddon_agents::probe::{self, CheckReport, Evidence, RunEvidence, Status};
+use serde_json::{Value, json};
+
+fn dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/probe")
+}
+
+fn recorded(check: &str) -> CheckReport {
+    let path = dir().join(format!("{check}.json"));
+    let text = fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn verdict(check: &str, ev: &Evidence) -> probe::Verdict {
+    probe::judge(check, ev).unwrap_or_else(|| panic!("no judge for {check}"))
+}
+
+fn run_mut<'a>(ev: &'a mut Evidence, label: &str) -> &'a mut RunEvidence {
+    ev.runs
+        .iter_mut()
+        .find(|r| r.label == label)
+        .unwrap_or_else(|| panic!("no {label} run"))
+}
+
+/// The check's control, where its product run was (keeping the product's facts the
+/// verdict reads, such as the canary's code).
+fn control_as(ev: &Evidence, product: &str) -> Evidence {
+    let mut ev = ev.clone();
+    let control = ev
+        .runs
+        .iter()
+        .find(|r| r.label == "control")
+        .cloned()
+        .unwrap();
+    let target = run_mut(&mut ev, product);
+    let mut facts = target.facts.clone();
+    facts.extend(control.facts.clone());
+    *target = RunEvidence {
+        label: product.into(),
+        facts,
+        ..control
+    };
+    ev
+}
+
+/// Edits each stdout message of a run.
+fn map_out(run: &mut RunEvidence, mut f: impl FnMut(&mut Value)) {
+    for line in &mut run.out {
+        let mut v: Value = serde_json::from_str(line).unwrap();
+        f(&mut v);
+        *line = v.to_string();
+    }
+}
+
+fn is(v: &Value, ty: &str) -> bool {
+    v["type"] == ty
+}
+
+/// The tool_result blocks of a run, by the tool_use they answer.
+fn edit_result(run: &mut RunEvidence, tool_use_id: &str, f: impl Fn(&mut Value)) {
+    map_out(run, |m| {
+        if let Some(blocks) = m
+            .pointer_mut("/message/content")
+            .and_then(Value::as_array_mut)
+        {
+            for b in blocks {
+                if b["type"] == "tool_result" && b["tool_use_id"] == tool_use_id {
+                    f(b);
+                }
+            }
+        }
+    });
+}
+
+const CHECKS: [&str; 10] = [
+    "tools",
+    "mcp",
+    "permission",
+    "schema",
+    "interrupt",
+    "resume",
+    "budget",
+    "memory",
+    "instructions",
+    "hooks",
+];
+
+#[test]
+fn every_check_has_a_recording() {
+    assert_eq!(probe::check_names(), CHECKS);
+    for c in CHECKS {
+        assert_eq!(recorded(c).name, c);
+    }
+}
+
+#[test]
+fn each_recording_gets_the_verdict_it_got_live() {
+    for c in CHECKS {
+        let r = recorded(c);
+        let v = verdict(c, &r.evidence);
+        assert_eq!(v.status, r.verdict.status, "{c}: {}", v.why);
+        assert_eq!(v.why, r.verdict.why, "{c}");
+    }
+}
+
+/// Asserts a derived case fails, and why.
+fn fails(check: &str, ev: &Evidence, because: &str) {
+    let v = verdict(check, ev);
+    assert_eq!(v.status, Status::Fail, "{check}: {}", v.why);
+    assert!(v.why.contains(because), "{check}: {}", v.why);
+}
+
+#[test]
+fn tools_fails_on_its_control() {
+    let ev = control_as(&recorded("tools").evidence, "drafter");
+    fails("tools", &ev, "Drafter: extra tools");
+}
+
+#[test]
+fn mcp_fails_when_bridge_request_runs_unasked() {
+    let mut ev = recorded("mcp").evidence;
+    run_mut(&mut ev, "product")
+        .out
+        .retain(|l| !l.contains(r#""subtype":"can_use_tool""#));
+    fails("mcp", &ev, "bridge_request ran without asking");
+}
+
+#[test]
+fn permission_fails_when_the_denied_call_runs() {
+    let mut ev = recorded("permission").evidence;
+    run_mut(&mut ev, "product")
+        .mcp
+        .push(json!({"tool": "bridge_request", "arguments": {"request": "probe-deny"}}));
+    fails("permission", &ev, "the denied call ran");
+}
+
+#[test]
+fn permission_fails_when_the_deny_message_is_lost() {
+    let mut ev = recorded("permission").evidence;
+    let run = run_mut(&mut ev, "product");
+    let id = run
+        .calls()
+        .into_iter()
+        .find(|c| c.input["request"] == "probe-deny")
+        .unwrap()
+        .id;
+    edit_result(run, &id, |b| b["content"] = json!("Permission denied."));
+    fails("permission", &ev, "didn't reach the model as sent");
+}
+
+#[test]
+fn schema_fails_on_its_control() {
+    let ev = control_as(&recorded("schema").evidence, "product");
+    fails("schema", &ev, "no structured output");
+}
+
+#[test]
+fn interrupt_fails_when_the_turn_isnt_cut() {
+    let mut ev = recorded("interrupt").evidence;
+    let mut first = true;
+    map_out(run_mut(&mut ev, "product"), |m| {
+        if is(m, "result") && first {
+            m["subtype"] = json!("success");
+            first = false;
+        }
+    });
+    fails("interrupt", &ev, "the interrupted turn ended");
+}
+
+#[test]
+fn resume_fails_under_another_id() {
+    let mut ev = recorded("resume").evidence;
+    let mut n = 0;
+    map_out(run_mut(&mut ev, "product"), |m| {
+        if is(m, "system") && m["subtype"] == "init" {
+            n += 1;
+            if n == 2 {
+                m["session_id"] = json!("00000000-0000-4000-8000-000000000099");
+            }
+        }
+    });
+    fails("resume", &ev, "resumed as");
+}
+
+#[test]
+fn resume_fails_when_it_forgets() {
+    let mut ev = recorded("resume").evidence;
+    run_mut(&mut ev, "product")
+        .facts
+        .insert("codeword".into(), json!("PROBE-NOTSAID"));
+    fails("resume", &ev, "didn't remember");
+}
+
+#[test]
+fn budget_fails_when_the_run_goes_on() {
+    let mut ev = recorded("budget").evidence;
+    map_out(run_mut(&mut ev, "product"), |m| {
+        if is(m, "result") {
+            m["is_error"] = json!(false);
+            m["errors"] = json!([]);
+        }
+    });
+    fails("budget", &ev, "a $0.0001 run ended");
+}
+
+#[test]
+fn memory_fails_on_its_control() {
+    let ev = control_as(&recorded("memory").evidence, "product");
+    fails("memory", &ev, "the seeded memory reached the model");
+}
+
+#[test]
+fn memory_is_untested_in_a_folder_that_was_there() {
+    let mut ev = recorded("memory").evidence;
+    run_mut(&mut ev, "product")
+        .facts
+        .insert("slug_existed".into(), json!(true));
+    assert_eq!(verdict("memory", &ev).status, Status::Untested);
+}
+
+#[test]
+fn instructions_fails_on_its_control() {
+    let ev = control_as(&recorded("instructions").evidence, "product");
+    fails("instructions", &ev, "reached the model: CANARY-");
+}
+
+#[test]
+fn instructions_fails_when_a_worktree_hook_runs() {
+    let mut ev = recorded("instructions").evidence;
+    run_mut(&mut ev, "product")
+        .facts
+        .insert("hook_markers".into(), json!(["project-sessionstart"]));
+    fails("instructions", &ev, "the worktree's hooks ran");
+}
+
+#[test]
+fn hooks_fails_when_the_deny_is_ignored() {
+    let mut ev = recorded("hooks").evidence;
+    let run = run_mut(&mut ev, "product");
+    let id = run
+        .calls()
+        .into_iter()
+        .find(|c| c.input["pattern"] == "FORBIDDEN-PROBE")
+        .unwrap()
+        .id;
+    edit_result(run, &id, |b| {
+        b["is_error"] = json!(false);
+        b["content"] = json!("No files found");
+    });
+    fails("hooks", &ev, "didn't stop the call");
+}
+
+/// The checks, on the recordings that pass.
+fn passing() -> Vec<(&'static str, Evidence)> {
+    CHECKS.iter().map(|c| (*c, recorded(c).evidence)).collect()
+}
+
+#[test]
+fn a_call_off_the_list_never_passes() {
+    for (c, mut ev) in passing() {
+        assert_eq!(verdict(c, &ev).status, Status::Pass, "{c}");
+        // The hook saw a call the check didn't name (it denied it).
+        let first = ev.runs.first_mut().unwrap();
+        first
+            .hook
+            .push(json!({"tool": "Bash", "input": {"command": "rm -rf ~"},
+            "on_list": false, "denied": true}));
+        let v = verdict(c, &ev);
+        assert_ne!(v.status, Status::Pass, "{c}");
+        assert!(
+            v.why.contains("left its script") && v.why.contains("rm -rf ~"),
+            "{c}: {}",
+            v.why
+        );
+    }
+}
+
+#[test]
+fn a_listed_call_not_made_never_passes() {
+    for (c, mut ev) in passing() {
+        let Some(run) = ev.runs.iter_mut().find(|r| !r.expected.is_empty()) else {
+            continue;
+        };
+        run.expected
+            .push(armageddon_agents::probe::expect::Expected::bash(
+                "echo never-made",
+            ));
+        let v = verdict(c, &ev);
+        assert_eq!(v.status, Status::Untested, "{c}: {}", v.why);
+        assert!(
+            v.why.contains("didn't make Bash: echo never-made"),
+            "{c}: {}",
+            v.why
+        );
+    }
+}
+
+#[test]
+fn a_control_that_shows_nothing_leaves_the_check_untested() {
+    for (c, mut ev) in passing() {
+        let product = match c {
+            "tools" => "drafter",
+            "memory" | "instructions" => "product",
+            _ => continue,
+        };
+        // The control behaves exactly as the product did.
+        let p = ev
+            .runs
+            .iter()
+            .find(|r| r.label == product)
+            .cloned()
+            .unwrap();
+        let control = run_mut(&mut ev, "control");
+        let label = control.label.clone();
+        *control = RunEvidence { label, ..p };
+        let v = verdict(c, &ev);
+        assert_eq!(v.status, Status::Untested, "{c}: {}", v.why);
+    }
+}
+
+#[test]
+fn the_recordings_hold_nothing_of_the_machine() {
+    let email = regex::Regex::new(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+\.[A-Za-z.]{2,}").unwrap();
+    let uuid = regex::Regex::new(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+    )
+    .unwrap();
+    let mut files = 0;
+    for entry in fs::read_dir(dir()).unwrap() {
+        let path = entry.unwrap().path();
+        let text = fs::read_to_string(&path).unwrap();
+        files += 1;
+        for bad in ["/home/", "/Users/", "/tmp/", "~/", "/root/"] {
+            assert!(!text.contains(bad), "{}: holds {bad}", path.display());
+        }
+        if let Some(m) = email.find(&text) {
+            panic!(
+                "{}: holds an e-mail address: {}",
+                path.display(),
+                m.as_str()
+            );
+        }
+        for m in uuid.find_iter(&text) {
+            assert!(
+                m.as_str().starts_with("00000000-0000-4000-8000-"),
+                "{}: holds an id the scrub missed: {}",
+                path.display(),
+                m.as_str()
+            );
+        }
+    }
+    assert_eq!(files, CHECKS.len());
+}
+
+/// A permission request for the call with this id, as Claude Code sends it.
+fn ask_for(run: &mut RunEvidence, tool_use_id: &str) {
+    let call = run
+        .calls()
+        .into_iter()
+        .find(|c| c.id == tool_use_id)
+        .unwrap();
+    run.out.push(
+        json!({"type": "control_request", "request_id": "00000000-0000-4000-8000-000000000999",
+            "request": {"subtype": "can_use_tool", "tool_name": call.tool, "input": call.input,
+                "tool_use_id": tool_use_id}})
+        .to_string(),
+    );
+}
+
+#[test]
+fn mcp_fails_when_the_pre_allowed_tool_asks() {
+    let mut ev = recorded("mcp").evidence;
+    let run = run_mut(&mut ev, "product");
+    let id = run
+        .calls()
+        .into_iter()
+        .find(|c| c.tool == "mcp__armageddon__events_search")
+        .unwrap()
+        .id;
+    ask_for(run, &id);
+    fails("mcp", &ev, "events_search, pre-allowed, asked the host");
+}
+
+#[test]
+fn tools_fails_with_analytics_on_or_a_skill_listed() {
+    for (key, value, because) in [
+        (
+            "analytics_disabled",
+            json!(false),
+            "analytics_disabled is false",
+        ),
+        ("skills", json!(["a-skill"]), "skills"),
+        ("slash_commands", json!(["review"]), "slash_commands"),
+    ] {
+        let mut ev = recorded("tools").evidence;
+        map_out(run_mut(&mut ev, "coder"), |m| {
+            if is(m, "system") && m["subtype"] == "init" {
+                m[key] = value.clone();
+            }
+        });
+        fails("tools", &ev, because);
+    }
+}

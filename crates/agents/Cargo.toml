@@ -25,6 +25,7 @@ uuid.workspace = true
 # The crate's own tests use FakeRuntime and FakeInference too.
 armageddon-agents = { path = ".", features = ["fake"] }
 proptest.workspace = true
+regex.workspace = true
 # What a workspace build sees: gpui turns this on, and cargo unifies it into every crate,
 # so the tests must pass with serde_json keeping insertion order.
 serde_json = { workspace = true, features = ["preserve_order"] }

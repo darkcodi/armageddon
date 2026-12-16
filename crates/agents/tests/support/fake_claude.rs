@@ -3,10 +3,13 @@
 //!
 //! - `FAKE_CLAUDE_SCRIPT`: the script, JSON (see `Script`).
 //! - `FAKE_CLAUDE_LOG`: a folder for the records: `argv.json`, `env.json`, `cwd.txt`,
-//!   `stdin.jsonl` (stream mode, a line as it arrives) or `stdin.txt` (inference), and
-//!   `child.pid` for a child it starts.
+//!   `stdin.jsonl` (stream mode, a line as it arrives) or `stdin.txt` (inference), `pid`
+//!   (its own) and `child.pid` for a child it starts.
+//! - `CLAUDE_CONFIG_DIR`, when it names a folder that exists: a session writes its transcript where Claude Code does,
+//!   `projects/<the cwd's slug>/<id>.jsonl`.
 //!
-//! It writes nothing anywhere else, its working folder included.
+//! It writes nothing anywhere else, its working folder included. `--version` alone prints a
+//! version.
 
 use std::collections::VecDeque;
 use std::error::Error;
@@ -90,9 +93,14 @@ struct Fake {
 }
 
 fn run() -> Res<u8> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args == ["--version"] {
+        println!("9.9.9 (Fake Claude)");
+        return Ok(0);
+    }
     let log = PathBuf::from(std::env::var_os("FAKE_CLAUDE_LOG").ok_or("no FAKE_CLAUDE_LOG")?);
     fs::create_dir_all(&log)?;
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    fs::write(log.join("pid"), std::process::id().to_string())?;
     fs::write(log.join("argv.json"), serde_json::to_vec_pretty(&args)?)?;
     let env: serde_json::Map<String, Value> = std::env::vars()
         .map(|(k, v)| (k, Value::String(v)))
@@ -132,6 +140,23 @@ fn run() -> Res<u8> {
             stdin_open: false,
         };
         return Ok(fake.steps(&script.inference)?.unwrap_or(0));
+    }
+
+    if let Some(home) = std::env::var_os("CLAUDE_CONFIG_DIR").filter(|h| Path::new(h).is_dir())
+        && !session.is_empty()
+    {
+        let slug: String = fs::canonicalize(std::env::current_dir()?)?
+            .to_string_lossy()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let dir = PathBuf::from(home).join("projects").join(slug);
+        fs::create_dir_all(&dir)?;
+        let mut t = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join(format!("{session}.jsonl")))?;
+        writeln!(t, "{}", json!({"type": "fake", "sessionId": session}))?;
     }
 
     let (tx, rx) = mpsc::channel();

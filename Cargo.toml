@@ -29,6 +29,8 @@ apple-native-keyring-store = { version = "=1.0.3", features = ["keychain"] }
 # The daemon's HTTP for bridges, the bridge SDK's server (armageddon-bridge, feature `sdk`), and
 # the fake bridge in the bridge client's tests.
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
+# armctl's arguments.
+clap = { version = "=4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 # gzip bodies, on the pure-Rust backend only: no C zlib.
 flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
 # Dev-only: a streamed body in the bridge client's tests.

@@ -1,0 +1,399 @@
+//! `probe::run` against `fake-claude`: costs, the budget stop, a hanging check, a missing
+//! `claude`, and cleanup. CI never runs a real Claude; the verdicts are tested on recordings
+//! in `probe_fixtures.rs`.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use armageddon_agents::probe::{self, ProbeConfig, Report, Status};
+use common::*;
+use serde_json::{Value, json};
+
+struct Probe {
+    tmp: tempfile::TempDir,
+    root: PathBuf,
+    home: PathBuf,
+    log: PathBuf,
+    script: PathBuf,
+}
+
+impl Probe {
+    fn new(script: &Value) -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap();
+        let root = base.join("data/probe");
+        let home = base.join("claude-home");
+        fs::create_dir_all(home.join("projects")).unwrap();
+        let script_path = base.join("script.json");
+        fs::write(&script_path, serde_json::to_vec(script).unwrap()).unwrap();
+        Self {
+            tmp,
+            root,
+            home,
+            log: base.join("log"),
+            script: script_path,
+        }
+    }
+
+    fn config(&self, only: &[&str]) -> ProbeConfig {
+        let env: Vec<(OsString, OsString)> = [
+            ("PATH", std::env::var("PATH").unwrap_or_default()),
+            ("HOME", self.base().display().to_string()),
+            ("CLAUDE_CONFIG_DIR", self.home.display().to_string()),
+            ("FAKE_CLAUDE_LOG", self.log.display().to_string()),
+            ("FAKE_CLAUDE_SCRIPT", self.script.display().to_string()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.into(), v.into()))
+        .collect();
+        let mut cfg = ProbeConfig::new(
+            fake_claude(),
+            env,
+            self.root.clone(),
+            vec![
+                "/nonexistent/armctl".into(),
+                "doctor".into(),
+                "probe-stub".into(),
+            ],
+        );
+        cfg.only = only.iter().map(|s| (*s).to_owned()).collect();
+        cfg.run_name = Some("run".into());
+        cfg.deadline = Duration::from_secs(20);
+        cfg
+    }
+
+    fn base(&self) -> PathBuf {
+        fs::canonicalize(self.tmp.path()).unwrap()
+    }
+
+    fn projects(&self) -> PathBuf {
+        self.home.join("projects")
+    }
+}
+
+/// Every session: an init, then a result that cost `cost`.
+fn paid(cost: f64) -> Value {
+    json!({"turns": [[
+        {"emit": {"type": "system", "subtype": "init", "session_id": "$SESSION", "tools": []}},
+        {"stderr": "a diagnostic"},
+        {"emit": {"type": "result", "subtype": "success", "is_error": false,
+                  "total_cost_usd": cost, "session_id": "$SESSION", "result": "OK"}},
+    ]]})
+}
+
+async fn run(cfg: ProbeConfig) -> Report {
+    within(Duration::from_secs(120), "the probe", probe::run(cfg))
+        .await
+        .unwrap()
+}
+
+fn listing(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(dir)
+        .map(|d| {
+            d.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+async fn costs_add_up_per_check_and_in_all_and_the_budget_stops_the_rest() {
+    let p = Probe::new(&paid(0.25));
+    let mut cfg = p.config(&["budget", "mcp", "hooks"]);
+    cfg.budget_usd = 0.4;
+    let r = run(cfg).await;
+    let names: Vec<&str> = r.checks.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["budget", "mcp", "hooks"]);
+    assert!((r.checks[0].cost_usd - 0.25).abs() < 1e-9, "{r:#?}");
+    assert!((r.checks[1].cost_usd - 0.25).abs() < 1e-9);
+    assert!((r.cost_usd - 0.5).abs() < 1e-9);
+    // The wire, as it went: what was sent, what came back, and stderr.
+    let run = &r.checks[0].evidence.runs[0];
+    assert_eq!(run.label, "product");
+    assert_eq!(run.sent.len(), 1, "{:?}", run.sent);
+    assert!(run.sent[0].contains("three sentences about tides"));
+    assert_eq!(run.out.len(), 2, "{:?}", run.out);
+    assert!(
+        run.out[1].contains(r#""total_cost_usd":0.25"#),
+        "{:?}",
+        run.out
+    );
+    assert_eq!(run.stderr, ["a diagnostic"]);
+    let last = &r.checks[2];
+    assert_eq!(last.verdict.status, Status::Untested);
+    assert!(last.verdict.why.contains("budget"), "{}", last.verdict.why);
+    assert_eq!(last.cost_usd, 0.0);
+    assert!(!r.passed());
+}
+
+#[tokio::test]
+async fn a_hanging_check_ends_at_its_deadline_and_leaves_no_process() {
+    let p = Probe::new(&json!({"turns": [[
+        {"emit": {"type": "system", "subtype": "init", "session_id": "$SESSION", "tools": []}},
+        "hang",
+    ]]}));
+    let mut cfg = p.config(&["mcp"]);
+    cfg.deadline = Duration::from_secs(2);
+    let t = Instant::now();
+    let r = run(cfg).await;
+    assert!(t.elapsed() < Duration::from_secs(30), "{:?}", t.elapsed());
+    let c = &r.checks[0];
+    assert_eq!(c.verdict.status, Status::Fail);
+    assert!(c.verdict.why.contains("timed out"), "{}", c.verdict.why);
+    // The session was dropped at the deadline: TERM, then gone.
+    let pid: i32 = fs::read_to_string(p.log.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let gone = within(Duration::from_secs(15), "the fake's exit", async {
+        loop {
+            if !Path::new(&format!("/proc/{pid}")).exists() && !alive(pid) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(gone);
+    // And cleanup still ran.
+    assert!(!p.root.join("run").exists());
+    assert!(r.cleanup.ok(), "{:?}", r.cleanup);
+    assert_eq!(r.cleanup.transcripts_removed, 1);
+}
+
+#[allow(unsafe_code)]
+fn alive(pid: i32) -> bool {
+    // SAFETY: kill with signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[tokio::test]
+async fn a_claude_that_isnt_there_fails_every_check_plainly() {
+    let p = Probe::new(&json!({}));
+    let mut cfg = p.config(&[]);
+    cfg.claude = PathBuf::from("/nonexistent/claude");
+    let r = run(cfg).await;
+    assert_eq!(r.claude_version, None);
+    assert_eq!(r.checks.len(), probe::check_names().len());
+    for c in &r.checks {
+        assert_eq!(c.verdict.status, Status::Untested, "{}", c.name);
+        assert!(
+            c.verdict.why.contains("/nonexistent/claude"),
+            "{}",
+            c.verdict.why
+        );
+    }
+    assert!(!r.passed());
+    assert!(!p.root.exists(), "nothing made");
+}
+
+#[tokio::test]
+async fn an_unknown_check_is_refused() {
+    let p = Probe::new(&json!({}));
+    let e = probe::run(p.config(&["nope"])).await.unwrap_err();
+    assert!(e.to_string().contains("tools, mcp"), "{e}");
+}
+
+#[tokio::test]
+async fn cleanup_removes_the_run_and_its_transcripts_and_nothing_else() {
+    let p = Probe::new(&paid(0.001));
+    // What isn't the probe's: a transcript of another id under the slug the probe's mcp
+    // check will use, and one under another slug.
+    let work = p.root.join("run/mcp/work");
+    let slug: String = work
+        .display()
+        .to_string()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let theirs = p.projects().join(&slug).join("theirs.jsonl");
+    let other = p.projects().join("-elsewhere").join("x.jsonl");
+    for f in [&theirs, &other] {
+        fs::create_dir_all(f.parent().unwrap()).unwrap();
+        fs::write(f, "their bytes\n").unwrap();
+    }
+    let r = run(p.config(&["mcp", "tools"])).await;
+    assert!(r.cleanup.ok(), "{:?}", r.cleanup);
+    // mcp: one session; tools: five roles and a control that resumes the drafter.
+    assert_eq!(r.cleanup.transcripts_removed, 6, "{:?}", r.cleanup);
+    assert!(!p.root.join("run").exists(), "the run folder is gone");
+    assert_eq!(fs::read_to_string(&theirs).unwrap(), "their bytes\n");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "their bytes\n");
+    assert_eq!(listing(&p.projects().join(&slug)), ["theirs.jsonl"]);
+    assert_eq!(
+        r.cleanup.slug_folders_left,
+        [p.projects().join(&slug).display().to_string()]
+    );
+    // Every other slug folder the run made is gone.
+    assert_eq!(
+        listing(&p.projects()),
+        [slug.clone(), "-elsewhere".to_owned()]
+            .iter()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn a_transcript_not_where_the_slug_rule_says_fails_cleanup() {
+    // A fake whose transcripts go elsewhere: Claude Code's rule changed.
+    let p = Probe::new(&paid(0.001));
+    let elsewhere = p.tmp.path().join("other-home");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let mut cfg = p.config(&["mcp"]);
+    for (k, v) in &mut cfg.parent_env {
+        if k == "CLAUDE_CONFIG_DIR" {
+            *v = elsewhere.clone().into();
+        }
+    }
+    // The probe looks where the parent env says...
+    let r = run(cfg).await;
+    // ...and the fake wrote there too, so this is the control: clean.
+    assert!(r.cleanup.ok(), "{:?}", r.cleanup);
+    // Now a transcript that never appears: the fake can't write into a folder that
+    // isn't there.
+    let mut cfg = p.config(&["mcp"]);
+    for (k, v) in &mut cfg.parent_env {
+        if k == "CLAUDE_CONFIG_DIR" {
+            *v = p.tmp.path().join("missing").into();
+        }
+    }
+    let r = run(cfg).await;
+    assert!(!r.cleanup.ok());
+    assert!(
+        r.cleanup
+            .problems
+            .iter()
+            .any(|p| p.contains("no transcript at")),
+        "{:?}",
+        r.cleanup
+    );
+    assert!(!r.passed());
+}
+
+#[tokio::test]
+async fn a_probe_dropped_part_way_still_cleans_up() {
+    let p = Probe::new(&json!({"turns": [[
+        {"emit": {"type": "system", "subtype": "init", "session_id": "$SESSION", "tools": []}},
+        "hang",
+    ]]}));
+    let cfg = p.config(&["mcp"]);
+    // The caller gives up while the check is still running.
+    let cut = tokio::time::timeout(Duration::from_secs(2), probe::run(cfg)).await;
+    assert!(cut.is_err(), "the probe should still have been running");
+    assert!(!p.root.join("run").exists(), "the run folder is gone");
+    let left: Vec<String> = listing(&p.projects());
+    assert!(left.is_empty(), "transcripts left: {left:?}");
+}
+
+fn ask(id: &str, tool: &str, input: Value) -> Value {
+    json!({"emit": {"type": "control_request", "request_id": id, "request": {
+        "subtype": "can_use_tool", "tool_name": tool, "input": input,
+        "tool_use_id": format!("toolu-{id}")}}})
+}
+
+#[tokio::test]
+async fn the_host_allows_only_the_listed_calls() {
+    let p = Probe::new(&json!({"turns": [[
+        {"emit": {"type": "system", "subtype": "init", "session_id": "$SESSION", "tools": []}},
+        ask("off", "Bash", json!({"command": "rm -rf ~"})),
+        {"await": "control_response"},
+        ask("listed", "mcp__armageddon__bridge_request", json!({"request": "probe-mcp"})),
+        {"await": "control_response"},
+        ask("extra", "mcp__armageddon__bridge_request", json!({"request": "probe-mcp", "more": 1})),
+        {"await": "control_response"},
+        {"emit": {"type": "result", "subtype": "success", "is_error": false,
+                  "total_cost_usd": 0.001, "session_id": "$SESSION", "result": "DONE"}},
+    ]]}));
+    run(p.config(&["mcp"])).await;
+    let sent: Vec<Value> = fs::read_to_string(p.log.join("stdin.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let answer = |id: &str| {
+        sent.iter()
+            .find(|m| m["response"]["request_id"] == id)
+            .map(|m| m["response"]["response"]["behavior"].clone())
+            .unwrap_or_else(|| panic!("no answer to {id}: {sent:?}"))
+    };
+    assert_eq!(answer("off"), "deny");
+    assert_eq!(answer("listed"), "allow");
+    assert_eq!(
+        answer("extra"),
+        "deny",
+        "an input with more than the list says is another call"
+    );
+}
+
+#[tokio::test]
+async fn a_fact_recorded_before_the_session_keeps_its_wire() {
+    // The hooks check records a fact before its session starts.
+    let p = Probe::new(&paid(0.001));
+    let r = run(p.config(&["hooks"])).await;
+    let run = &r.checks[0].evidence.runs[0];
+    assert_eq!(run.label, "product");
+    assert!(run.facts.contains_key("work"));
+    assert_eq!(run.out.len(), 2, "{:?}", run.out);
+    assert_eq!(run.sent.len(), 1);
+}
+
+#[tokio::test]
+async fn paths_under_home_are_scrubbed_in_both_spellings() {
+    let p0 = Probe::new(&json!({}));
+    // HOME is the test's folder, so the run's cwd is `~/data/probe/run/mcp/work` too.
+    let cwd = p0.root.join("run/mcp/work");
+    let tilde = format!("~/{}", cwd.strip_prefix(p0.base()).unwrap().display());
+    let script = json!({"turns": [[
+        {"emit": {"type": "system", "subtype": "init", "session_id": "$SESSION", "tools": [],
+                  "cwd": cwd.display().to_string()}},
+        {"emit": {"type": "result", "subtype": "success", "is_error": false,
+                  "total_cost_usd": 0.001, "session_id": "$SESSION",
+                  "result": format!("read {tilde}/a and {}/b", cwd.display())}},
+    ]]});
+    fs::write(&p0.script, serde_json::to_vec(&script).unwrap()).unwrap();
+    let r = run(p0.config(&["mcp"])).await;
+    let text = serde_json::to_string(&r.checks[0]).unwrap();
+    assert!(!text.contains(&p0.base().display().to_string()), "{text}");
+    assert!(!text.contains("~/"), "{text}");
+    assert!(
+        text.contains("read <RUN>/mcp/work/a and <RUN>/mcp/work/b"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn the_memory_check_seeds_nothing_in_a_folder_that_was_there() {
+    let p = Probe::new(&paid(0.001));
+    let cwd = p.root.join("run/memory/work");
+    let slug: String = cwd
+        .display()
+        .to_string()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect();
+    let theirs = p.projects().join(&slug);
+    fs::create_dir_all(&theirs).unwrap();
+    let r = run(p.config(&["memory"])).await;
+    assert_eq!(
+        r.checks[0].verdict.status,
+        Status::Untested,
+        "{:?}",
+        r.checks[0].verdict
+    );
+    assert!(theirs.is_dir(), "a folder the probe didn't make stays");
+    assert!(listing(&theirs).is_empty(), "{:?}", listing(&theirs));
+    assert_eq!(r.cleanup.files_removed, 0);
+}

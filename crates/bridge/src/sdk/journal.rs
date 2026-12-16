@@ -17,7 +17,11 @@ use sha2::{Digest, Sha256};
 /// fields.
 pub(crate) const MAX_RECORD: usize = MAX_PUSH_BODY_BYTES + 4096;
 
-const HEADER: usize = 12;
+/// A record's frame: its length and its check, before its payload.
+pub(crate) const HEADER: usize = 12;
+
+/// A record's check: the first 8 bytes of SHA-256 of its payload.
+pub(crate) type Check = [u8; 8];
 
 /// Appends `payload`, framed, to `out`. A payload over [`MAX_RECORD`] is refused, as the
 /// reader would refuse it.
@@ -35,7 +39,7 @@ pub(crate) fn frame(payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     Ok(())
 }
 
-fn check(payload: &[u8]) -> [u8; 8] {
+pub(crate) fn check(payload: &[u8]) -> Check {
     let digest = Sha256::digest(payload);
     let mut check = [0u8; 8];
     check.copy_from_slice(&digest[..8]);
@@ -67,9 +71,21 @@ pub(crate) struct Scan {
 /// Reads every record of `reader`, a file of `file_len` bytes, calling `each(offset, payload)`
 /// for each good one, where `offset` is where its payload starts in the file.
 pub(crate) fn read(
-    mut reader: impl Read,
+    reader: impl Read,
     file_len: u64,
     mut each: impl FnMut(u64, Vec<u8>) -> io::Result<()>,
+) -> io::Result<Scan> {
+    read_records(reader, file_len, |at, _, payload| {
+        each(at + HEADER as u64, payload)
+    })
+}
+
+/// [`read`], calling `each(at, check, payload)` with where each good record's frame starts and
+/// its check: what identifies the record, its payload whole.
+pub(crate) fn read_records(
+    mut reader: impl Read,
+    file_len: u64,
+    mut each: impl FnMut(u64, Check, Vec<u8>) -> io::Result<()>,
 ) -> io::Result<Scan> {
     let mut scan = Scan::default();
     let mut pos = 0u64;
@@ -105,7 +121,8 @@ pub(crate) fn read(
             scan.stopped = Some((pos, Stop::Torn));
             return Ok(scan);
         }
-        if header[4..] != check(&payload) {
+        let found = check(&payload);
+        if header[4..] != found {
             if record_end == file_len {
                 scan.end = pos;
                 scan.stopped = Some((pos, Stop::Torn));
@@ -113,7 +130,7 @@ pub(crate) fn read(
             }
             scan.damaged.push(pos);
         } else {
-            each(pos + HEADER as u64, payload)?;
+            each(pos, found, payload)?;
         }
         pos = record_end;
     }

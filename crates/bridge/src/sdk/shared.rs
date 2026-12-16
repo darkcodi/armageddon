@@ -66,6 +66,9 @@ struct Own {
     outbox_full: bool,
     /// An action is still running past its deadline.
     act_overdue: bool,
+    /// The daemon couldn't read a batch this bridge sent (`400 invalid_json`), and none has been
+    /// taken since.
+    sent_unreadable: bool,
     /// What the daemon last heard: hello's state, or the last status push.
     told: Option<StatusPush>,
 }
@@ -159,6 +162,7 @@ impl Shared {
                 hello_refused: None,
                 outbox_full: false,
                 act_overdue: false,
+                sent_unreadable: false,
                 told: None,
             }),
             status_changed: watch::Sender::new(0),
@@ -191,6 +195,12 @@ impl Shared {
         });
         if own.act_overdue && current.state == BridgeState::Ok {
             current = status(BridgeState::Degraded, "An action has run past its deadline");
+        }
+        if own.sent_unreadable && current.state == BridgeState::Ok {
+            current = status(
+                BridgeState::Degraded,
+                "The daemon can't read what this bridge sends",
+            );
         }
         if own.outbox_full && current.state == BridgeState::Ok {
             current = status(
@@ -281,6 +291,18 @@ impl Shared {
             } else {
                 self.log
                     .info("the outbox has drained: events are taken again");
+            }
+            self.changed();
+        }
+    }
+
+    /// The daemon couldn't read a batch (`true`), or took one (`false`).
+    pub(crate) fn set_sent_unreadable(&self, unreadable: bool) {
+        let was = std::mem::replace(&mut self.own().sent_unreadable, unreadable);
+        if was != unreadable {
+            if !unreadable {
+                self.log
+                    .info("the daemon reads what this bridge sends again");
             }
             self.changed();
         }

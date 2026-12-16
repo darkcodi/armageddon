@@ -915,3 +915,114 @@ async fn what_configure_pushes_after_a_put_goes_only_after_the_hello_that_follow
         "the history went before the hello that declares its scope"
     );
 }
+
+/// The bridge, configured, once its hello says `ok`.
+async fn configured(daemon: &FakeDaemon, dir: &std::path::Path) -> Started {
+    let started = start(Room::default(), daemon, dir).await;
+    let (status, _) = put_settings(
+        started.running.base_url().as_ref(),
+        &json!({"base_revision": "r0", "values": {"room": "ops"}}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter()
+                .any(|s| s.path == "/v1/hello" && s.body["state"] == "ok")
+        })
+        .await;
+    started
+}
+
+const UNREADABLE: &str = "The daemon can't read what this bridge sends";
+
+/// A `400 invalid_json` for a batch says the daemon couldn't read the bytes sent, never that
+/// the items are wrong: an error line naming the batch and none of its content, the bridge
+/// `degraded` until a batch is taken, and the same report sent again, whole and `complete`.
+#[tokio::test]
+async fn a_400_invalid_json_is_an_error_says_degraded_and_sends_again() {
+    let daemon = FakeDaemon::start(|seen, n| match (seen.path.as_str(), n) {
+        ("/v1/scans", 0) => Reply::Error(400, "invalid_json", None),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = configured(&daemon, dir.path()).await;
+    started
+        .ctx()
+        .push_scan(vec![], report("s-secret-scan", 0))
+        .await
+        .unwrap();
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter()
+                .any(|s| s.path == "/v1/status" && s.body["message"] == UNREADABLE)
+        })
+        .await;
+    let said = daemon
+        .of("/v1/status")
+        .into_iter()
+        .find(|s| s.body["message"] == UNREADABLE)
+        .unwrap();
+    assert_eq!(said.body["state"], "degraded", "{}", said.body);
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter().filter(|s| s.path == "/v1/scans").count() == 2
+        })
+        .await;
+    let scans = daemon.of("/v1/scans");
+    assert_eq!(scans[0].body, scans[1].body);
+    assert_eq!(scans[1].body["scans"][0]["status"], "complete");
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter()
+                .rev()
+                .find(|s| s.path == "/v1/status")
+                .is_some_and(|s| s.body["state"] == "ok")
+        })
+        .await;
+    let errors = started.lines.at(Level::Error);
+    let said: Vec<&String> = errors
+        .iter()
+        .filter(|l| l.contains("couldn't read 1 scans"))
+        .collect();
+    assert_eq!(said.len(), 1, "{}", started.lines.text());
+    assert!(said[0].contains("400 invalid_json"), "{}", said[0]);
+    assert!(said[0].contains("seq "), "{}", said[0]);
+    assert!(!said[0].contains("s-secret-scan"), "{}", said[0]);
+    assert!(
+        started
+            .lines
+            .text()
+            .contains("the daemon reads what this bridge sends again"),
+        "{}",
+        started.lines.text()
+    );
+}
+
+/// A second `400 invalid_json` for the same batch: what is on disk is what it is, and one item
+/// must not stop every push behind it. It is dropped, logged, and the next goes.
+#[tokio::test]
+async fn a_400_invalid_json_twice_for_one_batch_drops_it_and_goes_on() {
+    let daemon = FakeDaemon::start(|seen, n| match (seen.path.as_str(), n) {
+        ("/v1/scans", 0 | 1) => Reply::Error(400, "invalid_json", None),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = configured(&daemon, dir.path()).await;
+    started
+        .ctx()
+        .push_scan(vec![], report("s-1", 0))
+        .await
+        .unwrap();
+    started.ctx().push_events(vec![event(9)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/events"))
+        .await;
+    assert_eq!(daemon.of("/v1/scans").len(), 2);
+    assert_eq!(daemon.event_ids(), ["echo:msg:ops:9"]);
+    let text = started.lines.text();
+    assert!(text.contains("refused 1 scans (400)"), "{text}");
+    assert!(text.contains("they are dropped"), "{text}");
+}

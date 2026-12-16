@@ -6,6 +6,9 @@
 //! - `401`: stop, the bridge's own state becomes `error`, and the same batch is tried again
 //!   every 60 s.
 //! - `409 hello_required`: hello, then the same batch again.
+//! - `400 invalid_json`: the daemon couldn't read what was sent, which says nothing of the items:
+//!   an error, the bridge `degraded`, the outbox read again from disk and the batch sent again.
+//!   A second for the same batch drops it, as below.
 //! - A `4xx` whose §16 body says trying again won't help: the batch is dropped, and logged.
 //! - Anything else: the same batch again after 1 s, 2 s, 4 s … 60 s, ±20 %; `Retry-After` wins.
 
@@ -15,8 +18,10 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use armageddon_proto::error::from_slice;
-use armageddon_proto::limits::{PUSH_BACKOFF_FIRST, PUSH_BACKOFF_JITTER_PERCENT, PUSH_BACKOFF_MAX};
-use armageddon_proto::{EventsResponse, PushResponse, Rejection, ScanId};
+use armageddon_proto::limits::{
+    MAX_MESSAGE_CHARS, PUSH_BACKOFF_FIRST, PUSH_BACKOFF_JITTER_PERCENT, PUSH_BACKOFF_MAX,
+};
+use armageddon_proto::{ErrorCode, EventsResponse, PushResponse, Rejection, ScanId};
 
 use super::daemon::Answer;
 use super::hello::REFUSED_RETRY;
@@ -56,6 +61,8 @@ pub(crate) fn jitter(wait: Duration) -> Duration {
 pub(crate) async fn pusher(shared: Arc<Shared>) {
     let mut gate = shared.gate.subscribe();
     let mut backoff = Backoff::default();
+    // The first item of the last batch the daemon couldn't read: a second time, it is dropped.
+    let mut unreadable: Option<(u64, u64)> = None;
     loop {
         if gate.wait_for(|open| *open).await.is_err() {
             return;
@@ -82,8 +89,10 @@ pub(crate) async fn pusher(shared: Arc<Shared>) {
             .await
         {
             Answer::Done(body) => {
+                unreadable = None;
                 shared.push_stalled.store(false, Ordering::SeqCst);
                 shared.set_auth_failed(false);
+                shared.set_sent_unreadable(false);
                 backoff.reset();
                 let tainted = read_rejections(&shared, &batch, body.as_deref());
                 finish(&shared, batch, tainted, &mut backoff).await;
@@ -114,7 +123,29 @@ pub(crate) async fn pusher(shared: Arc<Shared>) {
                 ));
                 stalled(&shared, wait).await;
             }
+            Answer::Refused { status: 400, error }
+                if error.code == ErrorCode::InvalidJson && unreadable != batch.first_item() =>
+            {
+                shared.log.error(format!(
+                    "the daemon couldn't read {} (400 invalid_json): {}; reading the outbox \
+                     again from disk and sending them again",
+                    batch.described(),
+                    armageddon_proto::text::cleaned(&error.message, MAX_MESSAGE_CHARS)
+                ));
+                unreadable = batch.first_item();
+                shared.set_sent_unreadable(true);
+                let outbox = shared.outbox.clone();
+                match tokio::task::spawn_blocking(move || outbox.reload_after_unreadable()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => shared
+                        .log
+                        .error(format!("outbox: it can't be read again: {e}")),
+                    Err(_) => return,
+                }
+                stalled(&shared, backoff.next()).await;
+            }
             Answer::Refused { status, error } => {
+                unreadable = None;
                 shared.log.error(format!(
                     "the daemon refused {} {} ({status}): {error}; they are dropped",
                     batch.entries.len(),

@@ -577,30 +577,29 @@ fn memory() {
 #[test]
 fn a_failing_value_is_never_copied_to_say_where() {
     let _alone = alone();
-    // jsonschema copies the value into the error a custom keyword returns: for this array, its
-    // whole 1M items. The daemon's keywords leave their failure in the schema's slot instead.
+    // jsonschema copies the value into the error a custom keyword returns: for this array, about
+    // 64 MB of values. The daemon's keywords leave their failure in the schema's slot instead.
     let schema = accepted(&json!({"type": "object", "properties": {
-        "ids": {"type": "array", "uniqueItems": true}}}));
-    let distinct: Vec<Value> = (0..1_000_000u64).map(|i| json!(1_000_000 + i)).collect();
-    let valid = json!({"ids": distinct});
-    // What checking holds anyway: the hash of the items.
-    let (problem, _, baseline) = measure(|| first_problem(&schema, &valid));
-    assert_eq!(problem, None);
-    let mut repeated = valid;
-    repeated["ids"]
-        .as_array_mut()
-        .unwrap()
-        .push(json!(1_000_007));
-    // ~32 MB more before (the array's copy); now nothing beyond the hash.
-    let (problem, _, held) = measure(|| first_problem(&schema, &repeated));
+        "rows": {"type": "array", "uniqueItems": true}}}));
+    // 1,024 distinct rows of 2,048 digits: 4 MiB of JSON, 2M values.
+    let row = |k: usize| -> Value {
+        let mut digits = vec![json!(0); 2048];
+        for (d, digit) in digits.iter_mut().take(4).enumerate() {
+            *digit = json!(k / 10usize.pow(u32::try_from(d).unwrap()) % 10);
+        }
+        Value::Array(digits)
+    };
+    let mut rows: Vec<Value> = (0..1024).map(row).collect();
+    rows.push(row(7));
+    let value = json!({"rows": rows});
+    assert!(serde_json::to_vec(&value).unwrap().len() > 4 * MIB);
+    // ~70 MB before; now the hash of 1,025 rows.
+    let (problem, _, held) = measure(|| first_problem(&schema, &value));
     assert_eq!(
         problem.as_deref(),
-        Some("ids: items [7] and [1000000] are equal")
+        Some("rows: items [7] and [1024] are equal")
     );
-    assert!(
-        held < baseline + 4 * MIB,
-        "{held} bytes; the check alone {baseline}"
-    );
+    assert!(held < 8 * MIB, "{held} bytes");
 
     // A 4 MiB string that fails its pattern: neither copied nor quoted whole.
     let schema = accepted(&json!({"type": "array", "items": {"pattern": "^a+$"}}));

@@ -16,8 +16,9 @@
 //! The program leads a session of its own, and the terminal ends the whole session: when the
 //! program exits, and on close, every process group in it gets SIGHUP, and what is left after
 //! two seconds gets SIGKILL. So a job a shell put in the background (`cargo watch &`) goes
-//! with it. A process that called `setsid` itself has left the session, and is left alone, as
-//! every terminal leaves it; so is one the app may not signal (setuid). If the app itself is
+//! with it, and `nohup` and `disown` don't keep a job past its terminal here, though they do in
+//! an ordinary terminal; `setsid` does. A process that called `setsid` itself has left the
+//! session, and is left alone, as every terminal leaves it; so is one the app may not signal (setuid). If the app itself is
 //! killed or crashes, no one ends the session: what ignores SIGHUP is left running.
 //!
 //! A program may write the clipboard (OSC 52, as Claude Code's `/copy` does) only within a

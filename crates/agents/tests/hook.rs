@@ -952,7 +952,7 @@ fn qas_lines_get_their_verdicts() {
             &s.socket,
             "curl --unix-socket $(pwd)/in/api.sock http://x/"
         )),
-        "Bash may touch only the worktree: /in/api.sock is outside it."
+        format!("Bash may touch only the worktree: {w}/in/api.sock is outside it.")
     );
     for (cmd, why) in [
         ("cd $X && ls", hook::CD_VARIABLE),
@@ -1383,7 +1383,7 @@ fn an_unquoted_pwd_splits_at_a_tab_or_newline_too_and_nowhere_else() {
 /// Lines that split the worktree's path where it holds a space, through a variable that
 /// carries `$PWD` (or `$(pwd)`, or the path written out), eval, or a shell's `-c` body. `{w}`
 /// is the worktree's path.
-const SPLIT_BY_PWD: [&str; 35] = [
+const SPLIT_BY_PWD: [&str; 33] = [
     // A variable that carries the worktree (QA's first).
     "P=\"$PWD\"; touch $P/src/new",
     "P=\"$PWD\"; touch ${P}/src/new",
@@ -1403,9 +1403,7 @@ const SPLIT_BY_PWD: [&str; 35] = [
     "eval \"touch $PWD/src/new\"",
     "eval 'touch $PWD/src/new'",
     "eval touch \\$PWD/src/new",
-    "eval \"touch \\\"$PWD/src/new\\\"\"",
     "P=\"$PWD\"; eval \"touch $P/x\"",
-    "P=\"$PWD\"; eval 'touch \"$P/x\"'",
     "command eval 'touch $PWD/x'",
     "ls && eval 'touch ${PWD}/x'",
     // A shell's -c body is a line of its own (QA's third).
@@ -1426,16 +1424,19 @@ const SPLIT_BY_PWD: [&str; 35] = [
 
 /// Lines that split the worktree's path written out: eval joins and splits its words again,
 /// and a shell splits its `-c` body's unquoted words.
-const SPLIT_WRITTEN_OUT: [&str; 5] = [
+const SPLIT_WRITTEN_OUT: [&str; 4] = [
     "eval touch \"{w}/src/new\"",
-    "eval \"touch '{w}/src/new'\"",
     "bash -c 'touch {w}/src/new'",
     "sh -c \"touch {w}/x\"",
     "bash -c \"ls; cp a {w}/x\"",
 ];
 
 /// Quoted where it is expanded, or a variable the hook doesn't follow: these pass.
-const QUOTED_OR_NOT_FOLLOWED: [&str; 12] = [
+const QUOTED_OR_NOT_FOLLOWED: [&str; 15] = [
+    // Quoted where eval parses them again (M6-fence-ifs3).
+    "eval \"touch \\\"$PWD/src/new\\\"\"",
+    "P=\"$PWD\"; eval 'touch \"$P/x\"'",
+    "eval \"touch '{w}/src/new'\"",
     "P=\"$PWD\"; touch \"$P/src/new\"",
     "P=\"$PWD\"; touch \"${P}/src/new\"",
     "bash -c 'touch \"$PWD/src/new\"'",
@@ -1581,4 +1582,162 @@ fn a_reserved_word_mid_command_starts_nothing() {
     let t = spaced_tree();
     let bad = wrong(&t, &RESERVED_MID_COMMAND, &Verdict::Pass);
     assert!(bad.is_empty(), "{bad:#?}");
+}
+
+// --- M6-fence-ifs3: coproc, command -p, eval's and trap's second parse, $(pwd) as $PWD ---
+
+/// Lines that split the path in a spaced worktree, denied with PWD_UNQUOTED's words.
+const SPLIT_SECOND_PARSE: [&str; 30] = [
+    // coproc starts a command (QA 14c6871/01).
+    "coproc eval 'touch $PWD/x'",
+    "coproc { eval 'touch $PWD/x'; }",
+    "coproc NAME { eval 'touch $PWD/x'; }",
+    "coproc { P=\"$PWD\"; touch $P/x; }",
+    "coproc w { P=\"$PWD\"; touch $P/x; }",
+    "coproc NAME if true; then eval 'touch $PWD/x'; fi",
+    "coproc NAME while true; do eval 'touch $PWD/x'; break; done",
+    "coproc NAME ( eval 'touch $PWD/x' )",
+    // command -p runs the builtin, as time -p does (the lead's).
+    "command -p eval 'touch $PWD/x'",
+    "time -p command -p eval 'touch $PWD/x'",
+    // eval's text unquoted where eval parses it.
+    "eval 'touch $PWD/x'",
+    "eval \"touch $PWD/x\"",
+    "eval touch '$PWD/x'",
+    "eval 'touch \"$PWD\"/x' '$PWD/y'",
+    // trap's action (QA 14c6871/03).
+    "trap 'touch $PWD/x' EXIT",
+    "trap -- 'touch $PWD/x' INT",
+    "trap \"touch $PWD/x\" EXIT INT",
+    "trap 'P=\"$PWD\"; touch $P/x' EXIT",
+    "P=\"$PWD\"; trap 'touch $P/x' EXIT",
+    "if true; then trap 'touch $PWD/x' EXIT; fi",
+    // $(pwd) and its exact forms, read as $PWD.
+    "touch $(pwd)/x",
+    "touch $(pwd -P)/x",
+    "touch $(pwd -L)/src/new",
+    "touch `pwd`/x",
+    "touch `pwd -P`/x",
+    "touch $(builtin pwd)/x",
+    "bash -c 'touch $(pwd)/x'",
+    "eval 'touch `pwd`/x'",
+    "trap 'touch $(pwd)/x' EXIT",
+    "cp a $(pwd)/b",
+];
+
+/// Lines a second parse reads quoted, or that read no second parse: these pass everywhere.
+const SECOND_PARSE_PASSES: [&str; 21] = [
+    // An action with no signal: bash's "invalid signal specification", nothing run.
+    "trap 'touch $PWD/x'",
+    // QA 14c6871/02: quoted where eval parses them.
+    "eval 'touch \"$PWD/x\"'",
+    "eval \"touch \\\"$PWD/x\\\"\"",
+    "eval 'cargo build --manifest-path \"$PWD/Cargo.toml\"'",
+    "trap 'touch \"$PWD/x\"' EXIT",
+    "trap 'rm -f \"$tmp\"' EXIT",
+    "trap - INT",
+    "trap -p",
+    "trap -l",
+    "trap INT",
+    "trap -- - INT",
+    "command -v eval 'touch $PWD/x'",
+    "command -V eval 'touch $PWD/x'",
+    "coproc foo eval 'touch $PWD/x'",
+    "coproc cargo check",
+    // $(pwd) quoted, as "$PWD" is.
+    "touch \"$(pwd)/x\"",
+    "touch \"$(pwd -P)/src/new\"",
+    "touch \"`pwd`/x\"",
+    "cp a \"$(builtin pwd)/b\"",
+    "bash -c 'touch \"$(pwd)/x\"'",
+    "cd \"$(pwd)\"",
+];
+
+#[test]
+fn second_parses_coproc_and_command_p_split_the_path_in_a_spaced_worktree() {
+    let t = spaced_tree();
+    let want = Verdict::Deny(hook::PWD_UNQUOTED.to_owned());
+    let bad = wrong(&t, &SPLIT_SECOND_PARSE, &want);
+    assert!(bad.is_empty(), "{bad:#?}");
+    let bad = wrong(&t, &SECOND_PARSE_PASSES, &Verdict::Pass);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn second_parses_pass_where_the_worktree_has_no_space() {
+    for t in [tree(), tree_named("no-space")] {
+        for list in [&SPLIT_SECOND_PARSE[..], &SECOND_PARSE_PASSES[..]] {
+            let bad = wrong(&t, list, &Verdict::Pass);
+            assert!(bad.is_empty(), "{}: {bad:#?}", t.w.display());
+        }
+    }
+}
+
+#[test]
+fn the_path_written_out_in_traps_action_is_split_again() {
+    let t = spaced_tree();
+    let cmd = format!("trap 'touch {}/x' EXIT", t.w.display());
+    assert_eq!(bash(&t, &cmd), Verdict::Deny(hook::PATH_SPLIT.to_owned()));
+}
+
+#[test]
+fn where_the_path_holds_a_quote_any_pwd_in_a_second_parse_is_denied() {
+    let t = tree_named("it's dir");
+    for cmd in [
+        "eval \"touch '$PWD/x'\"",
+        "bash -c \"touch '$PWD/x'\"",
+        "trap \"touch '$PWD/x'\" EXIT",
+        "eval 'touch \"$PWD/x\"'",
+    ] {
+        assert_eq!(
+            bash(&t, cmd),
+            Verdict::Deny(hook::PWD_UNQUOTED.to_owned()),
+            "{cmd}"
+        );
+    }
+    // A $PWD the shell itself reads, quoted, still passes there.
+    assert_eq!(bash(&t, "touch \"$PWD/x\""), Verdict::Pass);
+}
+
+// --- M6-fence-ifs3, FIX round 1: `--`, `-pp` and `function NAME` keep a command's start ---
+
+/// Each runs eval in bash 5.3: denied in a spaced worktree.
+const OPTIONS_KEEP_THE_START: [&str; 9] = [
+    "command -- eval 'touch $PWD/x'",
+    "builtin -- eval 'touch $PWD/x'",
+    "time -- eval 'touch $PWD/x'",
+    "command -p -- eval 'touch $PWD/x'",
+    "time -p -- eval 'touch $PWD/x'",
+    "command -pp eval 'touch $PWD/x'",
+    "function f { eval 'touch $PWD/x'; }; f",
+    "function f if true; then eval 'touch $PWD/x'; fi",
+    "command -pp -- builtin -- eval 'touch $PWD/x'",
+];
+
+/// Their counterparts: `-v` runs nothing, and a function whose body quotes `$PWD` splits
+/// nothing.
+const OPTIONS_END_THE_START: [&str; 6] = [
+    "command -v -- eval 'touch $PWD/x'",
+    // After `--`, `-p` is the command's name, and eval its argument.
+    "command -- -p eval 'touch $PWD/x'",
+    "command -pv eval 'touch $PWD/x'",
+    "function f { echo \"$PWD\"; }",
+    "function f { touch \"$PWD/x\"; }; f",
+    "echo function f { eval 'touch $PWD/x'; }",
+];
+
+#[test]
+fn double_dash_p_clusters_and_function_names_keep_a_commands_start() {
+    let t = spaced_tree();
+    let want = Verdict::Deny(hook::PWD_UNQUOTED.to_owned());
+    let bad = wrong(&t, &OPTIONS_KEEP_THE_START, &want);
+    assert!(bad.is_empty(), "{bad:#?}");
+    let bad = wrong(&t, &OPTIONS_END_THE_START, &Verdict::Pass);
+    assert!(bad.is_empty(), "{bad:#?}");
+    for t in [tree(), tree_named("no-space")] {
+        for list in [&OPTIONS_KEEP_THE_START[..], &OPTIONS_END_THE_START[..]] {
+            let bad = wrong(&t, list, &Verdict::Pass);
+            assert!(bad.is_empty(), "{}: {bad:#?}", t.w.display());
+        }
+    }
 }

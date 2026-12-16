@@ -3,18 +3,20 @@
 //!
 //! Bash splits an unquoted expansion at IFS, so `touch $PWD/x` there makes `…/Application`.
 //! A line splits the path when:
-//! - `$PWD` or `${PWD}` is expanded unquoted;
+//! - `$PWD` or `${PWD}` is expanded unquoted (`$(pwd)` and its exact forms are read as it);
 //! - a variable the hook follows is: one assigned, on the same line, a value holding `$PWD`,
 //!   `$(pwd)` or the worktree's path written out (`P="$PWD"; touch $P/x`);
-//! - eval's arguments hold `$PWD`, a followed variable, or the path written out, quoted or
-//!   not: eval joins its words and parses them again;
-//! - a shell's `-c` body does any of these, read as a line of its own, or holds the path
-//!   written out and unquoted.
+//! - a second parse does any of these, or holds the path written out and unquoted. The hook
+//!   reads three: eval's text (its words, quotes removed, joined), trap's action and a shell's
+//!   `-c` body, each as a line of its own. Where the path itself holds a quote, a backslash,
+//!   `` ` `` or `$`, its own characters would change that parse, so any `$PWD` or followed
+//!   name in a second parse's text is denied, quoted or not.
 //!
-//! The hook is the net, not the fence. What it doesn't follow still passes, and the coder's
-//! sandbox holds it: a variable set by other means (`read`, `printf -v`, `for P in "$PWD"`) or
-//! on another line, and text piped or here-stringed into a shell (`echo '…' | bash`,
-//! `bash <<<…`).
+//! The hook is the net, not the fence. What it doesn't read still passes, and the coder's
+//! sandbox holds it: text a shell gets on stdin (here-strings, heredocs, a pipe into a shell),
+//! `source` or `.`, a variable it can't follow (set by `read`, `printf -v`, `for P in "$PWD"`,
+//! or on another line), and a command's output it can't know
+//! (`$(git rev-parse --show-toplevel)`).
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -38,10 +40,16 @@ const SHELLS: [&str; 8] = ["sh", "bash", "dash", "ash", "ksh", "mksh", "yash", "
 /// Builtins whose arguments are assignments.
 const DECLARES: [&str; 5] = ["export", "declare", "local", "readonly", "typeset"];
 /// Words, at a command's start, after which a command starts again: the reserved words a
-/// command follows, `time`, and the builtins that run the command they're given.
-const LEADS: [&str; 12] = [
-    "if", "then", "elif", "else", "while", "until", "do", "{", "!", "time", "builtin", "command",
+/// command follows, `time`, `coproc`, and the builtins that run the command they're given.
+const LEADS: [&str; 14] = [
+    "if", "then", "elif", "else", "while", "until", "do", "{", "!", "time", "coproc", "function",
+    "builtin", "command",
 ];
+/// The words that open a compound command: in `coproc NAME {…}` and `function NAME {…}`, what
+/// makes NAME a name.
+const COMPOUNDS: [&str; 8] = ["{", "[[", "if", "for", "select", "while", "until", "case"];
+/// Characters of the worktree's path that a second parse would read as quoting.
+const QUOTING: [char; 5] = ['\'', '"', '\\', '`', '$'];
 
 /// What `cmd` splits, if anything. Only called where the worktree's path holds a space, a tab
 /// or a newline.
@@ -71,49 +79,100 @@ fn line(cmd: &str, paths: &[String], outer: &BTreeSet<String>, depth: usize) -> 
     {
         return Some(Split::Path);
     }
-    for args in evals(&all) {
-        if args.iter().any(|w| holds(w, &names)) {
+    let quoting = paths.iter().any(|p| p.contains(QUOTING));
+    // A second parse: the text is read as a line, a level deeper.
+    let second = |text: &str| {
+        if quoting && holds(text, &names) {
             return Some(Split::Pwd);
         }
-        if args
-            .iter()
-            .any(|w| paths.iter().any(|p| w.contains(p.as_str())))
-        {
-            return Some(Split::Path);
-        }
-        if let Some(s) = line(&args.join(" "), paths, &names, depth + 1) {
-            return Some(s);
-        }
-    }
-    for body in bodies(&all) {
-        if let Some(s) = line(body, paths, &names, depth + 1) {
-            return Some(s);
-        }
-    }
-    None
+        line(text, paths, &names, depth + 1)
+    };
+    let evals = run(&all, "eval").into_iter().map(|args| args.join(" "));
+    let traps = run(&all, "trap").into_iter().filter_map(trap_action);
+    let bodies = bodies(&all).into_iter().map(str::to_owned);
+    evals
+        .chain(traps)
+        .chain(bodies)
+        .find_map(|text| second(&text))
 }
 
 /// Whether each of `all`'s tokens is a word at a command's start: the first, or one after an
 /// operator, a command substitution's edge, a prefix assignment (`A=1 eval …`), or a word of
-/// [`LEADS`] (or `time -p`) that is itself at a command's start. So `echo then eval x`'s eval
-/// is an argument. A `case` arm's command follows its `)`, an operator.
+/// [`LEADS`] that is itself at a command's start, with the options that still run the command
+/// ([`Runs`]), and `coproc NAME` or `function NAME` before a compound command. So
+/// `echo then eval x`'s eval is an argument, and so is `coproc foo eval x`'s: bash names only a
+/// compound coproc. A function's body runs only when it is called, which the hook can't know:
+/// it is read as a command line, on the safe side. A `case` arm's command follows its `)`, an
+/// operator.
 fn starts(all: &[Tok]) -> Vec<bool> {
     let mut out = Vec::with_capacity(all.len());
     let mut at = true;
-    let mut timed = false;
-    for t in all {
+    let mut runs = Runs::Not;
+    let mut names = false;
+    for (i, t) in all.iter().enumerate() {
         let Tok::Word(w) = t else {
             out.push(false);
             at = true;
-            timed = false;
+            runs = Runs::Not;
+            names = false;
             continue;
         };
         out.push(at);
-        let lead = LEADS.contains(&w.as_str()) || assignment(w).is_some() || (timed && w == "-p");
-        timed = at && w == "time";
+        let named = names
+            && is_name(w)
+            && matches!(all.get(i + 1), Some(Tok::Word(n)) if COMPOUNDS.contains(&n.as_str()));
+        let (option, next) = runs.option(w);
+        let lead = LEADS.contains(&w.as_str()) || assignment(w).is_some() || option || named;
+        runs = if option {
+            next
+        } else if at {
+            Runs::after(w)
+        } else {
+            Runs::Not
+        };
+        names = at && matches!(w.as_str(), "coproc" | "function");
         at = at && lead;
     }
     out
+}
+
+/// What a word at a command's start, that runs the command after it, takes as options that
+/// still run it: `time -p`, `command -p` (`-pp` too, never `-v` or `-V`, which run nothing),
+/// and `--` after any of them, which ends their options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Runs {
+    Not,
+    Time,
+    Command,
+    Builtin,
+    /// After `--`: options are over.
+    Done,
+}
+
+impl Runs {
+    fn after(w: &str) -> Self {
+        match w {
+            "time" => Self::Time,
+            "command" => Self::Command,
+            "builtin" => Self::Builtin,
+            _ => Self::Not,
+        }
+    }
+
+    /// Whether `w` is an option that still runs the command, and what may follow it.
+    fn option(self, w: &str) -> (bool, Self) {
+        let p_only = |w: &str| {
+            w.strip_prefix('-')
+                .is_some_and(|ps| !ps.is_empty() && ps.chars().all(|c| c == 'p'))
+        };
+        match self {
+            Self::Not | Self::Done => (false, Self::Not),
+            Self::Time | Self::Command | Self::Builtin if w == "--" => (true, Self::Done),
+            Self::Time if w == "-p" => (true, Self::Time),
+            Self::Command if p_only(w) => (true, Self::Command),
+            Self::Time | Self::Command | Self::Builtin => (false, Self::Not),
+        }
+    }
 }
 
 /// The names `all` assigns a value holding the worktree, in order, besides `outer`'s.
@@ -156,11 +215,15 @@ fn followed(all: &[Tok], paths: &[String], outer: &BTreeSet<String>) -> BTreeSet
 /// A word's `NAME` and value, when it is `NAME=value`.
 fn assignment(w: &str) -> Option<(&str, &str)> {
     let (name, value) = w.split_once('=')?;
-    let mut cs = name.chars();
-    let first = cs.next()?;
-    let ok = (first.is_ascii_alphabetic() || first == '_')
-        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_');
-    ok.then_some((name, value))
+    is_name(name).then_some((name, value))
+}
+
+/// Whether `w` is a shell name: `[A-Za-z_][A-Za-z0-9_]*`.
+fn is_name(w: &str) -> bool {
+    let mut cs = w.chars();
+    cs.next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && cs.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
 /// Whether the tokens start with a command substitution of `pwd` alone: `$(pwd)`, `` `pwd` ``,
@@ -269,13 +332,14 @@ fn unquoted(cmd: &str, mut at: impl FnMut(&str) -> bool) -> bool {
     false
 }
 
-/// Each eval's arguments: the words after an `eval` at a command's start ([`starts`]), to the
-/// operator or command substitution's end that ends it.
-fn evals(all: &[Tok]) -> Vec<Vec<String>> {
+/// The arguments of each `name` at a command's start ([`starts`]): its words, quotes removed,
+/// to the operator or command substitution's end that ends it.
+fn run(all: &[Tok], name: &str) -> Vec<Vec<String>> {
     let starts = starts(all);
     let mut out = Vec::new();
     for (i, t) in all.iter().enumerate() {
-        if *t != Tok::Word("eval".into()) || !starts.get(i).copied().unwrap_or(false) {
+        let named = matches!(t, Tok::Word(w) if w == name);
+        if !named || !starts.get(i).copied().unwrap_or(false) {
             continue;
         }
         let mut depth = 0usize;
@@ -293,6 +357,18 @@ fn evals(all: &[Tok]) -> Vec<Vec<String>> {
         out.push(args);
     }
     out
+}
+
+/// trap's action, from its arguments: the first after a `--`, when a signal follows it. `trap
+/// INT` is a signal alone, a reset, and an action with no signal is refused by bash. An option
+/// (`-p`, `-l`) or `-` (a reset) is read as an action too: as a line it splits nothing.
+fn trap_action(args: Vec<String>) -> Option<String> {
+    let rest = match args.split_first() {
+        Some((first, rest)) if first == "--" => rest,
+        _ => args.as_slice(),
+    };
+    let (action, signals) = rest.split_first()?;
+    (!signals.is_empty()).then(|| action.clone())
 }
 
 /// Each shell's `-c` body, quotes removed: the word after the first option cluster holding

@@ -11,11 +11,16 @@
 //!   (its own namespaces, no Unix sockets, writes held to the worktree). A word is judged
 //!   whole and in the pieces a program may read as paths ([`pieces`]): `UNIX-CONNECT:x`,
 //!   `--out=x`, an interpreter's `open('x')`.
+//! - `$(pwd)`, `$(pwd -L)`, `$(pwd -P)`, `` `pwd` `` and the same with `builtin pwd`, exactly so
+//!   written, are read as `$PWD`, past the cd checks (`cd "$(pwd)"` is a folder a command
+//!   gives).
 //! - Where the worktree's path holds a space, a line that splits it is denied ([`split`]): an
-//!   unquoted `$PWD`, a variable assigned it on the same line, eval, a shell's `-c` body.
-//!   What still passes, the sandbox holds: a variable it can't follow (set by `read`,
-//!   `printf -v`, `for P in "$PWD"`, or on another line), and text piped or here-stringed
-//!   into a shell (`echo 'touch $PWD/x' | bash`, `bash <<<…`).
+//!   unquoted `$PWD`, a variable assigned it on the same line, and the same in a second parse.
+//!   The hook reads three second parses: eval's text, trap's action and a shell's `-c` body.
+//!   It doesn't read text a shell gets on stdin (here-strings, heredocs, a pipe into a shell),
+//!   `source` or `.`, a variable it can't follow (set by `read`, `printf -v`,
+//!   `for P in "$PWD"`, or on another line), or a command's output it can't know
+//!   (`$(git rev-parse --show-toplevel)`): those pass, and the sandbox holds them.
 //! - The worktree's `.git` is refused to Write and Bash alike, by name in any case and, for a
 //!   path, by file identity. That is a net too: Bash can rewrite `.git` by means no word
 //!   shows (a glob, printf, a hard link), and the sandbox allows it, since the file is inside
@@ -641,6 +646,35 @@ pub(crate) fn pieces(word: &str, worktree: &Path) -> Vec<Piece> {
     out
 }
 
+/// The command substitutions that print the working folder, exactly so written: `$(pwd)`,
+/// `` `pwd` ``, with `-L` or `-P`, and with `builtin`.
+fn pwd_commands() -> impl Iterator<Item = String> {
+    [
+        "pwd",
+        "pwd -L",
+        "pwd -P",
+        "builtin pwd",
+        "builtin pwd -L",
+        "builtin pwd -P",
+    ]
+    .into_iter()
+    .flat_map(|c| [format!("$({c})"), format!("`{c}`")])
+}
+
+/// `cmd` with each of [`pwd_commands`] read as `${PWD}`: what it prints is the shell's working
+/// folder, `$PWD`, and it is quoted (or not) where it stands, as `$PWD` would be. Inside single
+/// quotes or after a backslash both are text alike.
+fn pwd_as_variable(cmd: &str) -> std::borrow::Cow<'_, str> {
+    if !pwd_commands().any(|c| cmd.contains(c.as_str())) {
+        return std::borrow::Cow::Borrowed(cmd);
+    }
+    let mut out = cmd.to_owned();
+    for c in pwd_commands() {
+        out = out.replace(c.as_str(), "${PWD}");
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// A word with `$PWD` and `${PWD}` read as the worktree's path. `$PWDX` is another variable,
 /// and stays as written.
 fn with_pwd(word: &str, worktree: &Path) -> String {
@@ -824,6 +858,8 @@ fn bash(cmd: &str, worktree: &Path) -> Verdict {
             (_, Some(_)) => {}
         }
     }
+    // After the cd checks: `cd "$(pwd)"` is a folder a command gives, as before.
+    let cmd = &pwd_as_variable(cmd);
     for var in ["HOME", "OLDPWD"] {
         if cmd.contains(&format!("${var}")) || cmd.contains(&format!("${{{var}")) {
             return deny(&format!("${var}"));

@@ -2676,6 +2676,30 @@ mod tests {
         }
     }
 
+    /// QA 9362966/01: a string and a list's item show what they hold, `->` as typed: Inter
+    /// with its contextual alternates off, which would draw it as "→".
+    #[gpui::test]
+    async fn a_field_shows_what_it_holds(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        let handle = handle_input(&open, cx);
+        let channels = ix(&open.form, "channels", cx);
+        let item = open
+            .form
+            .read_with(cx, |f, _| f.items[&channels][0].clone());
+        type_into(&item, "->x>=y!=z", cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(
+            item.read_with(cx, |i, _| i.value().to_string()),
+            "C0123->x>=y!=z"
+        );
+        for (what, input) in [("my_handle", &handle), ("channels.0", &item)] {
+            let (family, calt) = ui::tests::face_of(input).expect(what);
+            assert_eq!(family.as_ref(), crate::assets::SANS, "{what}");
+            assert_eq!(calt, Some(false), "{what}: drawn with its alternates on");
+        }
+    }
+
     /// QA 34fbb34's note: a Save started from the bottom of the page, at 1024 wide, brings Save
     /// into view; waiting on the bridge, Save shows it (busy, its spinner before its label),
     /// and it isn't sent twice, by a click or the key.

@@ -956,13 +956,19 @@ impl AddDialog {
         let states = States::current(cx);
         let subtle = states.foreground_subtle.0;
         let failed = states.failed.solid.0;
-        let chips = self.add.fields().args.iter().enumerate().map(|(ix, arg)| {
+        let args = self.add.fields().args.clone();
+        let chips = args.iter().enumerate().map(|(ix, arg)| {
             let wrong = self.add.problems.contains(&Field::Arg(ix));
             let whole = SharedString::from(arg.clone());
+            // The chip's state (its hover, a bubble on its way) is its argument's: keyed by
+            // place, the chip that slides into a removed one's place would take the removed
+            // one's bubble (QA 9362966/02). Equal arguments are told apart by their count.
+            let same = args[..ix].iter().filter(|a| *a == arg).count();
+            let key = gpui::ElementId::Name(format!("arg:{same}:{arg}").into());
             // A chip never leaves the dialog: a long argument is cut with "…", its × (its icon's
             // width) kept whole, and the whole argument shows on hover.
             h_flex()
-                .id(("arg", ix))
+                .id(key)
                 .debug_selector(move || format!("add-arg-{ix}"))
                 .max_w_full()
                 .min_w_0()
@@ -984,7 +990,7 @@ impl AddDialog {
                 )
                 .child(
                     div()
-                        .id(("arg-remove", ix))
+                        .id("remove")
                         .debug_selector(move || format!("add-arg-remove-{ix}"))
                         .cursor_pointer()
                         .child(icon("x", 12, subtle))
@@ -2732,6 +2738,87 @@ pub(crate) mod tests {
                 cx.debug_bounds("add-arg-tip-0").is_none(),
                 "no bubble stays"
             );
+        }
+    }
+
+    /// Two equal arguments are two chips: hovering the second shows its own bubble under it
+    /// (one id for both shows none), and its × removes one of them.
+    #[gpui::test]
+    async fn equal_arguments_are_chips_of_their_own(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, |f| {
+            command(f);
+            f.args = vec!["-v".into(), "-v".into()];
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        let second = cx.debug_bounds("add-arg-1").expect("the second chip");
+        let tip = hover_chip(cx, 1);
+        assert!(
+            cx.debug_bounds("add-arg-tip-0").is_none(),
+            "the first chip's bubble"
+        );
+        assert!(tip.top() >= second.bottom(), "{tip:?} under {second:?}");
+        let remove = cx.debug_bounds("add-arg-remove-1").expect("its ×");
+        cx.simulate_click(remove.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            flow(&a.dialog, cx, |d, _| d.add.fields().args.clone()),
+            ["-v"]
+        );
+    }
+
+    /// QA 9362966/01: Name (sans) and Program (mono) show what they hold, alternates off.
+    #[gpui::test]
+    async fn its_fields_show_what_they_hold(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        let (name, program) = a
+            .dialog
+            .read_with(cx, |d, _| (d.name.clone(), d.program.clone()));
+        for (what, input, face) in [
+            ("name", &name, crate::assets::SANS),
+            ("program", &program, crate::assets::MONO),
+        ] {
+            let (family, calt) = ui::tests::face_of(input).expect(what);
+            assert_eq!(family.as_ref(), face, "{what}");
+            assert_eq!(calt, Some(false), "{what}: drawn with its alternates on");
+        }
+    }
+
+    /// QA 9362966/02: × on a chip clicked as the pointer arrives, before its bubble's delay:
+    /// once the delay passes, the removed argument's bubble doesn't show over the chip that
+    /// took its place. A bubble there is that chip's own (acme.atlassian.net, one line of 18).
+    #[gpui::test]
+    async fn a_removed_chips_pending_bubble_goes_with_it(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, |f| {
+            command(f);
+            f.args = vec!["--site".into(), "acme.atlassian.net".into()];
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        let remove = cx.debug_bounds("add-arg-remove-0").expect("its ×");
+        cx.simulate_mouse_move(remove.center(), None, gpui::Modifiers::none());
+        cx.simulate_click(remove.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            flow(&a.dialog, cx, |d, _| d.add.fields().args.clone()),
+            ["acme.atlassian.net"]
+        );
+        for _ in 0..4 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(300));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            if let Some(line) = cx.debug_bounds("add-arg-tip-0-0") {
+                let own = px(7.2) * 18.;
+                assert!(
+                    (line.size.width - own).abs() <= px(1.),
+                    "the removed chip's bubble: {line:?}"
+                );
+            }
         }
     }
 

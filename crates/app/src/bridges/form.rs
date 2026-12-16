@@ -984,7 +984,6 @@ impl SettingsForm {
         out
     }
 
-    /// Why Edit as JSON's text doesn't read, if it doesn't.
     /// Edit as JSON folded shut: text that didn't read goes with it, and no longer holds Save
     /// back unseen. Open again, it shows the form's values.
     pub fn close_json(&mut self) {
@@ -993,6 +992,7 @@ impl SettingsForm {
         }
     }
 
+    /// Why Edit as JSON's text doesn't read, if it doesn't.
     pub fn json_error(&self) -> Option<&str> {
         self.json.as_ref().and_then(|(_, e)| e.as_deref())
     }

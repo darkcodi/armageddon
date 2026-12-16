@@ -131,6 +131,14 @@ pub trait StyledExt: Styled + Sized {
             .font_features(FontFeatures::disable_ligatures())
     }
 
+    /// Sans that shows what it holds: Inter with its contextual alternates off, so `->` stays
+    /// two characters, not an arrow (QA 9362966/01). Every input in the sans face goes through
+    /// it; text the app writes itself keeps Inter's features.
+    fn typed(self) -> Self {
+        self.font_family(SANS)
+            .font_features(FontFeatures::disable_ligatures())
+    }
+
     /// Tabular figures, for numbers that line up.
     fn tabular(self) -> Self {
         self.font_features(FontFeatures(Arc::new(vec![("tnum".into(), 1)])))
@@ -1022,14 +1030,22 @@ pub fn text_field(
     use gpui_component::input::Input;
     let focused = input.focus_handle(cx).is_focused(window);
     let size = if mono { 12. } else { 13. };
-    let element = Input::new(input)
-        .appearance(false)
-        .disabled(look.disabled)
-        .h(px(26.))
-        .px_0()
-        .py_0()
-        .text_size(px(size))
-        .when(mono, |s| s.mono());
+    // The input inherits its face: mono, or sans as typed, both showing what it holds.
+    let element = div()
+        .flex_1()
+        .min_w_0()
+        .map(|s| if mono { s.mono() } else { s.typed() })
+        .child(
+            Input::new(input)
+                .appearance(false)
+                .disabled(look.disabled)
+                .h(px(26.))
+                .px_0()
+                .py_0()
+                .text_size(px(size)),
+        );
+    #[cfg(test)]
+    let element = element.child(tests::FaceProbe(input.entity_id()));
     field_box(
         FieldLook {
             focused: focused || look.focused,
@@ -1038,7 +1054,7 @@ pub fn text_field(
         cx,
     )
     .children(prefix)
-    .child(div().flex_1().min_w_0().child(element))
+    .child(element)
     .children(suffix.map(|s| div().flex_none().child(s)))
 }
 
@@ -1218,6 +1234,90 @@ pub(crate) mod tests {
     use gpui_component::{Theme, ThemeMode};
 
     use super::*;
+
+    thread_local! {
+        /// The face each input was last drawn in, by its state's entity: its family and
+        /// whether contextual alternates are on.
+        pub static FACES: RefCell<std::collections::HashMap<gpui::EntityId, (SharedString, Option<bool>)>> =
+            RefCell::default();
+    }
+
+    /// Records the text style an input inherits where it is drawn (test builds only).
+    #[derive(IntoElement)]
+    pub struct FaceProbe(pub gpui::EntityId);
+
+    impl gpui::RenderOnce for FaceProbe {
+        fn render(self, window: &mut Window, _: &mut App) -> impl IntoElement {
+            let style = window.text_style();
+            let calt = style.font_features.is_calt_enabled();
+            FACES.with(|f| {
+                f.borrow_mut()
+                    .insert(self.0, (style.font_family.clone(), calt))
+            });
+            div().absolute().size_0()
+        }
+    }
+
+    /// The face `input` was last drawn in.
+    pub fn face_of<T: 'static>(input: &Entity<T>) -> Option<(SharedString, Option<bool>)> {
+        FACES.with(|f| f.borrow().get(&input.entity_id()).cloned())
+    }
+
+    /// The sans twin of `mono`: Inter with its contextual alternates off.
+    #[test]
+    fn typed_is_inter_with_its_alternates_off() {
+        let mut styled = gpui::div().typed();
+        let text = &styled.style().text;
+        assert_eq!(text.font_family.as_ref().map(|f| f.as_ref()), Some(SANS));
+        let features = text.font_features.clone().unwrap_or_default();
+        assert_eq!(features.is_calt_enabled(), Some(false));
+    }
+
+    /// Every input element's statement sets its face, `.mono()` or `.typed()`, so no input
+    /// is drawn in a face (and features) set elsewhere.
+    #[test]
+    fn every_input_sets_its_face() {
+        // Built, so this test's own text doesn't match.
+        let makers = [
+            ["Input", "::new("].concat(),
+            ["Textarea", "::new("].concat(),
+        ];
+        let faces = [".mono()", ".typed()"];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src];
+        let mut found = 0;
+        let mut bare = Vec::new();
+        while let Some(path) = files.pop() {
+            if path.is_dir() {
+                files.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for maker in &makers {
+                for (at, _) in text.match_indices(maker.as_str()) {
+                    // Its statement: from the `let` before it to the `;` after it.
+                    let before = text.get(..at).unwrap_or_default();
+                    let after = text.get(at..).unwrap_or_default();
+                    let start = before.rfind("let ").unwrap_or(0);
+                    let end = after.find(';').map_or(text.len(), |e| at + e);
+                    let statement = text.get(start..end).unwrap_or_default();
+                    found += 1;
+                    if !faces.iter().any(|f| statement.contains(f)) {
+                        let line = before.lines().count();
+                        bare.push(format!("{}:{line}", path.display()));
+                    }
+                }
+            }
+        }
+        assert!(
+            bare.is_empty(),
+            "an input with no face of its own: {bare:#?}"
+        );
+        assert!(found >= 3, "the scan found the inputs: {found}");
+    }
 
     /// A long value fills each line of its bubble, its characters all there in order.
     #[test]

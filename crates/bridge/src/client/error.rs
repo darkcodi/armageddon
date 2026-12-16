@@ -37,6 +37,9 @@ pub enum CallError {
     /// The answer isn't the shape SPEC gives it.
     #[error("the bridge's {status} answer isn't valid: {}{}", error.message, at(error.field.as_deref()))]
     Malformed { status: u16, error: ItemError },
+    /// The request's deadline passed before any call was made (SPEC §13.2).
+    #[error("the request's deadline passed before it was sent")]
+    Expired,
     /// The call couldn't be made at all: the client couldn't be built, or the body is over the
     /// limit of what the daemon sends (SPEC §18).
     #[error("{0}")]
@@ -65,6 +68,7 @@ impl CallError {
             Self::Unauthorized(_)
             | Self::TooLarge { .. }
             | Self::Malformed { .. }
+            | Self::Expired
             | Self::Build(_) => false,
         }
     }
@@ -72,7 +76,7 @@ impl CallError {
     /// Whether the request may have reached the bridge. Only a failed connection, or a call
     /// never made, is sure it didn't.
     pub fn might_have_reached(&self) -> bool {
-        !matches!(self, Self::Connect(_) | Self::Build(_))
+        !matches!(self, Self::Connect(_) | Self::Expired | Self::Build(_))
     }
 
     /// How long the bridge asked to be left alone, from `Retry-After`.

@@ -20,8 +20,8 @@ use std::time::Duration;
 use armageddon_proto::error::{ErrorBody, from_slice};
 use armageddon_proto::limits::MAX_CALL_BODY_BYTES;
 use armageddon_proto::{
-    ActionReply, ActionRequest, Health, IdempotencyKey, LoopbackUrl, RequestCall, RequestId,
-    RequestReply, SettingsGet, SettingsPut, SettingsPutReply,
+    ActionReply, ActionRequest, ErrorCode, Health, IdempotencyKey, LoopbackUrl, ProtocolVersion,
+    RequestCall, RequestId, RequestReply, SettingsGet, SettingsPut, SettingsPutReply,
 };
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, HeaderValue, RETRY_AFTER};
 use reqwest::{Method, StatusCode};
@@ -33,7 +33,10 @@ pub use action::{
 };
 pub use error::CallError;
 pub use pacer::{Pacer, TokioPacer};
-pub use request::{REQUEST_RETRY_WAITS, RequestAttempt, RequestDelivery, RequestSent};
+pub use request::{REQUEST_RETRY_WAITS, RequestDelivery, RequestSent, RequestStep};
+
+/// The header that carries the protocol version on every call (SPEC §5).
+pub const PROTOCOL_HEADER: &str = "armageddon-protocol";
 
 /// What a token is replaced with wherever the client would show it.
 const REDACTED: &str = "armb_[redacted]";
@@ -73,6 +76,8 @@ pub struct BridgeClient {
     base: LoopbackUrl,
     /// `Bearer <token>`, marked sensitive. The only copy of the token the client keeps.
     authorization: HeaderValue,
+    /// `Armageddon-Protocol: 1.0` (SPEC §5), sent on every call.
+    protocol: HeaderValue,
     http: reqwest::Client,
     timeouts: Timeouts,
     health_failures: AtomicU32,
@@ -194,6 +199,14 @@ impl Answer {
         })
     }
 
+    /// SPEC §9.5's "never received": a `404` whose body is the error `not_found` (§16.1). A bare
+    /// `404` may come from anything else on the port, and means nothing about the key.
+    fn is_not_found(&self) -> bool {
+        self.status == StatusCode::NOT_FOUND
+            && from_slice::<ErrorBody>(&self.body)
+                .is_ok_and(|body| body.error.code == ErrorCode::NotFound)
+    }
+
     /// The answer as an error: its status, with the body's error when it has one.
     fn into_error(self) -> CallError {
         let error = from_slice::<ErrorBody>(&self.body)
@@ -233,9 +246,12 @@ impl BridgeClient {
             .pool_idle_timeout(Duration::from_secs(90))
             .build()
             .map_err(|e| CallError::Build(e.to_string()))?;
+        let protocol = HeaderValue::from_str(&ProtocolVersion::CURRENT.to_string())
+            .map_err(|e| CallError::Build(e.to_string()))?;
         Ok(Self {
             base,
             authorization,
+            protocol,
             http,
             timeouts,
             health_failures: AtomicU32::new(0),
@@ -264,6 +280,7 @@ impl BridgeClient {
             .http
             .request(method, self.base.endpoint(path))
             .header(AUTHORIZATION, self.authorization.clone())
+            .header(PROTOCOL_HEADER, self.protocol.clone())
             .timeout(timeout);
         if let Some(body) = body {
             request = request
@@ -383,7 +400,8 @@ impl BridgeClient {
         .await
     }
 
-    /// `GET /v1/actions/{key}` (SPEC §9.5). `Ok(None)` is `404`: the bridge never received it.
+    /// `GET /v1/actions/{key}` (SPEC §9.5). `Ok(None)` is `404` with the error `not_found`: the
+    /// bridge never received it. Any other `404` is an error.
     pub async fn get_action(&self, key: &IdempotencyKey) -> Result<Option<ActionReply>, CallError> {
         let answer = self
             .call(
@@ -396,7 +414,7 @@ impl BridgeClient {
             .await?;
         match answer.status {
             StatusCode::OK => answer.parse().map(Some),
-            StatusCode::NOT_FOUND => Ok(None),
+            _ if answer.is_not_found() => Ok(None),
             _ => Err(answer.into_error()),
         }
     }

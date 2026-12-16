@@ -28,38 +28,62 @@ pub enum RequestDelivery {
     Failed(CallError),
 }
 
-/// One call of a request, for the caller's log.
+/// One step of sending a request, for the caller's log.
 #[derive(Clone, Debug, PartialEq)]
-pub struct RequestAttempt {
-    /// 1 to 4.
-    pub call: usize,
-    /// When it started, from the first call.
-    pub at: Duration,
-    /// `None` when it was answered.
-    pub error: Option<CallError>,
+pub enum RequestStep {
+    /// A call: 1 to 4, when it started, and its error if it wasn't answered.
+    Call {
+        call: usize,
+        at: Duration,
+        error: Option<CallError>,
+    },
+    /// The deadline ended it: the next call would have started at `next` (from the first), past
+    /// the `deadline` the caller gave.
+    DeadlineReached { next: Duration, deadline: Duration },
 }
 
-/// A request's end and every call it made.
+/// A request's end and every step it took.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RequestSent {
     pub delivery: RequestDelivery,
-    pub trace: Vec<RequestAttempt>,
+    pub trace: Vec<RequestStep>,
 }
 
 impl BridgeClient {
-    /// Sends a request, retrying what can be retried (SPEC §17.2).
-    pub async fn send_request(&self, request: &PreparedRequest, pacer: &impl Pacer) -> RequestSent {
+    /// Sends a request, retrying what can be retried (SPEC §17.2), until `deadline`: the time
+    /// left before the request's `deadline` field, from when `pacer` started, which the daemon
+    /// computes with its own clock. No call starts after it (§13.2: the daemon stops waiting);
+    /// a wait that would end past it, `Retry-After` included, ends the request as `Failed` with
+    /// the last error. A deadline already past makes no call at all.
+    pub async fn send_request(
+        &self,
+        request: &PreparedRequest,
+        deadline: Duration,
+        pacer: &impl Pacer,
+    ) -> RequestSent {
         let mut trace = Vec::new();
-        let mut last: Option<CallError> = None;
+        let mut last = CallError::Expired;
         for call in 1..=REQUEST_RETRY_WAITS.len() + 1 {
-            if let Some(error) = &last {
-                let wait = REQUEST_RETRY_WAITS
+            let wait = match call {
+                1 => Duration::ZERO,
+                _ => REQUEST_RETRY_WAITS
                     .get(call - 2)
                     .copied()
                     .unwrap_or_default()
-                    .max(error.retry_after().unwrap_or_default());
+                    .max(last.retry_after().unwrap_or_default()),
+            };
+            let next = pacer.elapsed().saturating_add(wait);
+            if next >= deadline {
+                trace.push(RequestStep::DeadlineReached { next, deadline });
+                return RequestSent {
+                    delivery: RequestDelivery::Failed(last),
+                    trace,
+                };
+            }
+            if !wait.is_zero() {
                 pacer.sleep(wait).await;
             }
+
             let at = pacer.elapsed();
             let answer = self
                 .post_request(request)
@@ -81,7 +105,7 @@ impl BridgeClient {
                     }
                     reply => Ok(reply),
                 });
-            trace.push(RequestAttempt {
+            trace.push(RequestStep::Call {
                 call,
                 at,
                 error: answer.as_ref().err().cloned(),
@@ -90,7 +114,7 @@ impl BridgeClient {
                 Ok(RequestReply::Accepted | RequestReply::Pending) => RequestDelivery::Accepted,
                 Ok(RequestReply::Final { outcome }) => RequestDelivery::Final(outcome),
                 Err(error) if error.is_retryable() => {
-                    last = Some(error);
+                    last = error;
                     continue;
                 }
                 Err(error @ (CallError::Unauthorized(_) | CallError::Status { .. })) => {
@@ -101,9 +125,7 @@ impl BridgeClient {
             return RequestSent { delivery, trace };
         }
         RequestSent {
-            delivery: RequestDelivery::Failed(
-                last.unwrap_or_else(|| CallError::Build("no call was made".to_owned())),
-            ),
+            delivery: RequestDelivery::Failed(last),
             trace,
         }
     }

@@ -1,8 +1,9 @@
 //! Sending an action (SPEC §9.4, §9.5, §12, §17.2): never assumed lost, never sent twice.
 //!
-//! The one rule: **only a GET's `404` leads to a second POST**, and every POST sends the same
-//! bytes with the same key. An answer means something only where [`read_post`] and [`read_get`]
-//! say so; anything else is uncertain, and the next round asks with a GET.
+//! The one rule: **only a GET's `404` with the error `not_found` leads to a second POST**, and
+//! every POST sends the same bytes with the same key. An answer means something only where
+//! `read_post` and `read_get` say so; anything else is uncertain, and the next round asks with
+//! a GET.
 //!
 //! ```text
 //! round 1 (0 s)          POST ─┬─ 202 / 200 accepted|pending ──▶ Accepted
@@ -13,7 +14,7 @@
 //!                              └─ anything else ───────────────▶ uncertain: next round
 //! rounds 2–5             GET ──┬─ 200 accepted|pending ────────▶ Accepted
 //! (30 s, 1.5, 3.5,             ├─ 200 final, this key ─────────▶ Final(outcome)
-//!  7.5 min; never              ├─ 404 ─▶ POST, read as above, in the same round
+//!  7.5 min; never              ├─ 404 not_found ─▶ POST, read as above, in the same round
 //!  before Retry-After,         └─ anything else ───────────────▶ uncertain: next round
 //!  never after 10 min)
 //! no round left ───────────────────────────────────────────────▶ Unknown(last error)
@@ -165,8 +166,9 @@ fn read_post(key: &IdempotencyKey, answer: Result<Answer, CallError>) -> Read {
     }
 }
 
-/// What a GET's answer means: `None` for `404`, never received. Definite only where an arm says
-/// so; the last arm is uncertain.
+/// What a GET's answer means: `None` for `404` with the error `not_found`, never received (SPEC
+/// §9.5). Definite only where an arm says so; the last arm is uncertain, a `404` from anything
+/// else on the port included.
 fn read_get(key: &IdempotencyKey, answer: Result<Answer, CallError>) -> Option<Read> {
     let answer = match answer {
         Ok(answer) => answer,
@@ -174,7 +176,7 @@ fn read_get(key: &IdempotencyKey, answer: Result<Answer, CallError>) -> Option<R
     };
     match answer.status.as_u16() {
         200 => Some(read_reply(key, &answer)),
-        404 => None,
+        404 if answer.is_not_found() => None,
         _ => Some(Read::Uncertain(answer.into_error())),
     }
 }

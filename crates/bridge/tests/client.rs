@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use armageddon_bridge::client::{
     ActionDelivery, ActionSent, AttemptResult, Call, MAX_ANSWER_BYTES, ROUND_STARTS,
-    RequestDelivery, UNREACHABLE_AFTER,
+    RequestDelivery, RequestStep, UNREACHABLE_AFTER,
 };
 use armageddon_bridge::{
     BridgeClient, CallError, Pacer, PreparedAction, PreparedRequest, Timeouts,
@@ -34,6 +34,8 @@ const TOKEN: &str = "armb_q8Hk2vSECRETSECRETSECRETSECRETSECRETSECR";
 const KEY: &str = "act_01JFAX3K6Q0W8M9V2B7N4C5D1E";
 const OTHER_KEY: &str = "act_99999999999999999999999999";
 const REQUEST_ID: &str = "req_01JFAX7Z9Y8X7W6V5U4T3S2R1Q";
+/// The time left before a request's deadline, in the request tests.
+const MINUTE: Duration = Duration::from_secs(60);
 
 // ---------------------------------------------------------------------------------------------
 // SPEC's examples, by section, as proto's tests read them.
@@ -109,6 +111,7 @@ struct Seen {
     method: String,
     path: String,
     authorization: Option<String>,
+    protocol: Option<String>,
     body: Vec<u8>,
 }
 
@@ -125,6 +128,8 @@ enum Reply {
     Endless,
     /// A body of `n` bytes with its `Content-Length`.
     Sized(usize),
+    /// A body that isn't JSON.
+    Text(u16, &'static str),
     /// A `Content-Length` of `n`, and a body that never comes.
     Declared(usize),
 }
@@ -222,6 +227,10 @@ async fn handle(
             .headers
             .get("authorization")
             .map(|v| v.to_str().unwrap().to_owned()),
+        protocol: parts
+            .headers
+            .get("armageddon-protocol")
+            .map(|v| v.to_str().unwrap().to_owned()),
         body,
     };
     let index = {
@@ -258,6 +267,7 @@ async fn handle(
         Reply::Break(status) => response(status, Body::from_stream(Broken)),
         Reply::Endless => response(200, Body::from_stream(Endless(record.clone()))),
         Reply::Sized(n) => response(200, Body::from(vec![b' '; n])),
+        Reply::Text(status, text) => response(status, Body::from(text)),
         Reply::Declared(n) => {
             let mut r = response(200, Body::from_stream(Never));
             r.headers_mut().insert(
@@ -414,13 +424,14 @@ async fn every_endpoint_round_trips_spec_examples() {
     let seen = fake.record.seen();
     assert_eq!(seen[3].body, action.body());
     assert_eq!(seen[5].body, request.body());
-    // Every call carried the token.
+    // Every call carried the token and the protocol version (SPEC §4, §5).
     assert_eq!(seen.len(), 6);
     for call in &seen {
         assert_eq!(
             call.authorization.as_deref(),
             Some(format!("Bearer {TOKEN}").as_str())
         );
+        assert_eq!(call.protocol.as_deref(), Some("1.0"), "{call:?}");
     }
 }
 
@@ -536,6 +547,57 @@ async fn a_404_on_get_resends_the_same_bytes_with_the_same_key() {
         .collect();
     assert_eq!(posts, [action.body().to_vec(), action.body().to_vec()]);
     fake.record.assert_executed_at_most_once();
+}
+
+/// Only §9.5's `404` with the error `not_found` means "never received". A 404 from anything
+/// else on the port (a default route, another service that took the port) is uncertain.
+#[tokio::test]
+async fn a_404_without_not_found_never_leads_to_a_second_post() {
+    let answers: [fn() -> Reply; 3] = [
+        || Reply::Text(404, ""),
+        || Reply::Text(404, "<html>Not Found</html>"),
+        || Reply::Json(404, error("unknown_kind")),
+    ];
+    for answer in answers {
+        let fake = Fake::start(
+            move |index, seen, record| match (index, seen.method.as_str()) {
+                (0, _) => Reply::Json(503, error("unavailable")),
+                (_, "GET") => answer(),
+                (_, _) => {
+                    record.execute(KEY);
+                    Reply::Json(202, json!({ "status": "accepted" }))
+                }
+            },
+        )
+        .await;
+        let client = fake.client();
+        let sent = client.send_action(&action(), &VirtualTime::default()).await;
+        assert!(
+            matches!(
+                sent.delivery,
+                ActionDelivery::Unknown(CallError::Status { status: 404, .. })
+            ),
+            "{sent:?}"
+        );
+        let posts = fake
+            .record
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("POST"))
+            .count();
+        assert_eq!(posts, 1, "{:?}", fake.record.calls());
+        assert!(
+            sent.trace
+                .iter()
+                .all(|a| a.result != AttemptResult::NotReceived)
+        );
+        // The single GET says the same.
+        let got = client.get_action(action().key()).await;
+        assert!(
+            matches!(got, Err(CallError::Status { status: 404, .. })),
+            "{got:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -768,7 +830,7 @@ async fn a_request_is_retried_with_the_same_id_and_bytes() {
     .await;
     let time = VirtualTime::default();
     let request = request();
-    let sent = fake.client().send_request(&request, &time).await;
+    let sent = fake.client().send_request(&request, MINUTE, &time).await;
     assert_eq!(sent.delivery, RequestDelivery::Accepted);
     assert_eq!(time.sleeps(), [1, 2, 4]);
     let bodies: Vec<Vec<u8>> = fake.record.seen().into_iter().map(|s| s.body).collect();
@@ -780,7 +842,7 @@ async fn four_failed_calls_fail_the_request() {
     let fake = Fake::start(|_, _, _| Reply::Json(503, error("unavailable"))).await;
     let sent = fake
         .client()
-        .send_request(&request(), &VirtualTime::default())
+        .send_request(&request(), MINUTE, &VirtualTime::default())
         .await;
     assert!(matches!(
         sent.delivery,
@@ -802,9 +864,74 @@ async fn a_429_waits_as_long_as_retry_after_says() {
     })
     .await;
     let time = VirtualTime::default();
-    let sent = fake.client().send_request(&request(), &time).await;
+    let sent = fake.client().send_request(&request(), MINUTE, &time).await;
     assert_eq!(sent.delivery, RequestDelivery::Accepted);
     assert_eq!(time.sleeps(), [7]);
+}
+
+#[tokio::test]
+async fn retry_after_never_carries_a_request_past_its_deadline() {
+    let fake = Fake::start(|_, _, _| {
+        Reply::JsonWith(
+            429,
+            vec![("retry-after", "86400".to_owned())],
+            error("rate_limited"),
+        )
+    })
+    .await;
+    let time = VirtualTime::default();
+    let sent = fake.client().send_request(&request(), MINUTE, &time).await;
+    assert!(
+        matches!(
+            sent.delivery,
+            RequestDelivery::Failed(CallError::Status { status: 429, .. })
+        ),
+        "{sent:?}"
+    );
+    assert_eq!(fake.record.calls().len(), 1);
+    assert!(time.sleeps().is_empty());
+    assert_eq!(
+        sent.trace.last(),
+        Some(&RequestStep::DeadlineReached {
+            next: Duration::from_secs(86400),
+            deadline: MINUTE
+        })
+    );
+}
+
+#[tokio::test]
+async fn the_backoff_fits_inside_the_deadline_and_stops_at_it() {
+    // 1 + 2 + 4 s fit in a minute; in 5 s, the third wait (4 s, ending at 7 s) doesn't.
+    let fake = Fake::start(|_, _, _| Reply::Json(503, error("unavailable"))).await;
+    let time = VirtualTime::default();
+    let sent = fake
+        .client()
+        .send_request(&request(), Duration::from_secs(5), &time)
+        .await;
+    assert!(matches!(
+        sent.delivery,
+        RequestDelivery::Failed(CallError::Status { status: 503, .. })
+    ));
+    assert_eq!(time.sleeps(), [1, 2]);
+    assert_eq!(fake.record.calls().len(), 3);
+    assert_eq!(
+        sent.trace.last(),
+        Some(&RequestStep::DeadlineReached {
+            next: Duration::from_secs(7),
+            deadline: Duration::from_secs(5)
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_request_past_its_deadline_is_never_sent() {
+    let fake = Fake::start(|_, _, _| Reply::Json(202, json!({ "status": "accepted" }))).await;
+    let sent = fake
+        .client()
+        .send_request(&request(), Duration::ZERO, &VirtualTime::default())
+        .await;
+    assert_eq!(sent.delivery, RequestDelivery::Failed(CallError::Expired));
+    assert!(fake.record.calls().is_empty());
 }
 
 #[tokio::test]
@@ -812,7 +939,7 @@ async fn a_refused_request_is_not_retried() {
     let fake = Fake::start(|_, _, _| Reply::Json(422, error("invalid_params"))).await;
     let sent = fake
         .client()
-        .send_request(&request(), &VirtualTime::default())
+        .send_request(&request(), MINUTE, &VirtualTime::default())
         .await;
     assert!(matches!(
         sent.delivery,
@@ -829,7 +956,7 @@ async fn a_request_answer_may_carry_a_result_of_four_mib() {
     let fake = Fake::start(move |_, _, _| Reply::Json(200, reply.clone())).await;
     let sent = fake
         .client()
-        .send_request(&request(), &VirtualTime::default())
+        .send_request(&request(), MINUTE, &VirtualTime::default())
         .await;
     assert!(
         matches!(sent.delivery, RequestDelivery::Final(_)),
@@ -973,6 +1100,7 @@ async fn the_token_is_in_no_error_and_no_trace() {
             CallError::Network(_) => "network",
             CallError::Timeout { .. } => "timeout",
             CallError::Connect(_) => "connect",
+            CallError::Expired => "expired",
             CallError::Build(_) => "build",
         })
         .collect();

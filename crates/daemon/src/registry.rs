@@ -25,6 +25,7 @@ use armageddon_core::clock::Clock;
 use armageddon_core::secrets::{self, BridgeSecrets, SecretValue, Secrets, SecretsError};
 use armageddon_core::store::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 use armageddon_core::token::{Digest, Token};
+use armageddon_proto::local_api::bridges::StopReason;
 use armageddon_proto::{BridgeId, LoopbackUrl};
 
 use crate::store::{StoreCallError, StoreHandle};
@@ -340,7 +341,7 @@ impl Registry {
         let command = matches!(bridge.registration.mode, Mode::Command(_));
         if !enabled {
             if command {
-                match self.supervisor.stop(id).await {
+                match self.supervisor.stop(id, StopReason::Disabled).await {
                     Ok(()) | Err(SupervisorError::Unknown(_)) => {}
                     Err(e) => return Err(RegistryError::Supervisor(e)),
                 }
@@ -407,7 +408,11 @@ impl Registry {
             Mode::Command(_) => {
                 if bridge.registration.enabled {
                     let launch = self.launch(id, &item)?;
-                    if let Err(e) = self.supervisor.restart(launch).await {
+                    if let Err(e) = self
+                        .supervisor
+                        .restart(launch, StopReason::Regenerate)
+                        .await
+                    {
                         self.set_error(id, Some(BridgeError::Start(e.to_string())));
                     }
                 }

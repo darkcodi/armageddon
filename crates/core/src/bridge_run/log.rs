@@ -1,5 +1,6 @@
-//! A command-mode bridge's log (SPEC §7.2): its stdout and stderr, line by line,
-//! with the supervisor's own lines among them. The newest 10,000 lines or 5 MiB,
+//! A command-mode bridge's log (SPEC §7.2): its stdout and stderr, line by line, each with
+//! the level it starts with, and the supervisor's own lines among them as typed events
+//! (local_api's `LogLine`). The newest 10,000 lines or 5 MiB,
 //! whichever is smaller.
 //!
 //! The log belongs to the bridge, not to one run of its process: it survives
@@ -11,8 +12,10 @@
 
 use std::collections::VecDeque;
 
+pub use armageddon_proto::local_api::{BridgeLine, DaemonEvent, DaemonLine, Event, LogLine};
 use jiff::Timestamp;
 
+use super::level::read_level;
 use crate::token::{PREFIX, REDACTED};
 
 /// The most lines kept.
@@ -21,23 +24,14 @@ pub const MAX_LINES: usize = 10_000;
 pub const MAX_BYTES: usize = 5 * 1024 * 1024;
 /// A longer line is cut to this many bytes and marked `cut`.
 pub const MAX_LINE: usize = 16 * 1024;
+/// What a daemon line counts toward [`MAX_BYTES`], besides its OS error's text.
+pub const EVENT_BYTES: usize = 64;
 
+/// Which of its streams a bridge wrote a line on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stream {
     Stdout,
     Stderr,
-    /// The supervisor's own lines: started, exited, stopped.
-    Daemon,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LogLine {
-    pub seq: u64,
-    pub at: Timestamp,
-    pub stream: Stream,
-    pub text: String,
-    /// The bridge wrote more than [`MAX_LINE`] bytes on this line; the rest is gone.
-    pub cut: bool,
 }
 
 #[derive(Debug)]
@@ -55,6 +49,20 @@ impl Default for LogRing {
     }
 }
 
+/// What a line counts toward the byte limit.
+fn size(line: &LogLine) -> usize {
+    match line {
+        LogLine::Stdout(l) | LogLine::Stderr(l) => l.text.len(),
+        LogLine::Daemon(l) => match &l.event {
+            Event::Known(DaemonEvent::SpawnFailed { os_error, .. }) => {
+                EVENT_BYTES.saturating_add(os_error.len())
+            }
+            Event::Known(_) => EVENT_BYTES,
+            Event::Other(kind) => EVENT_BYTES.saturating_add(kind.len()),
+        },
+    }
+}
+
 impl LogRing {
     pub fn with_limits(max_lines: usize, max_bytes: usize) -> Self {
         Self {
@@ -66,22 +74,48 @@ impl LogRing {
         }
     }
 
-    /// Appends a line (already [`prepare`]d) and drops the oldest past either limit.
-    /// Returns its `seq`.
-    pub fn push(&mut self, at: Timestamp, stream: Stream, text: String, cut: bool) -> u64 {
+    /// Appends a line the bridge wrote (already [`prepare`]d), with the level it starts with
+    /// read off it (local_api's `BridgeLine::level`). Returns its `seq`.
+    pub fn push_bridge(&mut self, at: Timestamp, stream: Stream, text: String, cut: bool) -> u64 {
         let seq = self.next_seq;
-        self.next_seq += 1;
-        self.bytes += text.len();
-        self.lines.push_back(LogLine {
+        let (level, rest) = read_level(&text);
+        let text = if level.is_some() {
+            rest.to_owned()
+        } else {
+            text
+        };
+        let line = BridgeLine {
             seq,
-            at,
-            stream,
+            at: at.into(),
+            level,
             text,
             cut,
-        });
+        };
+        self.push(match stream {
+            Stream::Stdout => LogLine::Stdout(line),
+            Stream::Stderr => LogLine::Stderr(line),
+        })
+    }
+
+    /// Appends the daemon's own line about the bridge: an event, which the app words.
+    pub fn push_event(&mut self, at: Timestamp, event: DaemonEvent) -> u64 {
+        let seq = self.next_seq;
+        self.push(LogLine::Daemon(DaemonLine {
+            seq,
+            at: at.into(),
+            event: Event::Known(event),
+        }))
+    }
+
+    /// Appends a line whose `seq` is `next_seq`, and drops the oldest past either limit.
+    fn push(&mut self, line: LogLine) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.bytes += size(&line);
+        self.lines.push_back(line);
         while self.lines.len() > self.max_lines || self.bytes > self.max_bytes {
             match self.lines.pop_front() {
-                Some(old) => self.bytes -= old.text.len(),
+                Some(old) => self.bytes -= size(&old),
                 None => break,
             }
         }
@@ -91,7 +125,7 @@ impl LogRing {
     /// Up to `limit` lines with `seq` greater than `after`, oldest first. `after = 0`
     /// starts from the oldest line kept.
     pub fn since(&self, after: u64, limit: usize) -> Vec<LogLine> {
-        let start = self.lines.partition_point(|l| l.seq <= after);
+        let start = self.lines.partition_point(|l| l.seq() <= after);
         self.lines.iter().skip(start).take(limit).cloned().collect()
     }
 
@@ -112,7 +146,7 @@ impl LogRing {
         self.lines.is_empty()
     }
 
-    /// Bytes of text kept.
+    /// Bytes counted toward the limit.
     pub fn bytes(&self) -> usize {
         self.bytes
     }
@@ -178,13 +212,20 @@ mod tests {
         "2026-12-15T11:24:00Z".parse().unwrap()
     }
 
+    fn text(line: &LogLine) -> &str {
+        match line {
+            LogLine::Stdout(l) | LogLine::Stderr(l) => &l.text,
+            LogLine::Daemon(_) => panic!("a daemon line: {line:?}"),
+        }
+    }
+
     #[test]
     fn it_keeps_the_newest_lines_within_the_line_limit() {
         let mut r = LogRing::with_limits(3, 1000);
         for i in 1..=5 {
-            r.push(at(), Stream::Stdout, format!("line {i}"), false);
+            r.push_bridge(at(), Stream::Stdout, format!("line {i}"), false);
         }
-        let texts: Vec<_> = r.tail(10).into_iter().map(|l| l.text).collect();
+        let texts: Vec<_> = r.tail(10).iter().map(|l| text(l).to_owned()).collect();
         assert_eq!(texts, ["line 3", "line 4", "line 5"]);
         assert_eq!(r.bytes(), 18);
     }
@@ -192,28 +233,28 @@ mod tests {
     #[test]
     fn it_keeps_the_newest_lines_within_the_byte_limit() {
         let mut r = LogRing::with_limits(100, 10);
-        r.push(at(), Stream::Stdout, "aaaa".into(), false);
-        r.push(at(), Stream::Stdout, "bbbb".into(), false);
-        r.push(at(), Stream::Stdout, "cccc".into(), false);
+        r.push_bridge(at(), Stream::Stdout, "aaaa".into(), false);
+        r.push_bridge(at(), Stream::Stdout, "bbbb".into(), false);
+        r.push_bridge(at(), Stream::Stdout, "cccc".into(), false);
         assert_eq!(r.len(), 2);
         assert_eq!(r.bytes(), 8);
-        assert_eq!(r.tail(1)[0].text, "cccc");
+        assert_eq!(text(&r.tail(1)[0]), "cccc");
     }
 
     #[test]
     fn the_spec_limits_bind_whichever_comes_first() {
         let mut r = LogRing::default();
         for i in 0..12_000 {
-            r.push(at(), Stream::Stdout, format!("{i}"), false);
+            r.push_bridge(at(), Stream::Stdout, format!("{i}"), false);
         }
         assert_eq!(r.len(), MAX_LINES);
-        assert_eq!(r.tail(1)[0].text, "11999");
-        assert_eq!(r.since(0, 1)[0].text, "2000");
+        assert_eq!(text(&r.tail(1)[0]), "11999");
+        assert_eq!(text(&r.since(0, 1)[0]), "2000");
 
         let mut r = LogRing::default();
         let kib = "x".repeat(1024);
         for _ in 0..6 * 1024 {
-            r.push(at(), Stream::Stdout, kib.clone(), false);
+            r.push_bridge(at(), Stream::Stdout, kib.clone(), false);
         }
         assert_eq!(r.bytes(), MAX_BYTES);
         assert_eq!(r.len(), 5 * 1024);
@@ -223,15 +264,52 @@ mod tests {
     fn since_follows_seq() {
         let mut r = LogRing::with_limits(3, 1000);
         let seqs: Vec<u64> = (0..5)
-            .map(|i| r.push(at(), Stream::Stderr, i.to_string(), false))
+            .map(|i| r.push_bridge(at(), Stream::Stderr, i.to_string(), false))
             .collect();
         assert_eq!(seqs, [1, 2, 3, 4, 5]);
-        let after_3: Vec<u64> = r.since(3, 10).iter().map(|l| l.seq).collect();
+        let after_3: Vec<u64> = r.since(3, 10).iter().map(LogLine::seq).collect();
         assert_eq!(after_3, [4, 5]);
         // Asking from a seq already dropped starts at the oldest kept.
-        assert_eq!(r.since(1, 10)[0].seq, 3);
+        assert_eq!(r.since(1, 10)[0].seq(), 3);
         assert_eq!(r.since(5, 10), []);
         assert_eq!(r.since(0, 2).len(), 2);
+    }
+
+    #[test]
+    fn a_line_keeps_its_level_once_and_events_share_the_seq() {
+        let mut r = LogRing::with_limits(10, 1000);
+        r.push_bridge(at(), Stream::Stderr, "WARN slow".into(), false);
+        r.push_event(at(), DaemonEvent::Started);
+        r.push_bridge(at(), Stream::Stdout, "plain".into(), false);
+        let lines = r.tail(10);
+        let LogLine::Stderr(warn) = &lines[0] else {
+            panic!("{lines:?}")
+        };
+        assert_eq!(
+            (warn.level, warn.text.as_str()),
+            (Some(armageddon_proto::local_api::LogLevel::Warn), "slow")
+        );
+        let LogLine::Daemon(started) = &lines[1] else {
+            panic!("{lines:?}")
+        };
+        assert_eq!(
+            (started.seq, &started.event),
+            (2, &Event::Known(DaemonEvent::Started))
+        );
+        let LogLine::Stdout(plain) = &lines[2] else {
+            panic!("{lines:?}")
+        };
+        assert_eq!((plain.level, plain.text.as_str()), (None, "plain"));
+        // An event counts 64 bytes; a failed spawn's OS words count too.
+        assert_eq!(r.bytes(), 4 + EVENT_BYTES + 5);
+        r.push_event(
+            at(),
+            DaemonEvent::SpawnFailed {
+                failure: armageddon_proto::local_api::bridges::SpawnFailure::NotFound,
+                os_error: "No such file".into(),
+            },
+        );
+        assert_eq!(r.bytes(), 4 + EVENT_BYTES + 5 + EVENT_BYTES + 12);
     }
 
     #[test]

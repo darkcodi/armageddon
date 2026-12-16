@@ -2,9 +2,12 @@
 //! program, keeps its log, restarts it with backoff, and stops it with its children.
 //!
 //! The bridge registry ([`crate::registry`]) drives it through [`Supervisor`]: start, stop,
-//! restart, remove, status and the log. Each bridge's [`RunState`] is also a
-//! `watch` channel, which the registry turns into SPEC §7.4's states: `Running`
-//! without a hello yet is `starting`; `BackingOff` and `ConfigError` are `exited`.
+//! restart, remove, status and the log. Each bridge's [`RunState`] is also a `watch` channel,
+//! and one of the facts `armageddon_core::bridge_state` makes SPEC §7.4's states from.
+//!
+//! The log holds the bridge's lines, each with its level, and the supervisor's own as typed
+//! events the app words (local_api's `DaemonEvent`): started, stopping and why, killed, exited
+//! and how long it ran, a restart scheduled, a spawn that failed with the OS's words.
 
 mod group;
 mod read;
@@ -23,6 +26,7 @@ use armageddon_core::bridge_run::env::is_reserved;
 use armageddon_core::bridge_run::log::{LogLine, LogRing};
 use armageddon_core::clock::Clock;
 use armageddon_core::token::Token;
+use armageddon_proto::local_api::bridges::{Exit, StopReason};
 use jiff::Timestamp;
 use tokio::sync::watch;
 
@@ -94,49 +98,30 @@ pub struct SupervisorConfig {
 /// Where a bridge's process stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunState {
-    /// Just started on purpose; its process is about to be spawned. SPEC §7.4's
-    /// `starting`, as is `Running` before a hello.
-    Starting,
+    /// Asked to start; its process is about to be spawned.
+    Starting {
+        since: Timestamp,
+    },
     Running {
         pid: u32,
         since: Timestamp,
     },
-    /// It exited unasked, and will be started again at `next_try_at`.
-    BackingOff {
-        exit: ExitKind,
-        delay: Duration,
-        next_try_at: Timestamp,
+    /// Its process ended unasked. It starts again at `restart_at`; with `None` (exit 78, a
+    /// failed spawn) it waits until it is started again on purpose.
+    Exited {
+        exit: Exit,
+        started_at: Timestamp,
+        ended_at: Timestamp,
+        restart_at: Option<Timestamp>,
     },
     Stopping,
     Stopped,
-    /// It exited with 78 (`EX_CONFIG`) and won't be restarted until it's started
-    /// again on purpose. `last_lines` is the end of its log.
-    ConfigError {
-        last_lines: Vec<LogLine>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ExitKind {
-    Code(i32),
-    Signal(i32),
-    SpawnFailed(String),
-}
-
-impl fmt::Display for ExitKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Code(c) => write!(f, "exited with code {c}"),
-            Self::Signal(s) => write!(f, "killed by signal {s}"),
-            Self::SpawnFailed(e) => write!(f, "couldn't start: {e}"),
-        }
-    }
 }
 
 /// The exit code that means "cannot run in this environment" (SPEC §7.2).
 pub const EX_CONFIG: i32 = 78;
 
-/// How many lines of the log `ConfigError` carries.
+/// How many lines of the log an exited bridge's status carries (local_api's `last_lines`).
 pub const LAST_LINES: usize = 20;
 
 #[derive(Debug)]
@@ -169,7 +154,7 @@ impl std::error::Error for SupervisorError {}
 struct Entry {
     log: Arc<Mutex<LogRing>>,
     state: watch::Receiver<RunState>,
-    stop: watch::Sender<bool>,
+    stop: watch::Sender<Option<StopReason>>,
     done: watch::Receiver<bool>,
 }
 
@@ -207,15 +192,17 @@ impl Supervisor {
 
         let mut bridges = lock(&self.bridges);
         let log = match bridges.get(&launch.id) {
-            Some(e) if !e.ended() && *e.stop.borrow() => {
+            Some(e) if !e.ended() && e.stop.borrow().is_some() => {
                 return Err(SupervisorError::Stopping(launch.id));
             }
             Some(e) if !e.ended() => return Err(SupervisorError::AlreadyRunning(launch.id)),
             Some(e) => e.log.clone(),
             None => Arc::new(Mutex::new(LogRing::default())),
         };
-        let (state_tx, state_rx) = watch::channel(RunState::Starting);
-        let (stop_tx, stop_rx) = watch::channel(false);
+        let (state_tx, state_rx) = watch::channel(RunState::Starting {
+            since: self.cfg.clock.now(),
+        });
+        let (stop_tx, stop_rx) = watch::channel(None);
         let (done_tx, done_rx) = watch::channel(false);
         let id = launch.id.clone();
         // The bridge's runs are tracked by `done`, not by the handle.
@@ -240,17 +227,24 @@ impl Supervisor {
         Ok(state_rx)
     }
 
-    /// Stops a bridge and its children: SIGTERM, then SIGKILL after the grace
+    /// Stops a bridge and its children, for `reason`: SIGTERM, then SIGKILL after the grace
     /// period. Returns once its run has ended. Stopping a stopped bridge is fine, and
-    /// several stops of one bridge all wait for the same end. Dropping this future
-    /// midway leaves the stop going; the bridge counts as running until it ends.
-    pub async fn stop(&self, id: &BridgeId) -> Result<(), SupervisorError> {
+    /// several stops of one bridge all wait for the same end; the first one's reason is the
+    /// one logged. Dropping this future midway leaves the stop going; the bridge counts as
+    /// running until it ends.
+    pub async fn stop(&self, id: &BridgeId, reason: StopReason) -> Result<(), SupervisorError> {
         let mut done = {
             let bridges = lock(&self.bridges);
             let entry = bridges
                 .get(id)
                 .ok_or_else(|| SupervisorError::Unknown(id.clone()))?;
-            let _ = entry.stop.send(true);
+            entry.stop.send_if_modified(|asked| {
+                let first = asked.is_none();
+                if first {
+                    *asked = Some(reason);
+                }
+                first
+            });
             entry.done.clone()
         };
         // An error means the guard is gone, which also means the run has ended.
@@ -258,13 +252,14 @@ impl Supervisor {
         Ok(())
     }
 
-    /// Stops a bridge and starts it again, with a new token or command if they
+    /// Stops a bridge, for `reason`, and starts it again, with a new token or command if they
     /// changed. The restart schedule starts over.
     pub async fn restart(
         &self,
         launch: Launch,
+        reason: StopReason,
     ) -> Result<watch::Receiver<RunState>, SupervisorError> {
-        match self.stop(&launch.id).await {
+        match self.stop(&launch.id, reason).await {
             Ok(()) | Err(SupervisorError::Unknown(_)) => {}
             Err(e) => return Err(e),
         }
@@ -275,7 +270,7 @@ impl Supervisor {
     /// this waits, that run is stopped too.
     pub async fn remove(&self, id: &BridgeId) {
         loop {
-            if self.stop(id).await.is_err() {
+            if self.stop(id, StopReason::Removed).await.is_err() {
                 return; // unknown: nothing to remove
             }
             let mut bridges = lock(&self.bridges);
@@ -297,6 +292,12 @@ impl Supervisor {
         lock(&self.bridges).get(id).map(|e| e.state.clone())
     }
 
+    /// The newest `n` log lines, oldest first.
+    pub fn tail(&self, id: &BridgeId, n: usize) -> Vec<LogLine> {
+        let log = lock(&self.bridges).get(id).map(|e| e.log.clone());
+        log.map(|l| lock(&l).tail(n)).unwrap_or_default()
+    }
+
     /// Up to `limit` log lines after `after_seq`, oldest first (`0`: from the oldest
     /// kept).
     pub fn log_since(&self, id: &BridgeId, after_seq: u64, limit: usize) -> Vec<LogLine> {
@@ -312,7 +313,13 @@ impl Supervisor {
             bridges
                 .values()
                 .map(|e| {
-                    let _ = e.stop.send(true);
+                    e.stop.send_if_modified(|asked| {
+                        let first = asked.is_none();
+                        if first {
+                            *asked = Some(StopReason::Shutdown);
+                        }
+                        first
+                    });
                     e.done.clone()
                 })
                 .collect()

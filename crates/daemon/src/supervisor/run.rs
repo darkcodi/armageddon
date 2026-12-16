@@ -1,5 +1,5 @@
 //! One bridge's life: start, read its streams, wait for it to exit, then restart it
-//! after the backoff, stop it, or give up on exit 78.
+//! after the backoff, stop it, or wait for the person after exit 78 or a failed spawn.
 
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
@@ -8,14 +8,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_core::bridge_run::backoff::Backoff;
-use armageddon_core::bridge_run::log::{LogRing, Stream};
+use armageddon_core::bridge_run::log::{DaemonEvent, LogRing, Stream};
+use armageddon_proto::local_api::bridges::{Exit, SpawnFailure, StopReason};
 use jiff::SignedDuration;
 use tokio::process::{Child, Command};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::{EX_CONFIG, ExitKind, LAST_LINES, Launch, RunState, SupervisorConfig, group, read};
+use super::{EX_CONFIG, Launch, RunState, SupervisorConfig, group, read};
 
 /// How long the readers may take to finish once the bridge's group is gone. Only a
 /// child that left the group (setsid) can hold a stream open past it.
@@ -27,7 +28,8 @@ pub struct Run {
     pub state_dir: PathBuf,
     pub log: Arc<Mutex<LogRing>>,
     pub state: watch::Sender<RunState>,
-    pub stop: watch::Receiver<bool>,
+    /// Set once, with why, when the bridge is to stop.
+    pub stop: watch::Receiver<Option<StopReason>>,
     /// Never read: held so that it drops with the run, however the run ends.
     pub _done: Done,
 }
@@ -42,12 +44,12 @@ impl Drop for Done {
 }
 
 impl Run {
-    fn note(&self, text: String) {
+    fn event(&self, event: DaemonEvent) {
         let at = self.cfg.clock.now();
         self.log
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(at, Stream::Daemon, text, false);
+            .push_event(at, event);
     }
 
     fn command(&self) -> Command {
@@ -96,7 +98,11 @@ impl Run {
     }
 
     fn stop_asked(&self) -> bool {
-        *self.stop.borrow()
+        self.stop.borrow().is_some()
+    }
+
+    fn stop_reason(&self) -> StopReason {
+        self.stop.borrow().unwrap_or(StopReason::Shutdown)
     }
 }
 
@@ -111,12 +117,35 @@ async fn finish(readers: Vec<JoinHandle<()>>) {
     }
 }
 
-fn exit_kind(status: &ExitStatus) -> ExitKind {
+fn exit_of(status: &ExitStatus) -> Exit {
     match (status.code(), status.signal()) {
-        (Some(c), _) => ExitKind::Code(c),
-        (None, Some(s)) => ExitKind::Signal(s),
-        (None, None) => ExitKind::Code(-1),
+        (Some(code), _) => Exit::Code { code },
+        (None, Some(signal)) => Exit::Signal { signal },
+        (None, None) => Exit::Code { code: -1 },
     }
+}
+
+/// What a failed spawn is, by the OS's error.
+fn spawn_failure(error: &std::io::Error) -> SpawnFailure {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => SpawnFailure::NotFound,
+        std::io::ErrorKind::PermissionDenied => SpawnFailure::PermissionDenied,
+        _ => SpawnFailure::Other,
+    }
+}
+
+fn ran_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// How one process of the bridge ended.
+enum End {
+    /// It exited unasked.
+    Exited(Exit),
+    /// It never started; it waits for the person (local_api's `restart_at: None`).
+    SpawnFailed(SpawnFailure),
+    /// It was stopped.
+    Stopped,
 }
 
 pub async fn bridge(mut run: Run) {
@@ -127,81 +156,134 @@ pub async fn bridge(mut run: Run) {
             break;
         }
         let started = Instant::now();
-        let exit = match run.command().spawn() {
-            Err(e) => ExitKind::SpawnFailed(e.to_string()),
+        let started_at = run.cfg.clock.now();
+        let end = match run.command().spawn() {
+            Err(e) => {
+                let failure = spawn_failure(&e);
+                run.event(DaemonEvent::SpawnFailed {
+                    failure,
+                    os_error: e.to_string(),
+                });
+                End::SpawnFailed(failure)
+            }
             // No pid means already reaped, which can't happen before it's waited on.
-            Ok(child) if child.id().is_none() => ExitKind::SpawnFailed("no pid".to_owned()),
+            Ok(child) if child.id().is_none() => {
+                run.event(DaemonEvent::SpawnFailed {
+                    failure: SpawnFailure::Other,
+                    os_error: "the process had no id".to_owned(),
+                });
+                End::SpawnFailed(SpawnFailure::Other)
+            }
             Ok(mut child) => {
                 let pid = child.id().unwrap_or_default();
                 run.state.send_replace(RunState::Running {
                     pid,
-                    since: run.cfg.clock.now(),
+                    since: started_at,
                 });
-                run.note(format!("started (pid {pid})"));
+                run.event(DaemonEvent::Started);
                 let readers = run.readers(&mut child);
 
                 let exited = tokio::select! {
                     status = child.wait() => Some(status),
-                    _ = run.stop.wait_for(|s| *s) => None,
+                    _ = run.stop.wait_for(Option::is_some) => None,
                 };
-                let Some(status) = exited else {
-                    run.state.send_replace(RunState::Stopping);
-                    let _ = group::terminate(pid, &mut child, grace).await;
-                    finish(readers).await;
-                    break;
-                };
-                // An exit nobody asked for: whatever the bridge left in its group goes
-                // before anything restarts.
-                group::clear(pid, grace).await;
-                finish(readers).await;
-                match status {
-                    Ok(s) => exit_kind(&s),
-                    Err(e) => ExitKind::SpawnFailed(e.to_string()),
+                match exited {
+                    None => {
+                        run.state.send_replace(RunState::Stopping);
+                        run.event(DaemonEvent::Stopping {
+                            reason: run.stop_reason(),
+                        });
+                        let (status, killed) = group::terminate(pid, &mut child, grace).await;
+                        if killed {
+                            run.event(DaemonEvent::Killed {
+                                after_seconds: u32::try_from(grace.as_secs()).unwrap_or(u32::MAX),
+                            });
+                        }
+                        finish(readers).await;
+                        if let Ok(status) = status {
+                            run.event(DaemonEvent::Exited {
+                                exit: exit_of(&status),
+                                ran_ms: ran_ms(started),
+                            });
+                        }
+                        End::Stopped
+                    }
+                    Some(status) => {
+                        // An exit nobody asked for: whatever the bridge left in its group
+                        // goes before anything restarts.
+                        group::clear(pid, grace).await;
+                        finish(readers).await;
+                        match status {
+                            Ok(status) => {
+                                let exit = exit_of(&status);
+                                run.event(DaemonEvent::Exited {
+                                    exit,
+                                    ran_ms: ran_ms(started),
+                                });
+                                End::Exited(exit)
+                            }
+                            Err(e) => {
+                                run.event(DaemonEvent::SpawnFailed {
+                                    failure: SpawnFailure::Other,
+                                    os_error: e.to_string(),
+                                });
+                                End::SpawnFailed(SpawnFailure::Other)
+                            }
+                        }
+                    }
                 }
             }
         };
+        let ended_at = run.cfg.clock.now();
 
-        if exit == ExitKind::Code(EX_CONFIG) {
-            run.note(format!(
-                "exited with code {EX_CONFIG}: can't run in this environment; not restarting"
-            ));
-            let last_lines = run
-                .log
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .tail(LAST_LINES);
-            run.state.send_replace(RunState::ConfigError { last_lines });
-            return;
-        }
+        let exit = match end {
+            End::Stopped => break,
+            // Exit 78 (SPEC §7.2) and a failed spawn wait for the person.
+            End::SpawnFailed(failure) => {
+                run.state.send_replace(RunState::Exited {
+                    exit: Exit::SpawnFailed { failure },
+                    started_at,
+                    ended_at,
+                    restart_at: None,
+                });
+                return;
+            }
+            End::Exited(exit @ Exit::Code { code: EX_CONFIG }) => {
+                run.state.send_replace(RunState::Exited {
+                    exit,
+                    started_at,
+                    ended_at,
+                    restart_at: None,
+                });
+                return;
+            }
+            End::Exited(exit) => exit,
+        };
 
         let delay = backoff.after_exit(started.elapsed());
-        let next_try_at = SignedDuration::try_from(delay)
+        let restart_at = SignedDuration::try_from(delay)
             .ok()
-            .and_then(|d| run.cfg.clock.now().checked_add(d).ok())
-            .unwrap_or_else(|| run.cfg.clock.now());
-        run.note(format!("{exit}; next try in {}", human(delay)));
-        run.state.send_replace(RunState::BackingOff {
-            exit,
-            delay,
-            next_try_at,
+            .and_then(|d| ended_at.checked_add(d).ok())
+            .unwrap_or(ended_at);
+        run.event(DaemonEvent::RestartScheduled {
+            at: restart_at.into(),
         });
-        tokio::select! {
-            _ = tokio::time::sleep(delay) => {}
-            _ = run.stop.wait_for(|s| *s) => break,
+        run.state.send_replace(RunState::Exited {
+            exit,
+            started_at,
+            ended_at,
+            restart_at: Some(restart_at),
+        });
+        let stopped = tokio::select! {
+            _ = tokio::time::sleep(delay) => false,
+            _ = run.stop.wait_for(Option::is_some) => true,
+        };
+        if stopped {
+            run.event(DaemonEvent::Stopping {
+                reason: run.stop_reason(),
+            });
+            break;
         }
     }
-    run.note("stopped".to_owned());
     run.state.send_replace(RunState::Stopped);
-}
-
-/// "4 s", "5 min", "250 ms".
-fn human(d: Duration) -> String {
-    let ms = d.as_millis();
-    if ms < 1000 {
-        format!("{ms} ms")
-    } else if ms.is_multiple_of(60_000) {
-        format!("{} min", ms / 60_000)
-    } else {
-        format!("{} s", d.as_secs())
-    }
 }

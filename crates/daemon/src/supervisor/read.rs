@@ -57,5 +57,5 @@ fn keep_line(
     let at = clock.now();
     log.lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .push(at, stream, text, cut);
+        .push_bridge(at, stream, text, cut);
 }

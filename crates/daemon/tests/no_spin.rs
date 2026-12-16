@@ -9,8 +9,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use armageddon_core::bridge_run::log::{DaemonEvent, DaemonLine, Event, LogLine};
 use armageddon_core::clock::SystemClock;
 use armageddon_core::token::Token;
+use armageddon_proto::local_api::bridges::StopReason;
 use armageddond::supervisor::{
     BridgeCommand, BridgeId, Launch, Supervisor, SupervisorConfig, Timing,
 };
@@ -58,9 +60,17 @@ async fn a_bridge_that_keeps_exiting_does_not_spin() {
     let starts = sup
         .log_since(&id, 0, 100)
         .iter()
-        .filter(|l| l.text.starts_with("started"))
+        .filter(|l| {
+            matches!(
+                l,
+                LogLine::Daemon(DaemonLine {
+                    event: Event::Known(DaemonEvent::Started),
+                    ..
+                })
+            )
+        })
         .count();
-    sup.stop(&id).await.unwrap();
+    sup.stop(&id, StopReason::Shutdown).await.unwrap();
     assert!((2..=3).contains(&starts), "{starts} starts in 3.5 s");
     assert!(
         used < Duration::from_millis(100),

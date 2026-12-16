@@ -13,12 +13,16 @@ use std::time::{Duration, Instant};
 
 use armageddon_core::bridge_run::backoff::Backoff;
 use armageddon_core::bridge_run::env::inherited;
-use armageddon_core::bridge_run::log::{LogLine, MAX_BYTES, MAX_LINE, MAX_LINES, Stream};
+use armageddon_core::bridge_run::log::{
+    BridgeLine, DaemonEvent, Event, LogLine, MAX_BYTES, MAX_LINE, MAX_LINES,
+};
 use armageddon_core::clock::SystemClock;
 use armageddon_core::token::{REDACTED, Token};
+use armageddon_proto::local_api::LogLevel;
+use armageddon_proto::local_api::bridges::{Exit, SpawnFailure, StopReason};
 use armageddond::supervisor::{
-    BridgeCommand, BridgeId, ExitKind, Launch, RunState, Supervisor, SupervisorConfig,
-    SupervisorError, Timing,
+    BridgeCommand, BridgeId, Launch, RunState, Supervisor, SupervisorConfig, SupervisorError,
+    Timing,
 };
 use tokio::sync::watch;
 
@@ -133,25 +137,60 @@ async fn log_until(
     }
 }
 
-fn out(log: &[LogLine]) -> Vec<&str> {
+/// The bridge's own lines, stdout and stderr.
+fn bridge_lines(log: &[LogLine]) -> Vec<&BridgeLine> {
     log.iter()
-        .filter(|l| l.stream != Stream::Daemon)
-        .map(|l| l.text.as_str())
+        .filter_map(|l| match l {
+            LogLine::Stdout(b) | LogLine::Stderr(b) => Some(b),
+            LogLine::Daemon(_) => None,
+        })
         .collect()
 }
 
-fn daemon_lines(log: &[LogLine]) -> Vec<&str> {
+fn out(log: &[LogLine]) -> Vec<&str> {
+    bridge_lines(log).iter().map(|l| l.text.as_str()).collect()
+}
+
+/// The supervisor's own events, with when each was logged.
+fn events(log: &[LogLine]) -> Vec<(jiff::Timestamp, &DaemonEvent)> {
     log.iter()
-        .filter(|l| l.stream == Stream::Daemon)
-        .map(|l| l.text.as_str())
+        .filter_map(|l| match l {
+            LogLine::Daemon(d) => match &d.event {
+                Event::Known(e) => Some((d.at.as_jiff(), e)),
+                Event::Other(_) => None,
+            },
+            _ => None,
+        })
         .collect()
 }
 
 fn started(log: &[LogLine]) -> usize {
-    daemon_lines(log)
+    events(log)
         .iter()
-        .filter(|t| t.starts_with("started"))
+        .filter(|(_, e)| matches!(e, DaemonEvent::Started))
         .count()
+}
+
+/// Exited, and to start again by itself.
+fn backing_off(s: &RunState) -> bool {
+    matches!(
+        s,
+        RunState::Exited {
+            restart_at: Some(_),
+            ..
+        }
+    )
+}
+
+/// Exited, and waiting for the person.
+fn waiting(s: &RunState) -> bool {
+    matches!(
+        s,
+        RunState::Exited {
+            restart_at: None,
+            ..
+        }
+    )
 }
 
 /// Whether a process is gone: no such process, within 2 s (a killed grandchild may be
@@ -198,10 +237,7 @@ async fn a_bridge_sees_exactly_its_environment() {
     launch.command.args = Vec::new();
     launch.command.env = kv(&[("SLACK_WORKSPACE", "acme"), ("LANG", "C.UTF-8")]);
     let mut rx = sup.start(launch).unwrap();
-    until(&mut rx, "the exit", |s| {
-        matches!(s, RunState::BackingOff { .. })
-    })
-    .await;
+    until(&mut rx, "the exit", backing_off).await;
 
     let state_dir = dir.path().join("bridges/slack");
     let seen: BTreeMap<String, String> = out(&sup.log_since(&id("slack"), 0, 100))
@@ -241,10 +277,7 @@ async fn the_bridge_runs_in_its_state_folder_with_stdin_closed() {
             r#"echo "cwd=$(pwd -P)"; if read -r x; then echo "stdin=$x"; else echo stdin=eof; fi"#,
         ))
         .unwrap();
-    until(&mut rx, "the exit", |s| {
-        matches!(s, RunState::BackingOff { .. })
-    })
-    .await;
+    until(&mut rx, "the exit", backing_off).await;
     let state_dir = f.dir.path().join("bridges/jira").canonicalize().unwrap();
     let log = f.sup.log_since(&id("jira"), 0, 100);
     assert_eq!(
@@ -256,7 +289,7 @@ async fn the_bridge_runs_in_its_state_folder_with_stdin_closed() {
     let mut launch = sh("jira", r#"echo "cwd=$(pwd -P)""#);
     let cwd = f.dir.path().canonicalize().unwrap();
     launch.command.cwd = Some(cwd.clone());
-    f.sup.restart(launch).await.unwrap();
+    f.sup.restart(launch, StopReason::Restart).await.unwrap();
     let log = log_until(&f.sup, "jira", |l| out(l).len() == 3).await;
     assert_eq!(out(&log)[2], format!("cwd={}", cwd.display()));
     f.sup.shutdown().await;
@@ -298,17 +331,24 @@ fn bridge_ids_follow_the_spec_grammar() {
 async fn the_log_keeps_the_last_ten_thousand_lines() {
     let f = fixture(one_run());
     let mut rx = f.sup.start(sh("slack", "seq 1 12000")).unwrap();
-    until(&mut rx, "the exit", |s| {
-        matches!(s, RunState::BackingOff { .. })
-    })
-    .await;
+    until(&mut rx, "the exit", backing_off).await;
     let log = f.sup.log_since(&id("slack"), 0, usize::MAX);
     assert_eq!(log.len(), MAX_LINES);
     let lines = out(&log);
-    // "started" was the oldest line and is gone; "exited …" is the newest. The rest
-    // are the bridge's last lines, in order.
-    assert_eq!(daemon_lines(&log).len(), 1);
-    assert_eq!(lines.len(), MAX_LINES - 1);
+    // "started" was the oldest line and is gone; the exit and the restart's time are the
+    // newest. The rest are the bridge's last lines, in order.
+    let kept: Vec<&DaemonEvent> = events(&log).into_iter().map(|(_, e)| e).collect();
+    assert!(
+        matches!(
+            kept[..],
+            [
+                DaemonEvent::Exited { .. },
+                DaemonEvent::RestartScheduled { .. }
+            ]
+        ),
+        "{kept:?}"
+    );
+    assert_eq!(lines.len(), MAX_LINES - 2);
     let first: usize = 12000 - lines.len() + 1;
     let want: Vec<String> = (first..=12000).map(|i| i.to_string()).collect();
     assert_eq!(lines, want.iter().map(String::as_str).collect::<Vec<_>>());
@@ -323,12 +363,9 @@ async fn the_log_keeps_at_most_five_mebibytes() {
         .sup
         .start(sh("slack", r#"yes "$(printf '%01023d' 7)" | head -n 6144"#))
         .unwrap();
-    until(&mut rx, "the exit", |s| {
-        matches!(s, RunState::BackingOff { .. })
-    })
-    .await;
+    until(&mut rx, "the exit", backing_off).await;
     let log = f.sup.log_since(&id("slack"), 0, usize::MAX);
-    let bytes: usize = log.iter().map(|l| l.text.len()).sum();
+    let bytes: usize = out(&log).iter().map(|l| l.len()).sum();
     assert!(bytes <= MAX_BYTES, "{bytes}");
     assert!(bytes > MAX_BYTES - 2048, "{bytes}");
     assert!(out(&log).iter().all(|l| l.len() == 1023));
@@ -345,12 +382,15 @@ async fn a_long_line_is_cut_and_marked() {
             "head -c 102400 /dev/zero | tr '\\0' a; echo; echo next",
         ))
         .unwrap();
-    until(&mut rx, "the exit", |s| {
-        matches!(s, RunState::BackingOff { .. })
-    })
-    .await;
+    until(&mut rx, "the exit", backing_off).await;
     let log = f.sup.log_since(&id("slack"), 0, 100);
-    let lines: Vec<&LogLine> = log.iter().filter(|l| l.stream == Stream::Stdout).collect();
+    let lines: Vec<&BridgeLine> = log
+        .iter()
+        .filter_map(|l| match l {
+            LogLine::Stdout(b) => Some(b),
+            _ => None,
+        })
+        .collect();
     assert_eq!(lines.len(), 2);
     assert_eq!(lines[0].text.len(), MAX_LINE);
     assert!(lines[0].cut);
@@ -370,22 +410,19 @@ async fn the_token_never_reaches_the_log() {
         printf 'no newline at the end %s' "$ARMAGEDDON_TOKEN"
     "#;
     let mut rx = f.sup.start(sh("slack", script)).unwrap();
-    until(&mut rx, "the exit", |s| {
-        matches!(s, RunState::BackingOff { .. })
-    })
-    .await;
+    until(&mut rx, "the exit", backing_off).await;
     let log = f.sup.log_since(&id("slack"), 0, 100);
+    let printed = format!("{log:?}");
     assert!(
-        log.iter()
-            .all(|l| !l.text.contains(TOKEN) && !l.text.contains("q8Hk2v")),
-        "{log:?}"
+        !printed.contains(TOKEN) && !printed.contains("q8Hk2v"),
+        "{printed}"
     );
     let texts = out(&log);
     assert!(texts.contains(&REDACTED));
     assert!(texts.contains(&"auth: Bearer armb_[redacted], twice: armb_[redacted]"));
     assert!(texts.contains(&"on stderr armb_[redacted]"));
     assert!(texts.contains(&"no newline at the end armb_[redacted]"));
-    assert!(log.iter().any(|l| l.stream == Stream::Stderr));
+    assert!(log.iter().any(|l| matches!(l, LogLine::Stderr(_))));
     f.sup.shutdown().await;
 }
 
@@ -394,9 +431,12 @@ async fn the_log_survives_a_restart() {
     let f = fixture(quick());
     f.sup.start(sh("slack", "echo run; exit 1")).unwrap();
     let log = log_until(&f.sup, "slack", |l| out(l).len() >= 3).await;
-    f.sup.stop(&id("slack")).await.unwrap();
+    f.sup
+        .stop(&id("slack"), StopReason::Disabled)
+        .await
+        .unwrap();
     assert_eq!(out(&log)[..3], ["run", "run", "run"]);
-    assert!(log.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert!(log.windows(2).all(|w| w[0].seq() < w[1].seq()));
     assert!(started(&log) >= 3);
 }
 
@@ -414,7 +454,10 @@ async fn a_bridge_that_ignores_sigterm_is_killed_with_its_children() {
     f.sup.start(sh("slack", script)).unwrap();
     let log = log_until(&f.sup, "slack", |l| pids(l).len() == 3).await;
     let t = Instant::now();
-    f.sup.stop(&id("slack")).await.unwrap();
+    f.sup
+        .stop(&id("slack"), StopReason::Disabled)
+        .await
+        .unwrap();
     let took = t.elapsed();
     assert!(took >= ms(300), "{took:?}");
     assert!(took < ms(1300), "{took:?}");
@@ -422,9 +465,25 @@ async fn a_bridge_that_ignores_sigterm_is_killed_with_its_children() {
         assert!(gone(pid).await, "pid {pid} survived");
     }
     assert_eq!(f.sup.status(&id("slack")), Some(RunState::Stopped));
-    assert_eq!(
-        daemon_lines(&f.sup.log_since(&id("slack"), 0, 100)).last(),
-        Some(&"stopped")
+    // Why it stopped, that it was killed, and how it ended.
+    let log = f.sup.log_since(&id("slack"), 0, 100);
+    let tail: Vec<&DaemonEvent> = events(&log).into_iter().map(|(_, e)| e).collect();
+    assert!(
+        matches!(
+            tail[..],
+            [
+                DaemonEvent::Started,
+                DaemonEvent::Stopping {
+                    reason: StopReason::Disabled
+                },
+                DaemonEvent::Killed { after_seconds: 0 },
+                DaemonEvent::Exited {
+                    exit: Exit::Signal { signal: 9 },
+                    ..
+                },
+            ]
+        ),
+        "{tail:?}"
     );
 }
 
@@ -436,11 +495,38 @@ async fn a_child_that_ignores_sigterm_is_killed_after_its_parent_exits() {
     f.sup.start(sh("slack", script)).unwrap();
     let log = log_until(&f.sup, "slack", |l| pids(l).len() == 1).await;
     let t = Instant::now();
-    f.sup.stop(&id("slack")).await.unwrap();
+    f.sup
+        .stop(&id("slack"), StopReason::Disabled)
+        .await
+        .unwrap();
     let took = t.elapsed();
     assert!(took >= ms(300), "{took:?}");
     assert!(took < ms(1300), "{took:?}");
     assert!(gone(pids(&log)[0]).await);
+}
+
+/// One thread, so both stops are asked before the run wakes to read why.
+#[tokio::test(flavor = "current_thread")]
+async fn of_two_stops_at_once_the_first_reason_is_the_one_logged() {
+    let f = fixture(quick());
+    f.sup.start(sh("slack", STUBBORN)).unwrap();
+    log_until(&f.sup, "slack", |l| ready(l) == 1).await;
+    let slack = id("slack");
+    let (a, b) = tokio::join!(
+        f.sup.stop(&slack, StopReason::Disabled),
+        f.sup.stop(&slack, StopReason::Update),
+    );
+    a.unwrap();
+    b.unwrap();
+    let log = f.sup.log_since(&id("slack"), 0, 100);
+    let reasons: Vec<StopReason> = events(&log)
+        .into_iter()
+        .filter_map(|(_, e)| match e {
+            DaemonEvent::Stopping { reason } => Some(*reason),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(reasons, [StopReason::Disabled]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -454,9 +540,28 @@ async fn a_cooperative_bridge_stops_at_once() {
         .unwrap();
     let log = log_until(&f.sup, "slack", |l| pids(l).len() == 1).await;
     let t = Instant::now();
-    f.sup.stop(&id("slack")).await.unwrap();
+    f.sup.stop(&id("slack"), StopReason::Update).await.unwrap();
     assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     assert!(gone(pids(&log)[0]).await);
+    // Ended by its SIGTERM: no kill, and the run's length logged.
+    let log = f.sup.log_since(&id("slack"), 0, 100);
+    let tail: Vec<&DaemonEvent> = events(&log).into_iter().map(|(_, e)| e).collect();
+    assert!(
+        matches!(
+            tail[..],
+            [
+                DaemonEvent::Started,
+                DaemonEvent::Stopping {
+                    reason: StopReason::Update
+                },
+                DaemonEvent::Exited {
+                    exit: Exit::Signal { signal: 15 },
+                    ran_ms: 1..,
+                },
+            ]
+        ),
+        "{tail:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -480,21 +585,32 @@ async fn shutdown_stops_every_bridge_at_once() {
     );
     for name in ["one", "two", "three"] {
         assert_eq!(f.sup.status(&id(name)), Some(RunState::Stopped));
+        let log = f.sup.log_since(&id(name), 0, 100);
+        assert!(
+            events(&log).iter().any(|(_, e)| matches!(
+                e,
+                DaemonEvent::Stopping {
+                    reason: StopReason::Shutdown
+                }
+            )),
+            "{log:?}"
+        );
     }
 }
 
 // Restarts ---------------------------------------------------------------------
 
-/// The delays the supervisor announced, in ms, from its "next try in" lines.
-fn delays(log: &[LogLine]) -> Vec<u64> {
-    daemon_lines(log)
+/// The delays the supervisor announced, in ms: from each restart's time, less when it was
+/// logged (the same moment but for microseconds), to the nearest ms.
+fn delays(log: &[LogLine]) -> Vec<i64> {
+    events(log)
         .iter()
-        .filter_map(|t| {
-            t.split_once("next try in ")?
-                .1
-                .strip_suffix(" ms")?
-                .parse()
-                .ok()
+        .filter_map(|(logged, e)| match e {
+            DaemonEvent::RestartScheduled { at } => {
+                let ms = at.as_jiff().duration_since(*logged).as_secs_f64() * 1000.0;
+                Some(ms.round() as i64)
+            }
+            _ => None,
         })
         .collect()
 }
@@ -504,28 +620,44 @@ async fn restarts_back_off_to_the_cap() {
     let f = fixture(quick());
     f.sup.start(sh("slack", "exit 1")).unwrap();
     let log = log_until(&f.sup, "slack", |l| delays(l).len() >= 6).await;
-    f.sup.stop(&id("slack")).await.unwrap();
+    f.sup
+        .stop(&id("slack"), StopReason::Disabled)
+        .await
+        .unwrap();
     assert_eq!(delays(&log)[..6], [20, 40, 80, 160, 160, 160]);
 
-    // Each start comes no sooner than the delay announced before it.
-    let mut announced: Option<(jiff::Timestamp, u64)> = None;
-    for l in log.iter().filter(|l| l.stream == Stream::Daemon) {
-        if let Some(d) = delays(std::slice::from_ref(l)).first() {
-            announced = Some((l.at, *d));
-        } else if l.text.starts_with("started")
-            && let Some((at, d)) = announced.take()
-        {
-            let waited = l.at.duration_since(at);
-            assert!(
-                waited >= jiff::SignedDuration::from_millis(d as i64),
-                "{waited:?} < {d} ms"
-            );
+    // Each start comes no sooner than the time announced before it.
+    let mut announced: Option<jiff::Timestamp> = None;
+    let mut checked = 0;
+    for (logged, e) in events(&log) {
+        match e {
+            DaemonEvent::RestartScheduled { at } => announced = Some(at.as_jiff()),
+            DaemonEvent::Started => {
+                if let Some(at) = announced.take() {
+                    assert!(logged >= at, "started at {logged}, before {at}");
+                    checked += 1;
+                }
+            }
+            _ => {}
         }
     }
+    assert!(checked >= 5, "{checked}");
     assert_eq!(f.sup.status(&id("slack")), Some(RunState::Stopped));
     // Stopped while backing off or running: said so in the log, and never started again.
     let log = f.sup.log_since(&id("slack"), 0, usize::MAX);
-    assert_eq!(daemon_lines(&log).last(), Some(&"stopped"));
+    let last_start = events(&log)
+        .iter()
+        .rposition(|(_, e)| matches!(e, DaemonEvent::Started))
+        .unwrap();
+    assert!(
+        events(&log)[last_start..].iter().any(|(_, e)| matches!(
+            e,
+            DaemonEvent::Stopping {
+                reason: StopReason::Disabled
+            }
+        )),
+        "{log:?}"
+    );
     tokio::time::sleep(ms(400)).await;
     assert_eq!(f.sup.log_since(&id("slack"), 0, usize::MAX), log);
 }
@@ -538,7 +670,10 @@ async fn a_long_run_resets_the_backoff() {
                     if [ $n -eq 4 ]; then sleep 0.6; fi; exit 1"#;
     f.sup.start(sh("slack", script)).unwrap();
     let log = log_until(&f.sup, "slack", |l| delays(l).len() >= 5).await;
-    f.sup.stop(&id("slack")).await.unwrap();
+    f.sup
+        .stop(&id("slack"), StopReason::Disabled)
+        .await
+        .unwrap();
     assert_eq!(delays(&log)[..5], [20, 40, 80, 20, 40]);
 }
 
@@ -552,56 +687,113 @@ async fn exit_78_is_never_restarted() {
             "echo 'bad config: no such site' >&2; exit 78",
         ))
         .unwrap();
-    let state = until(&mut rx, "exit 78", |s| {
-        matches!(s, RunState::ConfigError { .. })
-    })
-    .await;
-    let RunState::ConfigError { last_lines } = state else {
-        unreachable!()
-    };
+    let state = until(&mut rx, "exit 78", waiting).await;
     assert!(
-        last_lines
-            .iter()
-            .any(|l| l.text == "bad config: no such site" && l.stream == Stream::Stderr)
+        matches!(
+            state,
+            RunState::Exited {
+                exit: Exit::Code { code: 78 },
+                restart_at: None,
+                ..
+            }
+        ),
+        "{state:?}"
+    );
+    // Its last lines, for the person to read why.
+    let tail = f.sup.tail(&id("confluence"), 20);
+    assert!(
+        tail.iter()
+            .any(|l| matches!(l, LogLine::Stderr(b) if b.text == "bad config: no such site")),
+        "{tail:?}"
     );
 
     tokio::time::sleep(ms(5 * 160)).await;
-    assert_eq!(started(&f.sup.log_since(&id("confluence"), 0, 100)), 1);
-    assert!(matches!(
-        f.sup.status(&id("confluence")),
-        Some(RunState::ConfigError { .. })
-    ));
+    let log = f.sup.log_since(&id("confluence"), 0, 100);
+    assert_eq!(started(&log), 1);
+    assert!(
+        !events(&log)
+            .iter()
+            .any(|(_, e)| matches!(e, DaemonEvent::RestartScheduled { .. }))
+    );
+    assert!(f.sup.status(&id("confluence")).is_some_and(|s| waiting(&s)));
 
     // Started again on purpose (its settings changed), it runs again.
     let mut rx = f.sup.start(sh("confluence", "exit 78")).unwrap();
-    until(&mut rx, "exit 78 again", |s| {
-        matches!(s, RunState::ConfigError { .. })
-    })
-    .await;
+    until(&mut rx, "exit 78 again", waiting).await;
     assert_eq!(started(&f.sup.log_since(&id("confluence"), 0, 100)), 2);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_program_that_cannot_start_backs_off() {
+async fn a_program_that_cannot_start_waits_for_the_person() {
     let f = fixture(quick());
-    let mut launch = sh("slack", "");
-    launch.command.program = "/nonexistent/bridge".to_owned();
-    let mut rx = f.sup.start(launch).unwrap();
-    let s = until(&mut rx, "a failed spawn", |s| {
-        matches!(s, RunState::BackingOff { .. })
-    })
-    .await;
-    assert!(
-        matches!(
-            s,
-            RunState::BackingOff {
-                exit: ExitKind::SpawnFailed(_),
-                ..
-            }
+    let dir = tempfile::tempdir().unwrap();
+    let not_executable = dir.path().join("bridge");
+    std::fs::write(&not_executable, "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(&not_executable, std::fs::Permissions::from_mode(0o644)).unwrap();
+    for (bridge, program, failure) in [
+        (
+            "missing",
+            "/nonexistent/bridge".to_owned(),
+            SpawnFailure::NotFound,
         ),
-        "{s:?}"
+        (
+            "denied",
+            not_executable.to_str().unwrap().to_owned(),
+            SpawnFailure::PermissionDenied,
+        ),
+        // A NUL can't be in a path: refused before any exec.
+        ("other", "/bin/sh\0x".to_owned(), SpawnFailure::Other),
+    ] {
+        let mut launch = sh(bridge, "");
+        launch.command.program = program;
+        let mut rx = f.sup.start(launch).unwrap();
+        let s = until(&mut rx, "a failed spawn", waiting).await;
+        assert!(
+            matches!(&s, RunState::Exited { exit: Exit::SpawnFailed { failure: got }, .. } if *got == failure),
+            "{bridge}: {s:?}"
+        );
+        tokio::time::sleep(ms(200)).await;
+        let log = f.sup.log_since(&id(bridge), 0, 100);
+        let logged: Vec<&DaemonEvent> = events(&log).into_iter().map(|(_, e)| e).collect();
+        assert!(
+            matches!(
+                logged[..],
+                [DaemonEvent::SpawnFailed { failure: got, os_error }]
+                    if *got == failure && !os_error.is_empty()
+            ),
+            "{bridge}: {logged:?}"
+        );
+    }
+    f.sup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_line_keeps_its_level() {
+    let f = fixture(one_run());
+    let mut rx = f
+        .sup
+        .start(sh(
+            "slack",
+            "echo 'WARN: rate limited'; echo 'level=error msg=\"gone\"' >&2; echo plain",
+        ))
+        .unwrap();
+    until(&mut rx, "the exit", backing_off).await;
+    let log = f.sup.log_since(&id("slack"), 0, 100);
+    // Two streams, two readers: their lines' order between them isn't fixed.
+    let mut lines: Vec<(&str, Option<LogLevel>)> = bridge_lines(&log)
+        .iter()
+        .map(|l| (l.text.as_str(), l.level))
+        .collect();
+    lines.sort();
+    assert_eq!(
+        lines,
+        [
+            ("msg=\"gone\"", Some(LogLevel::Error)),
+            ("plain", None),
+            ("rate limited", Some(LogLevel::Warn)),
+        ]
     );
-    f.sup.stop(&id("slack")).await.unwrap();
+    f.sup.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -615,7 +807,7 @@ async fn starting_a_running_bridge_is_refused() {
     f.sup.remove(&id("slack")).await;
     assert!(f.sup.status(&id("slack")).is_none());
     assert!(matches!(
-        f.sup.stop(&id("slack")).await,
+        f.sup.stop(&id("slack"), StopReason::Disabled).await,
         Err(SupervisorError::Unknown(_))
     ));
 }
@@ -629,40 +821,40 @@ async fn a_restart_with_a_new_token_masks_each_run_with_its_own() {
     log_until(&f.sup, "slack", |l| out(l).len() == 2).await;
     let mut launch = sh("slack", script);
     launch.token = Token::new(other);
-    f.sup.restart(launch).await.unwrap();
+    f.sup.restart(launch, StopReason::Regenerate).await.unwrap();
     let log = log_until(&f.sup, "slack", |l| out(l).len() == 4).await;
-    f.sup.stop(&id("slack")).await.unwrap();
+    f.sup
+        .stop(&id("slack"), StopReason::Disabled)
+        .await
+        .unwrap();
     // The new process got the new token: its last four characters.
     assert_eq!(out(&log), [REDACTED, "stuv", REDACTED, "WXYZ"]);
-    assert!(
-        log.iter()
-            .all(|l| !l.text.contains(TOKEN) && !l.text.contains(other))
-    );
+    let printed = format!("{log:?}");
+    assert!(!printed.contains(TOKEN) && !printed.contains(other));
 }
 
 // One run at a time --------------------------------------------------------------
 
-/// Ignores SIGTERM, so a stop lasts the whole grace period. It says `ready` once its trap is
-/// set: a stop sent before that kills it at once, so tests wait for the line, never for the
-/// supervisor's own "started", which comes before the shell has run anything.
-const STUBBORN: &str = "trap '' TERM; echo ready; while :; do sleep 0.05; done";
+/// Ignores SIGTERM, so a stop lasts the whole grace period. It says `ready` and its pid once
+/// its trap is set: a stop sent before that kills it at once, so tests wait for the line,
+/// never for the supervisor's own "started", which comes before the shell has run anything.
+const STUBBORN: &str = "trap '' TERM; echo ready $$; while :; do sleep 0.05; done";
 
 /// How many runs have said `ready`.
 fn ready(log: &[LogLine]) -> usize {
-    out(log).iter().filter(|t| **t == "ready").count()
+    run_pids_in(log).len()
 }
 
-/// The pids of every run so far, from the supervisor's "started (pid N)" lines.
-fn run_pids(sup: &Supervisor, bridge: &str) -> Vec<i32> {
-    daemon_lines(&sup.log_since(&id(bridge), 0, usize::MAX))
+fn run_pids_in(log: &[LogLine]) -> Vec<i32> {
+    out(log)
         .iter()
-        .filter_map(|t| {
-            t.strip_prefix("started (pid ")?
-                .strip_suffix(')')?
-                .parse()
-                .ok()
-        })
+        .filter_map(|t| t.strip_prefix("ready ")?.parse().ok())
         .collect()
+}
+
+/// The pids of every run that has said `ready`.
+fn run_pids(sup: &Supervisor, bridge: &str) -> Vec<i32> {
+    run_pids_in(&sup.log_since(&id(bridge), 0, usize::MAX))
 }
 
 #[allow(unsafe_code)]
@@ -719,7 +911,7 @@ async fn a_start_during_a_stop_is_refused_until_the_run_has_ended() {
 
     let stopping = tokio::spawn({
         let sup = sup.clone();
-        async move { sup.stop(&id("slack")).await }
+        async move { sup.stop(&id("slack"), StopReason::Disabled).await }
     });
     tokio::time::sleep(ms(200)).await;
     let early = sup.start(sh("slack", STUBBORN));
@@ -750,8 +942,8 @@ async fn two_restarts_at_once_leave_one_run() {
     let watcher = Watcher::new(sup.clone(), "slack");
 
     let (a, b) = tokio::join!(
-        sup.restart(sh("slack", STUBBORN)),
-        sup.restart(sh("slack", STUBBORN))
+        sup.restart(sh("slack", STUBBORN), StopReason::Restart),
+        sup.restart(sh("slack", STUBBORN), StopReason::Restart)
     );
     assert!(a.is_ok() || b.is_ok(), "{a:?} {b:?}");
     // Every run started has set its trap, so the last one is really stubborn.
@@ -775,7 +967,7 @@ async fn a_dropped_stop_still_counts_the_run_as_alive() {
 
     // A caller gives up on the stop (a cancelled request, say).
     assert!(
-        tokio::time::timeout(ms(200), sup.stop(&id("slack")))
+        tokio::time::timeout(ms(200), sup.stop(&id("slack"), StopReason::Disabled))
             .await
             .is_err()
     );
@@ -799,7 +991,11 @@ async fn a_just_started_bridge_reads_starting() {
     // current_thread: the run task can't have run before status is read.
     let f = fixture(quick());
     f.sup.start(sh("slack", "exec sleep 1000")).unwrap();
-    assert_eq!(f.sup.status(&id("slack")), Some(RunState::Starting));
+    assert!(
+        matches!(f.sup.status(&id("slack")), Some(RunState::Starting { .. })),
+        "{:?}",
+        f.sup.status(&id("slack"))
+    );
     f.sup.shutdown().await;
 }
 

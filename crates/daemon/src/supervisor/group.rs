@@ -45,23 +45,24 @@ pub fn alive(pgid: u32) -> bool {
 }
 
 /// SIGTERM to the group; SIGKILL to whatever is left of it at `grace`. Returns once
-/// the leader is reaped and the group is empty, or SIGKILL has been sent.
+/// the leader is reaped and the group is empty, or SIGKILL has been sent, with whether
+/// it was.
 pub async fn terminate(
     pgid: u32,
     leader: &mut Child,
     grace: Duration,
-) -> io::Result<std::process::ExitStatus> {
+) -> (io::Result<std::process::ExitStatus>, bool) {
     let deadline = Instant::now() + grace;
     let _ = signal(pgid, libc::SIGTERM);
     let status = match timeout_at(deadline, leader.wait()).await {
-        Ok(status) => status?,
+        Ok(status) => status,
         Err(_) => {
             let _ = signal(pgid, libc::SIGKILL);
-            return leader.wait().await;
+            return (leader.wait().await, true);
         }
     };
-    drain(pgid, deadline).await;
-    Ok(status)
+    let killed = drain(pgid, deadline).await;
+    (status, killed)
 }
 
 /// For a group whose leader has already exited: SIGTERM to what is left, SIGKILL at
@@ -71,16 +72,17 @@ pub async fn clear(pgid: u32, grace: Duration) {
         return;
     }
     let _ = signal(pgid, libc::SIGTERM);
-    drain(pgid, Instant::now() + grace).await;
+    let _ = drain(pgid, Instant::now() + grace).await;
 }
 
-/// Waits for the group to empty, and SIGKILLs it at `deadline`.
-async fn drain(pgid: u32, deadline: Instant) {
+/// Waits for the group to empty, and SIGKILLs it at `deadline`: whether it did.
+async fn drain(pgid: u32, deadline: Instant) -> bool {
     while alive(pgid) {
         if Instant::now() >= deadline {
             let _ = signal(pgid, libc::SIGKILL);
-            return;
+            return true;
         }
         sleep(POLL).await;
     }
+    false
 }

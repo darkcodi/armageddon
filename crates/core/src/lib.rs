@@ -2,8 +2,10 @@
 //! executor's state machine. Synchronous and deterministic, with no network code (plan §3.1).
 
 pub mod bridge_run;
+pub mod bridge_state;
 pub mod clock;
 pub mod coverage;
+pub mod ids;
 pub mod secrets;
 pub mod store;
 pub mod token;

@@ -12,6 +12,7 @@
 
 mod bridges;
 mod events;
+mod requests;
 mod scans;
 mod schema;
 mod search;
@@ -25,6 +26,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 pub use events::{Revision, StoredEvent};
+pub use requests::{NewRequest, Recorded, RequestState, ResultCheck, StoredOutcome, StoredRequest};
 pub use scans::{Coverage, ScansReceipt};
 pub use search::{DEFAULT_LIMIT, MAX_LIMIT, SearchQuery};
 

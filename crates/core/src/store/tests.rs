@@ -326,8 +326,68 @@ mod bridges {
                 .unwrap();
         }
         let mut store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(store.schema_version().unwrap(), 3);
         assert_eq!(count(&store, "events"), 1);
         store.insert_bridge(&command("confluence")).unwrap();
     }
+
+    #[test]
+    fn a_version_2_database_gains_the_requests_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("armageddon.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            for step in &super::super::schema::MIGRATIONS[..2] {
+                conn.execute_batch(step).unwrap();
+            }
+            conn.pragma_update(None, "user_version", 2).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(count(&store, "requests"), 0);
+        assert_eq!(store.next_deadline().unwrap(), None);
+    }
+}
+
+#[test]
+fn an_invalid_result_is_kept_raw_and_marked() {
+    use armageddon_proto::RequestId;
+    let mut store = Store::open_in_memory().unwrap();
+    let id = RequestId::try_from("req_01JFAX7Z9Y8X7W6V5U4T3S2R01").unwrap();
+    let bridge = BridgeId::try_from("jira").unwrap();
+    store
+        .new_request(
+            &NewRequest {
+                id: id.clone(),
+                bridge: bridge.clone(),
+                kind: armageddon_proto::vocab::RequestKind::try_from("object").unwrap(),
+                params: serde_json::Map::new(),
+                deadline: t("10:15").into(),
+            },
+            t("10:00"),
+        )
+        .unwrap();
+    let outcome = serde_json::from_value(json!({"request_id": id, "status": "completed",
+        "at": "2026-12-15T10:05:00Z", "result": {"title": 3}}))
+    .unwrap();
+    let check = ResultCheck::Invalid("result.ref: missing".into());
+    store
+        .record_outcome(&bridge, &outcome, &check, t("10:06"))
+        .unwrap();
+    let raw: (String, i64, String) = store
+        .connection()
+        .query_row(
+            "SELECT result, result_valid, result_problem FROM requests",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        raw,
+        (
+            r#"{"title":3}"#.to_owned(),
+            0,
+            "result.ref: missing".to_owned()
+        )
+    );
 }

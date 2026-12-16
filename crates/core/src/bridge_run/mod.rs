@@ -3,4 +3,5 @@
 
 pub mod backoff;
 pub mod env;
+pub mod level;
 pub mod log;

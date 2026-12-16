@@ -26,7 +26,7 @@ pub const LEN: usize = 48;
 /// The OS gave no random bytes.
 #[derive(Debug, thiserror::Error)]
 #[error("the system's random number generator failed: {0}")]
-pub struct RandomError(String);
+pub struct RandomError(pub(crate) String);
 
 /// A value that isn't a token's shape. It never carries the value.
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]

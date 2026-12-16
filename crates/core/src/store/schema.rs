@@ -3,7 +3,7 @@
 //! a change is a new step at the end.
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3];
 
 /// Times are integer nanoseconds since 1970, UTC ([`super::time`]).
 const V1: &str = r#"
@@ -121,4 +121,37 @@ CREATE TABLE bridge_env (
   PRIMARY KEY (bridge_id, position),
   UNIQUE (bridge_id, name)
 ) STRICT;
+"#;
+
+/// Requests the daemon sends its bridges (SPEC §9.6, §13), and their outcomes. `outcome` is the
+/// outcome as received, in JCS, so a duplicate is recognised byte for byte (SPEC §13.3).
+/// `result` is kept even when it failed its check; `result_valid` says which.
+const V3: &str = r#"
+CREATE TABLE requests (
+  request_id     TEXT PRIMARY KEY,
+  bridge_id      TEXT NOT NULL,
+  kind           TEXT NOT NULL,
+  params         TEXT NOT NULL,
+  deadline       INTEGER NOT NULL,
+  state          TEXT NOT NULL
+                 CHECK (state IN ('created', 'sent', 'completed', 'failed', 'expired')),
+  created_at     INTEGER NOT NULL,
+  sent_at        INTEGER,
+  finished_at    INTEGER,
+  error          TEXT,
+  outcome        TEXT,
+  outcome_status TEXT CHECK (outcome_status IN ('completed', 'failed')),
+  outcome_at     INTEGER,
+  events         INTEGER,
+  result         TEXT,
+  result_valid   INTEGER CHECK (result_valid IN (0, 1)),
+  result_problem TEXT,
+  CHECK ((outcome IS NULL) = (outcome_status IS NULL)),
+  CHECK ((outcome IS NULL) OR state = outcome_status),
+  CHECK ((result IS NULL) = (result_valid IS NULL)),
+  CHECK ((result_valid = 0) = (result_problem IS NOT NULL))
+) STRICT;
+
+CREATE INDEX requests_by_bridge ON requests (bridge_id, created_at);
+CREATE INDEX requests_open ON requests (deadline) WHERE state IN ('created', 'sent');
 "#;

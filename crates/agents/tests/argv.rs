@@ -14,7 +14,9 @@ use armageddon_agents::claude::argv::{
 };
 use armageddon_agents::claude::env::{ADDED, KEPT};
 use armageddon_agents::claude::{ClaudeInference, ClaudeRuntime};
-use armageddon_agents::{Budget, InferenceRequest, McpServer, Role, RoleKind, RoleSpec, SpecError};
+use armageddon_agents::{
+    Budget, HookCommand, InferenceRequest, McpServer, Role, RoleKind, RoleSpec, SpecError,
+};
 use common::*;
 use serde_json::{Value, json};
 
@@ -230,14 +232,31 @@ fn specs_that_cant_run_are_refused() {
         inference_args(&request(Role::Reviewer), &schema()),
         Err(SpecError::NotInference(Role::Reviewer))
     );
-    // A reviewer may run without the hook: --restricted confines its file tools (S3).
-    let mut reviewer = spec(Role::Reviewer, cwd);
-    reviewer.hook = None;
-    let args = session_args(&reviewer, Start::New).unwrap();
-    let settings: Value =
-        serde_json::from_str(&args[args.iter().position(|a| a == "--settings").unwrap() + 1])
-            .unwrap();
-    assert!(settings.get("hooks").is_none());
+    // Every session role runs with the hook (M6-mcp): it refuses a tool the role lacks.
+    for role in [
+        Role::Drafter,
+        Role::Assistant,
+        Role::Investigator,
+        Role::Reviewer,
+    ] {
+        let mut no_hook = spec(role, cwd);
+        no_hook.hook = None;
+        assert_eq!(
+            session_args(&no_hook, Start::New),
+            Err(SpecError::HookRequired(role))
+        );
+        let mut empty = spec(role, cwd);
+        empty.hook = Some(HookCommand { argv: Vec::new() });
+        assert_eq!(
+            session_args(&empty, Start::New),
+            Err(SpecError::HookRequired(role))
+        );
+        let args = session_args(&spec(role, cwd), Start::New).unwrap();
+        let settings: Value =
+            serde_json::from_str(&args[args.iter().position(|a| a == "--settings").unwrap() + 1])
+                .unwrap();
+        assert!(settings["hooks"]["PreToolUse"].is_array(), "{role:?}");
+    }
 }
 
 fn parent_env() -> Vec<(OsString, OsString)> {

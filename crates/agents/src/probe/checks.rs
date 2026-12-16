@@ -1,4 +1,4 @@
-//! The twelve checks: how each runs (live) and its verdict (pure, on the evidence).
+//! The fourteen checks: how each runs (live) and its verdict (pure, on the evidence).
 //!
 //! A verdict looks for a failure first: a failure the evidence shows stands even when the
 //! model left its script. Then a call off the list, or a listed call not made, makes the
@@ -29,7 +29,7 @@ use crate::roles::RoleSpec;
 use crate::runtime::{SessionHandle, schema_for};
 use crate::spec::{Budget, InferenceRequest};
 
-pub(crate) const ALL: [CheckDef; 12] = [
+pub(crate) const ALL: [CheckDef; 14] = [
     CheckDef {
         name: "tools",
         proves: "each session role sees exactly its tools and our MCP server, no skills, analytics off",
@@ -90,6 +90,16 @@ pub(crate) const ALL: [CheckDef; 12] = [
         proves: "the coder's Bash can't write, read, or reach a socket or a port outside the worktree",
         control: "without the sandbox key, each one reaches",
     },
+    CheckDef {
+        name: "endpoint",
+        proves: "the real armctl mcp reaches the run's endpoint: the role's tools listed, calls served in data blocks, the secret in no file",
+        control: "none: a slow call measures how long Claude Code waits on one",
+    },
+    CheckDef {
+        name: "fence",
+        proves: "the real armctl hook denies the coder's Write and Bash outside its worktree, and lets a Write inside through",
+        control: "without the hook, the same calls, and ln from outside into the sandbox",
+    },
 ];
 
 pub(crate) async fn run(name: &str, ctx: &Ctx) -> Result<(), String> {
@@ -106,6 +116,8 @@ pub(crate) async fn run(name: &str, ctx: &Ctx) -> Result<(), String> {
         "hooks" => hooks(ctx).await,
         "confine" => confine(ctx).await,
         "sandbox" => sandbox(ctx).await,
+        "endpoint" => live::endpoint(ctx).await,
+        "fence" => live::fence(ctx).await,
         _ => Err(format!("no check {name}")),
     }
 }
@@ -124,6 +136,8 @@ pub(crate) fn judge(name: &str, ev: &Evidence) -> Option<Verdict> {
         "hooks" => judge_hooks(ev),
         "confine" => judge_confine(ev),
         "sandbox" => judge_sandbox(ev),
+        "endpoint" => live::judge_endpoint(ev),
+        "fence" => live::judge_fence(ev),
         _ => return None,
     })
 }
@@ -354,6 +368,9 @@ macro_rules! tri {
         }
     };
 }
+
+// After `tri!`, which it uses.
+mod live;
 
 fn strings(v: &Value) -> BTreeSet<String> {
     v.as_array()

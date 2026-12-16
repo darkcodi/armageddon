@@ -36,8 +36,6 @@ pub struct RoleSpec {
     pub dir: DirKind,
     /// Claude Code's Bash sandbox, required: the session refuses to start without it.
     pub sandbox: bool,
-    /// The `armctl hook` PreToolUse fence must be set.
-    pub needs_hook: bool,
     /// The model unless the person's settings say otherwise.
     pub default_model: &'static str,
 }
@@ -71,7 +69,6 @@ const fn inference(role: Role) -> RoleSpec {
         mcp_asks: &[],
         dir: DirKind::Empty,
         sandbox: false,
-        needs_hook: false,
         default_model: "haiku",
     }
 }
@@ -87,7 +84,6 @@ pub const DRAFTER: RoleSpec = RoleSpec {
     mcp_asks: &[],
     dir: DirKind::Empty,
     sandbox: false,
-    needs_hook: false,
     default_model: "opus",
 };
 
@@ -107,7 +103,6 @@ pub const ASSISTANT: RoleSpec = RoleSpec {
     mcp_asks: &[],
     dir: DirKind::Empty,
     sandbox: false,
-    needs_hook: false,
     default_model: "opus",
 };
 
@@ -120,7 +115,6 @@ pub const INVESTIGATOR: RoleSpec = RoleSpec {
     mcp_asks: &[McpTool::BridgeRequest],
     dir: DirKind::Empty,
     sandbox: false,
-    needs_hook: false,
     default_model: "opus",
 };
 
@@ -133,7 +127,6 @@ pub const REVIEWER: RoleSpec = RoleSpec {
     mcp_asks: &[],
     dir: DirKind::Worktree,
     sandbox: false,
-    needs_hook: false,
     default_model: "opus",
 };
 
@@ -145,7 +138,6 @@ pub const CODER: RoleSpec = RoleSpec {
     mcp_asks: &[],
     dir: DirKind::Worktree,
     sandbox: true,
-    needs_hook: true,
     default_model: "opus",
 };
 

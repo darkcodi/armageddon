@@ -112,6 +112,16 @@ pub enum BuiltinTool {
 }
 
 impl BuiltinTool {
+    /// Every one. The hook's judge matches them exhaustively, so a new one can't go unjudged.
+    pub const ALL: [BuiltinTool; 6] = [
+        BuiltinTool::Read,
+        BuiltinTool::Grep,
+        BuiltinTool::Glob,
+        BuiltinTool::Edit,
+        BuiltinTool::Write,
+        BuiltinTool::Bash,
+    ];
+
     pub fn name(self) -> &'static str {
         match self {
             BuiltinTool::Read => "Read",

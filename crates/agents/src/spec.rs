@@ -39,10 +39,11 @@ impl Budget {
     }
 }
 
-/// How Claude Code starts `armctl mcp` (stdio). The daemon decides what is in it, and
-/// M6-mcp what `armctl mcp` needs to find its run. Every part of it ends up on `claude`'s
-/// command line, which any process of the person's account can read, so nothing secret
-/// goes in it.
+/// How Claude Code starts `armctl mcp` (stdio): `armctl mcp --socket PATH`, with the run's
+/// endpoint secret in `env` ([`crate::mcp::endpoint`]). The secret is kept in memory and
+/// never written to a file. Every part of this ends up on `claude`'s command line, which
+/// a local process can read outside a pid namespace, so the secret is the endpoint's
+/// weakest fence and never its only one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServer {
     pub command: String,
@@ -53,7 +54,7 @@ pub struct McpServer {
 }
 
 /// The `armctl hook` PreToolUse fence: a program and its arguments, quoted for the shell
-/// Claude Code runs it with. Like [`McpServer`], nothing secret goes in it.
+/// Claude Code runs it with. Nothing secret goes in it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HookCommand {
     pub argv: Vec<String>,
@@ -92,7 +93,9 @@ impl SessionSpec {
         if role.kind != RoleKind::Session {
             return Err(SpecError::NotASession(self.role));
         }
-        if role.needs_hook && self.hook.as_ref().is_none_or(|h| h.argv.is_empty()) {
+        // Every session role has the hook: it refuses a tool the role lacks, and fences the
+        // coder to its worktree.
+        if self.hook.as_ref().is_none_or(|h| h.argv.is_empty()) {
             return Err(SpecError::HookRequired(self.role));
         }
         if self.mcp.command.is_empty() {

@@ -432,6 +432,313 @@ impl Inference for FakeInference {
 
 pub use crate::governor::MemoryLedger;
 
+/// A [`ToolHost`](crate::mcp::ToolHost) for tests: one run, whose record the test sets,
+/// with each writing tool keyed as the contract says.
+#[derive(Debug, Clone)]
+pub struct FakeHost {
+    inner: Arc<Mutex<HostState>>,
+}
+
+#[derive(Debug, Default)]
+struct HostState {
+    record: Option<crate::mcp::RunRecord>,
+    calls: Vec<(McpTool, Value)>,
+    effects: std::collections::BTreeMap<(McpTool, crate::mcp::CallKey), Effect>,
+    next_id: u32,
+    dropped: Vec<(McpTool, Option<crate::mcp::CallKey>)>,
+    slow: Option<std::time::Duration>,
+    data: Option<Value>,
+    answers: std::collections::BTreeMap<u32, String>,
+    answered_requests: BTreeSet<u32>,
+}
+
+#[derive(Debug, Clone)]
+struct Effect {
+    id: u32,
+}
+
+use crate::model::McpTool;
+
+impl FakeHost {
+    /// A live run of `role`.
+    pub fn new(role: crate::model::Role) -> Self {
+        let h = Self {
+            inner: Arc::default(),
+        };
+        h.set_record(Some(crate::mcp::RunRecord {
+            role,
+            live: true,
+            worktree: None,
+        }));
+        h
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HostState> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn set_record(&self, r: Option<crate::mcp::RunRecord>) {
+        self.lock().record = r;
+    }
+
+    /// The run ends: it serves nothing more.
+    pub fn end(&self) {
+        if let Some(r) = &mut self.lock().record {
+            r.live = false;
+        }
+    }
+
+    pub fn set_role(&self, role: crate::model::Role) {
+        if let Some(r) = &mut self.lock().record {
+            r.role = role;
+        }
+    }
+
+    /// Every call reaches the host this long after it is made.
+    pub fn set_slow(&self, d: Option<std::time::Duration>) {
+        self.lock().slow = d;
+    }
+
+    /// What every read returns; the call's arguments when unset.
+    pub fn set_data(&self, v: Option<Value>) {
+        self.lock().data = v;
+    }
+
+    /// Every call that reached the host, with its arguments.
+    pub fn calls(&self) -> Vec<(McpTool, Value)> {
+        self.lock().calls.clone()
+    }
+
+    /// How many distinct effects of `tool` were made.
+    pub fn effects(&self, tool: McpTool) -> usize {
+        self.lock()
+            .effects
+            .keys()
+            .filter(|(t, _)| *t == tool)
+            .count()
+    }
+
+    pub fn dropped(&self) -> Vec<(McpTool, Option<crate::mcp::CallKey>)> {
+        self.lock().dropped.clone()
+    }
+
+    /// The person answers question `id`.
+    pub fn answer_question(&self, id: u32, answer: &str) {
+        self.lock().answers.insert(id, answer.to_owned());
+    }
+
+    /// Bridge request `id` has its answer.
+    pub fn answer_request(&self, id: u32) {
+        self.lock().answered_requests.insert(id);
+    }
+
+    async fn arrive(&self, tool: McpTool, args: Value) {
+        let slow = {
+            let mut s = self.lock();
+            s.calls.push((tool, args));
+            s.slow
+        };
+        if let Some(d) = slow {
+            tokio::time::sleep(d).await;
+        }
+    }
+
+    fn read(&self, args: &Value) -> crate::mcp::host::ToolResult<crate::mcp::Data> {
+        let s = self.lock();
+        Ok(crate::mcp::Data::from(
+            s.data
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({ "echo": args })),
+        ))
+    }
+
+    /// One effect per key: the id, and whether it was there already.
+    fn keyed(&self, tool: McpTool, key: crate::mcp::CallKey) -> (u32, bool) {
+        let mut s = self.lock();
+        if let Some(e) = s.effects.get(&(tool, key.clone())) {
+            return (e.id, true);
+        }
+        s.next_id += 1;
+        let id = s.next_id;
+        s.effects.insert((tool, key), Effect { id });
+        (id, false)
+    }
+
+    fn done(
+        words: crate::mcp::DoneWords,
+        data: Value,
+    ) -> crate::mcp::host::ToolResult<crate::mcp::Done> {
+        Ok(crate::mcp::Done {
+            words,
+            data: crate::mcp::Data::from(data),
+        })
+    }
+}
+
+impl crate::mcp::ToolHost for FakeHost {
+    fn run(&self, _run: &crate::mcp::RunRef) -> BoxFuture<'_, Option<crate::mcp::RunRecord>> {
+        let r = self.lock().record.clone();
+        Box::pin(async move { r })
+    }
+
+    fn events_search(
+        &self,
+        _run: &crate::mcp::RunRef,
+        a: crate::mcp::catalogue::EventsSearch,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Data>> {
+        Box::pin(async move {
+            let v = serde_json::to_value(&a).unwrap_or(Value::Null);
+            self.arrive(McpTool::EventsSearch, v.clone()).await;
+            self.read(&v)
+        })
+    }
+
+    fn events_get(
+        &self,
+        _run: &crate::mcp::RunRef,
+        a: crate::mcp::catalogue::EventsGet,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Data>> {
+        Box::pin(async move {
+            let v = serde_json::to_value(&a).unwrap_or(Value::Null);
+            self.arrive(McpTool::EventsGet, v.clone()).await;
+            self.read(&v)
+        })
+    }
+
+    fn workstream_get(
+        &self,
+        _run: &crate::mcp::RunRef,
+        a: crate::mcp::catalogue::WorkstreamGet,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Data>> {
+        Box::pin(async move {
+            let v = serde_json::to_value(&a).unwrap_or(Value::Null);
+            self.arrive(McpTool::WorkstreamGet, v.clone()).await;
+            self.read(&v)
+        })
+    }
+
+    fn workstream_note(
+        &self,
+        _run: &crate::mcp::RunRef,
+        key: crate::mcp::CallKey,
+        a: crate::mcp::catalogue::WorkstreamNote,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Done>> {
+        Box::pin(async move {
+            self.arrive(
+                McpTool::WorkstreamNote,
+                serde_json::to_value(&a).unwrap_or(Value::Null),
+            )
+            .await;
+            let (id, repeated) = self.keyed(McpTool::WorkstreamNote, key);
+            Self::done(
+                crate::mcp::DoneWords::NoteAdded,
+                serde_json::json!({"note": id, "repeated": repeated}),
+            )
+        })
+    }
+
+    fn bridge_request(
+        &self,
+        _run: &crate::mcp::RunRef,
+        key: crate::mcp::CallKey,
+        a: crate::mcp::catalogue::BridgeRequest,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Done>> {
+        Box::pin(async move {
+            self.arrive(
+                McpTool::BridgeRequest,
+                serde_json::to_value(&a).unwrap_or(Value::Null),
+            )
+            .await;
+            // A read: one in flight per key; once answered, the same arguments ask again.
+            let (mut id, _) = self.keyed(McpTool::BridgeRequest, key.clone());
+            if self.lock().answered_requests.contains(&id) {
+                let mut s = self.lock();
+                s.next_id += 1;
+                id = s.next_id;
+                s.effects
+                    .insert((McpTool::BridgeRequest, key), Effect { id });
+            }
+            Self::done(
+                crate::mcp::DoneWords::RequestSent,
+                serde_json::json!({"request": id}),
+            )
+        })
+    }
+
+    fn pin_set(
+        &self,
+        _run: &crate::mcp::RunRef,
+        key: crate::mcp::CallKey,
+        a: crate::mcp::catalogue::PinSet,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Done>> {
+        Box::pin(async move {
+            self.arrive(
+                McpTool::PinSet,
+                serde_json::to_value(&a).unwrap_or(Value::Null),
+            )
+            .await;
+            let (id, repeated) = self.keyed(McpTool::PinSet, key);
+            Self::done(
+                crate::mcp::DoneWords::Pinned,
+                serde_json::json!({"pin": id, "repeated": repeated}),
+            )
+        })
+    }
+
+    fn propose_action(
+        &self,
+        _run: &crate::mcp::RunRef,
+        key: crate::mcp::CallKey,
+        a: crate::mcp::catalogue::ProposeAction,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Done>> {
+        Box::pin(async move {
+            self.arrive(
+                McpTool::ProposeAction,
+                serde_json::to_value(&a).unwrap_or(Value::Null),
+            )
+            .await;
+            let (id, repeated) = self.keyed(McpTool::ProposeAction, key);
+            Self::done(
+                crate::mcp::DoneWords::ProposalSaved,
+                serde_json::json!({"proposal": id, "repeated": repeated}),
+            )
+        })
+    }
+
+    fn ask_user(
+        &self,
+        _run: &crate::mcp::RunRef,
+        key: crate::mcp::CallKey,
+        a: crate::mcp::catalogue::AskUser,
+    ) -> BoxFuture<'_, crate::mcp::host::ToolResult<crate::mcp::Done>> {
+        Box::pin(async move {
+            self.arrive(
+                McpTool::AskUser,
+                serde_json::to_value(&a).unwrap_or(Value::Null),
+            )
+            .await;
+            let (id, _) = self.keyed(McpTool::AskUser, key);
+            let answer = self.lock().answers.get(&id).cloned();
+            match answer {
+                Some(answer) => Self::done(
+                    crate::mcp::DoneWords::AnswerCame,
+                    serde_json::json!({"question": id, "answer": answer}),
+                ),
+                None => Self::done(
+                    crate::mcp::DoneWords::Asked,
+                    serde_json::json!({"question": id}),
+                ),
+            }
+        })
+    }
+
+    fn dropped(&self, _run: &crate::mcp::RunRef, tool: McpTool, key: Option<crate::mcp::CallKey>) {
+        self.lock().dropped.push((tool, key));
+    }
+}
+
 /// A wall clock the test sets. Waits wake when it is set or moved past their time.
 #[derive(Clone)]
 pub struct ManualWall {

@@ -1,0 +1,325 @@
+//! A run's MCP endpoint: the Unix socket `armctl mcp` relays to, for one claude process.
+//!
+//! # Which fence holds, in order
+//!
+//! 1. **The 0700 folder and the peer's uid.** The folder is outside every worktree and run
+//!    folder; the peer must run as us.
+//! 2. **One connection per claude process.** The endpoint accepts the first valid connection,
+//!    made by `armctl mcp` at claude's startup, then stops listening and unlinks its socket.
+//!    This is the real lock. On macOS there is no pid namespace, so a coder's Bash can read
+//!    claude's argv and `exec` into a child of claude: only the missing socket stops it
+//!    there.
+//! 3. **The parent pid.** The peer's parent must be that run's claude, whose pid the driver
+//!    gives after spawning it ([`ParentPid::set`]). Claude Code starts an MCP server as its
+//!    direct child (measured, 2.1.348).
+//! 4. **The secret.** It is in claude's argv (`--mcp-config`), which any local process can
+//!    read outside a pid namespace, whatever its uid: the weakest of the four. 2 and 3 are
+//!    never loosened on its strength.
+//!
+//! What it needs to hold:
+//! - **A deadline.** No valid connection within [`DEADLINE`] of the pid being given (or of
+//!   the bind, if no pid ever comes) closes the endpoint and unlinks it: [`End::NeverConnected`].
+//! - **Attempts run side by side**, each bounded ([`ATTEMPT_TIME`], [`SECRET_LINE_MAX`]); the
+//!   first valid one wins and the rest are closed, so a slow stranger can't hold the accept.
+//! - **A connection that closes** is reported ([`End::Closed`]): the daemon ends a run that is
+//!   still live as failed, since no run goes on without its tools.
+//!
+//! The secret is kept in memory, and in no file.
+
+use std::fs;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::AsyncReadExt;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::watch;
+use tokio::task::JoinSet;
+use tokio::time::Instant;
+
+use super::host::ToolHost;
+use super::server::Server;
+use crate::spec::McpServer;
+
+/// The environment variable `armctl mcp` reads the secret from.
+pub const SECRET_ENV: &str = "ARMAGEDDON_MCP_SECRET";
+/// How long a run has to connect, from the pid being given (or the bind).
+pub const DEADLINE: Duration = Duration::from_secs(10);
+/// How long one attempt has to send its secret line.
+pub const ATTEMPT_TIME: Duration = Duration::from_secs(5);
+/// The longest secret line read.
+pub const SECRET_LINE_MAX: usize = 128;
+
+/// How an endpoint ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    /// No valid connection came in time.
+    NeverConnected,
+    /// The connection was made, served and has closed.
+    Closed,
+}
+
+/// Where the driver gives the endpoint its claude's pid.
+#[derive(Debug, Clone)]
+pub struct ParentPid(Arc<watch::Sender<Option<Given>>>);
+
+/// The pid, and when it was given: the deadline runs from then.
+type Given = (u32, Instant);
+
+impl ParentPid {
+    pub fn set(&self, pid: u32) {
+        self.0.send_replace(Some((pid, Instant::now())));
+    }
+}
+
+/// One claude process's endpoint.
+#[derive(Debug)]
+pub struct Endpoint {
+    path: PathBuf,
+    secret: String,
+    listener: Option<UnixListener>,
+    /// Whether the socket file is gone: then [`Drop`] has nothing to do.
+    unlinked: bool,
+    parent: Arc<watch::Sender<Option<Given>>>,
+    /// Ours: the socket file's owner.
+    uid: u32,
+    bound_at: Instant,
+    deadline: Duration,
+    attempt_time: Duration,
+}
+
+fn random_hex(bytes: usize) -> io::Result<String> {
+    let mut b = vec![0u8; bytes];
+    getrandom::fill(&mut b).map_err(|e| io::Error::other(e.to_string()))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
+}
+
+/// Makes `dir` 0700 if it is missing; one that exists must be a folder that only its owner
+/// can enter.
+fn private_dir(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        }
+        Err(e) => Err(e),
+        Ok(m) if !m.is_dir() => Err(io::Error::other(format!(
+            "{} is not a folder",
+            dir.display()
+        ))),
+        Ok(m) if m.mode() & 0o077 != 0 => Err(io::Error::other(format!(
+            "{} can be entered by others (mode {:o})",
+            dir.display(),
+            m.mode() & 0o777
+        ))),
+        Ok(_) => Ok(()),
+    }
+}
+
+impl Endpoint {
+    /// Binds a socket with a random name in `dir`, which the caller chooses: the daemon's
+    /// runtime folder, or a test's own.
+    pub fn bind(dir: &Path) -> io::Result<Self> {
+        private_dir(dir)?;
+        let path = dir.join(format!("{}.sock", random_hex(8)?));
+        let listener = UnixListener::bind(&path)?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        let uid = fs::metadata(&path)?.uid();
+        Ok(Self {
+            uid,
+            path,
+            secret: random_hex(32)?,
+            listener: Some(listener),
+            unlinked: false,
+            parent: Arc::new(watch::channel(None).0),
+            bound_at: Instant::now(),
+            deadline: DEADLINE,
+            attempt_time: ATTEMPT_TIME,
+        })
+    }
+
+    /// Shorter bounds, for tests.
+    pub fn with_bounds(mut self, deadline: Duration, attempt_time: Duration) -> Self {
+        self.deadline = deadline;
+        self.attempt_time = attempt_time;
+        self
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn secret(&self) -> &str {
+        &self.secret
+    }
+
+    pub fn parent(&self) -> ParentPid {
+        ParentPid(Arc::clone(&self.parent))
+    }
+
+    /// The MCP server entry for `--mcp-config`: `armctl mcp --socket PATH`, with the secret
+    /// in its environment.
+    pub fn mcp_server(&self, armctl: &str) -> McpServer {
+        McpServer {
+            command: armctl.to_owned(),
+            args: vec![
+                "mcp".into(),
+                "--socket".into(),
+                self.path.to_string_lossy().into_owned(),
+            ],
+            env: vec![(SECRET_ENV.to_owned(), self.secret.clone())],
+        }
+    }
+
+    fn unlink(&mut self) {
+        self.listener = None;
+        let _ = fs::remove_file(&self.path);
+        self.unlinked = true;
+    }
+
+    /// The first valid connection, or [`End::NeverConnected`] at the deadline. Either way the
+    /// socket is gone after.
+    pub async fn accept(mut self) -> Result<UnixStream, End> {
+        let Some(listener) = self.listener.take() else {
+            return Err(End::NeverConnected);
+        };
+        let mut parent = self.parent.subscribe();
+        let given = |g: Option<Given>, bound_at: Instant| g.map_or(bound_at, |(_, at)| at);
+        let mut deadline = given(*parent.borrow(), self.bound_at) + self.deadline;
+        let mut pid_given = parent.borrow().is_some();
+        let mut attempts: JoinSet<Option<UnixStream>> = JoinSet::new();
+        let won = loop {
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => break None,
+                changed = parent.changed(), if !pid_given => {
+                    pid_given = true;
+                    if changed.is_ok() {
+                        deadline = given(*parent.borrow(), self.bound_at) + self.deadline;
+                    }
+                }
+                conn = listener.accept() => {
+                    if let Ok((stream, _)) = conn {
+                        let (secret, parent, time) =
+                            (self.secret.clone(), self.parent.subscribe(), self.attempt_time);
+                        attempts.spawn(attempt(stream, self.uid, secret, parent, time));
+                    }
+                }
+                Some(done) = attempts.join_next(), if !attempts.is_empty() => {
+                    if let Ok(Some(stream)) = done {
+                        break Some(stream);
+                    }
+                }
+            }
+        };
+        attempts.abort_all();
+        drop(listener);
+        self.unlink();
+        won.ok_or(End::NeverConnected)
+    }
+
+    /// Accepts, then serves `server` over the connection until it closes.
+    pub async fn serve<H: ToolHost + 'static>(self, server: Server<H>) -> End {
+        let stream = match self.accept().await {
+            Ok(s) => s,
+            Err(end) => return end,
+        };
+        let (read, write) = stream.into_split();
+        let _ = server.serve(read, write).await;
+        End::Closed
+    }
+}
+
+impl Drop for Endpoint {
+    /// Also when `accept` is dropped before it ends (the run stopped before claude connected):
+    /// it holds the listener then, and the socket file must go all the same.
+    fn drop(&mut self) {
+        if !self.unlinked {
+            self.unlink();
+        }
+    }
+}
+
+/// Equal, in time that doesn't depend on where they differ.
+fn same(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// One connection's checks, in the fences' order: uid, secret, parent. `None` closes it.
+async fn attempt(
+    stream: UnixStream,
+    uid: u32,
+    secret: String,
+    mut parent: watch::Receiver<Option<Given>>,
+    time: Duration,
+) -> Option<UnixStream> {
+    tokio::time::timeout(time, async move {
+        let cred = stream.peer_cred().ok()?;
+        if cred.uid() != uid {
+            return None;
+        }
+        let mut stream = stream;
+        // A byte at a time, so nothing past the secret's newline is read here: the relay sends
+        // claude's first request straight after it.
+        let mut line = Vec::with_capacity(SECRET_LINE_MAX);
+        loop {
+            let b = stream.read_u8().await.ok()?;
+            if b == b'\n' {
+                break;
+            }
+            if line.len() == SECRET_LINE_MAX {
+                return None;
+            }
+            line.push(b);
+        }
+        if !same(&line, secret.as_bytes()) {
+            return None;
+        }
+        // The pid may come just after claude has started its server.
+        let (expected, _) = (*parent.wait_for(Option::is_some).await.ok()?)?;
+        let peer = u32::try_from(cred.pid()?).ok()?;
+        if parent_of(peer)? != expected {
+            return None;
+        }
+        Some(stream)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// A process's parent pid.
+#[cfg(target_os = "linux")]
+pub fn parent_of(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `pid (comm) state ppid …`: comm may hold spaces and parentheses.
+    let rest = stat.get(stat.rfind(')')? + 1..)?;
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// A process's parent pid.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn parent_of(pid: u32) -> Option<u32> {
+    let mut info: libc::proc_bsdinfo = unsafe {
+        // SAFETY: proc_bsdinfo is plain old data; all zeroes is a valid value.
+        std::mem::zeroed()
+    };
+    let size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    let pid = i32::try_from(pid).ok()?;
+    // SAFETY: `info` is a valid, writable proc_bsdinfo of `size` bytes.
+    let n = unsafe {
+        libc::proc_pidinfo(
+            pid,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            std::ptr::from_mut(&mut info).cast(),
+            size,
+        )
+    };
+    (n == size).then_some(info.pbi_ppid)
+}

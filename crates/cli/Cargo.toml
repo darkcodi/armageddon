@@ -18,11 +18,14 @@ libc.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+# The MCP relay's tests serve a fake host on a real endpoint.
+armageddon-agents = { workspace = true, features = ["fake"] }
 armageddon-bridge = { workspace = true, features = ["sdk", "testing"] }
 jiff.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "time"] }
 
 # agents' stand-in for `claude`, built here too so armctl's own tests can run `doctor
 # --probe` against it (found through CARGO_BIN_EXE_armctl-fake-claude). It must never ship:

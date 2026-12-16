@@ -1,0 +1,353 @@
+//! A run's MCP endpoint (M6-mcp): it takes one connection with the run's secret from a child
+//! of the run's claude, then is gone; a run that never connects is reported in time.
+//!
+//! Here the test process is the peer, so "claude" is its parent.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use armageddon_agents::fake::FakeHost;
+use armageddon_agents::mcp::endpoint::{self, End, Endpoint, SECRET_ENV, parent_of};
+use armageddon_agents::mcp::{Bounds, RunRef, Server};
+use armageddon_agents::model::Role;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+const WAIT: Duration = Duration::from_secs(5);
+
+fn our_parent() -> u32 {
+    parent_of(std::process::id()).unwrap()
+}
+
+fn dir() -> tempfile::TempDir {
+    let d = tempfile::Builder::new().prefix("ep").tempdir().unwrap();
+    std::fs::set_permissions(d.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    d
+}
+
+fn quick(e: Endpoint) -> Endpoint {
+    e.with_bounds(Duration::from_millis(600), Duration::from_millis(400))
+}
+
+async fn connect_with(path: &Path, line: &[u8]) -> UnixStream {
+    let mut s = UnixStream::connect(path).await.unwrap();
+    s.write_all(line).await.unwrap();
+    s
+}
+
+/// Whether the endpoint closed this connection.
+async fn closed(s: &mut UnixStream) -> bool {
+    let mut b = [0u8; 1];
+    matches!(
+        tokio::time::timeout(WAIT, s.read(&mut b)).await,
+        Ok(Ok(0) | Err(_))
+    )
+}
+
+#[test]
+fn parent_of_reads_the_kernels_answer() {
+    let me = std::process::id();
+    let p = parent_of(me).unwrap();
+    assert_ne!(p, me);
+    assert!(parent_of(u32::MAX).is_none());
+}
+
+#[tokio::test]
+async fn bind_makes_a_private_socket_with_a_random_name_in_a_private_folder() {
+    let d = dir();
+    let sub = d.path().join("run");
+    let a = Endpoint::bind(&sub).unwrap();
+    let b = Endpoint::bind(&sub).unwrap();
+    assert_eq!(std::fs::metadata(&sub).unwrap().mode() & 0o777, 0o700);
+    for e in [&a, &b] {
+        let name = e.path().file_name().unwrap().to_str().unwrap();
+        let stem = name.strip_suffix(".sock").unwrap();
+        assert_eq!(stem.len(), 16);
+        assert!(stem.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(std::fs::metadata(e.path()).unwrap().mode() & 0o777, 0o600);
+        assert_eq!(e.secret().len(), 64);
+    }
+    assert_ne!(a.path(), b.path());
+    assert_ne!(a.secret(), b.secret());
+    let path = a.path().to_owned();
+    drop(a);
+    assert!(!path.exists(), "dropping an endpoint removes its socket");
+}
+
+#[tokio::test]
+async fn an_accept_stopped_before_anyone_connects_leaves_no_socket() {
+    let d = dir();
+    let e = Endpoint::bind(d.path()).unwrap();
+    let path = e.path().to_owned();
+    // As when the daemon stops a run before claude connects.
+    let r = tokio::time::timeout(Duration::from_millis(100), e.accept()).await;
+    assert!(r.is_err());
+    assert!(!path.exists());
+    assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn a_folder_others_can_enter_is_refused() {
+    let d = dir();
+    let open = d.path().join("open");
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(Endpoint::bind(&open).is_err());
+    let file = d.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    assert!(Endpoint::bind(&file).is_err());
+}
+
+#[tokio::test]
+async fn the_config_entry_carries_the_secret_in_its_environment_only() {
+    let d = dir();
+    let e = Endpoint::bind(d.path()).unwrap();
+    let m = e.mcp_server("/usr/bin/armctl");
+    assert_eq!(m.command, "/usr/bin/armctl");
+    assert_eq!(m.args, vec!["mcp", "--socket", e.path().to_str().unwrap()]);
+    assert_eq!(m.env, vec![(SECRET_ENV.to_owned(), e.secret().to_owned())]);
+    assert!(!m.args.iter().any(|a| a.contains(e.secret())));
+}
+
+#[tokio::test]
+async fn the_right_secret_from_claudes_child_is_taken_once_and_the_socket_goes() {
+    let d = dir();
+    let e = Endpoint::bind(d.path()).unwrap();
+    e.parent().set(our_parent());
+    let (path, secret) = (e.path().to_owned(), e.secret().to_owned());
+    let accepted = tokio::spawn(e.accept());
+    // The first request may follow the secret at once: it must reach the server whole.
+    let mut line = format!("{secret}\n").into_bytes();
+    line.extend_from_slice(b"first\n");
+    let _c = connect_with(&path, &line).await;
+    let s = tokio::time::timeout(WAIT, accepted)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let mut got = String::new();
+    BufReader::new(s).read_line(&mut got).await.unwrap();
+    assert_eq!(got, "first\n");
+    assert!(!path.exists());
+    assert!(UnixStream::connect(&path).await.is_err());
+}
+
+#[tokio::test]
+async fn a_wrong_secret_is_closed_and_the_right_one_still_wins() {
+    let d = dir();
+    let e = quick(Endpoint::bind(d.path()).unwrap());
+    e.parent().set(our_parent());
+    let (path, secret) = (e.path().to_owned(), e.secret().to_owned());
+    let accepted = tokio::spawn(e.accept());
+    let mut wrong_secret = secret.clone().into_bytes();
+    wrong_secret[0] = if wrong_secret[0] == b'a' { b'b' } else { b'a' };
+    wrong_secret.push(b'\n');
+    let cases: Vec<Vec<u8>> = vec![
+        wrong_secret,
+        format!("{secret}x\n").into_bytes(),
+        secret.as_bytes()[1..]
+            .iter()
+            .copied()
+            .chain(*b"\n")
+            .collect(),
+        b"\n".to_vec(),
+        vec![b'a'; 200],
+    ];
+    for line in cases {
+        let mut s = connect_with(&path, &line).await;
+        assert!(closed(&mut s).await, "{:?}", String::from_utf8_lossy(&line));
+    }
+    let _ok = connect_with(&path, format!("{secret}\n").as_bytes()).await;
+    tokio::time::timeout(WAIT, accepted)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_secret_line_over_the_bound_is_closed_at_once() {
+    let d = dir();
+    let e = Endpoint::bind(d.path())
+        .unwrap()
+        .with_bounds(Duration::from_secs(4), Duration::from_secs(3));
+    e.parent().set(our_parent());
+    let (path, secret) = (e.path().to_owned(), e.secret().to_owned());
+    let accepted = tokio::spawn(e.accept());
+    // One byte over, no newline: refused on its length, not at the attempt's time limit.
+    let started = Instant::now();
+    let mut s = connect_with(&path, &[b'a'; 129]).await;
+    assert!(closed(&mut s).await);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    // Exactly the bound is read: the secret's own length is far under it.
+    assert!(secret.len() < endpoint::SECRET_LINE_MAX);
+    let _ok = connect_with(&path, format!("{secret}\n").as_bytes()).await;
+    tokio::time::timeout(WAIT, accepted)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_peer_whose_parent_is_not_the_runs_claude_is_refused() {
+    let d = dir();
+    let e = quick(Endpoint::bind(d.path()).unwrap());
+    // Not our parent: our own pid.
+    e.parent().set(std::process::id());
+    let (path, secret) = (e.path().to_owned(), e.secret().to_owned());
+    let accepted = tokio::spawn(e.accept());
+    let mut s = connect_with(&path, format!("{secret}\n").as_bytes()).await;
+    assert!(closed(&mut s).await);
+    let end = tokio::time::timeout(WAIT, accepted).await.unwrap().unwrap();
+    assert_eq!(end.err(), Some(End::NeverConnected));
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn the_secret_may_come_before_the_pid() {
+    let d = dir();
+    let e = Endpoint::bind(d.path()).unwrap();
+    let parent = e.parent();
+    let (path, secret) = (e.path().to_owned(), e.secret().to_owned());
+    let accepted = tokio::spawn(e.accept());
+    let _c = connect_with(&path, format!("{secret}\n").as_bytes()).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!accepted.is_finished());
+    parent.set(our_parent());
+    tokio::time::timeout(WAIT, accepted)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn no_connection_by_the_deadline_is_reported_and_the_socket_is_gone() {
+    let d = dir();
+    let e = quick(Endpoint::bind(d.path()).unwrap());
+    let path = e.path().to_owned();
+    let started = Instant::now();
+    let end = tokio::time::timeout(WAIT, e.accept()).await.unwrap();
+    let took = started.elapsed();
+    assert_eq!(end.err(), Some(End::NeverConnected));
+    assert!(took >= Duration::from_millis(550), "{took:?}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn the_deadline_runs_from_the_pid_once_it_is_given() {
+    let d = dir();
+    let e = quick(Endpoint::bind(d.path()).unwrap());
+    let parent = e.parent();
+    let (path, secret) = (e.path().to_owned(), e.secret().to_owned());
+    let accepted = tokio::spawn(e.accept());
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    parent.set(our_parent());
+    // Past the bind's deadline, within the pid's.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let _c = connect_with(&path, format!("{secret}\n").as_bytes()).await;
+    tokio::time::timeout(WAIT, accepted)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn the_deadline_runs_from_the_pid_even_when_it_came_before_accept() {
+    let d = dir();
+    let e = quick(Endpoint::bind(d.path()).unwrap());
+    let path = e.path().to_owned();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    e.parent().set(our_parent());
+    let started = Instant::now();
+    let end = tokio::time::timeout(WAIT, e.accept()).await.unwrap();
+    assert_eq!(end.err(), Some(End::NeverConnected));
+    // 600 ms from the pid, not from the bind (which would leave 200 ms).
+    assert!(
+        started.elapsed() >= Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn a_slow_stranger_does_not_hold_up_the_run() {
+    let d = dir();
+    let e = Endpoint::bind(d.path())
+        .unwrap()
+        .with_bounds(Duration::from_secs(3), Duration::from_secs(2));
+    e.parent().set(our_parent());
+    let (path, secret) = (e.path().to_owned(), e.secret().to_owned());
+    let accepted = tokio::spawn(e.accept());
+    // Connects first and sends half a line, then nothing.
+    let mut slow = connect_with(&path, b"abc").await;
+    let started = Instant::now();
+    let _c = connect_with(&path, format!("{secret}\n").as_bytes()).await;
+    tokio::time::timeout(WAIT, accepted)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(closed(&mut slow).await);
+}
+
+#[tokio::test]
+async fn serve_runs_the_server_on_the_connection_and_reports_its_close() {
+    let d = dir();
+    let e = Endpoint::bind(d.path()).unwrap();
+    e.parent().set(our_parent());
+    let (path, secret) = (e.path().to_owned(), e.secret().to_owned());
+    let host = FakeHost::new(Role::Drafter);
+    let server = Server::new(Arc::new(host), RunRef("r".into()), Bounds::default());
+    let served = tokio::spawn(e.serve(server));
+    let mut c = connect_with(&path, format!("{secret}\n").as_bytes()).await;
+    c.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n")
+        .await
+        .unwrap();
+    let (r, mut w) = c.into_split();
+    let mut line = String::new();
+    BufReader::new(r).read_line(&mut line).await.unwrap();
+    let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(
+        v,
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": {}})
+    );
+    w.shutdown().await.unwrap();
+    drop(w);
+    let end = tokio::time::timeout(WAIT, served).await.unwrap().unwrap();
+    assert_eq!(end, End::Closed);
+}
+
+#[tokio::test]
+async fn serve_reports_a_run_that_never_connected() {
+    let d = dir();
+    let e = quick(Endpoint::bind(d.path()).unwrap());
+    let host = FakeHost::new(Role::Drafter);
+    let server = Server::new(Arc::new(host), RunRef("r".into()), Bounds::default());
+    let end = tokio::time::timeout(WAIT, e.serve(server)).await.unwrap();
+    assert_eq!(end, End::NeverConnected);
+}
+
+#[test]
+fn the_bounds_are_the_agreed_ones() {
+    assert_eq!(endpoint::DEADLINE, Duration::from_secs(10));
+    assert_eq!(endpoint::ATTEMPT_TIME, Duration::from_secs(5));
+    assert_eq!(endpoint::SECRET_LINE_MAX, 128);
+}

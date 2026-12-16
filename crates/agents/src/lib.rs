@@ -8,6 +8,7 @@ pub mod claude;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod governor;
+pub mod mcp;
 pub mod model;
 pub mod probe;
 pub mod prompt;

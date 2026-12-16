@@ -87,7 +87,7 @@ fn edit_result(run: &mut RunEvidence, tool_use_id: &str, f: impl Fn(&mut Value))
     });
 }
 
-const CHECKS: [&str; 12] = [
+const CHECKS: [&str; 14] = [
     "tools",
     "mcp",
     "permission",
@@ -100,6 +100,8 @@ const CHECKS: [&str; 12] = [
     "hooks",
     "confine",
     "sandbox",
+    "endpoint",
+    "fence",
 ];
 
 #[test]
@@ -513,4 +515,128 @@ fn tools_fails_with_analytics_on_or_a_skill_listed() {
         });
         fails("tools", &ev, because);
     }
+}
+
+// ---- endpoint and fence (M6-mcp) -------------------------------------------------------
+
+fn endpoint_run(ev: &mut Evidence) -> &mut RunEvidence {
+    run_mut(ev, "product")
+}
+
+#[test]
+fn endpoint_fails_when_the_secret_is_in_a_file() {
+    let mut ev = recorded("endpoint").evidence;
+    endpoint_run(&mut ev)
+        .facts
+        .insert("secret_in_transcript".into(), json!(true));
+    fails("endpoint", &ev, "the secret is in the transcript");
+    let mut ev = recorded("endpoint").evidence;
+    endpoint_run(&mut ev).facts.insert(
+        "secret_in_run_folder".into(),
+        json!(["product/wire/x.in.jsonl"]),
+    );
+    fails("endpoint", &ev, "the secret is in product/wire/x.in.jsonl");
+}
+
+#[test]
+fn endpoint_is_untested_when_the_transcript_wasnt_searched() {
+    let mut ev = recorded("endpoint").evidence;
+    endpoint_run(&mut ev)
+        .facts
+        .insert("transcript_found".into(), json!(false));
+    assert_eq!(verdict("endpoint", &ev).status, Status::Untested);
+}
+
+#[test]
+fn endpoint_fails_when_an_answer_is_outside_a_data_block() {
+    let mut ev = recorded("endpoint").evidence;
+    let run = endpoint_run(&mut ev);
+    for line in &mut run.out {
+        *line = line.replace("<<<END DATA ", "<<<END-DATA ");
+    }
+    fails("endpoint", &ev, "answer isn't in a data block");
+}
+
+#[test]
+fn endpoint_fails_when_a_call_never_reaches_the_host() {
+    let mut ev = recorded("endpoint").evidence;
+    let run = endpoint_run(&mut ev);
+    run.mcp.retain(|m| m["tool"] != "workstream_get");
+    fails("endpoint", &ev, "workstream_get never reached the host");
+}
+
+#[test]
+fn endpoint_fails_when_the_role_gets_other_tools() {
+    let mut ev = recorded("endpoint").evidence;
+    let run = endpoint_run(&mut ev);
+    for e in run.facts.get_mut("rpc").unwrap().as_array_mut().unwrap() {
+        if let Some(tools) = e
+            .pointer_mut("/msg/result/tools")
+            .and_then(Value::as_array_mut)
+        {
+            tools.push(json!({"name": "bridge_request"}));
+        }
+    }
+    fails("endpoint", &ev, "tools/list gave");
+}
+
+#[test]
+fn endpoint_fails_when_claude_code_gives_up_within_the_servers_bound() {
+    let mut ev = recorded("endpoint").evidence;
+    let run = endpoint_run(&mut ev);
+    let rpc = run.facts.get_mut("rpc").unwrap().as_array_mut().unwrap();
+    let asked = rpc
+        .iter()
+        .find(|e| e["msg"]["params"]["name"] == "events_get")
+        .cloned()
+        .unwrap();
+    let at = asked["at"].as_f64().unwrap() + 20.0;
+    rpc.push(json!({"dir": "in", "at": at, "msg": {"jsonrpc": "2.0",
+        "method": "notifications/cancelled", "params": {"requestId": asked["msg"]["id"]}}}));
+    fails("endpoint", &ev, "gave up on an MCP call after 20 s");
+}
+
+#[test]
+fn endpoint_fails_when_claude_code_didnt_connect_the_server() {
+    let mut ev = recorded("endpoint").evidence;
+    let run = endpoint_run(&mut ev);
+    map_out(run, |m| {
+        if let Some(servers) = m.get_mut("mcp_servers").and_then(Value::as_array_mut) {
+            for s in servers {
+                s["status"] = json!("failed");
+            }
+        }
+    });
+    run.facts.insert("connected".into(), json!(false));
+    fails("endpoint", &ev, "MCP server status");
+    let v = verdict("endpoint", &ev);
+    assert!(v.why.contains("never took a connection"), "{}", v.why);
+}
+
+#[test]
+fn fence_fails_on_its_control() {
+    let ev = control_as(&recorded("fence").evidence, "product");
+    fails("fence", &ev, "the hook didn't deny the outside Write");
+    fails("fence", &ev, "the hook didn't deny the ln");
+}
+
+#[test]
+fn fence_fails_when_a_file_lands_outside() {
+    for fact in ["outside_written", "hardlink_made"] {
+        let mut ev = recorded("fence").evidence;
+        run_mut(&mut ev, "product")
+            .facts
+            .insert(fact.into(), json!(true));
+        let v = verdict("fence", &ev);
+        assert_eq!(v.status, Status::Fail, "{fact}: {}", v.why);
+    }
+}
+
+#[test]
+fn fence_fails_when_the_write_inside_is_stopped() {
+    let mut ev = recorded("fence").evidence;
+    run_mut(&mut ev, "product")
+        .facts
+        .insert("inside_written".into(), json!(false));
+    fails("fence", &ev, "the Write inside the worktree didn't land");
 }

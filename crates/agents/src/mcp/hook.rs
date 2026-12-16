@@ -1,0 +1,484 @@
+//! The `PreToolUse` hook's judge (`armctl hook`): a call its role lacks is denied, and the
+//! coder's writes outside its worktree are denied.
+//!
+//! - It fails closed: input it can't read is denied.
+//! - The worktree comes from its own arguments, which the daemon writes into `--settings`,
+//!   never from stdin's `cwd`, which a `cd` changes.
+//! - Paths are resolved, `..` and symlinks included, before they are judged.
+//! - It never answers `allow`: a call it lets through gets no output, so Claude Code's own
+//!   permission flow still runs.
+//! - Bash is judged word by word, as a net for the obvious. The coder's sandbox is the fence
+//!   (its own namespaces, no Unix sockets, writes held to the worktree).
+//! - The worktree's `.git` is refused to Write and Bash alike, by name in any case and, for a
+//!   path, by file identity. That is a net too: Bash can rewrite `.git` by means no word
+//!   shows (a glob, printf, a hard link), and the sandbox allows it, since the file is inside
+//!   the worktree. The guard that holds is the daemon's: git it runs in a coder's worktree
+//!   names the gitdir it made (`--git-dir`, `--work-tree`), turns off `core.fsmonitor` and
+//!   `core.hooksPath`, and checks `<worktree>/.git` still names that gitdir.
+
+use std::collections::VecDeque;
+use std::ffi::OsString;
+use std::path::{Component, Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use super::catalogue::by_name;
+use crate::model::{BuiltinTool, MCP_SERVER, McpTool, Role};
+use crate::roles::RoleSpec;
+use crate::spec::HookCommand;
+
+/// The most of stdin read.
+pub const MAX_INPUT: usize = armageddon_proto::limits::MAX_CALL_BODY_BYTES;
+/// Symlinks followed in one path.
+const MAX_LINKS: usize = 40;
+/// The longest path or word shown in a reason.
+const SHOWN: usize = 200;
+
+/// Read-only paths Bash may name outside the worktree.
+const DEV_FILES: [&str; 4] = ["/dev/null", "/dev/stdin", "/dev/stdout", "/dev/stderr"];
+// Not /proc/self: /proc/self/root is a way back to /.
+const SYSTEM_TREES: [&str; 6] = ["/usr", "/bin", "/lib", "/lib64", "/etc", "/opt"];
+
+/// The hook as a session's `--settings` runs it: `armctl hook --role ROLE`, and the coder's
+/// worktree.
+pub fn command(armctl: &str, role: Role, worktree: Option<&Path>) -> HookCommand {
+    let mut argv = vec![
+        armctl.to_owned(),
+        "hook".into(),
+        "--role".into(),
+        role.as_str().into(),
+    ];
+    if let Some(w) = worktree {
+        argv.extend(["--worktree".into(), w.display().to_string()]);
+    }
+    HookCommand { argv }
+}
+
+/// The hook's answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verdict {
+    /// No output: Claude Code's own permission flow decides.
+    Pass,
+    Deny(String),
+}
+
+impl Verdict {
+    /// What the hook prints: the deny, or nothing.
+    pub fn output(&self) -> Option<Value> {
+        match self {
+            Self::Pass => None,
+            Self::Deny(reason) => Some(json!({"hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": reason,
+            }})),
+        }
+    }
+}
+
+/// Why the input couldn't be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unreadable {
+    TooLarge,
+    NotJson,
+    NoToolName,
+    /// Nothing came on stdin in time.
+    NotSent,
+}
+
+impl Unreadable {
+    pub fn verdict(self) -> Verdict {
+        let why = match self {
+            Self::TooLarge => "larger than 1 MiB",
+            Self::NotJson => "not JSON",
+            Self::NoToolName => "no tool_name",
+            Self::NotSent => "nothing sent in time",
+        };
+        Verdict::Deny(format!(
+            "Armageddon's hook couldn't read this call ({why}), so it is refused."
+        ))
+    }
+}
+
+/// How the hook judges a tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// Reads only: Read, Grep, Glob.
+    ReadOnly,
+    /// Writes the file at this field of its input.
+    Writes(&'static str),
+    Shell,
+    Mcp(McpTool),
+    /// Not one the hook knows: denied.
+    Unknown,
+}
+
+/// How a built-in a role may be given is judged: every one is, by this match.
+pub fn builtin_class(b: BuiltinTool) -> Class {
+    match b {
+        BuiltinTool::Read | BuiltinTool::Grep | BuiltinTool::Glob => Class::ReadOnly,
+        BuiltinTool::Edit | BuiltinTool::Write => Class::Writes("file_path"),
+        BuiltinTool::Bash => Class::Shell,
+    }
+}
+
+/// The closed list: a built-in not on it is denied.
+pub fn class(tool: &str) -> Class {
+    match tool {
+        "Read" | "Grep" | "Glob" => Class::ReadOnly,
+        "Edit" | "Write" | "MultiEdit" => Class::Writes("file_path"),
+        "NotebookEdit" => Class::Writes("notebook_path"),
+        "Bash" => Class::Shell,
+        _ => tool
+            .strip_prefix("mcp__")
+            .and_then(|r| r.strip_prefix(MCP_SERVER))
+            .and_then(|r| r.strip_prefix("__"))
+            .and_then(by_name)
+            .map_or(Class::Unknown, Class::Mcp),
+    }
+}
+
+/// What the daemon gives the hook: the run's role, and the coder's worktree, canonical.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fence {
+    pub role: Role,
+    pub worktree: Option<PathBuf>,
+}
+
+fn shown(s: &str) -> String {
+    let clean: String = s.chars().filter(|c| !c.is_control()).collect();
+    if clean.chars().count() > SHOWN {
+        let cut: String = clean.chars().take(SHOWN).collect();
+        format!("{cut}…")
+    } else {
+        clean
+    }
+}
+
+fn in_role(role: Role, tool: &str, class: Class) -> bool {
+    let spec = RoleSpec::of(role);
+    match class {
+        Class::Mcp(t) => spec.mcp_tools().any(|m| m == t),
+        _ => spec.tools.iter().any(|b| b.name() == tool),
+    }
+}
+
+/// Judges one call, as stdin carried it.
+pub fn judge(fence: &Fence, input: &[u8]) -> Verdict {
+    if input.len() > MAX_INPUT {
+        return Unreadable::TooLarge.verdict();
+    }
+    let Ok(call) = serde_json::from_slice::<Value>(input) else {
+        return Unreadable::NotJson.verdict();
+    };
+    let Some(tool) = call.get("tool_name").and_then(Value::as_str) else {
+        return Unreadable::NoToolName.verdict();
+    };
+    let class = class(tool);
+    if !in_role(fence.role, tool, class) {
+        return Verdict::Deny(format!("This role has no tool {}.", shown(tool)));
+    }
+    let input = call.get("tool_input").unwrap_or(&Value::Null);
+    match class {
+        Class::ReadOnly | Class::Mcp(_) => Verdict::Pass,
+        Class::Unknown => Verdict::Deny(format!(
+            "Armageddon's hook doesn't know {}, so it is refused.",
+            shown(tool)
+        )),
+        Class::Writes(field) => {
+            let Some(w) = &fence.worktree else {
+                return Verdict::Deny(format!("This run has no worktree, so {tool} is refused."));
+            };
+            let Some(path) = input.get(field).and_then(Value::as_str) else {
+                return Verdict::Deny(format!("{tool} needs {field}, a path inside the worktree."));
+            };
+            write_path(tool, path, w)
+        }
+        Class::Shell => {
+            let Some(w) = &fence.worktree else {
+                return Verdict::Deny("This run has no worktree, so Bash is refused.".into());
+            };
+            let Some(cmd) = input.get("command").and_then(Value::as_str) else {
+                return Verdict::Deny("Bash needs a command.".into());
+            };
+            bash(cmd, w)
+        }
+    }
+}
+
+fn write_path(tool: &str, path: &str, worktree: &Path) -> Verdict {
+    let p = Path::new(path);
+    if !p.is_absolute() {
+        return Verdict::Deny(format!(
+            "{tool} needs an absolute path inside the worktree, not {}.",
+            shown(path)
+        ));
+    }
+    match resolve(p) {
+        Some(r) if in_git_dir(&r, worktree) => Verdict::Deny(format!(
+            "{tool} may not write in the worktree's .git: {} is there.",
+            shown(path)
+        )),
+        Some(r) if r.starts_with(worktree) => Verdict::Pass,
+        _ => Verdict::Deny(format!(
+            "{tool} may write only inside the worktree: {} is outside it.",
+            shown(path)
+        )),
+    }
+}
+
+/// `p` (absolute) with every symlink followed and every `..` applied, as the kernel would
+/// reach it. The part below the first missing folder is taken as written; a `..` there is
+/// refused, since what it would climb out of doesn't exist yet.
+pub fn resolve(p: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::from("/");
+    let mut rest: VecDeque<OsString> = VecDeque::new();
+    let parts = |p: &Path, into: &mut VecDeque<OsString>, front: bool| {
+        let mut v: Vec<OsString> = Vec::new();
+        for c in p.components() {
+            match c {
+                Component::Normal(n) => v.push(n.to_owned()),
+                Component::ParentDir => v.push("..".into()),
+                Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            }
+        }
+        if front {
+            for c in v.into_iter().rev() {
+                into.push_front(c);
+            }
+        } else {
+            into.extend(v);
+        }
+    };
+    parts(p, &mut rest, false);
+    let mut links = 0;
+    let mut missing = false;
+    while let Some(c) = rest.pop_front() {
+        if c == ".." {
+            if missing {
+                return None;
+            }
+            out.pop();
+            continue;
+        }
+        let next = out.join(&c);
+        if missing {
+            out = next;
+            continue;
+        }
+        match std::fs::symlink_metadata(&next) {
+            Err(_) => {
+                missing = true;
+                out = next;
+            }
+            Ok(m) if m.file_type().is_symlink() => {
+                links += 1;
+                if links > MAX_LINKS {
+                    return None;
+                }
+                let target = std::fs::read_link(&next).ok()?;
+                if target.is_absolute() {
+                    out = PathBuf::from("/");
+                }
+                parts(&target, &mut rest, true);
+            }
+            Ok(_) => out = next,
+        }
+    }
+    Some(out)
+}
+
+/// The words of a shell command, with quotes removed. Operators (`; | & ( ) < >`,
+/// backticks and newlines) split words.
+pub fn words(cmd: &str) -> Vec<String> {
+    tokens(cmd).into_iter().flatten().collect()
+}
+
+/// The words, with `None` where an operator separates them.
+fn tokens(cmd: &str) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut any = false;
+    let mut chars = cmd.chars();
+    let push = |cur: &mut String, any: &mut bool, out: &mut Vec<Option<String>>| {
+        if *any {
+            out.push(Some(std::mem::take(cur)));
+            *any = false;
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                any = true;
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    cur.push(q);
+                }
+            }
+            '"' => {
+                any = true;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(n) = chars.next() {
+                                cur.push(n);
+                            }
+                        }
+                        _ => cur.push(q),
+                    }
+                }
+            }
+            '\\' => {
+                any = true;
+                if let Some(n) = chars.next() {
+                    cur.push(n);
+                }
+            }
+            ';' | '|' | '&' | '(' | ')' | '<' | '>' | '`' | '\n' => {
+                push(&mut cur, &mut any, &mut out);
+                out.push(None);
+            }
+            c if c.is_whitespace() => push(&mut cur, &mut any, &mut out),
+            c => {
+                any = true;
+                cur.push(c);
+            }
+        }
+    }
+    push(&mut cur, &mut any, &mut out);
+    out
+}
+
+/// Whether a name is `.git` in any case: on a file system that folds case (macOS's, by
+/// default), `.GIT` is the same file.
+fn is_git_name(name: &std::ffi::OsStr) -> bool {
+    name.as_encoded_bytes().eq_ignore_ascii_case(b".git")
+}
+
+/// Whether a resolved path is in the worktree's git folder (or, in a linked worktree, is the
+/// file that says where it is). Git reads its config there, and runs what the config names
+/// when the daemon later runs git in the worktree, outside the sandbox.
+///
+/// The first component under the worktree is compared by name, ignoring case, and by file
+/// identity with `<worktree>/.git`, which also catches a hard link to it.
+fn in_git_dir(p: &Path, worktree: &Path) -> bool {
+    let Some(Component::Normal(first)) = p
+        .strip_prefix(worktree)
+        .ok()
+        .and_then(|rest| rest.components().next())
+    else {
+        return false;
+    };
+    if is_git_name(first) {
+        return true;
+    }
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .ok()
+            .map(|m| (m.dev(), m.ino()))
+    };
+    match (id(&worktree.join(first)), id(&worktree.join(".git"))) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// One of bash's `cd` options: `-L`, `-P`, `-e`, `-@`, alone or together (`-Pe`).
+fn is_cd_option(w: &str) -> bool {
+    w.strip_prefix('-')
+        .is_some_and(|o| !o.is_empty() && o.chars().all(|c| matches!(c, 'L' | 'P' | 'e' | '@')))
+}
+
+fn is_pathlike(s: &str) -> bool {
+    Path::new(s)
+        .components()
+        .any(|c| is_git_name(c.as_os_str()))
+        || s.starts_with('/')
+        || s.starts_with('~')
+        || s == ".."
+        || s.starts_with("../")
+        || s.contains("/../")
+        || s.ends_with("/..")
+}
+
+/// A read-only system path, by its letters alone (no `..`).
+fn system(s: &str) -> bool {
+    let p = Path::new(s);
+    if p.components().any(|c| c == Component::ParentDir) {
+        return false;
+    }
+    DEV_FILES.contains(&s) || SYSTEM_TREES.iter().any(|t| p.starts_with(t))
+}
+
+fn bash(cmd: &str, worktree: &Path) -> Verdict {
+    let deny = |w: &str| {
+        Verdict::Deny(format!(
+            "Bash may touch only the worktree: {} is outside it.",
+            shown(w)
+        ))
+    };
+    for var in ["HOME", "OLDPWD"] {
+        if cmd.contains(&format!("${var}")) || cmd.contains(&format!("${{{var}")) {
+            return deny(&format!("${var}"));
+        }
+    }
+    let ts = tokens(cmd);
+    for (i, t) in ts.iter().enumerate() {
+        if t.as_deref() != Some("cd") {
+            continue;
+        }
+        // `cd` reads its options and `--` first. Then nothing goes home, and `-` goes back
+        // where the shell was.
+        let mut j = i + 1;
+        loop {
+            match ts.get(j).cloned().flatten().as_deref() {
+                Some("--") => {
+                    j += 1;
+                    break;
+                }
+                Some(w) if is_cd_option(w) => j += 1,
+                _ => break,
+            }
+        }
+        match ts.get(j).cloned().flatten().as_deref() {
+            None => return deny("cd"),
+            Some("-") => return deny("cd -"),
+            Some(_) => {}
+        }
+    }
+    let ws: Vec<&String> = ts.iter().flatten().collect();
+    for w in ws {
+        let after_eq = w.split('=').skip(1);
+        for c in std::iter::once(w.as_str()).chain(after_eq) {
+            if !is_pathlike(c) {
+                continue;
+            }
+            if c.starts_with('~') {
+                return deny(c);
+            }
+            if system(c) {
+                continue;
+            }
+            let full = if c.starts_with('/') {
+                PathBuf::from(c)
+            } else {
+                worktree.join(c)
+            };
+            match resolve(&full) {
+                Some(r) if in_git_dir(&r, worktree) => {
+                    return Verdict::Deny(format!(
+                        "Bash may not touch the worktree's .git: {} is there.",
+                        shown(c)
+                    ));
+                }
+                Some(r) if r.starts_with(worktree) => {}
+                _ => return deny(c),
+            }
+        }
+    }
+    Verdict::Pass
+}

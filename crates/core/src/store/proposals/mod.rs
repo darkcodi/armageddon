@@ -6,7 +6,10 @@
 //!   and the transaction is dropped, so a refused call leaves the database exactly as it was.
 //! - **Time is passed in**, from the daemon's one clock; core never reads one.
 //! - **Effects are data**: an approval returns the [`Effect`]s the daemon carries out: the
-//!   executor's first `Post` of the bytes stored when the key was reserved ([`executor`]).
+//!   executor's first `Post` of the bytes stored when the key was reserved ([`executor`]), or
+//!   the `WakeAt` of a countdown it began ([`countdown`]).
+//! - **Autonomy** ([`autonomy`]) decides what a proposal's level does when it is made, and
+//!   whether Approve sends at once or counts down.
 //! - **Answers and refusals are proto's local-API types**: a [`ProposalBrief`], a `conflict`
 //!   with its [`ProposalConflict`]s, an `invalid_params` at its path. The daemon's API layer
 //!   only routes and checks capability.
@@ -19,16 +22,24 @@
 //! **I2.** Every approval has a key of its own, and a key is never reused: a retry after
 //! `failed` or `expired` is a new approval with a new key.
 //!
+//! **Approved by policy.** An approval says who made it: you, a countdown or auto. A countdown's
+//! approval is made when it begins and reserved under its own key only when it ends; withdrawn
+//! (a cancel, a revision, a level, its bridge's removal), it never sends.
+//!
 //! The rules of each call against each state are [`proposals`](armageddon_proto::local_api::proposals)'
 //! docs; the table in `tests/table.rs` checks every one.
 
 mod approve;
+mod autonomy;
+mod countdown;
 mod dispositions;
 mod executor;
 mod propose;
 mod read;
 #[cfg(test)]
 mod tests;
+
+pub(in crate::store) use countdown::forget as forget_countdowns;
 
 use armageddon_proto::error::Problem;
 use armageddon_proto::local_api::proposals::{ActionBrief, Author, Suggestion, What};
@@ -87,7 +98,8 @@ impl From<rusqlite::Error> for CallError {
 pub struct Approved<T> {
     pub answer: T,
     /// What the executor does first for each action approved, in the order of the answer's rows:
-    /// its first `Post`, or nothing for one the store already shows broken.
+    /// its first `Post`, nothing for one the store already shows broken, or the `WakeAt` of a
+    /// countdown begun.
     pub effects: Vec<Effect>,
 }
 
@@ -465,6 +477,11 @@ fn ns(at: Timestamp) -> Result<i64, StoreError> {
     to_ns(at).ok_or(StoreError::Clock(at))
 }
 
-/// The states an approval takes in this item: pending, and a retry after failed or expired.
-/// `counting_down` joins with M4-core-autonomy.
-const APPROVABLE: [StateName; 3] = [StateName::Pending, StateName::Failed, StateName::Expired];
+/// The states an approval takes: pending, a retry after failed or expired, and counting_down,
+/// which sends at once. A draft is saved in them too.
+const APPROVABLE: [StateName; 4] = [
+    StateName::Pending,
+    StateName::CountingDown,
+    StateName::Failed,
+    StateName::Expired,
+];

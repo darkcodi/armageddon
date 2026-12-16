@@ -1,6 +1,8 @@
 //! Approving: `proposals.approve`, `proposals.edit_and_approve` and `proposals.approve_group`.
-//! Each approval is a new key, reserved with the exact bytes the executor will send.
+//! Each approval is a new key. One that sends is reserved with the exact bytes the executor
+//! will send; one for a kind at *Countdown* in its scope starts a countdown ([`countdown`]).
 
+use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::proposals::{
     Approve, ApproveGroup, EditAndApprove, GroupApproved, SendStep,
 };
@@ -9,12 +11,13 @@ use armageddon_proto::{ActionContext, ActionRequest, OpaqueId, PayloadHash, Time
 use jiff::SignedDuration;
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use super::executor;
+use super::autonomy::level_of;
 use super::{
     APPROVABLE, Approved, CallError, Happened, Kind, PayloadCheck, Row, add_activity, answer,
     approver_str, conflict, invalid, invalid_all, load, load_or_not_found, not_found, ns, revision,
     set_state, suggestion_refused,
 };
+use super::{countdown, executor};
 use crate::effects::Executed;
 use crate::store::{Store, StoreError};
 
@@ -47,24 +50,16 @@ fn approvable(
     Ok(Ok(()))
 }
 
-/// Approves `row`'s current revision `by`: the approval with a new key and its deadline, the
-/// action reserved with the JCS bytes of its whole `POST /v1/actions` body, the state
-/// `sending{reserved}` and the Activity row; then the executor begins it, in the same
-/// transaction ([`executor::start`]): its first Post, recorded before it goes, or `not_sent`
-/// when the store already knows a precondition broken.
-fn reserve(
+/// Approves `row`'s current revision `by` and sends it: the approval with a new key and its
+/// deadline, then [`send_approved`].
+pub(super) fn reserve(
     conn: &Connection,
     row: &Row,
     by: Approver,
     now: jiff::Timestamp,
     out: &mut Executed,
 ) -> Result<(), CallError> {
-    let Kind::Action {
-        bridge,
-        kind,
-        revision: n,
-    } = &row.what
-    else {
+    let Kind::Action { revision: n, .. } = &row.what else {
         return Err(StoreError::decode("proposal", "a suggestion reserved").into());
     };
     let key = crate::ids::idempotency_key(now)?;
@@ -85,21 +80,47 @@ fn reserve(
         ns(at)?,
         ns(deadline)?
     ])?;
+    let approval = Approval {
+        by,
+        at,
+        revision: *n,
+        idempotency_key: key,
+        deadline,
+    };
+    send_approved(conn, row, &approval, now, out)
+}
 
+/// Sends `row`'s revision under `approval`, made now or when its countdown began: the action
+/// reserved at `now` with the JCS bytes of its whole `POST /v1/actions` body, the state
+/// `sending{reserved}` and the Activity row; then the executor begins it, in the same
+/// transaction ([`executor::start`]): its first Post, recorded before it goes, or `not_sent`
+/// when the store already knows a precondition broken, or `expired` past its deadline.
+pub(super) fn send_approved(
+    conn: &Connection,
+    row: &Row,
+    approval: &Approval,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), CallError> {
+    let Kind::Action { bridge, kind, .. } = &row.what else {
+        return Err(StoreError::decode("proposal", "a suggestion reserved").into());
+    };
+    let n = &approval.revision;
+    let key = &approval.idempotency_key;
     let revision = revision(conn, &row.id, *n)?;
     let request = ActionRequest {
         idempotency_key: key.clone(),
         kind: kind.clone(),
         payload: revision.payload,
         preconditions: revision.preconditions,
-        deadline,
+        deadline: approval.deadline,
         context: Some(ActionContext {
             proposal_id: Some(
                 OpaqueId::try_from(row.id.as_str())
                     .map_err(|e| StoreError::decode("proposal id", e))?,
             ),
             revision: Some(*n),
-            approved_at: Some(at),
+            approved_at: Some(approval.at),
         }),
     };
     let value = serde_json::to_value(&request).map_err(|e| StoreError::decode("action", e))?;
@@ -116,31 +137,64 @@ fn reserve(
         n,
         bridge.as_str(),
         body.as_bytes(),
-        ns(at)?
+        ns(Timestamp::from(now))?
     ])?;
 
     let state = ProposalState::Sending {
-        approval: Approval {
-            by,
-            at,
-            revision: *n,
-            idempotency_key: key.clone(),
-            deadline,
-        },
+        approval: approval.clone(),
         step: SendStep::Reserved,
     };
     set_state(conn, &row.id, &state, now)?;
-    add_activity(conn, row, Happened::Action(&key), now)?;
+    add_activity(conn, row, Happened::Action(key), now)?;
     conn.prepare_cached("DELETE FROM drafts WHERE proposal_id = ?1")?
         .execute([row.id.as_str()])?;
-    executor::start(conn, &key, now, out)?;
+    executor::start(conn, key, now, out)?;
     Ok(())
+}
+
+/// Approves `row`'s current revision by you, as `proposals.approve` does. In `counting_down`
+/// the countdown is withdrawn and it sends at once. Otherwise, for a kind at *Countdown* in its
+/// scope it starts a countdown `by: you`; at any other level it sends at once (at *Never* too:
+/// the proposal was made before it).
+fn approve_row(
+    conn: &Connection,
+    row: &Row,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), CallError> {
+    let Kind::Action {
+        bridge,
+        kind,
+        revision: n,
+    } = &row.what
+    else {
+        return Err(StoreError::decode("proposal", "a suggestion approved").into());
+    };
+    if let ProposalState::CountingDown { approval, .. } = &row.state {
+        countdown::withdraw(
+            conn,
+            &row.id,
+            &approval.idempotency_key,
+            now,
+            &mut Executed::default(),
+        )?;
+        return reserve(conn, row, Approver::You, now, out);
+    }
+    let payload = revision(conn, &row.id, *n)?.payload;
+    match level_of(conn, bridge, kind, &payload)?.level {
+        Level::Countdown { seconds } => {
+            countdown::start(conn, row, Approver::You, seconds, now, out)
+        }
+        Level::Ask | Level::Auto | Level::Never => reserve(conn, row, Approver::You, now, out),
+    }
 }
 
 impl Store {
     /// `proposals.approve`: approves the current revision exactly as shown, by you. It takes
-    /// `pending`, and `failed` or `expired` as a retry with a new key. A suggestion is
-    /// `invalid_params` at `id`; another state, another revision or another hash is `conflict`.
+    /// `pending`, and `failed` or `expired` as a retry with a new key: a kind at *Countdown* in
+    /// its scope starts a countdown, any other level sends at once. In `counting_down` it sends
+    /// at once, under a new approval of yours. A suggestion is `invalid_params` at `id`; another
+    /// state, another revision or another hash is `conflict`.
     pub fn approve(
         &mut self,
         params: &Approve,
@@ -156,7 +210,7 @@ impl Store {
             Err(Refusal::Conflict) => return Err(conflict(vec![row.conflict()])),
         }
         let mut out = Executed::default();
-        reserve(&tx, &row, Approver::You, now, &mut out)?;
+        approve_row(&tx, &row, now, &mut out)?;
         let brief = answer(&tx, &row.id)?;
         tx.commit()?;
         Ok(Approved {
@@ -167,7 +221,8 @@ impl Store {
 
     /// `proposals.edit_and_approve`: makes revision n+1 from your edit, with the base
     /// revision's preconditions, and approves it, in one step. The hash must be n+1's as core
-    /// computes it; any refusal writes nothing. The draft is gone.
+    /// computes it; any refusal writes nothing. The draft is gone. In `counting_down` the
+    /// countdown is withdrawn first; the new revision is approved as from `pending`.
     pub fn edit_and_approve(
         &mut self,
         params: &EditAndApprove,
@@ -220,11 +275,22 @@ impl Store {
             author,
             ns(Timestamp::from(now))?
         ])?;
+        if let ProposalState::CountingDown { approval, .. } = &row.state {
+            // The countdown covered the revision it was started for, never this one.
+            countdown::withdraw(
+                &tx,
+                &row.id,
+                &approval.idempotency_key,
+                now,
+                &mut Executed::default(),
+            )?;
+            row.state = ProposalState::Pending;
+        }
         tx.prepare_cached("UPDATE proposals SET revision = ?2 WHERE id = ?1")?
             .execute(params![row.id.as_str(), next])?;
         *n = next;
         let mut out = Executed::default();
-        reserve(&tx, &row, Approver::You, now, &mut out)?;
+        approve_row(&tx, &row, now, &mut out)?;
         let brief = answer(&tx, &row.id)?;
         tx.commit()?;
         Ok(Approved {
@@ -275,7 +341,7 @@ impl Store {
         let mut out = Executed::default();
         let mut answers = Vec::with_capacity(rows.len());
         for row in &rows {
-            reserve(&tx, row, Approver::You, now, &mut out)?;
+            approve_row(&tx, row, now, &mut out)?;
             answers.push(answer(&tx, &row.id)?);
         }
         tx.commit()?;

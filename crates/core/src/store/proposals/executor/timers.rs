@@ -8,29 +8,37 @@ use rusqlite::TransactionBehavior;
 use super::send::send;
 use super::{ActionState, Calling, WakeFor, Why, ask, finish, keys, load, posts};
 use crate::effects::Executed;
-use crate::store::proposals::{CallError, not_found};
+use crate::store::proposals::{CallError, countdown, not_found};
 use crate::store::{Store, StoreError};
 
 impl Store {
-    /// The earliest wake of any action with no call in flight: when to call [`Store::wake`].
+    /// The earliest wake of any action with no call in flight, or of a live countdown's end:
+    /// when to call [`Store::wake`].
     pub fn next_wake(&self) -> Result<Option<Timestamp>, StoreError> {
-        let at: Option<i64> = self.conn.query_row(
+        let action: Option<i64> = self.conn.query_row(
             "SELECT min(wake_at) FROM actions WHERE wake_at IS NOT NULL AND calling IS NULL",
             [],
             |row| row.get(0),
         )?;
+        let countdown = countdown::next(&self.conn)?;
+        let at = match (action, countdown) {
+            (Some(a), Some(c)) => Some(a.min(c)),
+            (a, c) => a.or(c),
+        };
         Ok(at.map(crate::store::time::from_ns))
     }
 
-    /// Every wake due at `now`, for actions with no call in flight: Post again after one that
-    /// never connected, ask again after a Get with no answer, or ask 15 minutes after the
-    /// deadline.
-    pub fn wake(&mut self, now: jiff::Timestamp) -> Result<Executed, StoreError> {
-        let now = Timestamp::from(now);
+    /// Every wake due at `now`. First each countdown whose `sends_at` has passed, the earliest
+    /// first: it is reserved under its approval and sent, or `expired` past its deadline. Then
+    /// the actions with no call in flight: Post again after one that never connected, ask again
+    /// after a Get with no answer, or ask 15 minutes after the deadline.
+    pub fn wake(&mut self, now: jiff::Timestamp) -> Result<Executed, CallError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut out = Executed::default();
+        countdown::due(&tx, now, &mut out)?;
+        let now = Timestamp::from(now);
         let due = keys(
             &tx,
             "SELECT idempotency_key FROM actions

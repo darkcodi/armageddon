@@ -49,6 +49,9 @@ pub enum Effect {
     },
     /// Call [`Store::wake`](crate::store::Store::wake) at `at`, or at once if it has passed.
     /// [`Store::next_wake`](crate::store::Store::next_wake) gives the earliest of them all.
+    ///
+    /// `key` may be a countdown's, which has no action yet: `at` is its `sends_at`. The daemon
+    /// re-arms its one timer from it as from any other, and `wake(now)` ends the countdown.
     WakeAt { key: IdempotencyKey, at: Timestamp },
     /// Something only a broken bridge does: for the daemon's log and the bridge's, at error
     /// level. Nothing to carry out.

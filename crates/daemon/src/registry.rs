@@ -911,7 +911,9 @@ impl Registry {
         remove_state_dir(&self.paths.state_root(), id).map_err(RegistryError::StateDir)?;
         // Last: until every step has succeeded, the marked row is what finishes the removal.
         let row = id.clone();
-        self.store.call(move |s| s.forget_bridge(&row)).await?;
+        let now = self.clock.now();
+        // The countdowns it withdraws are pushed with the daemon's autonomy work.
+        self.store.call(move |s| s.forget_bridge(&row, now)).await?;
         self.forget(id);
         Ok(())
     }
@@ -927,7 +929,8 @@ impl Registry {
         }
         remove_state_dir(&self.paths.state_root(), id).map_err(RegistryError::StateDir)?;
         let row = id.clone();
-        self.store.call(move |s| s.forget_bridge(&row)).await?;
+        let now = self.clock.now();
+        self.store.call(move |s| s.forget_bridge(&row, now)).await?;
         Ok(())
     }
 

@@ -124,18 +124,12 @@ fn what_was_approved_and_reserved_is_never_changed() {
     ] {
         refused_by_db(&store, sql, [], why);
     }
-    store
-        .connection()
-        .execute(
-            "UPDATE approvals SET withdrawn_at = 5 WHERE idempotency_key = ?1",
-            [&key],
-        )
-        .unwrap();
+    // Withdrawn once is the countdowns' rule, in `autonomy::db`: one with its action is never.
     refused_by_db(
         &store,
-        "UPDATE approvals SET withdrawn_at = 6",
-        [],
-        "withdrawn twice",
+        "UPDATE approvals SET withdrawn_at = 5 WHERE idempotency_key = ?1",
+        [&key],
+        "an approval with its action withdrawn",
     );
 }
 

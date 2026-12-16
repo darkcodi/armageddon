@@ -1,12 +1,15 @@
 //! Every call against every state (the PLAN's table), as proto's `proposals` docs state the
-//! rules: the outcome, or the exact refusal, and that a refusal writes nothing.
+//! rules: the outcome, or the exact refusal, and that a refusal writes nothing. The proposal in
+//! `counting_down` is a real countdown, its kind at *Countdown*; every other at *Ask*.
 
+use armageddon_proto::local_api::autonomy::{Level, SetAutonomy};
 use armageddon_proto::local_api::proposals::{
-    ApproveGroup, CheckedBy, ConfirmedBy, Defer, DeferProposal, DismissProposal, RejectProposal,
-    RestoreProposal, RuleTitle, SaveDraft, SendFeedback, SendStep,
+    ApproveGroup, CancelCountdown, CheckedBy, ConfirmedBy, Defer, DeferProposal, DismissProposal,
+    RejectProposal, RestoreProposal, RuleTitle, SaveDraft, SendFeedback, SendStep,
 };
 use armageddon_proto::local_api::{
-    ApiErrorCode, Approval, ProposalConflict, ProposalId, ProposalState, RuleId, StateName,
+    ApiErrorCode, Approval, Approver, ProposalConflict, ProposalId, ProposalState, RuleId,
+    StateName,
 };
 use armageddon_proto::{PreconditionName, Ref, Timestamp};
 use serde_json::{Value, json};
@@ -25,9 +28,10 @@ enum Call {
     Dismiss,
     Restore,
     Feedback,
+    Cancel,
 }
 
-const CALLS: [Call; 10] = [
+const CALLS: [Call; 11] = [
     Call::Approve,
     Call::Edit,
     Call::Group,
@@ -38,6 +42,7 @@ const CALLS: [Call; 10] = [
     Call::Dismiss,
     Call::Restore,
     Call::Feedback,
+    Call::Cancel,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,8 +60,19 @@ enum Expect {
 use Expect::{Conflict as C, Same, Suggestion as S, To};
 
 /// An action's row of the table, by its state: approve, edit_and_approve, approve_group,
-/// save_draft with a payload, save_draft without, defer, reject, dismiss, restore, feedback.
-fn action_row(state: StateName) -> [Expect; 10] {
+/// save_draft with a payload, save_draft without, defer, reject, dismiss, restore, feedback,
+/// cancel_countdown.
+fn action_row(state: StateName) -> [Expect; 11] {
+    let [a, b, c, d, e, f, g, h, i, j] = action_row_10(state);
+    let cancel = if state == StateName::CountingDown {
+        To(StateName::Pending)
+    } else {
+        C
+    };
+    [a, b, c, d, e, f, g, h, i, j, cancel]
+}
+
+fn action_row_10(state: StateName) -> [Expect; 10] {
     use StateName::*;
     let send = To(Sending);
     match state {
@@ -84,7 +100,21 @@ fn action_row(state: StateName) -> [Expect; 10] {
             C,
             Same,
         ],
-        CountingDown | Sending | Sent | Unknown => [C, C, C, C, Same, C, C, C, C, Same],
+        // Approve sends at once; an edit is approved as from pending, its kind at Countdown; a
+        // draft withdraws the countdown.
+        CountingDown => [
+            send,
+            To(CountingDown),
+            send,
+            To(Pending),
+            Same,
+            C,
+            C,
+            C,
+            C,
+            Same,
+        ],
+        Sending | Sent | Unknown => [C, C, C, C, Same, C, C, C, C, Same],
         NotSent | Stale => [
             C,
             C,
@@ -126,8 +156,13 @@ fn action_row(state: StateName) -> [Expect; 10] {
     }
 }
 
-/// A suggestion's row: nothing approves it, drafts it or rejects it.
-fn suggestion_row(state: StateName) -> [Expect; 10] {
+/// A suggestion's row: nothing approves it, drafts it or rejects it, and it never counts down.
+fn suggestion_row(state: StateName) -> [Expect; 11] {
+    let [a, b, c, d, e, f, g, h, i, j] = suggestion_row_10(state);
+    [a, b, c, d, e, f, g, h, i, j, C]
+}
+
+fn suggestion_row_10(state: StateName) -> [Expect; 10] {
     use StateName::*;
     match state {
         Pending => [S, S, S, S, S, To(Deferred), S, To(Dismissed), C, Same],
@@ -248,11 +283,19 @@ fn state(name: StateName, approval: Option<&Approval>) -> ProposalState {
 /// state carries one.
 fn action_in(name: StateName) -> (Store, ProposalId, Option<Approval>) {
     let mut store = world();
+    if name == StateName::CountingDown {
+        // Proposed at 11:18, it would send at 11:20; the calls come at 11:30, before a wake.
+        countdown_level(&mut store, 120);
+        let id = reply(&mut store, "table");
+        let ProposalState::CountingDown { approval, .. } = get(&store, &id).brief.state else {
+            panic!("not counting down")
+        };
+        return (store, id, Some(approval));
+    }
     let id = reply(&mut store, "table");
     let approval = if matches!(
         name,
-        StateName::CountingDown
-            | StateName::Sending
+        StateName::Sending
             | StateName::Sent
             | StateName::Failed
             | StateName::NotSent
@@ -270,6 +313,22 @@ fn action_in(name: StateName) -> (Store, ProposalId, Option<Approval>) {
     };
     force(&mut store, &id, &state(name, approval.as_ref()), t("11:21"));
     (store, id, approval)
+}
+
+/// Slack's `message.reply` at a countdown of `seconds`.
+pub(super) fn countdown_level(store: &mut Store, seconds: u32) {
+    store
+        .set_autonomy(
+            &SetAutonomy {
+                bridge: bridge("slack"),
+                kind: ActionKind::try_from("message.reply").unwrap(),
+                scope: None,
+                level: Level::Countdown { seconds },
+                confirmed: false,
+            },
+            t("11:00"),
+        )
+        .unwrap();
 }
 
 fn suggestion_in(name: StateName) -> (Store, ProposalId) {
@@ -360,6 +419,7 @@ fn run(store: &mut Store, id: &ProposalId, call: Call) -> Result<Option<StateNam
             )?;
             return Ok(None);
         }
+        Call::Cancel => store.cancel_countdown(&CancelCountdown { id: id.clone() }, now)?,
     };
     assert_eq!(
         brief.needs_you,
@@ -443,7 +503,8 @@ fn check(
             );
             assert_fixture_form(&store, id);
             let approving = matches!(call, Call::Approve | Call::Edit | Call::Group);
-            let decided = approving || matches!(call, Call::Defer | Call::Reject | Call::Dismiss);
+            let sending = name == StateName::Sending;
+            let decided = sending || matches!(call, Call::Defer | Call::Reject | Call::Dismiss);
             assert_eq!(
                 count(&store, "approvals"),
                 approvals + i64::from(approving),
@@ -451,9 +512,26 @@ fn check(
             );
             assert_eq!(
                 count(&store, "actions"),
-                actions + i64::from(approving),
+                actions + i64::from(sending),
                 "{case}"
             );
+            assert_eq!(
+                count(&store, "countdowns"),
+                i64::from(name == StateName::CountingDown),
+                "{case}: the live countdowns"
+            );
+            if from == StateName::CountingDown {
+                let old = old.expect("the countdown's approval");
+                let withdrawn: Option<i64> = store
+                    .connection()
+                    .query_row(
+                        "SELECT withdrawn_at FROM approvals WHERE idempotency_key = ?1",
+                        [old.idempotency_key.as_str()],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(withdrawn.is_some(), "{case}: the countdown is withdrawn");
+            }
             assert_eq!(
                 count(&store, "activity"),
                 activity + i64::from(decided),
@@ -464,11 +542,20 @@ fn check(
                 revisions + i64::from(call == Call::Edit),
                 "{case}"
             );
-            if approving {
+            if name == StateName::CountingDown {
+                let ProposalState::CountingDown { approval, .. } = get(&store, id).brief.state
+                else {
+                    panic!("unexpected")
+                };
+                assert_eq!(approval.by, Approver::You, "{case}");
+                assert_eq!(approval.revision, 2, "{case}: the new revision's");
+            }
+            if sending {
                 let ProposalState::Sending { approval, step } = get(&store, id).brief.state else {
                     panic!("unexpected")
                 };
                 assert_eq!(step, SendStep::Sent, "{case}: its first Post recorded");
+                assert_eq!(approval.by, Approver::You, "{case}");
                 if let Some(old) = old {
                     assert_ne!(
                         approval.idempotency_key, old.idempotency_key,
@@ -621,6 +708,9 @@ fn run_unknown(store: &mut Store, id: &ProposalId, call: Call) -> Result<(), Cal
             },
             now,
         ),
+        Call::Cancel => store
+            .cancel_countdown(&CancelCountdown { id: id.clone() }, now)
+            .map(drop),
     }
 }
 
@@ -628,7 +718,12 @@ fn run_unknown(store: &mut Store, id: &ProposalId, call: Call) -> Result<(), Cal
 /// every state that otherwise takes it.
 #[test]
 fn approving_another_revision_or_hash_is_a_conflict() {
-    for from in [StateName::Pending, StateName::Failed, StateName::Expired] {
+    for from in [
+        StateName::Pending,
+        StateName::CountingDown,
+        StateName::Failed,
+        StateName::Expired,
+    ] {
         for wrong in ["revision", "hash"] {
             let (mut store, id, _) = action_in(from);
             let mut params = approve_params(&store, &id);

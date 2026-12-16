@@ -151,6 +151,7 @@ impl Run {
                     .store
                     .propose(&dev(card, &key), &Author::Dev, &Accept, now)
                     .unwrap()
+                    .0
                     .proposal;
                 self.ids.push(id);
                 return;

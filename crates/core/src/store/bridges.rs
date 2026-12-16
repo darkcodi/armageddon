@@ -6,6 +6,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 
 use super::time::{from_ns, to_ns};
 use super::{Store, StoreError};
+use crate::effects::Executed;
 
 /// A bridge as registered.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,12 +244,21 @@ impl Store {
         Ok(changed == 1)
     }
 
-    /// Deletes the bridge's registration, its hello and its scopes. Its events and scan reports
-    /// stay; with no declared scopes, its coverage is archived.
-    pub fn forget_bridge(&mut self, id: &BridgeId) -> Result<(), StoreError> {
+    /// Deletes the bridge's registration, its hello, its scopes, and its autonomy levels and
+    /// overrides, so a bridge added again under the id starts at *Ask*. Its events and scan
+    /// reports stay; with no declared scopes, its coverage is archived. Every live countdown of
+    /// its proposals, yours too, goes back to pending, since nothing was sent: `changed` names
+    /// them.
+    pub fn forget_bridge(
+        &mut self,
+        id: &BridgeId,
+        now: jiff::Timestamp,
+    ) -> Result<Executed, StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut out = Executed::default();
+        super::proposals::forget_countdowns(&tx, id, now, &mut out)?;
         for table in ["bridges", "hellos", "scopes"] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE bridge_id = ?1"),
@@ -256,7 +266,7 @@ impl Store {
             )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(out)
     }
 
     /// The daemon heard from `bridge` at `at`. The time only moves forward: an earlier one

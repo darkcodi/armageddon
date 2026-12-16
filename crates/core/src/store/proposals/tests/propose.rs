@@ -22,7 +22,8 @@ fn each_card_is_proposed_as_the_fixtures_show_it() {
                 &Accept,
                 t("11:18"),
             )
-            .unwrap();
+            .unwrap()
+            .0;
         assert!(proposed.created);
         let got = get(&store, &proposed.proposal);
         let (want, have) = (card.action.as_ref().unwrap(), got.action.as_ref().unwrap());
@@ -59,7 +60,8 @@ fn the_same_key_answers_the_proposal_made_first() {
     changed.payload = json!({"in": "slack:msg:C0123:1734259200.000100", "text": "other"});
     let again = store
         .propose(&changed, &Author::Dev, &Accept, t("11:30"))
-        .unwrap();
+        .unwrap()
+        .0;
     assert_eq!(again.proposal, first);
     assert!(!again.created);
     assert_eq!(dump(&store), before);
@@ -76,6 +78,7 @@ fn a_new_workstream_is_a_stub_and_an_existing_one_must_be_there() {
     let id = store
         .propose(&params, &Author::Dev, &Accept, t("11:18"))
         .unwrap()
+        .0
         .proposal;
     let workstream = get(&store, &id).brief.workstream.unwrap();
     assert_eq!(workstream.title, "PAY-42 Refund rounding");
@@ -92,6 +95,7 @@ fn a_new_workstream_is_a_stub_and_an_existing_one_must_be_there() {
     let id = store
         .propose(&params, &Author::Dev, &Accept, t("11:18"))
         .unwrap()
+        .0
         .proposal;
     assert_eq!(get(&store, &id).brief.workstream.unwrap(), workstream);
 }
@@ -203,6 +207,7 @@ fn context_events_are_found_by_id_and_embedded_without_raw() {
     let id = store
         .propose(&params, &Author::Dev, &Accept, t("11:18"))
         .unwrap()
+        .0
         .proposal;
     let events = get(&store, &id).action.unwrap().context.events;
     assert_eq!(events[0].bridge.as_str(), "jira");
@@ -279,7 +284,8 @@ fn another_bridges_event_doesnt_name_the_target() {
     params.payload = json!({"on": target, "emoji": "eyes"});
     let made = store
         .propose(&params, &Author::Dev, &Accept, t("11:18"))
-        .unwrap();
+        .unwrap()
+        .0;
     let p = store.proposal(&GetProposal { id: made.proposal }).unwrap();
     assert_eq!(p.brief.about, None, "Splunk's actor isn't whom it is about");
     assert_eq!(
@@ -361,6 +367,7 @@ fn another_bridges_event_at_the_target_names_nothing() {
     let id = store
         .propose(&send, &Author::Dev, &Accept, t("11:18"))
         .unwrap()
+        .0
         .proposal;
     let place = store
         .proposal(&GetProposal { id })
@@ -389,6 +396,7 @@ fn another_bridges_event_at_the_target_names_nothing() {
     let id = store
         .propose(&comment, &Author::Dev, &Accept, t("11:18"))
         .unwrap()
+        .0
         .proposal;
     let brief = store.proposal(&GetProposal { id }).unwrap().brief;
     assert_eq!(brief.about, None, "Splunk's eve isn't GitLab's author");

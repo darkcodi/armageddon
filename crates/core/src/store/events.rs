@@ -254,6 +254,8 @@ fn ingest_one(
         && current.title == known.event.title
         && current.text == known.event.text
         && current.deleted == known.event.deleted;
+    // Every report, a duplicate too, adds the scope it came under.
+    target_scopes(tx, bridge, current)?;
     // A tombstone always gives occurred_at, so `current` has the incoming one.
     if same {
         refresh(tx, &known, current, occurred_at, observed_at, now, None)?;
@@ -352,6 +354,31 @@ fn insert(
     ])?;
     let rowid = tx.last_insert_rowid();
     index(tx, rowid, event)?;
+    target_scopes(tx, bridge, event)?;
+    Ok(())
+}
+
+/// Keeps the scope `event` was reported under against each ref it carries: its id, its subject
+/// and its place. A later report under another scope adds to them; none is ever removed, so an
+/// action's target is in every scope its events were seen in (autonomy's overrides).
+fn target_scopes(tx: &Transaction<'_>, bridge: &BridgeId, event: &Event) -> Result<(), StoreError> {
+    let Some(scope) = &event.scope else {
+        return Ok(());
+    };
+    let place = event.location.as_ref().and_then(|l| l.r#ref.as_ref());
+    let refs = [
+        (Some(event.id.as_str()), "id"),
+        (Some(event.subject.as_str()), "subject"),
+        (place.map(|r| r.as_str()), "place"),
+    ];
+    let mut stmt = tx.prepare_cached(
+        "INSERT OR IGNORE INTO target_scopes (bridge_id, ref, role, scope) VALUES (?1, ?2, ?3, ?4)",
+    )?;
+    for (r#ref, role) in refs {
+        if let Some(r#ref) = r#ref {
+            stmt.execute(params![bridge.as_str(), r#ref, role, scope.as_str()])?;
+        }
+    }
     Ok(())
 }
 

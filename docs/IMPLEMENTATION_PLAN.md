@@ -178,7 +178,7 @@ event ─▶ ingest: validate, dedupe, revisions, late ─▶ correlate: subject
 | --- | --- |
 | Pending | A revision with no approval |
 | Editing | A draft of revision n+1. Approving while editing creates n+1 and approves it |
-| Countdown | A policy approval scheduled at a time; `C` cancels it |
+| Countdown | An approval scheduled at a time, by its kind's level or by your Approve at that level; `C` cancels it |
 | Sending | The action moves `reserved` → `sent` → `accepted` |
 | Sent | `succeeded`, with the receipt's link |
 | Failed | `failed`, or `rejected` for a reason not listed below |

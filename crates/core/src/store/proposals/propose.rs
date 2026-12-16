@@ -1,23 +1,34 @@
-//! `dev.propose`'s core half, and later the agents' `propose_action`'s: a pending proposal at
-//! revision 1, its preconditions fixed from what it rests on.
+//! `dev.propose`'s core half, and later the agents' `propose_action`'s: a proposal at revision
+//! 1, its preconditions fixed from what it rests on, at the level its kind and scope have.
 
+use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::dev::{DevPropose, Proposed, Target};
 use armageddon_proto::local_api::events::FoundEvent;
 use armageddon_proto::local_api::proposals::Author;
-use armageddon_proto::local_api::{Context, ProposalState, WorkstreamId};
+use armageddon_proto::local_api::{Approver, Context, ProposalState, WorkstreamId};
 use armageddon_proto::{
     ActionKind, Actor, BridgeId, Event, Hello, Location, PayloadHash, Ref, Timestamp, jcs,
 };
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 
-use super::{CallError, PayloadCheck, checked, invalid, invalid_all, not_found, ns, state_str};
+use super::approve::reserve;
+use super::autonomy::{level_of, never};
+use super::{
+    CallError, PayloadCheck, checked, countdown, invalid, invalid_all, load_or_not_found,
+    not_found, ns, state_str,
+};
 use crate::basis;
+use crate::effects::Executed;
 use crate::store::events::{EVENT_COLUMNS, read_event};
 use crate::store::{Store, StoreError, StoredEvent};
 
 impl Store {
-    /// Makes a pending proposal from `params`, by `author`, at revision 1.
+    /// Makes a proposal from `params`, by `author`, at revision 1, and does what its level says
+    /// ([`autonomy`](super::autonomy)): at *Ask* it is pending; at *Countdown* it is approved
+    /// `by: countdown` and counts down, with its `WakeAt`; at *Auto* it is approved `by: auto`
+    /// and sent, with its first `Post`. At *Never* it is not made: `invalid_params` at `kind`,
+    /// "The person set this kind to Never", with the scope's label when an override set it.
     ///
     /// - `params.key` makes it safe to repeat: a key seen before answers the proposal made
     ///   then, `created: false`, and nothing else is read.
@@ -36,7 +47,7 @@ impl Store {
         author: &Author,
         check: &dyn PayloadCheck,
         now: jiff::Timestamp,
-    ) -> Result<Proposed, CallError> {
+    ) -> Result<(Proposed, Executed), CallError> {
         params.check().map_err(invalid_all)?;
         let tx = self
             .conn
@@ -46,10 +57,13 @@ impl Store {
             .query_row([params.key.as_str()], |row| row.get(0))
             .optional()?;
         if let Some(id) = seen {
-            return Ok(Proposed {
-                proposal: checked("proposal id", id)?,
-                created: false,
-            });
+            return Ok((
+                Proposed {
+                    proposal: checked("proposal id", id)?,
+                    created: false,
+                },
+                Executed::default(),
+            ));
         }
 
         let registered = tx
@@ -124,6 +138,10 @@ impl Store {
         let preconditions = jcs::to_string(&Value::Object(preconditions.as_map().clone()))
             .map_err(|e| invalid("context", e.to_string()))?;
         let (about, place) = party(&tx, &params.bridge, &params.kind, &params.payload, &context)?;
+        let decided = level_of(&tx, &params.bridge, &params.kind, &params.payload)?;
+        if decided.level == Level::Never {
+            return Err(never(&tx, &params.bridge, &decided));
+        }
 
         let at = ns(Timestamp::from(now))?;
         let workstream = match workstream {
@@ -178,11 +196,26 @@ impl Store {
             json(Some(author))?,
             at
         ])?;
+        let mut out = Executed::default();
+        match decided.level {
+            Level::Ask | Level::Never => {}
+            Level::Countdown { seconds } => {
+                let row = load_or_not_found(&tx, &id)?;
+                countdown::start(&tx, &row, Approver::Countdown, seconds, now, &mut out)?;
+            }
+            Level::Auto => {
+                let row = load_or_not_found(&tx, &id)?;
+                reserve(&tx, &row, Approver::Auto, now, &mut out)?;
+            }
+        }
         tx.commit()?;
-        Ok(Proposed {
-            proposal: id,
-            created: true,
-        })
+        Ok((
+            Proposed {
+                proposal: id,
+                created: true,
+            },
+            out,
+        ))
     }
 }
 

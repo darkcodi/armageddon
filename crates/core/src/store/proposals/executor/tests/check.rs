@@ -19,6 +19,7 @@ fn approve_card(store: &mut Store, n: usize) -> (ProposalId, Executed) {
             t("11:18"),
         )
         .unwrap()
+        .0
         .proposal;
     let done = store
         .approve(&approve_params(store, &id), t("11:24"))

@@ -297,7 +297,7 @@ mod bridges {
         .unwrap();
         store.ingest_scans(&id, &[report], t("10:02")).unwrap();
 
-        store.forget_bridge(&id).unwrap();
+        store.forget_bridge(&id, t("10:03")).unwrap();
         assert!(store.bridges().unwrap().is_empty());
         assert_eq!(count(&store, "bridge_env"), 0);
         assert_eq!(count(&store, "hellos"), 0);
@@ -425,7 +425,7 @@ mod bridges {
             };
             let store = Store::open(&path).unwrap();
             assert_eq!(store.schema_version().unwrap(), Store::known_version());
-            assert_eq!(Store::known_version(), 6);
+            assert!(Store::known_version() >= 6);
             assert_eq!(rows(store.connection()), before, "every column kept");
             assert_eq!(before.len(), if with_bridges { 2 } else { 0 });
             let nulls: i64 = store

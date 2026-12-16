@@ -3,7 +3,7 @@
 //! a change is a new step at the end.
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7];
 
 /// Times are integer nanoseconds since 1970, UTC ([`super::time`]).
 const V1: &str = r#"
@@ -443,4 +443,98 @@ BEGIN SELECT RAISE(ABORT, 'a call is never removed'); END;
 /// first heard; it only moves forward ([`super::Store::set_heard`]).
 const V6: &str = r#"
 ALTER TABLE bridges ADD COLUMN last_heard_at INTEGER;
+"#;
+
+/// Version 7 (M4-core-autonomy): how much each kind may do without you (plan §4 M4), and the
+/// countdowns its levels start.
+///
+/// - `autonomy_levels` is a kind's level per bridge, `autonomy_overrides` a kind's in one scope.
+///   No row is *Ask*. *Auto* needs the person's confirmation; a countdown is 1 to 3,600 s.
+/// - `target_scopes` is every scope an event was reported under, against each ref it carries:
+///   its own id (`id`), its subject (`subject`) and its place's ref (`place`). `events.scope`
+///   holds only the latest report's; an action's target is looked up here by its ref, one index
+///   range per role ([`crate::store::proposals`]).
+/// - `approvals.sends_at` is when a countdown's approval sends: set when it is made, never
+///   changed; an approval `by: countdown` has one, one `by: auto` never.
+/// - `countdowns` holds the live ones, at most one per proposal: the row goes when the countdown
+///   ends, is cancelled or withdrawn.
+///
+/// The database keeps the rules: no action for a withdrawn approval, none while its countdown is
+/// live, none before its `sends_at`; an approval with an action is never withdrawn.
+const V7: &str = r#"
+CREATE TABLE autonomy_levels (
+  bridge_id TEXT NOT NULL,
+  kind      TEXT NOT NULL,
+  level     TEXT NOT NULL CHECK (level IN ('ask', 'countdown', 'auto', 'never')),
+  seconds   INTEGER,
+  confirmed INTEGER NOT NULL CHECK (confirmed IN (0, 1)),
+  set_at    INTEGER NOT NULL,
+  PRIMARY KEY (bridge_id, kind),
+  CHECK ((level = 'countdown') = (seconds IS NOT NULL)),
+  CHECK (seconds IS NULL OR seconds BETWEEN 1 AND 3600),
+  CHECK (level <> 'auto' OR confirmed = 1)
+) STRICT;
+
+CREATE TABLE autonomy_overrides (
+  bridge_id TEXT NOT NULL,
+  kind      TEXT NOT NULL,
+  scope     TEXT NOT NULL,
+  level     TEXT NOT NULL CHECK (level IN ('ask', 'countdown', 'auto', 'never')),
+  seconds   INTEGER,
+  confirmed INTEGER NOT NULL CHECK (confirmed IN (0, 1)),
+  set_at    INTEGER NOT NULL,
+  PRIMARY KEY (bridge_id, kind, scope),
+  CHECK ((level = 'countdown') = (seconds IS NOT NULL)),
+  CHECK (seconds IS NULL OR seconds BETWEEN 1 AND 3600),
+  CHECK (level <> 'auto' OR confirmed = 1)
+) STRICT;
+
+CREATE TABLE target_scopes (
+  bridge_id TEXT NOT NULL,
+  ref       TEXT NOT NULL,
+  role      TEXT NOT NULL CHECK (role IN ('id', 'subject', 'place')),
+  scope     TEXT NOT NULL,
+  PRIMARY KEY (bridge_id, ref, role, scope)
+) STRICT, WITHOUT ROWID;
+INSERT OR IGNORE INTO target_scopes (bridge_id, ref, role, scope)
+  SELECT bridge_id, id, 'id', scope FROM events WHERE scope IS NOT NULL;
+INSERT OR IGNORE INTO target_scopes (bridge_id, ref, role, scope)
+  SELECT bridge_id, subject, 'subject', scope FROM events WHERE scope IS NOT NULL;
+INSERT OR IGNORE INTO target_scopes (bridge_id, ref, role, scope)
+  SELECT bridge_id, json_extract(event, '$.location.ref'), 'place', scope FROM events
+  WHERE scope IS NOT NULL AND json_extract(event, '$.location.ref') IS NOT NULL;
+
+ALTER TABLE approvals ADD COLUMN sends_at INTEGER;
+CREATE TRIGGER approvals_sends_at_never_changes BEFORE UPDATE OF sends_at ON approvals
+BEGIN SELECT RAISE(ABORT, 'an approval is never changed'); END;
+CREATE TRIGGER approvals_countdown_sends_at BEFORE INSERT ON approvals
+WHEN NEW.by = 'countdown' AND NEW.sends_at IS NULL
+  OR NEW.by = 'auto' AND NEW.sends_at IS NOT NULL
+  OR NEW.sends_at IS NOT NULL AND NEW.deadline < NEW.sends_at
+BEGIN SELECT RAISE(ABORT, 'a countdown''s approval sends at its sends_at, before its deadline'); END;
+CREATE TRIGGER approvals_sent_never_withdrawn BEFORE UPDATE OF withdrawn_at ON approvals
+WHEN EXISTS (SELECT 1 FROM actions WHERE idempotency_key = NEW.idempotency_key)
+BEGIN SELECT RAISE(ABORT, 'an approval with an action is never withdrawn'); END;
+
+CREATE TABLE countdowns (
+  idempotency_key TEXT PRIMARY KEY REFERENCES approvals (idempotency_key),
+  proposal_id     TEXT NOT NULL UNIQUE REFERENCES proposals (id),
+  sends_at        INTEGER NOT NULL
+) STRICT;
+CREATE INDEX countdowns_by_time ON countdowns (sends_at);
+CREATE TRIGGER countdowns_are_their_approvals BEFORE INSERT ON countdowns
+WHEN NOT EXISTS (SELECT 1 FROM approvals WHERE idempotency_key = NEW.idempotency_key
+                   AND proposal_id = NEW.proposal_id AND sends_at = NEW.sends_at
+                   AND withdrawn_at IS NULL)
+BEGIN SELECT RAISE(ABORT, 'a countdown is its approval''s, unwithdrawn'); END;
+CREATE TRIGGER countdowns_never_change BEFORE UPDATE ON countdowns
+BEGIN SELECT RAISE(ABORT, 'a countdown is never changed'); END;
+
+CREATE TRIGGER actions_never_withdrawn BEFORE INSERT ON actions
+WHEN (SELECT withdrawn_at FROM approvals WHERE idempotency_key = NEW.idempotency_key) IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'a withdrawn approval never sends'); END;
+CREATE TRIGGER actions_never_early BEFORE INSERT ON actions
+WHEN EXISTS (SELECT 1 FROM countdowns WHERE idempotency_key = NEW.idempotency_key)
+  OR NEW.reserved_at < (SELECT sends_at FROM approvals WHERE idempotency_key = NEW.idempotency_key)
+BEGIN SELECT RAISE(ABORT, 'a countdown never sends before it ends'); END;
 "#;

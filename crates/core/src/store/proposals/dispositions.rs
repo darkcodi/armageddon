@@ -9,9 +9,10 @@ use armageddon_proto::local_api::{ProposalBrief, ProposalId, ProposalState, Stat
 use rusqlite::{TransactionBehavior, params};
 
 use super::{
-    APPROVABLE, CallError, Happened, Kind, add_activity, answer, conflict, invalid, invalid_all,
-    load_or_not_found, ns, set_state, suggestion_refused,
+    APPROVABLE, CallError, Happened, Kind, add_activity, answer, conflict, countdown, invalid,
+    invalid_all, load_or_not_found, ns, set_state, suggestion_refused,
 };
+use crate::effects::Executed;
 use crate::store::Store;
 
 /// The states you can defer from: those waiting on you that nothing is in flight for, and a
@@ -56,7 +57,8 @@ impl Store {
     /// `proposals.save_draft`: keeps an edit of the current revision without approving it, or
     /// with no payload discards it. A draft never sends and never changes the revision or its
     /// hash. It is size-checked only: a draft may be half typed, and approving it goes through
-    /// `edit_and_approve`, which checks it.
+    /// `edit_and_approve`, which checks it. An edit of a proposal counting down withdraws the
+    /// countdown first: it is pending again.
     pub fn save_draft(
         &mut self,
         params: &SaveDraft,
@@ -81,6 +83,16 @@ impl Store {
                 }
                 let payload = serde_json::to_string(payload)
                     .map_err(|e| invalid("payload", e.to_string()))?;
+                if let ProposalState::CountingDown { approval, .. } = &row.state {
+                    // An edit is a revision to come: the countdown covered this one only.
+                    countdown::withdraw(
+                        &tx,
+                        &row.id,
+                        &approval.idempotency_key,
+                        now,
+                        &mut Executed::default(),
+                    )?;
+                }
                 tx.prepare_cached(
                     "INSERT INTO drafts (proposal_id, base_revision, payload, saved_at)
                      VALUES (?1, ?2, ?3, ?4)

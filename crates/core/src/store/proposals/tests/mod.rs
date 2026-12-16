@@ -1,7 +1,10 @@
 //! The proposals store's tests, on the fixtures' story: Dana's reply, PAY-42's move, the
 //! comment on pay/api!118, the post in #checkout-oncall and the reaction to Priya's message.
 
+mod autonomy;
+mod autonomy_model;
 mod bytes;
+mod countdowns;
 mod db;
 mod edits;
 mod groups;
@@ -74,14 +77,46 @@ pub(super) fn bridge(id: &str) -> BridgeId {
 }
 
 fn hello(system: &str, kinds: Value) -> Hello {
+    hello_with(system, kinds, &[("c", "c")])
+}
+
+/// A hello declaring `kinds` and `scopes`, each an id and its label.
+pub(super) fn hello_with(system: &str, kinds: Value, scopes: &[(&str, &str)]) -> Hello {
+    let scopes: Vec<Value> = scopes
+        .iter()
+        .map(|(id, label)| {
+            json!({"id": id, "label": label, "kind": "channel", "interval_seconds": 300})
+        })
+        .collect();
     serde_json::from_value(json!({
         "protocol": "1.0", "bridge": {"name": system, "version": "1"},
         "base_url": "http://127.0.0.1:47900", "system": system, "state": "ok",
-        "scopes": [{"id": "c", "label": "c", "kind": "channel", "interval_seconds": 300}],
+        "scopes": scopes,
         "event_kinds": [], "action_kinds": kinds,
         "request_kinds": [{"kind": "test.ping"}]
     }))
     .unwrap()
+}
+
+/// The kinds the world's bridge `id` declares.
+pub(super) fn world_kinds(id: &str) -> Value {
+    match id {
+        "slack" => json!([
+            decl("message.reply", &["exists", "not_replied_since"]),
+            decl("message.send", &[]),
+            decl("message.react", &["exists"]),
+            decl("test.echo", &[])
+        ]),
+        "jira" => json!([
+            decl("ticket.transition", &["ticket_status"]),
+            decl("test.echo", &[])
+        ]),
+        "gitlab" => json!([
+            decl("change.comment", &["change_head_sha", "exists"]),
+            decl("test.echo", &[])
+        ]),
+        _ => json!([decl("test.echo", &[])]),
+    }
 }
 
 fn decl(kind: &str, preconditions: &[&str]) -> Value {
@@ -98,33 +133,8 @@ pub(super) fn world() -> Store {
 
 /// Gives `store` the world's bridges, hellos and events.
 pub(super) fn populate(store: &mut Store) {
-    let hellos = [
-        (
-            "slack",
-            json!([
-                decl("message.reply", &["exists", "not_replied_since"]),
-                decl("message.send", &[]),
-                decl("message.react", &["exists"]),
-                decl("test.echo", &[])
-            ]),
-        ),
-        (
-            "jira",
-            json!([
-                decl("ticket.transition", &["ticket_status"]),
-                decl("test.echo", &[])
-            ]),
-        ),
-        (
-            "gitlab",
-            json!([
-                decl("change.comment", &["change_head_sha", "exists"]),
-                decl("test.echo", &[])
-            ]),
-        ),
-        ("splunk", json!([decl("test.echo", &[])])),
-    ];
-    for (id, kinds) in hellos {
+    for id in ["slack", "jira", "gitlab", "splunk"] {
+        let kinds = world_kinds(id);
         store
             .insert_bridge(&Registration {
                 id: bridge(id),
@@ -215,6 +225,7 @@ pub(super) fn reply(store: &mut Store, key: &str) -> ProposalId {
     store
         .propose(&dev(card, key), &Author::Dev, &Accept, t("11:18"))
         .unwrap()
+        .0
         .proposal
 }
 
@@ -292,10 +303,21 @@ pub(super) fn dump(store: &Store) -> Vec<String> {
         "actions",
         "activity",
         "feedback",
+        "countdowns",
+        "autonomy_levels",
+        "autonomy_overrides",
+        "target_scopes",
     ] {
         let conn = store.connection();
         let mut stmt = conn
-            .prepare(&format!("SELECT * FROM {table} ORDER BY rowid"))
+            .prepare(&format!(
+                "SELECT * FROM {table} ORDER BY {}",
+                if table == "target_scopes" {
+                    "bridge_id, ref, role, scope"
+                } else {
+                    "rowid"
+                }
+            ))
             .unwrap();
         let columns = stmt.column_count();
         let rows = stmt

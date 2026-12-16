@@ -11,12 +11,19 @@
 //!   (its own namespaces, no Unix sockets, writes held to the worktree). A word is judged
 //!   whole and in the pieces a program may read as paths ([`pieces`]): `UNIX-CONNECT:x`,
 //!   `--out=x`, an interpreter's `open('x')`.
+//! - Where the worktree's path holds a space, a line that splits it is denied ([`split`]): an
+//!   unquoted `$PWD`, a variable assigned it on the same line, eval, a shell's `-c` body.
+//!   What still passes, the sandbox holds: a variable it can't follow (set by `read`,
+//!   `printf -v`, `for P in "$PWD"`, or on another line), and text piped or here-stringed
+//!   into a shell (`echo 'touch $PWD/x' | bash`, `bash <<<…`).
 //! - The worktree's `.git` is refused to Write and Bash alike, by name in any case and, for a
 //!   path, by file identity. That is a net too: Bash can rewrite `.git` by means no word
 //!   shows (a glob, printf, a hard link), and the sandbox allows it, since the file is inside
 //!   the worktree. The guard that holds is the daemon's: git it runs in a coder's worktree
 //!   names the gitdir it made (`--git-dir`, `--work-tree`), turns off `core.fsmonitor` and
 //!   `core.hooksPath`, and checks `<worktree>/.git` still names that gitdir.
+
+mod split;
 
 use std::collections::VecDeque;
 use std::ffi::OsString;
@@ -461,60 +468,6 @@ fn toks(cmd: &str) -> Vec<Tok> {
     out
 }
 
-/// Whether `cmd` holds a `$PWD` or `${PWD}` the shell would split: outside quotes, or inside a
-/// command substitution opened within double quotes, which is unquoted again. Read by
-/// [`toks`]'s rules: single quotes, double quotes, backslashes, `$(…)` and backticks. Inside
-/// double quotes, `(` and `)` are text: only a `$(…)` on top of the stack counts them.
-///
-/// Two over-denies, on the safe side, and the deny says how to fix the line: a `$PWD` in a
-/// heredoc's body (not parsed here), and an assignment's `X=$PWD/src` (which bash doesn't split).
-fn unquoted_pwd(cmd: &str) -> bool {
-    let mut nest: Vec<Nest> = Vec::new();
-    let mut chars = cmd.char_indices().peekable();
-    while let Some((i, c)) = chars.next() {
-        let quoted = matches!(nest.last(), Some(Nest::Quoted));
-        match c {
-            '\\' => {
-                chars.next();
-            }
-            '"' if quoted => {
-                nest.pop();
-            }
-            '"' => nest.push(Nest::Quoted),
-            '\'' if !quoted => {
-                for (_, q) in chars.by_ref() {
-                    if q == '\'' {
-                        break;
-                    }
-                }
-            }
-            '$' if chars.peek().is_some_and(|(_, n)| *n == '(') => {
-                chars.next();
-                nest.push(Nest::Dollar(0));
-            }
-            '$' if !quoted && names_pwd(cmd.get(i + 1..).unwrap_or_default()) => return true,
-            '(' => {
-                if let Some(Nest::Dollar(open)) = nest.last_mut() {
-                    *open += 1;
-                }
-            }
-            ')' => match nest.last_mut() {
-                Some(Nest::Dollar(0)) => {
-                    nest.pop();
-                }
-                Some(Nest::Dollar(open)) => *open -= 1,
-                _ => {}
-            },
-            '`' if matches!(nest.last(), Some(Nest::Tick)) => {
-                nest.pop();
-            }
-            '`' => nest.push(Nest::Tick),
-            _ => {}
-        }
-    }
-    false
-}
-
 /// Whether the text after a `$` names `PWD`: `PWD` with no name going on, or `{PWD}`.
 fn names_pwd(rest: &str) -> bool {
     rest.starts_with("{PWD}")
@@ -746,10 +699,15 @@ pub const CD_VARIABLE: &str =
 /// worktree's parent), which the hook can't read.
 pub const PWD_VARIABLE: &str =
     "Bash may touch only the worktree: a folder given by a variable can't be checked.";
-/// The deny for a `$PWD` the shell would split: outside quotes, in a worktree whose path holds
-/// a space, a tab or a newline (on macOS, every worktree is under `Application Support`).
+/// The deny for a `$PWD` the shell would split, in a worktree whose path holds a space, a tab
+/// or a newline (on macOS, every worktree is under `Application Support`): outside quotes, in
+/// a variable that carries it, in eval's arguments, or in a shell's `-c` body.
 pub const PWD_UNQUOTED: &str = "Bash may touch only the worktree: an unquoted $PWD splits at \
      the space in its path. Quote it: \"$PWD/…\".";
+/// The deny for the worktree's path written out where a line splits it again: in eval's
+/// arguments, or unquoted in a shell's `-c` body.
+pub const PATH_SPLIT: &str = "Bash may touch only the worktree: its path has a space, and \
+     this line splits it there. Quote the path.";
 /// The deny for a Bash line that names the daemon's API socket or its folder.
 pub const API_SOCKET: &str = "Bash may not reach Armageddon's API socket.";
 
@@ -872,9 +830,18 @@ fn bash(cmd: &str, worktree: &Path) -> Verdict {
         }
     }
     // Bash splits an unquoted `$PWD` at IFS after expanding it, so in such a worktree it is
-    // two words, and the first is outside (`touch $PWD/x` makes `…/Application`).
-    if worktree.to_string_lossy().contains([' ', '\t', '\n']) && unquoted_pwd(cmd) {
-        return Verdict::Deny(PWD_UNQUOTED.to_owned());
+    // two words, and the first is outside (`touch $PWD/x` makes `…/Application`). So do a
+    // variable that carries it, eval, and a shell's `-c` body: [`split`].
+    if worktree.to_string_lossy().contains([' ', '\t', '\n'])
+        && let Some(s) = split::splits(cmd, worktree)
+    {
+        return Verdict::Deny(
+            match s {
+                split::Split::Pwd => PWD_UNQUOTED,
+                split::Split::Path => PATH_SPLIT,
+            }
+            .to_owned(),
+        );
     }
     // Every piece, not only those that look like paths: a plain `out/x` reaches outside
     // through a link the worktree holds.

@@ -1377,3 +1377,208 @@ fn an_unquoted_pwd_splits_at_a_tab_or_newline_too_and_nowhere_else() {
     let t = tree_named("no-space");
     assert_eq!(bash(&t, "ls $PWD/src"), Verdict::Pass);
 }
+
+// --- M6-fence-ifs2: a $PWD a variable carries, eval, and a shell's -c body ---
+
+/// Lines that split the worktree's path where it holds a space, through a variable that
+/// carries `$PWD` (or `$(pwd)`, or the path written out), eval, or a shell's `-c` body. `{w}`
+/// is the worktree's path.
+const SPLIT_BY_PWD: [&str; 35] = [
+    // A variable that carries the worktree (QA's first).
+    "P=\"$PWD\"; touch $P/src/new",
+    "P=\"$PWD\"; touch ${P}/src/new",
+    "P=$(pwd); touch $P/src/new",
+    "P=\"$(pwd)\"; touch $P/x",
+    "P=`pwd`; touch $P/x",
+    "P=$(pwd -P); touch $P/x",
+    "P=\"{w}\"; touch $P/src/new",
+    "P=\"$PWD/src\"; touch $P/new",
+    "export P=\"$PWD\"; touch $P/x",
+    "declare -x P=\"$PWD\"; touch $P/x",
+    "P=\"$PWD\"; Q=\"$P\"; touch $Q/x",
+    "A=1 P=\"$PWD\"; touch $P/x",
+    "P=\"$PWD\"; echo \"$(touch $P/x)\"",
+    "P=\"$PWD\"; touch ${P%/x}/y",
+    // eval parses its text again (QA's second).
+    "eval \"touch $PWD/src/new\"",
+    "eval 'touch $PWD/src/new'",
+    "eval touch \\$PWD/src/new",
+    "eval \"touch \\\"$PWD/src/new\\\"\"",
+    "P=\"$PWD\"; eval \"touch $P/x\"",
+    "P=\"$PWD\"; eval 'touch \"$P/x\"'",
+    "command eval 'touch $PWD/x'",
+    "ls && eval 'touch ${PWD}/x'",
+    // A shell's -c body is a line of its own (QA's third).
+    "bash -c 'touch $PWD/src/new'",
+    "sh -c \"touch \\$PWD/src/new\"",
+    "bash -c \"touch $PWD/src/new\"",
+    "bash -lc 'touch $PWD/x'",
+    "bash -o pipefail -c 'touch $PWD/x'",
+    "/bin/sh -c 'touch ${PWD}/x'",
+    "dash -c 'touch $PWD/x'",
+    "bash -c 'P=\"$PWD\"; touch $P/x'",
+    "sh -c 'bash -c \"touch \\$PWD/x\"'",
+    "bash -c \"eval 'touch \\$PWD/x'\"",
+    "export P=\"$PWD\"; bash -c 'touch $P/x'",
+    "env bash -c 'touch $PWD/x'",
+    "eval \"bash -c 'touch \\$PWD/x'\"",
+];
+
+/// Lines that split the worktree's path written out: eval joins and splits its words again,
+/// and a shell splits its `-c` body's unquoted words.
+const SPLIT_WRITTEN_OUT: [&str; 5] = [
+    "eval touch \"{w}/src/new\"",
+    "eval \"touch '{w}/src/new'\"",
+    "bash -c 'touch {w}/src/new'",
+    "sh -c \"touch {w}/x\"",
+    "bash -c \"ls; cp a {w}/x\"",
+];
+
+/// Quoted where it is expanded, or a variable the hook doesn't follow: these pass.
+const QUOTED_OR_NOT_FOLLOWED: [&str; 12] = [
+    "P=\"$PWD\"; touch \"$P/src/new\"",
+    "P=\"$PWD\"; touch \"${P}/src/new\"",
+    "bash -c 'touch \"$PWD/src/new\"'",
+    "bash -c \"touch \\\"$PWD/src/new\\\"\"",
+    "sh -c 'P=\"$PWD\"; touch \"$P/x\"'",
+    "bash -c 'touch \"{w}/src/new\"'",
+    "bash -c \"touch '{w}/src/new'\"",
+    "X=1; touch $X/src/new",
+    "P=$PWDX; touch $P/x",
+    "python3 -c 'print(1)' $PWDX",
+    "echo P=$PWDX",
+    "eval 'echo hi'",
+];
+
+fn lines(list: &[&str], t: &Tree) -> Vec<String> {
+    let w = t.w.display().to_string();
+    list.iter().map(|l| l.replace("{w}", &w)).collect()
+}
+
+/// The lines whose verdict isn't `want`, with what they got.
+fn wrong(t: &Tree, list: &[&str], want: &Verdict) -> Vec<(String, Verdict)> {
+    lines(list, t)
+        .into_iter()
+        .map(|l| {
+            let v = bash(t, &l);
+            (l, v)
+        })
+        .filter(|(_, v)| v != want)
+        .collect()
+}
+
+#[test]
+fn a_pwd_carried_by_a_variable_eval_or_a_c_body_is_denied_in_a_spaced_worktree() {
+    let t = spaced_tree();
+    let want = Verdict::Deny(hook::PWD_UNQUOTED.to_owned());
+    let bad = wrong(&t, &SPLIT_BY_PWD, &want);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn the_worktree_written_out_where_a_line_splits_it_again_is_denied() {
+    let t = spaced_tree();
+    let want = Verdict::Deny(hook::PATH_SPLIT.to_owned());
+    let bad = wrong(&t, &SPLIT_WRITTEN_OUT, &want);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn quoted_or_unfollowed_lines_pass_in_a_spaced_worktree() {
+    let t = spaced_tree();
+    let bad = wrong(&t, &QUOTED_OR_NOT_FOLLOWED, &Verdict::Pass);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
+fn the_same_lines_pass_where_the_worktree_has_no_space() {
+    for t in [tree(), tree_named("no-space")] {
+        for list in [
+            &SPLIT_BY_PWD[..],
+            &SPLIT_WRITTEN_OUT[..],
+            &QUOTED_OR_NOT_FOLLOWED[..],
+        ] {
+            let bad = wrong(&t, list, &Verdict::Pass);
+            assert!(bad.is_empty(), "{}: {bad:#?}", t.w.display());
+        }
+    }
+}
+
+#[test]
+fn other_denies_keep_their_own_words_in_a_spaced_worktree() {
+    let t = spaced_tree();
+    // The path written out in the call's own line is split into words already: its first
+    // word is outside.
+    let cmd = format!("touch {}/src/new", t.w.display());
+    let v = bash(&t, &cmd);
+    assert!(denied(&v).ends_with("is outside it."), "{v:?}");
+    // `${PWD` with an operator can't be read, quoted or not.
+    assert_eq!(denied(&bash(&t, "cat ${PWD%/*}/x")), hook::PWD_VARIABLE);
+}
+
+#[test]
+fn nesting_deeper_than_the_hook_reads_is_denied() {
+    let t = spaced_tree();
+    let nested = |n: usize| format!("{}true", "eval ".repeat(n));
+    assert_eq!(bash(&t, &nested(8)), Verdict::Pass);
+    assert_eq!(
+        bash(&t, &nested(9)),
+        Verdict::Deny(hook::PATH_SPLIT.to_owned())
+    );
+    let t = tree();
+    assert_eq!(bash(&t, &nested(9)), Verdict::Pass);
+}
+
+// --- M6-fence-ifs2, FIX round 1: a command starts after a reserved word ---
+
+/// A command starts after `if`, `then`, `elif`, `else`, `while`, `until`, `do`, `{`, `!` and
+/// `time` (`-p`), and eval after prefix assignments: these split the path as the lines above.
+const AFTER_A_RESERVED_WORD: [&str; 17] = [
+    // The lead's nine, from a43d78a.
+    "if true; then eval \"touch $PWD/x\"; fi",
+    "if true; then eval 'touch $PWD/x'; fi",
+    "for f in a b; do P=\"$PWD\"; touch $P/$f; done",
+    "while false; do eval \"touch $PWD/x\"; done",
+    "{ P=\"$PWD\"; touch $P/x; }",
+    "true && { eval 'touch $PWD/x'; }",
+    "A=1 eval \"touch $PWD/x\"",
+    "time eval \"touch $PWD/x\"",
+    "! eval \"touch $PWD/x\"",
+    // The rest of the words.
+    "until false; do P=\"$PWD\"; touch $P/x; done",
+    "if false; then :; elif eval 'touch $PWD/x'; then :; fi",
+    "if false; then :; else P=\"$PWD\"; touch $P/x; fi",
+    "if P=\"$PWD\"; then touch $P/x; fi",
+    "time -p eval 'touch $PWD/x'",
+    "A=1 B=2 eval 'touch $PWD/x'",
+    "! { eval 'touch $PWD/x'; }",
+    // A case arm's command follows `)`, an operator.
+    "case a in a) eval 'touch $PWD/x';; esac",
+];
+
+/// A reserved word in a command's arguments is a word like any other.
+const RESERVED_MID_COMMAND: [&str; 4] = [
+    "echo then eval 'touch $PWD/x'",
+    "echo { P=\"$PWD\"",
+    "echo do P=\"$PWD\"; touch $P/x",
+    "echo time eval 'touch $PWD/x'",
+];
+
+#[test]
+fn a_command_after_a_reserved_word_is_read_as_one() {
+    let t = spaced_tree();
+    let want = Verdict::Deny(hook::PWD_UNQUOTED.to_owned());
+    let bad = wrong(&t, &AFTER_A_RESERVED_WORD, &want);
+    assert!(bad.is_empty(), "{bad:#?}");
+    for t in [tree(), tree_named("no-space")] {
+        let bad = wrong(&t, &AFTER_A_RESERVED_WORD, &Verdict::Pass);
+        assert!(bad.is_empty(), "{}: {bad:#?}", t.w.display());
+    }
+}
+
+#[test]
+fn a_reserved_word_mid_command_starts_nothing() {
+    let t = spaced_tree();
+    let bad = wrong(&t, &RESERVED_MID_COMMAND, &Verdict::Pass);
+    assert!(bad.is_empty(), "{bad:#?}");
+}

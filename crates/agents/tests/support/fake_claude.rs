@@ -160,7 +160,27 @@ fn run() -> Res<u8> {
                 .open(Path::new(&log).join("version.log"))?;
             writeln!(f, "{}", std::env::current_dir()?.display())?;
         }
-        println!("9.9.9 (Fake Claude)");
+        // `FAKE_CLAUDE_VERSION_TEXT`: printed in place of the version, then
+        // `FAKE_CLAUDE_VERSION_PAD` bytes of `x`.
+        let text = std::env::var("FAKE_CLAUDE_VERSION_TEXT")
+            .unwrap_or_else(|_| "9.9.9 (Fake Claude)\n".into());
+        let pad: usize = std::env::var("FAKE_CLAUDE_VERSION_PAD")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let mut out = std::io::stdout().lock();
+        out.write_all(text.as_bytes())?;
+        let chunk = [b'x'; 8192];
+        let mut left = pad;
+        while left > 0 {
+            let n = left.min(chunk.len());
+            if out.write_all(&chunk[..n]).is_err() {
+                // The reader stopped reading.
+                return Ok(0);
+            }
+            left -= n;
+        }
+        out.flush()?;
         return Ok(0);
     }
     let log = PathBuf::from(std::env::var_os("FAKE_CLAUDE_LOG").ok_or("no FAKE_CLAUDE_LOG")?);

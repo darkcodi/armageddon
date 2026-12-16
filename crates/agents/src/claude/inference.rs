@@ -21,6 +21,10 @@ use crate::spec::{InferenceRequest, SpecError};
 const STDERR_TAIL: usize = 2048;
 /// How long `claude --version` may take.
 const VERSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// The most of `--version`'s output read.
+const VERSION_BYTES: usize = 4 * 1024;
+/// The longest version kept.
+const VERSION_CHARS: usize = 100;
 /// The most of a call's stdout kept: its one result object, capped as a session caps a
 /// line. A result cut short doesn't parse, and the call ends as `Exit`.
 const MAX_STDOUT: usize = 32 << 20;
@@ -71,26 +75,52 @@ impl ClaudeInference {
         Ok(g)
     }
 
-    /// `claude --version`, in the call's environment and folder; `None` if it doesn't say.
+    /// `claude --version`, in the call's environment and folder; `None` if it doesn't say
+    /// a version. At most [`VERSION_BYTES`] are read: more is no version, and the process
+    /// is ended (`kill_on_drop`).
     async fn version(&self, cwd: &std::path::Path) -> Option<String> {
-        let out = tokio::time::timeout(
-            VERSION_TIMEOUT,
-            Process::new(&self.program)
-                .arg("--version")
-                .env_clear()
-                .envs(clean_env(self.parent_env.iter().cloned()))
-                .current_dir(cwd)
-                .stdin(Stdio::null())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .output(),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        let v = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        (out.status.success() && !v.is_empty()).then_some(v)
+        let mut child = Process::new(&self.program)
+            .arg("--version")
+            .env_clear()
+            .envs(clean_env(self.parent_env.iter().cloned()))
+            .current_dir(cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let stdout = child.stdout.take()?;
+        let mut head = Vec::new();
+        let read = async {
+            // One byte past the cap tells an output that doesn't stop.
+            stdout
+                .take(VERSION_BYTES as u64 + 1)
+                .read_to_end(&mut head)
+                .await
+                .ok()?;
+            if head.len() > VERSION_BYTES {
+                return None;
+            }
+            child.wait().await.ok()
+        };
+        let status = tokio::time::timeout(VERSION_TIMEOUT, read).await.ok()??;
+        if !status.success() {
+            return None;
+        }
+        version_line(&head)
     }
+}
+
+/// The first line of `--version`'s output, if it reads as a version: printable, and at
+/// most [`VERSION_CHARS`]. It goes into every triage record.
+pub(crate) fn version_line(out: &[u8]) -> Option<String> {
+    let line = std::str::from_utf8(out).ok()?.lines().next()?.trim();
+    let printable = line
+        .chars()
+        .all(|c| !c.is_control() && !crate::prompt::is_escaped(c));
+    (printable && !line.is_empty() && line.chars().count() <= VERSION_CHARS)
+        .then(|| line.to_owned())
 }
 
 /// What a call's process gave back, as it came.
@@ -280,5 +310,22 @@ mod tests {
             read_capped(&mut small, 1000, Keep::Tail).await,
             b"all of it"
         );
+    }
+
+    #[test]
+    fn a_version_is_one_short_printable_line() {
+        let ok = |b: &[u8]| version_line(b);
+        assert_eq!(
+            ok(b"2.1.348 (Claude Code)\n").as_deref(),
+            Some("2.1.348 (Claude Code)")
+        );
+        assert_eq!(ok(b"  9.9.9  \nmore\n").as_deref(), Some("9.9.9"));
+        assert_eq!(ok(&[b'9'; 100]).map(|v| v.len()), Some(100));
+        assert_eq!(ok(&[b'9'; 101]), None);
+        assert_eq!(ok("9.9\u{202e}9".as_bytes()), None);
+        assert_eq!(ok(b"9.9\x1b[2J"), None);
+        assert_eq!(ok(b"\xff\xfe"), None);
+        assert_eq!(ok(b""), None);
+        assert_eq!(ok(b"\n9.9.9"), None);
     }
 }

@@ -1,7 +1,8 @@
 //! What the model sees of an event: everything a person would read to triage it, and
 //! nothing the source keeps for itself.
 //!
-//! Left out: ids, links, the scope, refs, scan and request ids, and `raw`, which SPEC §10.1
+//! Left out: whether you answered it (rule 3 settles every event you answered, so none in
+//! a call is), ids, links, the scope, refs, scan and request ids, and `raw`, which SPEC §10.1
 //! says is "never interpreted" (sending it to a model would interpret it, at up to 256 KiB a
 //! call). Of the context, only the last [`CONTEXT_KEPT`] items.
 
@@ -59,9 +60,6 @@ pub struct TriageItem {
     /// The title of the workstream it was matched to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workstream: Option<String>,
-    /// You replied in its subject after it.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub answered: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -125,6 +123,5 @@ pub fn view(te: &TriageEvent, r#ref: &str) -> TriageItem {
         fields: e.fields.clone(),
         attachments: e.attachments.iter().map(|a| a.name.clone()).collect(),
         workstream: te.workstream.clone(),
-        answered: te.answered,
     }
 }

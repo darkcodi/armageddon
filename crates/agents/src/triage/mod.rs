@@ -28,7 +28,7 @@ use serde_json::Value;
 
 use crate::model::Role;
 use crate::prompt::{Nonce, data_json, without_escaped};
-use crate::runtime::{Inference, schema_for};
+use crate::runtime::{Inference, InferenceError, schema_for};
 use crate::spec::{Budget, InferenceRequest};
 
 pub use collector::Collector;
@@ -124,6 +124,7 @@ pub enum Why {
         raised: Option<Floor>,
     },
     Fallback {
+        #[serde(flatten)]
         fallback: Fallback,
     },
 }
@@ -158,17 +159,53 @@ pub enum Skip {
 }
 
 /// Why an event has no verdict of the model's.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "fallback", rename_all = "snake_case")]
 pub enum Fallback {
-    /// The call failed, or its answer didn't read.
-    CallFailed { error: String },
+    /// The call failed, or its answer didn't read. What it said is in the record alone:
+    /// it may quote the model, or what an event steered the model to say.
+    CallFailed { failure: Failure },
     /// The answer had no verdict for it.
     Missing,
     /// The answer had more than one.
     Duplicated,
     /// Its data alone is over a call's size.
     TooLarge,
+}
+
+/// What failed, in our words.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Failure {
+    /// No prompt: no random nonce, or data that holds it.
+    Prompt,
+    /// A request the runtime refused before running it.
+    Request,
+    /// The runtime couldn't start.
+    Spawn,
+    /// It exited with no result.
+    Exit,
+    /// Its result says it failed, such as a spent budget.
+    Failed,
+    /// A result with no output.
+    NoOutput,
+    /// Output that doesn't read as the answer.
+    Output,
+    Timeout,
+}
+
+impl Failure {
+    pub fn of(e: &InferenceError) -> Self {
+        match e {
+            InferenceError::Spec(_) => Self::Request,
+            InferenceError::Spawn(_) => Self::Spawn,
+            InferenceError::Exit { .. } => Self::Exit,
+            InferenceError::Failed { .. } => Self::Failed,
+            InferenceError::NoOutput => Self::NoOutput,
+            InferenceError::Mismatch { .. } => Self::Output,
+            InferenceError::Timeout(_) => Self::Timeout,
+        }
+    }
 }
 
 /// Kind, needs_you and playbook.
@@ -258,7 +295,10 @@ pub struct CallRecord {
     pub schema: Value,
     /// The structured output, as it came.
     pub output: Option<Value>,
-    /// Why there is no output.
+    /// What failed, in our words: no output, or output that didn't read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Failure>,
+    /// What failed, in the runtime's or the parser's words, whole.
     pub error: Option<String>,
     /// What was done to the answer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -443,6 +483,7 @@ async fn call(
         prompt: String::new(),
         schema: schema.clone(),
         output: None,
+        failure: None,
         error: None,
         notes: Vec::new(),
         model: None,
@@ -457,7 +498,8 @@ async fn call(
         Ok(b) => b,
         Err(e) => {
             rec.error = Some(e.to_string());
-            let (got, _) = settle(Err(&e.to_string()), &part.refs, &part.floors);
+            rec.failure = Some(Failure::Prompt);
+            let (got, _) = settle(Err(Failure::Prompt), &part.refs, &part.floors);
             return (rec, got);
         }
     };
@@ -475,58 +517,53 @@ async fn call(
     let started = Instant::now();
     let answer = inference.generate_json(req, schema).await;
     rec.duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let (got, notes) = match answer {
+    let read = match answer {
         Ok(g) => {
             rec.model = g.model;
             rec.version = g.version;
             rec.cost_usd = g.cost_usd;
+            let read = read_answer(&g.value);
             rec.output = Some(g.value);
-            settle(
-                Ok(rec.output.as_ref().unwrap_or(&Value::Null)),
-                &part.refs,
-                &part.floors,
-            )
+            read.map_err(|why| {
+                rec.error = Some(why);
+                Failure::Output
+            })
         }
         Err(e) => {
             rec.error = Some(e.to_string());
-            settle(Err(&e.to_string()), &part.refs, &part.floors)
+            Err(Failure::of(&e))
         }
     };
+    rec.failure = read.as_ref().err().copied();
+    let (got, notes) = settle(read, &part.refs, &part.floors);
     rec.notes = notes;
     (rec, got)
 }
 
-/// The verdicts a call's output gives its refs.
+/// The output as the answer type, or where it didn't match.
+fn read_answer(output: &Value) -> Result<TriageAnswer, String> {
+    serde_path_to_error::deserialize(output)
+        .map_err(|e| format!("the output doesn't match at {}: {}", e.path(), e.inner()))
+}
+
+/// The verdicts a call's answer gives its refs.
 fn settle(
-    output: Result<&Value, &str>,
+    answer: Result<TriageAnswer, Failure>,
     refs: &[CallRef],
     floors: &HashMap<String, Floor>,
 ) -> (Vec<(EventId, Verdict)>, Vec<Note>) {
-    let failed = |error: String| {
-        let all = refs
-            .iter()
-            .map(|r| {
-                let error = error.clone();
-                (
-                    r.event.clone(),
-                    Verdict::fallback(Fallback::CallFailed { error }),
-                )
-            })
-            .collect();
-        (all, Vec::new())
-    };
-    let answer: TriageAnswer = match output {
-        Err(e) => return failed(e.to_owned()),
-        Ok(v) => match serde_path_to_error::deserialize(v) {
-            Ok(a) => a,
-            Err(e) => {
-                return failed(format!(
-                    "the output doesn't match at {}: {}",
-                    e.path(),
-                    e.inner()
-                ));
-            }
-        },
+    let answer = match answer {
+        Ok(a) => a,
+        Err(failure) => {
+            let all = refs
+                .iter()
+                .map(|r| {
+                    let v = Verdict::fallback(Fallback::CallFailed { failure });
+                    (r.event.clone(), v)
+                })
+                .collect();
+            return (all, Vec::new());
+        }
     };
     let mut notes = Vec::new();
     let mut by_ref: HashMap<&str, Vec<&schema::ModelVerdict>> = HashMap::new();
@@ -633,10 +670,11 @@ pub async fn replay(
             .iter()
             .filter_map(|r| floors.get(&r.event).map(|f| (r.r#ref.clone(), *f)))
             .collect();
-        let recorded = match (&c.output, &c.error) {
-            (Some(v), _) => settle(Ok(v), &c.refs, &call_floors).0,
-            (None, e) => settle(Err(e.as_deref().unwrap_or("")), &c.refs, &call_floors).0,
+        let was = match &c.output {
+            Some(v) => read_answer(v).map_err(|_| Failure::Output),
+            None => Err(c.failure.unwrap_or(Failure::NoOutput)),
         };
+        let recorded = settle(was, &c.refs, &call_floors).0;
         let req = InferenceRequest {
             role: Role::Triage,
             cwd: cfg.cwd.clone(),
@@ -649,7 +687,8 @@ pub async fn replay(
         let now = match inference.generate_json(req, c.schema.clone()).await {
             Ok(g) => {
                 report.cost_usd += g.cost_usd.unwrap_or(0.0);
-                settle(Ok(&g.value), &c.refs, &call_floors).0
+                let is = read_answer(&g.value).map_err(|_| Failure::Output);
+                settle(is, &c.refs, &call_floors).0
             }
             Err(e) => {
                 report.errors.push((i, e.to_string()));

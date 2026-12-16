@@ -133,6 +133,44 @@ async fn the_model_and_the_version_are_read_for_every_call() {
     }
 }
 
+/// `--version` is read up to 4 KiB, and kept only as one short printable line; what isn't
+/// a version doesn't fail the call.
+#[tokio::test]
+async fn a_version_that_isnt_one_is_none() {
+    let cases: [(&str, &str, &str, Option<&str>); 4] = [
+        (
+            "plain",
+            "9.9.9 (Fake Claude)\n",
+            "0",
+            Some("9.9.9 (Fake Claude)"),
+        ),
+        // 1 MiB after a version line: more than a version.
+        ("1 MiB", "9.9.9 (Fake Claude)\n", "1048576", None),
+        ("bidi", "9.9.9 \u{202e}(Fake Claude)\n", "0", None),
+        ("long", "", "101", None),
+    ];
+    for (name, text, pad, want) in cases {
+        let d = Dirs::new(&json!({ "inference": [result(json!({
+            "structured_output": {"kind": "fyi", "needs_reply": false}
+        }))] }));
+        let mut env = d.parent_env();
+        env.push(("FAKE_CLAUDE_VERSION_TEXT".into(), text.into()));
+        env.push(("FAKE_CLAUDE_VERSION_PAD".into(), pad.into()));
+        let inf = ClaudeInference::new(fake_claude(), env);
+        let started = Instant::now();
+        let g = within(
+            MINUTE,
+            "the call",
+            generate::<Triage>(&inf, request(&d, MINUTE)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(g.version.as_deref(), want, "{name}");
+        // Not the version's 10 s timeout.
+        assert!(started.elapsed() < Duration::from_secs(5), "{name}");
+    }
+}
+
 #[tokio::test]
 async fn output_of_another_shape_is_a_mismatch() {
     let (_d, r) = call(

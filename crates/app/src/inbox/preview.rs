@@ -7,7 +7,7 @@ use armageddon_proto::hello::Account;
 use armageddon_proto::local_api::bridges::HelloFacts;
 use armageddon_proto::local_api::proposals::{ActionDetail, Proposal, What};
 use armageddon_proto::payloads::{Assignee, Side, StandardPayload, TextFormat};
-use armageddon_proto::requests::ObjectResult;
+use armageddon_proto::requests::{ChangeDiffResult, ObjectResult};
 use armageddon_proto::{Actor, BridgeId, Ref};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -596,6 +596,16 @@ fn assign(f: &Facts, ticket: &Ref, to: &Assignee, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// The short form of the commit whose lines a side shows: the base's for the old side, the
+/// head's for the new (QA e32006a/02).
+fn commit_of(diff: &ChangeDiffResult, side: Side) -> String {
+    let commit = match side {
+        Side::New => &diff.head_sha,
+        Side::Old => &diff.base_sha,
+    };
+    commit.as_str().chars().take(7).collect()
+}
+
 /// The lines a line comment sits on, from the MR's diff: the hunk around it (or the excerpt's
 /// four lines), their common indent taken off, the commented line highlighted.
 fn diff_excerpt(
@@ -631,7 +641,7 @@ fn diff_excerpt(
         .unwrap_or(0);
     let theme = cx.theme();
     let states = States::current(cx);
-    let sha: String = diff.diff.head_sha.as_str().chars().take(7).collect();
+    let sha = commit_of(&diff.diff, side);
     let head = h_flex()
         .w_full()
         .gap(px(8.))
@@ -1079,6 +1089,16 @@ mod tests {
         let ticket: Ref = "jira:issue:PAY-57".parse().unwrap();
         let status = f.object(&ticket).and_then(|o| field_str(o, "status"));
         assert_eq!(status.as_deref(), Some("To Do"));
+    }
+
+    /// The excerpt's header names the commit whose lines it shows (QA e32006a/02): the base
+    /// for the old side, the head for the new.
+    #[test]
+    fn the_excerpt_names_the_commit_of_its_side() {
+        let p = cards().swap_remove(14);
+        let diff = p.action.unwrap().context.diff.unwrap().diff;
+        assert_eq!(commit_of(&diff, Side::Old), "5e0f2a7");
+        assert_eq!(commit_of(&diff, Side::New), "a41c9e2");
     }
 
     /// A comment on the old side sits on the old side's line, numbered as the old side

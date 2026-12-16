@@ -9,6 +9,7 @@ use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::Bridge;
 use armageddon_proto::local_api::bridges::{LogPage, Settings};
 use armageddon_proto::local_api::coverage::CoverageReport;
+use armageddon_proto::local_api::proposals::Proposal;
 use jiff::Timestamp;
 use serde::Deserialize;
 
@@ -54,6 +55,8 @@ pub struct Api {
     pub settings: HashMap<BridgeId, Settings>,
     /// Each bridge's `bridges.log` answer.
     pub logs: HashMap<BridgeId, LogPage>,
+    /// The Inbox's proposals, each as `proposals.get` answers it.
+    pub proposals: Vec<Proposal>,
 }
 
 /// A fixture file: the shell's parts as the shell has them, the daemon's as the API sends them.
@@ -74,6 +77,8 @@ struct File {
     settings: HashMap<BridgeId, Settings>,
     #[serde(default)]
     logs: HashMap<BridgeId, LogPage>,
+    #[serde(default)]
+    proposals: Vec<Proposal>,
 }
 
 pub fn load(path: &Path) -> Result<Fixture, FixtureError> {
@@ -113,6 +118,7 @@ pub fn parse(text: &str, path: &Path) -> Result<Fixture, FixtureError> {
             coverage: file.coverage,
             settings: file.settings,
             logs: file.logs,
+            proposals: file.proposals,
         },
     })
 }

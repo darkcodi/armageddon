@@ -1,0 +1,47 @@
+# The app's fixtures
+
+Each file is a moment of the frames' story as the app reads it with no daemon:
+`armageddon --fixture FILE`, at the file's `now`. With `TZ=UTC` the times are the frames'.
+
+| File | Draws |
+| --- | --- |
+| `inbox.json` | The main window and Settings (`--settings [PAGE]`): bridges, workstreams, the Inbox's counts |
+| `bridge-states.json` | A bridge in each state, for Bridges and each bridge's page |
+| `slack-archived.json` | Slack with an archived channel in its coverage |
+| `bridges-empty.json` | No bridges yet |
+| `cards.json` | The Inbox's cards: `--card N` draws the Nth proposal as the card, with `--details`, `--edit`, `--raw` (⋯ › Show raw) or `--unfold`; `cargo run -p armageddon --example previews` draws the previews sheet |
+| `card-states.json` | A card in each state: `cargo run -p armageddon --example card-states` |
+
+`cards.json` holds the local API's proposals (`fixtures/local_api/objects/previews.json`, a test
+checks they are the same) and the cards the previews sheet adds: a comment on PAY-42, PAY-57's
+assignment, a reply on pay/api!118, the approval of pay/api!123, PagerDuty's acknowledgement
+(a kind the app doesn't know), a 14-line message, and the MR comment's last sentence. Its
+bridges are `inbox.json`'s, with PagerDuty added and #infra-deploys in Slack's scopes.
+
+| Frame | `--card` |
+| --- | --- |
+| inbox, inbox-full (`--details`), inbox-edit (`--edit`) | 1 |
+| inbox-post | 2 |
+| inbox-countdown | 3 |
+| inbox-mr, inbox-mr-full (`--details`) | 7 |
+| inbox-suggestion | 12 |
+
+## Where the app can't draw the frame
+
+| The frame shows | The app draws | Why |
+| --- | --- | --- |
+| Code coloured by its syntax: keywords, strings, numbers (inbox-mr, inbox-mr-full, sheet-previews) | Mono and uncoloured, the commented line highlighted | A preview draws code as text: nothing reads its grammar |
+| The checkout chart drawn by hand: v2.31.0 at 64 % of its width, the line to its right edge, times 09:30 and 10:15 (inbox-post) | The fixture's series to scale: 09:24 to 11:24, v2.31.0 at 10:58 (78 %), the last point at 11:20, times 09:45, 10:30 and 11:15 | The chart is the bridge's data, measured |
+| A long message's fade darkening its fourth line (sheet-previews) | The same 48 px fade, its fourth line nearer full contrast | The browser blends a gradient in sRGB, GPUI doesn't |
+| Buttons 1 px narrower (every card) | The app's buttons, as M3's Settings draws them | GPUI measures the label's text a little wider |
+| ↗ after src/client.rs:113–121 and tests/retry.rs in Sources (inbox-mr-full) | No ↗ | The local API's sources have no `url`: nothing to open |
+| Zed's avatar blue-grey on Jira's comment, move and assignment (sheet-previews), as "@zzz" | Brown | An avatar's colour comes from the account's name. Jira's account is `zed`, from the local API's fixtures, where Slack's is `zzz` |
+| "Fix in pay/api!123" (sheet-previews) | With its period | The fixtures keep it (`fixtures/local_api/README.md`) |
+| "Stop showing naming-only findings?" in the Inbox's list (inbox and the frames with its list) | The card titled "Hide findings like these?" | A title is never a model's words; the rule's name is. The list is its own item |
+
+## Where `cards.json` differs from the local API's
+
+| `previews.json` has | `cards.json` has | Why |
+| --- | --- | --- |
+| React 👀 to Priya pending | Counting down, sends in 0:18 | The inbox frames' moment |
+| PAY-57 assigned to you, in the assign card's context | PAY-57 fetched at 11:00 with no assignee | The frame's moment, before Dana assigned it at 11:04: Unassigned → Zed Ward |

@@ -1256,7 +1256,7 @@ mod tests {
             b.hello.as_mut().and_then(|h| h.account.as_mut()).unwrap()
         }
         account(&mut b).name = None;
-        assert_eq!(lines(&b).1, "Good Connected · acts as Zed");
+        assert_eq!(lines(&b).1, "Good Connected · acts as Zed Ward");
         account(&mut b).display_name = None;
         assert_eq!(lines(&b).1, "Good Connected");
     }

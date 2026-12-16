@@ -29,8 +29,8 @@
         "version": "1.0.4",
         "system": "splunk",
         "account": {
-          "id": "zed",
-          "name": "zed"
+          "id": "zzz",
+          "name": "zzz"
         },
         "scopes": [
           {

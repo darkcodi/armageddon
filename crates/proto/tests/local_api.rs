@@ -303,6 +303,58 @@ fn every_bridge_state_round_trips() {
     assert_eq!(names, all);
 }
 
+/// The fixtures tell the frames' story (docs/design/mock/src/pages), which M3 renders from them.
+#[test]
+fn the_fixtures_tell_the_frames_story() {
+    let list = read(&fixtures().join("methods/bridges.list.json"));
+    let bridges = list["response"]["result"]["bridges"].as_array().unwrap();
+    let bridge = |id: &str| bridges.iter().find(|b| b["id"] == id).unwrap();
+
+    // bridges: "Slack 4 scopes, all fresh Command · 1.4.2", "Jira 2 projects, fresh Command ·
+    // 0.9.3", GitLab "Rate-limited until 11:40", Splunk "URL · 1.0.4", Confluence "Needs
+    // settings".
+    let slack = bridge("slack");
+    assert_eq!(slack["hello"]["version"], "1.4.2");
+    assert_eq!(slack["coverage"]["fresh"], 4);
+    let jira = bridge("jira");
+    assert_eq!(jira["hello"]["version"], "0.9.3");
+    assert_eq!(jira["mode"]["mode"], "command");
+    assert_eq!(jira["coverage"]["fresh"], 2);
+    let gitlab = bridge("gitlab");
+    assert_eq!(gitlab["status"]["state"], "degraded");
+    assert_eq!(gitlab["status"]["until"], "2026-12-15T11:40:00Z");
+    assert_eq!(gitlab["restart_required"], true);
+    assert_eq!(gitlab["coverage"]["behind_since"], "2026-12-15T10:35:00Z");
+    let splunk = bridge("splunk");
+    assert_eq!(splunk["mode"]["mode"], "url");
+    assert_eq!(splunk["hello"]["version"], "1.0.4");
+    // bridge-coverage: "No complete scan for 25 min · acts as @zzz".
+    assert_eq!(splunk["hello"]["account"]["name"], "zzz");
+    assert_eq!(splunk["coverage"]["behind_since"], "2026-12-15T10:59:00Z");
+    assert_eq!(bridge("confluence")["status"]["state"], "needs_settings");
+
+    // bridge-coverage: checkout-p95 "No data 02:10–02:50 · 40 min", "1,204 events · 3 late";
+    // payments-5xx no gap but the last minutes, "87 events · 1 failed scan".
+    let coverage = read(&fixtures().join("methods/coverage.json"));
+    let scopes = coverage["response"]["result"]["scopes"].as_array().unwrap();
+    let scope = |id: &str| scopes.iter().find(|s| s["scope"] == id).unwrap();
+    let night = json!({"from": "2026-12-15T02:10:00Z", "to": "2026-12-15T02:50:00Z"});
+    let p95 = scope("saved:checkout-p95");
+    assert!(p95["gaps"].as_array().unwrap().contains(&night));
+    assert_eq!(
+        (p95["events"].clone(), p95["late"].clone()),
+        (json!(1204), json!(3))
+    );
+    let errors = scope("saved:payments-5xx");
+    assert!(!errors["gaps"].as_array().unwrap().contains(&night));
+    assert_eq!(errors["failed_scans"], 1);
+    assert_eq!(errors["events"], 87);
+    for scope in scopes {
+        assert_eq!(scope["health"]["since"], "2026-12-15T11:14:00Z");
+        assert_eq!(scope["complete_until"], "2026-12-15T10:59:00Z");
+    }
+}
+
 #[test]
 fn every_log_line_and_daemon_event_round_trips() {
     let lines = read(&fixtures().join("objects/log-lines.json"));

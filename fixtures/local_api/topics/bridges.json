@@ -141,7 +141,7 @@
             "at": "2026-12-15T08:02:07Z",
             "protocol": "1.0",
             "name": "jira-bridge",
-            "version": "2.0.1",
+            "version": "0.9.3",
             "system": "jira",
             "account": {
               "id": "557058:zed",
@@ -311,8 +311,8 @@
             "version": "1.0.4",
             "system": "splunk",
             "account": {
-              "id": "zed",
-              "name": "zed"
+              "id": "zzz",
+              "name": "zzz"
             },
             "scopes": [
               {

@@ -3,7 +3,7 @@
 //! a change is a new step at the end.
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
 /// (<https://sqlite.org/lang_altertable.html#otheralter>): `migrate` runs them with
@@ -837,4 +837,160 @@ WHERE c.bridge_id = scopes.bridge_id AND c.scope = scopes.scope
   AND scopes.interval_seconds IS NOT NULL
   AND scopes.bridge_id IN (SELECT bridge_id FROM bridges WHERE enabled = 1 AND removing = 0);
 CREATE INDEX scopes_by_stale_at ON scopes (stale_at) WHERE stale_at IS NOT NULL;
+"#;
+
+/// Version 12 (M6-core-runs): the agents' sessions and what they did, kept so a restart loses
+/// nothing but the processes (I5).
+/// - `agent_sessions`: one per session (`ses_`). Its state is proto's `SessionState` as JSON,
+///   its tag in `state_name`; `host` is the rest of the host's record, which core never reads.
+///   `live_id` and `live_pid` are its driver while live. What it is (its role, workstream,
+///   thread, what it may propose, folder and Claude Code's id) never changes
+///   (`agent_sessions_never_change`), and a session is never removed. One drafter per thread:
+///   `agent_sessions_thread` holds one session not ended for each thread key.
+/// - `agent_runs`: each run of a session, by the daemon's run id; one open at a time. It
+///   counts what it fetched that is kept (`kept_n`, `kept_bytes`) and dropped (`dropped_n`).
+/// - `agent_entries`: its transcript, `n` from 1; the oldest past a bound are deleted and
+///   counted in `entries_dropped`. An entry's `at` is when it began and never changes.
+/// - `agent_ledger`: the governor's ledger: a reservation, then its charge; open ones have no
+///   `charged_at`, which `agent_ledger_charged` finds as it finds a time. `session` is
+///   Claude Code's id for the session, as the governor keys it.
+/// - `agent_fetched`: what each run fetched, by its ref, for `propose_action`'s context. A
+///   record dropped past the run's bounds keeps its ref (`dropped`) and loses its object.
+/// - `triage_records`: each batch's triage, kept 30 days for replay.
+/// - `agent_intake`: the seq of the last event the intake read; no row until its first start.
+const V12: &str = r#"
+CREATE TABLE agent_sessions (
+  seq             INTEGER PRIMARY KEY,
+  id              TEXT NOT NULL UNIQUE,
+  role            TEXT NOT NULL
+                  CHECK (role IN ('drafter', 'assistant', 'investigator', 'reviewer', 'coder')),
+  workstream_id   TEXT REFERENCES workstreams (id),
+  thread          TEXT CHECK (thread IS NULL OR role = 'drafter'),
+  proposes_bridge TEXT,
+  proposes_in     TEXT,
+  cwd             TEXT NOT NULL,
+  claude          TEXT NOT NULL,
+  model           TEXT NOT NULL,
+  state           TEXT NOT NULL,
+  state_name      TEXT NOT NULL CHECK (state_name IN
+                  ('queued', 'working', 'needs_you', 'idle', 'live', 'done', 'failed', 'stopped')),
+  live_id         TEXT,
+  live_pid        INTEGER,
+  started_at      INTEGER NOT NULL,
+  ended_at        INTEGER,
+  ran_ms          INTEGER NOT NULL CHECK (ran_ms >= 0),
+  running_since   INTEGER,
+  cost_micros     INTEGER CHECK (cost_micros IS NULL OR cost_micros >= 0),
+  host            TEXT NOT NULL,
+  entries_n       INTEGER NOT NULL DEFAULT 0,
+  entries_dropped INTEGER NOT NULL DEFAULT 0,
+  rank            INTEGER GENERATED ALWAYS AS
+                  (CASE state_name WHEN 'needs_you' THEN 0 WHEN 'working' THEN 1 ELSE 2 END) VIRTUAL,
+  CHECK ((proposes_bridge IS NULL) = (proposes_in IS NULL)),
+  CHECK (json_extract(state, '$.state') IS state_name),
+  CHECK ((live_id IS NOT NULL) = (state_name = 'live')),
+  CHECK (live_id IS NULL OR live_id IS json_extract(state, '$.live')),
+  CHECK (live_pid IS NULL OR (live_id IS NOT NULL AND live_pid >= 2)),
+  CHECK ((ended_at IS NOT NULL) = (state_name IN ('done', 'failed', 'stopped'))),
+  CHECK (running_since IS NULL OR state_name IN ('working', 'needs_you')),
+  CHECK (entries_dropped >= 0 AND entries_dropped <= entries_n)
+) STRICT;
+CREATE INDEX agent_sessions_current ON agent_sessions (rank, started_at DESC, seq DESC)
+  WHERE ended_at IS NULL;
+CREATE INDEX agent_sessions_earlier ON agent_sessions (ended_at DESC, seq DESC)
+  WHERE ended_at IS NOT NULL;
+CREATE UNIQUE INDEX agent_sessions_thread ON agent_sessions (thread)
+  WHERE thread IS NOT NULL AND ended_at IS NULL;
+CREATE TRIGGER agent_sessions_never_change
+BEFORE UPDATE OF seq, id, role, workstream_id, thread, proposes_bridge, proposes_in, cwd, claude,
+  started_at ON agent_sessions
+BEGIN SELECT RAISE(ABORT, 'a session is what it was made as'); END;
+CREATE TRIGGER agent_sessions_stay BEFORE DELETE ON agent_sessions
+BEGIN SELECT RAISE(ABORT, 'a session is kept'); END;
+
+CREATE TABLE agent_runs (
+  seq         INTEGER PRIMARY KEY,
+  session_seq INTEGER NOT NULL REFERENCES agent_sessions (seq),
+  n           INTEGER NOT NULL CHECK (n >= 1),
+  run_id      TEXT NOT NULL UNIQUE,
+  started_at  INTEGER NOT NULL,
+  ended_at    INTEGER,
+  outcome     TEXT CHECK (outcome IN ('rested', 'failed', 'stopped', 'parked', 'interrupted')),
+  kept_n      INTEGER NOT NULL DEFAULT 0 CHECK (kept_n >= 0),
+  kept_bytes  INTEGER NOT NULL DEFAULT 0 CHECK (kept_bytes >= 0),
+  dropped_n   INTEGER NOT NULL DEFAULT 0 CHECK (dropped_n >= 0),
+  UNIQUE (session_seq, n),
+  CHECK ((ended_at IS NULL) = (outcome IS NULL)),
+  CHECK (ended_at IS NULL OR ended_at >= started_at)
+) STRICT;
+CREATE UNIQUE INDEX agent_runs_open ON agent_runs (session_seq) WHERE ended_at IS NULL;
+CREATE TRIGGER agent_runs_never_change
+BEFORE UPDATE OF seq, session_seq, n, run_id, started_at ON agent_runs
+BEGIN SELECT RAISE(ABORT, 'a run is the one it was started as'); END;
+
+CREATE TABLE agent_entries (
+  session_seq INTEGER NOT NULL REFERENCES agent_sessions (seq),
+  n           INTEGER NOT NULL CHECK (n >= 1),
+  at          INTEGER NOT NULL,
+  entry       TEXT NOT NULL,
+  PRIMARY KEY (session_seq, n)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER agent_entries_keep_at BEFORE UPDATE OF session_seq, n, at ON agent_entries
+BEGIN SELECT RAISE(ABORT, 'an entry keeps its place and when it began'); END;
+
+CREATE TABLE agent_ledger (
+  run_id        TEXT PRIMARY KEY,
+  role          TEXT NOT NULL CHECK (role IN
+                ('triage', 'summarize', 'drafter', 'assistant', 'investigator', 'reviewer', 'coder')),
+  most          INTEGER CHECK (most IS NULL OR most >= 0),
+  at            INTEGER NOT NULL,
+  session       TEXT CHECK (session IS NULL OR length(CAST(session AS BLOB)) <= 64),
+  charged_at    INTEGER,
+  usd           INTEGER CHECK (usd IS NULL OR usd >= 0),
+  failed        INTEGER CHECK (failed IN (0, 1)),
+  session_total INTEGER CHECK (session_total IS NULL OR session_total >= 0),
+  estimated     INTEGER CHECK (estimated IN (0, 1)),
+  CHECK ((charged_at IS NULL) = (usd IS NULL)),
+  CHECK ((charged_at IS NULL) = (failed IS NULL)),
+  CHECK ((charged_at IS NULL) = (estimated IS NULL)),
+  CHECK (charged_at IS NOT NULL OR session_total IS NULL)
+) STRICT;
+CREATE INDEX agent_ledger_charged ON agent_ledger (charged_at);
+CREATE INDEX agent_ledger_session ON agent_ledger (session, session_total)
+  WHERE session_total IS NOT NULL;
+
+CREATE TABLE agent_fetched (
+  seq         INTEGER PRIMARY KEY,
+  session_seq INTEGER NOT NULL REFERENCES agent_sessions (seq),
+  run_seq     INTEGER NOT NULL REFERENCES agent_runs (seq),
+  ref         TEXT NOT NULL CHECK (length(CAST(ref AS BLOB)) BETWEEN 1 AND 512),
+  kind        TEXT NOT NULL CHECK (kind IN ('object', 'event')),
+  object      TEXT,
+  event_rowid INTEGER,
+  bytes       INTEGER NOT NULL CHECK (bytes >= 0),
+  at          INTEGER NOT NULL,
+  dropped     INTEGER NOT NULL DEFAULT 0 CHECK (dropped IN (0, 1)),
+  CHECK (CASE WHEN dropped = 1 THEN object IS NULL AND event_rowid IS NULL AND bytes = 0
+              WHEN kind = 'object' THEN object IS NOT NULL AND event_rowid IS NULL
+              ELSE event_rowid IS NOT NULL AND object IS NULL END)
+) STRICT;
+CREATE INDEX agent_fetched_by_ref ON agent_fetched (session_seq, ref, dropped, seq);
+CREATE INDEX agent_fetched_kept ON agent_fetched (run_seq, seq) WHERE dropped = 0;
+CREATE INDEX agent_fetched_dropped ON agent_fetched (run_seq, seq) WHERE dropped = 1;
+
+CREATE TABLE triage_records (
+  seq     INTEGER PRIMARY KEY,
+  at      INTEGER NOT NULL,
+  after   INTEGER NOT NULL,
+  through INTEGER NOT NULL,
+  events  TEXT NOT NULL,
+  record  TEXT NOT NULL,
+  CHECK (through > after)
+) STRICT;
+CREATE INDEX triage_records_by_time ON triage_records (at);
+
+CREATE TABLE agent_intake (
+  only   INTEGER PRIMARY KEY CHECK (only = 1),
+  cursor INTEGER NOT NULL CHECK (cursor >= 0)
+) STRICT;
 "#;

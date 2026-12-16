@@ -1,0 +1,161 @@
+//! A session's runs: each time a process ran it, by the daemon's own run id (the MCP
+//! endpoint's). Never on the wire; what a run fetched hangs from it.
+
+use armageddon_proto::Timestamp;
+use armageddon_proto::local_api::ids::SessionId;
+use rusqlite::{OptionalExtension, TransactionBehavior, params};
+
+use super::{AgentsError, conflict, invalid, known_session, ns};
+use crate::store::{Store, StoreError};
+
+/// A run id, in bytes.
+const MAX_RUN_ID_BYTES: usize = 128;
+
+/// How a run ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// Its turn ended well: idle or done.
+    Rested,
+    Failed,
+    Stopped,
+    /// Opened live: you drive it now.
+    Parked,
+    /// The daemon stopped under it.
+    Interrupted,
+}
+
+impl RunOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Rested => "rested",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+            Self::Parked => "parked",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+/// A run, by its id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RunOf {
+    pub session: SessionId,
+    /// From 1 within its session.
+    pub n: u32,
+    /// Still under way.
+    pub open: bool,
+}
+
+pub(super) const OPEN_RUN: &str =
+    "SELECT seq, started_at FROM agent_runs WHERE session_seq = ?1 AND ended_at IS NULL";
+
+impl Store {
+    /// A run of `session` starts, as `run_id`; answers its `n`. `conflict` while another
+    /// runs: a session has one process at a time.
+    pub fn start_run(
+        &mut self,
+        session: &SessionId,
+        run_id: &str,
+        at: Timestamp,
+    ) -> Result<u32, AgentsError> {
+        if run_id.is_empty() || run_id.len() > MAX_RUN_ID_BYTES {
+            return Err(invalid("run", format!("1 to {MAX_RUN_ID_BYTES} bytes")));
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let seq = known_session(&tx, session)?;
+        let open: Option<i64> = tx
+            .prepare_cached(OPEN_RUN)?
+            .query_row([seq], |row| row.get(0))
+            .optional()?;
+        if open.is_some() {
+            return Err(conflict("a run of this session is under way"));
+        }
+        let taken: Option<i64> = tx
+            .prepare_cached("SELECT seq FROM agent_runs WHERE run_id = ?1")?
+            .query_row([run_id], |row| row.get(0))
+            .optional()?;
+        if taken.is_some() {
+            return Err(conflict("that run id was given before"));
+        }
+        let n: i64 = tx
+            .prepare_cached(
+                "SELECT coalesce(max(n), 0) + 1 FROM agent_runs WHERE session_seq = ?1",
+            )?
+            .query_row([seq], |row| row.get(0))?;
+        tx.prepare_cached(
+            "INSERT INTO agent_runs (session_seq, n, run_id, started_at) VALUES (?1, ?2, ?3, ?4)",
+        )?
+        .execute(params![seq, n, run_id, ns(at)?])?;
+        tx.commit()?;
+        u32::try_from(n).map_err(|e| StoreError::decode("a run's n", e).into())
+    }
+
+    /// The run of `session` under way ends, at `at` or its start if later. `conflict` when
+    /// none is under way.
+    pub fn end_run(
+        &mut self,
+        session: &SessionId,
+        outcome: RunOutcome,
+        at: Timestamp,
+    ) -> Result<(), AgentsError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let seq = known_session(&tx, session)?;
+        let open: Option<(i64, i64)> = tx
+            .prepare_cached(OPEN_RUN)?
+            .query_row([seq], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?;
+        let Some((run, started)) = open else {
+            return Err(conflict("no run of this session is under way"));
+        };
+        tx.prepare_cached("UPDATE agent_runs SET ended_at = ?2, outcome = ?3 WHERE seq = ?1")?
+            .execute(params![run, ns(at)?.max(started), outcome.as_str()])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// A run by its id: its session, its `n`, and whether it is under way.
+    pub fn run_of(&self, run_id: &str) -> Result<Option<RunOf>, StoreError> {
+        let row: Option<(String, i64, bool)> = self
+            .conn
+            .prepare_cached(
+                "SELECT s.id, r.n, r.ended_at IS NULL FROM agent_runs r
+                 JOIN agent_sessions s ON s.seq = r.session_seq WHERE r.run_id = ?1",
+            )?
+            .query_row([run_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .optional()?;
+        row.map(|(session, n, open)| {
+            Ok(RunOf {
+                session: session
+                    .parse()
+                    .map_err(|e| StoreError::decode("a session's id", e))?,
+                n: u32::try_from(n).map_err(|e| StoreError::decode("a run's n", e))?,
+                open,
+            })
+        })
+        .transpose()
+    }
+
+    /// At the daemon's start, before anything runs: every run still under way ended with it,
+    /// `interrupted`, at the latest of its start and its session's last entry (the last thing
+    /// known to have happened). Answers how many.
+    pub fn interrupt_runs(&mut self) -> Result<usize, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ended = tx
+            .prepare_cached(
+                "UPDATE agent_runs SET outcome = 'interrupted', ended_at = max(started_at,
+                   coalesce((SELECT e.at FROM agent_entries e
+                             WHERE e.session_seq = agent_runs.session_seq
+                             ORDER BY e.n DESC LIMIT 1), started_at))
+                 WHERE ended_at IS NULL",
+            )?
+            .execute([])?;
+        tx.commit()?;
+        Ok(ended)
+    }
+}

@@ -13,8 +13,8 @@ use crate::store::{Store, StoreError};
 
 impl Store {
     /// The earliest wake of any action with no call in flight, a live countdown's end, a
-    /// deferral's time, a live watch's expiry or a watched scope's time to go stale: when to
-    /// call [`Store::wake`].
+    /// deferral's time, a live watch's expiry, a watched scope's time to go stale or the oldest
+    /// triage record's end: when to call [`Store::wake`].
     pub fn next_wake(&self) -> Result<Option<Timestamp>, StoreError> {
         let action: Option<i64> = self.conn.query_row(
             "SELECT min(wake_at) FROM actions WHERE wake_at IS NOT NULL AND calling IS NULL",
@@ -26,6 +26,7 @@ impl Store {
             countdown::next(&self.conn)?,
             workstreams::next(&self.conn)?,
             crate::store::lapses::next(&self.conn)?,
+            crate::store::agents::triage::next(&self.conn)?,
         ]
         .into_iter()
         .flatten()
@@ -37,7 +38,8 @@ impl Store {
     /// first: it is reserved under its approval and sent, or `expired` past its deadline. Then
     /// each deferral whose time has come and each watch past its expiry: a deferral back to
     /// pending, never sent by it. Then each scope whose time to go stale has come: its stale
-    /// lapse opens. Then the actions with no call in flight: Post again after one that never
+    /// lapse opens. Then triage's records past their 30 days go, a batch at a time. Then the
+    /// actions with no call in flight: Post again after one that never
     /// connected, ask again after a Get with no answer, or ask 15 minutes after the deadline.
     pub fn wake(&mut self, now: jiff::Timestamp) -> Result<Executed, CallError> {
         let tx = self
@@ -47,6 +49,7 @@ impl Store {
         countdown::due(&tx, now, &mut out)?;
         workstreams::due(&tx, now, &mut out)?;
         crate::store::lapses::due(&tx, now, &mut out)?;
+        crate::store::agents::triage::due(&tx, now)?;
         let now = Timestamp::from(now);
         let due = keys(
             &tx,

@@ -338,7 +338,7 @@ fn read_revision(
     })
 }
 
-fn workstream_title(
+pub(super) fn workstream_title(
     conn: &Connection,
     id: Option<&WorkstreamId>,
 ) -> Result<Option<WorkstreamTitle>, StoreError> {

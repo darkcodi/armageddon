@@ -84,6 +84,7 @@ fn a_version_10_database_gains_each_scopes_time_to_go_stale() {
     let mut kept = Vec::new();
     {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(super::runs_migration::UNDO_V12).unwrap();
         conn.execute_batch(UNDO_V11).unwrap();
         let fresh = Connection::open_in_memory().unwrap();
         for step in &MIGRATIONS[..10] {

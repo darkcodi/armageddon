@@ -10,6 +10,7 @@
 //! the rest of its batch goes in. A failure of the database itself fails the whole call, and
 //! its transaction leaves nothing behind.
 
+mod agents;
 mod bridges;
 mod events;
 mod lapses;
@@ -27,6 +28,12 @@ use std::time::Duration;
 use armageddon_proto::Timestamp;
 use rusqlite::{Connection, TransactionBehavior};
 
+pub use agents::{
+    AgentsError, FETCH_AGAIN, Fetched, LedgerCharge, LedgerEntry, LedgerReservation, MAX_ENTRIES,
+    MAX_FETCHED, MAX_FETCHED_BYTES, MAX_HOST_BYTES, MAX_INTAKE_BATCH, MAX_INTAKE_BYTES,
+    MAX_LEDGER_SESSION_BYTES, MAX_REF_BYTES, MAX_THREAD_BYTES, MayPropose, Missing, RunOf,
+    RunOutcome, SessionRecord, StoredSession, StoredTriage, TRIAGE_KEPT_NS, TriageWrite,
+};
 pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 pub use events::{Revision, StoredEvent};
 pub use lapses::{BridgeLag, FLAP_NS};

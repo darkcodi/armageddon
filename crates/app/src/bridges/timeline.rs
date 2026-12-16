@@ -48,13 +48,17 @@ pub struct Piece {
 /// The bar for `[from, to)`, `to` being now: each report's stretch clipped to the range, the
 /// best status winning where reports overlap, no data where none reaches, and the empty track
 /// before both `registered_at` and the first report (a bridge may report time before it was
-/// added: SPEC §11.2's windows may be in the past). A stretch of no data at the end no longer
-/// than `interval` is the scan running now: the last stretch carries on to the end.
+/// added: SPEC §11.2's windows may be in the past). A stretch of no data at the end may be the
+/// scan running now, which the last stretch carries on to the end. `scan` is the scope's interval
+/// and whether the daemon calls it fresh, or none for a scope that isn't scanned (on events only,
+/// or archived): its end gap is No data. Fresh, the gap is the scan whatever its length, so the
+/// bar never says No data while the state says fresh. Stale or broken, it may still be scanning
+/// on time: the gap is the scan up to SPEC §11's 3 × interval, then No data.
 pub fn track(
     from: Timestamp,
     to: Timestamp,
     registered_at: Timestamp,
-    interval: Option<u32>,
+    scan: Option<(u32, bool)>,
     reports: &[(Timestamp, Timestamp, Status)],
 ) -> Vec<Piece> {
     if to <= from {
@@ -115,11 +119,12 @@ pub fn track(
         }
     }
     push(cursor, to, &open);
-    // The scan under way: a short last gap belongs to the stretch before it.
-    if let (Some(interval), [.., before, last]) = (interval, stretches.as_slice())
+    // The scan under way: the last gap belongs to the stretch before it.
+    if let (Some((interval, fresh)), [.., before, last]) = (scan, stretches.as_slice())
         && last.2 == Kind::NoData
         && before.2 != Kind::Before
-        && last.1.duration_since(last.0) <= SignedDuration::from_secs(i64::from(interval))
+        && (fresh
+            || last.1.duration_since(last.0) <= SignedDuration::from_secs(3 * i64::from(interval)))
     {
         let end = last.1;
         stretches.pop();
@@ -232,7 +237,7 @@ mod tests {
             at(FROM),
             at(TO),
             at("2026-12-01T00:00:00Z"),
-            Some(300),
+            Some((300, true)),
             &[
                 (at(FROM), at("2026-12-15T02:10:00Z"), Complete),
                 (at("2026-12-15T02:50:00Z"), at(TO), Complete),
@@ -262,7 +267,7 @@ mod tests {
             at(FROM),
             at(TO),
             registered,
-            Some(300),
+            Some((300, true)),
             &[
                 (
                     at("2026-12-14T18:00:00Z"),
@@ -298,7 +303,7 @@ mod tests {
             at(FROM),
             at(TO),
             registered,
-            Some(300),
+            Some((300, true)),
             &[(at("2026-12-15T11:10:00Z"), at(TO), Complete)],
         );
         assert_eq!(
@@ -317,7 +322,7 @@ mod tests {
             at(FROM),
             at(TO),
             at("2026-12-01T00:00:00Z"),
-            Some(300),
+            Some((300, true)),
             &[
                 (at(FROM), at("2026-12-15T08:00:00Z"), Failed),
                 (at("2026-12-15T07:00:00Z"), at(TO), Partial),
@@ -344,25 +349,54 @@ mod tests {
         );
     }
 
+    /// QA 34fbb34/01: a scan on time reaches the daemon a few seconds after a full interval.
+    /// Fresh, the end gap carries the last stretch whatever its length. Stale or broken, a scope
+    /// may still scan on time: it carries up to 3 × interval (SPEC §11's late), then No data.
+    /// Not scanned (on events only, archived), the end is No data.
     #[test]
     fn a_scan_running_now_carries_the_last_stretch_to_the_end() {
-        let complete = [(at(FROM), at("2026-12-15T11:23:00Z"), Complete)];
         let long_ago = at("2026-12-01T00:00:00Z");
-        let pieces = track(at(FROM), at(TO), long_ago, Some(60), &complete);
+        let ending = |before_now: i64, status: Status| {
+            [(
+                at(FROM),
+                at(TO) - SignedDuration::from_secs(before_now),
+                status,
+            )]
+        };
+        let carried = |pieces: &[Piece], kind: Kind| {
+            pieces.len() == 1 && pieces[0].kind == kind && pieces[0].x1 == 1.
+        };
+        let ends_in_no_data = |pieces: &[Piece]| {
+            pieces.last().map(|p| (p.kind, p.to)) == Some((Kind::NoData, at(TO)))
+        };
+        let (fresh, stale) = (Some((60, true)), Some((60, false)));
+        // Fresh, 62 s on 60 s: the scan under way.
+        let pieces = track(at(FROM), at(TO), long_ago, fresh, &ending(62, Complete));
         assert_eq!(show(&pieces), ["Complete 11:24–11:24"]);
-        assert_eq!(pieces[0].x1, 1.);
-        // Longer than the interval, it is a gap.
-        let pieces = track(at(FROM), at(TO), long_ago, Some(30), &complete);
-        assert_eq!(
-            show(&pieces),
-            ["Complete 11:24–11:23", "NoData 11:23–11:24"]
-        );
-        // On events only, there is no scan to wait for.
-        let pieces = track(at(FROM), at(TO), long_ago, None, &complete);
-        assert_eq!(
-            show(&pieces),
-            ["Complete 11:24–11:23", "NoData 11:23–11:24"]
-        );
+        // Fresh, past 3 × interval still carries: the daemon's push of stale decides.
+        let pieces = track(at(FROM), at(TO), long_ago, fresh, &ending(3_600, Complete));
+        assert!(carried(&pieces, Kind::Complete), "{pieces:?}");
+        // Stale, 1 min, and 2 × interval + 1 s (QA's flicker, for a stale scope): carries.
+        for gap in [60, 121] {
+            let pieces = track(at(FROM), at(TO), long_ago, stale, &ending(gap, Partial));
+            assert!(carried(&pieces, Kind::Partial), "{gap}: {pieces:?}");
+        }
+        // Stale at 3 × interval + 1 s: No data.
+        let pieces = track(at(FROM), at(TO), long_ago, stale, &ending(181, Partial));
+        assert!(ends_in_no_data(&pieces), "{pieces:?}");
+        // Broken (stale's flag too) on time carries its failed stretch.
+        let pieces = track(at(FROM), at(TO), long_ago, stale, &ending(62, Failed));
+        assert!(carried(&pieces, Kind::Failed), "{pieces:?}");
+        // Not scanned (on events only, archived): No data at any length.
+        for gap in [1, 62, 3_600] {
+            let pieces = track(at(FROM), at(TO), long_ago, None, &ending(gap, Complete));
+            assert!(ends_in_no_data(&pieces), "{gap}: {pieces:?}");
+        }
+        // No report at all: nothing to carry, either way.
+        for scan in [fresh, stale, None] {
+            let pieces = track(at(FROM), at(TO), long_ago, scan, &[]);
+            assert!(pieces.iter().all(|p| p.kind == Kind::NoData), "{pieces:?}");
+        }
     }
 
     #[test]
@@ -371,7 +405,7 @@ mod tests {
             at(FROM),
             at(TO),
             at("2026-12-01T00:00:00Z"),
-            Some(300),
+            Some((300, true)),
             &[
                 (
                     at("2026-12-13T00:00:00Z"),
@@ -398,7 +432,7 @@ mod tests {
             at(FROM),
             at(TO),
             at("2026-12-15T06:00:00Z"),
-            Some(300),
+            Some((300, true)),
             &[(at("2026-12-15T06:05:00Z"), at(TO), Complete)],
         );
         assert_eq!(
@@ -410,7 +444,13 @@ mod tests {
             ]
         );
         // Registered with nothing yet: empty, then no data, never "running" from before.
-        let pieces = track(at(FROM), at(TO), at("2026-12-15T11:23:00Z"), Some(300), &[]);
+        let pieces = track(
+            at(FROM),
+            at(TO),
+            at("2026-12-15T11:23:00Z"),
+            Some((300, true)),
+            &[],
+        );
         assert_eq!(show(&pieces), ["Before 11:24–11:23", "NoData 11:23–11:24"]);
     }
 
@@ -442,7 +482,15 @@ mod tests {
                 (a, a + jiff::SignedDuration::from_mins(1), status)
             })
             .collect();
-        let draw = || track(from, at(TO), at("2026-12-01T00:00:00Z"), Some(60), &reports);
+        let draw = || {
+            track(
+                from,
+                at(TO),
+                at("2026-12-01T00:00:00Z"),
+                Some((60, true)),
+                &reports,
+            )
+        };
         // The fastest of 5: a busy host can put a thread aside for longer than one draw takes.
         let took = (0..5)
             .map(|_| {

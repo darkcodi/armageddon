@@ -1436,6 +1436,110 @@ mod tests {
         assert!(cx.debug_bounds("coverage-axis").is_none());
     }
 
+    /// inbox.json with Slack's scans ending `before_now` seconds before now, its first scope's
+    /// health `health`, as a fixture file in `dir`.
+    fn slack_ending(
+        dir: &std::path::Path,
+        before_now: i64,
+        health: serde_json::Value,
+    ) -> std::path::PathBuf {
+        let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
+        let mut fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixtures.join("inbox.json")).unwrap()).unwrap();
+        let now: jiff::Timestamp = fixture["now"].as_str().unwrap().parse().unwrap();
+        let end = now - jiff::SignedDuration::from_secs(before_now);
+        let mut first = true;
+        for scope in fixture["coverage"]["scopes"].as_array_mut().unwrap() {
+            if scope["bridge"] != "slack" {
+                continue;
+            }
+            let timeline = scope["timeline"].as_array_mut().unwrap();
+            let last = timeline.len() - 1;
+            timeline[last]["to"] = serde_json::json!(end.to_string());
+            if first {
+                scope["health"] = health.clone();
+                first = false;
+            }
+        }
+        let file = dir.join("slack.json");
+        std::fs::write(&file, serde_json::to_vec(&fixture).unwrap()).unwrap();
+        file
+    }
+
+    /// QA 34fbb34/01: scans on time reach the daemon a few seconds after a full interval. While
+    /// every scope is fresh, a gap at the bars' end is the scan under way: no No data, so no
+    /// legend, and nothing below it moves. A scope the daemon calls stale shows its end as No
+    /// data, and the legend comes with it, from the same pieces.
+    #[gpui::test]
+    fn a_fresh_scopes_end_is_its_scan_and_a_stale_ones_is_no_data(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = slack_ending(tmp.path(), 62, serde_json::json!({"state": "fresh"}));
+        let (_, cx) = states_from(&file, Page::Bridge(id("slack")), cx);
+        assert!(cx.debug_bounds("scope-bar-0").is_some());
+        assert!(
+            cx.debug_bounds("coverage-legend").is_none(),
+            "62 s on 60: the scan under way, no legend"
+        );
+        assert!(cx.debug_bounds("scope-end-0").is_none());
+    }
+
+    #[gpui::test]
+    fn a_stale_scopes_end_is_no_data_with_its_legend(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = slack_ending(
+            tmp.path(),
+            181,
+            serde_json::json!({"state": "stale", "since": "2026-12-15T11:23:59Z"}),
+        );
+        let (_, cx) = states_from(&file, Page::Bridge(id("slack")), cx);
+        let bar = cx.debug_bounds("scope-bar-0").unwrap();
+        let end = cx
+            .debug_bounds("scope-end-0")
+            .expect("the stale scope's end is No data");
+        // At the bar's end, its dashed border's width aside.
+        assert!(
+            (end.right() - bar.right()).abs() <= px(2.),
+            "{end:?} ends {bar:?}"
+        );
+        assert!(
+            cx.debug_bounds("scope-end-1").is_none(),
+            "the fresh ones carry on"
+        );
+        assert!(
+            cx.debug_bounds("coverage-legend").is_some(),
+            "and the legend says so"
+        );
+    }
+
+    /// An archived scope isn't scanned: a gap at its end is No data, however short, while a
+    /// stale one still scanning on time carries its last stretch.
+    #[gpui::test]
+    fn an_archived_scopes_end_is_no_data_and_a_stale_one_on_time_carries(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = slack_ending(tmp.path(), 62, serde_json::json!({"state": "archived"}));
+        let (_, cx) = states_from(&file, Page::Bridge(id("slack")), cx);
+        assert!(
+            cx.debug_bounds("scope-end-0").is_some(),
+            "archived: No data"
+        );
+    }
+
+    #[gpui::test]
+    fn a_stale_scope_on_time_carries_its_end(cx: &mut TestAppContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let file = slack_ending(
+            tmp.path(),
+            121,
+            serde_json::json!({"state": "stale", "since": "2026-12-15T11:23:59Z"}),
+        );
+        let (_, cx) = states_from(&file, Page::Bridge(id("slack")), cx);
+        assert!(cx.debug_bounds("scope-bar-0").is_some());
+        assert!(
+            cx.debug_bounds("scope-end-0").is_none(),
+            "stale on time: carried"
+        );
+    }
+
     /// The first stretch along a bar with a bubble: its left and right ends, found by moving
     /// across the bar a pixel at a time. The pointer is left over its middle.
     fn hovered_stretch(

@@ -8,7 +8,7 @@ use armageddon_proto::local_api::bridges::{
 };
 use std::time::Duration;
 
-use armageddon_proto::local_api::coverage::CoverageReport;
+use armageddon_proto::local_api::coverage::{CoverageReport, ScopeHealth};
 use armageddon_proto::local_api::{Bridge, BridgeStatus, Call, Mode, ScopeCoverage};
 use armageddon_proto::scans::ScanStatus;
 use gpui::{
@@ -1187,7 +1187,13 @@ fn coverage(
                 (seg.from.as_jiff(), seg.to.as_jiff(), status)
             })
             .collect();
-        let pieces = timeline::track(from, to, registered, scope.interval_seconds, &reports);
+        // Whether a gap at the end may be the scan under way (`timeline::track`): a scope with
+        // an interval that isn't archived scans, and the daemon says whether it is fresh.
+        let scan = match (scope.interval_seconds, &scope.health) {
+            (_, ScopeHealth::Archived) | (None, _) => None,
+            (Some(interval), health) => Some((interval, matches!(health, ScopeHealth::Fresh))),
+        };
+        let pieces = timeline::track(from, to, registered, scan, &reports);
         for p in &pieces {
             if !kinds_seen.contains(&p.kind) {
                 kinds_seen.push(p.kind);
@@ -1485,6 +1491,12 @@ fn bar(
                 .border(px(1.5))
                 .border_dashed()
                 .border_color(subtle),
+        };
+        // A bar ending in No data, for the tests.
+        let drawn = if i == last && piece.kind == Kind::NoData {
+            drawn.debug_selector(move || format!("scope-end-{row}"))
+        } else {
+            drawn
         };
         // The stretch's words show in a bubble of the page's own, above the bar: gpui's tooltip
         // can only open below the pointer.

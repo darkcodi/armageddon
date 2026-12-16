@@ -501,7 +501,8 @@ mod tests {
         ) {
             let bytes = answer_line(&RequestId(id.clone()), &input, &answer);
             let v: Value = serde_json::from_slice(&bytes).unwrap();
-            let top: Vec<&String> = v.as_object().unwrap().keys().collect();
+            let mut top: Vec<&String> = v.as_object().unwrap().keys().collect();
+            top.sort();
             prop_assert_eq!(top, vec!["response", "type"]);
             let env = v["response"].as_object().unwrap();
             let mut keys: Vec<&String> = env.keys().collect();

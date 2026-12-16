@@ -193,3 +193,16 @@ async fn a_session_role_is_refused() {
     ));
     assert!(!d.log.exists(), "nothing should have run");
 }
+
+#[tokio::test]
+async fn a_schema_with_no_canonical_form_is_refused_before_running() {
+    use armageddon_agents::{Inference, SpecError};
+    let d = Dirs::new(&json!({}));
+    let inf = ClaudeInference::new(fake_claude(), d.parent_env());
+    let schema = json!({"type": "integer", "maximum": u64::MAX});
+    assert!(matches!(
+        w(inf.generate_json(request(&d, MINUTE), schema)).await,
+        Err(InferenceError::Spec(SpecError::NotCanonical(_)))
+    ));
+    assert!(!d.log.exists(), "nothing should have run");
+}

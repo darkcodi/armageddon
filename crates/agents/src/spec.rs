@@ -136,6 +136,9 @@ pub enum SpecError {
     HookRequired(Role),
     #[error("no MCP server command")]
     NoMcpServer,
+    /// A JSON argument with no canonical form: an integer outside ±2⁵³ in a schema.
+    #[error("a JSON argument to claude has no canonical form: {0}")]
+    NotCanonical(String),
 }
 
 #[cfg(test)]

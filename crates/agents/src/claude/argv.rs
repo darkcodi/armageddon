@@ -75,32 +75,39 @@ pub fn mcp_config(server: &McpServer) -> Value {
     } } })
 }
 
+/// A JSON argument as RFC 8785 writes it (proto's JCS, the workspace's one canonical
+/// form): its bytes depend on the value alone, never on serde_json's `preserve_order`,
+/// which a build that includes the app turns on for every crate.
+pub fn canonical(v: &Value) -> Result<String, SpecError> {
+    armageddon_proto::jcs::to_string(v).map_err(|e| SpecError::NotCanonical(e.to_string()))
+}
+
 /// The flags that fence a session to its role: on every start, resume and Open live
 /// alike (a resume keeps no flags: S3).
-fn fence_flags(spec: &SessionSpec) -> Vec<String> {
-    vec![
+fn fence_flags(spec: &SessionSpec) -> Result<Vec<String>, SpecError> {
+    Ok(vec![
         "--restricted".into(),
         "--disable-slash-commands".into(),
         "--tools".into(),
         spec.role_spec().tools_arg(),
         "--strict-mcp-config".into(),
         "--mcp-config".into(),
-        mcp_config(&spec.mcp).to_string(),
-    ]
+        canonical(&mcp_config(&spec.mcp))?,
+    ])
 }
 
 /// The role's settings, model and prompt, as fixed as the fence.
-fn config_flags(spec: &SessionSpec) -> Vec<String> {
+fn config_flags(spec: &SessionSpec) -> Result<Vec<String>, SpecError> {
     let mut a = vec![
         "--settings".into(),
-        session_settings(spec).to_string(),
+        canonical(&session_settings(spec))?,
         "--model".into(),
         spec.model().to_owned(),
     ];
     if let Some(p) = &spec.prompt {
         a.extend(["--append-system-prompt".into(), p.clone()]);
     }
-    a
+    Ok(a)
 }
 
 /// A headless session's arguments, in plan §3.5's order.
@@ -124,9 +131,9 @@ pub fn session_args(spec: &SessionSpec, start: Start) -> Result<Vec<String>, Spe
         .into(),
     );
     a.push(spec.id.to_string());
-    a.extend(fence_flags(spec));
+    a.extend(fence_flags(spec)?);
     a.extend(["--permission-prompt-tool".into(), "stdio".into()]);
-    a.extend(config_flags(spec));
+    a.extend(config_flags(spec)?);
     a.extend([
         "--max-budget-usd".into(),
         spec.budget.arg(),
@@ -141,21 +148,21 @@ pub fn session_args(spec: &SessionSpec, start: Start) -> Result<Vec<String>, Spe
 pub fn open_live_args(spec: &SessionSpec) -> Result<Vec<String>, SpecError> {
     spec.check()?;
     let mut a = vec!["--resume".into(), spec.id.to_string()];
-    a.extend(fence_flags(spec));
-    a.extend(config_flags(spec));
+    a.extend(fence_flags(spec)?);
+    a.extend(config_flags(spec)?);
     a.extend(["--permission-mode".into(), "default".into()]);
     Ok(a)
 }
 
 /// `--json-schema` turns down a schema that names its draft by `$schema` (2.1.348 knows
 /// no 2020-12 meta-schema), so the key is dropped. The rest of the schema, `$defs` and
-/// `$ref` included, is passed as it is.
-pub fn schema_arg(schema: &Value) -> String {
+/// `$ref` included, is passed as it is, in canonical form.
+pub fn schema_arg(schema: &Value) -> Result<String, SpecError> {
     let mut s = schema.clone();
     if let Value::Object(m) = &mut s {
         m.remove("$schema");
     }
-    s.to_string()
+    canonical(&s)
 }
 
 /// One structured call's arguments. The prompt goes on stdin.
@@ -164,7 +171,7 @@ pub fn inference_args(req: &InferenceRequest, schema: &Value) -> Result<Vec<Stri
     let mut a: Vec<String> = ["-p", "--output-format", "json", "--json-schema"]
         .map(String::from)
         .into();
-    a.push(schema_arg(schema));
+    a.push(schema_arg(schema)?);
     a.extend(["--system-prompt".into(), req.system_prompt.clone()]);
     a.extend(
         [
@@ -178,7 +185,7 @@ pub fn inference_args(req: &InferenceRequest, schema: &Value) -> Result<Vec<Stri
         ]
         .map(String::from),
     );
-    a.push(json!({ "autoMemoryEnabled": false }).to_string());
+    a.push(canonical(&json!({ "autoMemoryEnabled": false }))?);
     a.extend(["--model".into(), req.model().to_owned()]);
     a.extend(["--max-budget-usd".into(), req.budget.arg()]);
     Ok(a)
@@ -247,6 +254,32 @@ mod tests {
     #[test]
     fn schema_loses_only_its_draft() {
         let s = json!({"$schema": "x", "type": "object", "$defs": {"K": {}}});
-        assert_eq!(schema_arg(&s), r#"{"$defs":{"K":{}},"type":"object"}"#);
+        assert_eq!(
+            schema_arg(&s).unwrap(),
+            r#"{"$defs":{"K":{}},"type":"object"}"#
+        );
+    }
+
+    // serde_json keeps insertion order under `preserve_order` (on in these tests, as in any
+    // build with the app): the argument must be sorted all the same, nested keys included.
+    #[test]
+    fn json_arguments_are_canonical_whatever_the_insertion_order() {
+        let mut inner = Map::new();
+        inner.insert("z".into(), json!(1));
+        inner.insert("a".into(), json!(2));
+        let mut outer = Map::new();
+        outer.insert("type".into(), json!("object"));
+        outer.insert("properties".into(), Value::Object(inner));
+        let s = Value::Object(outer);
+        assert_eq!(
+            schema_arg(&s).unwrap(),
+            r#"{"properties":{"a":2,"z":1},"type":"object"}"#
+        );
+    }
+
+    #[test]
+    fn a_schema_with_no_canonical_form_is_refused() {
+        let s = json!({"type": "integer", "maximum": u64::MAX});
+        assert!(matches!(schema_arg(&s), Err(SpecError::NotCanonical(_))));
     }
 }

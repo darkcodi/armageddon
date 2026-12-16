@@ -16,8 +16,6 @@ PROMPT
 {"autoMemoryEnabled":false}
 --model
 haiku
---max-budget-usd
-0.05
 
 == summarize: a call
 -p
@@ -37,8 +35,6 @@ PROMPT
 {"autoMemoryEnabled":false}
 --model
 haiku
---max-budget-usd
-0.05
 
 == drafter: start
 -p
@@ -64,8 +60,6 @@ stdio
 opus
 --append-system-prompt
 PROMPT
---max-budget-usd
-0.5
 --include-partial-messages
 == drafter: resume
 -p
@@ -91,8 +85,6 @@ stdio
 opus
 --append-system-prompt
 PROMPT
---max-budget-usd
-0.5
 --include-partial-messages
 == drafter: Open live
 --resume
@@ -137,8 +129,6 @@ stdio
 opus
 --append-system-prompt
 PROMPT
---max-budget-usd
-0.5
 --include-partial-messages
 == assistant: resume
 -p
@@ -164,8 +154,6 @@ stdio
 opus
 --append-system-prompt
 PROMPT
---max-budget-usd
-0.5
 --include-partial-messages
 == assistant: Open live
 --resume
@@ -210,8 +198,6 @@ stdio
 opus
 --append-system-prompt
 PROMPT
---max-budget-usd
-0.5
 --include-partial-messages
 == investigator: resume
 -p
@@ -237,8 +223,6 @@ stdio
 opus
 --append-system-prompt
 PROMPT
---max-budget-usd
-0.5
 --include-partial-messages
 == investigator: Open live
 --resume
@@ -283,8 +267,6 @@ stdio
 opus
 --append-system-prompt
 PROMPT
---max-budget-usd
-0.5
 --include-partial-messages
 == reviewer: resume
 -p
@@ -310,8 +292,6 @@ stdio
 opus
 --append-system-prompt
 PROMPT
---max-budget-usd
-0.5
 --include-partial-messages
 == reviewer: Open live
 --resume
@@ -356,8 +336,6 @@ stdio
 opus
 --append-system-prompt
 PROMPT
---max-budget-usd
-0.5
 --include-partial-messages
 == coder: resume
 -p
@@ -383,8 +361,6 @@ stdio
 opus
 --append-system-prompt
 PROMPT
---max-budget-usd
-0.5
 --include-partial-messages
 == coder: Open live
 --resume
@@ -405,3 +381,50 @@ PROMPT
 --permission-mode
 default
 
+== drafter: start, with a budget
+-p
+--verbose
+--input-format
+stream-json
+--output-format
+stream-json
+--session-id
+6b7b1d2e-3c4d-4e5f-8a9b-0c1d2e3f4a5b
+--restricted
+--disable-slash-commands
+--tools
+""
+--strict-mcp-config
+--mcp-config
+{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+--permission-prompt-tool
+stdio
+--settings
+{"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__propose_action"]}}
+--model
+opus
+--append-system-prompt
+PROMPT
+--max-budget-usd
+0.5
+--include-partial-messages
+== triage: a call, with a budget
+-p
+--output-format
+json
+--json-schema
+{"$defs":{"Kind":{"enum":["question","fyi"],"type":"string"}},"properties":{"kind":{"$ref":"#/$defs/Kind"}},"required":["kind"],"type":"object"}
+--system-prompt
+PROMPT
+--tools
+""
+--restricted
+--disable-slash-commands
+--strict-mcp-config
+--no-session-persistence
+--settings
+{"autoMemoryEnabled":false}
+--model
+haiku
+--max-budget-usd
+0.05

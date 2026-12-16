@@ -112,7 +112,7 @@ pub fn spec(role: Role, cwd: &Path) -> SessionSpec {
         cwd: cwd.to_owned(),
         model: None,
         prompt: Some("PROMPT".into()),
-        budget: Budget::usd(0.5).unwrap(),
+        budget: Some(Budget::usd(0.5).unwrap()),
         mcp: mcp(),
         hook: Some(hook()),
     }

@@ -31,7 +31,7 @@ fn request(role: Role) -> InferenceRequest {
         model: None,
         system_prompt: "PROMPT".into(),
         prompt: "the events".into(),
-        budget: Budget::usd(0.05).unwrap(),
+        budget: Some(Budget::usd(0.05).unwrap()),
         timeout: Duration::from_secs(60),
     }
 }
@@ -55,7 +55,8 @@ fn render(title: &str, args: &[String]) -> String {
     out
 }
 
-/// Every role's command lines, one argument a line (`""` for an empty one).
+/// Every role's command lines, one argument a line (`""` for an empty one): as the daemon
+/// runs them by default, with no budget, then a session and a call with one.
 fn all_argv() -> String {
     let cwd = Path::new(CWD);
     let mut out = String::new();
@@ -63,13 +64,16 @@ fn all_argv() -> String {
         let name = role.as_str();
         match RoleSpec::of(role).kind {
             RoleKind::Inference => {
+                let mut r = request(role);
+                r.budget = None;
                 out += &render(
                     &format!("{name}: a call"),
-                    &inference_args(&request(role), &schema()).unwrap(),
+                    &inference_args(&r, &schema()).unwrap(),
                 );
             }
             RoleKind::Session => {
-                let s = spec(role, cwd);
+                let mut s = spec(role, cwd);
+                s.budget = None;
                 out += &render(
                     &format!("{name}: start"),
                     &session_args(&s, Start::New).unwrap(),
@@ -83,7 +87,38 @@ fn all_argv() -> String {
         }
         out.push('\n');
     }
+    out += &render(
+        "drafter: start, with a budget",
+        &session_args(&spec(Role::Drafter, cwd), Start::New).unwrap(),
+    );
+    out += &render(
+        "triage: a call, with a budget",
+        &inference_args(&request(Role::Triage), &schema()).unwrap(),
+    );
     out
+}
+
+/// No budget is the default (the person's choice, 16 Dec): no command line carries one.
+#[test]
+fn with_no_budget_no_command_line_has_max_budget_usd() {
+    let mut s = spec(Role::Coder, Path::new(CWD));
+    s.budget = None;
+    let mut r = request(Role::Triage);
+    r.budget = None;
+    let lines = [
+        session_args(&s, Start::New).unwrap(),
+        session_args(&s, Start::Resume).unwrap(),
+        open_live_args(&s).unwrap(),
+        inference_args(&r, &schema()).unwrap(),
+    ];
+    for a in &lines {
+        assert!(!a.iter().any(|x| x.contains("budget")), "{a:?}");
+    }
+    // With one, the flag and its value.
+    s.budget = Some(Budget::usd(0.5).unwrap());
+    let a = session_args(&s, Start::New).unwrap();
+    let i = a.iter().position(|x| x == "--max-budget-usd").unwrap();
+    assert_eq!(a[i + 1], "0.5");
 }
 
 #[test]

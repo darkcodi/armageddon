@@ -134,11 +134,10 @@ pub fn session_args(spec: &SessionSpec, start: Start) -> Result<Vec<String>, Spe
     a.extend(fence_flags(spec)?);
     a.extend(["--permission-prompt-tool".into(), "stdio".into()]);
     a.extend(config_flags(spec)?);
-    a.extend([
-        "--max-budget-usd".into(),
-        spec.budget.arg(),
-        "--include-partial-messages".into(),
-    ]);
+    if let Some(b) = spec.budget {
+        a.extend(["--max-budget-usd".into(), b.arg()]);
+    }
+    a.push("--include-partial-messages".into());
     Ok(a)
 }
 
@@ -187,7 +186,9 @@ pub fn inference_args(req: &InferenceRequest, schema: &Value) -> Result<Vec<Stri
     );
     a.push(canonical(&json!({ "autoMemoryEnabled": false }))?);
     a.extend(["--model".into(), req.model().to_owned()]);
-    a.extend(["--max-budget-usd".into(), req.budget.arg()]);
+    if let Some(b) = req.budget {
+        a.extend(["--max-budget-usd".into(), b.arg()]);
+    }
     Ok(a)
 }
 

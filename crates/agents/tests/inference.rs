@@ -34,7 +34,7 @@ fn request(d: &Dirs, timeout: Duration) -> InferenceRequest {
         model: None,
         system_prompt: "Classify the event.".into(),
         prompt: "Dana asks you to review MR 482 before 3pm.".into(),
-        budget: Budget::usd(0.05).unwrap(),
+        budget: Some(Budget::usd(0.05).unwrap()),
         timeout,
     }
 }

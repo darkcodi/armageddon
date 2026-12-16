@@ -616,6 +616,18 @@ async fn a_burst_the_rules_settle_makes_no_call() {
 // ---- the record ----------------------------------------------------------------------------
 
 #[tokio::test]
+async fn a_call_has_no_budget_unless_one_is_set() {
+    assert_eq!(cfg().budget, None);
+    let out = json!({"verdicts": [verdict("e1", "update", false, "none")]});
+    let fake = FakeInference::new([FakeInference::value(out)]);
+    run(&fake, vec![te(1, "message.dm", json!({}))]).await;
+    let (req, schema) = &fake.requests()[0];
+    assert_eq!(req.budget, None);
+    let argv = armageddon_agents::claude::argv::inference_args(req, schema).unwrap();
+    assert!(!argv.iter().any(|a| a == "--max-budget-usd"), "{argv:?}");
+}
+
+#[tokio::test]
 async fn the_record_is_what_was_sent_and_what_came_back() {
     let out = json!({"verdicts": [verdict("e1", "ask", true, "reply")]});
     let fake = FakeInference::new([FakeInference::value(out.clone())]);

@@ -30,8 +30,8 @@ impl RunId {
 pub struct Reservation {
     pub id: RunId,
     pub role: Role,
-    /// The most it may spend.
-    pub most: Micros,
+    /// The most it may spend, when it has a budget.
+    pub most: Option<Micros>,
     pub at: Timestamp,
     /// The session it runs, for a session.
     pub session: Option<String>,
@@ -47,6 +47,10 @@ pub struct Charge {
     /// The session's whole cost so far, as Claude Code reports it: a resume's charge is
     /// what it adds to this.
     pub session_total: Option<Micros>,
+    /// No cost was reported, so `usd` is the run's most, or 0 for a run with no budget:
+    /// Settings shows it as unknown, not as that figure.
+    #[serde(default)]
+    pub estimated: bool,
 }
 
 /// A reservation, and its charge once it has one.

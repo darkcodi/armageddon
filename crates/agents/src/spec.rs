@@ -71,7 +71,9 @@ pub struct SessionSpec {
     pub model: Option<String>,
     /// The role's prompt, appended to Claude Code's own (`--append-system-prompt`).
     pub prompt: Option<String>,
-    pub budget: Budget,
+    /// The most it may spend (`--max-budget-usd`), when one is set. None by default: no
+    /// budget stops a run (the person's choice, 16 Dec).
+    pub budget: Option<Budget>,
     pub mcp: McpServer,
     pub hook: Option<HookCommand>,
 }
@@ -116,7 +118,8 @@ pub struct InferenceRequest {
     pub system_prompt: String,
     /// What to work on; it goes on stdin.
     pub prompt: String,
-    pub budget: Budget,
+    /// The most it may spend, when one is set (as [`SessionSpec::budget`]).
+    pub budget: Option<Budget>,
     /// How long the call may take before it is ended.
     pub timeout: Duration,
 }

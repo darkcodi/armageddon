@@ -197,7 +197,7 @@ async fn fake_inference_answers_in_order_and_records() {
         model: None,
         system_prompt: "Summarise.".into(),
         prompt: "events".into(),
-        budget: Budget::usd(0.01).unwrap(),
+        budget: Some(Budget::usd(0.01).unwrap()),
         timeout: std::time::Duration::from_secs(5),
     };
     let g = w(generate::<Summary>(&inf, req.clone())).await.unwrap();

@@ -160,11 +160,13 @@ impl Seen {
         }
     }
 
-    /// The charge, whether it failed, and the session's total to remember.
-    fn charge(&self, base: Micros, most: Micros) -> (Micros, bool, Option<Micros>) {
+    /// The charge, whether it failed, whether the charge is estimated, and the session's
+    /// total to remember. `unknown` is what a cost not reported is charged (the run's most,
+    /// or 0 with no budget).
+    fn charge(&self, base: Micros, unknown: Micros) -> (Micros, bool, bool, Option<Micros>) {
         let Some(last) = self.last else {
             // No result: it never finished a turn.
-            return (most, true, None);
+            return (unknown, true, true, None);
         };
         let total = last.and_then(micros);
         // Claude Code's total is the session's, across turns and resumes (measured on
@@ -172,10 +174,10 @@ impl Seen {
         // count started over, and is all this process's.
         let added = total.map(|t| if t >= base { t - base } else { t });
         match (added, self.in_flight) {
-            (Some(a), false) => (a, self.last_failed, total),
+            (Some(a), false) => (a, self.last_failed, false, total),
             // Killed mid-turn: what that turn spent is unknown.
-            (Some(a), true) => (a.max(most), true, total),
-            (None, _) => (most, self.in_flight || self.last_failed, total),
+            (Some(a), true) => (a.max(unknown), true, true, total),
+            (None, _) => (unknown, self.in_flight || self.last_failed, true, total),
         }
     }
 }
@@ -196,13 +198,13 @@ fn forward(
         let mut out = Some(tx);
         while let Some(ev) = inner.recv().await {
             if let AgentEvent::Exited { .. } = ev {
-                let (usd, failed, total) = seen.charge(base, permit.most());
+                let (usd, failed, estimated, total) = seen.charge(base, permit.unknown());
                 if let Some(t) = total {
                     let mut m = totals.lock().unwrap_or_else(PoisonError::into_inner);
                     let e = m.entry(session.clone()).or_default();
                     *e = (*e).max(t);
                 }
-                let _ = permit.settle(usd, failed, total).await;
+                let _ = permit.settle(usd, failed, total, estimated).await;
                 if let Some(tx) = &out {
                     let _ = tx.send(ev).await;
                 }

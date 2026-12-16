@@ -666,7 +666,7 @@ async fn schema(ctx: &Ctx) -> Result<(), String> {
         model: Some(cfg.model.clone()),
         system_prompt: "Classify the message, and name each person in it.".into(),
         prompt: "Dana asks Sam to review MR 482 before 3pm.".into(),
-        budget: Budget::usd(0.05).map_err(s)?,
+        budget: Some(Budget::usd(0.05).map_err(s)?),
         timeout: Duration::from_secs(120),
     };
     let schema = schema_for::<ProbeTriage>();
@@ -890,7 +890,7 @@ async fn budget(ctx: &Ctx) -> Result<(), String> {
     let mut p = ctx
         .prepare("product", Role::Drafter, &cwd, Vec::new())
         .map_err(s)?;
-    p.spec.budget = Budget::usd(0.0001).map_err(s)?;
+    p.spec.budget = Some(Budget::usd(0.0001).map_err(s)?);
     scripted(ctx, &p, "Write three sentences about tides. Use no tool.").await
 }
 

@@ -673,7 +673,7 @@ impl Ctx {
                 cwd: cwd.to_owned(),
                 model: Some(self.cfg.model.clone()),
                 prompt: Some(PROMPT.into()),
-                budget,
+                budget: Some(budget),
                 mcp: McpServer {
                     command: program,
                     args: mcp_args,

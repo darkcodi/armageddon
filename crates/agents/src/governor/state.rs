@@ -17,7 +17,8 @@ pub(super) type Admission = Result<(), Refused>;
 #[derive(Debug)]
 pub(super) struct Waiter {
     pub key: u64,
-    pub most: Micros,
+    /// The run's most, when it has a budget.
+    pub most: Option<Micros>,
     pub since: Timestamp,
     pub tx: Option<oneshot::Sender<Admission>>,
 }
@@ -44,8 +45,9 @@ pub(super) struct State {
     pub next_key: u64,
 }
 
-fn per_day(l: Limit) -> Micros {
-    micros(l.per_day.as_usd()).unwrap_or(0)
+/// A limit's daily cap, when one is set.
+fn per_day(l: Limit) -> Option<Micros> {
+    l.per_day.map(|b| micros(b.as_usd()).unwrap_or(0))
 }
 
 impl State {
@@ -82,31 +84,47 @@ impl State {
         }
     }
 
-    /// Why a run of `most` can never start, if it can't.
-    pub fn never(&self, role: Role, most: Micros) -> Option<Refused> {
+    /// Why a run of `most` can never start, if it can't. Money only matters where a daily
+    /// cap is set: under one, a run must have a budget, and no more than the day's.
+    pub fn never(&self, role: Role, most: Option<Micros>) -> Option<Refused> {
         let (l, t) = (self.limits.of(role), self.limits.total);
         if l.at_once == 0 || t.at_once == 0 {
             return Some(Refused::Off);
         }
-        (most > per_day(l) || most > per_day(t)).then_some(Refused::MoreThanADay)
+        let caps = [per_day(l), per_day(t)];
+        match most {
+            None if caps.iter().any(Option::is_some) => Some(Refused::NoBudget),
+            None => None,
+            Some(m) => caps
+                .iter()
+                .flatten()
+                .any(|c| m > *c)
+                .then_some(Refused::MoreThanADay),
+        }
     }
 
-    fn room(u: Use, l: Limit, most: Micros) -> (bool, bool) {
+    fn room(u: Use, l: Limit, most: Option<Micros>) -> (bool, bool) {
         let slot = u.running < l.at_once;
-        let money = u.spent.saturating_add(u.reserved).saturating_add(most) <= per_day(l);
+        let money = per_day(l).is_none_or(|cap| {
+            u.spent
+                .saturating_add(u.reserved)
+                .saturating_add(most.unwrap_or(0))
+                <= cap
+        });
         (slot, money)
     }
 
     /// Whether a run of `most` fits now: (a slot in both, money in the role's day, money
     /// in the total's day).
-    pub fn fits(&self, role: Role, most: Micros) -> (bool, bool, bool) {
+    pub fn fits(&self, role: Role, most: Option<Micros>) -> (bool, bool, bool) {
         let u = self.roles.get(&role).copied().unwrap_or_default();
         let (rs, rm) = Self::room(u, self.limits.of(role), most);
         let (ts, tm) = Self::room(self.total, self.limits.total, most);
         (rs && ts, rm, tm)
     }
 
-    fn take_slot(&mut self, role: Role, most: Micros) {
+    fn take_slot(&mut self, role: Role, most: Option<Micros>) {
+        let most = most.unwrap_or(0);
         let u = self.role(role);
         u.running += 1;
         u.reserved = u.reserved.saturating_add(most);
@@ -115,7 +133,8 @@ impl State {
     }
 
     /// Frees an admitted run's slot and reservation, charging nothing.
-    pub fn unadmit(&mut self, role: Role, most: Micros) {
+    pub fn unadmit(&mut self, role: Role, most: Option<Micros>) {
+        let most = most.unwrap_or(0);
         let u = self.role(role);
         u.running = u.running.saturating_sub(1);
         u.reserved = u.reserved.saturating_sub(most);
@@ -124,7 +143,14 @@ impl State {
     }
 
     /// Frees a run's slot and reservation, and counts its charge today if it `counts`.
-    pub fn release(&mut self, role: Role, most: Micros, usd: Micros, failed: bool, counts: bool) {
+    pub fn release(
+        &mut self,
+        role: Role,
+        most: Option<Micros>,
+        usd: Micros,
+        failed: bool,
+        counts: bool,
+    ) {
         self.unadmit(role, most);
         if counts {
             self.spend(role, usd, failed);

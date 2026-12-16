@@ -1,20 +1,23 @@
-//! The governor (plan §3.5, the risk table's "a per-run `--max-budget-usd` and a daily
-//! budget"): what may start now, so agents never cost more than the person allowed.
+//! The governor (plan §3.5): what may start now, and what each run cost.
 //!
-//! - **At once**: a limit for each role, and one for all roles together.
-//! - **Each day**: a budget for each role, and one for all together, in US dollars over the
-//!   person's local day.
+//! - **At once**: a limit for each role, and one for all roles together. Always on.
+//! - **Each day**: a cap in US dollars over the person's local day, for a role or for all
+//!   together. Off unless set: the person chose no budget (16 Dec), so by default nothing
+//!   stops a run for its cost, and [`Limits::proposed`] sets no cap.
 //!
-//! Every run asks for a [`Permit`] with its most (its `--max-budget-usd`). It starts when
-//! its role and the total both have a slot, and today's spending, plus what is reserved,
-//! plus its most, fits both days. Otherwise it waits, first in first out in its role; one
-//! role's queue never holds up another's. A day that can't fit it makes it wait for the
-//! next local midnight.
+//! Every run asks for a [`Permit`] with its most (its `--max-budget-usd`), when it has a
+//! budget. It starts when its role and the total both have a slot and, where a daily cap
+//! is set, today's spending, plus what is reserved, plus its most, fits the day. Under a
+//! cap a run must have a budget ([`Refused::NoBudget`]), so the cap stays exact. Otherwise
+//! it waits, first in first out in its role; one role's queue never holds up another's. A
+//! day that can't fit it makes it wait for the next local midnight.
 //!
 //! A run is reserved in the [`Ledger`] before it starts, and charged what it cost when it
-//! ends, even past its most (`--max-budget-usd` can overshoot by one call). A run with no
-//! cost is charged its most; a run that never started, nothing. A daemon that restarts
-//! charges every run it left open its most, so it never hands out a day twice.
+//! ends, even past its most (`--max-budget-usd` can overshoot by one call), cap or no cap:
+//! Settings shows the cost per agent. A run with no reported cost is charged its most, or 0
+//! with no budget, and the charge is marked estimated; a run that never started, nothing. A
+//! daemon that restarts charges every run it left open the same way, so it never hands out
+//! a day twice.
 //!
 //! Money is whole micro-dollars inside, rounded up as it comes in.
 //!
@@ -47,15 +50,23 @@ pub use wrap::{GovernedInference, GovernedRuntime};
 pub struct Limit {
     /// How many may run at once. 0 turns the role off.
     pub at_once: u32,
-    pub per_day: Budget,
+    /// The daily cap, when one is set.
+    pub per_day: Option<Budget>,
 }
 
 impl Limit {
-    pub const fn new(at_once: u32, per_day_usd: f64) -> Self {
+    /// `at_once` runs, with no daily cap.
+    pub const fn new(at_once: u32) -> Self {
         Self {
             at_once,
-            per_day: Budget::fixed(per_day_usd),
+            per_day: None,
         }
+    }
+
+    /// With a daily cap of `usd`.
+    pub const fn per_day(mut self, usd: f64) -> Self {
+        self.per_day = Some(Budget::fixed(usd));
+        self
     }
 }
 
@@ -89,17 +100,16 @@ impl Limits {
         self.roles.get(&role).copied().unwrap_or(self.total)
     }
 
-    /// The defaults proposed to the person (M6-governor's READY): estimates, until real
-    /// drafts and reviews give figures.
+    /// The defaults: how many run at once, and no daily cap (the person's choice, 16 Dec).
     pub fn proposed() -> Self {
-        Self::new(Limit::new(6, 25.0))
-            .with(Role::Triage, Limit::new(1, 1.0))
-            .with(Role::Summarize, Limit::new(1, 1.0))
-            .with(Role::Drafter, Limit::new(3, 5.0))
-            .with(Role::Assistant, Limit::new(1, 5.0))
-            .with(Role::Reviewer, Limit::new(2, 5.0))
-            .with(Role::Investigator, Limit::new(2, 10.0))
-            .with(Role::Coder, Limit::new(1, 15.0))
+        Self::new(Limit::new(6))
+            .with(Role::Triage, Limit::new(1))
+            .with(Role::Summarize, Limit::new(1))
+            .with(Role::Drafter, Limit::new(3))
+            .with(Role::Assistant, Limit::new(1))
+            .with(Role::Reviewer, Limit::new(2))
+            .with(Role::Investigator, Limit::new(2))
+            .with(Role::Coder, Limit::new(1))
     }
 }
 
@@ -110,6 +120,8 @@ pub enum Refused {
     Off,
     #[error("the run's budget is more than a whole day's")]
     MoreThanADay,
+    #[error("a daily cap is set, and the run has no budget")]
+    NoBudget,
     #[error("its reservation couldn't be written: {0}")]
     Ledger(String),
 }
@@ -147,7 +159,8 @@ pub struct Usage {
     pub at_once: u32,
     pub spent_usd: f64,
     pub reserved_usd: f64,
-    pub per_day_usd: f64,
+    /// The daily cap, when one is set.
+    pub per_day_usd: Option<f64>,
     /// Runs that failed today, or never started: so the app can tell a failing runtime
     /// from a spent budget.
     pub failed: u32,
@@ -157,7 +170,8 @@ pub struct Usage {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Queued {
     pub role: Role,
-    pub most_usd: f64,
+    /// Its most, when it has a budget.
+    pub most_usd: Option<f64>,
     pub since: Timestamp,
     pub waiting: Waiting,
 }
@@ -191,7 +205,7 @@ impl Shared {
         s
     }
 
-    fn release(&self, role: Role, most: Micros, charge: Charge) {
+    fn release(&self, role: Role, most: Option<Micros>, charge: Charge) {
         let (now, tz) = (self.wall.now(), self.wall.tz());
         let mut s = self.lock();
         s.roll(now, &tz);
@@ -218,7 +232,8 @@ impl std::fmt::Debug for Governor {
 
 impl Governor {
     /// A governor over what `ledger` already holds for today. A run it holds open, left by a
-    /// daemon that stopped, is charged its most at the time it was reserved.
+    /// daemon that stopped, is charged its most at the time it was reserved (0 with no
+    /// budget), marked estimated.
     pub async fn open(
         limits: Limits,
         ledger: Arc<dyn Ledger>,
@@ -234,10 +249,11 @@ impl Governor {
                 Some(c) => c,
                 None => {
                     let c = Charge {
-                        usd: r.most,
+                        usd: r.most.unwrap_or(0),
                         at: r.at,
                         failed: true,
                         session_total: None,
+                        estimated: true,
                     };
                     ledger.charge(r.id.clone(), c).await?;
                     c
@@ -260,20 +276,20 @@ impl Governor {
         })
     }
 
-    /// Waits for a permit to run `role` with at most `most`. Dropping the future at any
-    /// point leaves nothing reserved and nothing charged.
-    pub async fn permit(&self, role: Role, most: Budget) -> Result<Permit, Refused> {
+    /// Waits for a permit to run `role` with at most `most`, when it has a budget. Dropping
+    /// the future at any point leaves nothing reserved and nothing charged.
+    pub async fn permit(&self, role: Role, most: Option<Budget>) -> Result<Permit, Refused> {
         self.permit_for(role, most, None).await
     }
 
     pub(crate) async fn permit_for(
         &self,
         role: Role,
-        most: Budget,
+        most: Option<Budget>,
         session: Option<String>,
     ) -> Result<Permit, Refused> {
         let sh = &self.shared;
-        let most = micros(most.as_usd()).unwrap_or(Micros::MAX);
+        let most = most.map(|b| micros(b.as_usd()).unwrap_or(Micros::MAX));
         let (key, mut rx) = {
             let mut s = sh.today();
             if let Some(r) = s.never(role, most) {
@@ -386,7 +402,7 @@ impl Governor {
             at_once: l.at_once,
             spent_usd: usd(u.spent),
             reserved_usd: usd(u.reserved),
-            per_day_usd: l.per_day.as_usd(),
+            per_day_usd: l.per_day.map(Budget::as_usd),
             failed: u.failed,
             queued,
         };
@@ -416,7 +432,7 @@ impl Governor {
                     w.key,
                     Queued {
                         role: *role,
-                        most_usd: usd(w.most),
+                        most_usd: w.most.map(usd),
                         since: w.since,
                         waiting,
                     },
@@ -453,7 +469,7 @@ struct Pending {
     shared: Arc<Shared>,
     role: Role,
     key: u64,
-    most: Micros,
+    most: Option<Micros>,
     stage: Stage,
 }
 
@@ -483,6 +499,7 @@ impl Drop for Pending {
                     at: sh.wall.now(),
                     failed: false,
                     session_total: None,
+                    estimated: false,
                 };
                 if let Ok(h) = tokio::runtime::Handle::try_current() {
                     let sh = Arc::clone(sh);
@@ -503,12 +520,12 @@ enum PermitState {
 }
 
 /// A run's right to start. Charge it with [`Permit::finish`] when it ends; dropped, it is
-/// charged its most.
+/// charged its most (0 with no budget), marked estimated.
 pub struct Permit {
     shared: Arc<Shared>,
     id: RunId,
     role: Role,
-    most: Micros,
+    most: Option<Micros>,
     state: PermitState,
 }
 
@@ -531,20 +548,31 @@ impl Permit {
         self.role
     }
 
-    pub fn most(&self) -> Micros {
+    pub fn most(&self) -> Option<Micros> {
         self.most
+    }
+
+    /// What a run with no reported cost is charged: its most, or 0 with no budget.
+    pub fn unknown(&self) -> Micros {
+        self.most.unwrap_or(0)
     }
 
     /// Charges the run and frees its slot, once the charge is written. A charge that
     /// can't be written still counts here, and the ledger's open reservation charges the
     /// run its most at the next `open()`.
     pub async fn finish(self, outcome: Outcome) -> Result<(), LedgerError> {
-        let (usd, failed) = match outcome {
-            Outcome::Ran { cost } => (cost.and_then(micros).unwrap_or(self.most), false),
-            Outcome::Failed { cost } => (cost.and_then(micros).unwrap_or(self.most), true),
-            Outcome::NothingRan => (0, true),
+        let reported = |cost: Option<f64>| cost.and_then(micros);
+        let (usd, failed, estimated) = match outcome {
+            Outcome::Ran { cost } | Outcome::Failed { cost } => {
+                let failed = matches!(outcome, Outcome::Failed { .. });
+                match reported(cost) {
+                    Some(u) => (u, failed, false),
+                    None => (self.unknown(), failed, true),
+                }
+            }
+            Outcome::NothingRan => (0, true, false),
         };
-        self.settle(usd, failed, None).await
+        self.settle(usd, failed, None, estimated).await
     }
 
     pub(crate) async fn settle(
@@ -552,12 +580,14 @@ impl Permit {
         usd: Micros,
         failed: bool,
         session_total: Option<Micros>,
+        estimated: bool,
     ) -> Result<(), LedgerError> {
         let charge = Charge {
             usd,
             at: self.shared.wall.now(),
             failed,
             session_total,
+            estimated,
         };
         self.state = PermitState::Charging(charge);
         let written = self.shared.ledger.charge(self.id.clone(), charge).await;
@@ -573,10 +603,11 @@ impl Drop for Permit {
             PermitState::Released => return,
             PermitState::Charging(c) => c,
             PermitState::Open => Charge {
-                usd: self.most,
+                usd: self.unknown(),
                 at: self.shared.wall.now(),
                 failed: true,
                 session_total: None,
+                estimated: true,
             },
         };
         let (sh, id, role, most) = (

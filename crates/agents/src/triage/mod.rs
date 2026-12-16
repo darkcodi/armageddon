@@ -192,8 +192,8 @@ pub enum Failure {
     /// Output that doesn't read as the answer.
     Output,
     Timeout,
-    /// The governor won't let it start: the role is off, or the call's budget is more
-    /// than a day's.
+    /// The governor won't let it start: the role is off, or a daily cap is set and the call
+    /// has no budget or one more than a day's.
     Refused,
 }
 
@@ -226,8 +226,8 @@ pub struct TriageConfig {
     pub cwd: PathBuf,
     /// The role's default when `None`.
     pub model: Option<String>,
-    /// Each call's.
-    pub budget: Budget,
+    /// Each call's most (`--max-budget-usd`), when one is set; none by default.
+    pub budget: Option<Budget>,
     /// Each call's.
     pub timeout: Duration,
     /// The most events in one call.
@@ -240,15 +240,13 @@ pub struct TriageConfig {
 pub const MAX_EVENTS: usize = 25;
 /// The most bytes of data in one call.
 pub const MAX_BYTES: usize = 96 * 1024;
-/// A call's budget: Haiku over 96 KiB of data is about $0.03.
-pub const CALL_BUDGET: Budget = Budget::fixed(0.10);
 
 impl TriageConfig {
     pub fn new(cwd: PathBuf) -> Self {
         Self {
             cwd,
             model: None,
-            budget: CALL_BUDGET,
+            budget: None,
             timeout: Duration::from_secs(120),
             max_events: MAX_EVENTS,
             max_bytes: MAX_BYTES,

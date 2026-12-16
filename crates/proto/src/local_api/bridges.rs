@@ -60,6 +60,9 @@ pub enum Mode {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Command {
+    /// The program as the person entered it (`slack-bridge`, `~/bin/confluence-bridge`), shown
+    /// as is and given back by the add flow's Back. The daemon runs the absolute path it
+    /// resolved at registration or update, which it keeps beside this.
     pub program: String,
     #[serde(default, deserialize_with = "or_default")]
     pub args: Vec<String>,
@@ -135,6 +138,8 @@ impl TryFrom<NewModeWire> for NewMode {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewCommand {
+    /// The program as the person enters it: a name on `PATH`, `~/…` or a path. The daemon
+    /// resolves it to an absolute path then, runs that, and keeps this form for display.
     pub program: String,
     #[serde(default, deserialize_with = "or_default")]
     pub args: Vec<String>,

@@ -79,6 +79,7 @@
                 "kind": "message.reply",
                 "label": "Reply in a thread",
                 "preconditions": [
+                  "exists",
                   "not_replied_since"
                 ]
               },
@@ -90,7 +91,9 @@
               {
                 "kind": "message.react",
                 "label": "React to a message",
-                "preconditions": []
+                "preconditions": [
+                  "exists"
+                ]
               },
               {
                 "kind": "test.echo",
@@ -189,6 +192,7 @@
                 "kind": "ticket.comment",
                 "label": "Comment on an issue",
                 "preconditions": [
+                  "exists",
                   "ticket_status"
                 ]
               },
@@ -196,6 +200,7 @@
                 "kind": "ticket.transition",
                 "label": "Move an issue",
                 "preconditions": [
+                  "exists",
                   "ticket_status"
                 ]
               },
@@ -203,6 +208,7 @@
                 "kind": "ticket.assign",
                 "label": "Assign an issue",
                 "preconditions": [
+                  "exists",
                   "ticket_status"
                 ]
               },
@@ -299,14 +305,16 @@
                 "kind": "change.comment",
                 "label": "Comment on a line",
                 "preconditions": [
-                  "change_head_sha"
+                  "change_head_sha",
+                  "exists"
                 ]
               },
               {
                 "kind": "change.approve",
                 "label": "Approve an MR",
                 "preconditions": [
-                  "change_head_sha"
+                  "change_head_sha",
+                  "exists"
                 ]
               },
               {

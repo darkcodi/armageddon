@@ -185,7 +185,24 @@ impl Mock {
             )
         };
         let no_target = |name: &str, field: &str| unread(name, format!("the payload's {field}"));
-        for (name, expected) in action.preconditions.as_map() {
+        let preconditions = action.preconditions.as_map();
+        // A target that is gone fails `exists` where it is declared, before any other (SPEC
+        // §12.4): its status or head is then not "changed", but not there.
+        if let Some(expected) = preconditions.get("exists") {
+            let name = "exists";
+            if expected != &Value::Bool(true) {
+                return Err(unread(name, format!("{expected}: it takes true")).into());
+            }
+            let fields = ["in", "on", "ticket", "change", "to", "project"];
+            let target = fields
+                .iter()
+                .find_map(|f| target(f))
+                .ok_or_else(|| no_target(name, "target"))?;
+            if world.item(story, target).is_none() && world.object(story, target).is_none() {
+                return Err(Acted::precondition_failed_finding_nothing(name).into());
+            }
+        }
+        for (name, expected) in preconditions {
             match name.as_str() {
                 "not_replied_since" => {
                     let since = expected
@@ -219,29 +236,11 @@ impl Mock {
                         .object(story, target)
                         .and_then(|o| o.body.get("fields")?.get(field).cloned());
                     if found.as_ref() != Some(expected) {
-                        return Err(Box::new(match found {
-                            None | Some(Value::Null) => {
-                                Acted::precondition_failed_finding_nothing(name)
-                            }
-                            Some(Value::String(s)) => Acted::precondition_failed(name, s),
-                            Some(other) => Acted::precondition_failed(name, other),
-                        }));
+                        return Err(Box::new(refusal(name, found.as_ref())));
                     }
                 }
-                "exists" => {
-                    if expected != &Value::Bool(true) {
-                        return Err(unread(name, format!("{expected}: it takes true")).into());
-                    }
-                    let fields = ["in", "on", "ticket", "change", "to", "project"];
-                    let target = fields
-                        .iter()
-                        .find_map(|f| target(f))
-                        .ok_or_else(|| no_target(name, "target"))?;
-                    if world.item(story, target).is_none() && world.object(story, target).is_none()
-                    {
-                        return Err(Acted::precondition_failed_finding_nothing(name).into());
-                    }
-                }
+                // Checked above, before the rest.
+                "exists" => {}
                 // The loader lets no other name into hello, so the SDK sends none.
                 other => return Err(unread(other, "this precondition".to_owned()).into()),
             }
@@ -496,6 +495,16 @@ impl Mock {
                 item.event(scope, world.real(item.at), now).ok()
             })
             .collect()
+    }
+}
+
+/// A value precondition's refusal for what the target holds: nothing, for a field that is
+/// absent or JSON `null`; a string as it is; anything else as its JSON.
+fn refusal(name: &str, found: Option<&Value>) -> Acted {
+    match found {
+        None | Some(Value::Null) => Acted::precondition_failed_finding_nothing(name),
+        Some(Value::String(s)) => Acted::precondition_failed(name, s),
+        Some(other) => Acted::precondition_failed(name, other),
     }
 }
 
@@ -1001,4 +1010,32 @@ impl Bridge for Mock {
 /// A failed action, with `retryable` said (SPEC §12.5).
 fn failed(code: ErrorCode, message: String, retryable: bool) -> Acted {
     Acted::Failed(ErrorDetail::new(code, message).with_retryable(retryable))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn refused(name: &str, found: Option<Value>) -> ErrorDetail {
+        match refusal(name, found.as_ref()) {
+            Acted::Rejected(detail) => detail,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A status that is JSON `null` is no status: "found nothing", as an absent one, with no
+    /// `found`; a string is said as it is, and anything else as its JSON.
+    #[test]
+    fn a_null_value_is_nothing_found() {
+        for found in [None, Some(Value::Null)] {
+            let detail = refused("ticket_status", found.clone());
+            assert_eq!(detail.message, "ticket_status: found nothing", "{found:?}");
+            assert_eq!(detail.found, None, "{found:?}");
+            assert_eq!(detail.field.as_deref(), Some("preconditions.ticket_status"));
+        }
+        let detail = refused("ticket_status", Some(json!("In Progress")));
+        assert_eq!(detail.found.as_deref(), Some("In Progress"));
+        let detail = refused("change_head_sha", Some(json!(7)));
+        assert_eq!(detail.found.as_deref(), Some("7"));
+    }
 }

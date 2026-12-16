@@ -4,7 +4,7 @@
 //! bridge from saying hello. The author's own texts are not cleaned: those are refused at start.
 
 use armageddon_proto::limits::MAX_LABEL_CHARS;
-use armageddon_proto::text::{cleaned, is_escaped, short_text_problem};
+use armageddon_proto::text::{Escaped, cleaned, short_text_problem};
 
 use super::bridge::Configured;
 
@@ -52,33 +52,22 @@ pub(crate) fn clean(configured: &mut Configured) -> Vec<String> {
 /// `text` cleaned, and what cleaning it did, if the daemon would refuse it as it is.
 fn cleaned_remote(text: &str) -> Option<(String, String)> {
     short_text_problem(text, MAX_LABEL_CHARS)?;
-    let mut parts = Vec::new();
-    let hidden: Vec<char> = text.chars().filter(|c| is_escaped(*c)).collect();
-    let mut named: Vec<char> = Vec::new();
-    for c in &hidden {
-        if !named.contains(c) {
-            named.push(*c);
-        }
-    }
-    let code = |c: &char| format!("U+{:04X}", u32::from(*c));
-    match hidden.as_slice() {
-        [] => {}
-        [c] => parts.push(format!(
-            "held {}, which hides or reorders what is shown: removed",
-            code(c)
-        )),
-        _ => {
-            let mut list: Vec<String> = named.iter().take(NAMED).map(code).collect();
-            if named.len() > NAMED {
-                list.push("…".to_owned());
-            }
-            parts.push(format!(
-                "held {} characters that hide or reorder what is shown ({}): removed",
-                hidden.len(),
-                list.join(", ")
-            ));
-        }
-    }
+    let found: Vec<(char, Escaped)> = text
+        .chars()
+        .filter_map(|c| Some((c, Escaped::of(c)?)))
+        .collect();
+    // Each kind by what cleaning does to it: what hides first.
+    let mut parts: Vec<String> = [Escaped::Hiding, Escaped::Control, Escaped::Break]
+        .into_iter()
+        .filter_map(|kind| {
+            let of: Vec<char> = found
+                .iter()
+                .filter(|(_, k)| *k == kind)
+                .map(|(c, _)| *c)
+                .collect();
+            held(kind, &of)
+        })
+        .collect();
     let text_cleaned = cleaned(text, MAX_LABEL_CHARS);
     if cleaned(text, usize::MAX).chars().count() > MAX_LABEL_CHARS {
         parts.push(format!(
@@ -87,6 +76,46 @@ fn cleaned_remote(text: &str) -> Option<(String, String)> {
         ));
     }
     Some((text_cleaned, parts.join("; ")))
+}
+
+/// The clause for the characters `of`, all of `kind`: one named, several counted and named up
+/// to [`NAMED`], then what cleaning did. `None` for none.
+fn held(kind: Escaped, of: &[char]) -> Option<String> {
+    let (several, one_done, done) = match kind {
+        Escaped::Hiding => (
+            "characters that hide or reorder what is shown",
+            "removed",
+            "removed",
+        ),
+        Escaped::Control => ("control characters", "removed", "removed"),
+        Escaped::Break => (
+            "line breaks or tabs",
+            "made a space",
+            "each run made one space",
+        ),
+    };
+    let code = |c: &char| format!("U+{:04X}", u32::from(*c));
+    match of {
+        [] => None,
+        [c] => Some(format!("held {}, {}: {one_done}", code(c), kind.named())),
+        _ => {
+            let mut named: Vec<char> = Vec::new();
+            for c in of {
+                if !named.contains(c) {
+                    named.push(*c);
+                }
+            }
+            let mut list: Vec<String> = named.iter().take(NAMED).map(code).collect();
+            if named.len() > NAMED {
+                list.push("…".to_owned());
+            }
+            Some(format!(
+                "held {} {several} ({}): {done}",
+                of.len(),
+                list.join(", ")
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -133,8 +162,9 @@ mod tests {
             [
                 "scope channel:C1: its label held U+202E, which hides or reorders what is \
                  shown: removed",
-                "scope channel:C2: its label held 4 characters that hide or reorder what is \
-                 shown (U+202E, U+200F, U+0007): removed; its id is its label",
+                "scope channel:C2: its label held 3 characters that hide or reorder what is \
+                 shown (U+202E, U+200F): removed; held U+0007, a control character: removed; \
+                 its id is its label",
                 "scope channel:C3: its label held U+2066, which hides or reorders what is \
                  shown: removed; was 141 characters: cut to 100",
                 "scope channel:C4: its label held 4 characters that hide or reorder what is \
@@ -151,6 +181,25 @@ mod tests {
         let account = configured.account.unwrap();
         assert_eq!(account.name, None);
         assert_eq!(account.display_name.as_deref(), Some("Dana reveR"));
+    }
+
+    /// A line break or tab is made a space, and said so: it hides nothing. Control characters
+    /// are removed, and each kind is counted on its own.
+    #[test]
+    fn a_line_break_is_said_to_be_made_a_space() {
+        let mut configured = Configured::ok()
+            .scope(scope("c:1", "pay\nments"))
+            .scope(scope("c:2", "a\tb\r\nc\u{7}d\u{1b}e\u{1b}"));
+        assert_eq!(
+            clean(&mut configured),
+            [
+                "scope c:1: its label held U+000A, a line break or tab: made a space",
+                "scope c:2: its label held 3 control characters (U+0007, U+001B): removed; \
+                 held 3 line breaks or tabs (U+0009, U+000D, U+000A): each run made one space",
+            ]
+        );
+        let labels: Vec<&str> = configured.scopes.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["pay ments", "a b cde"]);
     }
 
     #[test]

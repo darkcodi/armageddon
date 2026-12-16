@@ -104,19 +104,55 @@ pub fn is_escaped(c: char) -> bool {
         .is_ok()
 }
 
+/// What a character of [`ESCAPED`] is, by what [`cleaned`] does with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Escaped {
+    /// A line break or tab: a run of them, with the spaces around it, is one space.
+    Break,
+    /// Another control character (Cc): removed.
+    Control,
+    /// One that hides or reorders what is shown (format, bidi, invisible): removed.
+    Hiding,
+}
+
+impl Escaped {
+    /// Which kind `c` is; `None` if it isn't one of [`ESCAPED`].
+    pub fn of(c: char) -> Option<Self> {
+        if matches!(
+            c,
+            '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        ) {
+            Some(Self::Break)
+        } else if !is_escaped(c) {
+            None
+        } else if c.is_control() {
+            Some(Self::Control)
+        } else {
+            Some(Self::Hiding)
+        }
+    }
+
+    /// What one is, after its code point: "U+000A, a line break or tab".
+    pub fn named(self) -> &'static str {
+        match self {
+            Self::Break => "a line break or tab",
+            Self::Control => "a control character",
+            Self::Hiding => "which hides or reorders what is shown",
+        }
+    }
+}
+
 /// Removes every character of [`ESCAPED`]: for text shown as such (a model's `why_now`).
 pub fn without_escaped(text: &str) -> String {
     text.chars().filter(|c| !is_escaped(*c)).collect()
 }
 
 /// Why `text` can't be one of a hello's short texts (SPEC §8.1): over `max` characters, or
-/// holding a character of [`ESCAPED`], the first named by its code point. `None` if it can.
+/// holding a character of [`ESCAPED`], the first named by its code point and its kind. `None`
+/// if it can.
 pub fn short_text_problem(text: &str, max: usize) -> Option<String> {
-    if let Some(c) = text.chars().find(|c| is_escaped(*c)) {
-        return Some(format!(
-            "holds U+{:04X}, which hides or reorders what is shown",
-            u32::from(c)
-        ));
+    if let Some((c, kind)) = text.chars().find_map(|c| Some((c, Escaped::of(c)?))) {
+        return Some(format!("holds U+{:04X}, {}", u32::from(c), kind.named()));
     }
     let chars = text.chars().count();
     (chars > max).then(|| format!("{chars} characters; at most {max}"))
@@ -127,12 +163,7 @@ pub fn short_text_problem(text: &str, max: usize) -> Option<String> {
 /// [`ESCAPED`] dropped; the ends trimmed; and cut to at most `max` characters with "…" where
 /// it was cut.
 pub fn cleaned(text: &str, max: usize) -> String {
-    fn is_break(c: char) -> bool {
-        matches!(
-            c,
-            '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'
-        )
-    }
+    let is_break = |c: char| Escaped::of(c) == Some(Escaped::Break);
     let mut kept = String::with_capacity(text.len());
     // Inside a run of breaks: what follows starts after one space.
     let mut run = false;
@@ -565,16 +596,24 @@ mod tests {
             short_text_problem(&"é".repeat(101), 100).as_deref(),
             Some("101 characters; at most 100")
         );
-        for (text, code) in [
-            ("abc\u{202e}cba", "U+202E"),
-            ("line\u{2028}two", "U+2028"),
-            ("tab\there", "U+0009"),
-            ("zero\u{200b}width", "U+200B"),
-            ("tag\u{e0041}", "U+E0041"),
+        // Each named by what it is: a break hides nothing.
+        let hides = "which hides or reorders what is shown";
+        for (text, said) in [
+            ("abc\u{202e}cba", format!("holds U+202E, {hides}")),
+            (
+                "line\u{2028}two",
+                "holds U+2028, a line break or tab".to_owned(),
+            ),
+            ("line\ntwo", "holds U+000A, a line break or tab".to_owned()),
+            ("tab\there", "holds U+0009, a line break or tab".to_owned()),
+            ("bell\u{7}", "holds U+0007, a control character".to_owned()),
+            ("c1\u{9b}", "holds U+009B, a control character".to_owned()),
+            ("zero\u{200b}width", format!("holds U+200B, {hides}")),
+            ("tag\u{e0041}", format!("holds U+E0041, {hides}")),
         ] {
-            let problem = short_text_problem(text, 100).unwrap();
-            assert!(problem.starts_with(&format!("holds {code},")), "{problem}");
+            assert_eq!(short_text_problem(text, 100), Some(said));
         }
+        assert_eq!(Escaped::of('a'), None);
     }
 
     #[test]

@@ -242,10 +242,10 @@ impl StandardActionKind {
         match self {
             Self::MessageReply => &[Exists, NotRepliedSince],
             Self::MessageSend | Self::MessageReact | Self::ChangeOpen => &[Exists],
-            Self::TicketComment => &[Exists, TicketStatus],
-            Self::TicketTransition | Self::TicketAssign => &[TicketStatus],
-            Self::ChangeComment => &[ChangeHeadSha, Exists],
-            Self::ChangeApprove => &[ChangeHeadSha],
+            Self::TicketComment | Self::TicketTransition | Self::TicketAssign => {
+                &[Exists, TicketStatus]
+            }
+            Self::ChangeComment | Self::ChangeApprove => &[ChangeHeadSha, Exists],
             Self::TestEcho => &[],
         }
     }

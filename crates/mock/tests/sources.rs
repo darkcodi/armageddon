@@ -111,7 +111,8 @@ async fn a_comment_on_a_line_of_118_is_a_note_at_its_head() {
             "position": {"path": "src/client.rs", "line": 118, "side": "new"}
         })
     };
-    let at_head = |sha: &str| json!({"change_head_sha": sha});
+    // As the daemon sends them: every precondition the scenario declares.
+    let at_head = |sha: &str| json!({"change_head_sha": sha, "exists": true});
     let stale = "0000000000000000000000000000000000000000";
     act(
         &played,
@@ -142,6 +143,26 @@ async fn a_comment_on_a_line_of_118_is_a_note_at_its_head() {
     .await;
     let done = outcome(&daemon, 2).await;
     assert_eq!(done["status"], "succeeded", "{done}");
+    // An MR that isn't there fails `exists`, before the head it can't have (SPEC §12.4),
+    // whichever of the two comes first in the map.
+    act(
+        &played,
+        3,
+        "change.comment",
+        json!({"change": "gitlab:mr:pay/api!999", "text": "Gone?", "in_reply_to": null,
+            "position": null}),
+        at_head(HEAD118),
+    )
+    .await;
+    let gone = outcome(&daemon, 3).await;
+    assert_eq!(
+        gone["error"],
+        json!({
+            "code": "precondition_failed",
+            "message": "exists: found nothing",
+            "field": "preconditions.exists"
+        })
+    );
     let made = done["receipt"]["ref"].as_str().unwrap().to_owned();
     let n = made.rsplit(':').next().unwrap();
     assert_eq!(made, format!("gitlab:note:pay/api!118:{n}"));
@@ -179,7 +200,7 @@ async fn an_approval_counts_on_the_mr_and_comes_back_as_the_accounts_own() {
         1,
         "change.approve",
         json!({"change": MR123}),
-        json!({"change_head_sha": head}),
+        json!({"change_head_sha": head, "exists": true}),
     )
     .await;
     let done = outcome(&daemon, 1).await;
@@ -322,7 +343,8 @@ async fn a_value_out_of_range_is_told_its_bound() {
 }
 
 /// Jira: a comment on PAY-42 while it is In Progress is a comment the next scan of PAY finds;
-/// one that expects In Review is refused with what it found. `object` answers OPS-7, which
+/// one that expects In Review is refused with what it found, and one on PAY-999, which isn't
+/// there, is refused on `exists`. `object` answers OPS-7, which
 /// no scope watches, and Dana's assignment of PAY-57 is in the history.
 #[tokio::test]
 async fn jira_comments_on_an_issue_in_the_status_it_expects() {
@@ -336,7 +358,7 @@ async fn jira_comments_on_an_issue_in_the_status_it_expects() {
         1,
         "ticket.comment",
         comment.clone(),
-        json!({"ticket_status": "In Review"}),
+        json!({"exists": true, "ticket_status": "In Review"}),
     )
     .await;
     let refused = outcome(&daemon, 1).await;
@@ -352,18 +374,37 @@ async fn jira_comments_on_an_issue_in_the_status_it_expects() {
             "found": "In Progress"
         })
     );
-    // An issue that isn't there has no status to find: nothing is said found.
+    // QA's case: an issue that isn't there fails `exists`, before the status it can't have,
+    // and nothing is said found (SPEC §12.4).
     act(
         &played,
         3,
         "ticket.comment",
         json!({"ticket": "jira:issue:PAY-999", "text": "Gone?", "text_format": "plain"}),
-        json!({"ticket_status": "In Progress"}),
+        json!({"ticket_status": "In Progress", "exists": true}),
     )
     .await;
     let gone = outcome(&daemon, 3).await;
     assert_eq!(
         gone["error"],
+        json!({
+            "code": "precondition_failed",
+            "message": "exists: found nothing",
+            "field": "preconditions.exists"
+        })
+    );
+    // Without `exists` sent, a gone issue still fails its status, finding nothing.
+    act(
+        &played,
+        4,
+        "ticket.comment",
+        json!({"ticket": "jira:issue:PAY-999", "text": "Gone?", "text_format": "plain"}),
+        json!({"ticket_status": "In Progress"}),
+    )
+    .await;
+    let unsaid = outcome(&daemon, 4).await;
+    assert_eq!(
+        unsaid["error"],
         json!({
             "code": "precondition_failed",
             "message": "ticket_status: found nothing",
@@ -376,7 +417,7 @@ async fn jira_comments_on_an_issue_in_the_status_it_expects() {
         2,
         "ticket.comment",
         comment,
-        json!({"ticket_status": "In Progress"}),
+        json!({"exists": true, "ticket_status": "In Progress"}),
     )
     .await;
     let done = outcome(&daemon, 2).await;

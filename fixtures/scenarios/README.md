@@ -57,7 +57,7 @@ until = "11:40"
 [[action]]                     # each action kind it performs
 kind = "message.reply"
 label = "Reply in a thread"
-preconditions = ["not_replied_since"]
+preconditions = ["exists", "not_replied_since"]
 outcome = "succeeded"          # the default; see Outcomes
 
 [[scope]]

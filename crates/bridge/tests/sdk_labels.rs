@@ -101,8 +101,9 @@ async fn a_label_of_only_refused_characters_arrives_as_its_scopes_id() {
     assert_eq!(
         warnings,
         [
-            "scope channel:C0123: its label held 3 characters that hide or reorder what is shown \
-          (U+202E, U+200B, U+000A): removed; its id is its label"
+            "scope channel:C0123: its label held 2 characters that hide or reorder what is shown \
+          (U+202E, U+200B): removed; held U+000A, a line break or tab: made a space; its id is \
+          its label"
         ]
     );
 }

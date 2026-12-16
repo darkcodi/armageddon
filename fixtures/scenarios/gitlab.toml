@@ -35,12 +35,12 @@ until = "11:40"
 [[action]]
 kind = "change.comment"
 label = "Comment on a line"
-preconditions = ["change_head_sha"]
+preconditions = ["change_head_sha", "exists"]
 
 [[action]]
 kind = "change.approve"
 label = "Approve an MR"
-preconditions = ["change_head_sha"]
+preconditions = ["change_head_sha", "exists"]
 
 [[action]]
 kind = "test.echo"

@@ -135,7 +135,9 @@ async fn a_sent_message_is_in_its_channel_as_its_receipt_says() {
     );
 }
 
-/// `not_replied_since` holds until the account replies in the thread after that time.
+/// `not_replied_since` holds until the account replies in the thread after that time. A reply
+/// in a thread that isn't there fails `exists` first, and reacting to a message that isn't
+/// there does too.
 #[tokio::test]
 async fn not_replied_since_is_checked_against_the_world() {
     let daemon = FakeDaemon::accepting().await;
@@ -146,7 +148,8 @@ async fn not_replied_since_is_checked_against_the_world() {
         dir.path(),
     )
     .await;
-    let since = |t: &str| json!({"not_replied_since": t});
+    // As the daemon sends them: every precondition the scenario declares.
+    let since = |t: &str| json!({"not_replied_since": t, "exists": true});
     act(
         &played,
         1,
@@ -196,6 +199,32 @@ async fn not_replied_since_is_checked_against_the_world() {
         4,
         "the second isn't in it"
     );
+
+    // A thread that isn't there has no reply to find either: `exists` says it is gone.
+    let gone = "slack:msg:C0123:1734250000.000001";
+    let nothing = json!({
+        "code": "precondition_failed",
+        "message": "exists: found nothing",
+        "field": "preconditions.exists"
+    });
+    act(
+        &played,
+        4,
+        "message.reply",
+        json!({"in": gone, "text": "Still there?", "text_format": "plain"}),
+        since("2026-12-15T10:00:00Z"),
+    )
+    .await;
+    assert_eq!(outcome(&daemon, 4).await["error"], nothing);
+    act(
+        &played,
+        5,
+        "message.react",
+        json!({"on": gone, "emoji": "eyes"}),
+        json!({"exists": true}),
+    )
+    .await;
+    assert_eq!(outcome(&daemon, 5).await["error"], nothing);
 }
 
 /// A queued outcome is for the next call alone; failed changes nothing; then the scenario's.

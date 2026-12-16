@@ -849,6 +849,8 @@ moment of acting. If any fails, nothing is done.
   what was found. Its `found` MAY carry what was found, as data: the status, the head SHA, or
   for `not_replied_since` the reply's time (RFC 3339). It is the remote's text, cleaned and cut
   as a label is (§8.1). The message is words for people, and is never read for it.
+- A target that is gone fails `exists` where the bridge declares it, before any other
+  precondition.
 
 ```json
 {
@@ -1095,10 +1097,10 @@ Each has its schema in `schemas/action-payload/<kind>.json`.
 | `message.send` | `{ "to": <channel or user ref>, "text": "…", "text_format": "…" }` | `exists` |
 | `message.react` | `{ "on": <message ref>, "emoji": "eyes" }` | `exists` |
 | `ticket.comment` | `{ "ticket": <issue ref>, "text": "…", "text_format": "…" }` | `exists`, `ticket_status` |
-| `ticket.transition` | `{ "ticket": <issue ref>, "to_status": "In Review", "comment": "…" or null }` | `ticket_status` |
-| `ticket.assign` | `{ "ticket": <issue ref>, "assignee": <user ref> or "me" }` | `ticket_status` |
+| `ticket.transition` | `{ "ticket": <issue ref>, "to_status": "In Review", "comment": "…" or null }` | `exists`, `ticket_status` |
+| `ticket.assign` | `{ "ticket": <issue ref>, "assignee": <user ref> or "me" }` | `exists`, `ticket_status` |
 | `change.comment` | `{ "change": <MR ref>, "text": "…", "in_reply_to": <note ref> or null, "position": null or { "path": "src/x.rs", "line": 118, "side": "new"\|"old" } }` | `change_head_sha`, `exists` |
-| `change.approve` | `{ "change": <MR ref> }` | `change_head_sha` |
+| `change.approve` | `{ "change": <MR ref> }` | `change_head_sha`, `exists` |
 | `change.open` | `{ "project": <project ref>, "source_branch": "fix/retries", "target_branch": "main", "title": "…", "description": "…" or null, "draft": false }`: opens an MR or PR from a branch that is already pushed. `receipt.ref` is the new MR or PR | `exists` |
 | `test.echo` | `{ "text": "…" }`: does nothing outside. Its receipt is `{ "external_id": "echo-<n>" }`, where `n` is how many times this key was **executed** (always 1 in a conforming bridge). MUST be supported | none |
 

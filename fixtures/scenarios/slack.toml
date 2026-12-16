@@ -27,7 +27,7 @@ secrets = { api_token = "mock-token-not-real" }
 [[action]]
 kind = "message.reply"
 label = "Reply in a thread"
-preconditions = ["not_replied_since"]
+preconditions = ["exists", "not_replied_since"]
 
 [[action]]
 kind = "message.send"
@@ -36,6 +36,7 @@ label = "Post in a channel"
 [[action]]
 kind = "message.react"
 label = "React to a message"
+preconditions = ["exists"]
 
 [[action]]
 kind = "test.echo"

@@ -372,7 +372,7 @@ async fn a_refused_batch_is_dropped_logged_and_taints_its_scan() {
             .at(Level::Error)
             .iter()
             .any(|l| l
-                .contains("refused 1 event (seq 1 to 1, the first in segment 1 at byte 21) (413): too_large: too_large (fake); it is dropped")),
+                .contains("refused 1 event (seq 1, the first in segment 1 at byte 21) (413): too_large: too_large (fake); it is dropped")),
         "{}",
         started.lines.text()
     );
@@ -1028,7 +1028,7 @@ async fn a_400_invalid_json_twice_for_one_batch_drops_it_and_goes_on() {
     let text = started.lines.text();
     // Named as the first refusal names it: by seq and place, never by content.
     assert!(
-        text.contains("refused 1 scan (seq 1 to 1, the first in segment 1 at byte "),
+        text.contains("refused 1 scan (seq 1, the first in segment 1 at byte "),
         "{text}"
     );
     assert!(text.contains("; it is dropped"), "{text}");
@@ -1128,7 +1128,7 @@ async fn a_second_400_drops_only_the_batch_refused_twice_and_sends_what_joined_i
         assert_eq!(scans_sent(&daemon), expected, "a 503 between: {between}");
         let text = started.lines.text();
         assert!(
-            text.contains("the daemon refused 1 scan (seq 1 to 1, the first in segment 1 at byte "),
+            text.contains("the daemon refused 1 scan (seq 1, the first in segment 1 at byte "),
             "{text}"
         );
         assert!(text.contains("; it is dropped"), "{text}");
@@ -1171,7 +1171,7 @@ async fn a_second_400_drops_only_the_events_refused_twice() {
     );
     let text = started.lines.text();
     assert!(
-        text.contains("the daemon refused 1 event (seq 1 to 1, "),
+        text.contains("the daemon refused 1 event (seq 1, "),
         "{text}"
     );
     assert!(text.contains("; it is dropped"), "{text}");
@@ -1261,7 +1261,7 @@ async fn a_first_400_after_the_refused_batch_was_lost_is_handled_as_a_first() {
     assert_eq!(scans_sent(&daemon), [vec!["s-1"], vec!["s-2"], vec!["s-2"]]);
     let text = started.lines.text();
     assert!(
-        text.contains("the daemon couldn't read 1 scan (seq 2 to 2, "),
+        text.contains("the daemon couldn't read 1 scan (seq 2, "),
         "{text}"
     );
     assert!(!text.contains("it is dropped"), "{text}");

@@ -64,8 +64,13 @@ impl Acted {
         )
     }
 
-    /// The precondition `name` no longer holds, and nothing of it was found: the target, or
-    /// its value, is gone. No `found` goes with it.
+    /// The precondition `name` no longer holds, and nothing of it was found. No `found` goes
+    /// with it.
+    ///
+    /// A target that is gone fails `exists` where the bridge declares it, before any other
+    /// precondition (SPEC §12.4): that is `exists`'s refusal. For a value precondition, this
+    /// is for a target that is there but holds no value, or one whose kind declares no
+    /// `exists`.
     pub fn precondition_failed_finding_nothing(name: &str) -> Self {
         Self::Rejected(
             ErrorDetail::new(

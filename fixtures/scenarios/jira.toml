@@ -26,17 +26,17 @@ secrets = { api_token = "mock-token-not-real" }
 [[action]]
 kind = "ticket.comment"
 label = "Comment on an issue"
-preconditions = ["ticket_status"]
+preconditions = ["exists", "ticket_status"]
 
 [[action]]
 kind = "ticket.transition"
 label = "Move an issue"
-preconditions = ["ticket_status"]
+preconditions = ["exists", "ticket_status"]
 
 [[action]]
 kind = "ticket.assign"
 label = "Assign an issue"
-preconditions = ["ticket_status"]
+preconditions = ["exists", "ticket_status"]
 
 [[action]]
 kind = "test.echo"

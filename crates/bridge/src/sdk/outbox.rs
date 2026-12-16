@@ -213,8 +213,8 @@ impl Batch {
             .all(|e| items.iter().any(|item| item.is(e)))
     }
 
-    /// The batch, named without its content: its kind and count, its first and last `seq`, and
-    /// where its first record is on disk.
+    /// The batch, named without its content: its kind and count, its `seq` (its first and last
+    /// when it has several), and where its first record is on disk.
     pub(crate) fn described(&self) -> String {
         let (Some(first), Some(last)) = (self.entries.first(), self.entries.last()) else {
             return format!("an empty batch of {}", self.kind.field());
@@ -225,11 +225,14 @@ impl Batch {
         } else {
             field
         };
+        let seq = if first.seq == last.seq {
+            format!("seq {}", first.seq)
+        } else {
+            format!("seq {} to {}", first.seq, last.seq)
+        };
         format!(
-            "{} {what} (seq {} to {}, the first in segment {} at byte {})",
+            "{} {what} ({seq}, the first in segment {} at byte {})",
             self.entries.len(),
-            first.seq,
-            last.seq,
             first.segment,
             first.at
         )
@@ -1013,9 +1016,12 @@ fn load(dir: &Path, delivered: u64, log: &Log, mode: Mode) -> io::Result<Loaded>
             Ok(())
         })?;
         let name = path.display();
+        // Said as what stands, not as news: the segment is read again at every open until
+        // what is readable in it is delivered and it is deleted.
         for offset in scan.damaged.iter().chain(&unparsable) {
             log.error(format!(
-                "outbox: {name} is damaged at byte {offset}: one record lost, the rest kept"
+                "outbox: {name} has a damaged record at byte {offset}: skipped, so what it held \
+                 isn't sent; the rest are kept"
             ));
         }
         if number == last {
@@ -1049,8 +1055,8 @@ fn load(dir: &Path, delivered: u64, log: &Log, mode: Mode) -> io::Result<Loaded>
                      so never accepted: skipped"
                 )),
                 Stop::Unreadable => log.error(format!(
-                    "outbox: {name} is damaged at byte {at}: the {rest} bytes from there are \
-                     lost, the records before it kept"
+                    "outbox: {name} is damaged from byte {at}: its last {rest} bytes are \
+                     skipped, so what they held isn't sent; the records before them are kept"
                 )),
             }
         }
@@ -1500,20 +1506,37 @@ mod tests {
         assert_eq!(bodies(&open(dir.path())), ["{\"id\":\"e3\"}"]);
     }
 
-    /// A bad record before the last segment's tail is damage: logged as an error, and every
-    /// other record kept.
+    /// A batch is named by its `seq`: one, or its first and last.
     #[test]
-    fn a_damaged_record_in_an_earlier_segment_is_logged_and_the_rest_kept() {
+    fn a_batch_says_one_seq_or_its_first_and_last() {
         let dir = tempfile::tempdir().unwrap();
+        let outbox = open(dir.path());
+        outbox.push(vec![event(1)]).unwrap();
+        let one = outbox.next_batch().unwrap().unwrap().described();
+        assert!(
+            one.starts_with("1 event (seq 1, the first in segment 1 at byte "),
+            "{one}"
+        );
+        outbox.push(vec![event(2), event(3)]).unwrap();
+        let three = outbox.next_batch().unwrap().unwrap().described();
+        assert!(
+            three.starts_with("3 events (seq 1 to 3, the first in segment 1 at byte "),
+            "{three}"
+        );
+    }
+
+    /// Three events pushed in segments of 64 bytes, and segment 1's first record (e1) damaged
+    /// with a good record after it (e100, seq 100), so the damage isn't its tail.
+    fn damaged_in_segment_1(dir: &Path) {
         {
-            let outbox = Outbox::open_with(dir.path(), DEFAULT_CAP, 64, logged().0).unwrap();
+            let outbox = Outbox::open_with(dir, DEFAULT_CAP, 64, logged().0).unwrap();
             for n in 1..=3 {
                 outbox.push(vec![event(n)]).unwrap();
             }
             assert!(outbox.segments().len() >= 2, "{:?}", outbox.segments());
         }
         // Damage the first record of the first segment (a byte of its body).
-        let first = segment_path(dir.path(), 1);
+        let first = segment_path(dir, 1);
         let mut bytes = fs::read(&first).unwrap();
         bytes[30] ^= 0xff;
         // Give the first segment a second record after it, so the damage isn't its tail.
@@ -1525,7 +1548,24 @@ mod tests {
         journal::frame(&payload, &mut extra).unwrap();
         bytes.extend_from_slice(&extra);
         fs::write(&first, bytes).unwrap();
+    }
 
+    /// The lines that name damage.
+    fn damage_lines(lines: &Lines) -> Vec<(Level, String)> {
+        let lines = lines.lock().unwrap();
+        lines
+            .iter()
+            .filter(|(_, text)| text.contains("damaged"))
+            .cloned()
+            .collect()
+    }
+
+    /// A bad record before the last segment's tail is damage: logged as an error, as what
+    /// stands, and every other record kept.
+    #[test]
+    fn a_damaged_record_in_an_earlier_segment_is_logged_and_the_rest_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        damaged_in_segment_1(dir.path());
         let (log, lines) = logged();
         let outbox = Outbox::open_with(dir.path(), DEFAULT_CAP, 64, log).unwrap();
         let got = bodies(&outbox);
@@ -1533,13 +1573,51 @@ mod tests {
         for kept in ["{\"id\":\"e2\"}", "{\"id\":\"e3\"}", "{\"id\":\"e100\"}"] {
             assert!(got.contains(&kept.to_owned()), "{kept} lost: {got:?}");
         }
-        let lines = lines.lock().unwrap();
-        assert!(
-            lines
-                .iter()
-                .any(|(level, text)| *level == Level::Error && text.contains("damaged")),
-            "{lines:?}"
+        let segment = segment_path(dir.path(), 1);
+        assert_eq!(
+            damage_lines(&lines),
+            [(
+                Level::Error,
+                format!(
+                    "outbox: {} has a damaged record at byte 21: skipped, so what it held isn't \
+                     sent; the rest are kept",
+                    segment.display()
+                )
+            )]
         );
+    }
+
+    /// A segment that held a damaged record is deleted once all that is readable in it is
+    /// delivered: the note says the last `seq` delivered, nothing is sent again, the next push
+    /// follows it, and a later open says nothing of the damage.
+    #[test]
+    fn a_segment_with_a_damaged_record_goes_once_the_rest_is_delivered() {
+        let dir = tempfile::tempdir().unwrap();
+        damaged_in_segment_1(dir.path());
+        {
+            let (log, lines) = logged();
+            let outbox = Outbox::open_with(dir.path(), DEFAULT_CAP, 64, log).unwrap();
+            assert_eq!(damage_lines(&lines).len(), 1);
+            let sent: Vec<String> = drain(&outbox).into_iter().map(|(_, body)| body).collect();
+            for kept in ["e2", "e3", "e100"] {
+                assert!(sent.iter().any(|b| b.contains(kept)), "{kept}: {sent:?}");
+            }
+            assert!(!sent.iter().any(|b| b.contains("\"e1\"")), "{sent:?}");
+            assert!(!outbox.segments().contains(&1), "{:?}", outbox.segments());
+        }
+        assert!(!segment_path(dir.path(), 1).exists());
+        assert_eq!(
+            fs::read_to_string(dir.path().join(DELIVERED)).unwrap(),
+            "100"
+        );
+
+        let (log, lines) = logged();
+        let outbox = Outbox::open_with(dir.path(), DEFAULT_CAP, 64, log).unwrap();
+        assert_eq!(damage_lines(&lines), []);
+        assert!(bodies(&outbox).is_empty());
+        outbox.push(vec![event(4)]).unwrap();
+        let next = outbox.next_batch().unwrap().unwrap();
+        assert_eq!(next.entries[0].seq, 101);
     }
 
     /// Several tasks pushing at once: the queue is in `seq` order, and each call's items are

@@ -9,7 +9,7 @@ mod support;
 
 use std::time::{Duration, Instant};
 
-use armageddon_bridge::sdk::{Level, Sdk};
+use armageddon_bridge::sdk::{Level, Sdk, StartError};
 use armageddon_proto::limits::MAX_CALL_BODY_BYTES;
 use armageddon_proto::{BridgeState, Hello};
 use serde_json::{Value, json};
@@ -74,19 +74,32 @@ async fn hello_announces_the_address_bound_and_the_log_names_it() {
 async fn url_mode_serves_on_the_registered_port() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let port = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
+    // A free port, found by binding and letting go: on a shared host another process can
+    // take it before the bridge binds it, so a port taken is tried again with another, a
+    // bounded number of times. Binding comes before hello, so a refused start told nobody.
+    let mut tries = 0;
+    let (port, running) = loop {
+        tries += 1;
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let env =
+            armageddon_bridge::sdk::Env::url_mode(&daemon.url, "echo", TOKEN, dir.path(), port)
+                .unwrap();
+        let lines = Lines::default();
+        match Sdk::new(Room::default(), env)
+            .clock(FakeClock::default())
+            .log(lines.log())
+            .start()
+            .await
+        {
+            Ok(running) => break (port, running),
+            Err(StartError::Bind { error, .. })
+                if error.kind() == std::io::ErrorKind::AddrInUse && tries < 10 => {}
+            Err(e) => panic!("try {tries}: {e}"),
+        }
     };
-    let env = armageddon_bridge::sdk::Env::url_mode(&daemon.url, "echo", TOKEN, dir.path(), port)
-        .unwrap();
-    let lines = Lines::default();
-    let running = Sdk::new(Room::default(), env)
-        .clock(FakeClock::default())
-        .log(lines.log())
-        .start()
-        .await
-        .unwrap();
     let expected = format!("http://127.0.0.1:{port}");
     assert_eq!(running.base_url().to_string(), expected);
     let seen = daemon

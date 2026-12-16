@@ -1,10 +1,13 @@
 //! The ids the daemon makes (SPEC §6.3 and the local API's): a prefix and a ULID. `req_` for a
 //! request, `act_` for an action's idempotency key, `prop_`, `ws_` and `actv_` for a proposal, a
-//! workstream and an item of Activity.
+//! workstream and an item of Activity, `note_`, `watch_` and `cmt_` for a workstream's note,
+//! watch and commitment.
 
 use std::fmt::Display;
 
-use armageddon_proto::local_api::{ActivityId, ProposalId, WorkstreamId};
+use armageddon_proto::local_api::{
+    ActivityId, CommitmentId, NoteId, ProposalId, WatchId, WorkstreamId,
+};
 use armageddon_proto::{IdempotencyKey, RequestId};
 use jiff::Timestamp;
 
@@ -34,6 +37,18 @@ pub fn workstream_id(now: Timestamp) -> Result<WorkstreamId, RandomError> {
 
 pub fn activity_id(now: Timestamp) -> Result<ActivityId, RandomError> {
     prefixed("actv_", now)
+}
+
+pub fn note_id(now: Timestamp) -> Result<NoteId, RandomError> {
+    prefixed("note_", now)
+}
+
+pub fn watch_id(now: Timestamp) -> Result<WatchId, RandomError> {
+    prefixed("watch_", now)
+}
+
+pub fn commitment_id(now: Timestamp) -> Result<CommitmentId, RandomError> {
+    prefixed("cmt_", now)
 }
 
 fn prefixed<T>(prefix: &str, now: Timestamp) -> Result<T, RandomError>
@@ -83,6 +98,9 @@ mod tests {
         assert!(proposal_id(now).unwrap().as_str().starts_with("prop_"));
         assert!(workstream_id(now).unwrap().as_str().starts_with("ws_"));
         assert!(activity_id(now).unwrap().as_str().starts_with("actv_"));
+        assert!(note_id(now).unwrap().as_str().starts_with("note_"));
+        assert!(watch_id(now).unwrap().as_str().starts_with("watch_"));
+        assert!(commitment_id(now).unwrap().as_str().starts_with("cmt_"));
         assert_ne!(idempotency_key(now).unwrap(), idempotency_key(now).unwrap());
     }
 

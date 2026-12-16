@@ -26,8 +26,8 @@
 //! [`Store::outcome_pushed`](crate::store::Store::outcome_pushed), whose [`Pushed`] says how to
 //! answer the bridge for that item.
 
-use armageddon_proto::local_api::{ProposalId, StateName};
-use armageddon_proto::{ActionReply, BridgeId, ErrorDetail, IdempotencyKey, Timestamp};
+use armageddon_proto::local_api::{ProposalId, StateName, WatchId, WorkstreamId};
+use armageddon_proto::{ActionReply, BridgeId, ErrorDetail, EventId, IdempotencyKey, Timestamp};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
@@ -50,9 +50,10 @@ pub enum Effect {
     /// Call [`Store::wake`](crate::store::Store::wake) at `at`, or at once if it has passed.
     /// [`Store::next_wake`](crate::store::Store::next_wake) gives the earliest of them all.
     ///
-    /// `key` may be a countdown's, which has no action yet: `at` is its `sends_at`. The daemon
-    /// re-arms its one timer from it as from any other, and `wake(now)` ends the countdown.
-    WakeAt { key: IdempotencyKey, at: Timestamp },
+    /// It may be an action's next step, a countdown's `sends_at`, a deferral's time or a watch's
+    /// expiry: the daemon re-arms its one timer from it whichever it is, and `wake(now)` does
+    /// what is due.
+    WakeAt { at: Timestamp },
     /// Something only a broken bridge does: for the daemon's log and the bridge's, at error
     /// level. Nothing to carry out.
     Anomaly {
@@ -78,6 +79,43 @@ pub struct Changed {
 pub struct Executed {
     pub effects: Vec<Effect>,
     pub changed: Vec<Changed>,
+    /// Workstreams changed by more than the call's own answer: an event linked, a watch ended,
+    /// one of their deferrals back. The daemon pushes each on the `workstreams` topic.
+    pub workstreams: Vec<WorkstreamId>,
+    /// Watches that ended: fired by an event, or expired. One withdrawn (its deferral undone)
+    /// isn't named: the call that undid it answers for it.
+    pub watches: Vec<WatchEnded>,
+    /// Deferred proposals back to pending, in the Inbox again: by their time, or their watch
+    /// firing or expiring. None was approved or sent by it.
+    pub returned: Vec<ProposalId>,
+}
+
+impl Executed {
+    /// Names `id` among [`Executed::workstreams`], once.
+    pub(crate) fn touched(&mut self, id: &WorkstreamId) {
+        if !self.workstreams.contains(id) {
+            self.workstreams.push(id.clone());
+        }
+    }
+}
+
+/// A watch that ended, and what was waiting on it: its workstream's *Waiting on*, or a deferred
+/// proposal (then in [`Executed::returned`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchEnded {
+    pub watch: WatchId,
+    pub workstream: Option<WorkstreamId>,
+    pub proposal: Option<ProposalId>,
+    pub ended: Ended,
+}
+
+/// How a watch ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ended {
+    /// The first event that matched it, as `bridge` sent it.
+    Fired { bridge: BridgeId, event: EventId },
+    /// [`WATCH_LIFE`](crate::store::WATCH_LIFE) passed with no event.
+    Expired,
 }
 
 /// How a `POST /v1/actions` ended (SPEC §9.4); the table above maps the wire to it.

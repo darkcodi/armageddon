@@ -821,10 +821,7 @@ fn finish(
     if let Some((at, _)) = a.wake
         && a.wake != a.loaded_wake
     {
-        out.effects.push(Effect::WakeAt {
-            key: a.key.clone(),
-            at,
-        });
+        out.effects.push(Effect::WakeAt { at });
     }
     let current: Option<String> = conn
         .prepare_cached("SELECT state FROM proposals WHERE id = ?1")?

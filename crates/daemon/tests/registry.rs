@@ -510,7 +510,8 @@ async fn removing_stops_and_forgets_the_bridge_but_keeps_its_events() {
         .store
         .call(|s| s.ingest_events(&id("confluence"), &[message(1)], jiff::Timestamp::now()))
         .await
-        .unwrap();
+        .unwrap()
+        .0;
     assert_eq!(got.accepted, 1);
 
     d.registry.remove(&id("confluence")).await.unwrap();

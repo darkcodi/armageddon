@@ -3,7 +3,7 @@
 //! a change is a new step at the end.
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8];
 
 /// Times are integer nanoseconds since 1970, UTC ([`super::time`]).
 const V1: &str = r#"
@@ -537,4 +537,127 @@ CREATE TRIGGER actions_never_early BEFORE INSERT ON actions
 WHEN EXISTS (SELECT 1 FROM countdowns WHERE idempotency_key = NEW.idempotency_key)
   OR NEW.reserved_at < (SELECT sends_at FROM approvals WHERE idempotency_key = NEW.idempotency_key)
 BEGIN SELECT RAISE(ABORT, 'a countdown never sends before it ends'); END;
+"#;
+
+/// Version 8 (M4-core-workstreams): what a workstream is about, what came since you looked, what
+/// it waits on, what you promised and your notes (plan §4 M4), and deferrals that come back.
+///
+/// - `workstream_links` are its refs, byte for byte (SPEC §6.1), in the order they were given;
+///   its primary key is the lookup at ingest. Links only grow.
+/// - `workstream_events` is each event linked to a workstream: by its subject, or a ref it
+///   carries, equal to a link. Written in ingest's own transaction, so no event is stored
+///   unlinked; kept when the event is deleted. `arrived_at` is when it came to the workstream:
+///   the later of its arrival and its linking.
+/// - `event_refs` is each event's `refs`, so a link added later finds what mentions it.
+///   `events_by_subject` now orders by time, so a link's newest event is one index step.
+/// - `notes` and `commitments` are the person's, in their words; a commitment's `due` is a day.
+/// - `watches` wait for the next event on a subject: a workstream's own, or a deferral's. Each
+///   ends once: `fired` by an event, `expired`, or `withdrawn` when its deferral is undone.
+///   `newest_at` is the source's time of the newest event stored on its subject when it was
+///   made, NULL when there was none: what tells an event the person hadn't seen from history.
+///   At most one live watch per proposal.
+/// - `proposals.deferred_until` is a deferral's time, so `next_wake` finds it; `set_state`
+///   writes it from the state. `proposals_decided_by_workstream` is a workstream's timeline of
+///   decisions, newest first.
+const V8: &str = r#"
+ALTER TABLE workstreams ADD COLUMN looked_at INTEGER;
+
+CREATE TABLE workstream_links (
+  workstream_id TEXT NOT NULL REFERENCES workstreams (id),
+  ref           TEXT NOT NULL,
+  n             INTEGER NOT NULL CHECK (n >= 0),
+  PRIMARY KEY (ref, workstream_id),
+  UNIQUE (workstream_id, n)
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER workstream_links_stay BEFORE DELETE ON workstream_links
+BEGIN SELECT RAISE(ABORT, 'a link is never removed'); END;
+CREATE TRIGGER workstream_links_never_change BEFORE UPDATE ON workstream_links
+BEGIN SELECT RAISE(ABORT, 'a link is never changed'); END;
+
+CREATE TABLE workstream_events (
+  workstream_id TEXT NOT NULL REFERENCES workstreams (id),
+  event         INTEGER NOT NULL REFERENCES events (rowid),
+  occurred_at   INTEGER NOT NULL,
+  arrived_at    INTEGER NOT NULL,
+  PRIMARY KEY (workstream_id, event)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX workstream_events_by_time ON workstream_events (workstream_id, occurred_at, event);
+CREATE INDEX workstream_events_by_arrival
+  ON workstream_events (workstream_id, arrived_at, occurred_at, event);
+CREATE TRIGGER workstream_events_stay BEFORE DELETE ON workstream_events
+BEGIN SELECT RAISE(ABORT, 'a linked event stays linked'); END;
+
+CREATE TABLE event_refs (
+  ref   TEXT NOT NULL,
+  event INTEGER NOT NULL REFERENCES events (rowid),
+  PRIMARY KEY (ref, event)
+) STRICT, WITHOUT ROWID;
+INSERT OR IGNORE INTO event_refs (ref, event)
+  SELECT j.value, e.rowid FROM events e, json_each(e.event, '$.refs') j
+  WHERE j.type = 'text';
+
+DROP INDEX events_by_subject;
+CREATE INDEX events_by_subject ON events (subject, occurred_at);
+
+CREATE TABLE notes (
+  id            TEXT PRIMARY KEY,
+  workstream_id TEXT NOT NULL REFERENCES workstreams (id),
+  text          TEXT NOT NULL CHECK (length(text) BETWEEN 1 AND 4000),
+  author        TEXT NOT NULL,
+  at            INTEGER NOT NULL
+) STRICT;
+CREATE INDEX notes_by_workstream ON notes (workstream_id, at, id);
+
+CREATE TABLE commitments (
+  id            TEXT PRIMARY KEY,
+  workstream_id TEXT NOT NULL REFERENCES workstreams (id),
+  to_actor      TEXT,
+  text          TEXT NOT NULL CHECK (length(text) BETWEEN 1 AND 500),
+  due           TEXT CHECK (due IS NULL OR date(due) IS due),
+  created_at    INTEGER NOT NULL
+) STRICT;
+CREATE INDEX commitments_by_workstream ON commitments (workstream_id, created_at, id);
+
+CREATE TABLE watches (
+  id            TEXT PRIMARY KEY,
+  workstream_id TEXT REFERENCES workstreams (id),
+  proposal_id   TEXT REFERENCES proposals (id),
+  subject       TEXT NOT NULL,
+  watch         TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  expires_at    INTEGER NOT NULL CHECK (expires_at > created_at),
+  ended         TEXT CHECK (ended IN ('fired', 'expired', 'withdrawn')),
+  ended_at      INTEGER,
+  fired_event   INTEGER REFERENCES events (rowid),
+  newest_at     INTEGER,
+  CHECK (workstream_id IS NOT NULL OR proposal_id IS NOT NULL),
+  CHECK ((ended IS NULL) = (ended_at IS NULL)),
+  CHECK ((ended IS 'fired') = (fired_event IS NOT NULL))
+) STRICT;
+CREATE INDEX watches_live_by_subject ON watches (subject) WHERE ended IS NULL;
+CREATE INDEX watches_live_by_expiry ON watches (expires_at) WHERE ended IS NULL;
+CREATE INDEX watches_live_by_workstream ON watches (workstream_id, created_at, id)
+  WHERE ended IS NULL;
+CREATE UNIQUE INDEX watches_live_by_proposal ON watches (proposal_id)
+  WHERE ended IS NULL AND proposal_id IS NOT NULL;
+CREATE TRIGGER watches_never_change
+BEFORE UPDATE OF id, workstream_id, proposal_id, subject, watch, created_at, expires_at, newest_at
+ON watches
+BEGIN SELECT RAISE(ABORT, 'a watch is never changed'); END;
+CREATE TRIGGER watches_end_once BEFORE UPDATE OF ended, ended_at, fired_event ON watches
+WHEN OLD.ended IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'a watch ends once'); END;
+CREATE TRIGGER watches_stay BEFORE DELETE ON watches
+BEGIN SELECT RAISE(ABORT, 'a watch is never removed'); END;
+
+ALTER TABLE proposals ADD COLUMN deferred_until INTEGER;
+UPDATE proposals SET deferred_until =
+  (CAST(unixepoch(json_extract(state, '$.until.at'), 'subsec') AS INTEGER)
+   + (unixepoch(json_extract(state, '$.until.at'), 'subsec')
+      > CAST(unixepoch(json_extract(state, '$.until.at'), 'subsec') AS INTEGER))) * 1000000000
+  WHERE state_name = 'deferred' AND json_extract(state, '$.until.on') = 'time';
+CREATE INDEX proposals_deferred_until ON proposals (deferred_until)
+  WHERE deferred_until IS NOT NULL;
+CREATE INDEX proposals_decided_by_workstream ON proposals (workstream_id, state_at, seq)
+  WHERE state_name IN ('sent', 'rejected', 'dismissed', 'accepted');
 "#;

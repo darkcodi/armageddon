@@ -9,9 +9,11 @@ use armageddon_proto::{
 };
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
+use super::proposals::{Arrived, workstreams_ingested};
 use super::time::{from_ns, to_ns};
 use super::{Store, StoreError, now_ns, scans};
 use crate::coverage::{Interval, covers};
+use crate::effects::Executed;
 
 /// An event as the store holds it: the latest revision, and when it came.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,13 +82,18 @@ impl Store {
     /// duplicate (known, with the same kind, title, text and deleted) or updated (known and
     /// changed); each invalid one is rejected by its index. The batch goes in whole, in one
     /// transaction, or on a database failure not at all.
+    ///
+    /// Each event stored is linked to the workstreams it names, and a new one fires the watches
+    /// waiting for it, in the same transaction: the [`Executed`] says what changed for the
+    /// daemon to push, and which deferred proposals came back.
     pub fn ingest_events(
         &mut self,
         bridge: &BridgeId,
         items: &[PerItem<Event>],
-        now: jiff::Timestamp,
-    ) -> Result<EventsResponse, StoreError> {
-        let now = now_ns(now)?;
+        clock: jiff::Timestamp,
+    ) -> Result<(EventsResponse, Executed), StoreError> {
+        let now = now_ns(clock)?;
+        let mut out = Executed::default();
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -101,7 +108,7 @@ impl Store {
                     continue;
                 }
             };
-            match ingest_one(&tx, bridge, event, now, &mut covered)? {
+            match ingest_one(&tx, bridge, event, (now, clock), &mut covered, &mut out)? {
                 Ok(Outcome::Accepted) => response.accepted = response.accepted.saturating_add(1),
                 Ok(Outcome::Duplicate) => {
                     response.duplicates = response.duplicates.saturating_add(1);
@@ -115,7 +122,7 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(response)
+        Ok((response, out))
     }
 
     /// The event `id` of `bridge`, as it stands.
@@ -184,8 +191,9 @@ fn ingest_one(
     tx: &Transaction<'_>,
     bridge: &BridgeId,
     event: &Event,
-    now: i64,
+    (now, clock): (i64, jiff::Timestamp),
     covered: &mut HashMap<ScopeId, Vec<Interval>>,
+    out: &mut Executed,
 ) -> Result<Result<Outcome, ErrorDetail>, StoreError> {
     let problems = event.check();
     if let Some(first) = problems.first() {
@@ -231,7 +239,8 @@ fn ingest_one(
             Some(scope) => covers(complete(tx, bridge, scope, covered)?, occurred_at),
             None => false,
         };
-        insert(tx, bridge, event, occurred_at, observed_at, now, late)?;
+        let rowid = insert(tx, bridge, event, occurred_at, observed_at, now, late)?;
+        workstreams_ingested(tx, bridge, rowid, event, Arrived::New, clock, out)?;
         return Ok(Ok(Outcome::Accepted));
     };
     let known = Known {
@@ -259,6 +268,15 @@ fn ingest_one(
     // A tombstone always gives occurred_at, so `current` has the incoming one.
     if same {
         refresh(tx, &known, current, occurred_at, observed_at, now, None)?;
+        workstreams_ingested(
+            tx,
+            bridge,
+            known.rowid,
+            current,
+            Arrived::Duplicate,
+            clock,
+            out,
+        )?;
         Ok(Ok(Outcome::Duplicate))
     } else {
         tx.prepare_cached(
@@ -285,6 +303,15 @@ fn ingest_one(
             observed_at,
             now,
             Some(now),
+        )?;
+        workstreams_ingested(
+            tx,
+            bridge,
+            known.rowid,
+            current,
+            Arrived::Updated,
+            clock,
+            out,
         )?;
         Ok(Ok(Outcome::Updated))
     }
@@ -329,7 +356,7 @@ fn insert(
     observed_at: Option<i64>,
     now: i64,
     late: bool,
-) -> Result<(), StoreError> {
+) -> Result<i64, StoreError> {
     let json = serde_json::to_string(event).map_err(|e| StoreError::decode("event", e))?;
     tx.prepare_cached(
         "INSERT INTO events
@@ -355,7 +382,7 @@ fn insert(
     let rowid = tx.last_insert_rowid();
     index(tx, rowid, event)?;
     target_scopes(tx, bridge, event)?;
-    Ok(())
+    Ok(rowid)
 }
 
 /// Keeps the scope `event` was reported under against each ref it carries: its id, its subject

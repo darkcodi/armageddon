@@ -19,7 +19,7 @@ use crate::store::time::from_ns;
 use crate::store::{Store, StoreError};
 
 /// The states the Inbox carries: those waiting on you, and those counting down or sending.
-const IN_INBOX: &str = "('pending', 'stale', 'unknown', 'failed', 'not_sent', 'expired', \
+pub(super) const IN_INBOX: &str = "('pending', 'stale', 'unknown', 'failed', 'not_sent', 'expired', \
                         'counting_down', 'sending')";
 
 /// The states the *Decided* filter shows, and `decided_today` counts.

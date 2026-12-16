@@ -13,6 +13,8 @@ mod invariants;
 mod migration;
 mod propose;
 mod table;
+mod workstreams;
+mod workstreams_migration;
 
 use std::collections::BTreeMap;
 
@@ -186,7 +188,8 @@ pub(super) fn populate(store: &mut Store) {
     for (id, batch) in events {
         let response = store
             .ingest_events(&bridge(&id), &batch, t("11:00"))
-            .unwrap();
+            .unwrap()
+            .0;
         assert!(response.rejected.is_empty(), "{:?}", response.rejected);
     }
 }
@@ -307,15 +310,23 @@ pub(super) fn dump(store: &Store) -> Vec<String> {
         "autonomy_levels",
         "autonomy_overrides",
         "target_scopes",
+        "workstream_links",
+        "workstream_events",
+        "event_refs",
+        "notes",
+        "commitments",
+        "watches",
     ] {
         let conn = store.connection();
         let mut stmt = conn
             .prepare(&format!(
                 "SELECT * FROM {table} ORDER BY {}",
-                if table == "target_scopes" {
-                    "bridge_id, ref, role, scope"
-                } else {
-                    "rowid"
+                match table {
+                    "target_scopes" => "bridge_id, ref, role, scope",
+                    "workstream_links" => "ref, workstream_id",
+                    "workstream_events" => "workstream_id, event",
+                    "event_refs" => "ref, event",
+                    _ => "rowid",
                 }
             ))
             .unwrap();

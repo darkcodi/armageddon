@@ -74,7 +74,8 @@ async fn a_panicking_job_fails_its_caller_and_the_thread_serves_on() {
     let got = store
         .call(|s| s.ingest_events(&slack(), &[message(2)], jiff::Timestamp::now()))
         .await
-        .unwrap();
+        .unwrap()
+        .0;
     assert_eq!(got.accepted, 1);
     drop(store);
     tokio::task::spawn_blocking(move || thread.join())
@@ -104,7 +105,7 @@ async fn closing_drains_the_queue_then_closes_the_database() {
             store
                 .call(move |s| {
                     s.ingest_events(&slack(), &[message(n)], jiff::Timestamp::now())
-                        .map(|r| r.accepted)
+                        .map(|(r, _)| r.accepted)
                 })
                 .await
         }));

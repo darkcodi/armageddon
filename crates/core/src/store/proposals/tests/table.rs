@@ -392,13 +392,17 @@ fn run(store: &mut Store, id: &ProposalId, call: Call) -> Result<Option<StateNam
             },
             now,
         )?,
-        Call::Defer => store.defer(
-            &DeferProposal {
-                id: id.clone(),
-                until: Defer::Time { at: at("16:00") },
-            },
-            now,
-        )?,
+        Call::Defer => {
+            store
+                .defer(
+                    &DeferProposal {
+                        id: id.clone(),
+                        until: Defer::Time { at: at("16:00") },
+                    },
+                    now,
+                )?
+                .0
+        }
         Call::Reject => store.reject(
             &RejectProposal {
                 id: id.clone(),
@@ -748,18 +752,6 @@ fn approving_another_revision_or_hash_is_a_conflict() {
             assert_eq!(dump(&store), before);
         }
     }
-}
-
-/// Deferring until something happens comes with workstream watches.
-#[test]
-fn deferring_until_an_event_is_refused_for_now() {
-    let (mut store, id, _) = action_in(StateName::Pending);
-    let params: DeferProposal = serde_json::from_value(json!({"id": id, "until": {"on": "event",
-        "subject": "slack:msg:C0123:1734259200.000100", "kinds": ["message.thread_reply"]}}))
-    .unwrap();
-    let before = dump(&store);
-    assert_invalid_at(store.defer(&params, t("11:30")), "until");
-    assert_eq!(dump(&store), before);
 }
 
 /// The person's texts over their bounds are refused at their paths, before anything is read.

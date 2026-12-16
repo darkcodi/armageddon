@@ -28,7 +28,7 @@ fn approve_card(store: &mut Store, n: usize) -> (ProposalId, Executed) {
         id,
         Executed {
             effects: done.effects,
-            changed: Vec::new(),
+            ..Executed::default()
         },
     )
 }

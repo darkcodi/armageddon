@@ -120,13 +120,7 @@ fn a_countdown_level_approves_by_countdown_and_waits() {
     assert_eq!(approval.revision, 1);
     assert_eq!(sends_at, at("11:20"));
     assert_eq!(approval.deadline, at("11:35"));
-    assert_eq!(
-        out.effects,
-        [Effect::WakeAt {
-            key: approval.idempotency_key.clone(),
-            at: sends_at
-        }]
-    );
+    assert_eq!(out.effects, [Effect::WakeAt { at: sends_at }]);
     assert_eq!(count(&store, "actions"), 0);
     assert_eq!(count(&store, "activity"), 0);
     assert_eq!(count(&store, "countdowns"), 1);
@@ -319,13 +313,7 @@ fn approving_at_a_countdown_counts_down_and_in_one_sends_at_once() {
     let (mine, sends_at) = counting(&store, &id);
     assert_eq!(mine.by, Approver::You);
     assert_eq!(sends_at, Timestamp::from(ts("11:20:30")));
-    assert_eq!(
-        approved.effects,
-        [Effect::WakeAt {
-            key: mine.idempotency_key.clone(),
-            at: sends_at
-        }]
-    );
+    assert_eq!(approved.effects, [Effect::WakeAt { at: sends_at }]);
     let again = store
         .approve(&approve_params(&store, &id), t("11:20"))
         .unwrap();

@@ -39,7 +39,8 @@ fn a_scan_run_with_overlapping_windows() {
             &events([mention.clone(), channel.clone()]),
             now("09:55:02"),
         )
-        .unwrap();
+        .unwrap()
+        .0;
     assert_eq!(got.accepted, 2);
     store
         .ingest_scans(
@@ -63,7 +64,8 @@ fn a_scan_run_with_overlapping_windows() {
     dana["actor"] = json!({"id": "U1", "name": "dana"});
     let got = store
         .ingest_events(&b, &events([mention, channel, dana]), now("10:02:40"))
-        .unwrap();
+        .unwrap()
+        .0;
     assert_eq!((got.accepted, got.duplicates, got.updated), (1, 2, 0));
     assert!(got.rejected.is_empty());
 

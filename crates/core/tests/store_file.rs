@@ -74,7 +74,8 @@ fn an_empty_file_is_given_the_schema() {
             &events([message(1, "a", "10:00", "hi")]),
             now("10:01"),
         )
-        .unwrap();
+        .unwrap()
+        .0;
     assert_eq!(got.accepted, 1);
 }
 

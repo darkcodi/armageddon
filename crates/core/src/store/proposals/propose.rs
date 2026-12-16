@@ -16,7 +16,7 @@ use super::approve::reserve;
 use super::autonomy::{level_of, never, readable_target};
 use super::{
     CallError, PayloadCheck, checked, countdown, invalid, invalid_all, load_or_not_found,
-    not_found, ns, state_str,
+    not_found, ns, state_str, workstreams,
 };
 use crate::basis;
 use crate::effects::Executed;
@@ -34,8 +34,8 @@ impl Store {
     ///   then, `created: false`, and nothing else is read.
     /// - The bridge must be registered and not being removed (`not_found`), and its stored hello
     ///   must declare the kind (`invalid_params` at `kind`).
-    /// - The workstream: an existing one (`not_found` otherwise), a new stub, or none. A new
-    ///   one's links come with M4-core-workstreams: `invalid_params` at `workstream.links`.
+    /// - The workstream: an existing one (`not_found` otherwise), a new one with its links, which
+    ///   take the events already stored that name them, or none.
     /// - Each event named in the context is embedded from the store, without `raw`.
     /// - The payload goes through `check`, then the packet and the context through theirs.
     /// - The preconditions are fixed from what the proposal's own bridge holds in the context
@@ -92,15 +92,7 @@ impl Store {
                 }
                 Some(Workstream::Existing(id.clone()))
             }
-            Target::New { title, links } => {
-                if !links.is_empty() {
-                    return Err(invalid(
-                        "workstream.links",
-                        "a new workstream's links come with workstream links",
-                    ));
-                }
-                Some(Workstream::New(title.clone()))
-            }
+            Target::New { title, links } => Some(Workstream::New(title.clone(), links.clone())),
             Target::None => None,
         };
 
@@ -146,14 +138,18 @@ impl Store {
 
         let at = ns(Timestamp::from(now))?;
         let workstream = match workstream {
-            Some(Workstream::Existing(id)) => Some(id),
-            Some(Workstream::New(title)) => {
+            Some(Workstream::Existing(id)) => {
+                workstreams::touch(&tx, &id, now)?;
+                Some(id)
+            }
+            Some(Workstream::New(title, links)) => {
                 let id = crate::ids::workstream_id(now)?;
                 tx.prepare_cached(
                     "INSERT INTO workstreams (id, title, state, created_at, updated_at)
                      VALUES (?1, ?2, 'next', ?3, ?3)",
                 )?
                 .execute(params![id.as_str(), title, at])?;
+                workstreams::link(&tx, &id, &links, now)?;
                 Some(id)
             }
             None => None,
@@ -222,7 +218,7 @@ impl Store {
 
 enum Workstream {
     Existing(WorkstreamId),
-    New(String),
+    New(String, Vec<Ref>),
 }
 
 fn json<T: serde::Serialize + ?Sized>(value: Option<&T>) -> Result<Option<String>, StoreError> {

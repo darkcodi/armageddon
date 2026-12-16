@@ -83,7 +83,7 @@ fn a_failed_statement_leaves_nothing_of_its_batch() {
         .connection()
         .execute_batch("DROP TRIGGER fail")
         .unwrap();
-    let got = store.ingest_events(&bridge, &batch, t("10:03")).unwrap();
+    let got = store.ingest_events(&bridge, &batch, t("10:03")).unwrap().0;
     assert_eq!((got.accepted, got.updated, got.duplicates), (400, 100, 0));
 }
 

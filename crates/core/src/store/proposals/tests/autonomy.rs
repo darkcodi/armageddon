@@ -75,7 +75,8 @@ pub(super) fn report(store: &mut Store, on: &str, event: Value) {
             &[serde_json::from_value::<PerItem<Event>>(event).unwrap()],
             t("11:10"),
         )
-        .unwrap();
+        .unwrap()
+        .0;
     assert!(response.rejected.is_empty(), "{:?}", response.rejected);
 }
 
@@ -766,7 +767,7 @@ fn a_version_6_database_gains_its_events_scopes() {
             .collect()
     };
     let migrated = Store::open(&old).unwrap();
-    assert_eq!(migrated.schema_version().unwrap(), 7);
+    assert_eq!(migrated.schema_version().unwrap(), Store::known_version());
     let ingested = Store::open(&today).unwrap();
     let want = rows(&ingested);
     assert!(

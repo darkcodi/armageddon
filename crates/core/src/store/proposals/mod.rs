@@ -7,7 +7,10 @@
 //! - **Time is passed in**, from the daemon's one clock; core never reads one.
 //! - **Effects are data**: an approval returns the [`Effect`]s the daemon carries out: the
 //!   executor's first `Post` of the bytes stored when the key was reserved ([`executor`]), or
-//!   the `WakeAt` of a countdown it began ([`countdown`]).
+//!   the `WakeAt` of a countdown it began ([`countdown`]). A deferral or a watch returns the
+//!   `WakeAt` of when it comes back or ends ([`workstreams`]).
+//! - **Workstreams** ([`workstreams`]) link events by exact refs, inside ingest's transaction,
+//!   and hold what you watch for, promised and noted.
 //! - **Autonomy** ([`autonomy`]) decides what a proposal's level does when it is made, and
 //!   whether Approve sends at once or counts down.
 //! - **Answers and refusals are proto's local-API types**: a [`ProposalBrief`], a `conflict`
@@ -38,11 +41,14 @@ mod propose;
 mod read;
 #[cfg(test)]
 mod tests;
+mod workstreams;
 
 pub(in crate::store) use countdown::forget as forget_countdowns;
+pub(in crate::store) use workstreams::{Arrived, ingested as workstreams_ingested};
+pub use workstreams::{WATCH_GRACE, WATCH_LIFE};
 
 use armageddon_proto::error::Problem;
-use armageddon_proto::local_api::proposals::{ActionBrief, Author, Suggestion, What};
+use armageddon_proto::local_api::proposals::{ActionBrief, Author, Defer, Suggestion, What};
 use armageddon_proto::local_api::workstreams::WorkstreamTitle;
 use armageddon_proto::local_api::{
     ActivityId, ApiError, ApiErrorCode, Approver, Cause, ErrorDetails, ProposalBrief,
@@ -386,8 +392,9 @@ fn answer(conn: &Connection, id: &ProposalId) -> Result<ProposalBrief, StoreErro
 // ---------------------------------------------------------------------------------------------
 // Writes every call shares.
 
-/// Moves `id` to `state` at `now`: the state, its name for the indexes, and whether it needs you,
-/// all from the one value.
+/// Moves `id` to `state` at `now`: the state, its name for the indexes, whether it needs you, and
+/// a deferral's time for [`Store::next_wake`](crate::store::Store::next_wake), all from the one
+/// value. Leaving a deferral until something happens withdraws its watch.
 fn set_state(
     conn: &Connection,
     id: &ProposalId,
@@ -395,8 +402,15 @@ fn set_state(
     now: jiff::Timestamp,
 ) -> Result<(), StoreError> {
     let json = serde_json::to_string(state).map_err(|e| StoreError::decode("state", e))?;
+    let deferred_until = match state {
+        ProposalState::Deferred {
+            until: Defer::Time { at },
+        } => Some(ns(*at)?),
+        _ => None,
+    };
     conn.prepare_cached(
-        "UPDATE proposals SET state = ?2, state_name = ?3, needs_you = ?4, state_at = ?5
+        "UPDATE proposals SET state = ?2, state_name = ?3, needs_you = ?4, state_at = ?5,
+           deferred_until = ?6
          WHERE id = ?1",
     )?
     .execute(params![
@@ -404,8 +418,10 @@ fn set_state(
         json,
         state_str(state.name()),
         state.needs_you(),
-        now_ns(now)?
+        now_ns(now)?,
+        deferred_until
     ])?;
+    workstreams::withdraw_watch(conn, id, now)?;
     Ok(())
 }
 

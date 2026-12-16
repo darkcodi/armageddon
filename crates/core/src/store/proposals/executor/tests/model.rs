@@ -407,7 +407,7 @@ impl World {
         if let Ok(done) = self.store.approve(&params, self.now) {
             let out = Executed {
                 effects: done.effects,
-                changed: Vec::new(),
+                ..Executed::default()
             };
             self.take(out);
         }

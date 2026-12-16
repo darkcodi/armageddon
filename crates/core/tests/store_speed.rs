@@ -107,6 +107,7 @@ fn speed() {
                 store
                     .ingest_events(&b, batch, now("12:00"))
                     .unwrap()
+                    .0
                     .accepted,
                 500
             );
@@ -118,6 +119,7 @@ fn speed() {
                 store
                     .ingest_events(&b, batch, now("12:01"))
                     .unwrap()
+                    .0
                     .duplicates,
                 500
             );
@@ -182,7 +184,7 @@ fn speed() {
     let batch = events((300_000..300_500u32).map(|n| chatty(n, "busy")));
     time(
         "500 new events into that scope (lateness reads its coverage)",
-        || store.ingest_events(&b, &batch, now("12:05")).unwrap(),
+        || store.ingest_events(&b, &batch, now("12:05")).unwrap().0,
     );
     time("GET /v1/coverage for the bridge", || {
         store.coverage_response(&b).unwrap()

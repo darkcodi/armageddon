@@ -149,7 +149,7 @@ proptest! {
             minute += 1;
             let got = store
                 .ingest_events(&b, &events(batch.iter().map(|v| v.json())), now(&format!("11:{minute:02}")))
-                .unwrap();
+                .unwrap().0;
             prop_assert_eq!(got, expected);
         }
 
@@ -195,7 +195,8 @@ fn an_edit_keeps_the_previous_revision_with_its_times() {
     edit["edited_at"] = json!("2026-12-15T10:04:00Z");
     let got = store
         .ingest_events(&b, &events([edit]), now("10:05"))
-        .unwrap();
+        .unwrap()
+        .0;
     assert_eq!(got.updated, 1);
 
     let stored = store.event(&b, &id).unwrap().unwrap();
@@ -237,7 +238,8 @@ fn a_batch_of_500_with_bad_items_stores_the_good_and_rejects_each_bad_by_index()
     values[499]["text"] = json!("x".repeat(70 * 1024));
     let got = store
         .ingest_events(&b, &events(values), now("10:01"))
-        .unwrap();
+        .unwrap()
+        .0;
 
     assert_eq!((got.accepted, got.duplicates, got.updated), (496, 0, 0));
     let rejected: Vec<(u32, String, Option<String>, Option<String>)> = got
@@ -308,7 +310,8 @@ fn a_tombstone_keeps_the_record_and_a_resend_undeletes_it() {
     });
     let got = store
         .ingest_events(&b, &events([tombstone.clone(), tombstone]), now("10:02"))
-        .unwrap();
+        .unwrap()
+        .0;
     assert_eq!((got.updated, got.duplicates), (1, 1));
     let stored = store.event(&b, &id).unwrap().unwrap();
     assert!(stored.event.deleted);
@@ -319,7 +322,8 @@ fn a_tombstone_keeps_the_record_and_a_resend_undeletes_it() {
     // SPEC's letter: the same id, not deleted, is an update that undeletes.
     let got = store
         .ingest_events(&b, &events([first]), now("10:03"))
-        .unwrap();
+        .unwrap()
+        .0;
     assert_eq!(got.updated, 1);
     assert!(!store.event(&b, &id).unwrap().unwrap().event.deleted);
     assert_eq!(store.revisions(&b, &id).unwrap().len(), 2);
@@ -331,10 +335,12 @@ fn bridges_have_their_own_ids() {
     let e = || events([message(1, "c", "10:00", "hi")]);
     let a = store
         .ingest_events(&bridge("one"), &e(), now("10:01"))
-        .unwrap();
+        .unwrap()
+        .0;
     let b = store
         .ingest_events(&bridge("two"), &e(), now("10:01"))
-        .unwrap();
+        .unwrap()
+        .0;
     assert_eq!((a.accepted, b.accepted), (1, 1));
 }
 
@@ -383,7 +389,8 @@ fn late_is_an_accepted_event_inside_an_earlier_complete_report() {
             ]),
             now("10:11"),
         )
-        .unwrap();
+        .unwrap()
+        .0;
     assert_eq!((got.accepted, got.duplicates), (6, 1));
     let late: Vec<u32> = (1..=9)
         .filter(|n| {

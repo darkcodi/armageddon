@@ -285,7 +285,11 @@ pub async fn events(State(ingest): State<Ingest>, request: Request) -> Response 
                     if !s.has_hello(&id)? {
                         return Ok(Err(HelloRequired));
                     }
-                    Ok(Ok(s.ingest_events(&id, &parsed.events, clock.now())?))
+                    // What changed for workstreams and deferrals: M4-executor carries it to the
+                    // topics, as it does outcomes'.
+                    let (response, _executed) =
+                        s.ingest_events(&id, &parsed.events, clock.now())?;
+                    Ok(Ok(response))
                 })
                 .await;
             gate(result).map(|r| (r, size)).map_err(|e| sized(e, size))

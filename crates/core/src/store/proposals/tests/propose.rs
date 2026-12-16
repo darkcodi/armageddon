@@ -130,13 +130,6 @@ fn what_propose_refuses_it_refuses_whole() {
         ApiErrorCode::NotFound
     );
 
-    let mut links = base();
-    links.workstream = Target::New {
-        title: "PAY-42".into(),
-        links: vec![armageddon_proto::Ref::try_from("jira:issue:PAY-42").unwrap()],
-    };
-    assert_invalid_at(attempt(&mut store, links, &Accept), "workstream.links");
-
     let mut unknown_event = base();
     unknown_event.context.events[1] =
         armageddon_proto::EventId::try_from("slack:msg:C0123:1").unwrap();

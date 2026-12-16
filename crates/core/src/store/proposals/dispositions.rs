@@ -9,10 +9,10 @@ use armageddon_proto::local_api::{ProposalBrief, ProposalId, ProposalState, Stat
 use rusqlite::{TransactionBehavior, params};
 
 use super::{
-    APPROVABLE, CallError, Happened, Kind, add_activity, answer, conflict, countdown, invalid,
-    invalid_all, load_or_not_found, ns, set_state, suggestion_refused,
+    APPROVABLE, CallError, Happened, Kind, Row, add_activity, answer, conflict, countdown, invalid,
+    invalid_all, load_or_not_found, ns, set_state, suggestion_refused, workstreams,
 };
-use crate::effects::Executed;
+use crate::effects::{Effect, Executed};
 use crate::store::Store;
 
 /// The states you can defer from: those waiting on you that nothing is in flight for, and a
@@ -112,30 +112,43 @@ impl Store {
         Ok(brief)
     }
 
-    /// `proposals.defer`, until a time. Until an event comes with workstream watches.
+    /// `proposals.defer`: until a time, or until the next event a watch matches, of the
+    /// proposal's workstream if it has one. It comes back pending at that time, when the watch
+    /// fires, or [`WATCH_LIFE`](crate::store::WATCH_LIFE) after: the `WakeAt` of either comes
+    /// with it. Deferring again replaces the deferral, and its watch.
     pub fn defer(
         &mut self,
         params: &DeferProposal,
         now: jiff::Timestamp,
-    ) -> Result<ProposalBrief, CallError> {
+    ) -> Result<(ProposalBrief, Executed), CallError> {
         params.check().map_err(invalid_all)?;
-        if let Defer::Event(_) = params.until {
-            return Err(invalid(
-                "until",
-                "deferring until something happens comes with workstream watches",
-            ));
-        }
         let to = ProposalState::Deferred {
             until: params.until.clone(),
         };
-        self.dispose(
+        let mut out = Executed::default();
+        let brief = self.dispose_with(
             &params.id,
             &DEFERRABLE,
             ForSuggestion::Allowed,
             to,
             true,
             now,
-        )
+            |tx, row| {
+                match &params.until {
+                    Defer::Time { at } => out.effects.push(Effect::WakeAt { at: *at }),
+                    Defer::Event(watch) => workstreams::defer_watch(
+                        tx,
+                        &row.id,
+                        row.workstream.as_ref(),
+                        watch,
+                        now,
+                        &mut out,
+                    )?,
+                }
+                Ok(())
+            },
+        )?;
+        Ok((brief, out))
     }
 
     /// `proposals.reject`: you said no, with your reason if any. A suggestion is dismissed
@@ -232,6 +245,21 @@ impl Store {
         activity: bool,
         now: jiff::Timestamp,
     ) -> Result<ProposalBrief, CallError> {
+        self.dispose_with(id, from, suggestion, to, activity, now, |_, _| Ok(()))
+    }
+
+    /// [`Self::dispose`], then `then` in the same transaction, before the answer.
+    #[allow(clippy::too_many_arguments)]
+    fn dispose_with(
+        &mut self,
+        id: &ProposalId,
+        from: &[StateName],
+        suggestion: ForSuggestion,
+        to: ProposalState,
+        activity: bool,
+        now: jiff::Timestamp,
+        then: impl FnOnce(&rusqlite::Transaction<'_>, &Row) -> Result<(), CallError>,
+    ) -> Result<ProposalBrief, CallError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -246,6 +274,7 @@ impl Store {
         if activity {
             add_activity(&tx, &row, Happened::Disposition, now)?;
         }
+        then(&tx, &row)?;
         let brief = answer(&tx, &row.id)?;
         tx.commit()?;
         Ok(brief)

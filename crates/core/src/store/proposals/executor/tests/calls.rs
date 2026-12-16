@@ -57,7 +57,7 @@ fn first_post(store: &Store, key: &IdempotencyKey, call: u32) -> Executed {
             body: body(store, key),
             call,
         }],
-        changed: Vec::new(),
+        ..Executed::default()
     }
 }
 

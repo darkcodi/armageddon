@@ -84,7 +84,7 @@ pub(super) fn start(
     set_state(conn, &row.id, &state, now)?;
     conn.prepare_cached("DELETE FROM drafts WHERE proposal_id = ?1")?
         .execute([row.id.as_str()])?;
-    out.effects.push(Effect::WakeAt { key, at: sends_at });
+    out.effects.push(Effect::WakeAt { at: sends_at });
     Ok(())
 }
 

@@ -703,6 +703,8 @@ impl Links {
             enabled: registered.enabled,
             removing: registered.removing,
             blocked: registered.blocked,
+            keyring: None,
+            hello_refused: None,
             process,
             waiting_since: link.map_or(registered.registered_at, |l| l.waiting_since),
             reported: newest(pushed.clone(), hello.clone()),

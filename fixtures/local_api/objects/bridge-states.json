@@ -4,6 +4,19 @@
     "since": "2026-12-15T10:41:00Z"
   },
   {
+    "state": "starting",
+    "since": "2026-12-15T10:41:00Z",
+    "hello_refused": {
+      "at": "2026-12-15T10:41:01Z",
+      "problems": [
+        {
+          "path": "settings_schema.properties.auth.oneOf[0].properties.app_secret",
+          "message": "format: secret only where SPEC §14's form reaches it: not under a oneOf"
+        }
+      ]
+    }
+  },
+  {
     "state": "ok",
     "since": "2026-12-15T08:02:06Z"
   },
@@ -136,6 +149,27 @@
     ]
   },
   {
+    "state": "exited",
+    "since": "2026-12-15T10:41:40Z",
+    "exit": {
+      "kind": "code",
+      "code": 1
+    },
+    "started_at": "2026-12-15T10:41:00Z",
+    "restart_at": "2026-12-15T10:41:41Z",
+    "said_hello": false,
+    "hello_refused": {
+      "at": "2026-12-15T10:41:01Z",
+      "problems": [
+        {
+          "path": "settings_schema.properties.auth.oneOf[0].properties.app_secret",
+          "message": "format: secret only where SPEC §14's form reaches it: not under a oneOf"
+        }
+      ]
+    },
+    "last_lines": []
+  },
+  {
     "state": "blocked",
     "since": "2026-12-15T08:02:00Z",
     "reason": "token_missing"
@@ -144,6 +178,18 @@
     "state": "blocked",
     "since": "2026-12-15T08:02:00Z",
     "reason": "keyring_unavailable"
+  },
+  {
+    "state": "blocked",
+    "since": "2026-12-15T08:02:00Z",
+    "reason": "keyring_unavailable",
+    "keyring": "absent"
+  },
+  {
+    "state": "blocked",
+    "since": "2026-12-15T08:02:00Z",
+    "reason": "keyring_unavailable",
+    "keyring": "refused"
   },
   {
     "state": "removing",

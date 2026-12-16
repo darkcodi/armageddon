@@ -11,6 +11,7 @@ use std::fmt;
 use std::sync::{Mutex, PoisonError};
 
 use armageddon_proto::BridgeId;
+use armageddon_proto::local_api::KeyringFailure;
 use serde_json::{Map, Value};
 
 use crate::token::Token;
@@ -25,18 +26,38 @@ pub trait Secrets: Send + Sync + 'static {
     fn delete(&self, user: &str) -> Result<(), SecretsError>;
 }
 
-/// Why a secret store failed. Never carries a secret.
+/// Why a secret store failed. Never carries a secret. [`SecretsError::failure`] says which of
+/// the local API's [`KeyringFailure`]s it is.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SecretsError {
-    /// Locked, or access refused.
+    /// It answered no: locked, an unlock prompt dismissed, access denied, or an item it won't
+    /// take.
     #[error("the keyring is locked or refused access: {0}")]
     NoAccess(String),
     /// Not reachable at all (no session bus yet). No unlock dialog can be showing, so trying
     /// again later is safe.
     #[error("the keyring isn't reachable: {0}")]
     Unavailable(String),
+    /// There is no keyring: a session bus with no Secret Service on it, or no default store.
+    #[error("there is no keyring: {0}")]
+    Absent(String),
+    /// It answered, but the item's content doesn't read back.
+    #[error("the keyring item doesn't read back: {0}")]
+    Unreadable(String),
     #[error("the keyring failed: {0}")]
     Failed(String),
+}
+
+impl SecretsError {
+    /// What the keyring did, as the local API says it.
+    pub fn failure(&self) -> KeyringFailure {
+        match self {
+            Self::NoAccess(_) => KeyringFailure::Refused,
+            Self::Unavailable(_) | Self::Absent(_) => KeyringFailure::Absent,
+            Self::Unreadable(_) => KeyringFailure::Unreadable,
+            Self::Failed(_) => KeyringFailure::Failed,
+        }
+    }
 }
 
 /// The keyring user that holds `bridge`'s secrets.
@@ -153,6 +174,31 @@ impl Secrets for MemorySecrets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_error_says_what_the_keyring_did() {
+        let said = |e: SecretsError| e.failure();
+        assert_eq!(
+            said(SecretsError::NoAccess("locked".into())),
+            KeyringFailure::Refused
+        );
+        assert_eq!(
+            said(SecretsError::Unavailable("no bus".into())),
+            KeyringFailure::Absent
+        );
+        assert_eq!(
+            said(SecretsError::Absent("no service".into())),
+            KeyringFailure::Absent
+        );
+        assert_eq!(
+            said(SecretsError::Unreadable("bytes".into())),
+            KeyringFailure::Unreadable
+        );
+        assert_eq!(
+            said(SecretsError::Failed("other".into())),
+            KeyringFailure::Failed
+        );
+    }
 
     #[test]
     fn an_item_round_trips_and_never_prints_its_values() {

@@ -9,18 +9,23 @@
 //! 4. `exited`: a command bridge's process ended unasked, and is backing off or waiting for the
 //!    person;
 //! 5. `starting`: a command bridge whose current process hasn't said hello yet, or a URL bridge
-//!    that never has (SPEC §7.4);
+//!    that never has (SPEC §7.4); or one whose latest hello was refused after one was taken;
 //! 6. `unreachable`: three health checks or more failed in a row (SPEC §9.1);
 //! 7. the bridge's own state: what it reported last, by hello or status push, unless a newer
 //!    health answer disagrees. A health answer that agrees (the same state and message) changes
 //!    nothing, so a push's `until` survives it: §9.1's health has none.
 //!
 //! A state keeps its `since` from `previous` while its name stays the same.
+//!
+//! Beside the state, why it can't run: `blocked` carries what the keyring did, and `starting`
+//! and `exited` carry the latest refused hello, when it is newer than the latest hello taken
+//! and came from the current process (for a URL bridge, since it last became able to start).
 
 use armageddon_proto::BridgeState;
 use armageddon_proto::local_api::BridgeStatus;
+use armageddon_proto::local_api::KeyringFailure;
 use armageddon_proto::local_api::LogLine;
-use armageddon_proto::local_api::bridges::{BlockedReason, Exit};
+use armageddon_proto::local_api::bridges::{BlockedReason, Exit, HelloRefused};
 use jiff::Timestamp;
 
 /// Everything the state is made from.
@@ -31,6 +36,10 @@ pub struct Facts {
     pub enabled: bool,
     pub removing: bool,
     pub blocked: Option<BlockedReason>,
+    /// With `blocked: keyring_unavailable`, what the keyring did.
+    pub keyring: Option<KeyringFailure>,
+    /// The latest hello the daemon refused, until one is taken.
+    pub hello_refused: Option<HelloRefused>,
     /// Command mode: its process. `None` for a URL bridge.
     pub process: Option<Process>,
     /// When it last became able to start: registered or enabled. A URL bridge with no hello
@@ -111,9 +120,20 @@ pub fn status(facts: &Facts, previous: Option<&BridgeStatus>) -> BridgeStatus {
         return BridgeStatus::Blocked {
             since: keep("blocked", facts.now),
             reason,
+            keyring: match reason {
+                BlockedReason::KeyringUnavailable => facts.keyring.clone(),
+                BlockedReason::TokenMissing => None,
+            },
         };
     }
     let hello_at = facts.hello.as_ref().map(|h| h.at);
+    // The refusal still standing: no hello taken since. `from(start)`: if it came at or after
+    // `start`, from the process (or the URL bridge's wait) it belongs to.
+    let refused = facts
+        .hello_refused
+        .as_ref()
+        .filter(|r| hello_at.is_none_or(|at| at < r.at.as_jiff()));
+    let from = |start: Timestamp| refused.filter(|r| r.at.as_jiff() >= start).cloned();
     match &facts.process {
         Some(Process::Exited {
             exit,
@@ -128,31 +148,50 @@ pub fn status(facts: &Facts, previous: Option<&BridgeStatus>) -> BridgeStatus {
                 started_at: (*started_at).into(),
                 restart_at: restart_at.map(Into::into),
                 said_hello: hello_at.is_some_and(|at| at >= *started_at),
+                hello_refused: from(*started_at),
                 last_lines: last_lines.clone(),
             };
         }
         Some(Process::Idle) => {
             return BridgeStatus::Starting {
                 since: keep("starting", facts.now),
+                hello_refused: None,
             };
         }
         Some(Process::Starting { since }) => {
             return BridgeStatus::Starting {
                 since: keep("starting", *since),
+                hello_refused: from(*since),
             };
         }
         Some(Process::Running { since }) if hello_at.is_none_or(|at| at < *since) => {
             return BridgeStatus::Starting {
                 since: keep("starting", *since),
+                hello_refused: from(*since),
             };
         }
-        Some(Process::Running { .. }) => {}
+        Some(Process::Running { since }) => {
+            if let Some(refused) = from(*since) {
+                return BridgeStatus::Starting {
+                    since: keep("starting", refused.at.as_jiff()),
+                    hello_refused: Some(refused),
+                };
+            }
+        }
         None if hello_at.is_none() => {
             return BridgeStatus::Starting {
                 since: keep("starting", facts.waiting_since),
+                hello_refused: from(facts.waiting_since),
             };
         }
-        None => {}
+        None => {
+            if let Some(refused) = from(facts.waiting_since) {
+                return BridgeStatus::Starting {
+                    since: keep("starting", refused.at.as_jiff()),
+                    hello_refused: Some(refused),
+                };
+            }
+        }
     }
     if facts.health.failures >= UNREACHABLE_AFTER {
         return BridgeStatus::Unreachable {
@@ -172,6 +211,7 @@ pub fn status(facts: &Facts, previous: Option<&BridgeStatus>) -> BridgeStatus {
         (None, None) => {
             return BridgeStatus::Starting {
                 since: keep("starting", facts.now),
+                hello_refused: None,
             };
         }
     };
@@ -250,6 +290,8 @@ mod tests {
             enabled: true,
             removing: false,
             blocked: None,
+            keyring: None,
+            hello_refused: None,
             process: Some(Process::Running { since: t(1) }),
             waiting_since: t(0),
             hello: Some(said(2, BridgeState::Ok, None, None)),
@@ -289,6 +331,147 @@ mod tests {
         }
     }
 
+    fn refusal(at: u32) -> HelloRefused {
+        HelloRefused::new(
+            pt(at),
+            [armageddon_proto::Problem::new(
+                "scopes[0].id",
+                "taken twice",
+            )],
+        )
+    }
+
+    fn starting(since: u32, refused: Option<u32>) -> BridgeStatus {
+        BridgeStatus::Starting {
+            since: pt(since),
+            hello_refused: refused.map(refusal),
+        }
+    }
+
+    #[test]
+    fn a_refused_hello_is_beside_the_state_while_it_stands() {
+        let refused = |at: u32, f: Facts| Facts {
+            hello_refused: Some(refusal(at)),
+            ..f
+        };
+        let no_hello = |f: Facts| Facts {
+            hello: None,
+            reported: None,
+            ..f
+        };
+        let rows: Vec<(&str, Facts, BridgeStatus)> = vec![
+            (
+                "running since 10:01, refused at 10:03",
+                refused(3, no_hello(base())),
+                starting(1, Some(3)),
+            ),
+            (
+                "refused before this process started: not its",
+                refused(0, no_hello(base())),
+                starting(1, None),
+            ),
+            (
+                "taken at 10:02, then refused at 10:05: starting again, why beside it",
+                refused(5, base()),
+                starting(5, Some(5)),
+            ),
+            (
+                "refused at 10:05, then taken at 10:06: its own state",
+                Facts {
+                    hello: Some(said(6, BridgeState::Ok, None, None)),
+                    reported: Some(said(6, BridgeState::Ok, None, None)),
+                    ..refused(5, base())
+                },
+                ok(6),
+            ),
+            (
+                "spawning since 10:05, the last process refused at 10:03",
+                Facts {
+                    process: Some(Process::Starting { since: t(5) }),
+                    ..refused(3, no_hello(base()))
+                },
+                starting(5, None),
+            ),
+            (
+                "url, never taken, refused at 10:04",
+                refused(4, no_hello(url())),
+                starting(0, Some(4)),
+            ),
+            (
+                "url, taken at 10:02, refused at 10:04",
+                refused(4, url()),
+                starting(4, Some(4)),
+            ),
+            (
+                "url, refused before it was enabled at 10:10",
+                Facts {
+                    waiting_since: t(10),
+                    ..refused(4, no_hello(url()))
+                },
+                starting(10, None),
+            ),
+            (
+                "refused, then unreachable: the refusal says more",
+                unreachable(refused(3, no_hello(url()))),
+                starting(0, Some(3)),
+            ),
+        ];
+        for (name, facts, want) in rows {
+            assert_eq!(status(&facts, None), want, "{name}");
+        }
+
+        // Exited: the refusal of the process that ended, beside its exit.
+        let ended = |at: u32| {
+            let BridgeStatus::Exited {
+                hello_refused,
+                said_hello,
+                ..
+            } = status(
+                &Facts {
+                    process: Some(exited(Some(21))),
+                    ..refused(at, no_hello(base()))
+                },
+                None,
+            )
+            else {
+                panic!("not exited");
+            };
+            (said_hello, hello_refused)
+        };
+        assert_eq!(ended(3), (false, Some(refusal(3))));
+        assert_eq!(ended(0), (false, None), "an earlier process's");
+    }
+
+    #[test]
+    fn a_blocked_bridge_says_what_the_keyring_did() {
+        let blocked = |reason, keyring| {
+            status(
+                &Facts {
+                    blocked: Some(reason),
+                    keyring,
+                    ..base()
+                },
+                None,
+            )
+        };
+        assert_eq!(
+            blocked(
+                BlockedReason::KeyringUnavailable,
+                Some(KeyringFailure::Absent)
+            ),
+            BridgeStatus::Blocked {
+                since: pt(30),
+                reason: BlockedReason::KeyringUnavailable,
+                keyring: Some(KeyringFailure::Absent),
+            }
+        );
+        // A gone item is no keyring failure.
+        assert!(matches!(
+            blocked(BlockedReason::TokenMissing, Some(KeyringFailure::Refused)),
+            BridgeStatus::Blocked { keyring: None, .. }
+        ));
+    }
+
     #[test]
     fn the_state_table() {
         let degraded_until = said(10, BridgeState::Degraded, Some("Rate-limited"), Some(40));
@@ -322,6 +505,7 @@ mod tests {
                 BridgeStatus::Blocked {
                     since: pt(30),
                     reason: BlockedReason::TokenMissing,
+                    keyring: None,
                 },
             ),
             (
@@ -336,6 +520,7 @@ mod tests {
                     started_at: pt(1),
                     restart_at: Some(pt(21)),
                     said_hello: true,
+                    hello_refused: None,
                     last_lines: vec![],
                 },
             ),
@@ -361,6 +546,7 @@ mod tests {
                     started_at: pt(5),
                     restart_at: None,
                     said_hello: false,
+                    hello_refused: None,
                     last_lines: vec![],
                 },
             ),
@@ -370,7 +556,10 @@ mod tests {
                     process: Some(Process::Starting { since: t(29) }),
                     ..base()
                 },
-                BridgeStatus::Starting { since: pt(29) },
+                BridgeStatus::Starting {
+                    since: pt(29),
+                    hello_refused: None,
+                },
             ),
             (
                 "running, its hello is from the last process",
@@ -378,7 +567,10 @@ mod tests {
                     process: Some(Process::Running { since: t(5) }),
                     ..base()
                 },
-                BridgeStatus::Starting { since: pt(5) },
+                BridgeStatus::Starting {
+                    since: pt(5),
+                    hello_refused: None,
+                },
             ),
             (
                 "running, never said hello",
@@ -387,7 +579,10 @@ mod tests {
                     reported: None,
                     ..base()
                 },
-                BridgeStatus::Starting { since: pt(1) },
+                BridgeStatus::Starting {
+                    since: pt(1),
+                    hello_refused: None,
+                },
             ),
             (
                 "idle command bridge",
@@ -395,7 +590,10 @@ mod tests {
                     process: Some(Process::Idle),
                     ..base()
                 },
-                BridgeStatus::Starting { since: pt(30) },
+                BridgeStatus::Starting {
+                    since: pt(30),
+                    hello_refused: None,
+                },
             ),
             (
                 "url, never said hello",
@@ -404,7 +602,10 @@ mod tests {
                     reported: None,
                     ..url()
                 },
-                BridgeStatus::Starting { since: pt(0) },
+                BridgeStatus::Starting {
+                    since: pt(0),
+                    hello_refused: None,
+                },
             ),
             (
                 "unreachable",
@@ -454,6 +655,7 @@ mod tests {
                 BridgeStatus::Blocked {
                     since: pt(30),
                     reason: BlockedReason::KeyringUnavailable,
+                    keyring: None,
                 },
             ),
             (
@@ -468,6 +670,7 @@ mod tests {
                     started_at: pt(1),
                     restart_at: None,
                     said_hello: true,
+                    hello_refused: None,
                     last_lines: vec![],
                 },
             ),
@@ -477,7 +680,10 @@ mod tests {
                     process: Some(Process::Running { since: t(5) }),
                     ..unreachable(base())
                 },
-                BridgeStatus::Starting { since: pt(5) },
+                BridgeStatus::Starting {
+                    since: pt(5),
+                    hello_refused: None,
+                },
             ),
             (
                 "unreachable over its own error",

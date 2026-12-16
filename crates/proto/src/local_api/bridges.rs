@@ -12,7 +12,10 @@ use crate::settings::{Secret, SettingsGet, SettingsPut};
 use crate::time::Timestamp;
 use crate::vocab::{ActionKind, EventKind, PreconditionName, RequestKind};
 
-use super::wire::CallFailure;
+use super::wire::{CallFailure, KeyringFailure};
+use crate::error::Problem;
+use crate::limits::MAX_MESSAGE_CHARS;
+use crate::text::cleaned;
 
 /// A registered bridge, as `bridges.list`, `bridges.get` and the `bridges` topic give it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,11 +168,22 @@ pub struct NewEnvVar {
 /// Where a bridge stands: the daemon's own states (SPEC §7.4: starting, stopped, unreachable,
 /// exited; and blocked, removing) or, once it has said hello, the bridge's (ok, degraded,
 /// needs_settings, error). `message` is the bridge's own text, passed on as it came.
+///
+/// Why it can't run is beside the state: a `starting` or `exited` bridge whose latest hello the
+/// daemon refused has `hello_refused`, and a `blocked` one that the keyring stops has
+/// `keyring`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum BridgeStatus {
-    /// Started, or a URL bridge enabled, with no hello yet.
-    Starting { since: Timestamp },
+    /// Started, or a URL bridge enabled, with no hello taken yet: none from its current process,
+    /// or, for a URL bridge, none since its latest was refused.
+    Starting {
+        since: Timestamp,
+        /// Its latest hello, refused: the bridge waits or tries again, and this says why. Only a
+        /// refusal newer than the latest hello taken, and from its current process.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hello_refused: Option<HelloRefused>,
+    },
     Ok {
         since: Timestamp,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,18 +227,25 @@ pub enum BridgeStatus {
         /// person.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         restart_at: Option<Timestamp>,
-        /// Whether that process said hello. `false` is frame bridge-add-3-error's "stopped
-        /// before it said hello".
+        /// Whether that process's hello was taken. `false` with no `hello_refused` is frame
+        /// bridge-add-3-error's "stopped before it said hello".
         said_hello: bool,
+        /// That process's latest hello, refused: it said hello, and this is why it was refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hello_refused: Option<HelloRefused>,
         /// The end of its log, oldest first.
         #[serde(default, deserialize_with = "or_default")]
         last_lines: Vec<LogLine>,
     },
     /// Not started, or its token not accepted, because its keyring item is gone or the keyring
-    /// didn't answer.
+    /// couldn't be used.
     Blocked {
         since: Timestamp,
         reason: BlockedReason,
+        /// `keyring_unavailable`: what the keyring did, as an error's `keyring` says it.
+        /// `absent` has nothing to unlock; `refused` and `no_answer` wait for an unlock.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keyring: Option<KeyringFailure>,
     },
     /// A removal that couldn't finish (the keyring delete failed). It is stopped and its token
     /// refused; `bridges.remove` again finishes it.
@@ -251,7 +272,7 @@ impl BridgeStatus {
     /// Since when it has been in this state.
     pub fn since(&self) -> Timestamp {
         match self {
-            Self::Starting { since }
+            Self::Starting { since, .. }
             | Self::Ok { since, .. }
             | Self::Degraded { since, .. }
             | Self::NeedsSettings { since, .. }
@@ -261,6 +282,40 @@ impl BridgeStatus {
             | Self::Exited { since, .. }
             | Self::Blocked { since, .. }
             | Self::Removing { since } => *since,
+        }
+    }
+}
+
+/// The most problems a [`HelloRefused`] keeps: the first, in the order the daemon found them.
+pub const MAX_REFUSED_PROBLEMS: usize = 5;
+
+/// A hello the daemon refused (SPEC §8.1): when, and why. Kept in memory until a hello is taken
+/// or the daemon restarts; the bridge's next hello says it again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloRefused {
+    /// When the daemon answered it.
+    pub at: Timestamp,
+    /// The first [`MAX_REFUSED_PROBLEMS`] of the answer's problems, each path and message
+    /// cleaned and cut to 300 characters: the bridge's words and its schemas' keys. A hello that
+    /// didn't parse, or was too large, has one, at the error's field (empty for the whole).
+    pub problems: Vec<Problem>,
+}
+
+impl HelloRefused {
+    /// The refusal kept from an answer's `problems`: bounded and cleaned.
+    pub fn new(at: Timestamp, problems: impl IntoIterator<Item = Problem>) -> Self {
+        Self {
+            at,
+            problems: problems
+                .into_iter()
+                .take(MAX_REFUSED_PROBLEMS)
+                .map(|p| {
+                    Problem::new(
+                        cleaned(&p.path, MAX_MESSAGE_CHARS),
+                        cleaned(&p.message, MAX_MESSAGE_CHARS),
+                    )
+                })
+                .collect(),
         }
     }
 }
@@ -296,7 +351,8 @@ pub enum SpawnFailure {
 pub enum BlockedReason {
     /// Its token's keyring item is gone: Regenerate.
     TokenMissing,
-    /// The keyring didn't answer, e.g. still locked: it goes on when the keyring does.
+    /// The keyring couldn't be used; the status's `keyring` says how. Locked, or not answering,
+    /// it goes on when the keyring does.
     KeyringUnavailable,
 }
 
@@ -748,4 +804,84 @@ pub struct Settings {
 pub struct PutSettings {
     pub id: BridgeId,
     pub put: SettingsPut,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn a_refused_hello_keeps_its_first_five_problems_cleaned_and_cut() {
+        let at: Timestamp = "2026-12-15T10:41:01Z".parse().unwrap();
+        let problems = (0..7).map(|i| Problem::new(format!("scopes[{i}].id"), "taken twice"));
+        let kept = HelloRefused::new(at, problems);
+        assert_eq!(kept.problems.len(), MAX_REFUSED_PROBLEMS);
+        assert_eq!(kept.problems[4].path, "scopes[4].id");
+
+        // A schema's key and a bridge's words: cut, and nothing that hides or reorders text.
+        let long = HelloRefused::new(
+            at,
+            [Problem::new(
+                format!("settings_schema.properties.{}", "k".repeat(400)),
+                format!("bad \u{202e}gnp.exe\n{}", "m".repeat(400)),
+            )],
+        );
+        let problem = &long.problems[0];
+        assert_eq!(problem.path.chars().count(), 300);
+        assert!(problem.path.ends_with("k…"), "{}", problem.path);
+        assert_eq!(problem.message.chars().count(), 300);
+        assert!(
+            problem.message.starts_with("bad gnp.exe mmm"),
+            "{}",
+            problem.message
+        );
+    }
+
+    #[test]
+    fn what_stops_a_bridge_is_beside_its_state_and_absent_when_none() {
+        let since: Timestamp = "2026-12-15T10:41:00Z".parse().unwrap();
+        let plain = BridgeStatus::Starting {
+            since,
+            hello_refused: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({"state": "starting", "since": "2026-12-15T10:41:00Z"})
+        );
+        let refused = BridgeStatus::Starting {
+            since,
+            hello_refused: Some(HelloRefused::new(since, [Problem::new("", "not JSON")])),
+        };
+        let value = serde_json::to_value(&refused).unwrap();
+        assert_eq!(
+            value["hello_refused"],
+            json!({"at": "2026-12-15T10:41:00Z", "problems": [{"path": "", "message": "not JSON"}]})
+        );
+        assert_eq!(
+            serde_json::from_value::<BridgeStatus>(value).unwrap(),
+            refused
+        );
+
+        let blocked = BridgeStatus::Blocked {
+            since,
+            reason: BlockedReason::KeyringUnavailable,
+            keyring: Some(KeyringFailure::Absent),
+        };
+        let value = serde_json::to_value(&blocked).unwrap();
+        assert_eq!(value["keyring"], "absent");
+        assert_eq!(
+            serde_json::from_value::<BridgeStatus>(value).unwrap(),
+            blocked
+        );
+        // A daemon from before says no `keyring`: read as none.
+        let older: BridgeStatus = serde_json::from_value(
+            json!({"state": "blocked", "since": "2026-12-15T10:41:00Z", "reason": "keyring_unavailable"}),
+        )
+        .unwrap();
+        assert!(matches!(older, BridgeStatus::Blocked { keyring: None, .. }));
+    }
 }

@@ -98,6 +98,8 @@ async fn open_full(
             keyring_retry: retry,
             clock: Arc::new(SystemClock),
             lookup,
+            // No executor here: what the registry's jobs return waits in it.
+            carrier: Arc::default(),
         },
         handle.clone(),
         secrets,

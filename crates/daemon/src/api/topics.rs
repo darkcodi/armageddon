@@ -37,7 +37,7 @@ use armageddon_proto::{BridgeId, ScopeId, Timestamp};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::live::{self, Live, Lost};
-use super::settled::Settled;
+use super::settled::{Settled, Tell};
 use super::view;
 use crate::changes::Changes;
 use crate::executor::Executor;
@@ -385,17 +385,42 @@ impl Task {
         self.settle().await;
     }
 
-    /// Tells core what is due of each bridge's settled status; one that fails stays due.
+    /// Tells core what is due of each bridge's settled status. One that fails stays due, for
+    /// the next settle (each apply's), never retried here. Its failure is logged once, until
+    /// it is told.
     async fn settle(&mut self) {
-        for (id, needs) in self.settled.due(&self.bridges) {
-            match self.executor.bridge_needs_settings(id.clone(), needs).await {
-                Ok(()) => self.settled.told(id, needs),
-                Err(e) => tracing::error!(
-                    bridge = id.as_str(),
-                    needs,
-                    error = %e,
-                    "couldn't tell core whether a bridge needs its settings"
-                ),
+        for tell in self.settled.due(&self.bridges) {
+            let told = match &tell {
+                Tell::NeedsSettings(id, needs) => {
+                    self.executor
+                        .bridge_needs_settings(id.clone(), *needs)
+                        .await
+                }
+                Tell::Behind(id, lag, since) => {
+                    self.executor
+                        .bridge_behind(id.clone(), *lag, since.as_jiff())
+                        .await
+                }
+            };
+            match told {
+                Ok(()) => {
+                    if self.settled.told(tell.clone()) {
+                        tracing::info!(
+                            bridge = tell.bridge().as_str(),
+                            "core is told the bridge's status again"
+                        );
+                    }
+                }
+                Err(e) => {
+                    if self.settled.failed(&tell) {
+                        tracing::error!(
+                            bridge = tell.bridge().as_str(),
+                            error = %e,
+                            "couldn't tell core the bridge's status; it is told again at the \
+                             next change"
+                        );
+                    }
+                }
             }
         }
     }
@@ -507,7 +532,10 @@ impl Task {
         if dirty.is_empty() {
             return;
         }
-        let inbox = dirty.proposals || !dirty.coverage.is_empty() || !dirty.removed.is_empty();
+        // The summary's behind is core's too: a scope stale or failing, of an enabled bridge.
+        // What changes that reads it again: a proposal, coverage (a report, a hello, or a
+        // scope's time to go stale), a bridge removed, or one turned on or off.
+        let mut inbox = dirty.proposals || !dirty.coverage.is_empty() || !dirty.removed.is_empty();
         let mut touched: BTreeSet<BridgeId> = dirty.bridges;
         touched.extend(dirty.removed);
         for id in dirty.coverage {
@@ -515,7 +543,12 @@ impl Task {
             touched.insert(id);
         }
         for id in touched {
+            let was = self.bridges.get(&id).map(|b| b.enabled);
+            let key = id.clone();
             self.refresh(id);
+            let is = self.bridges.get(&key).map(|b| b.enabled);
+            // The registry turns it after the store: the read finds it turned.
+            inbox |= was.zip(is).is_some_and(|(was, is)| was != is);
         }
         self.runtime_behind();
         if inbox || dirty.workstreams || dirty.activity {

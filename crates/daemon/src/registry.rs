@@ -35,6 +35,7 @@ use armageddon_proto::local_api::KeyringFailure;
 use armageddon_proto::local_api::bridges::{BlockedReason, StopReason};
 use armageddon_proto::{BridgeId, LoopbackUrl};
 
+use crate::executor::Carrier;
 use crate::links::{LinkStatus, Links, Registered};
 use crate::store::{StoreCallError, StoreHandle};
 use crate::supervisor::{BridgeCommand, Launch, RunState, Supervisor, SupervisorError};
@@ -80,6 +81,8 @@ pub struct RegistryConfig {
     pub keyring_retry: Duration,
     pub clock: Arc<dyn Clock>,
     pub lookup: Lookup,
+    /// What carries the store's results: turning a bridge on or off, forgetting one.
+    pub carrier: Arc<Carrier>,
 }
 
 /// Where a program as entered is looked for: `~/` is HOME, a bare name is found on PATH.
@@ -306,6 +309,7 @@ pub struct Registry {
     keyring_retry: Duration,
     clock: Arc<dyn Clock>,
     lookup: Lookup,
+    carrier: Arc<Carrier>,
     store: StoreHandle,
     secrets: Arc<dyn Secrets>,
     supervisor: Arc<Supervisor>,
@@ -342,6 +346,7 @@ impl Registry {
             keyring_retry: config.keyring_retry,
             clock: config.clock,
             lookup: config.lookup,
+            carrier: config.carrier,
             store,
             secrets,
             supervisor,
@@ -607,8 +612,15 @@ impl Registry {
         let bridge = self.live(id)?;
         let row = id.clone();
         let now = self.clock.now();
+        let carrier = self.carrier.clone();
+        // Its lapses ended (off) or kept again (on), carried in the job.
         self.store
-            .call(move |s| s.set_bridge_enabled(&row, enabled, now))
+            .call(move |s| {
+                if let Some(executed) = s.set_bridge_enabled(&row, enabled, now)? {
+                    carrier.carry(executed);
+                }
+                Ok(())
+            })
             .await?;
         self.modify(id, |b| b.registration.enabled = enabled);
         let command = matches!(bridge.registration.mode, Mode::Command(_));
@@ -937,8 +949,15 @@ impl Registry {
         // Last: until every step has succeeded, the marked row is what finishes the removal.
         let row = id.clone();
         let now = self.clock.now();
-        // The countdowns it withdraws are pushed with the daemon's autonomy work.
-        self.store.call(move |s| s.forget_bridge(&row, now)).await?;
+        // Its countdowns sent back, its setup card withdrawn, its lapses ended: carried in the
+        // job.
+        let carrier = self.carrier.clone();
+        self.store
+            .call(move |s| {
+                carrier.carry(s.forget_bridge(&row, now)?);
+                Ok(())
+            })
+            .await?;
         self.forget(id);
         Ok(())
     }
@@ -955,7 +974,13 @@ impl Registry {
         remove_state_dir(&self.paths.state_root(), id).map_err(RegistryError::StateDir)?;
         let row = id.clone();
         let now = self.clock.now();
-        self.store.call(move |s| s.forget_bridge(&row, now)).await?;
+        let carrier = self.carrier.clone();
+        self.store
+            .call(move |s| {
+                carrier.carry(s.forget_bridge(&row, now)?);
+                Ok(())
+            })
+            .await?;
         Ok(())
     }
 

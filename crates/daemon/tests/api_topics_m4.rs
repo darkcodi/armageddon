@@ -19,6 +19,7 @@ use armageddond::api::topics::Hold;
 use armageddond::timer::ManualTimer;
 use common::api::{Client, Harness, Options, until, url};
 use common::fake::{ActionAnswer, Fake};
+use common::topics::{Model, Sub, fresh};
 use serde_json::{Value, json};
 use tokio::sync::watch;
 
@@ -113,137 +114,6 @@ fn error(status: u16, code: &str) -> ActionAnswer {
     ActionAnswer::Json(
         status,
         json!({"error": {"code": code, "message": "the bridge's words"}}),
-    )
-}
-
-/// A topic's state as a client keeps it: rows (or workstreams) by id, and the rest.
-#[derive(Debug, PartialEq)]
-struct Model {
-    items: BTreeMap<String, Value>,
-    rest: Value,
-}
-
-impl Model {
-    fn of(topic: &str, snapshot: &Value) -> Self {
-        let (list, id) = match topic {
-            "inbox" => ("rows", "id"),
-            "workstreams" => ("workstreams", "id"),
-            "activity" => ("items", "id"),
-            other => panic!("{other}"),
-        };
-        let items = snapshot
-            .get(list)
-            .and_then(Value::as_array)
-            .map(|items| {
-                items
-                    .iter()
-                    .map(|i| (i[id].as_str().unwrap().to_owned(), i.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut rest = snapshot.clone();
-        rest.as_object_mut().unwrap().remove(list);
-        // `more` and Activity's `next` aren't pushed: the snapshot alone carries them.
-        rest.as_object_mut().unwrap().remove("more");
-        rest.as_object_mut().unwrap().remove("next");
-        Self { items, rest }
-    }
-
-    fn apply(&mut self, push: &Value) {
-        let data = &push["data"];
-        if push["topic"] == "activity" {
-            // An item new, or whose state changed: replace the one with its id, or add it.
-            self.items
-                .insert(data["id"].as_str().unwrap().to_owned(), data.clone());
-            return;
-        }
-        match (
-            push["topic"].as_str().unwrap(),
-            data["change"].as_str().unwrap(),
-        ) {
-            ("inbox", "row") => {
-                let row = &data["row"];
-                self.items
-                    .insert(row["id"].as_str().unwrap().to_owned(), row.clone());
-            }
-            ("inbox", "removed") => {
-                self.items.remove(data["row"]["id"].as_str().unwrap());
-            }
-            ("inbox", "summary") => self.rest = data["summary"].clone(),
-            ("workstreams", "changed") => {
-                let head = &data["workstream"];
-                self.items
-                    .insert(head["id"].as_str().unwrap().to_owned(), head.clone());
-            }
-            ("workstreams", "removed") => {
-                self.items.remove(data["id"].as_str().unwrap());
-            }
-            other => panic!("{other:?}"),
-        }
-    }
-}
-
-/// A subscriber to `inbox` or `workstreams` that keeps the topic's state from its snapshot and
-/// pushes.
-struct Sub {
-    topic: &'static str,
-    c: Client,
-    seq: u64,
-    model: Model,
-}
-
-impl Sub {
-    async fn new(h: &Harness, topic: &'static str) -> Self {
-        let mut c = h.client("armctl").await;
-        let subscribed = c.ok("subscribe", json!({"topic": topic})).await;
-        Self {
-            topic,
-            seq: subscribed["seq"].as_u64().unwrap(),
-            model: Model::of(topic, &subscribed["snapshot"]),
-            c,
-        }
-    }
-
-    /// Reads and applies the next push.
-    async fn next(&mut self) -> Value {
-        let push = self.c.push().await;
-        assert_eq!(push["topic"], self.topic, "{push}");
-        assert_eq!(push["seq"].as_u64().unwrap(), self.seq + 1, "a gap: {push}");
-        self.seq += 1;
-        self.model.apply(&push);
-        push
-    }
-
-    /// Reads and applies the pushes up to `seq`; how many.
-    async fn catch_up(&mut self, seq: u64) -> Vec<Value> {
-        let mut pushes = Vec::new();
-        while self.seq < seq {
-            let push = self.c.push().await;
-            assert_eq!(push["topic"], self.topic, "{push}");
-            assert_eq!(push["seq"].as_u64().unwrap(), self.seq + 1, "a gap: {push}");
-            self.seq += 1;
-            self.model.apply(&push);
-            pushes.push(push);
-        }
-        pushes
-    }
-
-    /// Takes a fresh snapshot, reads up to its `seq`, and checks the two agree: the pushes read.
-    async fn check(&mut self, h: &Harness, what: &str) -> Vec<Value> {
-        let (seq, fresh) = fresh(h, self.topic).await;
-        let pushes = self.catch_up(seq).await;
-        assert_eq!(self.model, fresh, "{} after {what}", self.topic);
-        pushes
-    }
-}
-
-/// A new subscriber's `seq` and state.
-async fn fresh(h: &Harness, topic: &str) -> (u64, Model) {
-    let mut c = h.client("armctl").await;
-    let subscribed = c.ok("subscribe", json!({"topic": topic})).await;
-    (
-        subscribed["seq"].as_u64().unwrap(),
-        Model::of(topic, &subscribed["snapshot"]),
     )
 }
 
@@ -1664,6 +1534,44 @@ async fn activity_whose_read_fails_tells_its_subscribers_to_start_again() {
     let (_, fresh) = fresh(&h, "activity").await;
     assert_eq!(sub.model, fresh);
     assert_eq!(sub.model.items.len(), 1);
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn activity_reads_again_only_once_an_old_unreadable_item_reads() {
+    let _breaking = BREAKING.lock().await;
+    let start = common::api::log().len();
+    let (h, mut app, _fake) = setup(Options::default()).await;
+    let p1 = propose(&mut app, "k1").await;
+    app.ok("proposals.dismiss", json!({"id": p1})).await;
+    let mut sub = Sub::new(&h, "activity").await;
+    let good = stored(&h, "proposals", "state", &p1);
+    store_sql(&h, BAD_PROPOSAL, &[&p1]);
+    let since = || common::api::log().get(start..).unwrap().to_owned();
+    // Rounds of a refused subscribe, then a new item, whose drain reads (it is new): one
+    // failure, never said to end, while the old item can't be read.
+    for n in 2..=4 {
+        refused(&h, "activity", "Activity couldn't be read").await;
+        let p = propose(&mut app, &format!("k{n}")).await;
+        app.ok("proposals.dismiss", json!({"id": p})).await;
+    }
+    refused(&h, "activity", "Activity couldn't be read").await;
+    lagged(&mut sub).await;
+    let failed = "Activity couldn't be read; its subscribers are told to start again";
+    assert_eq!(since().matches(failed).count(), 1, "{}", since());
+    assert!(!since().contains("Activity reads again"), "{}", since());
+
+    // Mended: the next subscribe has the page, and Activity reads again, said once.
+    store_sql(
+        &h,
+        "UPDATE proposals SET state = ?2 WHERE id = ?1",
+        &[&p1, &good],
+    );
+    let again = Sub::new(&h, "activity").await;
+    assert_eq!(again.model.items.len(), 4, "{:?}", again.model.items);
+    Sub::new(&h, "activity").await;
+    assert_eq!(since().matches("Activity reads again").count(), 1);
+    assert_eq!(since().matches(failed).count(), 1);
     h.stop_now().await;
 }
 

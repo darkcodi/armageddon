@@ -32,7 +32,7 @@ use armageddon_proto::Timestamp;
 use armageddon_proto::local_api::activity::{
     ActivityFilter, ActivityItem, ActivityPage, ListActivity,
 };
-use armageddon_proto::local_api::bridges::{BlockedReason, Bridge, BridgeStatus};
+use armageddon_proto::local_api::bridges::Bridge;
 use armageddon_proto::local_api::proposals::PAGE;
 use armageddon_proto::local_api::proposals::{GetProposal, ProposalBrief};
 use armageddon_proto::local_api::workstreams::{ListWorkstreams, WorkstreamList};
@@ -237,16 +237,17 @@ impl Live {
     /// A part that failed drops what is held of its topic, which the daemon can no longer vouch
     /// for, and is in [`Pushes::lost`]: its subscribers start again, and a subscribe is refused
     /// until a read succeeds. Logged once per failure, when it starts.
+    ///
+    /// The Inbox's and the workstreams' read is the whole topic, so one that succeeds ends their
+    /// failure. Activity's drain reads only its new items, never the older one that may have
+    /// failed: its failure ends only when its page reads ([`Live::activity_reads`]).
     pub fn take(&mut self, read: Read) -> Pushes {
         let mut pushes = Pushes {
             notices: read.notices,
             ..Pushes::default()
         };
         match read.activity {
-            Some(Ok(items)) => {
-                self.read_again(Part::Activity);
-                pushes.activity = items;
-            }
+            Some(Ok(items)) => pushes.activity = items,
             Some(Err(e)) => self.lose(Part::Activity, &e, &mut pushes.lost),
             None => {}
         }
@@ -452,35 +453,20 @@ fn compose(core: &Summary, runtime: &[Behind]) -> Summary {
     summary
 }
 
-/// Each enabled bridge whose status is degraded or failed (DESIGN, Source health).
+/// Each enabled bridge whose status is degraded or failed (DESIGN, Source health), by the one
+/// mapping core's lapses are told by ([`super::settled::lag`]).
 fn runtime_behind(bridges: &[&Bridge]) -> Vec<Behind> {
     bridges
         .iter()
         .filter(|b| b.enabled)
         .filter_map(|b| {
-            let (lag, since) = match &b.status {
-                BridgeStatus::Degraded { since, .. }
-                | BridgeStatus::Blocked {
-                    since,
-                    reason: BlockedReason::KeyringUnavailable,
-                    ..
-                } => (Lag::Degraded, since),
-                BridgeStatus::Error { since, .. }
-                | BridgeStatus::Unreachable { since, .. }
-                | BridgeStatus::Exited { since, .. }
-                | BridgeStatus::Blocked { since, .. }
-                | BridgeStatus::Removing { since } => (Lag::Failed, since),
-                BridgeStatus::Starting { .. }
-                | BridgeStatus::NeedsSettings { .. }
-                | BridgeStatus::Ok { .. }
-                | BridgeStatus::Stopped { .. } => return None,
-            };
+            let (lag, since) = super::settled::lag(&b.status)?;
             Some(Behind {
                 bridge: b.id.clone(),
-                lag,
+                lag: Lag::from(lag),
                 scope: None,
                 complete_until: None,
-                since: *since,
+                since,
             })
         })
         .collect()
@@ -592,6 +578,32 @@ mod tests {
     }
 
     #[test]
+    fn activity_reads_again_only_when_its_page_does() {
+        let mut live = holding();
+        let drained = |activity| Read {
+            at: jiff::Timestamp::now(),
+            inbox: None,
+            workstreams: None,
+            notices: Vec::new(),
+            activity: Some(activity),
+            page: None,
+        };
+        assert!(live.lose_activity(&"an item doesn't read"));
+        // A drain of the new items reads; the old item still may not: still failing.
+        let pushes = live.take(drained(Ok(Vec::new())));
+        assert!(!pushes.lost.activity);
+        assert!(live.failing.activity);
+        // Its page reads: the failure has ended.
+        live.activity_reads();
+        assert!(!live.failing.activity);
+        // A drain that fails starts one again.
+        let pushes = live.take(drained(Err(StoreError::Sqlite(
+            rusqlite::Error::InvalidQuery,
+        ))));
+        assert!(pushes.lost.activity && live.failing.activity);
+    }
+
+    #[test]
     fn a_bridge_is_behind_when_degraded_or_failed_and_enabled() {
         let cases = [
             (
@@ -616,6 +628,11 @@ mod tests {
                 json!({"state": "removing", "since": SINCE}),
                 Some(Lag::Failed),
             ),
+            (
+                json!({"state": "exited", "since": SINCE, "exit": {"kind": "code", "code": 2},
+                       "started_at": SINCE, "said_hello": false}),
+                Some(Lag::Failed),
+            ),
             (json!({"state": "ok", "since": SINCE}), None),
             (json!({"state": "starting", "since": SINCE}), None),
             (json!({"state": "stopped", "since": SINCE}), None),
@@ -624,6 +641,12 @@ mod tests {
             let on = bridge("b1", status.clone(), true);
             let got: Vec<Lag> = runtime_behind(&[&on]).iter().map(|b| b.lag).collect();
             assert_eq!(got, lag.into_iter().collect::<Vec<_>>(), "{status}");
+            // Core's lapses are told by the same mapping: the two never disagree.
+            let told: Vec<Lag> = super::super::settled::lag(&on.status)
+                .map(|(lag, _)| Lag::from(lag))
+                .into_iter()
+                .collect();
+            assert_eq!(got, told, "{status}");
             let off = bridge("b1", status.clone(), false);
             assert!(runtime_behind(&[&off]).is_empty(), "disabled: {status}");
         }

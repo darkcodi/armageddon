@@ -36,7 +36,7 @@ use tokio::task::JoinHandle;
 
 use crate::api::{self, ApiConfig, ApiServer, ApiSocket, Ctx, Info, Limits, SocketError, Topics};
 use crate::changes::Changes;
-use crate::executor::{Executor, ExecutorConfig};
+use crate::executor::{Carrier, Carry, Executor, ExecutorConfig};
 use crate::ingest::{BindError, IngestConfig, IngestListener, IngestServer, StatusBoard};
 use crate::links::{Links, LinksConfig};
 use crate::registry::{
@@ -374,6 +374,8 @@ async fn assemble(
         parts.supervisor = Some(supervisor.clone());
         parts.links = Some(links.clone());
     }
+    // The registry's results wait in it until the executor exists (a removal its load finishes).
+    let carrier = Arc::new(Carrier::default());
     let registry = match Registry::load(
         RegistryConfig {
             paths: Paths {
@@ -385,6 +387,7 @@ async fn assemble(
             keyring_retry: tuning.keyring_retry,
             clock: clock.clone(),
             lookup: tuning.lookup,
+            carrier: carrier.clone(),
         },
         store.clone(),
         secrets,
@@ -410,6 +413,10 @@ async fn assemble(
     if let Some(parts) = parts.as_mut() {
         parts.executor = Some(executor.clone());
     }
+    // Before `resume`, and before the API or the bridges' HTTP serve: what the registry's load
+    // left is carried first, and from here on every carry is carried in its own job, never kept.
+    let carry: Arc<dyn Carry> = executor.clone();
+    carrier.set(&carry);
     if let Err(e) = executor.resume().await {
         return Err(StartError::Other(format!("the actions left open: {e}")));
     }

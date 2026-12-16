@@ -45,7 +45,7 @@ use std::time::Duration;
 
 use armageddon_bridge::PreparedAction;
 use armageddon_core::effects::{Changed, Effect, Executed, GetAnswer, PostAnswer, Pushed};
-use armageddon_core::store::{CallError, PayloadCheck, Store, StoreError};
+use armageddon_core::store::{BridgeLag, CallError, PayloadCheck, Store, StoreError};
 use armageddon_proto::local_api::autonomy::{Autonomy, RemoveOverride, SetAutonomy};
 use armageddon_proto::local_api::bridges::DaemonEvent;
 use armageddon_proto::local_api::dev::{DevPropose, Proposed};
@@ -359,6 +359,18 @@ impl Executor {
         needs: bool,
     ) -> Result<(), StoreCallError> {
         self.run(move |s, now| Ok(((), s.bridge_needs_settings(&bridge, needs, now)?)))
+            .await
+    }
+
+    /// The daemon saw `bridge`'s status settle behind, `lag` since `since`, or not (`None`):
+    /// Activity's lapse of the bridge itself opened, moved on or ended, carried.
+    pub async fn bridge_behind(
+        &self,
+        bridge: BridgeId,
+        lag: Option<BridgeLag>,
+        since: jiff::Timestamp,
+    ) -> Result<(), StoreCallError> {
+        self.run(move |s, now| Ok(((), s.bridge_behind(&bridge, lag, since, now)?)))
             .await
     }
 
@@ -908,6 +920,72 @@ async fn answerer(me: Weak<Executor>, mut rx: mpsc::UnboundedReceiver<Answered>)
     }
 }
 
+/// What carries an `Executed`: the executor, or a test's stand-in.
+pub trait Carry: Send + Sync {
+    /// As [`Executor::carry`]: never awaits.
+    fn carry(&self, executed: Executed);
+}
+
+impl Carry for Executor {
+    fn carry(&self, executed: Executed) {
+        Self::carry(self, executed);
+    }
+}
+
+/// Carries what core returns to a part of the daemon made before the executor: the registry,
+/// whose load can finish a removal the last run left. Until [`Carrier::set`], what it is given
+/// waits, in order; `set` carries it, then every carry goes straight through, inside the job
+/// that made it. What waits is a load's alone: nobody is connected yet, and a removal's result
+/// holds no call.
+#[derive(Default)]
+pub struct Carrier {
+    inner: Mutex<CarrierInner>,
+}
+
+#[derive(Default)]
+struct CarrierInner {
+    /// `Some` once set, and for good: past it, nothing waits.
+    to: Option<Weak<dyn Carry>>,
+    waiting: Vec<Executed>,
+}
+
+impl Carrier {
+    /// Carries `executed`, or keeps it until [`set`](Self::set). Past `set`, it never waits: an
+    /// executor gone (the daemon stopped) drops it.
+    pub fn carry(&self, executed: Executed) {
+        let to = {
+            let mut inner = lock(&self.inner);
+            match &inner.to {
+                Some(to) => to.clone(),
+                None => {
+                    inner.waiting.push(executed);
+                    return;
+                }
+            }
+        };
+        if let Some(to) = to.upgrade() {
+            to.carry(executed);
+        }
+    }
+
+    /// From now on, carries through `to`: first what waited, oldest first.
+    pub fn set(&self, to: &Arc<dyn Carry>) {
+        let mut inner = lock(&self.inner);
+        // Carried under the lock, so a carry made meanwhile comes after these. Nothing carried
+        // here may reach this Carrier again: the executor's carry marks the topics and starts
+        // calls, and never comes back to the registry. One that did would deadlock.
+        for executed in inner.waiting.drain(..) {
+            to.carry(executed);
+        }
+        inner.to = Some(Arc::downgrade(to));
+    }
+
+    /// How many results wait for [`set`](Self::set): for tests.
+    pub fn waiting(&self) -> usize {
+        lock(&self.inner).waiting.len()
+    }
+}
+
 /// The checks waiting for their Get's answer to be recorded, by key and call. An entry lives
 /// as long as its [`CheckWait`]: it goes when its answer is recorded, when the wait is dropped
 /// (its deadline, or its caller gone), or when every wait ends at a stop.
@@ -1050,6 +1128,47 @@ impl ApprovedRows for GroupApproved {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a stand-in executor was given.
+    #[derive(Default)]
+    struct Carried(Mutex<Vec<Executed>>);
+
+    impl Carry for Carried {
+        fn carry(&self, executed: Executed) {
+            lock(&self.0).push(executed);
+        }
+    }
+
+    /// An `Executed` told apart by its one `stale` proposal, `n`.
+    fn numbered(n: usize) -> Executed {
+        Executed {
+            stale: vec![
+                armageddon_proto::local_api::ProposalId::try_from(format!("prop_{n:026}").as_str())
+                    .unwrap(),
+            ],
+            ..Executed::default()
+        }
+    }
+
+    #[test]
+    fn a_carrier_keeps_what_comes_before_it_is_set_and_never_after() {
+        let carrier = Carrier::default();
+        carrier.carry(numbered(1));
+        carrier.carry(numbered(2));
+        assert_eq!(carrier.waiting(), 2);
+        let carried = Arc::new(Carried::default());
+        let to: Arc<dyn Carry> = carried.clone();
+        carrier.set(&to);
+        assert_eq!(*lock(&carried.0), [numbered(1), numbered(2)]);
+        // Past set: straight through, never kept.
+        carrier.carry(numbered(3));
+        assert_eq!(carrier.waiting(), 0);
+        assert_eq!(lock(&carried.0).len(), 3);
+        // The executor gone: dropped, never kept either.
+        drop((to, carried));
+        carrier.carry(numbered(4));
+        assert_eq!(carrier.waiting(), 0);
+    }
 
     fn key() -> IdempotencyKey {
         IdempotencyKey::try_from("act_01JFAX3K6Q0W8M9V2B7N4C5D1E").unwrap()

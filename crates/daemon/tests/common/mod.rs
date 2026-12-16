@@ -8,6 +8,7 @@ pub mod api;
 pub mod fake;
 pub mod golden;
 pub mod shapes;
+pub mod topics;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -160,6 +161,7 @@ pub async fn start_executing(
         status.clone(),
         sup.clone(),
     );
+    let carrier = Arc::new(armageddond::executor::Carrier::default());
     let registry = Registry::load(
         RegistryConfig {
             paths,
@@ -168,6 +170,7 @@ pub async fn start_executing(
             keyring_retry: SECOND,
             clock: Arc::new(SystemClock),
             lookup: Lookup::from_env(),
+            carrier: carrier.clone(),
         },
         handle.clone(),
         secrets.clone(),
@@ -184,6 +187,8 @@ pub async fn start_executing(
         Arc::new(armageddond::changes::Changes::new()),
         executing,
     );
+    let carry: Arc<dyn armageddond::executor::Carry> = executor.clone();
+    carrier.set(&carry);
     executor.resume().await.unwrap();
     let server = IngestServer::bind(
         config,

@@ -244,7 +244,9 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
     ingest
         .store(push.deadline, move |s| {
             let now = clock.now();
-            s.set_hello(&id, &checked, now)?;
+            // Each scope's health kept again, a scope no longer declared ending its lapse:
+            // carried in this job.
+            executor.carry(s.set_hello(&id, &checked, now)?);
             board.set(
                 &id,
                 BridgeStatus {
@@ -324,12 +326,15 @@ pub async fn scans(State(ingest): State<Ingest>, request: Request) -> Response {
             let id = push.caller.clone();
             let clock = ingest.clock.clone();
             let changes = ingest.status.changes().clone();
+            let executor = ingest.executor.clone();
             let result = ingest
                 .store(push.deadline, move |s| {
                     if !s.has_hello(&id)? {
                         return Ok(Err(HelloRequired));
                     }
-                    let receipt = s.ingest_scans(&id, &parsed.scans, clock.now())?;
+                    let mut receipt = s.ingest_scans(&id, &parsed.scans, clock.now())?;
+                    // The lapses the reports opened or ended, carried in this job.
+                    executor.carry(std::mem::take(&mut receipt.executed));
                     if receipt.response.accepted > 0 {
                         changes.coverage(&id);
                     }

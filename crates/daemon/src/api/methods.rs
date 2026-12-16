@@ -24,7 +24,7 @@
 //!
 //! | Path | Method | Why |
 //! | --- | --- | --- |
-//! | `payload`, `payload.…` | `dev.propose`, `save_draft`, `edit_and_approve` | the kind's payload check (`crate::payload`): a standard kind's by proto's types, a vendor kind's by its hello's `payload_schema`; `payload` alone when the daemon has no hello of the bridge it accepts |
+//! | `payload`, `payload.…`, `payload[i]…` | `dev.propose`, `save_draft`, `edit_and_approve` | the kind's payload check (`crate::payload`): a standard kind's by proto's types, a vendor kind's by its hello's `payload_schema`; `payload` alone when the daemon has no hello of the bridge it accepts |
 //! | `payload.<field>` | `dev.propose` | the kind's target field holds no ref |
 //! | `kind` | `dev.propose` | not declared in the bridge's hello, or set to Never |
 //! | `kind` | `autonomy.set`, `remove_override` | not a kind of the bridge with a level of its own |
@@ -34,13 +34,18 @@
 //! | `base_revision` | `save_draft`, `edit_and_approve` | no revision follows it |
 //! | `id` | `approve`, `edit_and_approve`, `answer_unknown`, `save_draft`, `reject` | a suggestion: it sends nothing, and is dismissed rather than rejected |
 //! | `items[i].id` | `approve_group` | a suggestion |
-//! | `before` | `proposals.list`, `workstreams.timeline` | not a cursor this daemon gave |
+//! | `id` | `suggestions.accept` | an action: it is approved, not accepted |
+//! | `before` | `proposals.list`, `workstreams.timeline`, `activity.list`, `bridges.recent` | not a cursor this daemon gave |
 //! | `context`, `context.events[i]` | `dev.propose` | over its bounds, or an event the store hasn't |
 //! | `text` | `workstreams.note`, `commitments.add` | empty |
 //! | `watch.…`, `until.…` | `workstreams.watch`, `proposals.defer` | a watch's subject, kinds or `by` refused |
 //!
-//! Besides, `not_found` for an id the store hasn't, `conflict` for a state or revision moved
-//! on (core's words say which), and `unknown_method` for `dev.propose` without `--dev`.
+//! Besides, `not_found` for an id the store hasn't (for `bridges.recent`, a bridge not
+//! registered; for `bridges.check_action`, a key that isn't an action of that bridge which
+//! reached it), `conflict` for a state or revision moved on (core's words say which; for
+//! `suggestions.accept`, any state but pending), `unavailable` for `bridges.check_action` on a
+//! bridge that can't be called now (nothing asked, nothing recorded), and `unknown_method` for
+//! `dev.propose` without `--dev`.
 //!
 //! A refusal's `message` never holds a value: a secret's least of all. One exception: a
 //! payload's problem (`payload.…`) may quote a part of the payload its caller sent, cut as the

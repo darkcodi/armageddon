@@ -16,7 +16,7 @@ use armageddon_proto::local_api::proposals::page_limit;
 use armageddon_proto::local_api::recent::{
     ActionState, Asker, GetRecent, RecentCall, RecentItem, RecentPage, RequestState,
 };
-use armageddon_proto::{ActionOutcome, ErrorDetail, Location};
+use armageddon_proto::{ActionOutcome, BridgeId, ErrorDetail, IdempotencyKey, Location};
 use rusqlite::{Connection, params};
 use serde_json::Value;
 
@@ -30,10 +30,10 @@ pub(super) const REQUESTS: &str =
      FROM requests WHERE bridge_id = ?1 AND (created_at, request_id) < (?2, ?3)
      ORDER BY created_at DESC, request_id DESC LIMIT ?4";
 
-/// A bridge's actions that reached it, before `(?2, ?3)`, newest first: one range of
-/// `actions_by_bridge`.
-pub(super) const ACTIONS: &str =
-    "SELECT a.idempotency_key, a.proposal_id, q.kind, r.payload, q.place, a.state, a.outcome,
+/// What an action's item is read from, before its `WHERE`: the columns [`action`] reads.
+macro_rules! action_rows {
+    () => {
+        "SELECT a.idempotency_key, a.proposal_id, q.kind, r.payload, q.place, a.state, a.outcome,
             p.by, a.reserved_at, a.settled_at,
             (SELECT min(c.at) FROM action_calls c
              WHERE c.idempotency_key = a.idempotency_key AND c.call = 'post')
@@ -41,9 +41,25 @@ pub(super) const ACTIONS: &str =
      JOIN approvals p ON p.idempotency_key = a.idempotency_key
      JOIN proposals q ON q.id = a.proposal_id
      JOIN revisions r ON r.proposal_id = a.proposal_id AND r.n = a.revision
-     WHERE a.bridge_id = ?1 AND (a.reserved_at, a.idempotency_key) < (?2, ?3)
+     "
+    };
+}
+
+/// A bridge's actions that reached it, before `(?2, ?3)`, newest first: one range of
+/// `actions_by_bridge`.
+pub(super) const ACTIONS: &str = concat!(
+    action_rows!(),
+    "WHERE a.bridge_id = ?1 AND (a.reserved_at, a.idempotency_key) < (?2, ?3)
        AND a.state NOT IN ('expired', 'not_sent')
-     ORDER BY a.reserved_at DESC, a.idempotency_key DESC LIMIT ?4";
+     ORDER BY a.reserved_at DESC, a.idempotency_key DESC LIMIT ?4"
+);
+
+/// The action `?2` of bridge `?1`, if it reached it: one step of the primary key of `actions`.
+pub(super) const ACTION: &str = concat!(
+    action_rows!(),
+    "WHERE a.idempotency_key = ?2 AND a.bridge_id = ?1
+       AND a.state NOT IN ('expired', 'not_sent')"
+);
 
 /// Above every id: a cursor at an action takes every request of its time.
 const ABOVE_ALL: &str = "\u{10ffff}";
@@ -177,70 +193,93 @@ fn actions(
     let mut rows = stmt.query(params![bridge, at, id, limit])?;
     let mut out = Vec::new();
     while let Some(row) = rows.next()? {
-        let key: String = row.get(0)?;
-        let proposal: String = row.get(1)?;
-        let kind: String = row.get(2)?;
-        let payload: String = row.get(3)?;
-        let place: Option<String> = row.get(4)?;
-        let state: String = row.get(5)?;
-        let outcome: Option<String> = row.get(6)?;
-        let by: String = row.get(7)?;
-        let reserved_at: i64 = row.get(8)?;
-        let settled_at: Option<i64> = row.get(9)?;
-        let first_post: Option<i64> = row.get(10)?;
-        let status = match state.as_str() {
-            "reserved" | "sent" | "accepted" => ActionState::Pending,
-            "succeeded" => ActionState::Succeeded,
-            "failed" => ActionState::Failed,
-            "rejected" => ActionState::Rejected,
-            "unknown" => ActionState::Unknown,
-            other => return Err(StoreError::decode("action state", other).into()),
-        };
-        let by = match by.as_str() {
-            "you" => Asker::You,
-            "countdown" | "auto" => Asker::Policy,
-            other => return Err(StoreError::decode("approver", other).into()),
-        };
-        let outcome: Option<ActionOutcome> = outcome
-            .map(|o| serde_json::from_str(&o).map_err(|e| StoreError::decode("outcome", e)))
-            .transpose()?;
-        let (receipt, error) = match outcome {
-            Some(o) => (o.receipt, o.error),
-            None => (None, None),
-        };
-        let place: Option<Location> = place
-            .map(|p| serde_json::from_str(&p).map_err(|e| StoreError::decode("place", e)))
-            .transpose()?;
-        let gist: Value =
-            serde_json::from_str(&payload).map_err(|e| StoreError::decode("payload", e))?;
-        out.push((
-            Key {
-                at: reserved_at,
-                request: false,
-                id: key.clone(),
-            },
-            RecentItem {
-                at: from_ns(reserved_at),
-                by,
-                call: RecentCall::Action {
-                    idempotency_key: checked("idempotency key", key)?,
-                    proposal: checked("proposal id", proposal)?,
-                    kind: checked("action kind", kind)?,
-                    gist,
-                    gist_cut: false,
-                    place,
-                    status,
-                    receipt,
-                    error,
-                    latency_ms: latency(first_post, settled_at),
-                },
-            },
-        ));
+        out.push(action(row)?);
     }
     Ok(out)
 }
 
+/// One row of [`ACTIONS`] or [`ACTION`]: its place in the order, and its item.
+fn action(row: &rusqlite::Row<'_>) -> Result<(Key, RecentItem), CallError> {
+    let key: String = row.get(0)?;
+    let proposal: String = row.get(1)?;
+    let kind: String = row.get(2)?;
+    let payload: String = row.get(3)?;
+    let place: Option<String> = row.get(4)?;
+    let state: String = row.get(5)?;
+    let outcome: Option<String> = row.get(6)?;
+    let by: String = row.get(7)?;
+    let reserved_at: i64 = row.get(8)?;
+    let settled_at: Option<i64> = row.get(9)?;
+    let first_post: Option<i64> = row.get(10)?;
+    let status = match state.as_str() {
+        "reserved" | "sent" | "accepted" => ActionState::Pending,
+        "succeeded" => ActionState::Succeeded,
+        "failed" => ActionState::Failed,
+        "rejected" => ActionState::Rejected,
+        "unknown" => ActionState::Unknown,
+        other => return Err(StoreError::decode("action state", other).into()),
+    };
+    let by = match by.as_str() {
+        "you" => Asker::You,
+        "countdown" | "auto" => Asker::Policy,
+        other => return Err(StoreError::decode("approver", other).into()),
+    };
+    let outcome: Option<ActionOutcome> = outcome
+        .map(|o| serde_json::from_str(&o).map_err(|e| StoreError::decode("outcome", e)))
+        .transpose()?;
+    let (receipt, error) = match outcome {
+        Some(o) => (o.receipt, o.error),
+        None => (None, None),
+    };
+    let place: Option<Location> = place
+        .map(|p| serde_json::from_str(&p).map_err(|e| StoreError::decode("place", e)))
+        .transpose()?;
+    let gist: Value =
+        serde_json::from_str(&payload).map_err(|e| StoreError::decode("payload", e))?;
+    Ok((
+        Key {
+            at: reserved_at,
+            request: false,
+            id: key.clone(),
+        },
+        RecentItem {
+            at: from_ns(reserved_at),
+            by,
+            call: RecentCall::Action {
+                idempotency_key: checked("idempotency key", key)?,
+                proposal: checked("proposal id", proposal)?,
+                kind: checked("action kind", kind)?,
+                gist,
+                gist_cut: false,
+                place,
+                status,
+                receipt,
+                error,
+                latency_ms: latency(first_post, settled_at),
+            },
+        },
+    ))
+}
+
 impl Store {
+    /// An action of `bridge`'s as Recent shows it, fit: `None` unless it is one of that bridge's
+    /// that reached it (Recent leaves out one `expired` or `not_sent`). `bridges.check_action`'s
+    /// answer.
+    pub fn recent_action(
+        &self,
+        bridge: &BridgeId,
+        key: &IdempotencyKey,
+    ) -> Result<Option<RecentItem>, CallError> {
+        let mut stmt = self.conn.prepare_cached(ACTION)?;
+        let mut rows = stmt.query(params![bridge.as_str(), key.as_str()])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let (_, mut item) = action(row)?;
+        item.fit();
+        Ok(Some(item))
+    }
+
     /// `bridges.recent`: a bridge's requests and actions, newest first, a page at a time.
     /// `not_found` for a bridge not registered; a cursor this store didn't make is
     /// `invalid_params` at `before`.

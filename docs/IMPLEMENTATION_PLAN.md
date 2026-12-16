@@ -126,9 +126,10 @@ protocol/v1/schemas/   generated from proto, committed, checked in CI
     `{id, error: {code, message}}`.
   - After `subscribe`, the daemon pushes `{topic, seq, data}`. `seq` rises by one per push on a
     topic, and the `subscribe` reply carries a snapshot and the `seq` it reflects.
-  - Each subscriber has a bounded queue. One more than 1,024 pushes behind gets
-    `{topic: "lagged", data: {topic, missed}}`, and its subscription ends. The client subscribes
-    again and takes a fresh snapshot. Nothing buffers without bound, and no gap goes unreported.
+  - Each subscriber has a bounded queue. One more than 1,024 pushes behind, or on a topic whose
+    set changed in a way its pushes can't say (`activity`, when a workstream is archived or
+    unarchived), gets `{topic: "lagged", data: {topic, missed}}`, and its subscription ends. The
+    client subscribes again and takes a fresh snapshot. Nothing buffers without bound, and no gap goes unreported.
   - There's no HTTP here, so the app needs neither tokio nor an HTTP stack. A reader thread
     parses each line into a bounded flume channel. A GPUI task awaits `recv_async`, then drains
     the rest with `try_iter`. When the channel is full, the reader waits, the socket fills, and

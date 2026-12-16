@@ -15,6 +15,7 @@ mod invariants;
 mod lapses;
 mod migration;
 mod propose;
+mod recent_action;
 mod results;
 mod sources_migration;
 mod stale;

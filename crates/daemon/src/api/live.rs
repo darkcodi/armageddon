@@ -1,5 +1,5 @@
-//! The `inbox`, `workstreams` and `notifications` topics (plan §3.3): what the topics task holds
-//! of them, how it reads the store, and what it pushes.
+//! The `inbox`, `workstreams`, `notifications` and `activity` topics (plan §3.3): what the
+//! topics task holds of them, how it reads the store, and what it pushes.
 //!
 //! - **One read.** A mark of the proposals (the carry's, or a call's own job), a coverage
 //!   change and midnight lead to one store job. It reads the Inbox (core's, fitted), the
@@ -18,19 +18,30 @@
 //!   started), and `arrived` for each row new to the Inbox that needs you, made at or after the
 //!   read before. None for the first read: what is there at start isn't news. A notice's brief
 //!   is the proposal as the read finds it.
+//! - **Activity** is held by nobody: every read drains what was queued (the proposals marked,
+//!   and the items core named apart) and reads their items again, as they now stand: each once,
+//!   oldest first, to push. A subscribe reads the newest page in that
+//!   same job, so the page is exactly the state the next push starts from. An item no longer
+//!   listed (its workstream archived) isn't pushed; the archiving itself tells every subscriber
+//!   to take a fresh snapshot (`changes::Changes::activity_reset`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use armageddon_core::store::{CallError, Store, StoreError};
 use armageddon_proto::Timestamp;
+use armageddon_proto::local_api::activity::{
+    ActivityFilter, ActivityItem, ActivityPage, ListActivity,
+};
 use armageddon_proto::local_api::bridges::{BlockedReason, Bridge, BridgeStatus};
+use armageddon_proto::local_api::proposals::PAGE;
 use armageddon_proto::local_api::proposals::{GetProposal, ProposalBrief};
 use armageddon_proto::local_api::workstreams::{ListWorkstreams, WorkstreamList};
 use armageddon_proto::local_api::{
-    Behind, Inbox, InboxChange, Lag, Notice, NoticeKind, ProposalId, Summary, WorkstreamsChange,
+    ActivityId, Behind, Inbox, InboxChange, Lag, Notice, NoticeKind, ProposalId, Summary,
+    WorkstreamsChange,
 };
 
-use crate::changes::Changes;
+use crate::changes::{ActivityQueued, Changes};
 
 /// What one store job read. A part that couldn't be read holds the store's error, for the
 /// log alone: the task keeps that topic's last good state.
@@ -42,12 +53,18 @@ pub struct Read {
     /// `None`: the workstreams weren't marked.
     pub workstreams: Option<Result<WorkstreamList, StoreError>>,
     pub notices: Vec<Notice>,
+    /// The Activity items of the proposals queued and those named, each once as it now stands,
+    /// oldest first; those no longer listed left out.
+    pub activity: Vec<ActivityItem>,
+    /// Activity's newest page, when a subscribe asked for it.
+    pub page: Option<Result<ActivityPage, CallError>>,
 }
 
 /// Reads what is marked, on the store's thread: the Inbox at `now` (with the rows of `shown`
 /// it no longer has) when `inbox`, the workstream list when `workstreams`, and the queued
-/// notices always. Each part apart: one that fails leaves the others read. A notice whose
-/// proposal can't be read is logged and left out.
+/// notices and Activity items always, with Activity's newest page when `page`. Each part apart:
+/// one that fails leaves the others read. A notice whose proposal, or an item, that can't be
+/// read is logged and left out.
 pub fn read(
     store: &Store,
     changes: &Changes,
@@ -55,6 +72,7 @@ pub fn read(
     shown: &[ProposalId],
     inbox: bool,
     workstreams: bool,
+    page: bool,
 ) -> Read {
     let inbox = inbox.then(|| {
         let (midnight, _) = day(now);
@@ -85,12 +103,57 @@ pub fn read(
             ),
         }
     }
+    let activity = activity(store, changes.take_activity());
+    let page = page.then(|| {
+        store.activity(&ListActivity {
+            filter: ActivityFilter::All,
+            archived: false,
+            before: None,
+            limit: Some(PAGE),
+        })
+    });
     Read {
         at: now,
         inbox,
         workstreams,
         notices,
+        activity,
+        page,
     }
+}
+
+/// The items of `queued`, each once as it now stands (fit, as core reads them), oldest first;
+/// none of an archived workstream. One that can't be read is logged and left out.
+fn activity(store: &Store, queued: ActivityQueued) -> Vec<ActivityItem> {
+    let mut items: BTreeMap<ActivityId, ActivityItem> = BTreeMap::new();
+    if !queued.of.is_empty() {
+        match store.activity_of(&queued.of) {
+            Ok(found) => items.extend(found.into_iter().map(|i| (i.id.clone(), i))),
+            Err(e) => tracing::error!(
+                error = %e,
+                "the Activity of the proposals changed couldn't be read; it isn't pushed"
+            ),
+        }
+    }
+    for id in queued.named {
+        if items.contains_key(&id) {
+            continue;
+        }
+        match store.activity_item(&id) {
+            Ok(Some(item)) => {
+                items.insert(id, item);
+            }
+            Ok(None) => {}
+            Err(e) => tracing::error!(
+                item = id.as_str(),
+                error = %e,
+                "an Activity item couldn't be read; it isn't pushed"
+            ),
+        }
+    }
+    let mut items: Vec<ActivityItem> = items.into_values().collect();
+    items.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
+    items
 }
 
 /// A proposal's brief now; `None` if the store has no such proposal.
@@ -120,6 +183,7 @@ pub struct Pushes {
     pub inbox: Vec<InboxChange>,
     pub workstreams: Vec<WorkstreamsChange>,
     pub notices: Vec<Notice>,
+    pub activity: Vec<ActivityItem>,
 }
 
 /// The `inbox` and `workstreams` topics as last pushed.
@@ -167,6 +231,7 @@ impl Live {
     pub fn take(&mut self, read: Read) -> Pushes {
         let mut pushes = Pushes {
             notices: read.notices,
+            activity: read.activity,
             ..Pushes::default()
         };
         match read.inbox {
@@ -415,6 +480,8 @@ mod tests {
             inbox: Some(Ok((inbox, Vec::new()))),
             workstreams: None,
             notices: Vec::new(),
+            activity: Vec::new(),
+            page: None,
         };
         assert!(
             live.take(read).inbox.is_empty(),

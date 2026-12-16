@@ -130,9 +130,10 @@ pub struct Push {
     pub data: Value,
 }
 
-/// The client fell more than 1,024 pushes behind on `topic`, missed `missed` of them, and that
-/// subscription has ended. It subscribes again and takes a fresh snapshot. The line has no
-/// `seq`: it is not a push on a topic.
+/// The client fell more than 1,024 pushes behind on `topic`, or the topic's set changed in a
+/// way its pushes can't say (`activity`: a workstream archived or unarchived). It missed
+/// `missed` pushes, and that subscription has ended. It subscribes again and takes a fresh
+/// snapshot. The line has no `seq`: it is not a push on a topic.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lagged {
     pub topic: Topic,

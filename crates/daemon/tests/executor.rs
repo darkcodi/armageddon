@@ -19,6 +19,9 @@ use armageddon_proto::local_api::ProposalId;
 use armageddon_proto::local_api::bridges::{DaemonEvent, Event, LogLevel, LogLine, SpawnFailure};
 use armageddon_proto::local_api::dev::DevPropose;
 use armageddon_proto::local_api::proposals::{Approve, Author, GetProposal, StateName, What};
+use armageddon_proto::local_api::recent::{
+    ActionState as RecentActionState, CheckAction, RecentCall, RecentItem,
+};
 use armageddon_proto::vocab::ActionKind;
 use armageddon_proto::{BridgeId, IdempotencyKey, Problem};
 use armageddond::executor::ExecutorConfig;
@@ -949,4 +952,96 @@ async fn log_event_masks_every_line_it_is_given_uncleaned_too() {
     };
     assert!(!what.contains(rest), "{what}");
     assert_eq!(what, "held under armb_[redacted]");
+}
+
+// Check ------------------------------------------------------------------------------------------
+
+fn check(key: &IdempotencyKey) -> CheckAction {
+    CheckAction {
+        bridge: id("b1"),
+        idempotency_key: key.clone(),
+    }
+}
+
+fn status_of(item: &RecentItem) -> RecentActionState {
+    match &item.call {
+        RecentCall::Action { status, .. } => *status,
+        RecentCall::Request { .. } => panic!("a request: {item:?}"),
+    }
+}
+
+/// An action whose Post b1 left pending, approved and taken by b1, with Check waiting at most
+/// `check_wait` for an answer.
+async fn pending_action(check_wait: Duration) -> (Setup, IdempotencyKey) {
+    let s = setup_with(
+        ExecutorConfig {
+            check_wait,
+            ..ExecutorConfig::default()
+        },
+        SPEC_CALL,
+        |_| {},
+    )
+    .await;
+    s.fake.answer_post(pending());
+    let key = approved(&s.d, &s.clock, s.data.path(), "b1", 1).await;
+    idle(&s.d).await;
+    (s, key)
+}
+
+/// A check asks once, never posts again, and answers the action once its Get's answer is
+/// recorded, long before its deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_answers_once_its_answer_is_recorded() {
+    let (s, key) = pending_action(HOUR).await;
+    s.fake.answer_get(succeeded());
+    let item = tokio::time::timeout(WAIT, s.d.executor.check_action(check(&key)))
+        .await
+        .expect("the check waited past its answer")
+        .unwrap()
+        .unwrap();
+    assert_eq!(status_of(&item), RecentActionState::Succeeded);
+    assert_eq!(s.d.executor.checks_waiting(), 0);
+    idle(&s.d).await;
+    assert_eq!(
+        s.fake.action_calls(),
+        [format!("POST {key}"), format!("GET {key}")]
+    );
+    s.d.close().await;
+}
+
+/// Past its deadline, a check answers the action as it stands, and leaves no wait behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_past_its_deadline_answers_the_action_as_it_stands() {
+    let (s, key) = pending_action(Duration::from_millis(300)).await;
+    s.fake.answer_get(ActionAnswer::Held(Box::new(succeeded())));
+    let item =
+        s.d.executor
+            .check_action(check(&key))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(status_of(&item), RecentActionState::Pending);
+    assert_eq!(s.d.executor.checks_waiting(), 0);
+    s.fake.release_actions();
+    idle(&s.d).await;
+    assert_eq!(
+        s.fake.action_calls(),
+        [format!("POST {key}"), format!("GET {key}")]
+    );
+    s.d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_waiting_ends_when_the_daemon_stops() {
+    let (s, key) = pending_action(HOUR).await;
+    s.fake.answer_get(ActionAnswer::Held(Box::new(pending())));
+    let executor = s.d.executor.clone();
+    let checking = tokio::spawn(async move { executor.check_action(check(&key)).await });
+    s.fake.action_calls_reach(2).await;
+    s.d.close().await;
+    // Answered, or refused for the store gone: either way, not an hour later.
+    let _ = tokio::time::timeout(WAIT, checking)
+        .await
+        .expect("the check still waits after the daemon stopped")
+        .unwrap();
 }

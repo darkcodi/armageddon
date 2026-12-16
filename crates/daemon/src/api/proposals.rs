@@ -1,16 +1,20 @@
-//! M4's methods: workstreams, proposals, autonomy and `dev.propose` (plan §3.3), answered from
-//! core's store.
+//! M4's methods: workstreams, proposals, autonomy, Activity, a bridge's Recent, suggestions and
+//! `dev.propose` (plan §3.3), answered from core's store.
 //!
 //! - **Read** answers what the store holds now.
 //! - **Operate and Decide** change it in one store job each. A call core gives an `Executed`
 //!   for (an approval, `answer_unknown`, `defer`, `workstreams.watch`, `autonomy.set` and
-//!   `remove_override`, `dev.propose`) runs through the [`Executor`](crate::executor), which
-//!   carries it inside that same job (I2); the rest mark the topics inside theirs. Either way a
-//!   caller that goes away leaves nothing core recorded undone, and the `inbox` and
-//!   `workstreams` topics see the change.
-//! - **Not served yet**, as any method this daemon doesn't have: `activity.list`,
-//!   `bridges.recent` and `bridges.check_action` (M4-api-activity), `suggestions.accept`
-//!   (M4-core-suggest), `proposals.recheck` (M6). `dev.propose` is served only with `--dev`.
+//!   `remove_override`, `suggestions.accept`, `bridges.check_action`, `dev.propose`) runs
+//!   through the [`Executor`](crate::executor), which carries it inside that same job (I2); the
+//!   rest mark the topics inside theirs. Either way a caller that goes away leaves nothing core
+//!   recorded undone, and the `inbox` and `workstreams` topics see the change.
+//! - **`bridges.check_action`** asks the bridge through the executor's one road, never sending
+//!   again, and answers the action as Recent shows it once the answer is recorded. A bridge that
+//!   can't be called is `unavailable`.
+//! - **`workstreams.set_state`** into or out of Archived changes which items Activity lists:
+//!   marked, inside its job, for every `activity` subscriber to take a fresh snapshot.
+//! - **Not served yet**, as any method this daemon doesn't have: `proposals.recheck` (M6).
+//!   `dev.propose` is served only with `--dev`.
 //!
 //! A refusal is core's own `ApiError`: `not_found`, `invalid_params` at the field's path (the
 //! payload's at `payload.…`), `conflict`.
@@ -18,7 +22,8 @@
 use std::sync::Arc;
 
 use armageddon_core::store::{CallError, PayloadCheck, Store};
-use armageddon_proto::local_api::{ApiError, ApiErrorCode, Empty, Params};
+use armageddon_proto::local_api::workstreams::{GetWorkstream, WorkstreamState};
+use armageddon_proto::local_api::{ApiError, ApiErrorCode, Empty, Params, ProposalId};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -37,34 +42,66 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         Params::ProposalsGet(p) => ok(&read(ctx, move |s| s.proposal(&p)).await?),
         Params::ProposalsList(p) => ok(&read(ctx, move |s| s.proposal_page(&p)).await?),
         Params::AutonomyGet(_) => ok(&read(ctx, |s| Ok(s.autonomy()?)).await?),
+        Params::ActivityList(p) => ok(&read(ctx, move |s| s.activity(&p)).await?),
+        Params::BridgesRecent(p) => ok(&read(ctx, move |s| s.recent(&p)).await?),
         // Operate.
         Params::ProposalsDefer(p) => ok(&ctx.executor.defer(p).await.map_err(executor_error)?),
-        Params::ProposalsReject(p) => ok(&change(ctx, move |s, now| s.reject(&p, now)).await?),
-        Params::ProposalsDismiss(p) => ok(&change(ctx, move |s, now| s.dismiss(&p, now)).await?),
-        Params::ProposalsRestore(p) => ok(&change(ctx, move |s, now| s.restore(&p, now)).await?),
+        Params::ProposalsReject(p) => {
+            let of = Some(p.id.clone());
+            ok(&change(ctx, of, move |s, now| s.reject(&p, now)).await?)
+        }
+        Params::ProposalsDismiss(p) => {
+            let of = Some(p.id.clone());
+            ok(&change(ctx, of, move |s, now| s.dismiss(&p, now)).await?)
+        }
+        Params::ProposalsRestore(p) => {
+            let of = Some(p.id.clone());
+            ok(&change(ctx, of, move |s, now| s.restore(&p, now)).await?)
+        }
         Params::ProposalsFeedback(p) => {
-            change(ctx, move |s, now| s.feedback(&p, now)).await?;
+            change(ctx, None, move |s, now| s.feedback(&p, now)).await?;
             ok(&Empty {})
         }
         Params::ProposalsCancelCountdown(p) => {
-            ok(&change(ctx, move |s, now| s.cancel_countdown(&p, now)).await?)
+            let of = Some(p.id.clone());
+            ok(&change(ctx, of, move |s, now| s.cancel_countdown(&p, now)).await?)
         }
         Params::ProposalsSaveDraft(p) => {
-            ok(&change(ctx, move |s, now| s.save_draft(&p, now)).await?)
+            let of = Some(p.id.clone());
+            ok(&change(ctx, of, move |s, now| s.save_draft(&p, now)).await?)
         }
-        Params::WorkstreamsNote(p) => ok(&change(ctx, move |s, now| s.add_note(&p, now)).await?),
+        Params::WorkstreamsNote(p) => {
+            ok(&change(ctx, None, move |s, now| s.add_note(&p, now)).await?)
+        }
         Params::WorkstreamsWatch(p) => {
             ok(&ctx.executor.add_watch(p).await.map_err(executor_error)?)
         }
         Params::WorkstreamsMarkLooked(p) => {
-            change(ctx, move |s, now| s.mark_looked(&p, now)).await?;
+            change(ctx, None, move |s, now| s.mark_looked(&p, now)).await?;
             ok(&Empty {})
         }
         Params::WorkstreamsSetState(p) => {
-            ok(&change(ctx, move |s, now| s.set_workstream_state(&p, now)).await?)
+            let changes = ctx.changes.clone();
+            ok(&change(ctx, None, move |s, now| {
+                let get = GetWorkstream { id: p.id.clone() };
+                let was = s.workstream(&get)?.head.state;
+                let head = s.set_workstream_state(&p, now)?;
+                if (was == WorkstreamState::Archived) != (head.state == WorkstreamState::Archived) {
+                    changes.activity_reset();
+                }
+                Ok(head)
+            })
+            .await?)
+        }
+        Params::BridgesCheckAction(p) => {
+            let missing = format!("no action {} on {}", p.idempotency_key, p.bridge);
+            match ctx.executor.check_action(p).await.map_err(executor_error)? {
+                Some(item) => ok(&item),
+                None => Err(ApiError::new(ApiErrorCode::NotFound, missing)),
+            }
         }
         Params::CommitmentsAdd(p) => {
-            ok(&change(ctx, move |s, now| s.add_commitment(&p, now)).await?)
+            ok(&change(ctx, None, move |s, now| s.add_commitment(&p, now)).await?)
         }
         Params::DevPropose(p) if ctx.dev => ok(&ctx
             .executor
@@ -98,6 +135,11 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             .remove_override(p)
             .await
             .map_err(executor_error)?),
+        Params::SuggestionsAccept(p) => ok(&ctx
+            .executor
+            .accept_suggestion(p)
+            .await
+            .map_err(executor_error)?),
         // `dev.propose` without `--dev`, and what isn't served yet; and anything not M4's,
         // which `methods::call` never sends here.
         params => Err(ApiError::unknown_method(params.method().as_str())),
@@ -122,8 +164,9 @@ where
 }
 
 /// A change core gives no `Executed` for, in a store job that marks the topics when it
-/// succeeds: inside the job, so a caller gone still leaves the topics told.
-async fn change<T, F>(ctx: &Ctx, job: F) -> Result<T, ApiError>
+/// succeeds: inside the job, so a caller gone still leaves the topics told. `of`: the proposal
+/// it changed, whose Activity items are read again.
+async fn change<T, F>(ctx: &Ctx, of: Option<ProposalId>, job: F) -> Result<T, ApiError>
 where
     T: Send + 'static,
     F: FnOnce(&mut Store, jiff::Timestamp) -> Result<T, CallError> + Send + 'static,
@@ -135,6 +178,9 @@ where
             Ok(job(s, timer.now()).inspect(|_| {
                 changes.proposals();
                 changes.workstreams();
+                if let Some(of) = of {
+                    changes.activity_of(of);
+                }
             }))
         })
         .await
@@ -154,6 +200,7 @@ fn executor_error(e: ExecutorError) -> ApiError {
     match e {
         ExecutorError::Call(e) => call_error(e),
         ExecutorError::Store(e) => store_error(e),
+        ExecutorError::Unavailable(why) => ApiError::new(ApiErrorCode::Unavailable, why),
     }
 }
 

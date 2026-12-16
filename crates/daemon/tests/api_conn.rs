@@ -470,24 +470,41 @@ async fn stop_ends_within_its_graces_with_a_subscriber_to_a_busy_log_that_never_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn methods_and_the_topic_not_served_yet_are_unknown_and_refused() {
+async fn a_method_not_served_yet_is_unknown_and_every_topic_but_the_agents_is_served() {
     let h = Harness::start(Options::default()).await;
     let mut c = Client::connect(&h.socket).await;
     c.hello("armctl").await;
-    let params = common::golden::load("methods/activity.list.json")["request"]["params"].clone();
-    let e = c.err("activity.list", params).await;
+    let params =
+        common::golden::load("methods/proposals.recheck.json")["request"]["params"].clone();
+    let e = c.err("proposals.recheck", params).await;
     assert_eq!(e["code"], "unknown_method", "{e}");
     assert!(
-        e["message"].as_str().unwrap().contains("activity.list"),
+        e["message"].as_str().unwrap().contains("proposals.recheck"),
         "{e}"
     );
-    let e = c.err("subscribe", json!({"topic": "activity"})).await;
-    assert_eq!(
-        (e["code"].as_str(), e["path"].as_str()),
-        (Some("invalid_params"), Some("topic")),
-        "{e}"
-    );
-    assert!(e["message"].as_str().unwrap().contains("`activity`"), "{e}");
+    for topic in [
+        "bridges",
+        "coverage",
+        "inbox",
+        "workstreams",
+        "notifications",
+        "activity",
+    ] {
+        let subscribed = c.ok("subscribe", json!({"topic": topic})).await;
+        assert!(
+            subscribed.get("snapshot").is_some(),
+            "{topic}: {subscribed}"
+        );
+    }
+    // The agents' topics come with M6.
+    for topic in ["agents", "agent:ses_01JFN0000000000INVESTIGAT1"] {
+        let e = c.err("subscribe", json!({"topic": topic})).await;
+        assert_eq!(
+            (e["code"].as_str(), e["path"].as_str()),
+            (Some("invalid_params"), Some("topic")),
+            "{topic}: {e}"
+        );
+    }
     // The connection still serves what it has.
     c.ok("status", json!({})).await;
     h.stop_now().await;

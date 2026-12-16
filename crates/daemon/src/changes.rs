@@ -12,11 +12,19 @@
 //! each call's own store job, inside that job: the task reads the store again and pushes what
 //! differs. A notice is a moment, not state, so it isn't marked but queued, one per transition,
 //! in order: at most [`MAX_NOTICES`], the oldest dropped past it with a warning.
+//!
+//! Activity is queued too, as what to read again when the task drains it: the proposals marked
+//! (an item that changes with its proposal is found through it) and the items core names apart
+//! (`Executed::activity`: those whose state changed past their proposal's). Each once however
+//! often it is queued before the drain; at most [`MAX_ACTIVITY`] of each, the oldest dropped
+//! past it with a warning. A workstream archived or brought back changes which
+//! items Activity lists at all: that is marked apart, `activity_reset`, and the task tells every
+//! `activity` subscriber to take a fresh snapshot.
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use armageddon_proto::local_api::{NoticeKind, ProposalId};
+use armageddon_proto::local_api::{ActivityId, NoticeKind, ProposalId};
 use armageddon_proto::{BridgeId, Timestamp};
 use tokio::sync::Notify;
 
@@ -33,6 +41,10 @@ pub struct Dirty {
     pub proposals: bool,
     /// A workstream changed: the list is read again.
     pub workstreams: bool,
+    /// Activity items were queued: the task drains them.
+    pub activity: bool,
+    /// A workstream entered or left Archived: Activity's set changed under its subscribers.
+    pub activity_reset: bool,
 }
 
 impl Dirty {
@@ -42,6 +54,8 @@ impl Dirty {
             && self.removed.is_empty()
             && !self.proposals
             && !self.workstreams
+            && !self.activity
+            && !self.activity_reset
     }
 }
 
@@ -57,10 +71,66 @@ pub struct Queued {
     pub proposal: ProposalId,
 }
 
+/// How many Activity items wait for the task at most, as [`MAX_NOTICES`].
+pub const MAX_ACTIVITY: usize = 4096;
+
+/// What to read again of Activity, as the task drains it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ActivityQueued {
+    /// The proposals whose items to read, oldest queued first.
+    pub of: Vec<ProposalId>,
+    /// The items core named, oldest queued first.
+    pub named: Vec<ActivityId>,
+}
+
+/// Values waiting, oldest first, each once, at most [`MAX_ACTIVITY`].
+#[derive(Debug)]
+struct Unique<T> {
+    order: VecDeque<T>,
+    queued: HashSet<T>,
+}
+
+impl<T> Default for Unique<T> {
+    fn default() -> Self {
+        Self {
+            order: VecDeque::new(),
+            queued: HashSet::new(),
+        }
+    }
+}
+
+impl<T: Clone + Eq + std::hash::Hash> Unique<T> {
+    fn push(&mut self, value: T) {
+        if self.queued.contains(&value) {
+            return;
+        }
+        if self.order.len() >= MAX_ACTIVITY
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.queued.remove(&oldest);
+            tracing::warn!("an Activity read was dropped: more than {MAX_ACTIVITY} waited");
+        }
+        self.queued.insert(value.clone());
+        self.order.push_back(value);
+    }
+
+    fn take(&mut self) -> Vec<T> {
+        self.queued.clear();
+        self.order.drain(..).collect()
+    }
+}
+
+#[derive(Debug, Default)]
+struct ActivityQueue {
+    of: Unique<ProposalId>,
+    named: Unique<ActivityId>,
+}
+
 #[derive(Debug, Default)]
 pub struct Changes {
     dirty: Mutex<Dirty>,
     notices: Mutex<VecDeque<Queued>>,
+    activity: Mutex<ActivityQueue>,
     wake: Notify,
 }
 
@@ -112,6 +182,39 @@ impl Changes {
         }
         notices.push_back(queued);
         drop(notices);
+        self.wake.notify_one();
+    }
+
+    /// Queues an Activity item core named: its state changed past its proposal's.
+    pub fn activity(&self, id: ActivityId) {
+        self.activity_queue().named.push(id);
+        self.dirty().activity = true;
+        self.wake.notify_one();
+    }
+
+    /// Queues a proposal whose Activity items to read again: it changed.
+    pub fn activity_of(&self, proposal: ProposalId) {
+        self.activity_queue().of.push(proposal);
+        self.dirty().activity = true;
+        self.wake.notify_one();
+    }
+
+    fn activity_queue(&self) -> MutexGuard<'_, ActivityQueue> {
+        self.activity.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What is queued of Activity, leaving nothing.
+    pub fn take_activity(&self) -> ActivityQueued {
+        let mut queue = self.activity_queue();
+        ActivityQueued {
+            of: queue.of.take(),
+            named: queue.named.take(),
+        }
+    }
+
+    /// A workstream entered or left Archived.
+    pub fn activity_reset(&self) {
+        self.dirty().activity_reset = true;
         self.wake.notify_one();
     }
 
@@ -181,5 +284,41 @@ mod tests {
         changes.workstreams();
         let dirty = changes.take();
         assert!(dirty.proposals && dirty.workstreams && !dirty.is_empty());
+    }
+
+    #[test]
+    fn activity_is_queued_once_in_order_and_the_oldest_go_past_the_bound() {
+        let changes = Changes::new();
+        let item = |n: usize| ActivityId::try_from(format!("actv_{n:026}").as_str()).unwrap();
+        let proposal = |n: usize| ProposalId::try_from(format!("prop_{n:026}").as_str()).unwrap();
+        changes.activity(item(0));
+        changes.activity_of(proposal(1));
+        changes.activity(item(1));
+        changes.activity(item(0));
+        changes.activity_of(proposal(1));
+        assert_eq!(
+            changes.take_activity(),
+            ActivityQueued {
+                of: vec![proposal(1)],
+                named: vec![item(0), item(1)],
+            }
+        );
+        assert!(changes.take().activity);
+        // Taken, it is queued again.
+        changes.activity(item(0));
+        assert_eq!(changes.take_activity().named, [item(0)]);
+        for n in 0..MAX_ACTIVITY + 2 {
+            changes.activity_of(proposal(n));
+        }
+        // One dropped past the bound can be queued again; one still queued can't.
+        changes.activity_of(proposal(0));
+        changes.activity_of(proposal(5));
+        let taken = changes.take_activity().of;
+        assert_eq!(taken.len(), MAX_ACTIVITY);
+        assert_eq!(taken.first().unwrap(), &proposal(3));
+        assert_eq!(taken.last().unwrap(), &proposal(0));
+        assert_eq!(changes.take_activity(), ActivityQueued::default());
+        changes.activity_reset();
+        assert!(changes.take().activity_reset);
     }
 }

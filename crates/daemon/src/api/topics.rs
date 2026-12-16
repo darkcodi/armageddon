@@ -27,6 +27,7 @@ use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use armageddon_proto::local_api::activity::ActivityPage;
 use armageddon_proto::local_api::topics::Topic;
 use armageddon_proto::local_api::wire::encode_line;
 use armageddon_proto::local_api::{
@@ -36,8 +37,10 @@ use armageddon_proto::{BridgeId, ScopeId, Timestamp};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::live::{self, Live};
+use super::settled::Settled;
 use super::view;
 use crate::changes::Changes;
+use crate::executor::Executor;
 use crate::registry::Registry;
 use crate::store::StoreHandle;
 use crate::timer::Timer;
@@ -50,6 +53,9 @@ pub const TOPIC_CAPACITY: usize = 1024;
 pub struct Line {
     pub seq: u64,
     pub bytes: Arc<[u8]>,
+    /// Not a push: the topic's set changed in a way its pushes can't say. Each subscriber is
+    /// told `lagged`, and its subscription ends.
+    pub reset: bool,
 }
 
 /// One topic's pushes.
@@ -85,10 +91,21 @@ impl Hub {
                 let _ = self.tx.send(Line {
                     seq,
                     bytes: bytes.into(),
+                    reset: false,
                 });
             }
             Err(e) => tracing::error!(error = %e, "a push couldn't be encoded"),
         }
+    }
+
+    /// Ends every subscription to the topic with `lagged`: they subscribe again.
+    fn reset(&self) {
+        // An error means nobody subscribes: nothing to do.
+        let _ = self.tx.send(Line {
+            seq: self.seq(),
+            bytes: Arc::from(Vec::new()),
+            reset: true,
+        });
     }
 }
 
@@ -116,6 +133,7 @@ pub enum Which {
     Inbox,
     Workstreams,
     Notifications,
+    Activity,
 }
 
 impl Which {
@@ -127,7 +145,8 @@ impl Which {
             Topic::Inbox => Some(Self::Inbox),
             Topic::Workstreams => Some(Self::Workstreams),
             Topic::Notifications => Some(Self::Notifications),
-            Topic::Activity | Topic::BridgeLog(_) | Topic::Agents | Topic::Agent(_) => None,
+            Topic::Activity => Some(Self::Activity),
+            Topic::BridgeLog(_) | Topic::Agents | Topic::Agent(_) => None,
         }
     }
 }
@@ -155,9 +174,11 @@ pub struct Stopping;
 
 impl Topics {
     /// Starts the task. It ends when `stop` turns true. `hold`: tests only.
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         registry: Arc<Registry>,
         store: StoreHandle,
+        executor: Arc<Executor>,
         timer: Arc<dyn Timer>,
         changes: Arc<Changes>,
         capacity: usize,
@@ -165,6 +186,7 @@ impl Topics {
         hold: Option<Hold>,
     ) -> (Self, tokio::task::JoinHandle<()>) {
         let (asks, rx) = mpsc::channel(64);
+        let started = timer.now().into();
         let task = Task {
             registry,
             store,
@@ -175,6 +197,10 @@ impl Topics {
             inbox_hub: Arc::new(Hub::new(capacity)),
             workstreams_hub: Arc::new(Hub::new(capacity)),
             notices_hub: Arc::new(Hub::new(capacity)),
+            activity_hub: Arc::new(Hub::new(capacity)),
+            executor,
+            settled: Settled::new(started),
+            page: None,
             bridges: BTreeMap::new(),
             scopes: BTreeMap::new(),
             stale_at: BTreeMap::new(),
@@ -228,8 +254,15 @@ struct Task {
     inbox_hub: Arc<Hub>,
     workstreams_hub: Arc<Hub>,
     notices_hub: Arc<Hub>,
+    activity_hub: Arc<Hub>,
     /// The Inbox and the workstreams as last pushed.
     live: Live,
+    /// Tells core each bridge's settled status, through the executor.
+    executor: Arc<Executor>,
+    settled: Settled,
+    /// Activity's newest page, read for the subscribes `respond` answers now; `Err` holds the
+    /// words to refuse them with.
+    page: Option<Result<ActivityPage, String>>,
     hold: Option<Hold>,
 }
 
@@ -329,20 +362,41 @@ impl Task {
     /// its `seq` made.
     ///
     /// A subscribe to `inbox` or `workstreams` while the task holds no good read of it reads
-    /// it again first: the read at start, or every read since, may have failed.
+    /// it again first: the read at start, or every read since, may have failed. A subscribe to
+    /// `activity` reads Activity's newest page, in the job that drains its items.
+    ///
+    /// Then core is told each bridge's settled status that is due.
     async fn respond(&mut self, asks: Vec<Ask>) {
         self.apply().await;
-        let unread = |want: Which| {
+        let asked = |want: Which| {
             asks.iter()
                 .any(|a| matches!(a, Ask::Subscribe { which, .. } if *which == want))
         };
-        let inbox = unread(Which::Inbox) && self.live.inbox().is_none();
-        let workstreams = unread(Which::Workstreams) && self.live.workstreams().is_none();
-        if inbox || workstreams {
-            self.reread(inbox, workstreams).await;
+        let inbox = asked(Which::Inbox) && self.live.inbox().is_none();
+        let workstreams = asked(Which::Workstreams) && self.live.workstreams().is_none();
+        let page = asked(Which::Activity);
+        if inbox || workstreams || page {
+            self.reread(inbox, workstreams, page).await;
         }
         for ask in asks {
             self.answer(ask);
+        }
+        self.page = None;
+        self.settle().await;
+    }
+
+    /// Tells core what is due of each bridge's settled status; one that fails stays due.
+    async fn settle(&mut self) {
+        for (id, needs) in self.settled.due(&self.bridges) {
+            match self.executor.bridge_needs_settings(id.clone(), needs).await {
+                Ok(()) => self.settled.told(id, needs),
+                Err(e) => tracing::error!(
+                    bridge = id.as_str(),
+                    needs,
+                    error = %e,
+                    "couldn't tell core whether a bridge needs its settings"
+                ),
+            }
         }
     }
 
@@ -397,6 +451,17 @@ impl Task {
                     Which::Notifications => {
                         (&self.notices_hub, Snapshot::Notifications(Vec::new()))
                     }
+                    Which::Activity => match &self.page {
+                        Some(Ok(page)) => (&self.activity_hub, Snapshot::Activity(page.clone())),
+                        Some(Err(why)) => {
+                            let _ = reply.send(Err(why.clone()));
+                            return;
+                        }
+                        None => {
+                            let _ = reply.send(Err("Activity couldn't be read".to_owned()));
+                            return;
+                        }
+                    },
                 };
                 let subscribed = Subscribed::new(hub.seq(), &snapshot)
                     .map(|subscribed| Subscription {
@@ -453,8 +518,13 @@ impl Task {
             self.refresh(id);
         }
         self.runtime_behind();
-        if inbox || dirty.workstreams {
-            self.reread(inbox, dirty.workstreams).await;
+        if inbox || dirty.workstreams || dirty.activity {
+            self.reread(inbox, dirty.workstreams, false).await;
+        }
+        // After the pushes read before it: Activity's set changed, and each subscriber takes a
+        // fresh snapshot.
+        if dirty.activity_reset {
+            self.activity_hub.reset();
         }
     }
 
@@ -467,9 +537,11 @@ impl Task {
     }
 
     /// Reads the Inbox (when `inbox`) and the workstreams (when `workstreams`) in one store job,
-    /// with the queued notices, and pushes what differs. A part that fails is logged and keeps
-    /// its last good state: the next mark, or a subscribe while none is held, reads again.
-    async fn reread(&mut self, inbox: bool, workstreams: bool) {
+    /// with the queued notices and Activity items, and Activity's newest page (when `page`, kept
+    /// in `self.page` for the subscribes answered next), and pushes what differs. A part that
+    /// fails is logged and keeps its last good state: the next mark, or a subscribe while none
+    /// is held, reads again.
+    async fn reread(&mut self, inbox: bool, workstreams: bool, page: bool) {
         let shown = self.live.shown();
         let changes = self.changes.clone();
         let timer = self.timer.clone();
@@ -483,16 +555,24 @@ impl Task {
                     &shown,
                     inbox,
                     workstreams,
+                    page,
                 ))
             })
             .await;
-        let read = match read {
+        let mut read = match read {
             Ok(read) => read,
             Err(e) => {
                 tracing::error!(error = %e, "couldn't read the Inbox and the workstreams");
                 return;
             }
         };
+        // The store's words go to the log alone.
+        self.page = read.page.take().map(|page| {
+            page.map_err(|e| {
+                tracing::error!(error = %e, "couldn't read Activity");
+                "Activity couldn't be read".to_owned()
+            })
+        });
         let pushes = self.live.take(read);
         for change in pushes.inbox {
             self.inbox_hub.publish(&PushData::Inbox(change));
@@ -503,6 +583,10 @@ impl Task {
         for notice in pushes.notices {
             self.notices_hub
                 .publish(&PushData::Notifications(Box::new(notice)));
+        }
+        for item in pushes.activity {
+            self.activity_hub
+                .publish(&PushData::Activity(Box::new(item)));
         }
     }
 

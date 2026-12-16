@@ -128,6 +128,7 @@ impl Model {
         let (list, id) = match topic {
             "inbox" => ("rows", "id"),
             "workstreams" => ("workstreams", "id"),
+            "activity" => ("items", "id"),
             other => panic!("{other}"),
         };
         let items = snapshot
@@ -142,13 +143,20 @@ impl Model {
             .unwrap_or_default();
         let mut rest = snapshot.clone();
         rest.as_object_mut().unwrap().remove(list);
-        // `more` isn't pushed: the snapshot alone carries it.
+        // `more` and Activity's `next` aren't pushed: the snapshot alone carries them.
         rest.as_object_mut().unwrap().remove("more");
+        rest.as_object_mut().unwrap().remove("next");
         Self { items, rest }
     }
 
     fn apply(&mut self, push: &Value) {
         let data = &push["data"];
+        if push["topic"] == "activity" {
+            // An item new, or whose state changed: replace the one with its id, or add it.
+            self.items
+                .insert(data["id"].as_str().unwrap().to_owned(), data.clone());
+            return;
+        }
         match (
             push["topic"].as_str().unwrap(),
             data["change"].as_str().unwrap(),
@@ -791,6 +799,7 @@ async fn the_recompute_with_1000_rows_costs() {
                     &shown,
                     true,
                     true,
+                    false,
                 ))
             })
             .await
@@ -809,6 +818,78 @@ async fn the_recompute_with_1000_rows_costs() {
         "1000 rows: read median {:?} (min {:?}, max {:?}); diff median {:?} (max {:?})",
         reads[10], reads[0], reads[20], diffs[10], diffs[20]
     );
+}
+
+/// What Activity costs the topics task with 1,000 items: the newest page a subscribe reads, and
+/// the items of one proposal marked. By hand (`--ignored --nocapture`).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "a measurement"]
+async fn activity_with_1000_items_costs() {
+    let (h, mut app, _fake) = setup(Options::default()).await;
+    let mut last = String::new();
+    for i in 0..1000 {
+        last = propose(&mut app, &format!("k{i}")).await;
+        app.ok("proposals.dismiss", json!({"id": last})).await;
+    }
+    let oldest = app.ok("activity.list", json!({"limit": 200})).await["items"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(oldest, 200);
+    let store = h.daemon().store().clone();
+    let first = {
+        let mut c = h.client("armctl").await;
+        let mut before = Value::Null;
+        let mut id = Value::Null;
+        loop {
+            let page = c
+                .ok("activity.list", json!({"limit": 200, "before": before}))
+                .await;
+            if let Some(item) = page["items"].as_array().unwrap().last() {
+                id = item["item"]["proposal"]["id"].clone();
+            }
+            match &page["next"] {
+                Value::Null => break,
+                next => before = next.clone(),
+            }
+        }
+        id.as_str().unwrap().to_owned()
+    };
+    for (what, proposal, page) in [
+        ("the page", None, true),
+        ("the newest proposal", Some(last.clone()), false),
+        ("the oldest proposal", Some(first), false),
+    ] {
+        let mut times = Vec::new();
+        for _ in 0..21 {
+            let changes = Arc::new(armageddond::changes::Changes::new());
+            if let Some(p) = &proposal {
+                changes.activity_of(p.as_str().try_into().unwrap());
+            }
+            let started = std::time::Instant::now();
+            let read = store
+                .call(move |s| {
+                    Ok(armageddond::api::live::read(
+                        s,
+                        &changes,
+                        jiff::Timestamp::now(),
+                        &[],
+                        false,
+                        false,
+                        page,
+                    ))
+                })
+                .await
+                .unwrap();
+            times.push(started.elapsed());
+            assert_eq!(read.activity.len(), usize::from(proposal.is_some()));
+        }
+        times.sort();
+        println!(
+            "1000 items, {what}: median {:?} (min {:?}, max {:?})",
+            times[10], times[0], times[20]
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -974,4 +1055,480 @@ async fn a_suggestion_made_at_ingest_is_pushed_and_arrives() {
         "{notice}"
     );
     sub.check(&h, "the suggestion").await;
+}
+
+// Activity -------------------------------------------------------------------------------------
+
+/// b1's answer to a reply's Post: succeeded, the reply posted as `receipt`.
+fn posted(receipt: &str) -> ActionAnswer {
+    ActionAnswer::Json(
+        200,
+        json!({"status": "final", "outcome": {
+            "type": "action", "idempotency_key": "$key", "status": "succeeded",
+            "at": "2026-12-15T10:05:14Z", "receipt": {"ref": receipt}, "error": null
+        }}),
+    )
+}
+
+/// An event in D1's thread `slack:msg:D1:1.0`, by `who` (you when `me`).
+fn in_thread(id: &str, at: &str, who: &str, me: bool) -> Value {
+    json!({"events": [{
+        "id": id, "kind": "message.dm", "occurred_at": at, "scope": "dms",
+        "subject": "slack:msg:D1:1.0", "text": format!("{who} says"),
+        "actor": {"id": format!("U-{who}"), "name": who, "is_me": me}
+    }]})
+}
+
+/// A reply to D1's message 1, approved: b1 posts it as `slack:msg:D1:1.1`, answering as
+/// `answer` says. Its id.
+async fn reply_approved(
+    h: &Harness,
+    app: &mut Client,
+    fake: &Fake,
+    answer: ActionAnswer,
+) -> String {
+    let (status, body) = h.push("b1", "/v1/events", &common::events(1..2)).await;
+    assert_eq!(status, 200, "{body}");
+    fake.answer_post(answer);
+    let mut reply = params("k1", false, None, jiff::Timestamp::now());
+    reply["kind"] = json!("message.reply");
+    reply["payload"] = json!({"in": "slack:msg:D1:1.0", "text": "on it"});
+    let p1 = propose_with(app, reply).await;
+    let approve = approval(app, &p1).await;
+    app.ok("proposals.approve", approve).await;
+    p1
+}
+
+/// The same, posted at once: sent.
+async fn replied(h: &Harness, app: &mut Client, fake: &Fake) -> String {
+    let p1 = reply_approved(h, app, fake, posted("slack:msg:D1:1.1")).await;
+    until_state(app, &p1, "sent").await;
+    p1
+}
+
+/// The state of the action item `id` in `items`.
+fn item_state<'a>(items: &'a BTreeMap<String, Value>, id: &str) -> &'a str {
+    items[id]["item"]["proposal"]["state"]["state"]
+        .as_str()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn activity_after_each_step_is_its_snapshot_and_its_pushes() {
+    let (h, mut app, fake) = setup(Options::default()).await;
+    let mut sub = Sub::new(&h, "activity").await;
+    assert!(sub.model.items.is_empty());
+
+    // An approve: the action's item, sending while b1 holds the Post.
+    let held = ActionAnswer::Held(Box::new(posted("slack:msg:D1:1.1")));
+    let p1 = reply_approved(&h, &mut app, &fake, held).await;
+    sub.check(&h, "the approve").await;
+    let item = sub.model.items.values().next().unwrap().clone();
+    assert_eq!(
+        (
+            item["item"]["type"].as_str(),
+            item["item"]["proposal"]["id"].as_str()
+        ),
+        (Some("action"), Some(p1.as_str())),
+        "{item}"
+    );
+    let id = item["id"].as_str().unwrap().to_owned();
+    assert_eq!(item_state(&sub.model.items, &id), "sending");
+
+    // Posted: the same item again, sent.
+    fake.release_actions();
+    until_state(&mut app, &p1, "sent").await;
+    let pushes = sub.check(&h, "the post").await;
+    assert!(
+        pushes.iter().any(|p| p["data"]["id"] == id.as_str()),
+        "{pushes:?}"
+    );
+    assert_eq!(item_state(&sub.model.items, &id), "sent");
+
+    // The reply b1 posted, ingested as your own event: its result. Then Marco answers it.
+    let (status, body) = h
+        .push(
+            "b1",
+            "/v1/events",
+            &in_thread("slack:msg:D1:1.1", "2026-12-15T10:06:00Z", "me", true),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    sub.check(&h, "your reply").await;
+    let (status, body) = h
+        .push(
+            "b1",
+            "/v1/events",
+            &in_thread("slack:msg:D1:1.2", "2026-12-15T10:07:00Z", "Marco", false),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let pushes = sub.check(&h, "Marco's answer").await;
+    assert!(
+        pushes.iter().any(|p| p["data"]["id"] == id.as_str()
+            && p["data"]["item"]["answered"]["by"]["name"] == "Marco"),
+        "{pushes:?}"
+    );
+
+    // A dismissal and a reject: an item each, the newest first.
+    let p2 = propose(&mut app, "k2").await;
+    app.ok("proposals.dismiss", json!({"id": p2})).await;
+    sub.check(&h, "the dismissal").await;
+    let p3 = propose(&mut app, "k3").await;
+    app.ok("proposals.reject", json!({"id": p3})).await;
+    sub.check(&h, "the reject").await;
+    let (_, fresh) = fresh_page(&h).await;
+    assert_eq!(
+        fresh
+            .iter()
+            .map(|i| i["item"]["proposal"]["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [p3.as_str(), p2.as_str(), p1.as_str()],
+        "newest first"
+    );
+    assert_eq!(fresh[0]["item"]["type"], "disposition");
+    assert_eq!(fresh[1]["item"]["type"], "disposition");
+    h.stop_now().await;
+}
+
+/// A fresh `activity` snapshot's `seq` and items, in its order.
+async fn fresh_page(h: &Harness) -> (u64, Vec<Value>) {
+    let mut c = h.client("armctl").await;
+    let subscribed = c.ok("subscribe", json!({"topic": "activity"})).await;
+    (
+        subscribed["seq"].as_u64().unwrap(),
+        subscribed["snapshot"]["items"].as_array().unwrap().clone(),
+    )
+}
+
+// A bridge's settings ----------------------------------------------------------------------------
+
+/// b1 says its state is `state`.
+async fn says(h: &Harness, state: &str) {
+    let (status, body) = h
+        .push(
+            "b1",
+            "/v1/status",
+            &json!({"state": state, "message": format!("b1 is {state}")}),
+        )
+        .await;
+    assert_eq!(status, 204, "{body}");
+}
+
+/// The next push that is a row's change (`row` or `removed`), the summaries before it read.
+async fn next_row(sub: &mut Sub) -> Value {
+    loop {
+        let push = sub.next().await;
+        if push["data"]["change"] != "summary" {
+            return push;
+        }
+    }
+}
+
+/// The rows of a fresh Inbox that suggest finishing b1's setup.
+async fn setup_cards(h: &Harness) -> Vec<Value> {
+    let (_, model) = fresh(h, "inbox").await;
+    model
+        .items
+        .into_values()
+        .filter(|r| r["what"]["suggestion"] == "bridge.setup" && r["what"]["bridge"] == "b1")
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_needing_its_settings_has_its_card_until_it_doesnt() {
+    let (h, mut app, _fake) = setup(Options::default()).await;
+    let mut sub = Sub::new(&h, "inbox").await;
+    let mut activity = Sub::new(&h, "activity").await;
+
+    // Entering needs_settings: its card.
+    says(&h, "needs_settings").await;
+    let push = next_row(&mut sub).await;
+    let row = &push["data"]["row"];
+    assert_eq!(
+        (
+            push["data"]["change"].as_str(),
+            row["what"]["suggestion"].as_str(),
+            row["what"]["bridge"].as_str(),
+            row["state"]["state"].as_str(),
+        ),
+        (
+            Some("row"),
+            Some("bridge.setup"),
+            Some("b1"),
+            Some("pending")
+        ),
+        "{push}"
+    );
+    let first = row["id"].as_str().unwrap().to_owned();
+    sub.check(&h, "needs_settings").await;
+
+    // Leaving it: withdrawn, gone from the Inbox.
+    says(&h, "ok").await;
+    let push = next_row(&mut sub).await;
+    assert_eq!(
+        (
+            push["data"]["change"].as_str(),
+            push["data"]["row"]["id"].as_str(),
+            push["data"]["row"]["state"]["state"].as_str(),
+        ),
+        (Some("removed"), Some(first.as_str()), Some("withdrawn")),
+        "{push}"
+    );
+    sub.check(&h, "ok again").await;
+
+    // Needing them again: a card again, accepted.
+    says(&h, "needs_settings").await;
+    let push = next_row(&mut sub).await;
+    let second = push["data"]["row"]["id"].as_str().unwrap().to_owned();
+    assert_ne!(second, first);
+    // Only the app accepts: api_activity.rs refuses armctl, with the app elsewhere.
+    let accepted = app.ok("suggestions.accept", json!({"id": second})).await;
+    assert_eq!(accepted["state"]["state"], "accepted", "{accepted}");
+    let push = next_row(&mut sub).await;
+    assert_eq!(
+        (
+            push["data"]["change"].as_str(),
+            push["data"]["row"]["state"]["state"].as_str(),
+        ),
+        (Some("removed"), Some("accepted")),
+        "{push}"
+    );
+    sub.check(&h, "accepted").await;
+    // Its acceptance is in Activity, and pushed.
+    activity.check(&h, "accepted").await;
+    let accepted: Vec<&Value> = activity
+        .model
+        .items
+        .values()
+        .filter(|i| i["item"]["proposal"]["id"] == second.as_str())
+        .collect();
+    assert_eq!(accepted.len(), 1, "{:?}", activity.model.items);
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_start_each_bridge_s_settled_status_is_told_again() {
+    let (mut h, _app, fake) = setup(Options::default()).await;
+    fake.set_health(json!({"state": "needs_settings", "message": "Needs a token"}));
+    says(&h, "needs_settings").await;
+    until("b1's card", async || setup_cards(&h).await.len() == 1).await;
+    let card = setup_cards(&h).await[0]["id"].clone();
+
+    // Started again still needing them: the same card, no second.
+    h.restart().await;
+    settled(&h, "needs_settings").await;
+    let cards = setup_cards(&h).await;
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert_eq!(cards[0]["id"], card);
+
+    // Started again not needing them any more: once b1's health says so, the card is
+    // withdrawn. (Its restored hello says ok before that: not yet settled.)
+    fake.set_health(json!({"state": "ok"}));
+    h.restart().await;
+    until("the card withdrawn", async || {
+        setup_cards(&h).await.is_empty()
+    })
+    .await;
+    h.stop_now().await;
+}
+
+/// Waits for b1's status to read `state`. The task tells core at the end of the same turn, so
+/// the next ask's snapshot holds what that changed.
+async fn settled(h: &Harness, state: &str) {
+    let mut c = h.client("armctl").await;
+    until(&format!("b1 {state}"), async || {
+        c.ok("bridges.get", json!({"id": "b1"})).await["status"]["state"] == state
+    })
+    .await;
+}
+
+/// The pushes on `activity` until one is the item `id` and `done` holds of it.
+async fn until_pushed(c: &mut Client, id: &str, done: impl Fn(&Value) -> bool) -> Value {
+    loop {
+        let push = c.push().await;
+        assert_eq!(push["topic"], "activity", "{push}");
+        if push["data"]["id"] == id && done(&push["data"]) {
+            return push["data"].clone();
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_item_older_than_the_page_is_pushed_when_it_changes() {
+    let (h, mut app, fake) = setup(Options::default()).await;
+    // Two actions: one sent, one whose post b1 answered 409, so its outcome isn't known.
+    let sent = replied(&h, &mut app, &fake).await;
+    fake.answer_post(ActionAnswer::Json(
+        409,
+        json!({"error": {"code": "conflict", "message": "the bridge's words"}}),
+    ));
+    let unsure = propose(&mut app, "k9").await;
+    let approve = approval(&mut app, &unsure).await;
+    app.ok("proposals.approve", approve).await;
+    until_state(&mut app, &unsure, "unknown").await;
+    // A page of dismissals after them: both are older than the snapshot's page.
+    for n in 0..armageddon_proto::local_api::proposals::PAGE {
+        let p = propose(&mut app, &format!("d{n}")).await;
+        app.ok("proposals.dismiss", json!({"id": p})).await;
+    }
+    let all = app.ok("activity.list", json!({"limit": 200})).await["items"]
+        .as_array()
+        .unwrap()
+        .clone();
+    let of = |proposal: &str| {
+        all.iter()
+            .find(|i| i["item"]["proposal"]["id"] == proposal)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let (sent_item, unsure_item) = (of(&sent), of(&unsure));
+    let mut c = h.client("armctl").await;
+    let snapshot = c.ok("subscribe", json!({"topic": "activity"})).await["snapshot"].clone();
+    let shown: Vec<&Value> = snapshot["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| &i["id"])
+        .collect();
+    assert!(!shown.contains(&&json!(sent_item)) && !shown.contains(&&json!(unsure_item)));
+
+    // An answer to the old reply: core names its item.
+    for (id, at, who, me) in [
+        ("slack:msg:D1:1.1", "2026-12-15T10:06:00Z", "me", true),
+        ("slack:msg:D1:1.2", "2026-12-15T10:07:00Z", "Marco", false),
+    ] {
+        let (status, body) = h
+            .push("b1", "/v1/events", &in_thread(id, at, who, me))
+            .await;
+        assert_eq!(status, 200, "{body}");
+    }
+    until_pushed(&mut c, &sent_item, |i| {
+        i["item"]["answered"]["by"]["name"] == "Marco"
+    })
+    .await;
+
+    // The old unknown action checked, and b1 says it succeeded: its proposal moved.
+    fake.answer_get(ActionAnswer::Json(
+        200,
+        json!({"status": "final", "outcome": {
+            "type": "action", "idempotency_key": "$key", "status": "succeeded",
+            "at": "2026-12-15T10:05:14Z", "receipt": null, "error": null
+        }}),
+    ));
+    let key = app.ok("proposals.get", json!({"id": unsure})).await["brief"]["state"]["approval"]
+        ["idempotency_key"]
+        .clone();
+    app.ok(
+        "bridges.check_action",
+        json!({"bridge": "b1", "idempotency_key": key}),
+    )
+    .await;
+    until_pushed(&mut c, &unsure_item, |i| {
+        i["item"]["proposal"]["state"]["state"] == "sent"
+    })
+    .await;
+    h.stop_now().await;
+}
+
+/// The next line on `sub`'s connection is `lagged` on `activity`.
+async fn lagged(sub: &mut Sub) {
+    let line = sub.c.push().await;
+    assert_eq!(
+        (line["topic"].as_str(), line["data"]["topic"].as_str()),
+        (Some("lagged"), Some("activity")),
+        "{line}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archiving_a_workstream_tells_each_activity_subscriber_to_start_again() {
+    let (h, mut app, _fake) = setup(Options::default()).await;
+    let p1 = propose_with(
+        &mut app,
+        params("k1", false, Some("PAY-42"), jiff::Timestamp::now()),
+    )
+    .await;
+    app.ok("proposals.dismiss", json!({"id": p1})).await;
+    let ws = app.ok("workstreams.list", json!({})).await["workstreams"][0]["id"].clone();
+    for (state, shown) in [("archived", 0), ("next", 1)] {
+        let mut sub = Sub::new(&h, "activity").await;
+        assert_eq!(sub.model.items.len(), 1 - shown, "before {state}");
+        app.ok("workstreams.set_state", json!({"id": ws, "state": state}))
+            .await;
+        lagged(&mut sub).await;
+        // Subscribed again, as the protocol says: what a fresh snapshot holds.
+        let again = Sub::new(&h, "activity").await;
+        let (_, fresh) = fresh(&h, "activity").await;
+        assert_eq!(again.model, fresh, "after {state}");
+        assert_eq!(fresh.items.len(), shown, "after {state}");
+    }
+    // A state that neither enters nor leaves Archived tells nothing.
+    let mut sub = Sub::new(&h, "activity").await;
+    app.ok("workstreams.set_state", json!({"id": ws, "state": "doing"}))
+        .await;
+    let p2 = propose(&mut app, "k2").await;
+    app.ok("proposals.dismiss", json!({"id": p2})).await;
+    let push = sub.next().await;
+    assert_eq!(push["data"]["item"]["proposal"]["id"], p2, "{push}");
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_activity_subscriber_made_between_a_change_and_its_push_has_it_once() {
+    let (h, mut app, _fake, mut hold) = held().await;
+    let mut before = Sub::new(&h, "activity").await;
+    hold.send_replace(true);
+    let p1 = propose(&mut app, "k1").await;
+    app.ok("proposals.dismiss", json!({"id": p1})).await;
+    let socket = h.socket.clone();
+    let between = tokio::spawn(async move {
+        let mut c = Client::connect(&socket).await;
+        c.hello("armctl").await;
+        let subscribed = c.ok("subscribe", json!({"topic": "activity"})).await;
+        (c, subscribed)
+    });
+    // Its subscribe waits for the held task, which drains the change first once let go.
+    hold.waiting(1).await;
+    hold.send_replace(false);
+    let (c, subscribed) = between.await.unwrap();
+    let mut between = Sub {
+        topic: "activity",
+        c,
+        seq: subscribed["seq"].as_u64().unwrap(),
+        model: Model::of("activity", &subscribed["snapshot"]),
+    };
+    assert_eq!(between.model.items.len(), 1, "{subscribed}");
+    let p2 = propose(&mut app, "k2").await;
+    app.ok("proposals.dismiss", json!({"id": p2})).await;
+    before.check(&h, "the change and another").await;
+    let pushes = between.check(&h, "another").await;
+    let pushed: Vec<&Value> = pushes
+        .iter()
+        .map(|p| &p["data"]["item"]["proposal"]["id"])
+        .collect();
+    assert_eq!(pushed, [&json!(p2)], "{pushes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_items_of_one_drain_are_pushed_oldest_first() {
+    let (h, mut app, _fake, hold) = held().await;
+    let mut sub = Sub::new(&h, "activity").await;
+    hold.send_replace(true);
+    let mut dismissed = Vec::new();
+    for key in ["k1", "k2", "k3"] {
+        let p = propose(&mut app, key).await;
+        app.ok("proposals.dismiss", json!({"id": p})).await;
+        dismissed.push(json!(p));
+    }
+    // Let go, the task drains the three in one read.
+    hold.send_replace(false);
+    let pushes = sub.check(&h, "three dismissals").await;
+    let pushed: Vec<&Value> = pushes
+        .iter()
+        .map(|p| &p["data"]["item"]["proposal"]["id"])
+        .collect();
+    assert_eq!(pushed, dismissed.iter().collect::<Vec<_>>(), "{pushes:?}");
 }

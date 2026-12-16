@@ -387,14 +387,8 @@ async fn every_m4_method_answers_as_proto_reads_it_and_refuses_as_core_does() {
         .await;
     assert_eq!(code(&e), "invalid_params", "{e}");
     assert!(e["path"].as_str().unwrap().starts_with("payload"), "{e}");
-    // Not served yet: each with its golden's params, so it is the method that is refused.
-    for method in [
-        "activity.list",
-        "bridges.recent",
-        "bridges.check_action",
-        "suggestions.accept",
-        "proposals.recheck",
-    ] {
+    // Not served yet: with its golden's params, so it is the method that is refused.
+    for method in ["proposals.recheck"] {
         let params = golden::load(&format!("methods/{method}.json"))["request"]["params"].clone();
         let e = a.err(method, params).await;
         assert_eq!(code(&e), "unknown_method", "{method}: {e}");
@@ -522,6 +516,10 @@ async fn a_vendor_payload_is_checked_by_the_schema_its_bridge_said_hello_with() 
         "payload_schema": {"type": "object", "required": ["n"],
                            "properties": {"n": {"type": "integer"}}}
     }));
+    hello["action_kinds"].as_array_mut().unwrap().push(json!({
+        "kind": "x.b1.list", "label": "List", "preconditions": [],
+        "payload_schema": {"type": "array", "items": {"type": "integer"}}
+    }));
     let (status, body) = h.push("b1", "/v1/hello", &hello).await;
     assert_eq!(status, 200, "{body}");
 
@@ -566,6 +564,23 @@ async fn a_vendor_payload_is_checked_by_the_schema_its_bridge_said_hello_with() 
             "invalid_params",
             Some("payload"),
             Some(r#""n" is a required property"#)
+        ),
+        "{e}"
+    );
+    // An array's item is at its index.
+    let e = app
+        .err("dev.propose", dev_params("v2", "x.b1.list", json!(["one"])))
+        .await;
+    assert_eq!(
+        (
+            code(&e),
+            e["problems"][0]["path"].as_str(),
+            e["problems"][0]["message"].as_str()
+        ),
+        (
+            "invalid_params",
+            Some("payload[0]"),
+            Some(r#""one" is not of type "integer""#)
         ),
         "{e}"
     );

@@ -291,7 +291,8 @@ impl Conn {
             | Topic::Coverage
             | Topic::Inbox
             | Topic::Workstreams
-            | Topic::Notifications => {
+            | Topic::Notifications
+            | Topic::Activity => {
                 let which = match Which::of(&topic) {
                     Some(which) => which,
                     None => return Some(Response::error(id, internal("not the task's topic"))),
@@ -317,9 +318,9 @@ impl Conn {
                     },
                 )
             }
-            // Activity is served with M4-api-activity, the agents' topics with M6's. Each is
-            // named, so a topic added to proto stops the build here.
-            Topic::Activity | Topic::Agents | Topic::Agent(_) => {
+            // The agents' topics are served with M6's. Each is named, so a topic added to
+            // proto stops the build here.
+            Topic::Agents | Topic::Agent(_) => {
                 return Some(Response::error(
                     id,
                     ApiError::invalid_params(
@@ -383,8 +384,9 @@ impl Conn {
 }
 
 /// Moves a subscription's pushes into the connection's queue, until the subscriber falls more
-/// than the topic's capacity behind: then it is told `lagged`, with how many pushes it missed
-/// (the topic's `seq` minus the last it was sent), and the subscription ends.
+/// than the topic's capacity behind, or the topic is reset (its set changed in a way its pushes
+/// can't say): then it is told `lagged`, with how many pushes it missed (the topic's `seq`
+/// minus the last it was sent), and the subscription ends.
 enum Forwarder {
     Topic {
         lines: broadcast::Receiver<Line>,
@@ -408,6 +410,7 @@ impl Forwarder {
                 seq,
             } => loop {
                 match lines.recv().await {
+                    Ok(line) if line.reset => break (last, seq),
                     Ok(line) => {
                         if line.seq <= last {
                             continue;

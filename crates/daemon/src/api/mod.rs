@@ -14,6 +14,7 @@ pub mod live;
 pub mod methods;
 pub mod peer;
 pub mod proposals;
+pub mod settled;
 pub mod topics;
 pub mod view;
 

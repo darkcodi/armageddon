@@ -425,6 +425,7 @@ async fn assemble(
     let (topics, topics_task) = Topics::start(
         registry.clone(),
         store.clone(),
+        executor.clone(),
         timer.clone(),
         changes,
         tuning.limits.topic_capacity,

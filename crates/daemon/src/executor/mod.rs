@@ -24,6 +24,12 @@
 //!   store again, so nothing marked is ever lost. Each is also sent on a broadcast channel
 //!   ([`Executor::changes`]), for tests and logs: a receiver that lags skips.
 //!
+//! **Check** ([`Executor::check_action`]): the bridge must be callable, or nothing is asked and
+//! nothing recorded. Core's `check_action` gives a Get, carried as any other; the method waits
+//! for its answer to be recorded, at most [`ExecutorConfig::check_wait`], then reads the action
+//! as Recent shows it. A wait ends when its answer is recorded, at its deadline, or when the
+//! executor stops; its entry in [`Checks`] goes with it, whichever comes first.
+//!
 //! **Stop** ([`Executor::shutdown`], before Links' and the store's): no call starts any more;
 //! every call in flight is cut, and its guard answers; the answerer records the queue within
 //! [`ExecutorConfig::drain`]. A Post or a Get core returns after that is left with its call
@@ -32,6 +38,7 @@
 
 mod wire;
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -43,15 +50,17 @@ use armageddon_proto::local_api::autonomy::{Autonomy, RemoveOverride, SetAutonom
 use armageddon_proto::local_api::bridges::DaemonEvent;
 use armageddon_proto::local_api::dev::{DevPropose, Proposed};
 use armageddon_proto::local_api::proposals::{
+    AcceptSuggestion, Author, DeferProposal, GetProposal, Watch,
+};
+use armageddon_proto::local_api::proposals::{
     AnswerUnknown, Approve, ApproveGroup, EditAndApprove, GroupApproved,
 };
-use armageddon_proto::local_api::proposals::{Author, DeferProposal, GetProposal, Watch};
-use armageddon_proto::local_api::recent::CheckAction;
+use armageddon_proto::local_api::recent::{CheckAction, RecentItem};
 use armageddon_proto::local_api::workstreams::AddWatch;
 use armageddon_proto::local_api::{NoticeKind, ProposalBrief, StateName};
 use armageddon_proto::{ActionOutcome, BridgeId, IdempotencyKey};
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 pub use wire::{get_answer, post_answer};
@@ -72,6 +81,10 @@ pub struct ExecutorConfig {
     pub drain: Duration,
     /// How many [`Changed`] a receiver may fall behind before it skips.
     pub changes: usize,
+    /// How long `check_action` waits for its Get's answer to be recorded: a permit's wait, a
+    /// call's connect and answer (SPEC §17.3), and some to record it. Past it, the action is
+    /// answered as it stands, and the call goes on.
+    pub check_wait: Duration,
 }
 
 impl Default for ExecutorConfig {
@@ -80,6 +93,7 @@ impl Default for ExecutorConfig {
             permit_wait: Duration::from_secs(10),
             drain: Duration::from_secs(2),
             changes: 256,
+            check_wait: Duration::from_secs(27),
         }
     }
 }
@@ -92,6 +106,9 @@ pub enum ExecutorError {
     Call(#[from] CallError),
     #[error(transparent)]
     Store(#[from] StoreCallError),
+    /// The bridge can't be called now, with links' reason: nothing was asked or recorded.
+    #[error("{0}")]
+    Unavailable(String),
 }
 
 /// The driver. Made with [`Executor::start`], inside the runtime; stopped with
@@ -116,6 +133,7 @@ pub struct Executor {
     armed: watch::Sender<(u64, Option<jiff::Timestamp>)>,
     waker: Mutex<Option<JoinHandle<()>>>,
     answerer: Mutex<Option<JoinHandle<()>>>,
+    checks: Arc<Checks>,
     me: Weak<Executor>,
 }
 
@@ -152,6 +170,7 @@ impl Executor {
             armed: watch::channel((0, None)).0,
             waker: Mutex::new(None),
             answerer: Mutex::new(None),
+            checks: Arc::default(),
             me: me.clone(),
         });
         *lock(&executor.answerer) = Some(tokio::spawn(answerer(executor.me.clone(), rx)));
@@ -221,13 +240,13 @@ impl Executor {
         &self,
         params: AnswerUnknown,
     ) -> Result<ProposalBrief, ExecutorError> {
-        self.refusable(move |s, now| s.answer_unknown(&params, now))
+        self.on_proposal(move |s, now| s.answer_unknown(&params, now))
             .await
     }
 
     /// `proposals.defer`.
     pub async fn defer(&self, params: DeferProposal) -> Result<ProposalBrief, ExecutorError> {
-        self.refusable(move |s, now| s.defer(&params, now)).await
+        self.on_proposal(move |s, now| s.defer(&params, now)).await
     }
 
     /// `workstreams.watch`.
@@ -277,9 +296,66 @@ impl Executor {
         .await
     }
 
-    /// `bridges.check_action`.
-    pub async fn check_action(&self, params: CheckAction) -> Result<(), ExecutorError> {
-        self.refusable(move |s, now| s.check_action(&params, now).map(|e| ((), e)))
+    /// `bridges.check_action`: asks the bridge about the key through the one road, waits for
+    /// the answer to be recorded (at most [`ExecutorConfig::check_wait`]), and gives the action
+    /// as Recent shows it now: `None` if Recent has no such action. A bridge that can't be called
+    /// is [`ExecutorError::Unavailable`], with nothing asked or recorded.
+    pub async fn check_action(
+        &self,
+        params: CheckAction,
+    ) -> Result<Option<RecentItem>, ExecutorError> {
+        if let Err(why) = self.links.action_caller(&params.bridge) {
+            return Err(ExecutorError::Unavailable(why));
+        }
+        let bridge = params.bridge.clone();
+        let key = params.idempotency_key.clone();
+        let checks = self.checks.clone();
+        let wait = self
+            .refusable(move |s, now| {
+                let executed = s.check_action(&params, now)?;
+                // Before the carry starts the call, so its answer can't come first. None when
+                // a call for the key was already in flight: core asked nothing.
+                let wait = executed.effects.iter().find_map(|e| match e {
+                    Effect::Get { key, call, .. } if *key == params.idempotency_key => {
+                        Some(checks.wait(key.clone(), *call))
+                    }
+                    _ => None,
+                });
+                Ok((wait, executed))
+            })
+            .await?;
+        if let Some(mut wait) = wait {
+            // Ends when the answer is recorded, when the executor stops, or at the deadline.
+            let _ = tokio::time::timeout(self.config.check_wait, wait.done()).await;
+        }
+        Ok(self
+            .store
+            .call(move |s| Ok(s.recent_action(&bridge, &key)))
+            .await??)
+    }
+
+    /// How many checks wait for their answer: for tests and logs.
+    pub fn checks_waiting(&self) -> usize {
+        self.checks.len()
+    }
+
+    /// `suggestions.accept`.
+    pub async fn accept_suggestion(
+        &self,
+        params: AcceptSuggestion,
+    ) -> Result<ProposalBrief, ExecutorError> {
+        self.on_proposal(move |s, now| s.accept_suggestion(&params, now))
+            .await
+    }
+
+    /// The daemon saw `bridge`'s status settle in `needs_settings` (`needs`), or elsewhere:
+    /// core's suggestion to finish setting it up, made or withdrawn, carried.
+    pub async fn bridge_needs_settings(
+        &self,
+        bridge: BridgeId,
+        needs: bool,
+    ) -> Result<(), StoreCallError> {
+        self.run(move |s, now| Ok(((), s.bridge_needs_settings(&bridge, needs, now)?)))
             .await
     }
 
@@ -294,11 +370,24 @@ impl Executor {
             watches,
             returned,
             stale,
-            // M4-api-activity pushes these on `activity`.
-            activity: _,
+            activity,
             suggested,
             withdrawn,
         } = executed;
+        // Activity: the items of every proposal named, and those core names apart.
+        for proposal in changed
+            .iter()
+            .map(|c| &c.proposal)
+            .chain(&returned)
+            .chain(&stale)
+            .chain(&suggested)
+            .chain(&withdrawn)
+        {
+            self.changes.activity_of(proposal.clone());
+        }
+        for item in activity {
+            self.changes.activity(item);
+        }
         // The topics read the store again: marked first, in the store's own job. A suggestion
         // is in no workstream: made or withdrawn, it changes the Inbox alone.
         if !changed.is_empty()
@@ -399,6 +488,8 @@ impl Executor {
             answerer.abort();
             let _ = answerer.await;
         }
+        // Nothing records an answer any more: every check still waiting ends now.
+        self.checks.clear();
     }
 
     /// What the one timer is set to (`None`: no action waits for a time), once the waker has
@@ -472,8 +563,23 @@ impl Executor {
         Ok(answer?)
     }
 
-    /// As [`refusable`](Self::refusable), for an approval: its first Posts, and the pause
-    /// point after its commit.
+    /// As [`refusable`](Self::refusable), for a call on one proposal, which it answers: its
+    /// Activity items are read again.
+    async fn on_proposal<F>(&self, job: F) -> Result<ProposalBrief, ExecutorError>
+    where
+        F: FnOnce(&mut Store, jiff::Timestamp) -> Result<(ProposalBrief, Executed), CallError>
+            + Send
+            + 'static,
+    {
+        let changes = self.changes.clone();
+        self.refusable(move |s, now| {
+            job(s, now).inspect(|(brief, _)| changes.activity_of(brief.id.clone()))
+        })
+        .await
+    }
+
+    /// As [`refusable`](Self::refusable), for an approval: its first Posts, its proposals'
+    /// Activity items read again, and the pause point after its commit.
     async fn approving<T, F>(&self, job: F) -> Result<T, ExecutorError>
     where
         T: ApprovedRows + Send + 'static,
@@ -491,6 +597,7 @@ impl Executor {
             // the approval itself, which the call's own answer carries: a countdown it started
             // is told from there.
             for row in approved.answer.rows() {
+                changes.activity_of(row.id.clone());
                 if row.state.name() == StateName::CountingDown {
                     changes.notice(Queued {
                         at: now.into(),
@@ -738,6 +845,12 @@ async fn answerer(me: Weak<Executor>, mut rx: mpsc::UnboundedReceiver<Answered>)
         }
         let Some(this) = me.upgrade() else { return };
         let count = batch.len();
+        let checks = this.checks.clone();
+        let asked: Vec<(IdempotencyKey, u32)> = batch
+            .iter()
+            .filter(|a| matches!(a.reply, Reply::Get(_)))
+            .map(|a| (a.key.clone(), a.call))
+            .collect();
         let open = this.answers.open.clone();
         let carrier = this.me.clone();
         let timer = this.timer.clone();
@@ -774,10 +887,78 @@ async fn answerer(me: Weak<Executor>, mut rx: mpsc::UnboundedReceiver<Answered>)
             .await;
         // After the job, so the calls its answers started are counted before these end.
         open.send_modify(|n| *n = n.saturating_sub(count));
+        // Recorded or not, nothing more comes for these calls: their checks stop waiting.
+        for (key, call) in asked {
+            checks.recorded(&key, call);
+        }
         match recorded {
             Ok(()) => {}
-            Err(StoreCallError::Closed) => return,
+            Err(StoreCallError::Closed) => {
+                checks.clear();
+                return;
+            }
             Err(e) => tracing::error!(error = %e, "action answers weren't recorded"),
+        }
+    }
+    if let Some(this) = me.upgrade() {
+        this.checks.clear();
+    }
+}
+
+/// The checks waiting for their Get's answer to be recorded, by key and call. An entry lives
+/// as long as its [`CheckWait`]: it goes when its answer is recorded, when the wait is dropped
+/// (its deadline, or its caller gone), or when every wait ends at a stop.
+#[derive(Default)]
+struct Checks(Mutex<HashMap<(IdempotencyKey, u32), oneshot::Sender<()>>>);
+
+impl Checks {
+    fn wait(self: &Arc<Self>, key: IdempotencyKey, call: u32) -> CheckWait {
+        let (tx, rx) = oneshot::channel();
+        lock(&self.0).insert((key.clone(), call), tx);
+        CheckWait {
+            checks: Arc::downgrade(self),
+            key,
+            call,
+            rx,
+        }
+    }
+
+    /// The answer to `key`'s call `call` is recorded, or never will be.
+    fn recorded(&self, key: &IdempotencyKey, call: u32) {
+        if let Some(tx) = lock(&self.0).remove(&(key.clone(), call)) {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Ends every wait: their senders dropped.
+    fn clear(&self) {
+        lock(&self.0).clear();
+    }
+
+    fn len(&self) -> usize {
+        lock(&self.0).len()
+    }
+}
+
+/// One check's wait. Dropped, it takes its entry with it.
+struct CheckWait {
+    checks: Weak<Checks>,
+    key: IdempotencyKey,
+    call: u32,
+    rx: oneshot::Receiver<()>,
+}
+
+impl CheckWait {
+    /// Until the answer is recorded, or every wait is ended.
+    async fn done(&mut self) {
+        let _ = (&mut self.rx).await;
+    }
+}
+
+impl Drop for CheckWait {
+    fn drop(&mut self) {
+        if let Some(checks) = self.checks.upgrade() {
+            lock(&checks.0).remove(&(self.key.clone(), self.call));
         }
     }
 }
@@ -938,6 +1119,41 @@ mod tests {
         ));
         assert!(matches!(all[1].reply, Reply::Post(PostAnswer::NoAnswer(_))));
         assert!(matches!(all[2].reply, Reply::Get(GetAnswer::NoAnswer(_))));
+    }
+
+    fn waited(checks: &Arc<Checks>, call: u32) -> CheckWait {
+        checks.wait(key(), call)
+    }
+
+    /// A wait ends when its answer is recorded, or when every wait is ended; dropped, it leaves
+    /// nothing behind.
+    #[tokio::test]
+    async fn a_check_s_wait_ends_once_and_leaves_nothing() {
+        let checks = Arc::new(Checks::default());
+        let mut recorded = waited(&checks, 1);
+        let mut cleared = waited(&checks, 2);
+        let dropped = waited(&checks, 3);
+        assert_eq!(checks.len(), 3);
+        drop(dropped);
+        assert_eq!(checks.len(), 2);
+        checks.recorded(&key(), 1);
+        tokio::time::timeout(Duration::from_secs(1), recorded.done())
+            .await
+            .unwrap();
+        checks.clear();
+        tokio::time::timeout(Duration::from_secs(1), cleared.done())
+            .await
+            .unwrap();
+        assert_eq!(checks.len(), 0);
+        drop((recorded, cleared));
+        // Another call's answer ends nothing.
+        let mut other = waited(&checks, 4);
+        checks.recorded(&key(), 5);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), other.done())
+                .await
+                .is_err()
+        );
     }
 
     #[test]

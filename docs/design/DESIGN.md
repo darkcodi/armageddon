@@ -171,6 +171,8 @@ Shortcuts appear in tooltips, menus and the palette, not on buttons.
 | `⌘⌥S` | Sidebar |
 | `⌘\` | Card only (hide the list) |
 | `⌘,` | Settings |
+| `⌘W` | Close the window; on Linux the app quits with its last |
+| `⌘Q` | Quit |
 | `G` then `I` `A` `P` `V` `W` | Go to Inbox, Agents, Pins, Activity, Workstreams |
 | `J` / `K` | Next / previous card |
 | `A` | Approve (`⌘↩` while editing) |

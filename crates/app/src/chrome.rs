@@ -4,15 +4,16 @@
 use gpui::{
     App, Bounds, Decorations, InteractiveElement as _, IntoElement, MouseButton, MouseMoveEvent,
     ParentElement as _, Pixels, StatefulInteractiveElement as _, Styled as _, TitlebarOptions,
-    Window, WindowBounds, WindowDecorations, WindowOptions, div, point,
+    Window, WindowBounds, WindowControls, WindowDecorations, WindowOptions, div, point,
     prelude::FluentBuilder as _, px, size,
 };
 use gpui_component::{ActiveTheme as _, h_flex};
 
 use crate::ui::icon;
 
-/// The app's id on Linux (Wayland's app_id, X11's WM_CLASS).
-pub const APP_ID: &str = "dev.armageddon.Armageddon";
+/// The app's id: Wayland's app_id and X11's WM_CLASS here, and the name of the `.desktop` file,
+/// the icons and the macOS bundle, which `cargo xtask` reads from the same file.
+pub const APP_ID: &str = include_str!("../assets/app-id").trim_ascii();
 
 /// Options for a window of `width` × `height`, at least `min`.
 pub fn options(title: &str, width: f32, height: f32, min: (f32, f32), cx: &App) -> WindowOptions {
@@ -52,11 +53,11 @@ fn forced_controls() -> bool {
     cfg!(debug_assertions) && std::env::var("ARMAGEDDON_DEV_FORCE_CSD").as_deref() == Ok("1")
 }
 
-/// Minimise, maximise and close as 24 px circles (frame `inbox-linux`). Not tab stops: the
-/// compositor's own keys do this.
-pub fn window_controls(cx: &App) -> impl IntoElement {
+/// Minimise, maximise and close as 24 px circles (frame `inbox-linux`), each that the compositor
+/// allows (close always). Not tab stops: the compositor's own keys do this.
+pub fn window_controls(window: &Window, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
-    let control = |id: &'static str, name: &str, action: fn(&mut Window)| {
+    let control = |(id, name, action): Control| {
         div()
             .id(id)
             .size(px(24.))
@@ -79,9 +80,24 @@ pub fn window_controls(cx: &App) -> impl IntoElement {
     };
     h_flex()
         .gap(px(4.))
-        .child(control("minimize", "minus", |w| w.minimize_window()))
-        .child(control("maximize", "square", |w| w.zoom_window()))
-        .child(control("close", "x", |w| w.remove_window()))
+        .children(controls(window.window_controls()).into_iter().map(control))
+}
+
+/// A drawn control: its id, its icon and what it does.
+type Control = (&'static str, &'static str, fn(&mut Window));
+
+/// The controls drawn, in order, of those `allowed`: a compositor that offers no minimise (or
+/// maximise) gets no button that does nothing. Close is always there.
+fn controls(allowed: WindowControls) -> Vec<Control> {
+    let mut drawn: Vec<Control> = Vec::new();
+    if allowed.minimize {
+        drawn.push(("minimize", "minus", |w| w.minimize_window()));
+    }
+    if allowed.maximize {
+        drawn.push(("maximize", "square", |w| w.zoom_window()));
+    }
+    drawn.push(("close", "x", |w| w.remove_window()));
+    drawn
 }
 
 /// Empty space that moves the window: dragging it moves the window, a double click maximises,
@@ -129,3 +145,25 @@ pub fn drag_area(id: &'static str, window: &mut Window, cx: &mut App) -> gpui::S
 
 /// Below this width the main window goes narrow (DESIGN §Layout).
 pub const NARROW_BELOW: Pixels = px(1360.);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Under a compositor that offers no minimise or maximise, those buttons aren't drawn.
+    #[test]
+    fn only_the_controls_the_compositor_allows_are_drawn() {
+        let ids = |minimize, maximize| -> Vec<&str> {
+            let allowed = WindowControls {
+                minimize,
+                maximize,
+                ..WindowControls::default()
+            };
+            controls(allowed).into_iter().map(|(id, _, _)| id).collect()
+        };
+        assert_eq!(ids(true, true), ["minimize", "maximize", "close"]);
+        assert_eq!(ids(false, true), ["maximize", "close"]);
+        assert_eq!(ids(true, false), ["minimize", "close"]);
+        assert_eq!(ids(false, false), ["close"]);
+    }
+}

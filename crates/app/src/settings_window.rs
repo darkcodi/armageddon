@@ -677,7 +677,7 @@ impl Render for SettingsWindow {
                 .absolute()
                 .top(px(12.))
                 .right(px(12.))
-                .child(chrome::window_controls(cx))
+                .child(chrome::window_controls(window, cx))
         });
         keys::tab_order(h_flex().id("settings"))
             .track_focus(&self.focus)
@@ -1045,6 +1045,26 @@ mod tests {
         })
     }
 
+    /// A bridge's page on a live store, once it has what it asked the daemon for: its coverage,
+    /// and its settings if it has some. Those come on the connection's threads whenever they
+    /// come, each moving what is below it, so a click before then can land where a button
+    /// was (under load the token test's Reveal did, 1 run in 210, and waited for ever).
+    pub(super) async fn rooted_live<'a>(
+        bridge: &str,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<SettingsWindow>, &'a mut VisualTestContext) {
+        let bridge = id(bridge);
+        let (view, cx) = rooted(Page::Bridge(bridge.clone()), cx);
+        let store = cx.update(|_, cx| Store::global(cx)).expect("a store");
+        until(&store, cx, |s| s.coverage(&bridge).is_some()).await;
+        let form = view.read_with(cx, |v, _| v.forms.get(&bridge).cloned());
+        if let Some(form) = form {
+            until(&form, cx, |f| f.answered()).await;
+        }
+        cx.run_until_parked();
+        (view, cx)
+    }
+
     /// A dialog asks whether its action can run each time it draws: once the daemon has gone,
     /// Remove is disabled, and a click on it neither closes the dialog nor acts.
     #[gpui::test]
@@ -1053,7 +1073,7 @@ mod tests {
         let daemon = crate::api::fake::FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
         let store = live(dir.path(), cx);
         until(&store, cx, |s| s.client().live() && !s.bridges().is_empty()).await;
-        let (_view, cx) = rooted(Page::Bridge(id("slack")), cx);
+        let (_view, cx) = rooted_live("slack", cx).await;
         click(cx, "bridge-remove");
         assert!(has_dialog(cx));
         drop(daemon);
@@ -1598,7 +1618,7 @@ mod tests {
         let cache = dir.path().join("cache").join(crate::api::cache::FILE);
         let store = live(dir.path(), cx);
         until(&store, cx, |s| s.client().live() && !s.bridges().is_empty()).await;
-        let (view, cx) = rooted(Page::Bridge(id("splunk")), cx);
+        let (view, cx) = rooted_live("splunk", cx).await;
         let held = |cx: &mut VisualTestContext| {
             cx.update(|_, cx| {
                 view.read(cx)

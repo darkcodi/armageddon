@@ -33,6 +33,18 @@ actions!(
         CopyAll,
         /// A command bridge's log, from its page.
         ShowLog,
+        /// Close the focused window. The main one, closed, quits on Linux when it's the last.
+        CloseWindow,
+        /// Quit the app.
+        Quit,
+        /// Minimise the focused window.
+        Minimize,
+        /// macOS: hide the app, hide the others, show them all again.
+        Hide,
+        HideOthers,
+        ShowAll,
+        /// macOS: the standard About panel.
+        About,
     ]
 );
 
@@ -78,6 +90,16 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new(secondary!("l"), ShowLog, Some(BRIDGE_PAGE)),
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrevious, None),
+        // Global: neither GPUI's components nor its text fields bind these.
+        KeyBinding::new(secondary!("w"), CloseWindow, None),
+        KeyBinding::new(secondary!("q"), Quit, None),
+    ]);
+    // macOS's own, from its menus; the window manager has its own keys on Linux.
+    #[cfg(target_os = "macos")]
+    cx.bind_keys([
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("alt-cmd-h", HideOthers, None),
     ]);
 }
 

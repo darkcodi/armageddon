@@ -8,6 +8,11 @@ publish.workspace = true
 
 [dependencies]
 armageddon-proto.workspace = true
+resvg.workspace = true
+
+[dev-dependencies]
+plist.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

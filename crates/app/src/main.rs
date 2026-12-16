@@ -18,12 +18,12 @@ fn main() {
             std::process::exit(2);
         }
     };
-    gpui_platform::application()
-        .with_assets(armageddon::assets::Assets)
-        .run(move |cx| {
-            if let Err(e) = app::start(launch, cx) {
-                eprintln!("armageddon: {e:#}");
-                app::fail();
-            }
-        });
+    let application = gpui_platform::application().with_assets(armageddon::assets::Assets);
+    application.on_reopen(app::reopen_main);
+    application.run(move |cx| {
+        if let Err(e) = app::start(launch, cx) {
+            eprintln!("armageddon: {e:#}");
+            app::fail();
+        }
+    });
 }

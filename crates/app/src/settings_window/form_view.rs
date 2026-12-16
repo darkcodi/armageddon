@@ -158,6 +158,12 @@ impl FormView {
         self.form.as_ref()
     }
 
+    /// Tests: the daemon has answered for the settings, with them or with why not.
+    #[cfg(test)]
+    pub fn answered(&self) -> bool {
+        !matches!(self.load, Load::Waiting)
+    }
+
     /// The input of field `ix`, if it takes text on one line.
     pub fn text_of(&self, ix: usize) -> Option<&Entity<InputState>> {
         self.texts.get(&ix)

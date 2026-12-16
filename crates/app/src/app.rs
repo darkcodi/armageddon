@@ -4,19 +4,21 @@
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, bail};
-use gpui::{App, AppContext as _, Entity, Focusable as _, Global, Task, WindowHandle};
+use gpui::{App, AppContext as _, Entity, Focusable as _, Global, Task, Window, WindowHandle};
 use gpui_component::Root;
 
 use crate::api::cache;
 use crate::api::store::{self, Store, StoreHandle};
 use crate::clock::Clock;
-use crate::keys::{OpenBridges, OpenSettings};
+use crate::keys::{
+    About, CloseWindow, Hide, HideOthers, Minimize, OpenBridges, OpenSettings, Quit, ShowAll,
+};
 use crate::model::Snapshot;
 use crate::settings_window::add_dialog::AddFrame;
 use crate::settings_window::form_view::FormFrame;
 use crate::settings_window::{Confirming, Page, SettingsWindow};
 use crate::shell::Shell;
-use crate::{assets, chrome, fixture, keys, reopen, theme};
+use crate::{assets, chrome, fixture, keys, menus, motion, reopen, theme};
 
 /// What the command line asks for.
 #[derive(Debug, Default, PartialEq)]
@@ -136,29 +138,49 @@ struct Windows {
     main: Option<WindowHandle<Root>>,
     settings: Option<(WindowHandle<Root>, Entity<SettingsWindow>)>,
     reopen: Option<PathBuf>,
+    /// What the main window shows first, again when it's made again (macOS's Dock): a
+    /// fixture's snapshot, else nothing until the store has the daemon's.
+    first: Snapshot,
 }
 
 impl Global for Windows {}
 
-/// Everything before the first window: fonts, theme, keys, clock.
+/// Everything before the first window: fonts, theme, keys, menus, clock.
 pub fn init(clock: Clock, cx: &mut App) -> Result<()> {
     gpui_component::init(cx);
     assets::load_fonts(cx)?;
     theme::init(cx)?;
-    keys::bind(cx);
-    if reduce_motion_pinned() {
-        cx.set_reduce_motion(true);
-    }
+    actions(cx);
     cx.set_global(clock);
-    cx.on_action(|_: &OpenSettings, cx| open_settings(None, cx));
-    cx.on_action(|_: &OpenBridges, cx| open_settings(Some(Page::Bridges), cx));
     Ok(())
 }
 
-/// Debug builds only: `ARMAGEDDON_DEV_REDUCE_MOTION=1` holds animations still, for pictures that
-/// match the frames. Following the system's own setting is a later item.
-fn reduce_motion_pinned() -> bool {
-    cfg!(debug_assertions) && std::env::var("ARMAGEDDON_DEV_REDUCE_MOTION").as_deref() == Ok("1")
+/// The keys, the menus and what they do.
+fn actions(cx: &mut App) {
+    keys::bind(cx);
+    cx.set_menus(menus::menus());
+    cx.on_action(|_: &OpenSettings, cx| open_settings(None, cx));
+    cx.on_action(|_: &OpenBridges, cx| open_settings(Some(Page::Bridges), cx));
+    // A quit notes nothing: the next start opens as a first one does (reopen is Restart's).
+    cx.on_action(|_: &Quit, cx| cx.quit());
+    cx.on_action(|_: &Hide, cx| cx.hide());
+    cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());
+    cx.on_action(|_: &ShowAll, cx| cx.unhide_other_apps());
+    cx.on_action(|_: &About, _| armageddon_desktop::about());
+    // App-wide, not on a view: a dialog's fields are in gpui-component's Root, outside it.
+    cx.on_action(|_: &CloseWindow, cx| to_active_window(cx, |w| w.remove_window()));
+    cx.on_action(|_: &Minimize, cx| to_active_window(cx, |w| w.minimize_window()));
+}
+
+/// Does `what` to the active window (the one keys go to), once the action that asks for it is
+/// through: it's dispatched from inside that window.
+fn to_active_window(cx: &mut App, what: fn(&mut Window)) {
+    let Some(active) = cx.active_window() else {
+        return;
+    };
+    cx.defer(move |cx| {
+        active.update(cx, |_, window, _| what(window)).ok();
+    });
 }
 
 pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
@@ -169,6 +191,7 @@ pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
         None => (Snapshot::default(), Clock::System, None),
     };
     init(clock, cx)?;
+    motion::follow(cx);
     // One store for the app, which every window reads: a fixture's draws with no daemon.
     let store = if let Some((api, now)) = api {
         cx.new(|_| Store::fixture(api, now))
@@ -197,6 +220,7 @@ pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
         main: None,
         settings: None,
         reopen,
+        first: snapshot.clone(),
     });
 
     if opening.main {
@@ -221,6 +245,25 @@ fn open_main(snapshot: Snapshot, cx: &mut App) {
         cx.new(|cx| Root::new(shell, window, cx))
     });
     report(opened, "the main window", true, cx);
+}
+
+/// macOS's Dock: the main window brought forward, made again if it was closed (the store holds
+/// all it shows). macOS keeps running with no window (GPUI's QuitMode::Default); Linux quits with
+/// its last, and never calls this. Before [`start`] has made the windows, nothing.
+pub fn reopen_main(cx: &mut App) {
+    let Some(windows) = cx.try_global::<Windows>() else {
+        return;
+    };
+    let first = windows.first.clone();
+    let main = windows.main;
+    if open_now(cx).main {
+        if let Some(main) = main {
+            main.update(cx, |_, window, _| window.activate_window())
+                .ok();
+        }
+        return;
+    }
+    open_main(first, cx);
 }
 
 /// What is open now: the main window, and Settings at its page.
@@ -338,6 +381,195 @@ pub fn fail() -> ! {
 mod tests {
     use super::*;
     use crate::bridges::add::Kind;
+    use gpui::AnyWindowHandle;
+
+    /// The app as `start` makes it, with a fixture's store: the main window, and Settings with
+    /// the add dialog open and its first field focused.
+    fn both_windows(cx: &mut gpui::TestAppContext) -> (AnyWindowHandle, AnyWindowHandle) {
+        let now: jiff::Timestamp = "2026-12-16T09:00:00Z".parse().unwrap();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            theme::init(cx).unwrap();
+            actions(cx);
+            cx.set_global(Clock::Fixed(now));
+            let store = cx.new(|_| Store::fixture(Default::default(), now));
+            cx.set_global(StoreHandle(store));
+            cx.set_global(Windows {
+                main: None,
+                settings: None,
+                reopen: None,
+                first: Snapshot::default(),
+            });
+            open_main(Snapshot::default(), cx);
+            open_settings_asking(
+                Some(Page::Bridges),
+                Some(Asking::Add(AddFrame::Form(Kind::Command))),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let windows = cx.global::<Windows>();
+            let main = windows.main.unwrap().into();
+            let settings = windows.settings.as_ref().unwrap().0.into();
+            (main, settings)
+        })
+    }
+
+    /// `key` with ⌘ on macOS, Ctrl elsewhere.
+    fn secondary(key: &str) -> String {
+        let held = if cfg!(target_os = "macos") {
+            "cmd"
+        } else {
+            "ctrl"
+        };
+        format!("{held}-{key}")
+    }
+
+    fn open(cx: &mut gpui::TestAppContext) -> Vec<AnyWindowHandle> {
+        cx.update(|cx| cx.windows())
+    }
+
+    /// Ctrl+W (⌘W) closes the window it's pressed in, from a text field too: Settings goes and
+    /// the main window stays; then the main window goes.
+    #[gpui::test]
+    fn close_window_closes_the_focused_window_alone(cx: &mut gpui::TestAppContext) {
+        let (main, settings) = both_windows(cx);
+        // The add dialog's name field has the focus: something inside Settings, not its root.
+        let in_field = cx
+            .update_window(settings, |_, window, cx| {
+                let view = cx.global::<Windows>().settings.as_ref().unwrap().1.clone();
+                let root = view.read(cx).focus_handle(cx);
+                window.focused(cx).is_some_and(|f| f != root)
+            })
+            .unwrap();
+        assert!(in_field);
+        // Keys go to the active window, as the platform gives them.
+        cx.update_window(settings, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.simulate_keystrokes(settings, &secondary("w"));
+        cx.run_until_parked();
+        assert_eq!(open(cx), [main]);
+
+        cx.update_window(main, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.simulate_keystrokes(main, &secondary("w"));
+        cx.run_until_parked();
+        assert_eq!(open(cx), []);
+    }
+
+    /// Escape in Settings, with its add dialog open, closes no window.
+    #[gpui::test]
+    fn escape_in_settings_closes_no_window(cx: &mut gpui::TestAppContext) {
+        let (main, settings) = both_windows(cx);
+        cx.update_window(settings, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.simulate_keystrokes(settings, "escape");
+        cx.run_until_parked();
+        cx.simulate_keystrokes(settings, "escape");
+        cx.run_until_parked();
+        assert_eq!(open(cx), [main, settings]);
+    }
+
+    /// Ctrl+Q (⌘Q) is the app's Quit, from the main window and from a text field in Settings.
+    /// (GPUI's test platform ends nothing on quit: that the app ends is checked live.)
+    #[gpui::test]
+    fn quit_is_pressed_anywhere(cx: &mut gpui::TestAppContext) {
+        let (main, settings) = both_windows(cx);
+        let quits = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = quits.clone();
+        cx.update(|cx| {
+            cx.on_action(move |_: &Quit, _| seen.set(seen.get() + 1));
+        });
+        cx.simulate_keystrokes(settings, &secondary("q"));
+        cx.simulate_keystrokes(main, &secondary("q"));
+        cx.run_until_parked();
+        assert_eq!(quits.get(), 2);
+    }
+
+    /// macOS's menus: each item's name and the action it dispatches.
+    #[gpui::test]
+    fn the_menus_hold_the_apps_actions(cx: &mut gpui::TestAppContext) {
+        cx.update(actions);
+        let menus = cx.update(|cx| cx.get_menus()).unwrap();
+        let shown: Vec<(String, Vec<String>)> = menus
+            .iter()
+            .map(|menu| {
+                let items = menu
+                    .items
+                    .iter()
+                    .map(|item| match item {
+                        gpui::OwnedMenuItem::Separator => "-".to_owned(),
+                        gpui::OwnedMenuItem::Action { name, action, .. } => {
+                            format!("{name}: {}", action.name())
+                        }
+                        _ => "?".to_owned(),
+                    })
+                    .collect();
+                (menu.name.to_string(), items)
+            })
+            .collect();
+        let s = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            shown,
+            [
+                (
+                    "Armageddon".to_owned(),
+                    s(&[
+                        "About Armageddon: armageddon::About",
+                        "-",
+                        "Settings…: armageddon::OpenSettings",
+                        "-",
+                        "Hide Armageddon: armageddon::Hide",
+                        "Hide Others: armageddon::HideOthers",
+                        "Show All: armageddon::ShowAll",
+                        "-",
+                        "Quit Armageddon: armageddon::Quit",
+                    ])
+                ),
+                (
+                    "Edit".to_owned(),
+                    s(&[
+                        "Undo: input::Undo",
+                        "Redo: input::Redo",
+                        "-",
+                        "Cut: input::Cut",
+                        "Copy: input::Copy",
+                        "Paste: input::Paste",
+                        "Select All: input::SelectAll",
+                    ])
+                ),
+                (
+                    "Window".to_owned(),
+                    s(&[
+                        "Minimize: armageddon::Minimize",
+                        "Close Window: armageddon::CloseWindow",
+                    ])
+                ),
+            ]
+        );
+    }
+
+    /// The Dock's reopen makes the main window again when it was closed, and only then.
+    #[gpui::test]
+    fn reopen_makes_the_main_window_once(cx: &mut gpui::TestAppContext) {
+        let (main, settings) = both_windows(cx);
+        cx.update(reopen_main);
+        cx.run_until_parked();
+        assert_eq!(open(cx), [main, settings]);
+
+        cx.update_window(main, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        cx.update(reopen_main);
+        cx.run_until_parked();
+        let now = open(cx);
+        assert_eq!(now.len(), 2);
+        assert!(now.contains(&settings) && !now.contains(&main));
+        cx.update(reopen_main);
+        cx.run_until_parked();
+        assert_eq!(open(cx).len(), 2);
+    }
 
     /// Restart notes the windows open then, Settings at its page; one that was closed isn't.
     #[gpui::test]
@@ -356,6 +588,7 @@ mod tests {
                 main: None,
                 settings: None,
                 reopen: Some(path.clone()),
+                first: Snapshot::default(),
             });
             open_main(Snapshot::default(), cx);
             open_settings(Some(Page::Autonomy), cx);

@@ -651,7 +651,7 @@ mod tests {
     use super::*;
     use crate::api::fake::FakeDaemon;
     use crate::settings_window::Page;
-    use crate::settings_window::tests::{click, has_dialog, id, live, rooted, until};
+    use crate::settings_window::tests::{click, has_dialog, id, live, rooted, rooted_live, until};
 
     fn shown(message: &str) -> Shown {
         Shown {
@@ -766,7 +766,7 @@ mod tests {
         let daemon = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
         let store = live(dir.path(), cx);
         until(&store, cx, |s| s.client().live() && !s.bridges().is_empty()).await;
-        let (_, cx) = rooted(Page::Bridge(id("slack")), cx);
+        let (_, cx) = rooted_live("slack", cx).await;
         click(cx, "show-log");
         assert!(has_dialog(cx));
         assert!(cx.debug_bounds("log-search").is_some());

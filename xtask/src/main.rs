@@ -9,6 +9,15 @@
 //! - `mac-check`: only that macOS step.
 //! - `schemas`: writes `protocol/v1/schemas/` from the protocol crate's types. With `--check`,
 //!   writes nothing and fails when a committed file is missing, stale or not generated.
+//! - `icons`: writes the app icon's PNGs from `docs/design/icon/` ([`icons`]); with `--check`,
+//!   fails when they aren't what it would write.
+//! - `install` (Linux) and `bundle` (macOS): the app put where a desktop finds it ([`install`],
+//!   [`bundle`]).
+
+mod bundle;
+mod icons;
+mod install;
+mod plist;
 
 use std::collections::BTreeSet;
 use std::env;
@@ -17,6 +26,10 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+
+/// The app's id, from the one file the app reads it from too: the Wayland app_id and X11
+/// WM_CLASS, the `.desktop` file's name and its Icon, the icons' names, the bundle id.
+pub const APP_ID: &str = include_str!("../../crates/app/assets/app-id").trim_ascii();
 
 /// Set by the macOS step: xtask, started under the name of a [`Tool`], acts as that tool.
 const TOOL_ENV: &str = "ARMAGEDDON_XTASK_ZIG";
@@ -50,6 +63,10 @@ fn main() -> ExitCode {
         ["mac-check"] => mac_check(),
         ["schemas"] => write_schemas(&schemas_dir()),
         ["schemas", "--check"] => check_schemas(&schemas_dir()),
+        ["icons"] => icons::write(&root()),
+        ["icons", "--check"] => icons::check(&root()),
+        ["install", rest @ ..] => install::install(&root(), rest),
+        ["bundle", rest @ ..] => bundle::bundle(&root(), rest),
         [other, ..] => Err(format!("unknown task `{}`\n\n{USAGE}", other)),
         [] => Err(USAGE.to_owned()),
     };
@@ -69,12 +86,20 @@ tasks:
                      macOS, clippy for aarch64-apple-darwin (every crate but the app)
   mac-check          only that macOS clippy step
   schemas            write protocol/v1/schemas/ from crates/proto
-  schemas --check    fail if protocol/v1/schemas/ isn't what `schemas` would write";
+  schemas --check    fail if protocol/v1/schemas/ isn't what `schemas` would write
+  icons              write crates/app/assets/icon/ from docs/design/icon/
+  icons --check      fail if those PNGs aren't what `icons` would write
+  install [--prefix DIR]
+                     Linux: build release; put the binaries, the .desktop file and the icons
+                     under DIR (default ~/.local)
+  bundle [--release] macOS: build; make target/<profile>/Armageddon.app";
 
 fn ci() -> Result<(), String> {
     cargo(&["fmt", "--all", "--check"])?;
     eprintln!("xtask: schemas --check");
     check_schemas(&schemas_dir())?;
+    eprintln!("xtask: icons --check");
+    icons::check(&root())?;
     cargo(&[
         "clippy",
         "--workspace",
@@ -168,6 +193,13 @@ fn root() -> PathBuf {
     xtask.parent().unwrap_or(xtask).to_owned()
 }
 
+/// Where cargo puts what it builds.
+fn target_dir(root: &Path) -> PathBuf {
+    env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"))
+}
+
 /// Clippy for macOS over every crate but the app, in a target folder of its own.
 fn mac_check() -> Result<(), String> {
     if !mac_check_on(env::var_os(MAC_CHECK_ENV))? {
@@ -198,10 +230,7 @@ fn mac_check() -> Result<(), String> {
                 .to_owned(),
         );
     }
-    let target = env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| root().join("target"))
-        .join("mac");
+    let target = target_dir(&root()).join("mac");
     let tools = target.join("tools");
     let exe = env::current_exe().map_err(|e| format!("xtask's own path: {e}"))?;
     fs::create_dir_all(&tools).map_err(|e| format!("{}: {e}", tools.display()))?;

@@ -432,7 +432,7 @@ impl Shell {
                 .top(px(14.))
                 .right(px(12.))
                 .gap(px(4.))
-                .child(chrome::window_controls(cx))
+                .child(chrome::window_controls(window, cx))
                 .into_any_element()
         })
     }

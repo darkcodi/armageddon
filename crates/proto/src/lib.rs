@@ -12,6 +12,7 @@ mod macros;
 mod serde_util;
 
 pub mod ids;
+pub mod jcs;
 pub mod limits;
 pub mod text;
 pub mod time;
@@ -20,6 +21,7 @@ pub use ids::{
     BranchName, BridgeId, CommitSha, EventId, IdempotencyKey, Link, LoopbackUrl, Name, OpaqueId,
     ProtocolVersion, Ref, RefType, RepoPath, RequestId, Revision, ScanId, ScopeId, System,
 };
+pub use jcs::PayloadHash;
 pub use limits::InvalidValue;
 pub use text::{
     ActionText, Batch, Bounded, BoundedJson, ContextText, FieldString, Raw, RequestResult, Text,

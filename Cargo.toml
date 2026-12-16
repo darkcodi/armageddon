@@ -30,7 +30,9 @@ regex = "=1.13.2"
 ryu-js = "=1.0.4"
 schemars = "=1.2.3"
 serde = { version = "=1.0.230", features = ["derive"] }
-serde_json = "=1.0.157"
+# `float_roundtrip` reads every number as the nearest double: without it, a number can come out
+# one unit off, and its JCS form and payload hash with it (RFC 8785 §3.2.2 example).
+serde_json = { version = "=1.0.157", features = ["float_roundtrip"] }
 serde_path_to_error = "=0.1.20"
 sha2 = "=0.11.3"
 thiserror = "=2.0.21"

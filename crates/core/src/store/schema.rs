@@ -3,7 +3,7 @@
 //! a change is a new step at the end.
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6];
 
 /// Times are integer nanoseconds since 1970, UTC ([`super::time`]).
 const V1: &str = r#"
@@ -436,4 +436,11 @@ WHEN OLD.answer IS NOT NULL
 BEGIN SELECT RAISE(ABORT, 'a call is answered once'); END;
 CREATE TRIGGER action_calls_stay BEFORE DELETE ON action_calls
 BEGIN SELECT RAISE(ABORT, 'a call is never removed'); END;
+"#;
+
+/// Version 6 (M2-heard): when the daemon last heard from each bridge, by any road (a hello, a
+/// push, a health answer), so "last heard from" never goes back across a restart. NULL until
+/// first heard; it only moves forward ([`super::Store::set_heard`]).
+const V6: &str = r#"
+ALTER TABLE bridges ADD COLUMN last_heard_at INTEGER;
 "#;

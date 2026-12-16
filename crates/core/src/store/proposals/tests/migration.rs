@@ -66,8 +66,21 @@ fn the_migration_runs_on_an_m2_database_that_has_data() {
         )
         .unwrap();
         for table in M2_TABLES {
+            // The columns M2's table has: the source is this build's, with later ones added.
+            let columns: Vec<String> = conn
+                .prepare(&format!(
+                    "SELECT name FROM pragma_table_info('{table}', 'main')"
+                ))
+                .unwrap()
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            let columns = columns.join(", ");
             conn.execute(
-                &format!("INSERT INTO main.{table} SELECT * FROM source.{table}"),
+                &format!(
+                    "INSERT INTO main.{table} ({columns}) SELECT {columns} FROM source.{table}"
+                ),
                 [],
             )
             .unwrap();

@@ -331,6 +331,117 @@ mod bridges {
         store.insert_bridge(&command("confluence")).unwrap();
     }
 
+    fn heard_at(hm: &str, s: i64) -> armageddon_proto::Timestamp {
+        t(hm)
+            .checked_add(jiff::SignedDuration::from_secs(s))
+            .unwrap()
+            .into()
+    }
+
+    #[test]
+    fn last_heard_only_moves_forward() {
+        let mut store = Store::open_in_memory().unwrap();
+        let id = BridgeId::try_from("confluence").unwrap();
+        store.insert_bridge(&command("confluence")).unwrap();
+        assert!(store.heard().unwrap().is_empty(), "never heard from");
+        store.set_heard(&id, heard_at("12:40", 37)).unwrap();
+        // QA's case: a time a minute earlier, after a restart.
+        store.set_heard(&id, heard_at("12:39", 37)).unwrap();
+        assert_eq!(
+            store.heard().unwrap(),
+            [(id.clone(), heard_at("12:40", 37))]
+        );
+        store.set_heard(&id, heard_at("12:41", 0)).unwrap();
+        assert_eq!(store.heard().unwrap(), [(id, heard_at("12:41", 0))]);
+    }
+
+    #[test]
+    fn last_heard_survives_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("armageddon.db");
+        let id = BridgeId::try_from("confluence").unwrap();
+        {
+            let mut store = Store::open(&path).unwrap();
+            store.insert_bridge(&command("confluence")).unwrap();
+            store.set_heard(&id, heard_at("12:40", 37)).unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        assert_eq!(store.heard().unwrap(), [(id, heard_at("12:40", 37))]);
+    }
+
+    #[test]
+    fn hearing_from_an_unknown_bridge_changes_nothing() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.insert_bridge(&command("confluence")).unwrap();
+        let before = snapshot(&store);
+        let ghost = BridgeId::try_from("ghost").unwrap();
+        store.set_heard(&ghost, heard_at("12:40", 37)).unwrap();
+        assert_eq!(snapshot(&store), before);
+        assert!(store.heard().unwrap().is_empty());
+        assert_eq!(count(&store, "bridges"), 1);
+    }
+
+    /// Every column of each bridge, quoted: byte for byte.
+    const BRIDGE_ROWS: &str = "SELECT quote(bridge_id) || quote(name) || quote(created_at) ||
+        quote(enabled) || quote(removing) || quote(mode) || quote(program) || quote(path) ||
+        quote(args) || quote(cwd) || quote(url) FROM bridges ORDER BY bridge_id";
+
+    fn rows(conn: &rusqlite::Connection) -> Vec<String> {
+        let mut stmt = conn.prepare(BRIDGE_ROWS).unwrap();
+        stmt.query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn a_version_5_database_gains_last_heard_and_keeps_its_bridges() {
+        for with_bridges in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("armageddon.db");
+            let before = {
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                for step in &super::super::schema::MIGRATIONS[..5] {
+                    conn.execute_batch(step).unwrap();
+                }
+                conn.pragma_update(None, "user_version", 5).unwrap();
+                if with_bridges {
+                    // A command bridge with every column its mode allows set, and a URL one.
+                    conn.execute_batch(
+                        "INSERT INTO bridges (bridge_id, name, created_at, enabled, removing, mode,
+                           program, path, args, cwd, url)
+                         VALUES ('confluence', 'Confluence ✓', 1734254400123456789, 1, 1,
+                           'command', '~/bin/confluence-bridge',
+                           '/home/zed/bin/confluence-bridge', '[\"--site\",\"acme\"]',
+                           '/home/zed/work', NULL);
+                         INSERT INTO bridges (bridge_id, name, created_at, enabled, removing, mode,
+                           program, path, args, cwd, url)
+                         VALUES ('gitlab', 'GitLab', 1734254460000000000, 0, 0, 'url', NULL, NULL,
+                           NULL, NULL, 'http://127.0.0.1:47900');",
+                    )
+                    .unwrap();
+                }
+                rows(&conn)
+            };
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.schema_version().unwrap(), Store::known_version());
+            assert_eq!(Store::known_version(), 6);
+            assert_eq!(rows(store.connection()), before, "every column kept");
+            assert_eq!(before.len(), if with_bridges { 2 } else { 0 });
+            let nulls: i64 = store
+                .connection()
+                .query_row(
+                    "SELECT count(*) FROM bridges WHERE last_heard_at IS NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(nulls as usize, before.len(), "NULL for each");
+            assert!(store.heard().unwrap().is_empty());
+            assert_eq!(store.bridges().unwrap().len(), before.len());
+        }
+    }
+
     #[test]
     fn a_version_2_database_gains_the_requests_table() {
         let dir = tempfile::tempdir().unwrap();

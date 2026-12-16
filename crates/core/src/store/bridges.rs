@@ -258,6 +258,37 @@ impl Store {
         tx.commit()?;
         Ok(())
     }
+
+    /// The daemon heard from `bridge` at `at`. The time only moves forward: an earlier one
+    /// changes nothing, and so does a bridge not registered.
+    pub fn set_heard(&mut self, bridge: &BridgeId, at: Timestamp) -> Result<(), StoreError> {
+        self.conn
+            .prepare_cached(
+                "UPDATE bridges SET last_heard_at = max(coalesce(last_heard_at, 0), ?2)
+                 WHERE bridge_id = ?1",
+            )?
+            .execute(params![
+                bridge.as_str(),
+                to_ns(at).ok_or(StoreError::Clock(at))?
+            ])?;
+        Ok(())
+    }
+
+    /// When the daemon last heard from each bridge, by id: those never heard from are left out.
+    pub fn heard(&self) -> Result<Vec<(BridgeId, Timestamp)>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT bridge_id, last_heard_at FROM bridges
+             WHERE last_heard_at IS NOT NULL ORDER BY bridge_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let id = BridgeId::try_from(id).map_err(decode("bridge id"))?;
+            out.push((id, from_ns(row.get(1)?)));
+        }
+        Ok(out)
+    }
 }
 
 fn env(conn: &Connection, id: &BridgeId) -> Result<Vec<EnvVar>, StoreError> {

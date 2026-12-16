@@ -63,6 +63,13 @@ macro_rules! checked_string {
             }
         }
 
+        /// Hashes and orders as its string, so a map keyed by this type can be read by `&str`.
+        impl ::std::borrow::Borrow<str> for $name {
+            fn borrow(&self) -> &str {
+                &self.0
+            }
+        }
+
         impl PartialEq<str> for $name {
             fn eq(&self, other: &str) -> bool {
                 self.0 == other

@@ -228,9 +228,10 @@ trait Inference {               // one structured call: Claude now, Ollama later
 --input-format stream-json --output-format stream-json`, `--session-id` / `--resume`,
 `--mcp-config … --strict-mcp-config` (only our MCP server), `--settings` (our hooks),
 `--json-schema` (structured results), `--permission-mode`, `--allowedTools` /
-`--disallowedTools`, `--permission-prompts host`. With the last one **the daemon answers
+`--disallowedTools`, `--permission-prompt-tool stdio`. With the last one **the daemon answers
 permission prompts**, so the Armada-style approval bar under an agent works without reading
-anyone's screen.
+anyone's screen. (`--permission-prompts host` alone doesn't: S3 found every prompt refused.
+The tested flags are in the plan, §3.5.)
 
 **Roles → runtime/model in config**: `assistant`, `drafter`, `reviewer`, `coder` and
 `investigator` run as sessions; `triage` and `summarize` are single calls. Triage and playbooks

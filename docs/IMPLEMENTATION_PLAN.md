@@ -191,37 +191,173 @@ event ─▶ ingest: validate, dedupe, revisions, late ─▶ correlate: subject
 
 | Role | Runs as | Built-in tools (`--tools`) | Through MCP | Directory |
 | --- | --- | --- | --- | --- |
-| `triage`, `summarize` | One structured call per burst, no session | None | None | None |
+| `triage`, `summarize` | One structured call per burst, no session | None | None | An empty folder of the daemon's |
 | `drafter` | Session | None | read, `propose_action` | An empty per-run directory |
 | `assistant` | Session | None | read, operate, `propose_action`, `ask_user` | An empty per-run directory |
-| `investigator` | Session | None | read, `bridge.request` (searches not pre-allowed ask you first), `propose_action` | An empty per-run directory |
+| `investigator` | Session | None | read, `bridge_request` (searches not pre-allowed ask you first), `propose_action` | An empty per-run directory |
 | `reviewer` | Session | `Read`, `Grep`, `Glob` | read, `propose_action` | A worktree at the MR's head |
 | `coder` | Session | Those, plus `Edit`, `Write` and `Bash`, fenced to the worktree | read, `propose_action` | A worktree; pushing is a proposal |
 
-- **Sessions** run `claude -p --input-format stream-json --output-format stream-json` with
-  `--session-id` or `--resume`, `--restricted` (your own Claude settings are ignored), `--tools`,
-  `--mcp-config` naming only ours with `--strict-mcp-config`, `--settings` with our hooks,
-  `--permission-prompts host`, `--model`, `--append-system-prompt` and `--max-budget-usd`.
-  Credential-like environment variables are removed.
-- **Inference** goes through Claude Code too: `claude -p --json-schema --tools "" --restricted
-  --no-session-persistence`. That means one sign-in and no API key. Another implementation (the
-  API, Ollama) can replace it behind the trait.
-- **No auto-memory**: every `claude` the daemon starts gets `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`
-  and `"autoMemoryEnabled": false` in its `--settings`. `--restricted` ignores your settings
-  files, so auto-memory would otherwise be on, and no run may leave memories for a later one to
-  read.
+- **Sessions** run Claude Code over stream-json, with the flags below. `--restricted` ignores
+  your own Claude settings, and the worktree's too. Credential-like environment variables are
+  removed.
+- **Inference** goes through Claude Code too, with the flags below. That means one sign-in and
+  no API key. Another implementation (the API, Ollama) can replace it behind the trait.
+- **No auto-memory, no instruction files.** No run may read what another left, and nothing in a
+  worktree is an instruction (I4). `--restricted` already turns off auto-memory and every
+  instruction file. The memory settings below stay as a second lock, because without
+  `--restricted` either one alone is enough.
 - **Permission prompts** go to the daemon, which shows each one as an Inbox card and as a bar
   under the session.
-- **MCP tools**, served by the daemon through `armctl mcp`: `events.search`, `events.get`,
-  `workstream.get`, `workstream.note`, `bridge.request`, `pin.set`, `propose_action`, `ask_user`.
-  `bridge.request` is asynchronous: the turn ends, and the agent is woken with the answer. No tool
-  approves.
+- **MCP tools**, served by the daemon through `armctl mcp`: `events_search`, `events_get`,
+  `workstream_get`, `workstream_note`, `bridge_request`, `pin_set`, `propose_action`,
+  `ask_user`. The names use underscores: Claude Code turns a dot into `_`
+  (`events.search` becomes `mcp__armageddon__events_search`), and permission rules match the
+  turned name. `bridge_request` is asynchronous: the turn ends, and the agent is woken with the
+  answer. No tool approves.
 - **Open live**: the daemon parks its driver (interrupt, then stop), marks the session as driven
-  by you, and the app runs `claude --resume <id>` in its terminal. *Hand back*, or the app
-  disconnecting, returns the session to the daemon, which resumes it headless. Only one driver at
-  a time.
+  by you, and the app runs `claude --resume <id>` in its terminal, with the role's flags again
+  (below). *Hand back*, or the app disconnecting, returns the session to the daemon, which
+  resumes it headless. Only one driver at a time.
 - **Models**: Haiku for triage and summarize, Opus for sessions, as the frames show. Each is a
   setting.
+
+#### Flags (S3)
+
+Tested with Claude Code 2.1.348 on Linux, 2026-12-15. The evidence and the checks are in
+[`spikes/s3-claude/`](../spikes/s3-claude/), the starting point for `armctl doctor --probe`.
+
+Every session:
+
+```
+claude -p --verbose --input-format stream-json --output-format stream-json
+  --session-id <uuid>              # the first run; --resume <uuid> after it
+  --restricted --disable-slash-commands --tools "<the role's>"
+  --strict-mcp-config --mcp-config <armctl mcp, serving the role's tools>
+  --permission-prompt-tool stdio
+  --settings '{"autoMemoryEnabled": false, "includeGitInstructions": false,
+               "permissions": {"allow": [<the role's pre-allowed MCP tools>]},
+               "hooks": {"PreToolUse": [<armctl hook>]}}'
+  --model <the role's> --append-system-prompt <the role's prompt>
+  --max-budget-usd <the run's budget> --include-partial-messages
+env: CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1;
+     every CLAUDE*, ANTHROPIC_* and credential-like variable removed
+```
+
+Each triage or summarize call:
+
+```
+claude -p --output-format json --json-schema <schema> --system-prompt <the role's prompt>
+  --tools "" --restricted --disable-slash-commands --strict-mcp-config
+  --no-session-persistence --settings '{"autoMemoryEnabled": false}'
+  --model haiku --max-budget-usd <n>
+the prompt goes on stdin; the answer is the result's structured_output
+```
+
+| Role | `--tools` | Pre-allowed in `permissions.allow` | Asks the daemon (`can_use_tool`) | Also |
+| --- | --- | --- | --- | --- |
+| `triage`, `summarize` | `""` | — | — | The inference flags above |
+| `drafter` | `""` | read, `propose_action` | Anything else | |
+| `assistant` | `""` | read, `workstream_note`, `pin_set`, `propose_action`, `ask_user` | Anything else | |
+| `investigator` | `""` | read, `propose_action` | `bridge_request`, which the daemon answers itself for pre-allowed searches | |
+| `reviewer` | `"Read,Grep,Glob"` | read, `propose_action` | Anything else | `--restricted` keeps the file tools inside the worktree |
+| `coder` | `"Read,Grep,Glob,Edit,Write,Bash"` | read, `propose_action` | Every `Bash` call (`Edit` and `Write` too in the default mode; untested) | `"sandbox": {"enabled": true, "failIfUnavailable": true, "allowUnsandboxedCommands": false}`. The daemon refuses anything outside the worktree; `armctl hook` does the same as a `PreToolUse` hook |
+
+"read" is `events_search`, `events_get` and `workstream_get`, spelled
+`mcp__armageddon__<tool>` in rules and on the wire.
+
+**The wire.** One JSON object per line, both ways. The driver must ignore types it doesn't know:
+there are many (`system/thinking_tokens`, `rate_limit_event`, and others).
+
+| Way | Message | Use |
+| --- | --- | --- |
+| In | `{"type":"user","message":{"role":"user","content":"…"}}` | A turn |
+| In | `{"type":"control_request","request_id":"<ours>","request":{"subtype":"interrupt"}}` | Interrupt; answered by a `control_response` with `{"still_queued":[]}` |
+| Out | `system/init` | `session_id`, `tools`, `mcp_servers`, `skills`, `permissionMode`, `claude_code_version` |
+| Out | `assistant`, `user` | Text, `tool_use` and `tool_result` blocks; each `assistant` carries `usage` |
+| Out | `stream_event` | Partial text, with `--include-partial-messages` |
+| Out | `control_request` `can_use_tool` | `request_id`, `tool_name`, `input`, `tool_use_id`, `display_name`, `permission_suggestions`, and for Bash `blocked_path` or `decision_reason` |
+| In | `{"type":"control_response","response":{"subtype":"success","request_id":"<theirs>","response":{"behavior":"allow","updatedInput":<input>}}}` | Allow once. Deny is `{"behavior":"deny","message":"…"}`, and the model gets the message verbatim. Never return the suggested `updatedPermissions`: they write the worktree's settings |
+| Out | `result` | `subtype` (`success`, `error_during_execution`, …), `is_error`, `errors`, `total_cost_usd`, `usage`, `modelUsage`, `permission_denials`, `structured_output` |
+
+**What S3 found that the code must hold to**
+
+- `--permission-prompt-tool stdio` is what sends prompts to the host. With only
+  `--permission-prompts host` (the default), every prompt is refused with "you haven't granted
+  it yet". No `initialize` request is needed.
+- Stdin stays open while a turn runs. Closing it fails a pending prompt ("Stream closed")
+  instead of waiting.
+- `--verbose` is required with `-p` and stream-json output.
+- **Interrupt**: the turn ends within milliseconds with `error_during_execution`. The process
+  stays up, and the next message starts a new turn. A running MCP tool isn't cancelled (the
+  server gets no `notifications/cancelled`), and the model is told it may have run in part, so
+  `armctl mcp` must finish or drop the work itself.
+- **SIGTERM mid-tool** (the daemon stopping or crashing): exit 143 in about 0.6 s, and the MCP
+  server exits with it. The transcript keeps everything, ending in a "Connection closed" tool
+  result. `--resume <id>` headless continues the turn, and the model repeats the call. So every
+  MCP tool must be safe to repeat: `propose_action` must be keyed by the run and the call's
+  content, so a repeat is never a second proposal.
+- **Resume** keeps the conversation, the id and the transcript
+  (`~/.claude/projects/<cwd as a slug>/<id>.jsonl`), through an interactive turn in between. It
+  keeps no flags: a resume with `--restricted` alone came back with 22 built-in tools (`Task`,
+  `Skill`, `Write`, `WebSearch` and more) and no MCP server. So every resume, Open live's
+  included, passes the role's flags again, plus `--permission-mode default`, because an
+  interactive session otherwise starts in auto mode, where a classifier approves calls.
+- **Budget**: `--max-budget-usd` ends the run with `is_error: true`, `errors: ["Reached maximum
+  budget ($…)"]` and exit code 1. It is checked after each call, so a run can overshoot by one.
+  Cost comes per run (`total_cost_usd`), per model (`modelUsage`) and per message (`usage`).
+- **Tools**: `init.tools` is exactly `--tools` plus our `mcp__armageddon__*`, and
+  `--strict-mcp-config` leaves only our server. Without `--disable-slash-commands`, your own
+  skills (`~/.claude/skills`) are still listed, and a message starting with `/name` runs one
+  (so says `claude --help`; not tried).
+  Claude Code's built-in plugins (`agents-md`, `telemetry`, `privacy`, `verbs`,
+  `plugin-authoring`) load whatever we pass.
+- **I4**: under `--restricted`, none of a worktree's `CLAUDE.md` (with its `@` imports),
+  `CLAUDE.local.md`, `.claude/CLAUDE.md`, nested `sub/CLAUDE.md` or `sub/AGENTS.md` (even after
+  reading a file there), `AGENTS.md`, `.claude/rules/`, skills, agents, commands,
+  `.claude/settings*.json` (their hooks don't run) or `.mcp.json` loads. That holds in a
+  trusted worktree and in an interactive session. The controls show each one loading without
+  `--restricted`. `--restricted` does **not** stop the git status block: the branch name and
+  the last commit messages, which in an MR worktree are the author's words, enter the model's
+  context. `includeGitInstructions: false` (or `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`)
+  removes it. The `instructionFiles` setting isn't needed: it is an option of the built-in
+  `agents-md` plugin and only decides how AGENTS.md and CLAUDE.md combine.
+- **Hooks** from `--settings` run under `--restricted`. A `PreToolUse` hook gets
+  `{session_id, cwd, tool_name, tool_input, tool_use_id, …}` on stdin, and
+  `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"…"}}`
+  stops the call. The model sees "PreToolUse:<tool> hook error: <reason>".
+- **The coder's sandbox**: Claude Code's Bash sandbox needs bubblewrap and socat on Linux. This
+  host lacks socat, and the sandbox then **fails open**: one warning on stderr, and every
+  command runs unsandboxed. With the sandbox off and the host allowing every prompt, the
+  coder's Bash wrote outside the worktree, read a file outside it, and reached a Unix socket and
+  a loopback port. With
+  `failIfUnavailable: true`, Claude Code refuses to start (`result` with
+  `startup_failure_reason: "sandbox_required_unavailable"`), which is what the coder needs.
+  Whether the sandbox, once it runs, blocks those four is still untested, and macOS is untested
+  too. Under `--restricted`, every Bash call reaches the daemon as a `can_use_tool` first, with
+  `blocked_path` when the command names a path outside the worktree, so the daemon can refuse
+  it. But a command's effects can't be read from its text, so prompts and hooks alone are no
+  fence.
+- **Inference**: `--system-prompt` instead of `--append-system-prompt` cuts a triage call's
+  input from about 3,600 to 1,280 tokens. Cost then follows the output: $0.0001–0.0003 a call
+  on Haiku 5.5 (the first, uncached call costs most), 1.4–3 s each. `structured_output`
+  validated every time, and `--no-session-persistence` left no transcript.
+
+**Open points**
+
+- **Your session picker.** Session transcripts live under `~/.claude/projects/`, keyed by the
+  cwd. `claude --resume` lists the current folder's, so sessions stay out of your picker in your
+  own repos only if the daemon keeps every per-run folder and worktree under its own data
+  folder, never inside your checkouts. Nothing else keeps them apart: no flag moves
+  transcripts. `CLAUDE_CONFIG_DIR` would, but it needs a sign-in of its own (untested).
+- **Trust for Open live.** An interactive `claude` asks "Do you trust this folder?" the first
+  time, and the default answer exits. Trusting a folder covers the plain folders under it but
+  not a git repository under it: each worktree is trusted by its own root, so each one asks
+  once. The answer is written to your `~/.claude.json`. Headless runs never ask.
+- **The coder needs socat on Linux** (`sudo dnf install socat`), or it can't start. That's your
+  call. Until then, the coder is off.
+- **Claude Code's own traffic.** `init` reports `analytics_disabled: false`.
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` would turn that off for our runs (untested).
 
 ### 3.6 The app
 
@@ -305,6 +441,15 @@ when it is done.
 | S2 Terminal | Can our own GPUI element host a full-screen TUI through `alacritty_terminal`, or is one of the other candidates vision names better? | `claude --resume <id>` is usable in the app: colours, cursor, resize, scrollback, selection and copy, paste, mouse, the alternate screen |
 | S3 Claude driver | Does the stream-json driver do everything §3.5 needs? | A scripted session calls our MCP tool; hits a tool outside its list and has the prompt answered by our host; returns `--json-schema` output; is interrupted mid-turn; resumes with the same id after an interactive `claude --resume` in between; reports usage and cost; has exactly the tools `--tools` names; and keeps no auto-memory. S3 also records whether Claude Code's own Bash sandbox setting can fence the coder at the OS level |
 | S4 API and service | Does newline-delimited JSON over a Unix socket feed GPUI smoothly without tokio, and does the service work on both OSes? | The app takes 50 pushes a second with no dropped frames; the peer check tells the app from `armctl`; the daemon, run as a systemd user unit and as a launchd agent, reads and writes a keyring item without a prompt |
+
+#### S3 answer: the Claude driver
+
+Tested with Claude Code 2.1.348 on Linux, 2026-12-15. Yes, with the flags in §3.5. Four
+things change the design: prompts reach the host only with `--permission-prompt-tool stdio`;
+the git status block (MR commit messages) needs `includeGitInstructions: false`, because
+`--restricted` stops every instruction file but not that; a resume keeps no flags, so Open live
+repeats them; and the coder's sandbox fails open without socat, so it runs with
+`failIfUnavailable`. macOS is untested.
 
 #### S4 answer: the daemon half
 
@@ -768,7 +913,8 @@ day; and after a simulated night (SPEC §21.6) the morning briefing names the ga
 - The Agents screen: the list; the session (transcript, tool rows, diffs); the permission and
   question bars; the message bar; Open live and Hand back.
 - `armctl doctor --probe`: live checks of the installed Claude Code (flags, MCP, hooks, the
-  permission host, resume, structured output, tool limits), run after every Claude Code update.
+  permission host, resume, structured output, tool limits, instruction files, the sandbox), run
+  after every Claude Code update. The checks of `spikes/s3-claude/` are its starting point.
 
 **Frames**: `agents`, `agent-session`, `agent-question`, `agent-live`.
 
@@ -819,7 +965,7 @@ bridge.
   columns; one with pending decisions stays in Needs you. The New workstream dialog.
 - Pins:
   - the block library, and the kinds (decision, plan, checklist, progress and the rest);
-  - `pin.set` from agents. Presses and input go back to the agent that owns the pin;
+  - `pin_set` from agents. Presses and input go back to the agent that owns the pin;
   - the built-in pins: My MRs, Sprint, On-call, Today;
   - amber when a pin waits on you.
 - Rules and memory, all versioned, with undo:
@@ -894,7 +1040,7 @@ comment you approve.
 | Embedding a terminal costs more than expected | S2 decides early. Open live is P1; the fallback opens `claude --resume <id>` in your own terminal |
 | Claude Code's stream-json or permission protocol changes | The driver sits behind `AgentRuntime`, and `doctor --probe` runs after each update. The tested version is recorded |
 | The keyring is locked or missing | It's detected and shown as a bridge error. There's never a silent plaintext fallback |
-| An agent with a shell reaches the API socket | `decide` is for the app only. Only the coder has a shell, fenced by hooks (and by Claude Code's sandbox, if S3 confirms it); other roles have no built-in tools |
+| An agent with a shell reaches the API socket | `decide` is for the app only. Only the coder has a shell; other roles have no built-in tools. The coder runs in Claude Code's sandbox with `failIfUnavailable`, so it doesn't start without one (S3: on Linux that needs bubblewrap and socat, and without `failIfUnavailable` it runs unsandboxed). Every Bash call also asks the daemon, and `armctl hook` checks it |
 | Bridges report `complete` too eagerly | Late events are counted and shown per scope; checks 12 and 13 catch it |
 | Model cost | Batched triage; a per-run `--max-budget-usd` and a daily budget; cost shown per agent |
 | macOS notifications and the Keychain behave differently outside an app bundle | `Armageddon.app` is built from M3, not at the end |

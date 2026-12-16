@@ -40,17 +40,39 @@ const CHOICES_ROW_HEIGHT: f32 = 1070. - 779.;
 struct Sheet {
     focus: FocusHandle,
     primary: FocusHandle,
+    secondary: FocusHandle,
+    plain: FocusHandle,
     icon_button: FocusHandle,
+    danger: FocusHandle,
+    switch: FocusHandle,
+    check: FocusHandle,
+    radio: FocusHandle,
+    segmented: FocusHandle,
     row: FocusHandle,
+    /// The segmented controls' choices, so a click shows.
+    modes: [usize; 2],
 }
 
 impl Sheet {
     fn new(cx: &mut Context<Self>) -> Self {
+        let mut next = 0;
+        let mut stop = || {
+            next += 1;
+            cx.focus_handle().tab_index(next).tab_stop(true)
+        };
         Self {
+            primary: stop(),
+            secondary: stop(),
+            plain: stop(),
+            icon_button: stop(),
+            danger: stop(),
+            switch: stop(),
+            check: stop(),
+            radio: stop(),
+            segmented: stop(),
+            row: stop(),
             focus: cx.focus_handle(),
-            primary: cx.focus_handle().tab_index(1).tab_stop(true),
-            icon_button: cx.focus_handle().tab_index(2).tab_stop(true),
-            row: cx.focus_handle().tab_index(3).tab_stop(true),
+            modes: [0, 0],
         }
     }
 
@@ -67,10 +89,8 @@ impl Sheet {
                 .gap(px(16.))
         };
         let head = |s: &'static str| cell().child(text(12., 400, subtle, s)).into_any_element();
-        let label = |s: &'static str| cell().child(text(12., 400, muted, s)).into_any_element();
+        let label = |s: &'static str| self::label(s, muted);
         let row = |h: f32, cells: Vec<AnyElement>| h_flex().gap(px(24.)).h(px(h)).children(cells);
-        // A row M3 has no button for: its name, and nothing in its cells.
-        let blank = |name: &'static str, h: f32| row(h, vec![label(name)]);
         let primary = |id: &'static str, label: &'static str, state| {
             ui::button(
                 id,
@@ -83,6 +103,38 @@ impl Sheet {
             .tab_stop(false)
         };
         let placed = |e: AnyElement| cell().child(e).into_any_element();
+        let kind_row = |name: &'static str,
+                        kind: ButtonKind,
+                        label: &'static str,
+                        focus: &FocusHandle,
+                        busy: Option<&'static str>| {
+            let b = |id: &'static str, state| {
+                ui::button(id, label, kind, ButtonHeight::Regular, state, cx).tab_stop(false)
+            };
+            let last = cell().child(b(name, Disabled)).children(
+                busy.map(|busy| ui::button("busy", busy, kind, ButtonHeight::Regular, Busy, cx)),
+            );
+            row(
+                28.,
+                vec![
+                    self::label(name, muted),
+                    placed(b("default", Ready).into_any_element()),
+                    placed(b("hover", Ready).into_any_element()),
+                    placed(b("pressed", Ready).into_any_element()),
+                    placed(
+                        b("focus", Ready)
+                            .track_focus(focus)
+                            .tab_stop(true)
+                            .into_any_element(),
+                    ),
+                    last.into_any_element(),
+                ],
+            )
+            .id(name)
+        };
+        let sized = |id: &'static str, label: &'static str, height| {
+            ui::button(id, label, ButtonKind::Secondary, height, Ready, cx).tab_stop(false)
+        };
         let dots = |id: &'static str, focus: &FocusHandle| {
             ui::icon_button(id, "ellipsis", focus, cx.theme().background, window, cx)
                 .into_any_element()
@@ -120,8 +172,20 @@ impl Sheet {
                         .into_any_element(),
                 ],
             ))
-            .child(blank("Secondary", 28.))
-            .child(blank("Plain", 28.))
+            .child(kind_row(
+                "Secondary",
+                ButtonKind::Secondary,
+                "Edit",
+                &self.secondary,
+                Some("Testing"),
+            ))
+            .child(kind_row(
+                "Plain",
+                ButtonKind::Plain,
+                "Not now",
+                &self.plain,
+                None,
+            ))
             .child(row(
                 28.,
                 vec![
@@ -135,8 +199,154 @@ impl Sheet {
                         .into_any_element(),
                 ],
             ))
-            .child(blank("Destructive", 28.))
-            .child(blank("Sizes", 32.))
+            .child(kind_row(
+                "Destructive",
+                ButtonKind::Danger,
+                "Remove",
+                &self.danger,
+                None,
+            ))
+            .child(row(
+                32.,
+                vec![
+                    label("Sizes"),
+                    placed(sized("small", "Small 24", ButtonHeight::Small).into_any_element()),
+                    placed(
+                        sized("regular", "Regular 28", ButtonHeight::Regular).into_any_element(),
+                    ),
+                    placed(sized("card", "Card 32", ButtonHeight::Main).into_any_element()),
+                    placed(
+                        ui::button(
+                            "link",
+                            "Link",
+                            ButtonKind::Link,
+                            ButtonHeight::Regular,
+                            Ready,
+                            cx,
+                        )
+                        .tab_stop(false)
+                        .into_any_element(),
+                    ),
+                ],
+            ))
+    }
+
+    /// The Choices row: switch, checkbox and radio off, on, focused and disabled, as columns
+    /// as wide as their widest cell (the mock's `120px repeat(4, auto)`), then the two segmented
+    /// controls.
+    fn choices(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use armageddon::ui::Choice;
+        let theme = cx.theme();
+        let (muted, surface) = (theme.muted_foreground, theme.background);
+        let subtle = States::current(cx).foreground_subtle.0;
+        // The rows' heights: the heads' line, then each control's own.
+        const ROWS: [f32; 4] = [16., 20., 16., 16.];
+        let cell = |row: usize, e: AnyElement| {
+            div()
+                .h(px(ROWS[row]))
+                .flex()
+                .items_center()
+                .child(e)
+                .into_any_element()
+        };
+        let column = |cells: Vec<AnyElement>| v_flex().gap(px(16.)).children(cells);
+        let quiet: Vec<FocusHandle> = (0..9).map(|_| cx.focus_handle().tab_stop(false)).collect();
+        type Draw = fn(
+            &'static str,
+            bool,
+            Choice,
+            &FocusHandle,
+            ui::OnChoice,
+            Hsla,
+            &Window,
+            &App,
+        ) -> AnyElement;
+        let kinds: [(&str, Draw, &FocusHandle); 3] = [
+            (
+                "Switch",
+                |id, on, c, f, o, s, w, cx| ui::switch(id, on, c, f, o, s, w, cx),
+                &self.switch,
+            ),
+            (
+                "Checkbox",
+                |id, on, c, f, o, s, w, cx| ui::checkbox(id, on, c, f, o, s, w, cx),
+                &self.check,
+            ),
+            (
+                "Radio",
+                |id, on, c, f, o, s, w, cx| ui::radio(id, on, c, f, o, s, w, cx),
+                &self.radio,
+            ),
+        ];
+        const IDS: [[&str; 4]; 3] = [
+            ["sw-off", "sw-on", "sw-focus", "sw-disabled"],
+            ["ch-off", "ch-on", "ch-focus", "ch-disabled"],
+            ["ra-off", "ra-on", "ra-focus", "ra-disabled"],
+        ];
+        let mut columns = vec![
+            div()
+                .w(px(120.))
+                .flex_none()
+                .child(column(
+                    std::iter::once(cell(0, div().into_any_element()))
+                        .chain(kinds.iter().enumerate().map(|(k, (name, ..))| {
+                            cell(k + 1, text(12., 400, muted, *name).into_any_element())
+                        }))
+                        .collect(),
+                ))
+                .into_any_element(),
+        ];
+        for (col, head) in ["Off", "On", "Focused", "Disabled"].into_iter().enumerate() {
+            let mut cells = vec![cell(0, text(12., 400, subtle, head).into_any_element())];
+            for (k, (_, draw, focus)) in kinds.iter().enumerate() {
+                let (on, choice, focus) = match col {
+                    0 => (false, Choice::Ready, &quiet[k * 3]),
+                    1 => (true, Choice::Ready, &quiet[k * 3 + 1]),
+                    2 => (true, Choice::Ready, *focus),
+                    _ => (true, Choice::Disabled, &quiet[k * 3 + 2]),
+                };
+                let control = draw(
+                    IDS[k][col],
+                    on,
+                    choice,
+                    focus,
+                    Box::new(|_, _| {}),
+                    surface,
+                    window,
+                    cx,
+                );
+                cells.push(cell(k + 1, control));
+            }
+            columns.push(column(cells).into_any_element());
+        }
+        let entity = cx.entity();
+        let seg = |ix: usize, options: &[&'static str], focus: &FocusHandle| {
+            let entity = entity.clone();
+            ui::segmented(
+                ("seg", ix),
+                options,
+                self.modes[ix],
+                focus,
+                move |chosen, _, cx| {
+                    entity.update(cx, |sheet, cx| {
+                        sheet.modes[ix] = chosen;
+                        cx.notify();
+                    })
+                },
+                window,
+                cx,
+            )
+        };
+        let quiet_seg = cx.focus_handle().tab_stop(false);
+        v_flex()
+            .child(h_flex().gap(px(24.)).items_start().children(columns))
+            .child(
+                h_flex()
+                    .mt(px(24.))
+                    .gap(px(16.))
+                    .child(seg(0, &["Command", "URL"], &self.segmented))
+                    .child(seg(1, &["All", "Messages", "As you"], &quiet_seg)),
+            )
     }
 
     fn sidebar_rows(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -211,9 +421,19 @@ impl Sheet {
                     .gap(px(8.))
                     .child(icon("circle-dashed", 16, states.degraded.foreground.0))
                     .child(
-                        text(12., 400, muted, "GitLab and Splunk are behind")
-                            .min_w_0()
-                            .truncate(),
+                        // Two behind, in the words the sidebar uses: "2 sources are behind".
+                        text(
+                            12.,
+                            400,
+                            muted,
+                            armageddon::bridges::words::health_line(&[
+                                "GitLab".into(),
+                                "Splunk".into(),
+                            ])
+                            .unwrap_or_default(),
+                        )
+                        .min_w_0()
+                        .truncate(),
                     ),
             )
     }
@@ -313,6 +533,7 @@ impl Sheet {
 impl Render for Sheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let buttons = self.buttons(window, cx).into_any_element();
+        let choices = self.choices(window, cx).into_any_element();
         let sidebar_rows = self.sidebar_rows(window, cx).into_any_element();
         let theme = cx.theme();
         let (fg, muted) = (theme.foreground, theme.muted_foreground);
@@ -347,8 +568,7 @@ impl Render for Sheet {
                     .gap(px(48.))
                     .h(px(CHOICES_ROW_HEIGHT))
                     .flex_none()
-                    // Choices: not in M3.
-                    .child(column(HALF))
+                    .child(column(HALF).child(h2("Choices")).child(choices))
                     .child(column(HALF).child(h2("States")).child(self.states(cx))),
             )
             .child(
@@ -365,6 +585,17 @@ impl Render for Sheet {
                     ),
             )
     }
+}
+
+/// A row's name in the buttons' grid.
+fn label(s: &'static str, muted: Hsla) -> AnyElement {
+    div()
+        .w(px(COLUMN))
+        .flex_none()
+        .flex()
+        .items_center()
+        .child(text(12., 400, muted, s))
+        .into_any_element()
 }
 
 fn main() {

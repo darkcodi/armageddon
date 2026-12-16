@@ -9,7 +9,7 @@ use gpui::{
     ParentElement as _, SharedString, Styled, Transformation, div, percentage, point, px, svg,
 };
 use gpui_component::Disableable as _;
-use gpui_component::button::{Button, ButtonRounded, ButtonVariants as _};
+use gpui_component::button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, FocusableExt, Sizable as _, Size};
 
 use crate::assets::{DISPLAY, SANS, icon_path};
@@ -190,11 +190,23 @@ pub enum ButtonHeight {
     Small,
 }
 
-/// A labelled button's kind. M3 draws only the primary; DESIGN's others come with the items
-/// that draw them.
+/// A labelled button's kind, as the mock's `.btn` classes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ButtonKind {
+    /// `.btn.primary`: one per view.
     Primary,
+    /// `.btn`: the secondary fill.
+    Secondary,
+    /// `.btn.plain`: no fill, muted text.
+    Plain,
+    /// `.btn.plain.fg`: no fill, the foreground's text ("Show log").
+    PlainForeground,
+    /// `.btn.plain.danger-t`: no fill, the failed colour's text ("Remove bridge…").
+    PlainDanger,
+    /// `.btn.danger`: a dialog's destructive action.
+    Danger,
+    /// `.btn.link`: inline, the link colour, no height or padding of its own.
+    Link,
 }
 
 /// What a labelled button can do now.
@@ -238,16 +250,46 @@ pub fn button(
         ButtonHeight::Small => (24., 8.),
     };
     let theme = cx.theme();
+    let none = gpui::transparent_black();
     let (bg, fg) = match kind {
         ButtonKind::Primary => (theme.button_primary, theme.button_primary_foreground),
+        ButtonKind::Secondary => (theme.secondary, theme.foreground),
+        ButtonKind::Plain => (none, theme.muted_foreground),
+        ButtonKind::PlainForeground => (none, theme.foreground),
+        ButtonKind::PlainDanger => (none, States::current(cx).failed.foreground.0),
+        ButtonKind::Danger => (theme.danger, theme.danger_foreground),
+        ButtonKind::Link => (none, theme.link),
     };
-    let button = Button::new(id)
-        .with_size(Size::Large)
-        .font_weight(FontWeight::MEDIUM)
-        .h(px(h))
-        .px(px(side));
+    let button = Button::new(id).with_size(Size::Large);
+    let button = if kind == ButtonKind::Link {
+        button.font_weight(FontWeight::NORMAL).h_auto().p_0()
+    } else {
+        button.font_weight(FontWeight::MEDIUM).h(px(h)).px(px(side))
+    };
+    // The library's own variants other than the primary draw what the mock doesn't: a tint for
+    // the danger fill, an outline on the default, an underline on the link. The others are its
+    // custom variant, with the mock's colours: hover and pressed as given, and the resting fill
+    // (which the variant would tint) set over it.
+    let (hover, pressed, hover_fg) = match kind {
+        ButtonKind::Primary => (none, none, fg),
+        ButtonKind::Secondary => (theme.secondary_hover, theme.secondary_active, fg),
+        ButtonKind::Plain => (theme.accent, theme.accent, theme.foreground),
+        ButtonKind::PlainForeground | ButtonKind::PlainDanger => (theme.accent, theme.accent, fg),
+        ButtonKind::Danger => (theme.danger_hover, theme.danger_active, fg),
+        ButtonKind::Link => (none, none, fg),
+    };
     let button = match kind {
         ButtonKind::Primary => button.primary(),
+        _ => button
+            .custom(
+                ButtonCustomVariant::new(cx)
+                    .color(bg)
+                    .foreground(fg)
+                    .hover_foreground(hover_fg)
+                    .hover(hover)
+                    .active(pressed),
+            )
+            .bg(bg),
     };
     // The library's sizes set no 12 px label: a small button's label is its own text in the
     // button's colours, and the label its name.
@@ -494,6 +536,265 @@ fn icon_button_body(name: &str, cx: &App) -> gpui::Div {
         .child(icon(name, 16, cx.theme().muted_foreground))
 }
 
+/// Whether a choice (switch, checkbox, radio) takes input now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Choice {
+    Ready,
+    /// As when ready, at [`DISABLED_OPACITY`] over what it sits on, with no id: neither click
+    /// nor focus reaches it.
+    Disabled,
+}
+
+/// `color` at [`DISABLED_OPACITY`] over `surface`, as one layer. GPUI fades each shape on its
+/// own, so a faded thumb would show the faded track through it; a control is blended instead.
+fn faded(color: Hsla, surface: Hsla, choice: Choice) -> Hsla {
+    match choice {
+        Choice::Ready => color,
+        Choice::Disabled => surface.blend(color.opacity(DISABLED_OPACITY)),
+    }
+}
+
+/// What a choice does when clicked, or when Space or Enter is pressed with its focus.
+pub type OnChoice = Box<dyn Fn(&mut gpui::Window, &mut App)>;
+
+/// A choice's body. Ready, it takes the focus and the click (Space and Enter click a focused
+/// element), the click goes no further (a row it sits in takes none), and it shows the focus
+/// ring over `surface`. Disabled, it has no id: nothing can make it clickable.
+fn choice_body(
+    id: impl Into<gpui::ElementId>,
+    body: gpui::Div,
+    radius: f32,
+    choice: Choice,
+    focus: &gpui::FocusHandle,
+    on_click: OnChoice,
+    surface: Hsla,
+    window: &gpui::Window,
+    cx: &App,
+) -> gpui::AnyElement {
+    use gpui::prelude::FluentBuilder as _;
+    use gpui::{InteractiveElement as _, StatefulInteractiveElement as _};
+    let body = body.relative().flex_none();
+    match choice {
+        Choice::Ready => body
+            .id(id)
+            .track_focus(focus)
+            .on_click(move |_, window, cx| {
+                cx.stop_propagation();
+                on_click(window, cx);
+            })
+            .when(ring_shown(focus, window), |s| {
+                s.child(focus_ring_over(radius, surface, cx))
+            })
+            .into_any_element(),
+        Choice::Disabled => body.into_any_element(),
+    }
+}
+
+/// The mock's `.switch`: 32 × 20, the primary fill when on and the pressed secondary off, a
+/// white 16 px thumb with its shadow.
+pub fn switch(
+    id: impl Into<gpui::ElementId>,
+    on: bool,
+    choice: Choice,
+    focus: &gpui::FocusHandle,
+    on_click: OnChoice,
+    surface: Hsla,
+    window: &gpui::Window,
+    cx: &App,
+) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let track = if on {
+        theme.primary
+    } else {
+        theme.secondary_active
+    };
+    let thumb = div()
+        .absolute()
+        .top(px(2.))
+        .left(px(if on { 14. } else { 2. }))
+        .size(px(16.))
+        .rounded_full()
+        .bg(faded(gpui::white(), surface, choice))
+        .when_shadow(choice == Choice::Ready);
+    let body = div()
+        .w(px(32.))
+        .h(px(20.))
+        .rounded(px(10.))
+        .bg(faded(track, surface, choice))
+        .child(thumb);
+    choice_body(id, body, 10., choice, focus, on_click, surface, window, cx)
+}
+
+/// The mock's `.check`: 16 square, rounded 4, the field's fill in a 1 px line off, the primary
+/// fill with a white tick on.
+pub fn checkbox(
+    id: impl Into<gpui::ElementId>,
+    on: bool,
+    choice: Choice,
+    focus: &gpui::FocusHandle,
+    on_click: OnChoice,
+    surface: Hsla,
+    window: &gpui::Window,
+    cx: &App,
+) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let input = States::current(cx).input_background.0;
+    let body = div()
+        .size(px(16.))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_center();
+    let body = if on {
+        body.bg(faded(theme.primary, surface, choice)).child(icon(
+            "check",
+            12,
+            faded(gpui::white(), surface, choice),
+        ))
+    } else {
+        body.bg(faded(input, surface, choice))
+            .border_1()
+            .border_color(faded(theme.input, surface, choice))
+    };
+    choice_body(id, body, 4., choice, focus, on_click, surface, window, cx)
+}
+
+/// The mock's `.radio`: a 16 px circle, the field's fill in a 1 px line off, a 5 px ring of the
+/// primary around white on.
+pub fn radio(
+    id: impl Into<gpui::ElementId>,
+    on: bool,
+    choice: Choice,
+    focus: &gpui::FocusHandle,
+    on_click: OnChoice,
+    surface: Hsla,
+    window: &gpui::Window,
+    cx: &App,
+) -> gpui::AnyElement {
+    let theme = cx.theme();
+    let input = States::current(cx).input_background.0;
+    let body = div()
+        .size(px(16.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center();
+    let body = if on {
+        body.bg(faded(theme.primary, surface, choice)).child(
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .bg(faded(gpui::white(), surface, choice)),
+        )
+    } else {
+        body.bg(faded(input, surface, choice))
+            .border_1()
+            .border_color(faded(theme.input, surface, choice))
+    };
+    choice_body(id, body, 8., choice, focus, on_click, surface, window, cx)
+}
+
+/// The mock's `.seg`: its options in a 2 px inset of the secondary fill, rounded 8; each 24 tall
+/// with 10 a side, medium and muted, the selected one raised on the background. Focusable as
+/// one control: Left and Right choose the one before or after, and a click chooses that one.
+pub fn segmented(
+    id: impl Into<gpui::ElementId>,
+    options: &[&'static str],
+    selected: usize,
+    focus: &gpui::FocusHandle,
+    on_select: impl Fn(usize, &mut gpui::Window, &mut App) + 'static,
+    window: &gpui::Window,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    use gpui::prelude::FluentBuilder as _;
+    use gpui::{InteractiveElement as _, StatefulInteractiveElement as _};
+    let theme = cx.theme();
+    let raised = if theme.mode.is_dark() {
+        gpui::rgb(0x48484c).into()
+    } else {
+        theme.background
+    };
+    let on_select = std::rc::Rc::new(on_select);
+    let count = options.len();
+    let keys = on_select.clone();
+    let segments = options.iter().enumerate().map(|(ix, label)| {
+        let on_select = on_select.clone();
+        let chosen = ix == selected;
+        div()
+            .id(ix)
+            .h(px(24.))
+            .px(px(10.))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .when(chosen, |s| {
+                s.bg(raised).shadow(vec![BoxShadow {
+                    color: gpui::black().opacity(0.2),
+                    offset: point(px(0.), px(1.)),
+                    blur_radius: px(2.),
+                    spread_radius: px(0.),
+                    inset: false,
+                }])
+            })
+            .child(text(
+                13.,
+                500,
+                if chosen {
+                    theme.foreground
+                } else {
+                    theme.muted_foreground
+                },
+                *label,
+            ))
+            .on_click(move |_, window, cx| on_select(ix, window, cx))
+    });
+    div()
+        .relative()
+        .flex()
+        .flex_none()
+        .p(px(2.))
+        .gap(px(2.))
+        .rounded(px(8.))
+        .bg(theme.secondary)
+        .children(segments)
+        .id(id)
+        .track_focus(focus)
+        .on_key_down(move |event, window, cx| {
+            let next = match event.keystroke.key.as_str() {
+                "left" => selected.checked_sub(1),
+                "right" => (selected + 1 < count).then_some(selected + 1),
+                _ => None,
+            };
+            if let Some(next) = next {
+                keys(next, window, cx);
+            }
+        })
+        .when(ring_shown(focus, window), |s| {
+            s.child(focus_ring_over(8., theme.background, cx))
+        })
+}
+
+trait ThumbShadow {
+    fn when_shadow(self, ready: bool) -> Self;
+}
+
+impl ThumbShadow for gpui::Div {
+    /// The mock's thumb shadow, `0 1px 2px` at a quarter black; none disabled, where it would
+    /// darken the faded track.
+    fn when_shadow(self, ready: bool) -> Self {
+        if !ready {
+            return self;
+        }
+        self.shadow(vec![BoxShadow {
+            color: gpui::black().opacity(0.25),
+            offset: point(px(0.), px(1.)),
+            blur_radius: px(2.),
+            spread_radius: px(0.),
+            inset: false,
+        }])
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
@@ -706,6 +1007,295 @@ mod tests {
                 "regular", "regular", "main", "small", "regular", "main", "small"
             ]
         );
+    }
+
+    /// One ready button of each kind, labelled "Edit", beside the label alone.
+    struct Kinds;
+
+    const KINDS: [(&str, ButtonKind); 6] = [
+        ("secondary", ButtonKind::Secondary),
+        ("plain", ButtonKind::Plain),
+        ("plain-fg", ButtonKind::PlainForeground),
+        ("plain-danger", ButtonKind::PlainDanger),
+        ("danger", ButtonKind::Danger),
+        ("link", ButtonKind::Link),
+    ];
+
+    impl Render for Kinds {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            window.set_rem_size(cx.theme().font_size);
+            let fg = cx.theme().foreground;
+            let fit = |selector: &'static str| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .debug_selector(move || selector.into())
+            };
+            div()
+                .p(px(40.))
+                .flex()
+                .items_start()
+                .gap(px(10.))
+                .children(KINDS.map(|(selector, kind)| {
+                    fit(selector).child(button(
+                        selector,
+                        "Edit",
+                        kind,
+                        ButtonHeight::Regular,
+                        ButtonState::Ready,
+                        cx,
+                    ))
+                }))
+                .child(fit("edit").child(text(13., 400, fg, "Edit")))
+        }
+    }
+
+    fn kinds(cx: &mut gpui::TestAppContext) -> &mut gpui::VisualTestContext {
+        init(cx);
+        let (_, cx) = cx.add_window_view(|_, _| Kinds);
+        cx.run_until_parked();
+        cx
+    }
+
+    /// The mock's fills, as the library would not draw them: its danger button is a 20 % tint,
+    /// its default one a background with an outline.
+    #[gpui::test]
+    fn each_kind_rests_in_the_mocks_fill(cx: &mut gpui::TestAppContext) {
+        let cx = kinds(cx);
+        let (secondary, danger) = cx.update(|_, cx| (cx.theme().secondary, cx.theme().danger));
+        assert_eq!(fill(cx, "secondary"), Some(secondary));
+        assert_eq!(fill(cx, "danger"), Some(danger));
+        for plain in ["plain", "plain-fg", "plain-danger", "link"] {
+            let fill = fill(cx, plain);
+            assert!(fill.is_none_or(|f| f.a == 0.), "{plain}: {fill:?}");
+        }
+    }
+
+    #[gpui::test]
+    fn under_the_pointer_each_kind_takes_the_mocks_hover(cx: &mut gpui::TestAppContext) {
+        let cx = kinds(cx);
+        let (secondary, accent, danger) = cx.update(|_, cx| {
+            let t = cx.theme();
+            (t.secondary_hover, t.accent, t.danger_hover)
+        });
+        for (selector, hover) in [
+            ("secondary", secondary),
+            ("plain", accent),
+            ("danger", danger),
+        ] {
+            let centre = bounds(cx, selector).center();
+            cx.simulate_mouse_move(centre, None, gpui::Modifiers::default());
+            cx.run_until_parked();
+            assert_eq!(fill(cx, selector), Some(hover), "{selector}");
+        }
+    }
+
+    /// The mock's `.btn.link`: the label alone, no height or padding of its own.
+    #[gpui::test]
+    fn a_link_is_its_label(cx: &mut gpui::TestAppContext) {
+        let cx = kinds(cx);
+        let edit = bounds(cx, "edit").size;
+        let link = bounds(cx, "link").size;
+        assert_eq!(link.width, edit.width);
+        assert!(link.height < px(28.), "{link:?}");
+    }
+
+    /// A switch, a checkbox and a radio, ready, then the same disabled, and both segmented
+    /// controls, each counting what it is given.
+    struct Choices {
+        focus: Vec<gpui::FocusHandle>,
+        on: Rc<RefCell<Vec<&'static str>>>,
+        selected: Rc<RefCell<usize>>,
+    }
+
+    const CHOICES: [&str; 6] = [
+        "switch",
+        "check",
+        "radio",
+        "switch-off",
+        "check-off",
+        "radio-off",
+    ];
+
+    impl Render for Choices {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let surface = cx.theme().background;
+            let mut row = div().p(px(40.)).flex().items_start().gap(px(10.));
+            for (ix, id) in CHOICES.into_iter().enumerate() {
+                let choice = if ix < 3 {
+                    Choice::Ready
+                } else {
+                    Choice::Disabled
+                };
+                let draw = match ix % 3 {
+                    0 => switch,
+                    1 => checkbox,
+                    _ => radio,
+                };
+                let on = self.on.clone();
+                let on_click: OnChoice = Box::new(move |_, _| on.borrow_mut().push(id));
+                let control = draw(
+                    id,
+                    true,
+                    choice,
+                    &self.focus[ix],
+                    on_click,
+                    surface,
+                    window,
+                    cx,
+                );
+                row = row.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .debug_selector(move || id.into())
+                        .child(control),
+                );
+            }
+            let selected = self.selected.clone();
+            let now = *self.selected.borrow();
+            row.child(
+                segmented(
+                    "seg",
+                    &["All", "Messages", "As you"],
+                    now,
+                    &self.focus[6],
+                    move |ix, _, _| *selected.borrow_mut() = ix,
+                    window,
+                    cx,
+                )
+                .debug_selector(|| "seg".into()),
+            )
+        }
+    }
+
+    fn choices(
+        cx: &mut gpui::TestAppContext,
+    ) -> (
+        Entity<Choices>,
+        Rc<RefCell<Vec<&'static str>>>,
+        Rc<RefCell<usize>>,
+        &mut gpui::VisualTestContext,
+    ) {
+        init(cx);
+        let on = Rc::new(RefCell::new(Vec::new()));
+        let selected = Rc::new(RefCell::new(0));
+        let (view, cx) = cx.add_window_view({
+            let (on, selected) = (on.clone(), selected.clone());
+            move |_, cx| Choices {
+                focus: (0..7)
+                    .map(|ix| cx.focus_handle().tab_index(ix).tab_stop(true))
+                    .collect(),
+                on,
+                selected,
+            }
+        });
+        cx.run_until_parked();
+        (view, on, selected, cx)
+    }
+
+    /// Draws the window again: the views here keep their state outside GPUI, so nothing
+    /// notifies.
+    fn redraw(cx: &mut gpui::VisualTestContext) {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+    }
+
+    fn press(cx: &mut gpui::VisualTestContext, key: &'static str) {
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        redraw(cx);
+    }
+
+    /// The mock's `.switch.on`: 32 × 20 in the primary, the thumb 2 in from its right edge.
+    #[gpui::test]
+    fn a_switch_is_the_mocks(cx: &mut gpui::TestAppContext) {
+        let (_, _, _, cx) = choices(cx);
+        let primary = cx.update(|_, cx| cx.theme().primary);
+        let track = bounds(cx, "switch");
+        assert_eq!(track.size, gpui::size(px(32.), px(20.)));
+        assert_eq!(fill(cx, "switch"), Some(primary));
+        // In the window's device pixels.
+        let (thumb, track) = cx.update(|window, _| {
+            let track = track.scale(window.scale_factor());
+            let thumb = window
+                .painted_quads()
+                .iter()
+                .find(|q| {
+                    q.background.as_solid() == Some(gpui::white())
+                        && track.contains(&q.bounds.origin)
+                })
+                .map(|q| q.bounds);
+            (thumb, track)
+        });
+        let thumb = thumb.unwrap();
+        let scale = track.size.width.0 / 32.;
+        assert_eq!(thumb.size.width.0, 16. * scale);
+        assert_eq!(thumb.size.height.0, 16. * scale);
+        assert_eq!(thumb.right().0, track.right().0 - 2. * scale);
+        assert_eq!(thumb.top().0, track.top().0 + 2. * scale);
+        // Disabled, as when ready over the window, at 40 %: one colour, blended.
+        let surface = cx.update(|_, cx| cx.theme().background);
+        assert_eq!(
+            fill(cx, "switch-off"),
+            Some(surface.blend(primary.opacity(DISABLED_OPACITY)))
+        );
+    }
+
+    /// Ready, a choice takes the click, and Space or Enter with the focus; disabled, neither,
+    /// and Tab passes it by.
+    #[gpui::test]
+    fn a_disabled_choice_takes_no_click_and_no_focus(cx: &mut gpui::TestAppContext) {
+        let (view, on, _, cx) = choices(cx);
+        for id in CHOICES {
+            let centre = bounds(cx, id).center();
+            cx.simulate_click(centre, gpui::Modifiers::default());
+        }
+        assert_eq!(*on.borrow(), vec!["switch", "check", "radio"]);
+        on.borrow_mut().clear();
+        // The last click gave the radio the focus; Tab passes the three disabled ones for the
+        // segmented control, then comes round to the ready ones.
+        let focus = view.read_with(cx, |view, _| view.focus.clone());
+        cx.update(|window, cx| {
+            assert!(focus[2].is_focused(window));
+            window.focus_next(cx);
+            assert!(focus[6].is_focused(window));
+        });
+        for key in ["space", "enter", "space"] {
+            cx.update(|window, cx| {
+                window.focus_next(cx);
+                window.draw(cx).clear(cx);
+            });
+            press(cx, key);
+        }
+        assert_eq!(*on.borrow(), vec!["switch", "check", "radio"]);
+    }
+
+    #[gpui::test]
+    fn a_segmented_control_chooses_by_click_and_by_arrow(cx: &mut gpui::TestAppContext) {
+        let (_, _, selected, cx) = choices(cx);
+        let seg = bounds(cx, "seg");
+        // The last option, near the control's right end.
+        let point = gpui::point(seg.right() - px(12.), seg.center().y);
+        cx.simulate_click(point, gpui::Modifiers::default());
+        redraw(cx);
+        assert_eq!(*selected.borrow(), 2);
+        cx.simulate_click(seg.center(), gpui::Modifiers::default());
+        redraw(cx);
+        assert_eq!(*selected.borrow(), 1, "the middle option");
+        press(cx, "right");
+        assert_eq!(*selected.borrow(), 2);
+        press(cx, "right");
+        assert_eq!(*selected.borrow(), 2, "no option past the last");
+        press(cx, "left");
+        press(cx, "left");
+        press(cx, "left");
+        assert_eq!(*selected.borrow(), 0, "none before the first");
     }
 
     /// The spinner alone.

@@ -939,6 +939,7 @@ fn rss() -> usize {
 }
 
 /// A hello whose schemas are `schemas` and a payload schema padded so they come to `bytes`.
+#[cfg(target_os = "linux")]
 fn hello_of(mut schemas: Value, bytes: usize) -> armageddon_proto::Hello {
     let size = |v: &Value| serde_json::to_vec(v).unwrap().len();
     let mut hello = json!({
@@ -977,6 +978,7 @@ fn hello_of(mut schemas: Value, bytes: usize) -> armageddon_proto::Hello {
 }
 
 /// A tree of objects `levels` deep, `width` properties each, strings at its leaves.
+#[cfg(target_os = "linux")]
 fn tree(levels: u32, width: usize) -> Value {
     if levels == 0 {
         return json!({"type": "string"});

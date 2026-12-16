@@ -156,6 +156,13 @@ pub struct Field {
     pub unit: Option<String>,
     pub draft: Draft,
     original: Draft,
+    /// The schema's `default`: what applies while the key is left out (SPEC §9.3).
+    default: Option<Value>,
+    /// The values leave the key out and the person hasn't set it: a switch, dropdown, list or
+    /// checks shows the default's state, and the key stays out of `values`. (A field that
+    /// can be empty stands for no key by being empty.)
+    pub left_out: bool,
+    original_left_out: bool,
     bounds: Bounds,
     /// The bridge's, from its last 422; gone once the field is edited.
     bridge: Vec<Problem>,
@@ -168,7 +175,7 @@ pub struct Field {
 
 impl Field {
     pub fn is_changed(&self) -> bool {
-        self.draft != self.original
+        self.draft != self.original || self.left_out != self.original_left_out
     }
 
     /// A secret in Replace with nothing typed: Save can't replace it with anything.
@@ -190,6 +197,9 @@ impl Field {
     /// The value the draft stands for; `None` when it leaves the key out (an empty text, an
     /// unparsable number, an empty raw field) or is a secret.
     fn value(&self) -> Option<Value> {
+        if self.left_out {
+            return None;
+        }
         match (&self.kind, &self.draft) {
             (_, Draft::Secret { .. }) => None,
             (FieldKind::Integer(_), Draft::Text(text)) => {
@@ -337,6 +347,7 @@ impl Field {
             FieldKind::List {
                 singular: Some(one),
             } => count(n, one),
+            FieldKind::Checks(_) => count(n, singular(&self.title).as_deref().unwrap_or("item")),
             _ => count(n, "item"),
         };
         let b = &self.bounds.list;
@@ -379,6 +390,8 @@ pub struct Section {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct SettingsForm {
+    /// The bridge's name, for Edit as JSON's words.
+    name: String,
     base: Revision,
     /// The values as the bridge gave them, with Edit as JSON's edits laid over.
     doc: Map<String, Value>,
@@ -397,7 +410,7 @@ pub struct SettingsForm {
 }
 
 impl SettingsForm {
-    pub fn new(schema: &SettingsSchema, got: &SettingsGet) -> Self {
+    pub fn new(schema: &SettingsSchema, got: &SettingsGet, name: &str) -> Self {
         let doc: Map<String, Value> = got
             .values
             .iter()
@@ -405,6 +418,7 @@ impl SettingsForm {
             .collect();
         let secrets_set: Vec<&str> = got.secrets_set.iter().map(|n| n.as_str()).collect();
         let mut form = SettingsForm {
+            name: name.to_owned(),
             base: got.revision.clone(),
             original_doc: doc.clone(),
             doc,
@@ -422,7 +436,7 @@ impl SettingsForm {
         let mut nested = Vec::new();
         match &schema.root.kind {
             SettingKind::Object { properties } => {
-                form.add_object(&[], properties, &secrets_set, &mut root, &mut nested)
+                form.add_object(&[], properties, &secrets_set, &mut root, &mut nested, true)
             }
             // A root that isn't an object is one raw field for the whole of `values`.
             _ => {
@@ -450,13 +464,23 @@ impl SettingsForm {
             .filter(|f| matches!(f.kind, FieldKind::Secret))
             .map(|f| f.path.clone())
             .collect();
-        for path in &secrets {
+        // A null is a key left out (SPEC §9.3): not sent back as null.
+        let nulls: Vec<Vec<String>> = form
+            .fields
+            .iter()
+            .filter(|f| get(&form.doc, &f.path).is_some_and(Value::is_null))
+            .map(|f| f.path.clone())
+            .collect();
+        for path in secrets.iter().chain(&nulls) {
             remove(&mut form.doc, path);
             remove(&mut form.original_doc, path);
         }
         form
     }
 
+    /// Adds an object's fields to `section` and its groups to `nested`. With `in_place` (the
+    /// root), each group sits where its `x-order` puts it: the fields before it go out as a
+    /// section of their own first, and those after it start another.
     fn add_object(
         &mut self,
         at: &[String],
@@ -464,7 +488,16 @@ impl SettingsForm {
         secrets_set: &[&str],
         section: &mut Section,
         nested: &mut Vec<Section>,
+        in_place: bool,
     ) {
+        let flush = |section: &mut Section, nested: &mut Vec<Section>| {
+            if in_place && !section.fields.is_empty() {
+                nested.push(Section {
+                    title: section.title.clone(),
+                    fields: std::mem::take(&mut section.fields),
+                });
+            }
+        };
         self.order.insert(
             at.to_vec(),
             properties.iter().map(|p| p.name.clone()).collect(),
@@ -479,12 +512,20 @@ impl SettingsForm {
                 .unwrap_or_else(|| property.name.clone());
             match &property.node.kind {
                 SettingKind::Object { properties } => {
+                    flush(section, nested);
                     let mut inner = Section {
                         title: Some(title),
                         fields: Vec::new(),
                     };
                     let mut deeper = Vec::new();
-                    self.add_object(&path, properties, secrets_set, &mut inner, &mut deeper);
+                    self.add_object(
+                        &path,
+                        properties,
+                        secrets_set,
+                        &mut inner,
+                        &mut deeper,
+                        false,
+                    );
                     nested.push(inner);
                     nested.extend(deeper);
                 }
@@ -502,6 +543,7 @@ impl SettingsForm {
                 }
             }
         }
+        flush(section, nested);
     }
 
     fn push(
@@ -548,13 +590,17 @@ impl SettingsForm {
             SettingKind::Raw(_) | SettingKind::Object { .. } => FieldKind::Raw,
         };
         let name = path.join(".");
-        let draft = match draft_of(&kind, value, node.default.as_ref()) {
-            Some(draft) => draft,
-            // A value the field can't hold is kept as it is, in a JSON editor.
-            None => {
-                kind = FieldKind::Raw;
-                raw_draft(value)
-            }
+        let value = value.filter(|v| !v.is_null());
+        let (draft, left_out) = match value {
+            None => left_out_draft(&kind, node.default.as_ref()),
+            Some(value) => match draft_of(&kind, Some(value)) {
+                Some(draft) => (draft, false),
+                // A value the field can't hold is kept as it is, in a JSON editor.
+                None => {
+                    kind = FieldKind::Raw;
+                    (raw_draft(Some(value)), false)
+                }
+            },
         };
         let draft = match kind {
             FieldKind::Secret => Draft::Secret {
@@ -567,16 +613,25 @@ impl SettingsForm {
             path,
             title: title.to_owned(),
             description: node.description.clone(),
-            placeholder: node.examples.first().map(|e| match e {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            }),
+            // What applies when the field is left empty: its default, else an example.
+            placeholder: node
+                .default
+                .as_ref()
+                .filter(|_| empties(&kind))
+                .or(node.examples.first())
+                .map(|e| match e {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                }),
             kind,
             read_only: node.read_only,
             required,
             unit: node.unit.clone(),
             original: draft.clone(),
             draft,
+            default: node.default.clone(),
+            left_out,
+            original_left_out: left_out,
             bounds,
             bridge: Vec::new(),
             touched: false,
@@ -611,6 +666,7 @@ impl SettingsForm {
             return;
         }
         field.draft = draft;
+        field.left_out = false;
         field.touched = true;
         field.typed = false;
         field.bridge.clear();
@@ -689,6 +745,7 @@ impl SettingsForm {
     pub fn revert(&mut self) {
         for field in &mut self.fields {
             field.draft = field.original.clone();
+            field.left_out = field.original_left_out;
             field.touched = false;
             field.bridge.clear();
         }
@@ -813,6 +870,7 @@ impl SettingsForm {
                 *edit = SecretEdit::Keep;
             }
             field.original = field.draft.clone();
+            field.original_left_out = field.left_out;
             field.touched = false;
             field.bridge.clear();
         }
@@ -935,7 +993,7 @@ impl SettingsForm {
                     self.json = Some((
                         text.to_owned(),
                         Some(format!(
-                            "{}: a secret is set with Replace…, not here",
+                            "{}: a secret is changed with Replace… or Clear, not here",
                             field.name()
                         )),
                     ));
@@ -943,6 +1001,13 @@ impl SettingsForm {
                 }
                 remove(&mut doc, &field.path);
             }
+        }
+        if let Some(key) = self.unknown_key(&doc, &[]) {
+            self.json = Some((
+                text.to_owned(),
+                Some(format!("{key}: not a setting of {}", self.name)),
+            ));
+            return;
         }
         for field in &self.fields {
             if field.read_only && get(&doc, &field.path) != get(&self.original_doc, &field.path) {
@@ -957,22 +1022,29 @@ impl SettingsForm {
             if matches!(self.fields[ix].draft, Draft::Secret { .. }) {
                 continue;
             }
-            let value = get(&doc, &self.fields[ix].path).cloned();
+            let value = get(&doc, &self.fields[ix].path)
+                .filter(|v| !v.is_null())
+                .cloned();
             let field = &self.fields[ix];
-            let draft = match draft_of(&field.kind, value.as_ref(), None) {
-                Some(draft) => draft,
-                None if field.kind == FieldKind::Raw => raw_draft(value.as_ref()),
-                None => {
-                    self.json = Some((
-                        text.to_owned(),
-                        Some(format!("{}: not a value this field takes", field.name())),
-                    ));
-                    return;
-                }
+            let (draft, left_out) = match &value {
+                // Left out: back to its default (SPEC §9.3), and not sent.
+                None => left_out_draft(&field.kind, field.default.as_ref()),
+                Some(value) => match draft_of(&field.kind, Some(value)) {
+                    Some(draft) => (draft, false),
+                    None if field.kind == FieldKind::Raw => (raw_draft(Some(value)), false),
+                    None => {
+                        self.json = Some((
+                            text.to_owned(),
+                            Some(format!("{}: not a value this field takes", field.name())),
+                        ));
+                        return;
+                    }
+                },
             };
-            if draft != self.fields[ix].draft {
+            if draft != field.draft || left_out != field.left_out {
                 let field = &mut self.fields[ix];
                 field.draft = draft;
+                field.left_out = left_out;
                 field.touched = true;
                 field.bridge.clear();
             }
@@ -988,6 +1060,34 @@ impl SettingsForm {
         }
         self.doc = doc;
         self.json = Some((text.to_owned(), None));
+    }
+
+    /// The first key of `map` (the object at `at`) that the schema doesn't name and the bridge
+    /// didn't give, by its dotted path. Under a raw field, or an object the schema doesn't
+    /// describe, anything goes.
+    fn unknown_key(&self, map: &Map<String, Value>, at: &[String]) -> Option<String> {
+        let known = self.order.get(at)?;
+        let given = if at.is_empty() {
+            Some(&self.original_doc)
+        } else {
+            match get(&self.original_doc, at) {
+                Some(Value::Object(given)) => Some(given),
+                _ => None,
+            }
+        };
+        for (key, value) in map {
+            let mut path = at.to_vec();
+            path.push(key.clone());
+            if !known.contains(key) && !given.is_some_and(|g| g.contains_key(key)) {
+                return Some(path.join("."));
+            }
+            if let Value::Object(inner) = value
+                && let Some(unknown) = self.unknown_key(inner, &path)
+            {
+                return Some(unknown);
+            }
+        }
+        None
     }
 
     fn write_object(
@@ -1047,10 +1147,35 @@ impl SettingsForm {
     }
 }
 
-/// A field's draft from its value (or its default when it has none); `None` when the value is
-/// one the field can't hold.
-fn draft_of(kind: &FieldKind, value: Option<&Value>, default: Option<&Value>) -> Option<Draft> {
-    let value = value.or(default);
+/// Whether the field stands for no key by being empty: text, numbers and raw JSON.
+fn empties(kind: &FieldKind) -> bool {
+    matches!(
+        kind,
+        FieldKind::Text
+            | FieldKind::Multiline
+            | FieldKind::Url
+            | FieldKind::Integer(_)
+            | FieldKind::Number(_)
+            | FieldKind::Raw
+    )
+}
+
+/// A field's draft for a key left out, and whether it is `left_out`: one that can be empty is
+/// (its default is its placeholder); a switch, dropdown, list or checks shows its default's
+/// state.
+fn left_out_draft(kind: &FieldKind, default: Option<&Value>) -> (Draft, bool) {
+    if empties(kind) {
+        return (raw_draft(None), false);
+    }
+    let draft = default
+        .and_then(|d| draft_of(kind, Some(d)))
+        .or_else(|| draft_of(kind, None))
+        .unwrap_or_else(|| raw_draft(None));
+    (draft, true)
+}
+
+/// A field's draft from its value; `None` when the value is one the field can't hold.
+fn draft_of(kind: &FieldKind, value: Option<&Value>) -> Option<Draft> {
     Some(match kind {
         FieldKind::Secret => Draft::Secret {
             set: false,
@@ -1212,7 +1337,7 @@ mod tests {
             "revision": "r9", "values": values, "secrets_set": secrets_set,
         }))
         .unwrap();
-        SettingsForm::new(&SettingsSchema::read(&schema), &got)
+        SettingsForm::new(&SettingsSchema::read(&schema), &got, "GitLab")
     }
 
     #[test]
@@ -1359,18 +1484,36 @@ mod tests {
     }
 
     #[test]
-    fn a_root_field_comes_before_the_groups_untitled() {
+    /// QA 86b5b95 note: a group sits where its `x-order` puts it (SPEC §14), and the root's
+    /// fields around it are untitled sections of their own.
+    fn a_group_sits_where_its_x_order_puts_it() {
         let form = form_of(
             json!({"type": "object", "properties": {
-                "auth": {"type": "object", "x-order": 1, "properties": {"key": {"type": "string"}}},
-                "name": {"type": "string", "x-order": 2}
+                "auth": {"type": "object", "x-order": 2, "properties": {"key": {"type": "string"}}},
+                "name": {"type": "string", "x-order": 1},
+                "region": {"type": "string", "x-order": 3},
+                "limits": {"type": "object", "x-order": 4, "properties": {"burst": {"type": "integer"}}}
             }}),
             json!({}),
             &[],
         );
-        let titles: Vec<Option<&str>> =
-            form.sections().iter().map(|s| s.title.as_deref()).collect();
-        assert_eq!(titles, [None, Some("auth")]);
+        let sections: Vec<(Option<&str>, Vec<String>)> = form
+            .sections()
+            .iter()
+            .map(|s| {
+                let names = s.fields.iter().map(|&f| form.fields()[f].name()).collect();
+                (s.title.as_deref(), names)
+            })
+            .collect();
+        assert_eq!(
+            sections,
+            [
+                (None, vec!["name".to_owned()]),
+                (Some("auth"), vec!["auth.key".to_owned()]),
+                (None, vec!["region".to_owned()]),
+                (Some("limits"), vec!["limits.burst".to_owned()]),
+            ]
+        );
     }
 
     #[test]
@@ -1755,26 +1898,187 @@ mod tests {
 
     #[test]
     fn edit_as_json_sets_the_fields_and_keeps_what_they_dont_hold() {
-        let mut form = gitlab();
-        let text = form.json_text().replace("600", "300").replace(
-            "\"include_drafts\": true",
-            "\"include_drafts\": false, \"x\": 1",
-        );
+        // `x` is the bridge's own: no field draws it, and it goes back as typed.
+        let mut given = gitlab_values();
+        given["watching"]["x"] = json!(1);
+        let mut form = form_of(gitlab_schema(), given.clone(), &[]);
+        let text = form
+            .json_text()
+            .replace("600", "300")
+            .replace("\"include_drafts\": true", "\"include_drafts\": false")
+            .replace("\"x\": 1", "\"x\": 2");
         form.edit_json(&text);
         assert_eq!(form.json_error(), None);
         assert_eq!(
             form.fields()[ix(&form, "advanced.request_budget_per_min")].draft,
             Draft::Text("300".into())
         );
-        let mut want = gitlab_values();
+        let mut want = given.clone();
         want["advanced"]["request_budget_per_min"] = json!(300);
         want["watching"]["include_drafts"] = json!(false);
-        want["watching"]["x"] = json!(1);
+        want["watching"]["x"] = json!(2);
         assert_eq!(values(&form.put(no_secret)), want);
         assert!(form.put(no_secret).secrets.is_empty());
-        assert!(form.json_text().contains("\"x\": 1"));
+        assert!(form.json_text().contains("\"x\": 2"));
         form.revert();
-        assert_eq!(values(&form.put(no_secret)), gitlab_values());
+        assert_eq!(values(&form.put(no_secret)), given);
+    }
+
+    /// QA 86b5b95 note: a key neither the schema nor the bridge has is a problem on that key,
+    /// and Save waits; one inside a raw field is the field's.
+    #[test]
+    fn a_key_that_isnt_a_setting_is_named_and_holds_save() {
+        let mut form = gitlab();
+        let text = form.json_text().replace(
+            "\"include_drafts\": true",
+            "\"include_drafts\": false, \"nope\": 1",
+        );
+        form.edit_json(&text);
+        assert_eq!(
+            form.json_error(),
+            Some("watching.nope: not a setting of GitLab")
+        );
+        assert!(!form.can_save());
+        let top = form.json_text().replacen('{', "{\"nope\": 1, ", 1);
+        form.edit_json(&top);
+        assert_eq!(form.json_error(), Some("nope: not a setting of GitLab"));
+
+        let mut raw = form_of(
+            json!({"type": "object", "properties": {
+                "extra": {"title": "Extra", "oneOf": [{"type": "object"}, {"type": "string"}]}}}),
+            json!({"extra": {"a": 1}}),
+            &[],
+        );
+        raw.edit_json("{\"extra\": {\"a\": 1, \"b\": 2}}");
+        assert_eq!(raw.json_error(), None);
+    }
+
+    /// QA 86b5b95 note: the words fit a secret's key removed as well as one typed over.
+    #[test]
+    fn a_secrets_key_in_edit_as_json_says_where_secrets_change() {
+        let mut form = form_of(gitlab_schema(), gitlab_values(), &["server.token"]);
+        let text = form
+            .json_text()
+            .replace(&format!(",\n    \"token\": \"{MASK}\""), "");
+        assert!(!text.contains("token"), "{text}");
+        form.edit_json(&text);
+        assert_eq!(
+            form.json_error(),
+            Some("server.token: a secret is changed with Replace… or Clear, not here")
+        );
+    }
+
+    /// The schema of QA 86b5b95/01: a default on a switch, a dropdown, a number and a list.
+    fn defaults_schema() -> Value {
+        json!({"type": "object", "properties": {
+            "my_handle": {"type": "string", "title": "Your handle", "examples": ["zzz"], "x-order": 1},
+            "interval_minutes": {"type": "integer", "title": "Scan every", "default": 5,
+                                 "examples": [10], "x-order": 2},
+            "region": {"type": "string", "enum": ["eu-1", "us-1"], "default": "eu-1", "x-order": 3},
+            "channels": {"type": "array", "title": "Channels", "items": {"type": "string"},
+                         "default": ["C0123"], "x-order": 4},
+            "notify": {"type": "object", "title": "Notify", "x-order": 5, "properties": {
+                "enabled": {"type": "boolean", "title": "Notify me", "default": true, "x-order": 1},
+                "level": {"type": "string", "x-order": 2}}}}})
+    }
+
+    /// QA 86b5b95/01: a field the values leave out (or give as null) shows its default, the
+    /// default of one that can be empty as its placeholder, and none of them is sent until
+    /// the person sets it.
+    #[test]
+    fn a_field_left_out_shows_its_default_and_isnt_sent() {
+        for (given, kept) in [
+            (json!({"my_handle": "zzz"}), json!({"my_handle": "zed"})),
+            // `notify` is the bridge's own object: it goes back, without its null.
+            (
+                json!({"my_handle": "zzz", "interval_minutes": null, "region": null,
+                       "channels": null, "notify": {"enabled": null}}),
+                json!({"my_handle": "zed", "notify": {}}),
+            ),
+        ] {
+            let mut form = form_of(defaults_schema(), given, &[]);
+            let field = |form: &SettingsForm, name: &str| form.fields()[ix(form, name)].clone();
+            let interval = field(&form, "interval_minutes");
+            assert_eq!(interval.draft, Draft::Text(String::new()));
+            assert_eq!(
+                interval.placeholder.as_deref(),
+                Some("5"),
+                "the default, not the example"
+            );
+            assert_eq!(field(&form, "region").draft, Draft::Text("eu-1".into()));
+            assert_eq!(
+                field(&form, "channels").draft,
+                Draft::List(vec!["C0123".into()])
+            );
+            assert_eq!(field(&form, "notify.enabled").draft, Draft::Bool(true));
+            assert!(!form.is_changed());
+            let my_handle = ix(&form, "my_handle");
+            form.edit(my_handle, Draft::Text("zed".into()));
+            assert_eq!(
+                values(&form.put(no_secret)),
+                kept,
+                "nothing the person didn't set"
+            );
+            // Set to what it shows, it is the person's: sent.
+            let enabled = ix(&form, "notify.enabled");
+            form.edit(enabled, Draft::Bool(true));
+            let mut set = kept.clone();
+            set["notify"] = json!({"enabled": true});
+            assert_eq!(values(&form.put(no_secret)), set);
+            form.revert();
+            assert!(field(&form, "notify.enabled").left_out);
+        }
+    }
+
+    /// QA 86b5b95/01: a key left out of Edit as JSON goes back to its default, and isn't sent:
+    /// not `false` for a switch, not `[]` for a list.
+    #[test]
+    fn a_key_left_out_of_edit_as_json_goes_back_to_its_default() {
+        let given = json!({"my_handle": "zzz", "interval_minutes": 7, "region": "us-1",
+                           "channels": ["C0456"], "notify": {"enabled": false, "level": "all"}});
+        let mut form = form_of(defaults_schema(), given, &[]);
+        form.edit_json("{\"my_handle\": \"zzz\", \"notify\": {\"level\": \"all\"}}");
+        assert_eq!(form.json_error(), None);
+        let field = |name: &str| form.fields()[ix(&form, name)].clone();
+        assert_eq!(field("notify.enabled").draft, Draft::Bool(true));
+        assert_eq!(field("region").draft, Draft::Text("eu-1".into()));
+        assert_eq!(field("channels").draft, Draft::List(vec!["C0123".into()]));
+        assert_eq!(field("interval_minutes").draft, Draft::Text(String::new()));
+        assert_eq!(
+            values(&form.put(no_secret)),
+            json!({"my_handle": "zzz", "notify": {"level": "all"}})
+        );
+        assert_eq!(
+            form.json_text(),
+            "{\n  \"my_handle\": \"zzz\",\n  \"notify\": {\n    \"level\": \"all\"\n  }\n}"
+        );
+        // The values saved, built again: the same defaults show, and nothing more is sent.
+        let put = form.put(no_secret);
+        form.saved(&put, Revision::try_from("r10".to_owned()).unwrap());
+        assert!(!form.is_changed());
+        assert_eq!(
+            form.fields()[ix(&form, "notify.enabled")].draft,
+            Draft::Bool(true)
+        );
+    }
+
+    /// QA 86b5b95 note: a multi-select counts in its title's word, as a list does.
+    #[test]
+    fn a_multi_selects_count_says_its_own_word() {
+        let mut form = form_of(
+            json!({"type": "object", "properties": {
+                "events": {"type": "array", "title": "Events", "maxItems": 1, "items":
+                           {"type": "string", "enum": ["a", "b"]}},
+                "pick": {"type": "array", "title": "Pick these", "maxItems": 1, "items":
+                         {"type": "string", "enum": ["a", "b"]}}}}),
+            json!({}),
+            &[],
+        );
+        for (name, want) in [("events", "At most 1 event"), ("pick", "At most 1 item")] {
+            let at = ix(&form, name);
+            form.edit(at, Draft::Chosen(vec!["a".into(), "b".into()]));
+            assert_eq!(messages(&form, name), [want]);
+        }
     }
 
     #[test]

@@ -215,7 +215,11 @@ impl FormView {
         let schema = settings
             .schema
             .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
-        let form = SettingsForm::new(&SettingsSchema::read(&schema), &settings.settings);
+        let form = SettingsForm::new(
+            &SettingsSchema::read(&schema),
+            &settings.settings,
+            &self.bridge.name,
+        );
         self.form = Some(form);
         self.seen = seen;
         self.load = Load::Ready;
@@ -841,6 +845,9 @@ impl FormView {
             );
         }
         for (ix, (title, fields)) in sections.into_iter().enumerate() {
+            // An untitled section after a group (a root field placed after it by x-order) is
+            // set apart by the same 24 a title's section has, and nothing more.
+            let apart = ix > 0 && title.is_none();
             let label = title.map(|t| {
                 div()
                     .when(ix > 0, |s| s.mt(px(24.)))
@@ -857,6 +864,7 @@ impl FormView {
                 .collect();
             column = column.children(label).child(
                 group(cx)
+                    .when(apart, |s| s.mt(px(24.)))
                     .debug_selector(move || format!("settings-group-{ix}"))
                     .children(rows),
             );
@@ -1925,6 +1933,124 @@ mod tests {
         assert!(cx.debug_bounds("settings-save").is_some());
     }
 
+    /// QA 86b5b95/01, as QA did it: a bridge whose values leave its defaulted keys out. The
+    /// page shows each default (a number's as its placeholder); a Save sends only what the
+    /// person set; after Reload and on a page opened again, the same.
+    #[gpui::test]
+    async fn defaults_show_and_stay_unsent_through_save_and_reload(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        let mut answer = serde_json::from_slice::<Value>(
+            &std::fs::read(
+                crate::api::fake::Goldens::dir().join("methods/bridges.settings_get.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap()["response"]
+            .clone();
+        answer["result"]["schema"] = json!({"type": "object", "properties": {
+            "my_handle": {"type": "string", "title": "Your handle", "x-order": 1},
+            "interval_minutes": {"type": "integer", "title": "Scan every", "default": 5, "x-order": 2},
+            "region": {"type": "string", "enum": ["eu-1", "us-1"], "default": "eu-1", "x-order": 3},
+            "channels": {"type": "array", "title": "Channels", "items": {"type": "string"},
+                         "default": ["C0123"], "x-order": 4},
+            "notify": {"type": "object", "title": "Notify", "x-order": 5, "properties": {
+                "enabled": {"type": "boolean", "title": "Notify me", "default": true}}}}});
+        answer["result"]["settings"]["values"] = json!({"my_handle": "zzz"});
+        let answering = |answer: &Value| {
+            open.daemon.answer_with(
+                "bridges.settings_get",
+                serde_json::from_value(answer.clone()).unwrap(),
+            )
+        };
+        answering(&answer);
+        let shows_defaults = |cx: &mut VisualTestContext| {
+            open.form.read_with(cx, |f, cx| {
+                let form = f.form.as_ref().expect("the form");
+                let at = |name: &str| form.find(name).expect(name);
+                let interval = &f.texts[&at("interval_minutes")];
+                assert_eq!(interval.read(cx).value().as_ref(), "");
+                assert_eq!(
+                    form.fields()[at("interval_minutes")].placeholder.as_deref(),
+                    Some("5")
+                );
+                assert_eq!(
+                    form.fields()[at("region")].draft,
+                    Draft::Text("eu-1".into())
+                );
+                assert_eq!(
+                    form.fields()[at("channels")].draft,
+                    Draft::List(vec!["C0123".into()])
+                );
+                assert_eq!(form.fields()[at("notify.enabled")].draft, Draft::Bool(true));
+                assert!(!form.is_changed(), "showing a default changes nothing");
+            })
+        };
+        open.form
+            .update_in(cx, |f, window, cx| f.reload(window, cx));
+        until(&open.form, cx, |f| {
+            f.form.as_ref().is_some_and(|f| f.find("region").is_some())
+        })
+        .await;
+        cx.run_until_parked();
+        shows_defaults(cx);
+
+        type_into(&handle_input(&open, cx), "-2", cx);
+        click(cx, "settings-save");
+        until(&open.form, cx, |f| !f.saving).await;
+        assert!(open.daemon.wait_for("bridges.settings_put", 1));
+        assert_eq!(
+            sent(&open.daemon, "bridges.settings_put")[0]["put"]["values"],
+            json!({"my_handle": "zzz-2"})
+        );
+
+        // Changed elsewhere › Reload, then the page opened again.
+        answer["result"]["settings"]["values"] = json!({"my_handle": "zzz-2"});
+        answer["result"]["settings"]["revision"] = json!("r18");
+        answering(&answer);
+        open.form
+            .update_in(cx, |f, window, cx| f.reload(window, cx));
+        until(&open.form, cx, |f| {
+            f.form.as_ref().is_some_and(|f| f.base().as_str() == "r18")
+        })
+        .await;
+        cx.run_until_parked();
+        shows_defaults(cx);
+    }
+
+    /// QA 86b5b95 note: a root field placed after a group by its x-order is a card of its own,
+    /// 24 below the group's, as a titled section is.
+    #[gpui::test]
+    async fn a_field_after_a_group_is_its_own_card_24_below(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        let mut answer = serde_json::from_slice::<Value>(
+            &std::fs::read(
+                crate::api::fake::Goldens::dir().join("methods/bridges.settings_get.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap()["response"]
+            .clone();
+        answer["result"]["schema"] = json!({"type": "object", "properties": {
+            "my_handle": {"type": "string", "title": "Your handle", "x-order": 1},
+            "notify": {"type": "object", "title": "Notify", "x-order": 2, "properties": {
+                "enabled": {"type": "boolean", "title": "Notify me"}}},
+            "region": {"type": "string", "title": "Region", "x-order": 3}}});
+        open.daemon.answer_with(
+            "bridges.settings_get",
+            serde_json::from_value(answer).unwrap(),
+        );
+        open.form
+            .update_in(cx, |f, window, cx| f.reload(window, cx));
+        until(&open.form, cx, |f| {
+            f.form.as_ref().is_some_and(|f| f.find("region").is_some())
+        })
+        .await;
+        cx.run_until_parked();
+        let group = cx.debug_bounds("settings-group-1").expect("Notify's card");
+        let after = cx.debug_bounds("settings-group-2").expect("Region's card");
+        assert_eq!(after.top() - group.bottom(), px(24.));
+    }
+
     /// A 409 shows "Changed elsewhere" and keeps the edits; Reload asks again and drops them.
     #[gpui::test]
     async fn a_conflict_keeps_the_edits_until_reload(cx: &mut TestAppContext) {
@@ -2106,7 +2232,7 @@ mod tests {
         });
         assert_eq!(
             error.as_deref(),
-            Some("api_token: a secret is set with Replace…, not here")
+            Some("api_token: a secret is changed with Replace… or Clear, not here")
         );
         assert!(
             !open

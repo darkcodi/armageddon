@@ -327,11 +327,14 @@ connected".
 - **Fields.** A list adds with "Add {singular}" (its title made singular: Projects, Add
   project), "Add" when it has none. A secret shows lock "Set" or lock-open "Not set", then
   *Replace…* and *Clear*; Replace… opens a masked field, "New value", and what is typed is sent
-  once with Save, then dropped.
+  once with Save, then dropped. A field the values leave out shows its default and isn't sent
+  until it is set: an empty one has its default as its placeholder (else its first example),
+  a switch, dropdown, checks or list shows the default's state.
 - **Checked here,** under the field, in failed red with circle-alert: "Needs a value", "A whole
   number", "A number", "At least 3 characters", "At most 5 characters", "At least 0.5", "At most
   300 per minute" (with the field's unit), "At least 1 tag", "At most 2 tags", "Already in the
-  list". Patterns are left to the bridge.
+  list". A multi-select counts in its title's word as a list does, else "items". Patterns are
+  left to the bridge.
 - **The bridge's 422** puts each problem under its field; one the form can't place goes at the
   top, "{path}: {message}".
 - **Save's other errors,** at the top: "{name} can't be reached, so nothing was saved", "{name}
@@ -344,8 +347,9 @@ connected".
   while you were editing them", with *Reload*, which drops the edits; with no edits, the form
   reloads by itself.
 - **Edit as JSON** shows the values in the form's order, coloured as code; a secret is
-  "••••••••". Its problems: "Not JSON: {why}", "Not an object", "{key}: a secret is set with
-  Replace…, not here", "{key}: can't be changed", "{key}: not a value this field takes".
+  "••••••••". Its problems: "Not JSON: {why}", "Not an object", "{key}: a secret is changed
+  with Replace… or Clear, not here", "{key}: can't be changed", "{key}: not a value this field
+  takes", "{key}: not a setting of {name}". A key left out goes back to its default.
 - **Offline, or without the capability,** Save, Revert, Replace…, Clear, Restart and Reload
   are disabled; the form stays readable. Edits are the window's until Save: they outlive
   leaving the page, and go with the window.

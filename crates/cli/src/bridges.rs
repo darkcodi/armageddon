@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use armageddon_proto::local_api::bridges::ListBridges;
 use serde_json::Value;
 
-use crate::client::{Failure, Target, print_json};
+use crate::client::{Failure, Target, one_line, print_json};
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -37,7 +37,8 @@ fn list(target: &Target) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Id, state, name, and its scopes when any are stale or broken.
+/// Id, state, name, the status's message when it has one (the bridge's own words, on one line
+/// of at most 100 characters), and its scopes when any are stale or broken.
 fn line(b: &Value) -> String {
     let text = |v: &Value| v.as_str().unwrap_or("?").to_owned();
     let mut line = format!(
@@ -46,6 +47,12 @@ fn line(b: &Value) -> String {
         text(&b["status"]["state"]).replace('_', " "),
         text(&b["name"])
     );
+    if let Some(message) = b["status"]["message"].as_str().map(|m| one_line(m, 100))
+        && !message.is_empty()
+    {
+        line.push_str(": ");
+        line.push_str(&message);
+    }
     let c = &b["coverage"];
     let (stale, broken) = (
         c["stale"].as_u64().unwrap_or(0),
@@ -74,5 +81,22 @@ mod tests {
         );
         b["coverage"]["stale"] = json!(1);
         assert!(super::line(&b).ends_with("(4 fresh, 1 stale, 0 broken)"));
+    }
+
+    #[test]
+    fn a_status_s_message_follows_the_name_on_one_line() {
+        let mut b = json!({"id": "gitlab", "name": "GitLab",
+                           "status": {"state": "degraded", "message": "Rate-limited"},
+                           "coverage": {"fresh": 2, "stale": 0, "broken": 0, "archived": 0}});
+        assert_eq!(
+            super::line(&b),
+            format!("{:<20} {:<15} GitLab: Rate-limited", "gitlab", "degraded")
+        );
+        b["status"]["message"] = json!(format!("two\nlines\x1b[31m {}", "x".repeat(200)));
+        let line = super::line(&b);
+        let message = line.split_once("GitLab: ").unwrap().1;
+        assert!(message.starts_with("two lines"), "{line}");
+        assert!(!message.chars().any(char::is_control), "{line:?}");
+        assert_eq!(message.chars().count(), 100, "{line}");
     }
 }

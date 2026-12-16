@@ -180,12 +180,48 @@ fn the_window_s_focus_reaches_a_program_that_asked(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_programs_copy_goes_to_the_clipboard_and_a_read_gets_nothing(cx: &mut TestAppContext) {
     let mut s = setup(cx);
+    // The person's key, as `/copy` and Enter are.
+    s.cx.simulate_keystrokes("enter");
+    assert_eq!(s.written(), b"\r");
     // "canary" in base64.
     s.feed(b"\x1b]52;c;Y2FuYXJ5\x07");
     assert_eq!(*s.copied.0.borrow(), ["canary"]);
     s.cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("secret".into())));
     s.feed(b"\x1b]52;c;?\x07");
     assert_eq!(s.written(), b"");
+}
+
+#[gpui::test]
+fn a_programs_copy_with_no_input_before_it_is_refused(cx: &mut TestAppContext) {
+    let mut s = setup(cx);
+    s.feed(b"\x1b]52;c;Y2FuYXJ5\x07");
+    assert!(s.copied.0.borrow().is_empty());
+}
+
+#[gpui::test]
+fn a_programs_copy_just_after_a_click_is_honoured(cx: &mut TestAppContext) {
+    let mut s = setup(cx);
+    s.cx.simulate_click(point(px(30.0), px(10.0)), Modifiers::none());
+    s.feed(b"\x1b]52;c;Y2FuYXJ5\x07");
+    assert_eq!(*s.copied.0.borrow(), ["canary"]);
+}
+
+#[gpui::test]
+fn a_programs_copy_long_after_the_last_key_is_refused(cx: &mut TestAppContext) {
+    let mut s = setup(cx);
+    s.cx.simulate_keystrokes("enter");
+    let two_ago = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+    s.terminal
+        .update(s.cx, |t, _| t.set_last_input(Some(two_ago)));
+    s.feed(b"\x1b]52;c;Y2FuYXJ5\x07");
+    assert!(s.copied.0.borrow().is_empty());
+    // Within the window, the same write goes through.
+    let just = Instant::now()
+        .checked_sub(COPY_AFTER_INPUT - Duration::from_millis(200))
+        .unwrap();
+    s.terminal.update(s.cx, |t, _| t.set_last_input(Some(just)));
+    s.feed(b"\x1b]52;c;Y2FuYXJ5\x07");
+    assert_eq!(*s.copied.0.borrow(), ["canary"]);
 }
 
 #[test]

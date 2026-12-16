@@ -8,7 +8,20 @@
 //! - starts a program with [`Terminal::spawn`], in a panel of its own (padding, radius,
 //!   background: DESIGN, Agents);
 //! - follows the window's appearance with [`Terminal::set_style`];
-//! - ends it with [`Terminal::close`] or by dropping it, and hears [`TerminalEvent::Exited`].
+//! - ends it with [`Terminal::close`] or by dropping it, and hears [`TerminalEvent::Exited`];
+//! - calls [`end_all`] as it quits, inside its `on_app_quit` callback itself (GPUI waits on
+//!   the callback's future for 200 ms only, but not on the callback):
+//!   `cx.on_app_quit(|_| { armageddon_term::end_all(); async {} })`.
+//!
+//! The program leads a session of its own, and the terminal ends the whole session: when the
+//! program exits, and on close, every process group in it gets SIGHUP, and what is left after
+//! two seconds gets SIGKILL. So a job a shell put in the background (`cargo watch &`) goes
+//! with it. A process that called `setsid` itself has left the session, and is left alone, as
+//! every terminal leaves it; so is one the app may not signal (setuid). If the app itself is
+//! killed or crashes, no one ends the session: what ignores SIGHUP is left running.
+//!
+//! A program may write the clipboard (OSC 52, as Claude Code's `/copy` does) only within a
+//! second of the person's own key or click in that terminal; it may never read it.
 //!
 //! Nothing typed, pasted or copied is logged, nor anything the program writes.
 
@@ -40,6 +53,14 @@ pub struct Spawn {
     pub args: Vec<OsString>,
     pub cwd: PathBuf,
     pub env: Vec<(OsString, OsString)>,
+}
+
+/// Ends every terminal still running, as [`Terminal::close`] does, then waits for every
+/// terminal's end to finish: at most a little over two seconds, and at once when each program
+/// went at SIGHUP. For the app's quit, so the SIGKILL of what ignores SIGHUP isn't lost with
+/// the app's process.
+pub fn end_all() {
+    pty::end_all();
 }
 
 /// JetBrains Mono 2.304 Bold, Italic and Bold Italic, for `cx.text_system().add_fonts`: what a

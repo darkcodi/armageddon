@@ -2,7 +2,7 @@
 //! selection, box drawing as shapes, and keys, mouse and paste turned into the program's bytes.
 
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event;
 use alacritty_terminal::grid::{Dimensions as _, Scroll};
@@ -83,7 +83,15 @@ pub struct Terminal {
     /// An IME's or a dead key's text not yet committed, drawn at the cursor.
     marked: Option<String>,
     clipboard: Box<dyn Clipboard>,
+    /// When the person last pressed a key or clicked in the terminal: a program's clipboard
+    /// write is honoured only within [`COPY_AFTER_INPUT`] of it.
+    last_input: Option<Instant>,
 }
+
+/// How long after the person's own key or click a program may write the clipboard (OSC 52):
+/// long enough for `/copy` typed and entered, too short for a write out of the blue, which
+/// would change what the person pastes next.
+pub(crate) const COPY_AFTER_INPUT: Duration = Duration::from_secs(1);
 
 impl EventEmitter<TerminalEvent> for Terminal {}
 
@@ -219,6 +227,7 @@ impl Terminal {
             exited: false,
             marked: None,
             clipboard: Box::new(System),
+            last_input: None,
         };
         terminal.restart_blink(cx);
         terminal
@@ -273,10 +282,11 @@ impl Terminal {
         self.clipboard = Box::new(clipboard);
     }
 
-    /// Ends the program: SIGHUP to its process group, and SIGKILL after two seconds if any of
-    /// it is left. Returns at once; [`TerminalEvent::Exited`] follows. Dropping the terminal
-    /// does the same. Once the program has exited it does nothing: the terminal has already
-    /// ended what was left of the group.
+    /// Ends the program's session: SIGHUP to each of its process groups, and SIGKILL after two
+    /// seconds to each still there. A process that called `setsid` itself has left the session
+    /// and is left alone. Returns at once; [`TerminalEvent::Exited`] follows. Dropping the
+    /// terminal does the same. Once the program has exited it does nothing: the terminal has
+    /// already ended what was left of the session.
     pub fn close(&mut self, _cx: &mut Context<Self>) {
         self.session.close();
     }
@@ -284,11 +294,21 @@ impl Terminal {
     fn on_event(&mut self, e: Event, cx: &mut Context<Self>) {
         match e {
             Event::Wakeup | Event::MouseCursorDirty => cx.notify(),
-            // OSC 52 store: the program copies (Claude Code's /copy does). Only its size is
-            // logged.
+            // OSC 52 store: the program copies (Claude Code's /copy does), honoured only just
+            // after the person's own input. Only its size is logged.
             Event::ClipboardStore(_, text) => {
-                tracing::debug!(bytes = text.len(), "the program copied (OSC 52)");
-                self.clipboard.write(text, cx);
+                if self
+                    .last_input
+                    .is_some_and(|at| at.elapsed() <= COPY_AFTER_INPUT)
+                {
+                    tracing::debug!(bytes = text.len(), "the program copied (OSC 52)");
+                    self.clipboard.write(text, cx);
+                } else {
+                    tracing::debug!(
+                        bytes = text.len(),
+                        "refused a clipboard write (OSC 52): no key or click just before"
+                    );
+                }
             }
             Event::CursorBlinkingChange => self.restart_blink(cx),
             Event::Bell => cx.emit(TerminalEvent::Bell),
@@ -389,7 +409,19 @@ impl Terminal {
         true
     }
 
+    /// The person pressed a key or clicked in the terminal.
+    fn input(&mut self) {
+        self.last_input = Some(Instant::now());
+    }
+
+    /// When the person last gave input, as a test sets it.
+    #[cfg(test)]
+    pub(crate) fn set_last_input(&mut self, at: Option<Instant>) {
+        self.last_input = at;
+    }
+
     fn copy(&mut self, _: &keys::Copy, _window: &mut Window, cx: &mut Context<Self>) {
+        self.input();
         let text = self.session.term.lock().selection_to_string();
         if let Some(text) = text {
             self.clipboard.write(text, cx);
@@ -397,6 +429,7 @@ impl Terminal {
     }
 
     fn paste_action(&mut self, _: &keys::Paste, _window: &mut Window, cx: &mut Context<Self>) {
+        self.input();
         if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
             self.paste(&text);
         }
@@ -416,6 +449,7 @@ impl Terminal {
     }
 
     fn key_down(&mut self, e: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        self.input();
         let k = &e.keystroke;
         let m = k.modifiers;
         if m.shift && !m.control && !m.alt && !m.platform {
@@ -441,6 +475,7 @@ impl Terminal {
     }
 
     fn mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.input();
         window.focus(&self.focus, cx);
         let Some(button) = button(e.button) else {
             return;
@@ -994,6 +1029,7 @@ impl gpui::EntityInputHandler for Terminal {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.input();
         self.marked = None;
         self.to_bottom();
         self.session.write(text.as_bytes().to_vec());

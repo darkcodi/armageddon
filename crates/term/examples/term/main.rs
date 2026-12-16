@@ -180,6 +180,13 @@ mod linux {
             .add_fonts(faces)
             .map_err(|e| e.to_string())?;
         init(cx, keeps_cmd);
+        // At quit (the window closing quits), the terminal's session is ended before the
+        // process goes: what ignores SIGHUP still gets its SIGKILL.
+        cx.on_app_quit(|_| {
+            armageddon_term::end_all();
+            async {}
+        })
+        .detach();
         let margin = 24.0;
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(

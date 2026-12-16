@@ -1,12 +1,14 @@
 //! The session through a real PTY and alacritty's reader thread, with no window: colours,
 //! the alternate screen, resize and SIGWINCH, bracketed paste, the cursor's shape, queries
-//! answered on the reader's side, OSC 52, the child's environment, its exit, and close. Each
-//! test waits at most `DEADLINE`, and every child's output is a few lines.
+//! answered on the reader's side, OSC 52, the child's environment, its exit, and close, which
+//! ends the program's whole session. Each test waits at most `DEADLINE`, and every child's
+//! output is a few lines. No test in this binary calls `end_all`, which is process-wide: those
+//! run in a process of their own, this binary run again ([`helper`]).
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::Event;
@@ -21,16 +23,43 @@ use crate::palette::Appearance;
 
 const DEADLINE: Duration = Duration::from_secs(10);
 
-/// Every signal `signal` sent (not its probes), with its group: tests read their own group's.
-pub(super) static SENT: Mutex<Vec<(u32, i32)>> = Mutex::new(Vec::new());
+/// A signal `send` sent to a session's group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Sent {
+    pub(super) sid: u32,
+    pub(super) pgid: u32,
+    pub(super) sig: i32,
+    /// Whether a scan of the session found the group as it was sent.
+    pub(super) in_session: bool,
+}
+
+/// Every signal `send` sent (not the probes): tests read their own session's.
+pub(super) static SENT: Mutex<Vec<Sent>> = Mutex::new(Vec::new());
+
+/// Sessions a scan reads nothing of, as where the system refuses it.
+pub(super) static BLIND: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
+
+/// Groups `signal` treats as barred (EPERM), as a setuid member's would be.
+pub(super) static BARRED: Mutex<BTreeSet<u32>> = Mutex::new(BTreeSet::new());
 
 /// The signals sent to `pgid`'s group so far, in order.
 fn sent_to(pgid: u32) -> Vec<i32> {
     lock(&SENT)
         .iter()
-        .filter(|(p, _)| *p == pgid)
-        .map(|(_, sig)| *sig)
+        .filter(|s| s.pgid == pgid)
+        .map(|s| s.sig)
         .collect()
+}
+
+/// What was sent for the session `sid`, each found in it as it was sent.
+fn sent_in(sid: u32) -> Vec<Sent> {
+    let sent: Vec<Sent> = lock(&SENT)
+        .iter()
+        .filter(|s| s.sid == sid)
+        .copied()
+        .collect();
+    assert!(sent.iter().all(|s| s.in_session), "{sent:?}");
+    sent
 }
 
 /// Waits up to `limit` for the group to go; whether it went.
@@ -65,6 +94,48 @@ fn spawn_sh(script: &str) -> Spawn {
         cwd: PathBuf::from("/"),
         env: os(&[("ARMAGEDDON_TERM_TEST", "1")]),
     }
+}
+
+/// bash with job control (`set -m`): each job a group of its own in the program's session.
+fn bash(script: &str) -> Session {
+    run(&["--norc", "-c", &format!("set -m; {script}")], &[])
+}
+
+/// bash with `args`, and `env` beside the test's variable.
+fn run(args: &[&str], env: &[(&str, &str)]) -> Session {
+    let mut vars = os(&[("ARMAGEDDON_TERM_TEST", "1")]);
+    vars.extend(os(env));
+    let spawn = Spawn {
+        program: "/bin/bash".into(),
+        args: args.iter().map(OsString::from).collect(),
+        cwd: PathBuf::from("/"),
+        env: vars,
+    };
+    start(
+        &spawn,
+        os(&[("PATH", "/usr/bin:/bin")]),
+        size(80, 10),
+        Palette::new(Appearance::Dark),
+    )
+    .unwrap()
+}
+
+/// The number after `label` on the screen, once it shows.
+fn number(s: &Session, label: &str) -> u32 {
+    let find = |t: &Term<Listener>| {
+        text(t).iter().find_map(|l| {
+            let (_, rest) = l.split_once(label)?;
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse().ok()
+        })
+    };
+    let mut got = None;
+    let ok = wait(s, |t| {
+        got = find(t);
+        got.is_some()
+    });
+    assert!(ok, "no {label:?}: {:#?}", text(&s.term.lock()));
+    got.unwrap()
 }
 
 fn sh(script: &str, cols: u16, rows: u16) -> Session {
@@ -463,4 +534,356 @@ fn envs_arguments_leave_out_what_env_would_misread() {
 fn the_group_signal_refuses_our_own_group_and_everyone() {
     assert!(signal(0, 0).is_err());
     assert!(signal(1, 0).is_err());
+}
+
+// --- The session, not only the program's group (M6-term-session) ---
+
+/// A job that ignores SIGHUP, in a group of its own.
+const HUP_PROOF_JOB: &str = "(trap '' HUP; exec sleep 300) & echo job=$!;";
+
+#[test]
+fn a_job_of_its_own_is_ended_after_the_program_exits() {
+    let s = bash(&format!("{HUP_PROOF_JOB} read x; exit 3"));
+    let job = number(&s, "job=");
+    let sid = s.pid().unwrap();
+    assert_ne!(job, sid);
+    s.write(b"x\r".to_vec());
+    events_to_exit(&s);
+    let exited = Instant::now();
+    assert!(
+        gone_within(job, GRACE + Duration::from_secs(1)),
+        "the job is still there {:?} after the exit",
+        exited.elapsed()
+    );
+    // bash's own group was gone by the reader's end: only the job's was signalled.
+    let sent: Vec<_> = sent_in(sid).iter().map(|s| (s.pgid, s.sig)).collect();
+    assert_eq!(sent, [(job, libc::SIGHUP), (job, libc::SIGKILL)]);
+    drop(s);
+}
+
+#[test]
+fn an_interactive_bashs_job_is_ended_after_it_exits() {
+    // QA's own: `bash --norc -i`, typed. `jo""b=` keeps the needle off the echoed line.
+    let s = run(&["--norc", "-i"], &[("PS1", "$ ")]);
+    wait_for(&s, "$");
+    s.write(b"(trap '' HUP; exec sleep 300) & echo jo\"\"b=$!\r".to_vec());
+    let job = number(&s, "job=");
+    let sid = s.pid().unwrap();
+    s.write(b"exit\r".to_vec());
+    events_to_exit(&s);
+    let exited = Instant::now();
+    assert!(
+        gone_within(job, GRACE + Duration::from_secs(1)),
+        "the job is still there {:?} after the exit",
+        exited.elapsed()
+    );
+    assert_eq!(sent_to(job), [libc::SIGHUP, libc::SIGKILL]);
+    sent_in(sid);
+    drop(s);
+}
+
+#[test]
+fn close_ends_the_program_and_its_jobs() {
+    let mut s = bash(&format!("{HUP_PROOF_JOB} read x; exit 3"));
+    let job = number(&s, "job=");
+    let sid = s.pid().unwrap();
+    let started = Instant::now();
+    s.close();
+    assert!(started.elapsed() < Duration::from_millis(100));
+    let limit = GRACE + Duration::from_secs(1);
+    assert!(gone_within(sid, limit), "bash: {:?}", started.elapsed());
+    assert!(gone_within(job, limit), "the job: {:?}", started.elapsed());
+    assert_eq!(sent_to(sid), [libc::SIGHUP]);
+    assert_eq!(sent_to(job), [libc::SIGHUP, libc::SIGKILL]);
+    sent_in(sid);
+}
+
+#[test]
+fn a_job_that_ends_at_sighup_gets_no_sigkill() {
+    let s = bash("sleep 300 & echo job=$!; read x; exit 3");
+    let job = number(&s, "job=");
+    let sid = s.pid().unwrap();
+    s.write(b"x\r".to_vec());
+    events_to_exit(&s);
+    assert!(gone_within(job, Duration::from_secs(1)));
+    // Past the grace, and still nothing more.
+    std::thread::sleep(GRACE + Duration::from_millis(300));
+    assert_eq!(sent_to(job), [libc::SIGHUP]);
+    sent_in(sid);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_process_that_left_the_session_is_left_alone() {
+    let mut s = bash("setsid sh -c 'echo inner=$$; exec sleep 300' & read x; exit 3");
+    let inner = number(&s, "inner=");
+    let sid = s.pid().unwrap();
+    s.close();
+    assert!(gone_within(sid, GRACE + Duration::from_secs(1)));
+    std::thread::sleep(GRACE + Duration::from_millis(500));
+    let alive_then = alive(inner);
+    // Ended by its pid (it leads its own group), by the test that started it.
+    let _ = signal(inner, libc::SIGKILL);
+    assert!(alive_then, "the setsid process was ended");
+    assert_eq!(sent_to(inner), Vec::<i32>::new());
+    sent_in(sid);
+}
+
+#[test]
+fn nothing_outside_the_session_is_signalled() {
+    use std::os::unix::process::CommandExt as _;
+    let mut canary = std::process::Command::new("sleep")
+        .arg("300")
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    let outside = canary.id();
+    // The program exits, then a close: every path that ends a session.
+    let a = bash(&format!("{HUP_PROOF_JOB} read x; exit 3"));
+    let mut b = bash(&format!("{HUP_PROOF_JOB} read x; exit 3"));
+    let (job_a, job_b) = (number(&a, "job="), number(&b, "job="));
+    let (sid_a, sid_b) = (a.pid().unwrap(), b.pid().unwrap());
+    a.write(b"x\r".to_vec());
+    events_to_exit(&a);
+    b.close();
+    let limit = GRACE + Duration::from_secs(1);
+    assert!(gone_within(job_a, limit) && gone_within(job_b, limit));
+    let still = alive(outside);
+    let _ = canary.kill();
+    let _ = canary.wait();
+    assert!(still, "the canary was ended");
+    assert!(lock(&SENT).iter().all(|s| s.pgid != outside));
+    // Each group signalled was found in its session as it was sent (`sent_in` checks).
+    assert!(!sent_in(sid_a).is_empty() && !sent_in(sid_b).is_empty());
+}
+
+#[test]
+fn a_group_we_may_not_signal_is_passed_over_without_a_wait() {
+    let s = sh("trap '' HUP; echo ready; sleep 60", 40, 5);
+    wait_for(&s, "ready");
+    let sid = s.pid().unwrap();
+    lock(&BARRED).insert(sid);
+    let ending = lock(&s.session).take().unwrap();
+    let started = Instant::now();
+    let known = hang_up(sid);
+    kill_after_grace(sid, known.clone(), started);
+    let took = started.elapsed();
+    lock(&BARRED).remove(&sid);
+    let _ = signal(sid, libc::SIGKILL);
+    drop(ending);
+    assert!(known.is_empty(), "{known:?}");
+    assert!(took < Duration::from_millis(500), "{took:?}");
+    assert_eq!(sent_to(sid), Vec::<i32>::new());
+}
+
+// --- end_all, in a process of its own ---
+
+/// What [`helper`] does, when this binary runs it as a child.
+const HELPER: &str = "ARMAGEDDON_TERM_HELPER";
+/// Where the helper's program writes its pid.
+const PID_FILE: &str = "ARMAGEDDON_TERM_PID_FILE";
+
+/// Run only as a child of the tests below, by this binary again: it ends the process right
+/// after its terminal. Without [`HELPER`] it does nothing.
+#[test]
+#[ignore = "a child process of the end_all tests"]
+fn helper() {
+    let Some(mode) = std::env::var(HELPER).ok() else {
+        return;
+    };
+    if mode == "idle" {
+        let started = Instant::now();
+        end_all();
+        let took = started.elapsed();
+        assert!(took < Duration::from_millis(50), "{took:?}");
+        return;
+    }
+    let file = PathBuf::from(std::env::var_os(PID_FILE).unwrap());
+    let trap = if mode.contains("hup-proof") {
+        "trap '' HUP; "
+    } else {
+        ""
+    };
+    let script = format!("{trap}echo $$ > \"$F\"; exec sleep 300");
+    let file_var = file.to_string_lossy().into_owned();
+    let mut s = run(&["--norc", "-c", &script], &[("F", &file_var)]);
+    assert!(pid_in(&file).is_some(), "no pid in {file:?}");
+    if mode.contains("close") {
+        s.close();
+    }
+    let started = Instant::now();
+    if mode.contains("end-all") {
+        end_all();
+    }
+    let took = started.elapsed();
+    println!("end_all took {took:?}");
+    if mode.contains("hup-proof") {
+        assert!(took < GRACE + END_ALL_MARGIN, "{took:?}");
+    } else if mode.contains("end-all") {
+        assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+    // Already taken, by close or end_all: dropping it signals nothing more.
+    drop(s);
+}
+
+/// The pid a helper's program wrote, waited for up to `DEADLINE`.
+fn pid_in(file: &Path) -> Option<u32> {
+    let end = Instant::now() + DEADLINE;
+    while Instant::now() < end {
+        if let Some(pid) = std::fs::read_to_string(file)
+            .ok()
+            .and_then(|t| t.trim().parse().ok())
+        {
+            return Some(pid);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    None
+}
+
+/// Runs [`helper`] in a child process in `mode`, to its exit; the pid of its program.
+fn in_a_process_of_its_own(mode: &str) -> u32 {
+    let dir = std::env::temp_dir().join(format!("armageddon-term-{}-{mode}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("pid");
+    let _ = std::fs::remove_file(&file);
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "pty::tests::helper", "--ignored", "--nocapture"])
+        .env(HELPER, mode)
+        .env(PID_FILE, &file)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + DEADLINE;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > end {
+            let _ = child.kill();
+            panic!("the helper ({mode}) never ended");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let pid = if mode == "idle" {
+        Some(0)
+    } else {
+        pid_in(&file)
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(status.success(), "the helper ({mode}) failed: {status:?}");
+    pid.unwrap()
+}
+
+#[test]
+fn end_all_returns_at_once_when_nothing_is_pending() {
+    // The helper asserts end_all took under 50 ms.
+    in_a_process_of_its_own("idle");
+}
+
+#[test]
+fn a_hup_proof_program_is_killed_though_the_process_ends_right_after_close() {
+    let program = in_a_process_of_its_own("close end-all hup-proof");
+    let exited = Instant::now();
+    let gone = gone_within(program, Duration::from_millis(500));
+    if !gone {
+        let _ = signal(program, libc::SIGKILL);
+    }
+    assert!(
+        gone,
+        "still there {:?} after the process ended",
+        exited.elapsed()
+    );
+}
+
+#[test]
+fn end_all_closes_a_running_terminal_and_waits_for_it() {
+    let program = in_a_process_of_its_own("end-all hup-proof");
+    let gone = gone_within(program, Duration::from_millis(500));
+    if !gone {
+        let _ = signal(program, libc::SIGKILL);
+    }
+    assert!(gone);
+}
+
+#[test]
+fn end_all_returns_at_once_when_the_program_ends_at_sighup() {
+    // The helper asserts end_all took under a second.
+    let program = in_a_process_of_its_own("end-all");
+    assert!(gone_within(program, Duration::from_millis(500)));
+}
+
+/// What bash does at SIGHUP: start a HUP-proof job, and then `then`.
+fn on_hup_a_job(then: &str) -> String {
+    format!("trap '(trap \"\" HUP; exec sleep 300) & echo late=$!; {then}' HUP; echo ready; read x")
+}
+
+#[test]
+fn a_group_started_during_the_grace_is_found_again_and_killed() {
+    // bash lives on through SIGHUP (its trap), and starts a job then: the look at the grace's
+    // end finds it.
+    let mut s = bash(&on_hup_a_job(":"));
+    wait_for(&s, "ready");
+    let sid = s.pid().unwrap();
+    s.close();
+    let late = number(&s, "late=");
+    let limit = GRACE + Duration::from_secs(1);
+    let gone = gone_within(late, limit);
+    if !gone {
+        let _ = signal(late, libc::SIGKILL);
+    }
+    assert!(gone, "the late job is still there");
+    assert!(gone_within(sid, limit));
+    assert_eq!(sent_to(late), [libc::SIGKILL]);
+    assert_eq!(sent_to(sid), [libc::SIGHUP, libc::SIGKILL]);
+    sent_in(sid);
+}
+
+#[test]
+fn a_group_started_as_the_program_goes_is_found_and_killed() {
+    // bash starts a job at SIGHUP and exits: once its group is gone, the session is looked at
+    // again, and the job is there.
+    let mut s = bash(&on_hup_a_job("exit"));
+    wait_for(&s, "ready");
+    let sid = s.pid().unwrap();
+    s.close();
+    let late = number(&s, "late=");
+    let gone = gone_within(late, GRACE + Duration::from_secs(1));
+    if !gone {
+        let _ = signal(late, libc::SIGKILL);
+    }
+    assert!(gone, "the late job is still there");
+    assert_eq!(sent_to(late), [libc::SIGKILL]);
+    sent_in(sid);
+}
+
+#[test]
+fn a_group_of_zombies_alone_is_never_signalled() {
+    // The job exits after bash has become `sleep`, which never reaps it: a zombie in a group of
+    // its own, in the session.
+    let mut s = bash("trap '' HUP; sleep 0.2 & echo zombie=$!; exec sleep 300");
+    let zombie = number(&s, "zombie=");
+    let sid = s.pid().unwrap();
+    std::thread::sleep(Duration::from_millis(600));
+    s.close();
+    assert!(gone_within(sid, GRACE + Duration::from_secs(1)));
+    assert_eq!(sent_to(zombie), Vec::<i32>::new());
+    assert_eq!(sent_to(sid), [libc::SIGHUP, libc::SIGKILL]);
+    sent_in(sid);
+}
+
+#[test]
+fn a_scan_that_reads_nothing_still_ends_the_programs_own_group() {
+    let mut s = sh("trap '' HUP; echo ready; sleep 60", 40, 5);
+    wait_for(&s, "ready");
+    let sid = s.pid().unwrap();
+    lock(&BLIND).insert(sid);
+    s.close();
+    let gone = gone_within(sid, GRACE + Duration::from_secs(1));
+    lock(&BLIND).remove(&sid);
+    if !gone {
+        let _ = signal(sid, libc::SIGKILL);
+    }
+    assert!(gone, "the program is still there");
+    assert_eq!(sent_to(sid), [libc::SIGHUP, libc::SIGKILL]);
 }

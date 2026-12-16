@@ -7,11 +7,11 @@
 //! through a channel.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use alacritty_terminal::event::{Event, EventListener, WindowSize};
@@ -26,8 +26,46 @@ use crate::Spawn;
 use crate::env::child_env;
 use crate::palette::Palette;
 
-/// How long a program has to end after SIGHUP before its group gets SIGKILL.
+mod procs;
+
+/// How long a program's session has to end after SIGHUP before what is left gets SIGKILL.
 pub(crate) const GRACE: Duration = Duration::from_secs(2);
+/// How often the groups known are looked at during the grace.
+const POLL: Duration = Duration::from_millis(20);
+/// How long [`end_all`] waits beyond [`GRACE`] for the last SIGKILL to go out.
+const END_ALL_MARGIN: Duration = Duration::from_millis(500);
+
+/// Sessions not yet ended, process-wide: each counts from its spawn until its end has finished
+/// (the program's exit, or a close, and the grace after it).
+static PENDING: Mutex<usize> = Mutex::new(0);
+/// Told each time an end finishes.
+static ENDED: Condvar = Condvar::new();
+/// Every session started, for [`end_all`].
+static LIVE: Mutex<Vec<Weak<Mutex<Option<Ending>>>>> = Mutex::new(Vec::new());
+
+/// One session's place in [`PENDING`], given back when dropped, on every path.
+struct Pending;
+
+impl Pending {
+    fn count() -> Self {
+        *lock(&PENDING) += 1;
+        Self
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        let mut n = lock(&PENDING);
+        *n = n.saturating_sub(1);
+        ENDED.notify_all();
+    }
+}
+
+/// What ends a session: its id, and its place in [`PENDING`] until the end has finished.
+struct Ending {
+    sid: u32,
+    _pending: Pending,
+}
 
 /// The terminal's size: its cells, and each cell's size in pixels (for the PTY's winsize).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,11 +213,11 @@ pub(crate) struct Session {
     writer: Writer,
     shared: Arc<Mutex<Shared>>,
     size: Size,
-    /// The program's process group: it leads one of its own (alacritty's PTY calls `setsid`),
-    /// so it is the program's pid. Whoever ends the group first takes it, `close` or the
-    /// reader's end, and nothing signals that id again: once the group is gone, a stranger's
-    /// group can take its id.
-    group: Arc<Mutex<Option<u32>>>,
+    /// The program's session: it leads one of its own (alacritty's PTY calls `setsid`), so its
+    /// id is the program's pid, as is the program's own group's. Whoever ends the session first
+    /// takes it, `close`, [`end_all`] or the reader's end, and nothing signals it again: once
+    /// the session is empty, a stranger can take its id.
+    session: Arc<Mutex<Option<Ending>>>,
 }
 
 /// Starts `spawn` with the kept part of `parent` (the app's own environment, in use) and the
@@ -209,6 +247,8 @@ impl Session {
         palette: Palette,
     ) -> io::Result<Self> {
         let argv = env_argv(program, args, env)?;
+        // Counted from here: a spawn that fails gives its place back as it returns.
+        let pending = Pending::count();
         let (to_view, events) = flume::unbounded();
         let to_pty = Arc::new(OnceLock::new());
         let shared = Arc::new(Mutex::new(Shared { palette, size }));
@@ -230,22 +270,30 @@ impl Session {
         let writer = Writer::Pty(event_loop.channel());
         let _ = to_pty.set(writer.clone());
         let handle = event_loop.spawn();
-        let group = Arc::new(Mutex::new(Some(pid)));
-        let ours = group.clone();
+        let session = Arc::new(Mutex::new(Some(Ending {
+            sid: pid,
+            _pending: pending,
+        })));
+        {
+            let mut live = lock(&LIVE);
+            live.retain(|s| s.strong_count() > 0);
+            live.push(Arc::downgrade(&session));
+        }
+        let ours = session.clone();
         // Waits for the reader off GPUI's threads: the reader ends when the program has exited
-        // and been reaped. The group is taken first, so `pid` is `None` by the time `Exit`
-        // arrives and `close` signals nothing. Then what is left of the group (a member that
-        // ignores the kernel's SIGHUP) is ended here, off the view.
+        // and been reaped. The session is taken first, so `pid` is `None` by the time `Exit`
+        // arrives and `close` signals nothing. Then what is left of the session (a job of its
+        // own, a member that ignores the kernel's SIGHUP) is ended here, off the view.
         std::thread::Builder::new()
             .name("term-reader-join".into())
             .spawn(move || {
                 let _ = handle.join();
-                let pgid = lock(&ours).take();
+                let ending = lock(&ours).take();
                 let _ = to_view.send(Event::Exit);
-                if let Some(pgid) = pgid
-                    && hang_up(pgid)
-                {
-                    kill_after_grace(pgid);
+                if let Some(ending) = ending {
+                    let started = Instant::now();
+                    let known = hang_up(ending.sid);
+                    kill_after_grace(ending.sid, known, started);
                 }
             })?;
         let name = Path::new(program).file_name().unwrap_or(program);
@@ -256,7 +304,7 @@ impl Session {
             writer,
             shared,
             size,
-            group,
+            session,
         })
     }
 
@@ -284,7 +332,7 @@ impl Session {
             writer,
             shared,
             size,
-            group: Arc::new(Mutex::new(None)),
+            session: Arc::new(Mutex::new(None)),
         };
         (session, rx)
     }
@@ -299,7 +347,7 @@ impl Session {
 
     /// The program's pid while it runs: `None` once it has exited or been closed.
     pub(crate) fn pid(&self) -> Option<u32> {
-        *lock(&self.group)
+        lock(&self.session).as_ref().map(|e| e.sid)
     }
 
     pub(crate) fn write(&self, bytes: Vec<u8>) {
@@ -333,44 +381,129 @@ impl Session {
         self.term.lock().scroll_display(Scroll::Delta(lines));
     }
 
-    /// Sends the program's group SIGHUP, and SIGKILL after [`GRACE`] if any of it is left.
-    /// Returns at once: the wait is a thread's. The reader then sees the program end, and
-    /// `Event::Exit` follows. After the program has exited, or a first `close`, it does nothing.
+    /// Sends each process group of the program's session SIGHUP, and SIGKILL after [`GRACE`]
+    /// to each still there, found again then. Returns at once: the wait is a thread's. The
+    /// reader then sees the program end, and `Event::Exit` follows. After the program has
+    /// exited, or a first `close`, it does nothing.
     pub(crate) fn close(&mut self) {
-        let Some(pgid) = lock(&self.group).take() else {
-            return;
-        };
-        if !hang_up(pgid) {
-            return;
-        }
-        let spawned = std::thread::Builder::new()
-            .name("term-close".into())
-            .spawn(move || kill_after_grace(pgid));
-        if let Err(e) = spawned {
-            // No thread to wait: the group gets SIGKILL now.
-            tracing::warn!(error = %e, "no thread to wait for the terminal's program");
-            let _ = signal(pgid, libc::SIGKILL);
+        close(&self.session);
+    }
+}
+
+/// Ends the session `slot` holds, if no one has, on a thread: finding the session's groups
+/// reads every process, which the caller's thread (GPUI's) shouldn't wait for.
+fn close(slot: &Mutex<Option<Ending>>) {
+    let Some(ending) = lock(slot).take() else {
+        return;
+    };
+    let sid = ending.sid;
+    let spawned = std::thread::Builder::new()
+        .name("term-close".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let known = hang_up(ending.sid);
+            kill_after_grace(ending.sid, known, started);
+            drop(ending);
+        });
+    if let Err(e) = spawned {
+        // No thread to wait: what is there gets SIGKILL now.
+        tracing::warn!(error = %e, "no thread to wait for the terminal's program");
+        let mut left = groups(sid);
+        still_alive(&mut left, &mut BTreeSet::new());
+        for pgid in left {
+            let _ = send(sid, pgid, libc::SIGKILL);
         }
     }
 }
 
-/// Sends the group SIGHUP if any of it is left; whether it was.
-fn hang_up(pgid: u32) -> bool {
-    alive(pgid) && signal(pgid, libc::SIGHUP).is_ok()
+/// Ends every terminal's session still running, as [`Session::close`] does, then waits until
+/// every session's end has finished, at most [`GRACE`] and a little more: what ignored SIGHUP
+/// has had its SIGKILL. Returns at once when nothing is pending.
+pub(crate) fn end_all() {
+    let live: Vec<_> = lock(&LIVE).drain(..).filter_map(|s| s.upgrade()).collect();
+    for slot in &live {
+        close(slot);
+    }
+    let pending = lock(&PENDING);
+    let _ = ENDED.wait_timeout_while(pending, GRACE + END_ALL_MARGIN, |n| *n > 0);
 }
 
-/// Waits up to [`GRACE`] for the group to go, then sends SIGKILL to what is left.
-fn kill_after_grace(pgid: u32) {
-    let end = Instant::now() + GRACE;
+/// Whether a group can still be signalled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    /// A member is left (zombies count until reaped).
+    Alive,
+    Gone,
+    /// Members are left, but none we may signal (setuid, EPERM).
+    Barred,
+}
+
+fn probe(pgid: u32) -> Probe {
+    match signal(pgid, 0) {
+        Ok(()) => Probe::Alive,
+        Err(e) if e.raw_os_error() == Some(libc::EPERM) => Probe::Barred,
+        // ESRCH, or an id `signal` refuses: nothing to wait for.
+        Err(_) => Probe::Gone,
+    }
+}
+
+/// Keeps the groups still alive, passing over (with one debug line each) those barred.
+fn still_alive(groups: &mut BTreeSet<u32>, barred: &mut BTreeSet<u32>) {
+    groups.retain(|&pgid| match probe(pgid) {
+        Probe::Alive if !barred.contains(&pgid) => true,
+        Probe::Barred => {
+            if barred.insert(pgid) {
+                tracing::debug!(pgid, "a terminal process we may not signal: passed over");
+            }
+            false
+        }
+        Probe::Alive | Probe::Gone => false,
+    });
+}
+
+/// The session's groups as a scan finds them, and the program's own group, which is the
+/// session's id: a scan that reads nothing still never does less than signal it.
+fn groups(sid: u32) -> BTreeSet<u32> {
+    let mut found = procs::groups(sid);
+    found.insert(sid);
+    found
+}
+
+/// Sends SIGHUP to each group of the session still alive; the groups it reached.
+fn hang_up(sid: u32) -> BTreeSet<u32> {
+    let mut known = groups(sid);
+    let mut barred = BTreeSet::new();
+    still_alive(&mut known, &mut barred);
+    known.retain(|&pgid| send(sid, pgid, libc::SIGHUP).is_ok());
+    known
+}
+
+/// Waits until [`GRACE`] after `started` for the session to empty, then sends SIGKILL to each
+/// of its groups still alive, found again then: a group can start during the grace. Once a
+/// scan finds the session empty, nothing is signalled again.
+fn kill_after_grace(sid: u32, mut known: BTreeSet<u32>, started: Instant) {
+    let end = started + GRACE;
+    let mut barred = BTreeSet::new();
     while Instant::now() < end {
-        if !alive(pgid) {
-            return;
+        still_alive(&mut known, &mut barred);
+        if known.is_empty() {
+            known = procs::groups(sid);
+            still_alive(&mut known, &mut barred);
+            if known.is_empty() {
+                return;
+            }
         }
-        std::thread::sleep(Duration::from_millis(20));
+        std::thread::sleep(POLL);
     }
-    if alive(pgid) {
+    let mut left = procs::groups(sid);
+    // The program's own group, a fact whatever the scan reads.
+    if known.contains(&sid) {
+        left.insert(sid);
+    }
+    still_alive(&mut left, &mut barred);
+    for pgid in left {
         tracing::info!(pgid, "a terminal process ignored SIGHUP: killed");
-        let _ = signal(pgid, libc::SIGKILL);
+        let _ = send(sid, pgid, libc::SIGKILL);
     }
 }
 
@@ -412,13 +545,41 @@ fn env_argv(
     Ok(argv)
 }
 
+/// Sends `sig` to the group `pgid` of the session `sid`: a group lies within one session, and
+/// the scan just before found it there.
+fn send(sid: u32, pgid: u32, sig: libc::c_int) -> io::Result<()> {
+    #[cfg(test)]
+    {
+        let in_session = procs::groups(sid).contains(&pgid);
+        lock(&tests::SENT).push(tests::Sent {
+            sid,
+            pgid,
+            sig,
+            in_session,
+        });
+    }
+    #[cfg(not(test))]
+    let _ = sid;
+    let sent = signal(pgid, sig);
+    if let Err(e) = &sent
+        && e.raw_os_error() == Some(libc::EPERM)
+    {
+        tracing::debug!(
+            pgid,
+            sig,
+            "a terminal process we may not signal: passed over"
+        );
+    }
+    sent
+}
+
 /// Sends `sig` to every process in the group `pgid`. A pgid can't be taken by a new process
 /// while any member of the group lives, so `-pgid` never reaches a stranger while it exists.
 #[allow(unsafe_code)]
 fn signal(pgid: u32, sig: libc::c_int) -> io::Result<()> {
     #[cfg(test)]
-    if sig != 0 {
-        lock(&tests::SENT).push((pgid, sig));
+    if lock(&tests::BARRED).contains(&pgid) {
+        return Err(io::Error::from_raw_os_error(libc::EPERM));
     }
     let pgid = libc::pid_t::try_from(pgid).map_err(|_| io::Error::other("pgid out of range"))?;
     if pgid <= 1 {
@@ -435,12 +596,10 @@ fn signal(pgid: u32, sig: libc::c_int) -> io::Result<()> {
     }
 }
 
-/// Whether any process is left in the group (zombies count until reaped).
+/// Whether any process is left in the group (zombies count until reaped), signalled or not.
+#[cfg(test)]
 fn alive(pgid: u32) -> bool {
-    match signal(pgid, 0) {
-        Ok(()) => true,
-        Err(e) => e.raw_os_error() != Some(libc::ESRCH),
-    }
+    probe(pgid) != Probe::Gone
 }
 
 #[cfg(test)]

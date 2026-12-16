@@ -257,6 +257,34 @@ impl Terminal {
         self.session.feed(bytes);
     }
 
+    /// The text a frame in `bounds` paints, a string a row, top to bottom.
+    #[cfg(test)]
+    pub(crate) fn painted_text(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        window: &mut Window,
+    ) -> Vec<String> {
+        let mut rows: std::collections::BTreeMap<i64, Vec<(i64, String)>> = Default::default();
+        for (at, line) in self.frame(bounds, window).texts {
+            #[allow(clippy::cast_possible_truncation)]
+            let (x, y) = (
+                f32::from(at.x).round() as i64,
+                f32::from(at.y).round() as i64,
+            );
+            rows.entry(y).or_default().push((x, line.text.to_string()));
+        }
+        rows.into_values()
+            .map(|mut runs| {
+                runs.sort();
+                runs.into_iter()
+                    .map(|(_, t)| t)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_owned()
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn select(&self, selection: Selection) {
         self.session.term.lock().selection = Some(selection);

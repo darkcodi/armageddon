@@ -336,3 +336,62 @@ fn nothing_typed_pasted_or_copied_is_logged(cx: &mut TestAppContext) {
         assert!(!text.contains(needle), "{needle}: {text}");
     }
 }
+
+/// A real program in a test window. Its `Term` is locked, as a frame locks it, from its start
+/// until well past its end; once the view has taken the exit, what a frame paints. Three times:
+/// a hold that ended before the program would only make the test weaker.
+fn painted_after_a_held_exit(cx: &mut TestAppContext, script: &str) -> Vec<Vec<String>> {
+    cx.executor().allow_parking();
+    (0..3)
+        .map(|_| {
+            let spawn = Spawn {
+                program: "/bin/sh".into(),
+                args: vec!["-c".into(), script.into()],
+                cwd: "/".into(),
+                env: Vec::new(),
+            };
+            let grid = pty::Size {
+                cols: 40,
+                rows: 5,
+                cell_width: 8,
+                cell_height: 16,
+            };
+            let session = pty::start(&spawn, [], grid, style().palette).unwrap();
+            // Held on a thread of its own: the window's first frame waits for it, as a frame
+            // does.
+            let term = session.term.clone();
+            let (locked, is_locked) = flume::bounded(1);
+            let holder = std::thread::spawn(move || {
+                let _held = term.lock();
+                locked.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(500));
+            });
+            is_locked.recv().unwrap();
+            let (terminal, cx) =
+                cx.add_window_view(move |window, cx| Terminal::new(session, style(), window, cx));
+            holder.join().unwrap();
+            let end = Instant::now() + Duration::from_secs(10);
+            while !terminal.read_with(cx, |t, _| t.exited) {
+                assert!(Instant::now() < end, "no exit");
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(320.0), px(80.0)));
+            terminal.update_in(cx, |t, window, _| t.painted_text(bounds, window))
+        })
+        .collect()
+}
+
+#[gpui::test]
+fn what_a_program_wrote_as_it_ended_is_painted(cx: &mut TestAppContext) {
+    for painted in painted_after_a_held_exit(cx, "echo line-one; echo line-two; exit 0") {
+        assert_eq!(painted[..2], ["line-one", "line-two"], "{painted:?}");
+    }
+}
+
+#[gpui::test]
+fn a_last_line_with_no_newline_is_painted(cx: &mut TestAppContext) {
+    for painted in painted_after_a_held_exit(cx, "echo line-one; printf last-no-newline; exit 0") {
+        assert_eq!(painted[..2], ["line-one", "last-no-newline"], "{painted:?}");
+    }
+}

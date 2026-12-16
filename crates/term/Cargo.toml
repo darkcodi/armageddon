@@ -11,6 +11,7 @@ alacritty_terminal.workspace = true
 flume.workspace = true
 gpui.workspace = true
 libc.workspace = true
+rustix-openpty.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

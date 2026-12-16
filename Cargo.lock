@@ -471,6 +471,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "libc",
+ "rustix-openpty",
  "serde_json",
  "tracing",
  "tracing-subscriber",

@@ -887,3 +887,61 @@ fn a_scan_that_reads_nothing_still_ends_the_programs_own_group() {
     assert!(gone, "the program is still there");
     assert_eq!(sent_to(sid), [libc::SIGHUP, libc::SIGKILL]);
 }
+
+/// The screen once the program has ended, its `Term` locked (as the view's frame locks it)
+/// from just after `ready` until well past the program's end: alacritty's reader has read the
+/// last output by then and waits for the lock. A hold that ended before the program would only
+/// make the test weaker, never fail it, so it is long and run three times.
+fn screen_after_a_held_exit(
+    script: &str,
+    ready: impl Fn(&Term<Listener>) -> bool,
+    hold: Duration,
+) -> Vec<Vec<String>> {
+    (0..3)
+        .map(|_| {
+            let s = sh(script, 40, 5);
+            assert!(wait(&s, &ready), "never ready: {:?}", text(&s.term.lock()));
+            {
+                let _held = s.term.lock();
+                std::thread::sleep(hold);
+            }
+            events_to_exit(&s);
+            text(&s.term.lock())
+        })
+        .collect()
+}
+
+#[test]
+fn what_a_program_wrote_as_it_ended_is_kept_while_the_view_holds_the_grid() {
+    for screen in screen_after_a_held_exit(
+        "echo line-one; echo line-two; exit 0",
+        |_| true,
+        Duration::from_millis(500),
+    ) {
+        assert_eq!(screen[..2], ["line-one", "line-two"], "{screen:?}");
+    }
+}
+
+#[test]
+fn a_last_line_with_no_newline_is_kept_while_the_view_holds_the_grid() {
+    for screen in screen_after_a_held_exit(
+        "echo line-one; printf last-no-newline; exit 0",
+        |_| true,
+        Duration::from_millis(500),
+    ) {
+        assert_eq!(screen[..2], ["line-one", "last-no-newline"], "{screen:?}");
+    }
+}
+
+/// A shell's `exit`, typed and entered: the echoed newline and its "exit" come as it ends, while
+/// the view draws the keypress.
+#[test]
+fn a_shells_last_words_at_exit_are_kept_while_the_view_holds_the_grid() {
+    for screen in screen_after_a_held_exit(
+        r"printf 'p$ exit'; sleep 0.5; printf '\r\nexit\r\n'; exit 0",
+        |t| text(t)[0] == "p$ exit",
+        Duration::from_millis(1500),
+    ) {
+        assert_eq!(screen[..2], ["p$ exit", "exit"], "{screen:?}");
+    }
+}

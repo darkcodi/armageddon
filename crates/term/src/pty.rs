@@ -19,7 +19,7 @@ use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Config, Osc52, Term};
-use alacritty_terminal::tty;
+use alacritty_terminal::tty::{self, ToWinsize as _};
 use alacritty_terminal::vte::ansi::Rgb;
 
 use crate::Spawn;
@@ -264,7 +264,19 @@ impl Session {
             drain_on_exit: true,
             env: HashMap::new(),
         };
-        let pty = tty::new(&options, size.window_size(), 0)?;
+        // A copy of the slave, kept until the reader has ended. alacritty's reader (0.26,
+        // `EventLoop::pty_read`) reads into a buffer and parses it once it has the `Term`'s lock;
+        // while the view holds the lock (drawing a frame), it reads again. On Linux, once the
+        // program has exited and every copy of the slave is closed, that read fails with EIO,
+        // and its `_ => return Err(err)` arm drops what it read but hadn't parsed: a program's
+        // last output, all of it for one that prints and exits at once. While this copy is open,
+        // the read is `WouldBlock` and the bytes wait for the lock, as for any live program; the
+        // drain at the exit then reads to the end. On macOS a closed slave reads 0, which
+        // already keeps the bytes, and the copy changes nothing. It is CLOEXEC: the program
+        // never has it.
+        let pair = rustix_openpty::openpty(None, Some(&size.window_size().to_winsize()))?;
+        let slave = pair.user.try_clone()?;
+        let pty = tty::from_fd(&options, 0, pair.controller, pair.user)?;
         let pid = pty.child().id();
         let event_loop = EventLoop::new(term.clone(), listener, pty, true, false)?;
         let writer = Writer::Pty(event_loop.channel());
@@ -288,6 +300,7 @@ impl Session {
             .name("term-reader-join".into())
             .spawn(move || {
                 let _ = handle.join();
+                drop(slave);
                 let ending = lock(&ours).take();
                 let _ = to_view.send(Event::Exit);
                 if let Some(ending) = ending {

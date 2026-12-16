@@ -1,0 +1,646 @@
+//! The main window's shell (frames `inbox`, `inbox-linux`, `narrow-inbox`): the sidebar with its
+//! places, workstreams and health line; the sidebar toggle; the tools at the top right; and an
+//! empty content pane, which later items fill.
+
+use gpui::{
+    AnyElement, App, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    div, prelude::FluentBuilder as _, px,
+};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
+
+use crate::chrome;
+use crate::keys::{self, *};
+use crate::model::Snapshot;
+use crate::theme::States;
+use crate::ui::{StyledExt as _, icon, state_glyph, text};
+
+pub const SIDEBAR_WIDTH: f32 = 240.;
+/// The bar at the top of the sidebar and of each pane: the traffic lights and toggle sit in it.
+pub const BAR_HEIGHT: f32 = 52.;
+pub const ROW_HEIGHT: f32 = 28.;
+
+/// Where the main window is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    Inbox,
+    Agents,
+    Pins,
+    Activity,
+    /// The board of every workstream.
+    Workstreams,
+    /// One workstream, by its index in the snapshot.
+    Workstream(usize),
+}
+
+/// A row of the sidebar, in the order Up and Down and Tab go through them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Row {
+    Place(Place),
+    /// The health line: opens Bridges.
+    Health,
+    Settings,
+}
+
+pub struct Shell {
+    snapshot: Snapshot,
+    place: Place,
+    /// At full width: whether the sidebar shows. It does until hidden.
+    sidebar_shown: bool,
+    /// Narrow: whether the sidebar is open over the content. It isn't until asked for.
+    overlay_open: bool,
+    focus: FocusHandle,
+    toggle: FocusHandle,
+    /// One per sidebar row, in `rows()` order.
+    row_focus: Vec<FocusHandle>,
+}
+
+impl Shell {
+    pub fn new(snapshot: Snapshot, cx: &mut Context<Self>) -> Self {
+        let mut shell = Self {
+            snapshot,
+            place: Place::Inbox,
+            sidebar_shown: true,
+            overlay_open: false,
+            focus: cx.focus_handle(),
+            toggle: cx.focus_handle(),
+            row_focus: Vec::new(),
+        };
+        shell.row_focus = shell.rows().iter().map(|_| cx.focus_handle()).collect();
+        shell
+    }
+
+    pub fn place(&self) -> Place {
+        self.place
+    }
+
+    pub fn set_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+        self.snapshot = snapshot;
+        if let Place::Workstream(ix) = self.place
+            && ix >= self.snapshot.workstreams.len()
+        {
+            self.place = Place::Workstreams;
+        }
+        let rows = self.rows().len();
+        self.row_focus.resize_with(rows, || cx.focus_handle());
+        cx.notify();
+    }
+
+    /// The sidebar's rows, top to bottom.
+    pub fn rows(&self) -> Vec<Row> {
+        let mut rows = vec![
+            Row::Place(Place::Inbox),
+            Row::Place(Place::Agents),
+            Row::Place(Place::Pins),
+            Row::Place(Place::Activity),
+            Row::Place(Place::Workstreams),
+        ];
+        rows.extend(
+            (0..self.snapshot.workstreams.len()).map(|ix| Row::Place(Place::Workstream(ix))),
+        );
+        if self.snapshot.health_line().is_some() {
+            rows.push(Row::Health);
+        }
+        rows.push(Row::Settings);
+        rows
+    }
+
+    /// Whether the layout is narrow at `window`'s width (DESIGN §Layout).
+    pub fn is_narrow(window: &Window) -> bool {
+        window.viewport_size().width < chrome::NARROW_BELOW
+    }
+
+    /// Whether the sidebar shows now: beside the content, or over it when narrow.
+    pub fn sidebar_visible(&self, window: &Window) -> bool {
+        if Self::is_narrow(window) {
+            self.overlay_open
+        } else {
+            self.sidebar_shown
+        }
+    }
+
+    fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        self.place = place;
+        self.overlay_open = false;
+        if let Some(ix) = self.rows().iter().position(|r| *r == Row::Place(place))
+            && self.sidebar_visible(window)
+        {
+            self.row_focus[ix].focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn choose(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
+        match row {
+            Row::Place(place) => self.go(place, window, cx),
+            Row::Health => window.dispatch_action(Box::new(OpenBridges), cx),
+            Row::Settings => window.dispatch_action(Box::new(OpenSettings), cx),
+        }
+    }
+
+    fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
+        if Self::is_narrow(window) {
+            self.overlay_open = !self.overlay_open;
+        } else {
+            self.sidebar_shown = !self.sidebar_shown;
+        }
+        // Into the sidebar when it opens, so the keys reach it; back to the window when it goes.
+        if self.sidebar_visible(window) {
+            let ix = self
+                .rows()
+                .iter()
+                .position(|r| *r == Row::Place(self.place))
+                .unwrap_or(0);
+            self.row_focus[ix].focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open {
+            self.overlay_open = false;
+            self.focus.focus(window, cx);
+            cx.notify();
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// Moves focus `by` rows through the sidebar, stopping at its ends.
+    fn step(&mut self, by: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.row_focus.iter().position(|f| f.is_focused(window)) else {
+            return;
+        };
+        let to = at.saturating_add_signed(by).min(self.row_focus.len() - 1);
+        self.row_focus[to].focus(window, cx);
+    }
+
+    fn choose_focused(&mut self, _: &Choose, window: &mut Window, cx: &mut Context<Self>) {
+        let rows = self.rows();
+        if let Some(ix) = self.row_focus.iter().position(|f| f.is_focused(window)) {
+            self.choose(rows[ix], window, cx);
+        } else if self.toggle.is_focused(window) {
+            self.toggle_sidebar(&ToggleSidebar, window, cx);
+        }
+    }
+
+    // ---- The sidebar ------------------------------------------------------------------------
+
+    fn sidebar(&self, overlay: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let drag = chrome::drag_area("sidebar-bar", window, cx);
+        let cx: &Context<Self> = cx;
+        let (chrome_bg, border) = {
+            let states = States::current(cx);
+            (states.chrome.0, states.border_subtle.0)
+        };
+        let foreground = cx.theme().sidebar_foreground;
+        let rows = self.rows();
+        let row_el = |ix: usize, this: &Self, cx: &Context<Self>| this.row(ix, rows[ix], cx);
+
+        let mut places = v_flex();
+        let mut workstreams = v_flex();
+        let mut foot = h_flex().mt_auto().gap(px(4.)).items_center();
+        for (ix, row) in rows.iter().enumerate() {
+            match row {
+                Row::Place(Place::Workstreams) => {}
+                Row::Place(Place::Workstream(_)) => {
+                    workstreams = workstreams.child(row_el(ix, self, cx))
+                }
+                Row::Place(_) => places = places.child(row_el(ix, self, cx)),
+                Row::Health | Row::Settings => foot = foot.child(row_el(ix, self, cx)),
+            }
+        }
+        let head_ix = rows
+            .iter()
+            .position(|r| *r == Row::Place(Place::Workstreams))
+            .unwrap_or(4);
+
+        v_flex()
+            .id("sidebar")
+            // In the window's tab order: the toggle, the sidebar, then the content.
+            .tab_group()
+            .tab_index(2)
+            .tab_stop(false)
+            .key_context(keys::ROWS)
+            .on_action(cx.listener(|this, _: &NextRow, window, cx| this.step(1, window, cx)))
+            .on_action(cx.listener(|this, _: &PreviousRow, window, cx| this.step(-1, window, cx)))
+            .on_action(cx.listener(Self::choose_focused))
+            .relative()
+            .w(px(SIDEBAR_WIDTH))
+            .h_full()
+            .flex_none()
+            .bg(chrome_bg)
+            .border_r_1()
+            .border_color(border)
+            .pt(px(BAR_HEIGHT))
+            .px(px(10.))
+            .pb(px(12.))
+            .when(overlay, |s| s.absolute().top_0().left_0().shadow_lg())
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(BAR_HEIGHT))
+                    .child(drag),
+            )
+            .child(places)
+            .child(self.row(head_ix, Row::Place(Place::Workstreams), cx))
+            .child(workstreams)
+            .child(foot)
+            .text_color(foreground)
+            .into_any_element()
+    }
+
+    fn row(&self, ix: usize, row: Row, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let states = States::current(cx);
+        let muted = theme.muted_foreground;
+        let selected = matches!(row, Row::Place(p) if p == self.place);
+        let base = div()
+            .id(("sidebar-row", ix))
+            .track_focus(
+                &self.row_focus[ix]
+                    .clone()
+                    .tab_index(ix as isize)
+                    .tab_stop(true),
+            )
+            .h(px(ROW_HEIGHT))
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(8.))
+            .px(px(8.))
+            .rounded(px(6.))
+            .min_w_0()
+            .when(selected, |s| s.bg(theme.sidebar_primary))
+            .when(!selected, |s| s.hover(|s| s.bg(theme.sidebar_accent)))
+            .focus_ring(cx)
+            .on_click(cx.listener(move |this, _, window, cx| this.choose(row, window, cx)));
+        let place = |name: &'static str, label: &'static str| {
+            (
+                icon(name, 16, muted).into_any_element(),
+                SharedString::from(label),
+            )
+        };
+        match row {
+            Row::Place(Place::Workstreams) => base
+                .mt(px(20.))
+                .child(text(
+                    12.,
+                    500,
+                    if selected { theme.foreground } else { muted },
+                    "Workstreams",
+                ))
+                .into_any_element(),
+            Row::Place(Place::Workstream(i)) => {
+                let ws = &self.snapshot.workstreams[i];
+                base.child(state_glyph(ws.state, cx))
+                    .child(
+                        text(13., 400, theme.sidebar_foreground, ws.title.clone())
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .into_any_element()
+            }
+            Row::Place(p) => {
+                let (glyph, label) = match p {
+                    Place::Inbox => place("inbox", "Inbox"),
+                    Place::Agents => place("square-terminal", "Agents"),
+                    Place::Pins => place("layout-grid", "Pins"),
+                    _ => place("rotate-ccw-clock", "Activity"),
+                };
+                let count = (p == Place::Inbox && self.snapshot.inbox.needs_you > 0)
+                    .then(|| self.snapshot.inbox.needs_you.to_string());
+                base.child(glyph)
+                    .child(text(13., 400, theme.sidebar_foreground, label).flex_1())
+                    .when_some(count, |s, n| {
+                        s.child(text(12., 600, states.needs_you.foreground.0, n).tabular())
+                    })
+                    .into_any_element()
+            }
+            Row::Health => base
+                .flex_1()
+                .child(icon("circle-dashed", 16, states.degraded.foreground.0))
+                .child(
+                    text(
+                        12.,
+                        400,
+                        muted,
+                        self.snapshot.health_line().unwrap_or_default(),
+                    )
+                    .min_w_0()
+                    .truncate(),
+                )
+                .into_any_element(),
+            Row::Settings => base
+                .w(px(ROW_HEIGHT))
+                .px_0()
+                .ml_auto()
+                .justify_center()
+                .rounded(px(8.))
+                .child(icon("settings", 16, muted))
+                .into_any_element(),
+        }
+    }
+
+    // ---- The window -------------------------------------------------------------------------
+
+    /// The sidebar toggle, in the top bar: after the traffic lights on macOS, at the edge on Linux.
+    fn toggle_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .id("sidebar-toggle")
+            .track_focus(&self.toggle.clone().tab_index(1).tab_stop(true))
+            .absolute()
+            .top(px(12.))
+            .left(px(if cfg!(target_os = "macos") { 84. } else { 12. }))
+            .size(px(28.))
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|s| s.bg(theme.accent))
+            .focus_ring(cx)
+            .on_click(
+                cx.listener(|this, _, window, cx| this.toggle_sidebar(&ToggleSidebar, window, cx)),
+            )
+            .child(icon("panel-left", 16, theme.muted_foreground))
+    }
+
+    /// The tools at the top right. Focus (M5), Search (M5) and Ask (M7) join with their
+    /// milestones; until then only Linux's window controls are here.
+    fn tools(&self, window: &Window, cx: &App) -> Option<AnyElement> {
+        chrome::draws_controls(window).then(|| {
+            h_flex()
+                .absolute()
+                // Centred on the 28 px tools' row, 12 from the top and right.
+                .top(px(14.))
+                .right(px(12.))
+                .gap(px(4.))
+                .child(chrome::window_controls(cx))
+                .into_any_element()
+        })
+    }
+}
+
+impl Focusable for Shell {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let narrow = Self::is_narrow(window);
+        let sidebar = self
+            .sidebar_visible(window)
+            .then(|| self.sidebar(narrow, window, cx));
+        let content = div()
+            .id("content")
+            .tab_group()
+            .tab_index(3)
+            .tab_stop(false)
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(cx.theme().background)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(BAR_HEIGHT))
+                    .child(chrome::drag_area("content-bar", window, cx)),
+            );
+        let tools = self.tools(window, cx);
+
+        let root = keys::tab_order(h_flex().id("shell"))
+            .key_context(keys::SHELL)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(Self::dismiss))
+            .on_action(
+                cx.listener(|this, _: &GoInbox, window, cx| this.go(Place::Inbox, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &GoAgents, window, cx| this.go(Place::Agents, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &GoPins, window, cx| this.go(Place::Pins, window, cx)))
+            .on_action(
+                cx.listener(|this, _: &GoActivity, window, cx| {
+                    this.go(Place::Activity, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &GoWorkstreams, window, cx| {
+                this.go(Place::Workstreams, window, cx)
+            }))
+            .relative()
+            .size_full()
+            .font_family(crate::assets::SANS)
+            .text_size(px(13.))
+            .text_color(cx.theme().foreground)
+            .bg(cx.theme().background);
+        let root = if narrow {
+            // Over the content, and a click outside closes it.
+            root.child(content).when_some(sidebar, |s, sidebar| {
+                s.child(div().id("overlay-catch").absolute().inset_0().on_click(
+                    cx.listener(|this, _, window, cx| this.dismiss(&Dismiss, window, cx)),
+                ))
+                .child(sidebar)
+            })
+        } else {
+            root.children(sidebar).child(content)
+        };
+        root.child(self.toggle_button(cx)).children(tools)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Entity, TestAppContext, VisualTestContext, size};
+
+    use super::*;
+    use crate::model::{Bridge, BridgeHealth, Workstream, WorkstreamState};
+
+    fn snapshot() -> Snapshot {
+        let ws = |id: &str, state| Workstream {
+            id: id.into(),
+            title: id.to_uppercase(),
+            state,
+        };
+        Snapshot {
+            workstreams: vec![
+                ws("a", WorkstreamState::NeedsYou),
+                ws("b", WorkstreamState::Next),
+            ],
+            bridges: vec![Bridge {
+                name: "gitlab".into(),
+                health: BridgeHealth::Behind,
+            }],
+            ..Snapshot::default()
+        }
+    }
+
+    fn open(width: f32, cx: &mut TestAppContext) -> (Entity<Shell>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx).unwrap();
+            keys::bind(cx);
+        });
+        let (shell, cx) = cx.add_window_view(|_, cx| Shell::new(snapshot(), cx));
+        cx.simulate_resize(size(px(width), px(900.)));
+        cx.update(|window, cx| shell.read(cx).focus.clone().focus(window, cx));
+        cx.run_until_parked();
+        (shell, cx)
+    }
+
+    /// The index of the sidebar row that has focus, if one has.
+    fn focused_row(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<usize> {
+        cx.update(|window, cx| {
+            shell
+                .read(cx)
+                .row_focus
+                .iter()
+                .position(|f| f.is_focused(window))
+        })
+    }
+
+    #[gpui::test]
+    fn g_then_a_letter_goes_to_a_place(cx: &mut TestAppContext) {
+        let (shell, cx) = open(1440., cx);
+        for (keys, place) in [
+            ("g a", Place::Agents),
+            ("g p", Place::Pins),
+            ("g v", Place::Activity),
+            ("g w", Place::Workstreams),
+            ("g i", Place::Inbox),
+        ] {
+            cx.simulate_keystrokes(keys);
+            assert_eq!(cx.update(|_, cx| shell.read(cx).place()), place, "{keys}");
+        }
+    }
+
+    #[gpui::test]
+    fn the_sidebar_hides_and_comes_back(cx: &mut TestAppContext) {
+        let (shell, cx) = open(1440., cx);
+        let visible = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| shell.read(cx).sidebar_visible(window))
+        };
+        assert!(visible(cx));
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-alt-s"
+        } else {
+            "ctrl-alt-s"
+        });
+        assert!(!visible(cx));
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-alt-s"
+        } else {
+            "ctrl-alt-s"
+        });
+        assert!(visible(cx));
+        // It comes back with focus on the place you're at, so the keys reach it.
+        assert_eq!(focused_row(&shell, cx), Some(0));
+    }
+
+    #[gpui::test]
+    fn narrow_the_sidebar_opens_over_the_content_and_escape_closes_it(cx: &mut TestAppContext) {
+        let (shell, cx) = open(1024., cx);
+        let visible = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| shell.read(cx).sidebar_visible(window))
+        };
+        assert!(!visible(cx), "hidden below 1360");
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-alt-s"
+        } else {
+            "ctrl-alt-s"
+        });
+        assert!(visible(cx));
+        cx.simulate_keystrokes("escape");
+        assert!(!visible(cx));
+        // Going somewhere from the open sidebar closes it too.
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-alt-s"
+        } else {
+            "ctrl-alt-s"
+        });
+        cx.simulate_keystrokes("down enter");
+        assert!(!visible(cx));
+        assert_eq!(cx.update(|_, cx| shell.read(cx).place()), Place::Agents);
+    }
+
+    #[gpui::test]
+    fn the_breakpoint_is_1360(cx: &mut TestAppContext) {
+        let (_, cx) = open(1360., cx);
+        assert!(!cx.update(|window, _| Shell::is_narrow(window)));
+        cx.simulate_resize(size(px(1359.), px(900.)));
+        assert!(cx.update(|window, _| Shell::is_narrow(window)));
+    }
+
+    #[gpui::test]
+    fn up_and_down_walk_the_sidebar_and_enter_chooses(cx: &mut TestAppContext) {
+        let (shell, cx) = open(1440., cx);
+        cx.update(|window, cx| shell.read(cx).row_focus[0].clone().focus(window, cx));
+        cx.simulate_keystrokes("up");
+        assert_eq!(focused_row(&shell, cx), Some(0), "stays at the top");
+        cx.simulate_keystrokes("down down");
+        assert_eq!(focused_row(&shell, cx), Some(2));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(cx.update(|_, cx| shell.read(cx).place()), Place::Pins);
+        // Workstreams' head, then each workstream.
+        cx.simulate_keystrokes("down down down space");
+        assert_eq!(
+            cx.update(|_, cx| shell.read(cx).place()),
+            Place::Workstream(0)
+        );
+        let last = cx.update(|_, cx| shell.read(cx).rows().len() - 1);
+        cx.simulate_keystrokes("down down down down down down");
+        assert_eq!(focused_row(&shell, cx), Some(last), "stops at the bottom");
+    }
+
+    #[gpui::test]
+    fn tab_goes_toggle_then_every_row_in_order(cx: &mut TestAppContext) {
+        let (shell, cx) = open(1440., cx);
+        cx.simulate_keystrokes("tab");
+        assert!(
+            cx.update(|window, cx| shell.read(cx).toggle.is_focused(window)),
+            "the toggle first"
+        );
+        let rows = cx.update(|_, cx| shell.read(cx).rows());
+        assert_eq!(
+            rows.len(),
+            9,
+            "five places, two workstreams, health, Settings: {rows:?}"
+        );
+        assert_eq!(rows[7], Row::Health);
+        for ix in 0..rows.len() {
+            cx.simulate_keystrokes("tab");
+            assert_eq!(focused_row(&shell, cx), Some(ix), "tab {}", ix + 2);
+        }
+        cx.simulate_keystrokes("shift-tab");
+        assert_eq!(focused_row(&shell, cx), Some(rows.len() - 2));
+    }
+
+    #[gpui::test]
+    fn the_health_row_goes_when_every_source_is_fresh(cx: &mut TestAppContext) {
+        let (shell, cx) = open(1440., cx);
+        cx.update(|_, cx| {
+            shell.update(cx, |shell, cx| {
+                let mut fresh = snapshot();
+                fresh.bridges[0].health = BridgeHealth::Ok;
+                shell.set_snapshot(fresh, cx);
+                assert!(!shell.rows().contains(&Row::Health));
+                assert_eq!(shell.row_focus.len(), shell.rows().len());
+            })
+        });
+    }
+}

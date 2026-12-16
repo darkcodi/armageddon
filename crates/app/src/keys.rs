@@ -1,0 +1,77 @@
+//! The keyboard (DESIGN §Keyboard). ⌘ is Ctrl and ⌥ is Alt outside macOS, so `⌘⌥S` is
+//! Ctrl+Alt+S on Linux.
+
+use gpui::{App, KeyBinding, actions};
+
+actions!(
+    armageddon,
+    [
+        /// Show or hide the sidebar.
+        ToggleSidebar,
+        /// Open the Settings window.
+        OpenSettings,
+        /// Open the Settings window at Bridges.
+        OpenBridges,
+        GoInbox,
+        GoAgents,
+        GoPins,
+        GoActivity,
+        GoWorkstreams,
+        /// The next row of a list of rows: the sidebar's, the Settings nav's.
+        NextRow,
+        PreviousRow,
+        /// Choose the focused row.
+        Choose,
+        /// Close what is over the window: the narrow layout's sidebar.
+        Dismiss,
+        /// The next and previous control in the window's tab order.
+        FocusNext,
+        FocusPrevious,
+    ]
+);
+
+/// The key context of the main window.
+pub const SHELL: &str = "Shell";
+/// The key context of a list of rows that Up and Down move through.
+pub const ROWS: &str = "Rows";
+
+/// `⌘` on macOS and Ctrl elsewhere. (`KeyBinding::new` reads `secondary-` as a key, not this.)
+#[cfg(target_os = "macos")]
+macro_rules! secondary {
+    ($keys:literal) => {
+        concat!("cmd-", $keys)
+    };
+}
+#[cfg(not(target_os = "macos"))]
+macro_rules! secondary {
+    ($keys:literal) => {
+        concat!("ctrl-", $keys)
+    };
+}
+
+pub fn bind(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new(secondary!("alt-s"), ToggleSidebar, Some(SHELL)),
+        KeyBinding::new(secondary!(","), OpenSettings, None),
+        KeyBinding::new("g i", GoInbox, Some(SHELL)),
+        KeyBinding::new("g a", GoAgents, Some(SHELL)),
+        KeyBinding::new("g p", GoPins, Some(SHELL)),
+        KeyBinding::new("g v", GoActivity, Some(SHELL)),
+        KeyBinding::new("g w", GoWorkstreams, Some(SHELL)),
+        KeyBinding::new("down", NextRow, Some(ROWS)),
+        KeyBinding::new("up", PreviousRow, Some(ROWS)),
+        KeyBinding::new("enter", Choose, Some(ROWS)),
+        KeyBinding::new("space", Choose, Some(ROWS)),
+        KeyBinding::new("escape", Dismiss, Some(SHELL)),
+        KeyBinding::new("tab", FocusNext, None),
+        KeyBinding::new("shift-tab", FocusPrevious, None),
+    ]);
+}
+
+/// Tab and Shift-Tab through `element`'s window, in its tab order. Each window's root takes
+/// this: nothing else binds Tab.
+pub fn tab_order<E: gpui::InteractiveElement>(element: E) -> E {
+    element
+        .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
+        .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
+}

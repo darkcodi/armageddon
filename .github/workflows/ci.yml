@@ -1,5 +1,6 @@
 # Runs `cargo xtask ci` (fmt, clippy -D warnings, tests, cargo deny) on Linux
-# and macOS, the two platforms Armageddon ships on (plan §1).
+# and macOS, the two platforms Armageddon ships on (plan §1). The macOS job
+# checks macOS itself, so the Linux job turns off xtask's macOS cross-check.
 #
 # Everything the tests touch is local: mock bridges on loopback, a stand-in
 # for the Claude Code CLI, temporary databases and folders. No token, login or
@@ -61,5 +62,13 @@ jobs:
         run: rustup toolchain install --no-self-update
       - name: Install cargo-deny
         run: cargo install cargo-deny --version 0.22.3 --locked
-      - name: cargo xtask ci
+      - name: cargo xtask ci (Linux)
+        if: runner.os == 'Linux'
+        # The macos-15 job checks macOS natively, the app included, so this job runs no
+        # macOS cross-check (it would need zig, which the runner lacks).
+        env:
+          ARMAGEDDON_MAC_CHECK: "off"
+        run: cargo xtask ci
+      - name: cargo xtask ci (macOS)
+        if: runner.os == 'macOS'
         run: cargo xtask ci

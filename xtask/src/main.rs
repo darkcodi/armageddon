@@ -1,22 +1,53 @@
 //! The only build scripting (plan §3.1): `cargo xtask <task>`.
 //!
 //! - `ci`: what CI runs on every OS. Formatting, the schemas' check, clippy with warnings as
-//!   errors, the tests, and cargo-deny's checks of the dependency graph (deny.toml).
+//!   errors, the tests, and cargo-deny's checks of the dependency graph (deny.toml). On a host
+//!   that isn't macOS, also clippy for macOS (aarch64-apple-darwin) over every crate but the
+//!   app, in `<target>/mac`, with zig compiling SQLite's C: xtask itself is the C compiler
+//!   and archiver there (see [`tool`]). The app is left out: GPUI's macOS build script runs
+//!   only on a Mac.
+//! - `mac-check`: only that macOS step.
 //! - `schemas`: writes `protocol/v1/schemas/` from the protocol crate's types. With `--check`,
 //!   writes nothing and fails when a committed file is missing, stale or not generated.
 
 use std::collections::BTreeSet;
 use std::env;
+use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
+/// Set by the macOS step: xtask, started under the name of a [`Tool`], acts as that tool.
+const TOOL_ENV: &str = "ARMAGEDDON_XTASK_ZIG";
+/// The target the macOS step checks.
+const MAC: &str = "aarch64-apple-darwin";
+/// The workspace's app, which can't be checked for macOS off a Mac.
+const APP: &str = "armageddon";
+/// Turns the macOS step off where macOS is checked on a Mac (GitHub's Linux job): `off`.
+const MAC_CHECK_ENV: &str = "ARMAGEDDON_MAC_CHECK";
+
+/// Whether the macOS step runs, by [`MAC_CHECK_ENV`]: unset, it does; `off`, it doesn't; any
+/// other value is an error, never a silent skip.
+fn mac_check_on(v: Option<OsString>) -> Result<bool, String> {
+    match v {
+        None => Ok(true),
+        Some(v) if v == "off" => Ok(false),
+        Some(v) => Err(format!(
+            "{MAC_CHECK_ENV} is {v:?}: the only value it takes is off"
+        )),
+    }
+}
+
 fn main() -> ExitCode {
+    if env::var_os(TOOL_ENV).is_some() {
+        return tool();
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
         ["ci"] => ci(),
+        ["mac-check"] => mac_check(),
         ["schemas"] => write_schemas(&schemas_dir()),
         ["schemas", "--check"] => check_schemas(&schemas_dir()),
         [other, ..] => Err(format!("unknown task `{}`\n\n{USAGE}", other)),
@@ -34,7 +65,9 @@ fn main() -> ExitCode {
 const USAGE: &str = "usage: cargo xtask <task>
 
 tasks:
-  ci                 fmt check, schemas check, clippy -D warnings, tests, cargo deny (what CI runs)
+  ci                 fmt check, schemas check, clippy -D warnings, tests, cargo deny, and off
+                     macOS, clippy for aarch64-apple-darwin (every crate but the app)
+  mac-check          only that macOS clippy step
   schemas            write protocol/v1/schemas/ from crates/proto
   schemas --check    fail if protocol/v1/schemas/ isn't what `schemas` would write";
 
@@ -51,6 +84,7 @@ fn ci() -> Result<(), String> {
         "-D",
         "warnings",
     ])?;
+    mac_check()?;
     cargo(&["test", "--workspace", "--locked"])?;
     if !has_cargo_deny() {
         return Err(
@@ -61,13 +95,157 @@ fn ci() -> Result<(), String> {
     cargo(&["deny", "--locked", "check"])
 }
 
+/// What xtask stands in for in the macOS step, chosen by the name it was started under.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    /// The C compiler: `zig cc` for macOS.
+    Cc,
+    /// The archiver: `zig ar`.
+    Ar,
+}
+
+impl Tool {
+    const ALL: [Tool; 2] = [Tool::Cc, Tool::Ar];
+
+    fn name(self) -> &'static str {
+        match self {
+            Tool::Cc => "zig-cc",
+            Tool::Ar => "zig-ar",
+        }
+    }
+
+    fn from_argv0(argv0: &Path) -> Option<Tool> {
+        let name = argv0.file_name()?.to_str()?;
+        Tool::ALL.into_iter().find(|t| t.name() == name)
+    }
+}
+
+/// The C compiler's arguments for zig: cc passes `--target=arm64-apple-macosx`, which zig
+/// doesn't know, and zig is given its own `-target`. Everything else passes, in order.
+fn cc_args(args: impl IntoIterator<Item = OsString>) -> Vec<OsString> {
+    args.into_iter()
+        .filter(|a| !a.as_encoded_bytes().starts_with(b"--target="))
+        .collect()
+}
+
+/// xtask as the macOS step's C compiler or archiver: runs zig, and exits as it did.
+fn tool() -> ExitCode {
+    let mut args = env::args_os();
+    let argv0 = PathBuf::from(args.next().unwrap_or_default());
+    let Some(tool) = Tool::from_argv0(&argv0) else {
+        eprintln!(
+            "xtask: {TOOL_ENV} is set, but xtask was started as {}, which names no tool (zig-cc \
+             or zig-ar)",
+            argv0.display()
+        );
+        return ExitCode::FAILURE;
+    };
+    let mut zig = Command::new("zig");
+    match tool {
+        Tool::Cc => {
+            zig.args(["cc", "-target", "aarch64-macos"])
+                .args(cc_args(args));
+        }
+        Tool::Ar => {
+            zig.arg("ar").args(args);
+        }
+    }
+    match zig.status() {
+        Ok(s) => s
+            .code()
+            .and_then(|c| u8::try_from(c).ok())
+            .map_or(ExitCode::FAILURE, ExitCode::from),
+        Err(e) => {
+            eprintln!("xtask: couldn't run zig for {}: {e}", tool.name());
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The workspace's root.
+fn root() -> PathBuf {
+    let xtask = Path::new(env!("CARGO_MANIFEST_DIR"));
+    xtask.parent().unwrap_or(xtask).to_owned()
+}
+
+/// Clippy for macOS over every crate but the app, in a target folder of its own.
+fn mac_check() -> Result<(), String> {
+    if !mac_check_on(env::var_os(MAC_CHECK_ENV))? {
+        eprintln!("xtask: {MAC_CHECK_ENV}=off: macOS is checked on a Mac; no cross-check here");
+        return Ok(());
+    }
+    if cfg!(target_os = "macos") {
+        eprintln!("xtask: macOS is this host; no cross-check");
+        return Ok(());
+    }
+    let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".to_owned());
+    let libdir = Command::new(&rustc)
+        .args(["--print", "target-libdir", "--target", MAC])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim()));
+    if !libdir.is_some_and(|d| d.is_dir()) {
+        return Err(format!(
+            "the {MAC} target isn't installed: rustup target add {MAC}"
+        ));
+    }
+    let zig = Command::new("zig").arg("version").output();
+    if !zig.is_ok_and(|o| o.status.success()) {
+        return Err(
+            "zig isn't on PATH: install it from your system's packages (it compiles SQLite's C \
+             for macOS)"
+                .to_owned(),
+        );
+    }
+    let target = env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root().join("target"))
+        .join("mac");
+    let tools = target.join("tools");
+    let exe = env::current_exe().map_err(|e| format!("xtask's own path: {e}"))?;
+    fs::create_dir_all(&tools).map_err(|e| format!("{}: {e}", tools.display()))?;
+    for t in Tool::ALL {
+        // Made under a name of its own, then renamed over the old link in one step: another
+        // `cargo xtask ci` on this target folder may be running its cc through it.
+        let link = tools.join(t.name());
+        let fresh = tools.join(format!(".{}.{}", t.name(), std::process::id()));
+        let _ = fs::remove_file(&fresh);
+        std::os::unix::fs::symlink(&exe, &fresh)
+            .and_then(|()| fs::rename(&fresh, &link))
+            .map_err(|e| format!("{}: {e}", link.display()))?;
+    }
+    eprintln!(
+        "xtask: the app ({APP}) is left out of the macOS check: GPUI's macOS build script runs \
+         only on a Mac"
+    );
+    let cc_env = format!("CC_{}", MAC.replace('-', "_"));
+    let ar_env = format!("AR_{}", MAC.replace('-', "_"));
+    let args = [
+        "clippy",
+        "--workspace",
+        "--exclude",
+        APP,
+        "--target",
+        MAC,
+        "--all-targets",
+        "--locked",
+        "--",
+        "-D",
+        "warnings",
+    ];
+    let envs: Vec<(String, OsString)> = vec![
+        ("CARGO_TARGET_DIR".into(), target.into_os_string()),
+        (cc_env, tools.join(Tool::Cc.name()).into_os_string()),
+        (ar_env, tools.join(Tool::Ar.name()).into_os_string()),
+        (TOOL_ENV.into(), "1".into()),
+    ];
+    cargo_with(&args, &envs)
+}
+
 /// `protocol/v1/schemas/` in this checkout.
 fn schemas_dir() -> PathBuf {
-    let xtask = Path::new(env!("CARGO_MANIFEST_DIR"));
-    xtask
-        .parent()
-        .unwrap_or(xtask)
-        .join(armageddon_proto::schemas::DIR)
+    root().join(armageddon_proto::schemas::DIR)
 }
 
 /// How the files in a folder differ from what should be there.
@@ -188,10 +366,16 @@ fn files_under(dir: &Path) -> io::Result<BTreeSet<String>> {
 /// Runs `cargo` with `args` and fails unless it succeeds. Uses the `cargo` that runs xtask, so the
 /// pinned toolchain is used throughout.
 fn cargo(args: &[&str]) -> Result<(), String> {
+    cargo_with(args, &[])
+}
+
+/// [`cargo`], with more in its environment.
+fn cargo_with(args: &[&str], envs: &[(String, OsString)]) -> Result<(), String> {
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_owned());
     eprintln!("xtask: cargo {}", args.join(" "));
     let status = Command::new(&cargo)
         .args(args)
+        .envs(envs.iter().map(|(k, v)| (k, v)))
         .status()
         .map_err(|e| format!("couldn't run {cargo}: {e}"))?;
     if status.success() {
@@ -213,6 +397,65 @@ fn has_cargo_deny() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn os(v: &[&str]) -> Vec<OsString> {
+        v.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn the_compilers_arguments_lose_only_ccs_target() {
+        let given = os(&[
+            "-O2",
+            "--target=arm64-apple-macosx",
+            "-ffunction-sections",
+            "-target-feature",
+            "-I",
+            "/src/sqlite3",
+            "-DSQLITE_CORE",
+            "--target=arm64-apple-macosx11.0",
+            "-o",
+            "/out/sqlite3.o",
+            "-c",
+            "sqlite3/sqlite3.c",
+        ]);
+        let want = os(&[
+            "-O2",
+            "-ffunction-sections",
+            "-target-feature",
+            "-I",
+            "/src/sqlite3",
+            "-DSQLITE_CORE",
+            "-o",
+            "/out/sqlite3.o",
+            "-c",
+            "sqlite3/sqlite3.c",
+        ]);
+        assert_eq!(cc_args(given), want);
+        assert!(cc_args(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn the_macos_step_is_off_only_when_asked_by_name() {
+        assert_eq!(mac_check_on(None), Ok(true));
+        assert_eq!(mac_check_on(Some("off".into())), Ok(false));
+        for v in ["", "OFF", "on", "0", "false", "off "] {
+            let e = mac_check_on(Some(v.into())).unwrap_err();
+            assert!(e.contains("the only value it takes is off"), "{v:?}: {e}");
+            assert!(e.starts_with(MAC_CHECK_ENV), "{e}");
+        }
+    }
+
+    #[test]
+    fn the_tool_is_the_name_it_was_started_under() {
+        assert_eq!(
+            Tool::from_argv0(Path::new("/t/mac/tools/zig-cc")),
+            Some(Tool::Cc)
+        );
+        assert_eq!(Tool::from_argv0(Path::new("zig-ar")), Some(Tool::Ar));
+        for other in ["/t/debug/xtask", "zig-cc2", "zig", "", "/"] {
+            assert_eq!(Tool::from_argv0(Path::new(other)), None, "{other}");
+        }
+    }
     use std::time::{SystemTime, UNIX_EPOCH};
 
     /// A folder of its own under the system's temporary folder, removed when dropped.

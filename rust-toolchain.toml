@@ -3,4 +3,6 @@
 [toolchain]
 channel = "1.100.1"
 components = ["clippy", "rustfmt"]
+# `cargo xtask ci` checks every crate but the app for macOS from Linux too.
+targets = ["aarch64-apple-darwin"]
 profile = "minimal"

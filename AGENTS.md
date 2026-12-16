@@ -60,8 +60,8 @@ An item is a piece of a milestone, with a code such as `M1-schemas`.
    plan's status column and sends the next item.
 
 Before `READY`, once for the whole item:
-- `cargo xtask ci`. Until M0 adds it: `cargo fmt --check`, `cargo clippy --all-targets -- -D
-  warnings` and `cargo test`.
+- `cargo xtask ci`: fmt, schemas, clippy, tests and cargo deny, and on Linux clippy for macOS
+  (aarch64-apple-darwin, every crate but the app; needs zig and that target).
 - For each change, a test that fails without it.
 - Every frame the item touches, rendered from fixtures in light and dark and compared with its
   PNG.

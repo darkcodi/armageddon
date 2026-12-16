@@ -633,7 +633,6 @@ async fn an_answer_that_cant_be_read_is_logged_and_the_batch_counts_as_taken() {
             s.iter().filter(|s| s.path == "/v1/events").count() == 3
         })
         .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
         daemon.event_ids(),
         ["echo:msg:ops:1", "echo:msg:ops:2", "echo:msg:ops:3"]

@@ -359,7 +359,8 @@ impl Ctx {
     }
 
     /// Pushes events that belong to no scan, such as a webhook's. When it returns `Ok`, they
-    /// are on disk and will be delivered at least once.
+    /// are on disk and will be delivered at least once. When it returns [`PushError::Io`], part
+    /// of the call may still be delivered after a restart: pushing the same ids again is safe.
     pub async fn push_events(&self, events: Vec<Event>) -> Result<(), PushError> {
         self.0.push(Shared::event_items(&events, None)?).await
     }
@@ -370,7 +371,8 @@ impl Ctx {
     ///
     /// At the outbox's cap the call is refused whole ([`PushError::Full`]) and nothing of it is
     /// kept: report the scan `failed` instead (a call with no events is always taken), and
-    /// scan the window again later.
+    /// scan the window again later. After [`PushError::Io`], part of the call may still be
+    /// delivered after a restart, so scanning the window again with the same ids is safe.
     pub async fn push_scan(&self, events: Vec<Event>, report: ScanReport) -> Result<(), PushError> {
         let problems = report.check();
         if let Some(problem) = problems.first() {

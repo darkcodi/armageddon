@@ -167,6 +167,9 @@ pub enum PushError {
     TooLarge { bytes: usize },
     #[error("the item couldn't be encoded: {0}")]
     Encode(String),
+    /// The disk refused the call. Part of it may still be delivered, after the bridge restarts
+    /// (at least once, SPEC §17.1), so pushing the same events again is safe: the daemon keeps
+    /// one of each id (§10).
     #[error("the outbox couldn't be written: {0}")]
     Io(#[from] io::Error),
 }

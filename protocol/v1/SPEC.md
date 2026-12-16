@@ -827,6 +827,8 @@ moment of acting. If any fails, nothing is done.
 - An outcome is final, except that `unknown` MAY later be replaced **once** by `succeeded` or
   `failed`, if the bridge finds out. Any other second outcome for a key is rejected by the
   daemon with `conflict`.
+- The same outcome sent again for a key (§17.1's at-least-once) is a duplicate: accepted, and
+  it changes nothing.
 - When the action created something the bridge will later see as an event (the user's own
   reply), `receipt.ref` lets the daemon recognise that event as the result of this action.
 

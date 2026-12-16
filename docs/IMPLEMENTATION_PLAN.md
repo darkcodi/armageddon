@@ -164,9 +164,10 @@ event ─▶ ingest: validate, dedupe, revisions, late ─▶ correlate: subject
 - `payload_hash` is SHA-256 over the JCS form (F6) of `{kind, payload, preconditions}`. The
   executor serialises the body once, when it reserves the key, stores it, and sends exactly those
   bytes on every attempt.
-- Preconditions are fixed at approval, from what the proposal was based on. `not_replied_since` is
-  the time of the message being answered (SPEC §21.3), `change_head_sha` the reviewed commit,
-  `ticket_status` the status seen. Only those the bridge declared for the kind are sent.
+- Preconditions are fixed when a revision is made, from what it was based on, so the
+  `payload_hash` the person approves covers them. `not_replied_since` is the time of the message
+  being answered (SPEC §21.3), `change_head_sha` the reviewed commit, `ticket_status` the status
+  seen. Only those the bridge declared for the kind are sent. An edit keeps its base revision's.
 - The deadline defaults to approval plus 15 minutes.
 - Before sending, the daemon checks what it already knows (you replied; the MR moved on). If the
   proposal no longer holds, nothing is sent and the card says why.

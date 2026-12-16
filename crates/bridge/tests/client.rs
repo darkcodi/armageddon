@@ -1236,7 +1236,7 @@ async fn a_health_message_is_kept_cut_and_cleaned() {
     assert_eq!(health.state, BridgeState::Degraded);
     let message = health.message.unwrap();
     assert_eq!(message.chars().count(), 300);
-    assert!(message.starts_with("Upstream vsc.exeqqq"), "{message}");
+    assert!(message.starts_with("Upstream vsc.exe qqq"), "{message}");
     assert!(message.ends_with("q…"), "{message}");
     assert_eq!(health.version.unwrap().chars().count(), 100);
 }

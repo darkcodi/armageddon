@@ -505,7 +505,10 @@ async fn a_status_message_is_cleaned_and_cut_before_it_is_told() {
     daemon
         .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/events"))
         .await;
-    let raw = format!("source says \u{202e}gnp.exe\u{2028}{}", "x".repeat(400));
+    let raw = format!(
+        "source says \u{202e}gnp.exe\nRetry at 10:40\u{2028}{}",
+        "x".repeat(400)
+    );
     started
         .ctx()
         .set_status(BridgeState::Degraded, Some(raw), None);
@@ -520,7 +523,10 @@ async fn a_status_message_is_cleaned_and_cut_before_it_is_told() {
         .unwrap()
         .to_owned();
     assert_eq!(told.chars().count(), 300);
-    assert!(told.starts_with("source says gnp.exexxx"), "{told}");
+    assert!(
+        told.starts_with("source says gnp.exe Retry at 10:40 xxx"),
+        "{told}"
+    );
     assert!(told.ends_with("x…"), "{told}");
     assert_eq!(health(&started).await["message"], told.as_str());
 }

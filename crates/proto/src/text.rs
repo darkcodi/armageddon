@@ -122,10 +122,37 @@ pub fn short_text_problem(text: &str, max: usize) -> Option<String> {
     (chars > max).then(|| format!("{chars} characters; at most {max}"))
 }
 
-/// `text` without the characters of [`ESCAPED`], and cut to at most `max` characters with
-/// "…" where it was cut: what is kept of a runtime message (SPEC §8.5, §9.1).
+/// What is kept of a runtime message (SPEC §8.5, §9.1): each run of line breaks and tabs, with
+/// the spaces around it, one space, so two lines don't run together; the other characters of
+/// [`ESCAPED`] dropped; the ends trimmed; and cut to at most `max` characters with "…" where
+/// it was cut.
 pub fn cleaned(text: &str, max: usize) -> String {
-    let kept = without_escaped(text);
+    fn is_break(c: char) -> bool {
+        matches!(
+            c,
+            '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        )
+    }
+    let mut kept = String::with_capacity(text.len());
+    // Inside a run of breaks: what follows starts after one space.
+    let mut run = false;
+    for c in text.chars() {
+        if is_break(c) {
+            if !run {
+                kept.truncate(kept.trim_end_matches(' ').len());
+                run = true;
+            }
+        } else if is_escaped(c) || (run && c == ' ') {
+            // Dropped; inside a run, it doesn't end it.
+        } else {
+            if run {
+                kept.push(' ');
+                run = false;
+            }
+            kept.push(c);
+        }
+    }
+    let kept = kept.trim().to_owned();
     if kept.chars().count() <= max {
         return kept;
     }
@@ -528,6 +555,18 @@ mod tests {
         assert_eq!(cut.chars().count(), 300);
         assert!(cut.ends_with("я…"), "{cut}");
         assert_eq!(cleaned("evil\u{202e}txt.exe\u{2029}", 300), "eviltxt.exe");
+        // A line break, with the spaces around it, is one space: words don't run together.
+        assert_eq!(
+            cleaned("Rate-limited\nRetry at 10:40", 300),
+            "Rate-limited Retry at 10:40"
+        );
+        assert_eq!(cleaned("a\r\n\r\nb", 300), "a b");
+        assert_eq!(cleaned("a \u{2028} b", 300), "a b");
+        assert_eq!(cleaned("a\t\u{b}\u{c}\u{85}\u{2029}b", 300), "a b");
+        assert_eq!(cleaned("a\n\u{200b}\nb", 300), "a b");
+        assert_eq!(cleaned("  \n first line \n", 300), "first line");
+        // Kept within a line: the spaces a message has there.
+        assert_eq!(cleaned("a  b", 300), "a  b");
         // Cleaned first, then cut: what is dropped doesn't count.
         let padded = format!("{}{}", "\u{200b}".repeat(50), "b".repeat(300));
         assert_eq!(cleaned(&padded, 300), "b".repeat(300));

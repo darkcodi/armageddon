@@ -899,7 +899,11 @@ async fn status_is_kept_and_replaced() {
 async fn a_status_message_is_kept_cut_and_cleaned() {
     let (_data, d, token) = ready(config()).await;
     d.hello(&token, URL).await;
-    let raw = format!("Source: \u{202e}fdp.exe\u{2029}{}", "y".repeat(400));
+    // Two lines, a character that reorders, and more than 300 characters.
+    let raw = format!(
+        "Slack answered 503 \u{202e}fdp.exe\r\n  Retry at 10:40\u{2029}{}",
+        "y".repeat(400)
+    );
     let answer = d
         .post(
             "/v1/status",
@@ -910,7 +914,10 @@ async fn a_status_message_is_kept_cut_and_cleaned() {
     assert_eq!(answer.status, 204);
     let message = d.status.get(&id("slack")).unwrap().message.unwrap();
     assert_eq!(message.chars().count(), 300);
-    assert!(message.starts_with("Source: fdp.exeyyy"), "{message}");
+    assert!(
+        message.starts_with("Slack answered 503 fdp.exe Retry at 10:40 yyy"),
+        "{message}"
+    );
     assert!(message.ends_with("y…"), "{message}");
 
     let at_300 = "m".repeat(300);

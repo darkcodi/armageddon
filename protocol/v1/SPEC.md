@@ -464,8 +464,9 @@ Request: `{ "state": "degraded", "message": "Rate-limited by Slack until 10:40",
 A status push changes only the state and message shown in the app. Capabilities change only
 through hello.
 
-`message` is the outside system's report, so it is kept, never refused: the daemon drops the
-characters that hide or reorder text (§8.1) and cuts it to 300 characters, ending with `…`.
+`message` is the outside system's report, so it is kept, never refused: the daemon makes each
+run of line breaks and tabs one space, drops the other characters that hide or reorder text
+(§8.1), trims the ends and cuts it to 300 characters, ending with `…`.
 
 ### 8.6 `GET /v1/coverage`
 

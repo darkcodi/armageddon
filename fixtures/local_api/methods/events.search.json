@@ -1,0 +1,53 @@
+{
+  "request": {
+    "id": 18,
+    "method": "events.search",
+    "params": {
+      "text": "PAY-42",
+      "bridge": "slack",
+      "limit": 20
+    }
+  },
+  "response": {
+    "id": 18,
+    "result": {
+      "events": [
+        {
+          "bridge": "slack",
+          "event": {
+            "id": "slack:msg:C0123:1734259200.000100",
+            "kind": "message.mention",
+            "occurred_at": "2026-12-15T10:00:00Z",
+            "observed_at": "2026-12-15T10:03:12Z",
+            "scope": "mentions",
+            "subject": "slack:msg:C0123:1734259000.000050",
+            "subject_title": "#team-payments: release planning",
+            "text": "@zzz can you look at PAY-42 before the release?",
+            "text_format": "plain",
+            "actor": {
+              "id": "U0DANA",
+              "name": "dana",
+              "display_name": "Dana K."
+            },
+            "mentions_me": true,
+            "location": {
+              "ref": "slack:channel:C0123",
+              "label": "#team-payments",
+              "url": "https://acme.slack.com/archives/C0123"
+            },
+            "url": "https://acme.slack.com/archives/C0123/p1734259200000100",
+            "refs": [
+              "jira:issue:PAY-42"
+            ],
+            "scan_id": "s-8813"
+          },
+          "observed_at": "2026-12-15T10:03:12Z",
+          "received_at": "2026-12-15T10:03:14Z",
+          "revised_at": "2026-12-15T10:03:14Z",
+          "revision": 1
+        }
+      ],
+      "more": false
+    }
+  }
+}

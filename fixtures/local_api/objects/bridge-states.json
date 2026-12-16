@@ -1,0 +1,130 @@
+[
+  {
+    "state": "starting",
+    "since": "2026-12-15T10:41:00Z"
+  },
+  {
+    "state": "ok",
+    "since": "2026-12-15T08:02:06Z"
+  },
+  {
+    "state": "degraded",
+    "since": "2026-12-15T11:02:13Z",
+    "message": "Rate-limited",
+    "until": "2026-12-15T11:40:00Z"
+  },
+  {
+    "state": "needs_settings",
+    "since": "2026-12-15T10:41:03Z",
+    "message": "Needs a base URL and a token"
+  },
+  {
+    "state": "error",
+    "since": "2026-12-15T09:00:00Z",
+    "message": "The token was revoked"
+  },
+  {
+    "state": "stopped",
+    "since": "2026-12-15T11:24:00Z"
+  },
+  {
+    "state": "unreachable",
+    "since": "2026-12-15T11:05:00Z",
+    "failures": 3
+  },
+  {
+    "state": "exited",
+    "since": "2026-12-15T10:41:02.4Z",
+    "exit": {
+      "kind": "code",
+      "code": 2
+    },
+    "started_at": "2026-12-15T10:41:02Z",
+    "restart_at": "2026-12-15T10:41:03.4Z",
+    "said_hello": false,
+    "last_lines": [
+      {
+        "seq": 1,
+        "at": "2026-12-15T10:41:02Z",
+        "stream": "daemon",
+        "text": "started: ~/bin/confluence-bridge --site acme.atlassian.net"
+      },
+      {
+        "seq": 2,
+        "at": "2026-12-15T10:41:02.391Z",
+        "stream": "stderr",
+        "level": "error",
+        "text": "error: CONFLUENCE_BASE_URL is not set"
+      },
+      {
+        "seq": 3,
+        "at": "2026-12-15T10:41:02.4Z",
+        "stream": "daemon",
+        "text": "exited with code 2"
+      }
+    ]
+  },
+  {
+    "state": "exited",
+    "since": "2026-12-15T09:10:00Z",
+    "exit": {
+      "kind": "code",
+      "code": 78
+    },
+    "started_at": "2026-12-15T09:09:58Z",
+    "said_hello": true,
+    "last_lines": [
+      {
+        "seq": 40,
+        "at": "2026-12-15T09:09:59Z",
+        "stream": "stderr",
+        "level": "error",
+        "text": "this bridge needs macOS"
+      }
+    ]
+  },
+  {
+    "state": "exited",
+    "since": "2026-12-15T09:11:00Z",
+    "exit": {
+      "kind": "signal",
+      "signal": 9
+    },
+    "started_at": "2026-12-15T08:02:04Z",
+    "restart_at": "2026-12-15T09:11:01Z",
+    "said_hello": true,
+    "last_lines": []
+  },
+  {
+    "state": "exited",
+    "since": "2026-12-15T09:12:00Z",
+    "exit": {
+      "kind": "spawn_failed",
+      "failure": "not_found"
+    },
+    "started_at": "2026-12-15T09:12:00Z",
+    "said_hello": false,
+    "last_lines": [
+      {
+        "seq": 41,
+        "at": "2026-12-15T09:12:00Z",
+        "stream": "daemon",
+        "text": "couldn't start: No such file or directory (os error 2)"
+      }
+    ]
+  },
+  {
+    "state": "blocked",
+    "since": "2026-12-15T08:02:00Z",
+    "reason": "token_missing"
+  },
+  {
+    "state": "blocked",
+    "since": "2026-12-15T08:02:00Z",
+    "reason": "keyring_unavailable"
+  },
+  {
+    "state": "removing",
+    "since": "2026-12-15T11:00:00Z"
+  }
+]

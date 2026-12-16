@@ -1,0 +1,107 @@
+{
+  "request": {
+    "id": 6,
+    "method": "bridges.update",
+    "params": {
+      "id": "confluence",
+      "name": "Confluence",
+      "mode": {
+        "mode": "command",
+        "program": "~/bin/confluence-bridge",
+        "args": [
+          "--site",
+          "acme.atlassian.net"
+        ],
+        "env": [
+          {
+            "name": "CONFLUENCE_USER",
+            "value": "zed@acme.dev"
+          },
+          {
+            "name": "CONFLUENCE_BASE_URL",
+            "value": "https://acme.atlassian.net/wiki"
+          },
+          {
+            "name": "CONFLUENCE_TOKEN",
+            "secret": true
+          }
+        ]
+      }
+    }
+  },
+  "response": {
+    "id": 6,
+    "result": {
+      "id": "confluence",
+      "name": "Confluence",
+      "mode": {
+        "mode": "command",
+        "program": "~/bin/confluence-bridge",
+        "args": [
+          "--site",
+          "acme.atlassian.net"
+        ],
+        "env": [
+          {
+            "name": "CONFLUENCE_USER",
+            "value": "zed@acme.dev"
+          },
+          {
+            "name": "CONFLUENCE_BASE_URL",
+            "value": "https://acme.atlassian.net/wiki"
+          },
+          {
+            "name": "CONFLUENCE_TOKEN",
+            "value": null,
+            "secret": true
+          }
+        ]
+      },
+      "enabled": true,
+      "registered_at": "2026-12-15T10:41:00Z",
+      "status": {
+        "state": "starting",
+        "since": "2026-12-15T10:44:10Z"
+      },
+      "hello": {
+        "at": "2026-12-15T10:41:03Z",
+        "protocol": "1.0",
+        "name": "confluence-bridge",
+        "version": "0.3.1",
+        "system": "confluence",
+        "scopes": [],
+        "event_kinds": [
+          "message.mention",
+          "message.reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply to a comment",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          "search",
+          "object",
+          "test.ping"
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "1",
+      "process_started_at": "2026-12-15T10:44:10Z",
+      "last_seen_at": "2026-12-15T10:41:03Z"
+    }
+  }
+}

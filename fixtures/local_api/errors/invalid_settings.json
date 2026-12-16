@@ -1,0 +1,28 @@
+{
+  "request": {
+    "id": 27,
+    "method": "bridges.settings_put",
+    "params": {
+      "id": "gitlab",
+      "put": {
+        "base_revision": "r9",
+        "values": {
+          "request_budget_per_min": 600
+        }
+      }
+    }
+  },
+  "response": {
+    "id": 27,
+    "error": {
+      "code": "invalid_settings",
+      "message": "the bridge refused the settings",
+      "problems": [
+        {
+          "path": "request_budget_per_min",
+          "message": "This GitLab allows at most 300 per minute"
+        }
+      ]
+    }
+  }
+}

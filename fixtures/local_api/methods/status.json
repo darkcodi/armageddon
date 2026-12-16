@@ -1,0 +1,37 @@
+{
+  "request": {
+    "id": 2,
+    "method": "status"
+  },
+  "response": {
+    "id": 2,
+    "result": {
+      "daemon_version": "0.9.0",
+      "api_version": 1,
+      "started_at": "2026-12-15T08:02:01Z",
+      "data_dir": "/home/zed/.local/share/armageddon",
+      "socket": "/run/user/1000/armageddon/api.sock",
+      "port": 47821,
+      "bridges": {
+        "total": 5,
+        "starting": 0,
+        "ok": 3,
+        "degraded": 1,
+        "needs_settings": 1,
+        "error": 0,
+        "stopped": 0,
+        "unreachable": 0,
+        "exited": 0,
+        "blocked": 0,
+        "removing": 0
+      },
+      "scopes": {
+        "fresh": 6,
+        "stale": 4,
+        "broken": 0,
+        "archived": 0
+      },
+      "events": 18342
+    }
+  }
+}

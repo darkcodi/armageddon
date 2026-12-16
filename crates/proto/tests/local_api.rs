@@ -1,0 +1,684 @@
+//! The local API's contract against `fixtures/local_api/`, the examples the daemon and the app
+//! both build against; the capability table; and the line limits.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Read};
+use std::path::{Path, PathBuf};
+
+use armageddon_proto::Revision;
+use armageddon_proto::local_api::bridges::{
+    BridgeStatus, NewCommand, NewEnvVar, NewMode, PutSettings,
+};
+use armageddon_proto::local_api::method::Call;
+use armageddon_proto::local_api::wire::{LineError, encode_line_capped};
+use armageddon_proto::local_api::{
+    API_VERSION, ApiError, ApiErrorCode, BridgeToken, Capability, ClientHello, ClientKind,
+    Incoming, LineSplitter, MAX_LINE, Method, Params, Push, Request, Response, ServerLine,
+    Subscribed, encode_line, read_line, read_line_capped,
+};
+use armageddon_proto::settings::{Secret, SettingsPut};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/local_api")
+}
+
+fn read(path: &Path) -> Value {
+    let text = fs::read_to_string(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// Every `.json` in `dir`, by its name without `.json`.
+fn files(dir: &str) -> Vec<(String, Value)> {
+    let mut found: Vec<_> = fs::read_dir(fixtures().join(dir))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "json"))
+        .map(|path| {
+            let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+            (stem, read(&path))
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+/// `value` read as `T` and written back: what a fixture must survive unchanged.
+fn again<T: Serialize + DeserializeOwned>(value: &Value) -> Value {
+    let typed: T = serde_json::from_value(value.clone())
+        .unwrap_or_else(|e| panic!("{e}\n{}", serde_json::to_string_pretty(value).unwrap()));
+    serde_json::to_value(&typed).unwrap()
+}
+
+fn same<T: Serialize + DeserializeOwned>(value: &Value, what: &str) {
+    let back = again::<T>(value);
+    assert_eq!(
+        &back,
+        value,
+        "{what} doesn't survive a round trip: got\n{}",
+        serde_json::to_string_pretty(&back).unwrap()
+    );
+}
+
+/// A result, through its method's result type.
+fn result_again(method: Method, value: &Value) -> Value {
+    fn of<C: Call>(value: &Value) -> Value {
+        again::<C::Result>(value)
+    }
+    use armageddon_proto::local_api::bridges::*;
+    use armageddon_proto::local_api::coverage::GetCoverage;
+    use armageddon_proto::local_api::events::SearchEvents;
+    use armageddon_proto::local_api::status::GetStatus;
+    use armageddon_proto::local_api::topics::{Subscribe, Unsubscribe};
+    match method {
+        Method::Hello => of::<ClientHello>(value),
+        Method::Status => of::<GetStatus>(value),
+        Method::BridgesList => of::<ListBridges>(value),
+        Method::BridgesGet => of::<GetBridge>(value),
+        Method::BridgesRegister => of::<RegisterBridge>(value),
+        Method::BridgesUpdate => of::<UpdateBridge>(value),
+        Method::BridgesSetEnabled => of::<SetBridgeEnabled>(value),
+        Method::BridgesRegenerateToken => of::<RegenerateToken>(value),
+        Method::BridgesRemove => of::<RemoveBridge>(value),
+        Method::BridgesToken => of::<RevealToken>(value),
+        Method::BridgesTest => of::<TestBridge>(value),
+        Method::BridgesScanNow => of::<ScanNow>(value),
+        Method::BridgesRestart => of::<RestartBridge>(value),
+        Method::BridgesLog => of::<GetBridgeLog>(value),
+        Method::BridgesSettingsGet => of::<GetSettings>(value),
+        Method::BridgesSettingsPut => of::<PutSettings>(value),
+        Method::Coverage => of::<GetCoverage>(value),
+        Method::EventsSearch => of::<SearchEvents>(value),
+        // The snapshot is a `Value` until it is read as its topic's type.
+        Method::Subscribe => {
+            let _: fn(&Value) -> Value = of::<Subscribe>;
+            let subscribed: Subscribed = serde_json::from_value(value.clone()).unwrap();
+            let snapshot = subscribed.snapshot().unwrap();
+            serde_json::to_value(Subscribed::new(subscribed.seq, &snapshot).unwrap()).unwrap()
+        }
+        Method::Unsubscribe => of::<Unsubscribe>(value),
+    }
+}
+
+/// A request line's params through `Params`, as the daemon reads them.
+fn params_again(request: &Value) -> (Method, Value) {
+    let request: Request = serde_json::from_value(request.clone()).unwrap();
+    let params = Params::parse(&request).unwrap_or_else(|e| panic!("{}: {e:?}", request.method));
+    (params.method(), params.to_value().unwrap())
+}
+
+fn params_of(request: &Value) -> Value {
+    request.get("params").cloned().unwrap_or_else(|| json!({}))
+}
+
+#[test]
+fn every_method_has_a_fixture_that_round_trips() {
+    let found = files("methods");
+    let names: BTreeSet<_> = found.iter().map(|(name, _)| name.as_str()).collect();
+    let methods: BTreeSet<_> = Method::ALL.iter().map(|m| m.as_str()).collect();
+    assert_eq!(names, methods, "one fixture per method, named after it");
+
+    for (name, fixture) in &found {
+        let request = &fixture["request"];
+        same::<Request>(request, name);
+        let (method, params) = params_again(request);
+        assert_eq!(method.as_str(), name);
+        assert_eq!(params, params_of(request), "{name}'s params");
+
+        let response = &fixture["response"];
+        same::<Response>(response, name);
+        assert_eq!(response["id"], request["id"], "{name}: the answer's id");
+        let result = &response["result"];
+        assert!(result.is_object(), "{name}: a result is an object");
+        assert_eq!(&result_again(method, result), result, "{name}'s result");
+    }
+}
+
+#[test]
+fn every_error_code_has_a_fixture_that_round_trips() {
+    let found = files("errors");
+    let names: BTreeSet<_> = found.iter().map(|(name, _)| name.clone()).collect();
+    let codes: BTreeSet<_> = ApiErrorCode::KNOWN
+        .iter()
+        .map(|c| c.as_str().to_owned())
+        .collect();
+    assert_eq!(names, codes, "one fixture per code, named after it");
+
+    for (name, fixture) in &found {
+        same::<Response>(&fixture["response"], name);
+        let response: Response = serde_json::from_value(fixture["response"].clone()).unwrap();
+        let error = response.outcome.unwrap_err();
+        assert_eq!(error.code.as_str(), name);
+        assert_ne!(error.code, ApiErrorCode::Other(name.clone()));
+    }
+}
+
+/// The errors proto itself makes are exactly the fixtures' ones.
+#[test]
+fn the_errors_proto_makes_are_the_fixtures() {
+    let error_of = |name: &str| -> ApiError {
+        let fixture = read(&fixtures().join(format!("errors/{name}.json")));
+        serde_json::from_value(fixture["response"]["error"].clone()).unwrap()
+    };
+    let request_of = |name: &str| -> Request {
+        let fixture = read(&fixtures().join(format!("errors/{name}.json")));
+        serde_json::from_value(fixture["request"].clone()).unwrap()
+    };
+
+    assert_eq!(
+        Params::parse(&request_of("unknown_method")).unwrap_err(),
+        error_of("unknown_method")
+    );
+    assert_eq!(ApiError::hello_required(), error_of("hello_required"));
+    assert_eq!(
+        ApiError::forbidden(Method::BridgesRemove, Capability::Decide),
+        error_of("forbidden")
+    );
+
+    let Params::Hello(hello) = Params::parse(&request_of("unsupported_version")).unwrap() else {
+        panic!("not a hello");
+    };
+    assert_eq!(hello.check().unwrap_err(), error_of("unsupported_version"));
+    assert_eq!(ClientHello::new(ClientKind::App, "0.9.0").check(), Ok(()));
+
+    let invalid = Params::parse(&request_of("invalid_params")).unwrap_err();
+    assert_eq!(invalid.code, ApiErrorCode::InvalidParams);
+    assert_eq!(
+        invalid.details.path,
+        error_of("invalid_params").details.path
+    );
+}
+
+#[test]
+fn bad_params_are_invalid_params_with_their_path() {
+    let request = |params: Value| Request {
+        id: 9,
+        method: "bridges.register".to_owned(),
+        params,
+    };
+    let error = Params::parse(&request(json!({
+        "name": "X",
+        "mode": {"mode": "command", "program": "x", "args": ["a", 7]},
+    })))
+    .unwrap_err();
+    assert_eq!(error.code, ApiErrorCode::InvalidParams);
+    assert_eq!(
+        error.details.path.as_deref(),
+        Some("mode.args[1]"),
+        "{error:?}"
+    );
+
+    let error = Params::parse(&request(
+        json!({"mode": {"mode": "url", "base_url": "http://127.0.0.1:9"}}),
+    ))
+    .unwrap_err();
+    assert_eq!(error.code, ApiErrorCode::InvalidParams);
+
+    // No params at all read as `{}`: fine for a method that takes none.
+    let status = Request {
+        id: 1,
+        method: "status".to_owned(),
+        params: Value::Null,
+    };
+    assert_eq!(Params::parse(&status).unwrap().method(), Method::Status);
+}
+
+#[test]
+fn every_topic_round_trips_its_snapshot_and_pushes() {
+    for (name, fixture) in files("topics") {
+        if name == "lagged" {
+            let line = serde_json::to_vec(&fixture["line"]).unwrap();
+            let Incoming::Lagged(lagged) = ServerLine::parse(&line).unwrap() else {
+                panic!("not lagged");
+            };
+            assert_eq!(lagged.topic.to_string(), "bridges");
+            assert_eq!(lagged.missed, 1031);
+            assert_eq!(serde_json::to_value(&lagged).unwrap(), fixture["line"]);
+            continue;
+        }
+        let (method, _) = params_again(&fixture["request"]);
+        assert_eq!(method, Method::Subscribe);
+        let result = &fixture["response"]["result"];
+        let subscribed: Subscribed = serde_json::from_value(result.clone()).unwrap();
+        let snapshot = subscribed
+            .snapshot()
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let back = Subscribed::new(subscribed.seq, &snapshot).unwrap();
+        assert_eq!(
+            &serde_json::to_value(&back).unwrap(),
+            result,
+            "{name}'s snapshot"
+        );
+
+        let pushes = fixture["pushes"].as_array().unwrap();
+        assert!(!pushes.is_empty(), "{name} shows its pushes");
+        let mut seq = subscribed.seq;
+        for push in pushes {
+            let line = serde_json::to_vec(push).unwrap();
+            let Incoming::Push(read) = ServerLine::parse(&line).unwrap() else {
+                panic!("{name}: not a push");
+            };
+            assert_eq!(read.topic, subscribed.topic);
+            seq += 1;
+            assert_eq!(read.seq, seq, "{name}: seq rises by one per push");
+            let data = read.decode().unwrap_or_else(|e| panic!("{name}: {e}"));
+            let back = Push::new(read.seq, &data).unwrap();
+            assert_eq!(&serde_json::to_value(&back).unwrap(), push, "{name}'s push");
+        }
+    }
+}
+
+#[test]
+fn every_bridge_state_round_trips() {
+    let states = read(&fixtures().join("objects/bridge-states.json"));
+    let mut names = BTreeSet::new();
+    for state in states.as_array().unwrap() {
+        same::<BridgeStatus>(state, "a state");
+        let status: BridgeStatus = serde_json::from_value(state.clone()).unwrap();
+        assert_eq!(state["state"], status.name());
+        assert_eq!(
+            serde_json::to_value(status.since()).unwrap(),
+            state["since"]
+        );
+        names.insert(status.name());
+    }
+    let all: BTreeSet<_> = [
+        "starting",
+        "ok",
+        "degraded",
+        "needs_settings",
+        "error",
+        "stopped",
+        "unreachable",
+        "exited",
+        "blocked",
+        "removing",
+    ]
+    .into();
+    assert_eq!(names, all);
+}
+
+/// Adds `"x_unknown": 1` to every object, but not inside the maps whose keys are data.
+fn with_unknown(value: &mut Value) {
+    const DATA_MAPS: [&str; 5] = ["values", "secrets", "schema", "fields", "raw"];
+    match value {
+        Value::Object(object) => {
+            for (key, inner) in object.iter_mut() {
+                if !DATA_MAPS.contains(&key.as_str()) {
+                    with_unknown(inner);
+                }
+            }
+            object.insert("x_unknown".to_owned(), json!(1));
+        }
+        Value::Array(items) => items.iter_mut().for_each(with_unknown),
+        _ => {}
+    }
+}
+
+#[test]
+fn unknown_fields_are_ignored_everywhere() {
+    for (name, fixture) in files("methods") {
+        let mut request = fixture["request"].clone();
+        with_unknown(&mut request);
+        let (_, params) = params_again(&request);
+        assert_eq!(params, params_of(&fixture["request"]), "{name}'s params");
+
+        let mut response = fixture["response"].clone();
+        with_unknown(&mut response);
+        let response: Response = serde_json::from_value(response).unwrap();
+        let method = Method::parse(&name).unwrap();
+        let result = response.outcome.unwrap();
+        assert_eq!(
+            result_again(method, &result),
+            fixture["response"]["result"],
+            "{name}'s result"
+        );
+    }
+    for (name, fixture) in files("errors") {
+        let mut response = fixture["response"].clone();
+        with_unknown(&mut response);
+        let read: Response = serde_json::from_value(response).unwrap();
+        assert_eq!(
+            serde_json::to_value(&read).unwrap(),
+            fixture["response"],
+            "{name}"
+        );
+    }
+    for (name, fixture) in files("topics") {
+        if name == "lagged" {
+            continue;
+        }
+        let mut result = fixture["response"]["result"].clone();
+        with_unknown(&mut result);
+        let subscribed: Subscribed = serde_json::from_value(result).unwrap();
+        let back = Subscribed::new(subscribed.seq, &subscribed.snapshot().unwrap()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            fixture["response"]["result"],
+            "{name}'s snapshot"
+        );
+        for push in fixture["pushes"].as_array().unwrap() {
+            let mut with = push.clone();
+            with_unknown(&mut with);
+            let read: Push = serde_json::from_value(with).unwrap();
+            let back = Push::new(read.seq, &read.decode().unwrap()).unwrap();
+            assert_eq!(&serde_json::to_value(&back).unwrap(), push, "{name}'s push");
+        }
+    }
+    let mut states = read(&fixtures().join("objects/bridge-states.json"));
+    let plain = states.clone();
+    with_unknown(&mut states);
+    for (with, plain) in states
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(plain.as_array().unwrap())
+    {
+        assert_eq!(&again::<BridgeStatus>(with), plain);
+    }
+}
+
+/// Plan §3.3's table: read for what you can see; operate for scan now, test, restart and
+/// enable; decide for bridges' registration, tokens, removal and settings.
+#[test]
+fn every_method_needs_the_capability_of_plan_3_3() {
+    use Capability::{Decide, Operate, Read};
+    let table = [
+        ("hello", Read),
+        ("status", Read),
+        ("bridges.list", Read),
+        ("bridges.get", Read),
+        ("bridges.register", Decide),
+        ("bridges.update", Decide),
+        ("bridges.set_enabled", Operate),
+        ("bridges.regenerate_token", Decide),
+        ("bridges.remove", Decide),
+        ("bridges.token", Decide),
+        ("bridges.test", Operate),
+        ("bridges.scan_now", Operate),
+        ("bridges.restart", Operate),
+        ("bridges.log", Read),
+        ("bridges.settings_get", Read),
+        ("bridges.settings_put", Decide),
+        ("coverage", Read),
+        ("events.search", Read),
+        ("subscribe", Read),
+        ("unsubscribe", Read),
+    ];
+    assert_eq!(table.len(), Method::ALL.len());
+    for (name, capability) in table {
+        let method = Method::parse(name).unwrap_or_else(|| panic!("no method {name}"));
+        assert_eq!(method.capability(), capability, "{name}");
+        assert_eq!(method.as_str(), name);
+    }
+    // The capability is a const, for the daemon's dispatcher and the app's buttons alike.
+    const REMOVE: Capability = Method::BridgesRemove.capability();
+    assert_eq!(REMOVE, Decide);
+}
+
+#[test]
+fn a_request_names_its_method_by_its_params_type() {
+    use armageddon_proto::local_api::bridges::GetBridge;
+    let request = Request::new(
+        3,
+        &GetBridge {
+            id: "slack".parse().unwrap(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&request).unwrap(),
+        json!({"id": 3, "method": "bridges.get", "params": {"id": "slack"}})
+    );
+    let fixture = read(&fixtures().join("methods/bridges.get.json"));
+    let response: Response = serde_json::from_value(fixture["response"].clone()).unwrap();
+    let bridge = response.result::<GetBridge>().unwrap();
+    assert_eq!(bridge.id.as_str(), "confluence");
+    assert_eq!(API_VERSION, 1);
+}
+
+#[test]
+fn server_lines_are_a_reply_a_push_or_lagged_and_nothing_else() {
+    let parse = |value: Value| ServerLine::parse(&serde_json::to_vec(&value).unwrap());
+    assert!(matches!(
+        parse(json!({"id": 1, "result": {}})),
+        Ok(Incoming::Reply(Response {
+            id: 1,
+            outcome: Ok(_)
+        }))
+    ));
+    assert!(matches!(
+        parse(json!({"id": 2, "error": {"code": "internal", "message": "m"}})),
+        Ok(Incoming::Reply(Response {
+            id: 2,
+            outcome: Err(_)
+        }))
+    ));
+    assert!(matches!(
+        parse(json!({"topic": "coverage", "seq": 4, "data": {}})),
+        Ok(Incoming::Push(Push { seq: 4, .. }))
+    ));
+    assert!(matches!(
+        parse(json!({"topic": "lagged", "data": {"topic": "bridge_log:slack", "missed": 2}})),
+        Ok(Incoming::Lagged(_))
+    ));
+    // Neither id nor topic; a push without seq; a topic that isn't one; a lagged notice
+    // without its count.
+    for bad in [
+        json!({"result": {}}),
+        json!({"topic": "bridges", "data": {}}),
+        json!({"topic": "inbox", "seq": 1, "data": {}}),
+        json!({"topic": "lagged", "data": {"topic": "bridges"}}),
+    ] {
+        assert!(parse(bad.clone()).is_err(), "{bad}");
+    }
+    assert!(ServerLine::parse(b"not json").is_err());
+}
+
+#[test]
+fn secrets_never_print() {
+    let token = BridgeToken::new("armb_TESTONLYnotarealtoken0000000000000000000");
+    assert_eq!(
+        format!("{token:?} {token}"),
+        "armb_[redacted] armb_[redacted]"
+    );
+
+    let mode = NewMode::Command(NewCommand {
+        program: "x".to_owned(),
+        args: vec![],
+        env: vec![NewEnvVar {
+            name: "TOKEN".to_owned(),
+            value: Some(Secret::new("test-secret-value")),
+            secret: true,
+        }],
+        cwd: None,
+    });
+    let put = PutSettings {
+        id: "gitlab".parse().unwrap(),
+        put: SettingsPut {
+            base_revision: "r9".parse::<Revision>().unwrap(),
+            values: Default::default(),
+            secrets: [(
+                "token".parse().unwrap(),
+                Some(Secret::new("test-secret-value")),
+            )]
+            .into(),
+        },
+    };
+    let printed = format!("{mode:?} {put:?}");
+    assert!(!printed.contains("test-secret-value"), "{printed}");
+    // They still travel when sent.
+    assert!(
+        serde_json::to_string(&put)
+            .unwrap()
+            .contains("test-secret-value")
+    );
+}
+
+const CHUNK: usize = 64 * 1024;
+
+/// A line that doesn't end: [`MAX_LINE`] and four chunks more of `a`, then the end of the
+/// stream, counting what was taken. A test of a limit bounds its own input, so a cap that
+/// doesn't hold fails an assertion after about 16 MiB rather than reading until the host runs
+/// out of memory.
+struct NoNewline {
+    left: usize,
+    taken: usize,
+}
+
+impl NoNewline {
+    fn new() -> Self {
+        Self {
+            left: MAX_LINE + 4 * CHUNK,
+            taken: 0,
+        }
+    }
+}
+
+impl Read for NoNewline {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = buf.len().min(self.left);
+        buf[..n].fill(b'a');
+        self.left -= n;
+        self.taken += n;
+        Ok(n)
+    }
+}
+
+#[test]
+fn a_line_of_exactly_16_mib_is_read_and_one_byte_more_is_refused() {
+    let mut exact = vec![b'x'; MAX_LINE];
+    exact.extend_from_slice(b"\n{}\n");
+    let mut reader = BufReader::with_capacity(CHUNK, exact.as_slice());
+    let mut buf = Vec::new();
+    assert!(read_line(&mut reader, &mut buf).unwrap());
+    assert_eq!(buf.len(), MAX_LINE);
+    assert!(read_line(&mut reader, &mut buf).unwrap());
+    assert_eq!(buf, b"{}");
+    assert!(!read_line(&mut reader, &mut buf).unwrap(), "a clean end");
+
+    let mut over = vec![b'x'; MAX_LINE + 1];
+    over.push(b'\n');
+    let mut reader = BufReader::with_capacity(CHUNK, over.as_slice());
+    assert!(matches!(
+        read_line(&mut reader, &mut buf),
+        Err(LineError::TooLong)
+    ));
+    assert!(buf.len() <= MAX_LINE);
+}
+
+#[test]
+fn a_line_that_never_ends_is_refused_without_reading_on() {
+    let mut endless = NoNewline::new();
+    let mut reader = BufReader::with_capacity(CHUNK, &mut endless);
+    let mut buf = Vec::new();
+    assert!(matches!(
+        read_line(&mut reader, &mut buf),
+        Err(LineError::TooLong)
+    ));
+    assert!(buf.len() <= MAX_LINE);
+    drop(reader);
+    assert!(
+        endless.taken <= MAX_LINE + CHUNK,
+        "read {} bytes",
+        endless.taken
+    );
+}
+
+#[test]
+fn a_stream_that_ends_mid_line_is_an_error() {
+    let mut reader = BufReader::new(&b"{\"id\": 1"[..]);
+    let mut buf = Vec::new();
+    assert!(matches!(
+        read_line_capped(&mut reader, &mut buf, 100),
+        Err(LineError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+    ));
+}
+
+/// Feeds `source` to a splitter the way the daemon does: never more than `spare()`.
+fn split(splitter: &mut LineSplitter, source: &mut impl BufRead) -> Result<Vec<Vec<u8>>, usize> {
+    let mut lines = Vec::new();
+    let mut fed = 0;
+    loop {
+        loop {
+            match splitter.next_line() {
+                Ok(Some(line)) => lines.push(line),
+                Ok(None) => break,
+                Err(LineError::TooLong) => return Err(fed),
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let available = source.fill_buf().unwrap();
+        if available.is_empty() {
+            return Ok(lines);
+        }
+        let n = available.len().min(splitter.spare()).min(CHUNK);
+        splitter.extend(&available[..n]);
+        source.consume(n);
+        fed += n;
+        assert!(
+            splitter.pending() <= MAX_LINE + 1,
+            "held {}",
+            splitter.pending()
+        );
+    }
+}
+
+#[test]
+fn the_splitter_takes_exactly_16_mib_and_refuses_one_byte_more() {
+    let mut data = b"{}\n".to_vec();
+    data.extend(vec![b'x'; MAX_LINE]);
+    data.extend_from_slice(b"\n{\"a\":1}\n");
+    let lines = split(&mut LineSplitter::default(), &mut data.as_slice()).unwrap();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0], b"{}");
+    assert_eq!(lines[1].len(), MAX_LINE);
+    assert_eq!(lines[2], b"{\"a\":1}");
+
+    let mut over = vec![b'x'; MAX_LINE + 1];
+    over.push(b'\n');
+    assert!(split(&mut LineSplitter::default(), &mut over.as_slice()).is_err());
+
+    let mut endless = BufReader::with_capacity(CHUNK, NoNewline::new());
+    let fed = split(&mut LineSplitter::default(), &mut endless).unwrap_err();
+    assert!(fed <= MAX_LINE + 1, "fed {fed}");
+}
+
+#[test]
+fn the_splitter_finds_lines_across_reads_and_many_in_one() {
+    let mut splitter = LineSplitter::with_cap(10);
+    splitter.extend(b"ab");
+    assert_eq!(splitter.next_line().unwrap(), None);
+    splitter.extend(b"c\nd\n\nef");
+    assert_eq!(splitter.next_line().unwrap().unwrap(), b"abc");
+    assert_eq!(splitter.next_line().unwrap().unwrap(), b"d");
+    assert_eq!(splitter.next_line().unwrap().unwrap(), b"");
+    assert_eq!(splitter.next_line().unwrap(), None);
+    assert_eq!(splitter.pending(), 2);
+    assert_eq!(splitter.spare(), 9);
+    splitter.extend(b"\n");
+    assert_eq!(splitter.next_line().unwrap().unwrap(), b"ef");
+}
+
+/// A caller that extends past `spare()` still never gets a line over the cap.
+#[test]
+fn the_splitter_refuses_a_whole_line_over_the_cap_given_at_once() {
+    let mut splitter = LineSplitter::with_cap(10);
+    splitter.extend(b"0123456789\n01234567890\n");
+    assert_eq!(splitter.next_line().unwrap().unwrap(), b"0123456789");
+    assert!(matches!(splitter.next_line(), Err(LineError::TooLong)));
+}
+
+#[test]
+fn nothing_is_sent_that_the_other_side_must_refuse() {
+    let line = encode_line(&json!({"id": 1, "result": {}})).unwrap();
+    assert_eq!(line, b"{\"id\":1,\"result\":{}}\n");
+    let exactly = "x".repeat(8); // "\"xxxxxxxx\"" is 10 bytes
+    assert!(encode_line_capped(&exactly, 10).is_ok());
+    assert!(encode_line_capped(&exactly, 9).is_err());
+}

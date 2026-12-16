@@ -117,13 +117,13 @@ fn at(offset_seconds: i64) -> String {
 }
 
 fn key() -> String {
-    armageddon_core::ids::idempotency_key(now().into())
+    armageddon_core::ids::idempotency_key(now())
         .map(|k| k.to_string())
         .unwrap_or_else(|_| "act_01JFAX3K6Q0W8M9V2B7N4C5D1E".to_owned())
 }
 
 fn request_id() -> String {
-    armageddon_core::ids::request_id(now().into())
+    armageddon_core::ids::request_id(now())
         .map(|k| k.to_string())
         .unwrap_or_else(|_| "req_01JFAX7Z9Y8X7W6V5U4T3S2R1Q".to_owned())
 }
@@ -178,7 +178,7 @@ impl Run {
             && hello.scopes.iter().any(|s| s.interval_seconds.is_some())
     }
 
-    /// 2. Calls without a token, or with a wrong one, get `401`.
+    /// Check 2: Calls without a token, or with a wrong one, get `401`.
     pub(crate) async fn token(&self) -> Verdict {
         let body = |v: Value| serde_json::to_vec(&v).ok();
         let calls = [
@@ -217,7 +217,7 @@ impl Run {
         }
     }
 
-    /// 3. Health answers within 2 s, with a valid state.
+    /// Check 3: Health answers within 2 s, with a valid state.
     pub(crate) async fn health(&self) -> Verdict {
         let started = Instant::now();
         let check = self.client.health().await;
@@ -231,7 +231,7 @@ impl Run {
         }
     }
 
-    /// 11. Unknown fields in every call are ignored.
+    /// Check 11: Unknown fields in every call are ignored.
     pub(crate) async fn unknown_fields(&self) -> Verdict {
         let unknown = json!({"nested": {"field": true}});
         let mut wrong = Vec::new();
@@ -290,9 +290,9 @@ impl Run {
         }
     }
 
-    /// 4. Settings: `GET` withholds secrets; `PUT` sets a secret, which shows in `secrets_set`
-    /// and not in `values`; a stale `base_revision` gets `409`; an invalid value gets `422`
-    /// with a path; a new hello follows a successful `PUT`, and nothing made under the new
+    /// Check 4: Settings: `GET` withholds secrets; `PUT` sets a secret, which shows in
+    /// `secrets_set` and not in `values`; a stale `base_revision` gets `409`; an invalid value gets
+    /// `422` with a path; a new hello follows a successful `PUT`, and nothing made under the new
     /// settings comes before it.
     pub(crate) async fn settings(&self) -> Verdict {
         let hello = self.current();
@@ -426,7 +426,7 @@ impl Run {
         }
     }
 
-    /// 5. `test.ping`: `202`, then an outcome with `result.pong`.
+    /// Check 5: `test.ping`: `202`, then an outcome with `result.pong`.
     pub(crate) async fn ping(&self) -> Verdict {
         let id = request_id();
         match self.raw.json("POST", "/v1/requests", &ping(&id)).await {
@@ -441,7 +441,7 @@ impl Run {
         }
     }
 
-    /// 6 and 7: `test.echo` twice with the same key, and once more after its outcome: one
+    /// Checks 6 and 7: `test.echo` twice with the same key, and once more after its outcome: one
     /// execution, `echo-1`, and identical answers. Then 7: the same key with another payload
     /// gets `409`, and the same action with its keys in another order doesn't.
     pub(crate) async fn echo_and_conflict(&self) -> (Verdict, Verdict) {
@@ -540,14 +540,14 @@ impl Run {
         (six, seven)
     }
 
-    /// 8. An action whose deadline has passed gets `422 expired`.
+    /// Check 8: An action whose deadline has passed gets `422 expired`.
     pub(crate) async fn expired(&self) -> Verdict {
         let mut action = echo(&key(), "late");
         action["deadline"] = json!(at(-60));
         self.refused(&action, "expired").await
     }
 
-    /// 9. An action with an undeclared precondition gets `422 unsupported_precondition`.
+    /// Check 9: An action with an undeclared precondition gets `422 unsupported_precondition`.
     pub(crate) async fn precondition(&self) -> Verdict {
         let mut action = echo(&key(), "checked");
         action["preconditions"] = json!({"exists": true});
@@ -569,7 +569,7 @@ impl Run {
         }
     }
 
-    /// 10. `GET /v1/actions/{key}` for a key never sent gets `404`.
+    /// Check 10: `GET /v1/actions/{key}` for a key never sent gets `404`.
     pub(crate) async fn never_sent(&self) -> Verdict {
         match self
             .raw
@@ -601,7 +601,7 @@ impl Run {
         }
     }
 
-    /// 12. A `scan` request: events and scan reports arrive, every declared scope is
+    /// Check 12: A `scan` request: events and scan reports arrive, every declared scope is
     /// reported, each report comes after its events, and every event validates.
     pub(crate) async fn scan_request(&self) -> Verdict {
         if !self.configured() {
@@ -693,7 +693,7 @@ impl Run {
         }
     }
 
-    /// 13. A second `scan`: every two complete reports of a scope whose windows overlap give
+    /// Check 13: A second `scan`: every two complete reports of a scope whose windows overlap give
     /// the same ids for what is in the overlap, with no spurious edits.
     pub(crate) async fn stable_ids(&self) -> Verdict {
         if !self.configured() {
@@ -717,7 +717,7 @@ impl Run {
         }
     }
 
-    /// 14. Pushes answered `503` and `429` come again, after their backoff, and nothing is
+    /// Check 14: Pushes answered `503` and `429` come again, after their backoff, and nothing is
     /// lost. A configured bridge is asked to scan; one that isn't, to ping.
     pub(crate) async fn retries(&self) -> Verdict {
         let first = self.state.seen().pushes.len();

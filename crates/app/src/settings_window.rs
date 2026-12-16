@@ -22,11 +22,10 @@ use crate::api::store::Store;
 use crate::bridges::token::Token;
 use crate::bridges::words::Line;
 use crate::keys::{self, Choose, NextRow, PreviousRow};
-use crate::model::BridgeHealth;
 use crate::shell::{BAR_HEIGHT, SIDEBAR_WIDTH};
 use crate::theme::States;
-use crate::ui::{self, StyledExt as _, dot, glyph_box, icon, text};
-use crate::{chrome, model, offline};
+use crate::ui::{self, StyledExt as _, icon, text};
+use crate::{chrome, offline};
 
 /// A page of Settings.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -346,7 +345,6 @@ impl SettingsWindow {
 
     fn row(&self, ix: usize, page: Page, window: &Window, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        let states = States::current(cx);
         let muted = theme.muted_foreground;
         let selected = page == self.page;
         let focus = self.row_focus[ix]
@@ -373,25 +371,14 @@ impl SettingsWindow {
                 let Some(bridge) = self.bridges.iter().find(|b| b.id == *id) else {
                     return row.into_any_element();
                 };
-                let glyph = match model::Bridge::from_api(bridge).health {
-                    BridgeHealth::Ok => None,
-                    BridgeHealth::Behind => Some(
-                        icon("circle-dashed", 14, states.degraded.foreground.0).into_any_element(),
-                    ),
-                    BridgeHealth::NeedsSettings => {
-                        Some(dot(states.needs_you.solid.0).into_any_element())
-                    }
-                    BridgeHealth::Failed => {
-                        Some(icon("circle-x", 14, states.failed.foreground.0).into_any_element())
-                    }
-                };
+                let glyph = bridge_pages::nav_mark(ix, bridge, cx);
                 let name: SharedString = bridge.name.clone().into();
                 row.on_click(
                     cx.listener(move |this, _, window, cx| this.show(page.clone(), window, cx)),
                 )
                 .pl(px(32.))
                 .child(label(name))
-                .when_some(glyph, |s, g| s.child(glyph_box().child(g)))
+                .when_some(glyph, |s, g| s.child(g))
                 .into_any_element()
             }
             other => {
@@ -541,6 +528,8 @@ mod tests {
     use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 
     use super::*;
+    use crate::bridges::words::{self, At, Glyph};
+    use crate::model::BridgeHealth;
 
     fn id(s: &str) -> BridgeId {
         s.try_into().unwrap()
@@ -764,6 +753,77 @@ mod tests {
         (view, cx)
     }
 
+    /// The nav took its glyph from the sidebar's health, where a failing scope is only behind,
+    /// while the list said it fails. Both now say what the list's line says.
+    #[test]
+    fn the_nav_and_the_list_give_a_bridge_one_glyph() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
+        let fixture = crate::fixture::load(&dir.join("bridge-states.json")).unwrap();
+        let tz = jiff::tz::TimeZone::UTC;
+        let at = || At {
+            now: fixture.now,
+            tz: &tz,
+        };
+        for bridge in &fixture.api.bridges {
+            let list = words::list_line(bridge, at()).glyph;
+            let nav = bridge_pages::nav_glyph(bridge, at());
+            match list {
+                Glyph::Good | Glyph::None => assert_eq!(nav, None, "{}", bridge.id),
+                g => assert_eq!(nav, Some(g), "{}", bridge.id),
+            }
+        }
+        let failing = fixture
+            .api
+            .bridges
+            .iter()
+            .find(|b| b.id == id("failing"))
+            .unwrap();
+        assert_eq!(bridge_pages::nav_glyph(failing, at()), Some(Glyph::Failed));
+    }
+
+    /// A live store on the fake daemon listening in `dir`, as the app makes one.
+    fn live(dir: &std::path::Path, cx: &mut TestAppContext) -> Entity<Store> {
+        let cache = dir.join("cache").join(crate::api::cache::FILE);
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx).unwrap();
+            keys::bind(cx);
+            cx.set_global(crate::clock::Clock::Fixed(
+                "2026-12-15T11:24:00Z".parse().unwrap(),
+            ));
+            let config = crate::api::store::Config {
+                socket: Ok(dir.join("api.sock")),
+                cache: Some(cache),
+                backoff: vec![Duration::from_millis(250)],
+                start_patience: crate::api::store::START_PATIENCE,
+                starter: std::sync::Arc::new(|| Err(std::io::Error::other("no daemon here"))),
+                binary: None,
+            };
+            let store = cx.new(|cx| Store::live(config, cx));
+            cx.set_global(crate::api::store::StoreHandle(store.clone()));
+            store
+        })
+    }
+
+    /// A dialog asks whether its action can run each time it draws: once the daemon has gone,
+    /// Remove is disabled, and a click on it neither closes the dialog nor acts.
+    #[gpui::test]
+    async fn a_dialogs_action_is_disabled_once_the_daemon_goes(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = crate::api::fake::FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        let store = live(dir.path(), cx);
+        until(&store, cx, |s| s.client().live() && !s.bridges().is_empty()).await;
+        let (_view, cx) = rooted(Page::Bridge(id("slack")), cx);
+        click(cx, "bridge-remove");
+        assert!(has_dialog(cx));
+        drop(daemon);
+        until(&store, cx, |s| !s.client().live()).await;
+        cx.run_until_parked();
+        click(cx, "dialog-action");
+        assert!(has_dialog(cx), "a disabled Remove leaves the dialog open");
+    }
+
     /// The app in fixture mode with `file`'s bridges, Settings open at `page`.
     fn states<'a>(
         file: &str,
@@ -771,7 +831,16 @@ mod tests {
         cx: &'a mut TestAppContext,
     ) -> (Entity<SettingsWindow>, &'a mut VisualTestContext) {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
-        let fixture = crate::fixture::load(&dir.join(file)).unwrap();
+        states_from(&dir.join(file), page, cx)
+    }
+
+    /// As [`states`], from a fixture anywhere.
+    fn states_from<'a>(
+        file: &std::path::Path,
+        page: Page,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<SettingsWindow>, &'a mut VisualTestContext) {
+        let fixture = crate::fixture::load(file).unwrap();
         cx.update(|cx| {
             gpui_component::init(cx);
             crate::theme::init(cx).unwrap();
@@ -860,6 +929,56 @@ mod tests {
         let after = cx.debug_bounds("head-after").unwrap();
         assert_eq!(after.left(), words.right());
         assert_eq!(after.top(), words.top());
+    }
+
+    /// What a bridge says of itself can be of any length: a status message on the head line, a
+    /// scope's label over its bar. Each ends with an ellipsis before what follows it, and what
+    /// follows stays whole.
+    #[gpui::test]
+    fn a_bridges_long_words_end_inside_the_column(cx: &mut TestAppContext) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
+        let mut fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("inbox.json")).unwrap()).unwrap();
+        let long = "Slack answered 429 Too Many Requests on conversations.history for every \
+                    channel; backing off and retrying in a while";
+        assert!(long.len() > 110);
+        let slack = &mut fixture["bridges"][0];
+        assert_eq!(slack["id"], "slack");
+        slack["status"] = serde_json::json!({
+            "state": "degraded",
+            "since": "2026-12-15T10:00:00Z",
+            "message": long,
+        });
+        slack["hello"]["scopes"][0]["label"] =
+            "#team-payments-and-checkout-and-refunds-and-the-incident-war-room-for-the-q4-freeze"
+                .into();
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("long.json");
+        std::fs::write(&file, serde_json::to_vec(&fixture).unwrap()).unwrap();
+        let (_, cx) = states_from(&file, Page::Bridge(id("slack")), cx);
+        for width in [1440., 1024.] {
+            cx.simulate_resize(gpui::size(px(width), px(2400.)));
+            cx.run_until_parked();
+            let words = cx.debug_bounds("head-words").unwrap();
+            let after = cx.debug_bounds("head-after").unwrap();
+            let switch = cx.debug_bounds("head-switch").unwrap();
+            assert_eq!(after.left(), words.right(), "at {width}");
+            assert!(
+                after.right() <= switch.left(),
+                "at {width}: {after:?} {switch:?}"
+            );
+            let label = cx.debug_bounds("scope-label-0").unwrap();
+            let state = cx.debug_bounds("scope-state-0").unwrap();
+            assert!(
+                label.right() < state.left(),
+                "at {width}: {label:?} {state:?}"
+            );
+            let bar = cx.debug_bounds("scope-bar-0").unwrap();
+            assert!(
+                state.right() <= bar.right(),
+                "at {width}: {state:?} {bar:?}"
+            );
+        }
     }
 
     /// A page draws a row and a bar for each of its bridge's scopes, in the hello's order, the
@@ -1035,26 +1154,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _daemon = crate::api::fake::FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
         let cache = dir.path().join("cache").join(crate::api::cache::FILE);
-        cx.executor().allow_parking();
-        let store = cx.update(|cx| {
-            gpui_component::init(cx);
-            crate::theme::init(cx).unwrap();
-            keys::bind(cx);
-            cx.set_global(crate::clock::Clock::Fixed(
-                "2026-12-15T11:24:00Z".parse().unwrap(),
-            ));
-            let config = crate::api::store::Config {
-                socket: Ok(dir.path().join("api.sock")),
-                cache: Some(cache.clone()),
-                backoff: vec![Duration::from_millis(250)],
-                start_patience: crate::api::store::START_PATIENCE,
-                starter: std::sync::Arc::new(|| Err(std::io::Error::other("no daemon here"))),
-                binary: None,
-            };
-            let store = cx.new(|cx| Store::live(config, cx));
-            cx.set_global(crate::api::store::StoreHandle(store.clone()));
-            store
-        });
+        let store = live(dir.path(), cx);
         until(&store, cx, |s| s.client().live() && !s.bridges().is_empty()).await;
         let (view, cx) = rooted(Page::Bridge(id("splunk")), cx);
         let held = |cx: &mut VisualTestContext| {

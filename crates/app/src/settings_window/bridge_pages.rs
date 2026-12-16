@@ -104,6 +104,22 @@ fn group_row(first: bool, cx: &App) -> gpui::Div {
         })
 }
 
+/// A bridge's glyph in Settings' nav: the list's, and none when all is well, so the nav and
+/// the list never disagree.
+pub(super) fn nav_glyph(bridge: &Bridge, at: At) -> Option<Glyph> {
+    match words::list_line(bridge, at).glyph {
+        Glyph::Good | Glyph::None => None,
+        g => Some(g),
+    }
+}
+
+/// The nav's glyph drawn: the list's, with the nav's 8 px needs dot.
+pub(super) fn nav_mark(ix: usize, bridge: &Bridge, cx: &App) -> Option<AnyElement> {
+    let (now, tz) = now(cx);
+    let g = nav_glyph(bridge, At { now, tz: &tz })?;
+    glyph(g, format!("nav-glyph-{ix}").into(), 8., cx)
+}
+
 /// A state line's glyph, `size` across: the list's are 14, as are the head's.
 fn glyph(glyph: Glyph, id: SharedString, needs_dot: f32, cx: &App) -> Option<AnyElement> {
     let states = States::current(cx);
@@ -446,25 +462,34 @@ impl SettingsWindow {
                             .min_w_0()
                             .children(mark)
                             .child(
-                                // The words and what follows them, as one line of text.
+                                // The words and what follows them, as one line of text. The
+                                // words can be the bridge's own, of any length: they end with an
+                                // ellipsis, and " · acts as @zzz" stays whole after them.
                                 h_flex()
                                     .min_w_0()
                                     .child(
                                         text(13., 400, colour, line.words)
                                             .debug_selector(|| "head-words".into())
-                                            .flex_none(),
+                                            .min_w_0()
+                                            .truncate(),
                                     )
                                     .when(!line.after.is_empty(), |s| {
                                         s.child(
                                             text(13., 400, muted, line.after)
                                                 .debug_selector(|| "head-after".into())
-                                                .truncate(),
+                                                .whitespace_nowrap()
+                                                .flex_none(),
                                         )
                                     }),
                             ),
                     ),
             )
-            .child(switch)
+            .child(
+                div()
+                    .debug_selector(|| "head-switch".into())
+                    .flex_none()
+                    .child(switch),
+            )
             .into_any_element()
     }
 
@@ -619,7 +644,7 @@ impl SettingsWindow {
             title,
             body,
             action,
-            state: store::acting(button, cx),
+            state: std::rc::Rc::new(move |cx| store::acting(button, cx)),
             on_confirm: std::rc::Rc::new(move |_, cx| {
                 let id = id.clone();
                 this.update(cx, |this, cx| match what {
@@ -1078,10 +1103,18 @@ fn scope_row(
                 .mb(px(8.))
                 .gap(px(8.))
                 .min_w_0()
-                .child(text(13., 500, fg, label).whitespace_nowrap().flex_none())
-                .child(text(12., 400, subtle, kind).min_w_0().truncate())
+                // The label is the bridge's, of any length: it ends with an ellipsis, and the kind
+                // (the app's few words) and the state stay whole.
+                .child(
+                    text(13., 500, fg, label)
+                        .debug_selector(move || format!("scope-label-{ix}"))
+                        .min_w_0()
+                        .truncate(),
+                )
+                .child(text(12., 400, subtle, kind).whitespace_nowrap().flex_none())
                 .child(
                     h_flex()
+                        .debug_selector(move || format!("scope-state-{ix}"))
                         .ml_auto()
                         .flex_none()
                         .gap(px(6.))

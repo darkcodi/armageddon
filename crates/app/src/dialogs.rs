@@ -16,13 +16,17 @@ use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, text};
 /// What the action does once confirmed.
 pub type OnConfirm = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// Whether the action's button takes the click, asked at every draw.
+pub type StateNow = Rc<dyn Fn(&App) -> ButtonState>;
+
 pub struct Confirm {
     pub title: String,
     pub body: String,
     /// The action's button, which names what happens: "Remove", "Regenerate".
     pub action: &'static str,
-    /// Whether the action's button takes the click now (see `store::acting`).
-    pub state: ButtonState,
+    /// Whether the action's button takes the click (see `store::acting`), asked each time the
+    /// dialog draws: the daemon can go, or the capability be lost, while it is open.
+    pub state: StateNow,
     pub on_confirm: OnConfirm,
 }
 
@@ -79,7 +83,7 @@ pub fn confirm(confirm: Confirm, window: &mut Window, cx: &mut App) {
             confirm.action,
             ButtonKind::Danger,
             ButtonHeight::Regular,
-            confirm.state,
+            (confirm.state)(cx),
             cx,
         )
         .on_click(move |_, window, cx| {

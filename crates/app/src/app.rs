@@ -10,6 +10,7 @@ use gpui_component::Root;
 use crate::api::cache;
 use crate::api::store::{self, Store, StoreHandle};
 use crate::clock::Clock;
+use crate::inbox::card::{Card, Size as CardSize};
 use crate::keys::{
     About, CloseWindow, Hide, HideOthers, Minimize, OpenBridges, OpenSettings, Quit, ShowAll,
 };
@@ -32,6 +33,20 @@ pub struct Args {
     /// at that frame, over Bridges; `--form FRAME`: the bridge's Settings in that state. For
     /// their pictures.
     pub dialog: Option<Asking>,
+    /// `--card N`: the fixture's Nth proposal as the Inbox's card, for its picture; with
+    /// `--details`, `--edit`, `--raw` (⋯ › Show raw) or `--unfold` (a long message whole).
+    pub card: Option<CardArgs>,
+}
+
+/// How `--card` shows its card.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CardArgs {
+    /// 1 for the fixture's first proposal.
+    pub n: usize,
+    pub details: bool,
+    pub edit: bool,
+    pub raw: bool,
+    pub unfold: bool,
 }
 
 /// A dialog the command line opens over Settings, for its picture.
@@ -99,13 +114,32 @@ impl Args {
                     let n = n.and_then(|n| n.parse().ok()).unwrap_or(1);
                     parsed.dialog = Some(Asking::Log { query, n });
                 }
+                "--card" => {
+                    let n = args.next().and_then(|n| n.parse::<usize>().ok());
+                    let n = n
+                        .filter(|n| *n >= 1)
+                        .context("--card takes a proposal's number, 1 for the first")?;
+                    parsed.card.get_or_insert_with(CardArgs::default).n = n;
+                }
+                flag @ ("--details" | "--edit" | "--raw" | "--unfold") => {
+                    let card = parsed
+                        .card
+                        .as_mut()
+                        .with_context(|| format!("{flag} goes after --card N"))?;
+                    match flag {
+                        "--details" => card.details = true,
+                        "--edit" => card.edit = true,
+                        "--raw" => card.raw = true,
+                        _ => card.unfold = true,
+                    }
+                }
                 "--version" => {
                     println!("armageddon {}", env!("CARGO_PKG_VERSION"));
                     std::process::exit(0);
                 }
                 other => {
                     bail!(
-                        "unknown argument {other:?} (armageddon [--fixture PATH] [--settings [PAGE]] [--dialog remove|regenerate] [--add FRAME] [--form FRAME] [--log QUERY [N]])"
+                        "unknown argument {other:?} (armageddon [--fixture PATH] [--settings [PAGE]] [--dialog remove|regenerate] [--add FRAME] [--form FRAME] [--log QUERY [N]] [--card N [--details] [--edit] [--raw] [--unfold]])"
                     )
                 }
             }
@@ -121,6 +155,7 @@ pub struct Launch {
     fixture: Option<fixture::Fixture>,
     settings: Option<Page>,
     dialog: Option<Asking>,
+    card: Option<CardArgs>,
 }
 
 impl Launch {
@@ -129,6 +164,7 @@ impl Launch {
             fixture: args.fixture.as_deref().map(fixture::load).transpose()?,
             settings: args.settings,
             dialog: args.dialog,
+            card: args.card,
         })
     }
 }
@@ -141,6 +177,15 @@ struct Windows {
     /// What the main window shows first, again when it's made again (macOS's Dock): a
     /// fixture's snapshot, else nothing until the store has the daemon's.
     first: Snapshot,
+    /// `--card`'s proposal, its bridges and how to show it.
+    card: Option<ShownCard>,
+}
+
+#[derive(Clone)]
+struct ShownCard {
+    proposal: armageddon_proto::local_api::proposals::Proposal,
+    bridges: Vec<armageddon_proto::local_api::Bridge>,
+    args: CardArgs,
 }
 
 impl Global for Windows {}
@@ -186,6 +231,21 @@ fn to_active_window(cx: &mut App, what: fn(&mut Window)) {
 
 pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
     let fixture_run = launch.fixture.is_some();
+    let card = match (&launch.card, &launch.fixture) {
+        (Some(args), Some(f)) => Some(ShownCard {
+            proposal: f.api.proposals.get(args.n - 1).cloned().with_context(|| {
+                format!(
+                    "--card {}: the fixture has {} proposals",
+                    args.n,
+                    f.api.proposals.len()
+                )
+            })?,
+            bridges: f.api.bridges.clone(),
+            args: args.clone(),
+        }),
+        (Some(_), None) => bail!("--card needs --fixture"),
+        _ => None,
+    };
     let (snapshot, clock, api) = match launch.fixture {
         Some(f) => (f.snapshot, Clock::Fixed(f.now), Some((f.api, f.now))),
         // What the daemon says comes through the store.
@@ -222,6 +282,7 @@ pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
         settings: None,
         reopen,
         first: snapshot.clone(),
+        card,
     });
 
     if opening.main {
@@ -240,6 +301,18 @@ fn open_main(snapshot: Snapshot, cx: &mut App) {
         theme::follow_system(window, cx);
         let shell = cx.new(|cx| Shell::new(snapshot, cx));
         window.focus(&shell.focus_handle(cx), cx);
+        if let Some(shown) = cx.global::<Windows>().card.clone() {
+            let card = cx.new(|cx| {
+                let mut card = Card::new(shown.proposal, &shown.bridges, CardSize::Full, cx);
+                card.set_view(shown.args.raw, shown.args.unfold, false, cx);
+                card.show_details(shown.args.details, cx);
+                card
+            });
+            if shown.args.edit {
+                card.update(cx, |card, cx| card.edit(window, cx));
+            }
+            shell.update(cx, |shell, cx| shell.show_card(card, cx));
+        }
         if let Some(handle) = window.window_handle().downcast::<Root>() {
             cx.global_mut::<Windows>().main = Some(handle);
         }
@@ -400,6 +473,7 @@ mod tests {
                 settings: None,
                 reopen: None,
                 first: Snapshot::default(),
+                card: None,
             });
             open_main(Snapshot::default(), cx);
             open_settings_asking(
@@ -590,6 +664,7 @@ mod tests {
                 settings: None,
                 reopen: Some(path.clone()),
                 first: Snapshot::default(),
+                card: None,
             });
             open_main(Snapshot::default(), cx);
             open_settings(Some(Page::Autonomy), cx);

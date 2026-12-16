@@ -3,7 +3,7 @@
 //! empty content pane, which later items fill.
 
 use gpui::{
-    AnyElement, App, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
     Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
@@ -11,6 +11,7 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use crate::api::store::Store;
+use crate::inbox::card::Card;
 use crate::keys::{self, *};
 use crate::model::Snapshot;
 use crate::theme::States;
@@ -62,6 +63,8 @@ pub struct Shell {
     scroll: ScrollHandle,
     /// The row last scrolled into view because it took the focus.
     revealed: Option<usize>,
+    /// The Inbox's card, in the content.
+    card: Option<Entity<Card>>,
 }
 
 impl Shell {
@@ -89,9 +92,16 @@ impl Shell {
             row_focus: Vec::new(),
             scroll: ScrollHandle::new(),
             revealed: None,
+            card: None,
         };
         shell.row_focus = shell.rows().iter().map(|_| cx.focus_handle()).collect();
         shell
+    }
+
+    /// Shows `card` in the content, as the Inbox's.
+    pub fn show_card(&mut self, card: Entity<Card>, cx: &mut Context<Self>) {
+        self.card = Some(card);
+        cx.notify();
     }
 
     pub fn place(&self) -> Place {
@@ -470,6 +480,22 @@ impl Render for Shell {
                     .right_0()
                     .h(px(BAR_HEIGHT))
                     .child(chrome::drag_area("content-bar", window, cx)),
+            )
+            .when_some(
+                self.card.clone().filter(|_| self.place == Place::Inbox),
+                |s, card| {
+                    s.child(
+                        div()
+                            .id("card-scroll")
+                            .absolute()
+                            .top(px(BAR_HEIGHT))
+                            .left_0()
+                            .right_0()
+                            .bottom_0()
+                            .overflow_y_scroll()
+                            .child(card),
+                    )
+                },
             )
             .children(offline::pill(cx));
         let tools = self.tools(window, cx);

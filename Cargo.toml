@@ -32,6 +32,12 @@ flate2 = { version = "=1.1.11", default-features = false, features = ["rust_back
 # Dev-only: a streamed body in the bridge client's tests.
 futures-core = "=0.3.34"
 getrandom = "=0.4.4"
+# The UI stack, as spike S1 chose it (plan §4 M0). gpui_platform's backends are per OS: the app
+# adds wayland and x11 on Linux, font-kit and runtime_shaders on macOS.
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+gpui-component = "=1.0.0"
+gpui-kit-assets = "=1.0.0"
+gpui_platform = { version = "=0.3.0", default-features = false }
 http-body-util = "=0.1.5"
 # The daemon's accept loop, at axum's versions, for the header-read timeout axum::serve hides.
 hyper = { version = "=1.13.1", default-features = false, features = ["http1", "server"] }

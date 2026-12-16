@@ -17,10 +17,14 @@ all-features = false
 # with its id and the reason, reviewed like any other change.
 unmaintained = "all"
 yanked = "deny"
+# Each is deep in a dependency's tree, with nothing we can move: the first two under GPUI (spike
+# S1), the zbus 5 three under the daemon's keyring store and the app's accesskit.
 ignore = [
-    { id = "RUSTSEC-2026-0370", reason = "zvariant: unmaintained only: merged into zbus 6, which the Secret Service keyring store doesn't use yet. Leave when zbus-secret-service-keyring-store moves to zbus 6" },
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names: unmaintained only: merged into zbus 6, which the Secret Service keyring store doesn't use yet. Leave when zbus-secret-service-keyring-store moves to zbus 6" },
-    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: unmaintained only: merged into zbus 6, which the Secret Service keyring store doesn't use yet. Leave when zbus-secret-service-keyring-store moves to zbus 6" },
+    { id = "RUSTSEC-2024-0436", reason = "paste, unmaintained: a macro of gpui-component" },
+    { id = "RUSTSEC-2026-0192", reason = "ttf-parser, unmaintained: fontdb, under GPUI's text system" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant: unmaintained only: merged into zbus 6. Two users are still on zbus 5: the daemon's Secret Service keyring store and accesskit's AT-SPI, under GPUI. Leave when both move to zbus 6" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names: unmaintained only: merged into zbus 6. Two users are still on zbus 5: the daemon's Secret Service keyring store and accesskit's AT-SPI, under GPUI. Leave when both move to zbus 6" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: unmaintained only: merged into zbus 6. Two users are still on zbus 5: the daemon's Secret Service keyring store and accesskit's AT-SPI, under GPUI. Leave when both move to zbus 6" },
 ]
 
 [licenses]
@@ -42,6 +46,13 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.93
+# MPL-2.0 for these two only (spike S1), never as a general allowance.
+exceptions = [
+  # Build tool of gpui_platform_apple: writes a C header at build time; nothing of it ships.
+  { allow = ["MPL-2.0"], crate = "cbindgen" },
+  # Through dirs-sys (rust-embed, font-kit), unmodified. MPL-2.0 is copyleft per file.
+  { allow = ["MPL-2.0"], crate = "option-ext" },
+]
 # Allowed licenses no dependency uses yet are fine.
 unused-allowed-license = "allow"
 # The workspace's own crates aren't published (`publish = false`).

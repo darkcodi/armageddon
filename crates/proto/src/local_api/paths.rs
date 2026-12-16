@@ -2,6 +2,11 @@
 //! `armctl`: `$XDG_RUNTIME_DIR/armageddon/api.sock` on Linux, and
 //! `~/Library/Application Support/Armageddon/api.sock` on macOS.
 //!
+//! The daemon's service has its names here too, and where its file goes, for `armctl service`
+//! and the app's Start alike: the systemd user unit [`UNIT`] in
+//! `$XDG_CONFIG_HOME/systemd/user/` on Linux, and the launchd agent [`LABEL`] in
+//! `~/Library/LaunchAgents/` on macOS.
+//!
 //! Pure: the environment comes in as a function, so each platform's path is tested on any host.
 //! With no runtime folder there is no socket path: nothing is guessed in its place, as another
 //! folder could be readable by other accounts.
@@ -11,6 +16,12 @@ use std::path::PathBuf;
 
 /// The socket's file name, in its folder.
 pub const SOCKET: &str = "api.sock";
+
+/// The systemd user unit that runs the daemon on Linux.
+pub const UNIT: &str = "armageddond.service";
+
+/// The launchd agent's label on macOS. Its file is `<LABEL>.plist`.
+pub const LABEL: &str = "armageddon.daemon";
 
 /// The platform whose rules apply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +65,28 @@ pub fn socket(os: Os, var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf,
             .join("Library/Application Support/Armageddon"),
     };
     Ok(folder.join(SOCKET))
+}
+
+/// Where the daemon's service file is on `os`, reading the environment through `var`:
+/// `$XDG_CONFIG_HOME/systemd/user/armageddond.service` (or `~/.config/systemd/user/…` when that
+/// isn't set to an absolute path) on Linux, `~/Library/LaunchAgents/armageddon.daemon.plist` on
+/// macOS.
+pub fn service_file(os: Os, var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf, PathError> {
+    let absolute = |name: &str| {
+        var(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let home = || absolute("HOME").ok_or(PathError::NoHome);
+    Ok(match os {
+        Os::Linux => absolute("XDG_CONFIG_HOME")
+            .map_or_else(|| home().map(|h| h.join(".config")), Ok)?
+            .join("systemd/user")
+            .join(UNIT),
+        Os::MacOs => home()?
+            .join("Library/LaunchAgents")
+            .join(format!("{LABEL}.plist")),
+    })
 }
 
 /// [`socket`] for this host and this process's environment.
@@ -111,5 +144,37 @@ mod tests {
             Path::new("/Users/z/Library/Application Support/Armageddon/api.sock")
         );
         assert_eq!(socket(Os::MacOs, env(&[])), Err(PathError::NoHome));
+    }
+
+    #[test]
+    fn linux_s_unit_is_in_the_config_folder() {
+        let path = |pairs: &[(&str, &str)]| service_file(Os::Linux, env(pairs));
+        assert_eq!(
+            path(&[("XDG_CONFIG_HOME", "/home/z/conf"), ("HOME", "/home/z")]).unwrap(),
+            Path::new("/home/z/conf/systemd/user/armageddond.service")
+        );
+        for config in [None, Some(""), Some("conf")] {
+            let mut pairs = vec![("HOME", "/home/z")];
+            pairs.extend(config.map(|c| ("XDG_CONFIG_HOME", c)));
+            assert_eq!(
+                path(&pairs).unwrap(),
+                Path::new("/home/z/.config/systemd/user/armageddond.service"),
+                "{config:?}"
+            );
+        }
+        assert_eq!(path(&[]), Err(PathError::NoHome));
+    }
+
+    #[test]
+    fn macos_s_agent_is_in_launch_agents() {
+        let path = service_file(
+            Os::MacOs,
+            env(&[("HOME", "/Users/z"), ("XDG_CONFIG_HOME", "/Users/z/conf")]),
+        );
+        assert_eq!(
+            path.unwrap(),
+            Path::new("/Users/z/Library/LaunchAgents/armageddon.daemon.plist")
+        );
+        assert_eq!(service_file(Os::MacOs, env(&[])), Err(PathError::NoHome));
     }
 }

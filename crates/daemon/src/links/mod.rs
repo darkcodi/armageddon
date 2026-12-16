@@ -39,7 +39,7 @@ use armageddon_core::token::Token;
 use armageddon_proto::local_api::bridges::BlockedReason;
 use armageddon_proto::local_api::{ApiError, ApiErrorCode, BridgeStatus};
 use armageddon_proto::vocab::RequestKind;
-use armageddon_proto::{BridgeId, BridgeState, Hello, LoopbackUrl, ScopeId};
+use armageddon_proto::{BridgeId, BridgeState, Hello, LoopbackUrl, Revision, ScopeId};
 use jiff::Timestamp;
 use serde_json::Value;
 use tokio::runtime::Handle;
@@ -48,6 +48,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 pub use requests::check_result;
 
+use crate::changes::Changes;
 use crate::ingest::StatusBoard;
 use crate::ingest::hello::Schemas;
 use crate::store::StoreHandle;
@@ -66,6 +67,8 @@ pub struct LinksConfig {
     pub health_every: Duration,
     pub max_open_requests: u32,
     pub timeouts: Timeouts,
+    /// Told of every fact of a bridge's state Links keeps: hello, health, enabled, settings.
+    pub changes: Arc<Changes>,
 }
 
 impl Default for LinksConfig {
@@ -74,6 +77,7 @@ impl Default for LinksConfig {
             health_every: HEALTH_EVERY,
             max_open_requests: MAX_OPEN_REQUESTS,
             timeouts: Timeouts::default(),
+            changes: Arc::new(Changes::new()),
         }
     }
 }
@@ -127,6 +131,8 @@ struct Link {
     health: Health,
     /// Command mode: the start of the process that answered `restart_required` (SPEC §9.3).
     restart_required: Option<Timestamp>,
+    /// The newest settings revision a settings call saw (local_api's `settings_revision`).
+    settings_revision: Option<Revision>,
     health_task: Option<JoinHandle<()>>,
     requests: JoinSet<()>,
 }
@@ -144,6 +150,7 @@ impl Link {
             checks: Arc::new(Semaphore::new(1)),
             health: Health::default(),
             restart_required: None,
+            settings_revision: None,
             health_task: None,
             requests: JoinSet::new(),
         }
@@ -294,10 +301,25 @@ impl Links {
     }
 
     pub fn add(&self, id: &BridgeId, url_mode: bool, enabled: bool, since: Timestamp) {
-        let mut bridges = lock(&self.bridges);
-        bridges
+        lock(&self.bridges)
             .entry(id.clone())
             .or_insert_with(|| Link::new(url_mode, enabled, since));
+        self.config.changes.bridge(id);
+    }
+
+    /// The bridge runs another way, or at another address (`bridges.update`): what Links knew
+    /// of it goes, its hello included, as when it was registered. Its token stays.
+    pub async fn reset(&self, id: &BridgeId, url_mode: bool, enabled: bool, since: Timestamp) {
+        let token = lock(&self.bridges).get(id).and_then(|l| l.token.clone());
+        self.end(id).await;
+        self.add(id, url_mode, enabled, since);
+        self.set_token(id, token);
+        self.config.changes.coverage(id);
+    }
+
+    /// Where the bridges' changes are told.
+    pub fn changes(&self) -> &Arc<Changes> {
+        &self.config.changes
     }
 
     /// The hellos on record at start, with their schemas compiled: what a URL bridge is called
@@ -362,6 +384,8 @@ impl Links {
             self.rebuild(link);
         }
         self.ensure_health(id, link);
+        drop(bridges);
+        self.config.changes.bridge(id);
     }
 
     /// The bridge is disabled: its health loop ends, and nothing calls it. Returns once the loop
@@ -375,6 +399,7 @@ impl Links {
             link.enabled = false;
             link.health_task.take()
         };
+        self.config.changes.bridge(id);
         if let Some(task) = task {
             task.abort();
             let _ = task.await;
@@ -384,6 +409,12 @@ impl Links {
     /// The bridge is removed: everything of it ends, requests being sent included. Returns once
     /// all of it has.
     pub async fn forget(&self, id: &BridgeId) {
+        self.end(id).await;
+        self.config.changes.removed(id);
+    }
+
+    /// Ends what Links holds of the bridge, and the status pushes it made.
+    async fn end(&self, id: &BridgeId) {
         let link = lock(&self.bridges).remove(id);
         lock(&self.previous).remove(id);
         self.board.forget(id);
@@ -425,6 +456,30 @@ impl Links {
             self.rebuild(link);
         }
         self.ensure_health(id, link);
+        drop(bridges);
+        self.config.changes.bridge(id);
+        self.config.changes.coverage(id);
+    }
+
+    /// The newest settings revision a settings call saw.
+    pub fn settings_revision(&self, id: &BridgeId) -> Option<Revision> {
+        lock(&self.bridges)
+            .get(id)
+            .and_then(|l| l.settings_revision.clone())
+    }
+
+    /// Keeps a settings revision a call saw, and tells the local API if it is new.
+    fn saw_revision(&self, id: &BridgeId, revision: Revision) {
+        let changed = match lock(&self.bridges).get_mut(id) {
+            Some(link) if link.settings_revision.as_ref() != Some(&revision) => {
+                link.settings_revision = Some(revision);
+                true
+            }
+            _ => false,
+        };
+        if changed {
+            self.config.changes.bridge(id);
+        }
     }
 
     /// A new client for the link's address and token, or none while either is missing.

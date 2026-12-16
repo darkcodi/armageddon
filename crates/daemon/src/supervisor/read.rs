@@ -2,8 +2,10 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
-use armageddon_core::bridge_run::log::{LogRing, Stream, keep_bytes, prepare};
+use armageddon_core::bridge_run::log::{Stream, keep_bytes, prepare};
 use armageddon_core::clock::Clock;
+
+use super::log::Log;
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 
 /// Reads `from` until it closes. Each line is masked, cut if too long, stamped with
@@ -12,7 +14,7 @@ pub async fn lines<R: AsyncRead + Unpin>(
     from: R,
     stream: Stream,
     token: String,
-    log: Arc<Mutex<LogRing>>,
+    log: Arc<Mutex<Log>>,
     clock: Arc<dyn Clock>,
 ) {
     let mut r = BufReader::with_capacity(64 * 1024, from);
@@ -50,7 +52,7 @@ fn keep_line(
     dropped: bool,
     stream: Stream,
     token: &str,
-    log: &Mutex<LogRing>,
+    log: &Mutex<Log>,
     clock: &dyn Clock,
 ) {
     let (text, cut) = prepare(raw, dropped, Some(token));

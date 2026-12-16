@@ -10,6 +10,7 @@
 //! and how long it ran, a restart scheduled, a spawn that failed with the OS's words.
 
 mod group;
+mod log;
 mod read;
 mod run;
 
@@ -23,12 +24,16 @@ use std::time::Duration;
 
 use armageddon_core::bridge_run::backoff::Backoff;
 use armageddon_core::bridge_run::env::is_reserved;
-use armageddon_core::bridge_run::log::{LogLine, LogRing};
+use armageddon_core::bridge_run::log::LogLine;
 use armageddon_core::clock::Clock;
 use armageddon_core::token::Token;
 use armageddon_proto::local_api::bridges::{Exit, StopReason};
 use jiff::Timestamp;
 use tokio::sync::watch;
+
+use crate::changes::Changes;
+use log::Log;
+pub use log::LogSubscription;
 
 /// A bridge's id, SPEC §6.3: `[a-z0-9][a-z0-9-]{0,39}`. It names the bridge's state
 /// folder, and the grammar keeps it from ever being `..` or holding a `/`.
@@ -93,6 +98,8 @@ pub struct SupervisorConfig {
     pub inherited_env: Vec<(String, String)>,
     pub timing: Timing,
     pub clock: Arc<dyn Clock>,
+    /// Told of every change of a bridge's [`RunState`].
+    pub changes: Arc<Changes>,
 }
 
 /// Where a bridge's process stands.
@@ -152,7 +159,6 @@ impl std::error::Error for SupervisorError {}
 /// sets it, whether the task returns, panics or is aborted. Until then the bridge
 /// counts as running, however its stop is going, so a bridge never has two runs.
 struct Entry {
-    log: Arc<Mutex<LogRing>>,
     state: watch::Receiver<RunState>,
     stop: watch::Sender<Option<StopReason>>,
     done: watch::Receiver<bool>,
@@ -168,6 +174,8 @@ impl Entry {
 pub struct Supervisor {
     cfg: Arc<SupervisorConfig>,
     bridges: Mutex<HashMap<BridgeId, Entry>>,
+    /// Each bridge's log, from its first run or its first subscriber, until it is removed.
+    logs: Mutex<HashMap<BridgeId, Arc<Mutex<Log>>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -179,7 +187,13 @@ impl Supervisor {
         Self {
             cfg: Arc::new(cfg),
             bridges: Mutex::new(HashMap::new()),
+            logs: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The bridge's log, made if it has none yet.
+    fn log_of(&self, id: &BridgeId) -> Arc<Mutex<Log>> {
+        lock(&self.logs).entry(id.clone()).or_default().clone()
     }
 
     /// Starts a bridge that isn't running. Its log carries on from any earlier run.
@@ -196,8 +210,7 @@ impl Supervisor {
                 return Err(SupervisorError::Stopping(launch.id));
             }
             Some(e) if !e.ended() => return Err(SupervisorError::AlreadyRunning(launch.id)),
-            Some(e) => e.log.clone(),
-            None => Arc::new(Mutex::new(LogRing::default())),
+            _ => self.log_of(&launch.id),
         };
         let (state_tx, state_rx) = watch::channel(RunState::Starting {
             since: self.cfg.clock.now(),
@@ -210,20 +223,21 @@ impl Supervisor {
             cfg: self.cfg.clone(),
             launch,
             state_dir,
-            log: log.clone(),
+            log,
             state: state_tx,
             stop: stop_rx,
             _done: run::Done(done_tx),
         })));
         bridges.insert(
-            id,
+            id.clone(),
             Entry {
-                log,
                 state: state_rx.clone(),
                 stop: stop_tx,
                 done: done_rx,
             },
         );
+        drop(bridges);
+        self.cfg.changes.bridge(&id);
         Ok(state_rx)
     }
 
@@ -276,6 +290,10 @@ impl Supervisor {
             let mut bridges = lock(&self.bridges);
             if bridges.get(id).is_none_or(Entry::ended) {
                 bridges.remove(id);
+                // Its log's subscribers see their topic end.
+                lock(&self.logs).remove(id);
+                drop(bridges);
+                self.cfg.changes.bridge(id);
                 return;
             }
         }
@@ -294,16 +312,37 @@ impl Supervisor {
 
     /// The newest `n` log lines, oldest first.
     pub fn tail(&self, id: &BridgeId, n: usize) -> Vec<LogLine> {
-        let log = lock(&self.bridges).get(id).map(|e| e.log.clone());
-        log.map(|l| lock(&l).tail(n)).unwrap_or_default()
+        let log = lock(&self.logs).get(id).cloned();
+        log.map(|l| lock(&l).ring().tail(n)).unwrap_or_default()
     }
 
     /// Up to `limit` log lines after `after_seq`, oldest first (`0`: from the oldest
     /// kept).
     pub fn log_since(&self, id: &BridgeId, after_seq: u64, limit: usize) -> Vec<LogLine> {
-        let log = lock(&self.bridges).get(id).map(|e| e.log.clone());
-        log.map(|l| lock(&l).since(after_seq, limit))
+        let log = lock(&self.logs).get(id).cloned();
+        log.map(|l| lock(&l).ring().since(after_seq, limit))
             .unwrap_or_default()
+    }
+
+    /// Up to `limit` of the newest lines before `before` (`None`: the newest), oldest first, and
+    /// whether older ones are kept.
+    pub fn log_before(
+        &self,
+        id: &BridgeId,
+        before: Option<u64>,
+        limit: usize,
+    ) -> (Vec<LogLine>, bool) {
+        let log = lock(&self.logs).get(id).cloned();
+        log.map(|l| lock(&l).ring().before(before, limit))
+            .unwrap_or_default()
+    }
+
+    /// The newest `n` lines of the bridge's log and every line after them, for its
+    /// `bridge_log:<id>` topic. A bridge that hasn't run yet has an empty log, which its first
+    /// run writes to.
+    pub fn subscribe_log(&self, id: &BridgeId, n: usize, capacity: usize) -> LogSubscription {
+        let log = self.log_of(id);
+        lock(&log).subscribe(n, capacity)
     }
 
     /// Stops every bridge, all at once.

@@ -231,6 +231,17 @@ impl Store {
         Ok(changed == 1)
     }
 
+    /// Ends a registration that was inserted marked `removing`, once its keyring item is
+    /// written: a registration cut short before this is finished as a removal at the next
+    /// start, keyring item included. `false` when there is no such bridge.
+    pub fn complete_registration(&mut self, id: &BridgeId) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE bridges SET removing = 0 WHERE bridge_id = ?1",
+            params![id.as_str()],
+        )?;
+        Ok(changed == 1)
+    }
+
     /// Deletes the bridge's registration, its hello and its scopes. Its events and scan reports
     /// stay; with no declared scopes, its coverage is archived.
     pub fn forget_bridge(&mut self, id: &BridgeId) -> Result<(), StoreError> {

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_core::bridge_run::backoff::Backoff;
-use armageddon_core::bridge_run::log::{DaemonEvent, LogRing, Stream};
+use armageddon_core::bridge_run::log::{DaemonEvent, Stream};
 use armageddon_proto::local_api::bridges::{Exit, SpawnFailure, StopReason};
 use jiff::SignedDuration;
 use tokio::process::{Child, Command};
@@ -26,7 +26,7 @@ pub struct Run {
     pub cfg: Arc<SupervisorConfig>,
     pub launch: Launch,
     pub state_dir: PathBuf,
-    pub log: Arc<Mutex<LogRing>>,
+    pub log: Arc<Mutex<super::log::Log>>,
     pub state: watch::Sender<RunState>,
     /// Set once, with why, when the bridge is to stop.
     pub stop: watch::Receiver<Option<StopReason>>,
@@ -44,6 +44,12 @@ impl Drop for Done {
 }
 
 impl Run {
+    /// Moves the bridge to `state`, and tells the local API.
+    fn set_state(&self, state: RunState) {
+        self.state.send_replace(state);
+        self.cfg.changes.bridge(&self.launch.id);
+    }
+
     fn event(&self, event: DaemonEvent) {
         let at = self.cfg.clock.now();
         self.log
@@ -176,7 +182,7 @@ pub async fn bridge(mut run: Run) {
             }
             Ok(mut child) => {
                 let pid = child.id().unwrap_or_default();
-                run.state.send_replace(RunState::Running {
+                run.set_state(RunState::Running {
                     pid,
                     since: started_at,
                 });
@@ -189,7 +195,7 @@ pub async fn bridge(mut run: Run) {
                 };
                 match exited {
                     None => {
-                        run.state.send_replace(RunState::Stopping);
+                        run.set_state(RunState::Stopping);
                         run.event(DaemonEvent::Stopping {
                             reason: run.stop_reason(),
                         });
@@ -240,7 +246,7 @@ pub async fn bridge(mut run: Run) {
             End::Stopped => break,
             // Exit 78 (SPEC §7.2) and a failed spawn wait for the person.
             End::SpawnFailed(failure) => {
-                run.state.send_replace(RunState::Exited {
+                run.set_state(RunState::Exited {
                     exit: Exit::SpawnFailed { failure },
                     started_at,
                     ended_at,
@@ -249,7 +255,7 @@ pub async fn bridge(mut run: Run) {
                 return;
             }
             End::Exited(exit @ Exit::Code { code: EX_CONFIG }) => {
-                run.state.send_replace(RunState::Exited {
+                run.set_state(RunState::Exited {
                     exit,
                     started_at,
                     ended_at,
@@ -268,7 +274,7 @@ pub async fn bridge(mut run: Run) {
         run.event(DaemonEvent::RestartScheduled {
             at: restart_at.into(),
         });
-        run.state.send_replace(RunState::Exited {
+        run.set_state(RunState::Exited {
             exit,
             started_at,
             ended_at,
@@ -285,5 +291,5 @@ pub async fn bridge(mut run: Run) {
             break;
         }
     }
-    run.state.send_replace(RunState::Stopped);
+    run.set_state(RunState::Stopped);
 }

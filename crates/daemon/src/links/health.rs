@@ -105,5 +105,9 @@ impl Links {
                 until: None,
             });
         }
+        drop(bridges);
+        // Every round, answered or not: a failure in a row can turn the state, and an answer
+        // moves "last heard from".
+        self.config.changes.bridge(id);
     }
 }

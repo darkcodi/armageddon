@@ -265,12 +265,16 @@ pub async fn scans(State(ingest): State<Ingest>, request: Request) -> Response {
                 from_slice(&push.bytes).map_err(|e| sized(ApiError::body(&e), size))?;
             let id = push.caller.clone();
             let clock = ingest.clock.clone();
+            let changes = ingest.status.changes().clone();
             let result = ingest
                 .store(push.deadline, move |s| {
                     if !s.has_hello(&id)? {
                         return Ok(Err(HelloRequired));
                     }
                     let receipt = s.ingest_scans(&id, &parsed.scans, clock.now())?;
+                    if receipt.response.accepted > 0 {
+                        changes.coverage(&id);
+                    }
                     for index in &receipt.clamped {
                         let scan = parsed
                             .scans

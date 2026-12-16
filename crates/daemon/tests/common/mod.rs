@@ -121,6 +121,7 @@ pub async fn start_with(
             ),
         },
         clock: Arc::new(SystemClock),
+        changes: Arc::new(armageddond::changes::Changes::new()),
     }));
     let status = Arc::new(StatusBoard::new());
     let links = Links::new(links, timer, handle.clone(), status.clone(), sup.clone());
@@ -128,6 +129,7 @@ pub async fn start_with(
         RegistryConfig {
             paths,
             keyring_timeout: SECOND,
+            interactive_timeout: SECOND,
             keyring_retry: SECOND,
             clock: Arc::new(SystemClock),
             lookup: Lookup::from_env(),
@@ -169,7 +171,8 @@ impl Daemon {
     pub async fn register_url(&self, bridge: &str, url: &str) -> Token {
         self.registry
             .register(NewBridge {
-                id: bridge.into(),
+                id: Some(bridge.into()),
+                enabled: true,
                 name: bridge.into(),
                 mode: NewMode::Url { url: url.into() },
             })
@@ -182,7 +185,8 @@ impl Daemon {
     pub async fn register_command(&self, bridge: &str) -> Token {
         self.registry
             .register(NewBridge {
-                id: bridge.into(),
+                id: Some(bridge.into()),
+                enabled: true,
                 name: bridge.into(),
                 mode: NewMode::Command {
                     program: "sh".into(),

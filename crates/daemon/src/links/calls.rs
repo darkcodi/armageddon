@@ -19,6 +19,7 @@ impl Links {
         let permit = self.permit(&callable).await?;
         let settings = callable.client.settings().await.map_err(unavailable)?;
         drop(permit);
+        self.saw_revision(id, settings.revision.clone());
         Ok(Settings {
             settings,
             schema: callable.known.settings_schema.clone(),
@@ -48,6 +49,9 @@ impl Links {
                 status: 409, error, ..
             }) => {
                 let revision = callable.client.settings().await.ok().map(|s| s.revision);
+                if let Some(revision) = &revision {
+                    self.saw_revision(id, revision.clone());
+                }
                 let message = error.map_or_else(
                     || "the settings changed elsewhere".to_owned(),
                     |e| e.message,
@@ -84,6 +88,9 @@ impl Links {
         {
             link.restart_required = Some(since);
         }
+        self.saw_revision(id, reply.revision.clone());
+        // Even when the revision didn't move: `restart_required` may have.
+        self.config.changes.bridge(id);
         Ok(reply)
     }
 

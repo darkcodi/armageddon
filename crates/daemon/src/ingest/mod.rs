@@ -94,15 +94,17 @@ pub struct IngestServer {
     task: JoinHandle<()>,
 }
 
-impl IngestServer {
-    /// Listens on `config.listen`, which must be loopback, and serves until shut down.
-    pub async fn bind(
-        config: IngestConfig,
-        registry: Arc<Registry>,
-        store: StoreHandle,
-        status: Arc<StatusBoard>,
-        clock: Arc<dyn Clock>,
-    ) -> Result<Self, BindError> {
+/// The port bound, not served yet: the daemon learns its URL for bridges from it before the
+/// registry, which the server needs, starts them.
+pub struct IngestListener {
+    listener: TcpListener,
+    addr: SocketAddr,
+    config: IngestConfig,
+}
+
+impl IngestListener {
+    /// Listens on `config.listen`, which must be loopback.
+    pub async fn bind(config: IngestConfig) -> Result<Self, BindError> {
         if !config.listen.ip().is_loopback() {
             return Err(BindError::NotLoopback(config.listen));
         }
@@ -112,6 +114,31 @@ impl IngestServer {
         let addr = listener
             .local_addr()
             .map_err(|e| BindError::Io(config.listen, e))?;
+        Ok(Self {
+            listener,
+            addr,
+            config,
+        })
+    }
+
+    /// Where it listens: the daemon's URL for bridges is `http://` and this.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    /// Serves until shut down.
+    pub fn serve(
+        self,
+        registry: Arc<Registry>,
+        store: StoreHandle,
+        status: Arc<StatusBoard>,
+        clock: Arc<dyn Clock>,
+    ) -> IngestServer {
+        let Self {
+            listener,
+            addr,
+            config,
+        } = self;
         let ingest = Ingest {
             links: registry.links().clone(),
             registry,
@@ -123,7 +150,22 @@ impl IngestServer {
         };
         let (stop, stopped) = watch::channel(false);
         let task = tokio::spawn(serve(listener, router(ingest), config, stopped));
-        Ok(Self { addr, stop, task })
+        IngestServer { addr, stop, task }
+    }
+}
+
+impl IngestServer {
+    /// Listens on `config.listen`, which must be loopback, and serves until shut down.
+    pub async fn bind(
+        config: IngestConfig,
+        registry: Arc<Registry>,
+        store: StoreHandle,
+        status: Arc<StatusBoard>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, BindError> {
+        Ok(IngestListener::bind(config)
+            .await?
+            .serve(registry, store, status, clock))
     }
 
     /// Where it listens: the daemon's URL for bridges is `http://` and this.

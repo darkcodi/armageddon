@@ -19,7 +19,8 @@ use armageddon_proto::{BridgeId, Event, PerItem};
 use armageddond::ingest::StatusBoard;
 use armageddond::links::{Links, LinksConfig};
 use armageddond::registry::{
-    BridgeError, Lookup, NewBridge, NewMode, NewVar, Paths, Registry, RegistryConfig, RegistryError,
+    BridgeError, Changed, Lookup, NewBridge, NewMode, NewVar, Paths, Registry, RegistryConfig,
+    RegistryError,
 };
 use armageddond::store::{StoreHandle, StoreThread};
 use armageddond::supervisor::{RunState, Supervisor, SupervisorConfig, Timing};
@@ -79,6 +80,7 @@ async fn open_full(
             ),
         },
         clock: Arc::new(SystemClock),
+        changes: Arc::new(armageddond::changes::Changes::new()),
     }));
     let links = Links::new(
         LinksConfig::default(),
@@ -91,6 +93,7 @@ async fn open_full(
         RegistryConfig {
             paths,
             keyring_timeout: timeout,
+            interactive_timeout: timeout,
             keyring_retry: retry,
             clock: Arc::new(SystemClock),
             lookup,
@@ -134,7 +137,8 @@ exec sleep 1000"#;
 
 fn command(bridge: &str) -> NewBridge {
     NewBridge {
-        id: bridge.into(),
+        id: Some(bridge.into()),
+        enabled: true,
         name: "Confluence".into(),
         mode: NewMode::Command {
             // A bare name, found on the daemon's PATH.
@@ -144,12 +148,12 @@ fn command(bridge: &str) -> NewBridge {
             env: vec![
                 NewVar {
                     name: "CONFLUENCE_USER".into(),
-                    value: "zed@acme.dev".into(),
+                    value: Some("zed@acme.dev".into()),
                     secret: false,
                 },
                 NewVar {
                     name: "CONFLUENCE_TOKEN".into(),
-                    value: SECRET.into(),
+                    value: Some(SECRET.into()),
                     secret: true,
                 },
             ],
@@ -159,7 +163,8 @@ fn command(bridge: &str) -> NewBridge {
 
 fn url(bridge: &str) -> NewBridge {
     NewBridge {
-        id: bridge.into(),
+        id: Some(bridge.into()),
+        enabled: true,
         name: "GitLab".into(),
         mode: NewMode::Url {
             url: "http://127.0.0.1:47900".into(),
@@ -289,7 +294,7 @@ async fn a_refused_registration_leaves_nothing_behind() {
     };
     let var = |name: &str| NewVar {
         name: name.into(),
-        value: "x".into(),
+        value: Some("x".into()),
         secret: false,
     };
     let program = |p: &str| {
@@ -300,37 +305,50 @@ async fn a_refused_registration_leaves_nothing_behind() {
             }
         }
     };
+    let env = |vars: Vec<NewVar>| {
+        move |b: &mut NewBridge| {
+            if let NewMode::Command { env, .. } = &mut b.mode {
+                env.extend(vars.clone());
+            }
+        }
+    };
     let cases: Vec<(NewBridge, &str)> = vec![
-        (with(&|b| b.id = "Confluence".into()), "BadId"),
-        (with(&|b| b.id = "../etc".into()), "BadId"),
-        (with(&|b| b.id = String::new()), "BadId"),
-        (with(&|b| b.name = "  ".into()), "BadName"),
-        (with(&program("bin/bridge")), "BadProgram"),
-        (with(&program("no-such-bridge-anywhere")), "BadProgram"),
-        (with(&program("")), "BadProgram"),
+        (with(&|b| b.id = Some("Confluence".into())), "id"),
+        (with(&|b| b.id = Some("../etc".into())), "id"),
+        (with(&|b| b.id = Some(String::new())), "id"),
+        (with(&|b| b.name = "  ".into()), "name"),
+        (with(&program("bin/bridge")), "mode.program"),
+        (with(&program("no-such-bridge-anywhere")), "mode.program"),
+        (with(&program("")), "mode.program"),
         (
             with(&|b| {
-                if let NewMode::Command { env, .. } = &mut b.mode {
-                    env.push(var("ARMAGEDDON_TOKEN"));
+                if let NewMode::Command { args, .. } = &mut b.mode {
+                    args.push("a\0b".into());
                 }
             }),
-            "BadVariable",
+            "mode.args[2]",
         ),
         (
             with(&|b| {
-                if let NewMode::Command { env, .. } = &mut b.mode {
-                    env.push(var("CONFLUENCE_USER"));
+                if let NewMode::Command { cwd, .. } = &mut b.mode {
+                    *cwd = Some("relative/folder".into());
                 }
             }),
-            "BadVariable",
+            "mode.cwd",
         ),
         (
-            with(&|b| {
-                if let NewMode::Command { env, .. } = &mut b.mode {
-                    env.push(var("A=B"));
-                }
-            }),
-            "BadVariable",
+            with(&env(vec![var("ARMAGEDDON_TOKEN")])),
+            "mode.env[2].name",
+        ),
+        (with(&env(vec![var("CONFLUENCE_USER")])), "mode.env[2].name"),
+        (with(&env(vec![var("A=B")])), "mode.env[2].name"),
+        (
+            with(&env(vec![NewVar {
+                name: "KEPT".into(),
+                value: None,
+                secret: true,
+            }])),
+            "mode.env[2].value",
         ),
         (
             NewBridge {
@@ -339,14 +357,17 @@ async fn a_refused_registration_leaves_nothing_behind() {
                 },
                 ..url("elsewhere")
             },
-            "BadUrl",
+            "mode.base_url",
         ),
-        (url("gitlab"), "Exists"),
     ];
     for (bridge, want) in cases {
-        let got = d.registry.register(bridge.clone()).await.unwrap_err();
-        assert!(format!("{got:?}").starts_with(want), "{bridge:?}: {got:?}");
+        match d.registry.register(bridge.clone()).await.unwrap_err() {
+            RegistryError::Invalid { path, .. } => assert_eq!(path, want, "{bridge:?}"),
+            other => panic!("{bridge:?}: {other:?}"),
+        }
     }
+    let taken = d.registry.register(url("gitlab")).await.unwrap_err();
+    assert!(matches!(taken, RegistryError::Exists(_)), "{taken:?}");
     let missing = d
         .registry
         .register(with(&program("no-such-bridge-anywhere")))
@@ -357,8 +378,8 @@ async fn a_refused_registration_leaves_nothing_behind() {
         "{missing}"
     );
 
-    // A row the registry doesn't know of makes the insert fail, after the keyring write: the
-    // keyring item is deleted again.
+    // A row the registry doesn't know of makes the insert fail, before the keyring write: no
+    // keyring item is made.
     let mut ghost = d.store.call(|s| s.bridges()).await.unwrap().remove(0);
     ghost.id = id("ghost");
     d.store
@@ -795,16 +816,17 @@ async fn a_bridge_whose_token_is_missing_at_start_is_not_started_and_says_why() 
 
 // The keyring not answering -----------------------------------------------------------------
 
-/// Memory secrets that take `delay` for one user.
+/// Memory secrets whose first call for one user takes `delay`: an unlock dialog answered late.
 struct Slow {
     inner: MemorySecrets,
     user: &'static str,
     delay: Duration,
+    waited: std::sync::atomic::AtomicBool,
 }
 
 impl Slow {
     fn wait(&self, user: &str) {
-        if user == self.user {
+        if user == self.user && !self.waited.swap(true, std::sync::atomic::Ordering::SeqCst) {
             std::thread::sleep(self.delay);
         }
     }
@@ -833,6 +855,7 @@ async fn a_keyring_that_never_answers_fails_the_call_in_time_and_nothing_else_wa
         user: "bridge/stuck",
         // Long against the timeout; short enough for the runtime to end after the test.
         delay: Duration::from_secs(2),
+        waited: std::sync::atomic::AtomicBool::new(false),
     });
     let d = open(data.path(), secrets.clone(), Duration::from_millis(200)).await;
     d.registry.register(url("gitlab")).await.unwrap();
@@ -858,15 +881,27 @@ async fn a_keyring_that_never_answers_fails_the_call_in_time_and_nothing_else_wa
     assert!(matches!(got, Err(RegistryError::KeyringTimeout)), "{got:?}");
     assert!(started.elapsed() < SECOND, "{:?}", started.elapsed());
     assert!(d.registry.get(&id("stuck")).is_none());
-    let rows: Vec<String> = d
-        .store
-        .call(|s| s.bridges())
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|r| r.id.as_str().to_owned())
-        .collect();
-    assert_eq!(rows, ["gitlab", "jira"]);
+    // Its id stays taken, being removed, while its write is still waiting on the keyring.
+    let again = d.registry.register(url("stuck")).await.unwrap_err();
+    assert!(matches!(again, RegistryError::Removing(_)), "{again:?}");
+
+    // Once the write lands, the registration is undone: its row and the item it wrote go.
+    let rows = || async {
+        d.store
+            .call(|s| s.bridges())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.id.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while rows().await.len() != 2 || secrets.inner.get("bridge/stuck").unwrap().is_some() {
+        assert!(Instant::now() < deadline, "{:?}", rows().await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(rows().await, ["gitlab", "jira"]);
+    assert_eq!(secrets.inner.users(), ["bridge/gitlab", "bridge/jira"]);
     d.close().await;
 }
 
@@ -1256,5 +1291,366 @@ async fn the_program_is_kept_as_entered_and_its_resolved_path_is_what_runs() {
     for name in ["tilde", "bare"] {
         file_holds(&data.path().join(format!("bridges/{name}/ran")), name).await;
     }
+    d.close().await;
+}
+
+// Ids, enabled, and update -------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_id_is_made_from_the_name_and_a_taken_one_gets_a_number() {
+    let data = tempfile::tempdir().unwrap();
+    let d = open(data.path(), Arc::new(MemorySecrets::new()), SECOND).await;
+    let named = |name: &str| NewBridge {
+        id: None,
+        name: name.into(),
+        ..url("x")
+    };
+    let mut got = Vec::new();
+    for name in [
+        "Confluence Cloud",
+        "  confluence -- CLOUD!  ",
+        "日本",
+        "日本",
+        &"a".repeat(60),
+        &"a".repeat(60),
+    ] {
+        let bridge = d.registry.register(named(name)).await.unwrap();
+        got.push(bridge.registration.id.as_str().to_owned());
+    }
+    let a40 = "a".repeat(40);
+    let a38 = format!("{}-2", "a".repeat(38));
+    assert_eq!(
+        got,
+        [
+            "confluence-cloud",
+            "confluence-cloud-2",
+            "bridge",
+            "bridge-2",
+            &a40,
+            &a38,
+        ]
+    );
+    // An id the app chose that is taken is `Exists`, never renamed.
+    let taken = d
+        .registry
+        .register(NewBridge {
+            id: Some("bridge".into()),
+            ..named("Bridge")
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(taken, RegistryError::Exists(_)), "{taken:?}");
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_registered_disabled_is_not_started_but_has_its_token() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::new());
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    let bridge = d
+        .registry
+        .register(NewBridge {
+            enabled: false,
+            ..command("confluence")
+        })
+        .await
+        .unwrap();
+    assert!(!bridge.registration.enabled);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(d.sup.status(&id("confluence")), None);
+    let token = item(&secrets, "confluence").unwrap().token;
+    assert_eq!(d.registry.resolve(token.expose()), Some(id("confluence")));
+    let rows = d.store.call(|s| s.bridges()).await.unwrap();
+    assert!(!rows[0].enabled);
+    d.close().await;
+}
+
+/// `command("confluence")`'s variables, the secret one given `secret`.
+fn recorder_with(secret: Option<&str>, extra: Vec<NewVar>) -> NewMode {
+    let NewMode::Command { program, args, .. } = command("confluence").mode else {
+        panic!("a command bridge");
+    };
+    let mut env = vec![
+        NewVar {
+            name: "CONFLUENCE_USER".into(),
+            value: Some("zed@acme.dev".into()),
+            secret: false,
+        },
+        NewVar {
+            name: "CONFLUENCE_TOKEN".into(),
+            value: secret.map(str::to_owned),
+            secret: true,
+        },
+    ];
+    env.extend(extra);
+    NewMode::Command {
+        program,
+        args,
+        cwd: None,
+        env,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_keeps_a_secret_given_no_value_and_restarts_with_it() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::new());
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    d.registry.register(command("confluence")).await.unwrap();
+    let state = data.path().join("bridges/confluence");
+    let token = item(&secrets, "confluence").unwrap().token;
+    file_holds(&state.join("token.sha256"), &sha256(token.expose())).await;
+    std::fs::remove_file(state.join("s")).unwrap();
+    std::fs::remove_file(state.join("token.sha256")).unwrap();
+
+    // A new name, the secret kept: the bridge restarts with the same token and secret.
+    let updated = d
+        .registry
+        .update(Changed {
+            id: id("confluence"),
+            name: " Wiki ".into(),
+            mode: recorder_with(None, vec![]),
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated.registration.name, "Wiki");
+    file_holds(&state.join("s"), SECRET).await;
+    file_holds(&state.join("token.sha256"), &sha256(token.expose())).await;
+    let rows = d.store.call(|s| s.bridges()).await.unwrap();
+    assert_eq!(rows[0].name, "Wiki");
+
+    // A new value replaces it; a variable taken out leaves the keyring item.
+    std::fs::remove_file(state.join("s")).unwrap();
+    d.registry
+        .update(Changed {
+            id: id("confluence"),
+            name: "Wiki".into(),
+            mode: recorder_with(Some("rotated-key"), vec![]),
+        })
+        .await
+        .unwrap();
+    file_holds(&state.join("s"), "rotated-key").await;
+    let NewMode::Command { program, args, .. } = command("confluence").mode else {
+        panic!("a command bridge");
+    };
+    d.registry
+        .update(Changed {
+            id: id("confluence"),
+            name: "Wiki".into(),
+            mode: NewMode::Command {
+                program,
+                args,
+                cwd: None,
+                env: vec![],
+            },
+        })
+        .await
+        .unwrap();
+    let kept = item(&secrets, "confluence").unwrap();
+    assert!(kept.env.is_empty(), "{:?}", kept.env.keys());
+    assert_eq!(kept.token.expose(), token.expose());
+
+    // Run as a URL bridge now: the process stops, and the token stays.
+    let url_mode = d
+        .registry
+        .update(Changed {
+            id: id("confluence"),
+            name: "Wiki".into(),
+            mode: url("x").mode,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(url_mode.registration.mode, Mode::Url(_)));
+    assert!(!running(&d.sup, "confluence"));
+    assert_eq!(d.registry.resolve(token.expose()), Some(id("confluence")));
+    assert_eq!(
+        d.registry.token(&id("confluence")).await.unwrap().expose(),
+        token.expose()
+    );
+    let rows = d.store.call(|s| s.bridges()).await.unwrap();
+    assert!(matches!(rows[0].mode, Mode::Url(_)));
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refusal_names_the_field_and_never_the_value() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::new());
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    d.registry.register(command("confluence")).await.unwrap();
+    let nul_secret = "never-shown\0-secret-value";
+    let fine_secret = "a-fine-secret-never-shown";
+    let missing_program = |secret: &str| {
+        let NewMode::Command { args, env, .. } = recorder_with(Some(secret), vec![]) else {
+            panic!("a command bridge");
+        };
+        NewMode::Command {
+            program: "no-such-bridge-anywhere".into(),
+            args,
+            cwd: None,
+            env,
+        }
+    };
+    let update = |mode: NewMode| Changed {
+        id: id("confluence"),
+        name: "Confluence".into(),
+        mode,
+    };
+    let register = |mode: NewMode| NewBridge {
+        id: Some("other".into()),
+        mode,
+        ..command("other")
+    };
+    let mut refused = vec![
+        (
+            d.registry
+                .register(register(recorder_with(Some(nul_secret), vec![])))
+                .await
+                .map(|_| ()),
+            "mode.env[1].value",
+        ),
+        (
+            d.registry
+                .register(register(missing_program(fine_secret)))
+                .await
+                .map(|_| ()),
+            "mode.program",
+        ),
+    ];
+    for (mode, path) in [
+        (recorder_with(Some(nul_secret), vec![]), "mode.env[1].value"),
+        (missing_program(fine_secret), "mode.program"),
+        // No value, and none to keep.
+        (
+            recorder_with(
+                None,
+                vec![NewVar {
+                    name: "NEW".into(),
+                    value: None,
+                    secret: true,
+                }],
+            ),
+            "mode.env[2].value",
+        ),
+        (
+            recorder_with(
+                None,
+                vec![NewVar {
+                    name: "PLAIN".into(),
+                    value: None,
+                    secret: false,
+                }],
+            ),
+            "mode.env[2].value",
+        ),
+    ] {
+        refused.push((d.registry.update(update(mode)).await.map(|_| ()), path));
+    }
+    for (got, path) in refused {
+        let e = got.unwrap_err();
+        match &e {
+            RegistryError::Invalid { path: got, .. } => assert_eq!(got, path, "{e:?}"),
+            other => panic!("{path}: {other:?}"),
+        }
+        for shown in [e.to_string(), format!("{e:?}")] {
+            for secret in ["never-shown", "-secret-value", fine_secret] {
+                assert!(!shown.contains(secret), "{shown}");
+            }
+        }
+    }
+    // Nothing changed: the old secret is still the one kept.
+    let kept = item(&secrets, "confluence").unwrap();
+    assert_eq!(kept.env["CONFLUENCE_TOKEN"].expose(), SECRET);
+    assert!(item(&secrets, "other").is_none());
+    d.close().await;
+}
+
+/// Memory secrets whose writes wait until the gate opens: an unlock dialog not answered yet.
+struct Gated {
+    inner: MemorySecrets,
+    open: std::sync::Mutex<bool>,
+    opened: std::sync::Condvar,
+    waiting: std::sync::atomic::AtomicUsize,
+}
+
+impl Gated {
+    fn open(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+impl Secrets for Gated {
+    fn get(&self, user: &str) -> Result<Option<String>, SecretsError> {
+        self.inner.get(user)
+    }
+    fn set(&self, user: &str, secret: &str) -> Result<(), SecretsError> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.opened.wait(open).unwrap();
+        }
+        drop(open);
+        self.inner.set(user, secret)
+    }
+    fn delete(&self, user: &str) -> Result<(), SecretsError> {
+        self.inner.delete(user)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_register_of_an_id_held_at_the_keyring_is_refused_at_once() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(Gated {
+        inner: MemorySecrets::new(),
+        open: std::sync::Mutex::new(false),
+        opened: std::sync::Condvar::new(),
+        waiting: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let d = open(data.path(), secrets.clone(), 10 * SECOND).await;
+    let first = tokio::spawn({
+        let registry = d.registry.clone();
+        async move { registry.register(url("gitlab")).await }
+    });
+    let deadline = Instant::now() + 10 * SECOND;
+    while secrets.waiting.load(Ordering::SeqCst) == 0 {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let t = Instant::now();
+    let second = d.registry.register(url("gitlab")).await.unwrap_err();
+    assert!(matches!(second, RegistryError::Exists(_)), "{second:?}");
+    assert!(
+        t.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        t.elapsed()
+    );
+    // A name that would make the same id makes the next one instead; its own write waits too.
+    let named = tokio::spawn({
+        let registry = d.registry.clone();
+        async move {
+            registry
+                .register(NewBridge {
+                    id: None,
+                    ..url("x")
+                })
+                .await
+        }
+    });
+    while secrets.waiting.load(Ordering::SeqCst) < 2 {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // Held at the keyring, neither shows as registered yet.
+    assert!(d.registry.list().is_empty());
+
+    secrets.open();
+    let first = first.await.unwrap().unwrap();
+    let named = named.await.unwrap().unwrap();
+    assert_eq!(first.registration.id, id("gitlab"));
+    assert_eq!(named.registration.id, id("gitlab-2"));
+    assert_eq!(d.registry.list().len(), 2);
     d.close().await;
 }

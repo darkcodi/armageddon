@@ -129,6 +129,28 @@ impl LogRing {
         self.lines.iter().skip(start).take(limit).cloned().collect()
     }
 
+    /// Up to `limit` of the newest lines with `seq` less than `before` (`None`: the newest of
+    /// all), oldest first, and whether older lines are kept.
+    pub fn before(&self, before: Option<u64>, limit: usize) -> (Vec<LogLine>, bool) {
+        let end = match before {
+            Some(before) => self.lines.partition_point(|l| l.seq() < before),
+            None => self.lines.len(),
+        };
+        let start = end.saturating_sub(limit);
+        let lines = self.lines.range(start..end).cloned().collect();
+        (lines, start > 0)
+    }
+
+    /// The line appended last.
+    pub fn newest(&self) -> Option<&LogLine> {
+        self.lines.back()
+    }
+
+    /// The `seq` of the line appended last, kept or not; 0 before the first.
+    pub fn last_seq(&self) -> u64 {
+        self.next_seq - 1
+    }
+
     /// The newest `n` lines, oldest first.
     pub fn tail(&self, n: usize) -> Vec<LogLine> {
         self.lines
@@ -258,6 +280,27 @@ mod tests {
         }
         assert_eq!(r.bytes(), MAX_BYTES);
         assert_eq!(r.len(), 5 * 1024);
+    }
+
+    #[test]
+    fn before_pages_back_from_the_newest() {
+        let mut r = LogRing::with_limits(5, 1000);
+        assert_eq!((r.before(None, 3), r.last_seq()), ((vec![], false), 0));
+        for i in 0..8 {
+            r.push_bridge(at(), Stream::Stdout, i.to_string(), false);
+        }
+        // 4 to 8 are kept.
+        let seqs = |(lines, more): (Vec<LogLine>, bool)| {
+            (lines.iter().map(LogLine::seq).collect::<Vec<_>>(), more)
+        };
+        assert_eq!(seqs(r.before(None, 3)), (vec![6, 7, 8], true));
+        assert_eq!(seqs(r.before(Some(6), 3)), (vec![4, 5], false));
+        assert_eq!(seqs(r.before(Some(6), 2)), (vec![4, 5], false));
+        assert_eq!(seqs(r.before(Some(7), 2)), (vec![5, 6], true));
+        assert_eq!(seqs(r.before(Some(4), 2)), (vec![], false));
+        assert_eq!(seqs(r.before(Some(100), 10)), (vec![4, 5, 6, 7, 8], false));
+        assert_eq!(r.newest().map(LogLine::seq), Some(8));
+        assert_eq!(r.last_seq(), 8);
     }
 
     #[test]

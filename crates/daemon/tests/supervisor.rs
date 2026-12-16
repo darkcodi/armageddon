@@ -73,6 +73,7 @@ fn fixture(timing: Timing) -> Fixture {
         inherited_env: kv(&[("PATH", "/usr/bin:/bin"), ("HOME", "/home/test")]),
         timing,
         clock: Arc::new(SystemClock),
+        changes: Arc::new(armageddond::changes::Changes::new()),
     });
     Fixture { dir, sup }
 }
@@ -231,6 +232,7 @@ async fn a_bridge_sees_exactly_its_environment() {
         inherited_env: inherited(polluted),
         timing: one_run(),
         clock: Arc::new(SystemClock),
+        changes: Arc::new(armageddond::changes::Changes::new()),
     });
     let mut launch = sh("slack", "");
     launch.command.program = "/usr/bin/env".to_owned();

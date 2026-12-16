@@ -40,6 +40,7 @@ async fn a_bridge_that_keeps_exiting_does_not_spin() {
         inherited_env: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
         timing: Timing::default(),
         clock: Arc::new(SystemClock),
+        changes: Arc::new(armageddond::changes::Changes::new()),
     });
     let id = BridgeId::try_from("slack").unwrap();
     let before = cpu();

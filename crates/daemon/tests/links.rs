@@ -470,11 +470,11 @@ async fn a_request_is_retried_with_the_same_id_and_bytes() {
     let body: Value = serde_json::from_slice(&sent[0]).unwrap();
     assert_eq!(body["request_id"], json!(rid.as_str()));
     assert_eq!(body["kind"], json!("test.ping"));
-    assert_eq!(
-        s.d.links.tasks(),
-        1,
-        "only the health loop: the send has ended"
-    );
+    // The send task sets `Sent` itself, then returns and is counted out: wait for the count.
+    until("only the health loop: the send has ended", || {
+        s.d.links.tasks() == 1
+    })
+    .await;
     s.d.close().await;
 }
 

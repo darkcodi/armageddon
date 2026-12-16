@@ -6,6 +6,8 @@ use std::sync::{Arc, PoisonError, RwLock};
 
 use armageddon_proto::{BridgeId, BridgeState, Timestamp};
 
+use crate::changes::Changes;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BridgeStatus {
     pub state: BridgeState,
@@ -21,11 +23,25 @@ pub struct BridgeStatus {
 #[derive(Default)]
 pub struct StatusBoard {
     statuses: RwLock<Arc<HashMap<BridgeId, BridgeStatus>>>,
+    changes: Arc<Changes>,
 }
 
 impl StatusBoard {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A board that tells `changes` of each status push.
+    pub fn with_changes(changes: Arc<Changes>) -> Self {
+        Self {
+            statuses: RwLock::default(),
+            changes,
+        }
+    }
+
+    /// Where the bridges' changes are told: ingest tells it of stored scan reports too.
+    pub fn changes(&self) -> &Arc<Changes> {
+        &self.changes
     }
 
     pub fn get(&self, id: &BridgeId) -> Option<BridgeStatus> {
@@ -43,6 +59,7 @@ impl StatusBoard {
         self.swap(|m| {
             m.insert(id.clone(), status);
         });
+        self.changes.bridge(id);
     }
 
     pub fn forget(&self, id: &BridgeId) {

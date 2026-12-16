@@ -2,7 +2,7 @@
 
 pub mod argv;
 pub mod env;
-mod group;
+pub(crate) mod group;
 pub mod inference;
 pub mod session;
 pub mod wire;

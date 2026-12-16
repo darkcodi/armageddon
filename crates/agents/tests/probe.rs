@@ -149,22 +149,13 @@ async fn a_hanging_check_ends_at_its_deadline_and_leaves_no_process() {
     let c = &r.checks[0];
     assert_eq!(c.verdict.status, Status::Fail);
     assert!(c.verdict.why.contains("timed out"), "{}", c.verdict.why);
-    // The session was dropped at the deadline: TERM, then gone.
+    // Every claude the run started is gone by the time it returns, with no wait after.
     let pid: i32 = fs::read_to_string(p.log.join("pid"))
         .unwrap()
         .trim()
         .parse()
         .unwrap();
-    let gone = within(Duration::from_secs(15), "the fake's exit", async {
-        loop {
-            if !Path::new(&format!("/proc/{pid}")).exists() && !alive(pid) {
-                return true;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
-    assert!(gone);
+    assert!(!alive(pid), "the fake is still running");
     // And cleanup still ran.
     assert!(!p.root.join("run").exists());
     assert!(r.cleanup.ok(), "{:?}", r.cleanup);
@@ -293,8 +284,99 @@ async fn a_probe_dropped_part_way_still_cleans_up() {
     // The caller gives up while the check is still running.
     let cut = tokio::time::timeout(Duration::from_secs(2), probe::run(cfg)).await;
     assert!(cut.is_err(), "the probe should still have been running");
-    assert!(!p.root.join("run").exists(), "the run folder is gone");
-    let left: Vec<String> = listing(&p.projects());
+    // Cleanup runs on this runtime, once the fake has ended.
+    let pid: i32 = fs::read_to_string(p.log.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    within(Duration::from_secs(15), "the cleanup", async {
+        while alive(pid) || p.root.join("run").exists() || !listing(&p.projects()).is_empty() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+}
+
+/// A claude that writes its transcript once more on SIGTERM, as Claude Code does.
+fn flushes_on_term(ignore_term: bool) -> Value {
+    json!({"ignore_term": ignore_term, "flush_on_term_ms": 400, "turns": [[
+        {"emit": {"type": "system", "subtype": "init", "session_id": "$SESSION", "tools": []}},
+        "hang",
+    ]]})
+}
+
+#[tokio::test]
+async fn nothing_is_removed_until_the_claude_writing_it_has_ended() {
+    let p = Probe::new(&flushes_on_term(false));
+    let mut cfg = p.config(&["mcp"]);
+    cfg.deadline = Duration::from_secs(2);
+    let r = run(cfg).await;
+    assert!(r.cleanup.ok(), "{:?}", r.cleanup);
+    // Removed after its last write, so not written again.
+    let left: Vec<String> = listing(&p.projects())
+        .iter()
+        .flat_map(|d| listing(&p.projects().join(d)))
+        .collect();
+    assert!(left.is_empty(), "transcripts left: {left:?}");
+}
+
+#[tokio::test]
+async fn a_claude_that_ignores_term_is_killed_before_cleanup() {
+    let p = Probe::new(&flushes_on_term(true));
+    let mut cfg = p.config(&["mcp"]);
+    cfg.deadline = Duration::from_secs(1);
+    let r = run(cfg).await;
+    let pid: i32 = fs::read_to_string(p.log.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!alive(pid), "the fake is still running");
+    assert!(r.cleanup.ok(), "{:?}", r.cleanup);
+    assert!(!p.root.join("run").exists());
+}
+
+#[tokio::test]
+async fn a_stop_ends_the_check_under_way_and_cleans_up() {
+    let p = Probe::new(&flushes_on_term(false));
+    let cfg = p.config(&["mcp", "permission"]);
+    let log = p.log.clone();
+    // Stops once the session is up (its pid is written), as a Ctrl-C would.
+    let stop = async move {
+        while !log.join("pid").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        "SIGINT".to_owned()
+    };
+    let t = Instant::now();
+    let r = within(
+        Duration::from_secs(20),
+        "the stopped probe",
+        probe::run_until(cfg, stop),
+    )
+    .await
+    .unwrap();
+    assert!(t.elapsed() < Duration::from_secs(10), "{:?}", t.elapsed());
+    assert_eq!(r.stopped.as_deref(), Some("SIGINT"));
+    assert!(!r.passed());
+    // The check under way, cut short; the next never ran.
+    assert_eq!(r.checks.len(), 1);
+    assert_eq!(r.checks[0].verdict.status, Status::Untested);
+    assert_eq!(r.checks[0].verdict.why, "stopped by SIGINT");
+    let pid: i32 = fs::read_to_string(p.log.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(!alive(pid), "the fake is still running");
+    assert!(r.cleanup.ok(), "{:?}", r.cleanup);
+    assert!(!p.root.join("run").exists());
+    let left: Vec<String> = listing(&p.projects())
+        .iter()
+        .flat_map(|d| listing(&p.projects().join(d)))
+        .collect();
     assert!(left.is_empty(), "transcripts left: {left:?}");
 }
 

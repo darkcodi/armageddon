@@ -206,3 +206,34 @@ async fn a_schema_with_no_canonical_form_is_refused_before_running() {
     ));
     assert!(!d.log.exists(), "nothing should have run");
 }
+
+#[allow(unsafe_code)]
+fn alive(pid: i32) -> bool {
+    // SAFETY: kill with signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[tokio::test]
+async fn a_call_dropped_part_way_ends_its_claude() {
+    let d = Dirs::new(&json!({ "inference": ["hang"] }));
+    let inf = ClaudeInference::new(fake_claude(), d.parent_env());
+    // The caller gives up long before the call's own timeout.
+    let cut = tokio::time::timeout(
+        Duration::from_secs(1),
+        generate::<Triage>(&inf, request(&d, MINUTE)),
+    )
+    .await;
+    assert!(cut.is_err(), "the call should still have been running");
+    let pid: i32 = std::fs::read_to_string(d.log.join("pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let gone = within(Duration::from_secs(10), "the fake's end", async {
+        // Killed at once; reaped by the runtime soon after.
+        while alive(pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    });
+    gone.await;
+}

@@ -6,7 +6,8 @@
 //!   `stdin.jsonl` (stream mode, a line as it arrives) or `stdin.txt` (inference), `pid`
 //!   (its own) and `child.pid` for a child it starts.
 //! - `CLAUDE_CONFIG_DIR`, when it names a folder that exists: a session writes its transcript where Claude Code does,
-//!   `projects/<the cwd's slug>/<id>.jsonl`.
+//!   `projects/<the cwd's slug>/<id>.jsonl`, and, with `flush_on_term_ms`, once more when
+//!   it is sent SIGTERM.
 //!
 //! It writes nothing anywhere else, its working folder included. `--version` alone prints a
 //! version.
@@ -30,6 +31,9 @@ type Res<T> = Result<T, Box<dyn Error>>;
 struct Script {
     /// Ignore SIGTERM, as a stuck process would.
     ignore_term: bool,
+    /// On SIGTERM, wait this long, add a line to the transcript, then exit: as Claude Code
+    /// writes its transcript on the way out.
+    flush_on_term_ms: Option<u64>,
     on_start: Vec<Step>,
     /// One list per user message.
     turns: Vec<Vec<Step>>,
@@ -82,6 +86,43 @@ fn ignore_term() {
     unsafe {
         libc::signal(libc::SIGTERM, libc::SIG_IGN);
     }
+}
+
+static TERMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+extern "C" fn on_term(_: libc::c_int) {
+    TERMED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// On SIGTERM: after `ms`, one more line in `transcript`, then the default SIGTERM.
+#[allow(unsafe_code)]
+fn flush_on_term(ms: u64, transcript: PathBuf) {
+    // SAFETY: the handler only stores to an atomic, which is async-signal-safe.
+    unsafe {
+        libc::signal(
+            libc::SIGTERM,
+            on_term as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        );
+    }
+    std::thread::spawn(move || {
+        while !TERMED.load(std::sync::atomic::Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(ms));
+        if let Ok(mut t) = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&transcript)
+        {
+            let _ = writeln!(t, "{}", json!({"type": "fake", "on": "term"}));
+        }
+        // SAFETY: signal(2) restores the default action and raise(3) sends SIGTERM to this
+        // process, which ends it; no pointers are involved.
+        unsafe {
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            libc::raise(libc::SIGTERM);
+        }
+    });
 }
 
 struct Fake {
@@ -152,11 +193,12 @@ fn run() -> Res<u8> {
             .collect();
         let dir = PathBuf::from(home).join("projects").join(slug);
         fs::create_dir_all(&dir)?;
-        let mut t = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join(format!("{session}.jsonl")))?;
+        let path = dir.join(format!("{session}.jsonl"));
+        let mut t = OpenOptions::new().create(true).append(true).open(&path)?;
         writeln!(t, "{}", json!({"type": "fake", "sessionId": session}))?;
+        if let Some(ms) = script.flush_on_term_ms {
+            flush_on_term(ms, path);
+        }
     }
 
     let (tx, rx) = mpsc::channel();

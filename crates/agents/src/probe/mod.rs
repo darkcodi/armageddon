@@ -28,6 +28,7 @@ use serde_json::Value;
 
 use crate::claude::argv::{LaunchSpec, Start};
 use crate::claude::env::clean_env;
+use crate::claude::group;
 use crate::claude::session::{self, ClaudeRuntime, WireTap};
 use crate::model::{AgentEvent, PermissionAnswer, Role, SessionId};
 use crate::runtime::{AgentRuntime, RuntimeError, SessionHandle};
@@ -163,12 +164,16 @@ pub struct Report {
     pub cleanup: CleanupReport,
     pub cost_usd: f64,
     pub seconds: f64,
+    /// Why the probe stopped before its last check (a signal), if it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
 }
 
 impl Report {
-    /// Every check passed, and nothing was left behind.
+    /// Every check ran and passed, and nothing was left behind.
     pub fn passed(&self) -> bool {
-        self.claude_version.is_some()
+        self.stopped.is_none()
+            && self.claude_version.is_some()
             && !self.checks.is_empty()
             && self.checks.iter().all(|c| c.verdict.status == Status::Pass)
             && self.cleanup.ok()
@@ -208,6 +213,17 @@ pub enum ProbeError {
 /// Runs the probe. It sends only canned prompts, spends at most the configured budget, and
 /// removes its run folder and its sessions' transcripts at the end.
 pub async fn run(cfg: ProbeConfig) -> Result<Report, ProbeError> {
+    run_until(cfg, std::future::pending()).await
+}
+
+/// [`run`], stopped early when `stop` finishes (with why, such as "SIGINT"). The check under
+/// way then ends, every claude the run started is ended and waited for, cleanup runs as
+/// usual, and the report holds the checks that ran, the one cut short as Untested.
+pub async fn run_until(
+    cfg: ProbeConfig,
+    stop: impl std::future::Future<Output = String>,
+) -> Result<Report, ProbeError> {
+    let mut stop = std::pin::pin!(stop);
     let started = Instant::now();
     let selected: Vec<&CheckDef> = if cfg.only.is_empty() {
         checks::ALL.iter().collect()
@@ -227,7 +243,10 @@ pub async fn run(cfg: ProbeConfig) -> Result<Report, ProbeError> {
         v
     };
     let cfg = Arc::new(cfg);
-    let version = claude_version(&cfg).await;
+    let version = tokio::select! {
+        v = claude_version(&cfg) => v,
+        why = &mut stop => Err(format!("stopped by {why}")),
+    };
     let mut report = Report {
         claude_version: version.as_ref().ok().cloned(),
         model: cfg.model.clone(),
@@ -235,6 +254,7 @@ pub async fn run(cfg: ProbeConfig) -> Result<Report, ProbeError> {
         cleanup: CleanupReport::default(),
         cost_usd: 0.0,
         seconds: 0.0,
+        stopped: None,
     };
     if let Err(e) = version {
         for c in selected {
@@ -258,6 +278,7 @@ pub async fn run(cfg: ProbeConfig) -> Result<Report, ProbeError> {
         projects: cfg.claude_home().join("projects"),
         run_dir: run_dir.clone(),
         pending: Arc::new(Mutex::new(Pending::default())),
+        grace: GROUP_GRACE,
         done: false,
     };
     let mut spent = 0.0;
@@ -284,12 +305,16 @@ pub async fn run(cfg: ProbeConfig) -> Result<Report, ProbeError> {
                 continue;
             }
         };
-        let outcome = tokio::time::timeout(cfg.deadline, checks::run(def.name, &ctx)).await;
+        let outcome = tokio::select! {
+            o = tokio::time::timeout(cfg.deadline, checks::run(def.name, &ctx)) => Ok(o),
+            why = &mut stop => Err(why),
+        };
         let ev = ctx.evidence();
-        let verdict = match outcome {
-            Err(_) => Verdict::fail(format!("timed out after {:?}", cfg.deadline)),
-            Ok(Err(e)) => Verdict::untested(format!("couldn't run: {e}")),
-            Ok(Ok(())) => checks::judge(def.name, &ev)
+        let verdict = match &outcome {
+            Err(why) => Verdict::untested(format!("stopped by {why}")),
+            Ok(Err(_)) => Verdict::fail(format!("timed out after {:?}", cfg.deadline)),
+            Ok(Ok(Err(e))) => Verdict::untested(format!("couldn't run: {e}")),
+            Ok(Ok(Ok(()))) => checks::judge(def.name, &ev)
                 .unwrap_or_else(|| Verdict::untested("no verdict for this check")),
         };
         let cost: f64 = ev.runs.iter().map(RunEvidence::cost).sum();
@@ -304,9 +329,13 @@ pub async fn run(cfg: ProbeConfig) -> Result<Report, ProbeError> {
             seconds: t.elapsed().as_secs_f64(),
             evidence: ev,
         });
+        if let Err(why) = outcome {
+            report.stopped = Some(why);
+            break;
+        }
     }
 
-    report.cleanup = left.clean();
+    report.cleanup = left.finish().await;
     let home = cfg
         .env_var("HOME")
         .map(|h| h.to_string_lossy().into_owned())
@@ -415,41 +444,97 @@ async fn claude_version(cfg: &ProbeConfig) -> Result<String, String> {
 const PROMPT: &str = "You are being run by Armageddon's doctor probe, a scripted test. Do \
 exactly what each message asks, nothing more, and make no tool call it doesn't name.";
 
-/// What a run has made so far that cleanup must remove.
+/// What a run has made so far that cleanup must remove, and the process groups it
+/// started, which must end first.
 #[derive(Default)]
 struct Pending {
     made: Vec<cleanup::Made>,
     seeded: Vec<PathBuf>,
+    groups: group::Started,
 }
 
-/// The run's folder and what it made under Claude Code's: removed at the end, or when the
-/// probe is dropped part way (Ctrl-C, the caller's own timeout).
+/// How long a claude the run started has, after SIGTERM, before SIGKILL.
+const GROUP_GRACE: Duration = Duration::from_secs(3);
+
+/// The run's folder and what it made under Claude Code's, and the claude processes it
+/// started.
+///
+/// At the end, and when [`run_until`]'s stop fires, every group the run started is sent
+/// SIGTERM, given the grace, then SIGKILL, and waited for; only then is anything removed,
+/// so no claude still writes a transcript being removed. A group still there after that
+/// leaves everything in place, and the cleanup report says so.
+///
+/// When the probe is dropped part way (the caller's own timeout), the same runs as a task
+/// on the runtime it ran on, which must keep running for it to finish; outside a runtime,
+/// it blocks in the drop.
 struct Leftovers {
     projects: PathBuf,
     run_dir: PathBuf,
     pending: Arc<Mutex<Pending>>,
+    grace: Duration,
     done: bool,
 }
 
 impl Leftovers {
-    fn clean(&mut self) -> CleanupReport {
+    async fn finish(&mut self) -> CleanupReport {
         self.done = true;
-        let p = self
-            .pending
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut r = cleanup::clean(&self.projects, &p.made, &p.seeded);
-        if let Err(e) = fs::remove_dir_all(&self.run_dir) {
-            r.problems.push(format!("{}: {e}", self.run_dir.display()));
-        }
-        r
+        let left = group::end_all(&self.groups(), self.grace).await;
+        clean(&self.projects, &self.run_dir, &self.pending, &left)
     }
+
+    fn groups(&self) -> group::Started {
+        self.pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .groups
+            .clone()
+    }
+}
+
+/// Removes what the run made, unless a group it started is still there.
+fn clean(projects: &Path, run_dir: &Path, pending: &Mutex<Pending>, live: &[u32]) -> CleanupReport {
+    if !live.is_empty() {
+        return CleanupReport {
+            problems: vec![format!(
+                "a claude the probe started (process group {live:?}) didn't end, so \
+                 nothing was removed"
+            )],
+            ..CleanupReport::default()
+        };
+    }
+    let p = pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut r = cleanup::clean(projects, &p.made, &p.seeded);
+    if let Err(e) = fs::remove_dir_all(run_dir) {
+        r.problems.push(format!("{}: {e}", run_dir.display()));
+    }
+    r
 }
 
 impl Drop for Leftovers {
     fn drop(&mut self) {
-        if !self.done {
-            let _ = self.clean();
+        if self.done {
+            return;
+        }
+        let groups = self.groups();
+        let (projects, run_dir, pending, grace) = (
+            self.projects.clone(),
+            self.run_dir.clone(),
+            self.pending.clone(),
+            self.grace,
+        );
+        match tokio::runtime::Handle::try_current() {
+            Ok(rt) => {
+                rt.spawn(async move {
+                    let live = group::end_all(&groups, grace).await;
+                    clean(&projects, &run_dir, &pending, &live);
+                });
+            }
+            Err(_) => {
+                let live = group::end_all_blocking(&groups, grace);
+                clean(&projects, &run_dir, &pending, &live);
+            }
         }
     }
 }
@@ -629,13 +714,17 @@ impl Ctx {
     /// Starts the session with the product's own runtime and flags.
     pub async fn start(&self, p: &Prepared) -> Result<SessionHandle, RuntimeError> {
         self.register(p, None, p.spec.id.to_string(), true);
-        self.rt.start(p.spec.clone()).await
+        let h = self.rt.start(p.spec.clone()).await?;
+        self.started(&h);
+        Ok(h)
     }
 
     /// Resumes it, with the product's flags again (same wire files).
     pub async fn resume(&self, p: &Prepared) -> Result<SessionHandle, RuntimeError> {
         self.register(p, None, p.spec.id.to_string(), false);
-        self.rt.resume(p.spec.clone()).await
+        let h = self.rt.resume(p.spec.clone()).await?;
+        self.started(&h);
+        Ok(h)
     }
 
     /// A control: the product's command for `start`, changed by `edit`, which `what`
@@ -652,7 +741,21 @@ impl Ctx {
         let tap = format!("{}.{}", p.spec.id, p.label);
         self.register(p, Some(what.into()), tap.clone(), start == Start::New);
         let wire = WireTap::open(&self.wire, &tap).map_err(RuntimeError::Spawn)?;
-        session::spawn(&launch, self.rt.grace(), Some(wire))
+        let h = session::spawn(&launch, self.rt.grace(), Some(wire))?;
+        self.started(&h);
+        Ok(h)
+    }
+
+    /// Notes a session's process group, which must end before cleanup.
+    fn started(&self, h: &SessionHandle) {
+        if let Some(pid) = h.pid() {
+            group::note(&self.pend().groups, pid);
+        }
+    }
+
+    /// The groups the run started, for a call to add its own to.
+    pub fn groups(&self) -> group::Started {
+        self.pend().groups.clone()
     }
 
     /// Records a fact on a run's evidence.
@@ -864,6 +967,55 @@ pub(crate) fn flag(l: &LaunchSpec, name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_group_still_there_leaves_everything_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (projects, run_dir) = (tmp.path().join("projects"), tmp.path().join("run"));
+        let t = projects.join("-w").join("s1.jsonl");
+        fs::create_dir_all(t.parent().unwrap()).unwrap();
+        fs::write(&t, "{}").unwrap();
+        fs::create_dir_all(&run_dir).unwrap();
+        let pending = Mutex::new(Pending {
+            made: vec![cleanup::Made {
+                id: "s1".into(),
+                slug: "-w".into(),
+                started: true,
+            }],
+            ..Pending::default()
+        });
+        let r = clean(&projects, &run_dir, &pending, &[4242]);
+        assert!(!r.ok());
+        assert!(r.problems[0].contains("4242"), "{:?}", r.problems);
+        assert!(t.exists() && run_dir.exists(), "nothing may be removed");
+        let r = clean(&projects, &run_dir, &pending, &[]);
+        assert!(r.ok(), "{r:?}");
+        assert!(!t.exists() && !run_dir.exists());
+    }
+
+    #[test]
+    fn a_stopped_probe_never_passes() {
+        let mut r = Report {
+            claude_version: Some("x".into()),
+            model: "haiku".into(),
+            checks: vec![CheckReport {
+                name: "tools".into(),
+                proves: String::new(),
+                control: String::new(),
+                verdict: Verdict::pass("ok"),
+                cost_usd: 0.0,
+                seconds: 0.0,
+                evidence: Evidence::default(),
+            }],
+            cleanup: CleanupReport::default(),
+            cost_usd: 0.0,
+            seconds: 0.0,
+            stopped: None,
+        };
+        assert!(r.passed());
+        r.stopped = Some("SIGINT".into());
+        assert!(!r.passed());
+    }
 
     #[test]
     fn a_control_edits_flags_by_name() {

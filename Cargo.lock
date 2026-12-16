@@ -419,6 +419,8 @@ version = "0.1.0"
 dependencies = [
  "armageddon-agents",
  "clap",
+ "libc",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

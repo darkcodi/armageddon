@@ -122,7 +122,13 @@ pub fn run(args: Args) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let report = match rt.block_on(probe::run(cfg)) {
+    let report = rt.block_on(async {
+        // Watched from before anything starts: a signal then stops the probe, which ends its
+        // claude processes and cleans up, instead of ending armctl on the spot.
+        let stop = stop_signals().map_err(|e| format!("can't watch for signals: {e}"))?;
+        probe::run_until(cfg, stop).await.map_err(|e| e.to_string())
+    });
+    let report = match report {
         Ok(r) => r,
         Err(e) => {
             eprintln!("armctl: {e}");
@@ -168,8 +174,35 @@ fn stub(what: Stub) -> ExitCode {
     }
 }
 
-/// 0 only when every check passed and nothing was left behind.
+/// The signals that stop the probe, by name and number.
+const STOP_SIGNALS: [(&str, u8); 3] = [("SIGHUP", 1), ("SIGINT", 2), ("SIGTERM", 15)];
+
+/// Finishes with the name of the first of SIGINT, SIGTERM or SIGHUP to arrive. Their
+/// handlers are in place once this returns.
+fn stop_signals() -> std::io::Result<impl std::future::Future<Output = String>> {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut hup = signal(SignalKind::hangup())?;
+    let mut int = signal(SignalKind::interrupt())?;
+    let mut term = signal(SignalKind::terminate())?;
+    Ok(async move {
+        let name = tokio::select! {
+            _ = hup.recv() => "SIGHUP",
+            _ = int.recv() => "SIGINT",
+            _ = term.recv() => "SIGTERM",
+        };
+        name.to_owned()
+    })
+}
+
+/// 0 only when every check passed and nothing was left behind; 128 + the signal's number
+/// when one stopped it.
 pub fn exit_code(report: &Report) -> ExitCode {
+    if let Some(why) = &report.stopped {
+        return STOP_SIGNALS
+            .iter()
+            .find(|(name, _)| name == why)
+            .map_or(ExitCode::FAILURE, |(_, n)| ExitCode::from(128 + n));
+    }
     if report.passed() {
         ExitCode::SUCCESS
     } else {
@@ -213,6 +246,13 @@ pub fn lines(r: &Report) -> String {
         for n in &c.verdict.notes {
             let _ = writeln!(out, "{:<22}{n}", "");
         }
+    }
+    if let Some(why) = &r.stopped {
+        let _ = writeln!(
+            out,
+            "{:<22}by {why}; the checks after it didn't run",
+            "stopped"
+        );
     }
     let cleanup = if r.cleanup.ok() {
         format!(
@@ -320,6 +360,7 @@ mod tests {
             },
             cost_usd: 0.01 * statuses.len() as f64,
             seconds: 9.0,
+            stopped: None,
         }
     }
 
@@ -357,6 +398,12 @@ mod tests {
                 "{s:?} {clean}"
             );
         }
+        // Stopped by a signal: 128 + its number, even when what ran passed.
+        let mut r = report(&[Status::Pass], true);
+        for (name, code) in [("SIGHUP", 129), ("SIGINT", 130), ("SIGTERM", 143)] {
+            r.stopped = Some(name.into());
+            assert_eq!(exit_code(&r), ExitCode::from(code), "{name}");
+        }
     }
 
     #[test]
@@ -372,6 +419,15 @@ mod tests {
              \x20                     a note\n\
              cleanup               ok, 0 transcript(s) and 0 file(s) removed\n\
              total                 1 of 2 passed  $0.0200  9s\n"
+        );
+        r.stopped = Some("SIGINT".into());
+        assert!(
+            lines(&r).contains(
+                "stopped               by SIGINT; the checks after it didn't run\n\
+                 cleanup"
+            ),
+            "{}",
+            lines(&r)
         );
     }
 

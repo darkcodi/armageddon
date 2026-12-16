@@ -12,12 +12,14 @@ use gpui::{
     AnyElement, App, AppContext as _, Context, FocusHandle, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, Styled as _, Window, div, px,
 };
-use gpui_component::button::ButtonVariants as _;
-use gpui_component::{ActiveTheme as _, Disableable as _, Root, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, Root, h_flex, v_flex};
 
 use armageddon::model::WorkstreamState;
 use armageddon::theme::States;
-use armageddon::ui::{self, StyledExt as _, avatar, icon, monogram, state_glyph, text};
+use armageddon::ui::ButtonState::{Busy, Disabled, Ready};
+use armageddon::ui::{
+    self, ButtonHeight, ButtonKind, StyledExt as _, avatar, icon, monogram, state_glyph, text,
+};
 use armageddon::{app, chrome, clock::Clock, identity};
 
 const WIDTH: f32 = 1440.;
@@ -53,7 +55,7 @@ impl Sheet {
     }
 
     fn buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let quiet: Vec<FocusHandle> = (0..4).map(|_| cx.focus_handle().tab_stop(false)).collect();
+        let quiet: Vec<FocusHandle> = (0..3).map(|_| cx.focus_handle().tab_stop(false)).collect();
         let subtle = States::current(cx).foreground_subtle.0;
         let muted = cx.theme().muted_foreground;
         let cell = || {
@@ -69,10 +71,16 @@ impl Sheet {
         let row = |h: f32, cells: Vec<AnyElement>| h_flex().gap(px(24.)).h(px(h)).children(cells);
         // A row M3 has no button for: its name, and nothing in its cells.
         let blank = |name: &'static str, h: f32| row(h, vec![label(name)]);
-        let primary = |id: &'static str, label: &'static str| {
-            ui::button(id, label, ui::ButtonHeight::Regular, cx)
-                .primary()
-                .tab_stop(false)
+        let primary = |id: &'static str, label: &'static str, state| {
+            ui::button(
+                id,
+                label,
+                ButtonKind::Primary,
+                ButtonHeight::Regular,
+                state,
+                cx,
+            )
+            .tab_stop(false)
         };
         let placed = |e: AnyElement| cell().child(e).into_any_element();
         let dots = |id: &'static str, focus: &FocusHandle| {
@@ -95,19 +103,19 @@ impl Sheet {
                 28.,
                 vec![
                     label("Primary · one per view"),
-                    placed(primary("p-default", "Approve").into_any_element()),
-                    placed(primary("p-hover", "Approve").into_any_element()),
-                    placed(primary("p-pressed", "Approve").into_any_element()),
+                    placed(primary("p-default", "Approve", Ready).into_any_element()),
+                    placed(primary("p-hover", "Approve", Ready).into_any_element()),
+                    placed(primary("p-pressed", "Approve", Ready).into_any_element()),
                     placed(
-                        primary("p-focus", "Approve")
+                        primary("p-focus", "Approve", Ready)
                             .track_focus(&self.primary)
                             .tab_index(1)
                             .tab_stop(true)
                             .into_any_element(),
                     ),
                     cell()
-                        .child(primary("p-disabled", "Approve").disabled(true))
-                        .child(primary("p-loading", "Sending").loading(true))
+                        .child(primary("p-disabled", "Approve", Disabled))
+                        .child(primary("p-loading", "Sending", Busy))
                         .into_any_element(),
                 ],
             ))
@@ -122,7 +130,7 @@ impl Sheet {
                     placed(dots("i-pressed", &quiet[2])),
                     placed(dots("i-focus", &self.icon_button)),
                     cell()
-                        .child(div().opacity(0.4).child(dots("i-disabled", &quiet[3])))
+                        .child(ui::icon_button_disabled("ellipsis", cx))
                         .into_any_element(),
                 ],
             ))

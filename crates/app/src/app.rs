@@ -61,10 +61,19 @@ pub fn init(clock: Clock, cx: &mut App) -> Result<()> {
     assets::load_fonts(cx)?;
     theme::init(cx)?;
     keys::bind(cx);
+    if reduce_motion_pinned() {
+        cx.set_reduce_motion(true);
+    }
     cx.set_global(clock);
     cx.on_action(|_: &OpenSettings, cx| open_settings(None, cx));
     cx.on_action(|_: &OpenBridges, cx| open_settings(Some(Page::Bridges), cx));
     Ok(())
+}
+
+/// Debug builds only: `ARMAGEDDON_DEV_REDUCE_MOTION=1` holds animations still, for pictures that
+/// match the frames. Following the system's own setting is a later item.
+fn reduce_motion_pinned() -> bool {
+    cfg!(debug_assertions) && std::env::var("ARMAGEDDON_DEV_REDUCE_MOTION").as_deref() == Ok("1")
 }
 
 pub fn start(args: Args, cx: &mut App) -> Result<()> {

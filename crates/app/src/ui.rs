@@ -2,12 +2,14 @@
 //! the focus ring, the state glyphs and the source monogram.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
-    App, BoxShadow, FontFeatures, FontWeight, Hsla, IntoElement, ParentElement as _, SharedString,
-    Styled, div, point, px, svg,
+    Animation, AnimationExt as _, App, BoxShadow, FontFeatures, FontWeight, Hsla, IntoElement,
+    ParentElement as _, SharedString, Styled, Transformation, div, percentage, point, px, svg,
 };
-use gpui_component::button::Button;
+use gpui_component::Disableable as _;
+use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, FocusableExt, Sizable as _, Size};
 
 use crate::assets::{DISPLAY, SANS, icon_path};
@@ -184,27 +186,107 @@ pub enum ButtonHeight {
     Main,
 }
 
+/// A labelled button's kind. M3 draws only the primary; DESIGN's others come with the items
+/// that draw them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonKind {
+    Primary,
+}
+
+/// What a labelled button can do now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonState {
+    /// It takes the click.
+    Ready,
+    /// It can't act: drawn as when ready, at [`DISABLED_OPACITY`], out of the pointer's and the
+    /// keyboard's reach.
+    Disabled,
+    /// It is acting: its own colours, the spinner before its label, and no click.
+    Busy,
+}
+
+/// DESIGN's disabled look, one rule for every control: the control as it is when enabled, at
+/// 40 % opacity as one layer, label and icon included (the mock's `.btn[disabled]`).
+pub const DISABLED_OPACITY: f32 = 0.4;
+
 /// A labelled button as DESIGN draws it: 13 px medium text, 28 tall with 12 a side, or 32 with
 /// 16. The library sizes buttons in rem (13 px here) and sets a medium button's label at 0.875
 /// rem; its large size has 1 rem text, and the height and padding are set over it. Its focus
 /// ring is DESIGN's, as on every other control, in place of the library's own.
+///
+/// Disabled and busy, it is the library's disabled button for behaviour (no pointer, no Enter
+/// or Space, out of the tab order, and disabled to a screen reader) but not for looks: the
+/// library tints a disabled button to 15 % and fades a loading one to 80 % with Lucide's
+/// loader. Its disabled state replays the caller's style, so the kind's own colours set here
+/// hold there.
 pub fn button(
     id: impl Into<gpui::ElementId>,
     label: impl Into<SharedString>,
+    kind: ButtonKind,
     height: ButtonHeight,
+    state: ButtonState,
     cx: &App,
 ) -> Button {
+    let label = label.into();
     let (h, side) = match height {
         ButtonHeight::Regular => (28., 12.),
         ButtonHeight::Main => (32., 16.),
     };
+    let theme = cx.theme();
+    let (bg, fg) = match kind {
+        ButtonKind::Primary => (theme.button_primary, theme.button_primary_foreground),
+    };
     let button = Button::new(id)
-        .label(label)
         .with_size(Size::Large)
         .font_weight(FontWeight::MEDIUM)
         .h(px(h))
         .px(px(side));
+    let button = match kind {
+        ButtonKind::Primary => button.primary(),
+    };
+    let button = match state {
+        ButtonState::Ready => button.label(label),
+        // GPUI fades each shape on its own, where CSS's opacity fades the button as one layer:
+        // a faded label would show the faded fill through it. So the fill is faded, and the label
+        // takes the colour the faded button gives it over the window's background.
+        ButtonState::Disabled => button
+            .label(label)
+            .disabled(true)
+            .bg(bg.opacity(DISABLED_OPACITY))
+            .text_color(theme.background.blend(fg.opacity(DISABLED_OPACITY))),
+        ButtonState::Busy => button
+            .disabled(true)
+            .bg(bg)
+            .text_color(fg)
+            .accessibility_label(label.clone())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(spinner("spinner", fg))
+                    .child(label),
+            ),
+    };
     StyledExt::focus_ring(FocusableExt::focus_ring(button, false), cx)
+}
+
+/// How long the spinner takes to turn once.
+pub const SPIN: Duration = Duration::from_secs(1);
+
+/// DESIGN's spinner, drawn (DESIGN §Icons): the mock's `.spin` as it sits in a button, a 270°
+/// arc 14 px across in 90 % of `color`, turning once every [`SPIN`]. It turns on GPUI's
+/// animation, so under reduced motion it holds still where the frames draw it, its gap at the
+/// top left (DESIGN §Accessibility).
+pub fn spinner(id: impl Into<gpui::ElementId>, color: Hsla) -> impl IntoElement {
+    svg()
+        .path("icons/spin.svg")
+        .size(px(14.))
+        .flex_none()
+        .text_color(color.opacity(0.9))
+        .with_animation(id, Animation::new(SPIN).repeat(), |svg, turned| {
+            svg.with_transformation(Transformation::rotate(percentage(turned)))
+        })
 }
 
 /// A sidebar row (both windows' sidebars): 28 high, its icon or glyph and its words 8 apart,
@@ -245,33 +327,47 @@ pub fn icon_button(
 ) -> gpui::Stateful<gpui::Div> {
     use gpui::{InteractiveElement as _, StatefulInteractiveElement as _};
     let theme = cx.theme();
-    let (hover, pressed, muted) = (theme.accent, theme.secondary_active, theme.muted_foreground);
-    div()
+    let (hover, pressed) = (theme.accent, theme.secondary_active);
+    icon_button_body(name, cx)
         .id(id)
         .track_focus(focus)
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(pressed))
+        .focus_ring(cx)
+}
+
+/// The icon button, disabled: as it is enabled, at [`DISABLED_OPACITY`]. A plain `Div` with no
+/// id, so it can take neither a click handler nor the focus, and nothing under the pointer
+/// changes it.
+pub fn icon_button_disabled(name: &str, cx: &App) -> gpui::Div {
+    icon_button_body(name, cx).opacity(DISABLED_OPACITY)
+}
+
+/// The icon button's shape and glyph: 28 square, rounded 8, the 16 px icon muted.
+fn icon_button_body(name: &str, cx: &App) -> gpui::Div {
+    div()
         .size(px(28.))
         .flex_none()
         .rounded(px(8.))
         .flex()
         .items_center()
         .justify_center()
-        .hover(move |s| s.bg(hover))
-        .active(move |s| s.bg(pressed))
-        .focus_ring(cx)
-        .child(icon(name, 16, muted))
+        .child(icon(name, 16, cx.theme().muted_foreground))
 }
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Context, InteractiveElement as _, Render, Window};
-    use gpui_component::button::ButtonVariants as _;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use gpui::{Context, InteractiveElement as _, Pixels, Render, Window};
     use gpui_component::{Theme, ThemeMode};
 
     use super::*;
 
-    /// A primary button of each height beside its label set as DESIGN sets a button's text. (The
-    /// library's default variant adds a 1 px border; M3 has only primary buttons.)
-    struct Buttons;
+    /// Primary buttons in each height and state, each beside the label set as DESIGN sets a
+    /// button's text, and each counting its clicks.
+    struct Buttons(Rc<RefCell<Vec<&'static str>>>);
 
     impl Render for Buttons {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -284,47 +380,202 @@ mod tests {
                     .flex_none()
                     .debug_selector(move || selector.into())
             };
+            let clicks = self.0.clone();
+            let counted = |selector: &'static str, label, height, state| {
+                let clicks = clicks.clone();
+                fit(selector).child(
+                    button(selector, label, ButtonKind::Primary, height, state, cx)
+                        .on_click(move |_, _, _| clicks.borrow_mut().push(selector)),
+                )
+            };
+            // Away from (0, 0), where the test's pointer starts.
             div()
+                .p(px(40.))
                 .flex()
                 .items_start()
-                .child(
-                    fit("regular")
-                        .child(button("r", "Approve", ButtonHeight::Regular, cx).primary()),
-                )
-                .child(fit("main").child(button("m", "Approve", ButtonHeight::Main, cx).primary()))
-                .child(fit("label").child(text(13., 500, fg, "Approve")))
+                .gap(px(10.))
+                .child(counted(
+                    "regular",
+                    "Approve",
+                    ButtonHeight::Regular,
+                    ButtonState::Ready,
+                ))
+                .child(counted(
+                    "main",
+                    "Approve",
+                    ButtonHeight::Main,
+                    ButtonState::Ready,
+                ))
+                .child(counted(
+                    "disabled",
+                    "Approve",
+                    ButtonHeight::Regular,
+                    ButtonState::Disabled,
+                ))
+                .child(counted(
+                    "busy",
+                    "Sending",
+                    ButtonHeight::Regular,
+                    ButtonState::Busy,
+                ))
+                .child(fit("approve").child(text(13., 500, fg, "Approve")))
+                .child(fit("sending").child(text(13., 500, fg, "Sending")))
         }
+    }
+
+    fn init(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx).unwrap();
+        });
+    }
+
+    fn buttons(
+        cx: &mut gpui::TestAppContext,
+    ) -> (Rc<RefCell<Vec<&'static str>>>, &mut gpui::VisualTestContext) {
+        init(cx);
+        let clicks = Rc::new(RefCell::new(Vec::new()));
+        let (_, cx) = cx.add_window_view({
+            let clicks = clicks.clone();
+            move |_, _| Buttons(clicks)
+        });
+        cx.run_until_parked();
+        (clicks, cx)
+    }
+
+    fn bounds(cx: &mut gpui::VisualTestContext, selector: &'static str) -> gpui::Bounds<Pixels> {
+        cx.debug_bounds(selector).unwrap()
+    }
+
+    /// The solid background painted exactly over `selector`'s bounds.
+    fn fill(cx: &mut gpui::VisualTestContext, selector: &'static str) -> Option<Hsla> {
+        let at = bounds(cx, selector);
+        cx.update(|window, _| {
+            let at = at.scale(window.scale_factor());
+            window
+                .painted_quads()
+                .iter()
+                .find(|q| q.bounds == at)
+                .and_then(|q| q.background.as_solid())
+        })
     }
 
     #[gpui::test]
     fn buttons_take_designs_text_height_and_padding(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            gpui_component::init(cx);
-            crate::theme::init(cx).unwrap();
-        });
-        let (_, cx) = cx.add_window_view(|_, _| Buttons);
-        cx.run_until_parked();
-        let bounds = |cx: &mut gpui::VisualTestContext, s| cx.debug_bounds(s).unwrap().size;
-        let label = bounds(cx, "label");
-        assert!(label.width > px(0.));
-        let regular = bounds(cx, "regular");
+        let (_, cx) = buttons(cx);
+        let approve = bounds(cx, "approve").size;
+        assert!(approve.width > px(0.));
+        let regular = bounds(cx, "regular").size;
         assert_eq!(regular.height, px(28.));
-        assert_eq!(regular.width, label.width + px(2. * 12.));
-        let main = bounds(cx, "main");
+        assert_eq!(regular.width, approve.width + px(2. * 12.));
+        let main = bounds(cx, "main").size;
         assert_eq!(main.height, px(32.));
-        assert_eq!(main.width, label.width + px(2. * 16.));
+        assert_eq!(main.width, approve.width + px(2. * 16.));
     }
 
     #[gpui::test]
     fn buttons_draw_designs_focus_ring_not_the_librarys(cx: &mut gpui::TestAppContext) {
+        init(cx);
         cx.update(|cx| {
-            gpui_component::init(cx);
-            crate::theme::init(cx).unwrap();
-            for height in [ButtonHeight::Regular, ButtonHeight::Main] {
-                let b = button("b", "Approve", height, cx).primary();
-                assert!(!b.is_focus_ring_enabled(), "{height:?}");
+            for state in [ButtonState::Ready, ButtonState::Disabled, ButtonState::Busy] {
+                let b = button(
+                    "b",
+                    "Approve",
+                    ButtonKind::Primary,
+                    ButtonHeight::Main,
+                    state,
+                    cx,
+                );
+                assert!(!b.is_focus_ring_enabled(), "{state:?}");
             }
         });
+    }
+
+    #[gpui::test]
+    fn a_disabled_button_is_the_ready_one_at_forty_percent(cx: &mut gpui::TestAppContext) {
+        let (_, cx) = buttons(cx);
+        let primary = cx.update(|_, cx| cx.theme().button_primary);
+        assert_eq!(fill(cx, "regular"), Some(primary));
+        assert_eq!(
+            fill(cx, "disabled"),
+            Some(primary.opacity(DISABLED_OPACITY))
+        );
+        assert_eq!(bounds(cx, "disabled").size, bounds(cx, "regular").size);
+    }
+
+    #[gpui::test]
+    fn a_busy_button_keeps_its_colour_and_sets_the_spinner_before_its_label(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, cx) = buttons(cx);
+        let primary = cx.update(|_, cx| cx.theme().button_primary);
+        assert_eq!(fill(cx, "busy"), Some(primary));
+        let busy = bounds(cx, "busy").size;
+        assert_eq!(busy.height, px(28.));
+        assert_eq!(
+            busy.width,
+            bounds(cx, "sending").size.width + px(12. + 14. + 6. + 12.)
+        );
+    }
+
+    #[gpui::test]
+    fn disabled_and_busy_buttons_take_no_click_and_no_key(cx: &mut gpui::TestAppContext) {
+        let (clicks, cx) = buttons(cx);
+        for selector in ["regular", "disabled", "busy"] {
+            let centre = bounds(cx, selector).center();
+            cx.simulate_click(centre, gpui::Modifiers::default());
+        }
+        assert_eq!(*clicks.borrow(), vec!["regular"]);
+        // Tab, then Enter, four times: only the two ready buttons take the focus, in turn.
+        for _ in 0..4 {
+            cx.update(|window, cx| {
+                window.focus_next(cx);
+                window.draw(cx).clear(cx);
+            });
+            let enter = gpui::Keystroke::parse("enter").unwrap();
+            cx.simulate_event(gpui::KeyDownEvent {
+                keystroke: enter.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            cx.simulate_event(gpui::KeyUpEvent { keystroke: enter });
+        }
+        assert_eq!(
+            *clicks.borrow(),
+            vec!["regular", "regular", "main", "regular", "main"]
+        );
+    }
+
+    /// The spinner alone.
+    struct Spinning;
+
+    impl Render for Spinning {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div().child(spinner("spinner", cx.theme().foreground))
+        }
+    }
+
+    /// How many frames the spinner asks for after its first.
+    fn frames_asked(cx: &mut gpui::TestAppContext, reduce_motion: bool) -> usize {
+        init(cx);
+        cx.update(|cx| cx.set_reduce_motion(reduce_motion));
+        let window = cx.add_window(|_, _| Spinning);
+        cx.run_until_parked();
+        let asked = window
+            .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        asked
+    }
+
+    #[gpui::test]
+    fn the_spinner_turns(cx: &mut gpui::TestAppContext) {
+        assert_eq!(frames_asked(cx, false), 1);
+    }
+
+    #[gpui::test]
+    fn under_reduced_motion_the_spinner_holds_still(cx: &mut gpui::TestAppContext) {
+        assert_eq!(frames_asked(cx, true), 0);
     }
 
     #[gpui::test]

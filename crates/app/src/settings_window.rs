@@ -7,7 +7,6 @@ use gpui::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
     div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::button::ButtonVariants as _;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use crate::chrome;
@@ -297,7 +296,14 @@ fn no_bridges(cx: &App) -> impl IntoElement {
         )
         .child(
             div().mt(px(16.)).child(
-                ui::button("add-bridge", "Add bridge", ui::ButtonHeight::Main, cx).primary(),
+                ui::button(
+                    "add-bridge",
+                    "Add bridge",
+                    ui::ButtonKind::Primary,
+                    ui::ButtonHeight::Main,
+                    ui::ButtonState::Ready,
+                    cx,
+                ),
             ),
         )
 }

@@ -7,6 +7,13 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::activity::{ActivityPage, ListActivity};
+use super::agents::asks::{AnswerPermission, AnswerQuestion, AskRow};
+use super::agents::live::{HandBack, LiveHandover, LiveStarted, OpenLive};
+use super::agents::settings::{AgentSettings, GetAgentSettings, PutAgentSettings};
+use super::agents::transcript::{Entry, GetTranscript, SendMessage, TranscriptPage};
+use super::agents::{
+    AgentPage, AgentSession, GetAgent, Investigate, ListAgents, RetryAgent, SessionBrief, StopAgent,
+};
 use super::autonomy::{Autonomy, GetAutonomy, RemoveOverride, SetAutonomy};
 use super::bridges::{
     Bridge, BridgeList, GetBridge, GetBridgeLog, GetSettings, ListBridges, LogPage, PutSettings,
@@ -41,10 +48,13 @@ pub enum Capability {
     Read,
     /// What sends nothing and changes no rule: scan now, test, restart, enable; defer, reject,
     /// dismiss, restore, feedback, cancel a countdown, drafts, notes, watches, commitments;
-    /// later agents. The app, `armctl`, the assistant.
+    /// stop an agent, which only lessens what it does. The app, `armctl`, the assistant.
     Operate,
     /// What sends, or sets what may send: approve, edit and approve, answer *Did it post?*,
-    /// autonomy, rules (a suggestion accepted), bridges and their secrets. The app only.
+    /// autonomy, rules (a suggestion accepted), bridges and their secrets. And what lets an
+    /// agent act or speaks for you: answer its permission request or question, a message to
+    /// it, Open live, live started and Hand back, Retry, Investigate, Settings → Agents. The
+    /// app only.
     Decide,
 }
 
@@ -215,6 +225,23 @@ methods! {
     SuggestionsAccept = "suggestions.accept", Decide, AcceptSuggestion => ProposalBrief;
     AutonomySet = "autonomy.set", Decide, SetAutonomy => Autonomy;
     AutonomyRemoveOverride = "autonomy.remove_override", Decide, RemoveOverride => Autonomy;
+
+    // M6: the agents.
+    AgentsList = "agents.list", Read, ListAgents => AgentPage;
+    AgentsGet = "agents.get", Read, GetAgent => AgentSession;
+    AgentsTranscript = "agents.transcript", Read, GetTranscript => TranscriptPage;
+    AgentsSettingsGet = "agents.settings_get", Read, GetAgentSettings => AgentSettings;
+    /// Only lessens what an agent does, as cancelling a countdown does.
+    AgentsStop = "agents.stop", Operate, StopAgent => SessionBrief;
+    AgentsAnswerPermission = "agents.answer_permission", Decide, AnswerPermission => AskRow;
+    AgentsAnswerQuestion = "agents.answer_question", Decide, AnswerQuestion => AskRow;
+    AgentsMessage = "agents.message", Decide, SendMessage => Entry;
+    AgentsOpenLive = "agents.open_live", Decide, OpenLive => LiveHandover;
+    AgentsLiveStarted = "agents.live_started", Decide, LiveStarted => Empty;
+    AgentsHandBack = "agents.hand_back", Decide, HandBack => SessionBrief;
+    AgentsRetry = "agents.retry", Decide, RetryAgent => SessionBrief;
+    AgentsSettingsPut = "agents.settings_put", Decide, PutAgentSettings => AgentSettings;
+    AgentsInvestigate = "agents.investigate", Decide, Investigate => SessionBrief;
 }
 
 impl fmt::Display for Method {

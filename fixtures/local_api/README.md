@@ -11,17 +11,26 @@ the reply to Dana, the comment on pay/api!118, PAY-42 to In Review, the post in
 #checkout-oncall with its Splunk chart, PAY-57's suggestion, the suggested rule and the
 countdown on Priya's deploy message; `inbox-many`'s 54 decisions; and each proposal state.
 
+From M6 they tell the agents' (`agents`, `agent-session`, `agent-question`, `agent-live`): the
+investigator on Checkout latency waiting for you to allow a Splunk search, the coder on Billing
+running `cargo test -p billing`, the idle assistant, and earlier today the reviewer and the
+drafter that prepared the comment on pay/api!118 and the reply to Dana, the coder that failed
+and the OPS-7 investigator you stopped. Their asks are in the Inbox beside the proposals.
+
 | Folder | Each file |
 | --- | --- |
 | `methods/` | One per method, named after it: `{"request": <line>, "response": <line>}` |
-| `errors/` | One per error code, named after it, and more of a code as `code.case.json` (a proposal's `conflict`, a group's, a packet's `invalid_params`, an `unavailable` for each `keyring` value): `{"request": <line>, "response": <line>}` |
+| `errors/` | One per error code, named after it, and more of a code as `code.case.json` (a proposal's `conflict`, a group's, a session already live, an ask already answered, a packet's `invalid_params`, an `unavailable` for each `keyring` value): `{"request": <line>, "response": <line>}` |
 | `topics/` | One per topic: the `subscribe` request and response, then `"pushes"` in order; `lagged.json` holds a lagged line |
 | `objects/bridge-states.json` | Every `BridgeStatus`, each exit kind and each blocked reason |
 | `objects/log-lines.json` | Both bridge streams, and every daemon event and stop reason |
 | `objects/payload-hashes.json` | The hash the app sends with an approval, for each card's action and JCS's escapes: kind, payload, preconditions, the canonical body and its SHA-256 |
 | `objects/proposal-states.json` | Every `ProposalState`, each with whether it needs you (a suggestion withdrawn last) |
 | `objects/previews.json` | The Inbox's cards as `proposals.get` answers them: each action with its packet, context, revisions and hash, and the three suggestions |
-| `objects/inbox-many.json` | `inbox-many`'s Inbox: 54 decisions in eleven workstreams |
+| `objects/inbox-many.json` | `inbox-many`'s Inbox: 54 decisions in eleven workstreams, two of them agents' asks |
+| `objects/agent-states.json` | Every session state, each way the governor holds one and each way one fails |
+| `objects/transcript.json` | Every transcript entry and every tool call, each with the glyph its row draws (`null` for an entry that isn't a call) |
+| `objects/asks.json` | Every permission request's call and rule, every question, every ask state and every answer; `agent-question`'s question |
 
 Every file is in canonical form: read as its type and written back, it gives the same JSON. The
 tests in `crates/proto/tests/local_api.rs` check that, and that unknown fields added anywhere
@@ -29,8 +38,9 @@ are ignored. Times are written without trailing zeros in a fraction of a second.
 
 Every proposal's `payload_hash` is the hash of its kind, payload and preconditions, every
 row's `gist` is the payload cut as `gist()` cuts it, every payload is its kind's, every row
-needs you exactly when its state does, and every answer is within its bounds (`fit` changes
-nothing); the tests check each.
+needs you exactly when its state does, every ask exactly while it waits, the needs-you count is
+the rows and asks that need you, and every answer is within its bounds (`fit` changes nothing);
+the tests check each.
 
 The scenarios (`fixtures/scenarios/`) tell the same story: every scenario event a fixture shows
 is the scenario's own, but for when it was observed and by which scan, every object in a
@@ -42,8 +52,10 @@ each.
 
 | The frame shows | The fixtures have | Why |
 | --- | --- | --- |
-| "Allow a Splunk search" and "Answer Coder" rows; Needs you 8 (inbox-filter); Checkout latency's 2 decisions (board); inbox-many's 54 | `needs_you` 7, Checkout latency 1, inbox-many 52 | Agents' asks are M6's sessions, not proposals |
-| Drafter idle (workstream), "Coder finished the rounding fix" (workstream-full), "Reviewer finished pay/api!118" (activity) | Nothing | Agents' sessions are M6's |
+| Drafter idle (workstream), "Coder finished the rounding fix" (workstream-full), "Reviewer finished pay/api!118" (activity) | Nothing | A workstream's page and Activity don't show sessions yet |
+| The Billing coder working at 11:24 (agents), asking "Round once…" for 2 min (agent-question), and asking "keep the old column?" for 14 min (inbox-many) | `agents` has it working, the column question answered at 11:19 (`agents.transcript`); the rounding question is in `objects/asks.json`, asked at 11:24:30; inbox-many's moment has the column question waiting (`inbox-many.json`, `objects/asks.json`) | The frames are three moments; the topics keep `agents`' |
+| "Ran cargo test -p billing · 1 failed" (agent-question) | The run's exit status, 101 | Counting failed tests would mean reading their output; the app shows the run as failed |
+| "Compared v2.30.4 and v2.31.0 · 3 files" (agent-session) | `change.diff` of pay/api!121, 3 files | `change.diff` takes a change, not two tags (SPEC §13.4) |
 | "Drafter prepared a reply to Dana · 09:15", before she asked at 09:21 (workstream-full) | 11:18, as inbox-full's "6 min ago" | The frames disagree |
 | "Mon 14 Dec" below "Yesterday" (workstream-full) | Dana assigned PAY-42 at 15:30 on Mon 14 Dec, yesterday | The frames disagree |
 | "Fix in pay/api!123" (inbox-move, sheet-previews) and "Fix in pay/api!123." (inbox-many, notifications) | With the period | The frames disagree |
@@ -66,9 +78,9 @@ shows it as theirs, never in its own voice:
 
 | Whose | Where |
 | --- | --- |
-| The sources', through their bridges | Events and objects, a diff, a link's label, a workstream's title taken from a ticket, a suggestion's `title`, what a failed precondition `found`, an outcome's error, a bridge's labels, problems, messages and log lines |
-| The person's | Notes and revisions `by: you`, commitments, a reject's `reason`, feedback, an edited payload or draft, a workstream's title they gave, a rule's name once accepted |
-| Agent text, from an agent, a playbook or `dev.propose` | The `packet` (`why_now`, `summary`, sources' labels and notes, claims, `risk`, `alternatives`), the payload and gist it proposes, notes and revisions `by: agent`, a suggestion's `goal`, a suggested rule's `name`, a chart's title, unit and marks |
+| The sources', through their bridges | Events and objects, a diff, a link's label, a workstream's title taken from a ticket, a suggestion's `title`, what a failed precondition `found`, an outcome's error, a bridge's labels, problems, messages and log lines, a change's diff and its label in a transcript |
+| The person's | Notes and revisions `by: you`, commitments, a reject's `reason`, feedback, an edited payload or draft, a workstream's title they gave, a rule's name once accepted, a message to a session, the words of "Deny and explain" and of a question's answer |
+| Agent text, from an agent, a playbook or `dev.propose` | The `packet` (`why_now`, `summary`, sources' labels and notes, claims, `risk`, `alternatives`), the payload and gist it proposes, notes and revisions `by: agent`, a suggestion's `goal`, a suggested rule's `name`, a chart's title, unit and marks; a session's words, its `summary`, why it failed in its own `text`, its tool calls' input, the diffs it made, the call it asks to make with its `why` and `reason`, a question and its choices |
 
 Tokens and secret values here are made up and marked so: `armb_TESTONLY…`,
 `test-secret-value`.

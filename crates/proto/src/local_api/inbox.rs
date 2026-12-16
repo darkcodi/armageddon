@@ -1,8 +1,9 @@
 //! The Inbox and the notifications, as the `inbox` and `notifications` topics carry them.
 //!
-//! - `inbox`: the rows that want something of you or are on their way, the needs-you count (the
-//!   sidebar's amber, I6), the filter menu's counts, the sources that are behind (I3) and what is
-//!   watched. The app groups rows by workstream and puts suggestions last.
+//! - `inbox`: the rows that want something of you or are on their way, the asks agents wait on
+//!   you for, the needs-you count (the sidebar's amber, I6), the filter menu's counts, the
+//!   sources that are behind (I3) and what is watched. The app groups rows and asks by
+//!   workstream and puts suggestions last.
 //! - `notifications`: one push per toast or system banner. Notices are moments, not state, so
 //!   the snapshot is empty.
 
@@ -13,10 +14,16 @@ use crate::serde_util::{is_default, or_default};
 use crate::time::Timestamp;
 
 use super::activity::Lag;
+use super::agents::asks::AskRow;
 use super::proposals::ProposalBrief;
 
 /// The most rows the snapshot carries; past it, the oldest are counted in [`Inbox::more`].
 pub const MAX_INBOX_ROWS: usize = 1_000;
+/// The most asks the snapshot carries; past it, the oldest are counted in
+/// [`Inbox::asks_more`]. An ask pauses its session, so no more wait than sessions run at once
+/// (at most [`MAX_TOTAL_AT_ONCE`](super::agents::settings::MAX_TOTAL_AT_ONCE)); the largest
+/// hundred fit a line with room to spare.
+pub const MAX_INBOX_ASKS: usize = 100;
 
 /// The `inbox` snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -33,14 +40,39 @@ pub struct Inbox {
     /// The oldest rows, left out to keep within those bounds.
     #[serde(default, skip_serializing_if = "is_default")]
     pub more: u32,
+    /// The agents' permission requests and questions waiting for you, newest first, at most
+    /// [`MAX_INBOX_ASKS`]: each in its session's workstream, beside the rows.
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub asks: Vec<AskRow>,
+    /// The oldest asks, left out to keep within the bounds.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub asks_more: u32,
     #[serde(flatten)]
     pub summary: Summary,
+}
+
+impl Inbox {
+    /// Proposals' rows alone, with no asks.
+    pub fn new(rows: Vec<ProposalBrief>, more: u32, summary: Summary) -> Self {
+        Self {
+            rows,
+            more,
+            asks: Vec::new(),
+            asks_more: 0,
+            summary,
+        }
+    }
 }
 
 /// What the Inbox says besides its rows: pushed whole whenever any of it changes.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Summary {
-    /// Every proposal that needs you, rows left out included: the sidebar's amber count.
+    /// Every proposal that needs you and every ask waiting, those left out included: the
+    /// sidebar's amber count.
     pub needs_you: u32,
     pub counts: Counts,
     /// Each source that is behind, and why: "GitLab is rate-limited and Splunk is 25 min stale".
@@ -99,18 +131,66 @@ pub enum InboxChange {
     Removed { row: Box<ProposalBrief> },
     /// The needs-you count, the counts, what is behind or what is watched changed.
     Summary { summary: Summary },
+    /// An agent asks something of you: add it.
+    Ask { ask: Box<AskRow> },
+    /// An ask left the Inbox, in its final state: answered, withdrawn or expired.
+    AskRemoved { ask: Box<AskRow> },
 }
 
 /// A push on `notifications`: a toast while the app is in front, a system banner otherwise. The
-/// app decides whether to show it.
+/// app decides whether to show it. `{"at": ..., "what": "sent", "proposal": {...}}` or
+/// `{"at": ..., "what": "asked", "ask": {...}}`: `what` tells them apart.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Notice {
-    pub at: Timestamp,
-    pub what: NoticeKind,
-    /// The proposal as it is now: "Reply posted in #team-payments" is worded from it.
-    pub proposal: ProposalBrief,
+#[serde(untagged)]
+pub enum Notice {
+    About {
+        at: Timestamp,
+        what: NoticeKind,
+        /// The proposal as it is now: "Reply posted in #team-payments" is worded from it.
+        proposal: Box<ProposalBrief>,
+    },
+    /// "Allow a Splunk search? · Investigator is paused until you answer".
+    Asked {
+        at: Timestamp,
+        what: AskedKind,
+        ask: Box<AskRow>,
+    },
 }
 
+impl Notice {
+    /// A notice about a proposal.
+    pub fn about(what: NoticeKind, at: Timestamp, proposal: ProposalBrief) -> Self {
+        Self::About {
+            at,
+            what,
+            proposal: Box::new(proposal),
+        }
+    }
+
+    /// A notice that an agent asks something of you.
+    pub fn asked(at: Timestamp, ask: AskRow) -> Self {
+        Self::Asked {
+            at,
+            what: AskedKind::Asked,
+            ask: Box::new(ask),
+        }
+    }
+
+    pub fn at(&self) -> Timestamp {
+        match self {
+            Self::About { at, .. } | Self::Asked { at, .. } => *at,
+        }
+    }
+}
+
+/// An ask's notice's `what`: always `asked`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskedKind {
+    Asked,
+}
+
+/// A proposal's notice's `what`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NoticeKind {

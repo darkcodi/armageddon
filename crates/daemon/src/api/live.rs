@@ -76,11 +76,7 @@ pub fn read(
     let mut notices = Vec::new();
     for queued in changes.take_notices() {
         match brief(store, &queued.proposal) {
-            Ok(Some(proposal)) => notices.push(Notice {
-                at: queued.at,
-                what: queued.what,
-                proposal,
-            }),
+            Ok(Some(proposal)) => notices.push(Notice::about(queued.what, queued.at, proposal)),
             Ok(None) => {}
             Err(e) => tracing::error!(
                 proposal = queued.proposal.as_str(),
@@ -183,7 +179,7 @@ impl Live {
             Some(Err(e)) => tracing::error!(error = %e, "couldn't read the workstreams"),
             None => {}
         }
-        pushes.notices.sort_by_key(|n| n.at);
+        pushes.notices.sort_by_key(Notice::at);
         for notice in &mut pushes.notices {
             notice.fit();
         }
@@ -224,11 +220,11 @@ impl Live {
                 None => {
                     // One counting down doesn't need you: its notice is `countdown_started`.
                     if row.needs_you && since.is_some_and(|s| row.created_at.as_jiff() >= s) {
-                        pushes.notices.push(Notice {
-                            at: row.created_at,
-                            what: NoticeKind::Arrived,
-                            proposal: row.clone(),
-                        });
+                        pushes.notices.push(Notice::about(
+                            NoticeKind::Arrived,
+                            row.created_at,
+                            row.clone(),
+                        ));
                     }
                 }
             }
@@ -406,14 +402,14 @@ mod tests {
             complete_until: None,
             since: at.into(),
         };
-        let inbox = Inbox {
-            rows: Vec::new(),
-            more: 0,
-            summary: Summary {
+        let inbox = Inbox::new(
+            Vec::new(),
+            0,
+            Summary {
                 behind: vec![core_behind.clone()],
                 ..Summary::default()
             },
-        };
+        );
         let read = Read {
             at,
             inbox: Some(Ok((inbox, Vec::new()))),

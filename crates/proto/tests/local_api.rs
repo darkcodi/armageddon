@@ -9,6 +9,9 @@ use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use armageddon_proto::Revision;
+use armageddon_proto::local_api::agents::SessionState;
+use armageddon_proto::local_api::agents::asks::AskRow;
+use armageddon_proto::local_api::agents::transcript::Entry;
 use armageddon_proto::local_api::bridges::{
     BridgeStatus, DaemonEvent, Event, LogLine, NewCommand, NewEnvVar, NewMode, PutSettings,
 };
@@ -71,6 +74,13 @@ fn result_again(method: Method, value: &Value) -> Value {
         again::<C::Result>(value)
     }
     use armageddon_proto::local_api::activity::ListActivity;
+    use armageddon_proto::local_api::agents::asks::{AnswerPermission, AnswerQuestion};
+    use armageddon_proto::local_api::agents::live::{HandBack, LiveStarted, OpenLive};
+    use armageddon_proto::local_api::agents::settings::{GetAgentSettings, PutAgentSettings};
+    use armageddon_proto::local_api::agents::transcript::{GetTranscript, SendMessage};
+    use armageddon_proto::local_api::agents::{
+        GetAgent, Investigate, ListAgents, RetryAgent, StopAgent,
+    };
     use armageddon_proto::local_api::autonomy::{GetAutonomy, RemoveOverride, SetAutonomy};
     use armageddon_proto::local_api::bridges::*;
     use armageddon_proto::local_api::coverage::GetCoverage;
@@ -138,6 +148,20 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::SuggestionsAccept => of::<AcceptSuggestion>(value),
         Method::AutonomySet => of::<SetAutonomy>(value),
         Method::AutonomyRemoveOverride => of::<RemoveOverride>(value),
+        Method::AgentsList => of::<ListAgents>(value),
+        Method::AgentsGet => of::<GetAgent>(value),
+        Method::AgentsTranscript => of::<GetTranscript>(value),
+        Method::AgentsSettingsGet => of::<GetAgentSettings>(value),
+        Method::AgentsStop => of::<StopAgent>(value),
+        Method::AgentsAnswerPermission => of::<AnswerPermission>(value),
+        Method::AgentsAnswerQuestion => of::<AnswerQuestion>(value),
+        Method::AgentsMessage => of::<SendMessage>(value),
+        Method::AgentsOpenLive => of::<OpenLive>(value),
+        Method::AgentsLiveStarted => of::<LiveStarted>(value),
+        Method::AgentsHandBack => of::<HandBack>(value),
+        Method::AgentsRetry => of::<RetryAgent>(value),
+        Method::AgentsSettingsPut => of::<PutAgentSettings>(value),
+        Method::AgentsInvestigate => of::<Investigate>(value),
     }
 }
 
@@ -579,8 +603,8 @@ fn a_secret_left_out_of_settings_names_three_cleaned_and_counts_the_rest() {
 
 /// Adds `"x_unknown": 1` to every object, but not inside the maps whose keys are data.
 /// Adds a key no type knows to every object, except inside the maps whose keys are data: a
-/// settings' values, a schema, fields, raw, a payload or its gist, preconditions, and a
-/// request's params in a bridge's Recent.
+/// settings' values, a schema, fields, raw, a payload or its gist, preconditions, a
+/// request's params in a bridge's Recent, and a tool call's params or input in a transcript.
 fn with_unknown(value: &mut Value) {
     const DATA_MAPS: [&str; 8] = [
         "values",
@@ -595,8 +619,11 @@ fn with_unknown(value: &mut Value) {
     match value {
         Value::Object(object) => {
             let recent_request = object.get("type") == Some(&json!("request"));
+            let tool_call = object.contains_key("tool") && !object.contains_key("chars");
             for (key, inner) in object.iter_mut() {
-                let data = DATA_MAPS.contains(&key.as_str()) || (recent_request && key == "params");
+                let data = DATA_MAPS.contains(&key.as_str())
+                    || (recent_request && key == "params")
+                    || (tool_call && (key == "params" || key == "input"));
                 if !data {
                     with_unknown(inner);
                 }
@@ -696,12 +723,25 @@ fn unknown_fields_are_ignored_everywhere() {
     each_with_unknown::<Proposal>("objects/previews.json");
     each_with_unknown::<ProposalBrief>("objects/proposal-states.json");
     each_with_unknown::<Inbox>("objects/inbox-many.json");
+    each_with_unknown::<SessionState>("objects/agent-states.json");
+    each_with_unknown::<AskRow>("objects/asks.json");
+    let plain = read(&fixtures().join("objects/transcript.json"));
+    for item in plain.as_array().unwrap() {
+        let mut with = item["entry"].clone();
+        with_unknown(&mut with);
+        assert_eq!(
+            again::<Entry>(&with),
+            item["entry"],
+            "objects/transcript.json"
+        );
+    }
 }
 
 /// Plan §3.3's table: read for what you can see; operate for scan now, test, restart and
-/// enable, and for defer, dismiss, notes, watches and what else sends nothing; decide for
-/// bridges' registration, tokens, removal and settings, and for approve, edit and approve,
-/// autonomy and rules.
+/// enable, and for defer, dismiss, notes, watches and what else sends nothing, stopping an
+/// agent among them; decide for bridges' registration, tokens, removal and settings, for
+/// approve, edit and approve, autonomy and rules, and for what lets an agent act or speaks
+/// for you.
 #[test]
 fn every_method_needs_the_capability_of_plan_3_3() {
     use Capability::{Decide, Operate, Read};
@@ -756,6 +796,20 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("suggestions.accept", Decide),
         ("autonomy.set", Decide),
         ("autonomy.remove_override", Decide),
+        ("agents.list", Read),
+        ("agents.get", Read),
+        ("agents.transcript", Read),
+        ("agents.settings_get", Read),
+        ("agents.stop", Operate),
+        ("agents.answer_permission", Decide),
+        ("agents.answer_question", Decide),
+        ("agents.message", Decide),
+        ("agents.open_live", Decide),
+        ("agents.live_started", Decide),
+        ("agents.hand_back", Decide),
+        ("agents.retry", Decide),
+        ("agents.settings_put", Decide),
+        ("agents.investigate", Decide),
     ];
     assert_eq!(table.len(), Method::ALL.len());
     for (name, capability) in table {
@@ -1413,6 +1467,17 @@ fn every_answer_in_the_fixtures_is_within_its_bounds() {
     }
 }
 
+/// The head of workstream `id` in a method's answer.
+fn heads_of(method: &str, id: &str) -> Value {
+    result_of(method)["workstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == id)
+        .unwrap()
+        .clone()
+}
+
 /// Minutes from `at` to 11:24, the frames' now.
 fn age(at: &Value) -> i64 {
     let at: jiff::Timestamp = at.as_str().unwrap().parse().unwrap();
@@ -1430,9 +1495,12 @@ fn the_m4_fixtures_tell_the_frames_story() {
         inbox["counts"],
         json!({"deferred": 2, "hidden": 3, "decided_today": 14})
     );
-    // The sidebar's amber count is every row that needs you.
-    let needing = rows.iter().filter(|r| r["needs_you"] == true).count();
+    // inbox-filter: "Needs you 8", every row and every ask that needs you.
+    let asks = inbox["asks"].as_array().unwrap();
+    let needing = rows.iter().filter(|r| r["needs_you"] == true).count()
+        + asks.iter().filter(|a| a["needs_you"] == true).count();
     assert_eq!(inbox["needs_you"], json!(needing));
+    assert_eq!(needing, 8);
     // inbox-quiet: "Watching 5 sources · checked 2 min ago".
     assert_eq!(
         inbox["watching"],
@@ -1495,12 +1563,21 @@ fn the_m4_fixtures_tell_the_frames_story() {
         "evidence isn't sent"
     );
 
-    // inbox-many: 54 decisions less its two agents' asks (M6's), each once, each needing you,
-    // the frame's in its order.
+    // inbox-many: 54 decisions, two of them agents' asks, each once, each needing you, the
+    // frame's in its order.
     let many = read(&fixtures().join("objects/inbox-many.json"));
     let many_rows = many["rows"].as_array().unwrap();
     assert_eq!(many_rows.len(), 52);
-    assert_eq!(many["needs_you"], 52);
+    let many_asks = many["asks"].as_array().unwrap();
+    assert_eq!(many_asks.len(), 2);
+    assert!(many_asks.iter().all(|a| a["needs_you"] == true));
+    assert_eq!(many["needs_you"], 54);
+    // "Allow a Splunk search · 3 min" and "Answer Coder: keep the old column? · 14 min".
+    let asked: Vec<_> = many_asks
+        .iter()
+        .map(|a| (a["role"].as_str().unwrap(), age(&a["asked_at"])))
+        .collect();
+    assert_eq!(asked, [("investigator", 3), ("coder", 14)]);
     let ids: BTreeSet<_> = many_rows
         .iter()
         .map(|r| r["id"].as_str().unwrap())
@@ -1569,6 +1646,10 @@ fn the_m4_fixtures_tell_the_frames_story() {
     assert_eq!(priya["fields"]["reactions"], json!(["rocket:3", "eyes:1"]));
     assert_eq!(react["action"]["payload"]["on"], priya["id"]);
 
+    // board: Checkout latency's "2 decisions", its post and its Splunk search.
+    let checkout = heads_of("workstreams.list", "ws_01JFW000000000000000CHK231");
+    assert_eq!(checkout["needs_you"], 2);
+
     // workstream: PAY-42 "2 decisions"; board: "Needs you 3".
     let workstream = result_of("workstreams.get");
     assert_eq!(workstream["head"]["needs_you"], 2);
@@ -1593,4 +1674,702 @@ fn the_m4_fixtures_tell_the_frames_story() {
         json!([{"bridge": "slack", "kind": "message.reply", "scope": "channel:C0123",
             "level": "countdown", "seconds": 30}])
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// M6: the agents.
+
+fn glyph_name(glyph: armageddon_proto::local_api::agents::transcript::ToolGlyph) -> &'static str {
+    use armageddon_proto::local_api::agents::transcript::ToolGlyph;
+    match glyph {
+        ToolGlyph::Search => "search",
+        ToolGlyph::Compare => "compare",
+        ToolGlyph::Read => "read",
+        ToolGlyph::Run => "run",
+        ToolGlyph::Edit => "edit",
+        ToolGlyph::Other => "other",
+    }
+}
+
+/// Every value under `value` that has `key`, depth first.
+fn having<'a>(value: &'a Value, key: &str, out: &mut Vec<&'a Value>) {
+    match value {
+        Value::Object(object) => {
+            if object.contains_key(key) {
+                out.push(value);
+            }
+            object.values().for_each(|v| having(v, key, out));
+        }
+        Value::Array(items) => items.iter().for_each(|v| having(v, key, out)),
+        _ => {}
+    }
+}
+
+fn tags(values: &[Value], tag: &str) -> BTreeSet<String> {
+    values
+        .iter()
+        .map(|v| v[tag].as_str().unwrap().to_owned())
+        .collect()
+}
+
+fn set(names: &[&str]) -> BTreeSet<String> {
+    names.iter().map(|n| (*n).to_owned()).collect()
+}
+
+/// The agents' objects: every session state, failure, entry, tool call, ask, call, ask state
+/// and answer, each read and written back the same; each tool row with the glyph its frame
+/// draws.
+#[test]
+fn every_agent_object_round_trips() {
+    use armageddon_proto::local_api::agents::transcript::{EntryWhat, ToolCall};
+
+    let states = read(&fixtures().join("objects/agent-states.json"));
+    let states = states.as_array().unwrap();
+    for state in states {
+        same::<SessionState>(state, "agent-states");
+    }
+    assert_eq!(
+        tags(states, "state"),
+        set(&[
+            "queued",
+            "working",
+            "needs_you",
+            "idle",
+            "live",
+            "done",
+            "failed",
+            "stopped"
+        ])
+    );
+    let failures: Vec<_> = states
+        .iter()
+        .filter_map(|s| s.get("why").filter(|w| w.is_object()).cloned())
+        .collect();
+    assert_eq!(
+        tags(&failures, "failure"),
+        set(&["error", "budget", "exited", "tools_lost", "interrupted"])
+    );
+    let held: BTreeSet<_> = states.iter().filter_map(|s| s["why"].as_str()).collect();
+    assert_eq!(held, BTreeSet::from(["at_once", "day_budget"]));
+
+    let transcript = read(&fixtures().join("objects/transcript.json"));
+    let mut entries = Vec::new();
+    let mut calls = Vec::new();
+    for item in transcript.as_array().unwrap() {
+        same::<Entry>(&item["entry"], "transcript");
+        let entry: Entry = of(item["entry"].clone());
+        let glyph = match &entry.what {
+            EntryWhat::Tool { call, .. } => {
+                calls.push(serde_json::to_value(call).unwrap());
+                Some(glyph_name(call.glyph()))
+            }
+            _ => None,
+        };
+        assert_eq!(glyph, item["glyph"].as_str(), "{}", item["entry"]);
+        entries.push(item["entry"]["what"].clone());
+    }
+    assert_eq!(
+        tags(&entries, "entry"),
+        set(&["words", "tool", "diff", "you", "ask"])
+    );
+    assert_eq!(
+        tags(&calls, "tool"),
+        set(&[
+            "bash",
+            "read",
+            "grep",
+            "glob",
+            "edit",
+            "write",
+            "bridge",
+            "events_search",
+            "events_get",
+            "workstream_get",
+            "workstream_note",
+            "pin_set",
+            "propose_action",
+            "other"
+        ])
+    );
+    let _: fn(&ToolCall) -> _ = ToolCall::glyph;
+
+    let asks = read(&fixtures().join("objects/asks.json"));
+    let asks = asks.as_array().unwrap();
+    let mut whats = Vec::new();
+    let mut ask_calls = Vec::new();
+    let mut answer_states = Vec::new();
+    let mut answers = Vec::new();
+    for value in asks {
+        same::<AskRow>(value, "asks");
+        whats.push(value["what"].clone());
+        if let Some(call) = value["what"].get("call") {
+            ask_calls.push(call.clone());
+        }
+        answer_states.push(value["state"].clone());
+        if let Some(answer) = value["state"].get("answer") {
+            answers.push(
+                answer
+                    .get("choice")
+                    .or(answer.get("answer"))
+                    .unwrap()
+                    .clone(),
+            );
+        }
+    }
+    assert_eq!(tags(&whats, "ask"), set(&["permission", "question"]));
+    assert_eq!(
+        tags(&ask_calls, "call"),
+        set(&["bash", "file", "bridge", "other"])
+    );
+    assert_eq!(
+        tags(&answer_states, "state"),
+        set(&["waiting", "answered", "withdrawn", "expired"])
+    );
+    let answers: BTreeSet<_> = answers.iter().map(|a| a.as_str().unwrap()).collect();
+    assert_eq!(
+        answers,
+        BTreeSet::from([
+            "allow_once",
+            "always_allow",
+            "deny",
+            "deny_and_explain",
+            "choice",
+            "words"
+        ])
+    );
+    let rules: Vec<_> = whats
+        .iter()
+        .filter_map(|w| w.get("always_allow").cloned())
+        .collect();
+    assert_eq!(
+        tags(&rules, "rule"),
+        set(&["bash", "edit", "write", "bridge_request"])
+    );
+}
+
+/// Every ask anywhere needs you exactly while it waits (I6), every question keeps to what
+/// `ask_user` may ask, and every ask and session is within its bounds.
+#[test]
+fn every_ask_and_session_in_the_fixtures_is_consistent() {
+    use armageddon_proto::local_api::agents::SessionBrief;
+    use armageddon_proto::local_api::agents::asks::AskWhat;
+    let (mut asks, mut sessions) = (0, 0);
+    for (name, fixture) in every_fixture() {
+        let mut found = Vec::new();
+        having(&fixture, "asked_at", &mut found);
+        for value in found {
+            asks += 1;
+            let ask: AskRow = of(value.clone());
+            assert_eq!(ask.needs_you, ask.state.needs_you(), "{name}: {}", ask.id);
+            if let AskWhat::Question(question) = &ask.what {
+                assert_eq!(question.check(), Ok(()), "{name}: {}", ask.id);
+            }
+            let mut fitted = ask.clone();
+            fitted.fit();
+            assert_eq!(fitted, ask, "{name}: {} is within its bounds", ask.id);
+        }
+        let mut found = Vec::new();
+        having(&fixture, "ran_ms", &mut found);
+        // A bridge's exit has its `ran_ms` too; a session has its model.
+        for value in found.into_iter().filter(|v| v.get("model").is_some()) {
+            sessions += 1;
+            let session: SessionBrief = of(value.clone());
+            let mut fitted = session.clone();
+            fitted.fit();
+            assert_eq!(
+                fitted, session,
+                "{name}: {} is within its bounds",
+                session.id
+            );
+        }
+    }
+    assert!(asks > 20, "{asks} asks");
+    assert!(sessions > 15, "{sessions} sessions");
+}
+
+/// The agents' answers are within their bounds: `fit` leaves out and changes nothing.
+#[test]
+fn every_agents_answer_is_within_its_bounds() {
+    use armageddon_proto::local_api::agents::transcript::TranscriptPage;
+    use armageddon_proto::local_api::agents::{AgentList, AgentPage, AgentSession};
+
+    let topic = read(&fixtures().join("topics/agents.json"));
+    let mut list: AgentList = of(topic["response"]["result"]["snapshot"].clone());
+    let before = list.clone();
+    assert_eq!(list.fit(), 0);
+    assert_eq!(list, before);
+
+    let topic = read(&fixtures().join("topics/agent.json"));
+    for value in [
+        topic["response"]["result"]["snapshot"].clone(),
+        result_of("agents.get"),
+    ] {
+        let mut session: AgentSession = of(value);
+        let before = session.clone();
+        assert_eq!(session.fit(), 0);
+        assert_eq!(session, before);
+    }
+    let mut page: TranscriptPage = of(result_of("agents.transcript"));
+    let before = page.clone();
+    assert_eq!(page.fit(), 0);
+    assert_eq!(page, before);
+    let mut page: AgentPage = of(result_of("agents.list"));
+    let before = page.clone();
+    assert_eq!(page.fit(), 0);
+    assert_eq!(page, before);
+}
+
+/// What the person writes, and what the daemon hands over, pass their checks.
+#[test]
+fn the_agents_params_pass_their_checks() {
+    use armageddon_proto::local_api::agents::asks::{AnswerPermission, AnswerQuestion};
+    use armageddon_proto::local_api::agents::live::{LiveHandover, LiveStarted};
+    use armageddon_proto::local_api::agents::settings::PutAgentSettings;
+    use armageddon_proto::local_api::agents::transcript::SendMessage;
+
+    assert_eq!(
+        of::<AnswerPermission>(params_in("agents.answer_permission")).check(),
+        Ok(())
+    );
+    assert_eq!(
+        of::<AnswerQuestion>(params_in("agents.answer_question")).check(),
+        Ok(())
+    );
+    assert_eq!(
+        of::<SendMessage>(params_in("agents.message")).check(),
+        Ok(())
+    );
+    assert_eq!(
+        of::<LiveStarted>(params_in("agents.live_started")).check(),
+        Ok(())
+    );
+    assert_eq!(
+        of::<PutAgentSettings>(params_in("agents.settings_put")).check(),
+        Ok(())
+    );
+    assert_eq!(
+        of::<LiveHandover>(result_of("agents.open_live")).check(),
+        Ok(())
+    );
+    // Back from settings_get, as read, the settings pass too.
+    let settings = result_of("agents.settings_get");
+    assert_eq!(
+        of::<PutAgentSettings>(json!({ "settings": settings })).check(),
+        Ok(())
+    );
+}
+
+/// Minutes a session has run at 11:24: its finished runs, and the one going.
+fn ran(session: &Value) -> i64 {
+    let finished = session["ran_ms"].as_i64().unwrap() / 60_000;
+    finished + session.get("running_since").map_or(0, age)
+}
+
+#[test]
+fn the_m6_fixtures_tell_the_frames_story() {
+    // agents: the current sessions, then "Earlier today".
+    let topic = read(&fixtures().join("topics/agents.json"));
+    let list = &topic["response"]["result"]["snapshot"];
+    let row = |s: &Value| {
+        (
+            s["role"].as_str().unwrap().to_owned(),
+            s["workstream"]["title"].as_str().unwrap_or("").to_owned(),
+            s["state"]["state"].as_str().unwrap().to_owned(),
+            ran(s),
+            s["cost_micros"].as_u64(),
+        )
+    };
+    let current: Vec<_> = list["current"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(row)
+        .collect();
+    let owned = |r: &str, w: &str, s: &str, m: i64, c: u64| {
+        (r.to_owned(), w.to_owned(), s.to_owned(), m, Some(c))
+    };
+    assert_eq!(
+        current[..2],
+        [
+            owned(
+                "investigator",
+                "Checkout latency after v2.31.0",
+                "needs_you",
+                12,
+                380_000
+            ),
+            owned(
+                "coder",
+                "Billing: move to minor units",
+                "working",
+                8,
+                420_000
+            ),
+        ]
+    );
+    assert_eq!(
+        (current[2].0.as_str(), current[2].2.as_str()),
+        ("assistant", "idle")
+    );
+    assert_eq!(current[2].4, Some(60_000));
+    let earlier: Vec<_> = list["earlier"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(row)
+        .collect();
+    assert_eq!(
+        earlier,
+        [
+            owned(
+                "reviewer",
+                "Review: pay/api!118 retry budget",
+                "done",
+                4,
+                210_000
+            ),
+            owned("drafter", "PAY-42 Refund rounding", "done", 1, 30_000),
+            owned(
+                "coder",
+                "Billing: move to minor units",
+                "failed",
+                6,
+                350_000
+            ),
+            owned(
+                "investigator",
+                "OPS-7 Rotate staging certificates",
+                "stopped",
+                2,
+                40_000
+            ),
+        ]
+    );
+    let earlier = list["earlier"].as_array().unwrap();
+    assert_eq!(
+        earlier[0]["state"]["summary"],
+        "1 finding, 2 nitpicks held back"
+    );
+    assert_eq!(earlier[1]["state"]["summary"], "drafted the reply to Dana");
+    assert_eq!(
+        earlier[2]["state"],
+        json!({"state": "failed", "why": {"failure": "error",
+            "text": "the build broke after a rebase"}, "retry": true})
+    );
+    // "Needs you · wants to run a Splunk search"; "Working · running `cargo test -p billing`".
+    let current = list["current"].as_array().unwrap();
+    let wants = &current[0]["state"]["ask"]["what"]["call"];
+    assert_eq!(
+        (&wants["bridge"], &wants["kind"]),
+        (&json!("splunk"), &json!("search"))
+    );
+    assert_eq!(
+        current[1]["state"]["doing"],
+        json!({"tool": "bash", "command": "cargo test -p billing"})
+    );
+
+    // The sessions that prepared the Inbox's cards are these.
+    let previews = read(&fixtures().join("objects/previews.json"));
+    let by = |kind: &str| {
+        previews
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["brief"]["what"]["kind"] == kind)
+            .unwrap()["action"]["packet"]["provenance"]["session"]
+            .clone()
+    };
+    assert_eq!(by("message.reply"), earlier[1]["id"]);
+    assert_eq!(by("change.comment"), earlier[0]["id"]);
+    assert_eq!(by("message.send"), current[0]["id"]);
+
+    // agent-session: Opus 5.5, needs you; the transcript as the frame draws it, oldest first.
+    let session = result_of("agents.get");
+    assert_eq!(session["head"]["model"], "claude-opus-5-5");
+    let mut entries = session["entries"].as_array().unwrap().clone();
+    entries.reverse();
+    let kinds: Vec<_> = entries
+        .iter()
+        .map(|e| e["what"]["entry"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "words", "tool", "tool", "tool", "words", "diff", "tool", "words", "ask"
+        ]
+    );
+    // "Ran saved search checkout-p95 · 1,204 events 2.1 s", "· 3 files 0.6 s", "0.1 s".
+    let tools: Vec<_> = entries[1..4]
+        .iter()
+        .map(|e| {
+            (
+                e["what"]["outcome"]["count"].as_u64(),
+                e["what"]["took_ms"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(tools, [(Some(1204), 2100), (Some(3), 600), (None, 100)]);
+    assert_eq!(
+        entries[1]["what"]["call"]["params"]["scope"],
+        "saved:checkout-p95"
+    );
+    assert_eq!(entries[3]["what"]["call"]["path"], "src/db/pool.rs");
+    // The pool's diff from pay/api!121: 14 context, 15 removed, 15 added, 16 context.
+    let diff = &entries[5]["what"];
+    assert_eq!(diff["path"], "src/db/pool.rs");
+    assert_eq!(diff["source"]["label"], "pay/api!121");
+    let numbers: Vec<_> = diff["hunks"][0]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| (l["old"].as_u64(), l["new"].as_u64()))
+        .collect();
+    assert_eq!(
+        numbers,
+        [
+            (Some(14), Some(14)),
+            (Some(15), None),
+            (None, Some(15)),
+            (Some(16), Some(16))
+        ]
+    );
+    // "Investigator wants to run a Splunk search · 3 min": the same ask in the Inbox and in a
+    // notice, with Always allow offered.
+    let ask = &entries[8]["what"]["ask"];
+    assert_eq!(age(&ask["asked_at"]), 3);
+    assert_eq!(ask["state"]["state"], "waiting");
+    assert_eq!(
+        ask["what"]["always_allow"],
+        json!({"rule": "bridge_request", "bridge": "splunk", "kind": "search"})
+    );
+    let params: Value =
+        serde_json::from_str(ask["what"]["call"]["params"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        params["query"],
+        "index=checkout earliest=-1h | stats p95(duration) by endpoint"
+    );
+    let inbox = read(&fixtures().join("topics/inbox.json"));
+    assert_eq!(&inbox["response"]["result"]["snapshot"]["asks"][0], ask);
+    let notices = read(&fixtures().join("topics/notifications.json"));
+    let asked = notices["pushes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["data"]["what"] == "asked")
+        .unwrap();
+    assert_eq!(&asked["data"]["ask"], ask);
+
+    // agent-question: the coder's question, its two choices each a title and a line.
+    let asks = read(&fixtures().join("objects/asks.json"));
+    let question = asks
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| {
+            a["what"]["question"]
+                .as_str()
+                .is_some_and(|q| q.starts_with("Round once"))
+        })
+        .unwrap();
+    assert_eq!(
+        question["what"]["choices"],
+        json!([
+            {"title": "Round once on the total",
+                "detail": "Line items may not add up to the total by a cent"},
+            {"title": "Add a correction line",
+                "detail": "Every line adds up; invoices get one extra line"}
+        ])
+    );
+
+    // Settings → Agents: the governor's defaults, and no budget anywhere (16 Dec).
+    let settings = result_of("agents.settings_get");
+    let at_once: Vec<_> = settings["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["role"].as_str().unwrap(), r["at_once"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        at_once,
+        [
+            ("triage", 1),
+            ("summarize", 1),
+            ("drafter", 3),
+            ("assistant", 1),
+            ("investigator", 2),
+            ("reviewer", 2),
+            ("coder", 1)
+        ]
+    );
+    assert_eq!(settings["total"], json!({"at_once": 6}));
+    let mut budgets = Vec::new();
+    having(&settings, "per_run_micros", &mut budgets);
+    having(&settings, "per_day_micros", &mut budgets);
+    assert!(budgets.is_empty(), "no budget unless set");
+
+    // Open live hands over no secret: the MCP config is a file, named by its path.
+    let live = result_of("agents.open_live");
+    let args: Vec<_> = live["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect();
+    let at = args.iter().position(|a| *a == "--mcp-config").unwrap();
+    assert!(args[at + 1].starts_with('/') && args[at + 1].ends_with(".json"));
+    assert!(
+        args.windows(2)
+            .any(|w| w == ["--permission-mode", "default"])
+    );
+    // Its environment is the headless runs': the person's own (LANG, USER, CARGO_HOME), with
+    // nothing credential-like and no CLAUDE* but CLAUDE_CONFIG_DIR and what the daemon sets.
+    let names: Vec<_> = live["env"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p[0].as_str().unwrap())
+        .collect();
+    for kept in ["PATH", "HOME", "USER", "LANG", "TMPDIR", "CARGO_HOME"] {
+        assert!(names.contains(&kept), "{kept} in {names:?}");
+    }
+    for name in &names {
+        let upper = name.to_ascii_uppercase();
+        let credential = [
+            "_TOKEN",
+            "_SECRET",
+            "_SECRET_KEY",
+            "_PASSWORD",
+            "_API_KEY",
+            "_ACCESS_KEY",
+            "_CREDENTIALS",
+        ]
+        .iter()
+        .any(|s| upper.ends_with(s))
+            || [
+                "ANTHROPIC_",
+                "OLO_ARMADA_",
+                "ARMAGEDDON_",
+                "AWS_",
+                "AZURE_",
+                "GOOGLE_APPLICATION_CREDENTIALS",
+            ]
+            .iter()
+            .any(|p| upper.starts_with(p))
+            || ["SSH_AUTH_SOCK", "GPG_AGENT_INFO"].contains(&upper.as_str());
+        assert!(!credential, "{name} is stripped");
+        assert!(
+            !upper.starts_with("CLAUDE")
+                || upper == "CLAUDE_CONFIG_DIR"
+                || upper.starts_with("CLAUDE_CODE_DISABLE_"),
+            "{name} is stripped"
+        );
+    }
+
+    // `agents.list` pages on from the snapshot's `next`.
+    assert_eq!(params_in("agents.list")["before"], list["next"]);
+}
+
+/// The Inbox's pushes replayed on its snapshot: the needs-you count is pushed whenever a row
+/// or an ask changes it, and every summary pushed holds the rows and asks that need you.
+#[test]
+fn the_inbox_pushes_its_count_whenever_it_changes() {
+    let topic = read(&fixtures().join("topics/inbox.json"));
+    let snapshot = &topic["response"]["result"]["snapshot"];
+    let mut needing: BTreeSet<String> = snapshot["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .chain(snapshot["asks"].as_array().unwrap())
+        .filter(|r| r["needs_you"] == true)
+        .map(|r| r["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(snapshot["needs_you"], json!(needing.len()));
+    let mut owed = None;
+    let mut counts = Vec::new();
+    for push in topic["pushes"].as_array().unwrap() {
+        let data = &push["data"];
+        let before = needing.len();
+        match data["change"].as_str().unwrap() {
+            "summary" => {
+                assert_eq!(data["summary"]["needs_you"], json!(needing.len()), "{push}");
+                counts.push(needing.len());
+                owed = None;
+                continue;
+            }
+            "row" | "ask" => {
+                let row = data.get("row").or(data.get("ask")).unwrap();
+                let id = row["id"].as_str().unwrap().to_owned();
+                if row["needs_you"] == true {
+                    needing.insert(id);
+                } else {
+                    needing.remove(&id);
+                }
+            }
+            "removed" | "ask_removed" => {
+                let row = data.get("row").or(data.get("ask")).unwrap();
+                needing.remove(row["id"].as_str().unwrap());
+            }
+            other => panic!("{other}"),
+        }
+        assert_eq!(owed, None, "a summary follows a change of the count");
+        if needing.len() != before {
+            owed = Some(needing.len());
+        }
+    }
+    assert_eq!(owed, None, "a summary follows a change of the count");
+    // Dana's reply goes out (7), the Splunk search is answered (6), the rounding question
+    // comes (7).
+    assert_eq!(counts, [8, 7, 6, 7]);
+}
+
+/// Every ask anywhere ends at or after it was asked, and an ask's entry is at its `asked_at`.
+/// Each topic's notices come in time order. A session that failed on its budget says what it
+/// spent.
+#[test]
+fn the_agents_times_hold_together() {
+    for (name, fixture) in every_fixture() {
+        let mut asks = Vec::new();
+        having(&fixture, "asked_at", &mut asks);
+        for ask in asks {
+            if let Some(at) = ask["state"].get("at") {
+                let at: jiff::Timestamp = at.as_str().unwrap().parse().unwrap();
+                let asked: jiff::Timestamp = ask["asked_at"].as_str().unwrap().parse().unwrap();
+                assert!(
+                    at >= asked,
+                    "{name}: {} ends before it was asked",
+                    ask["id"]
+                );
+            }
+        }
+        let mut entries = Vec::new();
+        having(&fixture, "n", &mut entries);
+        for entry in entries {
+            if entry["what"]["entry"] == "ask" {
+                assert_eq!(
+                    entry["at"], entry["what"]["ask"]["asked_at"],
+                    "{name}: entry {}",
+                    entry["n"]
+                );
+            }
+        }
+        let mut sessions = Vec::new();
+        having(&fixture, "ran_ms", &mut sessions);
+        for session in sessions {
+            if let Some(most) = session["state"]["why"].get("most_micros") {
+                assert!(
+                    session["cost_micros"].as_u64() >= most.as_u64(),
+                    "{name}: {} says what it spent",
+                    session["id"]
+                );
+            }
+        }
+    }
+    let notices = read(&fixtures().join("topics/notifications.json"));
+    let times: Vec<jiff::Timestamp> = notices["pushes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["data"]["at"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert!(times.windows(2).all(|w| w[0] <= w[1]), "{times:?}");
 }

@@ -118,10 +118,10 @@ impl Store {
         }
         let total = self.count(&format!("state_name IN {IN_INBOX}"), [])?;
         let shown = u32::try_from(briefs.len()).unwrap_or(u32::MAX);
-        let mut inbox = Inbox {
-            rows: briefs,
-            more: total.saturating_sub(shown),
-            summary: Summary {
+        let mut inbox = Inbox::new(
+            briefs,
+            total.saturating_sub(shown),
+            Summary {
                 needs_you: self.count("needs_you = 1", [])?,
                 counts: Counts {
                     deferred: self.count("state_name = 'deferred'", [])?,
@@ -134,7 +134,7 @@ impl Store {
                 behind: self.behind(now)?,
                 watching: self.watching()?,
             },
-        };
+        );
         inbox.fit();
         Ok(inbox)
     }

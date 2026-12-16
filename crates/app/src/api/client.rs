@@ -547,11 +547,13 @@ impl Client {
                 *self.log_snapshots.entry(id.clone()).or_default() += 1;
                 self.data.logs.insert(id, page);
             }
-            // M4's topics: the app doesn't watch them yet.
+            // M4's and M6's topics: the app doesn't watch them yet.
             Snapshot::Inbox(_)
             | Snapshot::Workstreams(_)
             | Snapshot::Activity(_)
-            | Snapshot::Notifications(_) => {}
+            | Snapshot::Notifications(_)
+            | Snapshot::Agents(_)
+            | Snapshot::Agent(..) => {}
         }
         if let Some(watch) = self.watched.get_mut(&topic) {
             watch.seq = Some(subscribed.seq);
@@ -627,11 +629,13 @@ fn apply(data: &mut Data, change: PushData) {
                 }
             }
         }
-        // M4's topics: the app doesn't watch them yet.
+        // M4's and M6's topics: the app doesn't watch them yet.
         PushData::Inbox(_)
         | PushData::Workstreams(_)
         | PushData::Activity(_)
-        | PushData::Notifications(_) => {}
+        | PushData::Notifications(_)
+        | PushData::Agents(_)
+        | PushData::Agent(..) => {}
     }
 }
 
@@ -814,7 +818,21 @@ mod tests {
                 ProposalsAnswerUnknown,
                 SuggestionsAccept,
                 AutonomySet,
-                AutonomyRemoveOverride
+                AutonomyRemoveOverride,
+                AgentsList,
+                AgentsGet,
+                AgentsTranscript,
+                AgentsSettingsGet,
+                AgentsStop,
+                AgentsAnswerPermission,
+                AgentsAnswerQuestion,
+                AgentsMessage,
+                AgentsOpenLive,
+                AgentsLiveStarted,
+                AgentsHandBack,
+                AgentsRetry,
+                AgentsSettingsPut,
+                AgentsInvestigate
             );
             let name = file.display();
             assert_eq!(result, golden["response"]["result"], "{name}: the result");

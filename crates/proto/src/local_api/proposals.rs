@@ -36,7 +36,7 @@ use serde_json::{Number, Value};
 use crate::actions::{Preconditions, Receipt};
 use crate::error::{ErrorDetail, Problem};
 use crate::events::{Actor, Location};
-use crate::ids::{BridgeId, IdempotencyKey, Link, Name, OpaqueId, Ref};
+use crate::ids::{BridgeId, IdempotencyKey, Link, Name, Ref};
 use crate::jcs::{JcsError, PayloadHash};
 use crate::limits::MAX_CALL_BODY_BYTES;
 use crate::requests::{ChangeDiffResult, ObjectResult};
@@ -46,7 +46,7 @@ use crate::vocab::{ActionKind, EventKind, PreconditionName};
 
 use super::bounds::{MAX_LABEL_CHARS, json_len, too_long};
 use super::events::FoundEvent;
-use super::ids::{Cursor, ProposalId, RuleId, WatchId, WorkstreamId};
+use super::ids::{Cursor, ProposalId, RuleId, SessionId, WatchId, WorkstreamId};
 use super::workstreams::{WorkstreamState, WorkstreamTitle};
 
 /// A packet's `why_now`, in characters: the agents' own bound for it. At least one.
@@ -290,6 +290,32 @@ pub enum AgentRole {
     Coder,
 }
 
+impl AgentRole {
+    /// Every role, in plan §3.5's order.
+    pub const ALL: [AgentRole; 7] = [
+        AgentRole::Triage,
+        AgentRole::Summarize,
+        AgentRole::Drafter,
+        AgentRole::Assistant,
+        AgentRole::Investigator,
+        AgentRole::Reviewer,
+        AgentRole::Coder,
+    ];
+
+    /// Its name on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Triage => "triage",
+            Self::Summarize => "summarize",
+            Self::Drafter => "drafter",
+            Self::Assistant => "assistant",
+            Self::Investigator => "investigator",
+            Self::Reviewer => "reviewer",
+            Self::Coder => "coder",
+        }
+    }
+}
+
 /// What *Details* holds (plan §4 M4): defined once, and what the agents' `propose_action` takes.
 /// Every text is agent or playbook text, which the app shows as such and never as its own words.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -356,7 +382,7 @@ pub enum Provenance {
     /// A deterministic playbook, by name.
     Playbook { name: Name },
     /// An agent's session: *View session*.
-    Agent { role: AgentRole, session: OpaqueId },
+    Agent { role: AgentRole, session: SessionId },
     /// `dev.propose`, standing in for an agent until M6.
     Dev,
 }
@@ -1175,7 +1201,7 @@ mod tests {
     fn packet() -> Packet {
         serde_json::from_value(json!({
             "why_now": "Dana asked 2 h ago, and the release is Thursday",
-            "provenance": {"by": "agent", "role": "drafter", "session": "s1"},
+            "provenance": {"by": "agent", "role": "drafter", "session": "ses_01JFN0000000000000DRAFTER1"},
             "prepared_at": "2026-12-15T11:18:00Z"
         }))
         .unwrap()

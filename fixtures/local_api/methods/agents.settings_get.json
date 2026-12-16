@@ -1,0 +1,52 @@
+{
+  "request": {
+    "id": 203,
+    "method": "agents.settings_get"
+  },
+  "response": {
+    "id": 203,
+    "result": {
+      "revision": 4,
+      "roles": [
+        {
+          "role": "triage",
+          "model": "haiku",
+          "at_once": 1
+        },
+        {
+          "role": "summarize",
+          "model": "haiku",
+          "at_once": 1
+        },
+        {
+          "role": "drafter",
+          "model": "opus",
+          "at_once": 3
+        },
+        {
+          "role": "assistant",
+          "model": "opus",
+          "at_once": 1
+        },
+        {
+          "role": "investigator",
+          "model": "opus",
+          "at_once": 2
+        },
+        {
+          "role": "reviewer",
+          "model": "opus",
+          "at_once": 2
+        },
+        {
+          "role": "coder",
+          "model": "opus",
+          "at_once": 1
+        }
+      ],
+      "total": {
+        "at_once": 6
+      }
+    }
+  }
+}

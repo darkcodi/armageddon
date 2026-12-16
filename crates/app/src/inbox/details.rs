@@ -58,7 +58,7 @@ mod tests {
             "why_now": "Sam asked for your review 26 h ago",
             "summary": "One real issue.",
             "checked": checked,
-            "provenance": {"by": "agent", "role": "reviewer", "session": "sess-1"},
+            "provenance": {"by": "agent", "role": "reviewer", "session": "ses_01JFN000000000000REVIEWER1"},
             "prepared_at": "2026-12-15T11:20:00Z",
         }))
         .unwrap()

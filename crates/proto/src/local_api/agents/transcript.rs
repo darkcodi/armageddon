@@ -1,0 +1,276 @@
+//! A session's transcript, in entries: the agent's words, its tool calls, the diffs it read or
+//! made, your messages, and what it asked of you with how you answered.
+//!
+//! **Data, never instructions (I4).** The agent's words, a tool call's input, a diff's lines
+//! and every count came from the session or from the sources it read: agent text, or the
+//! sources' own. The app draws each as text, never as markup and never in its own voice. A
+//! tool row is worded by the app from its [`ToolCall`] ("Ran saved search `checkout-p95` ·
+//! 1,204 events"); no sentence of the daemon's is in it.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::Problem;
+use crate::ids::BridgeId;
+use crate::serde_util::is_default;
+use crate::time::Timestamp;
+use crate::vocab::{RequestKind, StandardRequestKind};
+
+use crate::local_api::bounds::too_long;
+use crate::local_api::ids::{Cursor, ProposalId, SessionId};
+use crate::local_api::proposals::done;
+use crate::local_api::workstreams::not_empty;
+
+use super::asks::AskRow;
+
+/// The agent's words in one entry, in characters: the daemon splits longer words into
+/// entries, in order.
+pub const MAX_WORDS_CHARS: usize = 20_000;
+/// Your message to a session, in characters.
+pub const MAX_MESSAGE_CHARS: usize = 20_000;
+/// A command in a tool row, in characters, "…" included.
+pub const MAX_COMMAND_CHARS: usize = 2_000;
+/// A path or a pattern in a tool row or a diff, in characters, "…" included.
+pub const MAX_TOOL_PATH_CHARS: usize = 500;
+/// A note's text or a search's query in a tool row, in characters, "…" included.
+pub const MAX_TOOL_TEXT_CHARS: usize = 500;
+/// An `other` tool's name, in characters, "…" included.
+pub const MAX_TOOL_NAME_CHARS: usize = 200;
+/// A diff's hunks, its lines in all, and each line in characters.
+pub const MAX_DIFF_HUNKS: usize = 100;
+pub const MAX_DIFF_LINES: usize = 1_000;
+pub const MAX_DIFF_LINE_CHARS: usize = 500;
+/// The entries a session's topic snapshot and `agents.get` carry: the newest.
+pub const SESSION_ENTRIES: u32 = 50;
+
+/// One entry, numbered from 1 within its session. A push of an entry whose `n` is held
+/// replaces it: words as they stream, a tool row once its call ends, an ask once answered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Entry {
+    pub n: u64,
+    /// When it began: the first words, a call's start, an ask's `asked_at`. Kept when the
+    /// entry is replaced.
+    pub at: Timestamp,
+    pub what: EntryWhat,
+}
+
+/// `{"entry": "words", "text": "..."}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "entry", rename_all = "snake_case")]
+pub enum EntryWhat {
+    /// The agent's words: agent text, at most [`MAX_WORDS_CHARS`] characters.
+    Words {
+        text: String,
+    },
+    /// A tool call. `outcome` and `took_ms` come once it ends.
+    Tool {
+        call: ToolCall,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<Outcome>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        took_ms: Option<u64>,
+    },
+    Diff(Diff),
+    /// Your message, as you wrote it.
+    You {
+        text: String,
+    },
+    /// A permission request or a question, with how it was answered.
+    Ask {
+        ask: Box<AskRow>,
+    },
+}
+
+/// A tool call, by tool, from its input. `{"tool": "bash", "command": "cargo test -p billing"}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "tool", rename_all = "snake_case")]
+pub enum ToolCall {
+    Bash {
+        command: String,
+    },
+    Read {
+        path: String,
+    },
+    Grep {
+        pattern: String,
+    },
+    Glob {
+        pattern: String,
+    },
+    Edit {
+        path: String,
+    },
+    Write {
+        path: String,
+    },
+    /// `bridge_request`: "Ran saved search `checkout-p95`" is a Splunk `search` and its params.
+    Bridge {
+        bridge: BridgeId,
+        kind: RequestKind,
+        /// The params, cut to fit a row ([`gist`](crate::local_api::bounds::gist)).
+        params: Value,
+        #[serde(default, skip_serializing_if = "is_default")]
+        params_cut: bool,
+    },
+    /// `events_search`.
+    EventsSearch {
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bridge: Option<BridgeId>,
+    },
+    /// `events_get`: how many it asked for.
+    EventsGet {
+        count: u32,
+    },
+    WorkstreamGet,
+    WorkstreamNote {
+        text: String,
+    },
+    PinSet,
+    /// `propose_action`: the proposal it made, once made.
+    ProposeAction {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposal: Option<ProposalId>,
+    },
+    /// Any other tool: its name and its input, cut as a gist.
+    Other {
+        name: String,
+        input: Value,
+        #[serde(default, skip_serializing_if = "is_default")]
+        input_cut: bool,
+    },
+}
+
+/// The glyph a tool row has (DESIGN: `search`, `git-compare`, `file-text`, `terminal`): the
+/// app's, from the call, never sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToolGlyph {
+    Search,
+    Compare,
+    Read,
+    Run,
+    Edit,
+    Other,
+}
+
+impl ToolCall {
+    pub fn glyph(&self) -> ToolGlyph {
+        match self {
+            Self::Bash { .. } => ToolGlyph::Run,
+            Self::Read { .. } | Self::EventsGet { .. } | Self::WorkstreamGet => ToolGlyph::Read,
+            Self::Grep { .. } | Self::Glob { .. } | Self::EventsSearch { .. } => ToolGlyph::Search,
+            Self::Edit { .. } | Self::Write { .. } => ToolGlyph::Edit,
+            Self::Bridge { kind, .. } => match kind.standard() {
+                Some(StandardRequestKind::Search) => ToolGlyph::Search,
+                Some(StandardRequestKind::ChangeDiff) => ToolGlyph::Compare,
+                Some(StandardRequestKind::Object | StandardRequestKind::Thread) => ToolGlyph::Read,
+                _ => ToolGlyph::Other,
+            },
+            Self::WorkstreamNote { .. }
+            | Self::PinSet
+            | Self::ProposeAction { .. }
+            | Self::Other { .. } => ToolGlyph::Other,
+        }
+    }
+}
+
+/// How a call ended.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Outcome {
+    pub status: OutcomeStatus,
+    /// What it found, from Armageddon's own tools' answers: "1,204 events", "3 files".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub count: Option<u64>,
+    /// Bash's exit status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit: Option<i32>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutcomeStatus {
+    #[default]
+    Ok,
+    Error,
+    /// Not allowed: by you, by the daemon or by the coder's fence.
+    Denied,
+}
+
+/// A diff the agent read or made: a path, where it comes from, and hunks with their line
+/// numbers. Its lines are the source's or the agent's text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Diff {
+    pub path: String,
+    pub source: DiffSource,
+    pub hunks: Vec<Hunk>,
+    /// Some hunks or lines were left out to keep within the bounds.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub cut: bool,
+}
+
+/// `{"source": "change", "label": "pay/api!121"}` or `{"source": "worktree"}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "source", rename_all = "snake_case")]
+pub enum DiffSource {
+    /// A change's diff from a bridge: its label is the source's.
+    Change { label: String },
+    /// The coder's own edit in its worktree, not committed.
+    Worktree,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hunk {
+    pub lines: Vec<DiffLine>,
+}
+
+/// A context line has both numbers, a removed line `old` alone, an added line `new` alone.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffLine {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new: Option<u32>,
+    pub text: String,
+}
+
+/// `agents.transcript`: entries before `before`, newest first. `not_found` for an unknown
+/// session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetTranscript {
+    pub session: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<Cursor>,
+    /// See [`page_limit`](crate::local_api::proposals::page_limit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// A page of entries, newest first; `next` gives the ones before.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TranscriptPage {
+    pub entries: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<Cursor>,
+}
+
+/// `agents.message`: your message to a session, 1 to [`MAX_MESSAGE_CHARS`] characters,
+/// answered with its entry.
+///
+/// - Working, the agent gets it at its next turn.
+/// - Idle, done, failed or stopped, it resumes the session: a new run, through the governor.
+/// - `conflict` while it needs you (the bar takes the field's place), while live (you type in
+///   the terminal) and while queued.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendMessage {
+    pub session: SessionId,
+    pub text: String,
+}
+
+impl SendMessage {
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        not_empty(&mut problems, "text", &self.text);
+        too_long(&mut problems, "text", &self.text, MAX_MESSAGE_CHARS);
+        done(problems)
+    }
+}

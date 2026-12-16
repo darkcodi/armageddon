@@ -1,0 +1,29 @@
+{
+  "request": {
+    "id": 212,
+    "method": "agents.retry",
+    "params": {
+      "session": "ses_01JFN000000000000000CODER1"
+    }
+  },
+  "response": {
+    "id": 212,
+    "result": {
+      "id": "ses_01JFN000000000000000CODER1",
+      "role": "coder",
+      "workstream": {
+        "id": "ws_01JFW000000000000000000BMN",
+        "title": "Billing: move to minor units"
+      },
+      "model": "claude-opus-5-5",
+      "state": {
+        "state": "queued",
+        "why": "at_once",
+        "since": "2026-12-15T11:24:00Z"
+      },
+      "started_at": "2026-12-15T09:02:00Z",
+      "ran_ms": 360000,
+      "cost_micros": 350000
+    }
+  }
+}

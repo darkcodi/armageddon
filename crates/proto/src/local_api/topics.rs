@@ -10,6 +10,8 @@
 //! | `workstreams` | every [`WorkstreamHead`] not done or archived, as a [`WorkstreamList`] | [`WorkstreamsChange`]: a workstream changed (its decisions, state or title), or left the list |
 //! | `activity` | the newest [`PAGE`](super::proposals::PAGE) items, as an [`ActivityPage`] | an [`ActivityItem`], new or whose state changed: replace the one with its id, or add it |
 //! | `notifications` | `[]`: notices are moments | a [`Notice`] per toast or system banner |
+//! | `agents` | an [`AgentList`]: the sessions not ended, and the newest ended page | [`AgentsChange`]: a session came or changed, or was removed |
+//! | `agent:<id>` | an [`AgentSession`]: its head and newest entries | [`SessionChange`]: its head changed, or an entry came or changed |
 //!
 //! Every snapshot and push is brought within its bounds by its type's `fit` first
 //! ([`bounds`](super::bounds)). A workstream's page asks `workstreams.get` again when a push for it comes on `workstreams`, as
@@ -30,9 +32,10 @@ use crate::ids::BridgeId;
 use crate::limits::InvalidValue;
 
 use super::activity::{ActivityItem, ActivityPage};
+use super::agents::{AgentList, AgentSession, AgentsChange, SessionChange};
 use super::bridges::{Bridge, LogLine, LogPage};
 use super::coverage::ScopeSummary;
-use super::ids::WorkstreamId;
+use super::ids::{SessionId, WorkstreamId};
 use super::inbox::{Inbox, InboxChange, Notice};
 use super::wire::{LAGGED, Push};
 use super::workstreams::{WorkstreamHead, WorkstreamList};
@@ -48,9 +51,13 @@ pub enum Topic {
     Workstreams,
     Activity,
     Notifications,
+    Agents,
+    /// `agent:<id>`: one session's head and transcript.
+    Agent(SessionId),
 }
 
 const BRIDGE_LOG: &str = "bridge_log:";
+const AGENT: &str = "agent:";
 
 impl fmt::Display for Topic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -62,6 +69,8 @@ impl fmt::Display for Topic {
             Self::Workstreams => f.write_str("workstreams"),
             Self::Activity => f.write_str("activity"),
             Self::Notifications => f.write_str("notifications"),
+            Self::Agents => f.write_str("agents"),
+            Self::Agent(id) => write!(f, "{AGENT}{id}"),
         }
     }
 }
@@ -77,17 +86,24 @@ impl FromStr for Topic {
             "workstreams" => Ok(Self::Workstreams),
             "activity" => Ok(Self::Activity),
             "notifications" => Ok(Self::Notifications),
-            _ => match text.strip_prefix(BRIDGE_LOG) {
-                Some(id) => id.parse().map(Self::BridgeLog),
-                None if text == LAGGED => Err(InvalidValue::invalid(
-                    "topic",
-                    format_args!("`{LAGGED}` is no topic to subscribe to"),
-                )),
-                None => Err(InvalidValue::invalid(
-                    "topic",
-                    format_args!("no topic `{text}`"),
-                )),
-            },
+            "agents" => Ok(Self::Agents),
+            _ => {
+                if let Some(id) = text.strip_prefix(BRIDGE_LOG) {
+                    id.parse().map(Self::BridgeLog)
+                } else if let Some(id) = text.strip_prefix(AGENT) {
+                    id.parse().map(Self::Agent)
+                } else if text == LAGGED {
+                    Err(InvalidValue::invalid(
+                        "topic",
+                        format_args!("`{LAGGED}` is no topic to subscribe to"),
+                    ))
+                } else {
+                    Err(InvalidValue::invalid(
+                        "topic",
+                        format_args!("no topic `{text}`"),
+                    ))
+                }
+            }
         }
     }
 }
@@ -143,6 +159,10 @@ impl Subscribed {
             Snapshot::Notifications(notices) => {
                 (Topic::Notifications, serde_json::to_value(notices)?)
             }
+            Snapshot::Agents(list) => (Topic::Agents, serde_json::to_value(list)?),
+            Snapshot::Agent(id, session) => {
+                (Topic::Agent(id.clone()), serde_json::to_value(session)?)
+            }
         };
         Ok(Self {
             topic,
@@ -162,6 +182,8 @@ impl Subscribed {
             Topic::Workstreams => Snapshot::Workstreams(from_value(value)?),
             Topic::Activity => Snapshot::Activity(from_value(value)?),
             Topic::Notifications => Snapshot::Notifications(from_value(value)?),
+            Topic::Agents => Snapshot::Agents(Box::new(from_value(value)?)),
+            Topic::Agent(id) => Snapshot::Agent(id.clone(), Box::new(from_value(value)?)),
         })
     }
 }
@@ -177,6 +199,8 @@ pub enum Snapshot {
     Activity(ActivityPage),
     /// Always empty: see the module doc.
     Notifications(Vec<Notice>),
+    Agents(Box<AgentList>),
+    Agent(SessionId, Box<AgentSession>),
 }
 
 /// A push's `data` on `bridges`: `{"change": "changed", "bridge": {...}}` or
@@ -227,6 +251,8 @@ pub enum PushData {
     Workstreams(WorkstreamsChange),
     Activity(Box<ActivityItem>),
     Notifications(Box<Notice>),
+    Agents(AgentsChange),
+    Agent(SessionId, SessionChange),
 }
 
 impl Push {
@@ -243,6 +269,10 @@ impl Push {
             PushData::Activity(item) => (Topic::Activity, serde_json::to_value(item)?),
             PushData::Notifications(notice) => {
                 (Topic::Notifications, serde_json::to_value(notice)?)
+            }
+            PushData::Agents(change) => (Topic::Agents, serde_json::to_value(change)?),
+            PushData::Agent(id, change) => {
+                (Topic::Agent(id.clone()), serde_json::to_value(change)?)
             }
         };
         Ok(Self {
@@ -263,6 +293,8 @@ impl Push {
             Topic::Workstreams => PushData::Workstreams(from_value(value)?),
             Topic::Activity => PushData::Activity(Box::new(from_value(value)?)),
             Topic::Notifications => PushData::Notifications(Box::new(from_value(value)?)),
+            Topic::Agents => PushData::Agents(from_value(value)?),
+            Topic::Agent(id) => PushData::Agent(id.clone(), from_value(value)?),
         })
     }
 }

@@ -317,8 +317,9 @@ impl Conn {
                     },
                 )
             }
-            // Served with M4-api-activity.
-            Topic::Activity => {
+            // Activity is served with M4-api-activity, the agents' topics with M6's. Each is
+            // named, so a topic added to proto stops the build here.
+            Topic::Activity | Topic::Agents | Topic::Agent(_) => {
                 return Some(Response::error(
                     id,
                     ApiError::invalid_params(

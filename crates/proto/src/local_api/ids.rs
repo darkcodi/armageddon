@@ -1,7 +1,7 @@
 //! The daemon's own ids, which only the local API carries: a prefix and a ULID, as SPEC §6.3's
 //! are. The daemon makes them; a client only passes them back.
 
-use crate::ids::check_prefixed_ulid;
+use crate::ids::{alnum, ascii_grammar, check_prefixed_ulid};
 use crate::macros::checked_string;
 
 checked_string! {
@@ -51,6 +51,43 @@ checked_string! {
     pub struct RuleId;
     check = |value| check_prefixed_ulid(value, "rule id", "rule_");
     schema = {"type": "string", "pattern": "^rule_[A-Za-z0-9]{26}$"};
+}
+
+checked_string! {
+    /// An agent's session: `ses_` and a ULID. The daemon's own id for it; Claude Code's session
+    /// id crosses only in an Open live handover.
+    pub struct SessionId;
+    check = |value| check_prefixed_ulid(value, "session id", "ses_");
+    schema = {"type": "string", "pattern": "^ses_[A-Za-z0-9]{26}$"};
+}
+
+checked_string! {
+    /// An agent's ask, a permission request's or a question's: `ask_` and a ULID.
+    pub struct AskId;
+    check = |value| check_prefixed_ulid(value, "ask id", "ask_");
+    schema = {"type": "string", "pattern": "^ask_[A-Za-z0-9]{26}$"};
+}
+
+checked_string! {
+    /// One time a session was opened live: `live_` and a ULID. Live started and Hand back name
+    /// it, so a call for an earlier one is refused.
+    pub struct LiveId;
+    check = |value| check_prefixed_ulid(value, "live id", "live_");
+    schema = {"type": "string", "pattern": "^live_[A-Za-z0-9]{26}$"};
+}
+
+checked_string! {
+    /// A model as Claude Code takes it: the id it reports (`claude-opus-5-5`) or an alias
+    /// (`opus`). 1 to 100 of `[A-Za-z0-9._:[]-]`, the first a letter or digit, so it never
+    /// reads as a flag of claude's.
+    pub struct ModelName;
+    check = |value| {
+        fn allowed(b: u8) -> bool {
+            alnum(b) || matches!(b, b'.' | b'_' | b':' | b'[' | b']' | b'-')
+        }
+        ascii_grammar(value, "model", alnum, allowed, 100)
+    };
+    schema = {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._:\\[\\]-]{0,99}$"};
 }
 
 /// Where a page ends: given back as `before` for the next one. Opaque to the client.

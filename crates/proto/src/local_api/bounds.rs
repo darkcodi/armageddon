@@ -20,8 +20,9 @@
 //! | [`ProposalBrief`] | [`MAX_BRIEF_BYTES`] | nothing: its texts are cut, its payload is a [`gist`] |
 //! | [`Proposal`] | [`MAX_PROPOSAL_BYTES`] | the oldest context events, revisions older than the current one, charts, objects, the diff |
 //! | [`Workstream`] | [`MAX_WORKSTREAM_BYTES`] | the oldest timeline items, the oldest events since you looked, the oldest notes |
-//! | [`Inbox`] | [`MAX_INBOX_BYTES`] | the oldest rows, counted in `more` |
-//! | A page: [`TimelinePage`], [`ActivityPage`], [`ProposalPage`], [`RecentPage`] | [`MAX_PAGE_BYTES`] | its oldest items, never its first: the daemon makes `next` from the last item kept |
+//! | [`Inbox`] | [`MAX_INBOX_BYTES`] | the oldest rows, counted in `more`; then the oldest asks, counted in `asks_more` |
+//! | An agents' list, a session: [`AgentList`](super::agents::AgentList), [`AgentSession`](super::agents::AgentSession) | [`MAX_PAGE_BYTES`] | the oldest ended sessions, then the oldest current ones (`current_more`); a session's oldest entries |
+//! | A page: [`TimelinePage`], [`ActivityPage`], [`ProposalPage`], [`RecentPage`], [`AgentPage`](super::agents::AgentPage), [`TranscriptPage`](super::agents::transcript::TranscriptPage) | [`MAX_PAGE_BYTES`] | its oldest items, never its first: the daemon makes `next` from the last item kept |
 //!
 //! What a proposal never loses is its current payload, preconditions and hash, its draft and
 //! its packet: all bounded where they're made, so a fit always exists.
@@ -35,6 +36,7 @@ use crate::events::{Actor, FieldValue, Fields, Location};
 use crate::ids::Link;
 
 use super::activity::{ActivityItem, ActivityPage, Happened};
+use super::agents::asks::AskRow;
 use super::events::FoundEvent;
 use super::inbox::{Inbox, InboxChange, Notice, Summary};
 use super::proposals::{
@@ -215,7 +217,7 @@ fn strip(event: &mut FoundEvent) {
 }
 
 /// Keeps at most `most` entries; answers how many it left out.
-fn keep<T>(list: &mut Vec<T>, most: usize) -> u32 {
+pub(crate) fn keep<T>(list: &mut Vec<T>, most: usize) -> u32 {
     let over = list.len().saturating_sub(most);
     list.truncate(most);
     u32::try_from(over).unwrap_or(u32::MAX)
@@ -551,7 +553,7 @@ impl Workstream {
 
 /// Leaves out a page's last items, never its first, until it is within `budget`; answers how
 /// many it left out.
-fn shed<P: Serialize, T: Serialize>(
+pub(crate) fn shed<P: Serialize, T: Serialize>(
     page: &mut P,
     budget: usize,
     keep_first: usize,
@@ -678,12 +680,18 @@ impl Summary {
 impl Inbox {
     /// At most [`MAX_INBOX_ROWS`](super::inbox::MAX_INBOX_ROWS) rows, each fit, then within
     /// [`MAX_INBOX_BYTES`]; the rows left out are the oldest, counted in `more`.
+    ///
+    /// Then its asks: at most [`MAX_INBOX_ASKS`](super::inbox::MAX_INBOX_ASKS), each fit, and
+    /// past the budget still, the oldest left out and counted in `asks_more`.
     pub fn fit(&mut self) {
         self.summary.fit();
         self.more += keep(&mut self.rows, super::inbox::MAX_INBOX_ROWS);
         self.rows.iter_mut().for_each(ProposalBrief::fit);
+        self.asks_more += keep(&mut self.asks, super::inbox::MAX_INBOX_ASKS);
+        self.asks.iter_mut().for_each(AskRow::fit);
         let dropped = shed(self, MAX_INBOX_BYTES, 0, |inbox| &mut inbox.rows);
         self.more += dropped;
+        self.asks_more += shed(self, MAX_INBOX_BYTES, 0, |inbox| &mut inbox.asks);
     }
 }
 
@@ -692,13 +700,17 @@ impl InboxChange {
         match self {
             Self::Row { row } | Self::Removed { row } => row.fit(),
             Self::Summary { summary } => summary.fit(),
+            Self::Ask { ask } | Self::AskRemoved { ask } => ask.fit(),
         }
     }
 }
 
 impl Notice {
     pub fn fit(&mut self) {
-        self.proposal.fit();
+        match self {
+            Self::About { proposal, .. } => proposal.fit(),
+            Self::Asked { ask, .. } => ask.fit(),
+        }
     }
 }
 
@@ -989,7 +1001,7 @@ mod tests {
             "why_now": worst(200), "summary": worst(2_000), "sources": vec![source; 20],
             "checked": vec![json!({"text": worst(2_000)}); 20], "risk": worst(2_000),
             "alternatives": vec![worst(2_000); 5],
-            "provenance": {"by": "agent", "role": "drafter", "session": "s".repeat(512)},
+            "provenance": {"by": "agent", "role": "drafter", "session": "ses_01JFN0000000000000DRAFTER1"},
             "prepared_at": T
         })
     }
@@ -1210,14 +1222,31 @@ mod tests {
         assert!(json_len(&recent) <= MAX_PAGE_BYTES);
     }
 
+    /// A thousand of the largest rows and a hundred and twenty of the largest asks come within
+    /// a line: past [`MAX_INBOX_ASKS`] the oldest asks are counted in `asks_more`, then rows go,
+    /// counted in `more`, and every ask kept stays.
+    #[test]
+    fn the_inbox_of_the_largest_rows_and_asks_is_within_a_line() {
+        use crate::local_api::inbox::MAX_INBOX_ASKS;
+        let mut inbox = Inbox::new(vec![largest_brief(); 1_000], 0, Summary::default());
+        inbox.asks = vec![crate::local_api::agents::tests::largest_ask(); MAX_INBOX_ASKS + 20];
+        inbox.fit();
+        assert!(json_len(&inbox) <= MAX_INBOX_BYTES);
+        assert_eq!(inbox.rows.len() as u32 + inbox.more, 1_000);
+        assert_eq!(
+            inbox.asks.len(),
+            MAX_INBOX_ASKS,
+            "asks stay while rows can go"
+        );
+        assert_eq!(inbox.asks_more, 20);
+        let line = Subscribed::new(u64::MAX, &Snapshot::Inbox(Box::new(inbox))).unwrap();
+        assert!(json_len(&line) + 64 <= MAX_LINE);
+    }
+
     /// A thousand of the largest rows come within a line, the oldest counted in `more`.
     #[test]
     fn the_inbox_of_the_largest_rows_is_within_a_line() {
-        let mut inbox = Inbox {
-            rows: vec![largest_brief(); 1_000],
-            more: 0,
-            summary: Summary::default(),
-        };
+        let mut inbox = Inbox::new(vec![largest_brief(); 1_000], 0, Summary::default());
         inbox.fit();
         assert!(json_len(&inbox) <= MAX_INBOX_BYTES);
         assert_eq!(inbox.rows.len() as u32 + inbox.more, 1_000);

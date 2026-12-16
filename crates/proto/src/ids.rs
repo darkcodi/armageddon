@@ -27,7 +27,7 @@ const KEY_CHAR_CLASS: &str =
     r"[^\x00-\x20\x7f-\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]";
 
 /// Checks an ASCII grammar of the form `first rest*`, with a length in bytes.
-fn ascii_grammar(
+pub(crate) fn ascii_grammar(
     value: &str,
     what: &str,
     first: fn(u8) -> bool,
@@ -79,7 +79,7 @@ fn type_rest(b: u8) -> bool {
     lower_digit(b) || matches!(b, b'_' | b'.' | b'-')
 }
 
-fn alnum(b: u8) -> bool {
+pub(crate) fn alnum(b: u8) -> bool {
     b.is_ascii_alphanumeric()
 }
 

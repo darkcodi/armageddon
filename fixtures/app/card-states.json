@@ -660,7 +660,7 @@
           "provenance": {
             "by": "agent",
             "role": "drafter",
-            "session": "sess-drafter-0412"
+            "session": "ses_01JFN0000000000000DRAFTER1"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -871,7 +871,7 @@
           "provenance": {
             "by": "agent",
             "role": "drafter",
-            "session": "sess-drafter-0412"
+            "session": "ses_01JFN0000000000000DRAFTER1"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -1082,7 +1082,7 @@
           "provenance": {
             "by": "agent",
             "role": "drafter",
-            "session": "sess-drafter-0412"
+            "session": "ses_01JFN0000000000000DRAFTER1"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -1298,7 +1298,7 @@
           "provenance": {
             "by": "agent",
             "role": "drafter",
-            "session": "sess-drafter-0412"
+            "session": "ses_01JFN0000000000000DRAFTER1"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -1514,7 +1514,7 @@
           "provenance": {
             "by": "agent",
             "role": "drafter",
-            "session": "sess-drafter-0412"
+            "session": "ses_01JFN0000000000000DRAFTER1"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -1728,7 +1728,7 @@
           "provenance": {
             "by": "agent",
             "role": "drafter",
-            "session": "sess-drafter-0412"
+            "session": "ses_01JFN0000000000000DRAFTER1"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -1939,7 +1939,7 @@
           "provenance": {
             "by": "agent",
             "role": "drafter",
-            "session": "sess-drafter-0412"
+            "session": "ses_01JFN0000000000000DRAFTER1"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -2150,7 +2150,7 @@
           "provenance": {
             "by": "agent",
             "role": "drafter",
-            "session": "sess-drafter-0412"
+            "session": "ses_01JFN0000000000000DRAFTER1"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -2357,7 +2357,7 @@
           "provenance": {
             "by": "agent",
             "role": "drafter",
-            "session": "sess-drafter-0412"
+            "session": "ses_01JFN0000000000000DRAFTER1"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -2561,7 +2561,7 @@
           "provenance": {
             "by": "agent",
             "role": "drafter",
-            "session": "sess-drafter-0412"
+            "session": "ses_01JFN0000000000000DRAFTER1"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -2765,7 +2765,7 @@
           "provenance": {
             "by": "agent",
             "role": "drafter",
-            "session": "sess-drafter-0412"
+            "session": "ses_01JFN0000000000000DRAFTER1"
           },
           "prepared_at": "2026-12-15T11:18:00Z"
         },
@@ -2986,7 +2986,7 @@
           "provenance": {
             "by": "agent",
             "role": "reviewer",
-            "session": "sess-reviewer-0398"
+            "session": "ses_01JFN000000000000REVIEWER1"
           },
           "prepared_at": "2026-12-15T11:20:00Z"
         },
@@ -3168,7 +3168,7 @@
           "provenance": {
             "by": "agent",
             "role": "reviewer",
-            "session": "sess-reviewer-0398"
+            "session": "ses_01JFN000000000000REVIEWER1"
           },
           "prepared_at": "2026-12-15T11:20:00Z"
         },

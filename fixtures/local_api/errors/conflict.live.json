@@ -1,0 +1,16 @@
+{
+  "request": {
+    "id": 214,
+    "method": "agents.open_live",
+    "params": {
+      "session": "ses_01JFN000000000000000CODER2"
+    }
+  },
+  "response": {
+    "id": 214,
+    "error": {
+      "code": "conflict",
+      "message": "the session is live already"
+    }
+  }
+}

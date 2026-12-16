@@ -17,7 +17,7 @@
             "id": "ws_01JFW000000000000000CHK231",
             "title": "Checkout latency after v2.31.0",
             "state": "doing",
-            "needs_you": 1,
+            "needs_you": 2,
             "priority": "high",
             "updated_at": "2026-12-15T11:15:00Z"
           },

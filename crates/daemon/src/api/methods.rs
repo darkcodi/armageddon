@@ -114,6 +114,21 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         | Params::SuggestionsAccept(_)
         | Params::AutonomySet(_)
         | Params::AutonomyRemoveOverride(_)) => super::proposals::call(ctx, params).await,
+        // M6's methods, until this daemon serves them: as any method it doesn't have.
+        params @ (Params::AgentsList(_)
+        | Params::AgentsGet(_)
+        | Params::AgentsTranscript(_)
+        | Params::AgentsSettingsGet(_)
+        | Params::AgentsStop(_)
+        | Params::AgentsAnswerPermission(_)
+        | Params::AgentsAnswerQuestion(_)
+        | Params::AgentsMessage(_)
+        | Params::AgentsOpenLive(_)
+        | Params::AgentsLiveStarted(_)
+        | Params::AgentsHandBack(_)
+        | Params::AgentsRetry(_)
+        | Params::AgentsSettingsPut(_)
+        | Params::AgentsInvestigate(_)) => Err(ApiError::unknown_method(params.method().as_str())),
         Params::Status(_) => ok(&status(ctx).await?),
         Params::BridgesList(_) => ok(&BridgeList {
             bridges: ctx.topics.bridges().await.map_err(stopping)?,

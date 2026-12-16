@@ -269,7 +269,45 @@
             "needs_you": true
           }
         ],
-        "needs_you": 7,
+        "asks": [
+          {
+            "id": "ask_01JFQ00000000000000SPLUNK1",
+            "session": "ses_01JFN0000000000INVESTIGAT1",
+            "role": "investigator",
+            "workstream": {
+              "id": "ws_01JFW000000000000000CHK231",
+              "title": "Checkout latency after v2.31.0"
+            },
+            "asked_at": "2026-12-15T11:21:00Z",
+            "what": {
+              "ask": "permission",
+              "tool": {
+                "text": "mcp__armageddon__bridge_request",
+                "chars": 31
+              },
+              "call": {
+                "call": "bridge",
+                "bridge": "splunk",
+                "kind": "search",
+                "params": "{\"limit\":50,\"query\":\"index=checkout earliest=-1h | stats p95(duration) by endpoint\",\"scope\":null}",
+                "why": {
+                  "text": "To confirm, I need p95 by endpoint for the last hour.",
+                  "chars": 53
+                }
+              },
+              "always_allow": {
+                "rule": "bridge_request",
+                "bridge": "splunk",
+                "kind": "search"
+              }
+            },
+            "state": {
+              "state": "waiting"
+            },
+            "needs_you": true
+          }
+        ],
+        "needs_you": 8,
         "counts": {
           "deferred": 2,
           "hidden": 3,
@@ -393,7 +431,7 @@
       "data": {
         "change": "summary",
         "summary": {
-          "needs_you": 7,
+          "needs_you": 8,
           "counts": {
             "deferred": 2,
             "hidden": 3,
@@ -472,6 +510,186 @@
               "deadline": "2026-12-15T11:39:00Z"
             },
             "step": "reserved"
+          }
+        }
+      }
+    },
+    {
+      "topic": "inbox",
+      "seq": 5125,
+      "data": {
+        "change": "summary",
+        "summary": {
+          "needs_you": 7,
+          "counts": {
+            "deferred": 2,
+            "hidden": 3,
+            "decided_today": 15
+          },
+          "behind": [
+            {
+              "bridge": "gitlab",
+              "lag": "degraded",
+              "since": "2026-12-15T10:35:00Z"
+            },
+            {
+              "bridge": "splunk",
+              "lag": "stale",
+              "scope": "saved:checkout-p95",
+              "complete_until": "2026-12-15T10:59:00Z",
+              "since": "2026-12-15T10:59:00Z"
+            }
+          ],
+          "watching": {
+            "bridges": 5,
+            "checked_at": "2026-12-15T11:22:00Z"
+          }
+        }
+      }
+    },
+    {
+      "topic": "inbox",
+      "seq": 5126,
+      "data": {
+        "change": "ask_removed",
+        "ask": {
+          "id": "ask_01JFQ00000000000000SPLUNK1",
+          "session": "ses_01JFN0000000000INVESTIGAT1",
+          "role": "investigator",
+          "workstream": {
+            "id": "ws_01JFW000000000000000CHK231",
+            "title": "Checkout latency after v2.31.0"
+          },
+          "asked_at": "2026-12-15T11:21:00Z",
+          "what": {
+            "ask": "permission",
+            "tool": {
+              "text": "mcp__armageddon__bridge_request",
+              "chars": 31
+            },
+            "call": {
+              "call": "bridge",
+              "bridge": "splunk",
+              "kind": "search",
+              "params": "{\"limit\":50,\"query\":\"index=checkout earliest=-1h | stats p95(duration) by endpoint\",\"scope\":null}",
+              "why": {
+                "text": "To confirm, I need p95 by endpoint for the last hour.",
+                "chars": 53
+              }
+            },
+            "always_allow": {
+              "rule": "bridge_request",
+              "bridge": "splunk",
+              "kind": "search"
+            }
+          },
+          "state": {
+            "state": "answered",
+            "answer": {
+              "choice": "always_allow"
+            },
+            "at": "2026-12-15T11:24:00Z"
+          }
+        }
+      }
+    },
+    {
+      "topic": "inbox",
+      "seq": 5127,
+      "data": {
+        "change": "summary",
+        "summary": {
+          "needs_you": 6,
+          "counts": {
+            "deferred": 2,
+            "hidden": 3,
+            "decided_today": 15
+          },
+          "behind": [
+            {
+              "bridge": "gitlab",
+              "lag": "degraded",
+              "since": "2026-12-15T10:35:00Z"
+            },
+            {
+              "bridge": "splunk",
+              "lag": "stale",
+              "scope": "saved:checkout-p95",
+              "complete_until": "2026-12-15T10:59:00Z",
+              "since": "2026-12-15T10:59:00Z"
+            }
+          ],
+          "watching": {
+            "bridges": 5,
+            "checked_at": "2026-12-15T11:22:00Z"
+          }
+        }
+      }
+    },
+    {
+      "topic": "inbox",
+      "seq": 5128,
+      "data": {
+        "change": "ask",
+        "ask": {
+          "id": "ask_01JFQ000000000000ROUNDING1",
+          "session": "ses_01JFN000000000000000CODER2",
+          "role": "coder",
+          "workstream": {
+            "id": "ws_01JFW000000000000000000BMN",
+            "title": "Billing: move to minor units"
+          },
+          "asked_at": "2026-12-15T11:24:30Z",
+          "what": {
+            "ask": "question",
+            "question": "Round once on the invoice total, or keep rounding each line and add a correction line?",
+            "choices": [
+              {
+                "title": "Round once on the total",
+                "detail": "Line items may not add up to the total by a cent"
+              },
+              {
+                "title": "Add a correction line",
+                "detail": "Every line adds up; invoices get one extra line"
+              }
+            ]
+          },
+          "state": {
+            "state": "waiting"
+          },
+          "needs_you": true
+        }
+      }
+    },
+    {
+      "topic": "inbox",
+      "seq": 5129,
+      "data": {
+        "change": "summary",
+        "summary": {
+          "needs_you": 7,
+          "counts": {
+            "deferred": 2,
+            "hidden": 3,
+            "decided_today": 15
+          },
+          "behind": [
+            {
+              "bridge": "gitlab",
+              "lag": "degraded",
+              "since": "2026-12-15T10:35:00Z"
+            },
+            {
+              "bridge": "splunk",
+              "lag": "stale",
+              "scope": "saved:checkout-p95",
+              "complete_until": "2026-12-15T10:59:00Z",
+              "since": "2026-12-15T10:59:00Z"
+            }
+          ],
+          "watching": {
+            "bridges": 5,
+            "checked_at": "2026-12-15T11:22:00Z"
           }
         }
       }

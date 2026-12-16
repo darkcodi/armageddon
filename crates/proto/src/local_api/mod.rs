@@ -26,14 +26,17 @@
 //! - **the person's own**: notes, commitments, a reject's reason, feedback, an edited payload, a
 //!   rule's name, a workstream's title;
 //! - **agent text**, from an agent or a playbook: a proposal's [`Packet`] and payload, a
-//!   suggestion's goal and a suggested rule's name, a chart's title. The app shows it as data,
-//!   attributed to who prepared it, never in its own voice.
+//!   suggestion's goal and a suggested rule's name, a chart's title; and from a session
+//!   ([`agents`]): its words, its summary, why it failed in its own words, its tool calls'
+//!   input, the diffs it made, the calls it asks to make and the questions it asks. The app
+//!   shows it as data, attributed to who prepared it, never in its own voice.
 //!
 //! **Types.** Times are RFC 3339 [`Timestamp`](crate::Timestamp)s, ids are proto's checked ids,
 //! and unknown fields are ignored, as in the bridge protocol. The examples both sides build
 //! against are in `fixtures/local_api/`.
 
 pub mod activity;
+pub mod agents;
 pub mod autonomy;
 pub mod bounds;
 pub mod bridges;
@@ -53,6 +56,9 @@ pub mod wire;
 pub mod workstreams;
 
 pub use activity::{ActivityItem, Happened, Lag};
+pub use agents::{
+    AgentList, AgentSession, AgentsChange, SessionBrief, SessionChange, SessionState,
+};
 pub use autonomy::{Autonomy, Level};
 pub use bounds::gist;
 pub use bridges::{
@@ -62,9 +68,10 @@ pub use bridges::{
 pub use coverage::{ScopeCoverage, ScopeHealth, ScopeSummary, Segment};
 pub use hello::{ClientHello, ClientKind, DecideRefused, HelloResult};
 pub use ids::{
-    ActivityId, CommitmentId, Cursor, NoteId, ProposalId, RuleId, WatchId, WorkstreamId,
+    ActivityId, AskId, CommitmentId, Cursor, LiveId, ModelName, NoteId, ProposalId, RuleId,
+    SessionId, WatchId, WorkstreamId,
 };
-pub use inbox::{Behind, Inbox, InboxChange, Notice, NoticeKind, Summary};
+pub use inbox::{AskedKind, Behind, Inbox, InboxChange, Notice, NoticeKind, Summary};
 pub use method::{Call, Capability, Empty, Method, Params};
 pub use proposals::{
     ActionBrief, ActionDetail, AgentRole, Approval, Approver, Cause, Context, Packet, Proposal,

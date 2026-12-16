@@ -1,6 +1,7 @@
-//! The local API's fixtures and the mock tell one story: every scenario event a fixture shows
-//! (`{"bridge": …, "event": {…}}`) is the event its bridge's scenario reports, and every object
-//! a fixture's context holds is what the scenario's `object` answers. Only what a scan sets
+//! The local API's fixtures, the cards and the mock tell one story: every scenario event a
+//! fixture shows (`{"bridge": …, "event": {…}}`) is the event its bridge's scenario reports,
+//! and every object a fixture's or a card's context holds is what the scenario's `object`
+//! answers. Only what a scan sets
 //! differs: `observed_at` and `scan_id`. The fixtures are on the story's clock, so the mock is
 //! played at the story's now, unshifted.
 
@@ -175,8 +176,19 @@ async fn tie(bridge: &str, found: &Found) -> Vec<String> {
 
 #[tokio::test]
 async fn the_fixtures_show_the_scenarios_own_events_and_objects() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/local_api");
-    let found = found_in(&dir);
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    let mut found = found_in(&fixtures.join("local_api"));
+    let cards = found_in(&fixtures.join("cards"));
+    assert!(
+        cards.objects.values().map(Vec::len).sum::<usize>() >= 7,
+        "the cards hold the story's objects"
+    );
+    for (bridge, objects) in cards.objects {
+        let objects = objects
+            .into_iter()
+            .map(|(place, object)| (format!("cards/{place}"), object));
+        found.objects.entry(bridge).or_default().extend(objects);
+    }
     let bridges: Vec<&String> = found.events.keys().chain(found.objects.keys()).collect();
     assert!(
         found.events.values().map(Vec::len).sum::<usize>() >= 20,

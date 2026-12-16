@@ -1,0 +1,120 @@
+{
+  "key": "card-comment-118",
+  "workstream": {
+    "target": "new",
+    "title": "Review: pay/api!118 retry budget",
+    "links": [
+      "gitlab:mr:pay/api!118"
+    ]
+  },
+  "bridge": "gitlab",
+  "kind": "change.comment",
+  "payload": {
+    "change": "gitlab:mr:pay/api!118",
+    "text": "The retry loop in `PaymentClient::charge` has no upper bound when the budget is refilled concurrently. Could we cap attempts at `max_retries` regardless of the budget?",
+    "position": {
+      "path": "src/client.rs",
+      "line": 118,
+      "side": "new"
+    }
+  },
+  "packet": {
+    "why_now": "Sam asked for your review 26 h ago",
+    "summary": "One real issue: if another request refills the budget while this one retries, the loop never ends. Two naming nitpicks were held back.",
+    "sources": [
+      {
+        "ref": "gitlab:mr:pay/api!118",
+        "bridge": "gitlab",
+        "label": "src/client.rs:113–121",
+        "note": "a41c9e2"
+      },
+      {
+        "bridge": "gitlab",
+        "label": "tests/retry.rs",
+        "note": "Single-threaded only"
+      },
+      {
+        "ref": "gitlab:mr:pay/api!118",
+        "bridge": "gitlab",
+        "label": "pay/api!118 Retry budget for PaymentClient",
+        "note": "Pipeline passed",
+        "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/118"
+      }
+    ],
+    "checked": [
+      {
+        "text": "The loop ends only on success, on a hard error, or when the budget is empty",
+        "verified": true
+      },
+      {
+        "text": "Every test in tests/retry.rs runs on one thread",
+        "verified": true
+      },
+      {
+        "text": "A concurrent refill keeping the loop alive"
+      }
+    ],
+    "risk": "If the budget can't be refilled concurrently in practice, this is noise for Sam.",
+    "alternatives": [
+      "Approve and open a follow-up issue for the cap"
+    ],
+    "provenance": {
+      "by": "agent",
+      "role": "reviewer",
+      "session": "sess-reviewer-0398"
+    },
+    "prepared_at": "2026-12-15T11:20:00Z"
+  },
+  "context": {
+    "objects": [
+      {
+        "bridge": "gitlab",
+        "fetched_at": "2026-12-15T10:44:00Z",
+        "object": {
+          "ref": "gitlab:mr:pay/api!118",
+          "title": "!118 Retry budget for the payment client",
+          "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/118",
+          "text": "Retries in PaymentClient::charge now draw on a shared budget that refills every second, so a burst of failures can't multiply the load on the processor.",
+          "text_format": "plain",
+          "fields": {
+            "state": "opened",
+            "head_sha": "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e",
+            "author": "sam",
+            "approvals": 0,
+            "approvals_required": 2,
+            "source_branch": "retry-budget",
+            "target_branch": "main",
+            "pipeline_status": "success",
+            "reviewers": [
+              "zzz"
+            ]
+          }
+        }
+      }
+    ],
+    "diff": {
+      "bridge": "gitlab",
+      "fetched_at": "2026-12-15T10:44:00Z",
+      "diff": {
+        "head_sha": "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e",
+        "base_sha": "5e0f2a7c9b4d1e6a3f8c0b2d7e9a4c6f1b3d5e80",
+        "files": [
+          {
+            "path": "src/client.rs",
+            "status": "modified",
+            "diff": "@@ -113,9 +113,9 @@ impl PaymentClient {\n     pub async fn charge(&self, req: &ChargeRequest) -> Result<Receipt> {\n         let mut attempt = 0;\n         loop {\n             match self.send(req).await {\n                 Ok(r) => return Ok(r),\n-                Err(_) if attempt < self.max_retries => attempt += 1,\n+                Err(_) if self.budget.take() => attempt += 1,\n                 Err(e) => return Err(e.into()),\n             }\n         }\n"
+          }
+        ]
+      }
+    }
+  },
+  "cause": {
+    "cause": "review_requested",
+    "by": {
+      "id": "1012",
+      "name": "sam",
+      "display_name": "Sam Patel"
+    },
+    "at": "2026-12-14T09:24:00Z"
+  }
+}

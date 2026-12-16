@@ -1,0 +1,75 @@
+{
+  "key": "card-comment-pay42",
+  "workstream": {
+    "target": "new",
+    "title": "PAY-42 Refund rounding",
+    "links": [
+      "jira:issue:PAY-42",
+      "gitlab:mr:pay/api!123"
+    ]
+  },
+  "bridge": "jira",
+  "kind": "ticket.comment",
+  "payload": {
+    "ticket": "jira:issue:PAY-42",
+    "text": "The fix is in **pay/api!123**. Refunds now round\nhalf-even at the minor-unit boundary, and the\n`0.005` cases have tests.",
+    "text_format": "markdown"
+  },
+  "packet": {
+    "why_now": "Dana asked on PAY-42 whether it is on track for Thursday",
+    "sources": [
+      {
+        "ref": "slack:msg:C0123:1734207600.000400",
+        "bridge": "slack",
+        "label": "Dana in #team-payments",
+        "at": "2026-12-14T18:20:00Z",
+        "url": "https://acme.slack.com/archives/C0123/p1734207600000400"
+      },
+      {
+        "ref": "gitlab:mr:pay/api!123",
+        "bridge": "gitlab",
+        "label": "pay/api!123",
+        "note": "Pipeline passed",
+        "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/123"
+      }
+    ],
+    "provenance": {
+      "by": "dev"
+    },
+    "prepared_at": "2026-12-15T11:19:00Z"
+  },
+  "context": {
+    "events": [
+      "slack:msg:C0123:1734207600.000400"
+    ],
+    "objects": [
+      {
+        "bridge": "jira",
+        "fetched_at": "2026-12-15T11:17:00Z",
+        "object": {
+          "ref": "jira:issue:PAY-42",
+          "title": "PAY-42 Refund rounding",
+          "url": "https://acme.atlassian.net/browse/PAY-42",
+          "text": "Partial refunds round half up, so a refund can come to a cent more than was paid. Round half to even in minor units, per currency.",
+          "text_format": "plain",
+          "fields": {
+            "status": "In Progress",
+            "assignee": "zed",
+            "reporter": "dana",
+            "priority": "High",
+            "fix_version": "v2.32.0"
+          }
+        }
+      }
+    ]
+  },
+  "cause": {
+    "cause": "asked",
+    "by": {
+      "id": "U0DANA",
+      "name": "dana",
+      "display_name": "Dana Kim"
+    },
+    "at": "2026-12-14T18:20:00Z"
+  }
+}

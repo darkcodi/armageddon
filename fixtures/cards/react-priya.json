@@ -1,0 +1,25 @@
+{
+  "key": "card-react-priya",
+  "workstream": {
+    "target": "none"
+  },
+  "bridge": "slack",
+  "kind": "message.react",
+  "payload": {
+    "on": "slack:msg:C0789:1797333600.000300",
+    "emoji": "eyes"
+  },
+  "packet": {
+    "why_now": "Priya's deploy message: a 👀 says you're watching",
+    "provenance": {
+      "by": "playbook",
+      "name": "ack-deploys"
+    },
+    "prepared_at": "2026-12-15T11:23:48Z"
+  },
+  "context": {
+    "events": [
+      "slack:msg:C0789:1797333600.000300"
+    ]
+  }
+}

@@ -19,6 +19,7 @@ toml.workspace = true
 
 [dev-dependencies]
 armageddon-bridge = { workspace = true, features = ["sdk", "testing"] }
+jsonschema.workspace = true
 reqwest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }

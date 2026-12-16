@@ -1,0 +1,56 @@
+{
+  "key": "card-move-pay42",
+  "workstream": {
+    "target": "new",
+    "title": "PAY-42 Refund rounding",
+    "links": [
+      "jira:issue:PAY-42",
+      "gitlab:mr:pay/api!123"
+    ]
+  },
+  "bridge": "jira",
+  "kind": "ticket.transition",
+  "payload": {
+    "ticket": "jira:issue:PAY-42",
+    "to_status": "In Review",
+    "comment": "Fix in pay/api!123."
+  },
+  "packet": {
+    "why_now": "Release is Thursday",
+    "sources": [
+      {
+        "ref": "gitlab:mr:pay/api!123",
+        "bridge": "gitlab",
+        "label": "pay/api!123",
+        "note": "Pipeline passed"
+      }
+    ],
+    "provenance": {
+      "by": "playbook",
+      "name": "move-on-fix"
+    },
+    "prepared_at": "2026-12-15T11:18:00Z"
+  },
+  "context": {
+    "objects": [
+      {
+        "bridge": "jira",
+        "fetched_at": "2026-12-15T11:17:00Z",
+        "object": {
+          "ref": "jira:issue:PAY-42",
+          "title": "PAY-42 Refund rounding",
+          "url": "https://acme.atlassian.net/browse/PAY-42",
+          "text": "Partial refunds round half up, so a refund can come to a cent more than was paid. Round half to even in minor units, per currency.",
+          "text_format": "plain",
+          "fields": {
+            "status": "In Progress",
+            "assignee": "zed",
+            "reporter": "dana",
+            "priority": "High",
+            "fix_version": "v2.32.0"
+          }
+        }
+      }
+    ]
+  }
+}

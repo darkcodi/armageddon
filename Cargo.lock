@@ -380,6 +380,7 @@ dependencies = [
  "armageddon-bridge",
  "armageddon-proto",
  "jiff 1.1.1",
+ "jsonschema",
  "reqwest 0.13.5",
  "serde",
  "serde_json",

@@ -177,7 +177,7 @@ pub(super) fn role_name(role: AgentRole) -> &'static str {
     }
 }
 
-pub(super) fn role_of(name: &str) -> Result<AgentRole, StoreError> {
+pub(crate) fn role_of(name: &str) -> Result<AgentRole, StoreError> {
     AgentRole::ALL
         .into_iter()
         .find(|r| role_name(*r) == name)
@@ -346,24 +346,44 @@ fn live_of(state: &SessionState) -> Option<&LiveId> {
     }
 }
 
-/// The current drafter of `thread` other than `id`.
+/// The drafter of `thread` ([`Store::drafter_of`]) other than `id`.
 fn drafter(
     conn: &Connection,
     thread: &str,
     but: &SessionId,
 ) -> Result<Option<SessionId>, StoreError> {
-    conn.prepare_cached(DRAFTER)?
-        .query_row([thread], |row| row.get::<_, String>(0))
-        .optional()?
-        .filter(|id| id != but.as_str())
-        .map(|id| text(id, "a session's id"))
-        .transpose()
+    Ok(drafter_of(conn, thread)?.filter(|id| id != but))
+}
+
+/// The drafter of `thread`: the session not ended with it; else the newest Done drafter of it
+/// with a card still open ([`OPEN`](crate::store::proposals::OPEN)), which a new proposal of
+/// its revises once it is resumed; else none.
+fn drafter_of(conn: &Connection, thread: &str) -> Result<Option<SessionId>, StoreError> {
+    let current: Option<String> = conn
+        .prepare_cached(DRAFTER)?
+        .query_row([thread], |row| row.get(0))
+        .optional()?;
+    let id = match current {
+        Some(id) => Some(id),
+        None => conn
+            .prepare_cached(&DONE_DRAFTER.replace("{OPEN}", crate::store::proposals::OPEN))?
+            .query_row([thread], |row| row.get(0))
+            .optional()?,
+    };
+    id.map(|id| text(id, "a session's id")).transpose()
 }
 
 pub(super) const BY_ID: &str = "SELECT {COLUMNS} FROM agent_sessions s WHERE s.id = ?1";
 
 pub(super) const DRAFTER: &str =
     "SELECT id FROM agent_sessions WHERE thread = ?1 AND ended_at IS NULL";
+
+/// The newest Done drafter of a thread with a card still open.
+pub(super) const DONE_DRAFTER: &str = "SELECT s.id FROM agent_sessions s
+     WHERE s.thread = ?1 AND s.state_name = 'done'
+       AND EXISTS (SELECT 1 FROM proposals p
+                   WHERE p.agent_session = s.seq AND p.state_name IN {OPEN})
+     ORDER BY s.ended_at DESC, s.seq DESC LIMIT 1";
 
 pub(super) const CURRENT: &str =
     "SELECT {COLUMNS} FROM agent_sessions s INDEXED BY agent_sessions_current
@@ -488,14 +508,12 @@ impl Store {
         Ok(Some(b))
     }
 
-    /// The drafter working `thread`: the one session not ended with its key.
+    /// The drafter of `thread`, in this order: the one session not ended with it; else the
+    /// newest Done drafter of it whose card is still open (pending, counting down, stale,
+    /// deferred or hidden), since its next proposal revises that card; else none. A new drafter
+    /// for a thread that has one is [`AgentsError::DrafterBusy`]; that Done one may resume.
     pub fn drafter_of(&self, thread: &str) -> Result<Option<SessionId>, StoreError> {
-        self.conn
-            .prepare_cached(DRAFTER)?
-            .query_row([thread], |row| row.get::<_, String>(0))
-            .optional()?
-            .map(|id| text(id, "a session's id"))
-            .transpose()
+        drafter_of(&self.conn, thread)
     }
 
     /// `agents.live_started`: the pid of the claude the app started for `live`. `conflict`

@@ -4,8 +4,8 @@
 use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::dev::{DevPropose, Proposed, Target};
 use armageddon_proto::local_api::events::FoundEvent;
-use armageddon_proto::local_api::proposals::Author;
-use armageddon_proto::local_api::{Approver, Context, ProposalState, WorkstreamId};
+use armageddon_proto::local_api::proposals::{Author, Packet};
+use armageddon_proto::local_api::{Approver, Context, ProposalId, ProposalState, WorkstreamId};
 use armageddon_proto::{
     ActionKind, Actor, BridgeId, Event, Hello, Location, PayloadHash, Ref, Timestamp, jcs,
 };
@@ -66,22 +66,6 @@ impl Store {
             ));
         }
 
-        let registered = tx
-            .prepare_cached("SELECT 1 FROM bridges WHERE bridge_id = ?1 AND removing = 0")?
-            .exists([params.bridge.as_str()])?;
-        if !registered {
-            return Err(not_found(format!("no bridge {}", params.bridge)));
-        }
-        let declared = declared(&tx, &params.bridge, &params.kind)?.ok_or_else(|| {
-            invalid(
-                "kind",
-                format!(
-                    "{} doesn't declare {} in its hello",
-                    params.bridge, params.kind
-                ),
-            )
-        })?;
-
         let workstream = match &params.workstream {
             Target::Existing { id } => {
                 let exists = tx
@@ -96,45 +80,7 @@ impl Store {
             Target::None => None,
         };
 
-        let mut events = Vec::with_capacity(params.context.events.len());
-        for (i, id) in params.context.events.iter().enumerate() {
-            events.push(context_event(&tx, &params.bridge, id.as_str(), i)?);
-        }
-        check
-            .check(&params.bridge, &params.kind, &params.payload)
-            .map_err(invalid_all)?;
-        readable_target(&params.kind, &params.payload)?;
-        let context = Context {
-            events,
-            objects: params.context.objects.clone(),
-            diff: params.context.diff.as_deref().cloned(),
-            charts: params.context.charts.clone(),
-            cut: false,
-        };
-        context.check().map_err(invalid_all)?;
-        let preconditions = basis::preconditions(
-            &params.bridge,
-            &params.kind,
-            &params.payload,
-            &declared,
-            &context,
-        )
-        .map_err(invalid_all)?;
-        let hash = PayloadHash::of(
-            params.kind.as_str(),
-            &params.payload,
-            preconditions.as_map(),
-        )
-        .map_err(|e| invalid("payload", e.to_string()))?;
-        let payload =
-            jcs::to_string(&params.payload).map_err(|e| invalid("payload", e.to_string()))?;
-        let preconditions = jcs::to_string(&Value::Object(preconditions.as_map().clone()))
-            .map_err(|e| invalid("context", e.to_string()))?;
-        let (about, place) = party(&tx, &params.bridge, &params.kind, &params.payload, &context)?;
-        let decided = level_of(&tx, &params.bridge, &params.kind, &params.payload)?;
-        if decided.level == Level::Never {
-            return Err(never(&tx, &params.bridge, &decided));
-        }
+        let made = make(&tx, params, check)?;
 
         let at = ns(Timestamp::from(now))?;
         let mut out = Executed::default();
@@ -167,8 +113,8 @@ impl Store {
             id.as_str(),
             workstream.as_ref().map(WorkstreamId::as_str),
             at,
-            json(about.as_ref())?,
-            json(place.as_ref())?,
+            json(made.about.as_ref())?,
+            json(made.place.as_ref())?,
             json(params.cause.as_deref())?,
             params.packet.why_now,
             params.bridge.as_str(),
@@ -177,35 +123,10 @@ impl Store {
             state_str(pending.name()),
             pending.needs_you(),
             params.key.as_str(),
-            basis::target(&params.kind, &params.payload).map(|r| r.as_str().to_owned())
+            made.target
         ])?;
-        tx.prepare_cached(
-            "INSERT INTO revisions
-               (proposal_id, n, payload, preconditions, payload_hash, packet, context, author,
-                created_at)
-             VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?
-        .execute(params![
-            id.as_str(),
-            payload,
-            preconditions,
-            hash.to_string(),
-            json(Some(&*params.packet))?,
-            json(Some(&context))?,
-            json(Some(author))?,
-            at
-        ])?;
-        match decided.level {
-            Level::Ask | Level::Never => {}
-            Level::Countdown { seconds } => {
-                let row = load_or_not_found(&tx, &id)?;
-                countdown::start(&tx, &row, Approver::Countdown, seconds, now, &mut out)?;
-            }
-            Level::Auto => {
-                let row = load_or_not_found(&tx, &id)?;
-                reserve(&tx, &row, Approver::Auto, now, &mut out)?;
-            }
-        }
+        add_revision(&tx, &id, 1, &made, &params.packet, author, None, at)?;
+        go(&tx, &id, made.level, now, &mut out)?;
         tx.commit()?;
         Ok((
             Proposed {
@@ -215,6 +136,156 @@ impl Store {
             out,
         ))
     }
+}
+
+/// What a proposal's revision is made of, checked and fixed from its params: the same for a
+/// proposal made by `dev.propose` and by an agent, and for an agent's revision.
+pub(super) struct Made {
+    pub payload: String,
+    pub preconditions: String,
+    pub hash: PayloadHash,
+    pub context: Context,
+    pub about: Option<Actor>,
+    pub place: Option<Location>,
+    pub level: Level,
+    pub target: Option<String>,
+}
+
+/// Checks `params` against the store and fixes what the revision rests on:
+/// - the bridge registered and not being removed (`not_found`), its stored hello declaring the
+///   kind (`invalid_params` at `kind`);
+/// - each event named in the context embedded from the store, without `raw`;
+/// - the payload through `check`, then the packet and the context through theirs;
+/// - the preconditions from what the proposal's own bridge holds in the context, and "about
+///   whom" and "where" from what the store holds of that bridge;
+/// - the level its kind and scope have, *Never* refused.
+pub(super) fn make(
+    tx: &Connection,
+    params: &DevPropose,
+    check: &dyn PayloadCheck,
+) -> Result<Made, CallError> {
+    let registered = tx
+        .prepare_cached("SELECT 1 FROM bridges WHERE bridge_id = ?1 AND removing = 0")?
+        .exists([params.bridge.as_str()])?;
+    if !registered {
+        return Err(not_found(format!("no bridge {}", params.bridge)));
+    }
+    let declared = declared(tx, &params.bridge, &params.kind)?.ok_or_else(|| {
+        invalid(
+            "kind",
+            format!(
+                "{} doesn't declare {} in its hello",
+                params.bridge, params.kind
+            ),
+        )
+    })?;
+
+    let mut events = Vec::with_capacity(params.context.events.len());
+    for (i, id) in params.context.events.iter().enumerate() {
+        events.push(context_event(tx, &params.bridge, id.as_str(), i)?);
+    }
+    check
+        .check(&params.bridge, &params.kind, &params.payload)
+        .map_err(invalid_all)?;
+    readable_target(&params.kind, &params.payload)?;
+    let context = Context {
+        events,
+        objects: params.context.objects.clone(),
+        diff: params.context.diff.as_deref().cloned(),
+        charts: params.context.charts.clone(),
+        cut: false,
+    };
+    context.check().map_err(invalid_all)?;
+    let preconditions = basis::preconditions(
+        &params.bridge,
+        &params.kind,
+        &params.payload,
+        &declared,
+        &context,
+    )
+    .map_err(invalid_all)?;
+    let hash = PayloadHash::of(
+        params.kind.as_str(),
+        &params.payload,
+        preconditions.as_map(),
+    )
+    .map_err(|e| invalid("payload", e.to_string()))?;
+    let payload = jcs::to_string(&params.payload).map_err(|e| invalid("payload", e.to_string()))?;
+    let preconditions = jcs::to_string(&Value::Object(preconditions.as_map().clone()))
+        .map_err(|e| invalid("context", e.to_string()))?;
+    let (about, place) = party(tx, &params.bridge, &params.kind, &params.payload, &context)?;
+    let decided = level_of(tx, &params.bridge, &params.kind, &params.payload)?;
+    if decided.level == Level::Never {
+        return Err(never(tx, &params.bridge, &decided));
+    }
+
+    Ok(Made {
+        payload,
+        preconditions,
+        hash,
+        context,
+        about,
+        place,
+        level: decided.level,
+        target: basis::target(&params.kind, &params.payload).map(|r| r.as_str().to_owned()),
+    })
+}
+
+/// Adds revision `n` of `id`, as `made` fixed it, by `author`; `agent_key` is the MCP call that
+/// made it, for an agent's.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn add_revision(
+    tx: &Connection,
+    id: &ProposalId,
+    n: u32,
+    made: &Made,
+    packet: &Packet,
+    author: &Author,
+    agent_key: Option<&str>,
+    at: i64,
+) -> Result<(), StoreError> {
+    tx.prepare_cached(
+        "INSERT INTO revisions
+           (proposal_id, n, payload, preconditions, payload_hash, packet, context, author,
+            created_at, agent_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+    )?
+    .execute(params![
+        id.as_str(),
+        n,
+        made.payload,
+        made.preconditions,
+        made.hash.to_string(),
+        json(Some(packet))?,
+        json(Some(&made.context))?,
+        json(Some(author))?,
+        at,
+        agent_key
+    ])?;
+    Ok(())
+}
+
+/// Does what `level` says with the pending proposal `id`: at *Ask* nothing; at *Countdown* it
+/// is approved `by: countdown` and counts down; at *Auto* it is approved `by: auto` and sent.
+pub(super) fn go(
+    tx: &Connection,
+    id: &ProposalId,
+    level: Level,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), CallError> {
+    match level {
+        Level::Ask | Level::Never => {}
+        Level::Countdown { seconds } => {
+            let row = load_or_not_found(tx, id)?;
+            countdown::start(tx, &row, Approver::Countdown, seconds, now, out)?;
+        }
+        Level::Auto => {
+            let row = load_or_not_found(tx, id)?;
+            reserve(tx, &row, Approver::Auto, now, out)?;
+        }
+    }
+    Ok(())
 }
 
 enum Workstream {

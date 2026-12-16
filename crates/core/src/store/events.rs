@@ -361,8 +361,8 @@ fn insert(
     tx.prepare_cached(
         "INSERT INTO events
            (bridge_id, id, kind, scope, subject, occurred_at, observed_at, received_at,
-            revised_at, seen_at, deleted, request_id, scan_id, revision, late, event)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8, ?9, ?10, ?11, 1, ?12, ?13)",
+            revised_at, seen_at, deleted, request_id, scan_id, revision, late, event, change_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14)",
     )?
     .execute(params![
         bridge.as_str(),
@@ -378,6 +378,7 @@ fn insert(
         event.scan_id.as_ref().map(|s| s.as_str()),
         late,
         json,
+        next_change(tx)?,
     ])?;
     let rowid = tx.last_insert_rowid();
     index(tx, rowid, event)?;
@@ -409,8 +410,24 @@ fn target_scopes(tx: &Transaction<'_>, bridge: &BridgeId, event: &Event) -> Resu
     Ok(())
 }
 
+/// The next change seq (V14): every insert and every new revision takes one, so the intake,
+/// reading by it, reads an edit after it passed the event. It only grows.
+pub(crate) fn next_change(tx: &Transaction<'_>) -> Result<i64, StoreError> {
+    Ok(tx
+        .prepare_cached("UPDATE event_changes SET last = last + 1 WHERE only = 1 RETURNING last")?
+        .query_row([], |row| row.get(0))?)
+}
+
+/// The newest change seq given: 0 with none.
+pub(crate) fn last_change(conn: &rusqlite::Connection) -> Result<i64, StoreError> {
+    Ok(conn
+        .prepare_cached("SELECT last FROM event_changes WHERE only = 1")?
+        .query_row([], |row| row.get(0))?)
+}
+
 /// Writes `current` over the row of `known`. `revised` is the time of a new revision, `None` for
-/// a duplicate, whose other fields are refreshed silently (SPEC §10.2).
+/// a duplicate, whose other fields are refreshed silently (SPEC §10.2). A new revision takes the
+/// next change seq; a duplicate keeps its own.
 fn refresh(
     tx: &Transaction<'_>,
     known: &Known,
@@ -430,7 +447,7 @@ fn refresh(
            kind = ?2, scope = ?3, subject = ?4, occurred_at = ?5,
            observed_at = coalesce(?6, observed_at), revised_at = coalesce(?7, revised_at),
            seen_at = ?8, deleted = ?9, request_id = ?10, scan_id = ?11, revision = ?12,
-           event = ?13
+           event = ?13, change_seq = coalesce(?14, change_seq)
          WHERE rowid = ?1",
     )?
     .execute(params![
@@ -447,6 +464,7 @@ fn refresh(
         current.scan_id.as_ref().map(|s| s.as_str()),
         revision,
         json,
+        revised.map(|_| next_change(tx)).transpose()?,
     ])?;
     if searchable(current) != searchable(&known.event) {
         tx.prepare_cached("DELETE FROM events_fts WHERE rowid = ?1")?

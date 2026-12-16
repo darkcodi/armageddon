@@ -18,7 +18,7 @@ fn seqs(store: &Store, cursor: i64, limit: u32) -> Vec<i64> {
         .events_after(cursor, limit)
         .unwrap()
         .into_iter()
-        .map(|(seq, _)| seq)
+        .map(|e| e.seq)
         .collect()
 }
 
@@ -177,16 +177,19 @@ fn a_batch_is_bounded_and_in_order() {
     let got: Vec<i64> = after(store.connection(), 0, 10, two)
         .unwrap()
         .into_iter()
-        .map(|(seq, e)| {
-            assert_eq!(e.event.id.as_str(), format!("slack:msg:c:{}", seq - s[0]));
-            seq
+        .map(|e| {
+            assert_eq!(
+                e.event.event.id.as_str(),
+                format!("slack:msg:c:{}", e.seq - s[0])
+            );
+            e.seq
         })
         .collect();
     assert_eq!(got, &s[..2]);
     let first: Vec<i64> = after(store.connection(), 0, 10, 0)
         .unwrap()
         .into_iter()
-        .map(|(seq, _)| seq)
+        .map(|e| e.seq)
         .collect();
     assert_eq!(first, &s[..1]);
 }
@@ -256,5 +259,335 @@ fn records_are_read_by_time() {
     assert_eq!(
         at(store.triage_records(t("10:00"), t("11:00"), 2).unwrap()),
         [t("10:00"), t("10:01")]
+    );
+}
+
+/// One slack event, as JSON, ingested at `at`.
+fn send(store: &mut Store, event: serde_json::Value, at: &str) {
+    messages(store, 0, 0);
+    let event: armageddon_proto::Event = serde_json::from_value(event).unwrap();
+    let (response, _) = store
+        .ingest_events(
+            &armageddon_proto::BridgeId::try_from("slack").unwrap(),
+            &[armageddon_proto::PerItem::Valid(event)],
+            j(at),
+        )
+        .unwrap();
+    assert!(response.rejected.is_empty(), "{:?}", response.rejected);
+}
+
+fn message(id: &str, occurred: &str, scope: Option<&str>, text: &str) -> serde_json::Value {
+    let mut event = json!({
+        "id": id, "kind": "message.channel", "occurred_at": format!("2026-12-15T{occurred}:00Z"),
+        "subject": id, "text": text
+    });
+    match scope {
+        Some(scope) => event["scope"] = scope.into(),
+        None => event["request_id"] = "req_01JFQ000000000000000000001".into(),
+    }
+    event
+}
+
+/// What the intake reads after `cursor`, by id: its seq, and the event's text.
+fn read(store: &Store, cursor: i64) -> Vec<(i64, String, String)> {
+    store
+        .events_after(cursor, 100)
+        .unwrap()
+        .into_iter()
+        .map(|e| {
+            let text = e
+                .event
+                .event
+                .text
+                .map(|t| t.as_str().to_owned())
+                .unwrap_or_default();
+            (e.seq, e.event.event.id.as_str().to_owned(), text)
+        })
+        .collect()
+}
+
+/// An edit after the intake passed an event is read again, once, with its newest content and a
+/// higher seq than any before it; so is a deletion. A duplicate is not read again.
+#[test]
+fn a_new_revision_of_an_event_takes_a_new_seq() {
+    let mut store = Store::open_in_memory().unwrap();
+    send(
+        &mut store,
+        message("slack:msg:c:a", "09:00", Some("c"), "one"),
+        "09:00",
+    );
+    send(
+        &mut store,
+        message("slack:msg:c:b", "09:01", Some("c"), "two"),
+        "09:01",
+    );
+    let cursor = store.begin_intake().unwrap();
+    assert!(read(&store, cursor).is_empty());
+
+    // A duplicate: refreshed silently, not read again.
+    send(
+        &mut store,
+        message("slack:msg:c:a", "09:00", Some("c"), "one"),
+        "09:02",
+    );
+    assert!(read(&store, cursor).is_empty());
+
+    // Two edits after the cursor: read once, with the newest words.
+    send(
+        &mut store,
+        message("slack:msg:c:a", "09:00", Some("c"), "one, edited"),
+        "09:03",
+    );
+    let once = read(&store, cursor);
+    assert_eq!(once.len(), 1);
+    assert!(once[0].0 > cursor);
+    send(
+        &mut store,
+        message("slack:msg:c:a", "09:00", Some("c"), "one, again"),
+        "09:04",
+    );
+    let twice = read(&store, cursor);
+    assert_eq!(twice.len(), 1);
+    assert_eq!(
+        (twice[0].1.as_str(), twice[0].2.as_str()),
+        ("slack:msg:c:a", "one, again")
+    );
+    assert!(twice[0].0 > once[0].0);
+
+    // A deletion is read again, deleted.
+    let mut gone = message("slack:msg:c:b", "09:01", Some("c"), "two");
+    gone["deleted"] = true.into();
+    send(&mut store, gone, "09:05");
+    let after = store.events_after(twice[0].0, 10).unwrap();
+    assert_eq!(after.len(), 1);
+    assert!(after[0].event.event.deleted);
+    assert!(after[0].seq > twice[0].0);
+
+    // Past the newest change seq is refused; at it, the cursor moves.
+    let through = after[0].seq;
+    assert!(
+        store
+            .record_triage(&write(j("10:00"), through + 1, &[]))
+            .is_err()
+    );
+    store
+        .record_triage(&write(j("10:00"), through, &[]))
+        .unwrap();
+    assert!(read(&store, through).is_empty());
+    // The intake's first start begins at the newest change, not the newest rowid.
+    let mut fresh = Store::open_in_memory().unwrap();
+    send(
+        &mut fresh,
+        message("slack:msg:c:a", "09:00", Some("c"), "one"),
+        "09:00",
+    );
+    send(
+        &mut fresh,
+        message("slack:msg:c:b", "09:01", Some("c"), "two"),
+        "09:01",
+    );
+    send(
+        &mut fresh,
+        message("slack:msg:c:a", "09:00", Some("c"), "one, edited"),
+        "09:02",
+    );
+    assert_eq!(fresh.begin_intake().unwrap(), 3);
+}
+
+/// History: before its scope was declared, or, with no scope or one no longer declared, before
+/// its bridge was added. A late event after that is not.
+#[test]
+fn an_event_from_before_its_scope_or_bridge_is_history() {
+    let mut store = Store::open_in_memory().unwrap();
+    messages(&mut store, 0, 0);
+    // Slack was added at 08:00 with `c`; `d` is declared at 10:00.
+    let hello = serde_json::from_value(json!({
+        "protocol": "1.0", "bridge": {"name": "slack", "version": "1"},
+        "base_url": "http://127.0.0.1:47900", "system": "slack", "state": "ok",
+        "scopes": [{"id": "c", "label": "c", "kind": "channel"},
+                   {"id": "d", "label": "d", "kind": "channel"}],
+        "event_kinds": [], "action_kinds": [], "request_kinds": [{"kind": "test.ping"}]
+    }))
+    .unwrap();
+    let slack = armageddon_proto::BridgeId::try_from("slack").unwrap();
+    store.set_hello(&slack, &hello, j("10:00")).unwrap();
+    let cursor = store.begin_intake().unwrap();
+    for (id, occurred, scope) in [
+        ("slack:msg:c:early", "07:59", Some("c")),
+        ("slack:msg:c:late", "08:01", Some("c")),
+        ("slack:msg:c:at", "08:00", Some("c")),
+        ("slack:msg:d:early", "09:59", Some("d")),
+        ("slack:msg:d:late", "10:01", Some("d")),
+        ("slack:msg:x:early", "07:59", Some("x")),
+        ("slack:msg:x:late", "08:01", Some("x")),
+        ("slack:msg:r:early", "07:59", None),
+        ("slack:msg:r:late", "08:01", None),
+    ] {
+        send(&mut store, message(id, occurred, scope, "hi"), "11:00");
+    }
+    let history: Vec<(String, bool)> = store
+        .events_after(cursor, 100)
+        .unwrap()
+        .into_iter()
+        .map(|e| (e.event.event.id.as_str().to_owned(), e.history))
+        .collect();
+    let expected: Vec<(String, bool)> = [
+        ("slack:msg:c:early", true),
+        ("slack:msg:c:late", false),
+        ("slack:msg:c:at", false),
+        ("slack:msg:d:early", true),
+        ("slack:msg:d:late", false),
+        ("slack:msg:x:early", true),
+        ("slack:msg:x:late", false),
+        ("slack:msg:r:early", true),
+        ("slack:msg:r:late", false),
+    ]
+    .into_iter()
+    .map(|(id, h)| (id.to_owned(), h))
+    .collect();
+    assert_eq!(history, expected);
+}
+
+/// Answered: one of yours in its subject, on its bridge, after it, and not deleted.
+#[test]
+fn an_event_is_answered_by_your_later_reply_in_its_subject() {
+    let mut store = Store::open_in_memory().unwrap();
+    messages(&mut store, 0, 0);
+    let cursor = store.begin_intake().unwrap();
+    let mine = |id: &str, subject: &str, occurred: &str, deleted: bool| {
+        let mut event = message(id, occurred, Some("c"), "mine");
+        event["subject"] = subject.into();
+        event["actor"] = json!({"id": "U0ME", "name": "me", "is_me": true});
+        event["deleted"] = deleted.into();
+        event
+    };
+    send(
+        &mut store,
+        message("slack:msg:c:asked", "09:30", Some("c"), "?"),
+        "09:30",
+    );
+    send(
+        &mut store,
+        message("slack:msg:c:before", "09:30", Some("c"), "?"),
+        "09:30",
+    );
+    send(
+        &mut store,
+        mine("slack:msg:c:early", "slack:msg:c:before", "09:29", false),
+        "09:31",
+    );
+    send(
+        &mut store,
+        message("slack:msg:c:elsewhere", "09:30", Some("c"), "?"),
+        "09:30",
+    );
+    send(
+        &mut store,
+        mine("slack:msg:c:other", "slack:msg:c:asked2", "09:40", false),
+        "09:40",
+    );
+    send(
+        &mut store,
+        message("slack:msg:c:deleted", "09:30", Some("c"), "?"),
+        "09:30",
+    );
+    send(
+        &mut store,
+        mine("slack:msg:c:gone", "slack:msg:c:deleted", "09:40", true),
+        "09:40",
+    );
+    send(
+        &mut store,
+        mine("slack:msg:c:reply", "slack:msg:c:asked", "09:40", false),
+        "09:40",
+    );
+    // At the same time is not after; a later message by someone else is no answer.
+    send(
+        &mut store,
+        message("slack:msg:c:same", "09:30", Some("c"), "?"),
+        "09:30",
+    );
+    send(
+        &mut store,
+        mine("slack:msg:c:at", "slack:msg:c:same", "09:30", false),
+        "09:41",
+    );
+    send(
+        &mut store,
+        message("slack:msg:c:theirs", "09:30", Some("c"), "?"),
+        "09:30",
+    );
+    let mut later = message("slack:msg:c:later", "09:45", Some("c"), "me too");
+    later["subject"] = "slack:msg:c:theirs".into();
+    later["actor"] = json!({"id": "U0DANA", "name": "dana"});
+    send(&mut store, later, "09:45");
+    let answered: Vec<(String, bool)> = store
+        .events_after(cursor, 100)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.event.event.actor.is_none())
+        .map(|e| (e.event.event.id.as_str().to_owned(), e.answered))
+        .collect();
+    assert_eq!(
+        answered,
+        vec![
+            ("slack:msg:c:asked".to_owned(), true),
+            ("slack:msg:c:before".to_owned(), false),
+            ("slack:msg:c:elsewhere".to_owned(), false),
+            ("slack:msg:c:deleted".to_owned(), false),
+            ("slack:msg:c:same".to_owned(), false),
+            ("slack:msg:c:theirs".to_owned(), false),
+        ]
+    );
+}
+
+/// The workstream an event is linked to: an open one before a done one, then the one updated
+/// last, then the newest link.
+#[test]
+fn an_event_carries_its_workstream() {
+    let mut store = Store::open_in_memory().unwrap();
+    let s = messages(&mut store, 0, 4);
+    let done = workstream(&store, 1, "Done one", "done");
+    let open = workstream(&store, 2, "Open one", "doing");
+    let newer = workstream(&store, 3, "Newer one", "waiting");
+    let fourth = workstream(&store, 4, "Fourth one", "next");
+    let conn = store.connection();
+    for (w, at) in [(&done, 9), (&newer, 5)] {
+        conn.execute(
+            "UPDATE workstreams SET updated_at = ?2 WHERE id = ?1",
+            params![w.as_str(), at],
+        )
+        .unwrap();
+    }
+    let link = |w: &WorkstreamId, event: i64, arrived: i64| {
+        conn.execute(
+            "INSERT INTO workstream_events (workstream_id, event, occurred_at, arrived_at)
+             VALUES (?1, ?2, 0, ?3)",
+            params![w.as_str(), event, arrived],
+        )
+        .unwrap();
+    };
+    // s[0]: an open one before a done one updated later.
+    link(&done, s[0], 2);
+    link(&open, s[0], 1);
+    // s[1]: of two open, the one updated last, though linked first.
+    link(&newer, s[1], 1);
+    link(&open, s[1], 2);
+    // s[2]: of two open updated at once, the newest link.
+    link(&open, s[2], 1);
+    link(&fourth, s[2], 2);
+    // s[3]: a done one alone.
+    link(&done, s[3], 1);
+    let titles: Vec<Option<String>> = store
+        .events_after(0, 10)
+        .unwrap()
+        .into_iter()
+        .map(|e| e.workstream.map(|w| w.title))
+        .collect();
+    assert_eq!(
+        titles,
+        ["Open one", "Newer one", "Fourth one", "Done one"]
+            .map(|t| Some(t.to_owned()))
+            .to_vec()
     );
 }

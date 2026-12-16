@@ -9,6 +9,7 @@
 //! - **The order** is time, then a request before an action, then the id, newest first. The
 //!   cursor is `{ns}.{r|a}.{id}`. Each page reads at most `limit + 1` of each kind.
 
+use crate::store::proposals::names_an_item;
 use std::cmp::Ordering;
 
 use armageddon_proto::local_api::Cursor;
@@ -60,6 +61,14 @@ pub(super) const ACTION: &str = concat!(
     "WHERE a.idempotency_key = ?2 AND a.bridge_id = ?1
        AND a.state NOT IN ('expired', 'not_sent')"
 );
+
+/// Whether a cursor names a request of bridge `?1`: its id and time.
+pub(super) const NAMED_REQUEST: &str = "SELECT 1 FROM requests
+     WHERE request_id = ?2 AND bridge_id = ?1 AND created_at = ?3";
+
+/// Whether a cursor names an action of bridge `?1`: its key and time.
+pub(super) const NAMED_ACTION: &str = "SELECT 1 FROM actions
+     WHERE idempotency_key = ?2 AND bridge_id = ?1 AND reserved_at = ?3";
 
 /// Above every id: a cursor at an action takes every request of its time.
 const ABOVE_ALL: &str = "\u{10ffff}";
@@ -281,8 +290,8 @@ impl Store {
     }
 
     /// `bridges.recent`: a bridge's requests and actions, newest first, a page at a time.
-    /// `not_found` for a bridge not registered; a cursor this store didn't make is
-    /// `invalid_params` at `before`.
+    /// `not_found` for a bridge not registered; a cursor this store didn't make, or that names
+    /// no request or action of this bridge, is `invalid_params` at `before`.
     pub fn recent(&self, params: &GetRecent) -> Result<RecentPage, CallError> {
         let before = match &params.before {
             Some(cursor) => Some(
@@ -297,6 +306,14 @@ impl Store {
             .query_row([params.bridge.as_str()], |row| row.get(0))?;
         if !known {
             return Err(not_found(format!("no bridge {}", params.bridge)));
+        }
+        if let Some(key) = &before {
+            let query = if key.request {
+                NAMED_REQUEST
+            } else {
+                NAMED_ACTION
+            };
+            names_an_item(conn, query, params![params.bridge.as_str(), key.id, key.at])?;
         }
         let limit = page_limit(params.limit);
         let take = i64::from(limit) + 1;

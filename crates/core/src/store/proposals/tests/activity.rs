@@ -879,3 +879,183 @@ fn the_items_of_a_proposal_use_their_index() {
         assert!(!step.contains("SCAN"), "{plan:?}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Cursors that name nothing.
+
+fn cursor(text: &str) -> Option<Cursor> {
+    Some(Cursor::try_from(text).unwrap())
+}
+
+/// A cursor of `proposals.list` names a proposal, of the workstream asked for: 0, -1 and one
+/// past the end are refused, and so is another workstream's. A real one pages, also once the
+/// card it names has left the filter.
+#[test]
+fn a_proposal_cursor_names_a_proposal() {
+    use armageddon_proto::local_api::proposals::{ListProposals, ProposalFilter};
+    let mut store = world();
+    let ids: Vec<ProposalId> = (0..3)
+        .map(|i| reply(&mut store, &format!("p{i}")))
+        .collect();
+    let page = |store: &Store, before: Option<Cursor>, workstream: Option<WorkstreamId>| {
+        store.proposal_page(&ListProposals {
+            filter: ProposalFilter::NeedsYou,
+            workstream,
+            before,
+            limit: Some(1),
+        })
+    };
+    for bad in ["0", "-1", "999999"] {
+        assert_invalid_at(page(&store, cursor(bad), None), "before");
+    }
+    let first = page(&store, None, None).unwrap();
+    assert_eq!(first.rows[0].id, ids[2]);
+    let next = first.next.unwrap();
+    store
+        .dismiss(&DismissProposal { id: ids[2].clone() }, t("11:30"))
+        .unwrap();
+    let second = page(&store, Some(next.clone()), None).unwrap();
+    assert_eq!(second.rows[0].id, ids[1]);
+    let other = crate::ids::workstream_id(t("11:00")).unwrap();
+    store
+        .connection()
+        .execute(
+            "INSERT INTO workstreams (id, title, state, created_at, updated_at)
+             VALUES (?1, 'Other', 'doing', 0, 0)",
+            [other.as_str()],
+        )
+        .unwrap();
+    assert_invalid_at(page(&store, Some(next), Some(other)), "before");
+}
+
+/// A cursor of `activity.list` names an item: 0, -1 and one past the end are refused; a real
+/// one pages.
+#[test]
+fn an_activity_cursor_names_an_item() {
+    let mut store = world();
+    for i in 0..3 {
+        let id = reply(&mut store, &format!("p{i}"));
+        store.dismiss(&DismissProposal { id }, t("11:30")).unwrap();
+    }
+    let page = |before: Option<Cursor>| {
+        store.activity(&ListActivity {
+            before,
+            limit: Some(1),
+            ..ListActivity::default()
+        })
+    };
+    for bad in ["0", "-1", "999999"] {
+        assert_invalid_at(page(cursor(bad)), "before");
+    }
+    let first = page(None).unwrap();
+    let second = page(first.next.clone()).unwrap();
+    assert_eq!(second.items.len(), 1);
+    assert_ne!(second.items[0].id, first.items[0].id);
+}
+
+/// A cursor of `bridges.recent` names a request or an action of that bridge, at its own time:
+/// another time, an id it never had, and another bridge's are refused. A real one pages.
+#[test]
+fn a_recent_cursor_names_an_item_of_its_bridge() {
+    let mut store = world();
+    new_request(&mut store, 0, t("10:00"));
+    new_request(&mut store, 1, t("10:01"));
+    let (_, key, _) = approved(&mut store, "sent");
+    let page = |store: &Store, on: &str, before: Option<Cursor>| {
+        store.recent(&GetRecent {
+            bridge: bridge(on),
+            before,
+            limit: Some(1),
+        })
+    };
+    let request_at: i64 = store
+        .connection()
+        .query_row(
+            "SELECT created_at FROM requests WHERE request_id = ?1",
+            [request_id(1).as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let action_at: i64 = store
+        .connection()
+        .query_row(
+            "SELECT reserved_at FROM actions WHERE idempotency_key = ?1",
+            [key.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let request = format!("{request_at}.r.{}", request_id(1));
+    let action = format!("{action_at}.a.{key}");
+    let older = page(&store, "slack", cursor(&request)).unwrap();
+    assert_eq!(older.items.len(), 1);
+    page(&store, "slack", cursor(&action)).unwrap();
+    for bad in [
+        format!("{}.r.{}", request_at + 1, request_id(1)),
+        format!("{request_at}.r.{}", request_id(7)),
+        format!("{}.a.{key}", action_at - 1),
+        format!("{action_at}.a.act_nothing"),
+        format!("{request_at}.a.{}", request_id(1)),
+        "0.r.x".to_owned(),
+    ] {
+        assert_invalid_at(page(&store, "slack", cursor(&bad)), "before");
+    }
+    for good_elsewhere in [&request, &action] {
+        assert_invalid_at(page(&store, "jira", cursor(good_elsewhere)), "before");
+    }
+}
+
+/// The cursors' own lookups, and an agent's proposals', search an index.
+#[test]
+fn each_cursor_and_agent_lookup_uses_its_index() {
+    use super::super::activity::NAMED;
+    use super::super::agent::{BY_AGENT_KEY, OPEN, OPEN_OF, SESSION};
+    use super::super::read::NAMED as NAMED_PROPOSAL;
+    use super::super::recent::{NAMED_ACTION, NAMED_REQUEST};
+    use super::super::workstreams::timeline::{NAMED_ACTION as LINE_ACTION, NAMED_EVENT};
+    let store = world();
+    let text = |s: &str| Sql::Text(s.to_owned());
+    let int = Sql::Integer;
+    let cases: Vec<(String, Vec<Sql>)> = vec![
+        (NAMED.into(), vec![int(1)]),
+        (NAMED_PROPOSAL.into(), vec![int(1), text("ws_x")]),
+        (NAMED_PROPOSAL.into(), vec![int(1), Sql::Null]),
+        (
+            NAMED_REQUEST.into(),
+            vec![text("slack"), text("req_x"), int(0)],
+        ),
+        (
+            NAMED_ACTION.into(),
+            vec![text("slack"), text("act_x"), int(0)],
+        ),
+        (NAMED_EVENT.into(), vec![text("ws_x"), int(1)]),
+        (LINE_ACTION.into(), vec![text("ws_x"), int(1)]),
+        (BY_AGENT_KEY.into(), vec![text("k")]),
+        (
+            OPEN_OF.replace("{OPEN}", OPEN),
+            vec![
+                int(1),
+                text("message.reply"),
+                text("slack:msg:x"),
+                text("slack"),
+            ],
+        ),
+        (
+            OPEN_OF.replace("{OPEN}", OPEN),
+            vec![int(1), text("message.send"), Sql::Null, text("slack")],
+        ),
+        (SESSION.into(), vec![text("ses_x")]),
+    ];
+    for (sql, params) in cases {
+        let conn = store.connection();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(rusqlite::params_from_iter(params), |r| r.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(!plan.is_empty());
+        for step in &plan {
+            assert!(!step.contains("SCAN"), "{sql}: {plan:?}");
+        }
+    }
+}

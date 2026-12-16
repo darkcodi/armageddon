@@ -29,16 +29,17 @@ use armageddon_proto::Timestamp;
 use rusqlite::{Connection, TransactionBehavior};
 
 pub use agents::{
-    AgentsError, AskChanges, AskSaved, FETCH_AGAIN, Fetched, Interrupted, LedgerCharge,
-    LedgerEntry, LedgerReservation, MAX_ASK_KEY_BYTES, MAX_ENTRIES, MAX_FETCHED, MAX_FETCHED_BYTES,
-    MAX_HOST_BYTES, MAX_INTAKE_BATCH, MAX_INTAKE_BYTES, MAX_LEDGER_SESSION_BYTES, MAX_REF_BYTES,
-    MAX_RULE_BYTES, MAX_THREAD_BYTES, MayPropose, Missing, NewAsk, RunEnded, RunOf, RunOutcome,
-    Saved, SessionRecord, StoredSession, StoredTriage, TRIAGE_KEPT_NS, TriageWrite,
+    AgentsError, AskChanges, AskSaved, FETCH_AGAIN, Fetched, IntakeEvent, Interrupted,
+    LedgerCharge, LedgerEntry, LedgerReservation, MAX_ASK_KEY_BYTES, MAX_ENTRIES, MAX_FETCHED,
+    MAX_FETCHED_BYTES, MAX_HOST_BYTES, MAX_INTAKE_BATCH, MAX_INTAKE_BYTES,
+    MAX_LEDGER_SESSION_BYTES, MAX_REF_BYTES, MAX_RULE_BYTES, MAX_THREAD_BYTES, MayPropose, Missing,
+    NewAsk, RunEnded, RunOf, RunOutcome, Saved, SessionRecord, StoredSession, StoredTriage,
+    TRIAGE_KEPT_NS, TriageWrite,
 };
 pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 pub use events::{Revision, StoredEvent};
 pub use lapses::{BridgeLag, FLAP_NS};
-pub use proposals::{Approved, CallError, PayloadCheck, WATCH_GRACE, WATCH_LIFE};
+pub use proposals::{AgentProposed, Approved, CallError, PayloadCheck, WATCH_GRACE, WATCH_LIFE};
 pub use report::ScopeNow;
 pub use requests::{NewRequest, Recorded, RequestState, ResultCheck, StoredOutcome, StoredRequest};
 pub use scans::{Coverage, ScansReceipt, StoredHello};

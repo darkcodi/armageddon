@@ -53,6 +53,8 @@ fn a_version_11_database_gains_the_agents_tables() {
     let mut kept = Vec::new();
     {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(super::propose_migration::UNDO_V14)
+            .unwrap();
         conn.execute_batch(super::asks_migration::UNDO_V13).unwrap();
         conn.execute_batch(UNDO_V12).unwrap();
         let fresh = Connection::open_in_memory().unwrap();

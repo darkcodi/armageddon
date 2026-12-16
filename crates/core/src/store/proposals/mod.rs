@@ -37,6 +37,7 @@
 //! docs; the table in `tests/table.rs` checks every one.
 
 mod activity;
+mod agent;
 mod approve;
 mod autonomy;
 mod countdown;
@@ -53,6 +54,8 @@ mod suggest;
 mod tests;
 mod workstreams;
 
+pub use agent::AgentProposed;
+pub(crate) use agent::OPEN;
 pub(in crate::store) use removed::{forget as forget_actions, orphans};
 pub(in crate::store) use suggest::needs_settings;
 pub(in crate::store) use workstreams::Arrived;
@@ -144,6 +147,20 @@ fn invalid_all(problems: Vec<Problem>) -> CallError {
             ..ErrorDetails::default()
         },
     ))
+}
+
+/// A page's cursor that parsed but names no item of its list: `invalid_params` at `before`,
+/// unless `query` (taking `params`) finds the item it names.
+fn names_an_item<P: rusqlite::Params>(
+    conn: &Connection,
+    query: &str,
+    params: P,
+) -> Result<(), CallError> {
+    if conn.prepare_cached(query)?.exists(params)? {
+        Ok(())
+    } else {
+        Err(invalid("before", "names nothing in this list"))
+    }
 }
 
 fn not_found(message: impl Into<String>) -> CallError {

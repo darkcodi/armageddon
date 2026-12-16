@@ -1,7 +1,9 @@
 //! Triage's records and the intake's cursor.
 //!
-//! The intake reads stored events after its cursor, the seq of the last event it read. Its
-//! first start begins at the newest event, so the past isn't triaged. Each batch's record is
+//! The intake reads stored events after its cursor, the change seq of the last event it read
+//! (V14): each insert and each new revision (an edit, a deletion) takes the next, so an edit
+//! after the intake passed an event is read again, once, with its latest content. Its first
+//! start begins at the newest, so the past isn't triaged. Each batch's record is
 //! written in the same transaction that moves the cursor past everything the batch read
 //! (those the rules dropped too), so after a restart each event is triaged once: never twice,
 //! never none. Records are kept [`TRIAGE_KEPT_NS`] for replay.
@@ -10,7 +12,9 @@ use armageddon_proto::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{AgentsError, conflict, invalid, ns};
-use crate::store::events::{EVENT_COLUMNS, read_event};
+use armageddon_proto::local_api::workstreams::WorkstreamTitle;
+
+use crate::store::events::{EVENT_COLUMNS, last_change, read_event};
 use crate::store::time::from_ns;
 use crate::store::{Store, StoreError, StoredEvent};
 
@@ -48,9 +52,47 @@ pub struct StoredTriage {
     pub record: String,
 }
 
-pub(super) const AFTER: &str =
-    "SELECT {EVENT_COLUMNS}, e.rowid, length(CAST(e.event AS BLOB)) FROM events e
-     WHERE e.rowid > ?1 ORDER BY e.rowid LIMIT ?2";
+pub(super) const AFTER: &str = "SELECT {EVENT_COLUMNS}, e.change_seq,
+       length(CAST(e.event AS BLOB)), e.rowid, e.occurred_at, e.scope, e.subject
+     FROM events e WHERE e.change_seq > ?1 ORDER BY e.change_seq LIMIT ?2";
+
+/// Whether you replied in the subject after an event: one of yours, not deleted, later.
+pub(super) const ANSWERED: &str = "SELECT 1 FROM events
+     WHERE subject = ?1 AND bridge_id = ?2 AND occurred_at > ?3 AND deleted = 0
+       AND json_extract(event, '$.actor.is_me') = 1
+     LIMIT 1";
+
+/// When a scope was first declared, as it stands.
+pub(super) const DECLARED: &str =
+    "SELECT declared_at FROM scopes WHERE bridge_id = ?1 AND scope = ?2";
+
+/// When a bridge was added.
+pub(super) const ADDED: &str = "SELECT created_at FROM bridges WHERE bridge_id = ?1";
+
+/// The workstream an event is linked to: one not done or archived first, then the one updated
+/// last, then the newest link.
+pub(super) const LINKED: &str = "SELECT w.id, w.title FROM workstream_events l
+       JOIN workstreams w ON w.id = l.workstream_id
+     WHERE l.event = ?1
+     ORDER BY w.state IN ('done', 'archived'), w.updated_at DESC, l.arrived_at DESC,
+       w.id DESC
+     LIMIT 1";
+
+/// An event the intake reads, with what triage needs to know of it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IntakeEvent {
+    /// Its change seq: where the cursor moves past it.
+    pub seq: i64,
+    pub event: StoredEvent,
+    /// The workstream it is linked to ([`LINKED`]'s choice when there are several).
+    pub workstream: Option<WorkstreamTitle>,
+    /// You replied in its subject after it (SPEC §10.1).
+    pub answered: bool,
+    /// It occurred before its scope was declared, or, with no scope (or one no longer
+    /// declared), before its bridge was added: history, never triaged. A late event after
+    /// that is not.
+    pub history: bool,
+}
 
 pub(super) const OLD: &str = "SELECT seq FROM triage_records WHERE at <= ?1 ORDER BY at LIMIT ?2";
 
@@ -86,14 +128,14 @@ pub(crate) fn next(conn: &Connection) -> Result<Option<i64>, StoreError> {
     Ok(oldest.map(|at| at.saturating_add(TRIAGE_KEPT_NS)))
 }
 
-/// The events after `cursor`, by seq: at most `limit` (within [`MAX_INTAKE_BATCH`]) and
-/// `bytes` of their JSON, and always the first.
+/// The events after `cursor`, by change seq: at most `limit` (within [`MAX_INTAKE_BATCH`]) and
+/// `bytes` of their JSON, and always the first; each with its facts.
 pub(super) fn after(
     conn: &Connection,
     cursor: i64,
     limit: u32,
     most: usize,
-) -> Result<Vec<(i64, StoredEvent)>, StoreError> {
+) -> Result<Vec<IntakeEvent>, StoreError> {
     let limit = limit.clamp(1, MAX_INTAKE_BATCH);
     let mut stmt = conn.prepare_cached(&AFTER.replace("{EVENT_COLUMNS}", EVENT_COLUMNS))?;
     let mut rows = stmt.query(params![cursor, limit])?;
@@ -105,7 +147,51 @@ pub(super) fn after(
             break;
         }
         bytes = bytes.saturating_add(size);
-        out.push((row.get(8)?, read_event(row)?));
+        let event = read_event(row)?;
+        let rowid: i64 = row.get(10)?;
+        let occurred_at: i64 = row.get(11)?;
+        let scope: Option<String> = row.get(12)?;
+        let subject: String = row.get(13)?;
+        let bridge = event.bridge.as_str();
+        let answered =
+            conn.prepare_cached(ANSWERED)?
+                .exists(params![subject, bridge, occurred_at])?;
+        let declared: Option<i64> = match &scope {
+            Some(scope) => conn
+                .prepare_cached(DECLARED)?
+                .query_row(params![bridge, scope], |r| r.get(0))
+                .optional()?,
+            None => None,
+        };
+        let since = match declared {
+            Some(at) => Some(at),
+            None => conn
+                .prepare_cached(ADDED)?
+                .query_row([bridge], |r| r.get(0))
+                .optional()?,
+        };
+        let workstream = conn
+            .prepare_cached(LINKED)?
+            .query_row([rowid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?
+            .map(|(id, title)| {
+                Ok::<_, StoreError>(WorkstreamTitle {
+                    id: id
+                        .parse()
+                        .map_err(|e| StoreError::decode("a workstream's id", e))?,
+                    title,
+                })
+            })
+            .transpose()?;
+        out.push(IntakeEvent {
+            seq: row.get(8)?,
+            event,
+            workstream,
+            answered,
+            history: since.is_some_and(|since| occurred_at < since),
+        });
     }
     Ok(out)
 }
@@ -116,8 +202,8 @@ impl Store {
         cursor(&self.conn)
     }
 
-    /// The intake's start: its cursor, set first to the newest event's seq (0 with none), so
-    /// a first start triages nothing of the past.
+    /// The intake's start: its cursor, set first to the newest change seq (0 with none), so a
+    /// first start triages nothing of the past.
     pub fn begin_intake(&mut self) -> Result<i64, StoreError> {
         let tx = self
             .conn
@@ -125,10 +211,7 @@ impl Store {
         if let Some(at) = cursor(&tx)? {
             return Ok(at);
         }
-        let newest: i64 =
-            tx.query_row("SELECT coalesce(max(rowid), 0) FROM events", [], |row| {
-                row.get(0)
-            })?;
+        let newest = last_change(&tx)?;
         tx.prepare_cached("INSERT INTO agent_intake (only, cursor) VALUES (1, ?1)")?
             .execute([newest])?;
         tx.commit()?;
@@ -158,10 +241,7 @@ impl Store {
                 w.through
             )));
         }
-        let newest: i64 =
-            tx.query_row("SELECT coalesce(max(rowid), 0) FROM events", [], |row| {
-                row.get(0)
-            })?;
+        let newest = last_change(&tx)?;
         if w.through > newest {
             return Err(invalid(
                 "through",
@@ -187,13 +267,10 @@ impl Store {
         Ok(())
     }
 
-    /// The stored events after `cursor`, by seq: at most `limit` (within
-    /// [`MAX_INTAKE_BATCH`]) and [`MAX_INTAKE_BYTES`], and always the first.
-    pub fn events_after(
-        &self,
-        cursor: i64,
-        limit: u32,
-    ) -> Result<Vec<(i64, StoredEvent)>, StoreError> {
+    /// The stored events after `cursor`, by change seq: at most `limit` (within
+    /// [`MAX_INTAKE_BATCH`]) and [`MAX_INTAKE_BYTES`], and always the first; each with whether
+    /// it is history, whether you answered it, and its workstream.
+    pub fn events_after(&self, cursor: i64, limit: u32) -> Result<Vec<IntakeEvent>, StoreError> {
         after(&self.conn, cursor, limit, MAX_INTAKE_BYTES)
     }
 

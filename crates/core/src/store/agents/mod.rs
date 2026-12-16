@@ -36,10 +36,13 @@ pub use entries::MAX_ENTRIES;
 pub use fetched::{FETCH_AGAIN, Fetched, MAX_FETCHED, MAX_FETCHED_BYTES, MAX_REF_BYTES, Missing};
 pub use ledger::{LedgerCharge, LedgerEntry, LedgerReservation, MAX_LEDGER_SESSION_BYTES};
 pub use runs::{Interrupted, RunEnded, RunOf, RunOutcome};
+pub(crate) use sessions::role_of;
 pub use sessions::{
     MAX_HOST_BYTES, MAX_THREAD_BYTES, MayPropose, Saved, SessionRecord, StoredSession,
 };
-pub use triage::{MAX_INTAKE_BATCH, MAX_INTAKE_BYTES, StoredTriage, TRIAGE_KEPT_NS, TriageWrite};
+pub use triage::{
+    IntakeEvent, MAX_INTAKE_BATCH, MAX_INTAKE_BYTES, StoredTriage, TRIAGE_KEPT_NS, TriageWrite,
+};
 
 /// Why an agents' call did nothing. Each maps to one answer of the local API.
 #[derive(Debug, thiserror::Error)]
@@ -47,7 +50,8 @@ pub enum AgentsError {
     /// `not_found`: no such session, entry or run.
     #[error("no such {0}")]
     NotFound(&'static str),
-    /// `conflict`: another drafter, one not ended, works this thread.
+    /// `conflict`: another drafter has this thread: one not ended, or a Done one whose card
+    /// is still open ([`Store::drafter_of`](crate::store::Store::drafter_of)).
     #[error("{current} drafts in this thread")]
     DrafterBusy { current: SessionId },
     /// `conflict`: the ask no longer waits; `state` says how it ended and when, for the

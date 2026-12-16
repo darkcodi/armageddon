@@ -8,7 +8,8 @@ use crate::store::events::EVENT_COLUMNS;
 fn each_hot_query_searches_an_index() {
     let store = Store::open_in_memory().unwrap();
     let after = triage::AFTER.replace("{EVENT_COLUMNS}", EVENT_COLUMNS);
-    let queries: [(&str, String, Vec<&dyn rusqlite::ToSql>); 25] = [
+    let done_drafter = sessions::DONE_DRAFTER.replace("{OPEN}", crate::store::proposals::OPEN);
+    let queries: [(&str, String, Vec<&dyn rusqlite::ToSql>); 30] = [
         ("a session by id", sql(sessions::BY_ID), vec![&"ses_x"]),
         (
             "an earlier page",
@@ -63,9 +64,30 @@ fn each_hot_query_searches_an_index() {
         ),
         (
             "the events after the intake's cursor",
-            after,
+            after.clone(),
             vec![&0, &500],
         ),
+        (
+            "the newest Done drafter of a thread with an open card",
+            done_drafter,
+            vec![&"t"],
+        ),
+        (
+            "whether you answered an event",
+            triage::ANSWERED.into(),
+            vec![&"s", &"slack", &0],
+        ),
+        (
+            "when a scope was declared",
+            triage::DECLARED.into(),
+            vec![&"slack", &"c"],
+        ),
+        (
+            "when a bridge was added",
+            triage::ADDED.into(),
+            vec![&"slack"],
+        ),
+        ("an event's workstream", triage::LINKED.into(), vec![&1]),
         (
             "the waiting asks, newest first",
             asks::sql(asks::WAITING),
@@ -120,6 +142,17 @@ fn each_hot_query_searches_an_index() {
             assert!(!step.contains("SCAN"), "{what}: {steps:?}");
         }
     }
+}
+
+/// The intake reads by change seq, from its index, in its order: no sort.
+#[test]
+fn the_intake_reads_by_its_change_index() {
+    let store = Store::open_in_memory().unwrap();
+    let after = triage::AFTER.replace("{EVENT_COLUMNS}", EVENT_COLUMNS);
+    assert_eq!(
+        plan(&store, &after, &[&0, &500]),
+        ["SEARCH e USING INDEX events_by_change (change_seq>?)"]
+    );
 }
 
 /// The current sessions, in their order and counted past the snapshot's bound, are read from

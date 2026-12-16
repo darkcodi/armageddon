@@ -750,8 +750,13 @@ fn a_version_6_database_gains_its_events_scopes() {
         conn.pragma_update(None, "user_version", 6).unwrap();
         conn.execute("ATTACH DATABASE ?1 AS today", [today.to_str().unwrap()])
             .unwrap();
-        conn.execute_batch("INSERT INTO main.events SELECT * FROM today.events; DETACH today;")
-            .unwrap();
+        let cols = "rowid, bridge_id, id, kind, scope, subject, occurred_at, observed_at, \
+                    received_at, revised_at, seen_at, deleted, request_id, scan_id, revision, \
+                    late, event";
+        conn.execute_batch(&format!(
+            "INSERT INTO main.events ({cols}) SELECT {cols} FROM today.events; DETACH today;"
+        ))
+        .unwrap();
     }
     let rows = |store: &Store| -> Vec<String> {
         let conn = store.connection();

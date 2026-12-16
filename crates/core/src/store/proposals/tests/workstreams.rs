@@ -1587,3 +1587,207 @@ fn the_timeline_merges_pages_and_filters() {
     assert_eq!(first.timeline.len(), 5);
     assert!(!first.timeline_more);
 }
+
+/// A timeline's cursor names a line of that workstream: an event linked to it, or a proposal of
+/// it. A line it never had, a line of the other stream, and another workstream's line are
+/// refused; a real one pages.
+#[test]
+fn a_timeline_cursor_names_a_line_of_its_workstream() {
+    let mut store = world();
+    let ws = new_ws(&mut store, "PAY-77", &["jira:issue:PAY-77"], t("08:00"));
+    let other = new_ws(&mut store, "PAY-78", &["jira:issue:PAY-78"], t("08:00"));
+    push(
+        &mut store,
+        "slack",
+        vec![
+            ev(
+                "slack:msg:C0999:1",
+                "message.channel",
+                "09:00",
+                "slack:msg:C0999:1",
+                &["jira:issue:PAY-77"],
+                "U0DANA",
+            ),
+            ev(
+                "slack:msg:C0999:2",
+                "message.channel",
+                "09:10",
+                "slack:msg:C0999:2",
+                &["jira:issue:PAY-77", "jira:issue:PAY-78"],
+                "U0DANA",
+            ),
+        ],
+        t("09:31"),
+    );
+    let id = reply_in(&mut store, &ws, "decided");
+    store
+        .reject(
+            &armageddon_proto::local_api::proposals::RejectProposal {
+                id: id.clone(),
+                reason: None,
+            },
+            t("09:25"),
+        )
+        .unwrap();
+    let (event, occurred): (i64, i64) = store
+        .connection()
+        .query_row(
+            "SELECT event, occurred_at FROM workstream_events WHERE workstream_id = ?1
+             ORDER BY occurred_at LIMIT 1",
+            [ws.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let (seq, decided): (i64, i64) = store
+        .connection()
+        .query_row(
+            "SELECT seq, state_at FROM proposals WHERE id = ?1",
+            [id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    let page = |of: &WorkstreamId, before: &str| {
+        store.timeline(&GetTimeline {
+            id: of.clone(),
+            filter: TimelineFilter::All,
+            before: Some(before.try_into().unwrap()),
+            limit: Some(1),
+        })
+    };
+    let at_event = format!("{occurred}.e.{event}");
+    let at_action = format!("{decided}.a.{seq}");
+    page(&ws, &at_event).unwrap();
+    assert_eq!(page(&ws, &at_action).unwrap().items.len(), 1);
+    for bad in [
+        format!("{occurred}.e.{}", event + 1000),
+        format!("{decided}.a.{}", seq + 1000),
+        format!("{decided}.e.{seq}"),
+        "0.e.0".to_owned(),
+        "-1.a.-1".to_owned(),
+    ] {
+        assert_invalid_at(page(&ws, &bad), "before");
+    }
+    // The first event is linked to PAY-77 alone; the action is PAY-77's.
+    assert_invalid_at(page(&other, &at_event), "before");
+    assert_invalid_at(page(&other, &at_action), "before");
+}
+
+/// The timeline of `ws` before `cursor`, at most `limit`: each line's event id, or "action".
+fn lines_before(store: &Store, ws: &WorkstreamId, cursor: &str, limit: u32) -> Vec<String> {
+    store
+        .timeline(&GetTimeline {
+            id: ws.clone(),
+            filter: TimelineFilter::All,
+            before: Some(cursor.try_into().unwrap()),
+            limit: Some(limit),
+        })
+        .unwrap()
+        .items
+        .into_iter()
+        .map(|item| match item {
+            TimelineItem::Event { event } => event.event.id.to_string(),
+            TimelineItem::Action { .. } => "action".to_owned(),
+            TimelineItem::Hidden { .. } => "hidden".to_owned(),
+        })
+        .collect()
+}
+
+/// A decision restored between pages moves its time; the cursor that named it still pages on
+/// from where it was given.
+#[test]
+fn a_timeline_cursor_pages_on_after_its_action_is_restored() {
+    let mut store = world();
+    let ws = new_ws(&mut store, "PAY-77", &["jira:issue:PAY-77"], t("08:00"));
+    let first = reply_in(&mut store, &ws, "first");
+    let second = reply_in(&mut store, &ws, "second");
+    for (id, at) in [(&first, "11:20"), (&second, "11:25")] {
+        store
+            .reject(
+                &armageddon_proto::local_api::proposals::RejectProposal {
+                    id: id.clone(),
+                    reason: None,
+                },
+                t(at),
+            )
+            .unwrap();
+    }
+    let page = store
+        .timeline(&GetTimeline {
+            id: ws.clone(),
+            filter: TimelineFilter::All,
+            before: None,
+            limit: Some(1),
+        })
+        .unwrap();
+    let next = page.next.unwrap();
+    store
+        .restore(&RestoreProposal { id: second }, t("11:30"))
+        .unwrap();
+    assert_eq!(lines_before(&store, &ws, next.as_str(), 10), ["action"]);
+}
+
+/// An event whose revision moves its time between pages: the cursor that named it still pages
+/// on from where it was given, and the event, now earlier, is on a later page.
+#[test]
+fn a_timeline_cursor_pages_on_after_its_event_moves() {
+    let mut store = world();
+    let ws = new_ws(&mut store, "PAY-77", &["jira:issue:PAY-77"], t("08:00"));
+    let one = |hm: &str, text: &str| {
+        let mut e = ev(
+            "slack:msg:C0999:2",
+            "message.channel",
+            hm,
+            "slack:msg:C0999:2",
+            &["jira:issue:PAY-77"],
+            "U0DANA",
+        );
+        e["text"] = text.into();
+        e
+    };
+    push(
+        &mut store,
+        "slack",
+        vec![
+            ev(
+                "slack:msg:C0999:1",
+                "message.channel",
+                "09:00",
+                "slack:msg:C0999:1",
+                &["jira:issue:PAY-77"],
+                "U0DANA",
+            ),
+            one("09:10", "words"),
+        ],
+        t("09:31"),
+    );
+    let page = store
+        .timeline(&GetTimeline {
+            id: ws.clone(),
+            filter: TimelineFilter::All,
+            before: None,
+            limit: Some(1),
+        })
+        .unwrap();
+    let next = page.next.unwrap();
+    assert!(next.as_str().contains(".e."));
+    push(
+        &mut store,
+        "slack",
+        vec![one("09:05", "words, edited")],
+        t("09:40"),
+    );
+    let moved: i64 = store
+        .connection()
+        .query_row(
+            "SELECT occurred_at FROM workstream_events WHERE workstream_id = ?1
+             ORDER BY occurred_at DESC LIMIT 1",
+            [ws.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(moved, now_ns(t("09:05")).unwrap());
+    assert_eq!(
+        lines_before(&store, &ws, next.as_str(), 10),
+        ["slack:msg:C0999:2", "slack:msg:C0999:1"]
+    );
+}

@@ -3,7 +3,7 @@
 //! a change is a new step at the end.
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
 /// (<https://sqlite.org/lang_altertable.html#otheralter>): `migrate` runs them with
@@ -1061,4 +1061,58 @@ BEGIN SELECT RAISE(ABORT, 'a rule is what it was made as'); END;
 
 CREATE INDEX agent_sessions_workstream ON agent_sessions (workstream_id)
   WHERE workstream_id IS NOT NULL;
+"#;
+
+/// Version 14 (M6-core-propose): what the drafter flow needs, and the intake's change seq.
+/// - `proposals.agent_session`: the session that made an agent's proposal, never changed; NULL
+///   for yours, a playbook's and dev's. `proposals_by_agent` finds a session's open card of a
+///   kind and target, which its next proposal revises.
+/// - `revisions.agent_key`: the MCP call that made the revision; a repeat answers its proposal.
+/// - `events.change_seq`: each insert and each new revision (an edit, a deletion) takes the next
+///   value of `event_changes.last`, which only grows: kept apart from the events, so a seq never
+///   comes again, even were the newest events dropped. The intake reads by it, so an edit after
+///   it passed an event is read again. Existing events take their rowid, so the intake's cursor
+///   (a rowid until now) stays where it was.
+/// - `workstream_events_by_event`: an event's workstreams, for the intake.
+/// - `agent_sessions_done_drafters`: a thread's Done drafters, newest first.
+/// - `actions.orphaned_at`: when the action's bridge registration ended, NULL while it lasts;
+///   set once, never changed or cleared. The daemon sets it as it forgets a bridge, and stops
+///   every call about such an action: a bridge added back under the same id never saw it. The
+///   history from before is marked here, at the migration's own time: an action whose bridge
+///   has no row, or a row added after it was reserved.
+const V14: &str = r#"
+ALTER TABLE proposals ADD COLUMN agent_session INTEGER REFERENCES agent_sessions (seq);
+CREATE INDEX proposals_by_agent ON proposals (agent_session, kind, target)
+  WHERE agent_session IS NOT NULL;
+CREATE TRIGGER proposals_agent_session_fixed BEFORE UPDATE OF agent_session ON proposals
+BEGIN SELECT RAISE(ABORT, 'a proposal''s session never changes'); END;
+
+ALTER TABLE revisions ADD COLUMN agent_key TEXT
+  CHECK (agent_key IS NULL OR length(CAST(agent_key AS BLOB)) BETWEEN 1 AND 512);
+CREATE UNIQUE INDEX revisions_by_agent_key ON revisions (agent_key) WHERE agent_key IS NOT NULL;
+
+ALTER TABLE events ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0;
+UPDATE events SET change_seq = rowid;
+CREATE UNIQUE INDEX events_by_change ON events (change_seq);
+CREATE TABLE event_changes (
+  only INTEGER PRIMARY KEY CHECK (only = 1),
+  last INTEGER NOT NULL CHECK (last >= 0)
+) STRICT;
+INSERT INTO event_changes (only, last) VALUES (1, (SELECT coalesce(max(rowid), 0) FROM events));
+CREATE TRIGGER event_changes_only_grow BEFORE UPDATE ON event_changes WHEN NEW.last <= OLD.last
+BEGIN SELECT RAISE(ABORT, 'a change seq only grows'); END;
+CREATE TRIGGER event_changes_stay BEFORE DELETE ON event_changes
+BEGIN SELECT RAISE(ABORT, 'the change seq is kept'); END;
+
+CREATE INDEX workstream_events_by_event ON workstream_events (event);
+CREATE INDEX agent_sessions_done_drafters ON agent_sessions (thread, ended_at DESC, seq DESC)
+  WHERE thread IS NOT NULL AND state_name = 'done';
+
+ALTER TABLE actions ADD COLUMN orphaned_at INTEGER;
+UPDATE actions SET orphaned_at = CAST(unixepoch('now', 'subsec') * 1000000000 AS INTEGER)
+WHERE NOT EXISTS (SELECT 1 FROM bridges b
+                  WHERE b.bridge_id = actions.bridge_id AND b.created_at <= actions.reserved_at);
+CREATE TRIGGER actions_orphaned_once BEFORE UPDATE OF orphaned_at ON actions
+WHEN OLD.orphaned_at IS NOT NULL AND NEW.orphaned_at IS NOT OLD.orphaned_at
+BEGIN SELECT RAISE(ABORT, 'an action''s orphaning is never undone'); END;
 "#;

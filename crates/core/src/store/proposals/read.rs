@@ -1,6 +1,7 @@
 //! The answers that read: `proposals.get`, `proposals.list` and the `inbox` snapshot, each
 //! brought within its bound by proto's `fit`.
 
+use crate::store::proposals::names_an_item;
 use armageddon_proto::local_api::activity::Lag;
 use armageddon_proto::local_api::inbox::{Counts, MAX_INBOX_ROWS, Watching};
 use armageddon_proto::local_api::proposals::{
@@ -33,6 +34,11 @@ pub(super) fn inbox_rows() -> String {
     )
 }
 
+/// Whether a cursor names a proposal, of the workstream `?2` when one is asked for: in the
+/// filter or not, since a card leaves a filter between pages.
+pub(super) const NAMED: &str =
+    "SELECT 1 FROM proposals WHERE seq = ?1 AND (?2 IS NULL OR workstream_id IS ?2)";
+
 impl Store {
     /// `proposals.get`: the whole proposal, its current revision as it would be sent, then
     /// [`Proposal::fit`].
@@ -49,7 +55,8 @@ impl Store {
     }
 
     /// `proposals.list`: a filter's proposals, newest first, a page at a time. `before` is the
-    /// `next` of the page before; one this store didn't make is `invalid_params` at `before`.
+    /// `next` of the page before; one this store didn't make, or that names no proposal of the
+    /// workstream asked for, is `invalid_params` at `before`.
     pub fn proposal_page(&self, params: &ListProposals) -> Result<ProposalPage, CallError> {
         let before = match &params.before {
             Some(cursor) => cursor
@@ -58,6 +65,13 @@ impl Store {
                 .map_err(|_| invalid("before", "not a cursor this daemon gave"))?,
             None => i64::MAX,
         };
+        if params.before.is_some() {
+            names_an_item(
+                &self.conn,
+                NAMED,
+                params![before, params.workstream.as_ref().map(|w| w.as_str())],
+            )?;
+        }
         let filter = match params.filter {
             ProposalFilter::NeedsYou => "needs_you = 1".to_owned(),
             ProposalFilter::Deferred => "state_name = 'deferred'".to_owned(),

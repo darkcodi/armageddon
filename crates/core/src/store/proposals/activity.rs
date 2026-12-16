@@ -15,6 +15,7 @@
 //!
 //! An item of an archived workstream is listed only with `archived`.
 
+use crate::store::proposals::names_an_item;
 use armageddon_proto::IdempotencyKey;
 use armageddon_proto::local_api::activity::{
     ActivityFilter, ActivityItem, ActivityPage, Happened, ListActivity,
@@ -30,6 +31,10 @@ use crate::store::Store;
 use crate::store::time::from_ns;
 
 /// One page of Activity before seq `?1`, newest first: one range of the primary key.
+/// Whether a cursor names an item: any, archived or not, in the filter or not, since an item
+/// leaves a filter between pages.
+pub(super) const NAMED: &str = "SELECT 1 FROM activity WHERE seq = ?1";
+
 pub(super) const ITEMS: &str =
     "SELECT v.seq, v.id, v.at, v.type, v.proposal_id, v.workstream_id, v.idempotency_key
      FROM activity v LEFT JOIN workstreams w ON w.id = v.workstream_id
@@ -125,8 +130,8 @@ fn cursor(seq: i64) -> Result<Cursor, StoreError> {
 
 impl Store {
     /// `activity.list`: a filter's items, newest first, a page at a time, each as it now
-    /// stands. `before` is the `next` of the page before; one this store didn't make is
-    /// `invalid_params` at `before`.
+    /// stands. `before` is the `next` of the page before; one this store didn't make, or that
+    /// names no item, is `invalid_params` at `before`.
     pub fn activity(&self, params: &ListActivity) -> Result<ActivityPage, CallError> {
         let before = match &params.before {
             Some(cursor) => cursor
@@ -135,8 +140,11 @@ impl Store {
                 .map_err(|_| invalid("before", "not a cursor this daemon gave"))?,
             None => i64::MAX,
         };
-        let limit = page_limit(params.limit);
         let conn = &self.conn;
+        if params.before.is_some() {
+            names_an_item(conn, NAMED, [before])?;
+        }
+        let limit = page_limit(params.limit);
         let mut stmt = conn.prepare_cached(&ITEMS.replace("{filter}", filter(params.filter)))?;
         let mut rows = stmt.query(params![before, params.archived, i64::from(limit) + 1])?;
         let mut seqs = Vec::new();

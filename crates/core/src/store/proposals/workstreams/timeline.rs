@@ -11,6 +11,7 @@
 //! events; *Agents* is the decisions on what an agent drafted; *Pipelines* is `pipeline.*` and
 //! `deployment.*` events.
 
+use crate::store::proposals::names_an_item;
 use armageddon_proto::local_api::proposals::page_limit;
 use armageddon_proto::local_api::workstreams::{
     GetTimeline, TimelineFilter, TimelineItem, TimelinePage,
@@ -93,6 +94,18 @@ impl Row {
         }
     }
 }
+
+/// Whether a cursor names an event linked to workstream `?1`, by its link, which is never
+/// removed. Not by its time: a revision moves an event's `occurred_at` between pages, and the
+/// page goes on from the cursor's position as it was given.
+pub(in crate::store::proposals) const NAMED_EVENT: &str =
+    "SELECT 1 FROM workstream_events WHERE workstream_id = ?1 AND event = ?2";
+
+/// Whether a cursor names a proposal of workstream `?1`, by its seq, in any state: a proposal
+/// never moves to another workstream, and every move of its state rewrites its `state_at` (a
+/// restore between pages, say), so the time isn't what names it.
+pub(in crate::store::proposals) const NAMED_ACTION: &str =
+    "SELECT 1 FROM proposals WHERE seq = ?2 AND workstream_id = ?1";
 
 /// The linked events after `before`, newest first: one range of `workstream_events_by_time`.
 pub(in crate::store::proposals) const EVENTS: &str =
@@ -310,7 +323,9 @@ impl Stream {
 
 impl Store {
     /// `workstreams.timeline`: older lines, newest first, by a filter. `before` is the `next` of
-    /// the page before; one this store didn't make is `invalid_params` at `before`. `not_found`
+    /// the page before; one this store didn't make, or that names no line of this workstream
+    /// (an event linked to it, or a proposal of it, whatever its time now), is `invalid_params`
+    /// at `before`. A line that moved since pages on from where the cursor put it. `not_found`
     /// for an unknown id.
     pub fn timeline(&self, params: &GetTimeline) -> Result<TimelinePage, CallError> {
         let before = match &params.before {
@@ -322,6 +337,14 @@ impl Store {
         };
         if !exists(&self.conn, &params.id)? {
             return Err(not_found(format!("no workstream {}", params.id)));
+        }
+        if let Some(key) = before {
+            let query = if key.rank == EVENT {
+                NAMED_EVENT
+            } else {
+                NAMED_ACTION
+            };
+            names_an_item(&self.conn, query, params![params.id.as_str(), key.id])?;
         }
         let lines = usize::try_from(page_limit(params.limit)).unwrap_or(usize::MAX);
         let found = page(&self.conn, &params.id, params.filter, before, lines)?;

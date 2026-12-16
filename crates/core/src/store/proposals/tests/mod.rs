@@ -3,6 +3,7 @@
 
 mod activity;
 mod activity_migration;
+mod agent;
 mod asks_migration;
 mod autonomy;
 mod autonomy_model;
@@ -16,6 +17,7 @@ mod invariants;
 mod lapses;
 mod migration;
 mod propose;
+mod propose_migration;
 mod recent_action;
 mod removed;
 mod results;

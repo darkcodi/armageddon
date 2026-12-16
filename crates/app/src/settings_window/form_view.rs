@@ -1001,14 +1001,18 @@ impl FormView {
         };
         let control = if auto {
             // A switch or a secret's buttons at the row's end, its problems under them.
-            v_flex()
-                .flex_none()
-                .pt(px(2.))
-                .gap(px(8.))
-                .items_end()
-                .child(control)
-                .children(field_problems)
-                .into_any_element()
+            let at_end = h_flex().flex_none().pt(px(2.)).justify_end().child(control);
+            if field_problems.is_empty() {
+                at_end.into_any_element()
+            } else {
+                v_flex()
+                    .flex_none()
+                    .gap(px(8.))
+                    .items_end()
+                    .child(at_end)
+                    .children(field_problems)
+                    .into_any_element()
+            }
         } else {
             v_flex()
                 .w(px(CONTROL))

@@ -30,6 +30,7 @@ fn run(role: Role, ws: &str, worktree: Option<&Path>) -> RunFacts {
         role,
         workstream: WorkstreamId::try_from(ws).unwrap(),
         worktree: worktree.map(Path::to_owned),
+        api_socket: None,
     }
 }
 
@@ -616,6 +617,13 @@ fn the_fence_is_the_hooks_judge() {
     );
     let w = req("Write", json!({"file_path": out, "content": "a"}));
     assert!(builtin::fence(&r, &w).unwrap().contains("outside"));
+    // The API socket the hook is given, this judge is given too.
+    let mut r = r;
+    r.api_socket = Some(wt.parent().unwrap().join("run/api.sock"));
+    assert_eq!(
+        builtin::fence(&r, &bash("curl --unix-socket $XDG_RUNTIME_DIR/x http://x/")).unwrap(),
+        "Bash may not reach Armageddon's API socket."
+    );
 }
 
 // ---- deny and explain ----

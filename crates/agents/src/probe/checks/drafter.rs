@@ -323,7 +323,7 @@ pub(super) async fn drafter(ctx: &Ctx) -> Result<(), String> {
     p.spec.prompt = Some(run.system.clone());
     p.spec.mcp = ep.mcp_server(&armctl);
     // The real hook, as the daemon starts every session.
-    p.spec.hook = Some(hook::command(&armctl, run.role, None));
+    p.spec.hook = Some(hook::command(&armctl, run.role, None, None));
     let host = Arc::new(DrafterHost {
         log: ctx.dir.join("product.mcp.jsonl"),
         events,

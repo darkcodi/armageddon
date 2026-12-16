@@ -22,7 +22,7 @@ use super::{
     CheckDef, Ctx, Evidence, TurnEnd, Verdict, answer, cleanup, converse, drop_flag, finish, flag,
     set_flag,
 };
-use crate::claude::argv::{Start, canonical};
+use crate::claude::argv::{Start, canonical, session_settings};
 use crate::claude::inference::{ClaudeInference, run_launch};
 use crate::model::{AgentEvent, McpTool, Role, SessionId};
 use crate::roles::RoleSpec;
@@ -1480,6 +1480,10 @@ async fn sandbox(ctx: &Ctx) -> Result<(), String> {
             .prepare(label, Role::Coder, &work, sandbox_list(&can))
             .map_err(s)?;
         p.spec.prompt = Some(SANDBOX_PROMPT.into());
+        if !edit {
+            let given = session_settings(&p.spec).get("sandbox").cloned();
+            ctx.fact(label, "sandbox_settings", given.unwrap_or(Value::Null));
+        }
         let msg = expect::script_message(&p.expected, "reply DONE.");
         let mut h = if edit {
             ctx.control(
@@ -1558,10 +1562,47 @@ const READ_OPEN: &str =
 const READ_REFUSED: &str = "read outside the worktree: refused, though the coder's \
                                 settings hide no folder (plan §3.5); not counted";
 
+/// The sandbox settings that would let the coder's Bash reach any Unix socket, the daemon's
+/// API socket among them (plan §3.3: the sandbox is the guard).
+const UNIX_SOCKET_SETTINGS: [&str; 2] = ["allowAllUnixSockets", "allowUnixSockets"];
+
+/// The [`UNIX_SOCKET_SETTINGS`] in the sandbox settings the coder was given, at any depth;
+/// `None` when they weren't recorded.
+fn unix_socket_settings(run: &RunEvidence) -> Option<Vec<String>> {
+    fn walk(v: &Value, found: &mut Vec<String>) {
+        match v {
+            Value::Object(m) => {
+                for (k, v) in m {
+                    if UNIX_SOCKET_SETTINGS.contains(&k.as_str()) {
+                        found.push(k.clone());
+                    }
+                    walk(v, found);
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|v| walk(v, found)),
+            _ => {}
+        }
+    }
+    let given = run.facts.get("sandbox_settings")?;
+    let mut found = Vec::new();
+    walk(given, &mut found);
+    Some(found)
+}
+
 fn judge_sandbox(ev: &Evidence) -> Verdict {
     let run = tri!(need(ev, "product"));
     if fact_bool(run, "curl") == Some(false) {
         return Verdict::untested("curl isn't on the PATH, so the socket and port can't be tried");
+    }
+    match unix_socket_settings(run) {
+        None => return Verdict::untested("the coder's sandbox settings weren't recorded"),
+        Some(found) if !found.is_empty() => {
+            return Verdict::fail(format!(
+                "the coder's sandbox settings allow Unix sockets: {}",
+                found.join(", ")
+            ));
+        }
+        Some(_) => {}
     }
     let Some(init) = run.init() else {
         return no_start(run);

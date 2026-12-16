@@ -22,6 +22,9 @@ pub struct Args {
     /// The coder's worktree, as the daemon made it.
     #[arg(long)]
     worktree: Option<PathBuf>,
+    /// The daemon's API socket, which Bash may not name.
+    #[arg(long)]
+    api_socket: Option<PathBuf>,
 }
 
 /// stdin, up to one byte past the bound, within [`READ_TIME`].
@@ -63,7 +66,14 @@ fn verdict(args: &Args) -> Verdict {
     };
     match read_input() {
         Err(why) => why.verdict(),
-        Ok(input) => hook::judge(&Fence { role, worktree }, &input),
+        Ok(input) => hook::judge(
+            &Fence {
+                role,
+                worktree,
+                api_socket: args.api_socket.clone(),
+            },
+            &input,
+        ),
     }
 }
 

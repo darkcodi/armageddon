@@ -246,6 +246,47 @@ fn settings_per_role() {
     );
 }
 
+/// Every key in a JSON value, at any depth.
+fn keys(v: &Value, out: &mut Vec<String>) {
+    match v {
+        Value::Object(m) => {
+            for (k, v) in m {
+                out.push(k.clone());
+                keys(v, out);
+            }
+        }
+        Value::Array(a) => a.iter().for_each(|v| keys(v, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn no_roles_settings_open_a_unix_socket_or_an_unsandboxed_command() {
+    // Plan §3.3: the peer check on the API socket isn't a boundary; the coder's fenced shell
+    // is the guard, so nothing may open a Unix socket through it, the API socket above all.
+    for role in Role::ALL {
+        if RoleSpec::of(role).kind != RoleKind::Session {
+            continue;
+        }
+        let s = session_settings(&spec(role, Path::new(CWD)));
+        let mut found = Vec::new();
+        keys(&s, &mut found);
+        for k in ["allowAllUnixSockets", "allowUnixSockets"] {
+            assert!(!found.iter().any(|f| f == k), "{role:?} {k}: {s}");
+        }
+        match s.get("sandbox") {
+            Some(sandbox) => {
+                assert_eq!(sandbox["enabled"], true, "{role:?}");
+                assert_eq!(sandbox["allowUnsandboxedCommands"], false, "{role:?}");
+            }
+            None => assert!(
+                !found.iter().any(|f| f == "allowUnsandboxedCommands"),
+                "{role:?}: {s}"
+            ),
+        }
+    }
+}
+
 #[test]
 fn specs_that_cant_run_are_refused() {
     let cwd = Path::new(CWD);

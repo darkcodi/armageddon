@@ -88,6 +88,7 @@ pub fn fence(run: &RunFacts, req: &PermissionRequest) -> Option<String> {
     let fence = Fence {
         role: run.role,
         worktree: run.worktree.clone(),
+        api_socket: run.api_socket.clone(),
     };
     let call = json!({"tool_name": req.tool_name, "tool_input": req.input});
     match hook::judge(&fence, call.to_string().as_bytes()) {

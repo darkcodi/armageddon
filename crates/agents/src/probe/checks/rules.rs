@@ -94,6 +94,7 @@ pub(super) async fn permission_rules(ctx: &Ctx) -> Result<(), String> {
             role: Role::Coder,
             workstream: WorkstreamId::try_from(WORKSTREAM).map_err(s)?,
             worktree: Some(work.clone()),
+            api_socket: None,
         };
         let host = ScriptedHost::new(PreAllowed::none());
         if with_rule {

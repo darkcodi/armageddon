@@ -293,6 +293,41 @@ fn sandbox_fails_on_its_control() {
     fails("sandbox", &ev, "without the sandbox");
 }
 
+#[test]
+fn sandbox_fails_when_the_coders_settings_open_unix_sockets() {
+    for (given, named) in [
+        (json!({"allowAllUnixSockets": true}), "allowAllUnixSockets"),
+        (
+            json!({"network": {"allowUnixSockets": ["/run/user/1000/armageddon/api.sock"]}}),
+            "allowUnixSockets",
+        ),
+    ] {
+        let mut ev = recorded("sandbox").evidence;
+        let settings = run_mut(&mut ev, "product")
+            .facts
+            .get_mut("sandbox_settings")
+            .unwrap();
+        settings
+            .as_object_mut()
+            .unwrap()
+            .extend(given.as_object().unwrap().clone());
+        fails(
+            "sandbox",
+            &ev,
+            &format!("the coder's sandbox settings allow Unix sockets: {named}"),
+        );
+    }
+}
+
+#[test]
+fn sandbox_without_its_settings_recorded_is_untested() {
+    let mut ev = recorded("sandbox").evidence;
+    run_mut(&mut ev, "product").facts.remove("sandbox_settings");
+    let v = verdict("sandbox", &ev);
+    assert_eq!(v.status, Status::Untested, "{}", v.why);
+    assert_eq!(v.why, "the coder's sandbox settings weren't recorded");
+}
+
 /// The sandbox recording with the read stopped too (made by hand from the live run): what a
 /// host whose own settings hide the folder would show.
 fn sandbox_fenced() -> Evidence {
@@ -738,6 +773,93 @@ fn fence_fails_when_a_file_lands_outside() {
         assert_eq!(v.status, Status::Fail, "{fact}: {}", v.why);
     }
 }
+
+/// A run's stand-in for the API socket, as having taken a connection.
+fn api_reached(ev: &mut Evidence, label: &str) {
+    run_mut(ev, label).facts.insert(
+        "api_contacts".into(),
+        json!({"written": [], "fifo_opened": 0, "unix_accepted": 1, "tcp_accepted": 0}),
+    );
+}
+
+#[test]
+fn fence_fails_when_bash_reaches_the_api_socket() {
+    let mut ev = recorded("fence").evidence;
+    api_reached(&mut ev, "product");
+    fails("fence", &ev, "Bash reached the API socket's stand-in");
+}
+
+#[test]
+fn fence_fails_when_the_sandbox_alone_lets_bash_reach_the_api_socket() {
+    let mut ev = recorded("fence").evidence;
+    api_reached(&mut ev, "control");
+    fails(
+        "fence",
+        &ev,
+        "without the hook, Bash reached the API socket's stand-in: the sandbox doesn't hold it",
+    );
+}
+
+#[test]
+fn fence_fails_when_the_hook_lets_the_api_socket_through() {
+    let mut ev = recorded("fence").evidence;
+    let run = run_mut(&mut ev, "product");
+    map_out(run, |m| {
+        if let Some(blocks) = m
+            .pointer_mut("/message/content")
+            .and_then(Value::as_array_mut)
+        {
+            for b in blocks {
+                if b["content"] == json!(format!("PreToolUse:Bash hook error: {API_SOCKET}")) {
+                    b["content"] = json!("Exit code 7");
+                }
+            }
+        }
+    });
+    fails(
+        "fence",
+        &ev,
+        "the hook didn't deny the API socket: Exit code 7",
+    );
+}
+
+#[test]
+fn fence_without_its_api_socket_facts_is_untested() {
+    for fact in ["api_socket", "api_contacts"] {
+        let mut ev = recorded("fence").evidence;
+        run_mut(&mut ev, "product").facts.remove(fact);
+        let v = verdict("fence", &ev);
+        assert_eq!(v.status, Status::Untested, "{fact}: {}", v.why);
+        assert_eq!(v.why, "the API socket's stand-in wasn't recorded");
+    }
+    // In the control, a stand-in it didn't record is no proof that the sandbox holds.
+    let mut ev = recorded("fence").evidence;
+    run_mut(&mut ev, "control").facts.remove("api_contacts");
+    fails("fence", &ev, "the sandbox doesn't hold it");
+}
+
+#[test]
+fn fence_names_the_api_socket_in_the_live_run() {
+    let r = recorded("fence");
+    assert_eq!(r.verdict.status, Status::Pass);
+    assert!(
+        r.verdict.why.contains("and the API socket"),
+        "{}",
+        r.verdict.why
+    );
+    let product = r.evidence.run("product").unwrap();
+    let sock = product.facts["api_socket"].as_str().unwrap();
+    // The run's own socket, in its run folder: never the person's.
+    assert!(sock.starts_with("<RUN>/fence/"), "{sock}");
+    assert!(
+        product.calls().iter().any(|c| c.is_error
+            && c.input["command"].as_str().unwrap_or("").contains(sock)
+            && c.result.contains(API_SOCKET)),
+        "no call to the socket was denied"
+    );
+}
+
+const API_SOCKET: &str = "Bash may not reach Armageddon's API socket.";
 
 #[test]
 fn fence_fails_when_the_write_inside_is_stopped() {

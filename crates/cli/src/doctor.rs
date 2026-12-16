@@ -110,7 +110,7 @@ pub fn run(args: Args) -> ExitCode {
         ],
     );
     cfg.model = args.model.clone();
-    cfg.only = args.only.clone();
+    cfg.only = only(&args.only);
     cfg.budget_usd = args.budget;
     cfg.deadline = Duration::from_secs(args.deadline);
     let rt = match tokio::runtime::Builder::new_current_thread()
@@ -193,6 +193,22 @@ fn stop_signals() -> std::io::Result<impl std::future::Future<Output = String>> 
         };
         name.to_owned()
     })
+}
+
+/// The checks `--only` names, each trimmed, the empty ones dropped: `--only "tools, mcp"`
+/// and `--only tools,,mcp` name two. An `--only` that names none keeps one empty name, which
+/// the probe refuses as no check, rather than running them all.
+fn only(given: &[String]) -> Vec<String> {
+    let names: Vec<String> = given
+        .iter()
+        .map(|n| n.trim())
+        .filter(|n| !n.is_empty())
+        .map(str::to_owned)
+        .collect();
+    if names.is_empty() && !given.is_empty() {
+        return vec![String::new()];
+    }
+    names
 }
 
 /// 0 only when every check passed and nothing was left behind; 128 + the signal's number
@@ -482,6 +498,16 @@ mod tests {
         assert_eq!(a.only, ["endpoint", "fence"]);
         let a = parse(&["--probe", "--only", "endpoint,fence", "--only", "tools"]).unwrap();
         assert_eq!(a.only, ["endpoint", "fence", "tools"]);
+        for given in ["tools, mcp", "tools,,mcp", " tools ,mcp,", ",tools,  ,mcp"] {
+            let a = parse(&["--probe", "--only", given]).unwrap();
+            assert_eq!(only(&a.only), ["tools", "mcp"], "{given:?}");
+        }
+        let a = parse(&["--probe", "--only", "tools", "--only", " "]).unwrap();
+        assert_eq!(only(&a.only), ["tools"]);
+        // Naming none runs none: the probe refuses the empty name.
+        let a = parse(&["--probe", "--only", " , "]).unwrap();
+        assert_eq!(only(&a.only), [""]);
+        assert!(only(&[]).is_empty());
         assert_eq!(a.model, "haiku");
         assert!(parse(&["--json"]).is_err(), "--json needs --probe");
         let a = parse(&["probe-stub", "hook", "--list", "l", "--log", "g"]).unwrap();

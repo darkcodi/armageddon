@@ -127,4 +127,6 @@ pub struct RunFacts {
     pub workstream: WorkstreamId,
     /// The coder's and the reviewer's worktree, canonical: the hook's `--worktree`.
     pub worktree: Option<PathBuf>,
+    /// The daemon's API socket: the hook's `--api-socket`.
+    pub api_socket: Option<PathBuf>,
 }

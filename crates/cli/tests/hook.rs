@@ -164,3 +164,24 @@ fn stdin_that_never_ends_is_denied_after_ten_seconds() {
         "{took:?}"
     );
 }
+
+#[test]
+fn the_api_socket_it_is_given_is_denied_to_bash() {
+    let (d, w) = worktree();
+    let sock = d.path().join("run").join("api.sock");
+    std::fs::create_dir(d.path().join("run")).unwrap();
+    let line = format!("curl --unix-socket {} http://x/", sock.display());
+    let args = ["--role", "coder", "--worktree", &w, "--api-socket"];
+    let (code, stdout, _) = hook(
+        &[&args[..], &[sock.to_str().unwrap()]].concat(),
+        Some(&call("Bash", json!({"command": line}))),
+    );
+    assert_eq!(code, 0);
+    assert_eq!(
+        reason(&stdout),
+        "Bash may not reach Armageddon's API socket."
+    );
+    // Without it, the same line is judged as a path outside.
+    let (_, stdout, _) = hook(&args[..4], Some(&call("Bash", json!({"command": line}))));
+    assert!(reason(&stdout).contains("is outside it"), "{stdout}");
+}

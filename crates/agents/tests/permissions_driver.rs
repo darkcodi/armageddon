@@ -80,6 +80,7 @@ fn run_of(role: Role, wt: &Path) -> RunFacts {
         role,
         workstream: WorkstreamId::try_from(WS).unwrap(),
         worktree: (role == Role::Coder).then(|| wt.to_owned()),
+        api_socket: None,
     }
 }
 

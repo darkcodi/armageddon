@@ -39,9 +39,14 @@ const DEV_FILES: [&str; 4] = ["/dev/null", "/dev/stdin", "/dev/stdout", "/dev/st
 // Not /proc/self: /proc/self/root is a way back to /.
 const SYSTEM_TREES: [&str; 6] = ["/usr", "/bin", "/lib", "/lib64", "/etc", "/opt"];
 
-/// The hook as a session's `--settings` runs it: `armctl hook --role ROLE`, and the coder's
-/// worktree.
-pub fn command(armctl: &str, role: Role, worktree: Option<&Path>) -> HookCommand {
+/// The hook as a session's `--settings` runs it: `armctl hook --role ROLE`, the coder's
+/// worktree, and the daemon's API socket, which Bash may not name.
+pub fn command(
+    armctl: &str,
+    role: Role,
+    worktree: Option<&Path>,
+    api_socket: Option<&Path>,
+) -> HookCommand {
     let mut argv = vec![
         armctl.to_owned(),
         "hook".into(),
@@ -50,6 +55,9 @@ pub fn command(armctl: &str, role: Role, worktree: Option<&Path>) -> HookCommand
     ];
     if let Some(w) = worktree {
         argv.extend(["--worktree".into(), w.display().to_string()]);
+    }
+    if let Some(a) = api_socket {
+        argv.extend(["--api-socket".into(), a.display().to_string()]);
     }
     HookCommand { argv }
 }
@@ -138,11 +146,13 @@ pub fn class(tool: &str) -> Class {
     }
 }
 
-/// What the daemon gives the hook: the run's role, and the coder's worktree, canonical.
+/// What the daemon gives the hook: the run's role, the coder's worktree, canonical, and the
+/// daemon's API socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Fence {
     pub role: Role,
     pub worktree: Option<PathBuf>,
+    pub api_socket: Option<PathBuf>,
 }
 
 fn shown(s: &str) -> String {
@@ -201,6 +211,11 @@ pub fn judge(fence: &Fence, input: &[u8]) -> Verdict {
             let Some(cmd) = input.get("command").and_then(Value::as_str) else {
                 return Verdict::Deny("Bash needs a command.".into());
             };
+            if let Some(a) = &fence.api_socket
+                && names_socket(cmd, a, w)
+            {
+                return Verdict::Deny(API_SOCKET.to_owned());
+            }
             bash(cmd, w)
         }
     }
@@ -309,7 +324,7 @@ pub(crate) fn tokens(cmd: &str) -> Vec<Option<String>> {
         .into_iter()
         .map(|t| match t {
             Tok::Word(w) => Some(w),
-            Tok::Op | Tok::Open => None,
+            Tok::Op | Tok::Open | Tok::Close => None,
         })
         .collect()
 }
@@ -318,18 +333,20 @@ pub(crate) fn tokens(cmd: &str) -> Vec<Option<String>> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
     Word(String),
-    /// An operator, or the end of a command substitution.
+    /// An operator.
     Op,
-    /// The start of a command substitution in a word: `$(` inside double quotes, or a
-    /// backtick, quoted or not. (Unquoted, `$(` reads as the word `$` and an operator.)
+    /// The start of a command substitution: `$(` or a backtick, quoted or not.
     Open,
+    /// Its end.
+    Close,
 }
 
 /// The tokens of a command, with quotes removed.
 ///
-/// Inside double quotes, `$(` and a backtick open a command the shell runs: they split as
-/// [`Tok::Open`], the command's own words are read as words (so the hook judges them), and
-/// its end splits again before the quoted text goes on. `\$(` and `` \` `` stay text.
+/// `$(` and a backtick, inside double quotes or not, open a command the shell runs: they
+/// split as [`Tok::Open`], the command's own words are read as words (so the hook judges
+/// them), and its end splits as [`Tok::Close`] before the text goes on. `\$(` and `` \` ``
+/// stay text.
 fn toks(cmd: &str) -> Vec<Tok> {
     let mut out = Vec::new();
     let mut cur = String::new();
@@ -396,6 +413,11 @@ fn toks(cmd: &str) -> Vec<Tok> {
                     cur.push(n);
                 }
             }
+            '$' if chars.peek() == Some(&'(') => {
+                chars.next();
+                split(&mut cur, &mut any, &mut out, Tok::Open);
+                nest.push(Nest::Dollar(0));
+            }
             '(' => {
                 if let Some(Nest::Dollar(open)) = nest.last_mut() {
                     *open += 1;
@@ -403,19 +425,23 @@ fn toks(cmd: &str) -> Vec<Tok> {
                 split(&mut cur, &mut any, &mut out, Tok::Op);
             }
             ')' => {
-                match nest.last_mut() {
+                let t = match nest.last_mut() {
                     Some(Nest::Dollar(0)) => {
                         nest.pop();
+                        Tok::Close
                     }
-                    Some(Nest::Dollar(open)) => *open -= 1,
-                    _ => {}
-                }
-                split(&mut cur, &mut any, &mut out, Tok::Op);
+                    Some(Nest::Dollar(open)) => {
+                        *open -= 1;
+                        Tok::Op
+                    }
+                    _ => Tok::Op,
+                };
+                split(&mut cur, &mut any, &mut out, t);
             }
             '`' => {
                 if matches!(nest.last(), Some(Nest::Tick)) {
                     nest.pop();
-                    split(&mut cur, &mut any, &mut out, Tok::Op);
+                    split(&mut cur, &mut any, &mut out, Tok::Close);
                 } else {
                     nest.push(Nest::Tick);
                     split(&mut cur, &mut any, &mut out, Tok::Open);
@@ -501,6 +527,71 @@ pub const CD_HOME: &str = "Bash may touch only the worktree: cd with no folder g
 /// The deny for `cd -`.
 pub const CD_BACK: &str = "Bash may touch only the worktree: cd - goes back to the folder \
                            before, which may be outside the worktree.";
+/// The deny for a `cd` whose folder holds a variable, inside a command that gives it too.
+pub const CD_VARIABLE: &str =
+    "Bash may touch only the worktree: cd to a folder given by a variable can't be checked.";
+/// The deny for a Bash line that names the daemon's API socket or its folder.
+pub const API_SOCKET: &str = "Bash may not reach Armageddon's API socket.";
+
+/// Whether a word holds a shell parameter: `$NAME`, `${…}`, or a positional or special one
+/// (`$1`, `$@`, `$?`). A `$` written in single quotes reads the same: the tokenizer has
+/// removed them, and the hook asks rather than guess.
+fn has_variable(w: &str) -> bool {
+    let mut cs = w.chars().peekable();
+    while let Some(c) = cs.next() {
+        if c == '$'
+            && cs
+                .peek()
+                .is_some_and(|n| n.is_ascii_alphanumeric() || "_{@*#?$!-".contains(*n))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The daemon's API socket as the kernel reaches it: its folder resolved, its name kept (it
+/// is a socket, not a link). The path as given when the folder can't be resolved.
+pub fn socket_resolved(socket: &Path) -> PathBuf {
+    match (socket.parent(), socket.file_name()) {
+        (Some(dir), Some(name)) if socket.is_absolute() => {
+            resolve(dir).map_or_else(|| socket.to_owned(), |d| d.join(name))
+        }
+        _ => socket.to_owned(),
+    }
+}
+
+/// Whether a Bash line names the API socket or its folder: in its text, the socket resolved
+/// or its folder as given or resolved; in any word that resolves to either, or into the folder, read from the worktree
+/// (`in/api.sock` through a link there); or by `$XDG_RUNTIME_DIR`, where the daemon keeps
+/// it. When the worktree is inside the socket's folder, only the socket itself counts.
+fn names_socket(cmd: &str, socket: &Path, worktree: &Path) -> bool {
+    if cmd.contains("$XDG_RUNTIME_DIR") || cmd.contains("${XDG_RUNTIME_DIR") {
+        return true;
+    }
+    let resolved = socket_resolved(socket);
+    let folders: Vec<&Path> = [socket.parent(), resolved.parent()]
+        .into_iter()
+        .flatten()
+        .filter(|d| !worktree.starts_with(d))
+        .collect();
+    let text = |p: &Path| cmd.contains(&*p.to_string_lossy());
+    if text(&resolved) || folders.iter().any(|d| text(d)) {
+        return true;
+    }
+    tokens(cmd).iter().flatten().any(|w| {
+        std::iter::once(w.as_str())
+            .chain(w.split('=').skip(1))
+            .filter_map(|c| {
+                resolve(&if c.starts_with('/') {
+                    PathBuf::from(c)
+                } else {
+                    worktree.join(c)
+                })
+            })
+            .any(|r| r == resolved || folders.iter().any(|d| r.starts_with(d)))
+    })
+}
 
 fn bash(cmd: &str, worktree: &Path) -> Verdict {
     let deny = |w: &str| {
@@ -509,11 +600,6 @@ fn bash(cmd: &str, worktree: &Path) -> Verdict {
             shown(w)
         ))
     };
-    for var in ["HOME", "OLDPWD"] {
-        if cmd.contains(&format!("${var}")) || cmd.contains(&format!("${{{var}")) {
-            return deny(&format!("${var}"));
-        }
-    }
     let all = toks(cmd);
     let word = |j: usize| match all.get(j) {
         Some(Tok::Word(w)) => Some(w.as_str()),
@@ -537,11 +623,36 @@ fn bash(cmd: &str, worktree: &Path) -> Verdict {
                 _ => break,
             }
         }
+        // The folder runs to the first operator outside a command substitution: its
+        // command's words are in it too, so `$(echo $X)` can't hide a variable.
+        let mut depth = 0usize;
+        let target = all.get(j..).unwrap_or_default().iter().take_while(|t| {
+            match t {
+                Tok::Open => depth += 1,
+                // A backtick that closes the command `cd` is in (`` `cd` ``) ends it.
+                Tok::Close if depth == 0 => return false,
+                Tok::Close => depth -= 1,
+                Tok::Op => return depth > 0,
+                Tok::Word(_) => {}
+            }
+            true
+        });
+        if target
+            .into_iter()
+            .any(|t| matches!(t, Tok::Word(w) if has_variable(w)))
+        {
+            return Verdict::Deny(CD_VARIABLE.to_owned());
+        }
         match (all.get(j), word(j)) {
             (Some(Tok::Open), _) => {}
-            (_, None) => return Verdict::Deny(CD_HOME.to_owned()),
+            (_, None | Some("~" | "~/")) => return Verdict::Deny(CD_HOME.to_owned()),
             (_, Some("-")) => return Verdict::Deny(CD_BACK.to_owned()),
             (_, Some(_)) => {}
+        }
+    }
+    for var in ["HOME", "OLDPWD"] {
+        if cmd.contains(&format!("${var}")) || cmd.contains(&format!("${{{var}")) {
+            return deny(&format!("${var}"));
         }
     }
     let ts = tokens(cmd);

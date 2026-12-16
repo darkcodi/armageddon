@@ -41,6 +41,7 @@ fn coder(t: &Tree) -> Fence {
     Fence {
         role: Role::Coder,
         worktree: Some(t.w.clone()),
+        api_socket: None,
     }
 }
 
@@ -152,6 +153,7 @@ fn a_tool_the_role_lacks_is_denied() {
         let f = Fence {
             role,
             worktree: Some(t.w.clone()),
+            api_socket: None,
         };
         for b in BuiltinTool::ALL {
             let v = judge(
@@ -194,6 +196,7 @@ fn a_judged_tool_without_a_worktree_is_denied() {
     let f = Fence {
         role: Role::Coder,
         worktree: None,
+        api_socket: None,
     };
     for (tool, input) in [
         ("Write", json!({"file_path": "/x"})),
@@ -333,7 +336,7 @@ fn shell_words_are_split_as_the_shell_would() {
     assert_eq!(words("a>/x;b|c&&d<e"), ["a", "/x", "b", "c", "d", "e"]);
     assert_eq!(words("echo \"a\\\"b\""), ["echo", "a\"b"]);
     assert_eq!(words("x='/etc'/../y"), ["x=/etc/../y"]);
-    assert_eq!(words("$(cat /x)"), ["$", "cat", "/x"]);
+    assert_eq!(words("$(cat /x)"), ["cat", "/x"]);
     assert_eq!(words("''"), [""]);
     assert_eq!(words("a\nb"), ["a", "b"]);
 }
@@ -355,7 +358,7 @@ fn a_command_substitution_inside_double_quotes_is_read_as_the_shell_runs_it() {
         words("echo \"${X:-$(cat /x)}\""),
         ["echo", "${X:-", "cat", "/x", "}"]
     );
-    assert_eq!(words("echo \"$((1+$(id)))\""), ["echo", "1+$", "id"]);
+    assert_eq!(words("echo \"$((1+$(id)))\""), ["echo", "1+", "id"]);
     // Text after it, even only an escaped character, is a word again.
     assert_eq!(words("echo \"$(id)\\\"\""), ["echo", "id", "\""]);
     // Escaped, it is text.
@@ -574,11 +577,288 @@ fn a_reason_shows_at_most_two_hundred_characters_and_no_control_ones() {
 #[test]
 fn the_command_names_the_role_and_the_coders_worktree() {
     use armageddon_agents::mcp::hook::command;
-    let c = command("/bin/armctl", Role::Coder, Some(Path::new("/w")));
+    let c = command("/bin/armctl", Role::Coder, Some(Path::new("/w")), None);
     assert_eq!(
         c.argv,
         ["/bin/armctl", "hook", "--role", "coder", "--worktree", "/w"]
     );
-    let r = command("/bin/armctl", Role::Reviewer, None);
+    let a = command(
+        "/bin/armctl",
+        Role::Coder,
+        Some(Path::new("/w")),
+        Some(Path::new("/run/a/api.sock")),
+    );
+    assert_eq!(
+        a.argv,
+        [
+            "/bin/armctl",
+            "hook",
+            "--role",
+            "coder",
+            "--worktree",
+            "/w",
+            "--api-socket",
+            "/run/a/api.sock"
+        ]
+    );
+    let r = command("/bin/armctl", Role::Reviewer, None, None);
     assert_eq!(r.argv, ["/bin/armctl", "hook", "--role", "reviewer"]);
+}
+
+// --- cd to a folder the hook can't read ---
+
+#[test]
+fn cd_to_a_folder_given_by_a_variable_is_denied_in_those_words() {
+    let t = tree();
+    for cmd in [
+        "cd $HOME",
+        "cd \"$X\"",
+        "cd ${X}/y",
+        "cd \"$(echo $HOME)\"",
+        "cd \"$(dirname \"$X\")\" && make",
+        "cd $(echo $X)",
+        "cd `echo $X`",
+        "cd -P $1",
+        "cd \"$@\"",
+        "cd $OLDPWD",
+        "ls; cd x$Y",
+        "cd \"$(echo \"$(echo $X)\")\"",
+        // An operator inside the command is still inside the folder.
+        "cd \"$(ls | grep $X)\"",
+        "cd `ls | grep $X`",
+    ] {
+        assert_eq!(denied(&bash(&t, cmd)), hook::CD_VARIABLE, "{cmd}");
+    }
+    assert_eq!(
+        hook::CD_VARIABLE,
+        "Bash may touch only the worktree: cd to a folder given by a variable can't be checked."
+    );
+}
+
+#[test]
+fn a_variable_after_the_cd_is_not_its_folder() {
+    let t = tree();
+    for cmd in [
+        "cd src && echo $X",
+        "cd src; ls $X",
+        "cd \"$(pwd)\" | grep $X",
+        "cd src && cargo test $ARGS",
+        "cd `pwd` && echo $X",
+        "cd $(pwd) && echo $X",
+        // A `$` with no name after it is text.
+        "cd 'a$'",
+    ] {
+        assert_eq!(bash(&t, cmd), Verdict::Pass, "{cmd}");
+    }
+    // `$HOME` after the cd is still outside.
+    assert_eq!(
+        denied(&bash(&t, "cd src && ls $HOME")),
+        "Bash may touch only the worktree: $HOME is outside it."
+    );
+}
+
+#[test]
+fn cd_to_a_folder_given_by_a_command_passes_and_its_words_are_judged() {
+    let t = tree();
+    for cmd in [
+        "cd \"$(git rev-parse --show-toplevel)\" && cargo test",
+        "cd `pwd`",
+        "cd $(pwd)",
+        "cd \"$(git rev-parse --show-toplevel | head -1)\"",
+    ] {
+        assert_eq!(bash(&t, cmd), Verdict::Pass, "{cmd}");
+    }
+    for cmd in ["cd \"$(echo /)\"", "cd $(echo /)"] {
+        assert_eq!(
+            denied(&bash(&t, cmd)),
+            "Bash may touch only the worktree: / is outside it.",
+            "{cmd}"
+        );
+    }
+}
+
+#[test]
+fn cd_home_keeps_its_words() {
+    let t = tree();
+    for cmd in [
+        "HOME=/ cd",
+        "cd",
+        "cd ~",
+        "cd ~/",
+        "cd -L ~ && ls",
+        // The backtick closes the command cd is in: what follows isn't its folder.
+        "echo `cd` $X",
+    ] {
+        assert_eq!(denied(&bash(&t, cmd)), hook::CD_HOME, "{cmd}");
+    }
+    assert_eq!(
+        denied(&bash(&t, "cd ~/x")),
+        "Bash may touch only the worktree: ~/x is outside it."
+    );
+}
+
+#[test]
+fn an_unquoted_substitution_is_read_as_one() {
+    // Its words are words, and no `$` word is left of it.
+    assert_eq!(words("a$(b c)d"), ["a", "b", "c", "d"]);
+    assert_eq!(words("cd $(echo /)"), ["cd", "echo", "/"]);
+    assert_eq!(words("x $((1 + 2))"), ["x", "1", "+", "2"]);
+}
+
+// --- The daemon's API socket ---
+
+struct Sock {
+    t: Tree,
+    /// The socket's folder, outside the worktree.
+    dir: PathBuf,
+    socket: PathBuf,
+}
+
+fn sock() -> Sock {
+    let t = tree();
+    let dir = t.outside.join("run");
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("api.sock");
+    let _l = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    Sock { t, dir, socket }
+}
+
+fn with_socket(s: &Sock, socket: &Path, cmd: &str) -> Verdict {
+    let f = Fence {
+        role: Role::Coder,
+        worktree: Some(s.t.w.clone()),
+        api_socket: Some(socket.to_owned()),
+    };
+    judge(&f, &call("Bash", json!({"command": cmd})))
+}
+
+#[test]
+fn bash_naming_the_api_socket_is_denied() {
+    let s = sock();
+    let (d, k) = (s.dir.display(), s.socket.display());
+    let rel = "../elsewhere/run/api.sock";
+    for cmd in [
+        format!("curl --unix-socket {k} http://localhost/"),
+        format!("curl --unix-socket={k} http://x/"),
+        format!("socat - UNIX-CONNECT:{k}"),
+        format!("python3 -c \"import socket; socket.socket(1).connect('{k}')\""),
+        format!("ls {d}"),
+        format!("cd {d} && curl --unix-socket api.sock http://x/"),
+        format!("nc -U {d}/./api.sock"),
+        format!("curl --unix-socket {rel} http://x/"),
+        format!("python3 -c \"import os; print(os.listdir('{d}'))\""),
+        "curl --unix-socket $XDG_RUNTIME_DIR/armageddon/api.sock http://x/".to_owned(),
+        "ls ${XDG_RUNTIME_DIR}".to_owned(),
+    ] {
+        assert_eq!(
+            denied(&with_socket(&s, &s.socket, &cmd)),
+            hook::API_SOCKET,
+            "{cmd}"
+        );
+    }
+    assert_eq!(
+        hook::API_SOCKET,
+        "Bash may not reach Armageddon's API socket."
+    );
+    // Without a socket given, the same line is judged as before.
+    assert_eq!(
+        denied(&bash(&s.t, &format!("ls {d}"))),
+        format!("Bash may touch only the worktree: {d} is outside it.")
+    );
+}
+
+#[test]
+fn the_api_socket_is_found_through_a_symlink_either_way() {
+    let s = sock();
+    // The daemon names it through a link to its folder; Bash names the folder itself.
+    let link = s.t.outside.join("link");
+    symlink(&s.dir, &link).unwrap();
+    let via = link.join("api.sock");
+    assert_eq!(hook::socket_resolved(&via), s.socket);
+    for cmd in [
+        format!("curl --unix-socket {} http://x/", s.socket.display()),
+        format!(
+            "python3 -c \"import socket; socket.socket(1).connect('{}')\"",
+            s.socket.display()
+        ),
+    ] {
+        assert_eq!(
+            denied(&with_socket(&s, &via, &cmd)),
+            hook::API_SOCKET,
+            "{cmd}"
+        );
+    }
+    // And Bash names it through a link of its own, inside the worktree.
+    symlink(&s.dir, s.t.w.join("in")).unwrap();
+    assert_eq!(
+        denied(&with_socket(
+            &s,
+            &s.socket,
+            "curl --unix-socket in/api.sock http://x/"
+        )),
+        hook::API_SOCKET
+    );
+    assert_eq!(
+        denied(&with_socket(&s, &s.socket, "ls in")),
+        hook::API_SOCKET
+    );
+    assert_eq!(
+        denied(&with_socket(
+            &s,
+            &s.socket,
+            "curl --unix-socket=in/api.sock http://x/"
+        )),
+        hook::API_SOCKET
+    );
+}
+
+#[test]
+fn the_worktree_inside_the_sockets_folder_is_still_the_worktree() {
+    let t = tree();
+    let socket = t.w.parent().unwrap().join("api.sock");
+    let f = Fence {
+        role: Role::Coder,
+        worktree: Some(t.w.clone()),
+        api_socket: Some(socket.clone()),
+    };
+    let run = |cmd: &str| judge(&f, &call("Bash", json!({"command": cmd})));
+    let w = t.w.display();
+    for cmd in [
+        "cargo test".to_owned(),
+        format!("ls {w}/src"),
+        format!("cd {w}"),
+    ] {
+        assert_eq!(run(&cmd), Verdict::Pass, "{cmd}");
+    }
+    let py = |p: &Path| format!("python3 -c \"socket.socket(1).connect('{}')\"", p.display());
+    for cmd in [
+        format!("nc -U {}", socket.display()),
+        "nc -U ../api.sock".to_owned(),
+        // Named only in the text: the socket itself still counts there.
+        py(&socket),
+    ] {
+        assert_eq!(denied(&run(&cmd)), hook::API_SOCKET, "{cmd}");
+    }
+    // Given through a link, it is found by its resolved path too.
+    let link = t.outside.join("lnk");
+    symlink(t.w.parent().unwrap(), &link).unwrap();
+    let via = Fence {
+        api_socket: Some(link.join("api.sock")),
+        ..f.clone()
+    };
+    assert_eq!(
+        denied(&judge(&via, &call("Bash", json!({"command": py(&socket)})))),
+        hook::API_SOCKET
+    );
+}
+
+#[test]
+fn a_socket_whose_folder_cant_be_resolved_is_kept_as_given() {
+    assert_eq!(
+        hook::socket_resolved(Path::new("relative/api.sock")),
+        Path::new("relative/api.sock")
+    );
+    let t = tree();
+    let missing = t.outside.join("gone/api.sock");
+    assert_eq!(hook::socket_resolved(&missing), missing);
 }

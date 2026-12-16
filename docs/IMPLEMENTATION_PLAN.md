@@ -93,7 +93,7 @@ protocol/v1/schemas/   generated from proto, committed, checked in CI
 | Async | `tokio` | Daemon, CLI, bridge SDK. Not the app: GPUI has its own executor |
 | HTTP | `axum` 0.8 with `tower-http` (gzip, limits, timeouts); `reqwest` (rustls) for calls to bridges | |
 | Storage | `rusqlite`, bundled, with FTS5 | One writer |
-| Types | `serde`, `serde_json`, `schemars` 1.x; `jsonschema` to validate payloads and settings | |
+| Types | `serde`, `serde_json`, `schemars` 1.x; `jsonschema` to validate payloads and settings | serde_json's key order isn't fixed: gpui turns on `preserve_order`, and a build that includes the app turns it on in every crate. Where the bytes matter (a hash, a golden file, a command line), JSON is written with proto's JCS. Tests compare JSON as values, never as text |
 | Time, ids | `jiff` (gpui-component already uses it), `ulid` | One time crate everywhere |
 | Secrets | `keyring` | Secret Service on Linux, Keychain on macOS |
 | Terminal | `alacritty_terminal` 0.26 under our own GPUI element | S2 decides |

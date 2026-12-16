@@ -16,8 +16,8 @@ use armageddon_proto::local_api::method::Call;
 use armageddon_proto::local_api::wire::{LineError, encode_line_capped};
 use armageddon_proto::local_api::{
     API_VERSION, ApiError, ApiErrorCode, BridgeToken, Capability, ClientHello, ClientKind, Inbox,
-    Incoming, LineSplitter, MAX_LINE, Method, Params, Proposal, ProposalBrief, Push, Request,
-    Response, ServerLine, Subscribed, encode_line, read_line, read_line_capped,
+    Incoming, KeyringFailure, LineSplitter, MAX_LINE, Method, Params, Proposal, ProposalBrief,
+    Push, Request, Response, ServerLine, Subscribed, encode_line, read_line, read_line_capped,
 };
 use armageddon_proto::settings::{Secret, SettingsPut};
 use serde::Serialize;
@@ -200,6 +200,69 @@ fn every_error_code_has_a_fixture_that_round_trips() {
             "{name}: the answer's id"
         );
     }
+}
+
+/// One `unavailable` per keyring value, `unavailable.keyring_<value>`: each is what
+/// `ApiError::keyring` makes, and says what the keyring did through `keyring_failure`.
+#[test]
+fn each_keyring_value_has_its_unavailable_fixture() {
+    let found: Vec<(String, Value)> = files("errors")
+        .into_iter()
+        .filter(|(name, _)| name.starts_with("unavailable.keyring_"))
+        .collect();
+    let named: BTreeSet<_> = found
+        .iter()
+        .map(|(name, _)| name.trim_start_matches("unavailable.keyring_").to_owned())
+        .collect();
+    let values: BTreeSet<_> = KeyringFailure::KNOWN
+        .iter()
+        .map(|v| v.as_str().to_owned())
+        .collect();
+    assert_eq!(named, values, "a fixture per value, named after it");
+    for (name, fixture) in &found {
+        let value = name.trim_start_matches("unavailable.keyring_");
+        let error: ApiError = serde_json::from_value(fixture["response"]["error"].clone()).unwrap();
+        assert_eq!(error.code, ApiErrorCode::Unavailable, "{name}");
+        let failure = error
+            .keyring_failure()
+            .unwrap_or_else(|| panic!("{name}: none"));
+        assert_eq!(failure.as_str(), value, "{name}");
+        assert_ne!(*failure, KeyringFailure::Other(value.to_owned()), "{name}");
+        assert_eq!(
+            ApiError::keyring(failure.clone(), error.message.clone()),
+            error,
+            "{name}"
+        );
+    }
+}
+
+/// A keyring value this build doesn't know is kept as it came, and written back the same; one
+/// under another code than `unavailable` reads, writes back, and says nothing.
+#[test]
+fn a_keyring_value_unknown_or_out_of_place_reads_and_says_only_what_it_may() {
+    for value in &KeyringFailure::KNOWN {
+        let json = serde_json::to_value(value).unwrap();
+        assert_eq!(json, value.as_str());
+        assert_eq!(
+            &serde_json::from_value::<KeyringFailure>(json).unwrap(),
+            value
+        );
+    }
+    let newer = json!({"code": "unavailable", "message": "m", "keyring": "melted"});
+    let error: ApiError = serde_json::from_value(newer.clone()).unwrap();
+    assert_eq!(
+        error.keyring_failure(),
+        Some(&KeyringFailure::Other("melted".into()))
+    );
+    assert_eq!(serde_json::to_value(&error).unwrap(), newer);
+
+    let elsewhere = json!({"code": "not_found", "message": "m", "keyring": "absent"});
+    let error: ApiError = serde_json::from_value(elsewhere.clone()).unwrap();
+    assert_eq!(error.keyring_failure(), None);
+    assert_eq!(serde_json::to_value(&error).unwrap(), elsewhere);
+    let unknown_code = json!({"code": "melted", "message": "m", "keyring": "absent"});
+    let error: ApiError = serde_json::from_value(unknown_code).unwrap();
+    assert_eq!(error.keyring_failure(), None);
 }
 
 /// The errors proto itself makes are exactly the fixtures' ones.

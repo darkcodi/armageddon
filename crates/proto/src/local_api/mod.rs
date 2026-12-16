@@ -75,9 +75,9 @@ pub use topics::{
     BridgesChange, CoverageChange, PushData, Snapshot, Subscribed, Topic, WorkstreamsChange,
 };
 pub use wire::{
-    ApiError, ApiErrorCode, CallFailure, ErrorDetails, Incoming, Lagged, LineError, LineSplitter,
-    MAX_LINE, ProposalConflict, Push, Request, Response, ServerLine, encode_line, read_line,
-    read_line_capped,
+    ApiError, ApiErrorCode, CallFailure, ErrorDetails, Incoming, KeyringFailure, Lagged, LineError,
+    LineSplitter, MAX_LINE, ProposalConflict, Push, Request, Response, ServerLine, encode_line,
+    read_line, read_line_capped,
 };
 pub use workstreams::{Workstream, WorkstreamHead, WorkstreamList, WorkstreamState};
 

@@ -1,0 +1,17 @@
+{
+  "request": {
+    "id": 164,
+    "method": "bridges.remove",
+    "params": {
+      "id": "gitlab"
+    }
+  },
+  "response": {
+    "id": 164,
+    "error": {
+      "code": "unavailable",
+      "message": "the keyring failed: more than one item matches",
+      "keyring": "failed"
+    }
+  }
+}

@@ -280,6 +280,13 @@ pub struct ErrorDetails {
     /// `unavailable` after a call to the bridge failed: how it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<CallFailure>,
+    /// `unavailable` because of the keyring: what it did. The methods that read, write or
+    /// delete a bridge's keyring item may answer it: `bridges.register`, `bridges.update`,
+    /// `bridges.regenerate_token`, `bridges.token`, `bridges.remove`, `bridges.set_enabled` and
+    /// `bridges.restart`. Read it with [`ApiError::keyring_failure`], which ignores it under
+    /// any other code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring: Option<KeyringFailure>,
     /// `conflict` on proposals: each one that isn't as the call expected, with its current
     /// revision and state. A group's approval lists every one that differs.
     #[serde(
@@ -362,6 +369,89 @@ impl ApiError {
     pub fn unknown_method(method: &str) -> Self {
         Self::new(ApiErrorCode::UnknownMethod, format!("no method `{method}`"))
     }
+
+    /// The keyring couldn't be used: `unavailable`, with what it did.
+    pub fn keyring(failure: KeyringFailure, message: impl Into<String>) -> Self {
+        Self::with(
+            ApiErrorCode::Unavailable,
+            message,
+            ErrorDetails {
+                keyring: Some(failure),
+                ..ErrorDetails::default()
+            },
+        )
+    }
+
+    /// What the keyring did, when it is why the call is `unavailable`. Under any other code a
+    /// `keyring` is ignored: no daemon sends one there.
+    pub fn keyring_failure(&self) -> Option<&KeyringFailure> {
+        match self.code {
+            ApiErrorCode::Unavailable => self.details.keyring.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// What the keyring did, for an `unavailable` it caused: the app words each, and never reads
+/// the message. A value this build doesn't know is kept as it came.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum KeyringFailure {
+    /// No keyring to reach: no session bus, no Secret Service on it, no default store.
+    Absent,
+    /// It didn't answer in time: waiting on an unlock prompt, or hung.
+    NoAnswer,
+    /// It answered no: locked, an unlock prompt dismissed, access denied, or an item it won't
+    /// take.
+    Refused,
+    /// It answered, but the bridge's item isn't one: regenerating the token writes a new one.
+    Unreadable,
+    /// It failed another way.
+    Failed,
+    Other(String),
+}
+
+impl KeyringFailure {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Absent => "absent",
+            Self::NoAnswer => "no_answer",
+            Self::Refused => "refused",
+            Self::Unreadable => "unreadable",
+            Self::Failed => "failed",
+            Self::Other(value) => value,
+        }
+    }
+
+    /// Every value but `Other`.
+    pub const KNOWN: [Self; 5] = [
+        Self::Absent,
+        Self::NoAnswer,
+        Self::Refused,
+        Self::Unreadable,
+        Self::Failed,
+    ];
+}
+
+impl fmt::Display for KeyringFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for KeyringFailure {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for KeyringFailure {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = String::deserialize(deserializer)?;
+        Ok(Self::KNOWN
+            .into_iter()
+            .find(|known| known.as_str() == value)
+            .unwrap_or(Self::Other(value)))
+    }
 }
 
 impl From<ItemError> for ApiError {
@@ -383,8 +473,8 @@ pub enum ApiErrorCode {
     /// A settings revision moved on (`revision` is the current one), a bridge id is taken, or a
     /// proposal isn't at the revision or in a state the call needs (`conflicts`).
     Conflict,
-    /// The bridge can't be called now (no hello yet, stopped, blocked), or a call to it failed
-    /// (`failure` says how).
+    /// The bridge can't be called now (no hello yet, stopped, blocked), a call to it failed
+    /// (`failure` says how), or the keyring couldn't be used (`keyring` says what it did).
     Unavailable,
     /// The daemon's own fault.
     Internal,

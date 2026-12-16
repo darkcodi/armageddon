@@ -213,12 +213,16 @@ matches the break-through rules (high-severity alerts, DMs from chosen people) a
 rest is held behind one line with a count.
 
 **Source health.** When a bridge is behind, one line appears at the bottom of the sidebar
-(`GitLab and Splunk are behind`), and an empty Inbox says what may be missing instead of
-"all clear". When everything is fresh, nothing is shown.
+(`GitLab is behind`; with more than one, `2 sources are behind`, which fits the sidebar where
+names don't), and an empty Inbox says what may be missing instead of "all clear". A bridge is
+behind when it is degraded, when a scope of it is stale or failing, or when it is in a failed
+state (see Bridge states). When everything is fresh, nothing is shown. While the service is
+down, it isn't shown: the pill says so.
 
 **Offline.** If the background service stops, the window stays readable at its last known
 state, buttons that act are disabled, and one pill at the top of the content offers *Start*:
-"Armageddon isn't running · showing 10:58" (on another day, "· showing 14 Dec, 10:58"). A
+"Armageddon isn't running · showing 10:58" (on another day, "· showing 14 Dec, 10:58"; in
+another year, "· showing 3 Nov 2025, 10:58"). A
 Start that fails, or that doesn't connect within 10 s, reads "Armageddon couldn't start ·
 showing 10:58" with *Start again*. When the app or the service was updated under the other,
 the pill reads "Armageddon was updated", with *Restart* once the new version is in place.
@@ -240,6 +244,66 @@ workstream with pending decisions stays in Needs you until they're decided.
   a word.
 - Hit targets are at least 28 × 28; a card's buttons are 32 tall.
 - Motion is brief: rings and spinners respect reduced motion (they become static).
+
+## Bridge states
+
+The frames `bridges`, `bridge-overview`, `bridge-coverage` and `bridge-add-3*` word a few
+states; this table words every one. The daemon sends states and facts; every word here is the
+app's, except `{msg}`, the bridge's own message, shown as it came.
+
+- **Glyphs.** ✓ good (circle-check), ◌ degraded (circle-dashed, amber), ● needs (the needs
+  dot), ✕ failed (circle-x), ⟳ working (spinner), – none.
+- **Which row.** The status first. A bridge whose status is ok or starting takes its line from
+  its scopes: failing, then stale, then fresh. A disabled bridge is `stopped`.
+- **until.** A state with an end adds " until 11:40" (on another day, " until 14 Dec, 11:40";
+  in another year, " until 3 Nov 2025, 11:40").
+- **acts as.** The head line adds " · acts as @zzz" whenever the bridge's hello named an
+  account.
+- **Durations.** Under 10 s with one decimal ("0.4 s"); under a minute in seconds; under an
+  hour "25 min"; then "1 h 9 min" (or "3 h"); from 48 h, "2 d".
+
+| State | List line | Head line (under the page's title) | Add bridge, step 3 | Its action |
+| --- | --- | --- | --- | --- |
+| starting, command | ⟳ Starting | ⟳ Starting | ⟳ Waiting for {name} to connect… / This usually takes a few seconds | – |
+| starting, URL | ⟳ Waiting for it to connect | ⟳ Waiting for it to connect | ⟳ Waiting for {name} to connect… / It connects once it has the token | – |
+| ok, every scope fresh | ✓ 4 scopes, all fresh (1 scope, fresh; with none, Connected) | ✓ Connected, or ✓ {msg} | ✓ {name} is connected / Version 1.4.2 · acts as @zzz | – |
+| ok, a scope stale | ◌ No complete scan for 25 min | the same | as ok | – |
+| ok, a scope failing | ✕ 1 scope keeps failing (2 scopes keep failing) | the same | as ok | – |
+| degraded | ◌ {msg} until 11:40, else Working partly | the same | as ok | – |
+| needs_settings | ● Needs settings | ● {msg}, else Needs settings | ● {name} is connected / Version 0.3.1 · it needs its settings | Open settings (step 3's main button) |
+| error | ✕ {msg}, else Not working | the same | ✕ Couldn't connect to {name} / {msg}, else It says it isn't working | Try again |
+| stopped | – Off; the row dimmed, its switch off | – Off | – | – (the switch) |
+| unreachable | ✕ Not answering | ✕ Not answering since 11:05 | ✕ Couldn't connect to {name} / It stopped answering | Try again |
+| exited, a status, before hello | ✕ Stopped before it said hello | ✕ The program stopped before it said hello | ✕ Couldn't connect to {name} / The program stopped before it said hello | Try again |
+| exited, a status, after hello | ✕ Stopped with status 2 | ✕ The program stopped with status 2 | ✕ Couldn't connect to {name} / The program stopped with status 2 | Try again |
+| exited, status 78 | ✕ Not set up right | ✕ The program says it isn't set up right | ✕ Couldn't connect to {name} / The program says it isn't set up right | Restart (page), Try again (step 3) |
+| exited, a signal | ✕ Ended by signal 9 | ✕ The program was ended by signal 9 | ✕ Couldn't connect to {name} / The program was ended by signal 9 | Try again |
+| exited, program not found | ✕ Program not found | ✕ Armageddon couldn't find {program} | ✕ Couldn't connect to {name} / Armageddon couldn't find {program} | Back, then Continue |
+| exited, not allowed to run | ✕ Not allowed to run | ✕ Armageddon isn't allowed to run {program} | ✕ Couldn't connect to {name} / Armageddon isn't allowed to run {program} | Back, then Continue |
+| exited, couldn't start | ✕ Couldn't start | ✕ Armageddon couldn't start {program} | ✕ Couldn't connect to {name} / Armageddon couldn't start {program} | Try again |
+| exited, starting again | the line | the line · starting again at 10:41 (within a minute, · starting again) | as its exit | – (it restarts by itself) |
+| exited, waiting for you | the line | the line | as its exit | Restart (page) |
+| blocked, token missing | ✕ Token missing | ✕ Its token is gone from the keyring | ✕ Couldn't connect to {name} / Its token is gone from the keyring | Regenerate…, through its dialog |
+| blocked, keyring locked | ◌ Waiting for the keyring | ◌ Waiting for the keyring to unlock | ◌ Waiting for the keyring to unlock / It goes on by itself once the keyring opens | – |
+| removing | ✕ Removal didn't finish | ✕ Removing it didn't finish | – | Remove, with no dialog: it was confirmed once |
+
+**Step 3 holds.** Once it says it couldn't connect, it stays so until a hello comes or Try again
+is pressed, even while the daemon starts the program again on its own.
+
+**Under the words, step 3 shows the end of the log**: the bridge's last lines as they came, a
+leading level word in its colour, then the app's line for how the program ended: `exited with
+status 2 after 0.4 s`, `ended by signal 9 after 1 h 9 min`, or the system's own words when it
+couldn't be started.
+
+**Test** shows its result on the head line for 10 s: ✓ "Answered in 120 ms", or ✕ "Test
+failed:" and why: "couldn't reach it", "no answer in time", "the connection broke", "it refused
+the token", "it answered 503", "its answer wasn't valid", "its answer was too large". A bridge
+that can't be called now: "Can't test it now".
+
+**A URL bridge's token.** Its page's Connection has an *Access token* row, as step 2 draws it:
+masked, *Reveal* and *Copy*, and under the group "Paste it into the bridge's settings.
+Regenerate…". A command bridge's token is in its environment and never shown; *Regenerate…*
+appears for it only as the `token_missing` action.
 
 ## Frame index
 

@@ -162,3 +162,6 @@
 .set .row-acts { margin-top: 12px; }
 .set .remove { margin-top: 32px; margin-left: -12px; }
 .set .row-acts > .btn.plain:first-child { margin-left: -12px; }
+.tokv { display: flex; align-items: center; gap: 4px; margin-right: -4px; }
+.tokv .v { margin-right: 4px; letter-spacing: 0.08em; }
+.group-note .btn.link { font-size: 12px; }

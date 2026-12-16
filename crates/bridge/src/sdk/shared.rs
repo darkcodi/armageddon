@@ -1,6 +1,7 @@
 //! What the SDK's server and tasks share: the stores, the daemon, and the bridge's own state.
 
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use armageddon_proto::hello::{ActionKindDecl, BridgeInfo, HelloLimits, RequestKindDecl, Scope};
@@ -89,6 +90,9 @@ pub(crate) struct Shared {
     pub(crate) stopping: watch::Sender<bool>,
     /// Something was pushed to the outbox.
     pub(crate) wake: Notify,
+    /// `true` while the pusher waits to try again after a push that didn't go through: nothing
+    /// is on its way, so a stopping bridge has nothing to wait for.
+    pub(crate) push_stalled: AtomicBool,
 }
 
 impl std::fmt::Debug for Shared {
@@ -150,6 +154,7 @@ impl Shared {
             trigger: watch::Sender::new(Trigger::default()),
             stopping: watch::Sender::new(false),
             wake: Notify::new(),
+            push_stalled: AtomicBool::new(false),
         }
     }
 

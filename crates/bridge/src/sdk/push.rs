@@ -11,6 +11,7 @@
 
 use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use armageddon_proto::error::from_slice;
@@ -70,7 +71,7 @@ pub(crate) async fn pusher(shared: Arc<Shared>) {
                 shared
                     .log
                     .error(format!("outbox: a batch can't be read: {e}"));
-                shared.clock.sleep(backoff.next()).await;
+                stalled(&shared, backoff.next()).await;
                 continue;
             }
             Err(_) => return,
@@ -81,6 +82,7 @@ pub(crate) async fn pusher(shared: Arc<Shared>) {
             .await
         {
             Answer::Done(body) => {
+                shared.push_stalled.store(false, Ordering::SeqCst);
                 shared.set_auth_failed(false);
                 backoff.reset();
                 let tainted = read_rejections(&shared, &batch, body.as_deref());
@@ -88,7 +90,7 @@ pub(crate) async fn pusher(shared: Arc<Shared>) {
             }
             Answer::Unauthorized => {
                 shared.set_auth_failed(true);
-                shared.clock.sleep(REFUSED_RETRY).await;
+                stalled(&shared, REFUSED_RETRY).await;
             }
             Answer::HelloRequired => {
                 shared.log.info("the daemon asks for hello first");
@@ -102,7 +104,7 @@ pub(crate) async fn pusher(shared: Arc<Shared>) {
                     batch.kind.field(),
                     wait.as_secs_f32()
                 ));
-                shared.clock.sleep(wait).await;
+                stalled(&shared, wait).await;
             }
             Answer::Refused { status, error } => {
                 shared.log.error(format!(
@@ -120,6 +122,13 @@ pub(crate) async fn pusher(shared: Arc<Shared>) {
             }
         }
     }
+}
+
+/// Waits `wait` before trying again, saying meanwhile that nothing is on its way.
+async fn stalled(shared: &Shared, wait: Duration) {
+    shared.push_stalled.store(true, Ordering::SeqCst);
+    shared.clock.sleep(wait).await;
+    shared.push_stalled.store(false, Ordering::SeqCst);
 }
 
 /// The batch is answered for: the outbox moves past it.

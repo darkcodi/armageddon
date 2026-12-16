@@ -95,7 +95,7 @@ impl Daemon {
             Ok(response) => response,
             Err(e) => {
                 return Answer::Retry {
-                    why: describe(e),
+                    why: describe(&self.base, e),
                     after: None,
                 };
             }
@@ -154,15 +154,18 @@ fn classify(status: u16, body: Option<&[u8]>, after: Option<Duration>) -> Answer
     }
 }
 
-/// A network error in words, without the URL's query or anything secret (the token is a
-/// header, which reqwest never prints).
-fn describe(error: reqwest::Error) -> String {
+/// A network error in words, naming the daemon's URL (loopback, with no query) and nothing
+/// secret: the token is a header, which reqwest never prints.
+fn describe(base: &LoopbackUrl, error: reqwest::Error) -> String {
     if error.is_timeout() {
-        "the daemon didn't answer in time".to_owned()
+        format!("the daemon at {base} didn't answer in time")
     } else if error.is_connect() {
-        "the daemon can't be reached".to_owned()
+        format!("the daemon at {base} can't be reached")
     } else {
-        format!("the call failed: {}", error.without_url())
+        format!(
+            "the call to the daemon at {base} failed: {}",
+            error.without_url()
+        )
     }
 }
 

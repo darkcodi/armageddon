@@ -653,3 +653,117 @@ async fn an_answer_that_cant_be_read_is_logged_and_the_batch_counts_as_taken() {
             .any(|w| w.contains("cut short or over 1 MiB"))
     );
 }
+
+/// A stopping bridge waits for nothing the daemon isn't taking: with its pushes backing off,
+/// it ends at once, and what it holds stays for the next start.
+#[tokio::test]
+async fn a_stopping_bridge_waits_for_no_push_that_is_backing_off() {
+    let daemon = FakeDaemon::start(|seen, _| match seen.path.as_str() {
+        "/v1/events" => Reply::Error(503, "unavailable", None),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start_with(
+        Room::default(),
+        &daemon,
+        dir.path(),
+        FakeClock::manual(),
+        |_| {},
+    )
+    .await;
+    started.ctx().push_events(vec![event(1)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/events"))
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let stopping = std::time::Instant::now();
+    started.running.stop(Duration::from_secs(8)).await;
+    assert!(
+        stopping.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        stopping.elapsed()
+    );
+}
+
+/// A push that backed off and is on its way again keeps the drain too.
+#[tokio::test]
+async fn a_push_on_its_way_after_backing_off_keeps_the_drain() {
+    let daemon = FakeDaemon::start(|seen, n| match (seen.path.as_str(), n) {
+        ("/v1/events", 0) => Reply::Error(503, "unavailable", None),
+        ("/v1/events", _) => Reply::Hang,
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    started.ctx().push_events(vec![event(1)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter().filter(|s| s.path == "/v1/events").count() == 2
+        })
+        .await;
+    let stopping = std::time::Instant::now();
+    started.running.stop(Duration::from_millis(1500)).await;
+    assert!(
+        stopping.elapsed() >= Duration::from_millis(1400),
+        "{:?}",
+        stopping.elapsed()
+    );
+}
+
+/// A push on its way keeps the drain: the bridge waits for its answer, up to the bound.
+#[tokio::test]
+async fn a_stopping_bridge_waits_for_a_push_on_its_way() {
+    let daemon = FakeDaemon::start(|seen, _| match seen.path.as_str() {
+        "/v1/events" => Reply::Hang,
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    started.ctx().push_events(vec![event(1)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/events"))
+        .await;
+    let stopping = std::time::Instant::now();
+    started.running.stop(Duration::from_millis(1500)).await;
+    assert!(
+        stopping.elapsed() >= Duration::from_millis(1400),
+        "{:?}",
+        stopping.elapsed()
+    );
+}
+
+/// A daemon that can't be reached: hello says which URL it tried, and a stopping bridge ends
+/// at once, its events kept.
+#[tokio::test]
+async fn an_unreachable_daemon_is_named_and_stopping_waits_for_nothing() {
+    let port = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let url = format!("http://127.0.0.1:{port}");
+    let dir = tempfile::tempdir().unwrap();
+    let lines = Lines::default();
+    let running = armageddon_bridge::sdk::Sdk::new(Room::default(), env(&url, dir.path()))
+        .clock(FakeClock::manual())
+        .log(lines.log())
+        .start()
+        .await
+        .unwrap();
+    running.ctx().push_events(vec![event(1)]).await.unwrap();
+    let said = format!("the daemon at {url} can't be reached");
+    let waited = std::time::Instant::now();
+    while !lines.text().contains(&said) {
+        assert!(waited.elapsed() < WITHIN, "{}", lines.text());
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let stopping = std::time::Instant::now();
+    running.stop(Duration::from_secs(8)).await;
+    assert!(
+        stopping.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        stopping.elapsed()
+    );
+}

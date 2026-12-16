@@ -67,6 +67,7 @@ mod shared;
 
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use armageddon_proto::LoopbackUrl;
@@ -411,7 +412,12 @@ impl Running {
         for worker in &mut self.draining {
             let _ = tokio::time::timeout_at(deadline, worker).await;
         }
+        // Waits for pushes on their way, never for a daemon that isn't taking them: what
+        // stays in the outbox goes at the next start.
         while !shared.outbox.is_empty() && tokio::time::Instant::now() < deadline {
+            if !*shared.gate.borrow() || shared.push_stalled.load(Ordering::SeqCst) {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         // Work still running is cut off when `self` drops, below.

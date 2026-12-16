@@ -1035,3 +1035,32 @@ fn the_hello_schema_bound_measured() {
         );
     }
 }
+
+#[test]
+fn a_pattern_failing_deep_in_a_long_array_is_located_cheaply() {
+    let _alone = alone();
+    let schema = accepted(&json!({"type": "array", "items": {"type": "string", "pattern": "^a$"}}));
+    let mut items = vec![json!("a"); 1_000_000];
+    items.push(json!("b"));
+    let value = Value::Array(items);
+    // The walk holds its path, as deep as the value: 54 MB when it held a pointer per item.
+    let (problem, _, held) = measure(|| first_problem(&schema, &value));
+    assert_eq!(
+        problem.as_deref(),
+        Some("[1000000]: \"b\" does not match \"^a$\"")
+    );
+    assert!(held < 4 * 1024, "{held} bytes held while locating");
+
+    // Nested, the failure first: found before the long arrays beside it are opened.
+    let schema = accepted(&json!({"properties": {"a": {"items": {"properties": {
+        "b": {"items": {"pattern": "^a$"}}}}}}}));
+    let mut long = vec![json!("a"); 1_000_000];
+    long[0] = json!("x");
+    let value = json!({"a": [{"b": long}, {"b": vec![json!("a"); 1_000_000]}]});
+    let (problem, _, held) = measure(|| first_problem(&schema, &value));
+    assert_eq!(
+        problem.as_deref(),
+        Some("a[0].b[0]: \"x\" does not match \"^a$\"")
+    );
+    assert!(held < 4 * 1024, "{held} bytes held while locating");
+}

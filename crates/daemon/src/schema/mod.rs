@@ -298,26 +298,58 @@ fn problem(at: &str, message: String) -> String {
 }
 
 /// The JSON pointer of the value inside `root` at `address`, or `None` if none is there. One
-/// walk, with a stack of its own, copying no value.
+/// walk, depth first, holding only the path it is on: an iterator and a step for each level, as
+/// many as the value is deep (serde_json reads at most 128).
 fn pointer_to(root: &Value, address: usize) -> Option<String> {
-    let mut stack: Vec<(&Value, String)> = vec![(root, String::new())];
-    while let Some((value, pointer)) = stack.pop() {
-        if std::ptr::from_ref(value) as usize == address {
+    enum Step<'v> {
+        Index(usize),
+        Key(&'v str),
+    }
+    enum Level<'v> {
+        Items(std::iter::Enumerate<std::slice::Iter<'v, Value>>),
+        Members(serde_json::map::Iter<'v>),
+    }
+    fn level(value: &Value) -> Option<Level<'_>> {
+        match value {
+            Value::Array(items) => Some(Level::Items(items.iter().enumerate())),
+            Value::Object(map) => Some(Level::Members(map.iter())),
+            _ => None,
+        }
+    }
+    let here = |value: &Value| std::ptr::from_ref(value) as usize == address;
+    if here(root) {
+        return Some(String::new());
+    }
+    // `path[i]` is the step from `levels[i]`'s container to `levels[i + 1]`'s.
+    let mut levels: Vec<Level<'_>> = level(root).into_iter().collect();
+    let mut path: Vec<Step<'_>> = Vec::new();
+    while let Some(current) = levels.last_mut() {
+        let next = match current {
+            Level::Items(items) => items.next().map(|(i, v)| (Step::Index(i), v)),
+            Level::Members(members) => members.next().map(|(k, v)| (Step::Key(k.as_str()), v)),
+        };
+        let Some((step, value)) = next else {
+            levels.pop();
+            path.pop();
+            continue;
+        };
+        if here(value) {
+            path.push(step);
+            let mut pointer = String::new();
+            for step in path {
+                match step {
+                    Step::Index(i) => pointer.push_str(&format!("/{i}")),
+                    Step::Key(key) => {
+                        pointer.push('/');
+                        pointer.push_str(&key.replace('~', "~0").replace('/', "~1"));
+                    }
+                }
+            }
             return Some(pointer);
         }
-        match value {
-            Value::Array(items) => {
-                for (i, item) in items.iter().enumerate() {
-                    stack.push((item, format!("{pointer}/{i}")));
-                }
-            }
-            Value::Object(map) => {
-                for (key, item) in map {
-                    let key = key.replace('~', "~0").replace('/', "~1");
-                    stack.push((item, format!("{pointer}/{key}")));
-                }
-            }
-            _ => {}
+        if let Some(inner) = level(value) {
+            levels.push(inner);
+            path.push(step);
         }
     }
     None

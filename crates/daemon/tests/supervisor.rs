@@ -639,3 +639,157 @@ async fn a_restart_with_a_new_token_masks_each_run_with_its_own() {
             .all(|l| !l.text.contains(TOKEN) && !l.text.contains(other))
     );
 }
+
+// One run at a time --------------------------------------------------------------
+
+/// Ignores SIGTERM, so a stop lasts the whole grace period.
+const STUBBORN: &str = "trap '' TERM; while :; do sleep 0.05; done";
+
+/// The pids of every run so far, from the supervisor's "started (pid N)" lines.
+fn run_pids(sup: &Supervisor, bridge: &str) -> Vec<i32> {
+    daemon_lines(&sup.log_since(&id(bridge), 0, usize::MAX))
+        .iter()
+        .filter_map(|t| {
+            t.strip_prefix("started (pid ")?
+                .strip_suffix(')')?
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
+#[allow(unsafe_code)]
+fn alive(pid: i32) -> bool {
+    // SAFETY: kill(2) with signal 0 only checks; it takes no pointers.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+/// Samples, every 10 ms until dropped, the most runs of `bridge` alive at once.
+struct Watcher {
+    most: Arc<std::sync::atomic::AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Watcher {
+    fn new(sup: Arc<Supervisor>, bridge: &'static str) -> Self {
+        let most = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let m = most.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let n = run_pids(&sup, bridge)
+                    .into_iter()
+                    .filter(|p| alive(*p))
+                    .count();
+                m.fetch_max(n, std::sync::atomic::Ordering::SeqCst);
+                tokio::time::sleep(ms(10)).await;
+            }
+        });
+        Self { most, task }
+    }
+
+    fn most(&self) -> usize {
+        self.most.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+fn shared(grace: Duration) -> (tempfile::TempDir, Arc<Supervisor>) {
+    let Fixture { dir, sup } = fixture(Timing { grace, ..quick() });
+    (dir, Arc::new(sup))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_during_a_stop_is_refused_until_the_run_has_ended() {
+    let (_dir, sup) = shared(ms(1500));
+    sup.start(sh("slack", STUBBORN)).unwrap();
+    log_until(&sup, "slack", |l| started(l) == 1).await;
+    let watcher = Watcher::new(sup.clone(), "slack");
+
+    let stopping = tokio::spawn({
+        let sup = sup.clone();
+        async move { sup.stop(&id("slack")).await }
+    });
+    tokio::time::sleep(ms(200)).await;
+    let early = sup.start(sh("slack", STUBBORN));
+    assert!(
+        matches!(early, Err(SupervisorError::Stopping(_))),
+        "{early:?}"
+    );
+
+    stopping.await.unwrap().unwrap();
+    sup.start(sh("slack", STUBBORN)).unwrap();
+    log_until(&sup, "slack", |l| started(l) == 2).await;
+    tokio::time::sleep(ms(100)).await;
+    assert_eq!(
+        watcher.most(),
+        1,
+        "two runs of one bridge were alive at once"
+    );
+    let pids = run_pids(&sup, "slack");
+    assert!(!alive(pids[0]) && alive(pids[1]), "{pids:?}");
+    sup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_restarts_at_once_leave_one_run() {
+    let (_dir, sup) = shared(ms(600));
+    sup.start(sh("slack", STUBBORN)).unwrap();
+    log_until(&sup, "slack", |l| started(l) == 1).await;
+    let watcher = Watcher::new(sup.clone(), "slack");
+
+    let (a, b) = tokio::join!(
+        sup.restart(sh("slack", STUBBORN)),
+        sup.restart(sh("slack", STUBBORN))
+    );
+    assert!(a.is_ok() || b.is_ok(), "{a:?} {b:?}");
+    tokio::time::sleep(ms(200)).await;
+    let pids = run_pids(&sup, "slack");
+    assert_eq!(pids.iter().filter(|p| alive(**p)).count(), 1, "{pids:?}");
+    assert_eq!(
+        watcher.most(),
+        1,
+        "two runs of one bridge were alive at once"
+    );
+    sup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dropped_stop_still_counts_the_run_as_alive() {
+    let (_dir, sup) = shared(ms(1500));
+    let mut rx = sup.start(sh("slack", STUBBORN)).unwrap();
+    log_until(&sup, "slack", |l| started(l) == 1).await;
+
+    // A caller gives up on the stop (a cancelled request, say).
+    assert!(
+        tokio::time::timeout(ms(200), sup.stop(&id("slack")))
+            .await
+            .is_err()
+    );
+    let early = sup.start(sh("slack", STUBBORN));
+    assert!(
+        matches!(early, Err(SupervisorError::Stopping(_))),
+        "{early:?}"
+    );
+
+    // The stop carries on without it, and then the bridge may start again.
+    until(&mut rx, "the stop", |s| *s == RunState::Stopped).await;
+    sup.start(sh("slack", STUBBORN)).unwrap();
+    log_until(&sup, "slack", |l| started(l) == 2).await;
+    let pids = run_pids(&sup, "slack");
+    assert!(!alive(pids[0]) && alive(pids[1]), "{pids:?}");
+    sup.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_just_started_bridge_reads_starting() {
+    // current_thread: the run task can't have run before status is read.
+    let f = fixture(quick());
+    f.sup.start(sh("slack", "exec sleep 1000")).unwrap();
+    assert_eq!(f.sup.status(&id("slack")), Some(RunState::Starting));
+    f.sup.shutdown().await;
+}

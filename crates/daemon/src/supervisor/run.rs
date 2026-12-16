@@ -28,6 +28,17 @@ pub struct Run {
     pub log: Arc<Mutex<LogRing>>,
     pub state: watch::Sender<RunState>,
     pub stop: watch::Receiver<bool>,
+    /// Never read: held so that it drops with the run, however the run ends.
+    pub _done: Done,
+}
+
+/// Says the run has ended when dropped: on return, on a panic, or on an abort.
+pub struct Done(pub watch::Sender<bool>);
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        self.0.send_replace(true);
+    }
 }
 
 impl Run {

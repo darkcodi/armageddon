@@ -25,7 +25,6 @@ use armageddon_core::clock::Clock;
 use armageddon_core::token::Token;
 use jiff::Timestamp;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
 
 /// A bridge's id, SPEC §6.3: `[a-z0-9][a-z0-9-]{0,39}`. It names the bridge's state
 /// folder, so the grammar also keeps it from ever being `..` or holding a `/`.
@@ -109,6 +108,9 @@ pub struct SupervisorConfig {
 /// Where a bridge's process stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunState {
+    /// Just started on purpose; its process is about to be spawned. SPEC §7.4's
+    /// `starting`, as is `Running` before a hello.
+    Starting,
     Running {
         pid: u32,
         since: Timestamp,
@@ -156,6 +158,8 @@ pub enum SupervisorError {
     BadId(String),
     ReservedVariable(String),
     AlreadyRunning(BridgeId),
+    /// A stop is under way: start it again once [`Supervisor::stop`] has returned.
+    Stopping(BridgeId),
     Unknown(BridgeId),
     StateDir(io::Error),
 }
@@ -166,6 +170,7 @@ impl fmt::Display for SupervisorError {
             Self::BadId(id) => write!(f, "not a bridge id: {id:?}"),
             Self::ReservedVariable(name) => write!(f, "{name} is set by the daemon"),
             Self::AlreadyRunning(id) => write!(f, "bridge {id} is already running"),
+            Self::Stopping(id) => write!(f, "bridge {id} is still stopping"),
             Self::Unknown(id) => write!(f, "no bridge {id}"),
             Self::StateDir(e) => write!(f, "couldn't make the bridge's state folder: {e}"),
         }
@@ -174,11 +179,20 @@ impl fmt::Display for SupervisorError {
 
 impl std::error::Error for SupervisorError {}
 
+/// One bridge. Its run task lives until `done` turns true: the task's drop guard
+/// sets it, whether the task returns, panics or is aborted. Until then the bridge
+/// counts as running, however its stop is going, so a bridge never has two runs.
 struct Entry {
     log: Arc<Mutex<LogRing>>,
     state: watch::Receiver<RunState>,
     stop: watch::Sender<bool>,
-    task: Option<JoinHandle<()>>,
+    done: watch::Receiver<bool>,
+}
+
+impl Entry {
+    fn ended(&self) -> bool {
+        *self.done.borrow()
+    }
 }
 
 /// Runs the command-mode bridges. Cheap to share behind an `Arc`.
@@ -209,49 +223,54 @@ impl Supervisor {
 
         let mut bridges = lock(&self.bridges);
         let log = match bridges.get(&launch.id) {
-            Some(e) if e.task.as_ref().is_some_and(|t| !t.is_finished()) => {
-                return Err(SupervisorError::AlreadyRunning(launch.id));
+            Some(e) if !e.ended() && *e.stop.borrow() => {
+                return Err(SupervisorError::Stopping(launch.id));
             }
+            Some(e) if !e.ended() => return Err(SupervisorError::AlreadyRunning(launch.id)),
             Some(e) => e.log.clone(),
             None => Arc::new(Mutex::new(LogRing::default())),
         };
-        let (state_tx, state_rx) = watch::channel(RunState::Stopped);
+        let (state_tx, state_rx) = watch::channel(RunState::Starting);
         let (stop_tx, stop_rx) = watch::channel(false);
+        let (done_tx, done_rx) = watch::channel(false);
         let id = launch.id.clone();
-        let task = tokio::spawn(run::bridge(run::Run {
+        // The bridge's runs are tracked by `done`, not by the handle.
+        drop(tokio::spawn(run::bridge(run::Run {
             cfg: self.cfg.clone(),
             launch,
             state_dir,
             log: log.clone(),
             state: state_tx,
             stop: stop_rx,
-        }));
+            _done: run::Done(done_tx),
+        })));
         bridges.insert(
             id,
             Entry {
                 log,
                 state: state_rx.clone(),
                 stop: stop_tx,
-                task: Some(task),
+                done: done_rx,
             },
         );
         Ok(state_rx)
     }
 
     /// Stops a bridge and its children: SIGTERM, then SIGKILL after the grace
-    /// period. Returns once they are gone. Stopping a stopped bridge is fine.
+    /// period. Returns once its run has ended. Stopping a stopped bridge is fine, and
+    /// several stops of one bridge all wait for the same end. Dropping this future
+    /// midway leaves the stop going; the bridge counts as running until it ends.
     pub async fn stop(&self, id: &BridgeId) -> Result<(), SupervisorError> {
-        let task = {
-            let mut bridges = lock(&self.bridges);
+        let mut done = {
+            let bridges = lock(&self.bridges);
             let entry = bridges
-                .get_mut(id)
+                .get(id)
                 .ok_or_else(|| SupervisorError::Unknown(id.clone()))?;
             let _ = entry.stop.send(true);
-            entry.task.take()
+            entry.done.clone()
         };
-        if let Some(task) = task {
-            let _ = task.await;
-        }
+        // An error means the guard is gone, which also means the run has ended.
+        let _ = done.wait_for(|ended| *ended).await;
         Ok(())
     }
 
@@ -268,10 +287,19 @@ impl Supervisor {
         self.start(launch)
     }
 
-    /// Stops a bridge and forgets it, log included.
+    /// Stops a bridge and forgets it, log included. If it is started again while
+    /// this waits, that run is stopped too.
     pub async fn remove(&self, id: &BridgeId) {
-        let _ = self.stop(id).await;
-        lock(&self.bridges).remove(id);
+        loop {
+            if self.stop(id).await.is_err() {
+                return; // unknown: nothing to remove
+            }
+            let mut bridges = lock(&self.bridges);
+            if bridges.get(id).is_none_or(Entry::ended) {
+                bridges.remove(id);
+                return;
+            }
+        }
     }
 
     pub fn status(&self, id: &BridgeId) -> Option<RunState> {
@@ -295,18 +323,18 @@ impl Supervisor {
 
     /// Stops every bridge, all at once.
     pub async fn shutdown(&self) {
-        let tasks: Vec<JoinHandle<()>> = {
-            let mut bridges = lock(&self.bridges);
+        let runs: Vec<watch::Receiver<bool>> = {
+            let bridges = lock(&self.bridges);
             bridges
-                .values_mut()
-                .filter_map(|e| {
+                .values()
+                .map(|e| {
                     let _ = e.stop.send(true);
-                    e.task.take()
+                    e.done.clone()
                 })
                 .collect()
         };
-        for task in tasks {
-            let _ = task.await;
+        for mut done in runs {
+            let _ = done.wait_for(|ended| *ended).await;
         }
     }
 }

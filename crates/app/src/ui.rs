@@ -423,6 +423,8 @@ pub enum IconSize {
     Regular,
     /// 24 square, rounded 6, a 14 px icon.
     Small,
+    /// 20 square, rounded 6, a 14 px icon: in a field (the mock's `.strlist .btn.icon`).
+    InField,
 }
 
 impl IconSize {
@@ -431,6 +433,7 @@ impl IconSize {
         match self {
             IconSize::Regular => (28., 8., 16),
             IconSize::Small => (24., 6., 14),
+            IconSize::InField => (20., 6., 14),
         }
     }
 }
@@ -1039,7 +1042,7 @@ pub fn notice_banner(
         .pl(px(16.))
         .pr(px(12.))
         .py(px(10.))
-        .min_h(px(48.))
+        .min_h(px(44.))
         .rounded(px(12.))
         .bg(States::current(cx).surface.0)
         .child(icon(icon_name, 16, subtle).flex_none())

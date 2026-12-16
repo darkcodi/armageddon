@@ -3,7 +3,11 @@
 
 use std::path::{Path, PathBuf};
 
+use std::collections::HashMap;
+
+use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::Bridge;
+use armageddon_proto::local_api::bridges::{LogPage, Settings};
 use armageddon_proto::local_api::coverage::CoverageReport;
 use jiff::Timestamp;
 use serde::Deserialize;
@@ -39,12 +43,17 @@ pub struct Fixture {
     pub api: Api,
 }
 
-/// A fixture's daemon: its bridges and, for the bridges' pages, their coverage.
+/// A fixture's daemon: its bridges and, for the bridges' pages, their coverage, settings and
+/// logs.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Api {
     pub bridges: Vec<Bridge>,
     /// The `coverage` answer for the 24 hours ending at the fixture's now.
     pub coverage: Option<CoverageReport>,
+    /// Each bridge's `bridges.settings_get` answer.
+    pub settings: HashMap<BridgeId, Settings>,
+    /// Each bridge's `bridges.log` answer.
+    pub logs: HashMap<BridgeId, LogPage>,
 }
 
 /// A fixture file: the shell's parts as the shell has them, the daemon's as the API sends them.
@@ -61,6 +70,10 @@ struct File {
     bridges: Vec<Bridge>,
     #[serde(default)]
     coverage: Option<CoverageReport>,
+    #[serde(default)]
+    settings: HashMap<BridgeId, Settings>,
+    #[serde(default)]
+    logs: HashMap<BridgeId, LogPage>,
 }
 
 pub fn load(path: &Path) -> Result<Fixture, FixtureError> {
@@ -98,6 +111,8 @@ pub fn parse(text: &str, path: &Path) -> Result<Fixture, FixtureError> {
         api: Api {
             bridges: file.bridges,
             coverage: file.coverage,
+            settings: file.settings,
+            logs: file.logs,
         },
     })
 }

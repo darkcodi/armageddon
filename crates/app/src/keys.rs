@@ -27,6 +27,8 @@ actions!(
         /// The next and previous control in the window's tab order.
         FocusNext,
         FocusPrevious,
+        /// Save what is edited: a bridge's Settings.
+        Save,
     ]
 );
 
@@ -34,6 +36,8 @@ actions!(
 pub const SHELL: &str = "Shell";
 /// The key context of a list of rows that Up and Down move through.
 pub const ROWS: &str = "Rows";
+/// The key context of a bridge's page, whose Settings ⌘S saves.
+pub const BRIDGE_PAGE: &str = "BridgePage";
 
 /// `⌘` on macOS and Ctrl elsewhere. (`KeyBinding::new` reads `secondary-` as a key, not this.)
 #[cfg(target_os = "macos")]
@@ -63,6 +67,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("enter", Choose, Some(ROWS)),
         KeyBinding::new("space", Choose, Some(ROWS)),
         KeyBinding::new("escape", Dismiss, Some(SHELL)),
+        KeyBinding::new(secondary!("s"), Save, Some(BRIDGE_PAGE)),
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrevious, None),
     ]);

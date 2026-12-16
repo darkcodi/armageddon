@@ -685,14 +685,16 @@ impl SettingsForm {
         self.json_error().is_none() && self.fields.iter().all(|f| f.checks().is_empty())
     }
 
-    /// Save is enabled: something changed and no problem shows.
+    /// Save is enabled: something changed and none of the app's checks fails where it shows.
+    /// The bridge's problems don't hold it back: it decides again at each Save (frame
+    /// `bridge-settings` keeps Save enabled under its problem).
     pub fn can_save(&self) -> bool {
         self.is_changed()
             && self.json_error().is_none()
-            && (0..self.fields.len()).all(|ix| {
-                self.fields[ix].bridge.is_empty()
-                    && (!self.fields[ix].touched || self.fields[ix].checks().is_empty())
-            })
+            && self
+                .fields
+                .iter()
+                .all(|f| !f.touched || f.checks().is_empty())
     }
 
     /// Save is pressed: every field's checks show, and whether they all pass.

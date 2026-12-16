@@ -444,30 +444,50 @@ fn sentence(labels: impl IntoIterator<Item = String>) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
-/// The last step's facts (frame `bridge-add-3`): what it reports (its scopes), what it can do
-/// (its action kinds) and what it answers (its request kinds: a label when it gave one, else
-/// the app's words for a standard kind; `scan` and `test.ping` are the daemon's, and a vendor
-/// kind without a label is left out). A row with nothing in it isn't drawn.
+/// What a bridge can do (frame `bridge-settings-full`'s What it can do, and the last step's
+/// facts in `bridge-add-3`): what it reports (its event kinds, in SPEC §15.1's words, mentions
+/// last), what it can do (its action kinds' labels) and what it answers (its request kinds: a
+/// label when it gave one, else the app's words for a standard kind). A kind with no words
+/// shows its id; `test.*` kinds and `scan` are the daemon's, and left out. A row with nothing in
+/// it isn't drawn.
 pub fn facts(bridge: &Bridge) -> Vec<(&'static str, String)> {
     use armageddon_proto::vocab::StandardRequestKind as K;
     let Some(hello) = &bridge.hello else {
         return Vec::new();
     };
-    let reports = sentence(hello.scopes.iter().map(|s| s.label.clone()));
-    let can_do = sentence(hello.action_kinds.iter().map(|a| a.label.clone()));
+    let reports = reports(
+        hello.event_kinds.iter().map(|k| k.as_str()),
+        hello.system.as_str(),
+        acts_as(bridge).as_deref(),
+    );
+    let can_do = sentence(
+        hello
+            .action_kinds
+            .iter()
+            .filter(|a| !is_test(a.kind.as_str()))
+            .map(|a| {
+                if a.label.trim().is_empty() {
+                    a.kind.as_str().to_owned()
+                } else {
+                    a.label.clone()
+                }
+            }),
+    );
     let answers = sentence(hello.request_kinds.iter().filter_map(|r| {
-        let standard = K::parse(r.kind.as_str());
-        if matches!(standard, Some(K::Scan | K::TestPing)) {
+        let kind = r.kind.as_str();
+        let standard = K::parse(kind);
+        if matches!(standard, Some(K::Scan | K::TestPing)) || is_test(kind) {
             return None;
         }
         r.label.clone().or_else(|| {
             Some(
-                match standard? {
-                    K::Search => "Search",
-                    K::Thread => "Read a thread",
-                    K::Object => "Read an item",
-                    K::ChangeDiff => "Read a change",
-                    K::Scan | K::TestPing => return None,
+                match standard {
+                    Some(K::Search) => "Search",
+                    Some(K::Thread) => "Read a thread",
+                    Some(K::Object) => "Read an item",
+                    Some(K::ChangeDiff) => "Read a change",
+                    Some(K::Scan | K::TestPing) => return None,
+                    None => kind,
                 }
                 .to_owned(),
             )
@@ -481,6 +501,177 @@ pub fn facts(bridge: &Bridge) -> Vec<(&'static str, String)> {
     .into_iter()
     .filter_map(|(what, words)| Some((what, words?)))
     .collect()
+}
+
+/// A kind the daemon keeps to itself: `test.*`.
+fn is_test(kind: &str) -> bool {
+    kind.starts_with("test.")
+}
+
+/// What a bridge reports, from its event kinds in its hello's order, in SPEC §15.1's words:
+/// each said once, mentions of the person last ("Merge requests, pipelines, comments, mentions
+/// of @zzz"). `system` names changes (GitLab's merge requests, GitHub's pull requests).
+pub fn reports<'a>(
+    kinds: impl IntoIterator<Item = &'a str>,
+    system: &str,
+    handle: Option<&str>,
+) -> Option<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut mentions = false;
+    for kind in kinds {
+        let (family, name) = kind.split_once('.').unwrap_or((kind, ""));
+        let said = match (family, name) {
+            ("test", _) => continue,
+            ("message", "mention") | ("ticket", "mentioned") => {
+                mentions = true;
+                continue;
+            }
+            ("message", "dm") => "Direct messages",
+            ("message", "channel") => "Channel messages",
+            ("message", "thread_reply") => "Thread replies",
+            ("ticket", "created" | "assigned" | "transitioned" | "updated") => "Tickets",
+            ("ticket" | "change", "commented") => "Comments",
+            ("change", _) if system == "gitlab" || system.starts_with("gitlab-") => {
+                "Merge requests"
+            }
+            ("change", _) if system == "github" || system.starts_with("github-") => "Pull requests",
+            ("change", _) => "Changes",
+            ("pipeline", _) => "Pipelines",
+            ("deploy", _) => "Deploys",
+            ("alert", _) => "Alerts",
+            ("query", _) => "Query results",
+            _ => kind,
+        };
+        if !words.iter().any(|w| w == said) {
+            words.push(said.to_owned());
+        }
+    }
+    if mentions {
+        // The first of the sentence keeps its capital.
+        let first = if words.is_empty() {
+            "Mentions"
+        } else {
+            "mentions"
+        };
+        words.push(match handle {
+            Some(handle) => format!("{first} of {handle}"),
+            None => first.to_owned(),
+        });
+    }
+    sentence(words)
+}
+
+/// Settings' "Restart required" line, after its title: what changed and when it is used
+/// (DESIGN, Bridges). One changed field is named by its title ("the new base URL"); more are
+/// "the new settings". A command bridge's is used after a restart, which its bar's Restart
+/// starts; a URL bridge's once it restarts where it runs.
+pub fn restart_line(name: &str, command: bool, changed: &[String]) -> String {
+    let what = match changed {
+        [one] => format!("the new {} is", small_first(one)),
+        _ => "the new settings are".to_owned(),
+    };
+    if command {
+        format!("{what} used after a restart")
+    } else {
+        format!("{what} used once {name} restarts where it runs")
+    }
+}
+
+/// `words` with a small first letter, unless its second is a capital too ("Base URL" → "base
+/// URL", "API key" stays).
+fn small_first(words: &str) -> String {
+    let mut chars = words.chars();
+    let first = chars.next();
+    let second = chars.clone().next();
+    match first {
+        Some(c) if !second.is_some_and(char::is_uppercase) => {
+            c.to_lowercase().chain(chars).collect()
+        }
+        _ => words.to_owned(),
+    }
+}
+
+/// Why Save didn't save, under the form (DESIGN, Bridges). A 409 and a 422 aren't said here:
+/// they show as the "Changed elsewhere" bar and under the fields.
+pub fn save_error(error: &crate::api::client::CallError, name: &str) -> String {
+    use crate::api::client::CallError;
+    use armageddon_proto::local_api::{ApiErrorCode, CallFailure};
+    match error {
+        CallError::Api(e) => match (&e.code, &e.details.failure) {
+            (ApiErrorCode::Unavailable, Some(CallFailure::Timeout)) => {
+                format!("{name} didn't answer in time. Its settings may have changed")
+            }
+            (ApiErrorCode::Unavailable, _) => {
+                format!("{name} can't be reached, so nothing was saved")
+            }
+            (ApiErrorCode::Forbidden, _) => "This app can't change settings".to_owned(),
+            (code, _) => format!("Couldn't save: {code}"),
+        },
+        CallError::NotAllowed => "This app can't change settings".to_owned(),
+        other => format!("Couldn't save: {other}"),
+    }
+}
+
+/// A daemon line of a bridge's log, in the app's words (DESIGN, Bridges): "Started", "Stopping
+/// (restart)", "Killed 5 s after it was asked to stop", "Exited with status 2 after 0.4 s",
+/// "Starting again at 11:40", "Couldn't start: {os_error}". One the app doesn't know is its
+/// kind.
+pub fn daemon_line(event: &armageddon_proto::local_api::bridges::Event, at: At) -> String {
+    use armageddon_proto::local_api::bridges::{DaemonEvent as E, Event, StopReason as R};
+    let event = match event {
+        Event::Known(event) => event,
+        Event::Other(kind) => return kind.clone(),
+    };
+    match event {
+        E::Started => "Started".to_owned(),
+        E::Stopping { reason } => {
+            let why = match reason {
+                R::Disabled => "turned off",
+                R::Restart => "restart",
+                R::Update => "update",
+                R::Regenerate => "new token",
+                R::Removed => "removed",
+                R::Shutdown => "Armageddon stopping",
+            };
+            format!("Stopping ({why})")
+        }
+        E::Killed { after_seconds } => {
+            // Whole seconds: "5 s", not the "5.0 s" of a measured duration.
+            let after = if *after_seconds < 60 {
+                format!("{after_seconds} s")
+            } else {
+                duration(SignedDuration::from_secs(i64::from(*after_seconds)))
+            };
+            format!("Killed {after} after it was asked to stop")
+        }
+        E::Exited { exit, ran_ms } => {
+            let after = duration(SignedDuration::from_millis(
+                i64::try_from(*ran_ms).unwrap_or(i64::MAX),
+            ));
+            match exit {
+                Exit::Code { code } => format!("Exited with status {code} after {after}"),
+                Exit::Signal { signal } => format!("Ended by signal {signal} after {after}"),
+                Exit::SpawnFailed { .. } => "Couldn't start".to_owned(),
+            }
+        }
+        E::RestartScheduled { at: when_at } => {
+            format!(
+                "Starting again at {}",
+                when(when_at.as_jiff(), at.now, at.tz)
+            )
+        }
+        E::SpawnFailed { os_error, .. } => format!("Couldn't start: {os_error}"),
+    }
+}
+
+/// What the Settings part says when it can't show the form: Armageddon isn't running, or the
+/// bridge isn't connected (it reads its settings from the bridge).
+pub fn settings_unreadable(name: &str, running: bool) -> String {
+    if running {
+        format!("{name}'s settings can be read once it's connected")
+    } else {
+        "Settings show once Armageddon is running".to_owned()
+    }
 }
 
 /// What the state asks of the person, if anything, beyond the page's usual buttons.
@@ -1391,9 +1582,9 @@ mod tests {
         assert_eq!(ended_of("fresh"), None);
     }
 
-    /// Reports are the scopes' labels, Can do the action kinds', Answers the request kinds' own
-    /// labels or the app's words; scan and test.ping are the daemon's, and a vendor kind with no
-    /// label is left out.
+    /// Reports are the event kinds in §15.1's words, mentions last; Can do the action kinds'
+    /// labels; Answers the request kinds' own labels or the app's words. scan and test.* are the
+    /// daemon's; a vendor kind with no label shows its id.
     #[test]
     fn the_connected_step_lists_what_it_reports_does_and_answers() {
         let mut b = bridge(
@@ -1404,15 +1595,19 @@ mod tests {
                 "has_settings": false}}),
         );
         let hello = b.hello.as_mut().unwrap();
-        hello.scopes = serde_json::from_value(serde_json::json!([
-            {"id": "comments", "kind": "space", "label": "Page comments"},
-            {"id": "mentions", "kind": "mentions", "label": "Mentions of @zzz"},
-            {"id": "mrs", "kind": "project", "label": "MRs assigned"},
+        hello.account =
+            serde_json::from_value(serde_json::json!({"id": "U1", "name": "zzz"})).unwrap();
+        hello.event_kinds = serde_json::from_value(serde_json::json!([
+            "message.mention",
+            "message.thread_reply",
+            "test.event",
+            "x.confluence.page_moved",
         ]))
         .unwrap();
         hello.action_kinds = serde_json::from_value(serde_json::json!([
             {"kind": "comment", "label": "Comment on a page"},
             {"kind": "reply", "label": "Reply to a comment"},
+            {"kind": "test.echo", "label": "Echo"},
         ]))
         .unwrap();
         hello.request_kinds = serde_json::from_value(serde_json::json!([
@@ -1425,15 +1620,195 @@ mod tests {
             [
                 (
                     "Reports",
-                    "Page comments, mentions of @zzz, MRs assigned".to_owned()
+                    "Thread replies, x.confluence.page_moved, mentions of @zzz".to_owned()
                 ),
                 ("Can do", "Comment on a page, reply to a comment".to_owned()),
-                ("Answers", "Search pages, read an item".to_owned()),
+                (
+                    "Answers",
+                    "Search pages, read an item, x.confluence.audit".to_owned()
+                ),
             ]
         );
         let hello = b.hello.as_mut().unwrap();
         hello.action_kinds.clear();
         hello.request_kinds.retain(|r| r.kind.as_str() == "scan");
         assert_eq!(facts(&b).len(), 1, "rows with nothing are left out");
+    }
+
+    /// §15.1's words, in the hello's order, each once, mentions last: frame
+    /// `bridge-settings-full`'s "Merge requests, pipelines, comments, mentions of @zzz".
+    #[test]
+    fn reports_say_the_event_kinds_in_spec_words() {
+        let say =
+            |kinds: &[&str], system: &str| reports(kinds.iter().copied(), system, Some("@zzz"));
+        assert_eq!(
+            say(
+                &[
+                    "change.opened",
+                    "change.updated",
+                    "pipeline.failed",
+                    "change.commented",
+                    "message.mention"
+                ],
+                "gitlab"
+            )
+            .as_deref(),
+            Some("Merge requests, pipelines, comments, mentions of @zzz")
+        );
+        assert_eq!(
+            say(&["change.opened"], "github").as_deref(),
+            Some("Pull requests")
+        );
+        assert_eq!(
+            say(&["change.opened"], "gerrit").as_deref(),
+            Some("Changes")
+        );
+        assert_eq!(
+            say(
+                &[
+                    "message.mention",
+                    "message.dm",
+                    "message.channel",
+                    "message.thread_reply"
+                ],
+                "slack"
+            )
+            .as_deref(),
+            Some("Direct messages, channel messages, thread replies, mentions of @zzz")
+        );
+        assert_eq!(
+            say(
+                &[
+                    "ticket.assigned",
+                    "ticket.commented",
+                    "ticket.mentioned",
+                    "ticket.created"
+                ],
+                "jira"
+            )
+            .as_deref(),
+            Some("Tickets, comments, mentions of @zzz")
+        );
+        assert_eq!(
+            say(
+                &[
+                    "alert.fired",
+                    "alert.resolved",
+                    "query.threshold_breached",
+                    "deploy.finished"
+                ],
+                "splunk"
+            )
+            .as_deref(),
+            Some("Alerts, query results, deploys")
+        );
+        assert_eq!(say(&["test.ping"], "x"), None);
+        assert_eq!(
+            reports(["message.mention"], "slack", None).as_deref(),
+            Some("Mentions")
+        );
+    }
+
+    #[test]
+    fn restart_required_names_the_one_changed_field() {
+        assert_eq!(
+            restart_line("GitLab", true, &["Base URL".into()]),
+            "the new base URL is used after a restart"
+        );
+        assert_eq!(
+            restart_line("GitLab", true, &["Base URL".into(), "Projects".into()]),
+            "the new settings are used after a restart"
+        );
+        assert_eq!(
+            restart_line("GitLab", false, &["Base URL".into()]),
+            "the new base URL is used once GitLab restarts where it runs"
+        );
+        assert_eq!(
+            restart_line("GitLab", false, &[]),
+            "the new settings are used once GitLab restarts where it runs"
+        );
+        assert_eq!(small_first("API key"), "API key");
+    }
+
+    #[test]
+    fn a_failed_save_says_why() {
+        use crate::api::client::CallError;
+        use armageddon_proto::local_api::{ApiError, ApiErrorCode};
+        let api = |value: serde_json::Value| {
+            CallError::Api(serde_json::from_value::<ApiError>(value).unwrap())
+        };
+        assert_eq!(
+            save_error(
+                &api(
+                    serde_json::json!({"code": "unavailable", "message": "", "failure": {"kind": "timeout"}})
+                ),
+                "GitLab"
+            ),
+            "GitLab didn't answer in time. Its settings may have changed"
+        );
+        assert_eq!(
+            save_error(
+                &api(serde_json::json!({"code": "unavailable", "message": ""})),
+                "GitLab"
+            ),
+            "GitLab can't be reached, so nothing was saved"
+        );
+        assert_eq!(
+            save_error(
+                &api(serde_json::json!({"code": "forbidden", "message": ""})),
+                "GitLab"
+            ),
+            "This app can't change settings"
+        );
+        assert_eq!(
+            save_error(&CallError::NotAllowed, "GitLab"),
+            "This app can't change settings"
+        );
+        assert_eq!(
+            save_error(
+                &CallError::Api(ApiError::new(ApiErrorCode::Internal, "")),
+                "GitLab"
+            ),
+            "Couldn't save: internal"
+        );
+    }
+
+    #[test]
+    fn the_daemons_log_lines_are_said_in_the_apps_words() {
+        use armageddon_proto::local_api::bridges::Event;
+        let tz = TimeZone::UTC;
+        let at = At {
+            now: "2026-12-15T11:00:00Z".parse().unwrap(),
+            tz: &tz,
+        };
+        let say = |event: serde_json::Value| {
+            daemon_line(&serde_json::from_value::<Event>(event).unwrap(), at)
+        };
+        assert_eq!(say(serde_json::json!({"kind": "started"})), "Started");
+        assert_eq!(
+            say(serde_json::json!({"kind": "stopping", "reason": "restart"})),
+            "Stopping (restart)"
+        );
+        assert_eq!(
+            say(serde_json::json!({"kind": "killed", "after_seconds": 5})),
+            "Killed 5 s after it was asked to stop"
+        );
+        assert_eq!(
+            say(
+                serde_json::json!({"kind": "exited", "exit": {"kind": "code", "code": 2}, "ran_ms": 400})
+            ),
+            "Exited with status 2 after 0.4 s"
+        );
+        assert_eq!(
+            say(serde_json::json!({"kind": "restart_scheduled", "at": "2026-12-15T11:40:00Z"})),
+            "Starting again at 11:40"
+        );
+        assert_eq!(
+            say(
+                serde_json::json!({"kind": "spawn_failed", "failure": "not_found", "os_error": "No such file or directory"})
+            ),
+            "Couldn't start: No such file or directory"
+        );
+        assert_eq!(say(serde_json::json!({"kind": "paused"})), "paused");
     }
 }

@@ -13,6 +13,7 @@ use crate::clock::Clock;
 use crate::keys::{OpenBridges, OpenSettings};
 use crate::model::Snapshot;
 use crate::settings_window::add_dialog::AddFrame;
+use crate::settings_window::form_view::FormFrame;
 use crate::settings_window::{Confirming, Page, SettingsWindow};
 use crate::shell::Shell;
 use crate::{assets, chrome, fixture, keys, reopen, theme};
@@ -26,7 +27,8 @@ pub struct Args {
     /// page [`Page::words`] names.
     pub settings: Option<Page>,
     /// `--dialog remove|regenerate`: over a bridge's page, ask that; `--add FRAME`: Add bridge
-    /// at that frame, over Bridges. For their pictures.
+    /// at that frame, over Bridges; `--form FRAME`: the bridge's Settings in that state. For
+    /// their pictures.
     pub dialog: Option<Asking>,
 }
 
@@ -35,6 +37,7 @@ pub struct Args {
 pub enum Asking {
     Confirm(Confirming),
     Add(AddFrame),
+    Form(FormFrame),
 }
 
 impl Args {
@@ -75,13 +78,21 @@ impl Args {
                     parsed.dialog = Some(Asking::Add(frame));
                     parsed.settings.get_or_insert(Page::Bridges);
                 }
+                "--form" => {
+                    let words = args.next();
+                    let frame = words.as_deref().and_then(FormFrame::from_words);
+                    let frame = frame.with_context(|| {
+                        format!("--form takes {}, not {words:?}", FormFrame::WORDS)
+                    })?;
+                    parsed.dialog = Some(Asking::Form(frame));
+                }
                 "--version" => {
                     println!("armageddon {}", env!("CARGO_PKG_VERSION"));
                     std::process::exit(0);
                 }
                 other => {
                     bail!(
-                        "unknown argument {other:?} (armageddon [--fixture PATH] [--settings [PAGE]] [--dialog remove|regenerate] [--add FRAME])"
+                        "unknown argument {other:?} (armageddon [--fixture PATH] [--settings [PAGE]] [--dialog remove|regenerate] [--add FRAME] [--form FRAME])"
                     )
                 }
             }
@@ -264,6 +275,7 @@ fn open_settings_asking(page: Option<Page>, dialog: Option<Asking>, cx: &mut App
                 asking.update(cx, |view, cx| match dialog {
                     Asking::Confirm(dialog) => view.confirm(dialog, window, cx),
                     Asking::Add(frame) => view.open_add_at(frame, window, cx),
+                    Asking::Form(frame) => view.show_form_frame(frame, window, cx),
                 });
             });
         }

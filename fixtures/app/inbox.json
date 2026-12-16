@@ -292,9 +292,10 @@
         "event_kinds": [
           "change.opened",
           "change.updated",
-          "change.commented",
           "change.review_requested",
-          "pipeline.failed"
+          "pipeline.failed",
+          "change.commented",
+          "message.mention"
         ],
         "action_kinds": [
           {
@@ -303,6 +304,11 @@
             "preconditions": [
               "change_head_sha"
             ]
+          },
+          {
+            "kind": "change.reply",
+            "label": "Reply in a discussion",
+            "preconditions": []
           },
           {
             "kind": "change.approve",
@@ -322,16 +328,16 @@
             "kind": "scan"
           },
           {
-            "kind": "object",
-            "label": "Pipeline status"
+            "kind": "search",
+            "label": "Find MRs"
           },
           {
             "kind": "change.diff",
             "label": "Read a file"
           },
           {
-            "kind": "search",
-            "label": "Find MRs"
+            "kind": "object",
+            "label": "Pipeline status"
           },
           {
             "kind": "test.ping"
@@ -347,7 +353,6 @@
         "behind_since": "2026-12-15T10:35:00Z"
       },
       "settings_revision": "r9",
-      "restart_required": true,
       "process_started_at": "2026-12-15T08:02:06Z",
       "last_seen_at": "2026-12-15T11:23:30Z"
     },
@@ -794,5 +799,369 @@
         "failed_scans": 1
       }
     ]
+  },
+  "settings": {
+    "gitlab": {
+      "settings": {
+        "revision": "r9",
+        "values": {
+          "server": {
+            "base_url": "https://gitlab.acme.dev"
+          },
+          "watching": {
+            "projects": [
+              "pay/api",
+              "pay/web"
+            ],
+            "events": [
+              "merge_requests",
+              "pipelines",
+              "comments"
+            ],
+            "include_drafts": true,
+            "review_requests": "reviewer"
+          },
+          "advanced": {
+            "ignore_authors": "renovate-bot\ngitlab-ci-bot",
+            "request_budget_per_min": 120
+          }
+        },
+        "secrets_set": [
+          "server.token"
+        ]
+      },
+      "schema": {
+        "type": "object",
+        "properties": {
+          "server": {
+            "type": "object",
+            "title": "Server",
+            "x-order": 1,
+            "required": [
+              "base_url"
+            ],
+            "properties": {
+              "base_url": {
+                "type": "string",
+                "format": "uri",
+                "title": "Base URL",
+                "x-order": 1
+              },
+              "token": {
+                "type": "string",
+                "format": "secret",
+                "title": "Access token",
+                "description": "A personal token with the api scope",
+                "x-order": 2
+              }
+            }
+          },
+          "watching": {
+            "type": "object",
+            "title": "Watching",
+            "x-order": 2,
+            "properties": {
+              "projects": {
+                "type": "array",
+                "title": "Projects",
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "uniqueItems": true,
+                "minItems": 1,
+                "x-order": 1
+              },
+              "events": {
+                "type": "array",
+                "title": "Events",
+                "x-order": 2,
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "merge_requests",
+                    "pipelines",
+                    "comments",
+                    "issues"
+                  ],
+                  "x-enum-labels": [
+                    "Merge requests",
+                    "Pipelines",
+                    "Comments",
+                    "Issues"
+                  ]
+                }
+              },
+              "include_drafts": {
+                "type": "boolean",
+                "title": "Include draft MRs",
+                "x-order": 3
+              },
+              "review_requests": {
+                "type": "string",
+                "title": "Review requests",
+                "x-order": 4,
+                "enum": [
+                  "reviewer",
+                  "all"
+                ],
+                "x-enum-labels": [
+                  "Only when I'm a reviewer",
+                  "All of them"
+                ]
+              }
+            }
+          },
+          "advanced": {
+            "type": "object",
+            "title": "Advanced",
+            "x-order": 3,
+            "properties": {
+              "ignore_authors": {
+                "type": "string",
+                "format": "multiline",
+                "title": "Ignore authors",
+                "description": "One per line",
+                "x-order": 1
+              },
+              "request_budget_per_min": {
+                "type": "integer",
+                "title": "Request budget",
+                "minimum": 1,
+                "maximum": 1000,
+                "x-unit": "per minute",
+                "default": 120,
+                "x-order": 2
+              }
+            }
+          }
+        }
+      }
+    },
+    "slack": {
+      "settings": {
+        "revision": "r17",
+        "values": {
+          "channels": [
+            "C0123",
+            "C0456"
+          ],
+          "interval_minutes": 5,
+          "my_handle": "zzz"
+        },
+        "secrets_set": [
+          "api_token"
+        ]
+      },
+      "schema": {
+        "type": "object",
+        "properties": {
+          "channels": {
+            "type": "array",
+            "title": "Channels",
+            "items": {
+              "type": "string"
+            }
+          },
+          "my_handle": {
+            "type": "string",
+            "title": "Your handle"
+          },
+          "interval_minutes": {
+            "type": "integer",
+            "title": "Scan every",
+            "minimum": 1,
+            "x-unit": "min"
+          },
+          "api_token": {
+            "type": "string",
+            "title": "Token",
+            "format": "secret"
+          }
+        }
+      }
+    }
+  },
+  "logs": {
+    "slack": {
+      "lines": [
+        {
+          "seq": 9093,
+          "at": "2026-12-15T11:18:02.114Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan #team-payments: 2 new (cursor 1734261482.0031)"
+        },
+        {
+          "seq": 9094,
+          "at": "2026-12-15T11:18:02.530Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan #checkout-oncall: 0 new"
+        },
+        {
+          "seq": 9095,
+          "at": "2026-12-15T11:18:03.007Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan dms: 1 new"
+        },
+        {
+          "seq": 9096,
+          "at": "2026-12-15T11:19:02.121Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan #team-payments: 0 new"
+        },
+        {
+          "seq": 9097,
+          "at": "2026-12-15T11:19:02.618Z",
+          "stream": "stderr",
+          "level": "warn",
+          "text": "conversations.history 429 too many requests, retry in 2 s"
+        },
+        {
+          "seq": 9098,
+          "at": "2026-12-15T11:19:04.640Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "retry conversations.history: ok (0 new)"
+        },
+        {
+          "seq": 9099,
+          "at": "2026-12-15T11:19:05.002Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan dms: 0 new"
+        },
+        {
+          "seq": 9100,
+          "at": "2026-12-15T11:20:02.133Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan #team-payments: 1 new"
+        },
+        {
+          "seq": 9101,
+          "at": "2026-12-15T11:20:02.481Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan #checkout-oncall: 3 new"
+        },
+        {
+          "seq": 9102,
+          "at": "2026-12-15T11:20:03.010Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan dms: 0 new"
+        },
+        {
+          "seq": 9103,
+          "at": "2026-12-15T11:20:41.377Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "request search.messages \"from:@dana PAY-42\" by Drafter: 4 results, 212 ms"
+        },
+        {
+          "seq": 9104,
+          "at": "2026-12-15T11:21:02.140Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan #team-payments: 0 new"
+        },
+        {
+          "seq": 9105,
+          "at": "2026-12-15T11:21:02.702Z",
+          "stream": "stderr",
+          "level": "warn",
+          "text": "conversations.replies 429 too many requests, retry in 4 s"
+        },
+        {
+          "seq": 9106,
+          "at": "2026-12-15T11:21:06.731Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "retry conversations.replies: ok (2 new)"
+        },
+        {
+          "seq": 9107,
+          "at": "2026-12-15T11:21:07.015Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan dms: 0 new"
+        },
+        {
+          "seq": 9108,
+          "at": "2026-12-15T11:22:02.128Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan #team-payments: 0 new"
+        },
+        {
+          "seq": 9109,
+          "at": "2026-12-15T11:22:02.511Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan #checkout-oncall: 1 new"
+        },
+        {
+          "seq": 9110,
+          "at": "2026-12-15T11:22:05.904Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan search \"@zzz\": 1 new"
+        },
+        {
+          "seq": 9111,
+          "at": "2026-12-15T11:22:31.266Z",
+          "stream": "stderr",
+          "level": "error",
+          "text": "reactions.add: message_not_found (channel C04INFRA, ts 1734261750.0012)"
+        },
+        {
+          "seq": 9112,
+          "at": "2026-12-15T11:23:02.119Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan #team-payments: 3 new"
+        },
+        {
+          "seq": 9113,
+          "at": "2026-12-15T11:23:02.587Z",
+          "stream": "stderr",
+          "level": "warn",
+          "text": "conversations.history 429 too many requests, retry in 2 s"
+        },
+        {
+          "seq": 9114,
+          "at": "2026-12-15T11:23:04.610Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "retry conversations.history: ok (0 new)"
+        },
+        {
+          "seq": 9115,
+          "at": "2026-12-15T11:23:05.011Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan dms: 0 new"
+        },
+        {
+          "seq": 9116,
+          "at": "2026-12-15T11:24:01.019Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "hello from armageddon 0.9.0, protocol 2"
+        },
+        {
+          "seq": 9117,
+          "at": "2026-12-15T11:24:02.125Z",
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan #team-payments: 0 new"
+        }
+      ],
+      "more": true
+    }
   }
 }

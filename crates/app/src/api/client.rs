@@ -209,6 +209,12 @@ impl Client {
         &self.data
     }
 
+    /// A bridge's log as it is known with no daemon (fixture mode).
+    pub fn restore_log(&mut self, id: BridgeId, page: LogPage) {
+        self.data.logs.insert(id, page);
+        self.generation += 1;
+    }
+
     /// Whether `topic`'s snapshot has come on this connection.
     pub fn has_snapshot(&self, topic: &Topic) -> bool {
         self.live() && self.watched.get(topic).is_some_and(|w| w.seq.is_some())

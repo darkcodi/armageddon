@@ -18,9 +18,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use armageddon_proto::BridgeId;
+use armageddon_proto::local_api::bridges::{GetSettings, LogPage, PutSettings, Settings};
 use armageddon_proto::local_api::coverage::{CoverageReport, GetCoverage};
 use armageddon_proto::local_api::paths::{self, PathError};
-use armageddon_proto::local_api::{Call, Capability, Method, Topic};
+use armageddon_proto::local_api::{ApiError, ApiErrorCode, Call, Capability, Method, Topic};
+use armageddon_proto::settings::{SettingsPut, SettingsPutReply};
 use futures::future::Either;
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Global, Task, WeakEntity};
 use jiff::Timestamp;
@@ -53,6 +55,14 @@ pub const ACTING: &[(&str, Method)] = &[
     ("token-reveal", Method::BridgesToken),
     ("token-copy", Method::BridgesToken),
     ("token-regenerate", Method::BridgesRegenerateToken),
+    // A bridge's Settings (frames `bridge-settings`, `bridge-settings-full`): Save, the
+    // Restart required bar's Restart, the Changed elsewhere bar's Reload, a secret's Replace…
+    // and Clear (they change nothing until Save), and Show log.
+    ("settings-save", Method::BridgesSettingsPut),
+    ("settings-secret", Method::BridgesSettingsPut),
+    ("settings-restart", Method::BridgesRestart),
+    ("settings-reload", Method::BridgesSettingsGet),
+    ("show-log", Method::BridgesLog),
 ];
 
 /// The waits between tries to connect: each failure waits the next, the last again and again.
@@ -157,6 +167,9 @@ pub struct Store {
     /// Each bridge's coverage over the last 24 hours, as last fetched (or as the fixture has
     /// it): what its page draws.
     reports: HashMap<BridgeId, CoverageReport>,
+    /// Fixture mode's daemon: each bridge's settings, and its log.
+    fixture_settings: HashMap<BridgeId, Settings>,
+    fixture_logs: HashMap<BridgeId, LogPage>,
     _supervisor: Option<Task<()>>,
     _starting: Option<Task<()>>,
 }
@@ -206,6 +219,8 @@ impl Store {
             restart: false,
             looking: None,
             reports: HashMap::new(),
+            fixture_settings: HashMap::new(),
+            fixture_logs: HashMap::new(),
             _supervisor: supervisor,
             _starting: None,
         }
@@ -258,6 +273,8 @@ impl Store {
             restart: false,
             looking: None,
             reports,
+            fixture_settings: api.settings,
+            fixture_logs: api.logs,
             _supervisor: None,
             _starting: None,
         }
@@ -375,8 +392,84 @@ impl Store {
         matches!(self.mode, Mode::Fixture) || self.client.has_snapshot(&Topic::Bridges)
     }
 
-    /// A page shows `topic`.
+    /// A bridge's settings and their schema: `bridges.settings_get`, or the fixture's.
+    pub fn get_settings(
+        &mut self,
+        id: &BridgeId,
+    ) -> impl Future<Output = Result<Settings, CallError>> + 'static + use<> {
+        if matches!(self.mode, Mode::Fixture) {
+            let got = self.fixture_settings.get(id).cloned().ok_or_else(|| {
+                CallError::Api(ApiError::new(ApiErrorCode::NotFound, "not in the fixture"))
+            });
+            return Either::Left(std::future::ready(got));
+        }
+        Either::Right(self.call(&GetSettings { id: id.clone() }))
+    }
+
+    /// Saves a bridge's settings: `bridges.settings_put`, its secrets sent once and dropped with
+    /// `put` here. The fixture keeps what is saved at the next revision, as a bridge would.
+    pub fn put_settings(
+        &mut self,
+        id: &BridgeId,
+        put: SettingsPut,
+    ) -> impl Future<Output = Result<SettingsPutReply, CallError>> + 'static + use<> {
+        if matches!(self.mode, Mode::Fixture) {
+            return Either::Left(std::future::ready(self.fixture_put(id, put)));
+        }
+        Either::Right(self.call(&PutSettings {
+            id: id.clone(),
+            put,
+        }))
+    }
+
+    fn fixture_put(
+        &mut self,
+        id: &BridgeId,
+        put: SettingsPut,
+    ) -> Result<SettingsPutReply, CallError> {
+        let Some(known) = self.fixture_settings.get_mut(id) else {
+            return Err(CallError::Api(ApiError::new(
+                ApiErrorCode::NotFound,
+                "not in the fixture",
+            )));
+        };
+        if put.base_revision != known.settings.revision {
+            return Err(CallError::Api(ApiError::new(
+                ApiErrorCode::Conflict,
+                "changed",
+            )));
+        }
+        let next: u64 = known
+            .settings
+            .revision
+            .as_str()
+            .trim_start_matches('r')
+            .parse()
+            .unwrap_or(0)
+            + 1;
+        let revision = armageddon_proto::ids::Revision::try_from(format!("r{next}"))
+            .map_err(|_| CallError::TooLarge)?;
+        known.settings.revision = revision.clone();
+        known.settings.values = put.values;
+        for (name, secret) in put.secrets {
+            known.settings.secrets_set.retain(|n| *n != name);
+            if secret.is_some() {
+                known.settings.secrets_set.push(name);
+            }
+        }
+        Ok(SettingsPutReply {
+            revision,
+            restart_required: false,
+        })
+    }
+
+    /// A page shows `topic`. In fixture mode a bridge's log is the fixture's.
     pub fn watch(&mut self, topic: Topic, cx: &mut Context<Self>) {
+        if let (Mode::Fixture, Topic::BridgeLog(id)) = (&self.mode, &topic)
+            && let Some(page) = self.fixture_logs.get(id)
+        {
+            self.client.restore_log(id.clone(), page.clone());
+        }
         self.client.watch(topic);
         self.rearm();
         self.changed(cx);
@@ -1097,7 +1190,7 @@ mod tests {
             Some(Pill::Updated { restart: false })
         );
 
-        // Read alone: nothing acts, Operate's buttons included.
+        // Read alone: nothing acts, Operate's buttons included; what only reads still does.
         let kinds: std::collections::HashSet<_> =
             ACTING.iter().map(|(_, m)| m.capability()).collect();
         assert!(kinds.contains(&Capability::Operate) && kinds.contains(&Capability::Decide));
@@ -1113,9 +1206,17 @@ mod tests {
         until(&store, cx, |s| !s.client().live()).await;
         cx.executor().advance_clock(Duration::from_millis(250));
         until(&store, cx, |s| s.client().live()).await;
+        let read_only = |c: &Capability| {
+            if *c == Capability::Read {
+                ButtonState::Ready
+            } else {
+                ButtonState::Disabled
+            }
+        };
         assert!(
-            states(cx).iter().all(|(_, s)| *s == ButtonState::Disabled),
-            "read only"
+            states(cx).iter().all(|(c, s)| *s == read_only(c)),
+            "read only: {:?}",
+            states(cx)
         );
     }
 

@@ -1,0 +1,1618 @@
+//! A bridge's Settings on its page (frames `bridge-settings`, `bridge-settings-full`): the form
+//! its schema makes ([`SettingsForm`]), its bars, Save and Revert, and the secrets.
+//!
+//! One lives for each bridge while the window is open, so edits outlive leaving the page and are
+//! dropped with the window (I5: they are the window's alone until Save). What is typed into a
+//! secret is read once, at Save, into the call, and the field is emptied as the call goes.
+
+use std::collections::HashMap;
+
+use armageddon_proto::ids::Revision;
+use armageddon_proto::local_api::bridges::{RestartBridge, Settings};
+use armageddon_proto::local_api::{ApiErrorCode, Bridge, Mode};
+use armageddon_proto::settings::{Secret, SettingsSchema};
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
+    IntoElement, ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, Window, anchored, deferred, div, prelude::FluentBuilder as _, px,
+};
+use gpui_component::input::{InputEvent, InputState, Textarea, TextareaState};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
+
+use super::bridge_pages::{group, group_row};
+use crate::api::client::CallError;
+use crate::api::store::{self, Store};
+use crate::assets::MONO;
+use crate::bridges::form::{Draft, FieldKind, SecretEdit, SettingsForm};
+use crate::bridges::words;
+use crate::theme::States;
+use crate::ui::{
+    self, ButtonHeight, ButtonKind, ButtonState, Choice, ChoiceAt, FieldLook, icon, text,
+};
+
+/// The width of a field's control column, as the mock's `.fc`.
+const CONTROL: f32 = 300.;
+
+/// A form state the command line sets, for a frame's picture (`--form`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FormFrame {
+    /// Frame `bridge-settings`: Base URL was saved and needs a restart, and the request budget
+    /// has the bridge's problem.
+    RestartProblem,
+    /// Frame `bridge-settings-full`: the same budget, and the settings changed elsewhere.
+    Changed,
+}
+
+impl FormFrame {
+    pub const WORDS: &str = "restart-problem or changed";
+
+    pub fn from_words(words: &str) -> Option<Self> {
+        match words {
+            "restart-problem" => Some(Self::RestartProblem),
+            "changed" => Some(Self::Changed),
+            _ => None,
+        }
+    }
+}
+
+/// Where the form's settings are.
+enum Load {
+    /// Asked for, not answered yet.
+    Waiting,
+    /// They can't be read now; why, in the app's words.
+    Unreadable(String),
+    Ready,
+}
+
+pub struct FormView {
+    bridge: Bridge,
+    load: Load,
+    form: Option<SettingsForm>,
+    /// The bridges topic's settings revision when the form was built or last saved.
+    seen: Option<Revision>,
+    /// Text, URL and number fields, by field.
+    texts: HashMap<usize, Entity<InputState>>,
+    /// Multi-line and raw fields.
+    areas: HashMap<usize, Entity<TextareaState>>,
+    /// A list's items.
+    items: HashMap<usize, Vec<Entity<InputState>>>,
+    /// A secret being replaced: what is typed.
+    secrets: HashMap<usize, Entity<InputState>>,
+    /// The other controls' focus, by name.
+    focus: HashMap<String, FocusHandle>,
+    /// The dropdown whose menu is open.
+    open: Option<usize>,
+    saving: bool,
+    /// Why the last Save didn't save.
+    failure: Option<String>,
+    /// The last Save needs a restart: the fields it changed, by title.
+    restart: Option<Vec<String>>,
+    /// The daemon has said the bridge needs its restart since that Save: once it no longer
+    /// does, the process started again and the bar goes.
+    restart_seen_required: bool,
+    /// The settings changed elsewhere while edited here.
+    elsewhere: bool,
+    /// A form state to set once the form is built (`--form`).
+    frame: Option<FormFrame>,
+    _inputs: Vec<Subscription>,
+    _task: Option<Task<()>>,
+}
+
+impl FormView {
+    pub fn new(
+        bridge: Bridge,
+        frame: Option<FormFrame>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut this = Self {
+            bridge,
+            load: Load::Waiting,
+            form: None,
+            seen: None,
+            texts: HashMap::new(),
+            areas: HashMap::new(),
+            items: HashMap::new(),
+            secrets: HashMap::new(),
+            focus: HashMap::new(),
+            open: None,
+            saving: false,
+            failure: None,
+            restart: None,
+            restart_seen_required: false,
+            elsewhere: false,
+            frame,
+            _inputs: Vec::new(),
+            _task: None,
+        };
+        this.reload(window, cx);
+        this
+    }
+
+    /// The form, once it is built.
+    pub fn form(&self) -> Option<&SettingsForm> {
+        self.form.as_ref()
+    }
+
+    /// Whether the bridge has settings to show: its hello says so.
+    pub fn has_settings(bridge: &Bridge) -> bool {
+        bridge.hello.as_ref().is_some_and(|h| h.has_settings)
+    }
+
+    /// Asks for the settings again, and builds the form from them: what was edited goes.
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(store) = Store::global(cx) else {
+            self.load = Load::Unreadable(words::settings_unreadable(&self.bridge.name, false));
+            return;
+        };
+        let answer = store.update(cx, |store, _| store.get_settings(&self.bridge.id));
+        if self.form.is_none() {
+            self.load = Load::Waiting;
+        }
+        let seen = self.bridge.settings_revision.clone();
+        self._task = Some(cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            this.update_in(cx, |this, window, cx| {
+                match answer {
+                    Ok(settings) => this.build(settings, seen, window, cx),
+                    Err(e) => {
+                        let running = !matches!(e, CallError::Offline);
+                        this.load = Load::Unreadable(words::settings_unreadable(
+                            &this.bridge.name,
+                            running,
+                        ));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn build(
+        &mut self,
+        settings: Settings,
+        seen: Option<Revision>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let schema = settings
+            .schema
+            .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}}));
+        let form = SettingsForm::new(&SettingsSchema::read(&schema), &settings.settings);
+        self.form = Some(form);
+        self.seen = seen;
+        self.load = Load::Ready;
+        self.elsewhere = false;
+        self.failure = None;
+        self.open = None;
+        self.make_inputs(window, cx);
+        if let Some(frame) = self.frame.take() {
+            self.set_frame(frame, window, cx);
+        }
+    }
+
+    /// Sets `frame` now if the form is built, else once it is.
+    pub fn ask_frame(&mut self, frame: FormFrame, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.is_some() {
+            self.set_frame(frame, window, cx);
+            cx.notify();
+        } else {
+            self.frame = Some(frame);
+        }
+    }
+
+    /// The command line's form state (`--form`), for a frame's picture.
+    fn set_frame(&mut self, frame: FormFrame, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        let Some(budget) = form.find("advanced.request_budget_per_min") else {
+            return;
+        };
+        form.edit(budget, Draft::Text("600".into()));
+        form.place(&[(
+            "advanced.request_budget_per_min".into(),
+            "This GitLab allows at most 300 per minute".into(),
+        )]);
+        if let Some(input) = self.texts.get(&budget) {
+            input.update(cx, |input, cx| input.set_value("600", window, cx));
+        }
+        match frame {
+            FormFrame::RestartProblem => self.restart = Some(vec!["Base URL".into()]),
+            FormFrame::Changed => self.elsewhere = true,
+        }
+    }
+
+    /// One input for each field that takes text, filled from the form.
+    fn make_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.texts.clear();
+        self.areas.clear();
+        self.items.clear();
+        self.secrets.clear();
+        self._inputs.clear();
+        let Some(form) = &self.form else {
+            return;
+        };
+        let fields: Vec<(usize, FieldKind, Draft, Option<String>, bool)> = form
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(ix, f)| {
+                (
+                    ix,
+                    f.kind.clone(),
+                    f.draft.clone(),
+                    f.placeholder.clone(),
+                    f.read_only,
+                )
+            })
+            .collect();
+        for (ix, kind, draft, placeholder, read_only) in fields {
+            match (kind, draft) {
+                (FieldKind::Multiline | FieldKind::Raw, Draft::Text(value)) => {
+                    let area = cx.new(|cx| {
+                        let mut state = TextareaState::new(window, cx)
+                            .auto_grow(1, 12)
+                            .placeholder(placeholder.unwrap_or_default());
+                        state.set_value(value, window, cx);
+                        state.set_disabled(read_only, cx);
+                        state
+                    });
+                    let sub =
+                        cx.subscribe_in(&area, window, move |this, area, e: &InputEvent, _, cx| {
+                            if matches!(e, InputEvent::Change) {
+                                let value = area.read(cx).value().to_string();
+                                this.edit(ix, Draft::Text(value), cx);
+                            }
+                        });
+                    self._inputs.push(sub);
+                    self.areas.insert(ix, area);
+                }
+                (_, Draft::Text(value)) => {
+                    let input = self.text_input(
+                        &value,
+                        placeholder.as_deref(),
+                        false,
+                        read_only,
+                        window,
+                        cx,
+                    );
+                    let sub = cx.subscribe_in(
+                        &input,
+                        window,
+                        move |this, input, e: &InputEvent, _, cx| {
+                            if matches!(e, InputEvent::Change) {
+                                let value = input.read(cx).value().to_string();
+                                this.edit(ix, Draft::Text(value), cx);
+                            }
+                        },
+                    );
+                    self._inputs.push(sub);
+                    self.texts.insert(ix, input);
+                }
+                (_, Draft::List(items)) => {
+                    let inputs = items
+                        .iter()
+                        .enumerate()
+                        .map(|(item, value)| {
+                            self.item_input(ix, item, value, read_only, window, cx)
+                        })
+                        .collect();
+                    self.items.insert(ix, inputs);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn text_input(
+        &mut self,
+        value: &str,
+        placeholder: Option<&str>,
+        masked: bool,
+        disabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let (value, placeholder) = (value.to_owned(), placeholder.unwrap_or_default().to_owned());
+        cx.new(|cx| {
+            let mut state = InputState::new(window, cx)
+                .placeholder(placeholder)
+                .masked(masked);
+            state.set_value(value, window, cx);
+            state.set_disabled(disabled, cx);
+            state
+        })
+    }
+
+    /// A list's item `item`: its edits set that item.
+    fn item_input(
+        &mut self,
+        ix: usize,
+        item: usize,
+        value: &str,
+        disabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let input = self.text_input(value, None, false, disabled, window, cx);
+        let sub = cx.subscribe_in(&input, window, move |this, input, e: &InputEvent, _, cx| {
+            if matches!(e, InputEvent::Change) {
+                let value = input.read(cx).value().to_string();
+                if let Some(form) = &mut this.form {
+                    // The item's place now: one removed before it moved it.
+                    let at = this
+                        .items
+                        .get(&ix)
+                        .and_then(|inputs| inputs.iter().position(|i| i == input))
+                        .unwrap_or(item);
+                    form.set_item(ix, at, value);
+                    this.failure = None;
+                    cx.notify();
+                }
+            }
+        });
+        self._inputs.push(sub);
+        input
+    }
+
+    fn edit(&mut self, ix: usize, draft: Draft, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.form {
+            if form.fields().get(ix).is_some_and(|f| f.draft == draft) {
+                return;
+            }
+            form.edit(ix, draft);
+            self.failure = None;
+            cx.notify();
+        }
+    }
+
+    /// The bridges topic changed the bridge: a newer settings revision reloads a form with no
+    /// edits, and shows "Changed elsewhere" over one with edits. A form that couldn't be read
+    /// is asked for again once the bridge has said hello.
+    pub fn bridge_changed(&mut self, bridge: &Bridge, window: &mut Window, cx: &mut Context<Self>) {
+        let hello_came =
+            bridge.hello.as_ref().map(|h| h.at) != self.bridge.hello.as_ref().map(|h| h.at);
+        self.bridge = bridge.clone();
+        if self.restart.is_some()
+            && matches!(bridge.mode, Mode::Command(_))
+            && !bridge.restart_required
+        {
+            // The process started again since: the new settings are used.
+            if self.restart_seen_required {
+                self.restart = None;
+                self.restart_seen_required = false;
+            }
+        }
+        if bridge.restart_required {
+            self.restart_seen_required = true;
+        }
+        match self.load {
+            Load::Unreadable(_) if hello_came => return self.reload(window, cx),
+            Load::Ready => {}
+            _ => return,
+        }
+        if self.saving || bridge.settings_revision == self.seen {
+            return;
+        }
+        let Some(form) = &self.form else {
+            return;
+        };
+        if bridge.settings_revision.as_ref() == Some(form.base()) {
+            self.seen = bridge.settings_revision.clone();
+            return;
+        }
+        if form.is_changed() {
+            self.elsewhere = true;
+            cx.notify();
+        } else {
+            self.reload(window, cx);
+        }
+    }
+
+    /// Save: checks, then `bridges.settings_put` with what was typed into the secrets, which
+    /// are emptied as it goes.
+    pub fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving || store::acting("settings-save", cx) != ButtonState::Ready {
+            return;
+        }
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        if !form.is_changed() {
+            return;
+        }
+        if !form.try_save() {
+            cx.notify();
+            return;
+        }
+        let Some(store) = Store::global(cx) else {
+            return;
+        };
+        let secrets = &self.secrets;
+        let put = form.put(|ix| {
+            secrets
+                .get(&ix)
+                .map(|input| Secret::new(input.read(cx).value().to_string()))
+        });
+        // What the form keeps of the call: the values, and which secrets it named.
+        let mut kept = put.clone();
+        for secret in kept.secrets.values_mut() {
+            *secret = secret.as_ref().map(|_| Secret::new(""));
+        }
+        let changed = form.changed_titles();
+        let answer = store.update(cx, |store, _| store.put_settings(&self.bridge.id, put));
+        for input in self.secrets.values() {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.saving = true;
+        self.failure = None;
+        self._task = Some(cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            this.update_in(cx, |this, window, cx| {
+                this.saving = false;
+                this.saved(answer, &kept, changed, window, cx);
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    fn saved(
+        &mut self,
+        answer: Result<armageddon_proto::settings::SettingsPutReply, CallError>,
+        kept: &armageddon_proto::settings::SettingsPut,
+        changed: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        match answer {
+            Ok(reply) => {
+                form.saved(kept, reply.revision.clone());
+                self.seen = Some(reply.revision);
+                self.elsewhere = false;
+                if reply.restart_required {
+                    self.restart = Some(changed);
+                    self.restart_seen_required = false;
+                }
+                self.make_inputs(window, cx);
+            }
+            Err(CallError::Api(e)) if e.code == ApiErrorCode::InvalidSettings => {
+                let problems: Vec<(String, String)> = e
+                    .details
+                    .problems
+                    .iter()
+                    .map(|p| (p.path.clone(), p.message.clone()))
+                    .collect();
+                form.place(&problems);
+            }
+            Err(CallError::Api(e)) if e.code == ApiErrorCode::Conflict => self.elsewhere = true,
+            Err(e) => self.failure = Some(words::save_error(&e, &self.bridge.name)),
+        }
+        // A secret being replaced is typed again: what was typed is gone.
+        for input in self.secrets.values() {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+    }
+
+    pub fn revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(form) = &mut self.form {
+            form.revert();
+            self.failure = None;
+            self.make_inputs(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn restart_bridge(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = Store::global(cx) else {
+            return;
+        };
+        let answer = store.update(cx, |store, _| {
+            store.call(&RestartBridge {
+                id: self.bridge.id.clone(),
+            })
+        });
+        self.saving = false;
+        cx.spawn(async move |this, cx| {
+            let answer = answer.await;
+            this.update(cx, |this, cx| {
+                match answer {
+                    Ok(_) => this.restart = None,
+                    Err(e) => this.failure = Some(crate::api::words::call_error(&e).to_owned()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn focus_of(&mut self, name: String, cx: &mut Context<Self>) -> FocusHandle {
+        self.focus
+            .entry(name)
+            .or_insert_with(|| cx.focus_handle().tab_stop(true))
+            .clone()
+    }
+
+    // ---- Drawing ---------------------------------------------------------------------------
+
+    /// The Settings part: the bars, what the form can't place, the groups and the Save row; or
+    /// why it can't show.
+    pub fn settings_part(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        match &self.load {
+            Load::Waiting => return div().h(px(44.)).into_any_element(),
+            Load::Unreadable(why) => {
+                return group(cx)
+                    .child(group_row(true, cx).child(text(13., 400, muted, why.clone())))
+                    .into_any_element();
+            }
+            Load::Ready => {}
+        }
+        let Some(form) = &self.form else {
+            return div().into_any_element();
+        };
+        let top: Vec<String> = form.top_problems().to_vec();
+        let sections: Vec<(Option<String>, Vec<usize>)> = form
+            .sections()
+            .iter()
+            .map(|s| (s.title.clone(), s.fields.clone()))
+            .collect();
+        let bars = self.bars(cx);
+        let mut column = v_flex().children(bars);
+        if !top.is_empty() {
+            column = column.child(
+                v_flex()
+                    .gap(px(4.))
+                    .mb(px(16.))
+                    .children(top.into_iter().map(|p| ui::field_problem(p, cx))),
+            );
+        }
+        for (ix, (title, fields)) in sections.into_iter().enumerate() {
+            let label = title.map(|t| {
+                div()
+                    .when(ix > 0, |s| s.mt(px(24.)))
+                    .text_size(px(13.))
+                    .line_height(px(20.))
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .mb(px(8.))
+                    .child(t)
+            });
+            let rows: Vec<AnyElement> = fields
+                .iter()
+                .enumerate()
+                .map(|(n, &field)| self.row(field, n == 0, window, cx))
+                .collect();
+            column = column.children(label).child(
+                group(cx)
+                    .debug_selector(move || format!("settings-group-{ix}"))
+                    .children(rows),
+            );
+        }
+        column.child(self.save_row(cx)).into_any_element()
+    }
+
+    /// "Changed elsewhere" (with Reload), then "Restart required" (with Restart, for a command
+    /// bridge), 24 above the form.
+    fn bars(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut bars = Vec::new();
+        if self.elsewhere {
+            let reload = ui::button(
+                "settings-reload",
+                "Reload",
+                ButtonKind::Secondary,
+                ButtonHeight::Small,
+                store::acting("settings-reload", cx),
+                cx,
+            )
+            .debug_selector(|| "settings-reload".into())
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.elsewhere = false;
+                this.reload(window, cx);
+            }));
+            bars.push(
+                ui::notice_banner(
+                    "info",
+                    "Changed elsewhere",
+                    "these settings changed while you were editing them",
+                    Some(reload.into_any_element()),
+                    cx,
+                )
+                .debug_selector(|| "settings-elsewhere".into())
+                .into_any_element(),
+            );
+        }
+        let command = matches!(self.bridge.mode, Mode::Command(_));
+        let restart = match (&self.restart, command && self.bridge.restart_required) {
+            (Some(changed), _) => Some(changed.clone()),
+            (None, true) => Some(Vec::new()),
+            (None, false) => None,
+        };
+        if let Some(changed) = restart {
+            let line = words::restart_line(&self.bridge.name, command, &changed);
+            let button = command.then(|| {
+                ui::button(
+                    "settings-restart",
+                    "Restart",
+                    ButtonKind::Secondary,
+                    ButtonHeight::Small,
+                    store::acting("settings-restart", cx),
+                    cx,
+                )
+                .debug_selector(|| "settings-restart".into())
+                .on_click(cx.listener(|this, _, _, cx| this.restart_bridge(cx)))
+                .into_any_element()
+            });
+            bars.push(
+                ui::notice_banner("rotate-cw", "Restart required", line, button, cx)
+                    .debug_selector(|| "settings-restart-bar".into())
+                    .into_any_element(),
+            );
+        }
+        let n = bars.len();
+        bars.into_iter()
+            .enumerate()
+            .map(|(ix, bar)| {
+                div()
+                    .mb(px(if ix + 1 == n { 24. } else { 8. }))
+                    .child(bar)
+                    .into_any_element()
+            })
+            .collect()
+    }
+
+    /// A field's row: its title (and description) at the left, its control in the 300 px
+    /// column at the right (a switch or a secret's buttons at the end), and its problems under
+    /// the control.
+    fn row(
+        &mut self,
+        ix: usize,
+        first: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(form) = &self.form else {
+            return div().into_any_element();
+        };
+        let Some(field) = form.fields().get(ix).cloned() else {
+            return div().into_any_element();
+        };
+        let problems = form.problems(ix);
+        let theme = cx.theme();
+        let (fg, muted) = (theme.foreground, theme.muted_foreground);
+        let label = v_flex()
+            .flex_1()
+            .min_w_0()
+            .pt(px(4.))
+            .child(text(13., 400, fg, field.title.clone()))
+            .children(
+                field
+                    .description
+                    .clone()
+                    .map(|d| text(12., 400, muted, d).mt(px(2.))),
+            );
+        let field_problems: Vec<AnyElement> = problems
+            .iter()
+            .filter(|p| p.item.is_none())
+            .map(|p| ui::field_problem(p.message.clone(), cx).into_any_element())
+            .collect();
+        let problem = !problems.is_empty();
+        let disabled = field.read_only;
+        let look = FieldLook {
+            focused: false,
+            problem,
+            disabled,
+        };
+        let (control, auto) = match (&field.kind, &field.draft) {
+            (FieldKind::Switch, Draft::Bool(on)) => {
+                (self.switch(ix, *on, disabled, window, cx), true)
+            }
+            (FieldKind::Secret, Draft::Secret { set, edit }) => {
+                let replacing = *edit == SecretEdit::Replace;
+                (
+                    self.secret(ix, *set, *edit, problem, window, cx),
+                    !replacing,
+                )
+            }
+            (FieldKind::Dropdown(choices), Draft::Text(value)) => {
+                let shown = choices
+                    .iter()
+                    .find(|c| c.value == *value)
+                    .map(|c| SharedString::from(c.label.clone()));
+                (
+                    self.select(ix, shown, choices.clone(), look, window, cx),
+                    false,
+                )
+            }
+            (FieldKind::Checks(choices), Draft::Chosen(chosen)) => (
+                self.checks(ix, choices.clone(), chosen.clone(), disabled, window, cx),
+                false,
+            ),
+            (FieldKind::List { singular }, Draft::List(_)) => {
+                let label = match singular {
+                    Some(one) => format!("Add {one}"),
+                    None => "Add".to_owned(),
+                };
+                (self.list(ix, label, &problems, disabled, window, cx), false)
+            }
+            (FieldKind::Multiline | FieldKind::Raw, _) => match self.areas.get(&ix) {
+                Some(area) => (area_field(area, look, window, cx), false),
+                None => (div().into_any_element(), false),
+            },
+            (FieldKind::Integer(_) | FieldKind::Number(_), _) => match self.texts.get(&ix) {
+                Some(input) => {
+                    let input =
+                        ui::text_field(input, false, look, None, None, window, cx).w(px(96.));
+                    let unit = field.unit.clone().map(|u| text(13., 400, muted, u));
+                    (
+                        h_flex()
+                            .gap(px(8.))
+                            .child(input)
+                            .children(unit)
+                            .into_any_element(),
+                        false,
+                    )
+                }
+                None => (div().into_any_element(), false),
+            },
+            _ => match self.texts.get(&ix) {
+                Some(input) => (
+                    ui::text_field(input, false, look, None, None, window, cx).into_any_element(),
+                    false,
+                ),
+                None => (div().into_any_element(), false),
+            },
+        };
+        let control = if auto {
+            h_flex()
+                .flex_none()
+                .pt(px(2.))
+                .justify_end()
+                .child(control)
+                .when(!field_problems.is_empty(), |s| s)
+                .into_any_element()
+        } else {
+            v_flex()
+                .w(px(CONTROL))
+                .flex_none()
+                .gap(px(8.))
+                .child(control)
+                .children(field_problems)
+                .into_any_element()
+        };
+        let name = field.name();
+        group_row(first, cx)
+            .items_start()
+            .debug_selector(move || format!("settings-field-{name}"))
+            .child(label)
+            .child(control)
+            .into_any_element()
+    }
+
+    fn switch(
+        &mut self,
+        ix: usize,
+        on: bool,
+        disabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focus = self.focus_of(format!("switch-{ix}"), cx);
+        let entity = cx.entity();
+        let at = ChoiceAt {
+            on,
+            choice: if disabled {
+                Choice::Disabled
+            } else {
+                Choice::Ready
+            },
+            focus: &focus,
+            surface: States::current(cx).surface.0,
+        };
+        ui::switch(
+            ("settings-switch", ix),
+            at,
+            Box::new(move |_, cx| {
+                entity.update(cx, |this, cx| this.edit(ix, Draft::Bool(!on), cx))
+            }),
+            window,
+            cx,
+        )
+    }
+
+    fn checks(
+        &mut self,
+        ix: usize,
+        choices: Vec<armageddon_proto::settings::Choice>,
+        chosen: Vec<String>,
+        disabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let fg = cx.theme().foreground;
+        let surface = States::current(cx).surface.0;
+        let mut row = h_flex().flex_wrap().gap_x(px(16.)).gap_y(px(8.)).pt(px(4.));
+        for (n, choice) in choices.into_iter().enumerate() {
+            let focus = self.focus_of(format!("check-{ix}-{n}"), cx);
+            let entity = cx.entity();
+            let value = choice.value.clone();
+            let at = ChoiceAt {
+                on: chosen.contains(&choice.value),
+                choice: if disabled {
+                    Choice::Disabled
+                } else {
+                    Choice::Ready
+                },
+                focus: &focus,
+                surface,
+            };
+            let check = ui::checkbox(
+                SharedString::from(format!("settings-check-{ix}-{n}")),
+                at,
+                Box::new(move |_, cx| {
+                    entity.update(cx, |this, cx| {
+                        if let Some(form) = &mut this.form {
+                            form.toggle(ix, &value);
+                            this.failure = None;
+                            cx.notify();
+                        }
+                    })
+                }),
+                window,
+                cx,
+            );
+            row = row.child(
+                h_flex()
+                    .gap(px(8.))
+                    .whitespace_nowrap()
+                    .child(check)
+                    .child(text(13., 400, fg, choice.label)),
+            );
+        }
+        row.into_any_element()
+    }
+
+    fn select(
+        &mut self,
+        ix: usize,
+        shown: Option<SharedString>,
+        choices: Vec<armageddon_proto::settings::Choice>,
+        look: FieldLook,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let focus = self.focus_of(format!("select-{ix}"), cx);
+        let open = self.open == Some(ix);
+        let focused = focus.is_focused(window) || open;
+        let mut body = ui::select_box(shown, "Choose", FieldLook { focused, ..look }, cx)
+            .id(("settings-select", ix))
+            .debug_selector(move || format!("settings-select-{ix}"));
+        if !look.disabled {
+            body = body
+                .track_focus(&focus)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open = if this.open == Some(ix) {
+                        None
+                    } else {
+                        Some(ix)
+                    };
+                    cx.notify();
+                }));
+        }
+        let menu = open.then(|| {
+            let theme = cx.theme();
+            let rows = choices.into_iter().enumerate().map(|(n, choice)| {
+                let value = choice.value.clone();
+                let current = self
+                    .form
+                    .as_ref()
+                    .and_then(|f| f.fields().get(ix))
+                    .is_some_and(|f| f.draft == Draft::Text(value.clone()));
+                h_flex()
+                    .id(("settings-option", ix * 1000 + n))
+                    .debug_selector(move || format!("settings-option-{ix}-{n}"))
+                    .h(px(28.))
+                    .px(px(8.))
+                    .gap(px(8.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.accent))
+                    .child(text(13., 400, theme.popover_foreground, choice.label).flex_1())
+                    .when(current, |s| {
+                        s.child(icon("check", 14, theme.popover_foreground))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open = None;
+                        this.edit(ix, Draft::Text(value.clone()), cx);
+                        cx.notify();
+                    }))
+            });
+            deferred(
+                anchored().snap_to_window().child(
+                    v_flex()
+                        .id(("settings-menu", ix))
+                        .occlude()
+                        .mt(px(4.))
+                        .w(px(CONTROL))
+                        .p(px(4.))
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.popover)
+                        .shadow_md()
+                        .children(rows)
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.open = None;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .with_priority(1)
+        });
+        v_flex().child(body).children(menu).into_any_element()
+    }
+
+    fn list(
+        &mut self,
+        ix: usize,
+        add_label: String,
+        problems: &[crate::bridges::form::Problem],
+        disabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let inputs = self.items.get(&ix).cloned().unwrap_or_default();
+        let mut column = v_flex().gap(px(4.));
+        for (item, input) in inputs.iter().enumerate() {
+            let problem: Vec<String> = problems
+                .iter()
+                .filter(|p| p.item == Some(item))
+                .map(|p| p.message.clone())
+                .collect();
+            let look = FieldLook {
+                focused: false,
+                problem: !problem.is_empty(),
+                disabled,
+            };
+            let remove = (!disabled).then(|| {
+                let focus = self.focus_of(format!("remove-{ix}-{item}"), cx);
+                let surface = ui::field_fill(cx);
+                ui::icon_button_sized(
+                    SharedString::from(format!("settings-remove-{ix}-{item}")),
+                    "x",
+                    ui::IconSize::InField,
+                    &focus,
+                    surface,
+                    window,
+                    cx,
+                )
+                .tooltip(|window, cx| {
+                    gpui_component::tooltip::Tooltip::new("Remove").build(window, cx)
+                })
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.remove_item(ix, item, window, cx)),
+                )
+                .into_any_element()
+            });
+            column = column.child(
+                ui::text_field(input, false, look, None, remove, window, cx)
+                    .pr(px(3.))
+                    .debug_selector(move || format!("settings-item-{ix}-{item}")),
+            );
+            column = column.children(problem.into_iter().map(|p| ui::field_problem(p, cx)));
+        }
+        let focus = self.focus_of(format!("add-{ix}"), cx);
+        let entity = cx.entity();
+        let add = ui::add_link(
+            SharedString::from(format!("settings-add-{ix}")),
+            add_label,
+            &focus,
+            disabled,
+            move |window, cx| entity.update(cx, |this, cx| this.add_item(ix, window, cx)),
+            window,
+            cx,
+        );
+        v_flex()
+            .gap(px(8.))
+            .child(column)
+            .child(div().child(add))
+            .into_any_element()
+    }
+
+    fn add_item(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        form.add_item(ix);
+        self.failure = None;
+        let item = self.items.get(&ix).map_or(0, Vec::len);
+        let input = self.item_input(ix, item, "", false, window, cx);
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.items.entry(ix).or_default().push(input);
+        cx.notify();
+    }
+
+    fn remove_item(&mut self, ix: usize, item: usize, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        form.remove_item(ix, item);
+        self.failure = None;
+        if let Some(inputs) = self.items.get_mut(&ix)
+            && item < inputs.len()
+        {
+            inputs.remove(item);
+        }
+        cx.notify();
+    }
+
+    /// A secret's row: "Set" with `lock`, or "Not set" with `lock-open`, then Replace… and
+    /// Clear; while replaced, the masked field it is typed into, and Cancel.
+    fn secret(
+        &mut self,
+        ix: usize,
+        set: bool,
+        edit: SecretEdit,
+        problem: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let ready = store::acting("settings-secret", cx);
+        if edit == SecretEdit::Replace {
+            let input = match self.secrets.get(&ix) {
+                Some(input) => input.clone(),
+                None => {
+                    let input = self.text_input("", Some("New value"), true, false, window, cx);
+                    self.secrets.insert(ix, input.clone());
+                    input
+                }
+            };
+            let focus = self.focus_of(format!("secret-cancel-{ix}"), cx);
+            let cancel = ui::icon_button_sized(
+                SharedString::from(format!("settings-secret-cancel-{ix}")),
+                "x",
+                ui::IconSize::InField,
+                &focus,
+                ui::field_fill(cx),
+                window,
+                cx,
+            )
+            .tooltip(|window, cx| {
+                gpui_component::tooltip::Tooltip::new("Keep the one set").build(window, cx)
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.secrets.remove(&ix);
+                if let Some(form) = &mut this.form {
+                    form.secret(ix, SecretEdit::Keep);
+                }
+                cx.notify();
+            }));
+            let look = FieldLook {
+                focused: false,
+                problem,
+                disabled: false,
+            };
+            return ui::text_field(
+                &input,
+                true,
+                look,
+                None,
+                Some(cancel.into_any_element()),
+                window,
+                cx,
+            )
+            .pr(px(3.))
+            .debug_selector(move || format!("settings-secret-{ix}"))
+            .into_any_element();
+        }
+        let shown_set = set && edit == SecretEdit::Keep;
+        let (glyph, words) = if shown_set {
+            ("lock", "Set")
+        } else {
+            ("lock-open", "Not set")
+        };
+        let button = |id: &'static str, label: &'static str, state: ButtonState, cx: &App| {
+            ui::button(
+                SharedString::from(format!("{id}-{ix}")),
+                label,
+                ButtonKind::Secondary,
+                ButtonHeight::Small,
+                state,
+                cx,
+            )
+            .debug_selector(move || format!("{id}-{ix}"))
+        };
+        let clear_state = if shown_set {
+            ready
+        } else {
+            ButtonState::Disabled
+        };
+        let replace = button("settings-replace", "Replace…", ready, cx).on_click(cx.listener(
+            move |this, _, window, cx| {
+                if let Some(form) = &mut this.form {
+                    form.secret(ix, SecretEdit::Replace);
+                }
+                let input = this.text_input("", Some("New value"), true, false, window, cx);
+                input.update(cx, |input, cx| input.focus(window, cx));
+                this.secrets.insert(ix, input);
+                cx.notify();
+            },
+        ));
+        let clear = button("settings-clear", "Clear", clear_state, cx).on_click(cx.listener(
+            move |this, _, _, cx| {
+                if let Some(form) = &mut this.form {
+                    form.secret(ix, SecretEdit::Clear);
+                }
+                cx.notify();
+            },
+        ));
+        h_flex()
+            .h(px(28.))
+            .gap(px(8.))
+            .debug_selector(move || format!("settings-secret-{ix}"))
+            .child(
+                h_flex()
+                    .gap(px(6.))
+                    .mr(px(4.))
+                    .child(icon(glyph, 14, muted))
+                    .child(text(13., 400, muted, words)),
+            )
+            .child(replace)
+            .child(clear)
+            .into_any_element()
+    }
+
+    /// Why Save didn't save, then Revert and Save, 16 under the form.
+    fn save_row(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(form) = &self.form else {
+            return div().into_any_element();
+        };
+        let changed = form.is_changed();
+        let can_save = form.can_save();
+        let acting = store::acting("settings-save", cx);
+        let save_state = match (self.saving, acting, can_save) {
+            (true, _, _) => ButtonState::Busy,
+            (false, ButtonState::Ready, true) => ButtonState::Ready,
+            _ => ButtonState::Disabled,
+        };
+        let revert_state = if changed && !self.saving {
+            acting
+        } else {
+            ButtonState::Disabled
+        };
+        let failure = self
+            .failure
+            .clone()
+            .map(|f| ui::field_problem(f, cx).flex_1());
+        h_flex()
+            .mt(px(16.))
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().children(failure))
+            .child(
+                div().debug_selector(|| "settings-revert".into()).child(
+                    ui::button(
+                        "settings-revert",
+                        "Revert",
+                        ButtonKind::Secondary,
+                        ButtonHeight::Regular,
+                        revert_state,
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.revert(window, cx))),
+                ),
+            )
+            .child(
+                div().debug_selector(|| "settings-save".into()).child(
+                    ui::button(
+                        "settings-save",
+                        "Save",
+                        ButtonKind::Primary,
+                        ButtonHeight::Regular,
+                        save_state,
+                        cx,
+                    )
+                    .tooltip(if cfg!(target_os = "macos") {
+                        "⌘S"
+                    } else {
+                        "Ctrl+S"
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| this.save(window, cx))),
+                ),
+            )
+            .into_any_element()
+    }
+}
+
+/// A multi-line field: the mock's `.input.textarea`, 12/20 mono, at least 64 tall.
+fn area_field(
+    area: &Entity<TextareaState>,
+    look: FieldLook,
+    window: &Window,
+    cx: &App,
+) -> AnyElement {
+    use gpui::Focusable as _;
+    let focused = area.focus_handle(cx).is_focused(window);
+    let element = Textarea::new(area)
+        .appearance(false)
+        .disabled(look.disabled)
+        .px_0()
+        .py_0()
+        .text_size(px(12.))
+        .line_height(px(20.))
+        .font_family(MONO);
+    ui::field_box(
+        FieldLook {
+            focused: focused || look.focused,
+            ..look
+        },
+        cx,
+    )
+    .h_auto()
+    .min_h(px(64.))
+    // Two lines sit 12 from its top, as the mock centres them in its 64. The textarea keeps
+    // 12 above its first line and 4 below its last of its own.
+    .pt(px(0.))
+    .pb(px(6.))
+    .child(div().flex_1().min_w_0().mt(px(-1.)).child(element))
+    .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use armageddon_proto::local_api::wire::Response;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::api::fake::FakeDaemon;
+    use crate::settings_window::tests::{click, id, live, rooted, until};
+    use crate::settings_window::{Page, SettingsWindow};
+
+    /// A secret the tests type: it must reach the call and nothing else.
+    const TYPED: &str = "xoxb-TESTONLY-typed-secret";
+
+    struct Open {
+        dir: tempfile::TempDir,
+        daemon: FakeDaemon,
+        store: Entity<Store>,
+        view: Entity<SettingsWindow>,
+        form: Entity<FormView>,
+    }
+
+    /// The app on the fake daemon, Settings at Slack's page, its form built from the example
+    /// `bridges.settings_get` (revision r17).
+    async fn slack(cx: &mut TestAppContext) -> (Open, &mut VisualTestContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        let store = live(dir.path(), cx);
+        until(&store, cx, |s| s.client().live() && !s.bridges().is_empty()).await;
+        let (view, cx) = rooted(Page::Bridge(id("slack")), cx);
+        let form = view.read_with(cx, |v, _| v.forms.get(&id("slack")).cloned());
+        let form = form.expect("Slack's page made its form");
+        until(&form, cx, |f| f.form.is_some()).await;
+        cx.run_until_parked();
+        let open = Open {
+            dir,
+            daemon,
+            store,
+            view,
+            form,
+        };
+        (open, cx)
+    }
+
+    fn ix(form: &Entity<FormView>, name: &str, cx: &mut VisualTestContext) -> usize {
+        form.read_with(cx, |f, _| f.form.as_ref().and_then(|f| f.find(name)))
+            .unwrap_or_else(|| panic!("no field {name}"))
+    }
+
+    /// Types `text` at the end of `input`, as a person does.
+    fn type_into(input: &Entity<InputState>, text: &str, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| input.update(cx, |i, cx| i.focus(window, cx)));
+        cx.run_until_parked();
+        cx.simulate_input(text);
+        cx.run_until_parked();
+    }
+
+    fn handle_input(open: &Open, cx: &mut VisualTestContext) -> Entity<InputState> {
+        let at = ix(&open.form, "my_handle", cx);
+        open.form.read_with(cx, |f, _| f.texts[&at].clone())
+    }
+
+    /// Each `method` request's params, in order.
+    fn sent(daemon: &FakeDaemon, method: &str) -> Vec<Value> {
+        daemon
+            .received()
+            .into_iter()
+            .filter(|r| r.method == method)
+            .map(|r| r.params)
+            .collect()
+    }
+
+    fn error(error: Value) -> Response {
+        serde_json::from_value(json!({"id": 0, "error": error})).unwrap()
+    }
+
+    /// Slack as the bridges topic shows it, at settings revision `revision`.
+    fn slack_at(daemon: &FakeDaemon, revision: &str) -> Value {
+        let snapshot = daemon
+            .goldens()
+            .snapshot("bridges")
+            .unwrap()
+            .snapshot
+            .clone();
+        let mut slack = snapshot
+            .as_array()
+            .and_then(|b| b.iter().find(|b| b["id"] == "slack"))
+            .cloned()
+            .unwrap();
+        slack["settings_revision"] = json!(revision);
+        slack
+    }
+
+    /// Pushes `bridge` on the bridges topic at `seq` (the example snapshot is at 412).
+    fn push(daemon: &FakeDaemon, seq: u64, bridge: Value) {
+        let line = json!({"topic": "bridges", "seq": seq, "data": {"change": "changed", "bridge": bridge}});
+        let mut line = serde_json::to_vec(&line).unwrap();
+        line.push(b'\n');
+        daemon.send(&line).unwrap();
+    }
+
+    fn saved(open: &Open, cx: &mut VisualTestContext) -> bool {
+        open.form.read_with(cx, |f, _| !f.saving)
+    }
+
+    /// Save sends every value, from the revision the form was built from, and the secret typed
+    /// into Replace… once: the field is emptied as the call goes, and the secret reaches
+    /// neither the form, nor the cache. The answer's restart shows its bar.
+    #[gpui::test]
+    async fn save_sends_every_value_and_the_typed_secret_once(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        let token = ix(&open.form, "api_token", cx);
+        let handle = handle_input(&open, cx);
+        type_into(&handle, "-2", cx);
+        click(
+            cx,
+            Box::leak(format!("settings-replace-{token}").into_boxed_str()),
+        );
+        let secret = open.form.read_with(cx, |f, _| f.secrets[&token].clone());
+        type_into(&secret, TYPED, cx);
+        click(cx, "settings-save");
+        assert!(
+            secret.read_with(cx, |s, _| s.value().is_empty()),
+            "emptied as the call goes"
+        );
+        until(&open.form, cx, |f| !f.saving && f.restart.is_some()).await;
+
+        let puts = sent(&open.daemon, "bridges.settings_put");
+        assert_eq!(puts.len(), 1);
+        assert_eq!(
+            puts[0],
+            json!({"id": "slack", "put": {
+                "base_revision": "r17",
+                "values": {"channels": ["C0123", "C0456"], "interval_minutes": 5, "my_handle": "zzz-2"},
+                "secrets": {"api_token": TYPED},
+            }})
+        );
+        let kept = open.form.read_with(cx, |f, cx| {
+            let typed = f.secrets.values().map(|s| s.read(cx).value().to_string());
+            let form = f
+                .form
+                .as_ref()
+                .map(|f| format!("{:?}", f.fields()))
+                .unwrap_or_default();
+            (typed.collect::<String>(), form)
+        });
+        assert!(
+            !kept.0.contains("TESTONLY") && !kept.1.contains("TESTONLY"),
+            "{kept:?}"
+        );
+        let words = open.form.read_with(cx, |f, _| f.restart.clone());
+        assert_eq!(
+            words,
+            Some(vec!["Token".to_owned(), "Your handle".to_owned()])
+        );
+        assert!(cx.debug_bounds("settings-restart-bar").is_some());
+
+        // Saved: nothing changed, so Save does nothing.
+        click(cx, "settings-save");
+        cx.run_until_parked();
+        assert_eq!(sent(&open.daemon, "bridges.settings_put").len(), 1);
+
+        cx.executor().advance_clock(crate::api::store::CACHE_EVERY);
+        cx.run_until_parked();
+        let cache = open.dir.path().join("cache").join(crate::api::cache::FILE);
+        let cached = std::fs::read_to_string(cache).unwrap_or_default();
+        assert!(!cached.contains("TESTONLY"));
+        drop(open.store);
+    }
+
+    /// Clear sends the secret as null, and Set becomes Not set once saved.
+    #[gpui::test]
+    async fn clear_sends_null_for_the_secret(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        let token = ix(&open.form, "api_token", cx);
+        click(
+            cx,
+            Box::leak(format!("settings-clear-{token}").into_boxed_str()),
+        );
+        click(cx, "settings-save");
+        until(&open.form, cx, |f| !f.saving).await;
+        let puts = sent(&open.daemon, "bridges.settings_put");
+        assert_eq!(puts[0]["put"]["secrets"], json!({"api_token": null}));
+        let draft = open.form.read_with(cx, |f, _| {
+            f.form.as_ref().unwrap().fields()[token].draft.clone()
+        });
+        assert_eq!(
+            draft,
+            Draft::Secret {
+                set: false,
+                edit: SecretEdit::Keep
+            }
+        );
+    }
+
+    /// A 422's problems go under their fields; one the form can't place goes at its top, with
+    /// its path. The edits stay.
+    #[gpui::test]
+    async fn the_bridges_problems_go_under_their_fields(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        open.daemon.answer_with(
+            "bridges.settings_put",
+            error(
+                json!({"code": "invalid_settings", "message": "the bridge refused the settings",
+                "problems": [
+                    {"path": "interval_minutes", "message": "Slack allows every 2 min at most"},
+                    {"path": "workspace.id", "message": "Unknown workspace"},
+                ]}),
+            ),
+        );
+        type_into(&handle_input(&open, cx), "-2", cx);
+        click(cx, "settings-save");
+        until(&open.form, cx, |f| !f.saving).await;
+        cx.run_until_parked();
+        let interval = ix(&open.form, "interval_minutes", cx);
+        let (under, top, changed) = open.form.read_with(cx, |f, _| {
+            let form = f.form.as_ref().unwrap();
+            (
+                form.problems(interval),
+                form.top_problems().to_vec(),
+                form.is_changed(),
+            )
+        });
+        assert_eq!(under[0].message, "Slack allows every 2 min at most");
+        assert_eq!(top, vec!["workspace.id: Unknown workspace".to_owned()]);
+        assert!(changed);
+        assert!(cx.debug_bounds("settings-save").is_some());
+    }
+
+    /// A 409 shows "Changed elsewhere" and keeps the edits; Reload asks again and drops them.
+    #[gpui::test]
+    async fn a_conflict_keeps_the_edits_until_reload(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        open.daemon.answer_with(
+            "bridges.settings_put",
+            error(json!({"code": "conflict", "message": "the settings changed since r17", "revision": "r18"})),
+        );
+        type_into(&handle_input(&open, cx), "-2", cx);
+        click(cx, "settings-save");
+        until(&open.form, cx, |f| !f.saving).await;
+        cx.run_until_parked();
+        assert!(open.form.read_with(cx, |f, _| f.elsewhere));
+        assert!(cx.debug_bounds("settings-elsewhere").is_some());
+        assert!(
+            open.form
+                .read_with(cx, |f, _| f.form.as_ref().unwrap().is_changed())
+        );
+
+        click(cx, "settings-reload");
+        until(&open.form, cx, |f| {
+            f.form.as_ref().is_some_and(|f| !f.is_changed())
+        })
+        .await;
+        assert_eq!(sent(&open.daemon, "bridges.settings_get").len(), 2);
+        assert!(!open.form.read_with(cx, |f, _| f.elsewhere));
+        assert_eq!(
+            handle_input(&open, cx).read_with(cx, |i, _| i.value().to_string()),
+            "zzz"
+        );
+    }
+
+    /// A newer settings revision on the bridges topic reloads a form with no edits silently,
+    /// and shows "Changed elsewhere" over one with edits, which stay.
+    #[gpui::test]
+    async fn a_newer_revision_reloads_or_shows_changed_elsewhere(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        let mut newer = serde_json::from_slice::<Value>(
+            &std::fs::read(
+                crate::api::fake::Goldens::dir().join("methods/bridges.settings_get.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap()["response"]
+            .clone();
+        newer["result"]["settings"]["revision"] = json!("r18");
+        newer["result"]["settings"]["values"]["my_handle"] = json!("zed");
+        open.daemon.answer_with(
+            "bridges.settings_get",
+            serde_json::from_value(newer).unwrap(),
+        );
+
+        push(&open.daemon, 413, slack_at(&open.daemon, "r18"));
+        until(&open.form, cx, |f| {
+            f.form.as_ref().is_some_and(|f| f.base().as_str() == "r18")
+        })
+        .await;
+        cx.run_until_parked();
+        assert_eq!(
+            handle_input(&open, cx).read_with(cx, |i, _| i.value().to_string()),
+            "zed"
+        );
+        assert!(!open.form.read_with(cx, |f, _| f.elsewhere));
+
+        type_into(&handle_input(&open, cx), "-2", cx);
+        push(&open.daemon, 414, slack_at(&open.daemon, "r19"));
+        until(&open.form, cx, |f| f.elsewhere).await;
+        assert_eq!(
+            sent(&open.daemon, "bridges.settings_get").len(),
+            2,
+            "no reload over edits"
+        );
+        assert_eq!(
+            handle_input(&open, cx).read_with(cx, |i, _| i.value().to_string()),
+            "zed-2"
+        );
+    }
+
+    /// ⌘S saves, from a field of the page.
+    #[gpui::test]
+    async fn the_save_key_saves(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        type_into(&handle_input(&open, cx), "-2", cx);
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-s"
+        } else {
+            "ctrl-s"
+        });
+        until(&open.form, cx, |f| !f.saving).await;
+        let puts = sent(&open.daemon, "bridges.settings_put");
+        assert_eq!(puts.len(), 1);
+        assert_eq!(puts[0]["put"]["values"]["my_handle"], "zzz-2");
+    }
+
+    /// Edits are the window's: they outlive leaving the page while it is open.
+    #[gpui::test]
+    async fn edits_outlive_leaving_the_page(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        type_into(&handle_input(&open, cx), "-2", cx);
+        cx.update(|window, cx| {
+            open.view
+                .update(cx, |v, cx| v.show(Page::Bridges, window, cx))
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            open.view
+                .update(cx, |v, cx| v.show(Page::Bridge(id("slack")), window, cx))
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            handle_input(&open, cx).read_with(cx, |i, _| i.value().to_string()),
+            "zzz-2"
+        );
+        assert!(
+            open.form
+                .read_with(cx, |f, _| f.form.as_ref().unwrap().is_changed())
+        );
+        assert!(saved(&open, cx));
+        assert_eq!(sent(&open.daemon, "bridges.settings_get").len(), 1);
+    }
+}

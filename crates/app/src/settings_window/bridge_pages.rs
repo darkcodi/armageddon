@@ -19,6 +19,7 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use jiff::tz::TimeZone;
 
+use super::form_view::FormView;
 use super::{COPIED_SHOWN, Confirming, NOTE_SHOWN, Page, SettingsWindow};
 use crate::api::client::CallError;
 use crate::api::store::{self, Store};
@@ -29,6 +30,7 @@ use crate::bridges::token::Token;
 use crate::bridges::words::{self, Action, At, Glyph, Line};
 use crate::clock::{Clock, when};
 use crate::dialogs::{self, Confirm};
+use crate::keys;
 use crate::theme::States;
 use crate::ui::{
     self, ButtonHeight, ButtonKind, ButtonState, Choice, StyledExt as _, dot, glyph_box, icon, text,
@@ -76,13 +78,13 @@ fn column() -> gpui::Div {
 }
 
 /// A group of rows on the surface, rounded 12, as the mock's `.group`.
-fn group(cx: &App) -> gpui::Div {
+pub(super) fn group(cx: &App) -> gpui::Div {
     v_flex().bg(States::current(cx).surface.0).rounded(px(12.))
 }
 
 /// A group's row: 44 high at least, 16 a side, and from the second on a line above it that
 /// starts 16 in, as the mock's `.gr`.
-fn group_row(first: bool, cx: &App) -> gpui::Div {
+pub(super) fn group_row(first: bool, cx: &App) -> gpui::Div {
     let border = cx.theme().border;
     h_flex()
         .relative()
@@ -453,10 +455,49 @@ impl SettingsWindow {
         let connection = connection(bridge, at, token, cx).into_any_element();
         let actions = self.actions(bridge, cx);
         let remove = self.remove(bridge, cx);
+        // Frame `bridge-settings-full`'s order: Settings and What it can do between Coverage
+        // and Connection, each 40 below what is above it.
+        let settings = FormView::has_settings(bridge).then(|| {
+            let form = self.form_of(bridge, window, cx);
+            let part = form.update(cx, |form, cx| form.settings_part(window, cx));
+            let top = self.settings_top.clone();
+            let marker = gpui::canvas(
+                move |bounds, _, _| top.set(Some(bounds.top())),
+                |_, _, _, _| {},
+            )
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_0();
+            v_flex()
+                .child(section_title("Settings", !has_coverage))
+                .child(div().relative().child(marker).child(part))
+        });
+        let has_settings = settings.is_some();
+        let facts = words::facts(bridge);
+        let can_do = (!facts.is_empty()).then(|| {
+            v_flex()
+                .child(group_label_at("What it can do", 40.))
+                .child(capabilities(&facts, cx))
+        });
+        let above = has_settings || can_do.is_some();
+        let form = self.forms.get(&bridge.id).cloned();
         column()
+            .key_context(keys::BRIDGE_PAGE)
+            .on_action(move |_: &keys::Save, window, cx| {
+                if let Some(form) = &form {
+                    form.update(cx, |form, cx| form.save(window, cx));
+                }
+            })
             .child(head)
             .children(coverage)
-            .child(group_label("Connection", !has_coverage))
+            .children(settings)
+            .children(can_do)
+            .child(if above {
+                group_label_at("Connection", 40.).into_any_element()
+            } else {
+                group_label("Connection", !has_coverage).into_any_element()
+            })
             .child(connection)
             .children(note)
             .child(actions)
@@ -1011,6 +1052,44 @@ impl SettingsWindow {
         }));
         cx.notify();
     }
+}
+
+/// A part's title on a bridge's page (the mock's `.sec-title`): 15/22 semibold, 16 above what
+/// it names, 40 below what is above it (8 after the head, whose 32 the margins collapse into).
+fn section_title(title: &'static str, after_head: bool) -> impl IntoElement {
+    div()
+        .mt(px(if after_head { 8. } else { 40. }))
+        .mb(px(16.))
+        .text_size(px(15.))
+        .line_height(px(22.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .child(title)
+}
+
+/// A group's label `above` below what is above it, 8 above its group.
+fn group_label_at(label: &'static str, above: f32) -> impl IntoElement {
+    div()
+        .mt(px(above))
+        .text_size(px(13.))
+        .line_height(px(20.))
+        .font_weight(gpui::FontWeight::SEMIBOLD)
+        .mb(px(8.))
+        .child(label)
+}
+
+/// What it can do (the mock's `.caps`): Reports, Can do and Answers, each a muted 120 px label
+/// and its words.
+fn capabilities(facts: &[(&'static str, String)], cx: &App) -> impl IntoElement {
+    let theme = cx.theme();
+    let (fg, muted) = (theme.foreground, theme.muted_foreground);
+    group(cx)
+        .debug_selector(|| "bridge-capabilities".into())
+        .children(facts.iter().enumerate().map(|(ix, (label, words))| {
+            group_row(ix == 0, cx)
+                .items_start()
+                .child(text(13., 400, muted, *label).w(px(120.)).flex_none())
+                .child(text(13., 400, fg, words.clone()).flex_1().min_w_0())
+        }))
 }
 
 /// A group's label: 13/20 semibold, 8 below, and 24 above unless it follows the head (whose 32

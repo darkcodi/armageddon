@@ -5,6 +5,7 @@
 
 pub mod add_dialog;
 mod bridge_pages;
+pub mod form_view;
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -12,9 +13,10 @@ use std::time::Duration;
 use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::{Bridge, ScopeSummary};
 use gpui::{
-    AnyElement, App, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Task, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Task, Window, div, prelude::FluentBuilder as _,
+    px,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
@@ -144,6 +146,15 @@ pub struct SettingsWindow {
     _copied_ends: Option<Task<()>>,
     /// The token row's Reveal and Copy.
     token_focus: [FocusHandle; 2],
+    /// Each bridge's Settings, once its page showed: kept, edits and all, while the window is
+    /// open.
+    forms: HashMap<BridgeId, Entity<form_view::FormView>>,
+    /// The form state the command line asked for (`--form`), for the next form built.
+    form_frame: Option<form_view::FormFrame>,
+    /// Where the Settings part's top was last drawn, in the window, so the page can scroll to
+    /// it (`--form restart-problem`).
+    settings_top: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
+    scroll_to_settings: bool,
     _ticking: Task<()>,
 }
 
@@ -203,6 +214,10 @@ impl SettingsWindow {
             copied: None,
             _copied_ends: None,
             token_focus: [cx.focus_handle(), cx.focus_handle()],
+            forms: HashMap::new(),
+            form_frame: None,
+            settings_top: Default::default(),
+            scroll_to_settings: false,
             _ticking: ticking,
         };
         this.row_focus = this.pages().iter().map(|_| cx.focus_handle()).collect();
@@ -255,6 +270,80 @@ impl SettingsWindow {
         self.keep_token_on_its_page();
         let ids: HashSet<&BridgeId> = self.bridges.iter().map(|b| &b.id).collect();
         self.switch_focus.retain(|(id, _), _| ids.contains(id));
+        self.forms.retain(|id, _| ids.contains(id));
+        for bridge in &self.bridges {
+            if let Some(form) = self.forms.get(&bridge.id) {
+                form.update(cx, |form, cx| form.bridge_changed(bridge, window, cx));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The bridge's Settings, made the first time its page shows it.
+    fn form_of(
+        &mut self,
+        bridge: &Bridge,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<form_view::FormView> {
+        if let Some(form) = self.forms.get(&bridge.id) {
+            return form.clone();
+        }
+        let frame = self.form_frame.take();
+        let form = cx.new(|cx| form_view::FormView::new(bridge.clone(), frame, window, cx));
+        cx.observe(&form, |_, _, cx| cx.notify()).detach();
+        self.forms.insert(bridge.id.clone(), form.clone());
+        form
+    }
+
+    /// The command line's form state (`--form`) on the shown bridge's Settings, for a frame's
+    /// picture; `restart-problem` shows the page scrolled to them, as frame `bridge-settings`.
+    pub fn show_form_frame(
+        &mut self,
+        frame: form_view::FormFrame,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Page::Bridge(id) = &self.page
+            && let Some(form) = self.forms.get(id)
+        {
+            form.update(cx, |form, cx| form.ask_frame(frame, window, cx));
+        } else {
+            self.form_frame = Some(frame);
+        }
+        self.scroll_to_settings = frame == form_view::FormFrame::RestartProblem;
+        cx.notify();
+    }
+
+    /// Scrolls the page so its Settings start 16 under the bar, once they have been drawn.
+    fn scroll_settings_into_view(&mut self, cx: &mut Context<Self>) {
+        if !self.scroll_to_settings {
+            return;
+        }
+        // Once the form is built: before, the page is too short to scroll that far.
+        let built = match &self.page {
+            Page::Bridge(id) => self
+                .forms
+                .get(id)
+                .is_some_and(|form| form.read(cx).form().is_some()),
+            _ => false,
+        };
+        if !built {
+            return;
+        }
+        let Some(top) = self.settings_top.get() else {
+            cx.notify();
+            return;
+        };
+        let page_top = self.page_scroll.bounds().top();
+        if page_top == px(0.) {
+            cx.notify();
+            return;
+        }
+        let offset = self.page_scroll.offset();
+        let want = offset.y - (top - (page_top + px(16.)));
+        self.page_scroll.set_offset(gpui::point(offset.x, want));
+        self.scroll_to_settings = false;
         cx.notify();
     }
 
@@ -478,7 +567,9 @@ impl SettingsWindow {
             _ => None,
         };
         let centred = matches!(self.page, Page::Bridges) && self.bridges.is_empty();
+        let scrolled = !centred && self.page_scroll.offset().y < px(0.);
         let theme = cx.theme();
+        let border = theme.border;
         v_flex()
             .id("settings-content")
             .relative()
@@ -526,6 +617,19 @@ impl SettingsWindow {
                     .children(body)
                     .into_any_element()
             })
+            // The mock's `.bar.scrolled`: a line under the bar once the page is scrolled.
+            .when(scrolled, |s| {
+                s.child(
+                    div()
+                        .debug_selector(|| "settings-bar-line".into())
+                        .absolute()
+                        .top(px(BAR_HEIGHT))
+                        .left_0()
+                        .right_0()
+                        .h(px(1.))
+                        .bg(border),
+                )
+            })
             .children(offline::pill(cx))
     }
 }
@@ -554,6 +658,7 @@ impl Focusable for SettingsWindow {
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.reveal_focus(window);
+        self.scroll_settings_into_view(cx);
         let nav = self.nav(window, cx).into_any_element();
         let content = self.content(window, cx).into_any_element();
         let controls = chrome::draws_controls(window).then(|| {
@@ -577,7 +682,7 @@ impl Render for SettingsWindow {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use gpui::{Entity, TestAppContext, VisualTestContext};
 
     use super::*;
     use crate::bridges::words::{self, At, Glyph};
@@ -619,7 +724,7 @@ mod tests {
             // As the app draws a fixture: everything acts, no daemon.
             let api = crate::fixture::Api {
                 bridges: api,
-                coverage: None,
+                ..Default::default()
             };
             let now = "2026-12-15T11:24:00Z".parse().unwrap();
             let store = cx.new(|_| Store::fixture(api, now));
@@ -1267,8 +1372,21 @@ mod tests {
         cx.update(|window, cx| window.has_active_dialog(cx))
     }
 
+    /// Clicks `selector`'s middle, scrolling the page to it first when it is out of the
+    /// window, as a person would.
     pub(super) fn click(cx: &mut VisualTestContext, selector: &'static str) {
-        let at = cx.debug_bounds(selector).expect(selector).center();
+        let mut at = cx.debug_bounds(selector).expect(selector).center();
+        let viewport = cx.update(|window, _| window.viewport_size());
+        if at.y > viewport.height - px(16.) {
+            let middle = gpui::point(viewport.width - px(200.), viewport.height / 2.);
+            cx.simulate_event(gpui::ScrollEvent {
+                position: middle,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), middle.y - at.y)),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            at = cx.debug_bounds(selector).expect(selector).center();
+        }
         cx.simulate_click(at, gpui::Modifiers::default());
         cx.run_until_parked();
     }

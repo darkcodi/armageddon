@@ -721,9 +721,10 @@ pub enum ProposalState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workstream: Option<WorkstreamId>,
     },
-    /// A suggestion whose facts went away before you decided: its bridge no longer needs
-    /// settings, or its ticket was linked another way. Neither dismissed nor accepted, it
-    /// leaves the Inbox and is in no filter.
+    /// A proposal whose facts went away before you decided: a suggestion whose bridge no longer
+    /// needs settings or whose ticket was linked another way, or an action whose bridge was
+    /// removed, so it can never be sent. Neither decided nor sent, it leaves the Inbox and is in
+    /// no filter.
     Withdrawn {
         at: Timestamp,
     },

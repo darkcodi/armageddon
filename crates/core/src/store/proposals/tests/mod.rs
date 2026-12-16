@@ -17,6 +17,7 @@ mod lapses;
 mod migration;
 mod propose;
 mod recent_action;
+mod removed;
 mod results;
 mod runs_migration;
 mod sources_migration;

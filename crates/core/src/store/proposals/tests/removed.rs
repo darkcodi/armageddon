@@ -1,0 +1,421 @@
+//! A removed bridge's proposals (M4-removed): each that waits for you or for a time is
+//! withdrawn, a send nothing may have reached stops, and what may have reached the bridge keeps
+//! its state (I3). Approving on a bridge being removed is refused, writing nothing.
+
+use std::collections::BTreeSet;
+
+use armageddon_proto::local_api::autonomy::Level;
+use armageddon_proto::local_api::proposals::{
+    ApproveGroup, CancelCountdown, Defer, DeferProposal, WatchFor,
+};
+use armageddon_proto::local_api::{
+    ApiErrorCode, ProposalId, ProposalState, StateName, WorkstreamId,
+};
+use armageddon_proto::{IdempotencyKey, Ref};
+
+use super::autonomy::set;
+use super::*;
+use crate::effects::{Effect, Executed, GetAnswer, PostAnswer};
+
+/// `id`'s state.
+fn state(store: &Store, id: &ProposalId) -> ProposalState {
+    get(store, id).brief.state
+}
+
+/// Dana's reply under `name`, approved at `at`: its proposal, key and Post call.
+fn sending(
+    store: &mut Store,
+    name: &str,
+    at: jiff::Timestamp,
+) -> (ProposalId, IdempotencyKey, u32) {
+    let id = reply(store, name);
+    let done = store.approve(&approve_params(store, &id), at).unwrap();
+    let Some(Effect::Post { key, call, .. }) = done.effects.first().cloned() else {
+        panic!("no Post: {:?}", done.effects)
+    };
+    (id, key, call)
+}
+
+/// A fixture's state named `name`, for a proposal the test only needs in it.
+fn fixture(name: &str) -> ProposalState {
+    fixture_states()
+        .into_iter()
+        .map(|b| b.state)
+        .find(|s| super::super::state_str(s.name()) == name)
+        .unwrap()
+}
+
+fn action_row(store: &Store, key: &IdempotencyKey) -> (String, Option<i64>, Option<String>) {
+    store
+        .connection()
+        .query_row(
+            "SELECT state, wake_at, wake_for FROM actions WHERE idempotency_key = ?1",
+            [key.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+}
+
+/// The keys `out` calls out for.
+fn called(out: &Executed) -> BTreeSet<String> {
+    out.effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Post { key, .. } | Effect::Get { key, .. } => Some(key.as_str().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The proposals of every state, on slack.
+struct Zoo {
+    withdrawn: Vec<ProposalId>,
+    countdowns: Vec<ProposalId>,
+    kept: Vec<ProposalId>,
+    in_workstream: (ProposalId, WorkstreamId),
+    watched: ProposalId,
+    undelivered: IdempotencyKey,
+    may_have_gone: Vec<IdempotencyKey>,
+}
+
+fn zoo(store: &mut Store) -> Zoo {
+    let mut withdrawn = Vec::new();
+    let mut kept = Vec::new();
+    // Expired: approved at 11:19 (deadline 11:34), its one Post never connected, woken after.
+    let (expired, key, call) = sending(store, "expired", t("11:19"));
+    store
+        .post_answered(
+            &key,
+            call,
+            PostAnswer::NotDelivered("down".into()),
+            t("11:19"),
+        )
+        .unwrap();
+    store.wake(t("11:35")).unwrap();
+    assert_eq!(state(store, &expired).name(), StateName::Expired);
+    withdrawn.push(expired);
+
+    withdrawn.push(reply(store, "pending"));
+    // In a workstream.
+    let mut card = dev(&previews()[0], "in-ws");
+    card.workstream = Target::New {
+        title: "Checkout".into(),
+        links: Vec::new(),
+    };
+    let in_ws = store
+        .propose(&card, &Author::Dev, &Accept, t("11:18"))
+        .unwrap()
+        .0
+        .proposal;
+    let ws = get(store, &in_ws).brief.workstream.unwrap().id;
+    withdrawn.push(in_ws.clone());
+    for name in ["stale", "hidden", "failed", "not_sent"] {
+        let id = reply(store, name);
+        force(store, &id, &fixture(name), t("11:20"));
+        withdrawn.push(id);
+    }
+    for name in ["unknown", "sent"] {
+        let id = reply(store, name);
+        force(store, &id, &fixture(name), t("11:20"));
+        kept.push(id);
+    }
+    let by_time = reply(store, "deferred-time");
+    store
+        .defer(
+            &DeferProposal {
+                id: by_time.clone(),
+                until: Defer::Time {
+                    at: t("16:00").into(),
+                },
+            },
+            t("11:20"),
+        )
+        .unwrap();
+    withdrawn.push(by_time);
+    let watched = reply(store, "deferred-event");
+    store
+        .defer(
+            &DeferProposal {
+                id: watched.clone(),
+                until: Defer::Event(WatchFor {
+                    subject: Ref::try_from("slack:msg:C0123:1734259200.000100").unwrap(),
+                    kinds: vec![],
+                    by: None,
+                }),
+            },
+            t("11:20"),
+        )
+        .unwrap();
+    withdrawn.push(watched.clone());
+
+    // Sending, approved at 11:36: one whose Post never connected, one whose Post is in flight,
+    // one whose Post had no answer and waits for its Get.
+    let (undelivered_id, undelivered, call) = sending(store, "undelivered", t("11:36"));
+    store
+        .post_answered(
+            &undelivered,
+            call,
+            PostAnswer::NotDelivered("down".into()),
+            t("11:36"),
+        )
+        .unwrap();
+    assert_eq!(action_row(store, &undelivered).2.as_deref(), Some("send"));
+    withdrawn.push(undelivered_id);
+    let (open, open_key, _) = sending(store, "open", t("11:36"));
+    kept.push(open);
+    // Its Post cut before an answer, and the Get that follows it too: no call open, and the
+    // Post may have reached the bridge.
+    let (no_answer, no_answer_key, call) = sending(store, "no-answer", t("11:36"));
+    let out = store
+        .post_answered(
+            &no_answer_key,
+            call,
+            PostAnswer::NoAnswer("cut".into()),
+            t("11:36"),
+        )
+        .unwrap();
+    let get = out
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Get { call, .. } => Some(*call),
+            _ => None,
+        })
+        .unwrap();
+    store
+        .get_answered(
+            &no_answer_key,
+            get,
+            GetAnswer::NoAnswer("cut".into()),
+            t("11:36"),
+        )
+        .unwrap();
+    assert_eq!(state(store, &no_answer).name(), StateName::Sending);
+    let calling: Option<String> = store
+        .connection()
+        .query_row(
+            "SELECT calling FROM actions WHERE idempotency_key = ?1",
+            [no_answer_key.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(calling, None, "no call open");
+    kept.push(no_answer);
+
+    // Counting down: by the level, and yours.
+    set(
+        store,
+        "slack",
+        "message.reply",
+        None,
+        Level::Countdown { seconds: 120 },
+    )
+    .unwrap();
+    let by_level = reply(store, "by-level");
+    let yours = reply(store, "yours");
+    store
+        .cancel_countdown(&CancelCountdown { id: yours.clone() }, t("11:37"))
+        .unwrap();
+    store
+        .approve(&approve_params(store, &yours), t("11:37"))
+        .unwrap();
+    for id in [&by_level, &yours] {
+        assert_eq!(state(store, id).name(), StateName::CountingDown);
+    }
+    Zoo {
+        withdrawn,
+        countdowns: vec![by_level, yours],
+        kept,
+        in_workstream: (in_ws, ws),
+        watched,
+        undelivered,
+        may_have_gone: vec![open_key, no_answer_key],
+    }
+}
+
+fn watch_ended(store: &Store, id: &ProposalId) -> Option<String> {
+    store
+        .connection()
+        .query_row(
+            "SELECT ended FROM watches WHERE proposal_id = ?1",
+            [id.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_removed_bridges_waiting_proposals_are_withdrawn_and_what_may_have_gone_stays() {
+    let mut store = world();
+    let zoo = zoo(&mut store);
+    let before: Vec<ProposalState> = zoo.kept.iter().map(|id| state(&store, id)).collect();
+    let now = t("11:40");
+    let out = store.forget_bridge(&bridge("slack"), now).unwrap();
+
+    let gone = ProposalState::Withdrawn { at: now.into() };
+    for id in zoo.withdrawn.iter().chain(&zoo.countdowns) {
+        assert_eq!(state(&store, id), gone, "{id}");
+    }
+    let after: Vec<ProposalState> = zoo.kept.iter().map(|id| state(&store, id)).collect();
+    assert_eq!(after, before);
+
+    // Named exactly: the countdowns in `changed`, the rest in `withdrawn`.
+    let named: BTreeSet<&ProposalId> = out.withdrawn.iter().collect();
+    assert_eq!(named, zoo.withdrawn.iter().collect());
+    let changed: BTreeSet<&ProposalId> = out.changed.iter().map(|c| &c.proposal).collect();
+    assert_eq!(changed, zoo.countdowns.iter().collect());
+    assert!(out.changed.iter().all(|c| c.to == StateName::Withdrawn));
+    assert_eq!(out.workstreams, std::slice::from_ref(&zoo.in_workstream.1));
+    assert_eq!(count(&store, "countdowns"), 0);
+
+    // The send nothing reached stops; the deferral's watch has ended.
+    assert_eq!(
+        action_row(&store, &zoo.undelivered),
+        ("not_sent".to_owned(), None, None)
+    );
+    assert_eq!(
+        watch_ended(&store, &zoo.watched).as_deref(),
+        Some("withdrawn")
+    );
+
+    // Out of the Inbox and of what needs you.
+    let inbox = store.inbox(now, t("00:00").into()).unwrap();
+    let rows: BTreeSet<&ProposalId> = inbox.rows.iter().map(|r| &r.id).collect();
+    for id in zoo.withdrawn.iter().chain(&zoo.countdowns) {
+        assert!(!rows.contains(id), "{id} in the Inbox");
+    }
+    let needs: i64 = store
+        .connection()
+        .query_row(
+            "SELECT count(*) FROM proposals WHERE needs_you = 1 AND state_name = 'withdrawn'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(needs, 0);
+
+    // The executor takes up only what may have gone.
+    let resumed = called(&store.resume(now).unwrap());
+    assert!(!resumed.contains(zoo.undelivered.as_str()), "{resumed:?}");
+    for key in &zoo.may_have_gone {
+        assert!(
+            resumed.contains(key.as_str()),
+            "{key} not taken up: {resumed:?}"
+        );
+    }
+    let woken = called(&store.wake(t("11:50")).unwrap());
+    assert!(!woken.contains(zoo.undelivered.as_str()), "{woken:?}");
+
+    // A second forget finds nothing to do.
+    assert_eq!(
+        store.forget_bridge(&bridge("slack"), t("11:41")).unwrap(),
+        Executed::default()
+    );
+}
+
+#[test]
+fn a_bridge_added_again_under_the_id_has_none_of_them() {
+    let mut store = world();
+    let zoo = zoo(&mut store);
+    store.forget_bridge(&bridge("slack"), t("11:40")).unwrap();
+    store
+        .insert_bridge(&crate::store::Registration {
+            id: bridge("slack"),
+            name: "Slack".into(),
+            created_at: t("11:45").into(),
+            enabled: true,
+            removing: false,
+            mode: crate::store::Mode::Url(
+                armageddon_proto::LoopbackUrl::try_from("http://127.0.0.1:47900").unwrap(),
+            ),
+        })
+        .unwrap();
+    let inbox = store.inbox(t("11:46"), t("00:00").into()).unwrap();
+    for row in &inbox.rows {
+        assert!(
+            !zoo.withdrawn.contains(&row.id) && !zoo.countdowns.contains(&row.id),
+            "{} back",
+            row.id
+        );
+    }
+    for id in zoo.withdrawn.iter().chain(&zoo.countdowns) {
+        assert_eq!(state(&store, id).name(), StateName::Withdrawn);
+    }
+}
+
+#[test]
+fn proposals_of_a_bridge_whose_row_is_gone_are_withdrawn_at_start() {
+    let mut store = world();
+    let zoo = zoo(&mut store);
+    // As a removal before M4-removed left them: the rows gone, the proposals as they were.
+    for table in ["bridges", "hellos", "scopes"] {
+        store
+            .connection()
+            .execute_batch(&format!("DELETE FROM {table} WHERE bridge_id = 'slack'"))
+            .unwrap();
+    }
+    let now = t("11:40");
+    let out = store.withdraw_orphans(now).unwrap();
+    let gone = ProposalState::Withdrawn { at: now.into() };
+    for id in zoo.withdrawn.iter().chain(&zoo.countdowns) {
+        assert_eq!(state(&store, id), gone, "{id}");
+    }
+    let named: BTreeSet<&ProposalId> = out.withdrawn.iter().collect();
+    assert_eq!(named, zoo.withdrawn.iter().collect());
+    for id in &zoo.kept {
+        assert_ne!(state(&store, id).name(), StateName::Withdrawn, "{id}");
+    }
+    // Idempotent.
+    assert_eq!(
+        store.withdraw_orphans(t("11:41")).unwrap(),
+        Executed::default()
+    );
+    // A registered bridge's proposals are none of its business.
+    let mut other = world();
+    let pending = reply(&mut other, "pending");
+    assert_eq!(other.withdraw_orphans(now).unwrap(), Executed::default());
+    assert_eq!(state(&other, &pending), ProposalState::Pending);
+}
+
+#[test]
+fn approving_on_a_bridge_being_removed_is_refused_and_writes_nothing() {
+    let mut store = world();
+    let one = reply(&mut store, "one");
+    // Jira's, on a bridge that stays: the group is refused whole all the same.
+    let two = store
+        .propose(
+            &dev(&previews()[1], "two"),
+            &Author::Dev,
+            &Accept,
+            t("11:18"),
+        )
+        .unwrap()
+        .0
+        .proposal;
+    assert!(store.mark_bridge_removing(&bridge("slack")).unwrap());
+    let before = dump(&store);
+    let refusals = [
+        refused(store.approve(&approve_params(&store, &one), t("11:24"))),
+        refused(store.edit_and_approve(
+            &edit_params(&store, &one, json!({"text": "edited"})),
+            &Accept,
+            t("11:24"),
+        )),
+        refused(store.approve_group(
+            &ApproveGroup {
+                items: vec![approve_params(&store, &one), approve_params(&store, &two)],
+            },
+            t("11:24"),
+        )),
+    ];
+    for error in refusals {
+        assert_eq!(error.code, ApiErrorCode::Unavailable, "{error:?}");
+        assert_eq!(error.message, "slack is being removed");
+    }
+    assert_eq!(dump(&store), before);
+    assert_eq!(state(&store, &one), ProposalState::Pending);
+    // Jira's alone: approved as ever.
+    store
+        .approve(&approve_params(&store, &two), t("11:24"))
+        .unwrap();
+}

@@ -6,10 +6,11 @@ use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::proposals::{
     Approve, ApproveGroup, EditAndApprove, GroupApproved, SendStep,
 };
+use armageddon_proto::local_api::{ApiError, ApiErrorCode};
 use armageddon_proto::local_api::{Approval, Approver, ProposalBrief, ProposalState};
 use armageddon_proto::{ActionContext, ActionRequest, OpaqueId, PayloadHash, Timestamp, jcs};
 use jiff::SignedDuration;
-use rusqlite::{Connection, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
 use super::autonomy::{level_of, readable_target};
 use super::{
@@ -48,6 +49,24 @@ fn approvable(
         return Ok(Err(Refusal::Conflict));
     }
     Ok(Ok(()))
+}
+
+/// `Some` refusal when `row`'s bridge is being removed: nothing of it can be sent any more. The
+/// bridge's own name, which the person reads.
+fn removing(conn: &Connection, row: &Row) -> Result<Option<CallError>, StoreError> {
+    let Kind::Action { bridge, .. } = &row.what else {
+        return Ok(None);
+    };
+    let name: Option<String> = conn
+        .prepare_cached("SELECT name FROM bridges WHERE bridge_id = ?1 AND removing = 1")?
+        .query_row([bridge.as_str()], |r| r.get(0))
+        .optional()?;
+    Ok(name.map(|name| {
+        CallError::Refused(ApiError::new(
+            ApiErrorCode::Unavailable,
+            format!("{name} is being removed"),
+        ))
+    }))
 }
 
 /// Approves `row`'s current revision `by` and sends it: the approval with a new key and its
@@ -195,7 +214,8 @@ impl Store {
     /// `pending`, and `failed` or `expired` as a retry with a new key: a kind at *Countdown* in
     /// its scope starts a countdown, any other level sends at once. In `counting_down` it sends
     /// at once, under a new approval of yours. A suggestion is `invalid_params` at `id`; another
-    /// state, another revision or another hash is `conflict`.
+    /// state, another revision or another hash is `conflict`. On a bridge being removed it is
+    /// `unavailable`, "{name} is being removed", and writes nothing.
     pub fn approve(
         &mut self,
         params: &Approve,
@@ -205,6 +225,9 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let row = load_or_not_found(&tx, &params.id)?;
+        if let Some(refused) = removing(&tx, &row)? {
+            return Err(refused);
+        }
         match approvable(&tx, &row, params.revision, &params.payload_hash)? {
             Ok(()) => {}
             Err(Refusal::Suggestion) => return Err(suggestion_refused("id")),
@@ -224,6 +247,7 @@ impl Store {
     /// revision's preconditions, and approves it, in one step. The hash must be n+1's as core
     /// computes it; any refusal writes nothing. The draft is gone. In `counting_down` the
     /// countdown is withdrawn first; the new revision is approved as from `pending`.
+    /// On a bridge being removed it is `unavailable`, as [`Store::approve`].
     pub fn edit_and_approve(
         &mut self,
         params: &EditAndApprove,
@@ -235,6 +259,9 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut row = load_or_not_found(&tx, &params.id)?;
+        if let Some(refused) = removing(&tx, &row)? {
+            return Err(refused);
+        }
         let Kind::Action {
             bridge,
             kind,
@@ -308,7 +335,8 @@ impl Store {
 
     /// `proposals.approve_group`: each as [`Store::approve`], all or nothing. An unknown id is
     /// `not_found`; suggestions are `invalid_params` at `items[i].id`; if any other differs,
-    /// none is approved and `conflict` lists every one that did, in the order given.
+    /// none is approved and `conflict` lists every one that did, in the order given. One on a
+    /// bridge being removed refuses the group, `unavailable`, before anything is written.
     pub fn approve_group(
         &mut self,
         params: &ApproveGroup,
@@ -324,6 +352,11 @@ impl Store {
                 load(&tx, &item.id)?
                     .ok_or_else(|| not_found(format!("no proposal {}", item.id)))?,
             );
+        }
+        for row in &rows {
+            if let Some(refused) = removing(&tx, row)? {
+                return Err(refused);
+            }
         }
         let mut suggestions = Vec::new();
         let mut conflicts = Vec::new();

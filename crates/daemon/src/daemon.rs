@@ -399,6 +399,18 @@ async fn assemble(
         Ok(registry) => registry,
         Err(e) => return Err(StartError::Other(format!("the bridges: {e}"))),
     };
+    // A bridge removed before its proposals were withdrawn with it left them waiting for a send
+    // that can never be: withdrawn now, after the load (which can finish a removal) and before
+    // `resume` (which would take up their sends). Carried as the load's results are.
+    let now = clock.now();
+    match store.call(move |s| s.withdraw_orphans(now)).await {
+        Ok(executed) => carrier.carry(executed),
+        Err(e) => {
+            return Err(StartError::Other(format!(
+                "the proposals of bridges removed before: {e}"
+            )));
+        }
+    }
 
     // The executor's answerer and waker start first; then what the last run left open is
     // taken up, before any bridge can push.

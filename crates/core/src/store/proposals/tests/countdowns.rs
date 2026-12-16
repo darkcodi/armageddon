@@ -621,7 +621,7 @@ fn approve_group_approves_each_as_approve_does() {
 }
 
 /// Removing a bridge withdraws every live countdown of its proposals, yours too, since nothing
-/// was sent.
+/// was sent: they can never be, so they are withdrawn, not back to pending.
 #[test]
 fn removing_a_bridge_withdraws_its_countdowns() {
     let mut store = world();
@@ -647,7 +647,12 @@ fn removing_a_bridge_withdraws_its_countdowns() {
     let out = store.forget_bridge(&bridge("slack"), t("11:19")).unwrap();
     assert_eq!(out.changed.len(), 2);
     for (id, key) in [&by_level, &yours].into_iter().zip(&keys) {
-        assert_eq!(get(&store, id).brief.state, ProposalState::Pending);
+        assert_eq!(
+            get(&store, id).brief.state,
+            ProposalState::Withdrawn {
+                at: t("11:19").into()
+            }
+        );
         assert!(withdrawn(&store, key).is_some());
     }
     assert_eq!(count(&store, "countdowns"), 0);

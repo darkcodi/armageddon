@@ -8,8 +8,9 @@
 //!   for that same approval and the executor begins it. One that ended while the daemon was
 //!   down goes at once, and its deadline decides: past it, the executor makes it `expired`.
 //! - **Withdrawn** back to `pending`, with no Activity item, by a cancel, a new revision (a
-//!   draft, an edit), a level that no longer allows it (only those `by: countdown`), or its
-//!   bridge's removal; or to `stale`, by a change to its target ([`withdraw`]).
+//!   draft, an edit), or a level that no longer allows it (only those `by: countdown`); to
+//!   `stale`, by a change to its target; or to `withdrawn`, by its bridge's removal
+//!   ([`withdraw`]).
 //! - An approval covers its revision only: a live countdown's approval is always the
 //!   proposal's current revision's.
 
@@ -168,26 +169,6 @@ pub(super) fn recheck(
         ) {
             withdraw(conn, &id, &key, &ProposalState::Pending, now, out)?;
         }
-    }
-    Ok(())
-}
-
-/// `bridge` is being forgotten: every live countdown of its proposals, yours too, goes back to
-/// pending, since nothing was sent; its levels and overrides go.
-pub(in crate::store) fn forget(
-    conn: &Connection,
-    bridge: &BridgeId,
-    now: jiff::Timestamp,
-    out: &mut Executed,
-) -> Result<(), StoreError> {
-    for (key, id) in live(conn, "p.bridge_id = ?1", [bridge.as_str()])? {
-        withdraw(conn, &id, &key, &ProposalState::Pending, now, out)?;
-    }
-    for table in ["autonomy_levels", "autonomy_overrides"] {
-        conn.execute(
-            &format!("DELETE FROM {table} WHERE bridge_id = ?1"),
-            [bridge.as_str()],
-        )?;
     }
     Ok(())
 }

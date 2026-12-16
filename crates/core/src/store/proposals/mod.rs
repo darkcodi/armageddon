@@ -45,6 +45,7 @@ mod executor;
 mod propose;
 mod read;
 mod recent;
+mod removed;
 mod results;
 mod stale;
 mod suggest;
@@ -52,7 +53,7 @@ mod suggest;
 mod tests;
 mod workstreams;
 
-pub(in crate::store) use countdown::forget as forget_countdowns;
+pub(in crate::store) use removed::{forget as forget_actions, orphans};
 pub(in crate::store) use suggest::needs_settings;
 pub(in crate::store) use workstreams::Arrived;
 pub use workstreams::{WATCH_GRACE, WATCH_LIFE};

@@ -1,0 +1,141 @@
+//! A removed bridge's proposals: they can never be sent, so each that waits for you or for a
+//! time is withdrawn and leaves the Inbox. What may have reached the bridge keeps its state
+//! (I3): its answer, or yours, decides.
+//!
+//! - **Withdrawn:** pending, stale, deferred (its watch ends), hidden, counting down (yours or
+//!   by autonomy: its approval withdrawn), failed, not sent, expired, and a send that nothing
+//!   may have reached ([`may_have_gone`]): its action stops, `not_sent`.
+//! - **Kept:** unknown, a send that may have gone, and everything decided.
+//! - A suggestion is never one of these: the bridge's setup card is withdrawn by
+//!   [`super::needs_settings`].
+
+use armageddon_proto::local_api::{ProposalId, ProposalState};
+use armageddon_proto::{BridgeId, IdempotencyKey, Timestamp};
+use rusqlite::{Connection, OptionalExtension, params};
+
+use super::{Kind, checked, countdown, load, ns, set_state};
+use crate::effects::Executed;
+use crate::store::StoreError;
+
+/// `bridge` is being forgotten: each of its proposals that can't be sent any more, withdrawn
+/// (named in `changed` for a countdown, in `withdrawn` otherwise); its levels and overrides
+/// go.
+pub(in crate::store) fn forget(
+    conn: &Connection,
+    bridge: &BridgeId,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    let ids: Vec<String> = conn
+        .prepare_cached(
+            "SELECT id FROM proposals
+             WHERE bridge_id = ?1 AND state_name IN ('pending', 'stale', 'deferred', 'hidden',
+               'counting_down', 'failed', 'not_sent', 'expired', 'sending')
+             ORDER BY seq",
+        )?
+        .query_map([bridge.as_str()], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for id in ids {
+        let id: ProposalId = checked("proposal id", id)?;
+        withdraw(conn, &id, now, out)?;
+    }
+    for table in ["autonomy_levels", "autonomy_overrides"] {
+        conn.execute(
+            &format!("DELETE FROM {table} WHERE bridge_id = ?1"),
+            [bridge.as_str()],
+        )?;
+    }
+    Ok(())
+}
+
+/// The bridges that have proposals but no registration: removed before their proposals were
+/// withdrawn with them.
+pub(in crate::store) fn orphans(conn: &Connection) -> Result<Vec<BridgeId>, StoreError> {
+    conn.prepare_cached(
+        "SELECT DISTINCT p.bridge_id FROM proposals p
+         WHERE p.bridge_id IS NOT NULL
+           AND NOT EXISTS (SELECT 1 FROM bridges b WHERE b.bridge_id = p.bridge_id)
+         ORDER BY p.bridge_id",
+    )?
+    .query_map([], |row| row.get::<_, String>(0))?
+    .map(|id| checked("bridge id", id?))
+    .collect()
+}
+
+/// `id`, an action of a removed bridge, withdrawn if it can't be sent any more.
+fn withdraw(
+    conn: &Connection,
+    id: &ProposalId,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    let Some(row) = load(conn, id)? else {
+        return Ok(());
+    };
+    if !matches!(row.what, Kind::Action { .. }) {
+        return Ok(());
+    }
+    let withdrawn = ProposalState::Withdrawn {
+        at: Timestamp::from(now),
+    };
+    match &row.state {
+        ProposalState::CountingDown { approval, .. } => {
+            countdown::withdraw(conn, id, &approval.idempotency_key, &withdrawn, now, out)?;
+        }
+        ProposalState::Sending { approval, .. } => {
+            let key = &approval.idempotency_key;
+            if may_have_gone(conn, key)? {
+                return Ok(());
+            }
+            // Nothing reached the bridge: the action stops, never to be sent or taken up.
+            conn.prepare_cached(
+                "UPDATE actions SET state = 'not_sent', wake_at = NULL, wake_for = NULL,
+                   settled_at = ?2
+                 WHERE idempotency_key = ?1",
+            )?
+            .execute(params![key.as_str(), ns(Timestamp::from(now))?])?;
+            set_state(conn, id, &withdrawn, now)?;
+            out.withdrawn.push(id.clone());
+        }
+        ProposalState::Pending
+        | ProposalState::Stale { .. }
+        | ProposalState::Deferred { .. }
+        | ProposalState::Hidden { .. }
+        | ProposalState::Failed { .. }
+        | ProposalState::NotSent { .. }
+        | ProposalState::Expired { .. } => {
+            // A deferral's live watch ends with it, in `set_state`.
+            set_state(conn, id, &withdrawn, now)?;
+            out.withdrawn.push(id.clone());
+        }
+        ProposalState::Sent { .. }
+        | ProposalState::Unknown { .. }
+        | ProposalState::Rejected { .. }
+        | ProposalState::Dismissed { .. }
+        | ProposalState::Accepted { .. }
+        | ProposalState::Withdrawn { .. } => return Ok(()),
+    }
+    if let Some(workstream) = &row.workstream {
+        out.touched(workstream);
+    }
+    Ok(())
+}
+
+/// Whether the action `key` may have reached its bridge: a call in flight, the key acknowledged,
+/// or a Post answered anything but `not_delivered` (or not yet answered). The schema's own
+/// test, `actions_unsent_stays_unsent`'s.
+fn may_have_gone(conn: &Connection, key: &IdempotencyKey) -> Result<bool, StoreError> {
+    let gone: Option<bool> = conn
+        .prepare_cached(
+            "SELECT a.calling IS NOT NULL OR a.acked_at IS NOT NULL
+                    OR EXISTS (SELECT 1 FROM action_calls c
+                               WHERE c.idempotency_key = a.idempotency_key AND c.call = 'post'
+                                 AND c.answer IS NOT 'not_delivered')
+             FROM actions a WHERE a.idempotency_key = ?1",
+        )?
+        .query_row([key.as_str()], |row| row.get(0))
+        .optional()?;
+    // No action yet for a sending proposal can't be: the approval reserves it. Read as gone,
+    // which keeps the state.
+    Ok(gone.unwrap_or(true))
+}

@@ -548,20 +548,20 @@ async fn one_timer_follows_the_next_wake_across_calls() {
         armed(&s.d, |at| at == Some(stale.as_jiff())).await,
         Some(stale.as_jiff())
     );
-    assert_eq!(s.clock.sleepers(), 1);
+    one_timer(&s.clock).await;
 
     let first = approved(&s.d, &s.clock, data, "b2", 1).await;
     idle(&s.d).await;
     let next = s.d.store.call(|s| s.next_wake()).await.unwrap().unwrap();
     assert_eq!(armed(&s.d, |_| true).await, Some(next.as_jiff()));
-    assert_eq!(s.clock.sleepers(), 1);
+    one_timer(&s.clock).await;
 
     // A second action waits too, from a later time: still one timer, at the earlier wake.
     s.clock.advance(Duration::from_millis(100));
     let second = approved(&s.d, &s.clock, data, "b2", 2).await;
     idle(&s.d).await;
     assert_eq!(armed(&s.d, |_| true).await, Some(next.as_jiff()));
-    assert_eq!(s.clock.sleepers(), 1);
+    one_timer(&s.clock).await;
 
     // Half a second past the first wake, so past the second's, 100 ms later, and well within
     // their deadline: each is sent again, and the one timer moves on to their next wakes.
@@ -587,8 +587,20 @@ async fn one_timer_follows_the_next_wake_across_calls() {
         armed(&s.d, |at| at == Some(next.as_jiff())).await,
         Some(next.as_jiff())
     );
-    assert_eq!(s.clock.sleepers(), 1);
+    one_timer(&s.clock).await;
     s.d.close().await;
+}
+
+/// Returns once the executor's waker sleeps on its one timer; never two. A poke the waker read
+/// before it armed can still leave its notice behind: the waker wakes once more, drops its sleep
+/// and arms again at once, so for a moment there is none.
+async fn one_timer(clock: &ManualTimer) {
+    common::api::until("the one timer", async || {
+        let sleepers = clock.sleepers();
+        assert!(sleepers <= 1, "{sleepers} timers");
+        sleepers == 1
+    })
+    .await;
 }
 
 /// What the executor's one timer is set to, once it is one `wanted` takes.
@@ -829,7 +841,7 @@ async fn a_wake_that_fails_every_time_is_tried_once_per_recheck() {
         let held = s.clock.now().checked_add(recheck).unwrap();
         assert_eq!(armed(&s.d, |at| at == Some(held)).await, Some(held));
         assert_eq!(capture.count(FAILED), tries, "over {} minutes", tries - 1);
-        assert_eq!(s.clock.sleepers(), 1);
+        one_timer(&s.clock).await;
     }
     // New work may succeed: a poke tries again at once, within the hold, and holds again after.
     let held = s.clock.now().checked_add(recheck).unwrap();

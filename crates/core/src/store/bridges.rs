@@ -266,10 +266,11 @@ impl Store {
 
     /// Deletes the bridge's registration, its hello, its scopes, and its autonomy levels and
     /// overrides, so a bridge added again under the id starts at *Ask*. Its events and scan
-    /// reports stay; with no declared scopes, its coverage is archived. Every live countdown of
-    /// its proposals, yours too, goes back to pending, since nothing was sent: `changed` names
-    /// them. A suggestion to finish setting it up, if undecided, is withdrawn: `withdrawn`. Its
-    /// open lapses end, unwatched: `activity`.
+    /// reports stay; with no declared scopes, its coverage is archived. Each of its proposals
+    /// that can't be sent any more is withdrawn: a countdown in `changed`, any other waiting one
+    /// in `withdrawn`, and a send nothing may have reached, its action stopped; what may have
+    /// reached it keeps its state (I3). A suggestion to finish setting it up, if undecided, is
+    /// withdrawn: `withdrawn`. Its open lapses end, unwatched: `activity`.
     pub fn forget_bridge(
         &mut self,
         id: &BridgeId,
@@ -279,14 +280,27 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut out = Executed::default();
-        super::proposals::forget_countdowns(&tx, id, now, &mut out)?;
-        super::proposals::needs_settings(&tx, id, false, now, &mut out)?;
-        super::lapses::close_bridge(&tx, id, now, &mut out)?;
+        forget_what_waits(&tx, id, now, &mut out)?;
         for table in ["bridges", "hellos", "scopes"] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE bridge_id = ?1"),
                 [id.as_str()],
             )?;
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// What [`Store::forget_bridge`] withdraws and ends, for each bridge that has proposals but
+    /// no registration any more: one removed before its proposals were withdrawn with it. Run
+    /// at start; a second run finds nothing to do.
+    pub fn withdraw_orphans(&mut self, now: jiff::Timestamp) -> Result<Executed, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut out = Executed::default();
+        for id in super::proposals::orphans(&tx)? {
+            forget_what_waits(&tx, &id, now, &mut out)?;
         }
         tx.commit()?;
         Ok(out)
@@ -322,6 +336,19 @@ impl Store {
         }
         Ok(out)
     }
+}
+
+/// A bridge going: its proposals that can't be sent any more withdrawn, its setup card
+/// withdrawn, its lapses ended.
+fn forget_what_waits(
+    conn: &Connection,
+    id: &BridgeId,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    super::proposals::forget_actions(conn, id, now, out)?;
+    super::proposals::needs_settings(conn, id, false, now, out)?;
+    super::lapses::close_bridge(conn, id, now, out)
 }
 
 fn env(conn: &Connection, id: &BridgeId) -> Result<Vec<EnvVar>, StoreError> {

@@ -38,7 +38,7 @@
 
 mod wire;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -136,6 +136,7 @@ pub struct Executor {
     waker: Mutex<Option<JoinHandle<()>>>,
     answerer: Mutex<Option<JoinHandle<()>>>,
     checks: Arc<Checks>,
+    unreached: Arc<Unreached>,
     me: Weak<Executor>,
 }
 
@@ -173,6 +174,7 @@ impl Executor {
             waker: Mutex::new(None),
             answerer: Mutex::new(None),
             checks: Arc::default(),
+            unreached: Arc::default(),
             me: me.clone(),
         });
         *lock(&executor.answerer) = Some(tokio::spawn(answerer(executor.me.clone(), rx)));
@@ -664,6 +666,7 @@ impl Executor {
             guard,
             links: self.links.clone(),
             permit_wait: self.config.permit_wait,
+            unreached: self.unreached.clone(),
         };
         while calls.try_join_next().is_some() {}
         calls.spawn_on(task.run(), &self.runtime);
@@ -695,6 +698,7 @@ struct CallTask {
     guard: Answer,
     links: Arc<Links>,
     permit_wait: Duration,
+    unreached: Arc<Unreached>,
 }
 
 impl CallTask {
@@ -705,11 +709,15 @@ impl CallTask {
             mut guard,
             links,
             permit_wait,
+            unreached,
         } = self;
         let key = guard.key.clone();
         let caller = match links.action_caller(&bridge) {
             Ok(caller) => caller,
-            Err(refused) => return guard.unreached(refused.message),
+            Err(refused) => {
+                unreached.missed(&bridge, &refused.message);
+                return guard.unreached(refused.message);
+            }
         };
         let prepared = match &what {
             Call::Post(body) => match PreparedAction::stored(key.clone(), body.clone()) {
@@ -722,12 +730,15 @@ impl CallTask {
             match tokio::time::timeout(permit_wait, caller.permits.clone().acquire_owned()).await {
                 Ok(Ok(permit)) => permit,
                 _ => {
-                    return guard.unreached(format!(
+                    let why = format!(
                         "all of {bridge}'s calls stayed in use for {} s",
                         permit_wait.as_secs()
-                    ));
+                    );
+                    unreached.missed(&bridge, &why);
+                    return guard.unreached(why);
                 }
             };
+        unreached.reached(&bridge);
         let reply = match prepared {
             Some(prepared) => {
                 let posting = caller.client.post_action(&prepared);
@@ -750,6 +761,33 @@ impl CallTask {
             "an action call"
         );
         guard.answer(reply);
+    }
+}
+
+/// The bridges whose actions' calls couldn't be made: no caller (removed, stopped, blocked,
+/// no hello), or no permit in time. Each episode is logged once, as it starts and as it ends,
+/// so a send that can't reach its bridge is never silent and never logged per retry.
+#[derive(Default)]
+struct Unreached(Mutex<BTreeSet<BridgeId>>);
+
+impl Unreached {
+    fn missed(&self, bridge: &BridgeId, why: &str) {
+        if lock(&self.0).insert(bridge.clone()) {
+            tracing::warn!(
+                bridge = bridge.as_str(),
+                why,
+                "an action's call can't reach its bridge; it is tried again until its deadline"
+            );
+        }
+    }
+
+    fn reached(&self, bridge: &BridgeId) {
+        if lock(&self.0).remove(bridge) {
+            tracing::info!(
+                bridge = bridge.as_str(),
+                "an action's call reaches its bridge again"
+            );
+        }
     }
 }
 

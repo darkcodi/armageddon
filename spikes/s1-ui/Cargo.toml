@@ -1,0 +1,57 @@
+# Spike S1 (and the GUI half of S4): the UI stack on Linux and macOS.
+#
+# Throwaway: a Cargo workspace of its own, outside the main workspace and its
+# CI. What it found is written into docs/IMPLEMENTATION_PLAN.md (§4, M0).
+
+[workspace]
+
+[package]
+name = "s1-ui"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[features]
+default = []
+# GPUI's X11 backend. Needs libxkbcommon-x11 (Fedora: libxkbcommon-x11-devel).
+x11 = ["gpui_platform/x11"]
+
+[dependencies]
+anyhow = "=1.0.105"
+flume = { version = "=0.12.0", default-features = false, features = ["async"] }
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+gpui-component = "=1.0.0"
+gpui-kit-assets = "=1.0.0"
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+
+# The backend is chosen here, not in `gpui`: on Linux Wayland always, and X11
+# with the `x11` feature. `runtime_shaders` compiles the Metal shaders at run
+# time on macOS, so building there needs no full Xcode.
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["font-kit", "runtime_shaders"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland"] }
+
+# The main workspace's lints, so the spike meets the bar M3's code will.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+mem_forget = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+string_slice = "deny"
+exit = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[profile.dev.package."*"]
+opt-level = 2

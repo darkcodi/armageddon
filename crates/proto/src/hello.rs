@@ -144,6 +144,20 @@ impl Hello {
                 "a settings schema is a JSON object (SPEC §14)",
             ));
         }
+        if let Some(schema) = &self.settings_schema {
+            for place in crate::settings::SettingsSchema::hidden_secrets(schema) {
+                let path = if place.is_empty() {
+                    "settings_schema".to_owned()
+                } else {
+                    format!("settings_schema.{place}")
+                };
+                problems.push(Problem::new(
+                    path,
+                    "format: secret only where SPEC §14's form reaches it, a field of the form or \
+                     of a plain group: nothing could keep this one out of values",
+                ));
+            }
+        }
         problems
     }
 }
@@ -417,6 +431,27 @@ mod tests {
                 "request_kinds[1].kind",
                 "settings_schema",
             ]
+        );
+    }
+
+    #[test]
+    fn a_secret_the_form_cant_reach_is_refused_at_its_place() {
+        let mut value = hello();
+        value["settings_schema"] = json!({"type": "object", "properties": {
+            "token": {"type": "string", "format": "secret"},
+            "servers": {"type": "array", "items": {"type": "object", "properties": {
+                "token": {"type": "string", "format": "secret"}
+            }}}
+        }});
+        let problems: Vec<String> = from_value::<Hello>(value)
+            .unwrap()
+            .check()
+            .into_iter()
+            .map(|p| p.path)
+            .collect();
+        assert_eq!(
+            problems,
+            ["settings_schema.properties.servers.items.properties.token"]
         );
     }
 

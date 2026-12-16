@@ -388,6 +388,7 @@ Errors: `422 invalid_hello`, with `error.problems: [{ "path": "scopes[1].id", "m
 - a vendor action kind without a `payload_schema` (§15.4);
 - a standard action kind with a precondition §15.2 doesn't list for it;
 - an invalid schema, or a non-loopback `base_url`;
+- a `format: secret` in the settings schema where §14's subset doesn't reach it;
 - for a URL-mode bridge, a `base_url` other than the one registered for it (§7.1);
 - a `pattern` that needs backtracking (a lookahead, a lookbehind, a backreference), whose
   automaton is larger than 1 MiB, or that brings the hello's patterns past 4 MiB together; or a
@@ -938,6 +939,9 @@ form from it. Only this subset is rendered:
 
 Anything else (`oneOf`, `$ref`, conditionals, arrays of objects) is shown as a raw JSON editor
 for that field. The bridge's own validation on `PUT` is always the authority.
+
+`format: secret` appears only where this subset reaches it: a top-level field or a field of a
+plain group. A hello with one anywhere else is refused, at its path.
 
 Example:
 

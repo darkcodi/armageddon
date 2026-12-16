@@ -235,6 +235,58 @@ impl SettingsSchema {
     pub fn has_raw(&self) -> bool {
         self.root.has_raw()
     }
+
+    /// Each `format: "secret"` in `schema` that the subset doesn't reach, by its place in the
+    /// schema (`properties.servers.items.properties.token`): under an array's items, a `oneOf`,
+    /// a `$ref`'s target, an object's `additionalProperties`, or a field that isn't a plain
+    /// string. Neither [`secret_paths`](Self::secret_paths) nor a bridge's PUT finds such a
+    /// secret, so nothing can keep it out of `values`, and a hello declaring one is refused
+    /// (SPEC §14). Data (`const`, `enum`, `default`, `examples`) isn't read.
+    pub fn hidden_secrets(schema: &Value) -> Vec<String> {
+        let mut reached = Vec::new();
+        Self::read(schema)
+            .root
+            .collect_secret_places("", &mut reached);
+        let mut hidden = Vec::new();
+        find_secrets(schema, "", &mut |place| {
+            if !reached.iter().any(|r| r == place) {
+                hidden.push(place.to_owned());
+            }
+        });
+        hidden
+    }
+}
+
+/// The keywords whose values are data, not schemas.
+const DATA_KEYWORDS: [&str; 5] = ["const", "enum", "default", "examples", "x-enum-labels"];
+
+/// Calls `found` with the place of every schema object in `value` whose `format` is `secret`.
+fn find_secrets(value: &Value, place: &str, found: &mut impl FnMut(&str)) {
+    let below = |key: &str| {
+        if place.is_empty() {
+            key.to_owned()
+        } else {
+            format!("{place}.{key}")
+        }
+    };
+    match value {
+        Value::Object(object) => {
+            if object.get("format").and_then(Value::as_str) == Some("secret") {
+                found(place);
+            }
+            for (key, inner) in object {
+                if !DATA_KEYWORDS.contains(&key.as_str()) {
+                    find_secrets(inner, &below(key), found);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (i, inner) in items.iter().enumerate() {
+                find_secrets(inner, &format!("{place}[{i}]"), found);
+            }
+        }
+        _ => {}
+    }
 }
 
 impl SettingNode {
@@ -278,6 +330,27 @@ impl SettingNode {
                 format: StringFormat::Secret,
                 ..
             }) => paths.push(prefix.to_owned()),
+            _ => {}
+        }
+    }
+
+    /// The schema places of the secret fields the subset reaches: `properties.auth.properties.token`.
+    fn collect_secret_places(&self, place: &str, places: &mut Vec<String>) {
+        match &self.kind {
+            SettingKind::Object { properties } => {
+                for property in properties {
+                    let below = if place.is_empty() {
+                        format!("properties.{}", property.name)
+                    } else {
+                        format!("{place}.properties.{}", property.name)
+                    };
+                    property.node.collect_secret_places(&below, places);
+                }
+            }
+            SettingKind::String(StringSetting {
+                format: StringFormat::Secret,
+                ..
+            }) => places.push(place.to_owned()),
             _ => {}
         }
     }
@@ -418,6 +491,56 @@ mod tests {
 
     fn read(schema: Value) -> SettingNode {
         SettingsSchema::read(&schema).root
+    }
+
+    #[test]
+    fn a_secret_the_form_reaches_is_not_hidden_and_one_it_doesnt_is_named() {
+        let reached = json!({
+            "type": "object",
+            "properties": {
+                "api_token": {"type": "string", "format": "secret"},
+                "auth": {"type": "object", "properties": {
+                    "key": {"type": "string", "format": "secret"}
+                }},
+                "mode": {"type": "string", "enum": ["a"], "default": {"format": "secret"}},
+            }
+        });
+        assert_eq!(
+            SettingsSchema::hidden_secrets(&reached),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            SettingsSchema::read(&reached).secret_paths(),
+            ["api_token", "auth.key"]
+        );
+
+        let hidden = json!({
+            "type": "object",
+            "properties": {
+                "servers": {"type": "array", "items": {"type": "object", "properties": {
+                    "token": {"type": "string", "format": "secret"}
+                }}},
+                "auth": {"oneOf": [
+                    {"type": "string", "format": "secret"},
+                    {"type": "null"}
+                ]},
+                "keys": {"type": "array", "items": {"type": "string", "format": "secret"}},
+                "extra": {"type": "object", "additionalProperties": {"type": "string", "format": "secret"}},
+                "pin": {"format": "secret"},
+            },
+            "$defs": {"t": {"type": "string", "format": "secret"}}
+        });
+        assert_eq!(
+            SettingsSchema::hidden_secrets(&hidden),
+            [
+                "$defs.t",
+                "properties.auth.oneOf[0]",
+                "properties.extra.additionalProperties",
+                "properties.keys.items",
+                "properties.pin",
+                "properties.servers.items.properties.token",
+            ]
+        );
     }
 
     #[test]

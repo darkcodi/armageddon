@@ -511,6 +511,11 @@ impl Client {
             Snapshot::BridgeLog(id, page) => {
                 self.data.logs.insert(id, page);
             }
+            // M4's topics: the app doesn't watch them yet.
+            Snapshot::Inbox(_)
+            | Snapshot::Workstreams(_)
+            | Snapshot::Activity(_)
+            | Snapshot::Notifications(_) => {}
         }
         if let Some(watch) = self.watched.get_mut(&topic) {
             watch.seq = Some(subscribed.seq);
@@ -586,6 +591,11 @@ fn apply(data: &mut Data, change: PushData) {
                 }
             }
         }
+        // M4's topics: the app doesn't watch them yet.
+        PushData::Inbox(_)
+        | PushData::Workstreams(_)
+        | PushData::Activity(_)
+        | PushData::Notifications(_) => {}
     }
 }
 
@@ -738,7 +748,37 @@ mod tests {
                 Coverage,
                 EventsSearch,
                 Subscribe,
-                Unsubscribe
+                Unsubscribe,
+                WorkstreamsList,
+                WorkstreamsGet,
+                WorkstreamsTimeline,
+                ProposalsGet,
+                ProposalsList,
+                ActivityList,
+                AutonomyGet,
+                BridgesRecent,
+                ProposalsDefer,
+                ProposalsReject,
+                ProposalsDismiss,
+                ProposalsRestore,
+                ProposalsFeedback,
+                ProposalsCancelCountdown,
+                ProposalsSaveDraft,
+                ProposalsRecheck,
+                WorkstreamsNote,
+                WorkstreamsWatch,
+                WorkstreamsMarkLooked,
+                WorkstreamsSetState,
+                CommitmentsAdd,
+                BridgesCheckAction,
+                DevPropose,
+                ProposalsApprove,
+                ProposalsEditAndApprove,
+                ProposalsApproveGroup,
+                ProposalsAnswerUnknown,
+                SuggestionsAccept,
+                AutonomySet,
+                AutonomyRemoveOverride
             );
             let name = file.display();
             assert_eq!(result, golden["response"]["result"], "{name}: the result");

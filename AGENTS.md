@@ -99,6 +99,10 @@ Before `READY`, once for the whole item:
 - One cargo command at a time in a folder.
 - The first command is the check you need next: no warm-up build. Between edits, the narrowest
   check (`cargo check -p CRATE`). Clippy and the full tests run once, before `READY`.
+- A test of a limit bounds its own input, so a limit that fails makes the test fail and can't
+  grow until the host runs out of memory (one did: 55 GB in three minutes). Run tests that
+  could run away with each test binary capped at 16 GiB:
+  `--config 'target.x86_64-unknown-linux-gnu.runner=["prlimit","--as=17179869184","--"]'`.
 
 ## Review
 

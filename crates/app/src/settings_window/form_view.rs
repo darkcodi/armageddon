@@ -1389,6 +1389,7 @@ impl FormView {
             .tooltip(|window, cx| {
                 gpui_component::tooltip::Tooltip::new("Keep the one set").build(window, cx)
             })
+            .debug_selector(move || format!("settings-secret-cancel-{ix}"))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.secrets.remove(&ix);
                 if let Some(form) = &mut this.form {
@@ -1750,6 +1751,27 @@ mod tests {
 
     fn saved(open: &Open, cx: &mut VisualTestContext) -> bool {
         open.form.read_with(cx, |f, _| !f.saving)
+    }
+
+    /// Replace…, a new secret typed, then taken back with the field's ×: nothing to save.
+    #[gpui::test]
+    async fn a_replace_taken_back_leaves_nothing_to_save(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        let token = ix(&open.form, "api_token", cx);
+        click(
+            cx,
+            Box::leak(format!("settings-replace-{token}").into_boxed_str()),
+        );
+        let secret = open.form.read_with(cx, |f, _| f.secrets[&token].clone());
+        type_into(&secret, TYPED, cx);
+        click(
+            cx,
+            Box::leak(format!("settings-secret-cancel-{token}").into_boxed_str()),
+        );
+        let changed = open
+            .form
+            .read_with(cx, |f, _| f.form.as_ref().map(SettingsForm::is_changed));
+        assert_eq!(changed, Some(false), "nothing to save");
     }
 
     /// Save sends every value, from the revision the form was built from, and the secret typed

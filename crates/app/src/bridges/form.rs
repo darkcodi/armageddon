@@ -602,12 +602,16 @@ impl SettingsForm {
                 }
             },
         };
-        let draft = match kind {
-            FieldKind::Secret => Draft::Secret {
-                set: secrets_set.contains(&name.as_str()),
-                edit: SecretEdit::Keep,
-            },
-            _ => draft,
+        // A secret is never in the values, and never left out: Set or Not set stands for it.
+        let (draft, left_out) = match kind {
+            FieldKind::Secret => (
+                Draft::Secret {
+                    set: secrets_set.contains(&name.as_str()),
+                    edit: SecretEdit::Keep,
+                },
+                false,
+            ),
+            _ => (draft, left_out),
         };
         self.fields.push(Field {
             path,
@@ -1066,7 +1070,8 @@ impl SettingsForm {
     /// didn't give, by its dotted path. Under a raw field, or an object the schema doesn't
     /// describe, anything goes.
     fn unknown_key(&self, map: &Map<String, Value>, at: &[String]) -> Option<String> {
-        let known = self.order.get(at)?;
+        // An object the schema gives no properties is a map: any key goes, the bridge judges it.
+        let known = self.order.get(at).filter(|known| !known.is_empty())?;
         let given = if at.is_empty() {
             Some(&self.original_doc)
         } else {
@@ -2028,6 +2033,40 @@ mod tests {
             form.revert();
             assert!(field(&form, "notify.enabled").left_out);
         }
+    }
+
+    /// A secret's edit taken back (Replace… or Clear, then Keep) leaves nothing changed, set
+    /// or not: a secret is never left out.
+    #[test]
+    fn a_secrets_edit_taken_back_leaves_nothing_changed() {
+        for set in [&["server.token"][..], &[]] {
+            for edit in [SecretEdit::Replace, SecretEdit::Clear] {
+                let mut form = form_of(gitlab_schema(), gitlab_values(), set);
+                let token = ix(&form, "server.token");
+                assert!(!form.fields()[token].left_out);
+                form.secret(token, edit);
+                assert!(form.is_changed(), "{edit:?} is a change");
+                form.secret(token, SecretEdit::Keep);
+                assert_eq!(form.fields()[token].draft, form.fields()[token].original);
+                assert!(!form.is_changed(), "{edit:?} then Keep, set: {set:?}");
+            }
+        }
+    }
+
+    /// An object the schema gives no properties is a map: a new key in Edit as JSON is the
+    /// bridge's to judge, not "not a setting".
+    #[test]
+    fn an_open_map_takes_a_new_key_in_edit_as_json() {
+        let mut form = form_of(
+            json!({"type": "object", "properties": {
+                "labels": {"type": "object", "title": "Labels",
+                           "additionalProperties": {"type": "string"}}}}),
+            json!({"labels": {"team": "pay"}}),
+            &[],
+        );
+        form.edit_json("{\"labels\": {\"team\": \"pay\", \"tier\": \"1\"}}");
+        assert_eq!(form.json_error(), None);
+        assert!(form.is_changed());
     }
 
     /// QA 86b5b95/01: a key left out of Edit as JSON goes back to its default, and isn't sent:

@@ -576,7 +576,8 @@ impl Ctx {
 
     /// Pushes a scan's events and its report together: the events are delivered first, and
     /// the report is sent only after all of them are (SPEC §8.2, §11.2). If the daemon rejects
-    /// one of the events, the report goes as `partial`.
+    /// one of the events, the report goes as `partial`. An event without a `scan_id` is sent
+    /// with the report's.
     ///
     /// A `complete` report moves where the SDK's scans of its scope resume to the end of its
     /// window, by the rule the SDK's own scans follow: once it is in the outbox. A bridge that

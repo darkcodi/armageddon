@@ -423,6 +423,41 @@ async fn a_report_goes_only_after_all_its_events_are_delivered() {
     );
 }
 
+/// A scan's events are sent with its `scan_id`, the scan run that found them (SPEC §10), so
+/// the daemon and the checker can tie them to their report; one with a `scan_id` of its own
+/// keeps it.
+#[tokio::test]
+async fn a_scans_events_carry_its_scan_id_unless_they_have_their_own() {
+    let daemon = FakeDaemon::start(|_, _| Reply::Default).await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    let mut own = event(2);
+    own.scan_id = Some("its-own".try_into().unwrap());
+    started
+        .ctx()
+        .push_scan(vec![event(1), own], report("s-1", 2))
+        .await
+        .unwrap();
+    started.ctx().push_events(vec![event(3)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter()
+                .filter(|s| s.path == "/v1/events")
+                .flat_map(|s| s.body["events"].as_array().cloned().unwrap_or_default())
+                .count()
+                == 3
+        })
+        .await;
+    let scan_ids: Vec<Value> = daemon
+        .seen()
+        .iter()
+        .filter(|s| s.path == "/v1/events")
+        .flat_map(|s| s.body["events"].as_array().cloned().unwrap_or_default())
+        .map(|e| e["scan_id"].clone())
+        .collect();
+    assert_eq!(scan_ids, [json!("s-1"), json!("its-own"), Value::Null]);
+}
+
 /// A status is latest-wins and goes at once, not behind a backlog of events (SPEC §8.5).
 #[tokio::test]
 async fn a_status_goes_at_once_and_the_latest_wins() {

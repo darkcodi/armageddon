@@ -409,11 +409,18 @@ impl Shared {
         events
             .iter()
             .map(|event| {
+                let body = match scan {
+                    // The scan run that found it (SPEC §10), unless the bridge said otherwise.
+                    Some(report) if event.scan_id.is_none() => serde_json::to_vec(&Event {
+                        scan_id: Some(report.scan_id.clone()),
+                        ..event.clone()
+                    }),
+                    _ => serde_json::to_vec(event),
+                };
                 Ok(NewItem {
                     kind: Kind::Event,
                     scan: scan.map(|s| s.scan_id.clone()),
-                    body: serde_json::to_vec(event)
-                        .map_err(|e| PushError::Encode(e.to_string()))?,
+                    body: body.map_err(|e| PushError::Encode(e.to_string()))?,
                 })
             })
             .collect()

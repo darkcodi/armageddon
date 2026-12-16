@@ -36,7 +36,9 @@ fn a_group_is_approved_whole_in_the_order_given() {
     {
         assert_eq!(row.id, item.id);
         assert_eq!(row.state.name(), StateName::Sending);
-        let Effect::Post { key, .. } = effect;
+        let Effect::Post { key, .. } = effect else {
+            panic!("no Post")
+        };
         let armageddon_proto::local_api::ProposalState::Sending { approval, .. } = &row.state
         else {
             panic!("unexpected")

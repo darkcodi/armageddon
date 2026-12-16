@@ -9,12 +9,13 @@ use armageddon_proto::{ActionContext, ActionRequest, OpaqueId, PayloadHash, Time
 use jiff::SignedDuration;
 use rusqlite::{Connection, TransactionBehavior, params};
 
+use super::executor;
 use super::{
     APPROVABLE, Approved, CallError, Happened, Kind, PayloadCheck, Row, add_activity, answer,
     approver_str, conflict, invalid, invalid_all, load, load_or_not_found, not_found, ns, revision,
     set_state, suggestion_refused,
 };
-use crate::effects::Effect;
+use crate::effects::Executed;
 use crate::store::{Store, StoreError};
 
 /// How long an approval may wait before it begins: SPEC §12.3's deadline, plan §3.4's default.
@@ -48,13 +49,16 @@ fn approvable(
 
 /// Approves `row`'s current revision `by`: the approval with a new key and its deadline, the
 /// action reserved with the JCS bytes of its whole `POST /v1/actions` body, the state
-/// `sending{reserved}` and the Activity row. Answers the `Post` of the bytes read back.
+/// `sending{reserved}` and the Activity row; then the executor begins it, in the same
+/// transaction ([`executor::start`]): its first Post, recorded before it goes, or `not_sent`
+/// when the store already knows a precondition broken.
 fn reserve(
     conn: &Connection,
     row: &Row,
     by: Approver,
     now: jiff::Timestamp,
-) -> Result<Effect, CallError> {
+    out: &mut Executed,
+) -> Result<(), CallError> {
     let Kind::Action {
         bridge,
         kind,
@@ -129,15 +133,8 @@ fn reserve(
     add_activity(conn, row, Happened::Action(&key), now)?;
     conn.prepare_cached("DELETE FROM drafts WHERE proposal_id = ?1")?
         .execute([row.id.as_str()])?;
-
-    let stored: Vec<u8> = conn
-        .prepare_cached("SELECT body FROM actions WHERE idempotency_key = ?1")?
-        .query_row([key.as_str()], |r| r.get(0))?;
-    Ok(Effect::Post {
-        bridge: bridge.clone(),
-        key,
-        body: stored,
-    })
+    executor::start(conn, &key, now, out)?;
+    Ok(())
 }
 
 impl Store {
@@ -158,12 +155,13 @@ impl Store {
             Err(Refusal::Suggestion) => return Err(suggestion_refused("id")),
             Err(Refusal::Conflict) => return Err(conflict(vec![row.conflict()])),
         }
-        let effect = reserve(&tx, &row, Approver::You, now)?;
+        let mut out = Executed::default();
+        reserve(&tx, &row, Approver::You, now, &mut out)?;
         let brief = answer(&tx, &row.id)?;
         tx.commit()?;
         Ok(Approved {
             answer: brief,
-            effects: vec![effect],
+            effects: out.effects,
         })
     }
 
@@ -225,12 +223,13 @@ impl Store {
         tx.prepare_cached("UPDATE proposals SET revision = ?2 WHERE id = ?1")?
             .execute(params![row.id.as_str(), next])?;
         *n = next;
-        let effect = reserve(&tx, &row, Approver::You, now)?;
+        let mut out = Executed::default();
+        reserve(&tx, &row, Approver::You, now, &mut out)?;
         let brief = answer(&tx, &row.id)?;
         tx.commit()?;
         Ok(Approved {
             answer: brief,
-            effects: vec![effect],
+            effects: out.effects,
         })
     }
 
@@ -273,16 +272,16 @@ impl Store {
         if !conflicts.is_empty() {
             return Err(conflict(conflicts));
         }
-        let mut effects = Vec::with_capacity(rows.len());
+        let mut out = Executed::default();
         let mut answers = Vec::with_capacity(rows.len());
         for row in &rows {
-            effects.push(reserve(&tx, row, Approver::You, now)?);
+            reserve(&tx, row, Approver::You, now, &mut out)?;
             answers.push(answer(&tx, &row.id)?);
         }
         tx.commit()?;
         Ok(Approved {
             answer: GroupApproved { rows: answers },
-            effects,
+            effects: out.effects,
         })
     }
 }

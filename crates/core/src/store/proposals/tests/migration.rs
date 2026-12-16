@@ -80,7 +80,7 @@ fn the_migration_runs_on_an_m2_database_that_has_data() {
 
     let source = Store::open(&source_path).unwrap();
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 4);
+    assert_eq!(store.schema_version().unwrap(), Store::known_version());
     assert_eq!(store.bridges().unwrap(), source.bridges().unwrap());
     assert_eq!(store.hellos().unwrap(), source.hellos().unwrap());
     let dana = armageddon_proto::EventId::try_from("slack:msg:C0123:1734259200.000100").unwrap();

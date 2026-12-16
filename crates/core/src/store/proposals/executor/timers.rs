@@ -1,0 +1,163 @@
+//! What the executor does on its own: when a wake comes due, when the daemon starts again, and
+//! when a bridge comes back; and *Check*.
+
+use armageddon_proto::local_api::recent::CheckAction;
+use armageddon_proto::{BridgeId, Timestamp};
+use rusqlite::TransactionBehavior;
+
+use super::send::send;
+use super::{ActionState, Calling, WakeFor, Why, ask, finish, keys, load, posts};
+use crate::effects::Executed;
+use crate::store::proposals::{CallError, not_found};
+use crate::store::{Store, StoreError};
+
+impl Store {
+    /// The earliest wake of any action with no call in flight: when to call [`Store::wake`].
+    pub fn next_wake(&self) -> Result<Option<Timestamp>, StoreError> {
+        let at: Option<i64> = self.conn.query_row(
+            "SELECT min(wake_at) FROM actions WHERE wake_at IS NOT NULL AND calling IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(at.map(crate::store::time::from_ns))
+    }
+
+    /// Every wake due at `now`, for actions with no call in flight: Post again after one that
+    /// never connected, ask again after a Get with no answer, or ask 15 minutes after the
+    /// deadline.
+    pub fn wake(&mut self, now: jiff::Timestamp) -> Result<Executed, StoreError> {
+        let now = Timestamp::from(now);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut out = Executed::default();
+        let due = keys(
+            &tx,
+            "SELECT idempotency_key FROM actions
+             WHERE wake_at <= ?1 AND calling IS NULL ORDER BY wake_at, idempotency_key",
+            [super::ns(now)?],
+        )?;
+        for key in due {
+            let Some(mut a) = load(&tx, &key)? else {
+                continue;
+            };
+            let Some((_, what)) = a.wake.take() else {
+                continue;
+            };
+            if a.state.open() {
+                match what {
+                    WakeFor::Send => send(&tx, &mut a, Why::Retry, now, &mut out)?,
+                    WakeFor::Get => ask(&tx, &mut a, Calling::Get, Why::Retry, now, &mut out)?,
+                    WakeFor::Deadline => {
+                        ask(&tx, &mut a, Calling::Deadline, Why::Deadline, now, &mut out)?
+                    }
+                }
+            }
+            finish(&tx, &a, now, &mut out)?;
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// At the daemon's start: every call in flight died with it. An action with no Post that
+    /// may have reached its bridge is sent (no Post can have gone); every other one still open
+    /// begins with a Get.
+    pub fn resume(&mut self, now: jiff::Timestamp) -> Result<Executed, StoreError> {
+        let now = Timestamp::from(now);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut out = Executed::default();
+        tx.execute(
+            "UPDATE actions SET calling = NULL
+             WHERE calling IS NOT NULL AND state NOT IN ('reserved', 'sent', 'accepted')",
+            [],
+        )?;
+        let open = keys(
+            &tx,
+            "SELECT idempotency_key FROM actions
+             WHERE state IN ('reserved', 'sent', 'accepted') ORDER BY reserved_at, idempotency_key",
+            [],
+        )?;
+        for key in open {
+            let Some(mut a) = load(&tx, &key)? else {
+                continue;
+            };
+            a.calling = None;
+            if posts(&tx, &a.key)?.reached == 0 {
+                a.wake = None;
+                send(&tx, &mut a, Why::Resume, now, &mut out)?;
+            } else {
+                ask(&tx, &mut a, Calling::Resume, Why::Resume, now, &mut out)?;
+            }
+            finish(&tx, &a, now, &mut out)?;
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// `bridge` said hello: it is back. Its actions waiting to Post again after one that never
+    /// connected are sent now, and each of its `unknown` actions you haven't answered is asked
+    /// about again (never sent again), while a Post may still be within its 7 days.
+    pub fn bridge_hello(
+        &mut self,
+        bridge: &BridgeId,
+        now: jiff::Timestamp,
+    ) -> Result<Executed, StoreError> {
+        let now = Timestamp::from(now);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut out = Executed::default();
+        let waiting = keys(
+            &tx,
+            "SELECT idempotency_key FROM actions
+             WHERE bridge_id = ?1 AND calling IS NULL
+               AND (wake_for = 'send' OR (state = 'unknown' AND answered IS NULL))
+             ORDER BY reserved_at, idempotency_key",
+            [bridge.as_str()],
+        )?;
+        for key in waiting {
+            let Some(mut a) = load(&tx, &key)? else {
+                continue;
+            };
+            if matches!(a.wake, Some((_, WakeFor::Send))) && a.state.open() {
+                a.wake = None;
+                send(&tx, &mut a, Why::Retry, now, &mut out)?;
+            } else if a.state == ActionState::Unknown && posts(&tx, &a.key)?.remembered(now) {
+                ask(&tx, &mut a, Calling::Check, Why::Retry, now, &mut out)?;
+            }
+            finish(&tx, &a, now, &mut out)?;
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// `bridges.check_action`: *Check*. Asks the bridge about the key now, unless a call for it
+    /// is already in flight; whatever the answer, it never sends the action again. `not_found`
+    /// unless the key is an action of that bridge.
+    pub fn check_action(
+        &mut self,
+        params: &CheckAction,
+        now: jiff::Timestamp,
+    ) -> Result<Executed, CallError> {
+        let now = Timestamp::from(now);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut out = Executed::default();
+        let a = load(&tx, &params.idempotency_key)?.filter(|a| a.bridge == params.bridge);
+        let Some(mut a) = a else {
+            return Err(not_found(format!(
+                "no action {} on {}",
+                params.idempotency_key, params.bridge
+            )));
+        };
+        if a.calling.is_none() {
+            ask(&tx, &mut a, Calling::Check, Why::Retry, now, &mut out)?;
+            finish(&tx, &a, now, &mut out)?;
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+}

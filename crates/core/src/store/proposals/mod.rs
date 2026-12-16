@@ -5,8 +5,8 @@
 //!   transaction on the store's one connection. A refusal returns before anything is written,
 //!   and the transaction is dropped, so a refused call leaves the database exactly as it was.
 //! - **Time is passed in**, from the daemon's one clock; core never reads one.
-//! - **Effects are data**: an approval returns the [`Effect`] the daemon carries out, a `Post`
-//!   of the bytes stored when the key was reserved.
+//! - **Effects are data**: an approval returns the [`Effect`]s the daemon carries out: the
+//!   executor's first `Post` of the bytes stored when the key was reserved ([`executor`]).
 //! - **Answers and refusals are proto's local-API types**: a [`ProposalBrief`], a `conflict`
 //!   with its [`ProposalConflict`]s, an `invalid_params` at its path. The daemon's API layer
 //!   only routes and checks capability.
@@ -24,6 +24,7 @@
 
 mod approve;
 mod dispositions;
+mod executor;
 mod propose;
 mod read;
 #[cfg(test)]
@@ -85,7 +86,8 @@ impl From<rusqlite::Error> for CallError {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Approved<T> {
     pub answer: T,
-    /// One `Post` per action reserved, in the order of the answer's rows.
+    /// What the executor does first for each action approved, in the order of the answer's rows:
+    /// its first `Post`, or nothing for one the store already shows broken.
     pub effects: Vec<Effect>,
 }
 

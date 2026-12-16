@@ -111,7 +111,13 @@ impl Run {
 
     /// Every new key is new: no approval reuses one (I2).
     fn take(&mut self, effects: &[Effect]) {
-        for Effect::Post { key, bridge, body } in effects {
+        for effect in effects {
+            let Effect::Post {
+                key, bridge, body, ..
+            } = effect
+            else {
+                continue;
+            };
             assert!(self.keys.insert(key.clone()), "{key} was used before");
             let (theirs, stored): (String, Vec<u8>) = self
                 .store

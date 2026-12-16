@@ -26,7 +26,12 @@ fn the_body_is_jcs_hashes_to_the_approval_and_survives_a_round_trip() {
     let id = reply(&mut store, "bytes");
     let params = approve_params(&store, &id);
     let approved = store.approve(&params, t("11:24")).unwrap();
-    let Effect::Post { key, body, bridge } = approved.effects[0].clone();
+    let Effect::Post {
+        key, body, bridge, ..
+    } = approved.effects[0].clone()
+    else {
+        panic!("no Post")
+    };
     assert_eq!(bridge.as_str(), "slack");
     assert_eq!(
         body,

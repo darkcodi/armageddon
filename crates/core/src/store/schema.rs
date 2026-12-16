@@ -3,7 +3,7 @@
 //! a change is a new step at the end.
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5];
 
 /// Times are integer nanoseconds since 1970, UTC ([`super::time`]).
 const V1: &str = r#"
@@ -169,7 +169,7 @@ CREATE INDEX requests_open ON requests (deadline) WHERE state IN ('created', 'se
 /// - A proposal's current revision must exist when its transaction commits.
 /// - `body` is the JCS bytes of the whole `POST /v1/actions` body, made once at reservation:
 ///   the executor sends exactly those bytes on every attempt.
-/// - `actions.state` has no CHECK: M4-core-executor designs its states and guards the column.
+/// - `actions.state` has no CHECK here: V5 guards it.
 /// - `events_by_id` and `events_by_location` find what a proposal names: an event by id on any
 ///   bridge, and the latest event in a channel.
 const V4: &str = r#"
@@ -311,4 +311,114 @@ CREATE INDEX feedback_by_proposal ON feedback (proposal_id);
 CREATE INDEX events_by_id       ON events (id);
 CREATE INDEX events_by_location ON events (bridge_id, json_extract(event, '$.location.ref'))
   WHERE deleted = 0;
+"#;
+
+/// Version 5 (M4-core-executor): what the executor knows of each action, from its reserved key
+/// to its final outcome (SPEC §12.6, §17.2), and every call it made.
+///
+/// - `call` counts the calls made for a key, and `calling` is the one in flight, at most one: an
+///   answer quotes its call, and one for any other changes nothing.
+/// - `wake_at` and `wake_for` are the next thing the executor does on its own: send again, ask
+///   again, or ask 15 minutes after the deadline.
+/// - `outcome` is the bridge's outcome as received, in JCS; `outcomes` how many were recorded
+///   (an `unknown` is replaced once). `receipt_ref` finds the action from your own event.
+/// - `action_calls` holds each Post and each Get of the executor's own loop with its answer. The
+///   asks it makes when the bridge comes back or you press *Check* are counted in `asks`.
+///
+/// The database keeps the rules too: a state is one of nine; a bridge's final outcome never
+/// changes; an action that never reached the bridge never becomes sent; an outcome is replaced
+/// only when it was `unknown`, once, by `succeeded` or `failed`; no Post at or after the
+/// deadline, none for an action settled, at most five that may have reached the bridge, and at
+/// most 64 calls for an action.
+const V5: &str = r#"
+ALTER TABLE actions ADD COLUMN call INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE actions ADD COLUMN calling TEXT
+  CHECK (calling IN ('post', 'get', 'resume', 'deadline', 'check'));
+ALTER TABLE actions ADD COLUMN wake_at INTEGER;
+ALTER TABLE actions ADD COLUMN wake_for TEXT CHECK (wake_for IN ('send', 'get', 'deadline'));
+ALTER TABLE actions ADD COLUMN misses INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE actions ADD COLUMN heard_at INTEGER;
+ALTER TABLE actions ADD COLUMN outcome TEXT;
+ALTER TABLE actions ADD COLUMN outcomes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE actions ADD COLUMN unknown_by TEXT CHECK (unknown_by IN ('bridge', 'daemon'));
+ALTER TABLE actions ADD COLUMN settled_at INTEGER;
+ALTER TABLE actions ADD COLUMN finding TEXT;
+ALTER TABLE actions ADD COLUMN answered INTEGER CHECK (answered IN (0, 1));
+ALTER TABLE actions ADD COLUMN answered_at INTEGER;
+ALTER TABLE actions ADD COLUMN asks INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE actions ADD COLUMN last_ask_at INTEGER;
+ALTER TABLE actions ADD COLUMN receipt_ref TEXT;
+
+CREATE INDEX actions_by_receipt ON actions (bridge_id, receipt_ref) WHERE receipt_ref IS NOT NULL;
+CREATE INDEX actions_waking ON actions (wake_at) WHERE wake_at IS NOT NULL;
+CREATE INDEX actions_by_state ON actions (state, bridge_id);
+
+CREATE TRIGGER actions_state_known BEFORE UPDATE OF state ON actions
+WHEN NEW.state NOT IN ('reserved', 'sent', 'accepted', 'succeeded', 'failed', 'rejected',
+                       'unknown', 'expired', 'not_sent')
+BEGIN SELECT RAISE(ABORT, 'no such action state'); END;
+CREATE TRIGGER actions_state_known_at_first BEFORE INSERT ON actions
+WHEN NEW.state IS NOT 'reserved'
+BEGIN SELECT RAISE(ABORT, 'an action begins reserved'); END;
+CREATE TRIGGER actions_never_reserved_again BEFORE UPDATE OF state ON actions
+WHEN NEW.state = 'reserved' AND OLD.state IS NOT 'reserved'
+BEGIN SELECT RAISE(ABORT, 'an action is reserved once'); END;
+CREATE TRIGGER actions_final_stays BEFORE UPDATE OF state ON actions
+WHEN OLD.state IN ('succeeded', 'failed', 'rejected') AND NEW.state IS NOT OLD.state
+BEGIN SELECT RAISE(ABORT, 'a bridge''s final outcome is final'); END;
+CREATE TRIGGER actions_unsent_stays_unsent BEFORE UPDATE OF state ON actions
+WHEN OLD.state IN ('expired', 'not_sent') AND NEW.state IS NOT OLD.state
+  AND (NEW.state NOT IN ('succeeded', 'unknown')
+       OR NOT EXISTS (SELECT 1 FROM action_calls c
+                      WHERE c.idempotency_key = NEW.idempotency_key AND c.call = 'post'
+                        AND c.answer IS NOT 'not_delivered'))
+BEGIN SELECT RAISE(ABORT, 'an action that never reached the bridge never happened'); END;
+CREATE TRIGGER actions_outcome_once BEFORE UPDATE OF outcome ON actions
+WHEN OLD.outcome IS NOT NULL AND NEW.outcome IS NOT OLD.outcome
+  AND (NEW.outcome IS NULL OR OLD.outcomes >= 2
+       OR json_extract(OLD.outcome, '$.status') IS NOT 'unknown'
+       OR json_extract(NEW.outcome, '$.status') NOT IN ('succeeded', 'failed'))
+BEGIN SELECT RAISE(ABORT, 'an outcome changes only from unknown, once'); END;
+CREATE TRIGGER actions_outcome_is_its_own BEFORE UPDATE OF outcome ON actions
+WHEN NEW.outcome IS NOT NULL
+  AND json_extract(NEW.outcome, '$.idempotency_key') IS NOT NEW.idempotency_key
+BEGIN SELECT RAISE(ABORT, 'an outcome is its own key''s'); END;
+
+CREATE TABLE action_calls (
+  idempotency_key TEXT NOT NULL REFERENCES actions (idempotency_key),
+  n               INTEGER NOT NULL,
+  call            TEXT NOT NULL CHECK (call IN ('post', 'get')),
+  why             TEXT NOT NULL CHECK (why IN ('send', 'retry', 'resume', 'deadline')),
+  at              INTEGER NOT NULL,
+  answer          TEXT CHECK (answer IN ('accepted', 'pending', 'final', 'refused', 'conflict',
+                                         'not_found', 'no_answer', 'not_delivered')),
+  answered_at     INTEGER,
+  PRIMARY KEY (idempotency_key, n)
+) STRICT;
+CREATE TRIGGER action_calls_post_in_time BEFORE INSERT ON action_calls
+WHEN NEW.call = 'post'
+  AND NEW.at >= (SELECT deadline FROM approvals WHERE idempotency_key = NEW.idempotency_key)
+BEGIN SELECT RAISE(ABORT, 'no Post at or after the deadline'); END;
+CREATE TRIGGER action_calls_post_unsettled BEFORE INSERT ON action_calls
+WHEN NEW.call = 'post'
+  AND (SELECT state FROM actions WHERE idempotency_key = NEW.idempotency_key)
+      NOT IN ('reserved', 'sent', 'accepted')
+BEGIN SELECT RAISE(ABORT, 'no Post for an action settled'); END;
+CREATE TRIGGER action_calls_five_posts BEFORE INSERT ON action_calls
+WHEN NEW.call = 'post'
+  AND (SELECT count(*) FROM action_calls
+       WHERE idempotency_key = NEW.idempotency_key AND call = 'post'
+         AND answer IS NOT 'not_delivered') >= 5
+BEGIN SELECT RAISE(ABORT, 'at most five Posts may reach the bridge'); END;
+CREATE TRIGGER action_calls_bounded BEFORE INSERT ON action_calls
+WHEN (SELECT count(*) FROM action_calls WHERE idempotency_key = NEW.idempotency_key) >= 64
+BEGIN SELECT RAISE(ABORT, 'at most 64 calls for an action'); END;
+CREATE TRIGGER action_calls_never_change
+BEFORE UPDATE OF idempotency_key, n, call, why, at ON action_calls
+BEGIN SELECT RAISE(ABORT, 'a call is never changed'); END;
+CREATE TRIGGER action_calls_answered_once BEFORE UPDATE OF answer, answered_at ON action_calls
+WHEN OLD.answer IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'a call is answered once'); END;
+CREATE TRIGGER action_calls_stay BEFORE DELETE ON action_calls
+BEGIN SELECT RAISE(ABORT, 'a call is never removed'); END;
 "#;

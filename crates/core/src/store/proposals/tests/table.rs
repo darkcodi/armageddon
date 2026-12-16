@@ -468,7 +468,7 @@ fn check(
                 let ProposalState::Sending { approval, step } = get(&store, id).brief.state else {
                     panic!("unexpected")
                 };
-                assert_eq!(step, SendStep::Reserved, "{case}");
+                assert_eq!(step, SendStep::Sent, "{case}: its first Post recorded");
                 if let Some(old) = old {
                     assert_ne!(
                         approval.idempotency_key, old.idempotency_key,
@@ -721,7 +721,9 @@ fn a_draft_changes_nothing_approved_and_a_retry_keeps_the_old_key() {
     let approved = store
         .approve(&approve_params(&store, &id), t("11:30"))
         .unwrap();
-    let crate::effects::Effect::Post { key, .. } = &approved.effects[0];
+    let crate::effects::Effect::Post { key, .. } = &approved.effects[0] else {
+        panic!("no Post")
+    };
     assert_ne!(*key, old.idempotency_key);
     assert!(
         get(&store, &id).action.unwrap().draft.is_none(),

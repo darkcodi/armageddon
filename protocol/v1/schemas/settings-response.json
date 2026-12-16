@@ -1,0 +1,50 @@
+{
+  "$comment": "SPEC §9.2. Generated from crates/proto by `cargo xtask schemas`; don't edit.",
+  "$defs": {
+    "Name": {
+      "description": "At most 512 bytes of UTF-8, no control characters",
+      "maxLength": 512,
+      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+      "type": "string"
+    },
+    "Revision": {
+      "maxLength": 128,
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v1/settings`: the current values, secrets withheld (SPEC §9.2).",
+  "properties": {
+    "revision": {
+      "$ref": "#/$defs/Revision"
+    },
+    "secrets_set": {
+      "default": [],
+      "description": "The secrets that have a value.",
+      "items": {
+        "$ref": "#/$defs/Name"
+      },
+      "type": [
+        "array",
+        "null"
+      ]
+    },
+    "values": {
+      "additionalProperties": false,
+      "default": {},
+      "description": "Every value but the secrets.",
+      "patternProperties": {
+        "^[^\\x00-\\x1f\\x7f-\\x9f]+$": true
+      },
+      "type": [
+        "object",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "revision"
+  ],
+  "title": "SettingsGet",
+  "type": "object"
+}

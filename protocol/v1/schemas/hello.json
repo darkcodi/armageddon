@@ -1,0 +1,299 @@
+{
+  "$comment": "SPEC §8.1. Generated from crates/proto by `cargo xtask schemas`; don't edit.",
+  "$defs": {
+    "Account": {
+      "description": "Who actions are performed as: the source's user id, handle and display name. The app shows it on every card, and the daemon uses it to recognise the user's own activity.",
+      "properties": {
+        "display_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "$ref": "#/$defs/OpaqueId"
+        },
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id"
+      ],
+      "type": "object"
+    },
+    "ActionKind": {
+      "description": "A standard kind (SPEC §15), a vendor kind x.<system>.<name>, or a newer kind",
+      "maxLength": 128,
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_-]+)*$",
+      "type": "string"
+    },
+    "ActionKindDecl": {
+      "description": "An action kind a bridge performs.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/ActionKind"
+        },
+        "label": {
+          "type": "string"
+        },
+        "payload_schema": {
+          "default": null,
+          "description": "A JSON Schema for the payload; `null` for a standard kind, whose schema is SPEC's."
+        },
+        "preconditions": {
+          "default": [],
+          "description": "The preconditions the bridge checks for this kind (SPEC §12.4).",
+          "items": {
+            "$ref": "#/$defs/PreconditionName"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "kind",
+        "label"
+      ],
+      "type": "object"
+    },
+    "BridgeInfo": {
+      "description": "The bridge, for display.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "type": "object"
+    },
+    "BridgeState": {
+      "description": "A bridge's own state, in hello, status and health (SPEC §7.4).",
+      "oneOf": [
+        {
+          "const": "ok",
+          "description": "Working.",
+          "type": "string"
+        },
+        {
+          "const": "degraded",
+          "description": "Working partly; `message` says what.",
+          "type": "string"
+        },
+        {
+          "const": "needs_settings",
+          "description": "Cannot work until the user sets something; `message` says what.",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "Cannot work; `message` says why.",
+          "type": "string"
+        }
+      ]
+    },
+    "EventKind": {
+      "description": "A standard kind (SPEC §15), a vendor kind x.<system>.<name>, or a newer kind",
+      "maxLength": 128,
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_-]+)*$",
+      "type": "string"
+    },
+    "HelloLimits": {
+      "properties": {
+        "max_in_flight": {
+          "description": "How many daemon calls the bridge accepts at once; 4 when absent.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "LoopbackUrl": {
+      "pattern": "^http://(127\\.0\\.0\\.1|\\[::1\\]|localhost)(:[0-9]{1,5})?(/[^\\x00-\\x20\\x7f-\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]*)?$",
+      "type": "string"
+    },
+    "OpaqueId": {
+      "description": "At most 512 bytes of UTF-8, no control characters",
+      "maxLength": 512,
+      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+      "type": "string"
+    },
+    "PreconditionName": {
+      "description": "At most 512 bytes of UTF-8, no control characters",
+      "maxLength": 512,
+      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+      "type": "string"
+    },
+    "ProtocolVersion": {
+      "pattern": "^1\\.(0|[1-9][0-9]{0,8})$",
+      "type": "string"
+    },
+    "RequestKind": {
+      "description": "A standard kind (SPEC §15), a vendor kind x.<system>.<name>, or a newer kind",
+      "maxLength": 128,
+      "pattern": "^[a-z][a-z0-9_]*(\\.[a-z0-9_-]+)*$",
+      "type": "string"
+    },
+    "RequestKindDecl": {
+      "description": "A request kind a bridge answers.",
+      "properties": {
+        "kind": {
+          "$ref": "#/$defs/RequestKind"
+        },
+        "params_schema": true,
+        "result_schema": true
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "Scope": {
+      "description": "One thing a bridge watches.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/ScopeId"
+        },
+        "interval_seconds": {
+          "default": null,
+          "description": "How often it is scanned. `null` means on events only, which is never counted as stale.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kind": {
+          "description": "Free-form: `channel`, `search`, `project`, `queue`, …",
+          "type": "string"
+        },
+        "label": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "label",
+        "kind"
+      ],
+      "type": "object"
+    },
+    "ScopeId": {
+      "pattern": "^[A-Za-z0-9:._/@#-]{1,200}$",
+      "type": "string"
+    },
+    "System": {
+      "pattern": "^[a-z][a-z0-9-]{0,31}$",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`POST /v1/hello`: who the bridge is and what it can do (SPEC §8.1). Each hello replaces the previous one entirely (SPEC §7.5).",
+  "properties": {
+    "account": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Account"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Who actions are performed as."
+    },
+    "action_kinds": {
+      "description": "The actions it performs. `test.echo` must be one (SPEC §8.1).",
+      "items": {
+        "$ref": "#/$defs/ActionKindDecl"
+      },
+      "type": "array"
+    },
+    "base_url": {
+      "$ref": "#/$defs/LoopbackUrl",
+      "description": "Where the bridge serves SPEC §9: loopback only."
+    },
+    "bridge": {
+      "$ref": "#/$defs/BridgeInfo"
+    },
+    "event_kinds": {
+      "description": "The kinds it may emit.",
+      "items": {
+        "$ref": "#/$defs/EventKind"
+      },
+      "type": "array"
+    },
+    "limits": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HelloLimits"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "message": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "protocol": {
+      "$ref": "#/$defs/ProtocolVersion"
+    },
+    "request_kinds": {
+      "description": "The requests it answers. `test.ping` must be one.",
+      "items": {
+        "$ref": "#/$defs/RequestKindDecl"
+      },
+      "type": "array"
+    },
+    "scopes": {
+      "description": "What the bridge watches; at most 200.",
+      "items": {
+        "$ref": "#/$defs/Scope"
+      },
+      "maxItems": 200,
+      "type": "array"
+    },
+    "settings_schema": {
+      "description": "The bridge's settings as a JSON Schema (SPEC §14). Absent: nothing the app can edit."
+    },
+    "state": {
+      "$ref": "#/$defs/BridgeState"
+    },
+    "system": {
+      "$ref": "#/$defs/System",
+      "description": "The ref system this bridge speaks for."
+    }
+  },
+  "required": [
+    "protocol",
+    "bridge",
+    "base_url",
+    "system",
+    "state",
+    "scopes",
+    "event_kinds",
+    "action_kinds",
+    "request_kinds"
+  ],
+  "title": "Hello",
+  "type": "object"
+}

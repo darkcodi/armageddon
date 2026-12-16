@@ -1,0 +1,54 @@
+{
+  "$comment": "SPEC §9.1. Generated from crates/proto by `cargo xtask schemas`; don't edit.",
+  "$defs": {
+    "BridgeState": {
+      "description": "A bridge's own state, in hello, status and health (SPEC §7.4).",
+      "oneOf": [
+        {
+          "const": "ok",
+          "description": "Working.",
+          "type": "string"
+        },
+        {
+          "const": "degraded",
+          "description": "Working partly; `message` says what.",
+          "type": "string"
+        },
+        {
+          "const": "needs_settings",
+          "description": "Cannot work until the user sets something; `message` says what.",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "Cannot work; `message` says why.",
+          "type": "string"
+        }
+      ]
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`GET /v1/health` (SPEC §9.1).",
+  "properties": {
+    "message": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "state": {
+      "$ref": "#/$defs/BridgeState"
+    },
+    "version": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "state"
+  ],
+  "title": "Health",
+  "type": "object"
+}

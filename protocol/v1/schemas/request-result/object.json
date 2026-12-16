@@ -1,0 +1,118 @@
+{
+  "$comment": "SPEC §13.4. Generated from crates/proto by `cargo xtask schemas`; don't edit.",
+  "$defs": {
+    "FieldString": {
+      "description": "At most 4 KiB (4,096 bytes) of UTF-8",
+      "maxLength": 4096,
+      "type": "string"
+    },
+    "FieldValue": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/FieldString"
+        },
+        {
+          "type": "number"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "items": {
+            "$ref": "#/$defs/FieldString"
+          },
+          "maxItems": 100,
+          "type": "array"
+        }
+      ]
+    },
+    "Fields": {
+      "additionalProperties": {
+        "$ref": "#/$defs/FieldValue"
+      },
+      "maxProperties": 50,
+      "type": "object"
+    },
+    "Link": {
+      "pattern": "^[^\\x00-\\x1f\\x7f-\\x9f]+$",
+      "type": "string"
+    },
+    "Ref": {
+      "description": "system:type:key (SPEC §6.1), at most 512 bytes",
+      "maxLength": 512,
+      "pattern": "^[a-z][a-z0-9-]{0,31}:[a-z][a-z0-9_.-]{0,31}:[^\\x00-\\x20\\x7f-\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff]+$",
+      "type": "string"
+    },
+    "Text": {
+      "description": "At most 64 KiB (65,536 bytes) of UTF-8",
+      "maxLength": 65536,
+      "type": "string"
+    },
+    "TextFormat": {
+      "description": "How a text is written (SPEC §10.1, §15.2). Plain when absent.",
+      "enum": [
+        "plain",
+        "markdown"
+      ],
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`object`'s result: the current state of a ticket, MR, alert, …",
+  "properties": {
+    "fields": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Fields"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "ref": {
+      "$ref": "#/$defs/Ref"
+    },
+    "text": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Text"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "text_format": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/TextFormat"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "title": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "url": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Link"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "ref"
+  ],
+  "title": "ObjectResult",
+  "type": "object"
+}

@@ -7,6 +7,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+armageddon-proto.workspace = true
 
 [lints]
 workspace = true

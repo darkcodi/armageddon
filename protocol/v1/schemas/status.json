@@ -1,0 +1,64 @@
+{
+  "$comment": "SPEC §8.5. Generated from crates/proto by `cargo xtask schemas`; don't edit.",
+  "$defs": {
+    "BridgeState": {
+      "description": "A bridge's own state, in hello, status and health (SPEC §7.4).",
+      "oneOf": [
+        {
+          "const": "ok",
+          "description": "Working.",
+          "type": "string"
+        },
+        {
+          "const": "degraded",
+          "description": "Working partly; `message` says what.",
+          "type": "string"
+        },
+        {
+          "const": "needs_settings",
+          "description": "Cannot work until the user sets something; `message` says what.",
+          "type": "string"
+        },
+        {
+          "const": "error",
+          "description": "Cannot work; `message` says why.",
+          "type": "string"
+        }
+      ]
+    },
+    "Timestamp": {
+      "description": "RFC 3339 in UTC with Z, e.g. 2026-12-15T10:00:00Z (SPEC §3)",
+      "format": "date-time",
+      "type": "string"
+    }
+  },
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "description": "`POST /v1/status`: a one-line state change (SPEC §8.5).",
+  "properties": {
+    "message": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "state": {
+      "$ref": "#/$defs/BridgeState"
+    },
+    "until": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Timestamp"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "When the condition is expected to end."
+    }
+  },
+  "required": [
+    "state"
+  ],
+  "title": "StatusPush",
+  "type": "object"
+}

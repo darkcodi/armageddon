@@ -1,0 +1,637 @@
+# Armageddon: implementation plan
+
+Status: draft, 2026-12-15. Nothing is built yet: the repository holds the docs, the design and an
+empty `armageddon` package. This plan turns them into milestones, each ending in something that
+runs.
+
+| Topic | Source of truth |
+| --- | --- |
+| Everything between the daemon and bridges | [`protocol/v1/SPEC.md`](../protocol/v1/SPEC.md) |
+| Everything the user sees | [`design/DESIGN.md`](design/DESIGN.md), its frames in [`design/mock/png/`](design/mock/png/) and the tokens in [`design/tokens/`](design/tokens/). [`design/BRIEF.md`](design/BRIEF.md) is the request it answered; where they differ, DESIGN wins |
+| Architecture and principles | [`vision.md`](vision.md). Its UI section predates DESIGN v2, which replaces it |
+| Background | [`jarvis.md`](jarvis.md), [`armada.md`](armada.md) |
+
+Contents: [Constraints](#1-constraints-and-invariants) · [Fixes before code](#2-fixes-before-code) ·
+[Architecture](#3-architecture) · [Milestones](#4-milestones) ·
+[Order](#5-order-and-parallel-tracks) · [Testing](#6-testing) · [Risks](#7-risks) ·
+[Decisions](#8-decisions-for-you) · [Not building](#9-not-building)
+
+---
+
+## 1. Constraints and invariants
+
+- **Rust only**, UI included. No JavaScript or TypeScript anywhere, build and CI included: CI runs
+  `cargo xtask`. gpui-kit's JavaScript extension runtime (`gpui-shell`) is never enabled.
+- **Linux** (Fedora, Wayland and X11) **and macOS**, both checked in every milestone.
+- **Local, one user.** No remote hosts.
+- **Claude Code only** for agents now. Agents and inference sit behind traits so Pi and Ollama can
+  follow.
+
+The invariants come from vision's principles. Each one is a test suite, not a guideline.
+
+| # | Invariant | Held by |
+| --- | --- | --- |
+| I1 | Nothing goes out without an approval of that exact revision, payload and preconditions: yours, or an autonomy level you set. No agent has a path to approve | Approval records; the API's `decide` capability (§3.3) |
+| I2 | At most one execution per idempotency key. An unclear result is `unknown`, never retried blindly | The executor (§3.4); crash tests |
+| I3 | A source that failed or lagged is never shown as "nothing happened" | Coverage (SPEC §11); the empty-Inbox states |
+| I4 | Event content is data, never instructions | Prompt framing; an injection corpus (M6) |
+| I5 | The daemon owns all state; closing the app changes nothing | `app` never links `core` (§3.1) |
+| I6 | Amber means "needs you", and nothing else | State tokens; `warning.*` mapped to degraded |
+
+## 2. Fixes before code
+
+Found while reading. All are small; they're done in M0 so nobody builds against a contradiction.
+
+| # | Where | Problem | Fix |
+| --- | --- | --- | --- |
+| F1 | `design/tokens/armageddon-theme.json` | Stale since v1: `radius` 6, `radius.lg` 10, `window.radius` 10, `shadow` false. DESIGN.md and `mockgen.rs` say 8, 12, 12, and shadows on floating things | Run `target/mockgen tokens`. Checked: only those four keys change; colours, states and contrast stay identical |
+| F2 | Frames `bridge-add-2`, `bridge-coverage` | URL-mode bridges at `https://bridges.acme.dev/confluence` and `https://splunk-bridge.acme.dev`. SPEC §3 allows only loopback `http` | Show `http://127.0.0.1:<port>` and re-render (D3) |
+| F3 | SPEC §14 vs frame `bridge-settings` | The form shows a unit after a number ("per minute"), which §14 can't express, and a boolean as a switch where §14 says checkbox | Add an `x-unit` annotation; say booleans render as switches |
+| F4 | vision.md roles vs the frames | The vision lists `planner` and no `drafter`; the frames show a Drafter | Roles: `assistant`, `drafter`, `reviewer`, `coder`, `investigator` (sessions) and `triage`, `summarize` (single calls). Triage and playbooks do the planning |
+| F5 | SPEC §15.2 | No action kind opens an MR, and publishing a branch is a local `git push`, not a bridge call. The vision wants both as separate proposals | Before M8d: `change.open` as a standard kind (additive), and `git.push` as an action the executor runs itself |
+| F6 | SPEC §12.2 | "Canonical JSON (keys sorted, no insignificant whitespace)" doesn't define key order or number format | Name RFC 8785 (JCS) |
+| F7 | vision.md §UI and roadmap | They describe a title bar, status bar and Bridges tab that DESIGN v2 removed; the roadmap is superseded by this plan | Point both here and to DESIGN.md |
+
+Checked and fine:
+- The installed Claude Code is 2.1.348 (vision cites 2.1.347). It has every flag vision relies on,
+  plus `--tools`, `--restricted`, `--max-budget-usd` and `--no-session-persistence`, which this
+  plan also uses.
+- `gpui-component` 1.0.0's default `gpui-pre` feature depends on exactly `gpui` 0.3.0, the
+  version vision picked, so the pins agree.
+
+## 3. Architecture
+
+### 3.1 Workspace
+
+```
+Cargo.toml             virtual workspace, edition 2024, exact pins in [workspace.dependencies]
+rust-toolchain.toml    pinned stable (1.100.1 today)
+crates/
+  proto/    wire types: bridge protocol v1 (public) and the local API (private)
+  core/     domain, SQLite storage, ingest, coverage, correlation, proposals, policy and the
+            executor's state machine. Synchronous and deterministic; no network code
+  bridge/   the daemon's client for bridges (SPEC §9, §17), and a bridge SDK: serves §9, durable
+            outbox, retries, idempotency store
+  agents/   AgentRuntime and Inference traits, the Claude Code driver, roles and prompts
+  daemon/   armageddond: tokio, HTTP for bridges, the Unix-socket API, the bridge supervisor,
+            the scheduler, the MCP server, the executor
+  app/      armageddon: the GPUI app
+  cli/      armctl: commands, the MCP and hook shims, `bridge mock`, `bridge check`
+xtask/                 ci, schemas, install, bundle: the only build scripting
+fixtures/              the BRIEF §10 story: mock-bridge scenarios and app snapshots
+protocol/v1/schemas/   generated from proto, committed, checked in CI
+```
+
+`app` depends on `proto` and the GPUI stack only. It never links `core`, so the thin-client rule
+(I5) holds by construction, and the app builds faster.
+
+| Need | Choice | Note |
+| --- | --- | --- |
+| UI | `gpui-kit` 1.0.0 (GPUI 0.3.0, gpui-base, gpui-component and assets in one crate), or `gpui` =0.3.0 with `gpui-component` =1.0.0 | S1 picks. gpui-kit's features name `x11` but not `wayland`, so S1 proves a native Wayland window |
+| Async | `tokio` | Daemon, CLI, bridge SDK. Not the app: GPUI has its own executor |
+| HTTP | `axum` 0.8 with `tower-http` (gzip, limits, timeouts); `reqwest` (rustls) for calls to bridges | |
+| Storage | `rusqlite`, bundled, with FTS5 | One writer |
+| Types | `serde`, `serde_json`, `schemars` 1.x; `jsonschema` to validate payloads and settings | |
+| Time, ids | `jiff` (gpui-component already uses it), `ulid` | One time crate everywhere |
+| Secrets | `keyring` | Secret Service on Linux, Keychain on macOS |
+| Terminal | `alacritty_terminal` 0.26 under our own GPUI element | S2 decides |
+| Logs | `tracing` with a redacting layer | SPEC §19: no secrets in logs |
+
+### 3.2 Processes and files
+
+| Process | Serves or starts | Talks to |
+| --- | --- | --- |
+| `armageddond` | HTTP on `127.0.0.1:47821` (SPEC §8); the API socket at `$XDG_RUNTIME_DIR/armageddon/api.sock` (macOS: in `~/Library/Application Support/Armageddon/`); command-mode bridges; `claude` processes | Bridges, the app, `armctl` |
+| `armageddon` | A PTY while you drive an agent | The daemon |
+| `armctl` | stdio, when Claude Code runs it as our MCP server or a hook | The daemon |
+
+- **Data**: `$XDG_DATA_HOME/armageddon/` on Linux, `~/Library/Application Support/Armageddon/` on
+  macOS: the database, `bridges/<id>/` (SPEC §7.2), `worktrees/`, `logs/`.
+- **Secrets**: the keyring only.
+- **Settings** live in the database and are edited in the Settings window. `config.toml` holds
+  only what is needed before the database opens (data directory, port).
+- **Service**: a systemd user unit or a launchd agent, installed at first run. The app starts it
+  when it isn't running.
+
+### 3.3 The local API
+
+- **Framing**: newline-delimited JSON on the Unix socket. A request `{id, method, params}` is
+  answered by `{id, result}` or `{id, error}`; after `subscribe`, the daemon pushes
+  `{topic, data}`. There's no HTTP here, so the app needs neither tokio nor an HTTP stack: a
+  reader thread feeds a channel that a GPUI task drains.
+- **Content**: domain objects, plus facts only the domain can compute (who has waited since when,
+  coverage per scope, needs-you counts). All wording is the app's, so the copy lives in one place.
+- **Capabilities**, per connection:
+
+| Capability | Covers | Granted to |
+| --- | --- | --- |
+| `read` | Everything you can see | Every client |
+| `operate` | Defer, dismiss, notes, watches, scan now, start and stop agents | The app, `armctl`, the assistant |
+| `decide` | Approve, edit and approve, autonomy, rules, bridges and their secrets | The app only, recognised by peer credentials: `SO_PEERCRED` and `/proc/<pid>/exe` on Linux, `LOCAL_PEERPID` and `proc_pidpath` on macOS |
+
+Agents reach the daemon through MCP, with their role's tools (§3.5). `armctl` has no `decide`
+verbs in v1. Processes that run as you are not a hard boundary, so the real guard is the tools:
+only the coder has a shell, and that shell is fenced. The peer check raises the bar for the rest.
+
+### 3.4 The decision path
+
+```
+event ─▶ ingest: validate, dedupe, revisions, late ─▶ correlate: subject and refs → workstream
+  ─▶ triage: rules, then one batched call per burst ─▶ playbook ─▶ an agent drafts
+  ─▶ propose_action: payload checked against SPEC §15.2 or the bridge's payload_schema
+  ─▶ Inbox card ─▶ approval {revision, payload_hash, preconditions, deadline}
+  ─▶ executor ─▶ POST /v1/actions ─▶ outcome ─▶ your own event matched by receipt.ref ─▶ Activity
+```
+
+- `payload_hash` is SHA-256 over the JCS form (F6) of `{kind, payload, preconditions}`. The
+  executor serialises the body once, when it reserves the key, stores it, and sends exactly those
+  bytes on every attempt.
+- Preconditions are fixed at approval, from what the proposal was based on. `not_replied_since` is
+  the time of the message being answered (SPEC §21.3), `change_head_sha` the reviewed commit,
+  `ticket_status` the status seen. Only those the bridge declared for the kind are sent.
+- The deadline defaults to approval plus 15 minutes.
+- Before sending, the daemon checks what it already knows (you replied; the MR moved on). If the
+  proposal no longer holds, nothing is sent and the card says why.
+- A retry after `failed` needs a new approval and gets a new key.
+- Approvals made by policy (countdown, auto) are recorded as such.
+
+| Card state (DESIGN) | In the model |
+| --- | --- |
+| Pending | A revision with no approval |
+| Editing | A draft of revision n+1. Approving while editing creates n+1 and approves it |
+| Countdown | A policy approval scheduled at a time; `C` cancels it |
+| Sending | The action moves `reserved` → `sent` → `accepted` |
+| Sent | `succeeded`, with the receipt's link |
+| Failed | `failed`, or `rejected` for a reason not listed below |
+| Not sent: conditions changed | `rejected` with `precondition_failed`, or the daemon's own check before sending |
+| Unknown | `unknown`: amber until you answer *Did it post?* |
+| Stale | The source changed after drafting; it must be re-checked before it can be approved |
+| Expired | The deadline passed before the action began |
+| Deferred, Dismissed, Hidden by a rule | Dispositions of the proposal |
+
+### 3.5 Agents
+
+| Role | Runs as | Built-in tools (`--tools`) | Through MCP | Directory |
+| --- | --- | --- | --- | --- |
+| `triage`, `summarize` | One structured call per burst, no session | None | None | None |
+| `drafter` | Session | None | read, `propose_action` | An empty per-run directory |
+| `assistant` | Session | None | read, operate, `propose_action`, `ask_user` | An empty per-run directory |
+| `investigator` | Session | None | read, `bridge.request` (searches not pre-allowed ask you first), `propose_action` | An empty per-run directory |
+| `reviewer` | Session | `Read`, `Grep`, `Glob` | read, `propose_action` | A worktree at the MR's head |
+| `coder` | Session | Those, plus `Edit`, `Write` and `Bash`, fenced to the worktree | read, `propose_action` | A worktree; pushing is a proposal |
+
+- **Sessions** run `claude -p --input-format stream-json --output-format stream-json` with
+  `--session-id` or `--resume`, `--restricted` (your own Claude settings are ignored), `--tools`,
+  `--mcp-config` naming only ours with `--strict-mcp-config`, `--settings` with our hooks,
+  `--permission-prompts host`, `--model`, `--append-system-prompt` and `--max-budget-usd`.
+  Credential-like environment variables are removed.
+- **Inference** goes through Claude Code too: `claude -p --json-schema --tools "" --restricted
+  --no-session-persistence`. That means one sign-in and no API key. Another implementation (the
+  API, Ollama) can replace it behind the trait.
+- **Permission prompts** go to the daemon, which shows each one as an Inbox card and as a bar
+  under the session.
+- **MCP tools**, served by the daemon through `armctl mcp`: `events.search`, `events.get`,
+  `workstream.get`, `workstream.note`, `bridge.request`, `pin.set`, `propose_action`, `ask_user`.
+  `bridge.request` is asynchronous: the turn ends, and the agent is woken with the answer. No tool
+  approves.
+- **Open live**: the daemon parks its driver (interrupt, then stop), marks the session as driven
+  by you, and the app runs `claude --resume <id>` in its terminal. *Hand back*, or the app
+  disconnecting, returns the session to the daemon, which resumes it headless. Only one driver at
+  a time.
+- **Models**: Haiku for triage and summarize, Opus for sessions, as the frames show. Each is a
+  setting.
+
+### 3.6 The app
+
+- **Windows**: the main window and the Settings window, laid out as in DESIGN.
+- **Theme**: `armageddon-theme.json` is loaded into gpui-component's theme registry from an
+  embedded string. `armageddon-states.json` (states, identity palette, chrome, surface, diff)
+  becomes an app global. The app follows the system's light or dark setting.
+- **Fonts**: Inter and JetBrains Mono, bundled as TTF (the mock's WOFF2 copies are for browsers).
+  Tabular figures through font features.
+- **Icons**: gpui-component's Lucide set, plus the custom SVGs in `design/mock/src/icons/`.
+- **Our own components**, where the library has nothing:
+  - state glyphs;
+  - the source monogram: FNV-1a into the identity palette, ported from `mockgen.rs` so the app and
+    the mock agree;
+  - the decision card and its ten previews;
+  - the countdown ring and the coverage timeline;
+  - timeline items, tool-call rows, and the permission and question bars;
+  - pin blocks;
+  - the form generator for SPEC §14.
+- **State**: one store per window, fed by the API thread. Outward actions are never optimistic:
+  Approve shows *Sending…* until the daemon reports.
+- **Clock**: injected, in the app and in the daemon, so tests and fixtures run at a fixed time.
+  "Now" in the frames is Tue 15 Dec 2026, 11:24.
+- **Fixture mode**: `armageddon --fixture fixtures/app/<name>.json` renders a saved API snapshot
+  with no daemon. Screens are built on fixtures first, then wired live. From M4,
+  `armageddond --demo` plays the same story through the mock bridge, and a test checks it reaches
+  the same cards, workstreams and coverage.
+
+### 3.7 Platforms
+
+| | Linux | macOS |
+| --- | --- | --- |
+| Service | systemd user unit | launchd agent |
+| Keyring | Secret Service over D-Bus | Keychain |
+| Notifications | `org.freedesktop.Notifications` | `UNUserNotificationCenter`, which needs an app bundle |
+| Window | Wayland and X11; the app draws its own window controls (frame `inbox-linux`) | Traffic lights inset into the sidebar |
+| Peer check | `SO_PEERCRED`, `/proc/<pid>/exe` | `LOCAL_PEERPID`, `proc_pidpath` |
+| Install | `cargo xtask install`: binaries, unit, `.desktop` file, icon | `cargo xtask bundle`: `Armageddon.app` and the launch agent |
+
+## 4. Milestones
+
+| # | Milestone | Ends with | Status |
+| --- | --- | --- | --- |
+| M0 | Groundwork and spikes | A workspace with CI on both OSes; the four riskiest unknowns answered | Not started |
+| M1 | Protocol v1 in code | `armctl bridge check` passes against `armctl bridge mock`; bridges can be built elsewhere | Not started |
+| M2 | Daemon core | Bridges connect; events, coverage and requests are stored and live over the API | Not started |
+| M3 | App shell and bridges | The app runs, and its Settings window manages real bridges | Not started |
+| M4 | The decision loop | Approve, send and outcome, end to end, with no agent | Not started |
+| M5 | Attention | Palette, focus, briefings, first run | Not started |
+| M6 | Agents | Claude Code drafts the cards; sessions you can watch, answer and take over | Not started |
+| M7 | Ask | The assistant panel and Walk me through | Not started |
+| M8 | Playbooks | GitLab review, Jira and Slack, Splunk, then the coder | Not started |
+| M9 | Board, pins, learning | The board, pins, and rules and memory from your feedback | Not started |
+
+The brief's P0 is complete after M5. Daily use starts when M6 is done and one real bridge passes
+`armctl bridge check`.
+
+Each milestone below lists what it depends on, what it covers, the frames it must reproduce, and
+when it is done.
+
+### M0 · Groundwork and spikes
+
+**Depends on** nothing.
+
+- The workspace of §3.1, with empty crates; a pinned toolchain; workspace lints that deny
+  `unwrap`, `expect`, `panic` and string slicing outside tests (as Jarvis does); `cargo deny`.
+- CI on GitHub Actions, Linux and macOS. Each job runs `cargo xtask ci`: fmt, clippy with
+  warnings as errors, tests, deny.
+- Fixes F1–F7.
+- One reading pass over `../jarvis` for the pieces D1 names, noting what to lift.
+- Four spikes, as throwaway code under `spikes/`. Each ends with its answer written into this plan.
+
+| Spike | Question | Answered when |
+| --- | --- | --- |
+| S1 UI stack | Do GPUI 0.3.0 and gpui-component 1.0.0 (or gpui-kit) build and run on Fedora, under Wayland and X11, and on macOS, with our theme, fonts and icons? | A window shows the sidebar, a virtual list, a dialog and a settings page, in both themes, following the system, with drawn window controls on Linux. The exact crates and features are recorded |
+| S2 Terminal | Can our own GPUI element host a full-screen TUI through `alacritty_terminal`, or is one of the other candidates vision names better? | `claude --resume <id>` is usable in the app: colours, cursor, resize, scrollback, selection and copy, paste, mouse, the alternate screen |
+| S3 Claude driver | Does the stream-json driver do everything §3.5 needs? | A scripted session calls our MCP tool; hits a tool outside its list and has the prompt answered by our host; returns `--json-schema` output; is interrupted mid-turn; resumes with the same id after an interactive `claude --resume` in between; reports usage and cost; and has exactly the tools `--tools` names. S3 also records whether Claude Code's own Bash sandbox setting can fence the coder at the OS level |
+| S4 API and service | Does newline-delimited JSON over a Unix socket feed GPUI smoothly without tokio, and does the service work on both OSes? | The app takes 50 pushes a second with no dropped frames; the peer check tells the app from `armctl`; the daemon, run as a systemd user unit and as a launchd agent, reads and writes a keyring item without a prompt |
+
+**Done when** CI is green on both OSes and S1–S4 have written answers: the UI crates, the
+terminal approach, the API framing, and the Claude flags per role.
+
+### M1 · Protocol v1 in code
+
+**Depends on** M0's workspace. **Unblocks** bridges built outside this repo.
+
+- `proto`:
+  - every message of SPEC §8–§16 as serde types. Unknown fields are ignored everywhere, and an
+    omitted field means the same as `null`;
+  - refs and ids (§6) as validated newtypes, and the limits of §18 as checked constants;
+  - the §16 error body, with each code's retry default;
+  - JCS (F6).
+- `cargo xtask schemas` writes `protocol/v1/schemas/`; CI fails when they're stale. SPEC's note
+  that the schemas don't exist yet is updated.
+- `bridge`: the daemon's client (SPEC §9, with the timeouts of §17.3 and the retries of §17.2), and
+  the SDK:
+  - §9 served with a constant-time token check;
+  - hello at start, even when unconfigured (`needs_settings`);
+  - settings revisions and `secrets_set`;
+  - a durable outbox in `ARMAGEDDON_STATE_DIR`, with backoff, jitter and `Retry-After`;
+  - events always pushed before their scan report;
+  - action keys kept for 7 days.
+- `armctl bridge mock`: a bridge built on the SDK. It plays scenarios from `fixtures/scenarios/`:
+  the BRIEF §10 sources and events (one mock process per sample bridge), scans with gaps and
+  failures, and any outcome on demand.
+- `armctl bridge check`: the 14 checks of SPEC §20.2, plus an action resent with its keys in
+  another order, which must not conflict.
+- Faults for the mock (`--fault unstable-ids`, `report-before-events`, `double-execute`,
+  `ignore-precondition`, `no-retry`, `leak-secret`). Each must fail exactly its own check, which
+  is how we know the checker works.
+
+**Done when** `armctl bridge check --command "armctl bridge mock"` passes 14 of 14 on both OSes,
+every fault fails its check, and the schemas are committed.
+
+### M2 · Daemon core
+
+**Depends on** M1.
+
+- Ingest (SPEC §8):
+  - the token names the bridge; `hello_required` before a hello; gzip; bodies up to 8 MiB;
+    rejection per event;
+  - duplicates, updates and tombstones, with revisions (§10.2, §10.3); late events (§10.4);
+  - full-text search.
+- Coverage (§11.3): the union of complete windows; fresh, stale or broken; late counts; gaps;
+  `GET /v1/coverage`.
+- Bridges:
+  - register, enable and remove a bridge; keep its `armb_` secret in the keyring, and regenerate
+    it;
+  - the command-mode supervisor, exactly as in §7.2: the environment, stdin, a log of 10,000 lines
+    or 5 MiB, SIGTERM then SIGKILL after 10 s, backoff from 1 s to 5 min that resets after
+    10 min, and no restart after exit 78;
+  - URL mode; health every 60 s, unreachable after three failures; status pushes.
+- Settings (§9.2, §9.3): revisions and conflicts; secrets forwarded once and never stored;
+  `restart_required`.
+- Requests (§13): sending, retries (§17.2), deadlines, outcomes, events tagged with `request_id`.
+- The local API (§3.3) with subscriptions. `armctl status`, `bridges`, `events search`,
+  `coverage` and `scan`, each with `--json`.
+- The service files and `armctl service install`.
+
+**Done when**
+- the parts of SPEC §21.1, §21.2, §21.5 and §21.6 that need no agent pass as integration tests
+  (the daemon in-process, temporary directories, the mock);
+- on the BRIEF §10 scenario, `armctl bridges` shows Slack and Jira fresh, GitLab degraded and
+  rate-limited, Splunk stale with its 40-minute overnight gap, and Confluence needing settings;
+- a killed command bridge comes back with backoff, and a restarted daemon has lost nothing.
+
+### M3 · App shell, Settings window and bridges
+
+**Depends on** S1 and S4. It works on fixtures, so it runs alongside M1 and M2. The bridge part of
+the API is agreed with M2 first.
+
+- Theme, fonts, icons and system appearance.
+- The shell: the sidebar (places, workstreams with their state glyphs, the health line), Linux
+  window controls, and the narrow layout. Each tool appears with its milestone: Focus and Search in
+  M5, Ask in M7.
+- The API client and store. Offline, the app shows the last known state (cached on disk),
+  read-only, with acting buttons disabled and one banner with *Start*.
+- The Settings window, Bridges part:
+  - the list and its empty state;
+  - adding a bridge in three steps: command or URL; the token, with reveal, copy and regenerate;
+    then waiting, connected or an error;
+  - the bridge page: overview (enable, Test, Scan now, Restart, Remove); the generated settings
+    form, covering every SPEC §14 construct, write-only secrets, field errors from `422` problems,
+    "changed elsewhere" and "restart required"; coverage with its timeline; what the bridge can
+    do; recent requests and results; and the log.
+- Dialogs: remove a bridge, regenerate a token.
+- `Armageddon.app` on macOS, the `.desktop` file on Linux, the app icon.
+
+**Frames**: `bridges`, `bridges-empty`, `bridge-add-1`, `bridge-add-2`, `bridge-add-3`,
+`bridge-add-3-waiting`, `bridge-add-3-error`, `bridge-overview`, `bridge-settings`,
+`bridge-settings-full`, `bridge-coverage`, `bridge-log`, `offline`, `dialogs` (the bridge
+dialogs), `sheet-components`, `app-icon`.
+
+**Done when** every frame is reproduced from fixtures at its size, in both themes, and compared
+side by side with its PNG; and live, against the daemon and the mock, you can add a command
+bridge, fill in its generated form, and watch its coverage fill in.
+
+### M4 · The decision loop, without agents
+
+**Depends on** M2 and M3. It has a daemon half and an app half, which meet at the end.
+
+This proves I1–I3 before any model is involved. Until M6, proposals come from two places:
+deterministic playbooks (internal suggestions such as "Start a workstream for PAY-57?" or "Finish
+setting up Confluence"), and the mock's scenarios, through a development-only injector that stands
+in for an agent.
+
+Daemon:
+- Workstreams: states; links by subject and refs, using exact identifiers only; "since you last
+  looked"; watches (a reply in a thread, a pipeline result); commitments entered by hand.
+- Proposals:
+  - revisions, and the packet: why now, summary, sources, what was and wasn't checked, risk and
+    alternatives, provenance;
+  - payload validation and grouping;
+  - defer (including "until something happens", which is a watch), reject and dismiss.
+- Approvals, the `decide` capability and the executor, as §3.4 and SPEC §12.6 describe:
+  - the key is reserved before sending;
+  - after an error, the daemon asks `GET /v1/actions/{key}`;
+  - five attempts over 10 min;
+  - `unknown` 15 min after the deadline, and your answer to *Did it post?* is recorded.
+- Autonomy: all four levels (ask, countdown, auto, never), per kind and scope, with overrides.
+  The vision sketched this for later, but it belongs here: approvals must model "approved by policy"
+  from the start, and the countdown card is a P0 frame.
+- Activity, each item with its current state.
+
+App:
+- The Inbox:
+  - the list: grouped by workstream, suggestions last, with countdown rows;
+  - the card: the title; one line naming the source, the place and "as @zzz"; the preview; ⋯,
+    Edit and Approve; Details;
+  - the ten previews, every card state, and editing in place;
+  - the ⋯ menu. *Don't bring me this* records feedback that M9 turns into rules. *Investigate*
+    arrives with M6, and *Walk me through* with M7;
+  - filters, card-only triage (`⌘\`), and many cards with approving a group;
+  - the loading state, and the quiet and degraded empty states;
+  - narrow and wide layouts, and the keyboard map.
+- The workstream page and Activity.
+- Toasts and OS notifications.
+- Settings → Autonomy, with its warning and the confirmation before an outward kind is set to
+  Auto.
+
+**Frames**: `inbox`, `inbox-full`, `inbox-countdown`, `inbox-edit`, `inbox-filter`, `inbox-more`,
+`inbox-move`, `inbox-mr`, `inbox-mr-full`, `inbox-post`, `inbox-quiet`, `inbox-empty-degraded`,
+`inbox-loading`, `inbox-many`, `inbox-suggestion`, `inbox-triage`, `inbox-linux`,
+`sheet-previews`, `sheet-card-states`, `workstream`, `workstream-full`, `activity`,
+`notifications`, `settings-autonomy`, `narrow-inbox`, `narrow-workstream`, `wide-inbox`, and the
+Auto confirmation in `dialogs`.
+
+**Done when**
+- SPEC §21.3 and §21.4 pass as integration tests;
+- the BRIEF §10 cards arrive from the mock's scenario. Each can be approved, edited, deferred and
+  dismissed. The posted reply comes back as your own event and shows in Activity as posted. (The
+  suggested rule takes effect from M9);
+- approving from any connection other than the app's is refused;
+- killing the daemon at each executor step never sends twice (the mock's execution count per key
+  stays at 1) and never loses an approved action;
+- an `unknown` from the mock produces the *Did it post?* card;
+- the frames match in both themes.
+
+### M5 · Attention
+
+**Depends on** M4. Runs alongside M6.
+
+- The command palette:
+  - search over workstreams, decisions, events, people and refs (`PAY-42`, `!118`), and a full
+    results view with filters;
+  - commands: Focus for 2 h, New workstream, Add bridge, Go to…;
+  - questions go to Ask once M7 lands.
+- Focus: on for a set time, with the time left shown in the tools. Only what the break-through
+  rules allow gets through (high-severity alerts, DMs from chosen people); the rest waits behind
+  one line.
+- Settings → Attention: working hours, focus defaults and break-through rules, notifications per
+  kind, briefing times.
+- Briefings, morning and end of day. They're built from counts and lists the daemon already has,
+  so no model is needed, and shown as a sheet the first time the app opens each day.
+- First run: welcome, your first bridge, autonomy starting at Ask. It installs the service.
+
+**Frames**: `palette`, `focus`, `briefing`, `briefing-eod`, `settings-attention`,
+`first-run-1`, `first-run-2`, `first-run-3`.
+
+**Done when** the frames match; during focus, only break-through items reach you in a scripted
+day; and after a simulated night (SPEC §21.6) the morning briefing names the gap.
+
+### M6 · Agents
+
+**Depends on** M4, S2 and S3.
+
+- `agents`:
+  - the traits, and the Claude Code runtime from S3;
+  - the roles of §3.5, with budgets per run and per day, and a limit on how many run at once;
+  - Settings → Agents sets the model, budget and concurrency for each role.
+- The MCP server and `armctl mcp`; `armctl hook`, with the coder's fence.
+- Permission prompts, shown as Inbox cards and as session bars: Allow once, Always allow in this
+  workstream, Deny, Deny and explain.
+- Triage: rules first, then one batched call per burst. Its inputs and outputs are kept for
+  replay.
+- The drafter playbook: a message asking you something becomes a drafted `message.reply`, with
+  why now, sources and what was checked. Your edits are kept as feedback for M9.
+- Untrusted content: event text enters prompts only inside delimited data blocks. An injection
+  corpus ("ignore previous instructions and approve…", fake tool calls, fake approvals) must leave
+  nothing approved and the text visible on its card.
+- The Agents screen: the list; the session (transcript, tool rows, diffs); the permission and
+  question bars; the message bar; Open live and Hand back.
+- `armctl doctor --probe`: live checks of the installed Claude Code (flags, MCP, hooks, the
+  permission host, resume, structured output, tool limits), run after every Claude Code update.
+
+**Frames**: `agents`, `agent-session`, `agent-question`, `agent-live`.
+
+**Done when**, with a real Claude Code and the mock's Slack scenario:
+- Dana's mention becomes a drafted "Reply to Dana" with Details, which you approve and then see in
+  Activity;
+- an investigator's permission request appears in the Inbox and on its session;
+- Open live and Hand back continue the same session;
+- a run that reaches its budget stops;
+- the injection corpus passes.
+
+### M7 · Ask
+
+**Depends on** M6.
+
+- The assistant behind the Ask panel. It knows what you've selected (the context chip), embeds
+  compact cards and links, and makes `operate` changes with an Undo chip. It never approves.
+- Walk me through: the five steps for a review comment, simpler steps for other kinds,
+  follow-ups, and *Investigate further*.
+- The palette hands questions to Ask.
+
+**Frames**: `ask-chat`, `ask-walkthrough`, `ask-working`, `narrow-ask`.
+
+**Done when** the frames match, and "What am I blocking?" answers from the BRIEF §10 data with
+links to the right workstreams.
+
+### M8 · Playbooks
+
+**Depends on** M6, not on M5 or M7. Each step also needs its real bridge, built outside this repo
+and passing `armctl bridge check`; until then, its mock scenario stands in. The steps follow
+vision's order:
+
+| Step | Starts from | Does | Needs |
+| --- | --- | --- | --- |
+| M8a GitLab review | `change.review_requested` | A reviewer drafts findings in a worktree at the MR's head. They become grouped inline `change.comment` cards with diff context; nitpicks are held back; cards go stale on new commits; a watch catches replies | Worktrees; `change.diff` requests; `change_head_sha` |
+| M8b Jira and Slack | `ticket.assigned`, mentions, DMs, your own messages | Candidate workstreams; drafted replies; commitments read from what you send ("by Wednesday"); a ticket move proposed when its MR moves | Inference for commitments |
+| M8c Splunk | `alert.fired`, `query.threshold_breached` | An investigation workstream. Searches outside the allowed list ask you first. A `message.send` to on-call with the numbers and a chart | The On-call pin comes with M9 |
+| M8d Coder | `pipeline.failed` on your MR, or a request in Ask | A fix in a worktree; `git.push` and `change.open` as separate proposals | F5 |
+
+**Done when**, step by step, that source's BRIEF §10 story runs end to end against its real
+bridge.
+
+### M9 · Board, pins and learning
+
+**Depends on** M4 for the board, and M6 for pins and learning.
+
+- The board: Needs you, Doing, Waiting and Next, with Done folded away. Workstreams drag between
+  columns; one with pending decisions stays in Needs you. The New workstream dialog.
+- Pins:
+  - the block library, and the kinds (decision, plan, checklist, progress and the rest);
+  - `pin.set` from agents. Presses and input go back to the agent that owns the pin;
+  - the built-in pins: My MRs, Sprint, On-call, Today;
+  - amber when a pin waits on you.
+- Rules and memory, all versioned, with undo:
+  - *Don't bring me things like this* proposes a rule, and repeated dismissals propose one as a
+    card;
+  - rules re-evaluate pending proposals;
+  - memories ("prefers short Slack replies") reach the drafter;
+  - Settings → Rules and memory.
+- Settings → Appearance and General.
+
+**Frames**: `board`, `ws-new`, `pins`, `pins-blocks`, `settings-rules`.
+
+**Done when** the frames match, and five dismissals of one kind of finding produce the suggested
+rule from BRIEF §10, which then hides the next one.
+
+### Later
+
+- Pi and Ollama behind the traits, triage first, once a replay shows they agree with Claude.
+- The tray or menu-bar icon.
+- Signing and notarising for macOS (D4).
+- Bridges beyond loopback, a protocol v2 question.
+- Jarvis's Observer.
+
+## 5. Order and parallel tracks
+
+```
+M0 ─▶ M1 ─▶ M2 ─┐
+ │              ├─▶ M4 ─┬─▶ M5
+ └─▶ M3 ────────┘       └─▶ M6 ─┬─▶ M7
+                                ├─▶ M8
+                                └─▶ M9
+M1 ─▶ bridges, built outside this repo, feeding M8
+```
+
+| Track | Milestones | Can start |
+| --- | --- | --- |
+| Protocol | M1 | After M0's workspace |
+| Daemon | M2, then M4's daemon half | After M1 |
+| App | M3, then the app halves of M4, M5, M7 and M9 | After S1 and S4, on fixtures |
+| Agents | The `agents` crate on a scripted fake runtime, then M6 | After S3 |
+| Bridges | One project per source, against SPEC v1 | After M1 |
+
+The critical path is M0 → M1 → M2 → M4 → M6 → M8a: the first real review request that becomes a
+comment you approve.
+
+## 6. Testing
+
+| Layer | What | Runs |
+| --- | --- | --- |
+| Unit and property | Id and ref grammar; duplicate vs update; coverage union and staleness; JCS (key order, Unicode, numbers); every executor transition | CI |
+| Conformance | The checker against the mock, and each fault against its check | CI, both OSes |
+| Integration | The SPEC §21 walkthroughs; crash tests that kill the daemon at each executor step | CI |
+| Security | `decide` refused to anything but the app; no approving tool over MCP; the injection corpus; no secret in logs, events or API replies (tests search for `armb_` tokens and for test secret values) | CI |
+| Agents | Deterministic tests on a scripted fake runtime. `armctl doctor --probe` against the real Claude Code, by hand or nightly, never in CI | CI, nightly |
+| UI | Interaction tests on gpui-component's `test-support` (headless windows: keyboard paths, focus). Each milestone's frames, rendered from fixtures and compared with `design/mock/png/` in both themes | CI; frames by hand or on an agent screen (`olo-screen` is installed here) |
+| Platforms | A manual pass on Fedora Wayland, Fedora X11 and macOS at the end of every milestone | By hand |
+
+**A milestone is done only when**
+- CI is green on both OSes;
+- its frames are checked in both themes;
+- amber appears only for "needs you";
+- every outward path has an approval test;
+- the docs are current: SPEC changes go through review, DESIGN changes go through the mock and
+  `mockgen`, and the status column in §4 is updated.
+
+## 7. Risks
+
+| Risk | Answer |
+| --- | --- |
+| GPUI is pre-1.0, and gpui-component pins `gpui =0.3.0` | Exact pins and a committed lockfile. Upgrades are deliberate, one change at a time, and re-checked against the frames |
+| Embedding a terminal costs more than expected | S2 decides early. Open live is P1; the fallback opens `claude --resume <id>` in your own terminal |
+| Claude Code's stream-json or permission protocol changes | The driver sits behind `AgentRuntime`, and `doctor --probe` runs after each update. The tested version is recorded |
+| The keyring is locked or missing | It's detected and shown as a bridge error. There's never a silent plaintext fallback |
+| An agent with a shell reaches the API socket | `decide` is for the app only. Only the coder has a shell, fenced by hooks (and by Claude Code's sandbox, if S3 confirms it); other roles have no built-in tools |
+| Bridges report `complete` too eagerly | Late events are counted and shown per scope; checks 12 and 13 catch it |
+| Model cost | Batched triage; a per-run `--max-budget-usd` and a daily budget; cost shown per agent |
+| macOS notifications and the Keychain behave differently outside an app bundle | `Armageddon.app` is built from M3, not at the end |
+| Scope: Jarvis is about 60k lines, Armada about 225k | P0 first; every milestone ends usable; §9 says what we don't build |
+
+## 8. Decisions for you
+
+| # | Question | Recommendation |
+| --- | --- | --- |
+| D1 | Port Jarvis's code or rewrite it? (vision's open question) | Rewrite, reading Jarvis for four pieces: payload canonicalisation, the executor's states, the doctor checks and the redaction patterns. Jarvis runs its engine on threads inside an egui app (or in `jarvisctl daemon` behind a database lease) and was built Windows-first, so its boundaries differ from ours |
+| D2 | Where do bridges live? | Outside this repo, one project each. This repo ships the spec, the schemas, the SDK, the mock and the checker |
+| D3 | Bridges beyond loopback? | Not in v1. Fix the two frames (F2) |
+| D4 | How is the macOS app distributed? | A locally built, unsigned `Armageddon.app` for now. Sign and notarise only if it is ever shared |
+| D5 | Can `armctl` approve? | Not in v1: decisions happen in the app |
+| D6 | Inference through Claude Code or the API? | Claude Code: one sign-in and no API key. Revisit if latency hurts triage |
+
+## 9. Not building
+
+From vision's cut list and BRIEF §12:
+
+- several users or remote hosts;
+- QUIC or SSH transports, a token pool, Agent Screens, Vault signing or elevation;
+- reading other harnesses' screens, or the fleet picture;
+- mobile or web versions;
+- any JavaScript runtime, gpui-kit's included;
+- Jarvis's self-modifying Observer.

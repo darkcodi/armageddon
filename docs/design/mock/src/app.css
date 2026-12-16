@@ -357,7 +357,10 @@ code, .mono, pre { font-family: "JetBrains Mono", ui-monospace, monospace; font-
 .input.mono { font-family: "JetBrains Mono", monospace; font-size: 12px; }
 .textarea { height: auto; min-height: 72px; align-items: flex-start; padding: 8px 10px; line-height: 20px; }
 .select::after { content: ""; margin-left: auto; width: 6px; height: 6px; border-right: 1.5px solid var(--muted-foreground); border-bottom: 1.5px solid var(--muted-foreground); transform: translateY(-2px) rotate(45deg); }
-.caret { display: inline-block; width: 1.5px; height: 1.15em; background: var(--ring); vertical-align: text-bottom; margin: 0 -0.75px; }
+.caret { display: inline-block; width: 1px; height: 1.15em; background: var(--foreground); vertical-align: text-bottom; margin: 0 -0.5px; }
+/* The caret token is the text colour and GPUI's input draws it 1 px wide. In a field it follows the
+   text, not the field's 8 px gap. */
+.input > .caret { margin-left: -8.5px; }
 
 .switch { width: 32px; height: 20px; border-radius: 10px; background: var(--secondary-active-background); position: relative; flex: none; display: inline-block; }
 .switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); }

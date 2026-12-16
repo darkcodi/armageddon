@@ -13,8 +13,9 @@ pub(crate) struct Started {
 }
 
 impl Started {
-    /// Starts `command` (a program and its arguments) as the daemon would (SPEC §7.2), its
-    /// output in `log`.
+    /// Starts `command` (a program and its arguments) as the daemon would (SPEC §7.2): from an
+    /// empty environment, with what the daemon passes of its own and then SPEC's five
+    /// `ARMAGEDDON_*`, its output in `log`.
     pub(crate) fn start(
         command: &[String],
         daemon: &str,
@@ -27,8 +28,15 @@ impl Started {
         };
         let out = std::fs::File::create(log)?;
         let err = out.try_clone()?;
+        // The daemon's own rule. A variable that isn't text is passed by no one.
+        let inherited = armageddon_core::bridge_run::env::inherited(
+            std::env::vars_os()
+                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+        );
         let child = Command::new(program)
             .args(args)
+            .env_clear()
+            .envs(inherited)
             .env("ARMAGEDDON_URL", daemon)
             .env("ARMAGEDDON_BRIDGE_ID", "check")
             .env("ARMAGEDDON_TOKEN", token)

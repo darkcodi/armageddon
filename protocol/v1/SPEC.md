@@ -1238,7 +1238,8 @@ The checker plays the daemon: it serves the §8 endpoints on a port of its own a
 bridge through the protocol.
 
 - `armctl bridge check --command "<program> <args…>"` starts the bridge with the checker's URL
-  and a test token.
+  and a test token, in the environment the daemon gives a bridge (§7.2). The command is split as
+  a shell splits words, so quotes and backslashes keep spaces in a path.
 - `armctl bridge check --url <base_url>` checks a URL-mode bridge, which must be started with
   `ARMAGEDDON_URL` pointing at the checker's address (printed first).
 - `--settings <file>`, a JSON object `{"values": {…}, "secrets": {…}}`, is what check 4's

@@ -38,10 +38,21 @@ impl Ran {
 /// Runs `armctl bridge check` on the mock with `mock_args`, its kept folders in `dir`.
 fn check(dir: &Path, mock_args: &str, extra: &[&str]) -> Ran {
     let armctl = env!("CARGO_BIN_EXE_armctl");
+    check_command(
+        dir,
+        &format!("{armctl} bridge mock {mock_args}"),
+        extra,
+        &[],
+    )
+}
+
+/// Runs `armctl bridge check --command COMMAND`, with `vars` set in the checker's environment.
+fn check_command(dir: &Path, command: &str, extra: &[&str], vars: &[(&str, &str)]) -> Ran {
+    let armctl = env!("CARGO_BIN_EXE_armctl");
     let mut child = Command::new(armctl)
-        .args(["bridge", "check", "--command"])
-        .arg(format!("{armctl} bridge mock {mock_args}"))
+        .args(["bridge", "check", "--command", command])
         .args(extra)
+        .envs(vars.iter().copied())
         .env("TMPDIR", dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -196,6 +207,73 @@ fn a_settings_file_that_isnt_one_is_refused_before_anything_runs() {
             "armctl: --settings {}: values must be an object\n",
             settings.display()
         )
+    );
+    assert!(output.stdout.is_empty());
+}
+
+/// A shell script at `path` that runs `body`, then becomes the slack mock.
+fn script(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let armctl = env!("CARGO_BIN_EXE_armctl");
+    std::fs::write(
+        path,
+        format!("#!/bin/sh\n{body}\nexec '{armctl}' bridge mock --scenario slack\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn a_bridge_in_a_folder_with_a_space_is_checked_when_quoted() {
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = dir.path().join("Application Support/My Bridge/bridge");
+    script(&bridge, "");
+    for command in [
+        format!("'{}'", bridge.display()),
+        bridge.display().to_string().replace(' ', "\\ "),
+    ] {
+        let ran = check_command(dir.path(), &command, &["--wait", "20"], &[]);
+        assert!(ran.line(1).starts_with("pass"), "{command}: {}", ran.stdout);
+        assert_eq!(ran.code, Some(0), "{command}: {}", ran.stdout);
+    }
+}
+
+#[test]
+fn the_bridge_gets_the_daemons_environment_not_the_checkers() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = std::env::var("PATH").unwrap();
+    let bridge = dir.path().join("bridge");
+    // It says no hello unless its environment is as the daemon would give it.
+    script(
+        &bridge,
+        &format!(
+            "[ -n \"$ARMAGEDDON_CHECK_NOT_PASSED\" ] && exit 3\n\
+             [ \"$PATH\" = '{path}' ] || exit 4\n\
+             [ \"$ARMAGEDDON_BRIDGE_ID\" = check ] || exit 5"
+        ),
+    );
+    let ran = check_command(
+        dir.path(),
+        bridge.to_str().unwrap(),
+        &["--wait", "20"],
+        &[("ARMAGEDDON_CHECK_NOT_PASSED", "seen"), ("PATH", &path)],
+    );
+    assert!(ran.line(1).starts_with("pass"), "{}", ran.stdout);
+    assert_eq!(ran.code, Some(0), "{}", ran.stdout);
+}
+
+#[test]
+fn an_unclosed_quote_in_the_command_is_refused() {
+    let output = Command::new(env!("CARGO_BIN_EXE_armctl"))
+        .args(["bridge", "check", "--command", "'/My Bridge/bridge --flag"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(78));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "armctl: --command '/My Bridge/bridge --flag: a quote isn't closed, or it ends in a \
+         backslash\n"
     );
     assert!(output.stdout.is_empty());
 }

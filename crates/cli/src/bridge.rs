@@ -25,9 +25,10 @@ enum Command {
     /// test.echo, and it writes the bridge's settings (check 4): check a bridge with a state of
     /// its own.
     Check {
-        /// Start the bridge: its program and arguments, split at spaces
-        /// ("armctl bridge mock --scenario slack"). It runs in a fresh folder of the checker's,
-        /// kept when a check fails.
+        /// Start the bridge: its program and arguments, split as a shell would, so quotes and
+        /// backslashes keep spaces ("'/Applications/My Bridge/bridge' --flag"). Nothing else of
+        /// a shell's applies. It runs in a fresh folder of the checker's, kept when a check
+        /// fails, with the environment the daemon gives a bridge.
         #[arg(
             long,
             value_name = "COMMAND",
@@ -157,7 +158,11 @@ fn check(
     };
     let target = match (command, url) {
         (Some(command), _) => {
-            let words: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
+            let Some(words) = shlex::split(&command) else {
+                return refuse(format!(
+                    "--command {command}: a quote isn't closed, or it ends in a backslash"
+                ));
+            };
             if words.is_empty() {
                 return refuse("--command is empty".to_owned());
             }

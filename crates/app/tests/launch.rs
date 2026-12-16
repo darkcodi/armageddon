@@ -55,7 +55,7 @@ fn a_fixture_it_cant_use_ends_it_at_once_with_exit_2() {
     let bad_state = fixture(
         dir.path(),
         "bad-state.json",
-        r#"{"inbox":{"needs_you":1},"workstreams":[{"id":"a","title":"A","state":"sleeping"}]}"#,
+        r#"{"workstreams":{"workstreams":[{"id":"ws_01JFW000000000000000CHK231","title":"A","state":"sleeping"}]}}"#,
     );
     let cases = [
         (
@@ -69,9 +69,9 @@ fn a_fixture_it_cant_use_ends_it_at_once_with_exit_2() {
         (
             &bad_state,
             format!(
-                "armageddon: {bad_state}: at workstreams[0].state: unknown variant `sleeping`, \
-                 expected one of `needs_you`, `working`, `waiting`, `next`, `done` at line 1 \
-                 column 80\n"
+                "armageddon: {bad_state}: at workstreams.workstreams[0].state: unknown variant \
+                 `sleeping`, expected one of `next`, `doing`, `waiting`, `done`, `archived` at \
+                 line 1 column 99\n"
             ),
         ),
     ];

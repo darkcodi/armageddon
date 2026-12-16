@@ -1,8 +1,18 @@
 {
   "now": "2026-12-15T11:24:00Z",
   "inbox": {
-    "needs_you": 0
+    "needs_you": 0,
+    "counts": {
+      "deferred": 0,
+      "hidden": 0,
+      "decided_today": 0
+    },
+    "watching": {
+      "bridges": 0
+    }
   },
-  "workstreams": [],
+  "workstreams": {
+    "workstreams": []
+  },
   "bridges": []
 }

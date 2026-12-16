@@ -1,40 +1,366 @@
 {
   "now": "2026-12-15T11:24:00Z",
   "inbox": {
-    "needs_you": 8
-  },
-  "workstreams": [
-    {
-      "id": "pay42",
-      "title": "PAY-42 Refund rounding",
-      "state": "needs_you"
+    "rows": [
+      {
+        "id": "prop_01JFP000000000000000000005",
+        "created_at": "2026-12-15T11:23:48Z",
+        "what": {
+          "type": "action",
+          "bridge": "slack",
+          "kind": "message.react",
+          "revision": 1,
+          "gist": {
+            "on": "slack:msg:C0789:1797333600.000300",
+            "emoji": "eyes"
+          }
+        },
+        "about": {
+          "id": "U0PRIYA",
+          "name": "priya",
+          "display_name": "Priya Nair"
+        },
+        "place": {
+          "label": "#infra-deploys",
+          "ref": "slack:channel:C0789",
+          "url": "https://acme.slack.com/archives/C0789"
+        },
+        "why_now": "Priya's deploy message: a 👀 says you're watching",
+        "state": {
+          "state": "counting_down",
+          "approval": {
+            "by": "countdown",
+            "at": "2026-12-15T11:23:48Z",
+            "revision": 1,
+            "idempotency_key": "act_01JFK000000000000000000005",
+            "deadline": "2026-12-15T11:39:18Z"
+          },
+          "sends_at": "2026-12-15T11:24:18Z"
+        }
+      },
+      {
+        "id": "prop_01JFP000000000000000000004",
+        "workstream": {
+          "id": "ws_01JFW000000000000000CHK231",
+          "title": "Checkout latency after v2.31.0"
+        },
+        "created_at": "2026-12-15T11:15:00Z",
+        "what": {
+          "type": "action",
+          "bridge": "slack",
+          "kind": "message.send",
+          "revision": 1,
+          "gist": {
+            "to": "slack:channel:C0456",
+            "text": "Checkout p95 rose from 420 ms to 910 ms at 11:02, 4 min after v2.31.0 reached prod. Top contributor: /payments/authorize. Suggest rolling back v2.31.0; I'm checking the DB pool change in !121."
+          }
+        },
+        "place": {
+          "label": "#checkout-oncall",
+          "ref": "slack:channel:C0456",
+          "url": "https://acme.slack.com/archives/C0456"
+        },
+        "cause": {
+          "cause": "alert_firing",
+          "since": "2026-12-15T11:02:00Z"
+        },
+        "why_now": "The alert has fired for 22 min and the deploy is the likely cause",
+        "state": {
+          "state": "pending"
+        },
+        "needs_you": true
+      },
+      {
+        "id": "prop_01JFP000000000000000000001",
+        "workstream": {
+          "id": "ws_01JFW0000000000000000PAY42",
+          "title": "PAY-42 Refund rounding"
+        },
+        "created_at": "2026-12-15T11:18:00Z",
+        "what": {
+          "type": "action",
+          "bridge": "slack",
+          "kind": "message.reply",
+          "revision": 1,
+          "gist": {
+            "in": "slack:msg:C0123:1734259200.000100",
+            "text": "Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it reviewed by Wednesday end of day."
+          }
+        },
+        "about": {
+          "id": "U0DANA",
+          "name": "dana",
+          "display_name": "Dana Kim"
+        },
+        "place": {
+          "label": "#team-payments",
+          "ref": "slack:channel:C0123",
+          "url": "https://acme.slack.com/archives/C0123"
+        },
+        "cause": {
+          "cause": "asked",
+          "by": {
+            "id": "U0DANA",
+            "name": "dana",
+            "display_name": "Dana Kim"
+          },
+          "at": "2026-12-15T09:21:00Z"
+        },
+        "why_now": "Dana asked 2 h ago, and the release is Thursday",
+        "state": {
+          "state": "pending"
+        },
+        "needs_you": true
+      },
+      {
+        "id": "prop_01JFP000000000000000000002",
+        "workstream": {
+          "id": "ws_01JFW0000000000000000PAY42",
+          "title": "PAY-42 Refund rounding"
+        },
+        "created_at": "2026-12-15T11:18:00Z",
+        "what": {
+          "type": "action",
+          "bridge": "jira",
+          "kind": "ticket.transition",
+          "revision": 1,
+          "gist": {
+            "ticket": "jira:issue:PAY-42",
+            "to_status": "In Review",
+            "comment": "Fix in pay/api!123."
+          }
+        },
+        "place": {
+          "label": "PAY-42",
+          "ref": "jira:issue:PAY-42",
+          "url": "https://acme.atlassian.net/browse/PAY-42"
+        },
+        "why_now": "Release is Thursday",
+        "state": {
+          "state": "pending"
+        },
+        "needs_you": true
+      },
+      {
+        "id": "prop_01JFP000000000000000000003",
+        "workstream": {
+          "id": "ws_01JFW0000000000000000RV118",
+          "title": "Review: pay/api!118 retry budget"
+        },
+        "created_at": "2026-12-15T10:46:00Z",
+        "what": {
+          "type": "action",
+          "bridge": "gitlab",
+          "kind": "change.comment",
+          "revision": 1,
+          "gist": {
+            "change": "gitlab:mr:pay/api!118",
+            "text": "The retry loop in `PaymentClient::charge` has no upper bound when the budget is refilled concurrently. Could we cap attempts at `max_retries` regardless of the budget?",
+            "position": {
+              "path": "src/client.rs",
+              "line": 118,
+              "side": "new"
+            }
+          }
+        },
+        "about": {
+          "id": "1012",
+          "name": "sam",
+          "display_name": "Sam Patel"
+        },
+        "place": {
+          "label": "pay/api!118",
+          "ref": "gitlab:mr:pay/api!118",
+          "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/118"
+        },
+        "cause": {
+          "cause": "review_requested",
+          "by": {
+            "id": "1012",
+            "name": "sam",
+            "display_name": "Sam Patel"
+          },
+          "at": "2026-12-14T09:24:00Z"
+        },
+        "why_now": "Sam asked for your review 26 h ago",
+        "state": {
+          "state": "pending"
+        },
+        "needs_you": true
+      },
+      {
+        "id": "prop_01JFP000000000000000000006",
+        "created_at": "2026-12-15T11:04:00Z",
+        "what": {
+          "type": "suggestion",
+          "suggestion": "workstream.start",
+          "title": "PAY-57 Refund webhook retries",
+          "goal": "Retry failed refund webhooks with backoff and a dead-letter queue",
+          "links": [
+            "jira:issue:PAY-57"
+          ],
+          "state": "next"
+        },
+        "about": {
+          "id": "557058:dana",
+          "name": "dana",
+          "display_name": "Dana Kim"
+        },
+        "cause": {
+          "cause": "assigned",
+          "by": {
+            "id": "557058:dana",
+            "name": "dana",
+            "display_name": "Dana Kim"
+          },
+          "at": "2026-12-15T11:04:00Z"
+        },
+        "state": {
+          "state": "pending"
+        },
+        "needs_you": true
+      },
+      {
+        "id": "prop_01JFP000000000000000000007",
+        "created_at": "2026-12-15T10:24:00Z",
+        "what": {
+          "type": "suggestion",
+          "suggestion": "rule.add",
+          "name": "Naming-only review findings",
+          "dismissed": 5,
+          "since": "2026-12-14T00:00:00Z"
+        },
+        "cause": {
+          "cause": "dismissed_often",
+          "count": 5,
+          "since": "2026-12-14T00:00:00Z"
+        },
+        "state": {
+          "state": "pending"
+        },
+        "needs_you": true
+      },
+      {
+        "id": "prop_01JFP000000000000000000008",
+        "created_at": "2026-12-13T11:24:00Z",
+        "what": {
+          "type": "suggestion",
+          "suggestion": "bridge.setup",
+          "bridge": "confluence"
+        },
+        "cause": {
+          "cause": "needs_settings",
+          "bridge": "confluence"
+        },
+        "state": {
+          "state": "pending"
+        },
+        "needs_you": true
+      }
+    ],
+    "asks": [
+      {
+        "id": "ask_01JFQ00000000000000SPLUNK1",
+        "session": "ses_01JFN0000000000INVESTIGAT1",
+        "role": "investigator",
+        "workstream": {
+          "id": "ws_01JFW000000000000000CHK231",
+          "title": "Checkout latency after v2.31.0"
+        },
+        "asked_at": "2026-12-15T11:21:00Z",
+        "what": {
+          "ask": "permission",
+          "tool": {
+            "text": "mcp__armageddon__bridge_request",
+            "chars": 31
+          },
+          "call": {
+            "call": "bridge",
+            "bridge": "splunk",
+            "kind": "search",
+            "params": "{\"limit\":50,\"query\":\"index=checkout earliest=-1h | stats p95(duration) by endpoint\",\"scope\":null}",
+            "why": {
+              "text": "To confirm, I need p95 by endpoint for the last hour.",
+              "chars": 53
+            }
+          },
+          "always_allow": {
+            "rule": "bridge_request",
+            "bridge": "splunk",
+            "kind": "search"
+          }
+        },
+        "state": {
+          "state": "waiting"
+        },
+        "needs_you": true
+      }
+    ],
+    "needs_you": 8,
+    "counts": {
+      "deferred": 2,
+      "hidden": 3,
+      "decided_today": 14
     },
-    {
-      "id": "mr118",
-      "title": "Review: pay/api!118 retry budget",
-      "state": "needs_you"
-    },
-    {
-      "id": "checkout",
-      "title": "Checkout latency after v2.31.0",
-      "state": "needs_you"
-    },
-    {
-      "id": "billing",
-      "title": "Billing: move to minor units",
-      "state": "working"
-    },
-    {
-      "id": "ops7",
-      "title": "OPS-7 Rotate staging certificates",
-      "state": "waiting"
-    },
-    {
-      "id": "pay57",
-      "title": "PAY-57 Refund webhook retries",
-      "state": "next"
+    "behind": [
+      {
+        "bridge": "gitlab",
+        "lag": "degraded",
+        "since": "2026-12-15T10:35:00Z"
+      },
+      {
+        "bridge": "splunk",
+        "lag": "stale",
+        "scope": "saved:checkout-p95",
+        "complete_until": "2026-12-15T10:59:00Z",
+        "since": "2026-12-15T10:59:00Z"
+      }
+    ],
+    "watching": {
+      "bridges": 5,
+      "checked_at": "2026-12-15T11:22:00Z"
     }
-  ],
+  },
+  "workstreams": {
+    "workstreams": [
+      {
+        "id": "ws_01JFW000000000000000CHK231",
+        "title": "Checkout latency after v2.31.0",
+        "state": "doing",
+        "needs_you": 2,
+        "priority": "high",
+        "updated_at": "2026-12-15T11:15:00Z"
+      },
+      {
+        "id": "ws_01JFW000000000000000000BMN",
+        "title": "Billing: move to minor units",
+        "state": "doing",
+        "updated_at": "2026-12-15T11:18:00Z"
+      },
+      {
+        "id": "ws_01JFW0000000000000000PAY42",
+        "title": "PAY-42 Refund rounding",
+        "state": "waiting",
+        "needs_you": 2,
+        "priority": "high",
+        "updated_at": "2026-12-15T11:18:00Z"
+      },
+      {
+        "id": "ws_01JFW0000000000000000RV118",
+        "title": "Review: pay/api!118 retry budget",
+        "state": "waiting",
+        "needs_you": 1,
+        "updated_at": "2026-12-15T10:46:00Z"
+      },
+      {
+        "id": "ws_01JFW000000000000000000PS7",
+        "title": "OPS-7 Rotate staging certificates",
+        "state": "waiting",
+        "priority": "low",
+        "updated_at": "2026-12-14T17:32:00Z"
+      }
+    ]
+  },
   "bridges": [
     {
       "id": "slack",

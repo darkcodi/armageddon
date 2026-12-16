@@ -7,13 +7,15 @@ use std::collections::HashMap;
 
 use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::Bridge;
+use armageddon_proto::local_api::Inbox;
 use armageddon_proto::local_api::bridges::{LogPage, Settings};
 use armageddon_proto::local_api::coverage::CoverageReport;
 use armageddon_proto::local_api::proposals::Proposal;
+use armageddon_proto::local_api::workstreams::WorkstreamList;
 use jiff::Timestamp;
 use serde::Deserialize;
 
-use crate::model::{self, Inbox, Snapshot, Workstream};
+use crate::model::{self, Snapshot, Workstream};
 
 /// Why a fixture can't be drawn, in one line that says each thing once: the OS's error is in
 /// the words, not a source after them, and a place is given only when there is one.
@@ -57,6 +59,10 @@ pub struct Api {
     pub logs: HashMap<BridgeId, LogPage>,
     /// The Inbox's proposals, each as `proposals.get` answers it.
     pub proposals: Vec<Proposal>,
+    /// The `inbox` topic's snapshot; none draws the Inbox loading.
+    pub inbox: Option<Inbox>,
+    /// The `workstreams` topic's snapshot.
+    pub workstreams: Option<WorkstreamList>,
 }
 
 /// A fixture file: the shell's parts as the shell has them, the daemon's as the API sends them.
@@ -66,9 +72,9 @@ struct File {
     #[serde(default)]
     now: Option<Timestamp>,
     #[serde(default)]
-    inbox: Inbox,
+    inbox: Option<Inbox>,
     #[serde(default)]
-    workstreams: Vec<Workstream>,
+    workstreams: Option<WorkstreamList>,
     #[serde(default)]
     bridges: Vec<Bridge>,
     #[serde(default)]
@@ -105,8 +111,14 @@ pub fn parse(text: &str, path: &Path) -> Result<Fixture, FixtureError> {
     })?;
     let snapshot = Snapshot {
         now: Some(now),
-        inbox: file.inbox,
-        workstreams: file.workstreams,
+        inbox: model::Inbox {
+            needs_you: file.inbox.as_ref().map_or(0, |i| i.summary.needs_you),
+        },
+        workstreams: file
+            .workstreams
+            .as_ref()
+            .map(|list| Workstream::sidebar(&list.workstreams))
+            .unwrap_or_default(),
         bridges: file.bridges.iter().map(model::Bridge::from_api).collect(),
         offline: false,
     };
@@ -119,6 +131,8 @@ pub fn parse(text: &str, path: &Path) -> Result<Fixture, FixtureError> {
             settings: file.settings,
             logs: file.logs,
             proposals: file.proposals,
+            inbox: file.inbox,
+            workstreams: file.workstreams,
         },
     })
 }
@@ -136,6 +150,9 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app")
     }
 
+    /// The frames' sidebar, as the local API's story has it: 8 needing you, the Splunk ask
+    /// among them, Checkout first with its two, and no PAY-57 workstream yet (it is a
+    /// suggestion).
     #[test]
     fn the_inbox_fixture_is_the_frames_sidebar() {
         let f = load(&fixtures().join("inbox.json")).unwrap();
@@ -151,12 +168,11 @@ mod tests {
         assert_eq!(
             ws,
             [
+                (NeedsYou, "Checkout latency after v2.31.0"),
                 (NeedsYou, "PAY-42 Refund rounding"),
                 (NeedsYou, "Review: pay/api!118 retry budget"),
-                (NeedsYou, "Checkout latency after v2.31.0"),
                 (Working, "Billing: move to minor units"),
                 (Waiting, "OPS-7 Rotate staging certificates"),
-                (Next, "PAY-57 Refund webhook retries"),
             ]
         );
         assert_eq!(
@@ -170,6 +186,42 @@ mod tests {
             .find(|b| b.name == "Confluence")
             .unwrap();
         assert_eq!(confluence.health, BridgeHealth::NeedsSettings);
+    }
+
+    fn golden(topic: &str) -> serde_json::Value {
+        let path = fixtures().join(format!("../local_api/topics/{topic}.json"));
+        let golden: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        golden["response"]["result"]["snapshot"].clone()
+    }
+
+    /// The Inbox's fixtures tell the local API's story: their `inbox` and `workstreams` are its
+    /// examples, and each row is the brief of the proposal its card shows.
+    #[test]
+    fn the_inbox_fixtures_are_the_local_apis() {
+        for name in ["cards.json", "card-states.json", "inbox.json"] {
+            let f = load(&fixtures().join(name)).unwrap();
+            assert_eq!(
+                serde_json::to_value(f.api.inbox.as_ref().unwrap()).unwrap(),
+                golden("inbox"),
+                "{name}"
+            );
+            assert_eq!(
+                serde_json::to_value(f.api.workstreams.as_ref().unwrap()).unwrap(),
+                golden("workstreams"),
+                "{name}"
+            );
+        }
+        let cards = load(&fixtures().join("cards.json")).unwrap();
+        for row in &cards.api.inbox.unwrap().rows {
+            let proposal = cards
+                .api
+                .proposals
+                .iter()
+                .find(|p| p.brief.id == row.id)
+                .unwrap_or_else(|| panic!("{} has no card", row.id));
+            assert_eq!(&proposal.brief, row, "{}", row.id);
+        }
     }
 
     #[test]
@@ -197,9 +249,9 @@ mod tests {
         let path = Path::new("x.json");
         let say = |text: &str| parse(text, path).unwrap_err().to_string();
         assert_eq!(
-            say(r#"{"workstreams": [{"id": "a", "title": "A", "state": "sleeping"}]}"#),
-            "x.json: at workstreams[0].state: unknown variant `sleeping`, expected one of \
-             `needs_you`, `working`, `waiting`, `next`, `done` at line 1 column 62"
+            say(r#"{"workstreams": {"workstreams": [{"state": "sleeping"}]}}"#),
+            "x.json: at workstreams.workstreams[0].state: unknown variant `sleeping`, expected \
+             one of `next`, `doing`, `waiting`, `done`, `archived` at line 1 column 53"
         );
         assert_eq!(
             say("{not json"),

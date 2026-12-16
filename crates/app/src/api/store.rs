@@ -258,6 +258,8 @@ impl Store {
             client::Data {
                 bridges: api.bridges,
                 coverage,
+                inbox: api.inbox.map(|inbox| InboxState::snapshot(inbox, None)),
+                workstreams: api.workstreams,
                 ..client::Data::default()
             },
             now,

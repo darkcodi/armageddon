@@ -5,7 +5,10 @@ Each file is a moment of the frames' story as the app reads it with no daemon:
 
 | File | Draws |
 | --- | --- |
-| `inbox.json` | The main window and Settings (`--settings [PAGE]`): bridges, workstreams, the Inbox's counts |
+| `inbox.json` | The main window and Settings (`--settings [PAGE]`): bridges, and the local API's `inbox` and `workstreams` snapshots (`fixtures/local_api/topics/`) |
+| `inbox-quiet.json` | An Inbox with nothing in it and every source fresh (inbox-quiet) |
+| `inbox-behind.json` | An Inbox with nothing in it and two sources behind (inbox-empty-degraded) |
+| `inbox-loading.json` | No `inbox` snapshot yet (inbox-loading) |
 | `bridge-states.json` | A bridge in each state, for Bridges and each bridge's page |
 | `slack-archived.json` | Slack with an archived channel in its coverage |
 | `bridges-empty.json` | No bridges yet |
@@ -38,6 +41,18 @@ bridges are `inbox.json`'s, with PagerDuty added and #infra-deploys in Slack's s
 | Zed's avatar blue-grey on Jira's comment, move and assignment (sheet-previews), as "@zzz" | Brown | An avatar's colour comes from the account's name. Jira's account is `zed`, from the local API's fixtures, where Slack's is `zzz` |
 | "Fix in pay/api!123" (sheet-previews) | With its period | The fixtures keep it (`fixtures/local_api/README.md`) |
 | "Stop showing naming-only findings?" in the Inbox's list (inbox and the frames with its list) | The card titled "Hide findings like these?" | A title is never a model's words; the rule's name is. The list is its own item |
+
+## Where the Inbox's fixtures differ from the frames
+
+`inbox.json`, `cards.json` and `card-states.json` carry the local API's `inbox` and `workstreams`
+snapshots as they are, and a test holds them so; each of `cards.json`'s rows is the brief of the
+proposal with its id.
+
+| The frames have | The fixtures have | Why |
+| --- | --- | --- |
+| *Allow a Splunk search* in the Inbox's list | No such row, though the fixtures hold the ask and the count of 8 has it | An agent's ask is M6's to draw |
+| PAY-42, Review, Checkout at the sidebar's top | Checkout, PAY-42, Review | Checkout needs you twice with the Splunk ask, as PAY-42 does, and the tie goes to the one changed longest ago: Checkout at 11:15, PAY-42 at 11:18 |
+| *PAY-57 Refund webhook retries* in the sidebar's workstreams | No such workstream | It isn't one yet: the Inbox suggests starting it (*Start a workstream for PAY-57?*) |
 
 ## Where `cards.json` differs from the local API's
 

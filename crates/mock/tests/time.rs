@@ -80,7 +80,12 @@ async fn a_restart_carries_on_the_story() {
     outcome(&first, 1).await;
     played.running.stop(Duration::from_secs(5)).await;
 
-    let second = FakeDaemon::accepting().await;
+    // The first reports wait for a retry, so they come together, as under load.
+    let second = FakeDaemon::start(|seen, n| match (seen.path.as_str(), n) {
+        ("/v1/scans", 0) => Reply::Error(503, "unavailable", None),
+        _ => Reply::Default,
+    })
+    .await;
     let clock = FakeClock::manual_at(at("2026-12-15T13:00:00Z"));
     let played = play(
         Mock::new(Scenario::named("slack").unwrap()),
@@ -89,12 +94,28 @@ async fn a_restart_carries_on_the_story() {
         &clock,
     )
     .await;
+    until("the first reports refused", || {
+        !second.of("/v1/scans").is_empty()
+    })
+    .await;
+    // The scans meanwhile wait in the outbox; the retry's backoff is on the manual clock.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    clock.advance(Duration::from_secs(2));
+    // Every scope the hello declares: reports that come together pass over any count short
+    // of all of them.
     until("a scan of each scope", || {
         let scanned: std::collections::BTreeSet<String> = reports(&second)
             .iter()
-            .map(|r| r["scope"].as_str().unwrap().to_owned())
+            .map(|r| r["scope"].to_string())
             .collect();
-        scanned.len() == 4
+        let declared: std::collections::BTreeSet<String> = hellos(&second)
+            .last()
+            .and_then(|h| h.body["scopes"].as_array().cloned())
+            .unwrap_or_default()
+            .iter()
+            .map(|s| s["id"].to_string())
+            .collect();
+        !declared.is_empty() && scanned == declared
     })
     .await;
     assert!(

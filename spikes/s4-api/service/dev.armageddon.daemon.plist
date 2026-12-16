@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  launchd agent for the daemon (spike S4). Installed by `armctl service install` (M2)
+  as ~/Library/LaunchAgents/dev.armageddon.daemon.plist. launchd expands neither ~
+  nor variables, so the installer writes absolute paths in place of HOME.
+  Aqua: runs in the login session, where the login keychain is unlocked.
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.armageddon.daemon</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>HOME/Applications/Armageddon.app/Contents/MacOS/armageddond</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
+  <key>ThrottleInterval</key>
+  <integer>2</integer>
+  <key>ExitTimeOut</key>
+  <integer>20</integer>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
+  <key>StandardOutPath</key>
+  <string>HOME/Library/Logs/Armageddon/armageddond.log</string>
+  <key>StandardErrorPath</key>
+  <string>HOME/Library/Logs/Armageddon/armageddond.log</string>
+</dict>
+</plist>

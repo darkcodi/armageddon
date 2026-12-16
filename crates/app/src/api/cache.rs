@@ -331,10 +331,11 @@ mod tests {
         let path = dir.path().join(FILE);
         assert_eq!(read(&path), None, "missing");
         let good = encode(&data(), at()).unwrap();
-        let other_format =
-            String::from_utf8(good.clone())
-                .unwrap()
-                .replacen("\"format\":1", "\"format\":2", 1);
+        let other_format = String::from_utf8(good.clone()).unwrap().replacen(
+            &format!("\"format\":{FORMAT}"),
+            &format!("\"format\":{}", FORMAT + 1),
+            1,
+        );
         for bytes in [
             good[..good.len() / 2].to_vec(),
             b"not json".to_vec(),

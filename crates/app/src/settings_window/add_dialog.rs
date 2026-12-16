@@ -61,6 +61,13 @@ pub struct AddDialog {
     /// The field a new argument is typed in, while it is open.
     arg: Option<Entity<InputState>>,
     env: Vec<EnvInputs>,
+    /// The dialog's own: held after a step goes forward, so Enter presses that step's main
+    /// button and no other, as after a click.
+    own: FocusHandle,
+    /// The field the person last typed in: Back puts the focus there.
+    last_edited: Option<Field>,
+    /// The step the focus was last settled for.
+    settled: Step,
     mode_focus: FocusHandle,
     add_arg_focus: FocusHandle,
     add_var_focus: FocusHandle,
@@ -106,6 +113,7 @@ impl AddDialog {
                 move |this, _, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::Change) {
                         this.read_fields(cx);
+                        this.last_edited = Some(which);
                         this.add.edited(which);
                         cx.notify();
                     }
@@ -120,6 +128,9 @@ impl AddDialog {
         let focus = |cx: &mut Context<Self>| cx.focus_handle().tab_stop(true);
         Self {
             add: Add::new(kind),
+            own: cx.focus_handle(),
+            last_edited: None,
+            settled: Step::Form,
             settings,
             name,
             program,
@@ -216,6 +227,7 @@ impl AddDialog {
                 move |this, _, event: &InputEvent, _, cx| {
                     if matches!(event, InputEvent::Change) {
                         this.read_fields(cx);
+                        this.last_edited = Some(field);
                         this.add.edited(field);
                         cx.notify();
                     }
@@ -374,6 +386,7 @@ impl AddDialog {
                 self.run(effect.into_iter().collect(), window, cx);
             }
         }
+        self.settle_focus(window, cx);
         cx.notify();
     }
 
@@ -382,15 +395,50 @@ impl AddDialog {
     fn secondary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.add.step {
             Step::Form => self.cancel(window, cx),
-            _ => self.back(cx),
+            _ => self.back(window, cx),
         }
     }
 
-    fn back(&mut self, cx: &mut Context<Self>) {
+    fn back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.add.back();
         self.held = None;
         self.left_token();
+        self.settle_focus(window, cx);
         cx.notify();
+    }
+
+    /// After the step changes, the focus is never left in the footer, whose two buttons are
+    /// other buttons now: back on the form it goes to the field last typed in (else Name), and
+    /// forward to the dialog itself, so only a Tab puts it on Cancel or Back.
+    fn settle_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let step = self.add.step;
+        if step == self.settled {
+            return;
+        }
+        self.settled = step;
+        if step == Step::Form {
+            let field = self
+                .last_edited
+                .and_then(|field| self.input_of(field))
+                .unwrap_or(&self.name);
+            field.focus_handle(cx).focus(window, cx);
+        } else {
+            self.own.focus(window, cx);
+        }
+    }
+
+    /// The input a field is typed in, when the form shows it now.
+    fn input_of(&self, field: Field) -> Option<&Entity<InputState>> {
+        let command = self.add.fields.kind == Kind::Command;
+        match field {
+            Field::Name => Some(&self.name),
+            Field::Program if command => Some(&self.program),
+            Field::Folder if command => Some(&self.folder),
+            Field::EnvName(ix) if command => self.env.get(ix).map(|e| &e.name),
+            Field::EnvValue(ix) if command => self.env.get(ix).map(|e| &e.value),
+            Field::Address if !command => Some(&self.address),
+            _ => None,
+        }
     }
 
     /// Cancel, Escape: the dialog closes at once, and a bridge it registered is removed.
@@ -450,6 +498,7 @@ impl AddDialog {
             self.held = None;
         }
         self.run(effect.into_iter().collect(), window, cx);
+        self.settle_focus(window, cx);
         self.wake_when_due(window, cx);
         cx.notify();
     }
@@ -549,6 +598,7 @@ impl AddDialog {
                     .answered(called, answer, &known, Clock::current(cx));
                 this.show_kept(window, cx);
                 this.run(effect.into_iter().collect(), window, cx);
+                this.settle_focus(window, cx);
                 this.wake_when_due(window, cx);
                 cx.notify();
             })
@@ -1322,7 +1372,7 @@ impl AddDialog {
             }
         };
         type Act = fn(&mut AddDialog, &mut Window, &mut Context<AddDialog>);
-        let back: Act = |this, _, cx| this.back(cx);
+        let back: Act = |this, window, cx| this.back(window, cx);
         let cancel: Act = |this, window, cx| this.cancel(window, cx);
         let main: Act = |this, window, cx| this.main(window, cx);
         let ready = ButtonState::Ready;
@@ -1494,6 +1544,7 @@ impl Render for AddDialog {
         let theme = cx.theme();
         v_flex()
             .id("add-bridge")
+            .track_focus(&self.own)
             .debug_selector(|| "add-dialog".into())
             .child(
                 h_flex()
@@ -1710,14 +1761,15 @@ impl SettingsWindow {
                 _ => Step::Connect,
             };
             view.add = Add::at(step, frame.fields(), id);
+            view.settled = step;
             view.pictured = pictured;
             view.show_fields(window, cx);
             view.look(window, cx);
-            // As after Continue: the main button, which shows no ring until Tab.
+            // As after Continue: the dialog's own, so nothing shows a ring until Tab.
             match frame {
                 AddFrame::Form(Kind::Command) => view.program.focus_handle(cx).focus(window, cx),
                 AddFrame::Form(Kind::Url) => {}
-                _ => view.buttons[1].focus(window, cx),
+                _ => view.own.focus(window, cx),
             }
         });
     }
@@ -2008,6 +2060,83 @@ mod tests {
         assert_eq!(updates[0]["id"], "confluence-2");
         assert_eq!(updates[0]["mode"]["program"], "/opt/confluence-bridge");
         assert_eq!(sent(&a.daemon, "bridges.register").len(), 1);
+    }
+
+    /// Focuses footer button `ix` (0 the one before the last), as Tab would.
+    fn focus_footer(dialog: &Entity<AddDialog>, ix: usize, cx: &mut VisualTestContext) {
+        cx.update(|window, cx| {
+            let focus = dialog.read(cx).buttons[ix].clone();
+            focus.focus(window, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// QA 8f779cc/01: Continue then Back from the keyboard. The footer's focus doesn't stay on
+    /// what is now Cancel: Back puts it in the field last typed in, and Enter goes on, updating
+    /// the bridge it registered and removing nothing.
+    #[gpui::test]
+    async fn back_from_the_keyboard_then_enter_goes_on_and_removes_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, |f| {
+            command(f);
+            f.program.clear();
+        });
+        cx.update(|window, cx| {
+            let program = a.dialog.read(cx).program.clone();
+            program.update(cx, |p, cx| p.focus(window, cx));
+        });
+        cx.simulate_input("~/bin/confluence-bridge");
+        focus_footer(&a.dialog, 1, cx);
+        cx.simulate_keystrokes("enter");
+        until(&a.dialog, cx, |d| d.add.step == Step::Connect).await;
+        until(&a.dialog, cx, |d| d.add.registered().is_some()).await;
+
+        focus_footer(&a.dialog, 0, cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(flow(&a.dialog, cx, |d, _| d.add.step), Step::Form);
+        let (program, footer) = cx.update(|window, cx| {
+            let d = a.dialog.read(cx);
+            (
+                d.program.focus_handle(cx).is_focused(window),
+                d.footer_focused(window),
+            )
+        });
+        assert!(program, "Back puts the focus in the field last typed in");
+        assert!(!footer);
+
+        // Typed where the focus is, then Enter: Continue, with the edit.
+        cx.simulate_input("-2");
+        cx.simulate_keystrokes("enter");
+        until(&a.dialog, cx, |d| d.add.step == Step::Connect).await;
+        assert!(has_dialog(cx));
+        assert!(sent(&a.daemon, "bridges.remove").is_empty());
+        assert_eq!(sent(&a.daemon, "bridges.register").len(), 1);
+        until(&a.dialog, cx, |d| !d.add.busy()).await;
+        let update = sent(&a.daemon, "bridges.update");
+        assert_eq!(update.len(), 1);
+        assert_eq!(update[0]["mode"]["program"], "~/bin/confluence-bridge-2");
+    }
+
+    /// QA 8f779cc/01: Continue from the keyboard opens the waiting step with nothing in the
+    /// footer focused, so a second Enter presses nothing: its Cancel would remove the bridge.
+    #[gpui::test]
+    async fn enter_in_the_waiting_step_sends_nothing(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, command);
+        focus_footer(&a.dialog, 1, cx);
+        cx.simulate_keystrokes("enter");
+        until(&a.dialog, cx, |d| d.add.registered().is_some()).await;
+        assert_eq!(flow(&a.dialog, cx, |d, cx| d.outcome(cx)), Outcome::Waiting);
+        assert!(!cx.update(|window, cx| a.dialog.read(cx).footer_focused(window)));
+        let before = a.daemon.received().len();
+
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(has_dialog(cx));
+        assert_eq!(a.daemon.received().len(), before, "Enter sent nothing");
     }
 
     /// Cancel, once registered: the dialog closes at once, and the bridge is removed.

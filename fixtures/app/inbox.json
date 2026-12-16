@@ -1,0 +1,19 @@
+{
+  "now": "2026-12-15T11:24:00Z",
+  "inbox": { "needs_you": 8 },
+  "workstreams": [
+    { "id": "pay42", "title": "PAY-42 Refund rounding", "state": "needs_you" },
+    { "id": "mr118", "title": "Review: pay/api!118 retry budget", "state": "needs_you" },
+    { "id": "checkout", "title": "Checkout latency after v2.31.0", "state": "needs_you" },
+    { "id": "billing", "title": "Billing: move to minor units", "state": "working" },
+    { "id": "ops7", "title": "OPS-7 Rotate staging certificates", "state": "waiting" },
+    { "id": "pay57", "title": "PAY-57 Refund webhook retries", "state": "next" }
+  ],
+  "bridges": [
+    { "name": "slack", "health": "ok" },
+    { "name": "jira", "health": "ok" },
+    { "name": "gitlab", "health": "behind" },
+    { "name": "splunk", "health": "behind" },
+    { "name": "confluence", "health": "needs_settings" }
+  ]
+}

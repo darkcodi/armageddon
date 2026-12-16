@@ -307,6 +307,7 @@ dependencies = [
  "jiff 1.1.1",
  "serde",
  "serde_json",
+ "serde_path_to_error",
  "thiserror 2.0.21",
 ]
 

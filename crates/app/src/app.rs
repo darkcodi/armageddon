@@ -1,0 +1,165 @@
+//! Starting the app: fonts, theme and keys, then the main window, and the Settings window when
+//! asked for.
+
+use std::path::PathBuf;
+
+use anyhow::{Context as _, Result, bail};
+use gpui::{App, AppContext as _, Entity, Focusable as _, Global, Task, WindowHandle};
+use gpui_component::Root;
+
+use crate::clock::Clock;
+use crate::keys::{OpenBridges, OpenSettings};
+use crate::model::Snapshot;
+use crate::settings_window::{Page, SettingsWindow};
+use crate::shell::Shell;
+use crate::{assets, chrome, fixture, keys, theme};
+
+/// What the command line asks for.
+#[derive(Debug, Default, PartialEq)]
+pub struct Args {
+    /// `--fixture PATH`: draw this snapshot, at its "now", with no daemon.
+    pub fixture: Option<PathBuf>,
+    /// `--settings`: open the Settings window too.
+    pub settings: bool,
+}
+
+impl Args {
+    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
+        let mut parsed = Args::default();
+        let mut args = args.into_iter();
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--fixture" => {
+                    let path = args.next().context("--fixture needs a path")?;
+                    parsed.fixture = Some(path.into());
+                }
+                "--settings" => parsed.settings = true,
+                "--version" => {
+                    println!("armageddon {}", env!("CARGO_PKG_VERSION"));
+                    std::process::exit(0);
+                }
+                other => {
+                    bail!("unknown argument {other:?} (armageddon [--fixture PATH] [--settings])")
+                }
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+/// The app's windows and what they show.
+struct Windows {
+    snapshot: Snapshot,
+    settings: Option<(WindowHandle<Root>, Entity<SettingsWindow>)>,
+}
+
+impl Global for Windows {}
+
+/// Everything before the first window: fonts, theme, keys, clock.
+pub fn init(clock: Clock, cx: &mut App) -> Result<()> {
+    gpui_component::init(cx);
+    assets::load_fonts(cx)?;
+    theme::init(cx)?;
+    keys::bind(cx);
+    cx.set_global(clock);
+    cx.on_action(|_: &OpenSettings, cx| open_settings(None, cx));
+    cx.on_action(|_: &OpenBridges, cx| open_settings(Some(Page::Bridges), cx));
+    Ok(())
+}
+
+pub fn start(args: Args, cx: &mut App) -> Result<()> {
+    let (snapshot, clock) = match &args.fixture {
+        Some(path) => {
+            let f = fixture::load(path)?;
+            (f.snapshot, Clock::Fixed(f.now))
+        }
+        // M3-client connects to the daemon; until then, an empty app.
+        None => (Snapshot::default(), Clock::System),
+    };
+    init(clock, cx)?;
+    cx.set_global(Windows {
+        snapshot: snapshot.clone(),
+        settings: None,
+    });
+
+    let options = chrome::options("Armageddon", 1440., 900., (1024., 680.), cx);
+    let opened = cx.open_window(options, move |window, cx| {
+        theme::follow_system(window, cx);
+        let shell = cx.new(|cx| Shell::new(snapshot, cx));
+        window.focus(&shell.focus_handle(cx), cx);
+        cx.new(|cx| Root::new(shell, window, cx))
+    });
+    report(opened, "the main window", true, cx);
+    if args.settings {
+        open_settings(None, cx);
+    }
+    cx.activate(true);
+    Ok(())
+}
+
+/// Brings the Settings window forward, opening it if it isn't open, at `page` if given.
+pub fn open_settings(page: Option<Page>, cx: &mut App) {
+    let (settings, snapshot) = {
+        let windows = cx.global::<Windows>();
+        (windows.settings.clone(), windows.snapshot.clone())
+    };
+    if let Some((handle, view)) = settings {
+        let shown = handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            if let Some(page) = page {
+                view.update(cx, |view, cx| view.show(page, window, cx));
+            }
+        });
+        if shown.is_ok() {
+            return;
+        }
+    }
+    let options = chrome::options("Settings", 1440., 900., (1024., 680.), cx);
+    let opened = cx.open_window(options, move |window, cx| {
+        theme::follow_system(window, cx);
+        let view = cx.new(|cx| SettingsWindow::new(snapshot, page.unwrap_or(Page::Bridges), cx));
+        window.focus(&view.focus_handle(cx), cx);
+        if let Some(handle) = window.window_handle().downcast::<Root>() {
+            cx.global_mut::<Windows>().settings = Some((handle, view.clone()));
+        }
+        cx.new(|cx| Root::new(view, window, cx))
+    });
+    report(opened, "Settings", false, cx);
+}
+
+/// Says why a window didn't open, and quits if the app can't go on without it.
+fn report(
+    opened: Task<Result<WindowHandle<Root>>>,
+    what: &'static str,
+    needed: bool,
+    cx: &mut App,
+) {
+    cx.spawn(async move |cx| {
+        if let Err(e) = opened.await {
+            eprintln!("armageddon: couldn't open {what}: {e:#}");
+            if needed {
+                cx.update(|cx| cx.quit());
+            }
+        }
+    })
+    .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args> {
+        Args::parse(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn arguments_parse() {
+        assert_eq!(parse(&[]).unwrap(), Args::default());
+        let args = parse(&["--fixture", "fixtures/app/inbox.json", "--settings"]).unwrap();
+        assert_eq!(args.fixture, Some(PathBuf::from("fixtures/app/inbox.json")));
+        assert!(args.settings);
+        assert!(parse(&["--fixture"]).is_err());
+        assert!(parse(&["--frobnicate"]).is_err());
+    }
+}

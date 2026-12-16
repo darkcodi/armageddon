@@ -1,0 +1,231 @@
+//! The two abstractions (vision §Agents): sessions with tools, and single structured calls.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use schemars::JsonSchema;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::model::{AgentEvent, PermissionAnswer, RequestId, RuntimeCaps, Usage};
+use crate::spec::{InferenceRequest, SessionSpec, SpecError};
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Sessions with tools: Claude Code now, others later. Object-safe, for `dyn`.
+pub trait AgentRuntime: Send + Sync {
+    fn capabilities(&self) -> RuntimeCaps;
+    /// Starts a new session with `spec.id`.
+    fn start(&self, spec: SessionSpec) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>>;
+    /// Picks up the session `spec.id`, with the role's flags again.
+    fn resume(&self, spec: SessionSpec) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>>;
+}
+
+/// One structured call: Claude now, others later. Object-safe; [`generate`] is the typed
+/// way in.
+pub trait Inference: Send + Sync {
+    /// Runs `req` and returns the output, which the runtime has checked against `schema`.
+    fn generate_json(
+        &self,
+        req: InferenceRequest,
+        schema: Value,
+    ) -> BoxFuture<'_, Result<Generated<Value>, InferenceError>>;
+}
+
+/// A call's answer, with what it cost.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Generated<T> {
+    pub value: T,
+    pub cost_usd: Option<f64>,
+    pub usage: Usage,
+}
+
+/// The JSON Schema `T` is asked for in.
+pub fn schema_for<T: JsonSchema>() -> Value {
+    schemars::schema_for!(T).to_value()
+}
+
+/// One structured call, read into `T`.
+pub async fn generate<T>(
+    inference: &dyn Inference,
+    req: InferenceRequest,
+) -> Result<Generated<T>, InferenceError>
+where
+    T: JsonSchema + DeserializeOwned,
+{
+    let g = inference.generate_json(req, schema_for::<T>()).await?;
+    let value =
+        serde_path_to_error::deserialize(&g.value).map_err(|e| InferenceError::Mismatch {
+            path: e.path().to_string(),
+            message: e.inner().to_string(),
+        })?;
+    Ok(Generated {
+        value,
+        cost_usd: g.cost_usd,
+        usage: g.usage,
+    })
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RuntimeError {
+    #[error(transparent)]
+    Spec(#[from] SpecError),
+    #[error("couldn't start the agent: {0}")]
+    Spawn(#[source] std::io::Error),
+    /// The session has ended; nothing more can be sent to it.
+    #[error("the session has ended")]
+    Gone,
+    /// Its input was closed with `close_input`.
+    #[error("the session's input is closed")]
+    InputClosed,
+    /// Not a request that is waiting: answered already, withdrawn, or never asked.
+    #[error("no permission request {0} is waiting")]
+    NotPending(RequestId),
+    #[error("{0}")]
+    Other(String),
+}
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum InferenceError {
+    #[error(transparent)]
+    Spec(#[from] SpecError),
+    #[error("couldn't start the call: {0}")]
+    Spawn(String),
+    /// The process ended without a result to read: a flag or schema it turned down, or a
+    /// crash. `stderr` is the end of what it wrote there.
+    #[error("the call exited with {code:?} and no result: {stderr}")]
+    Exit { code: Option<i32>, stderr: String },
+    /// A result that says it failed (`is_error`), such as a spent budget.
+    #[error("the call failed ({subtype}): {}", errors.join("; "))]
+    Failed {
+        subtype: String,
+        errors: Vec<String>,
+    },
+    /// A result with no `structured_output`.
+    #[error("the call gave no structured output")]
+    NoOutput,
+    /// Output that doesn't read as the type asked for.
+    #[error("the output doesn't match at {path}: {message}")]
+    Mismatch { path: String, message: String },
+    #[error("the call took longer than {0:?}")]
+    Timeout(std::time::Duration),
+}
+
+/// What a handle asks of the task that drives its session.
+#[derive(Debug)]
+pub enum Command {
+    Send(String, oneshot::Sender<Result<(), RuntimeError>>),
+    Answer(
+        RequestId,
+        PermissionAnswer,
+        oneshot::Sender<Result<(), RuntimeError>>,
+    ),
+    Interrupt(oneshot::Sender<Result<(), RuntimeError>>),
+    CloseInput(oneshot::Sender<Result<(), RuntimeError>>),
+    Stop(oneshot::Sender<Result<(), RuntimeError>>),
+}
+
+/// Run when a handle is dropped without its session having ended.
+pub type DropHook = Box<dyn FnOnce() + Send + Sync>;
+
+/// A running session, the same type for every runtime. Events come in order and end with
+/// [`AgentEvent::Exited`].
+///
+/// Dropping the handle ends the session: the runtime's drop hook acts at once (for
+/// Claude Code, SIGTERM to its process group), and the task behind it finishes the job.
+pub struct SessionHandle {
+    commands: mpsc::Sender<Command>,
+    events: mpsc::Receiver<AgentEvent>,
+    pid: Option<u32>,
+    on_drop: Option<DropHook>,
+}
+
+impl std::fmt::Debug for SessionHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionHandle")
+            .field("pid", &self.pid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionHandle {
+    /// For runtimes: a handle over the task's channels.
+    pub fn new(
+        commands: mpsc::Sender<Command>,
+        events: mpsc::Receiver<AgentEvent>,
+        pid: Option<u32>,
+        on_drop: Option<DropHook>,
+    ) -> Self {
+        Self {
+            commands,
+            events,
+            pid,
+            on_drop,
+        }
+    }
+
+    /// The process's id, for a runtime that has one. Its process group has the same id.
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    async fn ask(
+        &self,
+        make: impl FnOnce(oneshot::Sender<Result<(), RuntimeError>>) -> Command,
+    ) -> Result<(), RuntimeError> {
+        let (tx, rx) = oneshot::channel();
+        self.commands
+            .send(make(tx))
+            .await
+            .map_err(|_| RuntimeError::Gone)?;
+        rx.await.map_err(|_| RuntimeError::Gone)?
+    }
+
+    /// A turn: a message from the person or the daemon.
+    pub async fn send(&self, text: impl Into<String>) -> Result<(), RuntimeError> {
+        let text = text.into();
+        self.ask(|tx| Command::Send(text, tx)).await
+    }
+
+    /// Answers a [`PermissionRequest`](crate::model::PermissionRequest). A request is
+    /// answered once: a second answer, or one to a request that isn't waiting, is an
+    /// error and sends nothing.
+    pub async fn answer(
+        &self,
+        id: &RequestId,
+        answer: PermissionAnswer,
+    ) -> Result<(), RuntimeError> {
+        let id = id.clone();
+        self.ask(|tx| Command::Answer(id, answer, tx)).await
+    }
+
+    /// Ends the turn now. The session stays up for the next message.
+    pub async fn interrupt(&self) -> Result<(), RuntimeError> {
+        self.ask(Command::Interrupt).await
+    }
+
+    /// No more messages: the session ends once it is idle.
+    pub async fn close_input(&self) -> Result<(), RuntimeError> {
+        self.ask(Command::CloseInput).await
+    }
+
+    /// Ends the session now: SIGTERM, then SIGKILL after a grace. Returns once it has
+    /// ended. Its events, `Exited` last, can still be read.
+    pub async fn stop(&self) -> Result<(), RuntimeError> {
+        self.ask(Command::Stop).await
+    }
+
+    /// The next event; `None` once `Exited` has been read.
+    pub async fn next_event(&mut self) -> Option<AgentEvent> {
+        self.events.recv().await
+    }
+}
+
+impl Drop for SessionHandle {
+    fn drop(&mut self) {
+        if let Some(hook) = self.on_drop.take() {
+            hook();
+        }
+    }
+}

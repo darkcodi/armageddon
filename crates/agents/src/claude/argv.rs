@@ -1,0 +1,252 @@
+//! The command lines of plan §3.5, as pure functions, so the daemon, `armctl doctor
+//! --probe` and the app's Open live all run exactly the same flags.
+//!
+//! Settings and the MCP config go inline, as JSON on the command line: the driver writes
+//! nothing into the run's folder, which for a reviewer is someone's MR.
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use serde_json::{Map, Value, json};
+
+use crate::claude::env::clean_env;
+use crate::model::MCP_SERVER;
+use crate::spec::{HookCommand, InferenceRequest, McpServer, SessionSpec, SpecError};
+
+/// A process to start: what the probe, the daemon and the app's terminal run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    /// The whole environment; the child gets nothing else.
+    pub env: Vec<(OsString, OsString)>,
+    pub cwd: PathBuf,
+}
+
+/// Whether a session starts fresh or picks up its transcript.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    New,
+    Resume,
+}
+
+/// The `--settings` JSON of a session: auto-memory and git instructions off, the role's
+/// pre-allowed MCP tools, the hook, and the coder's sandbox.
+pub fn session_settings(spec: &SessionSpec) -> Value {
+    let role = spec.role_spec();
+    let mut s = Map::new();
+    s.insert("autoMemoryEnabled".into(), json!(false));
+    s.insert("includeGitInstructions".into(), json!(false));
+    s.insert("permissions".into(), json!({ "allow": role.allow_rules() }));
+    if let Some(hook) = &spec.hook {
+        s.insert(
+            "hooks".into(),
+            json!({ "PreToolUse": [{
+                "matcher": "*",
+                "hooks": [{ "type": "command", "command": shell_line(hook) }],
+            }] }),
+        );
+    }
+    if role.sandbox {
+        s.insert(
+            "sandbox".into(),
+            json!({
+                "enabled": true,
+                "failIfUnavailable": true,
+                "allowUnsandboxedCommands": false,
+            }),
+        );
+    }
+    Value::Object(s)
+}
+
+/// The `--mcp-config` JSON: our server alone.
+pub fn mcp_config(server: &McpServer) -> Value {
+    let env: Map<String, Value> = server
+        .env
+        .iter()
+        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+        .collect();
+    json!({ "mcpServers": { MCP_SERVER: {
+        "type": "stdio",
+        "command": server.command,
+        "args": server.args,
+        "env": env,
+    } } })
+}
+
+/// The flags that fence a session to its role: on every start, resume and Open live
+/// alike (a resume keeps no flags: S3).
+fn fence_flags(spec: &SessionSpec) -> Vec<String> {
+    vec![
+        "--restricted".into(),
+        "--disable-slash-commands".into(),
+        "--tools".into(),
+        spec.role_spec().tools_arg(),
+        "--strict-mcp-config".into(),
+        "--mcp-config".into(),
+        mcp_config(&spec.mcp).to_string(),
+    ]
+}
+
+/// The role's settings, model and prompt, as fixed as the fence.
+fn config_flags(spec: &SessionSpec) -> Vec<String> {
+    let mut a = vec![
+        "--settings".into(),
+        session_settings(spec).to_string(),
+        "--model".into(),
+        spec.model().to_owned(),
+    ];
+    if let Some(p) = &spec.prompt {
+        a.extend(["--append-system-prompt".into(), p.clone()]);
+    }
+    a
+}
+
+/// A headless session's arguments, in plan §3.5's order.
+pub fn session_args(spec: &SessionSpec, start: Start) -> Result<Vec<String>, SpecError> {
+    spec.check()?;
+    let mut a: Vec<String> = [
+        "-p",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+    ]
+    .map(String::from)
+    .into();
+    a.push(
+        match start {
+            Start::New => "--session-id",
+            Start::Resume => "--resume",
+        }
+        .into(),
+    );
+    a.push(spec.id.to_string());
+    a.extend(fence_flags(spec));
+    a.extend(["--permission-prompt-tool".into(), "stdio".into()]);
+    a.extend(config_flags(spec));
+    a.extend([
+        "--max-budget-usd".into(),
+        spec.budget.arg(),
+        "--include-partial-messages".into(),
+    ]);
+    Ok(a)
+}
+
+/// Open live's arguments, for `claude` in the app's terminal: the role's flags again, and
+/// `--permission-mode default`, since an interactive session otherwise starts in auto mode,
+/// where a classifier approves calls. Its prompts are the person's to answer there.
+pub fn open_live_args(spec: &SessionSpec) -> Result<Vec<String>, SpecError> {
+    spec.check()?;
+    let mut a = vec!["--resume".into(), spec.id.to_string()];
+    a.extend(fence_flags(spec));
+    a.extend(config_flags(spec));
+    a.extend(["--permission-mode".into(), "default".into()]);
+    Ok(a)
+}
+
+/// `--json-schema` turns down a schema that names its draft by `$schema` (2.1.348 knows
+/// no 2020-12 meta-schema), so the key is dropped. The rest of the schema, `$defs` and
+/// `$ref` included, is passed as it is.
+pub fn schema_arg(schema: &Value) -> String {
+    let mut s = schema.clone();
+    if let Value::Object(m) = &mut s {
+        m.remove("$schema");
+    }
+    s.to_string()
+}
+
+/// One structured call's arguments. The prompt goes on stdin.
+pub fn inference_args(req: &InferenceRequest, schema: &Value) -> Result<Vec<String>, SpecError> {
+    req.check()?;
+    let mut a: Vec<String> = ["-p", "--output-format", "json", "--json-schema"]
+        .map(String::from)
+        .into();
+    a.push(schema_arg(schema));
+    a.extend(["--system-prompt".into(), req.system_prompt.clone()]);
+    a.extend(
+        [
+            "--tools",
+            "",
+            "--restricted",
+            "--disable-slash-commands",
+            "--strict-mcp-config",
+            "--no-session-persistence",
+            "--settings",
+        ]
+        .map(String::from),
+    );
+    a.push(json!({ "autoMemoryEnabled": false }).to_string());
+    a.extend(["--model".into(), req.model().to_owned()]);
+    a.extend(["--max-budget-usd".into(), req.budget.arg()]);
+    Ok(a)
+}
+
+/// Open live as a whole command, for the app to run in its terminal.
+pub fn open_live_launch<I>(
+    program: PathBuf,
+    parent_env: I,
+    spec: &SessionSpec,
+) -> Result<LaunchSpec, SpecError>
+where
+    I: IntoIterator<Item = (OsString, OsString)>,
+{
+    Ok(LaunchSpec {
+        program,
+        args: open_live_args(spec)?,
+        env: clean_env(parent_env),
+        cwd: spec.cwd.clone(),
+    })
+}
+
+/// The hook's command line, each word quoted for `sh`.
+pub fn shell_line(hook: &HookCommand) -> String {
+    hook.argv
+        .iter()
+        .map(|w| shell_quote(w))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn shell_quote(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-./=:,@+%".contains(&b));
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_what_the_shell_would_split_or_expand() {
+        let hook = HookCommand {
+            argv: vec![
+                "/opt/arm ctl".into(),
+                "hook".into(),
+                "--run=r1".into(),
+                "it's".into(),
+                "$HOME".into(),
+                String::new(),
+            ],
+        };
+        assert_eq!(
+            shell_line(&hook),
+            r#"'/opt/arm ctl' hook --run=r1 'it'\''s' '$HOME' ''"#
+        );
+    }
+
+    #[test]
+    fn schema_loses_only_its_draft() {
+        let s = json!({"$schema": "x", "type": "object", "$defs": {"K": {}}});
+        assert_eq!(schema_arg(&s), r#"{"$defs":{"K":{}},"type":"object"}"#);
+    }
+}

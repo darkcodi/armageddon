@@ -6,7 +6,35 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# FakeRuntime and FakeInference, for the daemon's tests (plan §6).
+fake = []
+
 [dependencies]
+libc.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_path_to_error.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+uuid.workspace = true
+
+[dev-dependencies]
+# The crate's own tests use FakeRuntime and FakeInference too.
+armageddon-agents = { path = ".", features = ["fake"] }
+proptest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+
+# A stand-in for `claude` that speaks stream-json from a script, for the integration tests
+# (found through CARGO_BIN_EXE_fake-claude). It never ships: xtask's bundle and install name
+# the binaries they take explicitly.
+[[bin]]
+name = "fake-claude"
+path = "tests/support/fake_claude.rs"
+test = false
+doc = false
 
 [lints]
 workspace = true

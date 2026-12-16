@@ -60,6 +60,19 @@ version = "0.1.0"
 [[package]]
 name = "armageddon-agents"
 version = "0.1.0"
+dependencies = [
+ "armageddon-agents",
+ "libc",
+ "proptest",
+ "schemars",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
 
 [[package]]
 name = "armageddon-bridge"
@@ -2289,6 +2302,7 @@ version = "1.29.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64"
 dependencies = [
+ "getrandom",
  "js-sys",
  "serde_core",
  "wasm-bindgen",

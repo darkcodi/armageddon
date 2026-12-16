@@ -1,0 +1,12 @@
+//! The Claude Code implementation of both traits (plan §3.5).
+
+pub mod argv;
+pub mod env;
+mod group;
+pub mod inference;
+pub mod session;
+pub mod wire;
+
+pub use argv::{LaunchSpec, Start};
+pub use inference::ClaudeInference;
+pub use session::ClaudeRuntime;

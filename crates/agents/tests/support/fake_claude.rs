@@ -1,0 +1,302 @@
+//! A stand-in for `claude`, for the driver's tests: it speaks stream-json (or, for an
+//! inference call, prints one JSON result) from a script, and records what it was given.
+//!
+//! - `FAKE_CLAUDE_SCRIPT`: the script, JSON (see `Script`).
+//! - `FAKE_CLAUDE_LOG`: a folder for the records: `argv.json`, `env.json`, `cwd.txt`,
+//!   `stdin.jsonl` (stream mode, a line as it arrives) or `stdin.txt` (inference), and
+//!   `child.pid` for a child it starts.
+//!
+//! It writes nothing anywhere else, its working folder included.
+
+use std::collections::VecDeque;
+use std::error::Error;
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::mpsc;
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+type Res<T> = Result<T, Box<dyn Error>>;
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Script {
+    /// Ignore SIGTERM, as a stuck process would.
+    ignore_term: bool,
+    on_start: Vec<Step>,
+    /// One list per user message.
+    turns: Vec<Vec<Step>>,
+    /// What an inference call does (`--output-format json`).
+    inference: Vec<Step>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum Step {
+    /// A JSON line on stdout; `$SESSION` in any string becomes the session id.
+    Emit(Value),
+    /// A line on stdout as it is.
+    Raw(String),
+    /// A line on stderr.
+    Stderr(String),
+    /// This many bytes on stderr, in 64-byte lines.
+    StderrBytes(usize),
+    SleepMs(u64),
+    /// Waits for the next stdin message of this kind: `control_response` or `interrupt`.
+    /// An interrupt is answered as Claude Code answers it.
+    Await(String),
+    /// Starts a child in the same process group that ignores SIGTERM and sleeps.
+    SpawnChild,
+    Exit(u8),
+    /// Sleeps until killed.
+    Hang,
+}
+
+fn main() -> ExitCode {
+    if std::env::var_os("FAKE_CLAUDE_CHILD").is_some() {
+        ignore_term();
+        loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        }
+    }
+    match run() {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            eprintln!("fake-claude: {e}");
+            ExitCode::from(70)
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn ignore_term() {
+    // SAFETY: signal(2) with SIG_IGN installs no handler code; nothing else in this
+    // process has set up signal handling.
+    unsafe {
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+    }
+}
+
+struct Fake {
+    log: PathBuf,
+    session: String,
+    stdin: mpsc::Receiver<Value>,
+    backlog: VecDeque<Value>,
+    stdin_open: bool,
+}
+
+fn run() -> Res<u8> {
+    let log = PathBuf::from(std::env::var_os("FAKE_CLAUDE_LOG").ok_or("no FAKE_CLAUDE_LOG")?);
+    fs::create_dir_all(&log)?;
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    fs::write(log.join("argv.json"), serde_json::to_vec_pretty(&args)?)?;
+    let env: serde_json::Map<String, Value> = std::env::vars()
+        .map(|(k, v)| (k, Value::String(v)))
+        .collect();
+    fs::write(log.join("env.json"), serde_json::to_vec_pretty(&env)?)?;
+    fs::write(
+        log.join("cwd.txt"),
+        std::env::current_dir()?.display().to_string(),
+    )?;
+    let script: Script = match std::env::var_os("FAKE_CLAUDE_SCRIPT") {
+        Some(p) => serde_json::from_slice(&fs::read(p)?)?,
+        None => Script::default(),
+    };
+    if script.ignore_term {
+        ignore_term();
+    }
+    let flag = |name: &str| {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1))
+            .cloned()
+    };
+    let session = flag("--session-id")
+        .or_else(|| flag("--resume"))
+        .unwrap_or_default();
+
+    if flag("--output-format").as_deref() == Some("json") {
+        let mut prompt = String::new();
+        std::io::stdin().read_to_string(&mut prompt)?;
+        fs::write(log.join("stdin.txt"), prompt)?;
+        let (_tx, rx) = mpsc::channel();
+        let mut fake = Fake {
+            log,
+            session,
+            stdin: rx,
+            backlog: VecDeque::new(),
+            stdin_open: false,
+        };
+        return Ok(fake.steps(&script.inference)?.unwrap_or(0));
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let record = log.join("stdin.jsonl");
+    std::thread::spawn(move || read_stdin(&record, &tx));
+    let mut fake = Fake {
+        log,
+        session,
+        stdin: rx,
+        backlog: VecDeque::new(),
+        stdin_open: true,
+    };
+    if let Some(code) = fake.steps(&script.on_start)? {
+        return Ok(code);
+    }
+    let mut turns = script.turns.iter();
+    loop {
+        let Some(msg) = fake.next_message() else {
+            return Ok(0);
+        };
+        if msg.get("type").and_then(Value::as_str) != Some("user") {
+            continue;
+        }
+        let code = match turns.next() {
+            Some(steps) => fake.steps(steps)?,
+            None => {
+                fake.emit(&json!({"type": "result", "subtype": "success", "is_error": false}))?;
+                None
+            }
+        };
+        if let Some(code) = code {
+            return Ok(code);
+        }
+    }
+}
+
+/// Records each stdin line as it comes, then hands it on.
+fn read_stdin(record: &Path, tx: &mpsc::Sender<Value>) {
+    let Ok(mut file) = OpenOptions::new().create(true).append(true).open(record) else {
+        return;
+    };
+    for line in BufReader::new(std::io::stdin()).lines() {
+        let Ok(line) = line else { return };
+        let _ = writeln!(file, "{line}");
+        let _ = file.flush();
+        let v = serde_json::from_str(&line).unwrap_or(Value::String(line));
+        if tx.send(v).is_err() {
+            return;
+        }
+    }
+}
+
+fn substitute(v: &Value, session: &str) -> Value {
+    match v {
+        Value::String(s) => Value::String(s.replace("$SESSION", session)),
+        Value::Array(a) => Value::Array(a.iter().map(|x| substitute(x, session)).collect()),
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .map(|(k, x)| (k.clone(), substitute(x, session)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+impl Fake {
+    fn emit(&self, v: &Value) -> Res<()> {
+        self.raw(&substitute(v, &self.session).to_string())
+    }
+
+    fn raw(&self, line: &str) -> Res<()> {
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{line}")?;
+        out.flush()?;
+        Ok(())
+    }
+
+    fn next_message(&mut self) -> Option<Value> {
+        if let Some(m) = self.backlog.pop_front() {
+            return Some(m);
+        }
+        if !self.stdin_open {
+            return None;
+        }
+        match self.stdin.recv() {
+            Ok(m) => Some(m),
+            Err(_) => {
+                self.stdin_open = false;
+                None
+            }
+        }
+    }
+
+    /// Waits for a message of `kind`; others wait their turn in the backlog.
+    fn wait_for(&mut self, kind: &str) -> Res<Option<Value>> {
+        loop {
+            if !self.stdin_open {
+                return Ok(None);
+            }
+            let Ok(m) = self.stdin.recv() else {
+                self.stdin_open = false;
+                return Ok(None);
+            };
+            let ty = m.get("type").and_then(Value::as_str);
+            let sub = m
+                .get("request")
+                .and_then(|r| r.get("subtype"))
+                .and_then(Value::as_str);
+            let hit = match kind {
+                "control_response" => ty == Some("control_response"),
+                "interrupt" => ty == Some("control_request") && sub == Some("interrupt"),
+                other => return Err(format!("unknown await {other:?}").into()),
+            };
+            if hit {
+                return Ok(Some(m));
+            }
+            self.backlog.push_back(m);
+        }
+    }
+
+    /// Plays steps; `Some(code)` when the process is to exit.
+    fn steps(&mut self, steps: &[Step]) -> Res<Option<u8>> {
+        for step in steps {
+            match step {
+                Step::Emit(v) => self.emit(v)?,
+                Step::Raw(s) => self.raw(s)?,
+                Step::Stderr(s) => eprintln!("{s}"),
+                Step::StderrBytes(n) => {
+                    let line = format!("{}\n", "e".repeat(63));
+                    let mut err = std::io::stderr().lock();
+                    for _ in 0..n.div_ceil(64) {
+                        err.write_all(line.as_bytes())?;
+                    }
+                    err.flush()?;
+                }
+                Step::SleepMs(ms) => std::thread::sleep(Duration::from_millis(*ms)),
+                Step::Await(kind) => {
+                    let Some(m) = self.wait_for(kind)? else {
+                        // Stdin closed while waiting: as Claude Code, give up.
+                        return Ok(Some(1));
+                    };
+                    if kind == "interrupt" {
+                        let id = m.get("request_id").cloned().unwrap_or(Value::Null);
+                        self.emit(&json!({"type": "control_response", "response": {
+                            "subtype": "success", "request_id": id,
+                            "response": {"still_queued": []}}}))?;
+                    }
+                }
+                Step::SpawnChild => {
+                    let me = std::env::current_exe()?;
+                    let child = std::process::Command::new(me)
+                        .env("FAKE_CLAUDE_CHILD", "1")
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn()?;
+                    let mut f = File::create(self.log.join("child.pid"))?;
+                    write!(f, "{}", child.id())?;
+                }
+                Step::Exit(code) => return Ok(Some(*code)),
+                Step::Hang => loop {
+                    std::thread::sleep(Duration::from_secs(3600));
+                },
+            }
+        }
+        Ok(None)
+    }
+}

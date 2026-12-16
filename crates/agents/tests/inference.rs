@@ -1,0 +1,195 @@
+//! `ClaudeInference` against `fake-claude`: each way a call can end.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use armageddon_agents::claude::ClaudeInference;
+use armageddon_agents::{Budget, InferenceError, InferenceRequest, Role, generate};
+use common::*;
+use schemars::JsonSchema;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+enum Kind {
+    Question,
+    Fyi,
+    Noise,
+}
+
+#[derive(Debug, PartialEq, Deserialize, JsonSchema)]
+struct Triage {
+    kind: Kind,
+    needs_reply: bool,
+}
+
+fn request(d: &Dirs, timeout: Duration) -> InferenceRequest {
+    InferenceRequest {
+        role: Role::Triage,
+        cwd: d.work.clone(),
+        model: None,
+        system_prompt: "Classify the event.".into(),
+        prompt: "Dana asks you to review MR 482 before 3pm.".into(),
+        budget: Budget::usd(0.05).unwrap(),
+        timeout,
+    }
+}
+
+async fn call(
+    steps: Value,
+    timeout: Duration,
+) -> (
+    Dirs,
+    Result<armageddon_agents::Generated<Triage>, InferenceError>,
+) {
+    let d = Dirs::new(&json!({ "inference": steps }));
+    let inf = ClaudeInference::new(fake_claude(), d.parent_env());
+    let r = within(
+        timeout + BOUND,
+        "the call",
+        generate::<Triage>(&inf, request(&d, timeout)),
+    )
+    .await;
+    (d, r)
+}
+
+fn result(extra: Value) -> Value {
+    let mut r = json!({"type": "result", "subtype": "success", "is_error": false,
+        "total_cost_usd": 0.0002, "usage": {"input_tokens": 1280, "output_tokens": 12},
+        "session_id": "x", "result": ""});
+    if let (Some(r), Value::Object(e)) = (r.as_object_mut(), extra) {
+        r.extend(e);
+    }
+    json!({"emit": r})
+}
+
+const MINUTE: Duration = Duration::from_secs(60);
+
+#[tokio::test]
+async fn structured_output_becomes_the_type() {
+    let (d, r) = call(
+        json!([result(
+            json!({"structured_output": {"kind": "question", "needs_reply": true}})
+        )]),
+        MINUTE,
+    )
+    .await;
+    let g = r.unwrap();
+    assert_eq!(
+        g.value,
+        Triage {
+            kind: Kind::Question,
+            needs_reply: true
+        }
+    );
+    assert_eq!(g.cost_usd, Some(0.0002));
+    assert_eq!(g.usage.input_tokens, 1280);
+    // The prompt went on stdin; the schema went without its draft.
+    assert_eq!(
+        std::fs::read_to_string(d.log.join("stdin.txt")).unwrap(),
+        "Dana asks you to review MR 482 before 3pm."
+    );
+    let argv = d.argv();
+    let schema: Value =
+        serde_json::from_str(&argv[argv.iter().position(|a| a == "--json-schema").unwrap() + 1])
+            .unwrap();
+    assert!(schema.get("$schema").is_none(), "{schema}");
+    assert_eq!(schema["required"], json!(["kind", "needs_reply"]));
+    let at = |f: &str| argv[argv.iter().position(|a| a == f).unwrap() + 1].clone();
+    assert_eq!(at("--system-prompt"), "Classify the event.");
+    assert_eq!(at("--model"), "haiku");
+    assert!(argv.contains(&"--no-session-persistence".to_owned()));
+    assert!(!d.env().contains_key("ANTHROPIC_API_KEY"));
+}
+
+#[tokio::test]
+async fn output_of_another_shape_is_a_mismatch() {
+    let (_d, r) = call(
+        json!([result(
+            json!({"structured_output": {"kind": "urgent", "needs_reply": true}})
+        )]),
+        MINUTE,
+    )
+    .await;
+    match r {
+        Err(InferenceError::Mismatch { path, message }) => {
+            assert_eq!(path, "kind");
+            assert!(message.contains("urgent"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_failed_result_is_failed() {
+    let (_d, r) = call(
+        json!([
+            result(json!({"subtype": "error_max_budget_usd", "is_error": true,
+                "errors": ["Reached maximum budget ($0.05)"]})),
+            {"exit": 1}
+        ]),
+        MINUTE,
+    )
+    .await;
+    assert_eq!(
+        r.unwrap_err(),
+        InferenceError::Failed {
+            subtype: "error_max_budget_usd".into(),
+            errors: vec!["Reached maximum budget ($0.05)".into()]
+        }
+    );
+}
+
+#[tokio::test]
+async fn an_exit_without_a_result_keeps_stderr() {
+    // What 2.1.348 does with a schema that names its draft.
+    let (_d, r) = call(
+        json!([
+            {"stderr": "Error: --json-schema is not a valid JSON Schema: no schema with key or ref \"https://json-schema.org/draft/2020-12/schema\""},
+            {"exit": 1}
+        ]),
+        MINUTE,
+    )
+    .await;
+    match r {
+        Err(InferenceError::Exit { code, stderr }) => {
+            assert_eq!(code, Some(1));
+            assert!(stderr.contains("not a valid JSON Schema"), "{stderr}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_result_without_output_is_no_output() {
+    let (_d, r) = call(json!([result(json!({}))]), MINUTE).await;
+    assert_eq!(r.unwrap_err(), InferenceError::NoOutput);
+}
+
+#[tokio::test]
+async fn a_hang_times_out_and_is_ended() {
+    let t = Instant::now();
+    let (_d, r) = call(json!(["hang"]), Duration::from_millis(300)).await;
+    assert_eq!(
+        r.unwrap_err(),
+        InferenceError::Timeout(Duration::from_millis(300))
+    );
+    assert!(t.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn a_session_role_is_refused() {
+    let d = Dirs::new(&json!({}));
+    let inf = ClaudeInference::new(fake_claude(), d.parent_env());
+    let mut req = request(&d, MINUTE);
+    req.role = Role::Reviewer;
+    assert!(matches!(
+        w(generate::<Triage>(&inf, req)).await,
+        Err(InferenceError::Spec(_))
+    ));
+    assert!(!d.log.exists(), "nothing should have run");
+}

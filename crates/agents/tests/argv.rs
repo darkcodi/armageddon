@@ -1,0 +1,317 @@
+//! The command lines and the environment, against golden lists and against plan §3.5.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::path::Path;
+use std::time::Duration;
+
+use armageddon_agents::claude::argv::{
+    LaunchSpec, Start, inference_args, open_live_args, session_args, session_settings,
+};
+use armageddon_agents::claude::env::{ADDED, KEPT};
+use armageddon_agents::claude::{ClaudeInference, ClaudeRuntime};
+use armageddon_agents::{Budget, InferenceRequest, McpServer, Role, RoleKind, RoleSpec, SpecError};
+use common::*;
+use serde_json::{Value, json};
+
+const CWD: &str = "/data/runs/r1";
+const GOLDEN: &str = "tests/golden/argv.txt";
+const PLAN: &str = "../../docs/IMPLEMENTATION_PLAN.md";
+
+fn request(role: Role) -> InferenceRequest {
+    InferenceRequest {
+        role,
+        cwd: CWD.into(),
+        model: None,
+        system_prompt: "PROMPT".into(),
+        prompt: "the events".into(),
+        budget: Budget::usd(0.05).unwrap(),
+        timeout: Duration::from_secs(60),
+    }
+}
+
+fn schema() -> Value {
+    json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "object",
+        "properties": {"kind": {"$ref": "#/$defs/Kind"}}, "required": ["kind"],
+        "$defs": {"Kind": {"type": "string", "enum": ["question", "fyi"]}}})
+}
+
+fn render(title: &str, args: &[String]) -> String {
+    let mut out = format!("== {title}\n");
+    for a in args {
+        if a.is_empty() {
+            out.push_str("\"\"\n");
+        } else {
+            out.push_str(a);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Every role's command lines, one argument a line (`""` for an empty one).
+fn all_argv() -> String {
+    let cwd = Path::new(CWD);
+    let mut out = String::new();
+    for role in Role::ALL {
+        let name = role.as_str();
+        match RoleSpec::of(role).kind {
+            RoleKind::Inference => {
+                out += &render(
+                    &format!("{name}: a call"),
+                    &inference_args(&request(role), &schema()).unwrap(),
+                );
+            }
+            RoleKind::Session => {
+                let s = spec(role, cwd);
+                out += &render(
+                    &format!("{name}: start"),
+                    &session_args(&s, Start::New).unwrap(),
+                );
+                out += &render(
+                    &format!("{name}: resume"),
+                    &session_args(&s, Start::Resume).unwrap(),
+                );
+                out += &render(&format!("{name}: Open live"), &open_live_args(&s).unwrap());
+            }
+        }
+        out.push('\n');
+    }
+    out
+}
+
+#[test]
+fn every_role_against_its_golden_argv() {
+    let got = all_argv();
+    if std::env::var_os("ARMAGEDDON_UPDATE_GOLDEN").is_some() {
+        std::fs::write(GOLDEN, &got).unwrap();
+    }
+    let want = std::fs::read_to_string(GOLDEN).unwrap();
+    for (i, (g, w)) in got.lines().zip(want.lines()).enumerate() {
+        assert_eq!(g, w, "{GOLDEN}:{} differs", i + 1);
+    }
+    assert_eq!(
+        got.lines().count(),
+        want.lines().count(),
+        "{GOLDEN}'s length"
+    );
+}
+
+/// The flags a block of text names: `-p` and every `--word`.
+fn flags_in(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-')) {
+        if word == "-p" || (word.starts_with("--") && word.len() > 2) {
+            out.insert(word.to_owned());
+        }
+    }
+    out
+}
+
+fn flags_of(args: &[String]) -> BTreeSet<String> {
+    args.iter()
+        .filter(|a| *a == "-p" || a.starts_with("--"))
+        .cloned()
+        .collect()
+}
+
+/// The code block that follows `intro` in the plan's "#### Flags (S3)".
+fn plan_block(plan: &str, intro: &str) -> String {
+    let after = |text: &str, pat: &str| -> String {
+        let at = text
+            .find(pat)
+            .unwrap_or_else(|| panic!("plan §3.5 has no {pat:?}"));
+        text.get(at..).unwrap_or_default().to_owned()
+    };
+    let rest = after(&after(plan, "#### Flags (S3)"), intro);
+    let body = after(&rest, "```\n");
+    let body = body.get(4..).unwrap_or_default();
+    let end = body.find("```").expect("an unclosed code block in §3.5");
+    body.get(..end).unwrap_or_default().to_owned()
+}
+
+fn agree(what: &str, plan: &BTreeSet<String>, code: &BTreeSet<String>) {
+    let only_plan: Vec<_> = plan.difference(code).collect();
+    let only_code: Vec<_> = code.difference(plan).collect();
+    assert!(
+        only_plan.is_empty() && only_code.is_empty(),
+        "{what}: plan §3.5 (docs/IMPLEMENTATION_PLAN.md, \"#### Flags (S3)\") and \
+         crates/agents/src/claude/argv.rs disagree. Only in the plan: {only_plan:?}; only in \
+         the code: {only_code:?}. Change both together."
+    );
+}
+
+#[test]
+fn the_flags_are_the_plans() {
+    let plan = std::fs::read_to_string(PLAN).unwrap();
+    let session = plan_block(&plan, "Every session:");
+    let inference = plan_block(&plan, "Each triage or summarize call:");
+
+    let s = spec(Role::Coder, Path::new(CWD));
+    let mut code = flags_of(&session_args(&s, Start::New).unwrap());
+    code.extend(flags_of(&session_args(&s, Start::Resume).unwrap()));
+    agree("Every session", &flags_in(&session), &code);
+
+    let code = flags_of(&inference_args(&request(Role::Triage), &schema()).unwrap());
+    agree(
+        "Each triage or summarize call",
+        &flags_in(&inference),
+        &code,
+    );
+
+    // The env line.
+    let plan_env: BTreeSet<String> = session
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '='))
+        .filter(|w| w.starts_with("CLAUDE_CODE_") && w.ends_with("=1"))
+        .map(|w| w.trim_end_matches("=1").to_owned())
+        .collect();
+    let code_env: BTreeSet<String> = ADDED.iter().map(|(k, _)| (*k).to_owned()).collect();
+    agree("The env line's variables", &plan_env, &code_env);
+    assert!(
+        session.contains(&format!("{KEPT} kept")),
+        "plan §3.5's env line no longer keeps {KEPT}, but crates/agents/src/claude/env.rs does"
+    );
+}
+
+#[test]
+fn settings_per_role() {
+    for role in Role::ALL {
+        if RoleSpec::of(role).kind != RoleKind::Session {
+            continue;
+        }
+        let s = session_settings(&spec(role, Path::new(CWD)));
+        assert_eq!(s["autoMemoryEnabled"], false, "{role:?}");
+        assert_eq!(s["includeGitInstructions"], false, "{role:?}");
+        let allow: Vec<String> = serde_json::from_value(s["permissions"]["allow"].clone()).unwrap();
+        assert_eq!(allow, RoleSpec::of(role).allow_rules(), "{role:?}");
+        assert_eq!(s["hooks"]["PreToolUse"][0]["matcher"], "*");
+        if role == Role::Coder {
+            assert_eq!(
+                s["sandbox"],
+                json!({"enabled": true, "failIfUnavailable": true,
+                    "allowUnsandboxedCommands": false})
+            );
+        } else {
+            assert!(s.get("sandbox").is_none(), "{role:?}");
+        }
+    }
+    // Nothing the investigator must ask for is pre-allowed.
+    let inv = session_settings(&spec(Role::Investigator, Path::new(CWD)));
+    assert!(
+        !inv["permissions"]["allow"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("mcp__armageddon__bridge_request"))
+    );
+}
+
+#[test]
+fn specs_that_cant_run_are_refused() {
+    let cwd = Path::new(CWD);
+    let mut coder = spec(Role::Coder, cwd);
+    coder.hook = None;
+    assert_eq!(
+        session_args(&coder, Start::New),
+        Err(SpecError::HookRequired(Role::Coder))
+    );
+    assert_eq!(
+        open_live_args(&coder),
+        Err(SpecError::HookRequired(Role::Coder))
+    );
+    assert_eq!(
+        session_args(&spec(Role::Triage, cwd), Start::New),
+        Err(SpecError::NotASession(Role::Triage))
+    );
+    assert_eq!(
+        inference_args(&request(Role::Reviewer), &schema()),
+        Err(SpecError::NotInference(Role::Reviewer))
+    );
+    // A reviewer may run without the hook: --restricted confines its file tools (S3).
+    let mut reviewer = spec(Role::Reviewer, cwd);
+    reviewer.hook = None;
+    let args = session_args(&reviewer, Start::New).unwrap();
+    let settings: Value =
+        serde_json::from_str(&args[args.iter().position(|a| a == "--settings").unwrap() + 1])
+            .unwrap();
+    assert!(settings.get("hooks").is_none());
+}
+
+fn parent_env() -> Vec<(OsString, OsString)> {
+    [
+        ("PATH", "/usr/bin"),
+        ("HOME", "/home/someone"),
+        ("CLAUDE_CONFIG_DIR", "/home/someone/.claude-work"),
+        ("ARMAGEDDON_TOKEN", SECRET),
+        ("ARMAGEDDON_RUN", SECRET),
+        ("ANTHROPIC_API_KEY", SECRET),
+        ("CLAUDE_CODE_OAUTH_TOKEN", SECRET),
+        ("GITLAB_TOKEN", SECRET),
+        ("OLO_ARMADA_TREE", SECRET),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.into(), v.into()))
+    .collect()
+}
+
+fn check_launch(l: &LaunchSpec) {
+    for a in &l.args {
+        assert!(!a.contains(SECRET), "a parent value reached argv: {a}");
+    }
+    let names: BTreeSet<&str> = l.env.iter().filter_map(|(k, _)| k.to_str()).collect();
+    assert_eq!(
+        names,
+        BTreeSet::from([
+            "PATH",
+            "HOME",
+            "CLAUDE_CONFIG_DIR",
+            "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
+            "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",
+            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        ])
+    );
+    assert!(!l.env.iter().any(|(_, v)| v == SECRET));
+}
+
+#[test]
+fn what_the_daemon_gives_arrives_and_nothing_of_the_parents_does() {
+    let mut s = spec(Role::Investigator, Path::new(CWD));
+    s.mcp = McpServer {
+        command: "/usr/bin/armctl".into(),
+        args: vec!["mcp".into(), "--socket".into(), "/run/arm.sock".into()],
+        env: vec![("ARMCTL_RUN".into(), "run-0193".into())],
+    };
+    s.hook = Some(armageddon_agents::HookCommand {
+        argv: vec![
+            "/usr/bin/armctl".into(),
+            "hook".into(),
+            "--run".into(),
+            "run-0193".into(),
+        ],
+    });
+    let rt = ClaudeRuntime::new("/usr/bin/claude", parent_env());
+    for l in [
+        rt.launch(&s, Start::New).unwrap(),
+        rt.launch(&s, Start::Resume).unwrap(),
+        rt.open_live(&s).unwrap(),
+    ] {
+        check_launch(&l);
+        let at = |flag: &str| -> Value {
+            serde_json::from_str(&l.args[l.args.iter().position(|a| a == flag).unwrap() + 1])
+                .unwrap()
+        };
+        let server = &at("--mcp-config")["mcpServers"]["armageddon"];
+        assert_eq!(server["env"], json!({"ARMCTL_RUN": "run-0193"}));
+        assert_eq!(server["args"], json!(["mcp", "--socket", "/run/arm.sock"]));
+        assert_eq!(
+            at("--settings")["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
+            "/usr/bin/armctl hook --run run-0193"
+        );
+        assert_eq!(l.cwd, Path::new(CWD));
+    }
+    let inf = ClaudeInference::new("/usr/bin/claude", parent_env());
+    check_launch(&inf.launch(&request(Role::Triage), &schema()).unwrap());
+}

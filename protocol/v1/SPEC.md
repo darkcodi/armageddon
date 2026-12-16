@@ -449,7 +449,7 @@ Response `200`:
 }
 ```
 
-`complete_until` is the `window.to` of the latest `complete` report for the scope, or `null`.
+`complete_until` is the largest `window.to` among the scope's `complete` reports, or `null`.
 
 ---
 
@@ -723,7 +723,7 @@ Per scope:
 - **coverage**: the union of `complete` windows. Gaps are shown in the app.
 - **fresh / stale / broken**:
   - *stale*: there has been no `complete` report whose `to` is within 3 × `interval_seconds` of
-    now.
+    now. A scope with no `complete` report yet counts from when its bridge first declared it.
   - *broken*: the last 3 reports were `failed`.
   - *fresh*: otherwise.
   - Scopes with `interval_seconds: null` are never stale.

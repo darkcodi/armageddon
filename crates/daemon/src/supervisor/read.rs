@@ -1,0 +1,61 @@
+//! Reading one of a bridge's streams into its log, line by line.
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use armageddon_core::bridge_run::log::{LogRing, Stream, keep_bytes, prepare};
+use armageddon_core::clock::Clock;
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+
+/// Reads `from` until it closes. Each line is masked, cut if too long, stamped with
+/// the clock and kept; a last line without a newline is kept too.
+pub async fn lines<R: AsyncRead + Unpin>(
+    from: R,
+    stream: Stream,
+    token: String,
+    log: Arc<Mutex<LogRing>>,
+    clock: Arc<dyn Clock>,
+) {
+    let mut r = BufReader::with_capacity(64 * 1024, from);
+    let keep = keep_bytes(&token);
+    let mut line: Vec<u8> = Vec::with_capacity(1024);
+    let mut dropped = false;
+    while let Ok(chunk) = r.fill_buf().await {
+        if chunk.is_empty() {
+            break;
+        }
+        let (take, ends_line) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => (i, true),
+            None => (chunk.len(), false),
+        };
+        let room = keep.saturating_sub(line.len());
+        match chunk.get(..take.min(room)) {
+            Some(part) => line.extend_from_slice(part),
+            None => break,
+        }
+        dropped |= take > room;
+        r.consume(if ends_line { take + 1 } else { take });
+        if ends_line {
+            keep_line(&line, dropped, stream, &token, &log, clock.as_ref());
+            line.clear();
+            dropped = false;
+        }
+    }
+    if !line.is_empty() || dropped {
+        keep_line(&line, dropped, stream, &token, &log, clock.as_ref());
+    }
+}
+
+fn keep_line(
+    raw: &[u8],
+    dropped: bool,
+    stream: Stream,
+    token: &str,
+    log: &Mutex<LogRing>,
+    clock: &dyn Clock,
+) {
+    let (text, cut) = prepare(raw, dropped, Some(token));
+    let at = clock.now();
+    log.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(at, stream, text, cut);
+}

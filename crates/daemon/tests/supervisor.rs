@@ -1,0 +1,641 @@
+//! The command-mode supervisor against real child processes (SPEC §7.2), with the
+//! grace period and the backoff shrunk. Elapsed times are checked with bounds, never
+//! equality.
+
+// Test helpers state what they expect with unwrap and panic, as tests do; clippy.toml's
+// test allowance covers #[test] functions only, not the helpers beside them.
+#![allow(clippy::unwrap_used, clippy::panic, clippy::unreachable)]
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use armageddon_core::bridge_run::backoff::Backoff;
+use armageddon_core::bridge_run::env::inherited;
+use armageddon_core::bridge_run::log::{LogLine, MAX_BYTES, MAX_LINE, MAX_LINES, Stream};
+use armageddon_core::clock::SystemClock;
+use armageddon_core::token::{REDACTED, Token};
+use armageddond::supervisor::{
+    BridgeCommand, BridgeId, ExitKind, Launch, RunState, Supervisor, SupervisorConfig,
+    SupervisorError, Timing,
+};
+use tokio::sync::watch;
+
+const TOKEN: &str = "armb_q8Hk2vXyZ0123456789abcdefghijklmnopqrstuv";
+const URL: &str = "http://127.0.0.1:47999";
+
+fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// Grace 300 ms; backoff 20 ms doubling to 160 ms, reset after 500 ms of running.
+fn quick() -> Timing {
+    Timing {
+        grace: ms(300),
+        backoff: Backoff::new(ms(20), ms(160), ms(500)),
+    }
+}
+
+/// A restart schedule slow enough that a test sees one run only.
+fn one_run() -> Timing {
+    Timing {
+        grace: ms(300),
+        backoff: Backoff::new(
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            Duration::from_secs(600),
+        ),
+    }
+}
+
+fn kv(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect()
+}
+
+struct Fixture {
+    dir: tempfile::TempDir,
+    sup: Supervisor,
+}
+
+fn fixture(timing: Timing) -> Fixture {
+    let dir = tempfile::tempdir().unwrap();
+    let sup = Supervisor::new(SupervisorConfig {
+        daemon_url: URL.to_owned(),
+        state_root: dir.path().join("bridges"),
+        inherited_env: kv(&[("PATH", "/usr/bin:/bin"), ("HOME", "/home/test")]),
+        timing,
+        clock: Arc::new(SystemClock),
+    });
+    Fixture { dir, sup }
+}
+
+fn id(s: &str) -> BridgeId {
+    BridgeId::parse(s).unwrap()
+}
+
+fn sh(bridge: &str, script: &str) -> Launch {
+    Launch {
+        id: id(bridge),
+        command: BridgeCommand {
+            program: "/bin/sh".to_owned(),
+            args: vec!["-c".to_owned(), script.to_owned()],
+            env: Vec::new(),
+            cwd: None,
+        },
+        token: Token::new(TOKEN),
+    }
+}
+
+async fn until(
+    rx: &mut watch::Receiver<RunState>,
+    what: &str,
+    pred: impl Fn(&RunState) -> bool,
+) -> RunState {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        {
+            let s = rx.borrow_and_update();
+            if pred(&s) {
+                return s.clone();
+            }
+        }
+        if tokio::time::timeout_at(deadline, rx.changed())
+            .await
+            .is_err()
+        {
+            panic!("timed out waiting for {what}; state {:?}", *rx.borrow());
+        }
+    }
+}
+
+/// Waits until the log satisfies `pred`, and returns it.
+async fn log_until(
+    sup: &Supervisor,
+    bridge: &str,
+    pred: impl Fn(&[LogLine]) -> bool,
+) -> Vec<LogLine> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = sup.log_since(&id(bridge), 0, usize::MAX);
+        if pred(&log) {
+            return log;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out; log: {:?}",
+            log.iter().rev().take(5).collect::<Vec<_>>()
+        );
+        tokio::time::sleep(ms(10)).await;
+    }
+}
+
+fn out(log: &[LogLine]) -> Vec<&str> {
+    log.iter()
+        .filter(|l| l.stream != Stream::Daemon)
+        .map(|l| l.text.as_str())
+        .collect()
+}
+
+fn daemon_lines(log: &[LogLine]) -> Vec<&str> {
+    log.iter()
+        .filter(|l| l.stream == Stream::Daemon)
+        .map(|l| l.text.as_str())
+        .collect()
+}
+
+fn started(log: &[LogLine]) -> usize {
+    daemon_lines(log)
+        .iter()
+        .filter(|t| t.starts_with("started"))
+        .count()
+}
+
+/// Whether a process is gone: no such process, within 2 s (a killed grandchild may be
+/// a zombie for a moment until whoever inherited it reaps it).
+#[allow(unsafe_code)]
+async fn gone(pid: i32) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        // SAFETY: kill(2) with signal 0 only checks; it takes no pointers.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return true;
+        }
+        if Instant::now() > deadline {
+            return false;
+        }
+        tokio::time::sleep(ms(20)).await;
+    }
+}
+
+// The environment ------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_sees_exactly_its_environment() {
+    let dir = tempfile::tempdir().unwrap();
+    let polluted = kv(&[
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/home/test"),
+        ("LANG", "en_GB.UTF-8"),
+        ("https_proxy", "http://proxy:3128"),
+        ("ANTHROPIC_API_KEY", "sk-ant-secret"),
+        ("NOTIFY_SOCKET", "/run/user/1000/systemd/notify"),
+        ("ARMAGEDDON_TOKEN", "the-daemon's-own"),
+    ]);
+    let sup = Supervisor::new(SupervisorConfig {
+        daemon_url: URL.to_owned(),
+        state_root: dir.path().join("bridges"),
+        inherited_env: inherited(polluted),
+        timing: one_run(),
+        clock: Arc::new(SystemClock),
+    });
+    let mut launch = sh("slack", "");
+    launch.command.program = "/usr/bin/env".to_owned();
+    launch.command.args = Vec::new();
+    launch.command.env = kv(&[("SLACK_WORKSPACE", "acme"), ("LANG", "C.UTF-8")]);
+    let mut rx = sup.start(launch).unwrap();
+    until(&mut rx, "the exit", |s| {
+        matches!(s, RunState::BackingOff { .. })
+    })
+    .await;
+
+    let state_dir = dir.path().join("bridges/slack");
+    let seen: BTreeMap<String, String> = out(&sup.log_since(&id("slack"), 0, 100))
+        .iter()
+        .map(|l| {
+            let (k, v) = l.split_once('=').unwrap();
+            (k.to_owned(), v.to_owned())
+        })
+        .collect();
+    let expected: BTreeMap<String, String> = kv(&[
+        ("ARMAGEDDON_BRIDGE_ID", "slack"),
+        ("ARMAGEDDON_PROTOCOL", "1"),
+        ("ARMAGEDDON_STATE_DIR", state_dir.to_str().unwrap()),
+        ("ARMAGEDDON_TOKEN", REDACTED), // masked in the log, as everywhere
+        ("ARMAGEDDON_URL", URL),
+        ("HOME", "/home/test"),
+        ("LANG", "C.UTF-8"), // the registration's extras win over inherited
+        ("PATH", "/usr/bin:/bin"),
+        ("SLACK_WORKSPACE", "acme"),
+        ("https_proxy", "http://proxy:3128"),
+    ])
+    .into_iter()
+    .collect();
+    assert_eq!(seen, expected);
+    let mode = std::fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700);
+    sup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bridge_runs_in_its_state_folder_with_stdin_closed() {
+    let f = fixture(one_run());
+    let mut rx = f
+        .sup
+        .start(sh(
+            "jira",
+            r#"echo "cwd=$(pwd -P)"; if read -r x; then echo "stdin=$x"; else echo stdin=eof; fi"#,
+        ))
+        .unwrap();
+    until(&mut rx, "the exit", |s| {
+        matches!(s, RunState::BackingOff { .. })
+    })
+    .await;
+    let state_dir = f.dir.path().join("bridges/jira").canonicalize().unwrap();
+    let log = f.sup.log_since(&id("jira"), 0, 100);
+    assert_eq!(
+        out(&log),
+        [format!("cwd={}", state_dir.display()).as_str(), "stdin=eof"]
+    );
+
+    // A registered working folder wins.
+    let mut launch = sh("jira", r#"echo "cwd=$(pwd -P)""#);
+    let cwd = f.dir.path().canonicalize().unwrap();
+    launch.command.cwd = Some(cwd.clone());
+    f.sup.restart(launch).await.unwrap();
+    let log = log_until(&f.sup, "jira", |l| out(l).len() == 3).await;
+    assert_eq!(out(&log)[2], format!("cwd={}", cwd.display()));
+    f.sup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registration_may_not_set_armageddon_variables() {
+    let f = fixture(one_run());
+    let mut launch = sh("slack", "exit 0");
+    launch.command.env = kv(&[("ARMAGEDDON_TOKEN", "mine")]);
+    assert!(
+        matches!(f.sup.start(launch), Err(SupervisorError::ReservedVariable(n)) if n == "ARMAGEDDON_TOKEN")
+    );
+    assert!(f.sup.status(&id("slack")).is_none());
+}
+
+#[test]
+fn bridge_ids_follow_the_spec_grammar() {
+    for ok in ["slack", "a", "jira-2", "0abc", &"a".repeat(40)] {
+        assert!(BridgeId::parse(ok).is_ok(), "{ok}");
+    }
+    for bad in [
+        "",
+        "..",
+        "a/b",
+        "-slack",
+        "Slack",
+        "a_b",
+        "a.b",
+        &"a".repeat(41),
+    ] {
+        assert!(BridgeId::parse(bad).is_err(), "{bad}");
+    }
+}
+
+// The log ----------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_keeps_the_last_ten_thousand_lines() {
+    let f = fixture(one_run());
+    let mut rx = f.sup.start(sh("slack", "seq 1 12000")).unwrap();
+    until(&mut rx, "the exit", |s| {
+        matches!(s, RunState::BackingOff { .. })
+    })
+    .await;
+    let log = f.sup.log_since(&id("slack"), 0, usize::MAX);
+    assert_eq!(log.len(), MAX_LINES);
+    let lines = out(&log);
+    // "started" was the oldest line and is gone; "exited …" is the newest. The rest
+    // are the bridge's last lines, in order.
+    assert_eq!(daemon_lines(&log).len(), 1);
+    assert_eq!(lines.len(), MAX_LINES - 1);
+    let first: usize = 12000 - lines.len() + 1;
+    let want: Vec<String> = (first..=12000).map(|i| i.to_string()).collect();
+    assert_eq!(lines, want.iter().map(String::as_str).collect::<Vec<_>>());
+    f.sup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_keeps_at_most_five_mebibytes() {
+    let f = fixture(one_run());
+    // 6,144 lines of 1,023 bytes: 6 MiB of text.
+    let mut rx = f
+        .sup
+        .start(sh("slack", r#"yes "$(printf '%01023d' 7)" | head -n 6144"#))
+        .unwrap();
+    until(&mut rx, "the exit", |s| {
+        matches!(s, RunState::BackingOff { .. })
+    })
+    .await;
+    let log = f.sup.log_since(&id("slack"), 0, usize::MAX);
+    let bytes: usize = log.iter().map(|l| l.text.len()).sum();
+    assert!(bytes <= MAX_BYTES, "{bytes}");
+    assert!(bytes > MAX_BYTES - 2048, "{bytes}");
+    assert!(out(&log).iter().all(|l| l.len() == 1023));
+    f.sup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_line_is_cut_and_marked() {
+    let f = fixture(one_run());
+    let mut rx = f
+        .sup
+        .start(sh(
+            "slack",
+            "head -c 102400 /dev/zero | tr '\\0' a; echo; echo next",
+        ))
+        .unwrap();
+    until(&mut rx, "the exit", |s| {
+        matches!(s, RunState::BackingOff { .. })
+    })
+    .await;
+    let log = f.sup.log_since(&id("slack"), 0, 100);
+    let lines: Vec<&LogLine> = log.iter().filter(|l| l.stream == Stream::Stdout).collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0].text.len(), MAX_LINE);
+    assert!(lines[0].cut);
+    assert_eq!(lines[1].text, "next");
+    assert!(!lines[1].cut);
+    f.sup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_token_never_reaches_the_log() {
+    let f = fixture(one_run());
+    let script = r#"
+        echo "$ARMAGEDDON_TOKEN"
+        echo "auth: Bearer $ARMAGEDDON_TOKEN, twice: $ARMAGEDDON_TOKEN"
+        echo "on stderr $ARMAGEDDON_TOKEN" >&2
+        head -c 16380 /dev/zero | tr '\0' x; echo "$ARMAGEDDON_TOKEN and the rest"
+        printf 'no newline at the end %s' "$ARMAGEDDON_TOKEN"
+    "#;
+    let mut rx = f.sup.start(sh("slack", script)).unwrap();
+    until(&mut rx, "the exit", |s| {
+        matches!(s, RunState::BackingOff { .. })
+    })
+    .await;
+    let log = f.sup.log_since(&id("slack"), 0, 100);
+    assert!(
+        log.iter()
+            .all(|l| !l.text.contains(TOKEN) && !l.text.contains("q8Hk2v")),
+        "{log:?}"
+    );
+    let texts = out(&log);
+    assert!(texts.contains(&REDACTED));
+    assert!(texts.contains(&"auth: Bearer armb_[redacted], twice: armb_[redacted]"));
+    assert!(texts.contains(&"on stderr armb_[redacted]"));
+    assert!(texts.contains(&"no newline at the end armb_[redacted]"));
+    assert!(log.iter().any(|l| l.stream == Stream::Stderr));
+    f.sup.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_log_survives_a_restart() {
+    let f = fixture(quick());
+    f.sup.start(sh("slack", "echo run; exit 1")).unwrap();
+    let log = log_until(&f.sup, "slack", |l| out(l).len() >= 3).await;
+    f.sup.stop(&id("slack")).await.unwrap();
+    assert_eq!(out(&log)[..3], ["run", "run", "run"]);
+    assert!(log.windows(2).all(|w| w[0].seq < w[1].seq));
+    assert!(started(&log) >= 3);
+}
+
+// Stopping ---------------------------------------------------------------------
+
+/// The pids a script echoed.
+fn pids(log: &[LogLine]) -> Vec<i32> {
+    out(log).iter().filter_map(|l| l.parse().ok()).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_that_ignores_sigterm_is_killed_with_its_children() {
+    let f = fixture(quick());
+    let script = "trap '' TERM; sleep 1000 & echo $!; sleep 1000 & echo $!; echo $$; wait";
+    f.sup.start(sh("slack", script)).unwrap();
+    let log = log_until(&f.sup, "slack", |l| pids(l).len() == 3).await;
+    let t = Instant::now();
+    f.sup.stop(&id("slack")).await.unwrap();
+    let took = t.elapsed();
+    assert!(took >= ms(300), "{took:?}");
+    assert!(took < ms(1300), "{took:?}");
+    for pid in pids(&log) {
+        assert!(gone(pid).await, "pid {pid} survived");
+    }
+    assert_eq!(f.sup.status(&id("slack")), Some(RunState::Stopped));
+    assert_eq!(
+        daemon_lines(&f.sup.log_since(&id("slack"), 0, 100)).last(),
+        Some(&"stopped")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_child_that_ignores_sigterm_is_killed_after_its_parent_exits() {
+    let f = fixture(quick());
+    // The leader dies on SIGTERM at once; its child ignores it.
+    let script = "(trap '' TERM; echo $(sh -c 'echo $PPID'); exec sleep 1000) & sleep 1000";
+    f.sup.start(sh("slack", script)).unwrap();
+    let log = log_until(&f.sup, "slack", |l| pids(l).len() == 1).await;
+    let t = Instant::now();
+    f.sup.stop(&id("slack")).await.unwrap();
+    let took = t.elapsed();
+    assert!(took >= ms(300), "{took:?}");
+    assert!(took < ms(1300), "{took:?}");
+    assert!(gone(pids(&log)[0]).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cooperative_bridge_stops_at_once() {
+    let f = fixture(Timing {
+        grace: Duration::from_secs(5),
+        ..quick()
+    });
+    f.sup
+        .start(sh("slack", "echo $$; exec sleep 1000"))
+        .unwrap();
+    let log = log_until(&f.sup, "slack", |l| pids(l).len() == 1).await;
+    let t = Instant::now();
+    f.sup.stop(&id("slack")).await.unwrap();
+    assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    assert!(gone(pids(&log)[0]).await);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_stops_every_bridge_at_once() {
+    let f = fixture(quick());
+    for name in ["one", "two", "three"] {
+        f.sup
+            .start(sh(name, "trap '' TERM; echo $$; sleep 1000"))
+            .unwrap();
+    }
+    for name in ["one", "two", "three"] {
+        log_until(&f.sup, name, |l| pids(l).len() == 1).await;
+    }
+    let t = Instant::now();
+    f.sup.shutdown().await;
+    let took = t.elapsed();
+    assert!(took >= ms(300), "{took:?}");
+    assert!(
+        took < ms(1300),
+        "three bridges in turn would take 900 ms or more: {took:?}"
+    );
+    for name in ["one", "two", "three"] {
+        assert_eq!(f.sup.status(&id(name)), Some(RunState::Stopped));
+    }
+}
+
+// Restarts ---------------------------------------------------------------------
+
+/// The delays the supervisor announced, in ms, from its "next try in" lines.
+fn delays(log: &[LogLine]) -> Vec<u64> {
+    daemon_lines(log)
+        .iter()
+        .filter_map(|t| {
+            t.split_once("next try in ")?
+                .1
+                .strip_suffix(" ms")?
+                .parse()
+                .ok()
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restarts_back_off_to_the_cap() {
+    let f = fixture(quick());
+    f.sup.start(sh("slack", "exit 1")).unwrap();
+    let log = log_until(&f.sup, "slack", |l| delays(l).len() >= 6).await;
+    f.sup.stop(&id("slack")).await.unwrap();
+    assert_eq!(delays(&log)[..6], [20, 40, 80, 160, 160, 160]);
+
+    // Each start comes no sooner than the delay announced before it.
+    let mut announced: Option<(jiff::Timestamp, u64)> = None;
+    for l in log.iter().filter(|l| l.stream == Stream::Daemon) {
+        if let Some(d) = delays(std::slice::from_ref(l)).first() {
+            announced = Some((l.at, *d));
+        } else if l.text.starts_with("started")
+            && let Some((at, d)) = announced.take()
+        {
+            let waited = l.at.duration_since(at);
+            assert!(
+                waited >= jiff::SignedDuration::from_millis(d as i64),
+                "{waited:?} < {d} ms"
+            );
+        }
+    }
+    assert_eq!(f.sup.status(&id("slack")), Some(RunState::Stopped));
+    // Stopped while backing off or running: said so in the log, and never started again.
+    let log = f.sup.log_since(&id("slack"), 0, usize::MAX);
+    assert_eq!(daemon_lines(&log).last(), Some(&"stopped"));
+    tokio::time::sleep(ms(400)).await;
+    assert_eq!(f.sup.log_since(&id("slack"), 0, usize::MAX), log);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_run_resets_the_backoff() {
+    let f = fixture(quick());
+    // The fourth run lasts 600 ms, past the 500 ms reset; the others exit at once.
+    let script = r#"f="$ARMAGEDDON_STATE_DIR/runs"; n=$(( $(cat "$f" 2>/dev/null || echo 0) + 1 )); echo $n > "$f"
+                    if [ $n -eq 4 ]; then sleep 0.6; fi; exit 1"#;
+    f.sup.start(sh("slack", script)).unwrap();
+    let log = log_until(&f.sup, "slack", |l| delays(l).len() >= 5).await;
+    f.sup.stop(&id("slack")).await.unwrap();
+    assert_eq!(delays(&log)[..5], [20, 40, 80, 20, 40]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn exit_78_is_never_restarted() {
+    let f = fixture(quick());
+    let mut rx = f
+        .sup
+        .start(sh(
+            "confluence",
+            "echo 'bad config: no such site' >&2; exit 78",
+        ))
+        .unwrap();
+    let state = until(&mut rx, "exit 78", |s| {
+        matches!(s, RunState::ConfigError { .. })
+    })
+    .await;
+    let RunState::ConfigError { last_lines } = state else {
+        unreachable!()
+    };
+    assert!(
+        last_lines
+            .iter()
+            .any(|l| l.text == "bad config: no such site" && l.stream == Stream::Stderr)
+    );
+
+    tokio::time::sleep(ms(5 * 160)).await;
+    assert_eq!(started(&f.sup.log_since(&id("confluence"), 0, 100)), 1);
+    assert!(matches!(
+        f.sup.status(&id("confluence")),
+        Some(RunState::ConfigError { .. })
+    ));
+
+    // Started again on purpose (its settings changed), it runs again.
+    let mut rx = f.sup.start(sh("confluence", "exit 78")).unwrap();
+    until(&mut rx, "exit 78 again", |s| {
+        matches!(s, RunState::ConfigError { .. })
+    })
+    .await;
+    assert_eq!(started(&f.sup.log_since(&id("confluence"), 0, 100)), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_cannot_start_backs_off() {
+    let f = fixture(quick());
+    let mut launch = sh("slack", "");
+    launch.command.program = "/nonexistent/bridge".to_owned();
+    let mut rx = f.sup.start(launch).unwrap();
+    let s = until(&mut rx, "a failed spawn", |s| {
+        matches!(s, RunState::BackingOff { .. })
+    })
+    .await;
+    assert!(
+        matches!(
+            s,
+            RunState::BackingOff {
+                exit: ExitKind::SpawnFailed(_),
+                ..
+            }
+        ),
+        "{s:?}"
+    );
+    f.sup.stop(&id("slack")).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn starting_a_running_bridge_is_refused() {
+    let f = fixture(quick());
+    f.sup.start(sh("slack", "exec sleep 1000")).unwrap();
+    assert!(matches!(
+        f.sup.start(sh("slack", "exit 0")),
+        Err(SupervisorError::AlreadyRunning(_))
+    ));
+    f.sup.remove(&id("slack")).await;
+    assert!(f.sup.status(&id("slack")).is_none());
+    assert!(matches!(
+        f.sup.stop(&id("slack")).await,
+        Err(SupervisorError::Unknown(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_with_a_new_token_masks_each_run_with_its_own() {
+    let f = fixture(quick());
+    let other = "armb_ZZZZ2vXyZ0123456789abcdefghijklmnopqrWXYZ";
+    let script = r#"echo "$ARMAGEDDON_TOKEN"; printf '%s\n' "$ARMAGEDDON_TOKEN" | tail -c 5; exec sleep 1000"#;
+    f.sup.start(sh("slack", script)).unwrap();
+    log_until(&f.sup, "slack", |l| out(l).len() == 2).await;
+    let mut launch = sh("slack", script);
+    launch.token = Token::new(other);
+    f.sup.restart(launch).await.unwrap();
+    let log = log_until(&f.sup, "slack", |l| out(l).len() == 4).await;
+    f.sup.stop(&id("slack")).await.unwrap();
+    // The new process got the new token: its last four characters.
+    assert_eq!(out(&log), [REDACTED, "stuv", REDACTED, "WXYZ"]);
+    assert!(
+        log.iter()
+            .all(|l| !l.text.contains(TOKEN) && !l.text.contains(other))
+    );
+}

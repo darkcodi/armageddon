@@ -7,6 +7,13 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+armageddon-core.workspace = true
+jiff.workspace = true
+libc.workspace = true
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

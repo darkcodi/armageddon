@@ -106,7 +106,7 @@ pub(crate) async fn announcer<B: Bridge>(shared: Arc<Shared>, bridge: Arc<B>) {
         };
         match shared.daemon.post("/v1/hello", body).await {
             Answer::Done(body) => {
-                match from_slice::<HelloResponse>(&body) {
+                match from_slice::<HelloResponse>(body.as_deref().unwrap_or_default()) {
                     Ok(response) => {
                         for warning in &response.warnings {
                             shared.log.warn(format!(

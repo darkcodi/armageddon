@@ -11,14 +11,17 @@ use super::env::Token;
 
 /// The most of an answer the bridge reads: a push's answer lists at most 500 rejections.
 const MAX_ANSWER_BYTES: usize = 1024 * 1024;
+/// How long an idle connection is kept: less than the 10 s after which the daemon closes one, so
+/// a push never races that close.
+const POOL_IDLE: Duration = Duration::from_secs(5);
 /// The longest `Retry-After` honoured.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60 * 60);
 
 /// What an answer means for the call.
 #[derive(Debug)]
 pub(crate) enum Answer {
-    /// `2xx`: done. The body, when it could be read.
-    Done(Vec<u8>),
+    /// `2xx`: done. The body, or `None` when it was cut short or over 1 MiB.
+    Done(Option<Vec<u8>>),
     /// `401`: the token was refused. Stop, and try again every 60 s (SPEC §17.1).
     Unauthorized,
     /// `409 hello_required`: hello first, then the same call again.
@@ -54,6 +57,7 @@ impl Daemon {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .http1_only()
+            .pool_idle_timeout(POOL_IDLE)
             .build()
             .map_err(|e| e.to_string())?;
         Ok(Self {
@@ -104,7 +108,7 @@ impl Daemon {
             }
         }
         if (200..300).contains(&status) {
-            return Answer::Done(if complete { body } else { Vec::new() });
+            return Answer::Done(complete.then_some(body));
         }
         if status == 401 {
             return Answer::Unauthorized;

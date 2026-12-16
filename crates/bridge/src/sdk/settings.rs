@@ -17,7 +17,9 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use armageddon_proto::error::Problem;
 use armageddon_proto::ids::{Name, Revision};
-use armageddon_proto::settings::{SettingKind, SettingNode, SettingsSchema};
+use armageddon_proto::settings::{
+    SettingKind, SettingNode, SettingsSchema, StringFormat, StringSetting,
+};
 use armageddon_proto::{Secret, SettingsGet, SettingsPut};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -160,7 +162,7 @@ impl SettingsStore {
         secrets: Box<dyn SecretStore>,
     ) -> io::Result<Self> {
         let path = state_dir.join("settings.json");
-        let stored = match std::fs::read(&path) {
+        let mut stored: Stored = match std::fs::read(&path) {
             Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
                 io::Error::new(io::ErrorKind::InvalidData, format!("settings.json: {e}"))
             })?,
@@ -168,6 +170,10 @@ impl SettingsStore {
             Err(e) => return Err(e),
         };
         let schema = schema.map(SettingsSchema::read);
+        if let Some(schema) = &schema {
+            // A file written before secrets were refused at every depth may still hold one.
+            take_secrets(&schema.root, &mut stored.values, "", &mut Vec::new());
+        }
         let secret_names = schema
             .as_ref()
             .map(|s| s.secret_paths().into_iter().collect())
@@ -189,10 +195,11 @@ impl SettingsStore {
     /// Never a secret's value.
     pub(crate) fn get(&self) -> io::Result<SettingsGet> {
         let stored = self.lock();
+        // What is stored holds no secret: a PUT refuses one, and `open` drops any an older
+        // settings.json held.
         let values = stored
             .values
             .iter()
-            .filter(|(name, _)| !self.secret_names.contains(*name))
             .filter_map(|(name, value)| Some((Name::try_from(name.as_str()).ok()?, value.clone())))
             .collect();
         let secrets_set = self
@@ -245,16 +252,20 @@ impl SettingsStore {
         }
 
         let mut problems = Vec::new();
-        let values: Map<String, Value> = put
+        let mut values: Map<String, Value> = put
             .values
             .into_iter()
             .map(|(name, value)| (String::from(name), value))
             .collect();
-        for name in values.keys().filter(|n| self.secret_names.contains(*n)) {
-            problems.push(Problem::new(
-                name.clone(),
-                "a secret is set through secrets, never values",
-            ));
+        if let Some(schema) = &self.schema {
+            let mut taken = Vec::new();
+            take_secrets(&schema.root, &mut values, "", &mut taken);
+            for path in taken {
+                problems.push(Problem::new(
+                    path,
+                    "a secret is set through secrets, never values",
+                ));
+            }
         }
         let changes: BTreeMap<String, Option<Secret>> = put
             .secrets
@@ -308,11 +319,53 @@ fn revision(number: u64) -> Revision {
 }
 
 /// Fills each property the person left out with the schema's `default`, nested objects too.
+/// Removes every secret from `values`, at any depth (`auth.token` in a group), and adds the
+/// dotted path of each one found to `taken`.
+fn take_secrets(
+    node: &SettingNode,
+    values: &mut Map<String, Value>,
+    prefix: &str,
+    taken: &mut Vec<String>,
+) {
+    let SettingKind::Object { properties } = &node.kind else {
+        return;
+    };
+    for property in properties {
+        let path = if prefix.is_empty() {
+            property.name.clone()
+        } else {
+            format!("{prefix}.{}", property.name)
+        };
+        if is_secret(&property.node) {
+            if values.remove(&property.name).is_some() {
+                taken.push(path);
+            }
+        } else if let Some(Value::Object(inner)) = values.get_mut(&property.name) {
+            take_secrets(&property.node, inner, &path, taken);
+        }
+    }
+}
+
+fn is_secret(node: &SettingNode) -> bool {
+    matches!(
+        node.kind,
+        SettingKind::String(StringSetting {
+            format: StringFormat::Secret,
+            ..
+        })
+    )
+}
+
+/// Fills in the schema's default for each value not set, at any depth. Never a secret's: a
+/// secret is never among the values.
 fn fill_defaults(node: &SettingNode, values: &mut Map<String, Value>) {
     let SettingKind::Object { properties } = &node.kind else {
         return;
     };
     for property in properties {
+        if is_secret(&property.node) {
+            continue;
+        }
         match values.get_mut(&property.name) {
             Some(Value::Object(inner)) => fill_defaults(&property.node, inner),
             Some(_) => {}
@@ -485,5 +538,82 @@ mod tests {
         let paths: Vec<&str> = problems.iter().map(|p| p.path.as_str()).collect();
         assert_eq!(paths, ["api_token", "secrets.room"]);
         assert!(!dir.path().join("settings.json").exists());
+    }
+
+    /// A group with a secret in it, as SPEC §14 allows; the secret has a default.
+    fn grouped() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "auth": {
+                    "type": "object",
+                    "properties": {
+                        "token": {"type": "string", "format": "secret", "default": "d3fault"},
+                        "user": {"type": "string"}
+                    }
+                }
+            }
+        })
+    }
+
+    fn grouped_store(dir: &Path) -> SettingsStore {
+        SettingsStore::open(dir, Some(&grouped()), Box::new(FileSecrets::new(dir))).unwrap()
+    }
+
+    #[test]
+    fn a_secret_in_a_group_is_refused_in_values_at_its_dotted_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused = grouped_store(dir.path()).put(
+            put(
+                "r0",
+                json!({"auth": {"token": "s3cret", "user": "me"}}),
+                json!({}),
+            ),
+            |_| vec![],
+        );
+        let Err(PutError::Invalid(problems)) = refused else {
+            panic!("{refused:?}")
+        };
+        let paths: Vec<&str> = problems.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(paths, ["auth.token"]);
+        assert!(!dir.path().join("settings.json").exists());
+    }
+
+    #[test]
+    fn a_secret_kept_in_a_group_by_an_older_settings_file_is_never_returned() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            br#"{"revision":1,"values":{"auth":{"token":"s3cret","user":"me"}}}"#,
+        )
+        .unwrap();
+        let store = grouped_store(dir.path());
+        let got = serde_json::to_string(&store.get().unwrap()).unwrap();
+        assert!(!got.contains("s3cret"), "{got}");
+        assert!(got.contains("\"user\":\"me\""), "{got}");
+        let current = store.current().unwrap();
+        assert_eq!(current.values()["auth"], json!({"user": "me"}));
+    }
+
+    #[test]
+    fn a_secret_s_default_never_becomes_a_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = grouped_store(dir.path());
+        let (_, new) = store
+            .put(
+                put("r0", json!({"auth": {"user": "me"}}), json!({})),
+                |_| vec![],
+            )
+            .unwrap();
+        assert_eq!(new.values()["auth"], json!({"user": "me"}));
+        let empty = tempfile::tempdir().unwrap();
+        let current = grouped_store(empty.path()).current().unwrap();
+        assert!(
+            !serde_json::to_string(current.values())
+                .unwrap()
+                .contains("d3fault")
+        );
+        let got = serde_json::to_string(&store.get().unwrap()).unwrap();
+        assert!(!got.contains("d3fault"), "{got}");
     }
 }

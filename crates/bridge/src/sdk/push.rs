@@ -83,7 +83,7 @@ pub(crate) async fn pusher(shared: Arc<Shared>) {
             Answer::Done(body) => {
                 shared.set_auth_failed(false);
                 backoff.reset();
-                let tainted = read_rejections(&shared, &batch, &body);
+                let tainted = read_rejections(&shared, &batch, body.as_deref());
                 finish(&shared, batch, tainted, &mut backoff).await;
             }
             Answer::Unauthorized => {
@@ -133,9 +133,7 @@ async fn finish(shared: &Arc<Shared>, batch: Batch, tainted: Vec<ScanId>, backof
             }
         }
         Ok(Err(e)) => {
-            shared.log.error(format!(
-                "outbox: what was delivered can't be noted ({e}); it will be sent again"
-            ));
+            shared.log.error(format!("outbox: {e}"));
             shared.clock.sleep(backoff.next()).await;
         }
         Err(_) => {}
@@ -143,20 +141,27 @@ async fn finish(shared: &Arc<Shared>, batch: Batch, tainted: Vec<ScanId>, backof
 }
 
 /// Logs each rejected item, and returns the scans whose events were rejected.
-fn read_rejections(shared: &Shared, batch: &Batch, body: &[u8]) -> Vec<ScanId> {
+/// An answer cut short, over 1 MiB (`None`) or unreadable is logged: its rejections are unknown,
+/// and the batch counts as taken.
+fn read_rejections(shared: &Shared, batch: &Batch, body: Option<&[u8]>) -> Vec<ScanId> {
+    let unknown = |why: String| {
+        shared.log.warn(format!(
+            "the daemon took {} {}, but {why}: which it rejected is unknown",
+            batch.entries.len(),
+            batch.kind.field()
+        ));
+    };
+    let Some(body) = body else {
+        unknown("its answer was cut short or over 1 MiB".to_owned());
+        return Vec::new();
+    };
     let rejected: Vec<Rejection> = if batch.kind == Kind::Event {
         from_slice::<EventsResponse>(body).map(|r| r.rejected)
     } else {
         from_slice::<PushResponse>(body).map(|r| r.rejected)
     }
     .unwrap_or_else(|e| {
-        if !body.is_empty() {
-            shared.log.warn(format!(
-                "the daemon took {} {}, but its answer is unreadable ({e}): rejections unknown",
-                batch.entries.len(),
-                batch.kind.field()
-            ));
-        }
+        unknown(format!("its answer is unreadable ({e})"));
         Vec::new()
     });
     let mut tainted = Vec::new();

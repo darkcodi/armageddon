@@ -19,7 +19,7 @@ publish = false
 [workspace.dependencies]
 # Ours.
 armageddon-agents = { path = "crates/agents" }
-armageddon-bridge = { path = "crates/bridge" }
+armageddon-bridge = { path = "crates/bridge", default-features = false }
 armageddon-core = { path = "crates/core" }
 armageddon-proto = { path = "crates/proto" }
 

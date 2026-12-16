@@ -6,9 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-# Two halves, each a feature: the daemon takes `client` and a bridge takes `sdk`, each with
-# `default-features = false`. Both are on by default, so the workspace's own build, clippy and
-# tests (`cargo xtask ci`) cover both.
+# Two halves, each a feature: the daemon takes `client` and a bridge takes `sdk`. The workspace
+# entry turns the defaults off, so each dependent names its half. Both are on by default for this
+# crate's own build, clippy and tests (`cargo xtask ci`), which cover both.
 [features]
 default = ["client", "sdk"]
 client = ["dep:reqwest"]

@@ -601,3 +601,56 @@ async fn a_hello_refused_after_one_was_taken_stops_pushing() {
         .await;
     assert_eq!(health(&started).await["state"], "ok");
 }
+
+/// A push the daemon took but whose answer can't be read (empty, cut short or over 1 MiB):
+/// the batch is done, and the log says its rejections are unknown.
+#[tokio::test]
+async fn an_answer_that_cant_be_read_is_logged_and_the_batch_counts_as_taken() {
+    let over: &'static str = Box::leak(" ".repeat(1024 * 1024 + 1).into_boxed_str());
+    let daemon = FakeDaemon::start(move |seen, n| match (seen.path.as_str(), n) {
+        ("/v1/events", 0) => Reply::Raw(200, ""),
+        ("/v1/events", 1) => Reply::Raw(200, over),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    started.ctx().push_events(vec![event(1)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter().filter(|s| s.path == "/v1/events").count() == 1
+        })
+        .await;
+    started.ctx().push_events(vec![event(2)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter().filter(|s| s.path == "/v1/events").count() == 2
+        })
+        .await;
+    started.ctx().push_events(vec![event(3)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter().filter(|s| s.path == "/v1/events").count() == 3
+        })
+        .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        daemon.event_ids(),
+        ["echo:msg:ops:1", "echo:msg:ops:2", "echo:msg:ops:3"]
+    );
+    let warnings = started.lines.at(Level::Warn);
+    assert_eq!(
+        warnings
+            .iter()
+            .filter(|w| w.contains("which it rejected is unknown"))
+            .count(),
+        2,
+        "{}",
+        started.lines.text()
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("cut short or over 1 MiB"))
+    );
+}

@@ -184,12 +184,25 @@ struct Inner {
     active: u32,
     file: File,
     active_len: u64,
+    /// A failed append couldn't be cut off the active segment: it takes nothing more, and the
+    /// next append starts a new one.
+    spoiled: bool,
+    #[cfg(test)]
+    fault: Option<Fault>,
     queue: VecDeque<Entry>,
     next_seq: u64,
     delivered: u64,
     /// Scans with a rejected event whose report hasn't been delivered yet.
     taints: BTreeSet<ScanId>,
     pending_bytes: u64,
+}
+
+/// A failure for the next append, in tests: its first `written` bytes reach the file, then the
+/// write fails, and so does the cut.
+#[cfg(test)]
+#[derive(Debug)]
+struct Fault {
+    written: usize,
 }
 
 #[derive(Debug)]
@@ -274,12 +287,19 @@ impl Outbox {
                     file.sync_data()?;
                 }
                 active_len = scan.end;
-            } else if let Some((at, _)) = scan.stopped {
-                log.error(format!(
-                    "outbox: {name} is damaged at byte {at}: the {} bytes from there are lost, \
-                     the records before it kept",
-                    file_len - at
-                ));
+            } else if let Some((at, why)) = scan.stopped {
+                let rest = file_len - at;
+                match why {
+                    // What a failed append leaves when it can't be cut off (`Outbox::append`).
+                    Stop::Torn => log.warn(format!(
+                        "outbox: {name} ends in {rest} bytes of an append that never finished, \
+                         so never accepted: skipped"
+                    )),
+                    Stop::Unreadable => log.error(format!(
+                        "outbox: {name} is damaged at byte {at}: the {rest} bytes from there are \
+                         lost, the records before it kept"
+                    )),
+                }
             }
             segments.insert(number, segment);
         }
@@ -315,6 +335,9 @@ impl Outbox {
                 active: last,
                 file,
                 active_len,
+                spoiled: false,
+                #[cfg(test)]
+                fault: None,
                 queue: queue.into(),
                 next_seq,
                 delivered,
@@ -327,6 +350,11 @@ impl Outbox {
             outbox.compact(&mut inner)?;
         }
         Ok(outbox)
+    }
+
+    #[cfg(test)]
+    fn fail_next_append(&self, written: usize) {
+        self.lock().fault = Some(Fault { written });
     }
 
     pub(crate) fn cap(&self) -> u64 {
@@ -385,9 +413,16 @@ impl Outbox {
                 len: u32::try_from(item.body.len()).map_err(io::Error::other)?,
             });
         }
-        self.append(&mut inner, &buffer)?;
-
         let count = entries.len() as u64;
+        if let Err(e) = self.append(&mut inner, &buffer) {
+            // Whole records of this call may be left on disk, in a spoiled segment, and come
+            // back at the next open: their `seq`s are never used again.
+            if inner.spoiled {
+                inner.next_seq += count;
+            }
+            return Err(e.into());
+        }
+
         let last_seq = inner.next_seq + count - 1;
         let active = inner.active;
         if let Some(segment) = inner.segments.get_mut(&active) {
@@ -400,18 +435,27 @@ impl Outbox {
     }
 
     /// Writes `bytes` at the end of the active segment and syncs it. On failure the segment is
-    /// cut back, so a half-written call never reads as accepted.
+    /// cut back, so a half-written call never reads as accepted. If the cut fails too (a full
+    /// disk can refuse both), the segment is spoiled: it takes nothing more, since the file's
+    /// end is no longer where the next record's offsets say, and the next append rolls.
     fn append(&self, inner: &mut Inner, bytes: &[u8]) -> io::Result<()> {
+        #[cfg(test)]
+        if let Some(fault) = inner.fault.take() {
+            let part = &bytes[..fault.written.min(bytes.len())];
+            inner.file.write_all(part)?;
+            self.spoil(inner, &io::Error::other("injected: the cut fails too"));
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                "injected: the disk is full",
+            ));
+        }
         let written = inner
             .file
             .write_all(bytes)
             .and_then(|()| inner.file.sync_data());
         if let Err(e) = written {
             if let Err(cut) = inner.file.set_len(inner.active_len) {
-                self.log.error(format!(
-                    "outbox: couldn't cut a failed append off segment {}: {cut}",
-                    inner.active
-                ));
+                self.spoil(inner, &cut);
             }
             return Err(e);
         }
@@ -419,14 +463,23 @@ impl Outbox {
         Ok(())
     }
 
+    fn spoil(&self, inner: &mut Inner, cut: &io::Error) {
+        self.log.error(format!(
+            "outbox: couldn't cut a failed append off segment {} ({cut}): it takes nothing more",
+            inner.active
+        ));
+        inner.spoiled = true;
+    }
+
     fn roll_if_needed(&self, inner: &mut Inner) -> io::Result<()> {
-        if inner.active_len < self.segment_bytes {
+        if inner.active_len < self.segment_bytes && !inner.spoiled {
             return Ok(());
         }
         let next = inner.active + 1;
         inner.file = create_segment(&self.dir, next, inner.next_seq)?;
         inner.active = next;
         inner.active_len = inner.file.metadata()?.len();
+        inner.spoiled = false;
         inner.segments.insert(next, Segment::default());
         Ok(())
     }
@@ -534,7 +587,6 @@ impl Outbox {
                 .collect()
         };
         if !new_taints.is_empty() {
-            self.roll_if_needed(&mut inner)?;
             let mut buffer = Vec::new();
             for scan in &new_taints {
                 let id = scan.as_str().as_bytes();
@@ -547,7 +599,14 @@ impl Outbox {
                 payload.extend_from_slice(id);
                 journal::frame(&payload, &mut buffer)?;
             }
-            self.append(&mut inner, &buffer)?;
+            self.roll_if_needed(&mut inner)
+                .and_then(|()| self.append(&mut inner, &buffer))
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("the rejected scans can't be noted ({e}); the batch goes again"),
+                    )
+                })?;
             let active = inner.active;
             if let Some(segment) = inner.segments.get_mut(&active) {
                 segment.taints.extend(new_taints.iter().cloned());
@@ -572,7 +631,14 @@ impl Outbox {
                 "outbox: couldn't note what was delivered ({e}); it may be sent again"
             ));
         }
-        self.compact(&mut inner)
+        self.compact(&mut inner).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "a delivered segment can't be deleted ({e}); trying again after the next batch"
+                ),
+            )
+        })
     }
 
     /// Deletes every segment before the active one whose items are all delivered and which
@@ -920,8 +986,83 @@ mod tests {
         );
     }
 
-    /// A bad record before the last segment's tail is damage: logged as an error, and every
-    /// other record kept.
+    /// A full disk can refuse an append part way and then refuse to cut it off. The segment
+    /// takes nothing more: the next push starts a new one, and its batch and a reopen hold
+    /// exactly what was accepted.
+    #[test]
+    fn an_append_that_cant_be_cut_off_spoils_its_segment_and_loses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, lines) = logged();
+        let outbox = Outbox::open(dir.path(), DEFAULT_CAP, log).unwrap();
+        outbox.push(vec![event(1)]).unwrap();
+        outbox.fail_next_append(20);
+        assert!(outbox.push(vec![event(9)]).is_err());
+        outbox.push(vec![event(2)]).unwrap();
+        assert_eq!(outbox.segments(), [1, 2]);
+
+        let batch = outbox.next_batch().unwrap().unwrap();
+        assert_eq!(
+            String::from_utf8(batch.body.clone()).unwrap(),
+            "{\"events\":[{\"id\":\"e1\"},{\"id\":\"e2\"}]}"
+        );
+        drop(outbox);
+        assert!(lines.lock().unwrap().iter().any(|(level, text)| {
+            *level == Level::Error && text.contains("it takes nothing more")
+        }));
+
+        let (log, lines) = logged();
+        let reopened = Outbox::open(dir.path(), DEFAULT_CAP, log).unwrap();
+        assert_eq!(bodies(&reopened), ["{\"id\":\"e1\"}", "{\"id\":\"e2\"}"]);
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines.iter().any(|(level, text)| *level == Level::Warn
+                && text.contains("never accepted")
+                && !text.contains("lost")),
+            "{lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|(level, _)| *level == Level::Error),
+            "{lines:?}"
+        );
+    }
+
+    /// A refused call that left whole records behind in a spoiled segment: they come back at
+    /// the next open, at least once as for any refused push, before what was accepted after
+    /// them, and never under a `seq` used again.
+    #[test]
+    fn whole_records_left_by_a_refused_call_never_share_a_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let outbox = open(dir.path());
+            outbox.push(vec![event(1)]).unwrap();
+            // e8's record is whole; e9's is cut.
+            let whole = journal_len(&event(8));
+            outbox.fail_next_append(whole + 5);
+            assert!(outbox.push(vec![event(8), event(9)]).is_err());
+            outbox.push(vec![event(2)]).unwrap();
+        }
+        let outbox = open(dir.path());
+        let seqs: Vec<u64> = outbox.queue().iter().map(|e| e.seq).collect();
+        let mut unique = seqs.clone();
+        unique.dedup();
+        assert_eq!(seqs, unique, "a seq used twice");
+        assert_eq!(
+            drain(&outbox),
+            [(
+                Kind::Event,
+                "{\"events\":[{\"id\":\"e1\"},{\"id\":\"e8\"},{\"id\":\"e2\"}]}".to_owned()
+            )]
+        );
+    }
+
+    /// The bytes an item's record takes in a segment.
+    fn journal_len(item: &NewItem) -> usize {
+        let mut framed = Vec::new();
+        let payload = vec![0u8; 11 + item.body.len()];
+        journal::frame(&payload, &mut framed).unwrap();
+        framed.len()
+    }
+
     /// After a power cut an old note of what was delivered can come back. `seq`s never go back,
     /// even once every segment with items is gone, so an old note never covers a new item.
     #[test]
@@ -959,6 +1100,8 @@ mod tests {
         assert_eq!(bodies(&open(dir.path())), ["{\"id\":\"e3\"}"]);
     }
 
+    /// A bad record before the last segment's tail is damage: logged as an error, and every
+    /// other record kept.
     #[test]
     fn a_damaged_record_in_an_earlier_segment_is_logged_and_the_rest_kept() {
         let dir = tempfile::tempdir().unwrap();

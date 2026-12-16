@@ -45,7 +45,7 @@ impl SearchEvents {
     }
 }
 
-/// Newest first, by `observed_at`.
+/// Newest first, by `occurred_at`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SearchResult {
     pub events: Vec<FoundEvent>,

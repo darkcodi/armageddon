@@ -64,6 +64,48 @@ where
     move |e| StoreError::decode(what, e)
 }
 
+/// The `mode, program, path, args, cwd, url` columns of a mode.
+type ModeColumns<'a> = (
+    &'static str,
+    Option<&'a str>,
+    Option<&'a str>,
+    Option<String>,
+    Option<&'a str>,
+    Option<&'a str>,
+);
+
+fn mode_columns(mode: &Mode) -> ModeColumns<'_> {
+    match mode {
+        Mode::Command(c) => (
+            "command",
+            Some(c.program.as_str()),
+            Some(c.path.as_str()),
+            Some(serde_json::Value::from(c.args.clone()).to_string()),
+            c.cwd.as_deref(),
+            None,
+        ),
+        Mode::Url(url) => ("url", None, None, None, None, Some(url.as_str())),
+    }
+}
+
+/// Writes a command bridge's variables, in order, after its old ones are deleted.
+fn insert_env(tx: &Connection, id: &BridgeId, mode: &Mode) -> Result<(), StoreError> {
+    if let Mode::Command(c) = mode {
+        for (position, var) in (0i64..).zip(&c.env) {
+            let (secret, value) = match &var.value {
+                EnvValue::Plain(v) => (false, Some(v.as_str())),
+                EnvValue::Secret => (true, None),
+            };
+            tx.execute(
+                "INSERT INTO bridge_env (bridge_id, position, name, secret, value)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id.as_str(), position, var.name, secret, value],
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl Store {
     /// Adds a registration. Fails if the id is taken.
     pub fn insert_bridge(&mut self, bridge: &Registration) -> Result<(), StoreError> {
@@ -71,17 +113,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (mode, program, path, args, cwd, url) = match &bridge.mode {
-            Mode::Command(c) => (
-                "command",
-                Some(c.program.as_str()),
-                Some(c.path.as_str()),
-                Some(serde_json::Value::from(c.args.clone()).to_string()),
-                c.cwd.as_deref(),
-                None,
-            ),
-            Mode::Url(url) => ("url", None, None, None, None, Some(url.as_str())),
-        };
+        let (mode, program, path, args, cwd, url) = mode_columns(&bridge.mode);
         tx.execute(
             "INSERT INTO bridges
                (bridge_id, name, created_at, enabled, removing, mode, program, path, args, cwd,
@@ -101,21 +133,36 @@ impl Store {
                 url
             ],
         )?;
-        if let Mode::Command(c) = &bridge.mode {
-            for (position, var) in (0i64..).zip(&c.env) {
-                let (secret, value) = match &var.value {
-                    EnvValue::Plain(v) => (false, Some(v.as_str())),
-                    EnvValue::Secret => (true, None),
-                };
-                tx.execute(
-                    "INSERT INTO bridge_env (bridge_id, position, name, secret, value)
-                     VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![bridge.id.as_str(), position, var.name, secret, value],
-                )?;
-            }
-        }
+        insert_env(&tx, &bridge.id, &bridge.mode)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Changes a bridge's name and how it runs, its variables replaced in one go; its id,
+    /// creation time, enabled and removing stay. `false` when there is no such bridge.
+    pub fn update_bridge(
+        &mut self,
+        id: &BridgeId,
+        name: &str,
+        mode: &Mode,
+    ) -> Result<bool, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (kind, program, path, args, cwd, url) = mode_columns(mode);
+        let changed = tx.execute(
+            "UPDATE bridges
+             SET name = ?2, mode = ?3, program = ?4, path = ?5, args = ?6, cwd = ?7, url = ?8
+             WHERE bridge_id = ?1",
+            params![id.as_str(), name, kind, program, path, args, cwd, url],
+        )?;
+        if changed != 1 {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM bridge_env WHERE bridge_id = ?1", [id.as_str()])?;
+        insert_env(&tx, id, mode)?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Every registration, by id.

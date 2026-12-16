@@ -92,6 +92,37 @@ pub fn gaps(merged: &[Interval], range: Interval) -> Vec<Interval> {
     gaps
 }
 
+/// The parts of `merged` that `taken` doesn't cover, both as [`merge`] gives them: sorted,
+/// disjoint and never touching, as the result is.
+pub fn subtract(merged: &[Interval], taken: &[Interval]) -> Vec<Interval> {
+    let mut out = Vec::new();
+    let mut t = 0;
+    for w in merged {
+        let mut from = w.from;
+        while let Some(cut) = taken.get(t) {
+            if cut.to <= from {
+                t += 1;
+                continue;
+            }
+            if cut.from >= w.to {
+                break;
+            }
+            if cut.from > from {
+                out.push(Interval::new(from, cut.from));
+            }
+            from = from.max(cut.to);
+            if cut.to >= w.to {
+                break;
+            }
+            t += 1;
+        }
+        if from < w.to {
+            out.push(Interval::new(from, w.to));
+        }
+    }
+    out
+}
+
 /// Whether a scope's scans can be trusted now (SPEC §11.3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Health {
@@ -116,6 +147,21 @@ pub struct HealthInput<'a> {
     /// When its bridge first declared it: a scope with no `complete` report counts from here.
     pub declared_at: i64,
     pub now: i64,
+}
+
+/// When a scope that is fresh now goes stale by time alone: `None` when it can't (no interval,
+/// or not fresh now: broken waits for a report).
+pub fn stale_at(input: HealthInput<'_>) -> Option<i64> {
+    if health(input) != Health::Fresh {
+        return None;
+    }
+    let interval = input.interval_seconds?;
+    let base = input.complete_until.unwrap_or(input.declared_at);
+    // A nanosecond after the deadline, as `health` says.
+    Some(
+        base.saturating_add(seconds(u64::from(interval).saturating_mul(3)))
+            .saturating_add(1),
+    )
 }
 
 /// Broken first, then stale, else fresh. At exactly 3 × `interval_seconds` a scope is still
@@ -177,6 +223,24 @@ mod tests {
         }
 
         #[test]
+        fn subtract_covers_exactly_what_one_has_and_the_other_not(
+            a in prop::collection::vec(interval(), 0..12),
+            b in prop::collection::vec(interval(), 0..12),
+        ) {
+            let (a, b) = (merge(a), merge(b));
+            let left = subtract(&a, &b);
+            for at in -1..=81 {
+                let want = covers(&a, at) && !covers(&b, at);
+                let n = left.iter().filter(|w| w.from <= at && at < w.to).count();
+                prop_assert_eq!(n, usize::from(want), "at {}", at);
+            }
+            for pair in left.windows(2) {
+                prop_assert!(pair[0].to < pair[1].from);
+            }
+            prop_assert!(left.iter().all(|w| !w.is_empty()));
+        }
+
+        #[test]
         fn gaps_and_coverage_partition_the_range(
             windows in prop::collection::vec(interval(), 0..12),
             range in interval(),
@@ -195,6 +259,47 @@ mod tests {
                 prop_assert!(pair[0].to < pair[1].from);
             }
         }
+    }
+
+    #[test]
+    fn subtract_leaves_what_isn_t_taken() {
+        let iv = |pairs: &[(i64, i64)]| -> Vec<Interval> {
+            pairs.iter().map(|&(a, b)| Interval::new(a, b)).collect()
+        };
+        let merged = iv(&[(0, 10), (20, 30), (40, 50)]);
+        assert_eq!(subtract(&merged, &[]), merged);
+        assert_eq!(
+            subtract(&merged, &iv(&[(5, 25), (28, 29), (45, 60)])),
+            iv(&[(0, 5), (25, 28), (29, 30), (40, 45)])
+        );
+        assert_eq!(subtract(&merged, &iv(&[(-5, 100)])), iv(&[]));
+        assert_eq!(subtract(&merged, &iv(&[(10, 20), (30, 40)])), merged);
+        assert_eq!(
+            subtract(&iv(&[(0, 10)]), &iv(&[(2, 3), (4, 5)])),
+            iv(&[(0, 2), (3, 4), (5, 10)])
+        );
+    }
+
+    #[test]
+    fn a_fresh_scope_goes_stale_a_nanosecond_after_three_intervals() {
+        let s = seconds(1);
+        let at = |now: i64| HealthInput {
+            latest: &[ScanStatus::Complete],
+            interval_seconds: Some(10),
+            complete_until: Some(100 * s),
+            declared_at: 0,
+            now,
+        };
+        let when = stale_at(at(100 * s)).unwrap();
+        assert_eq!(when, 130 * s + 1);
+        assert_eq!(health(at(when - 1)), Health::Fresh);
+        assert!(matches!(health(at(when)), Health::Stale { .. }));
+        assert_eq!(stale_at(at(when)), None);
+        let events_only = HealthInput {
+            interval_seconds: None,
+            ..at(0)
+        };
+        assert_eq!(stale_at(events_only), None);
     }
 
     #[test]

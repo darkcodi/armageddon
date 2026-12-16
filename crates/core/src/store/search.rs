@@ -75,10 +75,59 @@ fn bound(at: Option<Timestamp>) -> Option<i64> {
 impl Store {
     /// The events matching `query`, newest first by `occurred_at`.
     pub fn search(&self, query: &SearchQuery) -> Result<Vec<StoredEvent>, StoreError> {
+        self.find(query, query.limit.min(MAX_LIMIT))
+    }
+
+    /// [`Store::search`] for the local API: with no words at all, every event the filters
+    /// allow, and whether more match than `query.limit`.
+    pub fn search_page(&self, query: &SearchQuery) -> Result<(Vec<StoredEvent>, bool), StoreError> {
+        let limit = query.limit.min(MAX_LIMIT);
+        let mut found = if query.text.trim().is_empty() {
+            self.newest(query, limit + 1)?
+        } else {
+            self.find(query, limit + 1)?
+        };
+        let more = found.len() > limit;
+        found.truncate(limit);
+        Ok((found, more))
+    }
+
+    /// The newest events the filters allow, with no words.
+    fn newest(&self, query: &SearchQuery, limit: usize) -> Result<Vec<StoredEvent>, StoreError> {
+        let limit = i64::try_from(limit).unwrap_or(0);
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {EVENT_COLUMNS}
+             FROM events e
+             WHERE (?1 IS NULL OR e.bridge_id = ?1)
+               AND (?2 IS NULL OR e.scope = ?2)
+               AND (?3 IS NULL OR e.kind = ?3)
+               AND (?4 IS NULL OR e.occurred_at >= ?4)
+               AND (?5 IS NULL OR e.occurred_at < ?5)
+               AND (?6 OR e.deleted = 0)
+             ORDER BY e.occurred_at DESC, e.rowid DESC
+             LIMIT ?7"
+        ))?;
+        let mut rows = stmt.query(params![
+            query.bridge.as_ref().map(|b| b.as_str()),
+            query.scope.as_ref().map(|s| s.as_str()),
+            query.kind.as_ref().map(|k| k.as_str()),
+            bound(query.from),
+            bound(query.to),
+            query.include_deleted,
+            limit,
+        ])?;
+        let mut found = Vec::new();
+        while let Some(row) = rows.next()? {
+            found.push(read_event(row)?);
+        }
+        Ok(found)
+    }
+
+    fn find(&self, query: &SearchQuery, limit: usize) -> Result<Vec<StoredEvent>, StoreError> {
         let Some(fts) = fts_query(&query.text) else {
             return Ok(Vec::new());
         };
-        let limit = i64::try_from(query.limit.min(MAX_LIMIT)).unwrap_or(0);
+        let limit = i64::try_from(limit).unwrap_or(0);
         let mut stmt = self.conn.prepare_cached(&format!(
             "SELECT {EVENT_COLUMNS}
              FROM events_fts f JOIN events e ON e.rowid = f.rowid

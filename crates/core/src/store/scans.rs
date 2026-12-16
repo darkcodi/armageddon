@@ -54,7 +54,7 @@ fn status_str(status: ScanStatus) -> &'static str {
     }
 }
 
-fn status_of(text: &str) -> Result<ScanStatus, StoreError> {
+pub(super) fn status_of(text: &str) -> Result<ScanStatus, StoreError> {
     match text {
         "complete" => Ok(ScanStatus::Complete),
         "partial" => Ok(ScanStatus::Partial),
@@ -64,7 +64,7 @@ fn status_of(text: &str) -> Result<ScanStatus, StoreError> {
 }
 
 /// `at` in nanoseconds, saturating at the ends of what the store holds.
-fn saturating_ns(at: Timestamp) -> i64 {
+pub(super) fn saturating_ns(at: Timestamp) -> i64 {
     to_ns(at).unwrap_or(if at.as_jiff() < jiff::Timestamp::UNIX_EPOCH {
         i64::MIN
     } else {
@@ -92,7 +92,7 @@ pub(super) fn complete_coverage(
 
 /// The largest `window.to` among `scope`'s `complete` reports (SPEC §8.6), an empty window's
 /// included.
-fn complete_until(
+pub(super) fn complete_until(
     conn: &Connection,
     bridge: &BridgeId,
     scope: &ScopeId,

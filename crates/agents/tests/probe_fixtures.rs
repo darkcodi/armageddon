@@ -637,6 +637,15 @@ fn endpoint_fails_when_the_secret_is_in_a_file() {
         json!(["product/wire/x.in.jsonl"]),
     );
     fails("endpoint", &ev, "the secret is in product/wire/x.in.jsonl");
+    let mut ev = recorded("endpoint").evidence;
+    endpoint_run(&mut ev)
+        .facts
+        .insert("mcp_config_left".into(), json!(true));
+    fails(
+        "endpoint",
+        &ev,
+        "the MCP config file, with the secret, was left behind",
+    );
 }
 
 #[test]

@@ -79,6 +79,21 @@ pub enum EntryWhat {
     Ask {
         ask: Box<AskRow>,
     },
+    /// The session ran again from here: `at` is when its run resumed.
+    Resumed {
+        why: ResumedWhy,
+    },
+}
+
+/// Why a session's run resumed. `{"entry": "resumed", "why": "retry"}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumedWhy {
+    /// You pressed Retry. The line the daemon sends the agent is never shown as your words.
+    Retry,
+    /// The daemon restarted under a run cut mid-turn: a call made again after this is a
+    /// repeat.
+    Restart,
 }
 
 /// A tool call, by tool, from its input. `{"tool": "bash", "command": "cargo test -p billing"}`.
@@ -194,6 +209,8 @@ pub enum OutcomeStatus {
     Error,
     /// Not allowed: by you, by the daemon or by the coder's fence.
     Denied,
+    /// The run ended before the call did: stopped, failed, or the daemon restarted.
+    Cut,
 }
 
 /// A diff the agent read or made: a path, where it comes from, and hunks with their line

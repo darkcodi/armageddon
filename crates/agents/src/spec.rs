@@ -1,7 +1,10 @@
 //! What a caller says about a session or a call. The daemon fills these in; the runtimes
 //! turn them into processes.
 
-use std::path::PathBuf;
+use std::fs;
+use std::io::{self, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::model::{Role, SessionId};
@@ -40,10 +43,9 @@ impl Budget {
 }
 
 /// How Claude Code starts `armctl mcp` (stdio): `armctl mcp --socket PATH`, with the run's
-/// endpoint secret in `env` ([`crate::mcp::endpoint`]). The secret is kept in memory and
-/// never written to a file. Every part of this ends up on `claude`'s command line, which
-/// a local process can read outside a pid namespace, so the secret is the endpoint's
-/// weakest fence and never its only one.
+/// endpoint secret in `env` ([`crate::mcp::endpoint`]). It goes to `claude` in an
+/// [`McpConfigFile`], never on its command line: any local process can read a command line
+/// (`/proc/PID/cmdline`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpServer {
     pub command: String,
@@ -51,6 +53,62 @@ pub struct McpServer {
     /// The server's own environment, given to it on top of `claude`'s (which has every
     /// `ARMAGEDDON_*` removed).
     pub env: Vec<(String, String)>,
+}
+
+/// The `--mcp-config` file: our server alone ([`crate::claude::argv::mcp_config`]), 0600 in a
+/// fresh 0700 folder of its own. Dropped, or [`remove`](Self::remove)d, the file and its folder
+/// go: the run's endpoint removes it once `armctl mcp` connects, or at its deadline, so the
+/// secret lies on disk only while claude starts.
+#[derive(Debug)]
+pub struct McpConfigFile {
+    dir: PathBuf,
+    path: PathBuf,
+    removed: bool,
+}
+
+impl McpConfigFile {
+    /// Writes `server`'s config in a new folder `<random hex>` in `parent`, which must exist.
+    pub fn write(parent: &Path, server: &McpServer) -> io::Result<Self> {
+        let json = crate::claude::argv::canonical(&crate::claude::argv::mcp_config(server))
+            .map_err(|e| io::Error::other(e.to_string()))?;
+        let mut b = [0u8; 8];
+        getrandom::fill(&mut b).map_err(|e| io::Error::other(e.to_string()))?;
+        let name: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        let dir = parent.join(name);
+        // `create`, not `recursive`: a folder that is there already is refused.
+        fs::DirBuilder::new().mode(0o700).create(&dir)?;
+        let made = Self {
+            path: dir.join("mcp.json"),
+            dir,
+            removed: false,
+        };
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&made.path)?;
+        f.write_all(json.as_bytes())?;
+        Ok(made)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Removes the file and its folder now.
+    pub fn remove(&mut self) {
+        if !self.removed {
+            let _ = fs::remove_file(&self.path);
+            let _ = fs::remove_dir(&self.dir);
+            self.removed = true;
+        }
+    }
+}
+
+impl Drop for McpConfigFile {
+    fn drop(&mut self) {
+        self.remove();
+    }
 }
 
 /// The `armctl hook` PreToolUse fence: a program and its arguments, quoted for the shell
@@ -74,7 +132,8 @@ pub struct SessionSpec {
     /// The most it may spend (`--max-budget-usd`), when one is set. None by default: no
     /// budget stops a run (the person's choice, 16 Dec).
     pub budget: Option<Budget>,
-    pub mcp: McpServer,
+    /// The `--mcp-config` file ([`McpConfigFile`]): an absolute path.
+    pub mcp_config: PathBuf,
     pub hook: Option<HookCommand>,
 }
 
@@ -100,8 +159,11 @@ impl SessionSpec {
         if self.hook.as_ref().is_none_or(|h| h.argv.is_empty()) {
             return Err(SpecError::HookRequired(self.role));
         }
-        if self.mcp.command.is_empty() {
-            return Err(SpecError::NoMcpServer);
+        // Passed to claude as text: a path that isn't UTF-8 would become another path.
+        if !self.mcp_config.is_absolute() || self.mcp_config.to_str().is_none() {
+            return Err(SpecError::McpConfig(
+                self.mcp_config.to_string_lossy().into_owned(),
+            ));
         }
         Ok(())
     }
@@ -149,8 +211,8 @@ pub enum SpecError {
     NotInference(Role),
     #[error("{0:?} must run with the armctl hook")]
     HookRequired(Role),
-    #[error("no MCP server command")]
-    NoMcpServer,
+    #[error("the MCP config {0:?} isn't an absolute path in UTF-8")]
+    McpConfig(String),
     /// A JSON argument with no canonical form: an integer outside ±2⁵³ in a schema.
     #[error("a JSON argument to claude has no canonical form: {0}")]
     NotCanonical(String),

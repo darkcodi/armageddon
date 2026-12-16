@@ -12,9 +12,10 @@
 //! 3. **The parent pid.** The peer's parent must be that run's claude, whose pid the driver
 //!    gives after spawning it ([`ParentPid::set`]). Claude Code starts an MCP server as its
 //!    direct child (measured, 2.1.348).
-//! 4. **The secret.** It is in claude's argv (`--mcp-config`), which any local process can
-//!    read outside a pid namespace, whatever its uid: the weakest of the four. 2 and 3 are
-//!    never loosened on its strength.
+//! 4. **The secret.** It is never on a command line, which any local process can read
+//!    outside a pid namespace. claude's `--mcp-config` names a file holding it, 0600 in a
+//!    fresh 0700 folder ([`Endpoint::write_config`]), which goes with the socket. Still the
+//!    weakest of the four: 2 and 3 are never loosened on its strength.
 //!
 //! What it needs to hold:
 //! - **A deadline.** No valid connection within [`DEADLINE`] of the pid being given (or of
@@ -24,7 +25,8 @@
 //! - **A connection that closes** is reported ([`End::Closed`]): the daemon ends a run that is
 //!   still live as failed, since no run goes on without its tools.
 //!
-//! The secret is kept in memory, and in no file.
+//! The secret is kept in memory, and on disk only in the `--mcp-config` file while claude
+//! starts: until the first valid connection, or the deadline.
 //!
 //! # Where it binds
 //!
@@ -55,7 +57,7 @@ use tokio::time::Instant;
 
 use super::host::ToolHost;
 use super::server::Server;
-use crate::spec::McpServer;
+use crate::spec::{McpConfigFile, McpServer};
 
 /// The environment variable `armctl mcp` reads the secret from.
 pub const SECRET_ENV: &str = "ARMAGEDDON_MCP_SECRET";
@@ -123,6 +125,8 @@ pub struct Endpoint {
     listener: Option<UnixListener>,
     /// Whether the socket file is gone: then [`Drop`] has nothing to do.
     unlinked: bool,
+    /// The `--mcp-config` file, with the secret: gone with the socket.
+    config: Option<McpConfigFile>,
     parent: Arc<watch::Sender<Option<Given>>>,
     /// Ours: the socket file's owner.
     uid: u32,
@@ -178,6 +182,7 @@ impl Endpoint {
             secret: random_hex(32)?,
             listener: Some(listener),
             unlinked: false,
+            config: None,
             parent: Arc::new(watch::channel(None).0),
             bound_at: Instant::now(),
             deadline: DEADLINE,
@@ -218,8 +223,24 @@ impl Endpoint {
         }
     }
 
+    /// Writes [`mcp_server`](Self::mcp_server)'s `--mcp-config` file in a fresh 0700 folder
+    /// beside the socket, and returns its path. The file goes with the socket: at the first
+    /// valid connection, at the deadline, or when the endpoint is dropped.
+    pub fn write_config(&mut self, armctl: &str) -> io::Result<PathBuf> {
+        let dir = self
+            .path
+            .parent()
+            .ok_or_else(|| io::Error::other("the socket has no folder"))?
+            .to_owned();
+        let file = McpConfigFile::write(&dir, &self.mcp_server(armctl))?;
+        let path = file.path().to_owned();
+        self.config = Some(file);
+        Ok(path)
+    }
+
     fn unlink(&mut self) {
         self.listener = None;
+        self.config = None;
         let _ = fs::remove_file(&self.path);
         self.unlinked = true;
     }

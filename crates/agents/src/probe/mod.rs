@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::claude::argv::{LaunchSpec, Start};
+use crate::claude::argv::{canonical, mcp_config};
 use crate::claude::env::clean_env;
 use crate::claude::group;
 use crate::claude::session::{self, ClaudeRuntime, WireTap};
@@ -681,6 +682,17 @@ impl Ctx {
             "--log".into(),
             mcp_log.display().to_string(),
         ]);
+        // The stub's server holds no secret: its config is a file of the check's folder.
+        let config = self.dir.join(format!("{label}.mcp-config.json"));
+        let server = McpServer {
+            command: program.clone(),
+            args: mcp_args,
+            env: Vec::new(),
+        };
+        fs::write(
+            &config,
+            canonical(&mcp_config(&server)).map_err(|e| std::io::Error::other(e.to_string()))?,
+        )?;
         let mut hook = stub.clone();
         hook.extend([
             "hook".into(),
@@ -699,11 +711,7 @@ impl Ctx {
                 model: Some(self.cfg.model.clone()),
                 prompt: Some(PROMPT.into()),
                 budget: Some(budget),
-                mcp: McpServer {
-                    command: program,
-                    args: mcp_args,
-                    env: Vec::new(),
-                },
+                mcp_config: std::path::absolute(&config)?,
                 hook: Some(HookCommand { argv: hook }),
             },
             expected,

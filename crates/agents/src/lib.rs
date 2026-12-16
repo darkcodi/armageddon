@@ -8,6 +8,7 @@ pub mod claude;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
 pub mod governor;
+pub mod host;
 pub mod mcp;
 pub mod model;
 pub mod permissions;
@@ -28,4 +29,6 @@ pub use runtime::{
     AgentRuntime, Generated, Inference, InferenceError, RuntimeError, SessionHandle, generate,
     schema_for,
 };
-pub use spec::{Budget, HookCommand, InferenceRequest, McpServer, SessionSpec, SpecError};
+pub use spec::{
+    Budget, HookCommand, InferenceRequest, McpConfigFile, McpServer, SessionSpec, SpecError,
+};

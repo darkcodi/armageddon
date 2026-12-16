@@ -8,12 +8,12 @@ use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::day::{Micros, micros};
-use super::{Governor, Outcome, Permit};
-use crate::model::{AgentEvent, RuntimeCaps};
+use super::{Governor, Outcome, Permit, Waiting};
+use crate::model::{AgentEvent, Role, RuntimeCaps, SessionId};
 use crate::runtime::{
     AgentRuntime, BoxFuture, Generated, Inference, InferenceError, RuntimeError, SessionHandle,
 };
-use crate::spec::{InferenceRequest, SessionSpec};
+use crate::spec::{Budget, InferenceRequest, SessionSpec};
 
 /// An [`Inference`] whose calls each wait for a permit.
 pub struct GovernedInference<I> {
@@ -57,8 +57,11 @@ impl<I: Inference> Inference for GovernedInference<I> {
 
 /// An [`AgentRuntime`] whose sessions each hold a permit for as long as their process
 /// runs: from `start` or `resume` to `Exited`.
+///
+/// [`Admit::admit`] splits the two waits apart, so a caller can tell a session waiting for its
+/// slot from one starting: the wait for the permit, then [`Admitted::start`].
 pub struct GovernedRuntime<R> {
-    inner: R,
+    inner: Arc<R>,
     governor: Governor,
     /// The most each session has cost so far, as Claude Code reports it.
     totals: Arc<Mutex<HashMap<String, Micros>>>,
@@ -67,14 +70,122 @@ pub struct GovernedRuntime<R> {
 impl<R> GovernedRuntime<R> {
     pub fn new(inner: R, governor: Governor) -> Self {
         Self {
-            inner,
+            inner: Arc::new(inner),
             governor,
             totals: Arc::default(),
         }
     }
 }
 
-impl<R: AgentRuntime> AgentRuntime for GovernedRuntime<R> {
+/// Sessions through the governor in two steps: object-safe, for the agent host.
+pub trait Admit: Send + Sync {
+    /// Waits for the session's permit. Dropping the future at any point leaves nothing
+    /// reserved and nothing charged.
+    fn admit(&self, ticket: Ticket) -> BoxFuture<'_, Result<Admitted, RuntimeError>>;
+    /// Why `session` waits for its permit, while it does.
+    fn waiting(&self, session: &str) -> Option<Waiting>;
+}
+
+/// What a run's permit is for: the parts of its spec the governor reads. The rest of the spec
+/// (its MCP config, its hook) is made once it is admitted, so a queued session holds no
+/// endpoint whose deadline runs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Ticket {
+    pub role: Role,
+    pub session: SessionId,
+    pub budget: Option<Budget>,
+    pub resumed: bool,
+}
+
+impl Ticket {
+    pub fn of(spec: &SessionSpec, resumed: bool) -> Self {
+        Self {
+            role: spec.role,
+            session: spec.id.clone(),
+            budget: spec.budget,
+            resumed,
+        }
+    }
+}
+
+/// A session the governor has let start, holding its slot. [`start`](Self::start) it; dropped
+/// unstarted, it gives the slot back charged nothing ([`Outcome::NothingRan`]).
+pub struct Admitted {
+    inner: Arc<dyn AgentRuntime>,
+    ticket: Ticket,
+    /// What the session had cost before this process: what a resume adds to.
+    base: Micros,
+    permit: Option<Permit>,
+    totals: Arc<Mutex<HashMap<String, Micros>>>,
+}
+
+impl std::fmt::Debug for Admitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Admitted")
+            .field("ticket", &self.ticket)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Admitted {
+    /// Starts (or resumes) the session, its permit held until it exits. A start that fails
+    /// charges what ran: nothing for a spec or program that couldn't start, or for a spec that
+    /// isn't the one the ticket admitted.
+    pub async fn start(mut self, spec: SessionSpec) -> Result<SessionHandle, RuntimeError> {
+        let Some(permit) = self.permit.take() else {
+            return Err(RuntimeError::Other("admitted twice".into()));
+        };
+        if Ticket::of(&spec, self.ticket.resumed) != self.ticket {
+            let _ = permit.finish(Outcome::NothingRan).await;
+            return Err(RuntimeError::Other(
+                "the session isn't the one admitted".into(),
+            ));
+        }
+        let session = spec.id.as_str().to_owned();
+        let started = if self.ticket.resumed {
+            self.inner.resume(spec).await
+        } else {
+            self.inner.start(spec).await
+        };
+        match started {
+            Ok(h) => Ok(forward(
+                h,
+                permit,
+                self.base,
+                Arc::clone(&self.totals),
+                session,
+            )),
+            Err(e) => {
+                let outcome = match e {
+                    RuntimeError::Spec(_) | RuntimeError::Spawn(_) => Outcome::NothingRan,
+                    _ => Outcome::Failed { cost: None },
+                };
+                let _ = permit.finish(outcome).await;
+                Err(e)
+            }
+        }
+    }
+}
+
+impl Drop for Admitted {
+    fn drop(&mut self) {
+        if let Some(p) = self.permit.take() {
+            p.unused();
+        }
+    }
+}
+
+impl<R: AgentRuntime + 'static> Admit for GovernedRuntime<R> {
+    fn admit(&self, ticket: Ticket) -> BoxFuture<'_, Result<Admitted, RuntimeError>> {
+        Box::pin(self.admit_ticket(ticket))
+    }
+
+    fn waiting(&self, session: &str) -> Option<Waiting> {
+        self.governor.waiting(session)
+    }
+}
+
+impl<R: AgentRuntime + 'static> AgentRuntime for GovernedRuntime<R> {
     fn capabilities(&self) -> RuntimeCaps {
         self.inner.capabilities()
     }
@@ -88,10 +199,16 @@ impl<R: AgentRuntime> AgentRuntime for GovernedRuntime<R> {
     }
 }
 
-impl<R: AgentRuntime> GovernedRuntime<R> {
+impl<R: AgentRuntime + 'static> GovernedRuntime<R> {
     async fn open(&self, spec: SessionSpec, resumed: bool) -> Result<SessionHandle, RuntimeError> {
+        // A spec that can't run never waits for a permit.
         spec.check()?;
-        let session = spec.id.as_str().to_owned();
+        let ticket = Ticket::of(&spec, resumed);
+        self.admit_ticket(ticket).await?.start(spec).await
+    }
+
+    async fn admit_ticket(&self, ticket: Ticket) -> Result<Admitted, RuntimeError> {
+        let (session, resumed) = (ticket.session.as_str().to_owned(), ticket.resumed);
         // Claude Code's `total_cost_usd` is the session's, across resumes: a resumed
         // process is charged what it adds. Unknown, the whole total is charged.
         let known = self
@@ -111,25 +228,17 @@ impl<R: AgentRuntime> GovernedRuntime<R> {
         };
         let permit = self
             .governor
-            .permit_for(spec.role, spec.budget, Some(session.clone()))
+            .permit_for(ticket.role, ticket.budget, Some(session))
             .await
             .map_err(RuntimeError::Refused)?;
-        let started = if resumed {
-            self.inner.resume(spec).await
-        } else {
-            self.inner.start(spec).await
-        };
-        match started {
-            Ok(h) => Ok(forward(h, permit, base, Arc::clone(&self.totals), session)),
-            Err(e) => {
-                let outcome = match e {
-                    RuntimeError::Spec(_) | RuntimeError::Spawn(_) => Outcome::NothingRan,
-                    _ => Outcome::Failed { cost: None },
-                };
-                let _ = permit.finish(outcome).await;
-                Err(e)
-            }
-        }
+        let inner: Arc<dyn AgentRuntime> = self.inner.clone();
+        Ok(Admitted {
+            inner,
+            ticket,
+            base,
+            permit: Some(permit),
+            totals: Arc::clone(&self.totals),
+        })
     }
 }
 

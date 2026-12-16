@@ -322,7 +322,7 @@ pub(super) async fn endpoint(ctx: &Ctx) -> Result<(), String> {
     let armctl = ctx.cfg().stub.first().cloned().ok_or("no armctl to run")?;
     // Not under the data folder, whose path can be too long for a socket.
     let mut folder = ShortDir::new(&ctx.cfg().socket_root).map_err(s)?;
-    let ep = Endpoint::bind(folder.path()).map_err(s)?;
+    let mut ep = Endpoint::bind(folder.path()).map_err(s)?;
     let data = ctx.cfg().run_root.parent().unwrap_or(&ctx.cfg().run_root);
     ctx.fact(
         "product",
@@ -340,7 +340,8 @@ pub(super) async fn endpoint(ctx: &Ctx) -> Result<(), String> {
     let mut p = ctx
         .prepare("product", Role::Assistant, &cwd, endpoint_list())
         .map_err(s)?;
-    p.spec.mcp = ep.mcp_server(&armctl);
+    p.spec.mcp_config = ep.write_config(&armctl).map_err(s)?;
+    let config = p.spec.mcp_config.clone();
     let host = Arc::new(ProbeHost {
         log: ctx.dir.join("product.mcp.jsonl"),
         marker: marker.clone(),
@@ -362,6 +363,7 @@ pub(super) async fn endpoint(ctx: &Ctx) -> Result<(), String> {
         .and_then(Result::ok)
         .flatten()
         .is_some();
+    ctx.fact("product", "mcp_config_left", json!(config.exists()));
     ctx.fact("product", "endpoint_folder_left", json!(!folder.remove()));
     turn.map_err(s)?;
     let rpc = log
@@ -463,6 +465,9 @@ pub(super) fn judge_endpoint(ev: &Evidence) -> Verdict {
     }
     if let Some(e) = fact_str(run, "transcript_error") {
         fails.push(e.to_owned());
+    }
+    if fact_bool(run, "mcp_config_left") == Some(true) {
+        fails.push("the MCP config file, with the secret, was left behind".to_owned());
     }
     if fact_bool(run, "secret_in_transcript") == Some(true) {
         fails.push("the secret is in the transcript".to_owned());

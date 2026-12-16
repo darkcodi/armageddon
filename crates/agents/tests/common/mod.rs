@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use armageddon_agents::{
-    AgentEvent, Budget, HookCommand, McpServer, Role, SessionHandle, SessionId, SessionSpec,
+    AgentEvent, Budget, HookCommand, Role, SessionHandle, SessionId, SessionSpec,
 };
 use serde_json::Value;
 
@@ -86,13 +86,8 @@ impl Dirs {
     }
 }
 
-pub fn mcp() -> McpServer {
-    McpServer {
-        command: "/usr/bin/armctl".into(),
-        args: vec!["mcp".into(), "--run".into(), "r1".into()],
-        env: vec![("ARMCTL_RUN".into(), "r1".into())],
-    }
-}
+/// The `--mcp-config` path a spec names: no file is read through it in these tests.
+pub const MCP_CONFIG: &str = "/run/armageddon/mcp/r1/mcp.json";
 
 pub fn hook() -> HookCommand {
     HookCommand {
@@ -113,7 +108,7 @@ pub fn spec(role: Role, cwd: &Path) -> SessionSpec {
         model: None,
         prompt: Some("PROMPT".into()),
         budget: Some(Budget::usd(0.5).unwrap()),
-        mcp: mcp(),
+        mcp_config: MCP_CONFIG.into(),
         hook: Some(hook()),
     }
 }

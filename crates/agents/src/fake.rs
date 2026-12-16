@@ -73,7 +73,8 @@ enum After {
     Stop(Option<End>),
 }
 
-/// One session: what it does on its own at start, then one list of steps per message.
+/// One session: what it does on its own at start (never on a resume), then one list of
+/// steps per message.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Script {
     pub on_start: Vec<Step>,
@@ -138,6 +139,13 @@ impl FakeRuntime {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop_front()
             .ok_or_else(|| RuntimeError::Other("the fake runtime has no script left".into()))?;
+        // Claude Code resumed headless runs a turn only for a message (S3): a script can't
+        // have it act on its own.
+        if resumed && !script.on_start.is_empty() {
+            return Err(RuntimeError::Other(
+                "a resumed session plays nothing before its message".into(),
+            ));
+        }
         self.record.push(HostAction::Started {
             spec: spec.clone(),
             resumed,

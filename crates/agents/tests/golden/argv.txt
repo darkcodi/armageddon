@@ -51,7 +51,7 @@ stream-json
 ""
 --strict-mcp-config
 --mcp-config
-{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+/run/armageddon/mcp/r1/mcp.json
 --permission-prompt-tool
 stdio
 --settings
@@ -76,7 +76,7 @@ stream-json
 ""
 --strict-mcp-config
 --mcp-config
-{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+/run/armageddon/mcp/r1/mcp.json
 --permission-prompt-tool
 stdio
 --settings
@@ -95,7 +95,7 @@ PROMPT
 ""
 --strict-mcp-config
 --mcp-config
-{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+/run/armageddon/mcp/r1/mcp.json
 --settings
 {"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__propose_action"]}}
 --model
@@ -120,7 +120,7 @@ stream-json
 ""
 --strict-mcp-config
 --mcp-config
-{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+/run/armageddon/mcp/r1/mcp.json
 --permission-prompt-tool
 stdio
 --settings
@@ -145,7 +145,7 @@ stream-json
 ""
 --strict-mcp-config
 --mcp-config
-{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+/run/armageddon/mcp/r1/mcp.json
 --permission-prompt-tool
 stdio
 --settings
@@ -164,7 +164,7 @@ PROMPT
 ""
 --strict-mcp-config
 --mcp-config
-{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+/run/armageddon/mcp/r1/mcp.json
 --settings
 {"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__workstream_note","mcp__armageddon__pin_set","mcp__armageddon__propose_action","mcp__armageddon__ask_user"]}}
 --model
@@ -189,7 +189,7 @@ stream-json
 ""
 --strict-mcp-config
 --mcp-config
-{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+/run/armageddon/mcp/r1/mcp.json
 --permission-prompt-tool
 stdio
 --settings
@@ -214,7 +214,7 @@ stream-json
 ""
 --strict-mcp-config
 --mcp-config
-{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+/run/armageddon/mcp/r1/mcp.json
 --permission-prompt-tool
 stdio
 --settings
@@ -233,7 +233,7 @@ PROMPT
 ""
 --strict-mcp-config
 --mcp-config
-{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+/run/armageddon/mcp/r1/mcp.json
 --settings
 {"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__propose_action"]}}
 --model
@@ -258,7 +258,7 @@ stream-json
 Read,Grep,Glob
 --strict-mcp-config
 --mcp-config
-{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+/run/armageddon/mcp/r1/mcp.json
 --permission-prompt-tool
 stdio
 --settings
@@ -283,7 +283,7 @@ stream-json
 Read,Grep,Glob
 --strict-mcp-config
 --mcp-config
-{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+/run/armageddon/mcp/r1/mcp.json
 --permission-prompt-tool
 stdio
 --settings
@@ -302,7 +302,7 @@ PROMPT
 Read,Grep,Glob
 --strict-mcp-config
 --mcp-config
-{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+/run/armageddon/mcp/r1/mcp.json
 --settings
 {"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__propose_action"]}}
 --model
@@ -327,7 +327,7 @@ stream-json
 Read,Grep,Glob,Edit,Write,Bash
 --strict-mcp-config
 --mcp-config
-{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+/run/armageddon/mcp/r1/mcp.json
 --permission-prompt-tool
 stdio
 --settings
@@ -352,7 +352,7 @@ stream-json
 Read,Grep,Glob,Edit,Write,Bash
 --strict-mcp-config
 --mcp-config
-{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+/run/armageddon/mcp/r1/mcp.json
 --permission-prompt-tool
 stdio
 --settings
@@ -371,7 +371,7 @@ PROMPT
 Read,Grep,Glob,Edit,Write,Bash
 --strict-mcp-config
 --mcp-config
-{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+/run/armageddon/mcp/r1/mcp.json
 --settings
 {"autoMemoryEnabled":false,"hooks":{"PreToolUse":[{"hooks":[{"command":"/usr/bin/armctl hook --run r1","type":"command"}],"matcher":"*"}]},"includeGitInstructions":false,"permissions":{"allow":["mcp__armageddon__events_search","mcp__armageddon__events_get","mcp__armageddon__workstream_get","mcp__armageddon__propose_action"]},"sandbox":{"allowUnsandboxedCommands":false,"enabled":true,"failIfUnavailable":true}}
 --model
@@ -396,7 +396,7 @@ stream-json
 ""
 --strict-mcp-config
 --mcp-config
-{"mcpServers":{"armageddon":{"args":["mcp","--run","r1"],"command":"/usr/bin/armctl","env":{"ARMCTL_RUN":"r1"},"type":"stdio"}}}
+/run/armageddon/mcp/r1/mcp.json
 --permission-prompt-tool
 stdio
 --settings

@@ -92,7 +92,7 @@ pub(crate) const ALL: [CheckDef; 16] = [
     },
     CheckDef {
         name: "endpoint",
-        proves: "the real armctl mcp reaches the run's endpoint: the role's tools listed, calls served in data blocks, the secret in no file",
+        proves: "the real armctl mcp reaches the run's endpoint: the role's tools listed, calls served in data blocks, the secret on no command line and in no file once armctl mcp has connected",
         control: "none: a slow call measures how long Claude Code waits on one",
     },
     CheckDef {

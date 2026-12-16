@@ -20,6 +20,8 @@ pub(super) struct Waiter {
     /// The run's most, when it has a budget.
     pub most: Option<Micros>,
     pub since: Timestamp,
+    /// The session it would run, when it is one: what [`super::Governor::waiting`] names.
+    pub session: Option<String>,
     pub tx: Option<oneshot::Sender<Admission>>,
 }
 

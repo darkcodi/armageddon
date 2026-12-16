@@ -215,3 +215,17 @@ async fn fake_inference_answers_in_order_and_records() {
     assert_eq!(reqs[0].0, req);
     assert_eq!(reqs[0].1["properties"]["text"]["type"], "string");
 }
+
+/// Claude Code resumed headless runs a turn only for a message (S3): a resumed script can't act
+/// on its own.
+#[tokio::test]
+async fn a_resumed_session_plays_nothing_before_its_message() {
+    let rt = FakeRuntime::new([Script {
+        on_start: vec![Step::Hang],
+        turns: vec![],
+    }]);
+    let s = spec(Role::Reviewer, Path::new("/data/runs/r1"));
+    let r = rt.resume(s).await;
+    assert!(matches!(r, Err(RuntimeError::Other(_))), "{r:?}");
+    assert!(rt.record().actions().is_empty());
+}

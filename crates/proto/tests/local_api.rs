@@ -1773,8 +1773,13 @@ fn every_agent_object_round_trips() {
     }
     assert_eq!(
         tags(&entries, "entry"),
-        set(&["words", "tool", "diff", "you", "ask"])
+        set(&["words", "tool", "diff", "you", "ask", "resumed"])
     );
+    let outcomes: BTreeSet<_> = entries
+        .iter()
+        .filter_map(|e| e["outcome"]["status"].as_str())
+        .collect();
+    assert_eq!(outcomes, BTreeSet::from(["ok", "error", "denied", "cut"]));
     assert_eq!(
         tags(&calls, "tool"),
         set(&[

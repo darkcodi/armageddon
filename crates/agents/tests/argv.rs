@@ -15,7 +15,8 @@ use armageddon_agents::claude::argv::{
 use armageddon_agents::claude::env::{ADDED, KEPT};
 use armageddon_agents::claude::{ClaudeInference, ClaudeRuntime};
 use armageddon_agents::{
-    Budget, HookCommand, InferenceRequest, McpServer, Role, RoleKind, RoleSpec, SpecError,
+    Budget, HookCommand, InferenceRequest, McpConfigFile, McpServer, Role, RoleKind, RoleSpec,
+    SpecError,
 };
 use common::*;
 use serde_json::{Value, json};
@@ -374,11 +375,17 @@ fn check_launch(l: &LaunchSpec) {
 #[test]
 fn what_the_daemon_gives_arrives_and_nothing_of_the_parents_does() {
     let mut s = spec(Role::Investigator, Path::new(CWD));
-    s.mcp = McpServer {
-        command: "/usr/bin/armctl".into(),
-        args: vec!["mcp".into(), "--socket".into(), "/run/arm.sock".into()],
-        env: vec![("ARMCTL_RUN".into(), "run-0193".into())],
-    };
+    let tmp = tempfile::tempdir().unwrap();
+    let config = McpConfigFile::write(
+        tmp.path(),
+        &McpServer {
+            command: "/usr/bin/armctl".into(),
+            args: vec!["mcp".into(), "--socket".into(), "/run/arm.sock".into()],
+            env: vec![("ARMCTL_RUN".into(), "run-0193".into())],
+        },
+    )
+    .unwrap();
+    s.mcp_config = config.path().to_owned();
     s.hook = Some(armageddon_agents::HookCommand {
         argv: vec![
             "/usr/bin/armctl".into(),
@@ -398,9 +405,17 @@ fn what_the_daemon_gives_arrives_and_nothing_of_the_parents_does() {
             serde_json::from_str(&l.args[l.args.iter().position(|a| a == flag).unwrap() + 1])
                 .unwrap()
         };
-        let server = &at("--mcp-config")["mcpServers"]["armageddon"];
+        let path = &l.args[l.args.iter().position(|a| a == "--mcp-config").unwrap() + 1];
+        assert_eq!(Path::new(path), config.path());
+        let file: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let server = &file["mcpServers"]["armageddon"];
         assert_eq!(server["env"], json!({"ARMCTL_RUN": "run-0193"}));
         assert_eq!(server["args"], json!(["mcp", "--socket", "/run/arm.sock"]));
+        assert!(
+            !l.args
+                .iter()
+                .any(|a| a.contains("run-0193") && !a.contains("hook"))
+        );
         assert_eq!(
             at("--settings")["hooks"]["PreToolUse"][0]["hooks"][0]["command"],
             "/usr/bin/armctl hook --run run-0193"
@@ -409,4 +424,55 @@ fn what_the_daemon_gives_arrives_and_nothing_of_the_parents_does() {
     }
     let inf = ClaudeInference::new("/usr/bin/claude", parent_env());
     check_launch(&inf.launch(&request(Role::Triage), &schema()).unwrap());
+}
+
+/// `/proc/PID/cmdline` is anyone's to read: the endpoint's secret goes in its config file, never
+/// on a command line, headless or live (M6-host).
+#[tokio::test]
+async fn no_command_line_holds_the_endpoints_secret() {
+    let d = tempfile::Builder::new().prefix("ep").tempdir().unwrap();
+    let ep_dir = d.path().join("ep");
+    let mut ep = armageddon_agents::mcp::endpoint::Endpoint::bind(&ep_dir).unwrap();
+    let mut s = spec(Role::Coder, Path::new(CWD));
+    s.mcp_config = ep.write_config("/usr/bin/armctl").unwrap();
+    let secret = ep.secret().to_owned();
+    let rt = ClaudeRuntime::new("/usr/bin/claude", parent_env());
+    for l in [
+        rt.launch(&s, Start::New).unwrap(),
+        rt.launch(&s, Start::Resume).unwrap(),
+        rt.open_live(&s).unwrap(),
+    ] {
+        assert!(!l.args.iter().any(|a| a.contains(&secret)), "{:?}", l.args);
+        assert!(
+            !l.env
+                .iter()
+                .any(|(_, v)| v.to_string_lossy().contains(&secret))
+        );
+        assert!(l.args.iter().any(|a| a == s.mcp_config.to_str().unwrap()));
+    }
+    assert!(
+        std::fs::read_to_string(&s.mcp_config)
+            .unwrap()
+            .contains(&secret)
+    );
+}
+
+/// The config's path goes to claude as text: one that isn't absolute, or isn't UTF-8 (it would
+/// become another path), is refused, naming it.
+#[test]
+fn a_config_path_not_absolute_or_not_utf8_is_refused() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let bad = std::ffi::OsStr::from_bytes(b"/run/arm/\xffmcp.json");
+    for path in [
+        std::path::PathBuf::from(bad),
+        std::path::PathBuf::from("run/mcp.json"),
+    ] {
+        let mut s = spec(Role::Drafter, Path::new(CWD));
+        s.mcp_config = path.clone();
+        let want = SpecError::McpConfig(path.to_string_lossy().into_owned());
+        assert_eq!(s.check(), Err(want.clone()));
+        assert_eq!(session_args(&s, Start::New), Err(want.clone()));
+        assert_eq!(open_live_args(&s), Err(want));
+    }
 }

@@ -45,7 +45,7 @@ use day::{day_of, micros, next_day, start_of, usd};
 pub use ledger::{Charge, Entry, Ledger, LedgerError, MemoryLedger, Reservation, RunId};
 use state::{State, Waiter};
 pub use wall::{SystemWall, Wall};
-pub use wrap::{GovernedInference, GovernedRuntime};
+pub use wrap::{Admit, Admitted, GovernedInference, GovernedRuntime, Ticket};
 
 /// One role's limits, or the total's.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -172,6 +172,8 @@ pub struct Usage {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Queued {
     pub role: Role,
+    /// The session it would run, when it is one.
+    pub session: Option<String>,
     /// Its most, when it has a budget.
     pub most_usd: Option<f64>,
     pub since: Timestamp,
@@ -304,6 +306,7 @@ impl Governor {
                 key,
                 most,
                 since: sh.wall.now(),
+                session: session.clone(),
                 tx: Some(tx),
             });
             s.dispatch();
@@ -366,6 +369,15 @@ impl Governor {
             most,
             state: PermitState::Open,
         })
+    }
+
+    /// Why `session` waits for a permit, while it does.
+    pub fn waiting(&self, session: &str) -> Option<Waiting> {
+        self.status()
+            .queue
+            .into_iter()
+            .find(|q| q.session.as_deref() == Some(session))
+            .map(|q| q.waiting)
     }
 
     /// The most a session has cost, as the ledger holds it: what a resume adds to.
@@ -434,6 +446,7 @@ impl Governor {
                     w.key,
                     Queued {
                         role: *role,
+                        session: w.session.clone(),
                         most_usd: w.most.map(usd),
                         since: w.since,
                         waiting,
@@ -553,6 +566,18 @@ impl Permit {
 
     pub fn most(&self) -> Option<Micros> {
         self.most
+    }
+
+    /// Gives the permit back unused: nothing ran, so nothing is charged ([`Outcome::NothingRan`]).
+    /// For a drop, where [`finish`](Self::finish) can't be awaited.
+    pub(crate) fn unused(mut self) {
+        self.state = PermitState::Charging(Charge {
+            usd: 0,
+            at: self.shared.wall.now(),
+            failed: true,
+            session_total: None,
+            estimated: false,
+        });
     }
 
     /// What a run with no reported cost is charged: its most, or 0 with no budget.

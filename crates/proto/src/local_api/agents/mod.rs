@@ -433,6 +433,7 @@ impl Entry {
             EntryWhat::You { text } => cut_str(text, transcript::MAX_MESSAGE_CHARS),
             EntryWhat::Tool { call, .. } => call.fit(),
             EntryWhat::Ask { ask } => ask.fit(),
+            EntryWhat::Resumed { .. } => {}
             EntryWhat::Diff(diff) => {
                 cut_str(&mut diff.path, MAX_TOOL_PATH_CHARS);
                 if let DiffSource::Change { label } = &mut diff.source {

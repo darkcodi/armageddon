@@ -85,6 +85,10 @@ pub fn canonical(v: &Value) -> Result<String, SpecError> {
 /// The flags that fence a session to its role: on every start, resume and Open live
 /// alike (a resume keeps no flags: S3).
 fn fence_flags(spec: &SessionSpec) -> Result<Vec<String>, SpecError> {
+    let mcp_config = spec
+        .mcp_config
+        .to_str()
+        .ok_or_else(|| SpecError::McpConfig(spec.mcp_config.to_string_lossy().into_owned()))?;
     Ok(vec![
         "--restricted".into(),
         "--disable-slash-commands".into(),
@@ -92,7 +96,7 @@ fn fence_flags(spec: &SessionSpec) -> Result<Vec<String>, SpecError> {
         spec.role_spec().tools_arg(),
         "--strict-mcp-config".into(),
         "--mcp-config".into(),
-        canonical(&mcp_config(&spec.mcp))?,
+        mcp_config.to_owned(),
     ])
 }
 

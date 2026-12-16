@@ -488,5 +488,45 @@
         }
       }
     }
+  },
+  {
+    "glyph": null,
+    "entry": {
+      "n": 11,
+      "at": "2026-12-15T10:40:12Z",
+      "what": {
+        "entry": "resumed",
+        "why": "retry"
+      }
+    }
+  },
+  {
+    "glyph": "run",
+    "entry": {
+      "n": 10,
+      "at": "2026-12-15T11:24:10Z",
+      "what": {
+        "entry": "tool",
+        "call": {
+          "tool": "bash",
+          "command": "cargo test -p billing"
+        },
+        "outcome": {
+          "status": "cut"
+        },
+        "took_ms": 53000
+      }
+    }
+  },
+  {
+    "glyph": null,
+    "entry": {
+      "n": 11,
+      "at": "2026-12-15T11:25:03Z",
+      "what": {
+        "entry": "resumed",
+        "why": "restart"
+      }
+    }
   }
 ]

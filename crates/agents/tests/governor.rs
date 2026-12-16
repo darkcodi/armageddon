@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use armageddon_agents::fake::{FakeInference, FakeRuntime, ManualWall, Script, Step};
 use armageddon_agents::governor::{
-    Charge, Entry, GovernedInference, GovernedRuntime, Governor, Ledger, LedgerError, Limit,
-    Limits, MemoryLedger, Outcome, Permit, Refused, Reservation, RunId, Status, Waiting,
+    Admit, Charge, Entry, GovernedInference, GovernedRuntime, Governor, Ledger, LedgerError, Limit,
+    Limits, MemoryLedger, Outcome, Permit, Refused, Reservation, RunId, Status, Ticket, Waiting,
 };
 use armageddon_agents::runtime::BoxFuture;
 use armageddon_agents::{
@@ -1040,6 +1040,103 @@ fn sspec(role: Role, most: f64) -> armageddon_agents::SessionSpec {
     s
 }
 
+/// A session of its own id.
+fn own(role: Role, most: f64) -> armageddon_agents::SessionSpec {
+    let mut s = sspec(role, most);
+    s.id = armageddon_agents::SessionId::random();
+    s
+}
+
+#[tokio::test]
+async fn an_admitted_session_dropped_before_it_starts_is_charged_nothing_and_frees_its_slot() {
+    let x = world(roomy().with(Role::Drafter, Limit::new(1))).await;
+    let fake = FakeRuntime::new([]);
+    let record = fake.record();
+    let rt = Arc::new(GovernedRuntime::new(fake, x.gov.clone()));
+    let (a, b) = (own(Role::Drafter, 0.5), own(Role::Drafter, 0.5));
+    let first = w(rt.admit(Ticket::of(&a, false))).await.unwrap();
+    let next = {
+        let (rt, b) = (Arc::clone(&rt), b.clone());
+        tokio::spawn(async move { rt.admit(Ticket::of(&b, false)).await })
+    };
+    waiting(&next).await;
+    assert_eq!(rt.waiting(b.id.as_str()), Some(Waiting::Slots));
+    assert_eq!(rt.waiting(a.id.as_str()), None);
+    drop(first);
+    let _second = w(next).await.unwrap().unwrap();
+    assert_eq!(rt.waiting(b.id.as_str()), None);
+    let c = x.ledger.entries()[0].charge.unwrap();
+    assert_eq!((c.usd, c.failed, c.estimated), (0, true, false));
+    assert_eq!(x.spent(Role::Drafter), 0.0);
+    assert!(record.actions().is_empty(), "{:?}", record.actions());
+}
+
+#[tokio::test]
+async fn an_admitted_session_starts_only_the_spec_it_was_admitted_for() {
+    let x = world(roomy()).await;
+    let fake = FakeRuntime::new([session(vec![])]);
+    let record = fake.record();
+    let rt = GovernedRuntime::new(fake, x.gov.clone());
+    let a = own(Role::Drafter, 0.5);
+    for other in [own(Role::Drafter, 0.5), own(Role::Coder, 0.5), {
+        let mut b = a.clone();
+        b.budget = Some(usd(0.9));
+        b
+    }] {
+        let mut other = other;
+        if other.role == Role::Coder {
+            other.id = a.id.clone();
+        }
+        let admitted = w(rt.admit(Ticket::of(&a, false))).await.unwrap();
+        let r = w(admitted.start(other)).await;
+        assert!(matches!(r, Err(RuntimeError::Other(_))), "{r:?}");
+    }
+    assert!(record.actions().is_empty());
+    for e in x.ledger.entries() {
+        assert_eq!(e.charge.unwrap().usd, 0);
+    }
+    assert_eq!(x.status().roles[&Role::Drafter].running, 0);
+}
+
+#[tokio::test]
+async fn a_session_stopped_while_queued_lets_the_next_take_the_slot() {
+    let x = world(roomy().with(Role::Drafter, Limit::new(1))).await;
+    let rt = Arc::new(GovernedRuntime::new(FakeRuntime::new([]), x.gov.clone()));
+    let first = w(rt.admit(Ticket::of(&own(Role::Drafter, 0.5), false)))
+        .await
+        .unwrap();
+    let ask = |s: armageddon_agents::SessionSpec| {
+        let rt = Arc::clone(&rt);
+        tokio::spawn(async move { rt.admit(Ticket::of(&s, false)).await })
+    };
+    let (stopped, after) = (own(Role::Drafter, 0.5), own(Role::Drafter, 0.5));
+    let stop = ask(stopped.clone());
+    waiting(&stop).await;
+    let next = ask(after.clone());
+    waiting(&next).await;
+    assert_eq!(x.queued(), 2);
+    // Stop while Queued: the session's task drops its admit.
+    stop.abort();
+    eventually("the stopped one to leave the queue", || x.queued() == 1).await;
+    assert_eq!(rt.waiting(stopped.id.as_str()), None);
+    drop(first);
+    let _taken = w(next).await.unwrap().unwrap();
+    let sessions: Vec<_> = x
+        .ledger
+        .entries()
+        .into_iter()
+        .map(|e| e.reservation.session)
+        .collect();
+    assert_eq!(
+        sessions
+            .iter()
+            .filter(|s| s.as_deref() == Some(stopped.id.as_str()))
+            .count(),
+        0
+    );
+    assert_eq!(x.status().roles[&Role::Drafter].running, 1);
+}
+
 /// Runs a session: each message in `turns`, to its result, then `end`.
 async fn play(
     rt: &GovernedRuntime<FakeRuntime>,
@@ -1271,7 +1368,7 @@ async fn a_session_that_couldnt_start_is_charged_by_why() {
     assert_eq!((u.spent_usd, u.failed, u.running), (0.7, 1, 0));
     // A spec that can't run is turned down before any permit.
     let mut bad = sspec(Role::Drafter, 0.7);
-    bad.mcp.command = String::new();
+    bad.mcp_config = "relative/mcp.json".into();
     let r = w(rt.start(bad)).await;
     assert!(matches!(r, Err(RuntimeError::Spec(_))), "{r:?}");
     assert_eq!(x.ledger.entries().len(), 1);

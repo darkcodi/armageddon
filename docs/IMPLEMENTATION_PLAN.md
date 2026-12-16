@@ -238,7 +238,7 @@ Every session:
 claude -p --verbose --input-format stream-json --output-format stream-json
   --session-id <uuid>              # the first run; --resume <uuid> after it
   --restricted --disable-slash-commands --tools "<the role's>"
-  --strict-mcp-config --mcp-config <armctl mcp, serving the role's tools>
+  --strict-mcp-config --mcp-config <a 0600 file: armctl mcp, serving the role's tools>
   --permission-prompt-tool stdio
   --settings '{"autoMemoryEnabled": false, "includeGitInstructions": false,
                "permissions": {"allow": [<the role's pre-allowed MCP tools>]},

@@ -284,7 +284,7 @@ pub(super) async fn drafter(ctx: &Ctx) -> Result<(), String> {
     let cwd = ctx.folder("work").map_err(s)?;
     let armctl = ctx.cfg().stub.first().cloned().ok_or("no armctl to run")?;
     let mut folder = ShortDir::new(&ctx.cfg().socket_root).map_err(s)?;
-    let ep = Endpoint::bind(folder.path()).map_err(s)?;
+    let mut ep = Endpoint::bind(folder.path()).map_err(s)?;
     let parent = ep.parent();
     let now = jiff::Timestamp::now();
     let events = events(now)?;
@@ -321,7 +321,7 @@ pub(super) async fn drafter(ctx: &Ctx) -> Result<(), String> {
         .prepare("product", run.role, &cwd, Vec::new())
         .map_err(s)?;
     p.spec.prompt = Some(run.system.clone());
-    p.spec.mcp = ep.mcp_server(&armctl);
+    p.spec.mcp_config = ep.write_config(&armctl).map_err(s)?;
     // The real hook, as the daemon starts every session.
     p.spec.hook = Some(hook::command(&armctl, run.role, None, None));
     let host = Arc::new(DrafterHost {

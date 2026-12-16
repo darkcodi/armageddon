@@ -395,3 +395,57 @@ fn the_bounds_are_the_agreed_ones() {
     assert_eq!(endpoint::ATTEMPT_TIME, Duration::from_secs(5));
     assert_eq!(endpoint::SECRET_LINE_MAX, 128);
 }
+
+// ---- the --mcp-config file (M6-host): the secret on no command line ---------------------
+
+/// The file's folder and the file, with their modes.
+fn modes(config: &Path) -> (u32, u32) {
+    let m = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    (m(config.parent().unwrap()), m(config))
+}
+
+#[tokio::test]
+async fn the_config_file_holds_the_secret_0600_in_a_fresh_0700_folder() {
+    let d = dir();
+    let mut e = Endpoint::bind(d.path()).unwrap();
+    let config = e.write_config("/usr/bin/armctl").unwrap();
+    assert!(config.is_absolute());
+    assert_eq!(config.parent().unwrap().parent().unwrap(), d.path());
+    assert_eq!(modes(&config), (0o700, 0o600));
+    let file: serde_json::Value = serde_json::from_slice(&std::fs::read(&config).unwrap()).unwrap();
+    let server = &file["mcpServers"]["armageddon"];
+    assert_eq!(server["env"][SECRET_ENV], e.secret());
+    assert_eq!(server["args"][2], e.path().to_str().unwrap());
+    drop(e);
+    assert!(!config.exists());
+    assert!(!config.parent().unwrap().exists());
+}
+
+#[tokio::test]
+async fn the_config_file_goes_once_armctl_mcp_connects() {
+    let d = dir();
+    let mut e = Endpoint::bind(d.path()).unwrap();
+    let config = e.write_config("/usr/bin/armctl").unwrap();
+    e.parent().set(our_parent());
+    let (path, secret) = (e.path().to_owned(), e.secret().to_owned());
+    let accepted = tokio::spawn(e.accept());
+    let _c = connect_with(&path, format!("{secret}\n").as_bytes()).await;
+    let _s = tokio::time::timeout(WAIT, accepted)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(!config.exists());
+    assert!(!config.parent().unwrap().exists());
+}
+
+#[tokio::test]
+async fn the_config_file_goes_at_the_deadline() {
+    let d = dir();
+    let mut e = quick(Endpoint::bind(d.path()).unwrap());
+    let config = e.write_config("/usr/bin/armctl").unwrap();
+    let end = tokio::time::timeout(WAIT, e.accept()).await.unwrap();
+    assert_eq!(end.err(), Some(End::NeverConnected));
+    assert!(!config.exists());
+    assert!(!config.parent().unwrap().exists());
+}

@@ -254,9 +254,25 @@ impl SettingsWindow {
                             .min_w_0()
                             .children(mark)
                             .child(
-                                text(12., 400, colour, line.words)
-                                    .debug_selector(move || format!("bridge-line-{ix}"))
-                                    .truncate(),
+                                // The message, then when it ends, whole, as one line of text.
+                                h_flex()
+                                    .min_w_0()
+                                    .child(
+                                        text(12., 400, colour, line.words)
+                                            .debug_selector(move || format!("bridge-line-{ix}"))
+                                            .min_w_0()
+                                            .truncate(),
+                                    )
+                                    .when(!line.until.is_empty(), |s| {
+                                        s.child(
+                                            text(12., 400, colour, line.until)
+                                                .debug_selector(move || {
+                                                    format!("bridge-until-{ix}")
+                                                })
+                                                .whitespace_nowrap()
+                                                .flex_none(),
+                                        )
+                                    }),
                             ),
                     ),
             )
@@ -492,6 +508,14 @@ impl SettingsWindow {
                                             .min_w_0()
                                             .truncate(),
                                     )
+                                    .when(!line.until.is_empty(), |s| {
+                                        s.child(
+                                            text(13., 400, colour, line.until)
+                                                .debug_selector(|| "head-until".into())
+                                                .whitespace_nowrap()
+                                                .flex_none(),
+                                        )
+                                    })
                                     .when(!line.after.is_empty(), |s| {
                                         s.child(
                                             text(13., 400, muted, line.after)
@@ -1388,7 +1412,7 @@ impl Line {
         Self {
             glyph: Glyph::Failed,
             words: words.into(),
-            after: String::new(),
+            ..Self::default()
         }
     }
 }

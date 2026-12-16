@@ -15,7 +15,7 @@ use crate::bridges::timeline::{Kind as PieceKind, Piece};
 use crate::clock::when;
 
 /// A line's glyph, which also colours its words (DESIGN, Bridge states: Glyphs).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Glyph {
     /// ✓ circle-check, green. The list draws none: only what is wrong stands out there.
     Good,
@@ -28,14 +28,18 @@ pub enum Glyph {
     /// ⟳ the spinner.
     Working,
     /// – no glyph: the line is muted.
+    #[default]
     None,
 }
 
-/// A state's line: its glyph, its words, and what follows them muted (" · acts as @zzz").
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A state's line: its glyph, its words, when it ends (" until 11:40") in their colour, and
+/// what follows them muted (" · acts as @zzz"). The words can be the bridge's own message, of
+/// any length: they are what an ellipsis takes, never `until` or `after`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Line {
     pub glyph: Glyph,
     pub words: String,
+    pub until: String,
     pub after: String,
 }
 
@@ -44,7 +48,15 @@ impl Line {
         Self {
             glyph,
             words: words.into(),
-            after: String::new(),
+            ..Self::default()
+        }
+    }
+
+    /// `message`, else `otherwise`, until `until` (" until 11:40", or nothing).
+    fn message(glyph: Glyph, message: Option<&str>, otherwise: &str, until: String) -> Self {
+        Self {
+            until,
+            ..Self::new(glyph, message.unwrap_or(otherwise))
         }
     }
 }
@@ -200,22 +212,18 @@ pub fn list_line(bridge: &Bridge, at: At) -> Line {
         BridgeStatus::Ok { .. } => {
             from_scopes(bridge, at).unwrap_or_else(|| Line::new(G::Good, fresh(bridge)))
         }
-        BridgeStatus::Degraded { message, until, .. } => Line::new(
+        BridgeStatus::Degraded { message, until, .. } => Line::message(
             G::Degraded,
-            format!(
-                "{}{}",
-                message.as_deref().unwrap_or("Working partly"),
-                at.until(*until)
-            ),
+            message.as_deref(),
+            "Working partly",
+            at.until(*until),
         ),
         BridgeStatus::NeedsSettings { .. } => Line::new(G::Needs, "Needs settings"),
-        BridgeStatus::Error { message, until, .. } => Line::new(
+        BridgeStatus::Error { message, until, .. } => Line::message(
             G::Failed,
-            format!(
-                "{}{}",
-                message.as_deref().unwrap_or("Not working"),
-                at.until(*until)
-            ),
+            message.as_deref(),
+            "Not working",
+            at.until(*until),
         ),
         BridgeStatus::Stopped { .. } => Line::new(G::None, "Off"),
         BridgeStatus::Unreachable { .. } => Line::new(G::Failed, "Not answering"),
@@ -251,20 +259,16 @@ pub fn head_line(bridge: &Bridge, at: At) -> Line {
     use Glyph as G;
     let mut line = match &bridge.status {
         _ if is_off(bridge) => Line::new(G::None, "Off"),
-        BridgeStatus::Ok { message, until, .. } => from_scopes(bridge, at).unwrap_or_else(|| {
-            let words = match message {
-                Some(m) => format!("{m}{}", at.until(*until)),
-                None => "Connected".into(),
-            };
-            Line::new(G::Good, words)
-        }),
-        BridgeStatus::NeedsSettings { message, until, .. } => Line::new(
-            G::Needs,
-            match message {
-                Some(m) => format!("{m}{}", at.until(*until)),
-                None => "Needs settings".into(),
-            },
-        ),
+        BridgeStatus::Ok { message, until, .. } => {
+            from_scopes(bridge, at).unwrap_or_else(|| match message {
+                Some(m) => Line::message(G::Good, Some(m), "", at.until(*until)),
+                None => Line::new(G::Good, "Connected"),
+            })
+        }
+        BridgeStatus::NeedsSettings { message, until, .. } => match message {
+            Some(m) => Line::message(G::Needs, Some(m), "", at.until(*until)),
+            None => Line::new(G::Needs, "Needs settings"),
+        },
         BridgeStatus::Unreachable { since, .. } => {
             let since = bridge.last_seen_at.unwrap_or(*since);
             Line::new(G::Failed, format!("Not answering since {}", at.when(since)))
@@ -579,7 +583,7 @@ mod tests {
     fn lines(b: &Bridge) -> (String, String) {
         let (now, tz) = at("2026-12-15T11:24:00Z");
         let at = At { now, tz: &tz };
-        let words = |l: Line| format!("{:?} {}{}", l.glyph, l.words, l.after);
+        let words = |l: Line| format!("{:?} {}{}{}", l.glyph, l.words, l.until, l.after);
         (words(list_line(b, at)), words(head_line(b, at)))
     }
 

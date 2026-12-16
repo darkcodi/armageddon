@@ -1078,6 +1078,63 @@ mod tests {
         }
     }
 
+    /// A degraded bridge's message is its own text: it ends with an ellipsis, and " until 11:40"
+    /// stays whole right after it, in the list and on its head.
+    #[gpui::test]
+    fn a_long_message_keeps_its_until(cx: &mut TestAppContext) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
+        let mut fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("inbox.json")).unwrap()).unwrap();
+        let ix = fixture["bridges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|b| b["id"] == "gitlab")
+            .unwrap();
+        fixture["bridges"][ix]["status"] = serde_json::json!({
+            "state": "degraded",
+            "since": "2026-12-15T10:00:00Z",
+            "message": "GitLab answered 429 Too Many Requests on every pipeline and merge request \
+                        call, so scans wait for its limit to reset",
+            "until": "2026-12-15T11:40:00Z",
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("long.json");
+        std::fs::write(&file, serde_json::to_vec(&fixture).unwrap()).unwrap();
+        let (view, cx) = states_from(&file, Page::Bridges, cx);
+        // A test's selectors live as long as it does.
+        let selector = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        for width in [1440., 1024.] {
+            cx.simulate_resize(gpui::size(px(width), px(2400.)));
+            cx.run_until_parked();
+            let words = cx
+                .debug_bounds(selector(format!("bridge-line-{ix}")))
+                .unwrap();
+            let until = cx
+                .debug_bounds(selector(format!("bridge-until-{ix}")))
+                .unwrap();
+            let version = cx
+                .debug_bounds(selector(format!("bridge-version-{ix}")))
+                .unwrap();
+            assert_eq!(until.left(), words.right(), "list at {width}");
+            assert!(until.right() <= version.left(), "list at {width}");
+            assert!(until.size.width > px(60.), "list at {width}: {until:?}");
+        }
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.show(Page::Bridge(id("gitlab")), window, cx))
+        });
+        for width in [1440., 1024.] {
+            cx.simulate_resize(gpui::size(px(width), px(2400.)));
+            cx.run_until_parked();
+            let words = cx.debug_bounds("head-words").unwrap();
+            let until = cx.debug_bounds("head-until").unwrap();
+            let switch = cx.debug_bounds("head-switch").unwrap();
+            assert_eq!(until.left(), words.right(), "head at {width}");
+            assert!(until.right() <= switch.left(), "head at {width}");
+            assert!(until.size.width > px(60.), "head at {width}: {until:?}");
+        }
+    }
+
     /// A bridge's version is its own text: a long one ends with an ellipsis within 30 % of its
     /// row, so the name keeps its room, and the mode before it stays whole.
     #[gpui::test]

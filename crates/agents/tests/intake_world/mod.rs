@@ -17,6 +17,7 @@ pub use armageddon_agents::fake::{
 };
 pub use armageddon_agents::governor::{GovernedRuntime, Governor, Limit, Limits, MemoryLedger};
 pub use armageddon_agents::host::memory::{FakeLauncher, FakeRequests, FakeTools, MemoryStore};
+pub use armageddon_agents::host::{Backoff, PermissionParts};
 pub use armageddon_agents::host::{
     DrafterConfig, EventWorkstream, Host, HostError, HostSessionId, Intake, IntakeParts, Parts,
     Reasked, SessionRecord, StoredEvent, ThreadKey, Turn,
@@ -24,6 +25,7 @@ pub use armageddon_agents::host::{
 pub use armageddon_agents::mcp::catalogue::ProposeAction;
 pub use armageddon_agents::mcp::{CallKey, DoneWords, Proposes, RunRef, ToolHost};
 pub use armageddon_agents::model::McpTool;
+pub use armageddon_agents::permissions::{PermissionConfig, PreAllowed};
 pub use armageddon_agents::triage::TriageConfig;
 pub use armageddon_agents::{AgentEvent, Role, RunResult};
 pub use armageddon_proto::Event;
@@ -78,6 +80,14 @@ pub async fn world(store: MemoryStore, scripts: Vec<Script>, answers: Vec<Value>
         requests: Arc::new(FakeRequests::new(Reasked::Lost)),
         wall: Arc::new(wall.clone()),
         tools: Arc::new(tools.clone()),
+        permissions: PermissionParts {
+            config: PermissionConfig::new(std::time::Duration::from_secs(3600)),
+            pre_allowed: Arc::new(PreAllowed::none),
+            backoff: Backoff {
+                first: Duration::from_millis(20),
+                most: Duration::from_millis(100),
+            },
+        },
     }))
     .await
     .unwrap();

@@ -8,6 +8,10 @@
 //! | …the same, already resumed after a restart in this run | its open tool rows cut; Failed{Interrupted}, with Retry: no resume loop across crashes |
 //! | Idle with a `bridge_request` out | asked again by its key, or, when it can't be, resumed with the answer lost |
 //! | Idle, NeedsYou with a question, Live | unchanged: no process was alive. Live keeps its live id, and the app reconciles on connecting |
+//!
+//! First, every run the store holds open ends, interrupted, and its permission requests are
+//! withdrawn: their process is gone. Each goes into its session's transcript, and the move
+//! above leaves the one a session named.
 
 use std::sync::Arc;
 
@@ -15,7 +19,7 @@ use armageddon_proto::local_api::agents::asks::AskWhat;
 use armageddon_proto::local_api::agents::transcript::{EntryWhat, ResumedWhy};
 use armageddon_proto::local_api::agents::{Failure, Held, SessionState};
 
-use super::store::{BridgeWait, SessionRecord, Turn};
+use super::store::{BridgeWait, HostSessionId, SessionRecord, Turn};
 use super::transcript::cut_short;
 use super::{HostError, Shared};
 use crate::runtime::BoxFuture;
@@ -44,9 +48,16 @@ fn order(r: &SessionRecord) -> armageddon_proto::time::Timestamp {
 
 pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
     let p = &shared.parts;
+    let now: armageddon_proto::time::Timestamp = p.wall.now().into();
+    let interrupted = p.store.interrupt_runs().await?;
+    for row in interrupted.asks.removed {
+        let session: HostSessionId = row.session.clone();
+        p.store
+            .append(session, now, EntryWhat::Ask { ask: Box::new(row) })
+            .await?;
+    }
     let mut open = p.store.open_sessions().await?;
     open.sort_by_key(order);
-    let now: armageddon_proto::time::Timestamp = p.wall.now().into();
     for mut rec in open {
         let had_process = match &rec.state {
             SessionState::Working { .. } => true,
@@ -71,7 +82,7 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
                     retry: true,
                 };
                 rec.ended_at = Some(now);
-                p.store.save(rec).await?;
+                p.store.save(rec, now).await?;
             } else {
                 rec.resumed_after_restart = true;
                 rec.queued_turn = Some(Turn::restarted());
@@ -79,7 +90,7 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
                     why: Held::AtOnce,
                     since: now,
                 };
-                p.store.save(rec.clone()).await?;
+                p.store.save(rec.clone(), now).await?;
                 // A call the cut turn made may be made again: the transcript says why.
                 p.store
                     .append(
@@ -106,7 +117,7 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
                         why: Held::AtOnce,
                         since: now,
                     };
-                    p.store.save(rec.clone()).await?;
+                    p.store.save(rec.clone(), now).await?;
                     shared.begin(rec);
                 }
             }

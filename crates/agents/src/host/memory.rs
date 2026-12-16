@@ -3,6 +3,10 @@
 //! with a secret, the daemon's bridge requests, and its tools ([`FakeTools`]), whose
 //! proposals make the store's cards.
 
+mod asks;
+
+pub use asks::{RuleRow, RunRow};
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -16,10 +20,12 @@ use serde_json::{Map, Value, json};
 use super::launch::{Launch, LaunchFor, Launcher};
 use super::restart::{Reasked, Requests};
 use super::store::{
-    BridgeWait, HostSessionId, HostStore, IntakeStore, MAX_EVENTS_AFTER, SessionRecord, StoreError,
-    StoredEvent, ThreadKey, TriageWrite,
+    AskChanges, AskSaved, BridgeWait, HostSessionId, HostStore, IntakeStore, Interrupted,
+    MAX_EVENTS_AFTER, NewAsk, RunOutcome, SessionRecord, StoreError, StoredEvent, ThreadKey,
+    TriageWrite,
 };
 use super::tools::{DaemonTools, HostRun};
+use crate::mcp::RunRef;
 use crate::mcp::catalogue::{
     AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, WorkstreamGet,
     WorkstreamNote,
@@ -28,10 +34,13 @@ use crate::mcp::endpoint::SECRET_ENV;
 use crate::mcp::host::ToolResult;
 use crate::mcp::{CallKey, Data, Done, DoneWords};
 use crate::model::McpTool;
+use crate::model::Role;
 use crate::runtime::BoxFuture;
 use crate::spec::{HookCommand, McpConfigFile, McpServer};
 use armageddon_proto::local_api::agents::SessionState;
+use armageddon_proto::local_api::agents::asks::{Answer, AskRow};
 use armageddon_proto::local_api::agents::transcript::{Entry, EntryWhat};
+use armageddon_proto::local_api::ids::{AskId, WorkstreamId};
 
 /// A write the store took, in order.
 #[derive(Debug, Clone, PartialEq)]
@@ -67,7 +76,21 @@ struct Inner {
     /// The next drafter_of answer waits for the second to be notified, once it has notified
     /// the first.
     hold_drafter_of: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
+    /// Each session's runs, in order.
+    runs: Vec<RunRow>,
+    asks: Vec<asks::AskRec>,
+    rules: Vec<RuleRow>,
+    next_ask: u64,
+    /// The next calls of these names refused, so many times each.
+    refusals: BTreeMap<&'static str, usize>,
+    /// The next call of this name waits: `reached` is notified, and it goes on once `go` is.
+    holds: BTreeMap<&'static str, Hold>,
+    /// Every call of the asks and runs, refused or not, in order.
+    calls: Vec<(&'static str, tokio::time::Instant)>,
 }
+
+/// A call held for a test: (`reached`, `go`).
+pub type Hold = (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
 
 /// A card in the Inbox: a session's proposal, revised by its next one of the same kind and
 /// target while pending.
@@ -138,6 +161,11 @@ impl MemoryStore {
         self.lock().refuse = Some(why.to_owned());
     }
 
+    /// Takes writes again.
+    pub fn accept(&self) {
+        self.lock().refuse = None;
+    }
+
     fn writing(&self) -> Result<MutexGuard<'_, Inner>, StoreError> {
         let g = self.lock();
         match &g.refuse {
@@ -152,6 +180,93 @@ impl MemoryStore {
         let seq = g.events.keys().next_back().copied().unwrap_or(0) + 1;
         g.events.insert(seq, e);
         seq
+    }
+
+    /// One call of the asks and runs, refused or not; with the whole store refusing, or
+    /// this call refused `refusals` times more, it fails. Otherwise `f` runs on a copy that
+    /// is kept only if it succeeds: one write, all or nothing, as core's transactions.
+    fn tx<T>(
+        &self,
+        call: &'static str,
+        f: impl FnOnce(&mut Inner) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut g = self.lock();
+        g.calls.push((call, tokio::time::Instant::now()));
+        if let Some(why) = &g.refuse {
+            return Err(StoreError::Failed(why.clone()));
+        }
+        if let Some(n) = g.refusals.get_mut(call)
+            && *n > 0
+        {
+            *n -= 1;
+            return Err(StoreError::Failed(format!("the store refused {call}")));
+        }
+        let mut t = g.clone();
+        let out = f(&mut t)?;
+        *g = t;
+        Ok(out)
+    }
+
+    /// `tx`, after the hold set for `call`, if any.
+    fn held<'a, T: Send + 'a>(
+        &'a self,
+        call: &'static str,
+        f: impl FnOnce(&mut Inner) -> Result<T, StoreError> + Send + 'a,
+    ) -> BoxFuture<'a, Result<T, StoreError>> {
+        let hold = self.lock().holds.remove(call);
+        Box::pin(async move {
+            if let Some((reached, go)) = hold {
+                reached.notify_one();
+                go.notified().await;
+            }
+            self.tx(call, f)
+        })
+    }
+
+    /// Refuses the next `n` calls named `call` (`ask`, `answer_ask`, `withdraw_ask`,
+    /// `expire_ask`, `start_run`, `end_run`, `save`, …), as a store that fails for a while.
+    pub fn refuse_next(&self, call: &'static str, n: usize) {
+        self.lock().refusals.insert(call, n);
+    }
+
+    /// The next call named `call` waits until `go` is notified, once it has notified
+    /// `reached`: a test acts in between.
+    pub fn hold_next(&self, call: &'static str) -> Hold {
+        let hold: Hold = (
+            Arc::new(tokio::sync::Notify::new()),
+            Arc::new(tokio::sync::Notify::new()),
+        );
+        self.lock().holds.insert(call, hold.clone());
+        hold
+    }
+
+    /// The calls of the asks and runs, refused or not, in order.
+    pub fn calls(&self) -> Vec<&'static str> {
+        self.lock().calls.iter().map(|c| c.0).collect()
+    }
+
+    /// When each call named `call` was made, refused or not.
+    pub fn calls_at(&self, call: &str) -> Vec<tokio::time::Instant> {
+        self.lock()
+            .calls
+            .iter()
+            .filter(|c| c.0 == call)
+            .map(|c| c.1)
+            .collect()
+    }
+
+    pub fn runs(&self) -> Vec<RunRow> {
+        self.lock().runs.clone()
+    }
+
+    pub fn rules(&self) -> Vec<RuleRow> {
+        self.lock().rules.clone()
+    }
+
+    /// Every ask, in the order asked, as the Inbox shows it.
+    pub fn asks(&self) -> Vec<AskRow> {
+        let g = self.lock();
+        g.asks.iter().map(|a| g.row(a)).collect()
     }
 
     /// Every session, by id.
@@ -254,25 +369,28 @@ impl HostStore for MemoryStore {
         Box::pin(async move { Ok(r) })
     }
 
-    fn save(&self, record: SessionRecord) -> BoxFuture<'_, Result<(), StoreError>> {
-        let r = self.writing().and_then(|mut g| {
-            if let Some(thread) = &record.setup.thread {
-                if let Some(current) = g.busy_once.take_if(|c| *c != record.id) {
-                    return Err(StoreError::DrafterBusy { current });
-                }
-                // One current drafter per thread, as core's unique index keeps it.
-                if g.current(&record)
-                    && let Some(current) = g.drafter_of(thread)
-                    && current != record.id
-                {
-                    return Err(StoreError::DrafterBusy { current });
-                }
+    fn save(
+        &self,
+        record: SessionRecord,
+        at: Timestamp,
+    ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
+        // A refused save still uses the busy answer up, as a person's Retry would have won.
+        let busy = {
+            let mut g = self.lock();
+            match &record.setup.thread {
+                Some(_) => g.busy_once.take_if(|c| *c != record.id),
+                None => None,
             }
-            g.log.push(Write::Saved(Box::new(record.clone())));
-            g.sessions.insert(record.id.clone(), record);
-            Ok(())
-        });
-        Box::pin(async move { r })
+        };
+        if let Some(current) = busy {
+            return Box::pin(async move { Err(StoreError::DrafterBusy { current }) });
+        }
+        self.held("save", move |g| {
+            Ok(AskChanges {
+                asked: Vec::new(),
+                removed: g.save_in(&record, at)?,
+            })
+        })
     }
 
     fn append(
@@ -338,6 +456,92 @@ impl HostStore for MemoryStore {
             }
             Ok(r)
         })
+    }
+
+    fn start_run(
+        &self,
+        session: HostSessionId,
+        run: RunRef,
+        at: Timestamp,
+    ) -> BoxFuture<'_, Result<u32, StoreError>> {
+        self.held("start_run", move |g| g.start_run(&session, &run, at))
+    }
+
+    fn end_run(
+        &self,
+        session: HostSessionId,
+        outcome: RunOutcome,
+        at: Timestamp,
+        next: Option<SessionRecord>,
+    ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
+        self.held("end_run", move |g| {
+            g.end_run(&session, outcome, at, next.as_ref())
+        })
+    }
+
+    fn interrupt_runs(&self) -> BoxFuture<'_, Result<Interrupted, StoreError>> {
+        self.held("interrupt_runs", |g| Ok(g.interrupt_runs()))
+    }
+
+    fn new_ask_id(&self) -> Result<AskId, StoreError> {
+        let mut g = self.lock();
+        g.next_ask += 1;
+        AskId::try_from(format!("ask_{:026}", g.next_ask))
+            .map_err(|e| StoreError::Failed(e.to_string()))
+    }
+
+    fn ask(
+        &self,
+        a: NewAsk,
+        next: Option<SessionRecord>,
+    ) -> BoxFuture<'_, Result<AskSaved, StoreError>> {
+        self.held("ask", move |g| g.ask(&a, next.as_ref()))
+    }
+
+    fn answer_ask(
+        &self,
+        id: AskId,
+        answer: Answer,
+        at: Timestamp,
+        next: SessionRecord,
+    ) -> BoxFuture<'_, Result<AskSaved, StoreError>> {
+        self.held("answer_ask", move |g| g.answer_ask(&id, &answer, at, &next))
+    }
+
+    fn withdraw_ask(
+        &self,
+        id: AskId,
+        at: Timestamp,
+        next: Option<SessionRecord>,
+    ) -> BoxFuture<'_, Result<AskSaved, StoreError>> {
+        self.held("withdraw_ask", move |g| {
+            g.end_ask(&id, false, at, next.as_ref())
+        })
+    }
+
+    fn expire_ask(
+        &self,
+        id: AskId,
+        at: Timestamp,
+        next: Option<SessionRecord>,
+    ) -> BoxFuture<'_, Result<AskSaved, StoreError>> {
+        self.held("expire_ask", move |g| {
+            g.end_ask(&id, true, at, next.as_ref())
+        })
+    }
+
+    fn ask_row(&self, id: AskId) -> BoxFuture<'_, Result<Option<AskRow>, StoreError>> {
+        let r = self.lock().ask_row(&id);
+        Box::pin(async move { Ok(r) })
+    }
+
+    fn agent_rules(
+        &self,
+        workstream: WorkstreamId,
+        role: Role,
+    ) -> BoxFuture<'_, Result<Vec<String>, StoreError>> {
+        let r = self.lock().agent_rules(&workstream, role);
+        Box::pin(async move { Ok(r) })
     }
 }
 
@@ -638,6 +842,13 @@ impl Launcher for FakeLauncher {
                                     run.session.to_string(),
                                 ],
                             }),
+                            worktree: (crate::roles::RoleSpec::of(run.role).dir
+                                == crate::roles::DirKind::Worktree)
+                                .then(|| {
+                                    std::fs::canonicalize(&run.cwd)
+                                        .unwrap_or_else(|_| run.cwd.clone())
+                                }),
+                            api_socket: None,
                             parent: None,
                             keep: Box::new(file),
                         }

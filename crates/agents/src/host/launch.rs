@@ -52,6 +52,10 @@ pub struct Launch {
     /// written ([`crate::spec::McpConfigFile`]).
     pub mcp_config: PathBuf,
     pub hook: Option<HookCommand>,
+    /// The hook's `--worktree`, canonical, and its `--api-socket`: the driver judges an
+    /// allow again with the same before it is sent.
+    pub worktree: Option<PathBuf>,
+    pub api_socket: Option<PathBuf>,
     /// Told the process's id once it runs: the endpoint accepts only its child.
     pub parent: Option<ParentPid>,
     /// What serves the run's tools; dropping it ends them.

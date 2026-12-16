@@ -9,13 +9,16 @@ use armageddon_proto::Timestamp;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use super::host::{By, Ended, Outcome, PermissionHost};
+use super::host::{By, Ended, Expiry, Outcome, PermissionHost};
 use super::{
     Choice, DENIED, DENIED_WROTE, EXPIRED, Prompt, PromptId, RequestId, Rule, Rules, RunFacts,
     builtin,
 };
 use crate::model::{AgentEvent, PermissionAnswer, PermissionRequest};
 use crate::runtime::{Command, RuntimeError, SessionHandle};
+
+/// What the model is told when its request couldn't be shown to the person.
+pub const NOT_SHOWN: &str = "The request couldn't be shown to the person, so it wasn't allowed.";
 
 /// What the daemon sets.
 #[derive(Clone)]
@@ -25,6 +28,10 @@ pub struct PermissionConfig {
     pub expire_after: Duration,
     /// The time a prompt was asked at.
     pub now: Arc<dyn Fn() -> Timestamp + Send + Sync>,
+    /// How long an expiry the host couldn't decide waits before it is tried again, doubling
+    /// to `retry_most`. The prompt waits meanwhile.
+    pub retry_first: Duration,
+    pub retry_most: Duration,
 }
 
 impl PermissionConfig {
@@ -33,6 +40,8 @@ impl PermissionConfig {
         Self {
             expire_after,
             now: Arc::new(|| Timestamp::from(jiff::Timestamp::now())),
+            retry_first: Duration::from_secs(5),
+            retry_most: Duration::from_secs(60),
         }
     }
 }
@@ -108,6 +117,8 @@ impl std::fmt::Debug for Permissions {
 enum Resolved {
     Chose(Choice),
     Expired,
+    /// Withdrawn in the store: nothing is sent.
+    Gone,
 }
 
 impl Permissions {
@@ -195,30 +206,53 @@ struct Driver {
     done_tx: mpsc::UnboundedSender<(RequestId, Resolved)>,
 }
 
-/// Waits for the person's choice, or the bound. At the bound, the book decides between a
-/// choice that came just in time and expiry.
+/// Waits for the person's choice, or the bound. At the bound the host's store decides: a
+/// choice it took first is sent, never an expiry, and an expiry it can't record is tried
+/// again, the prompt waiting meanwhile. Claude Code is told only what the store holds.
 async fn wait_for(
     inner: Arc<Inner>,
     id: PromptId,
     mut rx: oneshot::Receiver<Choice>,
     done: mpsc::UnboundedSender<(RequestId, Resolved)>,
 ) {
-    let after = inner.config.expire_after;
-    let resolved = tokio::select! {
-        biased;
-        c = &mut rx => match c {
-            Ok(c) => Resolved::Chose(c),
-            Err(_) => return,
-        },
-        () = tokio::time::sleep(after) => {
-            if inner.take(&id) {
-                Resolved::Expired
-            } else {
-                match rx.await {
-                    Ok(c) => Resolved::Chose(c),
-                    Err(_) => return,
-                }
+    let mut wait = inner.config.expire_after;
+    let mut retry = inner.config.retry_first;
+    let resolved = loop {
+        tokio::select! {
+            biased;
+            c = &mut rx => match c {
+                Ok(c) => break Resolved::Chose(c),
+                Err(_) => return,
+            },
+            () = tokio::time::sleep(wait) => {}
+        }
+        let expiry = inner.host.expire(&id);
+        let expiry = tokio::select! {
+            biased;
+            c = &mut rx => match c {
+                Ok(c) => break Resolved::Chose(c),
+                Err(_) => return,
+            },
+            e = expiry => e,
+        };
+        let then = match expiry {
+            Expiry::Failed => {
+                wait = retry;
+                retry = (retry * 2).min(inner.config.retry_most);
+                continue;
             }
+            Expiry::Expired => Resolved::Expired,
+            Expiry::Gone => Resolved::Gone,
+            Expiry::Answered(c) => Resolved::Chose(c),
+        };
+        if inner.take(&id) {
+            break then;
+        }
+        // `decide` took it meanwhile, once the store had the answer: its choice is in the
+        // channel.
+        match rx.await {
+            Ok(c) => break Resolved::Chose(c),
+            Err(_) => return,
         }
     };
     let _ = done.send((id.request, resolved));
@@ -288,6 +322,8 @@ impl Driver {
                 .ok()
                 .and_then(|r| Rules::new(r).answer(&self.run, &req))
             {
+                let prompt = Prompt::new(&self.run, &req, (self.perms.0.config.now)());
+                self.host().by_rule(&prompt).await;
                 return self.send(&id, &req, a, By::Rule, None).await;
             }
         }
@@ -306,22 +342,34 @@ impl Driver {
             rx,
             self.done_tx.clone(),
         ));
+        // In the book before it is shown: the person's answer may come the moment it is.
         self.waiting.insert(
             req.request_id.clone(),
             Wait {
-                id,
-                req,
+                id: id.clone(),
+                req: req.clone(),
                 rule: prompt.rule.clone(),
                 timer,
             },
         );
-        self.host().show(&prompt);
+        if self.host().show(&prompt).await.is_err()
+            && let Some(w) = self.waiting.remove(&req.request_id)
+        {
+            // Nobody can see it, so nobody can answer it: denied now, never left waiting.
+            w.timer.abort();
+            self.perms.0.take(&w.id);
+            let deny = PermissionAnswer::Deny {
+                message: NOT_SHOWN.into(),
+            };
+            self.send(&w.id, &w.req, deny, By::Builtin, None).await;
+        }
     }
 
     /// Claude Code withdrew the request: its card goes, and an answer to it is never sent.
     fn cancelled(&mut self, request: &RequestId) {
         if let Some(w) = self.waiting.remove(request) {
             self.end(w, Ended::Cancelled);
+            tracing::debug!(%request, "Claude Code withdrew a permission request");
         }
     }
 
@@ -345,20 +393,19 @@ impl Driver {
         };
         let deny = |message: String| PermissionAnswer::Deny { message };
         match resolved {
+            // The store expired it: its card went with that.
             Resolved::Expired => {
-                self.host().withdraw(&w.id, Ended::Expired);
                 self.send(&w.id, &w.req, deny(EXPIRED.into()), By::Expiry, None)
                     .await;
             }
+            Resolved::Gone => {}
             Resolved::Chose(Choice::AllowOnce) => {
                 self.send(&w.id, &w.req, PermissionAnswer::AllowOnce, By::Person, None)
                     .await;
             }
             Resolved::Chose(Choice::AlwaysAllow) => {
-                let saved = match w.rule.clone() {
-                    Some(rule) => Some(self.host().save_rule(rule).await.map_err(|e| e.0)),
-                    None => None,
-                };
+                // The store made the rule with the answer, before it came here.
+                let saved = w.rule.as_ref().map(|_| Ok(()));
                 self.send(
                     &w.id,
                     &w.req,

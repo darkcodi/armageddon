@@ -16,7 +16,9 @@ use armageddon_proto::vocab::RequestKind;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::rule::{Rule, bridge_request};
+use armageddon_proto::local_api::agents::asks::{AlwaysAllow, AskWhat, Call, Permission};
+
+use super::rule::{Matcher, Rule, bridge_request};
 use super::{PromptId, RunFacts};
 use crate::model::{BuiltinTool, McpTool, PermissionRequest, Role};
 
@@ -163,7 +165,17 @@ impl Facts {
                 " Ask for less in each request.",
             ),
             Self::Other { input } => ("This call's input is", input.chars().count(), ""),
-            Self::File { .. } => return None,
+            Self::File { path, .. } => {
+                // Shown whole, as the store keeps it.
+                return path.is_cut().then(|| {
+                    format!(
+                        "This file's path is too long to show the person ({} characters; the \
+                         most is {}).",
+                        grouped(path.chars),
+                        grouped(PATH)
+                    )
+                });
+            }
         };
         (len > SHOWN).then(|| {
             format!(
@@ -208,5 +220,81 @@ impl Prompt {
             rule: Rule::for_request(run, req, asked_at).ok(),
             asked_at,
         }
+    }
+}
+
+fn cut(c: &Cut) -> armageddon_proto::local_api::agents::asks::Cut {
+    armageddon_proto::local_api::agents::asks::Cut {
+        text: c.text.clone(),
+        chars: u32::try_from(c.chars).unwrap_or(u32::MAX),
+    }
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+impl Prompt {
+    /// The prompt as the store keeps it and the app shows it. A call [`Facts::too_long`]
+    /// refuses is denied before it gets here.
+    pub fn ask_what(&self) -> AskWhat {
+        let call = match &self.facts {
+            Facts::Bash {
+                command,
+                blocked_path,
+                reason,
+                ..
+            } => Call::Bash {
+                command: command.clone(),
+                blocked_path: blocked_path.as_ref().map(cut),
+                reason: reason.as_ref().map(cut),
+            },
+            Facts::File {
+                path,
+                old_chars,
+                new_chars,
+            } => Call::File {
+                path: path.text.clone(),
+                old_chars: old_chars.map(count),
+                new_chars: count(*new_chars),
+            },
+            Facts::Bridge {
+                bridge,
+                kind,
+                params,
+                why,
+            } => Call::Bridge {
+                bridge: bridge.clone(),
+                kind: kind.clone(),
+                params: params.clone(),
+                why: cut(why),
+            },
+            Facts::Other { input } => Call::Other {
+                input: input.clone(),
+            },
+        };
+        AskWhat::Permission(Permission {
+            tool: cut(&self.tool),
+            display_name: self.display_name.as_ref().map(cut),
+            call,
+            always_allow: self.rule.as_ref().map(|r| match r.matcher() {
+                Matcher::BashPrefix { prefix } => AlwaysAllow::Bash {
+                    prefix: prefix.words().to_vec(),
+                },
+                Matcher::Edit {} => AlwaysAllow::Edit,
+                Matcher::Write {} => AlwaysAllow::Write,
+                Matcher::BridgeRequest { bridge, kind } => AlwaysAllow::BridgeRequest {
+                    bridge: bridge.clone(),
+                    kind: kind.clone(),
+                },
+            }),
+        })
+    }
+
+    /// The rule "Always allow" would make, as the store keeps it.
+    pub fn rule_json(&self) -> Option<String> {
+        self.rule
+            .as_ref()
+            .and_then(|r| serde_json::to_string(r).ok())
     }
 }

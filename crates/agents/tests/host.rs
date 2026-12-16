@@ -19,7 +19,9 @@ use armageddon_agents::host::{
     ANSWER_LOST, BridgeWait, Ends, GO_ON, Host, HostError, HostSessionId, OpenTool, Parts,
     RESTARTED, Reasked, SessionRecord, SessionSetup, TRY_AGAIN, Turn, TurnKind,
 };
+use armageddon_agents::host::{Backoff, PermissionParts};
 use armageddon_agents::mcp::Proposes;
+use armageddon_agents::permissions::{PermissionConfig, PreAllowed};
 use armageddon_agents::{AgentEvent, Role, RunResult, SessionId};
 use armageddon_proto::local_api::agents::asks::{
     AskBrief, AskWhat, Call, Cut, Permission, Question,
@@ -74,6 +76,14 @@ async fn world_with(
         requests: requests.clone(),
         wall: Arc::new(wall),
         tools: Arc::new(FakeTools::new(store.clone())),
+        permissions: PermissionParts {
+            config: PermissionConfig::new(Duration::from_secs(3600)),
+            pre_allowed: Arc::new(PreAllowed::none),
+            backoff: Backoff {
+                first: Duration::from_millis(20),
+                most: Duration::from_millis(100),
+            },
+        },
     }))
     .await
     .unwrap();
@@ -694,9 +704,18 @@ async fn a_stop_the_store_refuses_still_ends_the_process_and_its_task() {
         ))
     );
     assert!(x.actions().contains(&HostAction::Stopped));
-    x.no_tasks().await;
-    // The store keeps the last state it took.
+    // The run is still open in the store: the task keeps its end, and tries again, until
+    // the store takes it. A command meanwhile hears the store's failure.
     assert!(matches!(x.state(&id), SessionState::Working { .. }));
+    assert!(matches!(
+        w(x.host.message(&id, "and?")).await,
+        Err(HostError::Store(_))
+    ));
+    assert_eq!(x.host.tasks().0, 1);
+    x.store.accept();
+    x.no_tasks().await;
+    assert_eq!(x.state(&id), SessionState::Stopped);
+    assert!(x.store.runs().iter().all(|r| r.ended_at.is_some()));
 }
 
 // ---------------------------------------------------------------- the MCP secret

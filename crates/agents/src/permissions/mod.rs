@@ -32,9 +32,9 @@ use crate::model::{Role, SessionId};
 
 pub use builtin::PreAllowed;
 pub use driver::WeakPermissions;
-pub use driver::{DecideError, PermissionConfig, Permissions};
+pub use driver::{DecideError, NOT_SHOWN, PermissionConfig, Permissions};
 pub use facts::{Cut, Facts, Prompt};
-pub use host::{By, Ended, HostError, HostEvent, Outcome, PermissionHost, ScriptedHost};
+pub use host::{By, Ended, Expiry, HostError, HostEvent, Outcome, PermissionHost, ScriptedHost};
 pub use rule::{Matcher, NoRule, Prefix, Rule, Rules};
 
 pub use crate::model::RequestId;

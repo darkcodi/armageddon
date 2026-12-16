@@ -10,11 +10,13 @@ use armageddon_proto::Event;
 use armageddon_proto::hello::Account;
 use armageddon_proto::ids::{BridgeId, Ref};
 use armageddon_proto::local_api::agents::SessionState;
+use armageddon_proto::local_api::agents::asks::{Answer, AskRow, AskState, AskWhat};
 use armageddon_proto::local_api::agents::transcript::{EntryWhat, ToolCall};
-use armageddon_proto::local_api::ids::WorkstreamId;
+use armageddon_proto::local_api::ids::{AskId, WorkstreamId};
+use armageddon_proto::local_api::proposals::AgentRole;
 use armageddon_proto::time::Timestamp;
 
-use crate::mcp::Proposes;
+use crate::mcp::{Proposes, RunRef};
 use crate::model::{Role, SessionId};
 use crate::prompt::Nonce;
 use crate::runtime::BoxFuture;
@@ -220,6 +222,101 @@ pub enum StoreError {
     /// The write would make a second current drafter for a thread: `current` is the one.
     #[error("the thread already has a drafter")]
     DrafterBusy { current: HostSessionId },
+    /// The ask no longer waits: `state` says how it ended, and when.
+    #[error("the ask no longer waits")]
+    AskEnded { state: AskState },
+    /// The call doesn't fit where the session or the ask is.
+    #[error("{0}")]
+    Conflict(String),
+    #[error("{0}")]
+    Invalid(String),
+    #[error("no such {0}")]
+    NotFound(&'static str),
+}
+
+/// The role as the local API names it.
+pub fn agent_role(r: Role) -> AgentRole {
+    match r {
+        Role::Triage => AgentRole::Triage,
+        Role::Summarize => AgentRole::Summarize,
+        Role::Drafter => AgentRole::Drafter,
+        Role::Assistant => AgentRole::Assistant,
+        Role::Investigator => AgentRole::Investigator,
+        Role::Reviewer => AgentRole::Reviewer,
+        Role::Coder => AgentRole::Coder,
+    }
+}
+
+/// The host's key for an ask within its session, in bytes.
+pub const MAX_ASK_KEY_BYTES: usize = 256;
+/// A rule, as the host's JSON, in bytes.
+pub const MAX_RULE_BYTES: usize = 64 * 1024;
+
+/// An ask as the host makes it: core's `NewAsk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAsk {
+    pub id: AskId,
+    pub session: HostSessionId,
+    /// The host's key for it (a prompt's request id): the same key again answers the first
+    /// ask, unchanged.
+    pub key: String,
+    /// Shown whole: what proto's fit would cut is refused.
+    pub what: AskWhat,
+    /// The rule "Always allow in this workstream" would make, as JSON: set exactly when `what`
+    /// offers it, and only for a session in a workstream.
+    pub rule: Option<String>,
+    pub asked_at: Timestamp,
+    /// One of the person's rules allowed it at once: kept answered, never waiting.
+    pub by_rule: bool,
+}
+
+/// The asks that came into the Inbox and those that left it, in their final state.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AskChanges {
+    pub asked: Vec<AskRow>,
+    pub removed: Vec<AskRow>,
+}
+
+impl AskChanges {
+    pub fn is_empty(&self) -> bool {
+        self.asked.is_empty() && self.removed.is_empty()
+    }
+
+    pub fn extend(&mut self, other: AskChanges) {
+        self.asked.extend(other.asked);
+        self.removed.extend(other.removed);
+    }
+}
+
+/// What a call on an ask did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AskSaved {
+    /// The ask as it is now.
+    pub ask: AskRow,
+    /// Every ask that came or left: this one, and those withdrawn as its session moved.
+    pub changes: AskChanges,
+}
+
+/// How a run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    /// Its turn ended well: idle or done, or needing you for a question.
+    Rested,
+    Failed,
+    Stopped,
+    /// Opened live: the person drives it now.
+    Parked,
+    /// The daemon stopped under it.
+    Interrupted,
+}
+
+/// What the daemon's start found under way.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Interrupted {
+    /// The runs ended, interrupted.
+    pub runs: usize,
+    /// Their permission requests, withdrawn. Questions wait on.
+    pub asks: AskChanges,
 }
 
 /// The daemon's store, for the host. Each call is one write or one read; none waits on
@@ -231,8 +328,14 @@ pub trait HostStore: Send + Sync {
         &self,
         id: HostSessionId,
     ) -> BoxFuture<'_, Result<Option<SessionRecord>, StoreError>>;
-    /// Writes the whole record: a new session's first write makes it.
-    fn save(&self, record: SessionRecord) -> BoxFuture<'_, Result<(), StoreError>>;
+    /// Writes the whole record: a new session's first write makes it. A NeedsYou state names
+    /// a waiting ask of its own session; moving off NeedsYou withdraws every waiting ask of
+    /// it, at `at`. Answers the asks it withdrew.
+    fn save(
+        &self,
+        record: SessionRecord,
+        at: Timestamp,
+    ) -> BoxFuture<'_, Result<AskChanges, StoreError>>;
     /// Adds an entry to the session's transcript; answers its `n`.
     fn append(
         &self,
@@ -259,6 +362,78 @@ pub trait HostStore: Send + Sync {
         &self,
         thread: ThreadKey,
     ) -> BoxFuture<'_, Result<Option<HostSessionId>, StoreError>>;
+
+    // ---- runs: each process that ran a session, by its [`RunRef`] ----
+
+    /// A run of `session` starts; answers its `n`. `Conflict` while another runs.
+    fn start_run(
+        &self,
+        session: HostSessionId,
+        run: RunRef,
+        at: Timestamp,
+    ) -> BoxFuture<'_, Result<u32, StoreError>>;
+    /// The run under way ends, at `at`, and its waiting permission requests are withdrawn:
+    /// its process is gone. A question waits on. `next`, the session's next record, is
+    /// written in the same write, after them; without it, ending the run is `Conflict` when
+    /// it withdraws the ask the session needs you for.
+    fn end_run(
+        &self,
+        session: HostSessionId,
+        outcome: RunOutcome,
+        at: Timestamp,
+        next: Option<SessionRecord>,
+    ) -> BoxFuture<'_, Result<AskChanges, StoreError>>;
+    /// At the daemon's start: every run under way ends, interrupted, and its waiting
+    /// permission requests are withdrawn. The one call that may leave a session needing you
+    /// for an ended ask: the restart rule moves it next.
+    fn interrupt_runs(&self) -> BoxFuture<'_, Result<Interrupted, StoreError>>;
+
+    // ---- asks (I6): each ends once, and the first end recorded wins ----
+
+    /// A new ask's id: `ask_` and a ULID.
+    fn new_ask_id(&self) -> Result<AskId, StoreError>;
+    /// The session asks `a` in its open run, and moves to `next` in the same write. A waiting
+    /// ask needs a session that needs you: `next`, or the session already. One by a rule is
+    /// kept answered. The same key again answers the first ask and writes nothing.
+    fn ask(
+        &self,
+        a: NewAsk,
+        next: Option<SessionRecord>,
+    ) -> BoxFuture<'_, Result<AskSaved, StoreError>>;
+    /// The person answers `id` at `at`, and its session moves to `next` in the same write.
+    /// "Always allow" makes its rule in it too. [`StoreError::AskEnded`] once it no longer
+    /// waits.
+    fn answer_ask(
+        &self,
+        id: AskId,
+        answer: Answer,
+        at: Timestamp,
+        next: SessionRecord,
+    ) -> BoxFuture<'_, Result<AskSaved, StoreError>>;
+    /// Claude Code withdrew `id`. Changes nothing once it no longer waits. The ask its
+    /// session needs you for ends only with the session's `next` record.
+    fn withdraw_ask(
+        &self,
+        id: AskId,
+        at: Timestamp,
+        next: Option<SessionRecord>,
+    ) -> BoxFuture<'_, Result<AskSaved, StoreError>>;
+    /// The driver's bound passed with no answer: as a withdrawal, for a permission request
+    /// only. Changes nothing once it no longer waits: the row says how it ended.
+    fn expire_ask(
+        &self,
+        id: AskId,
+        at: Timestamp,
+        next: Option<SessionRecord>,
+    ) -> BoxFuture<'_, Result<AskSaved, StoreError>>;
+    fn ask_row(&self, id: AskId) -> BoxFuture<'_, Result<Option<AskRow>, StoreError>>;
+    /// The rules the person made for `role`'s sessions in `workstream`, oldest first, as
+    /// the host's JSON.
+    fn agent_rules(
+        &self,
+        workstream: WorkstreamId,
+        role: Role,
+    ) -> BoxFuture<'_, Result<Vec<String>, StoreError>>;
 }
 
 /// A stored event, with what the intake needs to know of it.

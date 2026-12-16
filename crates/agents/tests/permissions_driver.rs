@@ -14,7 +14,7 @@ use armageddon_agents::fake::injection::corpus;
 use armageddon_agents::fake::{Asked, FakeRuntime, HostAction, Script, Step};
 use armageddon_agents::permissions::facts::SHOWN;
 use armageddon_agents::permissions::{
-    By, Choice, Cut, DENIED, DENIED_WROTE, DecideError, EXPIRED, Ended, Explanation, Facts,
+    By, Choice, Cut, DENIED, DENIED_WROTE, DecideError, EXPIRED, Ended, Expiry, Explanation, Facts,
     PermissionConfig, Permissions, PreAllowed, Prefix, PromptId, Rule, RunFacts, ScriptedHost,
 };
 use armageddon_agents::{
@@ -168,6 +168,18 @@ impl Rig {
         until(&mut self.h, is_result).await
     }
 
+    /// [`Self::turn`], for a turn that waits longer than an event's bound (paused time).
+    async fn long_turn(&mut self) {
+        within(120 * SECOND, "the turn", async {
+            while let Some(ev) = self.h.next_event().await {
+                if is_result(&ev) {
+                    return;
+                }
+            }
+        })
+        .await;
+    }
+
     /// Events up to the next permission request, which the host has been shown by then.
     async fn next_request(&mut self) -> PermissionRequest {
         let evs = until(&mut self.h, |e| {
@@ -245,20 +257,22 @@ async fn always_allow_makes_the_rule_that_answers_the_next_call() {
 }
 
 #[tokio::test]
-async fn a_rule_that_cant_be_saved_still_allows_once_and_isnt_kept() {
-    let steps = vec![bash("cargo test -p x"), bash("cargo test -q")];
+async fn a_request_that_cant_be_kept_is_denied_at_once_and_never_waits() {
+    let steps = vec![bash("cargo test -p x")];
     let mut r = rig(Role::Coder, steps, HOUR, |h, _| {
-        h.answer("Bash", Choice::AlwaysAllow);
-        h.fail_saves();
+        h.answer("Bash", Choice::AllowOnce);
+        h.fail_shows();
     })
     .await;
     r.turn().await;
-    assert_eq!(r.answered(), vec![PermissionAnswer::AllowOnce; 2]);
-    assert_eq!(r.by(), [By::Person, By::Person]);
     assert_eq!(
-        r.host.recorded()[0].1.rule,
-        Some(Err("the store is read-only".into()))
+        r.answered(),
+        vec![PermissionAnswer::Deny {
+            message: armageddon_agents::permissions::NOT_SHOWN.into()
+        }]
     );
+    assert_eq!(r.by(), [By::Builtin]);
+    assert!(r.host.shown().is_empty());
 }
 
 /// A coder run of the workstream on `perms`, with `turns`, under its own session id.
@@ -528,6 +542,100 @@ async fn a_prompt_nobody_answers_expires_with_our_words() {
         Err(DecideError::NotWaiting(id))
     );
     assert_eq!(r.answered().len(), 1);
+}
+
+/// At the bound the host's store decides: an answer it took first is sent, never an expiry.
+#[tokio::test(start_paused = true)]
+async fn at_the_bound_an_answer_the_store_took_first_is_sent() {
+    let mut r = rig(
+        Role::Coder,
+        vec![bash("rm -rf target")],
+        2 * SECOND,
+        |h, _| {
+            h.expiries([Expiry::Answered(Choice::AllowOnce)]);
+        },
+    )
+    .await;
+    r.turn().await;
+    assert_eq!(r.answered(), [PermissionAnswer::AllowOnce]);
+    assert_eq!(r.by(), [By::Person]);
+    assert!(r.host.withdrawn().is_empty());
+}
+
+/// A request the store holds as withdrawn is sent nothing at its bound.
+#[tokio::test(start_paused = true)]
+async fn at_the_bound_a_request_withdrawn_in_the_store_is_sent_nothing() {
+    let mut asked = Asked::new("Bash", json!({"command": "rm -rf target"}));
+    asked.cancel_after = Some(60 * SECOND);
+    let mut r = rig(
+        Role::Coder,
+        vec![Step::Request(asked)],
+        2 * SECOND,
+        |h, _| {
+            h.expiries([Expiry::Gone]);
+        },
+    )
+    .await;
+    let req = r.next_request().await;
+    let id = r.id(&req.request_id.0);
+    r.long_turn().await;
+    assert!(r.answered().is_empty());
+    assert!(r.by().is_empty());
+    assert_eq!(
+        r.perms.decide(&id, Choice::AllowOnce),
+        Err(DecideError::NotWaiting(id))
+    );
+}
+
+/// An expiry the store can't record is tried again, 5 s then 10 s after: the prompt waits
+/// meanwhile, denied only once the store has expired it.
+#[tokio::test(start_paused = true)]
+async fn an_expiry_the_store_cant_record_is_tried_again_and_the_prompt_waits() {
+    let mut r = rig(
+        Role::Coder,
+        vec![bash("rm -rf target")],
+        2 * SECOND,
+        |h, _| {
+            h.expiries([Expiry::Failed, Expiry::Failed]);
+        },
+    )
+    .await;
+    let req = r.next_request().await;
+    let id = r.id(&req.request_id.0);
+    let asked = tokio::time::Instant::now();
+    r.long_turn().await;
+    assert_eq!(asked.elapsed(), 17 * SECOND);
+    assert_eq!(
+        r.answered(),
+        [PermissionAnswer::Deny {
+            message: EXPIRED.into()
+        }]
+    );
+    assert_eq!(r.host.withdrawn(), [(id, Ended::Expired)]);
+    assert_eq!(r.by(), [By::Expiry]);
+}
+
+/// Your answer while the expiry waits to be tried again is sent: never an expiry after it.
+#[tokio::test(start_paused = true)]
+async fn an_answer_while_the_expiry_waits_to_be_tried_again_is_sent() {
+    let mut r = rig(
+        Role::Coder,
+        vec![bash("rm -rf target")],
+        2 * SECOND,
+        |h, _| {
+            h.expiries([Expiry::Failed]);
+        },
+    )
+    .await;
+    let req = r.next_request().await;
+    let id = r.id(&req.request_id.0);
+    tokio::time::sleep(4 * SECOND).await;
+    assert!(r.answered().is_empty());
+    r.perms.decide(&id, Choice::AllowOnce).unwrap();
+    r.turn().await;
+    assert_eq!(r.answered(), [PermissionAnswer::AllowOnce]);
+    assert_eq!(r.by(), [By::Person]);
+    assert!(r.host.withdrawn().is_empty());
 }
 
 #[tokio::test(start_paused = true)]

@@ -10,6 +10,9 @@
 //!   a task's end and the next. No lock is held across an await.
 //! - **Every state is written before it is shown** (I5): a reply comes after the write.
 
+mod asks;
+
+pub use asks::Backoff;
 pub mod intake;
 pub mod launch;
 #[cfg(any(test, feature = "fake"))]
@@ -35,12 +38,20 @@ pub use store::{
     MAX_EVENTS_AFTER, OpenTool, RESTARTED, SessionRecord, SessionSetup, StoreError, StoredEvent,
     TRY_AGAIN, ThreadKey, TriageWrite, Turn, TurnKind,
 };
+pub use store::{
+    AskChanges, AskSaved, Interrupted, MAX_ASK_KEY_BYTES, MAX_RULE_BYTES, NewAsk, RunOutcome,
+    agent_role,
+};
 pub use tools::{DaemonTools, HostRun, HostTools};
 
+use armageddon_proto::local_api::agents::asks::{AskState, PermissionChoice};
 use armageddon_proto::local_api::agents::transcript::MAX_MESSAGE_CHARS;
 use armageddon_proto::local_api::agents::{Held, SessionState};
+use armageddon_proto::local_api::ids::AskId;
+use armageddon_proto::time::Timestamp;
 
 use crate::governor::{Admit, Wall};
+use crate::permissions::{PermissionConfig, PreAllowed};
 
 /// What the host is made of: the daemon's parts.
 pub struct Parts {
@@ -52,6 +63,17 @@ pub struct Parts {
     pub wall: Arc<dyn Wall>,
     /// What the daemon does for a run's tools.
     pub tools: Arc<dyn DaemonTools>,
+    pub permissions: PermissionParts,
+}
+
+/// What a run's permission requests are answered with.
+pub struct PermissionParts {
+    /// How long a prompt waits for the person, and the clock it is asked by.
+    pub config: PermissionConfig,
+    /// The investigator's requests the person allows without asking: read at each request.
+    pub pre_allowed: Arc<dyn Fn() -> PreAllowed + Send + Sync>,
+    /// How a run's store write that fails (a withdrawal, the run's end) is tried again.
+    pub backoff: Backoff,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -76,12 +98,17 @@ pub enum HostError {
     /// new one, never a reason to run it again.
     #[error("the session has ended")]
     Ended,
+    /// The ask no longer waits: `state` says how it ended, and when.
+    #[error("the ask no longer waits")]
+    AskEnded { state: AskState },
 }
 
 impl From<StoreError> for HostError {
     fn from(e: StoreError) -> Self {
         match e {
             StoreError::DrafterBusy { current } => Self::DrafterBusy { current },
+            StoreError::AskEnded { state } => Self::AskEnded { state },
+            StoreError::NotFound(_) => Self::NotFound,
             e => Self::Store(e),
         }
     }
@@ -97,6 +124,8 @@ pub(crate) struct Shared {
     running: AtomicUsize,
     /// The ToolHost every run is served by.
     tools: Arc<HostTools>,
+    /// Whether keeping a prompt fails: said once for every run.
+    show_failing: asks::SharedEpisode,
 }
 
 pub(crate) type Reply = oneshot::Sender<Result<(), HostError>>;
@@ -107,12 +136,18 @@ pub(crate) enum Cmd {
     Message(String, Reply),
     /// A drafter's thread has new events: the turn, and the last seq it gives.
     More(Turn, i64, Reply),
+    /// The person's answer to a permission request of the session, at a time.
+    Answer(AskId, PermissionChoice, Timestamp, Reply),
 }
 
 impl Cmd {
     fn reply(self, r: Result<(), HostError>) {
         let tx = match self {
-            Cmd::Stop(tx) | Cmd::Retry(tx) | Cmd::Message(_, tx) | Cmd::More(_, _, tx) => tx,
+            Cmd::Stop(tx)
+            | Cmd::Retry(tx)
+            | Cmd::Message(_, tx)
+            | Cmd::More(_, _, tx)
+            | Cmd::Answer(_, _, _, tx) => tx,
         };
         let _ = tx.send(r);
     }
@@ -141,6 +176,7 @@ impl Host {
             tasks: Mutex::default(),
             running: AtomicUsize::new(0),
             tools,
+            show_failing: asks::SharedEpisode::new(),
         }));
         restart::run(&host.0).await?;
         Ok(host)
@@ -183,7 +219,7 @@ impl Host {
             open_tools: Vec::new(),
             given_through,
         };
-        p.store.save(record.clone()).await?;
+        p.store.save(record.clone(), at.into()).await?;
         let id = record.id.clone();
         self.0.begin(record);
         Ok(id)
@@ -220,6 +256,30 @@ impl Host {
         given_through: i64,
     ) -> Result<(), HostError> {
         self.command(id, |r| Cmd::More(turn, given_through, r))
+            .await
+    }
+
+    /// `agents.answer_permission`: kept in the store with the session's next state, then
+    /// sent to Claude Code. [`HostError::AskEnded`] once it no longer waits, and nothing is
+    /// sent.
+    pub async fn answer_permission(
+        &self,
+        ask: &AskId,
+        choice: PermissionChoice,
+        at: Timestamp,
+    ) -> Result<(), HostError> {
+        let row = self
+            .0
+            .parts
+            .store
+            .ask_row(ask.clone())
+            .await?
+            .ok_or(HostError::NotFound)?;
+        if !row.state.needs_you() {
+            return Err(HostError::AskEnded { state: row.state });
+        }
+        let ask = ask.clone();
+        self.command(&row.session, |r| Cmd::Answer(ask, choice, at, r))
             .await
     }
 

@@ -20,7 +20,9 @@ pub struct Args {
 enum Command {
     /// Run the mock bridge, as the daemon runs a bridge. It reads ARMAGEDDON_URL (the
     /// daemon's), ARMAGEDDON_BRIDGE_ID, ARMAGEDDON_TOKEN, ARMAGEDDON_PROTOCOL (1) and
-    /// ARMAGEDDON_STATE_DIR (its own folder, which keeps its story).
+    /// ARMAGEDDON_STATE_DIR (its own folder, which keeps its story). Under that folder's mock/,
+    /// executions.json counts its executions per key, and next/<kind>/ holds the outcomes
+    /// queued for its next calls (see mock-next): both are for tests in other processes.
     Mock {
         /// A built-in scenario's name (slack, jira, gitlab, splunk, confluence), or a scenario
         /// file's path.
@@ -31,7 +33,8 @@ enum Command {
         #[arg(long, value_name = "TIME")]
         now: Option<String>,
         /// End every call of action KIND as SPEC says: `succeeded`, `failed:<code>[:<words>]`,
-        /// `unknown[:<words>]` or `hold:<seconds>[:<then>]`.
+        /// `unknown[:<words>]`, `hold:<seconds>[:<then>]`, or `settle:<seconds>:<then>`
+        /// (unknown, then settled as `then`, succeeded or failed, while the mock runs).
         #[arg(long, value_name = "KIND=SPEC", value_parser = outcome_for_kind)]
         outcome: Vec<(String, Outcome)>,
         /// Serve on this port, as a URL-mode bridge the person registered (SPEC §7.3), rather
@@ -47,8 +50,8 @@ enum Command {
         /// The action kind, one the mock's scenario declares (message.reply, say): a kind it
         /// doesn't declare is never called, and its outcome waits unused.
         kind: String,
-        /// How that call ends: `succeeded`, `failed:<code>[:<words>]`, `unknown[:<words>]` or
-        /// `hold:<seconds>[:<then>]`.
+        /// How that call ends: `succeeded`, `failed:<code>[:<words>]`, `unknown[:<words>]`,
+        /// `hold:<seconds>[:<then>]` or `settle:<seconds>:<then>`.
         #[arg(value_parser = parse_outcome)]
         outcome: Outcome,
     },

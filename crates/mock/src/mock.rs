@@ -7,13 +7,16 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_bridge::sdk::{
-    Acted, Answered, Bridge, Configured, Ctx, Describe, Level, Options, Scanned, Settings,
+    Acted, Answered, Bridge, Configured, Ctx, Describe, Level, Options, Scanned, SettleError,
+    Settings,
 };
 use armageddon_proto::actions::{ActionRequest, Receipt};
 use armageddon_proto::error::{ErrorDetail, Problem};
 use armageddon_proto::hello::Scope;
 use armageddon_proto::requests::{ChangeDiffResult, ObjectResult, RequestCall};
-use armageddon_proto::{ErrorCode, Event, ScanReport, ScanStatus, Timestamp, Window};
+use armageddon_proto::{
+    ErrorCode, Event, IdempotencyKey, ScanReport, ScanStatus, Timestamp, Window,
+};
 use jiff::SignedDuration;
 use serde_json::{Map, Value, json};
 
@@ -229,7 +232,12 @@ impl Mock {
         let story = &self.story;
         let payload = &action.payload;
         let text = |field: &str| payload.get(field).and_then(Value::as_str);
-        let me = story.account.as_ref().map(|a| json!(a));
+        // The account's own: what it did comes back as its own (SPEC §21.3).
+        let me = story.account.as_ref().map(|a| {
+            let mut me = json!(a);
+            me["is_me"] = json!(true);
+            me
+        });
         let at = world.story(now);
         let n = 1000 + world.added();
         let added = match action.kind.as_str() {
@@ -462,6 +470,26 @@ fn history(
     Ok(reports)
 }
 
+/// After `seconds` on the SDK's clock, settles `key`'s `unknown` as `settled`. A task of the
+/// running mock: a settle still waiting when it stops is lost.
+fn settle_later(ctx: Ctx, key: IdempotencyKey, seconds: u64, settled: Acted) {
+    tokio::spawn(async move {
+        ctx.sleep(Duration::from_secs(seconds)).await;
+        // `act` returned `unknown` before this began, but its outcome may not be kept yet.
+        for _ in 0..200 {
+            match ctx.settle(&key, settled.clone()).await {
+                Err(SettleError::NotFinal) => tokio::time::sleep(Duration::from_millis(10)).await,
+                Ok(()) => return,
+                Err(e) => {
+                    ctx.log(Level::Error, format!("mock: {key} can't be settled: {e}"));
+                    return;
+                }
+            }
+        }
+        ctx.log(Level::Error, format!("mock: {key} never finished, so it isn't settled"));
+    });
+}
+
 impl Bridge for Mock {
     fn options(&self) -> Options {
         self.options.clone()
@@ -673,6 +701,26 @@ impl Bridge for Mock {
                     outcome = *then;
                 }
                 Outcome::Failed { code, message } => return Acted::failed(code, message),
+                Outcome::Settle { seconds, then } => {
+                    let settled = match *then {
+                        Outcome::Failed { code, message } => Acted::failed(code, message),
+                        _ => {
+                            let now = ctx.now();
+                            match self.with_world(ctx, |w| self.apply(action, w, now)) {
+                                Ok(Ok(receipt)) => Acted::succeeded(receipt),
+                                Ok(Err(e)) | Err(e) => {
+                                    ctx.log(
+                                        Level::Error,
+                                        format!("mock: {key} can't be applied: {e}"),
+                                    );
+                                    return Acted::unknown("the mock's world can't be saved");
+                                }
+                            }
+                        }
+                    };
+                    settle_later(ctx.clone(), action.idempotency_key.clone(), seconds, settled);
+                    return Acted::unknown(format!("the mock finds out in {seconds} s"));
+                }
                 Outcome::Succeeded | Outcome::Unknown { .. } => {
                     let now = ctx.now();
                     let applied = self.with_world(ctx, |w| self.apply(action, w, now));

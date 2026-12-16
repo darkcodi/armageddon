@@ -120,10 +120,14 @@ mock can't read is `precondition_failed`, never passed. Then it ends as, in orde
 2. one set for every call: `--outcome KIND=SPEC`, for a kind the scenario declares;
 3. the scenario's `outcome`, or `succeeded`.
 
-SPEC is `succeeded`, `failed:<code>[:<words>]`, `unknown[:<words>]` or
-`hold:<seconds>[:<then>]`. A succeeded or unknown action changes the world: a reply is a
-message by the account in the thread, a comment one on the ticket or change, an approval one
-more approval. A change that would be an event of a kind `event_kinds` doesn't list (an
+SPEC is `succeeded`, `failed:<code>[:<words>]`, `unknown[:<words>]`,
+`hold:<seconds>[:<then>]` or `settle:<seconds>:<then>`. A settle ends `unknown` at once, then,
+`seconds` later on the SDK's clock, settles it once as `then`, `succeeded` or
+`failed:<code>[:<words>]` (SPEC §12.5). The wait lives in the running mock: a settle still
+waiting when it stops is lost, and the action stays `unknown`. A succeeded or unknown action,
+and one that settles as succeeded, changes the world: a reply is a message by the account
+(`actor.is_me`) in the thread, whose id is the receipt's `ref`, a comment one on the ticket or
+change, an approval one more approval. A change that would be an event of a kind `event_kinds` doesn't list (an
 approval, for GitLab's) changes the world without one. `test.echo` is the SDK's own and can't
 be steered. `mock-next` needs a folder a mock has run in, and says what it queued.
 

@@ -67,6 +67,7 @@ async fn a_reply_is_in_the_world_as_its_receipt_says() {
     assert_eq!(made["subject"], SAM);
     assert_eq!(made["subject_title"], "#team-payments: release planning");
     assert_eq!(made["actor"]["id"], "U0ZZZ");
+    assert_eq!(made["actor"]["is_me"], true, "the account's own (SPEC §21.3)");
     assert_eq!(made["text"], "Looking now");
     assert_eq!(made["occurred_at"], "2026-12-15T11:24:00Z");
     assert_eq!(made["scope"], "channel:C0123");
@@ -211,6 +212,51 @@ async fn a_set_outcome_holds_for_every_call_and_unknown_did_post() {
         5,
         "an unknown one did post"
     );
+}
+
+/// `settle` ends unknown at once, then settles on the SDK's clock: as succeeded with the reply
+/// in the world from the start, or as failed with the world unchanged.
+#[tokio::test]
+async fn a_settled_action_ends_unknown_then_as_it_says() {
+    for (then, status, posted) in [
+        ("succeeded", "succeeded", 3),
+        ("failed:not_found:the thread is gone", "failed", 2),
+    ] {
+        let daemon = FakeDaemon::accepting().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (played, clock) = at_now(
+            Mock::new(Scenario::named("slack").unwrap()),
+            &daemon,
+            dir.path(),
+        )
+        .await;
+        queue(
+            dir.path(),
+            "message.reply",
+            &format!("settle:30:{then}").parse().unwrap(),
+        )
+        .unwrap();
+        act(&played, 1, "message.reply", reply("late"), json!({})).await;
+        assert_eq!(outcome(&daemon, 1).await["status"], "unknown", "{then}");
+        until("the settle's wait", || {
+            clock.sleeps().contains(&Duration::from_secs(30))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let of_key = |daemon: &FakeDaemon| {
+            daemon
+                .outcomes()
+                .into_iter()
+                .filter(|o| o["idempotency_key"] == key(1))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(of_key(&daemon).len(), 1, "not before its time");
+        clock.advance(Duration::from_secs(30));
+        until("the settled outcome", || of_key(&daemon).len() == 2).await;
+        assert_eq!(of_key(&daemon)[1]["status"], status, "{then}");
+        assert_eq!(thread(&played, &daemon, DANA).await.len(), posted, "{then}");
+        assert_eq!(executions(dir.path()).unwrap()[&key(1)], 1);
+    }
 }
 
 /// `hold` waits on the SDK's clock before it ends.

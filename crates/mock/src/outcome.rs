@@ -32,9 +32,16 @@ pub enum Outcome {
     Unknown { why: String },
     /// Waits `seconds` on the SDK's clock, then ends as `then`.
     Hold { seconds: u64, then: Box<Outcome> },
+    /// Ends `unknown` at once; then, `seconds` later on the SDK's clock, the mock finds out and
+    /// settles it as `then`, `succeeded` or `failed` (SPEC §12.5). The world changes as `then`
+    /// says: a call that will settle as succeeded is in it from the start. The wait lives in
+    /// the running mock alone: a settle still waiting when the mock stops is lost, and the
+    /// call stays `unknown`.
+    Settle { seconds: u64, then: Box<Outcome> },
 }
 
-/// `succeeded`, `failed:<code>[:<words>]`, `unknown[:<words>]` or `hold:<seconds>[:<then>]`.
+/// `succeeded`, `failed:<code>[:<words>]`, `unknown[:<words>]`, `hold:<seconds>[:<then>]` or
+/// `settle:<seconds>:<then>`, whose `then` is `succeeded` or `failed:<code>[:<words>]`.
 impl FromStr for Outcome {
     type Err = String;
 
@@ -74,9 +81,27 @@ impl FromStr for Outcome {
                     then: Box::new(then),
                 })
             }
+            ("settle", Some(rest)) => {
+                let (seconds, then) = rest.split_once(':').ok_or_else(|| {
+                    format!("{text}: settle:<seconds>:<then>, then succeeded or failed:<code>")
+                })?;
+                let seconds = seconds
+                    .parse()
+                    .map_err(|_| format!("{seconds}: settle after a whole number of seconds"))?;
+                let then: Self = then.parse()?;
+                if !matches!(then, Self::Succeeded | Self::Failed { .. }) {
+                    return Err(format!(
+                        "{text}: an unknown is settled only as succeeded or failed:<code>"
+                    ));
+                }
+                Ok(Self::Settle {
+                    seconds,
+                    then: Box::new(then),
+                })
+            }
             _ => Err(format!(
-                "{text}: succeeded, failed:<code>[:<words>], unknown[:<words>] or \
-                 hold:<seconds>[:<then>]"
+                "{text}: succeeded, failed:<code>[:<words>], unknown[:<words>], \
+                 hold:<seconds>[:<then>] or settle:<seconds>:<then>"
             )),
         }
     }
@@ -90,6 +115,10 @@ impl Outcome {
             Self::Failed { code, .. } => format!("fails with {}", code.as_str()),
             Self::Unknown { .. } => "ends unknown".to_owned(),
             Self::Hold { seconds, then } => format!("waits {seconds} s, then {}", then.describe()),
+            Self::Settle { seconds, then } => format!(
+                "ends unknown, then {} after {seconds} s if the mock still runs",
+                then.describe()
+            ),
         }
     }
 }
@@ -101,6 +130,7 @@ impl fmt::Display for Outcome {
             Self::Failed { code, message } => write!(f, "failed:{}:{message}", code.as_str()),
             Self::Unknown { why } => write!(f, "unknown:{why}"),
             Self::Hold { seconds, then } => write!(f, "hold:{seconds}:{then}"),
+            Self::Settle { seconds, then } => write!(f, "settle:{seconds}:{then}"),
         }
     }
 }
@@ -265,6 +295,10 @@ mod tests {
                 "hold:30:failed:expired",
                 "waits 30 s, then fails with expired",
             ),
+            (
+                "settle:30:succeeded",
+                "ends unknown, then succeeds after 30 s if the mock still runs",
+            ),
         ] {
             assert_eq!(text.parse::<Outcome>().unwrap().describe(), words);
         }
@@ -294,6 +328,16 @@ mod tests {
                     then: Box::new(Outcome::Unknown { why: "late".into() }),
                 },
             ),
+            (
+                "settle:30:failed:not_found:the thread is gone",
+                Outcome::Settle {
+                    seconds: 30,
+                    then: Box::new(Outcome::Failed {
+                        code: ErrorCode::NotFound,
+                        message: "the thread is gone".into(),
+                    }),
+                },
+            ),
         ] {
             assert_eq!(text.parse::<Outcome>().unwrap(), outcome);
             assert_eq!(outcome.to_string(), text);
@@ -305,7 +349,21 @@ mod tests {
                 then: Box::new(Outcome::Succeeded)
             }
         );
-        for bad in ["", "ok", "failed", "failed:nope", "hold:x", "succeeded:x"] {
+        for bad in [
+            "",
+            "ok",
+            "failed",
+            "failed:nope",
+            "hold:x",
+            "succeeded:x",
+            "settle",
+            "settle:x",
+            "settle:30",
+            "settle:x:succeeded",
+            "settle:30:unknown",
+            "settle:30:hold:5",
+            "settle:30:settle:5:succeeded",
+        ] {
             assert!(bad.parse::<Outcome>().is_err(), "{bad}");
         }
     }

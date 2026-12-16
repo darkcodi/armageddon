@@ -170,6 +170,11 @@ impl Scenario {
     }
 
     /// The bridge's own name, as hello gives it.
+    /// Whether the story holds `r#ref`, as an event's id or an object's ref.
+    pub fn holds(&self, r#ref: &str) -> bool {
+        self.0.events.iter().any(|e| e.id == r#ref) || self.0.objects.contains_key(r#ref)
+    }
+
     pub fn bridge_name(&self) -> &str {
         &self.0.name
     }

@@ -1,6 +1,7 @@
-//! SPEC.md and the types can't drift apart: every JSON example in SPEC.md is read into its type,
-//! by section, and must survive a round trip; every kind §15 names must be a standard kind here,
-//! and the other way round.
+//! SPEC.md, the types and the schemas can't drift apart: every JSON example in SPEC.md is read
+//! into its type, by section, must survive a round trip, and must pass its schema in
+//! `protocol/v1/schemas/`; a break the parser refuses, the schema refuses too; every kind §15
+//! names must be a standard kind here, and the other way round.
 
 // Tests state what they expect with `unwrap`, as clippy.toml allows inside `#[test]`; this
 // file's helpers are test code too.
@@ -10,6 +11,7 @@ use std::collections::BTreeSet;
 use std::fmt::Debug;
 
 use armageddon_proto::error::{Problem, from_value};
+use armageddon_proto::schemas;
 use armageddon_proto::settings::SettingsSchema;
 use armageddon_proto::{
     ActionReply, ActionRequest, CoverageResponse, ErrorBody, Event, EventsResponse, Health, Hello,
@@ -252,30 +254,54 @@ fn every_json_example_reads_as_its_type() {
 /// SPEC's one-line examples, verbatim: each must still be in SPEC.md, and read as its type.
 #[test]
 fn every_inline_example_reads_as_its_type() {
-    fn inline<T: DeserializeOwned + Serialize + PartialEq + Debug>(text: &str) {
+    fn inline<T: DeserializeOwned + Serialize + PartialEq + Debug>(text: &str, schema: &str) {
         assert!(SPEC.contains(text), "SPEC.md no longer says {text}");
         let value: Value = serde_json::from_str(text).unwrap();
         round_trip::<T>(&value, no_check).unwrap_or_else(|e| panic!("{text}: {e}"));
+        passes(schema, &value).unwrap_or_else(|e| panic!("{text}: {e}"));
     }
     inline::<StatusPush>(
         r#"{ "state": "degraded", "message": "Rate-limited by Slack until 10:40", "until": "2026-12-15T10:40:00Z" }"#,
+        "status.json",
     );
-    inline::<PushResponse>(r#"{ "accepted": 1, "rejected": [] }"#);
-    inline::<Health>(r#"{ "state": "ok", "message": null, "version": "0.3.1" }"#);
-    inline::<SettingsPutReply>(r#"{ "revision": "r18", "restart_required": false }"#);
-    inline::<SettingsPutReply>(r#"{ "revision": "r1", "restart_required": false }"#);
-    inline::<ActionReply>(r#"{ "status": "accepted" }"#);
-    inline::<ActionReply>(r#"{ "status": "pending" }"#);
-    inline::<RequestReply>(r#"{ "status": "accepted" }"#);
-    inline::<RequestReply>(r#"{ "status": "pending" }"#);
-    inline::<armageddon_proto::requests::PingResult>(r#"{ "pong": true }"#);
-    inline::<armageddon_proto::payloads::TestEcho>(r#"{ "text": "…" }"#);
-    inline::<armageddon_proto::Receipt>(r#"{ "external_id": "echo-<n>" }"#);
+    inline::<PushResponse>(
+        r#"{ "accepted": 1, "rejected": [] }"#,
+        "outcomes-response.json",
+    );
+    inline::<Health>(
+        r#"{ "state": "ok", "message": null, "version": "0.3.1" }"#,
+        "health-response.json",
+    );
+    inline::<SettingsPutReply>(
+        r#"{ "revision": "r18", "restart_required": false }"#,
+        "settings-put-response.json",
+    );
+    inline::<SettingsPutReply>(
+        r#"{ "revision": "r1", "restart_required": false }"#,
+        "settings-put-response.json",
+    );
+    inline::<ActionReply>(r#"{ "status": "accepted" }"#, "action-reply.json");
+    inline::<ActionReply>(r#"{ "status": "pending" }"#, "action-reply.json");
+    inline::<RequestReply>(r#"{ "status": "accepted" }"#, "request-reply.json");
+    inline::<RequestReply>(r#"{ "status": "pending" }"#, "request-reply.json");
+    inline::<armageddon_proto::requests::PingResult>(
+        r#"{ "pong": true }"#,
+        "request-result/test.ping.json",
+    );
+    inline::<armageddon_proto::payloads::TestEcho>(
+        r#"{ "text": "…" }"#,
+        "action-payload/test.echo.json",
+    );
+    // A receipt is part of action.json's outcome, not a file of its own.
+    assert!(SPEC.contains(r#"{ "external_id": "echo-<n>" }"#));
+    round_trip::<armageddon_proto::Receipt>(&json!({ "external_id": "echo-<n>" }), no_check)
+        .unwrap();
 
     // §8.3's example elides its error; the rest is SPEC's.
     assert!(SPEC.contains(r#"{ "accepted": 3, "rejected": [ { "index": 1, "error": { … } } ] }"#));
     let scans = json!({ "accepted": 3, "rejected": [ { "index": 1, "error": { "code": "invalid_field", "message": "m" } } ] });
     round_trip::<PushResponse>(&scans, no_check).unwrap();
+    passes("scans-response.json", &scans).unwrap();
 }
 
 /// The kinds in the first column of the tables of a section, split at `/`.
@@ -341,28 +367,356 @@ fn the_kinds_of_spec_15_are_the_standard_kinds() {
     }
 }
 
+/// The generated schema at `path` under `protocol/v1/schemas/`, as a validator that checks
+/// formats (`date-time` among them).
+fn validator(path: &str) -> jsonschema::Validator {
+    let file = schemas::files()
+        .into_iter()
+        .find(|file| file.path == path)
+        .unwrap_or_else(|| panic!("no schema file {path}"));
+    jsonschema::options()
+        .should_validate_formats(true)
+        .build(&file.schema)
+        .unwrap_or_else(|e| panic!("{path} doesn't build: {e}"))
+}
+
+/// Whether `value` passes the schema at `path`, alone and with an unknown field in every object.
+fn passes(path: &str, value: &Value) -> Result<(), String> {
+    let validator = validator(path);
+    let errors = |value: &Value| {
+        validator
+            .iter_errors(value)
+            .map(|e| format!("{} at {}", e, e.instance_path()))
+            .collect::<Vec<_>>()
+    };
+    let found = errors(value);
+    if !found.is_empty() {
+        return Err(format!("fails {path}: {found:?}"));
+    }
+    let mut with_unknown = value.clone();
+    add_unknown(&mut with_unknown);
+    let found = errors(&with_unknown);
+    if !found.is_empty() {
+        return Err(format!("fails {path} with an unknown field: {found:?}"));
+    }
+    Ok(())
+}
+
+/// The schema file each ```json block of SPEC.md must pass. §14's example is a settings schema,
+/// which hello.json takes as any object.
+fn schema_of(section: &str, index: usize) -> Option<&'static str> {
+    Some(match (section, index) {
+        ("8.1", 0) => "hello.json",
+        ("8.1", 1) => "hello-response.json",
+        ("8.2", 0) => "events-response.json",
+        ("8.6", 0) => "coverage-response.json",
+        ("9.2", 0) => "settings-response.json",
+        ("9.3", 0) => "settings-put.json",
+        ("9.4", 0) => "action.json",
+        ("9.6", 0) => "request.json",
+        ("10.1", 0) => "event.json",
+        ("11.1", 0) => "scan-report.json",
+        ("12.5", 0) | ("13.3", 0) => "outcome.json",
+        ("16.1", 0 | 1) => "error.json",
+        _ => return None,
+    })
+}
+
 #[test]
-fn every_wire_type_has_a_schema_whose_references_resolve() {
-    fn resolves<T: schemars::JsonSchema>() {
-        let schema = serde_json::to_value(schemars::schema_for!(T)).unwrap();
-        let defs = schema
-            .get("$defs")
-            .and_then(Value::as_object)
-            .cloned()
-            .unwrap_or_else(Map::new);
-        let mut refs = Vec::new();
-        collect_refs(&schema, &mut refs);
-        for r in refs {
-            let name = r
-                .strip_prefix("#/$defs/")
-                .unwrap_or_else(|| panic!("{} has a ref {r}", T::schema_name()));
-            assert!(
-                defs.contains_key(name),
-                "{}: {r} doesn't resolve",
-                T::schema_name()
-            );
+fn every_json_example_passes_its_schema() {
+    let mut failures = Vec::new();
+    let mut checked = 0;
+    for (section, index, text) in json_blocks() {
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let mut check = |path: &str, value: &Value| {
+            checked += 1;
+            if let Err(e) = passes(path, value) {
+                failures.push(format!("§{section} block {index}: {e}"));
+            }
+        };
+        match schema_of(&section, index) {
+            Some(path) => check(path, &value),
+            None => assert_eq!(section, "14", "§{section} block {index} has no schema"),
+        }
+        // The payload and params of the examples, against their kinds' files.
+        match section.as_str() {
+            "9.4" => check("action-payload/message.reply.json", &value["payload"]),
+            "9.6" => check("request-params/thread.json", &value["params"]),
+            "10.1" => check(
+                "events-push.json",
+                &json!({ "events": [value.clone(), value.clone()] }),
+            ),
+            "11.1" => check("scans-push.json", &json!({ "scans": [value.clone()] })),
+            "12.5" | "13.3" => check(
+                "outcomes-push.json",
+                &json!({ "outcomes": [value.clone()] }),
+            ),
+            _ => {}
         }
     }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+    assert_eq!(checked, 20);
+}
+
+/// A break the parser refuses, the schema refuses too: each is a SPEC example with one thing
+/// wrong. Rules across fields (`check()`), and lengths in bytes, are the parser's alone.
+#[test]
+fn the_parser_and_the_schema_refuse_the_same_breaks() {
+    fn example(section: &str) -> Value {
+        let (_, _, text) = json_blocks()
+            .into_iter()
+            .find(|(s, i, _)| s == section && *i == 0)
+            .unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+    fn refused<T: DeserializeOwned + Debug>(
+        path: &str,
+        what: &str,
+        value: &Value,
+    ) -> Option<String> {
+        let parsed = from_value::<T>(value.clone());
+        let by_schema = !validator(path).is_valid(value);
+        match (parsed.is_err(), by_schema) {
+            (true, true) => None,
+            (parser, schema) => Some(format!(
+                "{path}, {what}: parser refuses: {parser}, schema refuses: {schema} ({parsed:?})"
+            )),
+        }
+    }
+    let event = example("10.1");
+    let action = example("9.4");
+    let call = example("9.6");
+    let hello = example("8.1");
+    let scan = example("11.1");
+    let error = example("16.1");
+    let with = |base: &Value, pointer: &str, new: Value| {
+        let mut value = base.clone();
+        *value.pointer_mut(pointer).unwrap() = new;
+        value
+    };
+    let without = |base: &Value, key: &str| {
+        let mut value = base.clone();
+        value.as_object_mut().unwrap().remove(key).unwrap();
+        value
+    };
+
+    let mut failures: Vec<String> = [
+        refused::<Event>(
+            "event.json",
+            "kind in capitals",
+            &with(&event, "/kind", json!("Message.Mention")),
+        ),
+        refused::<Event>(
+            "event.json",
+            "kind too long",
+            &with(&event, "/kind", json!("a".repeat(129))),
+        ),
+        refused::<Event>(
+            "event.json",
+            "id isn't a ref",
+            &with(&event, "/id", json!("no-colons")),
+        ),
+        refused::<Event>(
+            "event.json",
+            "ref with a space",
+            &with(&event, "/id", json!("slack:msg:C0 1")),
+        ),
+        refused::<Event>(
+            "event.json",
+            "time isn't RFC 3339",
+            &with(&event, "/occurred_at", json!("2026-12-15 10:00")),
+        ),
+        refused::<Event>("event.json", "no id", &without(&event, "id")),
+        refused::<Event>(
+            "event.json",
+            "mentions_me a string",
+            &with(&event, "/mentions_me", json!("yes")),
+        ),
+        refused::<Event>(
+            "event.json",
+            "scope isn't a scope id",
+            &with(&event, "/scope", json!("Channel C0123")),
+        ),
+        refused::<ActionRequest>(
+            "action.json",
+            "short key",
+            &with(&action, "/idempotency_key", json!("act_short")),
+        ),
+        refused::<ActionRequest>(
+            "action.json",
+            "empty kind",
+            &with(&action, "/kind", json!("")),
+        ),
+        refused::<ActionRequest>("action.json", "no deadline", &without(&action, "deadline")),
+        refused::<RequestCall>(
+            "request.json",
+            "bad request id",
+            &with(&call, "/request_id", json!("req_1")),
+        ),
+        refused::<Hello>(
+            "hello.json",
+            "remote base_url",
+            &with(&hello, "/base_url", json!("http://example.com:8080")),
+        ),
+        refused::<Hello>(
+            "hello.json",
+            "https base_url",
+            &with(&hello, "/base_url", json!("https://127.0.0.1:8080")),
+        ),
+        refused::<Hello>(
+            "hello.json",
+            "protocol 2.0",
+            &with(&hello, "/protocol", json!("2.0")),
+        ),
+        refused::<ScanReport>(
+            "scan-report.json",
+            "status unknown",
+            &with(&scan, "/status", json!("done")),
+        ),
+        refused::<ScanReport>(
+            "scan-report.json",
+            "window.from not a time",
+            &with(&scan, "/window/from", json!(5)),
+        ),
+        refused::<ErrorBody>(
+            "error.json",
+            "no message",
+            &with(&error, "/error", json!({ "code": "conflict" })),
+        ),
+        refused::<ErrorBody>(
+            "error.json",
+            "retryable a string",
+            &with(&error, "/error/retryable", json!("no")),
+        ),
+        refused::<armageddon_proto::EventsPush>(
+            "events-push.json",
+            "empty batch",
+            &json!({ "events": [] }),
+        ),
+        refused::<armageddon_proto::EventsPush>(
+            "events-push.json",
+            "501 events",
+            &json!({ "events": vec![event.clone(); 501] }),
+        ),
+        refused::<armageddon_proto::ScansPush>("scans-push.json", "no scans", &json!({})),
+        refused::<armageddon_proto::payloads::MessageReply>(
+            "action-payload/message.reply.json",
+            "no text",
+            &without(&action["payload"], "text"),
+        ),
+        refused::<armageddon_proto::payloads::MessageReply>(
+            "action-payload/message.reply.json",
+            "text_format html",
+            &with(&action["payload"], "/text", json!("x"))
+                .as_object()
+                .map(|m| {
+                    let mut m = m.clone();
+                    m.insert("text_format".into(), json!("html"));
+                    Value::Object(m)
+                })
+                .unwrap(),
+        ),
+        refused::<armageddon_proto::payloads::MessageReply>(
+            "action-payload/message.reply.json",
+            "text over 40,000 characters",
+            &with(&action["payload"], "/text", json!("é".repeat(40_001))),
+        ),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+
+    // A known gap, by design: a text within its length in characters but over its limit in bytes.
+    let wide = with(&event, "/text", json!("é".repeat(40_000)));
+    assert!(
+        from_value::<Event>(wide.clone()).is_err(),
+        "80,000 bytes is over 64 KiB"
+    );
+    if !validator("event.json").is_valid(&wide) {
+        failures.push("event.json counts bytes now: update the README's note".to_owned());
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// Whether the parser reads `value` as the type the schema at `path` describes.
+fn parses(path: &str, value: &Value) -> bool {
+    fn ok<T: DeserializeOwned>(value: &Value) -> bool {
+        from_value::<T>(value.clone()).is_ok()
+    }
+    match path {
+        "hello.json" => ok::<Hello>(value),
+        "hello-response.json" => ok::<HelloResponse>(value),
+        "events-response.json" => ok::<EventsResponse>(value),
+        "coverage-response.json" => ok::<CoverageResponse>(value),
+        "settings-response.json" => ok::<SettingsGet>(value),
+        "settings-put.json" => ok::<SettingsPut>(value),
+        "action.json" => ok::<ActionRequest>(value),
+        "request.json" => ok::<RequestCall>(value),
+        "event.json" => ok::<Event>(value),
+        "scan-report.json" => ok::<ScanReport>(value),
+        "outcome.json" => ok::<Outcome>(value),
+        "error.json" => ok::<ErrorBody>(value),
+        other => panic!("no parser for {other}"),
+    }
+}
+
+/// The JSON pointer of every member of every object in `value`.
+fn members(value: &Value, at: &str, found: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            for (key, value) in map {
+                let pointer = format!("{at}/{}", key.replace('~', "~0").replace('/', "~1"));
+                found.push(pointer.clone());
+                members(value, &pointer, found);
+            }
+        }
+        Value::Array(items) => {
+            for (i, value) in items.iter().enumerate() {
+                members(value, &format!("{at}/{i}"), found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Each SPEC example with one member removed, at any depth: the parser and the schema agree on
+/// whether it is still valid. So what the schema requires is what the parser requires.
+#[test]
+fn removing_any_field_is_judged_alike_by_parser_and_schema() {
+    let mut failures = Vec::new();
+    let mut tried = 0;
+    for (section, index, text) in json_blocks() {
+        let Some(path) = schema_of(&section, index) else {
+            continue;
+        };
+        let example: Value = serde_json::from_str(&text).unwrap();
+        let validator = validator(path);
+        let mut pointers = Vec::new();
+        members(&example, "", &mut pointers);
+        for pointer in pointers {
+            let (parent, key) = pointer.rsplit_once('/').unwrap();
+            let key = key.replace("~1", "/").replace("~0", "~");
+            let mut value = example.clone();
+            value
+                .pointer_mut(parent)
+                .and_then(Value::as_object_mut)
+                .unwrap()
+                .remove(&key);
+            tried += 1;
+            let (parser, schema) = (parses(path, &value), validator.is_valid(&value));
+            if parser != schema {
+                failures.push(format!(
+                    "§{section} without {pointer}: parser accepts: {parser}, {path} accepts: {schema}"
+                ));
+            }
+        }
+    }
+    assert!(tried > 150, "only {tried} removals");
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+#[test]
+fn every_schema_file_is_a_valid_2020_12_schema_whose_refs_resolve() {
     fn collect_refs(value: &Value, refs: &mut Vec<String>) {
         match value {
             Value::Object(map) => {
@@ -375,26 +729,27 @@ fn every_wire_type_has_a_schema_whose_references_resolve() {
             _ => {}
         }
     }
-    resolves::<Hello>();
-    resolves::<HelloResponse>();
-    resolves::<StatusPush>();
-    resolves::<Health>();
-    resolves::<armageddon_proto::EventsPush>();
-    resolves::<armageddon_proto::ScansPush>();
-    resolves::<armageddon_proto::OutcomesPush>();
-    resolves::<EventsResponse>();
-    resolves::<PushResponse>();
-    resolves::<CoverageResponse>();
-    resolves::<SettingsGet>();
-    resolves::<SettingsPut>();
-    resolves::<SettingsPutReply>();
-    resolves::<ActionRequest>();
-    resolves::<ActionReply>();
-    resolves::<RequestCall>();
-    resolves::<RequestReply>();
-    resolves::<ErrorBody>();
-    resolves::<armageddon_proto::payloads::ChangeComment>();
-    resolves::<armageddon_proto::payloads::TicketAssign>();
-    resolves::<armageddon_proto::requests::ChangeDiffResult>();
-    resolves::<armageddon_proto::requests::ObjectResult>();
+    for file in schemas::files() {
+        jsonschema::meta::validate(&file.schema)
+            .unwrap_or_else(|e| panic!("{} isn't a valid schema: {e}", file.path));
+        let defs = file
+            .schema
+            .get("$defs")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_else(Map::new);
+        let mut refs = Vec::new();
+        collect_refs(&file.schema, &mut refs);
+        for r in refs {
+            let name = r
+                .strip_prefix("#/$defs/")
+                .unwrap_or_else(|| panic!("{}: a $ref that leaves the file: {r}", file.path));
+            assert!(
+                defs.contains_key(name),
+                "{}: {r} doesn't resolve",
+                file.path
+            );
+        }
+        validator(&file.path);
+    }
 }

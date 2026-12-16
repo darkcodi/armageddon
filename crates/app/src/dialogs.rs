@@ -51,6 +51,27 @@ pub(crate) fn shadow(dark: bool) -> Vec<BoxShadow> {
     ]
 }
 
+/// The mock's `--shadow-popover`: a hairline ring, and a shorter soft drop.
+pub(crate) fn popover_shadow(dark: bool) -> Vec<BoxShadow> {
+    let (ring, drop) = if dark { (0.6, 0.45) } else { (0.12, 0.14) };
+    vec![
+        BoxShadow {
+            color: hsla(0., 0., 0., ring),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(0.5),
+            inset: false,
+        },
+        BoxShadow {
+            color: hsla(0., 0., 0., drop),
+            offset: point(px(0.), px(12.)),
+            blur_radius: px(32.),
+            spread_radius: px(0.),
+            inset: false,
+        },
+    ]
+}
+
 /// The dialog's box, as the frame draws it: title, sentence and the two buttons.
 pub fn body(confirm: &Confirm, cx: &App) -> gpui::Div {
     let theme = cx.theme();

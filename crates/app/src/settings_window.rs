@@ -155,6 +155,8 @@ pub struct SettingsWindow {
     /// Where the Settings part's top was last drawn, in the window, so the page can scroll to
     /// it (`--form restart-problem`).
     settings_top: std::rc::Rc<std::cell::Cell<Option<gpui::Pixels>>>,
+    /// The coverage stretch under the pointer, and where its bar was drawn.
+    coverage_hover: bridge_pages::Hover,
     scroll_to_settings: bool,
     _ticking: Task<()>,
 }
@@ -269,6 +271,7 @@ impl SettingsWindow {
             forms: HashMap::new(),
             form_frame: None,
             settings_top: Default::default(),
+            coverage_hover: Default::default(),
             scroll_to_settings: false,
             _ticking: ticking,
         };
@@ -1431,6 +1434,109 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(bars(cx), 0);
         assert!(cx.debug_bounds("coverage-axis").is_none());
+    }
+
+    /// The first stretch along a bar with a bubble: its left and right ends, found by moving
+    /// across the bar a pixel at a time. The pointer is left over its middle.
+    fn hovered_stretch(
+        cx: &mut VisualTestContext,
+        bar: gpui::Bounds<gpui::Pixels>,
+    ) -> Option<(gpui::Pixels, gpui::Pixels)> {
+        let mut found: Option<(gpui::Pixels, gpui::Pixels)> = None;
+        let mut x = bar.left() + px(0.5);
+        while x < bar.right() {
+            cx.simulate_mouse_move(gpui::point(x, bar.center().y), None, Default::default());
+            cx.run_until_parked();
+            if cx.debug_bounds("coverage-tip").is_some() {
+                found = Some(found.map_or((x, x), |(from, _)| (from, x)));
+            } else if found.is_some() {
+                break;
+            }
+            x += px(1.);
+        }
+        // Back over the stretch's middle, where its bubble shows.
+        if let Some((from, to)) = found {
+            cx.simulate_mouse_move(
+                gpui::point((from + to) / 2., bar.center().y),
+                None,
+                Default::default(),
+            );
+            cx.run_until_parked();
+        }
+        found
+    }
+
+    /// The frame's hover (bridge-coverage.png): a stretch's words in a bubble centred over it,
+    /// 10 above the bar, its caret between them; below the bar only where above would leave
+    /// the window's top.
+    #[gpui::test]
+    fn a_stretchs_words_sit_above_its_bar_and_below_only_at_the_windows_top(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx) = states("inbox.json", Page::Bridge(id("splunk")), cx);
+        cx.simulate_resize(gpui::size(px(1024.), px(560.)));
+        cx.run_until_parked();
+        let bar = cx.debug_bounds("scope-bar-0").expect("Splunk's first bar");
+        assert!(
+            cx.debug_bounds("coverage-tip").is_none(),
+            "no hover, no bubble"
+        );
+        let (from, to) = hovered_stretch(cx, bar).expect("a stretch with words");
+        let tip = cx.debug_bounds("coverage-tip").unwrap();
+        let caret = cx.debug_bounds("coverage-tip-caret").unwrap();
+        let mid = (from + to) / 2.;
+        assert!(
+            (tip.center().x - mid).abs() <= px(1.5),
+            "{tip:?} over {from:?}–{to:?}"
+        );
+        assert!(
+            (caret.center().x - mid).abs() <= px(1.5),
+            "{caret:?} over {from:?}–{to:?}"
+        );
+        assert_eq!(tip.bottom(), bar.top() - px(10.), "10 above the bar");
+        assert!(
+            caret.top() < tip.bottom() && caret.bottom() < bar.top(),
+            "{caret:?}"
+        );
+        // Off the bar, the bubble goes.
+        cx.simulate_mouse_move(
+            gpui::point(bar.left(), bar.top() - px(80.)),
+            None,
+            Default::default(),
+        );
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("coverage-tip").is_none());
+
+        // The page scrolled until the bar is 20 from the window's top: no room above. In this
+        // window a bar in sight is at least 52 down, under the title band, and always has room;
+        // the pointer can't hover one scrolled under the band, so its hover is set here.
+        hovered_stretch(cx, bar).expect("a stretch with words");
+        let hovered = cx.update(|_, cx| view.read(cx).coverage_hover.borrow().on);
+        assert!(hovered.is_some());
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.page_scroll
+                    .set_offset(gpui::point(px(0.), px(20.) - bar.top()));
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.coverage_hover.borrow_mut().on = hovered;
+                cx.notify();
+            })
+        });
+        cx.run_until_parked();
+        let bar = cx.debug_bounds("scope-bar-0").unwrap();
+        assert_eq!(bar.top(), px(20.), "scrolled as far as asked");
+        let tip = cx.debug_bounds("coverage-tip").unwrap();
+        let caret = cx.debug_bounds("coverage-tip-caret").unwrap();
+        assert_eq!(tip.top(), bar.bottom() + px(10.), "10 below the bar");
+        assert!(
+            caret.bottom() > tip.top() && caret.top() > bar.bottom(),
+            "{caret:?}"
+        );
     }
 
     /// A bridge's page fetches its coverage as it opens and every 5 min while it stays; the

@@ -459,7 +459,9 @@ impl SettingsWindow {
         let head = self.head(bridge, at, window, cx);
         let report = Store::global(cx).and_then(|s| s.read(cx).coverage(&bridge.id).cloned());
         let scale = window.scale_factor();
-        let coverage = report.and_then(|r| coverage(bridge, &r, at, scale, cx));
+        let hover = self.coverage_hover.clone();
+        hover.borrow_mut().on_page(&bridge.id);
+        let coverage = report.and_then(|r| coverage(bridge, &r, at, scale, &hover, cx));
         let has_coverage = coverage.is_some();
         let token = self.token_row(bridge, window, cx);
         let note = token.is_some().then(|| self.token_note(bridge, cx));
@@ -1145,6 +1147,7 @@ fn coverage(
     report: &CoverageReport,
     at: At,
     scale: f32,
+    hover: &Hover,
     cx: &App,
 ) -> Option<AnyElement> {
     let mut scopes: Vec<&ScopeCoverage> = report
@@ -1191,7 +1194,8 @@ fn coverage(
             }
         }
         let declared = declared.iter().find(|d| d.id == scope.scope);
-        rows.push(scope_row(ix, scope, declared, &pieces, at, scale, cx));
+        let bar = bar(ix, &pieces, at, scale, hover, cx);
+        rows.push(scope_row(ix, scope, declared, at, bar, cx));
     }
     rows.push(axis(from, to, at, cx));
     let legend = kinds_seen
@@ -1207,14 +1211,13 @@ fn coverage(
     )
 }
 
-/// A scope's row: its label, kind and interval, its state; its bar; its facts.
+/// A scope's row: its label, kind and interval, its state; its `bar`; its facts.
 fn scope_row(
     ix: usize,
     scope: &ScopeCoverage,
     declared: Option<&armageddon_proto::hello::Scope>,
-    pieces: &[timeline::Piece],
     at: At,
-    scale: f32,
+    bar: AnyElement,
     cx: &App,
 ) -> AnyElement {
     let theme = cx.theme();
@@ -1294,7 +1297,7 @@ fn scope_row(
                         .child(text(12., 400, state_colour, state.words)),
                 ),
         )
-        .child(bar(ix, pieces, at, scale, cx))
+        .child(bar)
         .child(facts_line)
         .into_any_element()
 }
@@ -1329,7 +1332,128 @@ fn hatched(
         .child(layer().border_1().border_color(states.degraded.border.0))
 }
 
-fn bar(row: usize, pieces: &[timeline::Piece], at: At, scale: f32, cx: &App) -> AnyElement {
+/// The coverage stretch under the pointer, by row and piece, and where each bar was last drawn:
+/// whether the bubble has room above its bar is judged from there.
+#[derive(Default)]
+pub(super) struct Hovered {
+    bridge: Option<BridgeId>,
+    pub(super) on: Option<(usize, usize)>,
+    bars: std::collections::BTreeMap<usize, gpui::Bounds<gpui::Pixels>>,
+}
+
+pub(super) type Hover = std::rc::Rc<std::cell::RefCell<Hovered>>;
+
+impl Hovered {
+    /// A hover belongs to the page it was on: another bridge's page starts with none.
+    fn on_page(&mut self, bridge: &BridgeId) {
+        if self.bridge.as_ref() != Some(bridge) {
+            *self = Hovered {
+                bridge: Some(bridge.clone()),
+                ..Hovered::default()
+            };
+        }
+    }
+}
+
+/// The bar's height, and the coverage bubble's height and gap to the bar, as the mock's
+/// `.tl .tipx`.
+const BAR_HEIGHT: f32 = 10.;
+const TIP_HEIGHT: f32 = 28.;
+const TIP_GAP: f32 = 10.;
+/// The caret: the mock's 8 px square turned 45°, the half outside the bubble showing.
+const CARET_WIDTH: f32 = 12.;
+const CARET_DEPTH: f32 = 6.;
+
+/// Whether a bar's bubble goes below it: only where above would leave the window's top.
+fn tip_below(bar: Option<gpui::Bounds<gpui::Pixels>>) -> bool {
+    bar.is_some_and(|bar| bar.top() - px(TIP_GAP + TIP_HEIGHT) < px(0.))
+}
+
+/// A stretch's words in the mock's `.tip`, centred on the stretch at `mid` (0–1 along the bar),
+/// with its caret pointing at the stretch. Placed by the layout of the frame it is drawn in.
+fn tip(words: SharedString, mid: f32, below: bool, cx: &App) -> AnyElement {
+    let theme = cx.theme();
+    let background = theme.popover;
+    let (corner, caret_corner, gap) = if below {
+        (gpui::Anchor::TopCenter, gpui::Anchor::BottomCenter, TIP_GAP)
+    } else {
+        (
+            gpui::Anchor::BottomCenter,
+            gpui::Anchor::TopCenter,
+            -TIP_GAP,
+        )
+    };
+    let bubble = h_flex()
+        .debug_selector(|| "coverage-tip".into())
+        .h(px(TIP_HEIGHT))
+        .px(px(10.))
+        .rounded(px(8.))
+        .bg(background)
+        .shadow(dialogs::popover_shadow(theme.mode.is_dark()))
+        .child(text(12., 400, theme.popover_foreground, words).whitespace_nowrap());
+    let caret = gpui::canvas(
+        |_, _, _| {},
+        move |bounds, (), window, _| {
+            let (base, point) = if below {
+                (bounds.bottom(), bounds.top())
+            } else {
+                (bounds.top(), bounds.bottom())
+            };
+            let mut path = gpui::PathBuilder::fill();
+            path.move_to(gpui::point(bounds.left(), base));
+            path.line_to(gpui::point(bounds.right(), base));
+            path.line_to(gpui::point(bounds.center().x, point));
+            path.close();
+            if let Ok(path) = path.build() {
+                window.paint_path(path, background);
+            }
+        },
+    )
+    .size_full();
+    let caret = div()
+        .debug_selector(|| "coverage-tip-caret".into())
+        .w(px(CARET_WIDTH))
+        .h(px(CARET_DEPTH + 1.))
+        .child(caret);
+    // The caret overlaps the bubble's edge by a pixel, over its hairline, as the mock's does.
+    let caret_gap = if below { gap + 1. } else { gap - 1. };
+    // A point at the stretch's middle, on the bar's edge the bubble is on.
+    div()
+        .absolute()
+        .left(gpui::relative(mid))
+        .top(px(if below { BAR_HEIGHT } else { 0. }))
+        .w(px(0.))
+        .h(px(0.))
+        .child(
+            gpui::deferred(
+                gpui::anchored()
+                    .anchor(corner)
+                    .offset(gpui::point(px(0.), px(gap)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(bubble),
+            )
+            .with_priority(2),
+        )
+        .child(
+            gpui::deferred(
+                gpui::anchored()
+                    .anchor(caret_corner)
+                    .offset(gpui::point(px(0.), px(caret_gap)))
+                    .child(caret),
+            )
+            .with_priority(3),
+        )
+        .into_any_element()
+}
+
+fn bar(
+    row: usize,
+    pieces: &[timeline::Piece],
+    at: At,
+    scale: f32,
+    hover: &Hover,
+    cx: &App,
+) -> AnyElement {
     let states = States::current(cx);
     let surface = states.surface.0;
     let subtle = states.foreground_subtle.0;
@@ -1362,21 +1486,61 @@ fn bar(row: usize, pieces: &[timeline::Piece], at: At, scale: f32, cx: &App) -> 
                 .border_dashed()
                 .border_color(subtle),
         };
+        // The stretch's words show in a bubble of the page's own, above the bar: gpui's tooltip
+        // can only open below the pointer.
         match words::piece_tip(piece, at) {
-            Some(tip) => drawn
-                .id(("piece", row * 1000 + i))
-                .tooltip(move |window, cx| {
-                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
-                })
-                .into_any_element(),
+            Some(_) => {
+                let hover = hover.clone();
+                drawn
+                    .id(("piece", row * 1000 + i))
+                    .on_hover(move |on, window, _| {
+                        let mut h = hover.borrow_mut();
+                        if *on {
+                            h.on = Some((row, i));
+                        } else if h.on == Some((row, i)) {
+                            h.on = None;
+                        }
+                        window.refresh();
+                    })
+                    .into_any_element()
+            }
             None => drawn.into_any_element(),
         }
     });
+    let bubble = hover
+        .borrow()
+        .on
+        .filter(|(r, _)| *r == row)
+        .and_then(|(_, i)| {
+            let piece = pieces.get(i)?;
+            let words = words::piece_tip(piece, at)?;
+            let below = tip_below(hover.borrow().bars.get(&row).copied());
+            Some(tip(words.into(), (piece.x0 + piece.x1) / 2., below, cx))
+        });
+    // Where the bar is, for the next bubble's side; a bar that moved under its bubble asks for
+    // another frame.
+    let marker = {
+        let hover = hover.clone();
+        gpui::canvas(
+            move |bounds, window, _| {
+                let mut h = hover.borrow_mut();
+                if h.bars.insert(row, bounds) != Some(bounds) && h.on.is_some_and(|(r, _)| r == row)
+                {
+                    window.request_animation_frame();
+                }
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full()
+    };
     div()
         .debug_selector(move || format!("scope-bar-{row}"))
         .relative()
-        .h(px(10.))
+        .h(px(BAR_HEIGHT))
         .children(stretches)
+        .child(marker)
+        .children(bubble)
         .into_any_element()
 }
 

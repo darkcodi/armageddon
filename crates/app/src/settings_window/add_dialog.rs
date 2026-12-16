@@ -7,6 +7,7 @@ use std::time::Duration;
 use armageddon_proto::local_api::bridges::{
     BridgeLine, LogLevel, LogLine, RegenerateToken, RevealToken,
 };
+use armageddon_proto::local_api::wire::KeyringFailure;
 use armageddon_proto::local_api::{Bridge, BridgeStatus, Call};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Hsla,
@@ -394,6 +395,10 @@ impl AddDialog {
                     && store::acting("add-continue", cx) != ButtonState::Ready
                 {
                     return;
+                }
+                // An argument still being typed is one: it goes with the others.
+                if self.add.step == Step::Form {
+                    self.commit_arg(window, cx);
                 }
                 self.read_fields(cx);
                 let (known, _) = self.known(cx);
@@ -842,9 +847,20 @@ impl AddDialog {
             Kind::Command => "Armageddon starts the program and keeps it running",
             Kind::Url => "The bridge runs on its own and connects to Armageddon",
         };
+        // The keyring, when register couldn't use it: the step's own problem line at its top, in
+        // failed red after circle-alert, across the form's width; it wraps rather than leave the
+        // dialog.
+        let keyring = self.add.keyring.as_ref().map(|failure| {
+            h_flex().debug_selector(|| "add-keyring".into()).child(
+                ui::field_problem(Field::keyring(failure), cx)
+                    .flex_1()
+                    .min_w_0(),
+            )
+        });
         let mut form = v_flex()
             .mt(px(20.))
             .gap(px(12.))
+            .children(keyring)
             .child(row(
                 "Name",
                 v_flex()
@@ -951,9 +967,14 @@ impl AddDialog {
         let failed = states.failed.solid.0;
         let chips = self.add.fields.args.iter().enumerate().map(|(ix, arg)| {
             let wrong = self.add.problems.contains(&Field::Arg(ix));
+            let whole = SharedString::from(arg.clone());
+            // A chip never leaves the dialog: a long argument is cut with "…", its × (its icon's
+            // width) kept whole, and the whole argument shows on hover.
             h_flex()
                 .id(("arg", ix))
                 .debug_selector(move || format!("add-arg-{ix}"))
+                .max_w_full()
+                .min_w_0()
                 .h(px(24.))
                 .pl(px(8.))
                 .pr(px(4.))
@@ -961,10 +982,26 @@ impl AddDialog {
                 .rounded(px(6.))
                 .bg(theme.secondary)
                 .when(wrong, |s| s.border_1().border_color(failed))
-                .child(text(12., 400, theme.foreground, arg.clone()).font_family(MONO))
+                .tooltip(move |window, cx| {
+                    let whole = whole.clone();
+                    gpui_component::tooltip::Tooltip::element(move |_, _| {
+                        div()
+                            .debug_selector(move || format!("add-arg-tip-{ix}"))
+                            .child(whole.clone())
+                    })
+                    .build(window, cx)
+                })
+                .child(
+                    text(12., 400, theme.foreground, arg.clone())
+                        .font_family(MONO)
+                        .min_w_0()
+                        .truncate()
+                        .debug_selector(move || format!("add-arg-text-{ix}")),
+                )
                 .child(
                     div()
                         .id(("arg-remove", ix))
+                        .debug_selector(move || format!("add-arg-remove-{ix}"))
                         .cursor_pointer()
                         .child(icon("x", 12, subtle))
                         .on_click(cx.listener(move |this, _, _, cx| this.remove_arg(ix, cx))),
@@ -1608,7 +1645,8 @@ fn open(view: Entity<AddDialog>, window: &mut Window, cx: &mut App) {
 }
 
 /// What `--add` draws, for the pictures: frame `bridge-add-1`, `-2`, `-3`, `-3-waiting` or
-/// `-3-error`, and the URL bridge's where it differs.
+/// `-3-error`, and the URL bridge's where it differs; and the first step in states no frame
+/// draws: each keyring line, and a long argument's chip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AddFrame {
     Form(Kind),
@@ -1616,13 +1654,25 @@ pub enum AddFrame {
     Waiting(Kind),
     Connected(Kind),
     Failed,
+    /// The first step after register refused for the keyring: `KeyringFailure::KNOWN[ix]`.
+    Keyring(usize),
+    LongArgument,
 }
 
 impl AddFrame {
-    pub const WORDS: &str = "1, 1-url, 2, 3, 3-url, 3-waiting, 3-waiting-url or 3-error";
+    pub const WORDS: &str = "1, 1-url, 2, 3, 3-url, 3-waiting, 3-waiting-url, 3-error, \
+        1-keyring-absent, 1-keyring-no_answer, 1-keyring-refused, 1-keyring-unreadable, \
+        1-keyring-failed or 1-long-arg";
 
     pub fn from_words(words: &str) -> Option<Self> {
+        if let Some(value) = words.strip_prefix("1-keyring-") {
+            return KeyringFailure::KNOWN
+                .iter()
+                .position(|k| k.as_str() == value)
+                .map(AddFrame::Keyring);
+        }
         Some(match words {
+            "1-long-arg" => AddFrame::LongArgument,
             "1" => AddFrame::Form(Kind::Command),
             "1-url" => AddFrame::Form(Kind::Url),
             "2" => AddFrame::Token,
@@ -1639,7 +1689,7 @@ impl AddFrame {
         match self {
             AddFrame::Form(kind) | AddFrame::Waiting(kind) | AddFrame::Connected(kind) => kind,
             AddFrame::Token => Kind::Url,
-            AddFrame::Failed => Kind::Command,
+            AddFrame::Failed | AddFrame::Keyring(_) | AddFrame::LongArgument => Kind::Command,
         }
     }
 
@@ -1652,7 +1702,18 @@ impl AddFrame {
                 name: "Confluence".into(),
                 kind,
                 program: "~/bin/confluence-bridge".into(),
-                args: vec!["--site".into(), "acme.atlassian.net".into()],
+                args: if self == AddFrame::LongArgument {
+                    vec![
+                        "--site".into(),
+                        "acme.atlassian.net".into(),
+                        "--cql=space in (OPS, PLATFORM, PAYMENTS) and type = page and \
+                         lastmodified > now(\"-30d\") and label not in (archived, draft) \
+                         order by lastmodified desc"
+                            .into(),
+                    ]
+                } else {
+                    vec!["--site".into(), "acme.atlassian.net".into()]
+                },
                 env: vec![
                     EnvRow {
                         name: "CONFLUENCE_USER".into(),
@@ -1690,7 +1751,9 @@ impl AddFrame {
             Kind::Url => serde_json::json!({"mode": "url", "base_url": "http://127.0.0.1:47830"}),
         };
         let (status, hello) = match self {
-            AddFrame::Form(_) | AddFrame::Token => return None,
+            AddFrame::Form(_) | AddFrame::Token | AddFrame::Keyring(_) | AddFrame::LongArgument => {
+                return None;
+            }
             AddFrame::Waiting(_) => (
                 serde_json::json!({"state": "starting", "since": "2026-12-15T11:23:58Z"}),
                 serde_json::Value::Null,
@@ -1755,18 +1818,23 @@ impl SettingsWindow {
                     .flatten()
             });
             let step = match frame {
-                AddFrame::Form(_) => Step::Form,
+                AddFrame::Form(_) | AddFrame::Keyring(_) | AddFrame::LongArgument => Step::Form,
                 AddFrame::Token => Step::Token,
                 _ => Step::Connect,
             };
             view.add = Add::at(step, frame.fields(), id);
+            if let AddFrame::Keyring(ix) = frame {
+                view.add.keyring = KeyringFailure::KNOWN.get(ix).cloned();
+            }
             view.settled = step;
             view.pictured = pictured;
             view.show_fields(window, cx);
             view.look(window, cx);
             // As after Continue: the dialog's own, so nothing shows a ring until Tab.
             match frame {
-                AddFrame::Form(Kind::Command) => view.program.focus_handle(cx).focus(window, cx),
+                AddFrame::Form(Kind::Command) | AddFrame::Keyring(_) | AddFrame::LongArgument => {
+                    view.program.focus_handle(cx).focus(window, cx)
+                }
                 AddFrame::Form(Kind::Url) => {}
                 _ => view.own.focus(window, cx),
             }
@@ -2336,6 +2404,178 @@ pub(crate) mod tests {
         assert_eq!(problems, [Field::Program, Field::Arg(1)]);
     }
 
+    /// QA 46b81c0/02: register refused because of the keyring says so in one line at the top of
+    /// the first step, in the app's words for what the keyring did; never under Address. An
+    /// `unavailable` with no keyring detail stays "Armageddon couldn't add it".
+    #[gpui::test]
+    async fn the_keyring_is_said_at_the_top_of_the_first_step(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Url, cx).await;
+        fill(&a.dialog, cx, url);
+        let cases = [
+            (
+                "absent",
+                "Armageddon can't reach the keyring, so it can't keep the bridge's token",
+            ),
+            (
+                "no_answer",
+                "The keyring didn't answer: unlock it, then Continue",
+            ),
+            ("refused", "The keyring refused to keep the bridge's token"),
+            (
+                "unreadable",
+                "The keyring gave back a token Armageddon can't read",
+            ),
+            ("failed", "The keyring couldn't keep the bridge's token"),
+            ("melted", "The keyring couldn't keep the bridge's token"),
+        ];
+        for (n, (value, words)) in cases.into_iter().enumerate() {
+            let refusal: Response = serde_json::from_value(json!({"id": 0, "error": {
+                "code": "unavailable", "message": "the message is never shown",
+                "keyring": value}}))
+            .unwrap();
+            a.daemon.answer_with("bridges.register", refusal);
+            click(cx, "add-continue");
+            assert!(a.daemon.wait_for("bridges.register", n + 1));
+            until(&a.dialog, cx, |d| d.add.keyring.is_some()).await;
+            let said = flow(&a.dialog, cx, |d, _| {
+                d.add.keyring.as_ref().map(Field::keyring)
+            });
+            assert_eq!(said, Some(words), "{value}");
+            assert_eq!(flow(&a.dialog, cx, |d, _| d.add.step), Step::Form);
+            assert!(
+                flow(&a.dialog, cx, |d, _| d.add.problems.is_empty()),
+                "{value}"
+            );
+            let line = cx.debug_bounds("add-keyring").expect("the keyring's line");
+            let name = cx.debug_bounds("add-name").expect("Name");
+            assert!(
+                line.bottom() <= name.top(),
+                "{value}: {line:?} above {name:?}"
+            );
+            let words = cx.debug_bounds("field-problem").expect("its words");
+            let dialog = cx.debug_bounds("add-dialog").expect("the dialog");
+            assert!(
+                dialog.left() <= words.left() && words.right() <= dialog.right(),
+                "{value}: {words:?} inside {dialog:?}"
+            );
+        }
+
+        // Without the detail: the daemon stopping, as before, under the form.
+        let stopping: Response = serde_json::from_value(json!({"id": 0, "error": {
+            "code": "unavailable", "message": "stopping"}}))
+        .unwrap();
+        a.daemon.answer_with("bridges.register", stopping);
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| !d.add.problems.is_empty()).await;
+        assert_eq!(
+            flow(&a.dialog, cx, |d, _| d.add.problems.clone()),
+            [Field::Form]
+        );
+        assert_eq!(flow(&a.dialog, cx, |d, _| d.add.keyring.clone()), None);
+        assert!(cx.debug_bounds("add-keyring").is_none());
+    }
+
+    /// QA's NOTE on c8e71eb: an argument typed into its field, with no Space or Enter, goes
+    /// with Continue as the others do.
+    #[gpui::test]
+    async fn an_argument_still_being_typed_goes_with_continue(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, |f| {
+            command(f);
+            f.args = vec!["--scenario".into()];
+        });
+        click(cx, "add-arg");
+        cx.simulate_input("splunk");
+        cx.run_until_parked();
+        click(cx, "add-continue");
+        assert!(a.daemon.wait_for("bridges.register", 1));
+        let sent = sent(&a.daemon, "bridges.register");
+        assert_eq!(sent[0]["mode"]["args"], json!(["--scenario", "splunk"]));
+    }
+
+    /// The argument still being typed is checked as the others: refused, it is said on its
+    /// chip.
+    #[gpui::test]
+    async fn an_argument_still_being_typed_is_checked_as_the_others(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        let refusal: Response = serde_json::from_value(json!({"id": 0, "error": {
+            "code": "invalid_params", "message": "not UTF-8", "path": "mode.args[1]"}}))
+        .unwrap();
+        a.daemon.answer_with("bridges.register", refusal);
+        fill(&a.dialog, cx, |f| {
+            command(f);
+            f.args = vec!["--scenario".into()];
+        });
+        click(cx, "add-arg");
+        cx.simulate_input("splunk");
+        cx.run_until_parked();
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| !d.add.problems.is_empty()).await;
+        assert_eq!(
+            flow(&a.dialog, cx, |d, _| d.add.problems.clone()),
+            [Field::Arg(1)]
+        );
+        assert_eq!(
+            flow(&a.dialog, cx, |d, _| d.add.fields.args.clone()),
+            ["--scenario", "splunk"]
+        );
+        assert!(cx.debug_bounds("add-arg-1").is_some(), "a chip of its own");
+    }
+
+    /// QA b567722/05: a long argument's chip stays in the dialog, its text cut and its × whole;
+    /// the whole argument shows on hover.
+    #[gpui::test]
+    async fn a_long_arguments_chip_stays_in_the_dialog(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        let long = format!("--base={}", "a".repeat(292));
+        fill(&a.dialog, cx, |f| {
+            command(f);
+            f.args = vec!["--site".into(), long.clone()];
+        });
+        // The dialog's opening is over.
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        let dialog = cx.debug_bounds("add-dialog").expect("the dialog");
+        let chip = cx.debug_bounds("add-arg-1").expect("the long chip");
+        let remove = cx.debug_bounds("add-arg-remove-1").expect("its ×");
+        assert!(
+            dialog.left() <= chip.left() && chip.right() <= dialog.right(),
+            "{chip:?} in {dialog:?}"
+        );
+        assert!(
+            dialog.left() <= remove.left() && remove.right() <= dialog.right(),
+            "× {remove:?} in {dialog:?}"
+        );
+        assert!(remove.size.width >= px(12.), "the × whole: {remove:?}");
+        assert!(remove.right() <= chip.right(), "the × in its chip");
+        assert_eq!(chip.size.height, px(24.), "one line");
+        // Its text is cut, on one line, before the ×.
+        let words = cx.debug_bounds("add-arg-text-1").expect("its text");
+        assert!(words.size.height <= px(16.), "one line: {words:?}");
+        assert!(
+            words.right() <= remove.left(),
+            "{words:?} before {remove:?}"
+        );
+
+        cx.simulate_mouse_move(chip.center(), None, gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_mouse_move(
+            chip.center() + gpui::point(px(1.), px(0.)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let tip = cx
+            .debug_bounds("add-arg-tip-1")
+            .expect("the whole argument on hover");
+        assert!(tip.size.width > chip.size.width, "the whole of it: {tip:?}");
+    }
+
     /// The daemon goes while the form is open: Continue is disabled and nothing is sent.
     #[gpui::test]
     async fn offline_in_the_middle_registers_nothing(cx: &mut TestAppContext) {
@@ -2511,11 +2751,21 @@ pub(crate) mod tests {
             "3-waiting",
             "3-waiting-url",
             "3-error",
+            "1-keyring-absent",
+            "1-keyring-no_answer",
+            "1-keyring-refused",
+            "1-keyring-unreadable",
+            "1-keyring-failed",
+            "1-long-arg",
         ] {
             let frame = AddFrame::from_words(words).unwrap();
-            let has_bridge = !matches!(frame, AddFrame::Form(_) | AddFrame::Token);
+            let has_bridge = matches!(
+                frame,
+                AddFrame::Waiting(_) | AddFrame::Connected(_) | AddFrame::Failed
+            );
             assert_eq!(frame.bridge().is_some(), has_bridge, "{words}");
         }
         assert_eq!(AddFrame::from_words("4"), None);
+        assert_eq!(AddFrame::from_words("1-keyring-melted"), None);
     }
 }

@@ -21,7 +21,7 @@ use armageddon_proto::local_api::bridges::{
     GetBridge, NewCommand, NewEnvVar, NewMode, RegisterBridge, RemoveBridge, RestartBridge,
     TestBridge, UpdateBridge,
 };
-use armageddon_proto::local_api::wire::ApiErrorCode;
+use armageddon_proto::local_api::wire::{ApiErrorCode, KeyringFailure};
 use armageddon_proto::local_api::{Bridge, BridgeStatus, Mode};
 use armageddon_proto::settings::Secret;
 use armageddon_proto::{BridgeId, LoopbackUrl};
@@ -133,6 +133,22 @@ impl Field {
         }
     }
 
+    /// The app's words for the keyring, at the top of the first step: what register couldn't
+    /// do, and what to do about it. A value this build doesn't know reads as `failed`.
+    pub fn keyring(failure: &KeyringFailure) -> &'static str {
+        match failure {
+            KeyringFailure::Absent => {
+                "Armageddon can't reach the keyring, so it can't keep the bridge's token"
+            }
+            KeyringFailure::NoAnswer => "The keyring didn't answer: unlock it, then Continue",
+            KeyringFailure::Refused => "The keyring refused to keep the bridge's token",
+            KeyringFailure::Unreadable => "The keyring gave back a token Armageddon can't read",
+            KeyringFailure::Failed | KeyringFailure::Other(_) => {
+                "The keyring couldn't keep the bridge's token"
+            }
+        }
+    }
+
     /// The app's words under the field. The daemon's message is never shown.
     pub fn problem(self) -> &'static str {
         match self {
@@ -174,6 +190,8 @@ pub enum Answer {
     Lost,
     /// It wasn't done: the daemon refused it, or it never went out.
     Failed,
+    /// It wasn't done: the daemon couldn't use the keyring, which did this.
+    Keyring(KeyringFailure),
     /// What [`Effect::Look`] found.
     Found(Option<Box<Bridge>>),
 }
@@ -193,6 +211,12 @@ impl Answer {
                 }
                 ApiErrorCode::Conflict => Answer::Conflict,
                 ApiErrorCode::NotFound => Answer::Found(None),
+                // Only the code and its detail are read, never the message. Without the
+                // detail, `unavailable` is the daemon stopping.
+                ApiErrorCode::Unavailable => match e.keyring_failure() {
+                    Some(failure) => Answer::Keyring(failure.clone()),
+                    None => Answer::Failed,
+                },
                 _ => Answer::Failed,
             },
             CallError::Disconnected | CallError::Timeout => Answer::Lost,
@@ -299,6 +323,9 @@ pub struct Add {
     calling: Option<Called>,
     /// Problems from the daemon's last answer, by field.
     pub problems: Vec<Field>,
+    /// The keyring, when the daemon's last answer was that it couldn't use it: said at the top
+    /// of the first step.
+    pub keyring: Option<KeyringFailure>,
     /// The last step holds a failure until a hello, or Try again.
     held: bool,
 }
@@ -317,6 +344,7 @@ impl Add {
             sent: None,
             calling: None,
             problems: Vec::new(),
+            keyring: None,
             held: false,
         }
     }
@@ -464,6 +492,7 @@ impl Add {
     /// The person edited a field: its problem goes.
     pub fn edited(&mut self, field: Field) {
         self.problems.retain(|p| *p != field && *p != Field::Form);
+        self.keyring = None;
     }
 
     /// Continue, or Done on the last step.
@@ -484,6 +513,7 @@ impl Add {
                     }
                 };
                 self.problems.clear();
+                self.keyring = None;
                 match (&self.registration, &self.id) {
                     (Registration::Done, Some(id)) => {
                         if self.changed() {
@@ -638,6 +668,10 @@ impl Add {
                         }
                     }
                     Answer::Problems(paths) => self.problems_at(&paths),
+                    Answer::Keyring(failure) => {
+                        self.keyring = Some(failure);
+                        self.sent = None;
+                    }
                     // Not sent, or not known to be done: the form shows it changed, and
                     // Continue sends it again.
                     _ => self.sent = None,
@@ -677,6 +711,11 @@ impl Add {
             }
             Answer::Lost => {
                 self.registration = Registration::Lost;
+                None
+            }
+            Answer::Keyring(failure) => {
+                self.registration = Registration::None;
+                self.keyring = Some(failure);
                 None
             }
             Answer::Failed | Answer::Found(_) => {
@@ -921,6 +960,62 @@ mod tests {
             Some(Effect::Register(r)) => r,
             other => panic!("not a register: {other:?}"),
         }
+    }
+
+    /// `unavailable` reads as the keyring only by its detail, never its message; without the
+    /// detail it is the daemon stopping. The line stands until the next Continue or an edit.
+    #[test]
+    fn a_keyring_refusal_is_read_by_its_detail_and_goes_with_an_edit() {
+        let keyring = |failure: KeyringFailure| {
+            CallError::Api(ApiError::keyring(failure, "the keyring is on fire"))
+        };
+        for failure in KeyringFailure::KNOWN {
+            assert_eq!(
+                Answer::of(&keyring(failure.clone())),
+                Answer::Keyring(failure)
+            );
+        }
+        let stopping = CallError::Api(ApiError::new(
+            ApiErrorCode::Unavailable,
+            "keyring locked, says the message",
+        ));
+        assert_eq!(Answer::of(&stopping), Answer::Failed);
+        let elsewhere = CallError::Api(ApiError::with(
+            ApiErrorCode::Internal,
+            "",
+            ErrorDetails {
+                keyring: Some(KeyringFailure::Refused),
+                ..ErrorDetails::default()
+            },
+        ));
+        assert_eq!(
+            Answer::of(&elsewhere),
+            Answer::Failed,
+            "only under unavailable"
+        );
+
+        let mut add = command();
+        add.next(&[]);
+        add.answered(
+            Called::Register,
+            Answer::Keyring(KeyringFailure::Absent),
+            &[],
+            now(),
+        );
+        assert_eq!(add.keyring, Some(KeyringFailure::Absent));
+        assert_eq!(add.step, Step::Form);
+        assert!(add.problems.is_empty());
+        assert!(!add.busy(), "Continue tries again");
+        add.edited(Field::Name);
+        assert_eq!(add.keyring, None);
+        add.answered(
+            Called::Register,
+            Answer::Keyring(KeyringFailure::NoAnswer),
+            &[],
+            now(),
+        );
+        assert!(registered(add.next(&[])).id.is_some(), "registers again");
+        assert_eq!(add.keyring, None, "gone with Continue");
     }
 
     #[test]

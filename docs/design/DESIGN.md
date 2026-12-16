@@ -268,6 +268,13 @@ app's, except `{msg}`, the bridge's own message, shown as it came.
   Its token goes into the program's environment by itself, so it has no token step. A URL
   bridge takes three: "1 of 3" its name and address, "2 of 3" its access token, "3 of 3"
   connecting. The last step is worded as below in both.
+- **The keyring in Add bridge.** When register can't use the keyring, one line says so at the
+  top of the first step, in failed red after circle-alert, and Continue tries again: absent
+  "Armageddon can't reach the keyring, so it can't keep the bridge's token"; no_answer "The
+  keyring didn't answer: unlock it, then Continue"; refused "The keyring refused to keep the
+  bridge's token"; unreadable "The keyring gave back a token Armageddon can't read"; failed, or
+  a value this build doesn't know, "The keyring couldn't keep the bridge's token". An
+  `unavailable` with no keyring detail is the daemon stopping: "Armageddon couldn't add it".
 - **Durations.** Under 10 s with one decimal ("0.4 s"); under a minute in seconds; under an
   hour "25 min"; then "1 h 9 min" (or "3 h"); from 48 h, "2 d".
 

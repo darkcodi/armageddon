@@ -96,14 +96,20 @@ impl Api {
         }
     }
 
-    /// A call's whole answer line; pushes read meanwhile are kept.
-    pub async fn call(&mut self, method: &str, params: Value) -> Value {
+    /// Sends a call without waiting for its answer; returns its id.
+    pub async fn send(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next;
         self.next += 1;
         let mut line =
             serde_json::to_vec(&json!({"id": id, "method": method, "params": params})).unwrap();
         line.push(b'\n');
         self.write.write_all(&line).await.unwrap();
+        id
+    }
+
+    /// A call's whole answer line; pushes read meanwhile are kept.
+    pub async fn call(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send(method, params).await;
         loop {
             let line = self
                 .line(DEADLINE)

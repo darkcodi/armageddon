@@ -1,4 +1,6 @@
-//! The `bridges` and `coverage` topics (plan §3.3): one task, their only publisher.
+//! The `bridges`, `coverage`, `inbox`, `workstreams` and `notifications` topics (plan §3.3): one
+//! task, their only publisher. What it holds of the last three, and how it reads them, is
+//! [`live`](super::live).
 //!
 //! Every fact a bridge's status or coverage is made of marks it in [`Changes`]. The task takes
 //! the marks, recomputes what they touch, and pushes what changed. A status is recomputed on
@@ -6,9 +8,14 @@
 //! scope that goes stale by time alone is woken for: the task sleeps until the earliest
 //! `stale_at`.
 //!
+//! The proposals and the workstreams are marked the same way, inside the store job that changed
+//! them; a coverage change and midnight (`decided_today`) mark the proposals too, and a change
+//! of a bridge's status can change the summary's `behind`.
+//!
 //! A subscribe, and every read of the bridges, is a message to the task. It first takes what is
 //! marked, then answers from what it keeps, so a snapshot's `seq` is atomic with the pushes: the
-//! subscriber gets every push after it, and none it already has.
+//! subscriber gets every push after it, and none it already has. `notifications`' snapshot is
+//! empty: notices are moments.
 //!
 //! **The lag rule.** Each topic is a broadcast of [`TOPIC_CAPACITY`] encoded lines, shared by
 //! its subscribers. One more than that behind, a subscriber is told `lagged` and its
@@ -20,6 +27,7 @@ use std::future::pending;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use armageddon_proto::local_api::topics::Topic;
 use armageddon_proto::local_api::wire::encode_line;
 use armageddon_proto::local_api::{
     Bridge, BridgesChange, CoverageChange, Push, PushData, ScopeSummary, Snapshot, Subscribed,
@@ -27,6 +35,7 @@ use armageddon_proto::local_api::{
 use armageddon_proto::{BridgeId, ScopeId, Timestamp};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
+use super::live::{self, Live};
 use super::view;
 use crate::changes::Changes;
 use crate::registry::Registry;
@@ -83,6 +92,15 @@ impl Hub {
     }
 }
 
+/// Tests only: holds the topics task while `held` reads true. It takes no marks and answers
+/// nothing meanwhile; the asks that come wait, counted in `waiting`, and are answered once it
+/// is let go, after the marks.
+#[derive(Clone)]
+pub struct Hold {
+    pub held: watch::Receiver<bool>,
+    pub waiting: Arc<watch::Sender<usize>>,
+}
+
 /// A new subscription: its answer, and the pushes after it.
 pub struct Subscription {
     pub subscribed: Subscribed,
@@ -90,9 +108,33 @@ pub struct Subscription {
     pub hub: Arc<Hub>,
 }
 
+/// A topic the task publishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    Bridges,
+    Coverage,
+    Inbox,
+    Workstreams,
+    Notifications,
+}
+
+impl Which {
+    /// The task's topic; `None` for one it doesn't publish.
+    pub fn of(topic: &Topic) -> Option<Self> {
+        match topic {
+            Topic::Bridges => Some(Self::Bridges),
+            Topic::Coverage => Some(Self::Coverage),
+            Topic::Inbox => Some(Self::Inbox),
+            Topic::Workstreams => Some(Self::Workstreams),
+            Topic::Notifications => Some(Self::Notifications),
+            Topic::Activity | Topic::BridgeLog(_) => None,
+        }
+    }
+}
+
 enum Ask {
     Subscribe {
-        coverage: bool,
+        which: Which,
         reply: oneshot::Sender<Result<Subscription, String>>,
     },
     Bridges(oneshot::Sender<Vec<Bridge>>),
@@ -112,7 +154,7 @@ pub struct Topics {
 pub struct Stopping;
 
 impl Topics {
-    /// Starts the task. It ends when `stop` turns true.
+    /// Starts the task. It ends when `stop` turns true. `hold`: tests only.
     pub fn start(
         registry: Arc<Registry>,
         store: StoreHandle,
@@ -120,6 +162,7 @@ impl Topics {
         changes: Arc<Changes>,
         capacity: usize,
         stop: watch::Receiver<bool>,
+        hold: Option<Hold>,
     ) -> (Self, tokio::task::JoinHandle<()>) {
         let (asks, rx) = mpsc::channel(64);
         let task = Task {
@@ -129,9 +172,14 @@ impl Topics {
             changes,
             bridges_hub: Arc::new(Hub::new(capacity)),
             coverage_hub: Arc::new(Hub::new(capacity)),
+            inbox_hub: Arc::new(Hub::new(capacity)),
+            workstreams_hub: Arc::new(Hub::new(capacity)),
+            notices_hub: Arc::new(Hub::new(capacity)),
             bridges: BTreeMap::new(),
             scopes: BTreeMap::new(),
             stale_at: BTreeMap::new(),
+            live: Live::default(),
+            hold,
         };
         let handle = tokio::spawn(task.run(rx, stop));
         (Self { asks }, handle)
@@ -143,12 +191,9 @@ impl Topics {
         rx.await.map_err(|_| Stopping)
     }
 
-    /// Subscribes to `bridges`, or to `coverage`.
-    pub async fn subscribe(
-        &self,
-        coverage: bool,
-    ) -> Result<Result<Subscription, String>, Stopping> {
-        self.ask(|reply| Ask::Subscribe { coverage, reply }).await
+    /// Subscribes to `which`.
+    pub async fn subscribe(&self, which: Which) -> Result<Result<Subscription, String>, Stopping> {
+        self.ask(|reply| Ask::Subscribe { which, reply }).await
     }
 
     /// Every bridge, by id, as last pushed.
@@ -180,6 +225,12 @@ struct Task {
     scopes: BTreeMap<BridgeId, BTreeMap<ScopeId, ScopeSummary>>,
     /// When each bridge's first fresh scope goes stale by time alone.
     stale_at: BTreeMap<BridgeId, Timestamp>,
+    inbox_hub: Arc<Hub>,
+    workstreams_hub: Arc<Hub>,
+    notices_hub: Arc<Hub>,
+    /// The Inbox and the workstreams as last pushed.
+    live: Live,
+    hold: Option<Hold>,
 }
 
 impl Task {
@@ -188,12 +239,24 @@ impl Task {
             self.changes.bridge(&bridge.registration.id);
             self.changes.coverage(&bridge.registration.id);
         }
+        self.changes.proposals();
+        self.changes.workstreams();
         loop {
             if *stop.borrow_and_update() {
                 return;
             }
-            self.apply().await;
-            let wake = self.stale_at.values().min().copied();
+            let Some(waiting) = self.held(&mut stop, &mut asks).await else {
+                return;
+            };
+            self.respond(waiting).await;
+            let wake = self
+                .stale_at
+                .values()
+                .min()
+                .copied()
+                .into_iter()
+                .chain(self.live.next_midnight().map(Timestamp::from))
+                .min();
             let timer = self.timer.clone();
             let sleep = async move {
                 match wake {
@@ -209,10 +272,7 @@ impl Task {
                     }
                 }
                 ask = asks.recv() => match ask {
-                    Some(ask) => {
-                        self.apply().await;
-                        self.answer(ask);
-                    }
+                    Some(ask) => self.respond(vec![ask]).await,
                     None => return,
                 },
                 () = self.changes.changed() => {}
@@ -221,8 +281,68 @@ impl Task {
                     for (bridge, _) in self.stale_at.iter().filter(|(_, at)| **at <= now) {
                         self.changes.coverage(bridge);
                     }
+                    if self.live.next_midnight().is_some_and(|at| Timestamp::from(at) <= now) {
+                        self.changes.proposals();
+                    }
                 }
             }
+        }
+    }
+
+    /// Waits while the hold reads true, keeping the asks that come: those to answer. `None`:
+    /// the daemon is stopping.
+    async fn held(
+        &mut self,
+        stop: &mut watch::Receiver<bool>,
+        asks: &mut mpsc::Receiver<Ask>,
+    ) -> Option<Vec<Ask>> {
+        let mut waiting = Vec::new();
+        let Some(hold) = &mut self.hold else {
+            return Some(waiting);
+        };
+        while *hold.held.borrow_and_update() {
+            tokio::select! {
+                changed = hold.held.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                changed = stop.changed() => {
+                    if changed.is_err() || *stop.borrow() {
+                        return None;
+                    }
+                }
+                ask = asks.recv() => match ask {
+                    Some(ask) => {
+                        waiting.push(ask);
+                        hold.waiting.send_replace(waiting.len());
+                    }
+                    None => return None,
+                },
+            }
+        }
+        hold.waiting.send_replace(0);
+        Some(waiting)
+    }
+
+    /// Takes what is marked, then answers each ask: a snapshot is the state the pushes before
+    /// its `seq` made.
+    ///
+    /// A subscribe to `inbox` or `workstreams` while the task holds no good read of it reads
+    /// it again first: the read at start, or every read since, may have failed.
+    async fn respond(&mut self, asks: Vec<Ask>) {
+        self.apply().await;
+        let unread = |want: Which| {
+            asks.iter()
+                .any(|a| matches!(a, Ask::Subscribe { which, .. } if *which == want))
+        };
+        let inbox = unread(Which::Inbox) && self.live.inbox().is_none();
+        let workstreams = unread(Which::Workstreams) && self.live.workstreams().is_none();
+        if inbox || workstreams {
+            self.reread(inbox, workstreams).await;
+        }
+        for ask in asks {
+            self.answer(ask);
         }
     }
 
@@ -232,7 +352,8 @@ impl Task {
     fn answer(&mut self, ask: Ask) {
         match &ask {
             Ask::Subscribe {
-                coverage: false, ..
+                which: Which::Bridges,
+                ..
             }
             | Ask::Bridges(_) => {
                 let ids: BTreeSet<BridgeId> = self
@@ -247,15 +368,35 @@ impl Task {
                 }
             }
             Ask::Bridge(id, _) => self.refresh(id.clone()),
-            Ask::Subscribe { coverage: true, .. } | Ask::Scopes(_) => {}
+            Ask::Subscribe { .. } | Ask::Scopes(_) => {}
         }
+        // The refreshes may have turned a bridge's status.
+        self.runtime_behind();
         // A reply's receiver gone means the caller stopped waiting: nothing to do.
         match ask {
-            Ask::Subscribe { coverage, reply } => {
-                let (hub, snapshot) = if coverage {
-                    (&self.coverage_hub, Snapshot::Coverage(self.all_scopes()))
-                } else {
-                    (&self.bridges_hub, Snapshot::Bridges(self.listed()))
+            Ask::Subscribe { which, reply } => {
+                // A topic the task holds no good read of is refused, never answered empty. The
+                // words are the daemon's own: nothing of the store's error.
+                let (hub, snapshot) = match which {
+                    Which::Bridges => (&self.bridges_hub, Snapshot::Bridges(self.listed())),
+                    Which::Coverage => (&self.coverage_hub, Snapshot::Coverage(self.all_scopes())),
+                    Which::Inbox => match self.live.inbox() {
+                        Some(inbox) => (&self.inbox_hub, Snapshot::Inbox(Box::new(inbox))),
+                        None => {
+                            let _ = reply.send(Err("the Inbox couldn't be read".to_owned()));
+                            return;
+                        }
+                    },
+                    Which::Workstreams => match self.live.workstreams() {
+                        Some(list) => (&self.workstreams_hub, Snapshot::Workstreams(list)),
+                        None => {
+                            let _ = reply.send(Err("the workstreams couldn't be read".to_owned()));
+                            return;
+                        }
+                    },
+                    Which::Notifications => {
+                        (&self.notices_hub, Snapshot::Notifications(Vec::new()))
+                    }
                 };
                 let subscribed = Subscribed::new(hub.seq(), &snapshot)
                     .map(|subscribed| Subscription {
@@ -294,12 +435,14 @@ impl Task {
     }
 
     /// Takes what is marked, and pushes what changed: coverage first, since a bridge's view
-    /// holds its counts.
+    /// holds its counts; then the Inbox, whose summary holds what is behind, and the
+    /// workstreams.
     async fn apply(&mut self) {
         let dirty = self.changes.take();
         if dirty.is_empty() {
             return;
         }
+        let inbox = dirty.proposals || !dirty.coverage.is_empty() || !dirty.removed.is_empty();
         let mut touched: BTreeSet<BridgeId> = dirty.bridges;
         touched.extend(dirty.removed);
         for id in dirty.coverage {
@@ -308,6 +451,58 @@ impl Task {
         }
         for id in touched {
             self.refresh(id);
+        }
+        self.runtime_behind();
+        if inbox || dirty.workstreams {
+            self.reread(inbox, dirty.workstreams).await;
+        }
+    }
+
+    /// The summary's runtime part from the bridges' views, pushed if that changes it.
+    fn runtime_behind(&mut self) {
+        let bridges: Vec<&Bridge> = self.bridges.values().collect();
+        if let Some(change) = self.live.set_runtime(&bridges) {
+            self.inbox_hub.publish(&PushData::Inbox(change));
+        }
+    }
+
+    /// Reads the Inbox (when `inbox`) and the workstreams (when `workstreams`) in one store job,
+    /// with the queued notices, and pushes what differs. A part that fails is logged and keeps
+    /// its last good state: the next mark, or a subscribe while none is held, reads again.
+    async fn reread(&mut self, inbox: bool, workstreams: bool) {
+        let shown = self.live.shown();
+        let changes = self.changes.clone();
+        let timer = self.timer.clone();
+        let read = self
+            .store
+            .call(move |s| {
+                Ok(live::read(
+                    s,
+                    &changes,
+                    timer.now(),
+                    &shown,
+                    inbox,
+                    workstreams,
+                ))
+            })
+            .await;
+        let read = match read {
+            Ok(read) => read,
+            Err(e) => {
+                tracing::error!(error = %e, "couldn't read the Inbox and the workstreams");
+                return;
+            }
+        };
+        let pushes = self.live.take(read);
+        for change in pushes.inbox {
+            self.inbox_hub.publish(&PushData::Inbox(change));
+        }
+        for change in pushes.workstreams {
+            self.workstreams_hub.publish(&PushData::Workstreams(change));
+        }
+        for notice in pushes.notices {
+            self.notices_hub
+                .publish(&PushData::Notifications(Box::new(notice)));
         }
     }
 

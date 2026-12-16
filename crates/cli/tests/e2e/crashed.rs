@@ -34,6 +34,8 @@ use crate::killed::FileSecrets;
 const ROOT: &str = "ARMAGEDDON_E2E_CRASH_ROOT";
 /// The port it listens on.
 const PORT: &str = "ARMAGEDDON_E2E_CRASH_PORT";
+/// Set: it serves `dev.propose`.
+const DEV: &str = "ARMAGEDDON_E2E_CRASH_DEV";
 const READY: &str = "@@ready@@";
 /// The mock's outcome, held so the step comes first.
 const HOLD: &str = "hold:3";
@@ -67,7 +69,10 @@ fn crash_daemon() {
             secrets: Arc::new(FileSecrets::at(root.join("secrets.json"))),
             timer: Arc::new(SystemTimer),
             app_path: Some(std::env::current_exe().unwrap()),
-            tuning: Tuning::default(),
+            tuning: Tuning {
+                dev: std::env::var_os(DEV).is_some(),
+                ..Tuning::default()
+            },
         };
         let running = Daemon::start(config).await.unwrap();
         let mut changes = running.executor().changes();
@@ -161,6 +166,11 @@ struct CrashDaemon {
 
 impl CrashDaemon {
     fn start(root: &Path, port: u16, point: Option<PausePoint>) -> Self {
+        Self::start_with(root, port, point, false)
+    }
+
+    /// With `dev`, it serves `dev.propose`.
+    fn start_with(root: &Path, port: u16, point: Option<PausePoint>, dev: bool) -> Self {
         let mut command = Command::new(std::env::current_exe().unwrap());
         command
             .args([
@@ -178,6 +188,9 @@ impl CrashDaemon {
             .stderr(Stdio::inherit());
         if let Some(point) = point {
             command.env(PAUSE_VAR, point.name());
+        }
+        if dev {
+            command.env(DEV, "1");
         }
         let mut child = command.spawn().unwrap();
         let stdin = child.stdin.take().unwrap();
@@ -253,20 +266,35 @@ async fn said_hello(socket: &Path, id: &str) {
     }
 }
 
-/// Approves an action, kills the daemon at `point`, starts it again, and checks the mock
-/// executed the action once and the daemon has it done.
-async fn crash_at(point: PausePoint) {
-    let root = tempfile::tempdir().unwrap();
-    let run = root.path().join("run");
-    std::fs::create_dir(&run).unwrap();
-    std::fs::set_permissions(&run, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
-    let socket = run.join("api.sock");
-    let port = free_port();
+/// A crash test's folder, port and socket.
+struct Crash {
+    root: tempfile::TempDir,
+    port: u16,
+    socket: PathBuf,
+}
 
-    let mut first = CrashDaemon::start(root.path(), port, Some(point));
-    let mut api = Api::connect(&socket).await;
+impl Crash {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let run = root.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        std::fs::set_permissions(&run, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .unwrap();
+        let socket = run.join("api.sock");
+        Self {
+            root,
+            port: free_port(),
+            socket,
+        }
+    }
+}
+
+/// The URL mock `mock` registered on `first` and said hello; its state folder. The mock lives
+/// as long as what is returned.
+async fn mock_on(crash: &Crash, first: &CrashDaemon) -> (PathBuf, Proc) {
+    let mut api = Api::connect(&crash.socket).await;
     let (mock_port, token) = register_url(&mut api, "mock").await;
-    let state = root.path().join("url-bridges/mock");
+    let state = crash.root.path().join("url-bridges/mock");
     std::fs::create_dir_all(&state).unwrap();
     let mock = UrlMock {
         id: "mock".into(),
@@ -275,9 +303,17 @@ async fn crash_at(point: PausePoint) {
         token,
         state: state.clone(),
     };
-    let _mock = mock.spawn(&first.base);
-    said_hello(&socket, "mock").await;
-    drop(api);
+    let mock = mock.spawn(&first.base);
+    said_hello(&crash.socket, "mock").await;
+    (state, mock)
+}
+
+/// Approves an action, kills the daemon at `point`, starts it again, and checks the mock
+/// executed the action once and the daemon has it done.
+async fn crash_at(point: PausePoint) {
+    let crash = Crash::new();
+    let mut first = CrashDaemon::start(crash.root.path(), crash.port, Some(point));
+    let (state, _mock) = mock_on(&crash, &first).await;
     if matches!(point, PausePoint::PostAnswered | PausePoint::AnswerRecorded) {
         queue(&state, "message.send", &HOLD.parse::<Outcome>().unwrap()).unwrap();
     }
@@ -286,8 +322,13 @@ async fn crash_at(point: PausePoint) {
     let paused = format!("@@paused {}@@", point.name());
     first.line(|l| l == paused, "the daemon pauses");
     first.kill();
+    done_once(&crash, &state, point);
+}
 
-    let mut second = CrashDaemon::start(root.path(), port, None);
+/// Starts the daemon again on `crash`'s folder and checks the mock executed the action once
+/// and the daemon has it done, as killed at `point`.
+fn done_once(crash: &Crash, state: &Path, point: PausePoint) {
+    let mut second = CrashDaemon::start(crash.root.path(), crash.port, None);
     let done = second.line(
         |l| l.starts_with("@@changed ") && l.ends_with(" sent@@"),
         "the action is done",
@@ -299,7 +340,7 @@ async fn crash_at(point: PausePoint) {
         .to_owned();
     // The mock counts a key before it executes it, durably; it executed this one before it
     // pushed the outcome the daemon has just stored.
-    let counts = executions(&state).unwrap();
+    let counts = executions(state).unwrap();
     assert_eq!(
         counts.into_iter().collect::<Vec<_>>(),
         [(key.clone(), 1)],
@@ -310,7 +351,7 @@ async fn crash_at(point: PausePoint) {
     // Killed before its first call, it posts at the start, its first Post never made; after
     // it, the start asks instead (core counts asks in `asks`, beside its own loop's calls, and
     // the mock's hello to the new daemon may ask too).
-    let (calls, asks) = calls(&root.path().join("data/armageddon.db"), &key);
+    let (calls, asks) = calls(&crash.root.path().join("data/armageddon.db"), &key);
     let calls: Vec<&str> = calls.iter().map(String::as_str).collect();
     match point {
         PausePoint::Approved => assert_eq!(calls, ["post", "post"], "at {}", point.name()),
@@ -364,6 +405,46 @@ async fn killed_after_the_answer_before_the_outcome() {
 #[tokio::test(flavor = "multi_thread")]
 async fn killed_after_the_outcome_is_pushed_before_it_is_stored() {
     crash_at(PausePoint::OutcomeReceived).await;
+}
+
+/// I2 through the local API: an approval sent on the socket, its caller gone once the approval
+/// is committed and before its Post, and the daemon killed there. Started again, it posts the
+/// action, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_approval_on_the_socket_whose_caller_went_is_posted_once_after_a_kill() {
+    let crash = Crash::new();
+    let point = PausePoint::Approved;
+    let mut first = CrashDaemon::start_with(crash.root.path(), crash.port, Some(point), true);
+    let (state, _mock) = mock_on(&crash, &first).await;
+    let mut api = Api::connect(&crash.socket).await;
+    let proposed = api
+        .ok(
+            "dev.propose",
+            json!({
+                "key": "crash-socket-1", "workstream": {"target": "none"}, "bridge": "mock",
+                "kind": "message.send",
+                "payload": {"to": "slack:channel:C0123", "text": "a crash test"},
+                "packet": {"why_now": "a crash test", "provenance": {"by": "dev"},
+                    "prepared_at": jiff::Timestamp::now().to_string()}
+            }),
+        )
+        .await;
+    let id = proposed["proposal"].clone();
+    let proposal: armageddon_proto::local_api::proposals::Proposal =
+        serde_json::from_value(api.ok("proposals.get", json!({"id": id})).await).unwrap();
+    let What::Action(brief) = &proposal.brief.what else {
+        panic!("a suggestion")
+    };
+    let hash = proposal.payload_hash().unwrap().unwrap();
+    api.send(
+        "proposals.approve",
+        json!({"id": id, "revision": brief.revision, "payload_hash": hash}),
+    )
+    .await;
+    first.line(|l| l == "@@paused approved@@", "the daemon pauses");
+    drop(api);
+    first.kill();
+    done_once(&crash, &state, point);
 }
 
 #[test]

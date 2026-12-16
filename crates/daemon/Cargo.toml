@@ -22,7 +22,7 @@ flate2.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
-jiff.workspace = true
+jiff = { workspace = true, features = ["tz-system", "tzdb-zoneinfo"] }
 jsonschema.workspace = true
 jsonschema-regex.workspace = true
 jsonschema-value.workspace = true

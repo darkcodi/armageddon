@@ -8,7 +8,7 @@ use std::sync::Arc;
 use armageddon_core::store::Mode;
 use armageddon_proto::hello::{Warning, WarningCode};
 use armageddon_proto::limits::MAX_HELLO_SCHEMA_BYTES;
-use armageddon_proto::vocab::RequestKind;
+use armageddon_proto::vocab::{ActionKind, RequestKind};
 use armageddon_proto::{Hello, Problem};
 
 use crate::schema::{self, Compiled};
@@ -18,6 +18,8 @@ use crate::schema::{self, Compiled};
 pub struct Schemas {
     pub params: HashMap<RequestKind, Arc<Compiled>>,
     pub results: HashMap<RequestKind, Arc<Compiled>>,
+    /// Each vendor action kind's `payload_schema` (SPEC §15.4 makes it required).
+    pub payloads: HashMap<ActionKind, Arc<Compiled>>,
 }
 
 impl std::fmt::Debug for Schemas {
@@ -25,12 +27,13 @@ impl std::fmt::Debug for Schemas {
         f.debug_struct("Schemas")
             .field("params", &self.params.keys().collect::<Vec<_>>())
             .field("results", &self.results.keys().collect::<Vec<_>>())
+            .field("payloads", &self.payloads.keys().collect::<Vec<_>>())
             .finish()
     }
 }
 
 /// Checks `hello` for `422 invalid_hello`: proto's own checks, the registered address, and every
-/// schema. Gives the vendor request kinds' compiled schemas, or every problem found. Compiling
+/// schema. Gives the vendor kinds' compiled schemas, or every problem found. Compiling
 /// is CPU work, so this runs on a blocking thread.
 pub fn check(hello: &Hello, registered: &Mode) -> Result<Schemas, Vec<Problem>> {
     let mut problems = hello.check();
@@ -70,6 +73,14 @@ pub fn check(hello: &Hello, registered: &Mode) -> Result<Schemas, Vec<Problem>> 
         return Err(problems);
     }
     let mut out = Schemas::default();
+    for (i, action) in hello.action_kinds.iter().enumerate() {
+        if action.kind.standard().is_some() {
+            continue;
+        }
+        if let Some(v) = compiled.get(&format!("action_kinds[{i}].payload_schema")) {
+            out.payloads.insert(action.kind.clone(), v.clone());
+        }
+    }
     for (i, request) in hello.request_kinds.iter().enumerate() {
         if request.kind.standard().is_some() {
             continue;

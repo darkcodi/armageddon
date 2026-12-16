@@ -20,7 +20,31 @@
 //! | `scopes[i]` | `bridges.scan_now` | not one of the bridge's scopes |
 //! | `from` | `coverage` | not before `to` |
 //!
-//! A refusal's `message` never holds a value: a secret's least of all.
+//! M4's (`super::proposals`), from core's and proto's checks:
+//!
+//! | Path | Method | Why |
+//! | --- | --- | --- |
+//! | `payload`, `payload.…` | `dev.propose`, `save_draft`, `edit_and_approve` | the kind's payload check (`crate::payload`): a standard kind's by proto's types, a vendor kind's by its hello's `payload_schema`; `payload` alone when the daemon has no hello of the bridge it accepts |
+//! | `payload.<field>` | `dev.propose` | the kind's target field holds no ref |
+//! | `kind` | `dev.propose` | not declared in the bridge's hello, or set to Never |
+//! | `kind` | `autonomy.set`, `remove_override` | not a kind of the bridge with a level of its own |
+//! | `scope` | `autonomy.set`, `remove_override` | not one of the bridge's scopes |
+//! | `confirmed` | `autonomy.set` | Auto without the dialog's confirmation |
+//! | `seconds` | `autonomy.set` | a countdown of 0 or over 3,600 s |
+//! | `base_revision` | `save_draft`, `edit_and_approve` | no revision follows it |
+//! | `id` | `approve`, `edit_and_approve`, `answer_unknown`, `save_draft`, `reject` | a suggestion: it sends nothing, and is dismissed rather than rejected |
+//! | `items[i].id` | `approve_group` | a suggestion |
+//! | `before` | `proposals.list`, `workstreams.timeline` | not a cursor this daemon gave |
+//! | `context`, `context.events[i]` | `dev.propose` | over its bounds, or an event the store hasn't |
+//! | `text` | `workstreams.note`, `commitments.add` | empty |
+//! | `watch.…`, `until.…` | `workstreams.watch`, `proposals.defer` | a watch's subject, kinds or `by` refused |
+//!
+//! Besides, `not_found` for an id the store hasn't, `conflict` for a state or revision moved
+//! on (core's words say which), and `unknown_method` for `dev.propose` without `--dev`.
+//!
+//! A refusal's `message` never holds a value: a secret's least of all. One exception: a
+//! payload's problem (`payload.…`) may quote a part of the payload its caller sent, cut as the
+//! schema's check cuts it. It is answered only to that caller and logged nowhere.
 
 use std::time::Duration;
 
@@ -58,8 +82,8 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             ApiErrorCode::Internal,
             "answered by the connection",
         )),
-        // M4's methods, until this daemon serves them: as any method it doesn't have. Each is
-        // named, so a method added to proto stops the build here.
+        // M4's methods (`super::proposals`), those not served yet included. Each is named, so
+        // a method added to proto stops the build here.
         params @ (Params::WorkstreamsList(_)
         | Params::WorkstreamsGet(_)
         | Params::WorkstreamsTimeline(_)
@@ -89,9 +113,7 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         | Params::ProposalsAnswerUnknown(_)
         | Params::SuggestionsAccept(_)
         | Params::AutonomySet(_)
-        | Params::AutonomyRemoveOverride(_)) => {
-            Err(ApiError::unknown_method(params.method().as_str()))
-        }
+        | Params::AutonomyRemoveOverride(_)) => super::proposals::call(ctx, params).await,
         Params::Status(_) => ok(&status(ctx).await?),
         Params::BridgesList(_) => ok(&BridgeList {
             bridges: ctx.topics.bridges().await.map_err(stopping)?,

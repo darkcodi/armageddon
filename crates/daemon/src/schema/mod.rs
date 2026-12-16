@@ -241,6 +241,30 @@ fn build(
 /// Where `value` first breaks `schema`, as `path: message`; `None` if it holds. At most
 /// [`MAX_PROBLEM_BYTES`].
 pub fn first_problem(schema: &Compiled, value: &Value) -> Option<String> {
+    first_problem_at(schema, value).map(|p| problem(&p.at, p.message))
+}
+
+/// Where a value first breaks its schema, the place and the message apart.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Located {
+    /// Dotted from the value (`n`, `items[2].id`); empty at the value itself. At most
+    /// [`MAX_PROBLEM_BYTES`].
+    pub at: String,
+    /// At most [`MAX_PROBLEM_BYTES`]. It may quote a part of the value, cut.
+    pub message: String,
+}
+
+impl Located {
+    fn new(at: &str, message: String) -> Self {
+        Self {
+            at: cut(at.to_owned(), MAX_PROBLEM_BYTES),
+            message: cut(message, MAX_PROBLEM_BYTES),
+        }
+    }
+}
+
+/// As [`first_problem`], the place apart from the message.
+pub fn first_problem_at(schema: &Compiled, value: &Value) -> Option<Located> {
     if schema.check.is_valid(value) {
         return None;
     }
@@ -255,20 +279,21 @@ pub fn first_problem(schema: &Compiled, value: &Value) -> Option<String> {
     // Validation stops at its first error, so a failure kept in the slot came before it.
     let error = match (failure, error) {
         (Some((address, message)), _) => match pointer_to(value, address) {
-            Some(pointer) => return Some(problem(&dotted(&pointer), message)),
+            Some(pointer) => return Some(Located::new(&dotted(&pointer), message)),
             // A value jsonschema made for the keyword (a property's name): small, so it is
             // located the usual way, the slot no longer quiet.
             None => match validator.validate(value).err() {
                 Some(error) => error,
-                None => return Some(message),
+                None => return Some(Located::new("", message)),
             },
         },
         (None, Some(error)) => error,
         // The locator holds what the schema doesn't: two `oneOf` branches both hold.
         (None, None) => {
-            return Some(
+            return Some(Located::new(
+                "",
                 "doesn't match its schema (more than one of a oneOf's branches)".to_owned(),
-            );
+            ));
         }
     };
     let at = dotted(error.instance_path().as_str());
@@ -284,7 +309,7 @@ pub fn first_problem(schema: &Compiled, value: &Value) -> Option<String> {
         },
         _ => error.to_string(),
     };
-    Some(problem(&at, message))
+    Some(Located::new(&at, message))
 }
 
 /// `at: message`, or `message` at the value itself, cut to [`MAX_PROBLEM_BYTES`].

@@ -470,32 +470,24 @@ async fn stop_ends_within_its_graces_with_a_subscriber_to_a_busy_log_that_never_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn m4_methods_are_unknown_and_m4_topics_refused_until_this_daemon_serves_them() {
+async fn methods_and_the_topic_not_served_yet_are_unknown_and_refused() {
     let h = Harness::start(Options::default()).await;
     let mut c = Client::connect(&h.socket).await;
     c.hello("armctl").await;
-    let params = common::golden::load("methods/workstreams.list.json")["request"]["params"].clone();
-    let e = c.err("workstreams.list", params).await;
+    let params = common::golden::load("methods/activity.list.json")["request"]["params"].clone();
+    let e = c.err("activity.list", params).await;
     assert_eq!(e["code"], "unknown_method", "{e}");
     assert!(
-        e["message"].as_str().unwrap().contains("workstreams.list"),
+        e["message"].as_str().unwrap().contains("activity.list"),
         "{e}"
     );
-    for topic in ["inbox", "workstreams", "activity", "notifications"] {
-        let e = c.err("subscribe", json!({"topic": topic})).await;
-        assert_eq!(
-            (e["code"].as_str(), e["path"].as_str()),
-            (Some("invalid_params"), Some("topic")),
-            "{topic}: {e}"
-        );
-        assert!(
-            e["message"]
-                .as_str()
-                .unwrap()
-                .contains(&format!("`{topic}`")),
-            "{e}"
-        );
-    }
+    let e = c.err("subscribe", json!({"topic": "activity"})).await;
+    assert_eq!(
+        (e["code"].as_str(), e["path"].as_str()),
+        (Some("invalid_params"), Some("topic")),
+        "{e}"
+    );
+    assert!(e["message"].as_str().unwrap().contains("`activity`"), "{e}");
     // The connection still serves what it has.
     c.ok("status", json!({})).await;
     h.stop_now().await;

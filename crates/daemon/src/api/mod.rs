@@ -10,8 +10,10 @@
 //!   flight get [`ApiConfig::call_grace`] to finish before they are aborted.
 
 pub mod conn;
+pub mod live;
 pub mod methods;
 pub mod peer;
+pub mod proposals;
 pub mod topics;
 pub mod view;
 
@@ -42,6 +44,13 @@ pub struct Ctx {
     pub store: StoreHandle,
     pub status_board: Arc<StatusBoard>,
     pub topics: Topics,
+    /// M4's calls that return what core decided, carried inside their store job.
+    pub executor: Arc<crate::executor::Executor>,
+    /// Where each call marks what it changed, for the topics.
+    pub changes: Arc<crate::changes::Changes>,
+    pub payloads: Arc<crate::payload::Payloads>,
+    /// `--dev`: `dev.propose` is served.
+    pub dev: bool,
     pub timer: Arc<dyn Timer>,
     pub info: Info,
 }

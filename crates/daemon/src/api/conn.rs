@@ -39,7 +39,7 @@ use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::peer::Verdict;
-use super::topics::{Line, TOPIC_CAPACITY};
+use super::topics::{Line, TOPIC_CAPACITY, Which};
 use super::{Calls, Ctx, methods};
 
 /// How many lines may wait for the writer.
@@ -287,8 +287,16 @@ impl Conn {
         self.subscriptions.remove(&topic);
         let ctx = self.ctx.clone();
         let (subscribed, forwarder): (Subscribed, Forwarder) = match &topic {
-            Topic::Bridges | Topic::Coverage => {
-                let subscription = match ctx.topics.subscribe(topic == Topic::Coverage).await {
+            Topic::Bridges
+            | Topic::Coverage
+            | Topic::Inbox
+            | Topic::Workstreams
+            | Topic::Notifications => {
+                let which = match Which::of(&topic) {
+                    Some(which) => which,
+                    None => return Some(Response::error(id, internal("not the task's topic"))),
+                };
+                let subscription = match ctx.topics.subscribe(which).await {
                     Ok(Ok(s)) => s,
                     Ok(Err(e)) => return Some(Response::error(id, internal(e))),
                     Err(e) => {
@@ -309,9 +317,8 @@ impl Conn {
                     },
                 )
             }
-            // M4's topics, until this daemon serves them. Each is named, so a topic added to
-            // proto stops the build here.
-            Topic::Inbox | Topic::Workstreams | Topic::Activity | Topic::Notifications => {
+            // Served with M4-api-activity.
+            Topic::Activity => {
                 return Some(Response::error(
                     id,
                     ApiError::invalid_params(

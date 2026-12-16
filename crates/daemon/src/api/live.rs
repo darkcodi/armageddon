@@ -1,0 +1,446 @@
+//! The `inbox`, `workstreams` and `notifications` topics (plan §3.3): what the topics task holds
+//! of them, how it reads the store, and what it pushes.
+//!
+//! - **One read.** A mark of the proposals (the carry's, or a call's own job), a coverage
+//!   change and midnight lead to one store job. It reads the Inbox (core's, fitted), the
+//!   brief of each row that left it, and the notices the carry queued, together, so the queued
+//!   notices are exactly those of the state read. A mark of the workstreams reads their list.
+//! - **The diff.** A row new or changed is pushed `row`; a row gone, `removed`, with its brief
+//!   as it is now; the summary only when it differs. A workstream new or changed is `changed`;
+//!   one gone from the list, `removed`. The task answers a subscribe from what it holds after
+//!   its last read, so a snapshot and the pushes after it are the state. Pushes don't carry
+//!   `more` (what is past the bounds, counted): the snapshot does.
+//! - **Behind:** core's stale and failing scopes, then each enabled bridge the runtime finds
+//!   degraded (◌ in DESIGN's Bridge states: degraded, or waiting for the keyring) or failed (✕).
+//!   One needing its settings (●) isn't: its own card says so, and its scopes, gone stale, are
+//!   behind through coverage.
+//! - **Notices,** in the order they happened: the carry's (sent, failed, unknown, countdown
+//!   started), and `arrived` for each row new to the Inbox that needs you, made at or after the
+//!   read before. None for the first read: what is there at start isn't news. A notice's brief
+//!   is the proposal as the read finds it.
+
+use std::collections::{HashMap, HashSet};
+
+use armageddon_core::store::{CallError, Store, StoreError};
+use armageddon_proto::Timestamp;
+use armageddon_proto::local_api::bridges::{BlockedReason, Bridge, BridgeStatus};
+use armageddon_proto::local_api::proposals::{GetProposal, ProposalBrief};
+use armageddon_proto::local_api::workstreams::{ListWorkstreams, WorkstreamList};
+use armageddon_proto::local_api::{
+    Behind, Inbox, InboxChange, Lag, Notice, NoticeKind, ProposalId, Summary, WorkstreamsChange,
+};
+
+use crate::changes::Changes;
+
+/// What one store job read. A part that couldn't be read holds the store's error, for the
+/// log alone: the task keeps that topic's last good state.
+pub struct Read {
+    pub at: jiff::Timestamp,
+    /// `None`: the proposals weren't marked. With the rows shown before that the Inbox no
+    /// longer has, as they are now.
+    pub inbox: Option<Result<(Inbox, Vec<ProposalBrief>), StoreError>>,
+    /// `None`: the workstreams weren't marked.
+    pub workstreams: Option<Result<WorkstreamList, StoreError>>,
+    pub notices: Vec<Notice>,
+}
+
+/// Reads what is marked, on the store's thread: the Inbox at `now` (with the rows of `shown`
+/// it no longer has) when `inbox`, the workstream list when `workstreams`, and the queued
+/// notices always. Each part apart: one that fails leaves the others read. A notice whose
+/// proposal can't be read is logged and left out.
+pub fn read(
+    store: &Store,
+    changes: &Changes,
+    now: jiff::Timestamp,
+    shown: &[ProposalId],
+    inbox: bool,
+    workstreams: bool,
+) -> Read {
+    let inbox = inbox.then(|| {
+        let (midnight, _) = day(now);
+        let inbox = store.inbox(now, midnight)?;
+        let rows: HashSet<&ProposalId> = inbox.rows.iter().map(|r| &r.id).collect();
+        let mut removed = Vec::new();
+        for id in shown.iter().filter(|id| !rows.contains(id)) {
+            if let Some(brief) = brief(store, id)? {
+                removed.push(brief);
+            }
+        }
+        Ok((inbox, removed))
+    });
+    let workstreams = workstreams.then(|| {
+        let mut list = store.workstreams(&ListWorkstreams::default())?;
+        list.fit();
+        Ok(list)
+    });
+    let mut notices = Vec::new();
+    for queued in changes.take_notices() {
+        match brief(store, &queued.proposal) {
+            Ok(Some(proposal)) => notices.push(Notice {
+                at: queued.at,
+                what: queued.what,
+                proposal,
+            }),
+            Ok(None) => {}
+            Err(e) => tracing::error!(
+                proposal = queued.proposal.as_str(),
+                error = %e,
+                "a notice's proposal couldn't be read; the notice is left out"
+            ),
+        }
+    }
+    Read {
+        at: now,
+        inbox,
+        workstreams,
+        notices,
+    }
+}
+
+/// A proposal's brief now; `None` if the store has no such proposal.
+fn brief(store: &Store, id: &ProposalId) -> Result<Option<ProposalBrief>, StoreError> {
+    match store.proposal(&GetProposal { id: id.clone() }) {
+        Ok(proposal) => Ok(Some(proposal.brief)),
+        Err(CallError::Store(e)) => Err(e),
+        Err(CallError::Refused(_) | CallError::Random(_)) => Ok(None),
+    }
+}
+
+/// The start of `now`'s day on the machine's calendar, and the start of the next.
+pub fn day(now: jiff::Timestamp) -> (Timestamp, Option<jiff::Timestamp>) {
+    let zoned = now.to_zoned_datetime(jiff::tz::TimeZone::system());
+    let start = zoned.start_of_day().map_or(now, |z| z.timestamp());
+    let next = zoned
+        .tomorrow()
+        .and_then(|z| z.start_of_day())
+        .map(|z| z.timestamp())
+        .ok();
+    (start.into(), next)
+}
+
+/// What to push after a read, each topic's in order.
+#[derive(Debug, Default)]
+pub struct Pushes {
+    pub inbox: Vec<InboxChange>,
+    pub workstreams: Vec<WorkstreamsChange>,
+    pub notices: Vec<Notice>,
+}
+
+/// The `inbox` and `workstreams` topics as last pushed.
+#[derive(Default)]
+pub struct Live {
+    /// `None` before the first read of the proposals.
+    inbox: Option<Inbox>,
+    /// Core's summary as last read: the Inbox's, before the runtime's bridges are added.
+    core: Summary,
+    /// The enabled bridges the runtime finds behind.
+    runtime: Vec<Behind>,
+    /// `None` before the first read of the workstreams.
+    workstreams: Option<WorkstreamList>,
+    /// The previous read of the proposals: a row made at or after it is new.
+    since: Option<jiff::Timestamp>,
+    /// When the day turns, `decided_today` with it.
+    next_midnight: Option<jiff::Timestamp>,
+}
+
+impl Live {
+    /// The rows shown now.
+    pub fn shown(&self) -> Vec<ProposalId> {
+        self.inbox
+            .iter()
+            .flat_map(|i| i.rows.iter().map(|r| r.id.clone()))
+            .collect()
+    }
+
+    pub fn next_midnight(&self) -> Option<jiff::Timestamp> {
+        self.next_midnight
+    }
+
+    /// The Inbox as last read; `None` until a read succeeds. Never an unread state as empty.
+    pub fn inbox(&self) -> Option<Inbox> {
+        self.inbox.clone()
+    }
+
+    /// The workstreams as last read; `None` until a read succeeds.
+    pub fn workstreams(&self) -> Option<WorkstreamList> {
+        self.workstreams.clone()
+    }
+
+    /// Takes a read; gives what to push. The first good read of each topic pushes nothing:
+    /// nobody has subscribed before it. A part that failed is logged and changes nothing.
+    pub fn take(&mut self, read: Read) -> Pushes {
+        let mut pushes = Pushes {
+            notices: read.notices,
+            ..Pushes::default()
+        };
+        match read.inbox {
+            Some(Ok((inbox, removed))) => self.take_inbox(inbox, removed, read.at, &mut pushes),
+            Some(Err(e)) => tracing::error!(error = %e, "couldn't read the Inbox"),
+            None => {}
+        }
+        match read.workstreams {
+            Some(Ok(list)) => self.take_workstreams(list, &mut pushes),
+            Some(Err(e)) => tracing::error!(error = %e, "couldn't read the workstreams"),
+            None => {}
+        }
+        pushes.notices.sort_by_key(|n| n.at);
+        for notice in &mut pushes.notices {
+            notice.fit();
+        }
+        pushes
+    }
+
+    fn take_inbox(
+        &mut self,
+        read: Inbox,
+        removed: Vec<ProposalBrief>,
+        at: jiff::Timestamp,
+        pushes: &mut Pushes,
+    ) {
+        let (_, next_midnight) = day(at);
+        self.next_midnight = next_midnight;
+        let since = self.since.replace(at);
+        self.core = read.summary.clone();
+        let next = Inbox {
+            summary: compose(&self.core, &self.runtime),
+            ..read
+        };
+        let Some(old) = self.inbox.replace(next) else {
+            return;
+        };
+        let Some(next) = &self.inbox else { return };
+        for row in removed {
+            pushes
+                .inbox
+                .push(InboxChange::Removed { row: Box::new(row) });
+        }
+        let old_rows: HashMap<&ProposalId, &ProposalBrief> =
+            old.rows.iter().map(|r| (&r.id, r)).collect();
+        // The oldest first, so a client that applies them in order ends with the newest.
+        for row in next.rows.iter().rev() {
+            match old_rows.get(&row.id) {
+                Some(was) if *was == row => continue,
+                Some(_) => {}
+                None => {
+                    // One counting down doesn't need you: its notice is `countdown_started`.
+                    if row.needs_you && since.is_some_and(|s| row.created_at.as_jiff() >= s) {
+                        pushes.notices.push(Notice {
+                            at: row.created_at,
+                            what: NoticeKind::Arrived,
+                            proposal: row.clone(),
+                        });
+                    }
+                }
+            }
+            pushes.inbox.push(InboxChange::Row {
+                row: Box::new(row.clone()),
+            });
+        }
+        if next.summary != old.summary {
+            pushes.inbox.push(InboxChange::Summary {
+                summary: next.summary.clone(),
+            });
+        }
+        for change in &mut pushes.inbox {
+            change.fit();
+        }
+    }
+
+    fn take_workstreams(&mut self, next: WorkstreamList, pushes: &mut Pushes) {
+        let Some(old) = self.workstreams.replace(next) else {
+            return;
+        };
+        let Some(next) = &self.workstreams else {
+            return;
+        };
+        let ids: HashSet<_> = next.workstreams.iter().map(|w| &w.id).collect();
+        for gone in old.workstreams.iter().filter(|w| !ids.contains(&w.id)) {
+            pushes.workstreams.push(WorkstreamsChange::Removed {
+                id: gone.id.clone(),
+            });
+        }
+        let old: HashMap<_, _> = old.workstreams.iter().map(|w| (&w.id, w)).collect();
+        for head in next.workstreams.iter().rev() {
+            if old.get(&head.id).is_some_and(|was| *was == head) {
+                continue;
+            }
+            let mut head = head.clone();
+            head.fit();
+            pushes
+                .workstreams
+                .push(WorkstreamsChange::Changed { workstream: head });
+        }
+    }
+
+    /// The bridges the runtime finds behind, from their views: the summary pushed if that
+    /// changes it.
+    pub fn set_runtime(&mut self, bridges: &[&Bridge]) -> Option<InboxChange> {
+        let runtime = runtime_behind(bridges);
+        if runtime == self.runtime {
+            return None;
+        }
+        self.runtime = runtime;
+        let summary = compose(&self.core, &self.runtime);
+        let inbox = self.inbox.as_mut()?;
+        if inbox.summary == summary {
+            return None;
+        }
+        inbox.summary = summary.clone();
+        let mut change = InboxChange::Summary { summary };
+        change.fit();
+        Some(change)
+    }
+}
+
+/// Core's summary with the runtime's bridges behind after its scopes, fitted.
+fn compose(core: &Summary, runtime: &[Behind]) -> Summary {
+    let mut summary = core.clone();
+    summary.behind.extend(runtime.iter().cloned());
+    summary.fit();
+    summary
+}
+
+/// Each enabled bridge whose status is degraded or failed (DESIGN, Source health).
+fn runtime_behind(bridges: &[&Bridge]) -> Vec<Behind> {
+    bridges
+        .iter()
+        .filter(|b| b.enabled)
+        .filter_map(|b| {
+            let (lag, since) = match &b.status {
+                BridgeStatus::Degraded { since, .. }
+                | BridgeStatus::Blocked {
+                    since,
+                    reason: BlockedReason::KeyringUnavailable,
+                    ..
+                } => (Lag::Degraded, since),
+                BridgeStatus::Error { since, .. }
+                | BridgeStatus::Unreachable { since, .. }
+                | BridgeStatus::Exited { since, .. }
+                | BridgeStatus::Blocked { since, .. }
+                | BridgeStatus::Removing { since } => (Lag::Failed, since),
+                BridgeStatus::Starting { .. }
+                | BridgeStatus::NeedsSettings { .. }
+                | BridgeStatus::Ok { .. }
+                | BridgeStatus::Stopped { .. } => return None,
+            };
+            Some(Behind {
+                bridge: b.id.clone(),
+                lag,
+                scope: None,
+                complete_until: None,
+                since: *since,
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// The golden list's first bridge, with `status` and `enabled`.
+    fn bridge(id: &str, status: Value, enabled: bool) -> Bridge {
+        let golden: Value = serde_json::from_str(include_str!(
+            "../../../../fixtures/local_api/methods/bridges.list.json"
+        ))
+        .unwrap();
+        let mut bridge = golden["response"]["result"]["bridges"][0].clone();
+        bridge["id"] = json!(id);
+        bridge["status"] = status;
+        bridge["enabled"] = json!(enabled);
+        serde_json::from_value(bridge).unwrap()
+    }
+
+    const SINCE: &str = "2026-12-15T10:00:00Z";
+
+    #[test]
+    fn a_bridge_is_behind_when_degraded_or_failed_and_enabled() {
+        let cases = [
+            (
+                json!({"state": "degraded", "since": SINCE}),
+                Some(Lag::Degraded),
+            ),
+            (
+                json!({"state": "blocked", "since": SINCE, "reason": "keyring_unavailable"}),
+                Some(Lag::Degraded),
+            ),
+            (
+                json!({"state": "blocked", "since": SINCE, "reason": "token_missing"}),
+                Some(Lag::Failed),
+            ),
+            (json!({"state": "error", "since": SINCE}), Some(Lag::Failed)),
+            (json!({"state": "needs_settings", "since": SINCE}), None),
+            (
+                json!({"state": "unreachable", "since": SINCE, "failures": 3}),
+                Some(Lag::Failed),
+            ),
+            (
+                json!({"state": "removing", "since": SINCE}),
+                Some(Lag::Failed),
+            ),
+            (json!({"state": "ok", "since": SINCE}), None),
+            (json!({"state": "starting", "since": SINCE}), None),
+            (json!({"state": "stopped", "since": SINCE}), None),
+        ];
+        for (status, lag) in cases {
+            let on = bridge("b1", status.clone(), true);
+            let got: Vec<Lag> = runtime_behind(&[&on]).iter().map(|b| b.lag).collect();
+            assert_eq!(got, lag.into_iter().collect::<Vec<_>>(), "{status}");
+            let off = bridge("b1", status.clone(), false);
+            assert!(runtime_behind(&[&off]).is_empty(), "disabled: {status}");
+        }
+    }
+
+    #[test]
+    fn the_runtime_s_bridges_come_after_core_s_scopes_and_change_the_summary_once() {
+        let mut live = Live::default();
+        let at = jiff::Timestamp::now();
+        let core_behind = Behind {
+            bridge: "b2".parse().unwrap(),
+            lag: Lag::Stale,
+            scope: Some("dms".parse().unwrap()),
+            complete_until: None,
+            since: at.into(),
+        };
+        let inbox = Inbox {
+            rows: Vec::new(),
+            more: 0,
+            summary: Summary {
+                behind: vec![core_behind.clone()],
+                ..Summary::default()
+            },
+        };
+        let read = Read {
+            at,
+            inbox: Some(Ok((inbox, Vec::new()))),
+            workstreams: None,
+            notices: Vec::new(),
+        };
+        assert!(
+            live.take(read).inbox.is_empty(),
+            "the first read pushes nothing"
+        );
+        let failing = bridge("b1", json!({"state": "error", "since": SINCE}), true);
+        let Some(InboxChange::Summary { summary }) = live.set_runtime(&[&failing]) else {
+            panic!("no summary pushed");
+        };
+        let bridges: Vec<&str> = summary.behind.iter().map(|b| b.bridge.as_str()).collect();
+        assert_eq!(bridges, ["b2", "b1"]);
+        assert_eq!(live.inbox().unwrap().summary, summary);
+        assert!(live.set_runtime(&[&failing]).is_none(), "the same again");
+    }
+
+    #[test]
+    fn a_day_starts_at_or_before_now_and_the_next_after_it() {
+        let now = jiff::Timestamp::now();
+        let (start, next) = day(now);
+        let next = next.unwrap();
+        assert!(start.as_jiff() <= now);
+        assert!(next > now);
+        assert!(next.duration_since(start.as_jiff()) <= jiff::SignedDuration::from_hours(25));
+    }
+}

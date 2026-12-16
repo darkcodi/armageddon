@@ -36,6 +36,10 @@ pub struct Options {
     pub call_grace: Duration,
     pub topic_capacity: usize,
     pub links: LinksConfig,
+    /// `--dev`: `dev.propose` is served.
+    pub dev: bool,
+    /// Holds the topics task.
+    pub topics_hold: Option<armageddond::api::topics::Hold>,
 }
 
 impl Default for Options {
@@ -51,6 +55,8 @@ impl Default for Options {
                 health_every: Duration::from_millis(200),
                 ..LinksConfig::default()
             },
+            dev: false,
+            topics_hold: None,
         }
     }
 }
@@ -143,6 +149,8 @@ impl Harness {
                     path: Some(format!("{}:/usr/bin:/bin", self.bin.display()).into()),
                 },
                 inherited_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+                dev: o.dev,
+                topics_hold: o.topics_hold.clone(),
                 ..Tuning::default()
             },
         }
@@ -155,6 +163,11 @@ impl Harness {
     /// The keyring the next start uses.
     pub fn set_secrets(&mut self, secrets: Arc<dyn Secrets>) {
         self.options.secrets = Some(secrets);
+    }
+
+    /// The app the next start lets decide: `None`, this test binary.
+    pub fn set_app(&mut self, app: Option<PathBuf>) {
+        self.options.app = app;
     }
 
     pub fn daemon(&self) -> &Running {

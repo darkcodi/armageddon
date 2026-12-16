@@ -70,6 +70,9 @@ struct Flags {
     /// The keyring service the bridges' tokens are kept under
     #[arg(long, default_value = DEFAULT_SERVICE, value_name = "NAME")]
     keyring_service: String,
+    /// Serves `dev.propose`, the injector that stands in for an agent: for development only
+    #[arg(long)]
+    dev: bool,
     /// error, warn, info, debug or trace
     #[arg(long, default_value = "info", value_name = "LEVEL")]
     log_level: tracing::Level,
@@ -154,7 +157,10 @@ fn main() -> ExitCode {
         secrets: Arc::new(KeyringSecrets::new(flags.keyring_service)),
         timer: Arc::new(SystemTimer),
         app_path: None,
-        tuning: Tuning::default(),
+        tuning: Tuning {
+            dev: flags.dev,
+            ..Tuning::default()
+        },
     };
     let notifier = Notifier::from_env(var);
     armageddond::daemon::run_on(

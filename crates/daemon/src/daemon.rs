@@ -80,6 +80,10 @@ pub struct Tuning {
     pub lookup: Lookup,
     /// What bridges inherit of the daemon's environment.
     pub inherited_env: Vec<(String, String)>,
+    /// `--dev`: `dev.propose` is served. Off, it is `unknown_method`.
+    pub dev: bool,
+    /// Tests only: holds the topics task.
+    pub topics_hold: Option<api::topics::Hold>,
 }
 
 impl Default for Tuning {
@@ -95,6 +99,8 @@ impl Default for Tuning {
             call_grace: Duration::from_secs(5),
             lookup: Lookup::from_env(),
             inherited_env: inherited(std::env::vars()),
+            dev: false,
+            topics_hold: None,
         }
     }
 }
@@ -322,6 +328,7 @@ async fn assemble(
         tuning,
         started_at,
     } = pieces;
+    let tuning_dev = tuning.dev;
     let database = data_dir.join("armageddon.db");
     private_database(&database).map_err(|e| StartError::Other(format!("the database: {e}")))?;
     let store =
@@ -397,6 +404,7 @@ async fn assemble(
         links.clone(),
         supervisor.clone(),
         timer.clone(),
+        changes.clone(),
         ExecutorConfig::default(),
     );
     if let Some(parts) = parts.as_mut() {
@@ -413,6 +421,7 @@ async fn assemble(
         executor.clone(),
     );
     let (topics_stop, topics_stopped) = watch::channel(false);
+    let changes_for_api = changes.clone();
     let (topics, topics_task) = Topics::start(
         registry.clone(),
         store.clone(),
@@ -420,6 +429,7 @@ async fn assemble(
         changes,
         tuning.limits.topic_capacity,
         topics_stopped,
+        tuning.topics_hold.clone(),
     );
     let app = match app_path {
         Some(path) => std::fs::canonicalize(&path).unwrap_or(path),
@@ -434,6 +444,10 @@ async fn assemble(
         store: store.clone(),
         status_board: board,
         topics,
+        executor: executor.clone(),
+        changes: changes_for_api,
+        payloads: crate::payload::Payloads::new(links.clone()),
+        dev: tuning_dev,
         timer,
         info: Info {
             started_at: started_at.into(),

@@ -18,8 +18,11 @@
 //!   daemon's [`Timer`] until then or until any carry pokes it, and runs `wake(now)`, at once
 //!   for a time already past.
 //! - **Anomaly:** an error in the daemon's log and in the bridge's (`bridges.log`).
-//! - **Changed:** on a broadcast channel ([`Executor::changes`]); a receiver that lags skips,
-//!   and reads the store again.
+//! - **Changed:** marked for the topics task in [`Changes`], with a notice queued for each
+//!   proposal that started a countdown or ended its send (sent, failed, unknown), in order;
+//!   any workstream, watch or returned deferral marks the workstreams too. The task reads the
+//!   store again, so nothing marked is ever lost. Each is also sent on a broadcast channel
+//!   ([`Executor::changes`]), for tests and logs: a receiver that lags skips.
 //!
 //! **Stop** ([`Executor::shutdown`], before Links' and the store's): no call starts any more;
 //! every call in flight is cut, and its guard answers; the answerer records the queue within
@@ -36,12 +39,16 @@ use std::time::Duration;
 use armageddon_bridge::PreparedAction;
 use armageddon_core::effects::{Changed, Effect, Executed, GetAnswer, PostAnswer, Pushed};
 use armageddon_core::store::{CallError, PayloadCheck, Store, StoreError};
-use armageddon_proto::local_api::ProposalBrief;
+use armageddon_proto::local_api::autonomy::{Autonomy, RemoveOverride, SetAutonomy};
 use armageddon_proto::local_api::bridges::DaemonEvent;
+use armageddon_proto::local_api::dev::{DevPropose, Proposed};
 use armageddon_proto::local_api::proposals::{
     AnswerUnknown, Approve, ApproveGroup, EditAndApprove, GroupApproved,
 };
+use armageddon_proto::local_api::proposals::{Author, DeferProposal, GetProposal, Watch};
 use armageddon_proto::local_api::recent::CheckAction;
+use armageddon_proto::local_api::workstreams::AddWatch;
+use armageddon_proto::local_api::{NoticeKind, ProposalBrief, StateName};
 use armageddon_proto::{ActionOutcome, BridgeId, IdempotencyKey};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
@@ -49,6 +56,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 pub use wire::{get_answer, post_answer};
 
+use crate::changes::{Changes, Queued};
 use crate::links::Links;
 use crate::pause::{self, PausePoint};
 use crate::store::{StoreCallError, StoreHandle};
@@ -93,6 +101,7 @@ pub struct Executor {
     links: Arc<Links>,
     supervisor: Arc<Supervisor>,
     timer: Arc<dyn Timer>,
+    changes: Arc<Changes>,
     config: ExecutorConfig,
     runtime: Handle,
     changed: broadcast::Sender<Changed>,
@@ -118,6 +127,7 @@ impl Executor {
         links: Arc<Links>,
         supervisor: Arc<Supervisor>,
         timer: Arc<dyn Timer>,
+        changes: Arc<Changes>,
         config: ExecutorConfig,
     ) -> Arc<Self> {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -127,6 +137,7 @@ impl Executor {
             links,
             supervisor,
             timer,
+            changes,
             config,
             runtime: Handle::current(),
             changed: broadcast::channel(config.changes.max(1)).0,
@@ -148,7 +159,8 @@ impl Executor {
         executor
     }
 
-    /// What changed, for M4-api's topics. A receiver that falls behind skips.
+    /// What changed, for tests and logs: the topics read [`Changes`]. A receiver that falls
+    /// behind skips.
     pub fn changes(&self) -> broadcast::Receiver<Changed> {
         self.changed.subscribe()
     }
@@ -213,6 +225,58 @@ impl Executor {
             .await
     }
 
+    /// `proposals.defer`.
+    pub async fn defer(&self, params: DeferProposal) -> Result<ProposalBrief, ExecutorError> {
+        self.refusable(move |s, now| s.defer(&params, now)).await
+    }
+
+    /// `workstreams.watch`.
+    pub async fn add_watch(&self, params: AddWatch) -> Result<Watch, ExecutorError> {
+        self.refusable(move |s, now| s.add_watch(&params, now))
+            .await
+    }
+
+    /// `autonomy.set`.
+    pub async fn set_autonomy(&self, params: SetAutonomy) -> Result<Autonomy, ExecutorError> {
+        self.refusable(move |s, now| s.set_autonomy(&params, now))
+            .await
+    }
+
+    /// `autonomy.remove_override`.
+    pub async fn remove_override(&self, params: RemoveOverride) -> Result<Autonomy, ExecutorError> {
+        self.refusable(move |s, now| s.remove_override(&params, now))
+            .await
+    }
+
+    /// `dev.propose`, its payload checked by `check`.
+    pub async fn propose(
+        &self,
+        params: DevPropose,
+        check: Arc<dyn PayloadCheck + Send + Sync>,
+    ) -> Result<Proposed, ExecutorError> {
+        let changes = self.changes.clone();
+        self.refusable(move |s, now| {
+            let (proposed, executed) = s.propose(&params, &Author::Dev, check.as_ref(), now)?;
+            // One made counting down has no transition into it for the carry to see.
+            if proposed.created {
+                let get = GetProposal {
+                    id: proposed.proposal.clone(),
+                };
+                if s.proposal(&get)
+                    .is_ok_and(|p| p.brief.state.name() == StateName::CountingDown)
+                {
+                    changes.notice(Queued {
+                        at: now.into(),
+                        what: NoticeKind::CountdownStarted,
+                        proposal: proposed.proposal.clone(),
+                    });
+                }
+            }
+            Ok((proposed, executed))
+        })
+        .await
+    }
+
     /// `bridges.check_action`.
     pub async fn check_action(&self, params: CheckAction) -> Result<(), ExecutorError> {
         self.refusable(move |s, now| s.check_action(&params, now).map(|e| ((), e)))
@@ -226,15 +290,48 @@ impl Executor {
         let Executed {
             effects,
             changed,
-            // M4-api pushes these on their topics (workstreams, the Inbox, Activity).
-            workstreams: _,
-            watches: _,
-            returned: _,
-            stale: _,
+            workstreams,
+            watches,
+            returned,
+            stale,
+            // M4-api-activity pushes these on `activity`.
             activity: _,
-            suggested: _,
-            withdrawn: _,
+            suggested,
+            withdrawn,
         } = executed;
+        // The topics read the store again: marked first, in the store's own job. A suggestion
+        // is in no workstream: made or withdrawn, it changes the Inbox alone.
+        if !changed.is_empty()
+            || !returned.is_empty()
+            || !stale.is_empty()
+            || !suggested.is_empty()
+            || !withdrawn.is_empty()
+        {
+            self.changes.proposals();
+        }
+        if !changed.is_empty()
+            || !returned.is_empty()
+            || !stale.is_empty()
+            || !workstreams.is_empty()
+            || !watches.is_empty()
+        {
+            self.changes.workstreams();
+        }
+        let at = self.timer.now().into();
+        for change in &changed {
+            let what = match change.to {
+                StateName::CountingDown => NoticeKind::CountdownStarted,
+                StateName::Sent => NoticeKind::Sent,
+                StateName::Failed => NoticeKind::Failed,
+                StateName::Unknown => NoticeKind::Unknown,
+                _ => continue,
+            };
+            self.changes.notice(Queued {
+                at,
+                what,
+                proposal: change.proposal.clone(),
+            });
+        }
         for effect in effects {
             match effect {
                 Effect::Post {
@@ -349,7 +446,9 @@ impl Executor {
             .await
     }
 
-    /// As [`run`](Self::run), for a call core may refuse.
+    /// As [`run`](Self::run), for a call core may refuse. One that succeeds marks the proposals
+    /// and the workstreams, inside its job: what core changed may have no transition to carry
+    /// (a proposal made, a watch added).
     async fn refusable<T, F>(&self, job: F) -> Result<T, ExecutorError>
     where
         T: Send + 'static,
@@ -363,6 +462,8 @@ impl Executor {
                 Ok(job(s, timer.now()).map(|(answer, executed)| {
                     if let Some(me) = me.upgrade() {
                         me.carry(executed);
+                        me.changes.proposals();
+                        me.changes.workstreams();
                     }
                     answer
                 }))
@@ -375,7 +476,7 @@ impl Executor {
     /// point after its commit.
     async fn approving<T, F>(&self, job: F) -> Result<T, ExecutorError>
     where
-        T: Send + 'static,
+        T: ApprovedRows + Send + 'static,
         F: FnOnce(
                 &mut Store,
                 jiff::Timestamp,
@@ -383,8 +484,21 @@ impl Executor {
             + Send
             + 'static,
     {
+        let changes = self.changes.clone();
         self.refusable(move |s, now| {
             let approved = job(s, now)?;
+            // Approved: its proposal is sending, or counting down. Core names no `Changed` for
+            // the approval itself, which the call's own answer carries: a countdown it started
+            // is told from there.
+            for row in approved.answer.rows() {
+                if row.state.name() == StateName::CountingDown {
+                    changes.notice(Queued {
+                        at: now.into(),
+                        what: NoticeKind::CountdownStarted,
+                        proposal: row.id.clone(),
+                    });
+                }
+            }
             if approved
                 .effects
                 .iter()
@@ -730,6 +844,23 @@ fn after_recheck(now: jiff::Timestamp) -> jiff::Timestamp {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The proposals an approval's answer holds, each as it is after it.
+pub trait ApprovedRows {
+    fn rows(&self) -> Vec<&ProposalBrief>;
+}
+
+impl ApprovedRows for ProposalBrief {
+    fn rows(&self) -> Vec<&ProposalBrief> {
+        vec![self]
+    }
+}
+
+impl ApprovedRows for GroupApproved {
+    fn rows(&self) -> Vec<&ProposalBrief> {
+        self.rows.iter().collect()
+    }
 }
 
 #[cfg(test)]

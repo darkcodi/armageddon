@@ -7,11 +7,17 @@
 //! A mark takes a std mutex for an insert and wakes the task. Nothing waits on the task, and
 //! the sets hold each bridge at most once, so a burst of marks coalesces into one recompute and
 //! memory stays bounded by the bridges.
+//!
+//! The proposals and the workstreams are marked the same way, by the executor's carry and by
+//! each call's own store job, inside that job: the task reads the store again and pushes what
+//! differs. A notice is a moment, not state, so it isn't marked but queued, one per transition,
+//! in order: at most [`MAX_NOTICES`], the oldest dropped past it with a warning.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use armageddon_proto::BridgeId;
+use armageddon_proto::local_api::{NoticeKind, ProposalId};
+use armageddon_proto::{BridgeId, Timestamp};
 use tokio::sync::Notify;
 
 /// What changed, by bridge.
@@ -23,17 +29,38 @@ pub struct Dirty {
     pub coverage: BTreeSet<BridgeId>,
     /// Removed: its scopes and its row go.
     pub removed: BTreeSet<BridgeId>,
+    /// A proposal changed: the Inbox is read again.
+    pub proposals: bool,
+    /// A workstream changed: the list is read again.
+    pub workstreams: bool,
 }
 
 impl Dirty {
     pub fn is_empty(&self) -> bool {
-        self.bridges.is_empty() && self.coverage.is_empty() && self.removed.is_empty()
+        self.bridges.is_empty()
+            && self.coverage.is_empty()
+            && self.removed.is_empty()
+            && !self.proposals
+            && !self.workstreams
     }
+}
+
+/// How many notices wait for the task at most. The task drains them at every wake, so this
+/// is never reached unless it is stuck.
+pub const MAX_NOTICES: usize = 4096;
+
+/// A notice waiting to be pushed: its proposal's brief is read when it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Queued {
+    pub at: Timestamp,
+    pub what: NoticeKind,
+    pub proposal: ProposalId,
 }
 
 #[derive(Debug, Default)]
 pub struct Changes {
     dirty: Mutex<Dirty>,
+    notices: Mutex<VecDeque<Queued>>,
     wake: Notify,
 }
 
@@ -62,6 +89,36 @@ impl Changes {
     pub fn removed(&self, id: &BridgeId) {
         self.dirty().removed.insert(id.clone());
         self.wake.notify_one();
+    }
+
+    /// A proposal changed.
+    pub fn proposals(&self) {
+        self.dirty().proposals = true;
+        self.wake.notify_one();
+    }
+
+    /// A workstream changed.
+    pub fn workstreams(&self) {
+        self.dirty().workstreams = true;
+        self.wake.notify_one();
+    }
+
+    /// Queues a notice, after those queued before it.
+    pub fn notice(&self, queued: Queued) {
+        let mut notices = self.notices.lock().unwrap_or_else(PoisonError::into_inner);
+        if notices.len() >= MAX_NOTICES {
+            notices.pop_front();
+            tracing::warn!("a notice was dropped: more than {MAX_NOTICES} waited");
+        }
+        notices.push_back(queued);
+        drop(notices);
+        self.wake.notify_one();
+    }
+
+    /// The notices queued, oldest first, leaving none.
+    pub fn take_notices(&self) -> Vec<Queued> {
+        let mut notices = self.notices.lock().unwrap_or_else(PoisonError::into_inner);
+        notices.drain(..).collect()
     }
 
     /// Everything marked since the last take, leaving nothing marked.
@@ -101,5 +158,28 @@ mod tests {
         assert!(dirty.coverage.contains(&id("jira")));
         assert!(dirty.removed.contains(&id("gitlab")));
         assert!(changes.take().is_empty());
+    }
+
+    #[test]
+    fn notices_keep_their_order_and_the_oldest_go_past_the_bound() {
+        let changes = Changes::new();
+        let at: Timestamp = "2026-12-16T10:00:00Z".parse().unwrap();
+        let id = |n: usize| ProposalId::try_from(format!("prop_{n:026}").as_str()).unwrap();
+        for n in 0..MAX_NOTICES + 2 {
+            changes.notice(Queued {
+                at,
+                what: NoticeKind::Sent,
+                proposal: id(n),
+            });
+        }
+        let taken = changes.take_notices();
+        assert_eq!(taken.len(), MAX_NOTICES);
+        assert_eq!(taken.first().unwrap().proposal, id(2));
+        assert_eq!(taken.last().unwrap().proposal, id(MAX_NOTICES + 1));
+        assert!(changes.take_notices().is_empty());
+        changes.proposals();
+        changes.workstreams();
+        let dirty = changes.take();
+        assert!(dirty.proposals && dirty.workstreams && !dirty.is_empty());
     }
 }

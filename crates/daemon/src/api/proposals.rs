@@ -1,0 +1,162 @@
+//! M4's methods: workstreams, proposals, autonomy and `dev.propose` (plan §3.3), answered from
+//! core's store.
+//!
+//! - **Read** answers what the store holds now.
+//! - **Operate and Decide** change it in one store job each. A call core gives an `Executed`
+//!   for (an approval, `answer_unknown`, `defer`, `workstreams.watch`, `autonomy.set` and
+//!   `remove_override`, `dev.propose`) runs through the [`Executor`](crate::executor), which
+//!   carries it inside that same job (I2); the rest mark the topics inside theirs. Either way a
+//!   caller that goes away leaves nothing core recorded undone, and the `inbox` and
+//!   `workstreams` topics see the change.
+//! - **Not served yet**, as any method this daemon doesn't have: `activity.list`,
+//!   `bridges.recent` and `bridges.check_action` (M4-api-activity), `suggestions.accept`
+//!   (M4-core-suggest), `proposals.recheck` (M6). `dev.propose` is served only with `--dev`.
+//!
+//! A refusal is core's own `ApiError`: `not_found`, `invalid_params` at the field's path (the
+//! payload's at `payload.…`), `conflict`.
+
+use std::sync::Arc;
+
+use armageddon_core::store::{CallError, PayloadCheck, Store};
+use armageddon_proto::local_api::{ApiError, ApiErrorCode, Empty, Params};
+use serde::Serialize;
+use serde_json::Value;
+
+use super::Ctx;
+use crate::executor::ExecutorError;
+use crate::store::StoreCallError;
+
+/// Answers one of M4's calls.
+pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
+    let check = || ctx.payloads.clone() as Arc<dyn PayloadCheck + Send + Sync>;
+    match params {
+        // Read.
+        Params::WorkstreamsList(p) => ok(&read(ctx, move |s| Ok(s.workstreams(&p)?)).await?),
+        Params::WorkstreamsGet(p) => ok(&read(ctx, move |s| s.workstream(&p)).await?),
+        Params::WorkstreamsTimeline(p) => ok(&read(ctx, move |s| s.timeline(&p)).await?),
+        Params::ProposalsGet(p) => ok(&read(ctx, move |s| s.proposal(&p)).await?),
+        Params::ProposalsList(p) => ok(&read(ctx, move |s| s.proposal_page(&p)).await?),
+        Params::AutonomyGet(_) => ok(&read(ctx, |s| Ok(s.autonomy()?)).await?),
+        // Operate.
+        Params::ProposalsDefer(p) => ok(&ctx.executor.defer(p).await.map_err(executor_error)?),
+        Params::ProposalsReject(p) => ok(&change(ctx, move |s, now| s.reject(&p, now)).await?),
+        Params::ProposalsDismiss(p) => ok(&change(ctx, move |s, now| s.dismiss(&p, now)).await?),
+        Params::ProposalsRestore(p) => ok(&change(ctx, move |s, now| s.restore(&p, now)).await?),
+        Params::ProposalsFeedback(p) => {
+            change(ctx, move |s, now| s.feedback(&p, now)).await?;
+            ok(&Empty {})
+        }
+        Params::ProposalsCancelCountdown(p) => {
+            ok(&change(ctx, move |s, now| s.cancel_countdown(&p, now)).await?)
+        }
+        Params::ProposalsSaveDraft(p) => {
+            ok(&change(ctx, move |s, now| s.save_draft(&p, now)).await?)
+        }
+        Params::WorkstreamsNote(p) => ok(&change(ctx, move |s, now| s.add_note(&p, now)).await?),
+        Params::WorkstreamsWatch(p) => {
+            ok(&ctx.executor.add_watch(p).await.map_err(executor_error)?)
+        }
+        Params::WorkstreamsMarkLooked(p) => {
+            change(ctx, move |s, now| s.mark_looked(&p, now)).await?;
+            ok(&Empty {})
+        }
+        Params::WorkstreamsSetState(p) => {
+            ok(&change(ctx, move |s, now| s.set_workstream_state(&p, now)).await?)
+        }
+        Params::CommitmentsAdd(p) => {
+            ok(&change(ctx, move |s, now| s.add_commitment(&p, now)).await?)
+        }
+        Params::DevPropose(p) if ctx.dev => ok(&ctx
+            .executor
+            .propose(p, check())
+            .await
+            .map_err(executor_error)?),
+        // Decide.
+        Params::ProposalsApprove(p) => {
+            ok(&ctx.executor.approve(p).await.map_err(executor_error)?)
+        }
+        Params::ProposalsEditAndApprove(p) => ok(&ctx
+            .executor
+            .edit_and_approve(p, check())
+            .await
+            .map_err(executor_error)?),
+        Params::ProposalsApproveGroup(p) => ok(&ctx
+            .executor
+            .approve_group(p)
+            .await
+            .map_err(executor_error)?),
+        Params::ProposalsAnswerUnknown(p) => ok(&ctx
+            .executor
+            .answer_unknown(p)
+            .await
+            .map_err(executor_error)?),
+        Params::AutonomySet(p) => {
+            ok(&ctx.executor.set_autonomy(p).await.map_err(executor_error)?)
+        }
+        Params::AutonomyRemoveOverride(p) => ok(&ctx
+            .executor
+            .remove_override(p)
+            .await
+            .map_err(executor_error)?),
+        // `dev.propose` without `--dev`, and what isn't served yet; and anything not M4's,
+        // which `methods::call` never sends here.
+        params => Err(ApiError::unknown_method(params.method().as_str())),
+    }
+}
+
+fn ok<T: Serialize>(value: &T) -> Result<Value, ApiError> {
+    serde_json::to_value(value).map_err(|e| ApiError::new(ApiErrorCode::Internal, e.to_string()))
+}
+
+/// A read, in a store job.
+async fn read<T, F>(ctx: &Ctx, job: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&Store) -> Result<T, CallError> + Send + 'static,
+{
+    ctx.store
+        .call(move |s| Ok(job(s)))
+        .await
+        .map_err(store_error)?
+        .map_err(call_error)
+}
+
+/// A change core gives no `Executed` for, in a store job that marks the topics when it
+/// succeeds: inside the job, so a caller gone still leaves the topics told.
+async fn change<T, F>(ctx: &Ctx, job: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Store, jiff::Timestamp) -> Result<T, CallError> + Send + 'static,
+{
+    let timer = ctx.timer.clone();
+    let changes = ctx.changes.clone();
+    ctx.store
+        .call(move |s| {
+            Ok(job(s, timer.now()).inspect(|_| {
+                changes.proposals();
+                changes.workstreams();
+            }))
+        })
+        .await
+        .map_err(store_error)?
+        .map_err(call_error)
+}
+
+/// Core's refusal as it is; its database failing is `internal`.
+pub fn call_error(e: CallError) -> ApiError {
+    match e {
+        CallError::Refused(error) => error,
+        e => ApiError::new(ApiErrorCode::Internal, e.to_string()),
+    }
+}
+
+fn executor_error(e: ExecutorError) -> ApiError {
+    match e {
+        ExecutorError::Call(e) => call_error(e),
+        ExecutorError::Store(e) => store_error(e),
+    }
+}
+
+fn store_error(e: StoreCallError) -> ApiError {
+    ApiError::new(ApiErrorCode::Internal, e.to_string())
+}

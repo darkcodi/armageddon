@@ -12,6 +12,7 @@ pub mod links;
 pub mod log;
 pub mod notify;
 pub mod pause;
+pub mod payload;
 pub mod registry;
 pub mod schema;
 pub mod service_exit;

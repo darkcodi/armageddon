@@ -1,8 +1,10 @@
 //! The Inbox's actions against a fake daemon: what each sends, what its answer does to the
 //! list, and the cases where nothing may be sent.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use armageddon_proto::local_api::proposals::{Proposal, ProposalBrief, ProposalState};
@@ -49,6 +51,31 @@ fn rig(
     setup: impl FnOnce(&FakeDaemon),
     cx: &mut TestAppContext,
 ) -> (Rig, &mut VisualTestContext) {
+    let (rig, cx) = live(change, setup, Duration::from_millis(250), cx);
+    let inbox = rig.inbox(cx);
+    until(cx, &[], |cx| {
+        cx.update(|_, cx| inbox.read(cx).card().is_some())
+    });
+    inbox.update(cx, |inbox, cx| inbox.select(select.clone(), cx));
+    until(cx, &[], |cx| {
+        cx.update(|_, cx| {
+            inbox
+                .read(cx)
+                .shown_card()
+                .is_some_and(|c| c.read(cx).proposal().brief.id == select)
+        })
+    });
+    cx.update(|window, cx| window.focus(&inbox.read(cx).list_focus(), cx));
+    (rig, cx)
+}
+
+/// The app's main window, live on the fake, with `backoff` between its tries to connect.
+fn live(
+    change: impl Fn(&mut Proposal) + Send + Sync + 'static,
+    setup: impl FnOnce(&FakeDaemon),
+    backoff: Duration,
+    cx: &mut TestAppContext,
+) -> (Rig, &mut VisualTestContext) {
     let f = cards();
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
@@ -71,7 +98,7 @@ fn rig(
     let config = Config {
         socket: Ok(dir.path().join("api.sock")),
         cache: None,
-        backoff: vec![Duration::from_millis(250)],
+        backoff: vec![backoff],
         start_patience: START_PATIENCE,
         starter: Arc::new(|| Err(std::io::Error::other("no daemon here"))),
         binary: None,
@@ -97,20 +124,6 @@ fn rig(
         hold,
         _dir: dir,
     };
-    let inbox = rig.inbox(cx);
-    until(cx, &[], |cx| {
-        cx.update(|_, cx| inbox.read(cx).card().is_some())
-    });
-    inbox.update(cx, |inbox, cx| inbox.select(select.clone(), cx));
-    until(cx, &[], |cx| {
-        cx.update(|_, cx| {
-            inbox
-                .read(cx)
-                .shown_card()
-                .is_some_and(|c| c.read(cx).proposal().brief.id == select)
-        })
-    });
-    cx.update(|window, cx| window.focus(&inbox.read(cx).list_focus(), cx));
     (rig, cx)
 }
 
@@ -155,7 +168,15 @@ impl Rig {
 
     /// Waits for the `n`th request of `method`, then for what its answer does.
     fn after(&self, method: &str, n: usize, cx: &mut VisualTestContext) {
-        assert!(self.fake.wait_for(method, n), "{method} ×{n}");
+        assert!(
+            self.fake.wait_for(method, n),
+            "{method} ×{n}; had {:?}",
+            self.fake
+                .received()
+                .iter()
+                .map(|r| r.method.clone())
+                .collect::<Vec<_>>()
+        );
         let card = self.card(cx);
         until(cx, &[Watched::Card(card)], |cx| {
             cx.update(|_, cx| !self.card_busy(cx))
@@ -674,10 +695,9 @@ fn a_rows_cancel_stops_its_countdown(cx: &mut TestAppContext) {
     );
 }
 
-/// The last row approved, sent and gone: its card stays, showing Sent, beside the empty list;
-/// once you leave the Inbox and come back, it says what is left.
+/// The last row approved, sent and gone: the Inbox says what is left at once, with no card.
 #[gpui::test]
-fn the_last_rows_card_stays_until_you_leave(cx: &mut TestAppContext) {
+fn the_last_row_gone_shows_what_is_left_at_once(cx: &mut TestAppContext) {
     let (rig, cx) = rig(
         id(1),
         |_| {},
@@ -720,15 +740,37 @@ fn the_last_rows_card_stays_until_you_leave(cx: &mut TestAppContext) {
     rig.push(json!({"change": "removed", "row": sent}), cx);
     assert!(rig.rows(cx).is_empty());
     let inbox = rig.inbox(cx);
-    assert_eq!(inbox.read_with(cx, |i, cx| i.showing(cx)), Shows::List);
-    assert!(matches!(
-        rig.card(cx)
-            .read_with(cx, |c, _| c.proposal().brief.state.clone()),
-        ProposalState::Sent { .. }
-    ));
-    inbox.update(cx, |i, cx| i.set_shown(false, cx));
-    inbox.update(cx, |i, cx| i.set_shown(true, cx));
     assert_eq!(inbox.read_with(cx, |i, cx| i.showing(cx)), Shows::Behind);
+    assert!(inbox.read_with(cx, |i, _| i.card().is_none() && i.selected().is_none()));
+}
+
+/// QA's case: a card shown, then every row deferred elsewhere and pushed away. The empty
+/// state shows at once, with no card.
+#[gpui::test]
+fn an_inbox_emptied_under_a_card_shows_its_empty_state(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(id(8), |_| {}, |_| {}, cx);
+    for mut row in rig.rows(cx) {
+        row.state = serde_json::from_value(
+            json!({"state": "deferred", "until": {"on": "time", "at": "2026-12-16T09:00:00Z"}}),
+        )
+        .unwrap();
+        row.needs_you = false;
+        rig.push(json!({"change": "removed", "row": row}), cx);
+    }
+    // QA's Inbox held no agent's ask: an ask alone is still never quiet (M6 draws it).
+    let asks = cx.update(|_, cx| {
+        Store::global(cx)
+            .and_then(|s| s.read(cx).inbox().map(|i| i.asks.clone()))
+            .unwrap_or_default()
+    });
+    for ask in asks {
+        rig.push(json!({"change": "ask_removed", "ask": ask}), cx);
+    }
+    assert!(rig.rows(cx).is_empty());
+    let inbox = rig.inbox(cx);
+    assert_eq!(inbox.read_with(cx, |i, cx| i.showing(cx)), Shows::Behind);
+    assert!(inbox.read_with(cx, |i, _| i.card().is_none() && i.selected().is_none()));
+    assert!(cx.debug_bounds("inbox-rows").is_none(), "no list");
 }
 
 /// Rejected, then the card's Restore: `proposals.restore`, and the row is back.
@@ -818,4 +860,653 @@ fn not_sent_dismisses_and_an_unknown_outcome_doesnt(cx: &mut TestAppContext) {
         cx.simulate_keystrokes("x");
         rig.after("proposals.dismiss", n, cx);
     }
+}
+
+/// The daemon's drafts, as the fake keeps them: `save_draft` keeps one (unless refused, or held
+/// until released), and `proposals.get` gives it back as the action's draft.
+#[derive(Clone, Default)]
+struct Drafts {
+    kept: Arc<Mutex<HashMap<String, Value>>>,
+    refuse: Arc<AtomicBool>,
+    hold: Arc<AtomicBool>,
+    held: Arc<Mutex<Vec<Request>>>,
+    /// Gets held: each with the copy it would have been answered with when it was asked.
+    hold_gets: Arc<AtomicBool>,
+    held_gets: Arc<Mutex<Vec<(Request, Proposal)>>>,
+}
+
+const KEPT: &str = " - kept as a draft";
+
+impl Drafts {
+    fn serve(&self, fake: &FakeDaemon) {
+        // A held save goes unanswered, never the golden answer.
+        if self.hold.load(Ordering::SeqCst) {
+            fake.silence("proposals.save_draft");
+        }
+        let proposals = cards().api.proposals;
+        let drafts = self.clone();
+        let briefs = proposals.clone();
+        fake.handle("proposals.get", move |request| {
+            let mut proposal = briefs
+                .iter()
+                .find(|p| p.brief.id.as_str() == request.params["id"])?
+                .clone();
+            let kept = drafts.kept.lock().unwrap();
+            if let Some(draft) = kept.get(proposal.brief.id.as_str())
+                && let Some(detail) = &mut proposal.action
+            {
+                detail.draft = Some(serde_json::from_value(draft.clone()).unwrap());
+            }
+            if drafts.hold_gets.load(Ordering::SeqCst) {
+                drafts
+                    .held_gets
+                    .lock()
+                    .unwrap()
+                    .push((request.clone(), proposal));
+                return None;
+            }
+            Some((Response::ok(request.id, &proposal).ok()?, Vec::new()))
+        });
+        let drafts = self.clone();
+        fake.handle("proposals.save_draft", move |request| {
+            if drafts.refuse.load(Ordering::SeqCst) {
+                let no = ApiError::new(ApiErrorCode::Conflict, "the proposal changed under you");
+                return Some((Response::error(request.id, no), Vec::new()));
+            }
+            if drafts.hold.load(Ordering::SeqCst) {
+                drafts.held.lock().unwrap().push(request.clone());
+                return None;
+            }
+            let brief = drafts.keep(request, &proposals);
+            Some((Response::ok(request.id, &brief).ok()?, Vec::new()))
+        });
+    }
+
+    /// Keeps the draft `request` saves; gives back its row.
+    fn keep(&self, request: &Request, proposals: &[Proposal]) -> ProposalBrief {
+        let id = request.params["id"].as_str().unwrap().to_owned();
+        self.kept.lock().unwrap().insert(
+            id.clone(),
+            json!({"base_revision": request.params["base_revision"],
+                "payload": request.params["payload"], "saved_at": "2026-12-15T11:22:00Z"}),
+        );
+        proposals
+            .iter()
+            .find(|p| p.brief.id.as_str() == id)
+            .unwrap()
+            .brief
+            .clone()
+    }
+
+    /// From now, gets go unanswered until [`Drafts::release_gets`].
+    fn hold_gets(&self, fake: &FakeDaemon) {
+        self.hold_gets.store(true, Ordering::SeqCst);
+        fake.silence("proposals.get");
+    }
+
+    /// The held gets answered now, each with the copy of when it was asked; gets answered at
+    /// once again.
+    fn release_gets(&self, fake: &FakeDaemon) {
+        self.hold_gets.store(false, Ordering::SeqCst);
+        fake.speak("proposals.get");
+        for (request, proposal) in self.held_gets.lock().unwrap().drain(..) {
+            let line = json!({"id": request.id, "result": proposal});
+            fake.send(&encode_line(&line).unwrap()).unwrap();
+        }
+    }
+
+    /// The held saves are kept and answered now.
+    fn release(&self, fake: &FakeDaemon) {
+        let proposals = cards().api.proposals;
+        for request in self.held.lock().unwrap().drain(..) {
+            let brief = self.keep(&request, &proposals);
+            let line = json!({"id": request.id, "result": brief});
+            fake.send(&encode_line(&line).unwrap()).unwrap();
+        }
+    }
+}
+
+/// The shown card's draft's text, if it has one.
+fn draft_text(rig: &Rig, cx: &mut VisualTestContext) -> Option<String> {
+    rig.card(cx).read_with(cx, |c, _| {
+        c.draft()
+            .and_then(|d| d.payload["text"].as_str().map(str::to_owned))
+    })
+}
+
+/// E on row 1, `KEPT` typed at the end, then a click on row 2: the edit is saved as the draft.
+fn edit_and_leave(rig: &Rig, cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes("e");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end");
+    cx.simulate_input(KEPT);
+    cx.run_until_parked();
+    click_row(2, cx);
+    assert!(rig.fake.wait_for("proposals.save_draft", 1));
+}
+
+/// Waits for row `n`'s card to show.
+fn shows(rig: &Rig, n: u8, cx: &mut VisualTestContext) {
+    let inbox = rig.inbox(cx);
+    until(cx, &[Watched::Inbox(inbox.clone())], |cx| {
+        cx.update(|_, cx| {
+            inbox
+                .read(cx)
+                .shown_card()
+                .is_some_and(|c| c.read(cx).proposal().brief.id == id(n))
+        })
+    });
+}
+
+/// Whether row 1's last save has been answered.
+fn saved(rig: &Rig, cx: &mut VisualTestContext) -> bool {
+    rig.inbox(cx).read_with(cx, |i, _| {
+        i.saving
+            .get(&id(1))
+            .is_some_and(|(_, s)| s.clone().now_or_never().is_some())
+    })
+}
+
+/// QA's case: an edit left for another row, then the row opened again, shows the draft; E
+/// opens on it, and A sends its text on its base revision.
+#[gpui::test]
+fn a_draft_left_shows_when_its_row_is_opened_again(cx: &mut TestAppContext) {
+    let drafts = Drafts::default();
+    let (rig, cx) = rig(id(1), |_| {}, |f| drafts.serve(f), cx);
+    edit_and_leave(&rig, cx);
+    shows(&rig, 2, cx);
+    until(cx, &[], |cx| saved(&rig, cx));
+    // The copy cached without the draft is gone: it never shows again.
+    let cached = rig.inbox(cx).read_with(cx, |i, _| {
+        i.cache.keys().filter(|(i, _)| *i == id(1)).count()
+    });
+    assert_eq!(cached, 0);
+    click_row(1, cx);
+    shows(&rig, 1, cx);
+    let card = rig.card(cx);
+    until(cx, &[Watched::Card(card)], |cx| {
+        draft_text(&rig, cx).is_some()
+    });
+    assert!(draft_text(&rig, cx).unwrap().ends_with(KEPT));
+
+    cx.simulate_keystrokes("e");
+    cx.run_until_parked();
+    let field = rig.card(cx).read_with(cx, |c, cx| c.edited_payload(cx));
+    assert!(field.unwrap()["text"].as_str().unwrap().ends_with(KEPT));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("a");
+    rig.after("proposals.edit_and_approve", 1, cx);
+    let sent = &rig.sent("proposals.edit_and_approve")[0].params;
+    assert!(
+        sent["payload"]["text"].as_str().unwrap().ends_with(KEPT),
+        "{sent}"
+    );
+    assert_eq!(sent["base_revision"], 1);
+    assert!(rig.sent("proposals.approve").is_empty());
+}
+
+/// Back on the row before its save is answered: the cached copy shows at once, no read of it
+/// goes until the save is answered (the daemon answers calls in any order), and then the card
+/// shows the draft.
+#[gpui::test]
+fn a_row_opened_while_its_draft_saves_reads_it_after(cx: &mut TestAppContext) {
+    let drafts = Drafts::default();
+    drafts.hold.store(true, Ordering::SeqCst);
+    let (rig, cx) = rig(id(1), |_| {}, |f| drafts.serve(f), cx);
+    edit_and_leave(&rig, cx);
+    shows(&rig, 2, cx);
+    let gets = |rig: &Rig| {
+        rig.sent("proposals.get")
+            .iter()
+            .filter(|r| r.params["id"] == json!(id(1)))
+            .count()
+    };
+    let before = gets(&rig);
+    click_row(1, cx);
+    shows(&rig, 1, cx);
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(150));
+    cx.run_until_parked();
+    assert_eq!(draft_text(&rig, cx), None, "the cached copy, at once");
+    assert_eq!(gets(&rig), before, "no read before the save is answered");
+
+    drafts.release(&rig.fake);
+    let card = rig.card(cx);
+    until(cx, &[Watched::Card(card)], |cx| {
+        draft_text(&rig, cx).is_some_and(|t| t.ends_with(KEPT))
+    });
+    assert_eq!(gets(&rig), before + 1);
+}
+
+/// A refused save: the row opened again shows what the daemon has, and A approves it.
+#[gpui::test]
+fn a_refused_draft_leaves_the_original(cx: &mut TestAppContext) {
+    let drafts = Drafts::default();
+    drafts.refuse.store(true, Ordering::SeqCst);
+    let (rig, cx) = rig(id(1), |_| {}, |f| drafts.serve(f), cx);
+    edit_and_leave(&rig, cx);
+    shows(&rig, 2, cx);
+    until(cx, &[], |cx| saved(&rig, cx));
+    click_row(1, cx);
+    shows(&rig, 1, cx);
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(150));
+    cx.run_until_parked();
+    assert_eq!(draft_text(&rig, cx), None);
+    cx.simulate_keystrokes("a");
+    rig.after("proposals.approve", 1, cx);
+    assert!(rig.sent("proposals.edit_and_approve").is_empty());
+}
+
+/// A draft saved elsewhere (armctl, another window) shows when its row is opened again.
+#[gpui::test]
+fn a_draft_saved_elsewhere_shows_when_its_row_is_opened_again(cx: &mut TestAppContext) {
+    let drafts = Drafts::default();
+    let (rig, cx) = rig(id(1), |_| {}, |f| drafts.serve(f), cx);
+    rig.inbox(cx).update(cx, |i, cx| i.select(id(2), cx));
+    shows(&rig, 2, cx);
+    drafts.kept.lock().unwrap().insert(
+        id(1).to_string(),
+        json!({"base_revision": 1, "payload": {"text": "From armctl."},
+            "saved_at": "2026-12-15T11:22:00Z"}),
+    );
+    click_row(1, cx);
+    shows(&rig, 1, cx);
+    let card = rig.card(cx);
+    until(cx, &[Watched::Card(card)], |cx| {
+        draft_text(&rig, cx).as_deref() == Some("From armctl.")
+    });
+}
+
+fn cached(rig: &Rig, n: u8, cx: &mut VisualTestContext) -> usize {
+    rig.inbox(cx).read_with(cx, |i, _| {
+        i.cache.keys().filter(|(i, _)| *i == id(n)).count()
+    })
+}
+
+fn settle(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(150));
+    cx.run_until_parked();
+}
+
+/// A read asked before a draft was saved, answered after it (the daemon answers in any order),
+/// has no draft: it isn't cached, and the row opened again isn't drawn from it. Leaving the
+/// Inbox keeps the draft and leaves the card's check out.
+#[gpui::test]
+fn a_read_answered_after_a_newer_save_is_not_kept(cx: &mut TestAppContext) {
+    let drafts = Drafts::default();
+    let (rig, cx) = rig(id(1), |_| {}, |f| drafts.serve(f), cx);
+    click_row(2, cx);
+    shows(&rig, 2, cx);
+    // Opened from the cache: its check's get is held, as it was asked (no draft).
+    drafts.hold_gets(&rig.fake);
+    click_row(1, cx);
+    shows(&rig, 1, cx);
+    assert!(rig.fake.wait_for("proposals.get", 1));
+    settle(cx);
+    let asked = drafts.held_gets.lock().unwrap().len();
+    assert!(asked >= 1, "the check's get is out");
+    // The save, answered first.
+    cx.simulate_keystrokes("e");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end");
+    cx.simulate_input(KEPT);
+    cx.run_until_parked();
+    let inbox = rig.inbox(cx);
+    inbox.update(cx, |i, cx| i.set_shown(false, cx));
+    assert!(rig.fake.wait_for("proposals.save_draft", 1));
+    until(cx, &[], |cx| saved(&rig, cx));
+    assert_eq!(cached(&rig, 1, cx), 0);
+    // Then the get, with its copy from before the save.
+    drafts.release_gets(&rig.fake);
+    settle(cx);
+    assert_eq!(
+        cached(&rig, 1, cx),
+        0,
+        "no copy older than the draft is kept"
+    );
+
+    inbox.update(cx, |i, cx| i.set_shown(true, cx));
+    click_row(2, cx);
+    shows(&rig, 2, cx);
+    drafts.hold_gets(&rig.fake);
+    click_row(1, cx);
+    settle(cx);
+    let shown = rig.inbox(cx).read_with(cx, |i, cx| {
+        i.shown_card()
+            .map(|c| c.read(cx).proposal().brief.id.clone())
+    });
+    assert_ne!(shown, Some(id(1)), "not drawn from the old copy");
+    drafts.release_gets(&rig.fake);
+    shows(&rig, 1, cx);
+    let card = rig.card(cx);
+    until(cx, &[Watched::Card(card)], |cx| {
+        draft_text(&rig, cx).is_some_and(|t| t.ends_with(KEPT))
+    });
+}
+
+/// A draft saved elsewhere, read while you type in the card: the card isn't replaced, and
+/// your words stay.
+#[gpui::test]
+fn a_check_never_replaces_a_card_being_edited(cx: &mut TestAppContext) {
+    let drafts = Drafts::default();
+    let (rig, cx) = rig(id(1), |_| {}, |f| drafts.serve(f), cx);
+    click_row(2, cx);
+    shows(&rig, 2, cx);
+    drafts.kept.lock().unwrap().insert(
+        id(1).to_string(),
+        json!({"base_revision": 1, "payload": {"text": "From armctl."},
+            "saved_at": "2026-12-15T11:22:00Z"}),
+    );
+    drafts.hold_gets(&rig.fake);
+    click_row(1, cx);
+    shows(&rig, 1, cx);
+    let before = rig.card(cx);
+    cx.simulate_keystrokes("e");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("end");
+    cx.simulate_input(" - mine");
+    cx.run_until_parked();
+    let typed = before.read_with(cx, |c, cx| c.edited_payload(cx));
+    assert!(typed.is_some(), "editing");
+    drafts.release_gets(&rig.fake);
+    settle(cx);
+    let after = rig.card(cx);
+    assert_eq!(after.entity_id(), before.entity_id(), "the card stays");
+    assert_eq!(after.read_with(cx, |c, cx| c.edited_payload(cx)), typed);
+    assert!(after.read_with(cx, |c, _| c.editing()));
+}
+
+/// Clicks row `n`.
+fn click_row(n: u8, cx: &mut VisualTestContext) {
+    let at = cx
+        .debug_bounds(format!("row-{}", id(n)).leak())
+        .unwrap()
+        .center();
+    cx.simulate_click(at, gpui::Modifiers::none());
+    cx.run_until_parked();
+}
+
+fn selected(rig: &Rig, cx: &mut VisualTestContext) -> Option<ProposalId> {
+    rig.inbox(cx).read_with(cx, |i, _| i.selected().cloned())
+}
+
+/// A click on a row keeps the keys in the list, its card not yet read or cached: J goes on,
+/// and R rejects the row clicked.
+#[gpui::test]
+fn a_click_on_a_row_keeps_the_keys_in_the_list(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(id(1), |_| {}, |_| {}, cx);
+    click_row(2, cx);
+    shows(&rig, 2, cx);
+    cx.simulate_keystrokes("j");
+    assert_eq!(selected(&rig, cx), Some(id(4)));
+    click_row(1, cx);
+    shows(&rig, 1, cx);
+    cx.simulate_keystrokes("j");
+    assert_eq!(selected(&rig, cx), Some(id(2)));
+    click_row(1, cx);
+    shows(&rig, 1, cx);
+    cx.simulate_keystrokes("r");
+    rig.after("proposals.reject", 1, cx);
+    assert_eq!(rig.sent("proposals.reject")[0].params, json!({"id": id(1)}));
+}
+
+/// Restore, a button that goes once pressed: the keys go to the list, and J goes on.
+#[gpui::test]
+fn a_button_that_goes_leaves_the_keys_with_the_list(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(
+        id(1),
+        |_| {},
+        |f| {
+            let proposals = cards().api.proposals;
+            f.handle("proposals.restore", move |request| {
+                let brief = proposals
+                    .iter()
+                    .find(|p| p.brief.id.as_str() == request.params["id"])?
+                    .brief
+                    .clone();
+                Some((Response::ok(request.id, &brief).ok()?, Vec::new()))
+            });
+        },
+        cx,
+    );
+    let mut row = rig.row(1, cx).unwrap();
+    row.state = serde_json::from_value(
+        json!({"state": "deferred", "until": {"on": "time", "at": "2026-12-16T09:00:00Z"}}),
+    )
+    .unwrap();
+    row.needs_you = false;
+    rig.push_row(row, cx);
+    // A button takes the keys only by Tab: the card's, then Tab to Restore, its one button.
+    cx.simulate_keystrokes("enter tab");
+    let card = rig.card(cx);
+    let on_restore = cx.update(|window, cx| {
+        let held = window.focused(cx);
+        held.is_some_and(|f| {
+            f != card.focus_handle(cx) && card.focus_handle(cx).contains(&f, window)
+        })
+    });
+    assert!(on_restore, "Restore holds the keys");
+    // A button presses on Enter's release (Space shows the card's details).
+    let enter = gpui::Keystroke::parse("enter").unwrap();
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: enter.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke: enter });
+    rig.after("proposals.restore", 1, cx);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("j");
+    assert_ne!(selected(&rig, cx), Some(id(1)), "J goes on");
+}
+
+/// The card with the keys, replaced by its row's newer revision: the new card has them, and
+/// Esc gives them to the list.
+#[gpui::test]
+fn a_card_replaced_by_its_newer_revision_keeps_the_keys(cx: &mut TestAppContext) {
+    let second = Arc::new(AtomicBool::new(false));
+    let revised = second.clone();
+    let (rig, cx) = rig(
+        id(1),
+        move |p| {
+            if revised.load(Ordering::SeqCst)
+                && p.brief.id == id(1)
+                && let armageddon_proto::local_api::proposals::What::Action(a) = &mut p.brief.what
+            {
+                a.revision = 2;
+            }
+        },
+        |_| {},
+        cx,
+    );
+    second.store(true, Ordering::SeqCst);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    let old = rig.card(cx);
+    assert!(cx.update(|window, cx| old.focus_handle(cx).is_focused(window)));
+    let mut row = rig.row(1, cx).unwrap();
+    if let armageddon_proto::local_api::proposals::What::Action(a) = &mut row.what {
+        a.revision = 2;
+    }
+    rig.push_row(row, cx);
+    let inbox = rig.inbox(cx);
+    until(cx, &[Watched::Inbox(inbox.clone())], |cx| {
+        cx.update(|_, cx| {
+            inbox
+                .read(cx)
+                .shown_card()
+                .is_some_and(|c| c.entity_id() != old.entity_id())
+        })
+    });
+    let new = rig.card(cx);
+    assert!(cx.update(|window, cx| new.focus_handle(cx).is_focused(window)));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.update(|window, cx| inbox.read(cx).list_focus().is_focused(window)));
+}
+
+/// "Open settings" on a bridge's setup suggestion opens Settings at that bridge, whatever
+/// the accept's answer, from the button and from A; a refusal shows on the card.
+#[gpui::test]
+fn open_settings_on_a_setup_suggestion_opens_its_bridge(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(id(8), |_| {}, |_| {}, cx);
+    cx.update(|_, cx| crate::app::windows_for_tests(cx));
+    let at = cx
+        .debug_bounds(format!("{}-accept", id(8)).leak())
+        .expect("Open settings")
+        .center();
+    cx.simulate_click(at, gpui::Modifiers::none());
+    assert!(rig.fake.wait_for("suggestions.accept", 1));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| crate::app::settings_page(cx)),
+        Some(crate::settings_window::Page::Bridge(
+            "confluence".parse().unwrap()
+        ))
+    );
+}
+
+/// A on the setup suggestion opens it too, and a refused accept still opens it and shows the
+/// daemon's words on the card.
+#[gpui::test]
+fn a_on_a_setup_suggestion_opens_its_bridge_even_refused(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(
+        id(8),
+        |_| {},
+        |f| {
+            f.handle("suggestions.accept", |request| {
+                let no = ApiError::new(ApiErrorCode::Conflict, "the bridge went away");
+                Some((Response::error(request.id, no), Vec::new()))
+            });
+        },
+        cx,
+    );
+    cx.update(|_, cx| crate::app::windows_for_tests(cx));
+    cx.simulate_keystrokes("a");
+    rig.after("suggestions.accept", 1, cx);
+    assert_eq!(
+        cx.update(|_, cx| crate::app::settings_page(cx)),
+        Some(crate::settings_window::Page::Bridge(
+            "confluence".parse().unwrap()
+        ))
+    );
+    let refusal = rig
+        .card(cx)
+        .read_with(cx, |c, _| c.refusal().map(str::to_owned));
+    assert_eq!(refusal.as_deref(), Some("The bridge went away"));
+}
+
+/// The Inbox's subscribe answered with no rows and no asks; `behind` kept or emptied.
+fn empty_inbox(fake: &FakeDaemon, behind: bool) {
+    fake.handle("subscribe", move |request| empty_answer(request, behind));
+}
+
+/// The Inbox's subscribe answered empty; anything else the golden answer.
+fn empty_answer(request: &Request, behind: bool) -> Option<(Response, Vec<Vec<u8>>)> {
+    {
+        if request.params["topic"] != "inbox" {
+            return None;
+        }
+        let mut answer = golden("topics/inbox.json")["response"].clone();
+        let snapshot = &mut answer["result"]["snapshot"];
+        snapshot["rows"] = json!([]);
+        snapshot["asks"] = json!([]);
+        snapshot["needs_you"] = json!(0);
+        if !behind {
+            snapshot["behind"] = json!([]);
+        }
+        answer["id"] = json!(request.id);
+        Some((serde_json::from_value(answer).ok()?, Vec::new()))
+    }
+}
+
+fn showing(rig: &Rig, cx: &mut VisualTestContext) -> Shows {
+    rig.inbox(cx).read_with(cx, |i, cx| i.showing(cx))
+}
+
+/// An empty Inbox while the daemon isn't answering is Offline, never what it was: then, back
+/// online, it is that again.
+fn offline_then_back(behind: bool, was: Shows, cx: &mut TestAppContext) {
+    let (rig, cx) = live(
+        |_| {},
+        |f| empty_inbox(f, behind),
+        Duration::from_secs(1),
+        cx,
+    );
+    until(cx, &[], |cx| showing(&rig, cx) == was);
+    rig.fake.hang_up();
+    until(cx, &[], |cx| showing(&rig, cx) == Shows::Offline);
+    // The next try to connect.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    until(cx, &[], |cx| showing(&rig, cx) == was);
+}
+
+#[gpui::test]
+fn a_quiet_inbox_offline_reads_as_offline(cx: &mut TestAppContext) {
+    offline_then_back(false, Shows::Quiet, cx);
+}
+
+#[gpui::test]
+fn an_inbox_behind_offline_reads_as_offline(cx: &mut TestAppContext) {
+    offline_then_back(true, Shows::Behind, cx);
+}
+
+/// While the quiet Inbox shows, it redraws as time passes, so "checked …" ages; away, it
+/// doesn't.
+#[gpui::test]
+fn a_quiet_inbox_ages(cx: &mut TestAppContext) {
+    let (rig, cx) = live(
+        |_| {},
+        |f| empty_inbox(f, false),
+        Duration::from_secs(1),
+        cx,
+    );
+    until(cx, &[], |cx| showing(&rig, cx) == Shows::Quiet);
+    let inbox = rig.inbox(cx);
+    assert!(inbox.read_with(cx, |i, _| i.aging()));
+    let redrawn = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = redrawn.clone();
+    let _watch = cx.update(|_, cx| {
+        cx.observe(&inbox, move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    cx.executor().advance_clock(AGE);
+    cx.run_until_parked();
+    assert!(redrawn.load(Ordering::SeqCst) > 0, "redrawn as time passes");
+    inbox.update(cx, |i, cx| i.set_shown(false, cx));
+    until(cx, &[], |cx| !inbox.read_with(cx, |i, _| i.aging()));
+}
+
+/// An Inbox the daemon refused, then the daemon gone: Offline, never the refusal. Back, it
+/// shows what the daemon then says.
+#[gpui::test]
+fn an_unreadable_inbox_offline_reads_as_offline(cx: &mut TestAppContext) {
+    let refuse = Arc::new(AtomicBool::new(true));
+    let refusing = refuse.clone();
+    let (rig, cx) = live(
+        |_| {},
+        move |f| {
+            f.handle("subscribe", move |request| {
+                if request.params["topic"] == "inbox" && refusing.load(Ordering::SeqCst) {
+                    let no = ApiError::new(ApiErrorCode::Forbidden, "the inbox is not yours");
+                    return Some((Response::error(request.id, no), Vec::new()));
+                }
+                empty_answer(request, false)
+            });
+        },
+        Duration::from_secs(1),
+        cx,
+    );
+    until(cx, &[], |cx| {
+        matches!(showing(&rig, cx), Shows::Unreadable(_))
+    });
+    rig.fake.hang_up();
+    until(cx, &[], |cx| showing(&rig, cx) == Shows::Offline);
+    refuse.store(false, Ordering::SeqCst);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    until(cx, &[], |cx| showing(&rig, cx) == Shows::Quiet);
 }

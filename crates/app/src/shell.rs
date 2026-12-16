@@ -5,7 +5,8 @@
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
@@ -22,6 +23,11 @@ use crate::{chrome, offline};
 pub const SIDEBAR_WIDTH: f32 = 240.;
 /// The bar at the top of the sidebar and of each pane: the traffic lights and toggle sit in it.
 pub const BAR_HEIGHT: f32 = 52.;
+/// The sidebar toggle's left edge: after the traffic lights on macOS, at the edge on Linux.
+const TOGGLE_LEFT: f32 = if cfg!(target_os = "macos") { 84. } else { 12. };
+/// Where a pane's title starts while the sidebar is out of the layout: 16 past the 28 px toggle
+/// (the mock's 56 on Linux, 128 on macOS).
+pub const PAST_TOGGLE: f32 = TOGGLE_LEFT + 28. + 16.;
 pub const ROW_HEIGHT: f32 = 28.;
 
 /// Where the main window is.
@@ -66,6 +72,7 @@ pub struct Shell {
     revealed: Option<usize>,
     /// The Inbox: its list and its card, in the content.
     inbox: Entity<InboxView>,
+    _focus_lost: Option<Subscription>,
 }
 
 impl Shell {
@@ -94,6 +101,7 @@ impl Shell {
             scroll: ScrollHandle::new(),
             revealed: None,
             inbox: cx.new(InboxView::new),
+            _focus_lost: None,
         };
         shell.row_focus = shell.rows().iter().map(|_| cx.focus_handle()).collect();
         shell
@@ -117,6 +125,31 @@ impl Shell {
     #[cfg(test)]
     pub(crate) fn row_focus(&self, ix: usize) -> FocusHandle {
         self.row_focus[ix].clone()
+    }
+
+    /// Watches for the focused element going away (a button that goes when pressed, a card
+    /// replaced): with the Inbox showing, the keys go to its list.
+    pub fn watch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self._focus_lost = Some(cx.on_focus_lost(window, Self::focus_lost));
+    }
+
+    /// A dialog's own loss stays in the dialog (gpui-component's Root keeps it there): only a
+    /// loss that falls back to the shell, or to the card, is the Inbox's.
+    fn focus_lost(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.place != Place::Inbox {
+            return;
+        }
+        let ours = match window.focus_lost_restore_target(cx) {
+            None => true,
+            Some(target) => {
+                target == self.focus || self.inbox.read(cx).card_holds(&target, window, cx)
+            }
+        };
+        if ours {
+            window.focus(&self.first_focus(cx), cx);
+            // GPUI draws no frame for focus moved by a focus-lost listener.
+            window.defer(cx, |window, _| window.refresh());
+        }
     }
 
     /// Where the window's focus goes first: the Inbox's list, so J and K work at once.
@@ -470,7 +503,8 @@ impl Shell {
         ui::icon_button("sidebar-toggle", "panel-left", &focus, surface, window, cx)
             .absolute()
             .top(px(12.))
-            .left(px(if cfg!(target_os = "macos") { 84. } else { 12. }))
+            .left(px(TOGGLE_LEFT))
+            .debug_selector(|| "sidebar-toggle".into())
             .on_click(
                 cx.listener(|this, _, window, cx| this.toggle_sidebar(&ToggleSidebar, window, cx)),
             )
@@ -503,6 +537,10 @@ impl Render for Shell {
         self.keep_focus_drawn(window, cx);
         self.reveal_focus(window);
         let narrow = Self::is_narrow(window);
+        // Out of the layout (narrow, or hidden), the toggle sits on the content's first bar.
+        let beside = !narrow && self.sidebar_shown;
+        self.inbox
+            .update(cx, |inbox, cx| inbox.set_after_toggle(!beside, cx));
         let sidebar = self
             .sidebar_visible(window)
             .then(|| self.sidebar(narrow, window, cx));
@@ -526,7 +564,7 @@ impl Render for Shell {
                     .h(px(BAR_HEIGHT))
                     .child(chrome::drag_area("content-bar", window, cx)),
             )
-            .children(offline::pill(cx));
+            .children(offline::pill(cx, offline::In::Main));
         let tools = self.tools(window, cx);
 
         let root = keys::tab_order(h_flex().id("shell"))
@@ -799,6 +837,31 @@ mod tests {
             foot,
             "the foot stays put"
         );
+    }
+
+    /// With the sidebar out of the layout, the Inbox's title starts past the toggle: narrow,
+    /// and hidden at full width.
+    #[gpui::test]
+    fn the_title_starts_past_the_toggle_with_the_sidebar_away(cx: &mut TestAppContext) {
+        let (shell, cx) = open(1024., cx);
+        let title = cx.debug_bounds("inbox-title").expect("the title");
+        let toggle = cx.debug_bounds("sidebar-toggle").expect("the toggle");
+        assert!(
+            title.left() >= toggle.right() + px(16.),
+            "narrow: {title:?} past {toggle:?}"
+        );
+        assert_eq!(title.left(), px(PAST_TOGGLE));
+
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.run_until_parked();
+        let beside = cx.debug_bounds("inbox-title").unwrap();
+        assert_eq!(beside.left(), px(SIDEBAR_WIDTH + 20.), "beside the sidebar");
+        shell.update_in(cx, |shell, window, cx| {
+            shell.toggle_sidebar(&ToggleSidebar, window, cx)
+        });
+        cx.run_until_parked();
+        let hidden = cx.debug_bounds("inbox-title").unwrap();
+        assert_eq!(hidden.left(), px(PAST_TOGGLE), "hidden at full width");
     }
 
     #[gpui::test]

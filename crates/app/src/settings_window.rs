@@ -741,7 +741,7 @@ impl SettingsWindow {
                         .bg(border),
                 )
             })
-            .children(offline::pill(cx))
+            .children(offline::pill(cx, offline::In::Settings))
     }
 }
 

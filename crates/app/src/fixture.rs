@@ -121,6 +121,9 @@ pub fn parse(text: &str, path: &Path) -> Result<Fixture, FixtureError> {
             .unwrap_or_default(),
         bridges: file.bridges.iter().map(model::Bridge::from_api).collect(),
         offline: false,
+        behind: file.inbox.as_ref().map(|inbox| {
+            crate::inbox::words::sources_behind_named(&inbox.summary.behind, &file.bridges)
+        }),
     };
     Ok(Fixture {
         snapshot,

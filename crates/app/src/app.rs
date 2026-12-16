@@ -7,6 +7,8 @@ use anyhow::{Context as _, Result, bail};
 use gpui::{App, AppContext as _, Entity, Focusable as _, Global, Task, Window, WindowHandle};
 use gpui_component::Root;
 
+use armageddon_proto::BridgeId;
+
 use crate::api::cache;
 use crate::api::store::{self, Store, StoreHandle};
 use crate::clock::Clock;
@@ -313,6 +315,7 @@ fn open_main(snapshot: Snapshot, cx: &mut App) {
 pub(crate) fn main_shell(snapshot: Snapshot, window: &mut Window, cx: &mut App) -> Entity<Shell> {
     let shell = cx.new(|cx| Shell::new(snapshot, cx));
     window.focus(&shell.read(cx).first_focus(cx), cx);
+    shell.update(cx, |shell, cx| shell.watch_focus(window, cx));
     if let Some(shown) = cx.try_global::<Windows>().and_then(|w| w.card.clone()) {
         let card = cx.new(|cx| {
             let mut card = Card::new(shown.proposal, &shown.bridges, CardSize::Full, cx);
@@ -382,6 +385,33 @@ pub fn restart(cx: &mut App) {
 /// Brings the Settings window forward, opening it if it isn't open, at `page` if given.
 pub fn open_settings(page: Option<Page>, cx: &mut App) {
     open_settings_asking(page, None, cx);
+}
+
+/// Settings at `bridge`'s page: its setup suggestion accepted. Only with the app's windows
+/// there to open it among.
+pub fn open_bridge_settings(bridge: BridgeId, cx: &mut App) {
+    if cx.has_global::<Windows>() {
+        open_settings(Some(Page::Bridge(bridge)), cx);
+    }
+}
+
+/// The app's windows, none open yet, for a test that opens Settings.
+#[cfg(test)]
+pub(crate) fn windows_for_tests(cx: &mut App) {
+    cx.set_global(Windows {
+        main: None,
+        settings: None,
+        reopen: None,
+        first: Snapshot::default(),
+        card: None,
+    });
+}
+
+/// The page Settings shows, once it is open.
+#[cfg(test)]
+pub(crate) fn settings_page(cx: &App) -> Option<Page> {
+    let (_, view) = cx.global::<Windows>().settings.as_ref()?;
+    Some(view.read(cx).page().clone())
 }
 
 /// [`open_settings`], then, when it opens, asks `dialog` over its page.

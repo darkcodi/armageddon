@@ -188,6 +188,12 @@ impl Card {
         &self.proposal
     }
 
+    /// The card it replaces was the same row's: its focus is this card's, so the keys it had
+    /// stay with the card.
+    pub fn adopt_focus(&mut self, focus: FocusHandle) {
+        self.focus = focus;
+    }
+
     /// The revision the card shows.
     pub fn revision(&self) -> u32 {
         revision_of(&self.proposal.brief)
@@ -589,6 +595,10 @@ impl Card {
                         Self::state_of(take),
                         cx,
                     )
+                    .debug_selector({
+                        let id = id.clone();
+                        move || format!("{id}-accept")
+                    })
                     .when(take, |b| {
                         b.on_click(cx.listener(|_, _, _, cx| cx.emit(Act::Accept)))
                     }),

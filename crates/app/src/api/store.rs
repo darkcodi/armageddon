@@ -329,6 +329,21 @@ impl Store {
         })
     }
 
+    /// The main window's pill: "showing …" only while something read from the daemon is on
+    /// it (the Inbox, the workstreams). The cache keeps bridges alone, which only Settings
+    /// shows: started with no daemon, the main window shows nothing read, and says no time.
+    pub fn main_pill(&self) -> Option<Pill> {
+        let data = self.client.data();
+        let read = data.inbox.is_some() || data.workstreams.is_some();
+        match self.pill()? {
+            Pill::Offline { start, .. } if !read => Some(Pill::Offline {
+                known_at: None,
+                start,
+            }),
+            pill => Some(pill),
+        }
+    }
+
     pub fn updated(&self) -> Option<Updated> {
         self.client.updated()
     }
@@ -350,6 +365,9 @@ impl Store {
             },
             None => base.inbox.clone(),
         };
+        let behind = data.inbox.as_ref().map(|inbox| {
+            crate::inbox::words::sources_behind_named(&inbox.summary.behind, &data.bridges)
+        });
         let workstreams = match &data.workstreams {
             Some(list) => model::Workstream::sidebar(&list.workstreams),
             None => base.workstreams.clone(),
@@ -359,6 +377,7 @@ impl Store {
             inbox,
             workstreams,
             offline,
+            behind,
             ..base.clone()
         }
     }
@@ -1128,6 +1147,14 @@ pub(crate) mod tests {
                 s.pill(),
                 Some(Pill::Offline {
                     known_at: Some(now()),
+                    start: Starting::Idle
+                })
+            );
+            // The main window shows nothing read: no time.
+            assert_eq!(
+                s.main_pill(),
+                Some(Pill::Offline {
+                    known_at: None,
                     start: Starting::Idle
                 })
             );

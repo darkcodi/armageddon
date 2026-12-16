@@ -19,6 +19,9 @@ pub struct Snapshot {
     /// The daemon isn't running: what is shown is the last known state, and nothing is being
     /// watched.
     pub offline: bool,
+    /// The sources behind, by name, once the Inbox's summary is read: one per bridge, as
+    /// [`crate::inbox::words::sources_behind`] counts them.
+    pub behind: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
@@ -158,6 +161,11 @@ impl Snapshot {
         if self.offline {
             return None;
         }
+        // Once the Inbox is read, its summary says who is behind, counted as the empty Inbox
+        // counts them; before, the bridges' own states.
+        if let Some(behind) = &self.behind {
+            return crate::bridges::words::health_line(behind);
+        }
         let behind: Vec<String> = self
             .bridges
             .iter()
@@ -270,6 +278,18 @@ mod tests {
                 .as_deref(),
             Some("2 sources are behind")
         );
+    }
+
+    /// Once the Inbox's summary is read, the foot counts its sources as the empty Inbox does:
+    /// Splunk stale with its bridge running is behind, and the bridges' states don't say so.
+    #[test]
+    fn the_inbox_summary_says_who_is_behind_once_read() {
+        use BridgeHealth::*;
+        let read = Snapshot {
+            behind: Some(vec!["Splunk".to_owned()]),
+            ..with(&[("Slack", Ok), ("Splunk", Ok)])
+        };
+        assert_eq!(read.health_line().as_deref(), Some("Splunk is behind"));
     }
 
     #[test]

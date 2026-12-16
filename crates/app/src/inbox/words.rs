@@ -116,18 +116,51 @@ fn number(n: usize) -> String {
         .map_or_else(|| n.to_string(), |w| (*w).to_owned())
 }
 
-/// A bridge's name, as the list says it.
-fn name(id: &armageddon_proto::BridgeId, bridges: &[Bridge]) -> String {
+/// A bridge's name, as the list and the sidebar's foot say it.
+pub fn name(id: &armageddon_proto::BridgeId, bridges: &[Bridge]) -> String {
     bridges.iter().find(|b| &b.id == id).map_or_else(
         || identity::source_display_name(id.as_str()),
-        |b| b.name.clone(),
+        |b| identity::source_display_name(&b.name),
     )
+}
+
+/// The sources behind, from the summary's `behind` (DESIGN, Source health): a source is a
+/// bridge, so one each, its worst. Failing first, then degraded, then stale by its stalest
+/// scope; the bridges in that order too. The empty Inbox and the sidebar's foot both count
+/// these.
+pub fn sources_behind(behind: &[Behind]) -> Vec<&Behind> {
+    let rank = |b: &Behind| -> (u8, i64) {
+        match b.lag {
+            Lag::Failed => (0, 0),
+            Lag::Failing => (1, 0),
+            Lag::Degraded => (2, 0),
+            Lag::Stale => (3, b.complete_until.unwrap_or(b.since).as_jiff().as_second()),
+        }
+    };
+    let mut worst: Vec<&Behind> = Vec::new();
+    for b in behind {
+        match worst.iter_mut().find(|w| w.bridge == b.bridge) {
+            Some(w) if rank(b) < rank(w) => *w = b,
+            Some(_) => {}
+            None => worst.push(b),
+        }
+    }
+    worst.sort_by_key(|b| rank(b));
+    worst
+}
+
+/// [`sources_behind`], by name: what the sidebar's foot counts.
+pub fn sources_behind_named(behind: &[Behind], bridges: &[Bridge]) -> Vec<String> {
+    sources_behind(behind)
+        .into_iter()
+        .map(|b| name(&b.bridge, bridges))
+        .collect()
 }
 
 /// The empty Inbox's title while sources are behind: "GitLab is behind", "Two sources are
 /// behind".
 pub fn behind_title(behind: &[Behind], bridges: &[Bridge]) -> String {
-    match behind {
+    match sources_behind(behind).as_slice() {
         [one] => format!("{} is behind", name(&one.bridge, bridges)),
         many => format!("{} sources are behind", number(many.len())),
     }
@@ -198,7 +231,10 @@ pub fn refused(error: &crate::api::client::CallError) -> String {
 /// What the empty Inbox says under its title while sources are behind: "GitLab is
 /// rate-limited and Splunk is 25 min stale. Something may be missing."
 pub fn behind_line(behind: &[Behind], bridges: &[Bridge], now: Timestamp) -> String {
-    let each: Vec<String> = behind.iter().map(|b| lag(b, bridges, now)).collect();
+    let each: Vec<String> = sources_behind(behind)
+        .into_iter()
+        .map(|b| lag(b, bridges, now))
+        .collect();
     let joined = match each.as_slice() {
         [] => String::new(),
         [one] => one.clone(),
@@ -336,6 +372,94 @@ mod tests {
         );
     }
 
+    fn behind(bridge: &str, lag: Lag, scope: Option<&str>, until: &str) -> Behind {
+        Behind {
+            bridge: bridge.parse().unwrap(),
+            lag,
+            scope: scope.map(|s| s.parse().unwrap()),
+            complete_until: (lag == Lag::Stale).then(|| until.parse().unwrap()),
+            since: until.parse().unwrap(),
+        }
+    }
+
+    /// QA's GitLab: two stale scopes and the bridge degraded. One source, named once, at its
+    /// worst; the sidebar's foot says the same.
+    #[test]
+    fn a_source_is_a_bridge_named_once_at_its_worst() {
+        let three = [
+            behind(
+                "gitlab",
+                Lag::Stale,
+                Some("mr:pay/api"),
+                "2026-12-15T10:25:00Z",
+            ),
+            behind(
+                "gitlab",
+                Lag::Stale,
+                Some("issues:pay"),
+                "2026-12-15T10:24:00Z",
+            ),
+            behind("gitlab", Lag::Degraded, None, "2026-12-15T10:35:00Z"),
+        ];
+        assert_eq!(behind_title(&three, &bridges()), "GitLab is behind");
+        assert_eq!(
+            behind_line(&three, &bridges(), now()),
+            "GitLab is rate-limited. Something may be missing."
+        );
+        let named = sources_behind_named(&three, &bridges());
+        assert_eq!(named, ["GitLab"]);
+        assert_eq!(
+            crate::bridges::words::health_line(&named).as_deref(),
+            Some("GitLab is behind")
+        );
+    }
+
+    /// Two bridges, one stale and one failing: two sources, the failing one first.
+    #[test]
+    fn two_bridges_are_two_sources_the_failing_first() {
+        let two = [
+            behind(
+                "splunk",
+                Lag::Stale,
+                Some("saved:checkout-p95"),
+                "2026-12-15T10:59:00Z",
+            ),
+            behind("jira", Lag::Failing, None, "2026-12-15T11:00:00Z"),
+        ];
+        assert_eq!(behind_title(&two, &bridges()), "Two sources are behind");
+        assert_eq!(
+            behind_line(&two, &bridges(), now()),
+            "Jira is failing and Splunk is 25 min stale. Something may be missing."
+        );
+        assert_eq!(
+            crate::bridges::words::health_line(&sources_behind_named(&two, &bridges())).as_deref(),
+            Some("2 sources are behind")
+        );
+    }
+
+    /// One bridge with two stale scopes reads as its stalest.
+    #[test]
+    fn a_bridge_stale_twice_reads_its_stalest() {
+        let two = [
+            behind(
+                "splunk",
+                Lag::Stale,
+                Some("saved:a"),
+                "2026-12-15T11:14:00Z",
+            ),
+            behind(
+                "splunk",
+                Lag::Stale,
+                Some("saved:b"),
+                "2026-12-15T10:24:00Z",
+            ),
+        ];
+        assert_eq!(
+            behind_line(&two, &bridges(), now()),
+            "Splunk is 1 h stale. Something may be missing."
+        );
+    }
+
     /// Frame `inbox-empty-degraded`.
     #[test]
     fn behind_says_who_and_how() {
@@ -359,8 +483,9 @@ mod tests {
         });
         assert_eq!(
             behind_line(&three, &bridges(), now()),
-            "GitLab is rate-limited, Splunk is 25 min stale and Jira has stopped. Something may \
-             be missing."
+            "Jira has stopped, GitLab is rate-limited and Splunk is 25 min stale. Something may \
+             be missing.",
+            "the worst first"
         );
     }
 

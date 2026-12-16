@@ -113,11 +113,22 @@ pub fn pill_width(window: &gpui::Window, cx: &App) -> Option<f32> {
     Some(width)
 }
 
+/// Which window a pill is drawn in: the main window says "showing …" only while it shows
+/// something read ([`Store::main_pill`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum In {
+    Main,
+    Settings,
+}
+
 /// The pill, centred at the top of the content it is put in (which must be `relative`), when
 /// the app's store has one to show.
-pub fn pill(cx: &App) -> Option<AnyElement> {
+pub fn pill(cx: &App, at: In) -> Option<AnyElement> {
     let store = Store::global(cx)?;
-    let pill = store.read(cx).pill()?;
+    let pill = match at {
+        In::Main => store.read(cx).main_pill()?,
+        In::Settings => store.read(cx).pill()?,
+    };
     let words = words(pill, Clock::current(cx), &TimeZone::system());
     let theme = cx.theme();
     let surface = States::current(cx).surface.0;

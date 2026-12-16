@@ -5,8 +5,9 @@ use std::rc::Rc;
 
 use armageddon_proto::local_api::proposals::{Defer, ProposalState, What};
 use gpui::{
-    AnyElement, App, FontWeight, Hsla, IntoElement, ParentElement as _, PathBuilder, Pixels, Point,
-    SharedString, Styled as _, StyledText, TextRun, Window, canvas, div, point, px,
+    AnyElement, App, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathBuilder, Pixels, Point, SharedString, Styled as _, StyledText, TextRun, Window, canvas,
+    div, point, px,
 };
 use gpui_component::{ActiveTheme as _, h_flex};
 use jiff::Timestamp;
@@ -323,14 +324,16 @@ pub fn draw(
         } else {
             ButtonState::Disabled
         };
+        let selector = format!("{id}-act-{i}");
         let b = ui::button(
-            SharedString::from(format!("{id}-act-{i}")),
+            SharedString::from(selector.clone()),
             label.clone(),
             *kind,
             ButtonHeight::Main,
             state,
             cx,
-        );
+        )
+        .debug_selector(move || selector);
         let b = match (&on, ready) {
             (Some(on), true) => {
                 let (on, label) = (on.clone(), label.clone());

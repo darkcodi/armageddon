@@ -7,15 +7,15 @@ use gpui::{
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
     div, prelude::FluentBuilder as _, px,
 };
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::button::ButtonVariants as _;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use crate::chrome;
 use crate::keys::{self, Choose, NextRow, PreviousRow};
 use crate::model::{BridgeHealth, Snapshot};
-use crate::shell::{BAR_HEIGHT, ROW_HEIGHT, SIDEBAR_WIDTH};
+use crate::shell::{BAR_HEIGHT, SIDEBAR_WIDTH};
 use crate::theme::States;
-use crate::ui::{StyledExt as _, dot, glyph_box, icon, text};
+use crate::ui::{self, StyledExt as _, dot, glyph_box, icon, text};
 
 /// A page of Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,24 +167,11 @@ impl SettingsWindow {
         let states = States::current(cx);
         let muted = theme.muted_foreground;
         let selected = page == self.page;
-        let row = div()
-            .id(("settings-row", ix))
-            .track_focus(
-                &self.row_focus[ix]
-                    .clone()
-                    .tab_index(ix as isize)
-                    .tab_stop(true),
-            )
-            .h(px(ROW_HEIGHT))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .px(px(8.))
-            .rounded(px(6.))
-            .when(selected, |s| s.bg(theme.sidebar_primary))
-            .when(!selected, |s| s.hover(|s| s.bg(theme.sidebar_accent)))
-            .focus_ring(cx)
+        let focus = self.row_focus[ix]
+            .clone()
+            .tab_index(ix as isize)
+            .tab_stop(true);
+        let row = ui::nav_row(("settings-row", ix), &focus, selected, cx)
             .on_click(cx.listener(move |this, _, window, cx| this.show(page, window, cx)));
         let label = |s: SharedString| {
             text(13., 400, theme.sidebar_foreground, s)
@@ -310,9 +297,7 @@ fn no_bridges(cx: &App) -> impl IntoElement {
         )
         .child(
             div().mt(px(16.)).child(
-                // A card's and a page's main button is 32 tall (DESIGN): the library's sizes are in
-                // rem, and our rem is 13 px.
-                Button::new("add-bridge").label("Add bridge").primary().h(px(32.)).px(px(16.)),
+                ui::button("add-bridge", "Add bridge", ui::ButtonHeight::Main).primary(),
             ),
         )
 }

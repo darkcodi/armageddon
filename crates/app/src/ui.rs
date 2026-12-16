@@ -7,7 +7,8 @@ use gpui::{
     App, BoxShadow, FontFeatures, FontWeight, Hsla, IntoElement, ParentElement as _, SharedString,
     Styled, div, point, px, svg,
 };
-use gpui_component::ActiveTheme as _;
+use gpui_component::button::Button;
+use gpui_component::{ActiveTheme as _, Sizable as _, Size};
 
 use crate::assets::{DISPLAY, SANS, icon_path};
 use crate::identity;
@@ -130,38 +131,31 @@ pub fn dot(color: Hsla) -> gpui::Div {
     div().size(px(8.)).flex_none().rounded_full().bg(color)
 }
 
-/// A badge's sizes, as the mock's `.src` and `.av` classes draw them.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BadgeSize {
-    /// Source 16 (radius 4, 8 px letters); person 20 (9 px).
-    Small,
-    /// Source 20 (radius 5, 9 px); person 24 (10 px).
-    Regular,
-    /// Source 32 (radius 8, 12 px); person 28 (11 px).
-    Large,
-}
-
-/// A source's monogram on its identity colour: GitLab → GL.
-pub fn monogram(name: &str, size: BadgeSize, cx: &App) -> gpui::Div {
+/// A source's monogram on its identity colour (GitLab → GL), `side` px square: 16, 20, 32 or
+/// 44, as the mock's `.src` sizes, with their corners and letters.
+pub fn monogram(name: &str, side: f32, cx: &App) -> gpui::Div {
     let states = States::current(cx);
     let display = identity::source_display_name(name);
     let colour = states.identity[identity::source_colour(name)].0;
-    let (side, radius, font) = match size {
-        BadgeSize::Small => (16., 4., 8.),
-        BadgeSize::Regular => (20., 5., 9.),
-        BadgeSize::Large => (32., 8., 12.),
+    let (radius, font) = match side as u32 {
+        ..=16 => (4., 8.),
+        17..=20 => (5., 9.),
+        21..=32 => (8., 12.),
+        _ => (10., 15.),
     };
     badge(identity::monogram(&display), colour, side, radius, font)
 }
 
-/// A person's initials on their identity colour, round.
-pub fn avatar(handle: &str, full_name: &str, size: BadgeSize, cx: &App) -> gpui::Div {
+/// A person's initials on their identity colour, round, `side` px: 20, 24, 28 or 36, as the
+/// mock's `.av` sizes.
+pub fn avatar(handle: &str, full_name: &str, side: f32, cx: &App) -> gpui::Div {
     let states = States::current(cx);
     let colour = states.identity[identity::person_colour(handle)].0;
-    let (side, font) = match size {
-        BadgeSize::Small => (20., 9.),
-        BadgeSize::Regular => (24., 10.),
-        BadgeSize::Large => (28., 11.),
+    let font = match side as u32 {
+        ..=20 => 9.,
+        21..=24 => 10.,
+        25..=28 => 11.,
+        _ => 13.,
     };
     badge(identity::initials(full_name), colour, side, side / 2., font)
 }
@@ -183,11 +177,139 @@ fn badge(letters: String, colour: Hsla, side: f32, radius: f32, font: f32) -> gp
         .child(letters)
 }
 
+/// A button's height as DESIGN gives it: 28 for most, 32 for a card's or a page's main button.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonHeight {
+    Regular,
+    Main,
+}
+
+/// A labelled button as DESIGN draws it: 13 px medium text, 28 tall with 12 a side, or 32 with
+/// 16. The library sizes buttons in rem (13 px here) and sets a medium button's label at 0.875
+/// rem; its large size has 1 rem text, and the height and padding are set over it.
+pub fn button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    height: ButtonHeight,
+) -> Button {
+    let (h, side) = match height {
+        ButtonHeight::Regular => (28., 12.),
+        ButtonHeight::Main => (32., 16.),
+    };
+    Button::new(id)
+        .label(label)
+        .with_size(Size::Large)
+        .font_weight(FontWeight::MEDIUM)
+        .h(px(h))
+        .px(px(side))
+}
+
+/// A sidebar row (both windows' sidebars): 28 high, its icon or glyph and its words 8 apart,
+/// the selected colour when selected and the hover colour under the pointer, and the focus ring.
+/// `focus` is the row's place in the tab order.
+pub fn nav_row(
+    id: impl Into<gpui::ElementId>,
+    focus: &gpui::FocusHandle,
+    selected: bool,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    use gpui::{InteractiveElement as _, prelude::FluentBuilder as _};
+    let theme = cx.theme();
+    let (active, hover) = (theme.sidebar_primary, theme.sidebar_accent);
+    div()
+        .id(id)
+        .track_focus(focus)
+        .h(px(28.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .px(px(8.))
+        .rounded(px(6.))
+        .min_w_0()
+        .when(selected, |s| s.bg(active))
+        .when(!selected, |s| s.hover(move |s| s.bg(hover)))
+        .focus_ring(cx)
+}
+
+/// A 28 px icon button (the sidebar toggle, Settings): muted, the accent under the pointer and
+/// the pressed colour while held, as the mock's `.btn.icon`.
+pub fn icon_button(
+    id: impl Into<gpui::ElementId>,
+    name: &str,
+    focus: &gpui::FocusHandle,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
+    use gpui::{InteractiveElement as _, StatefulInteractiveElement as _};
+    let theme = cx.theme();
+    let (hover, pressed, muted) = (theme.accent, theme.secondary_active, theme.muted_foreground);
+    div()
+        .id(id)
+        .track_focus(focus)
+        .size(px(28.))
+        .flex_none()
+        .rounded(px(8.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(move |s| s.bg(hover))
+        .active(move |s| s.bg(pressed))
+        .focus_ring(cx)
+        .child(icon(name, 16, muted))
+}
+
 #[cfg(test)]
 mod tests {
+    use gpui::{Context, InteractiveElement as _, Render, Window};
+    use gpui_component::button::ButtonVariants as _;
     use gpui_component::{Theme, ThemeMode};
 
     use super::*;
+
+    /// A primary button of each height beside its label set as DESIGN sets a button's text. (The
+    /// library's default variant adds a 1 px border; M3 has only primary buttons.)
+    struct Buttons;
+
+    impl Render for Buttons {
+        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            // As the library's Root sets it in every window of the app's.
+            window.set_rem_size(cx.theme().font_size);
+            let fg = cx.theme().foreground;
+            let fit = |selector: &'static str| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .debug_selector(move || selector.into())
+            };
+            div()
+                .flex()
+                .items_start()
+                .child(
+                    fit("regular").child(button("r", "Approve", ButtonHeight::Regular).primary()),
+                )
+                .child(fit("main").child(button("m", "Approve", ButtonHeight::Main).primary()))
+                .child(fit("label").child(text(13., 500, fg, "Approve")))
+        }
+    }
+
+    #[gpui::test]
+    fn buttons_take_designs_text_height_and_padding(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx).unwrap();
+        });
+        let (_, cx) = cx.add_window_view(|_, _| Buttons);
+        cx.run_until_parked();
+        let bounds = |cx: &mut gpui::VisualTestContext, s| cx.debug_bounds(s).unwrap().size;
+        let label = bounds(cx, "label");
+        assert!(label.width > px(0.));
+        let regular = bounds(cx, "regular");
+        assert_eq!(regular.height, px(28.));
+        assert_eq!(regular.width, label.width + px(2. * 12.));
+        let main = bounds(cx, "main");
+        assert_eq!(main.height, px(32.));
+        assert_eq!(main.width, label.width + px(2. * 16.));
+    }
 
     #[gpui::test]
     fn state_glyphs_take_their_state_colour(cx: &mut gpui::TestAppContext) {

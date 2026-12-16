@@ -13,7 +13,7 @@ use crate::chrome;
 use crate::keys::{self, *};
 use crate::model::Snapshot;
 use crate::theme::States;
-use crate::ui::{StyledExt as _, icon, state_glyph, text};
+use crate::ui::{self, StyledExt as _, icon, state_glyph, text};
 
 pub const SIDEBAR_WIDTH: f32 = 240.;
 /// The bar at the top of the sidebar and of each pane: the traffic lights and toggle sit in it.
@@ -262,25 +262,11 @@ impl Shell {
         let states = States::current(cx);
         let muted = theme.muted_foreground;
         let selected = matches!(row, Row::Place(p) if p == self.place);
-        let base = div()
-            .id(("sidebar-row", ix))
-            .track_focus(
-                &self.row_focus[ix]
-                    .clone()
-                    .tab_index(ix as isize)
-                    .tab_stop(true),
-            )
-            .h(px(ROW_HEIGHT))
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .px(px(8.))
-            .rounded(px(6.))
-            .min_w_0()
-            .when(selected, |s| s.bg(theme.sidebar_primary))
-            .when(!selected, |s| s.hover(|s| s.bg(theme.sidebar_accent)))
-            .focus_ring(cx)
+        let focus = self.row_focus[ix]
+            .clone()
+            .tab_index(ix as isize)
+            .tab_stop(true);
+        let base = ui::nav_row(("sidebar-row", ix), &focus, selected, cx)
             .on_click(cx.listener(move |this, _, window, cx| this.choose(row, window, cx)));
         let place = |name: &'static str, label: &'static str| {
             (
@@ -354,24 +340,14 @@ impl Shell {
 
     /// The sidebar toggle, in the top bar: after the traffic lights on macOS, at the edge on Linux.
     fn toggle_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        div()
-            .id("sidebar-toggle")
-            .track_focus(&self.toggle.clone().tab_index(1).tab_stop(true))
+        let focus = self.toggle.clone().tab_index(1).tab_stop(true);
+        ui::icon_button("sidebar-toggle", "panel-left", &focus, cx)
             .absolute()
             .top(px(12.))
             .left(px(if cfg!(target_os = "macos") { 84. } else { 12. }))
-            .size(px(28.))
-            .rounded(px(8.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .hover(|s| s.bg(theme.accent))
-            .focus_ring(cx)
             .on_click(
                 cx.listener(|this, _, window, cx| this.toggle_sidebar(&ToggleSidebar, window, cx)),
             )
-            .child(icon("panel-left", 16, theme.muted_foreground))
     }
 
     /// The tools at the top right. Focus (M5), Search (M5) and Ask (M7) join with their

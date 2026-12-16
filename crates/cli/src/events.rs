@@ -6,7 +6,7 @@ use armageddon_proto::local_api::events::SearchEvents;
 use clap::Subcommand;
 use serde_json::{Value, json};
 
-use crate::client::{Failure, Target, one_line, params, print_json};
+use crate::client::{Failure, Target, one_line, params, print_json, when};
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -82,7 +82,7 @@ fn line(stored: &Value) -> String {
         .unwrap_or_default();
     format!(
         "{}  {:<12} {:<22} {}",
-        text(&e["occurred_at"]),
+        when(&e["occurred_at"]),
         text(&stored["bridge"]),
         text(&e["kind"]),
         one_line(&what, 100)

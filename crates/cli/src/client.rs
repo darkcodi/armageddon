@@ -161,6 +161,20 @@ pub fn print_json(value: &Value) {
     }
 }
 
+/// A time as armctl prints it: to the second, rounded down (`2026-12-15T11:24:00Z`). `-` when
+/// there is none; a text that isn't a time is printed as it is.
+pub fn when(value: &Value) -> String {
+    let Some(text) = value.as_str() else {
+        return "-".to_owned();
+    };
+    let second = jiff::TimestampRound::new()
+        .smallest(jiff::Unit::Second)
+        .mode(jiff::RoundMode::Trunc);
+    text.parse::<jiff::Timestamp>()
+        .and_then(|t| t.round(second))
+        .map_or_else(|_| text.to_owned(), |t| t.to_string())
+}
+
 /// One line of at most `width` characters: newlines become spaces, the rest is cut with `…`.
 pub fn one_line(text: &str, width: usize) -> String {
     let flat: String = text
@@ -179,6 +193,16 @@ pub fn one_line(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_time_is_printed_to_the_second() {
+        let at = |t: &str| when(&Value::String(t.to_owned()));
+        assert_eq!(at("2026-12-15T11:24:00.701188066Z"), "2026-12-15T11:24:00Z");
+        assert_eq!(at("2026-12-15T11:24:59.999999999Z"), "2026-12-15T11:24:59Z");
+        assert_eq!(at("2026-12-15T11:24:00Z"), "2026-12-15T11:24:00Z");
+        assert_eq!(at("not a time"), "not a time");
+        assert_eq!(when(&Value::Null), "-");
+    }
 
     #[test]
     fn one_line_flattens_and_cuts() {

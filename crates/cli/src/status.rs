@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use armageddon_proto::local_api::status::GetStatus;
 use serde_json::Value;
 
-use crate::client::{Failure, Target, print_json};
+use crate::client::{Failure, Target, print_json, when};
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -81,7 +81,7 @@ fn lines(s: &Value) -> Vec<String> {
         format!(
             "armageddond {}, running since {}",
             text(&s["daemon_version"]),
-            text(&s["started_at"])
+            when(&s["started_at"])
         ),
         format!("socket   {}", text(&s["socket"])),
         format!("port     {}", s["port"]),

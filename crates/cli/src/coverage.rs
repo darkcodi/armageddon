@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use armageddon_proto::local_api::coverage::GetCoverage;
 use serde_json::{Value, json};
 
-use crate::client::{Failure, Target, params, print_json};
+use crate::client::{Failure, Target, params, print_json, when};
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -57,17 +57,34 @@ fn line(s: &Value) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|g| format!("{}–{}", text(&g["from"]), text(&g["to"])))
+        .map(|g| format!("{}–{}", when(&g["from"]), when(&g["to"])))
         .collect();
     let mut line = format!(
         "{:<12} {:<24} {:<7} complete until {}",
         text(&s["bridge"]),
         text(&s["scope"]),
         text(&s["health"]["state"]),
-        text(&s["complete_until"])
+        when(&s["complete_until"])
     );
     if !gaps.is_empty() {
         line.push_str(&format!("  gaps {}", gaps.join(", ")));
     }
     line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn its_times_are_printed_to_the_second() {
+        let scope = json!({"bridge": "slack", "scope": "dms", "health": {"state": "fresh"},
+            "complete_until": "2026-12-15T11:24:00.701188066Z",
+            "gaps": [{"from": "2026-12-15T09:00:00.5Z", "to": "2026-12-15T10:00:00.25Z"}]});
+        let line = line(&scope);
+        assert!(line.ends_with(
+            "complete until 2026-12-15T11:24:00Z  gaps 2026-12-15T09:00:00Z–2026-12-15T10:00:00Z"
+        ), "{line}");
+    }
 }

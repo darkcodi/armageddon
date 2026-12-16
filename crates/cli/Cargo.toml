@@ -12,6 +12,8 @@ armageddon-bridge = { workspace = true, features = ["sdk"] }
 armageddon-mock.workspace = true
 armageddon-proto.workspace = true
 clap.workspace = true
+# Times printed to the second.
+jiff.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "process", "signal", "macros"] }
 # For armctl-fake-claude below.
@@ -25,7 +27,6 @@ armageddon-core.workspace = true
 # armctl's commands against a daemon in-process.
 armageddond = { path = "../daemon" }
 armageddon-bridge = { workspace = true, features = ["sdk", "testing"] }
-jiff.workspace = true
 reqwest.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true

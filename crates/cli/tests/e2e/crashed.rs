@@ -311,35 +311,46 @@ async fn mock_on(crash: &Crash, first: &CrashDaemon) -> (PathBuf, Proc) {
 /// Approves an action, kills the daemon at `point`, starts it again, and checks the mock
 /// executed the action once and the daemon has it done.
 async fn crash_at(point: PausePoint) {
+    crash_ending(point, "succeeded", "sent").await;
+}
+
+/// As [`crash_at`], the mock ending the action as `outcome` (`armctl bridge mock next`'s
+/// words): the daemon has it `end`, never lost.
+async fn crash_ending(point: PausePoint, outcome: &str, end: &str) {
     let crash = Crash::new();
     let mut first = CrashDaemon::start(crash.root.path(), crash.port, Some(point));
     let (state, _mock) = mock_on(&crash, &first).await;
-    if matches!(point, PausePoint::PostAnswered | PausePoint::AnswerRecorded) {
-        queue(&state, "message.send", &HOLD.parse::<Outcome>().unwrap()).unwrap();
-    }
+    let outcome = if matches!(point, PausePoint::PostAnswered | PausePoint::AnswerRecorded) {
+        format!("{HOLD}:{outcome}")
+    } else {
+        outcome.to_owned()
+    };
+    queue(&state, "message.send", &outcome.parse::<Outcome>().unwrap()).unwrap();
 
     first.send("approve mock");
     let paused = format!("@@paused {}@@", point.name());
     first.line(|l| l == paused, "the daemon pauses");
     first.kill();
-    done_once(&crash, &state, point);
+    done_once(&crash, &state, point, end);
 }
 
 /// Starts the daemon again on `crash`'s folder and checks the mock executed the action once
-/// and the daemon has it done, as killed at `point`.
-fn done_once(crash: &Crash, state: &Path, point: PausePoint) {
+/// and the daemon has it `end`, as killed at `point`.
+fn done_once(crash: &Crash, state: &Path, point: PausePoint, end: &str) {
     let mut second = CrashDaemon::start(crash.root.path(), crash.port, None);
+    let ending = format!(" {end}@@");
     let done = second.line(
-        |l| l.starts_with("@@changed ") && l.ends_with(" sent@@"),
+        |l| l.starts_with("@@changed ") && l.ends_with(&ending),
         "the action is done",
     );
     let key = done
         .strip_prefix("@@changed ")
-        .and_then(|l| l.strip_suffix(" sent@@"))
+        .and_then(|l| l.strip_suffix(&ending))
         .unwrap()
         .to_owned();
     // The mock counts a key before it executes it, durably; it executed this one before it
-    // pushed the outcome the daemon has just stored.
+    // pushed the outcome the daemon has just stored. Nothing else was sent: it executed this
+    // key alone.
     let counts = executions(state).unwrap();
     assert_eq!(
         counts.into_iter().collect::<Vec<_>>(),
@@ -444,7 +455,19 @@ async fn an_approval_on_the_socket_whose_caller_went_is_posted_once_after_a_kill
     first.line(|l| l == "@@paused approved@@", "the daemon pauses");
     drop(api);
     first.kill();
-    done_once(&crash, &state, point);
+    done_once(&crash, &state, point, "sent");
+}
+
+/// Never lost, whatever it ends as: `failed`, killed once the bridge has the Post.
+#[tokio::test(flavor = "multi_thread")]
+async fn killed_after_the_bridge_has_a_post_that_fails() {
+    crash_ending(PausePoint::PostAnswered, "failed:upstream_error", "failed").await;
+}
+
+/// And `unknown`, killed once its 202 is recorded: *Did it post?* for you, never gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn killed_after_the_answer_of_a_post_whose_outcome_is_unknown() {
+    crash_ending(PausePoint::AnswerRecorded, "unknown", "unknown").await;
 }
 
 #[test]

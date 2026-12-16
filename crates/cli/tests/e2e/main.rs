@@ -8,16 +8,26 @@
 #[path = "../../../daemon/tests/common/port.rs"]
 mod port;
 
+mod autonomy;
 mod backoff;
 mod backstop;
+mod cards;
 mod crashed;
+#[cfg(target_os = "linux")]
+mod decide;
+mod dropped;
 mod first_start;
+mod found;
 mod harness;
 mod heard;
 mod killed;
+mod m4;
 #[cfg(target_os = "linux")]
 mod orphans;
+mod relay;
+mod reply;
 mod requests;
 mod scan_run;
 mod slept;
 mod story;
+mod unknown;

@@ -5,6 +5,10 @@
 //! Nothing here has a default path: each test has a tempdir holding its data folder, its socket
 //! (in a 0700 folder), the state folders of the bridges it starts and, for the SIGKILL case, its
 //! secrets file. No keyring, no service manager, no port of the person's.
+//!
+//! A daemon run as a process of its own and SIGKILLed (crashed.rs) leaves its command bridges
+//! as this process's grandchildren, which no guard here ends if the test then fails: a crash
+//! test's bridges are URL mocks the test starts itself, held in a [`Proc`].
 
 use std::collections::VecDeque;
 use std::io::Write as _;
@@ -212,6 +216,8 @@ pub struct E2e {
     pub timer: Arc<dyn Timer>,
     running: Option<Running>,
     pub procs: Vec<Proc>,
+    /// `--dev`: `dev.propose` is served.
+    pub dev: bool,
 }
 
 impl E2e {
@@ -223,6 +229,14 @@ impl E2e {
     /// A daemon on `timer`.
     pub async fn start_on(timer: Arc<dyn Timer>) -> Self {
         let mut e2e = Self::prepare(timer);
+        e2e.boot().await;
+        e2e
+    }
+
+    /// A daemon on `timer` with `--dev`.
+    pub async fn start_dev(timer: Arc<dyn Timer>) -> Self {
+        let mut e2e = Self::prepare(timer);
+        e2e.dev = true;
         e2e.boot().await;
         e2e
     }
@@ -240,6 +254,7 @@ impl E2e {
             timer,
             running: None,
             procs: Vec::new(),
+            dev: false,
         }
     }
 
@@ -263,7 +278,10 @@ impl E2e {
             secrets: self.secrets.clone(),
             timer: self.timer.clone(),
             app_path: Some(std::env::current_exe().unwrap()),
-            tuning: Tuning::default(),
+            tuning: Tuning {
+                dev: self.dev,
+                ..Tuning::default()
+            },
         }
     }
 
@@ -330,17 +348,21 @@ impl E2e {
 /// Registers URL bridge `id` on a free port; the port and its token.
 pub async fn register_url(api: &mut Api, id: &str) -> (u16, String) {
     let port = free_port();
+    (port, register_url_at(api, id, port).await)
+}
+
+/// Registers URL bridge `id` at `127.0.0.1:port`; its token.
+pub async fn register_url_at(api: &mut Api, id: &str, port: u16) -> String {
     api.ok(
         "bridges.register",
         json!({"id": id, "name": title(id), "mode": {"mode": "url",
                "base_url": format!("http://127.0.0.1:{port}")}}),
     )
     .await;
-    let token = api.ok("bridges.token", json!({"id": id})).await["token"]
+    api.ok("bridges.token", json!({"id": id})).await["token"]
         .as_str()
         .unwrap()
-        .to_owned();
-    (port, token)
+        .to_owned()
 }
 
 impl E2e {

@@ -183,6 +183,9 @@ Shortcuts appear in tooltips, menus and the palette, not on buttons.
 | `C` | Cancel a countdown |
 | `Esc` | Close, cancel editing |
 | `N` | New workstream |
+| `⌘S` | Save a bridge's settings |
+| `⌘L` | A command bridge's log |
+| `⌘⇧C` | Copy all, in the log |
 
 On Linux, `⌘` is `Ctrl` and `⌥` is `Alt`.
 
@@ -308,6 +311,75 @@ that can't be called now: "Can't test it now".
 masked, *Reveal* and *Copy*, and under the group "Paste it into the bridge's settings.
 Regenerate…". A command bridge's token is in its environment and never shown; *Regenerate…*
 appears for it only as the `token_missing` action.
+
+### A bridge's page
+
+Its order, top to bottom: the head, Coverage, Settings, What it can do, Connection with its
+actions, and Remove bridge…. `bridge-settings-full` draws all of it; Recent joins it with M4.
+Every word below is the app's, except a bridge's own problem messages, shown as they came.
+
+**Settings** is the form generated from the bridge's schema (protocol §14), Revert and Save
+under it, and *Edit as JSON* folded below. A form not yet read says "Settings show once
+Armageddon is running" with no daemon, else "{name}'s settings can be read once it's
+connected".
+- **Fields.** A list adds with "Add {singular}" (its title made singular: Projects, Add
+  project), "Add" when it has none. A secret shows lock "Set" or lock-open "Not set", then
+  *Replace…* and *Clear*; Replace… opens a masked field, "New value", and what is typed is sent
+  once with Save, then dropped.
+- **Checked here,** under the field, in failed red with circle-alert: "Needs a value", "A whole
+  number", "A number", "At least 3 characters", "At most 5 characters", "At least 0.5", "At most
+  300 per minute" (with the field's unit), "At least 1 tag", "At most 2 tags", "Already in the
+  list". Patterns are left to the bridge.
+- **The bridge's 422** puts each problem under its field; one the form can't place goes at the
+  top, "{path}: {message}".
+- **Save's other errors,** at the top: "{name} can't be reached, so nothing was saved", "{name}
+  didn't answer in time. Its settings may have changed", "This app can't change settings",
+  else "Couldn't save: {code}".
+- **Bars** over the form, as `.banner`: rotate-cw "**Restart required** · the new base URL is
+  used after a restart" (one field, by its title; with more, "the new settings are used after
+  a restart"), with *Restart* for a command bridge; a URL bridge's says "…is used once {name}
+  restarts where it runs", with no button. "**Changed elsewhere** · these settings changed
+  while you were editing them", with *Reload*, which drops the edits; with no edits, the form
+  reloads by itself.
+- **Edit as JSON** shows the values in the form's order, coloured as code; a secret is
+  "••••••••". Its problems: "Not JSON: {why}", "Not an object", "{key}: a secret is set with
+  Replace…, not here", "{key}: can't be changed", "{key}: not a value this field takes".
+- **Offline, or without the capability,** Save, Revert, Replace…, Clear, Restart and Reload
+  are disabled; the form stays readable. Edits are the window's until Save: they outlive
+  leaving the page, and go with the window.
+
+**What it can do** has three rows from the hello, each its words joined by commas, the first
+capitalised. *Reports*: its event kinds, in hello order, each once, mentions last; `test.*`
+kinds left out, and a vendor kind as its id.
+
+| Kinds | Words |
+| --- | --- |
+| message.dm | Direct messages |
+| message.channel | Channel messages |
+| message.thread_reply | Thread replies |
+| message.mention, ticket.mentioned | mentions of @{handle} (Mentions, with no account) |
+| ticket.created, assigned, transitioned, updated | Tickets |
+| ticket.commented, change.commented | Comments |
+| change.* | Merge requests (gitlab), Pull requests (github), else Changes |
+| pipeline.* | Pipelines |
+| deploy.* | Deploys |
+| alert.* | Alerts |
+| query.* | Query results |
+
+*Can do*: its action labels. *Answers*: its request labels.
+
+**Connection**: Mode (Command or URL); Program in mono, truncated; Version; Running, "Since
+08:02", or for a URL bridge Last heard from.
+
+**Show log** (command bridges, at the left of the actions) opens "{name} log": time with
+milliseconds, level and message in mono, warn and error in their state colours. The daemon's
+own lines have no level: "Started", "Stopping (restart)", "Killed 5 s after it was asked to
+stop", "Exited with status 2 after 0.4 s", "Ended by signal 9 after 1 h 9 min", "Starting again
+at 11:40", "Couldn't start: {os_error}". A line cut short ends with "…". Search marks every
+match and says "2 of 3"; Enter and ⇧Enter move between them. Copy all copies what is shown.
+
+**Add bridge's Open settings** opens the page with its first empty field that needs a value
+focused.
 
 ## Frame index
 

@@ -1705,7 +1705,7 @@ impl AddFrame {
                         {"id": "comments", "label": "Page comments", "kind": "space", "interval_seconds": 60},
                         {"id": "mentions", "label": "Mentions of @zzz", "kind": "search", "interval_seconds": 120},
                     ],
-                    "event_kinds": ["message.mention"],
+                    "event_kinds": ["message.mention", "message.thread_reply"],
                     "action_kinds": [
                         {"kind": "comment.create", "label": "Comment on a page"},
                         {"kind": "message.reply", "label": "Reply to a comment"},

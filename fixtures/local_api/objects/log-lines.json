@@ -1,0 +1,132 @@
+[
+  {
+    "seq": 9200,
+    "at": "2026-12-15T11:30:00.5Z",
+    "stream": "stdout",
+    "level": "info",
+    "text": "scan s-8830 dms complete, 0 events"
+  },
+  {
+    "seq": 9201,
+    "at": "2026-12-15T11:30:01Z",
+    "stream": "stderr",
+    "text": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+    "cut": true
+  },
+  {
+    "stream": "daemon",
+    "seq": 9202,
+    "at": "2026-12-15T11:31:00Z",
+    "event": {
+      "kind": "stopping",
+      "reason": "update"
+    }
+  },
+  {
+    "stream": "daemon",
+    "seq": 9203,
+    "at": "2026-12-15T11:31:10Z",
+    "event": {
+      "kind": "killed",
+      "after_seconds": 10
+    }
+  },
+  {
+    "stream": "daemon",
+    "seq": 9204,
+    "at": "2026-12-15T11:31:10Z",
+    "event": {
+      "kind": "exited",
+      "exit": {
+        "kind": "signal",
+        "signal": 9
+      },
+      "ran_ms": 12546000
+    }
+  },
+  {
+    "stream": "daemon",
+    "seq": 9205,
+    "at": "2026-12-15T11:31:10Z",
+    "event": {
+      "kind": "started"
+    }
+  },
+  {
+    "stream": "daemon",
+    "seq": 9206,
+    "at": "2026-12-15T11:40:00Z",
+    "event": {
+      "kind": "exited",
+      "exit": {
+        "kind": "code",
+        "code": 1
+      },
+      "ran_ms": 530000
+    }
+  },
+  {
+    "stream": "daemon",
+    "seq": 9207,
+    "at": "2026-12-15T11:40:00Z",
+    "event": {
+      "kind": "restart_scheduled",
+      "at": "2026-12-15T11:40:01Z"
+    }
+  },
+  {
+    "stream": "daemon",
+    "seq": 9208,
+    "at": "2026-12-15T11:40:01Z",
+    "event": {
+      "kind": "spawn_failed",
+      "failure": "permission_denied",
+      "os_error": "Permission denied (os error 13)"
+    }
+  },
+  {
+    "stream": "daemon",
+    "seq": 9209,
+    "at": "2026-12-15T11:45:00Z",
+    "event": {
+      "kind": "stopping",
+      "reason": "disabled"
+    }
+  },
+  {
+    "stream": "daemon",
+    "seq": 9210,
+    "at": "2026-12-15T11:45:00Z",
+    "event": {
+      "kind": "stopping",
+      "reason": "restart"
+    }
+  },
+  {
+    "stream": "daemon",
+    "seq": 9211,
+    "at": "2026-12-15T11:45:00Z",
+    "event": {
+      "kind": "stopping",
+      "reason": "regenerate"
+    }
+  },
+  {
+    "stream": "daemon",
+    "seq": 9212,
+    "at": "2026-12-15T11:45:00Z",
+    "event": {
+      "kind": "stopping",
+      "reason": "removed"
+    }
+  },
+  {
+    "stream": "daemon",
+    "seq": 9213,
+    "at": "2026-12-15T11:45:00Z",
+    "event": {
+      "kind": "stopping",
+      "reason": "shutdown"
+    }
+  }
+]

@@ -22,8 +22,9 @@
         {
           "seq": 9116,
           "at": "2026-12-15T11:17:40.88Z",
-          "stream": "daemon",
-          "text": "health: ok"
+          "stream": "stdout",
+          "level": "info",
+          "text": "scan s-8817 channel:C0123 complete, 0 events"
         },
         {
           "seq": 9117,

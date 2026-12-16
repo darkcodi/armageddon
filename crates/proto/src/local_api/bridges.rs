@@ -270,7 +270,7 @@ pub enum Exit {
     Signal {
         signal: i32,
     },
-    /// It never started. The OS's own error is in the log, as a `daemon` line.
+    /// It never started. The OS's own error is in the log, in a `spawn_failed` event.
     SpawnFailed {
         failure: SpawnFailure,
     },
@@ -394,14 +394,40 @@ impl fmt::Display for BridgeToken {
     }
 }
 
-/// One line of a command-mode bridge's log (SPEC §7.2).
+/// One line of a command-mode bridge's log (SPEC §7.2): the bridge's own text, on stdout or
+/// stderr, or the daemon's, which is an [`Event`] the app words, never text.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LogLine {
+#[serde(tag = "stream", rename_all = "snake_case")]
+pub enum LogLine {
+    Stdout(BridgeLine),
+    Stderr(BridgeLine),
+    /// The daemon's own line about the bridge.
+    Daemon(DaemonLine),
+}
+
+impl LogLine {
     /// Rises by one per line of this bridge, across restarts of the bridge.
-    pub seq: u64,
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::Stdout(line) | Self::Stderr(line) => line.seq,
+            Self::Daemon(line) => line.seq,
+        }
+    }
+
     /// When the daemon captured it.
+    pub fn at(&self) -> Timestamp {
+        match self {
+            Self::Stdout(line) | Self::Stderr(line) => line.at,
+            Self::Daemon(line) => line.at,
+        }
+    }
+}
+
+/// A line the bridge wrote, as it wrote it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeLine {
+    pub seq: u64,
     pub at: Timestamp,
-    pub stream: LogStream,
     /// Read off the text: an optional leading RFC 3339 time, then a level word in any case
     /// (`WARNING` is warn), or `level=<word>`. `None` when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -412,13 +438,103 @@ pub struct LogLine {
     pub cut: bool,
 }
 
+/// A line the daemon wrote about the bridge: an event, which the app words.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonLine {
+    pub seq: u64,
+    pub at: Timestamp,
+    pub event: Event,
+}
+
+/// What a daemon line says. A passed health check has none: at one a minute it would push the
+/// bridge's own lines out of the log, and health shows in the status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Known(DaemonEvent),
+    /// An event this build doesn't know, kept by its `kind`.
+    Other(String),
+}
+
+/// The events this build knows, tagged by `kind`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DaemonEvent {
+    /// The process was started.
+    Started,
+    /// SIGTERM was sent, for `reason`.
+    Stopping { reason: StopReason },
+    /// It was still running `after_seconds` after SIGTERM, so it got SIGKILL.
+    Killed { after_seconds: u32 },
+    /// The process ended, having run `ran_ms`.
+    Exited { exit: Exit, ran_ms: u64 },
+    /// It starts again `at`.
+    RestartScheduled { at: Timestamp },
+    /// It couldn't be started. `os_error` is the OS's own words, the one free text in a daemon
+    /// line.
+    SpawnFailed {
+        failure: SpawnFailure,
+        os_error: String,
+    },
+}
+
+impl DaemonEvent {
+    /// Every known `kind`.
+    pub const KINDS: [&'static str; 6] = [
+        "started",
+        "stopping",
+        "killed",
+        "exited",
+        "restart_scheduled",
+        "spawn_failed",
+    ];
+}
+
+impl Serialize for Event {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Known(event) => event.serialize(serializer),
+            Self::Other(kind) => {
+                use serde::ser::SerializeMap;
+                let mut map = serializer.serialize_map(Some(1))?;
+                map.serialize_entry("kind", kind)?;
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Event {
+    /// A known `kind` is read as its event, and a bad one is an error; an unknown `kind` is
+    /// [`Event::Other`].
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        let kind = value
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| serde::de::Error::missing_field("kind"))?
+            .to_owned();
+        if DaemonEvent::KINDS.contains(&kind.as_str()) {
+            serde_json::from_value(value)
+                .map(Self::Known)
+                .map_err(serde::de::Error::custom)
+        } else {
+            Ok(Self::Other(kind))
+        }
+    }
+}
+
+/// Why the daemon stopped a bridge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LogStream {
-    Stdout,
-    Stderr,
-    /// The daemon's own lines about the bridge: started, exited, stopped.
-    Daemon,
+pub enum StopReason {
+    Disabled,
+    Restart,
+    Update,
+    /// Its token was regenerated.
+    Regenerate,
+    Removed,
+    /// The daemon is shutting down.
+    Shutdown,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

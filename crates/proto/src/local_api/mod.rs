@@ -14,8 +14,9 @@
 //!   behind gets `lagged` and its subscription ends.
 //!
 //! **Wording.** No sentence of the daemon's crosses this API: only states, numbers, times,
-//! names and ids, which the app words. The one free text is the bridges' own, passed on as it
-//! came: a state's `message`, scope and action labels, a `422`'s problems, log lines. An error's
+//! names and ids, which the app words; the daemon's own log lines are events. The free text is
+//! the bridges' own, passed on as it came (a state's `message`, scope and action labels, a
+//! `422`'s problems, a bridge's log lines), and the OS's words for a failed spawn. An error's
 //! `message` is for logs and `armctl`; the app words each `code` itself.
 //!
 //! **Types.** Times are RFC 3339 [`Timestamp`](crate::Timestamp)s, ids are proto's checked ids,
@@ -32,7 +33,8 @@ pub mod topics;
 pub mod wire;
 
 pub use bridges::{
-    Bridge, BridgeStatus, BridgeToken, HelloFacts, LogLevel, LogLine, LogStream, Mode, NewMode,
+    Bridge, BridgeLine, BridgeStatus, BridgeToken, DaemonEvent, DaemonLine, Event, HelloFacts,
+    LogLevel, LogLine, Mode, NewMode,
 };
 pub use coverage::{ScopeCoverage, ScopeHealth, ScopeSummary, Segment};
 pub use hello::{ClientHello, ClientKind, DecideRefused, HelloResult};

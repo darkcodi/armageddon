@@ -12,6 +12,7 @@ Confluence (needs settings, and in `bridges.get` the add flow's "exited with sta
 | `errors/` | One per error code: `{"request": <line>, "response": <line>}` |
 | `topics/` | One per topic: the `subscribe` request and response, then `"pushes"` in order; `lagged.json` holds a lagged line |
 | `objects/bridge-states.json` | Every `BridgeStatus`, each exit kind and each blocked reason |
+| `objects/log-lines.json` | Both bridge streams, and every daemon event and stop reason |
 
 Every file is in canonical form: read as its type and written back, it gives the same JSON. The
 tests in `crates/proto/tests/local_api.rs` check that, and that unknown fields added anywhere

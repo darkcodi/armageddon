@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use armageddon_proto::Revision;
 use armageddon_proto::local_api::bridges::{
-    BridgeStatus, NewCommand, NewEnvVar, NewMode, PutSettings,
+    BridgeStatus, DaemonEvent, Event, LogLine, NewCommand, NewEnvVar, NewMode, PutSettings,
 };
 use armageddon_proto::local_api::method::Call;
 use armageddon_proto::local_api::wire::{LineError, encode_line_capped};
@@ -303,6 +303,63 @@ fn every_bridge_state_round_trips() {
     assert_eq!(names, all);
 }
 
+#[test]
+fn every_log_line_and_daemon_event_round_trips() {
+    let lines = read(&fixtures().join("objects/log-lines.json"));
+    let mut kinds = BTreeSet::new();
+    let mut reasons = BTreeSet::new();
+    let mut streams = BTreeSet::new();
+    for line in lines.as_array().unwrap() {
+        same::<LogLine>(line, "a log line");
+        let read: LogLine = serde_json::from_value(line.clone()).unwrap();
+        assert_eq!(line["seq"], read.seq());
+        streams.insert(line["stream"].as_str().unwrap().to_owned());
+        if let LogLine::Daemon(daemon) = &read {
+            let Event::Known(event) = &daemon.event else {
+                panic!("an unknown event in the fixtures: {line}");
+            };
+            kinds.insert(line["event"]["kind"].as_str().unwrap().to_owned());
+            if let DaemonEvent::Stopping { reason } = event {
+                reasons.insert(serde_json::to_string(reason).unwrap());
+            }
+        }
+    }
+    let known: BTreeSet<_> = DaemonEvent::KINDS.iter().map(|k| (*k).to_owned()).collect();
+    assert_eq!(kinds, known, "every event, in objects/log-lines.json");
+    assert_eq!(reasons.len(), 6, "every stop reason: {reasons:?}");
+    assert_eq!(
+        streams,
+        ["daemon", "stderr", "stdout"].map(str::to_owned).into()
+    );
+}
+
+#[test]
+fn a_daemon_line_is_an_event_and_never_text() {
+    let parse = |value: Value| serde_json::from_value::<LogLine>(value);
+    let at = "2026-12-15T11:00:00Z";
+    // An event this build doesn't know is kept by its kind, and doesn't break the client.
+    let future = parse(json!({"stream": "daemon", "seq": 1, "at": at,
+        "event": {"kind": "throttled", "for_ms": 5}}))
+    .unwrap();
+    let LogLine::Daemon(line) = &future else {
+        panic!("not a daemon line")
+    };
+    assert_eq!(line.event, Event::Other("throttled".to_owned()));
+    assert_eq!(
+        serde_json::to_value(&future).unwrap()["event"],
+        json!({"kind": "throttled"})
+    );
+    // Text where an event belongs, a known event that is wrong, a bridge line with no text.
+    for bad in [
+        json!({"stream": "daemon", "seq": 1, "at": at, "text": "exited with code 2"}),
+        json!({"stream": "daemon", "seq": 1, "at": at, "event": {"kind": "exited"}}),
+        json!({"stream": "daemon", "seq": 1, "at": at, "event": "started"}),
+        json!({"stream": "stdout", "seq": 1, "at": at, "event": {"kind": "started"}}),
+    ] {
+        assert!(parse(bad.clone()).is_err(), "{bad}");
+    }
+}
+
 /// Adds `"x_unknown": 1` to every object, but not inside the maps whose keys are data.
 fn with_unknown(value: &mut Value) {
     const DATA_MAPS: [&str; 5] = ["values", "secrets", "schema", "fields", "raw"];
@@ -380,6 +437,17 @@ fn unknown_fields_are_ignored_everywhere() {
         .zip(plain.as_array().unwrap())
     {
         assert_eq!(&again::<BridgeStatus>(with), plain);
+    }
+    let mut lines = read(&fixtures().join("objects/log-lines.json"));
+    let plain = lines.clone();
+    with_unknown(&mut lines);
+    for (with, plain) in lines
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(plain.as_array().unwrap())
+    {
+        assert_eq!(&again::<LogLine>(with), plain);
     }
 }
 

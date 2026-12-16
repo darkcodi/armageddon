@@ -44,10 +44,12 @@
         "said_hello": false,
         "last_lines": [
           {
+            "stream": "daemon",
             "seq": 1,
             "at": "2026-12-15T10:41:02Z",
-            "stream": "daemon",
-            "text": "started: ~/bin/confluence-bridge --site acme.atlassian.net"
+            "event": {
+              "kind": "started"
+            }
           },
           {
             "seq": 2,
@@ -57,10 +59,26 @@
             "text": "error: CONFLUENCE_BASE_URL is not set"
           },
           {
+            "stream": "daemon",
             "seq": 3,
             "at": "2026-12-15T10:41:02.4Z",
+            "event": {
+              "kind": "exited",
+              "exit": {
+                "kind": "code",
+                "code": 2
+              },
+              "ran_ms": 400
+            }
+          },
+          {
             "stream": "daemon",
-            "text": "exited with code 2"
+            "seq": 4,
+            "at": "2026-12-15T10:41:02.4Z",
+            "event": {
+              "kind": "restart_scheduled",
+              "at": "2026-12-15T10:41:03.4Z"
+            }
           }
         ]
       },

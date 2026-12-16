@@ -140,9 +140,10 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             .accept_suggestion(p)
             .await
             .map_err(executor_error)?),
-        // `dev.propose` without `--dev`, and what isn't served yet; and anything not M4's,
-        // which `methods::call` never sends here.
-        params => Err(ApiError::unknown_method(params.method().as_str())),
+        // `dev.propose` without `--dev`, which `methods::serves` refuses first (this guard is
+        // a second wall: a dev-only method that makes proposals); and anything not M4's, which
+        // `methods::call` never sends here.
+        params => Err(super::methods::not_served(params.method())),
     }
 }
 
@@ -200,7 +201,7 @@ fn executor_error(e: ExecutorError) -> ApiError {
     match e {
         ExecutorError::Call(e) => call_error(e),
         ExecutorError::Store(e) => store_error(e),
-        ExecutorError::Unavailable(why) => ApiError::new(ApiErrorCode::Unavailable, why),
+        ExecutorError::Uncallable(refused) => refused,
     }
 }
 

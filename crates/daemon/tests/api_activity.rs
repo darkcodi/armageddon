@@ -297,6 +297,18 @@ async fn a_check_asks_the_bridge_once_and_answers_the_action_as_it_now_stands() 
         )
         .await;
     assert_eq!(e["code"], "not_found", "{e}");
+    // A bridge never registered: not_found, as for every `bridges.*`, never "try later".
+    let e = armctl
+        .err(
+            "bridges.check_action",
+            json!({"bridge": "nope", "idempotency_key": key}),
+        )
+        .await;
+    assert_eq!(
+        (e["code"].as_str(), e["message"].as_str()),
+        (Some("not_found"), Some("no bridge nope")),
+        "{e}"
+    );
 
     // b1 stopped: nothing asked, nothing recorded.
     app.ok("bridges.set_enabled", json!({"id": "b1", "enabled": false}))

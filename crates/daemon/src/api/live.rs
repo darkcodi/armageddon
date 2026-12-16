@@ -44,7 +44,8 @@ use armageddon_proto::local_api::{
 use crate::changes::{ActivityQueued, Changes};
 
 /// What one store job read. A part that couldn't be read holds the store's error, for the
-/// log alone: the task keeps that topic's last good state.
+/// log alone: the task drops that topic's state, which it can no longer vouch for
+/// ([`Live::take`]).
 pub struct Read {
     pub at: jiff::Timestamp,
     /// `None`: the proposals weren't marked. With the rows shown before that the Inbox no
@@ -54,8 +55,10 @@ pub struct Read {
     pub workstreams: Option<Result<WorkstreamList, StoreError>>,
     pub notices: Vec<Notice>,
     /// The Activity items of the proposals queued and those named, each once as it now stands,
-    /// oldest first; those no longer listed left out.
-    pub activity: Vec<ActivityItem>,
+    /// oldest first; those no longer listed left out. An error if any couldn't be read: the
+    /// queue is taken, so what was read alone would leave a subscriber wrong without its
+    /// knowing. `None`: nothing was queued, so nothing was read.
+    pub activity: Option<Result<Vec<ActivityItem>, StoreError>>,
     /// Activity's newest page, when a subscribe asked for it.
     pub page: Option<Result<ActivityPage, CallError>>,
 }
@@ -63,8 +66,8 @@ pub struct Read {
 /// Reads what is marked, on the store's thread: the Inbox at `now` (with the rows of `shown`
 /// it no longer has) when `inbox`, the workstream list when `workstreams`, and the queued
 /// notices and Activity items always, with Activity's newest page when `page`. Each part apart:
-/// one that fails leaves the others read. A notice whose proposal, or an item, that can't be
-/// read is logged and left out.
+/// one that fails leaves the others read. A notice whose proposal can't be read is logged and
+/// left out.
 pub fn read(
     store: &Store,
     changes: &Changes,
@@ -103,7 +106,9 @@ pub fn read(
             ),
         }
     }
-    let activity = activity(store, changes.take_activity());
+    let queued = changes.take_activity();
+    let activity =
+        (!queued.of.is_empty() || !queued.named.is_empty()).then(|| activity(store, queued));
     let page = page.then(|| {
         store.activity(&ListActivity {
             filter: ActivityFilter::All,
@@ -123,37 +128,24 @@ pub fn read(
 }
 
 /// The items of `queued`, each once as it now stands (fit, as core reads them), oldest first;
-/// none of an archived workstream. One that can't be read is logged and left out.
-fn activity(store: &Store, queued: ActivityQueued) -> Vec<ActivityItem> {
+/// none of an archived workstream. The first that can't be read fails the whole.
+fn activity(store: &Store, queued: ActivityQueued) -> Result<Vec<ActivityItem>, StoreError> {
     let mut items: BTreeMap<ActivityId, ActivityItem> = BTreeMap::new();
     if !queued.of.is_empty() {
-        match store.activity_of(&queued.of) {
-            Ok(found) => items.extend(found.into_iter().map(|i| (i.id.clone(), i))),
-            Err(e) => tracing::error!(
-                error = %e,
-                "the Activity of the proposals changed couldn't be read; it isn't pushed"
-            ),
-        }
+        let found = store.activity_of(&queued.of)?;
+        items.extend(found.into_iter().map(|i| (i.id.clone(), i)));
     }
     for id in queued.named {
         if items.contains_key(&id) {
             continue;
         }
-        match store.activity_item(&id) {
-            Ok(Some(item)) => {
-                items.insert(id, item);
-            }
-            Ok(None) => {}
-            Err(e) => tracing::error!(
-                item = id.as_str(),
-                error = %e,
-                "an Activity item couldn't be read; it isn't pushed"
-            ),
+        if let Some(item) = store.activity_item(&id)? {
+            items.insert(id, item);
         }
     }
     let mut items: Vec<ActivityItem> = items.into_values().collect();
     items.sort_by(|a, b| (a.at, &a.id).cmp(&(b.at, &b.id)));
-    items
+    Ok(items)
 }
 
 /// A proposal's brief now; `None` if the store has no such proposal.
@@ -184,6 +176,17 @@ pub struct Pushes {
     pub workstreams: Vec<WorkstreamsChange>,
     pub notices: Vec<Notice>,
     pub activity: Vec<ActivityItem>,
+    /// The topics whose read failed: each subscriber is told to start again (`lagged`).
+    pub lost: Lost,
+}
+
+/// Which topics re-read from the store a read failed: in [`Pushes`], those this read lost; in
+/// [`Live`], those failing since, until a read of them succeeds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Lost {
+    pub inbox: bool,
+    pub workstreams: bool,
+    pub activity: bool,
 }
 
 /// The `inbox` and `workstreams` topics as last pushed.
@@ -201,6 +204,8 @@ pub struct Live {
     since: Option<jiff::Timestamp>,
     /// When the day turns, `decided_today` with it.
     next_midnight: Option<jiff::Timestamp>,
+    /// The topics whose reads fail now: a failure is logged once, when it starts.
+    failing: Lost,
 }
 
 impl Live {
@@ -227,21 +232,38 @@ impl Live {
     }
 
     /// Takes a read; gives what to push. The first good read of each topic pushes nothing:
-    /// nobody has subscribed before it. A part that failed is logged and changes nothing.
+    /// nobody has subscribed before it.
+    ///
+    /// A part that failed drops what is held of its topic, which the daemon can no longer vouch
+    /// for, and is in [`Pushes::lost`]: its subscribers start again, and a subscribe is refused
+    /// until a read succeeds. Logged once per failure, when it starts.
     pub fn take(&mut self, read: Read) -> Pushes {
         let mut pushes = Pushes {
             notices: read.notices,
-            activity: read.activity,
             ..Pushes::default()
         };
+        match read.activity {
+            Some(Ok(items)) => {
+                self.read_again(Part::Activity);
+                pushes.activity = items;
+            }
+            Some(Err(e)) => self.lose(Part::Activity, &e, &mut pushes.lost),
+            None => {}
+        }
         match read.inbox {
-            Some(Ok((inbox, removed))) => self.take_inbox(inbox, removed, read.at, &mut pushes),
-            Some(Err(e)) => tracing::error!(error = %e, "couldn't read the Inbox"),
+            Some(Ok((inbox, removed))) => {
+                self.read_again(Part::Inbox);
+                self.take_inbox(inbox, removed, read.at, &mut pushes);
+            }
+            Some(Err(e)) => self.lose(Part::Inbox, &e, &mut pushes.lost),
             None => {}
         }
         match read.workstreams {
-            Some(Ok(list)) => self.take_workstreams(list, &mut pushes),
-            Some(Err(e)) => tracing::error!(error = %e, "couldn't read the workstreams"),
+            Some(Ok(list)) => {
+                self.read_again(Part::Workstreams);
+                self.take_workstreams(list, &mut pushes);
+            }
+            Some(Err(e)) => self.lose(Part::Workstreams, &e, &mut pushes.lost),
             None => {}
         }
         pushes.notices.sort_by_key(Notice::at);
@@ -249,6 +271,75 @@ impl Live {
             notice.fit();
         }
         pushes
+    }
+
+    /// A store job that failed whole, `inbox` and `workstreams` asked for: each part it was
+    /// reading lost, Activity's always (its queue may be taken).
+    pub fn lose_all(
+        &mut self,
+        inbox: bool,
+        workstreams: bool,
+        error: &dyn std::fmt::Display,
+    ) -> Lost {
+        let mut lost = Lost::default();
+        self.lose(Part::Activity, error, &mut lost);
+        if inbox {
+            self.lose(Part::Inbox, error, &mut lost);
+        }
+        if workstreams {
+            self.lose(Part::Workstreams, error, &mut lost);
+        }
+        lost
+    }
+
+    /// Activity's page was read for a subscribe: a failure, if there was one, has ended.
+    pub fn activity_reads(&mut self) {
+        self.read_again(Part::Activity);
+    }
+
+    /// Activity's page couldn't be read for a subscribe: Activity is lost, as when its drain
+    /// fails.
+    pub fn lose_activity(&mut self, error: &dyn std::fmt::Display) -> bool {
+        let mut lost = Lost::default();
+        self.lose(Part::Activity, error, &mut lost);
+        lost.activity
+    }
+
+    /// `part`'s read failed: what is held of it dropped, its topic lost, logged if it is a
+    /// failure's start.
+    fn lose(&mut self, part: Part, error: &dyn std::fmt::Display, lost: &mut Lost) {
+        let (failing, held) = match part {
+            Part::Inbox => {
+                self.inbox = None;
+                (&mut self.failing.inbox, &mut lost.inbox)
+            }
+            Part::Workstreams => {
+                self.workstreams = None;
+                (&mut self.failing.workstreams, &mut lost.workstreams)
+            }
+            Part::Activity => (&mut self.failing.activity, &mut lost.activity),
+        };
+        *held = true;
+        if !std::mem::replace(failing, true) {
+            tracing::error!(
+                error = %error,
+                "{} couldn't be read; its subscribers are told to start again, and it is \
+                 refused until it reads again",
+                part.name()
+            );
+        }
+    }
+
+    /// `part` read: a failure, if there was one, has ended.
+    fn read_again(&mut self, part: Part) {
+        let failing = match part {
+            Part::Inbox => &mut self.failing.inbox,
+            Part::Workstreams => &mut self.failing.workstreams,
+            Part::Activity => &mut self.failing.activity,
+        };
+        if std::mem::replace(failing, false) {
+            tracing::info!("{} reads again", part.name());
+        }
     }
 
     fn take_inbox(
@@ -395,6 +486,24 @@ fn runtime_behind(bridges: &[&Bridge]) -> Vec<Behind> {
         .collect()
 }
 
+/// A topic re-read from the store.
+#[derive(Clone, Copy)]
+enum Part {
+    Inbox,
+    Workstreams,
+    Activity,
+}
+
+impl Part {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Inbox => "the Inbox",
+            Self::Workstreams => "the workstreams",
+            Self::Activity => "Activity",
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
@@ -417,6 +526,70 @@ mod tests {
     }
 
     const SINCE: &str = "2026-12-15T10:00:00Z";
+
+    /// A topic's snapshot in its golden, as `T`.
+    fn snapshot<T: serde::de::DeserializeOwned>(golden: &str) -> T {
+        let golden: Value = serde_json::from_str(golden).unwrap();
+        serde_json::from_value(golden["response"]["result"]["snapshot"].clone()).unwrap()
+    }
+
+    /// The goldens' Inbox and workstreams, held.
+    fn holding() -> Live {
+        let mut live = Live::default();
+        let pushes = live.take(Read {
+            at: jiff::Timestamp::now(),
+            inbox: Some(Ok((
+                snapshot(include_str!(
+                    "../../../../fixtures/local_api/topics/inbox.json"
+                )),
+                Vec::new(),
+            ))),
+            workstreams: Some(Ok(snapshot(include_str!(
+                "../../../../fixtures/local_api/topics/workstreams.json"
+            )))),
+            notices: Vec::new(),
+            activity: None,
+            page: None,
+        });
+        assert_eq!(pushes.lost, Lost::default());
+        assert!(live.inbox().is_some() && live.workstreams().is_some());
+        live
+    }
+
+    #[test]
+    fn a_store_job_that_fails_whole_loses_what_it_was_reading_and_activity() {
+        let mut live = holding();
+        let lost = live.lose_all(true, false, &"the store closed");
+        assert_eq!(
+            lost,
+            Lost {
+                inbox: true,
+                workstreams: false,
+                activity: true
+            }
+        );
+        assert!(live.inbox().is_none());
+        assert!(live.workstreams().is_some());
+        // Failing still: lost again, each time, though logged once.
+        let lost = live.lose_all(false, true, &"the store closed");
+        assert_eq!(
+            lost,
+            Lost {
+                inbox: false,
+                workstreams: true,
+                activity: true
+            }
+        );
+        assert!(live.workstreams().is_none());
+        assert_eq!(
+            live.failing,
+            Lost {
+                inbox: true,
+                workstreams: true,
+                activity: true
+            }
+        );
+    }
 
     #[test]
     fn a_bridge_is_behind_when_degraded_or_failed_and_enabled() {
@@ -480,7 +653,7 @@ mod tests {
             inbox: Some(Ok((inbox, Vec::new()))),
             workstreams: None,
             notices: Vec::new(),
-            activity: Vec::new(),
+            activity: None,
             page: None,
         };
         assert!(

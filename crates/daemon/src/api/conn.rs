@@ -187,6 +187,26 @@ impl Conn {
                 .await;
             return;
         }
+        // The method, then the caller, and only then the params (`super::methods`).
+        let Some(method) = Method::parse(&request.method)
+            .filter(|method| super::methods::serves(*method, self.ctx.dev))
+        else {
+            // The name is the client's own text: a known one alone goes to the log.
+            match Method::parse(&request.method) {
+                Some(method) => tracing::info!(method = method.as_str(), "refused: not served"),
+                None => tracing::info!("refused: unknown method"),
+            }
+            let error = ApiError::unknown_method(&request.method);
+            self.answer(Response::error(id, error)).await;
+            return;
+        };
+        let needed = method.capability();
+        if !self.capabilities().contains(&needed) {
+            tracing::info!(method = method.as_str(), "refused: forbidden");
+            self.answer(Response::error(id, ApiError::forbidden(method, needed)))
+                .await;
+            return;
+        }
         let params = match Params::parse(&request) {
             Ok(params) => params,
             Err(error) => {
@@ -195,14 +215,6 @@ impl Conn {
             }
         };
         drop(request);
-        let method = params.method();
-        let needed = method.capability();
-        if !self.capabilities().contains(&needed) {
-            tracing::info!(method = method.as_str(), "refused: forbidden");
-            self.answer(Response::error(id, ApiError::forbidden(method, needed)))
-                .await;
-            return;
-        }
         match params {
             Params::Subscribe(p) => {
                 let answer = self.subscribe(id, p.topic).await;

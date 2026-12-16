@@ -2,6 +2,15 @@
 //! the topics task. `hello`, `subscribe` and `unsubscribe` belong to the connection
 //! (`super::conn`).
 //!
+//! **The order of refusals.** After `hello`, a request is refused for its method, then for its
+//! caller, and only then for its params, as any API does:
+//!
+//! 1. a method proto doesn't name, or one this daemon doesn't serve ([`serves`]):
+//!    `unknown_method`, whatever its params and whoever asks;
+//! 2. a method that needs a capability the connection wasn't granted: `forbidden`;
+//! 3. params that don't fit the method's type: `invalid_params`, at their path;
+//! 4. then the call's own refusals, below.
+//!
 //! **Refusals and their paths.** `invalid_params` names the field it is about in `path`, a
 //! contract the app builds its forms on:
 //!
@@ -40,12 +49,11 @@
 //! | `text` | `workstreams.note`, `commitments.add` | empty |
 //! | `watch.…`, `until.…` | `workstreams.watch`, `proposals.defer` | a watch's subject, kinds or `by` refused |
 //!
-//! Besides, `not_found` for an id the store hasn't (for `bridges.recent`, a bridge not
-//! registered; for `bridges.check_action`, a key that isn't an action of that bridge which
-//! reached it), `conflict` for a state or revision moved on (core's words say which; for
-//! `suggestions.accept`, any state but pending), `unavailable` for `bridges.check_action` on a
-//! bridge that can't be called now (nothing asked, nothing recorded), and `unknown_method` for
-//! `dev.propose` without `--dev`.
+//! Besides, `not_found` for an id the store hasn't (for `bridges.recent` and
+//! `bridges.check_action`, a bridge not registered; for `bridges.check_action`, a key that isn't
+//! an action of that bridge which reached it), `conflict` for a state or revision moved on (core's words say which; for
+//! `suggestions.accept`, any state but pending), and `unavailable` for `bridges.check_action` on
+//! a bridge that can't be called now (nothing asked, nothing recorded).
 //!
 //! A refusal's `message` never holds a value: a secret's least of all. One exception: a
 //! payload's problem (`payload.…`) may quote a part of the payload its caller sent, cut as the
@@ -61,7 +69,7 @@ use armageddon_proto::local_api::coverage::{CoverageReport, DEFAULT_RANGE};
 use armageddon_proto::local_api::events::{FoundEvent, SearchResult};
 use armageddon_proto::local_api::status::Status;
 use armageddon_proto::local_api::{
-    API_VERSION, ApiError, ApiErrorCode, Empty, MAX_LINE, NewMode, Params,
+    API_VERSION, ApiError, ApiErrorCode, Empty, MAX_LINE, Method, NewMode, Params,
 };
 use armageddon_proto::{BridgeId, Timestamp};
 use serde::Serialize;
@@ -79,6 +87,94 @@ const SPAWN_WAIT: Duration = Duration::from_secs(2);
 
 /// What a page of a list may take of a line: the rest is the answer around it.
 const PAGE_BUDGET: usize = MAX_LINE - 64 * 1024;
+
+/// Whether this daemon serves `method`; `dev` is `--dev`. A method it doesn't serve is answered
+/// `unknown_method`, as one proto doesn't name, before its caller or its params are looked at.
+///
+/// Every method is named, so a method added to proto stops the build here until it is said
+/// whether it is served.
+pub const fn serves(method: Method, dev: bool) -> bool {
+    match method {
+        // Only with `--dev`.
+        Method::DevPropose => dev,
+        // Not served yet: M4's recheck, and M6's agents.
+        Method::ProposalsRecheck
+        | Method::AgentsList
+        | Method::AgentsGet
+        | Method::AgentsTranscript
+        | Method::AgentsSettingsGet
+        | Method::AgentsStop
+        | Method::AgentsAnswerPermission
+        | Method::AgentsAnswerQuestion
+        | Method::AgentsMessage
+        | Method::AgentsOpenLive
+        | Method::AgentsLiveStarted
+        | Method::AgentsHandBack
+        | Method::AgentsRetry
+        | Method::AgentsSettingsPut
+        | Method::AgentsInvestigate => false,
+        Method::Hello
+        | Method::Status
+        | Method::BridgesList
+        | Method::BridgesGet
+        | Method::BridgesRegister
+        | Method::BridgesUpdate
+        | Method::BridgesSetEnabled
+        | Method::BridgesRegenerateToken
+        | Method::BridgesRemove
+        | Method::BridgesToken
+        | Method::BridgesTest
+        | Method::BridgesScanNow
+        | Method::BridgesRestart
+        | Method::BridgesLog
+        | Method::BridgesSettingsGet
+        | Method::BridgesSettingsPut
+        | Method::Coverage
+        | Method::EventsSearch
+        | Method::Subscribe
+        | Method::Unsubscribe
+        | Method::WorkstreamsList
+        | Method::WorkstreamsGet
+        | Method::WorkstreamsTimeline
+        | Method::ProposalsGet
+        | Method::ProposalsList
+        | Method::ActivityList
+        | Method::AutonomyGet
+        | Method::BridgesRecent
+        | Method::ProposalsDefer
+        | Method::ProposalsReject
+        | Method::ProposalsDismiss
+        | Method::ProposalsRestore
+        | Method::ProposalsFeedback
+        | Method::ProposalsCancelCountdown
+        | Method::ProposalsSaveDraft
+        | Method::WorkstreamsNote
+        | Method::WorkstreamsWatch
+        | Method::WorkstreamsMarkLooked
+        | Method::WorkstreamsSetState
+        | Method::CommitmentsAdd
+        | Method::BridgesCheckAction
+        | Method::ProposalsApprove
+        | Method::ProposalsEditAndApprove
+        | Method::ProposalsApproveGroup
+        | Method::ProposalsAnswerUnknown
+        | Method::SuggestionsAccept
+        | Method::AutonomySet
+        | Method::AutonomyRemoveOverride => true,
+    }
+}
+
+/// What a method [`serves`] refuses answers if it ever reaches a call: the connection refuses
+/// it first, so this is a bug's answer, never a client's.
+pub fn not_served(method: Method) -> ApiError {
+    ApiError::new(
+        ApiErrorCode::Internal,
+        format!(
+            "`{}` isn't served: it is refused before the call",
+            method.as_str()
+        ),
+    )
+}
 
 /// Answers one call.
 pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
@@ -104,7 +200,6 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         | Params::ProposalsFeedback(_)
         | Params::ProposalsCancelCountdown(_)
         | Params::ProposalsSaveDraft(_)
-        | Params::ProposalsRecheck(_)
         | Params::WorkstreamsNote(_)
         | Params::WorkstreamsWatch(_)
         | Params::WorkstreamsMarkLooked(_)
@@ -119,8 +214,9 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         | Params::SuggestionsAccept(_)
         | Params::AutonomySet(_)
         | Params::AutonomyRemoveOverride(_)) => super::proposals::call(ctx, params).await,
-        // M6's methods, until this daemon serves them: as any method it doesn't have.
-        params @ (Params::AgentsList(_)
+        // What [`serves`] refuses first: M4's recheck and M6's methods, until served.
+        params @ (Params::ProposalsRecheck(_)
+        | Params::AgentsList(_)
         | Params::AgentsGet(_)
         | Params::AgentsTranscript(_)
         | Params::AgentsSettingsGet(_)
@@ -133,7 +229,7 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         | Params::AgentsHandBack(_)
         | Params::AgentsRetry(_)
         | Params::AgentsSettingsPut(_)
-        | Params::AgentsInvestigate(_)) => Err(ApiError::unknown_method(params.method().as_str())),
+        | Params::AgentsInvestigate(_)) => Err(not_served(params.method())),
         Params::Status(_) => ok(&status(ctx).await?),
         Params::BridgesList(_) => ok(&BridgeList {
             bridges: ctx.topics.bridges().await.map_err(stopping)?,

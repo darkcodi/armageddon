@@ -882,7 +882,12 @@ async fn activity_with_1000_items_costs() {
                 .await
                 .unwrap();
             times.push(started.elapsed());
-            assert_eq!(read.activity.len(), usize::from(proposal.is_some()));
+            assert_eq!(
+                read.activity
+                    .as_ref()
+                    .map_or(0, |a| a.as_ref().unwrap().len()),
+                usize::from(proposal.is_some())
+            );
         }
         times.sort();
         println!(
@@ -932,6 +937,17 @@ fn store_sql(h: &Harness, sql: &str, params: &[&str]) {
 }
 
 const BAD_PROPOSAL: &str = r#"UPDATE proposals SET state = '{"state":"nonsense"}' WHERE id = ?1"#;
+const BAD_WORKSTREAM: &str = "UPDATE workstreams SET state = 'nonsense' WHERE id = ?1";
+
+/// Held by each test that makes the store unreadable, so the daemon's log (one for the whole
+/// binary) has no other daemon's failures while it counts its own.
+static BREAKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// The lines logged so far, by every daemon of this binary, that start a failure of `topic`.
+fn failures(topic: &str) -> usize {
+    let start = format!("{topic} couldn't be read; its subscribers are told to start again");
+    common::api::log().matches(start.as_str()).count()
+}
 
 /// A column of the row `id`, as stored.
 fn stored(h: &Harness, table: &str, column: &str, id: &str) -> String {
@@ -958,6 +974,7 @@ async fn refused(h: &Harness, topic: &str, message: &str) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_inbox_that_cant_be_read_is_refused_never_shown_empty() {
+    let _breaking = BREAKING.lock().await;
     let (mut h, mut app, _fake) = setup(Options::default()).await;
     let p1 = propose(&mut app, "k1").await;
     drop(app);
@@ -980,17 +997,17 @@ async fn an_inbox_that_cant_be_read_is_refused_never_shown_empty() {
     let sub = Sub::new(&h, "inbox").await;
     assert_eq!(sub.model.items[&p1]["state"]["state"], "pending");
 
-    // A later read that fails keeps the last good state: answered, and not as empty.
+    // A later read that fails drops the state it held: refused, never the old rows.
     store_sql(&h, BAD_PROPOSAL, &[&p1]);
     let mut app = h.app().await;
-    let p2 = propose(&mut app, "k2").await;
-    let (_, model) = fresh(&h, "inbox").await;
-    assert_eq!(model.items.keys().collect::<Vec<_>>(), [&p1], "{p2}");
+    propose(&mut app, "k2").await;
+    refused(&h, "inbox", "the Inbox couldn't be read").await;
     h.stop_now().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn workstreams_that_cant_be_read_are_refused_never_shown_empty() {
+    let _breaking = BREAKING.lock().await;
     let (mut h, mut app, _fake) = setup(Options::default()).await;
     propose_with(
         &mut app,
@@ -1004,11 +1021,7 @@ async fn workstreams_that_cant_be_read_are_refused_never_shown_empty() {
     drop(app);
     h.stop().await;
     let good = stored(&h, "workstreams", "state", &ws);
-    store_sql(
-        &h,
-        "UPDATE workstreams SET state = 'nonsense' WHERE id = ?1",
-        &[&ws],
-    );
+    store_sql(&h, BAD_WORKSTREAM, &[&ws]);
     h.restart().await;
     refused(&h, "workstreams", "the workstreams couldn't be read").await;
     refused(&h, "workstreams", "the workstreams couldn't be read").await;
@@ -1438,7 +1451,7 @@ async fn lagged(sub: &mut Sub) {
     let line = sub.c.push().await;
     assert_eq!(
         (line["topic"].as_str(), line["data"]["topic"].as_str()),
-        (Some("lagged"), Some("activity")),
+        (Some("lagged"), Some(sub.topic)),
         "{line}"
     );
 }
@@ -1531,4 +1544,154 @@ async fn the_items_of_one_drain_are_pushed_oldest_first() {
         .map(|p| &p["data"]["item"]["proposal"]["id"])
         .collect();
     assert_eq!(pushed, dismissed.iter().collect::<Vec<_>>(), "{pushes:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_inbox_whose_read_fails_tells_its_subscribers_to_start_again() {
+    let _breaking = BREAKING.lock().await;
+    common::api::log();
+    let (h, mut app, _fake) = setup(Options::default()).await;
+    let p1 = propose(&mut app, "k1").await;
+    let mut sub = Sub::new(&h, "inbox").await;
+    let before = failures("the Inbox");
+
+    // p1 unreadable, and a change: the read fails, and the subscriber is told to start again.
+    store_sql(&h, BAD_PROPOSAL, &[&p1]);
+    let p2 = propose(&mut app, "k2").await;
+    lagged(&mut sub).await;
+    // It comes back, and is refused while the row is unreadable.
+    refused(&h, "inbox", "the Inbox couldn't be read").await;
+    // More changes while it stays unreadable: refused still, and nothing more logged. Each
+    // subscribe is answered after the task has read the changes before it.
+    let p3 = propose(&mut app, "k3").await;
+    app.ok("proposals.dismiss", json!({"id": p2})).await;
+    refused(&h, "inbox", "the Inbox couldn't be read").await;
+    assert_eq!(failures("the Inbox"), before + 1, "one line per failure");
+
+    // Put right: a subscribe has the rows as they are now.
+    let good = r#"UPDATE proposals SET state = '{"state":"pending"}' WHERE id = ?1"#;
+    store_sql(&h, good, &[&p1]);
+    let sub = Sub::new(&h, "inbox").await;
+    let (_, fresh) = fresh(&h, "inbox").await;
+    assert_eq!(sub.model, fresh);
+    let mut shown: Vec<&String> = sub.model.items.keys().collect();
+    shown.sort();
+    let mut want = vec![&p1, &p3];
+    want.sort();
+    assert_eq!(shown, want);
+    assert!(common::api::log().contains("the Inbox reads again"));
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workstreams_whose_read_fails_tell_their_subscribers_to_start_again() {
+    let _breaking = BREAKING.lock().await;
+    common::api::log();
+    let (h, mut app, _fake) = setup(Options::default()).await;
+    propose_with(
+        &mut app,
+        params("k1", false, Some("w1"), jiff::Timestamp::now()),
+    )
+    .await;
+    let ws = app.ok("workstreams.list", json!({})).await["workstreams"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut sub = Sub::new(&h, "workstreams").await;
+    let before = failures("the workstreams");
+    let good = stored(&h, "workstreams", "state", &ws);
+
+    store_sql(&h, BAD_WORKSTREAM, &[&ws]);
+    propose_with(
+        &mut app,
+        params("k2", false, Some("w2"), jiff::Timestamp::now()),
+    )
+    .await;
+    lagged(&mut sub).await;
+    refused(&h, "workstreams", "the workstreams couldn't be read").await;
+    propose_with(
+        &mut app,
+        params("k3", false, Some("w3"), jiff::Timestamp::now()),
+    )
+    .await;
+    refused(&h, "workstreams", "the workstreams couldn't be read").await;
+    assert_eq!(
+        failures("the workstreams"),
+        before + 1,
+        "one line per failure"
+    );
+
+    store_sql(
+        &h,
+        "UPDATE workstreams SET state = ?2 WHERE id = ?1",
+        &[&ws, &good],
+    );
+    let sub = Sub::new(&h, "workstreams").await;
+    let (_, fresh) = fresh(&h, "workstreams").await;
+    assert_eq!(sub.model, fresh);
+    assert_eq!(sub.model.items.len(), 3, "{:?}", sub.model.items);
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn activity_whose_read_fails_tells_its_subscribers_to_start_again() {
+    let _breaking = BREAKING.lock().await;
+    common::api::log();
+    let (h, mut app, _fake, hold) = held().await;
+    let mut sub = Sub::new(&h, "activity").await;
+    let before = failures("Activity");
+
+    // Dismissed while the task is held, then made unreadable before it drains: the drain's
+    // read of it fails, and nothing of it is pushed.
+    hold.send_replace(true);
+    let p1 = propose(&mut app, "k1").await;
+    app.ok("proposals.dismiss", json!({"id": p1})).await;
+    let good = stored(&h, "proposals", "state", &p1);
+    store_sql(&h, BAD_PROPOSAL, &[&p1]);
+    hold.send_replace(false);
+    lagged(&mut sub).await;
+    // A subscribe reads the page, which holds that item: refused, and nothing more logged.
+    refused(&h, "activity", "Activity couldn't be read").await;
+    refused(&h, "activity", "Activity couldn't be read").await;
+    assert_eq!(failures("Activity"), before + 1, "one line per failure");
+
+    store_sql(
+        &h,
+        "UPDATE proposals SET state = ?2 WHERE id = ?1",
+        &[&p1, &good],
+    );
+    let sub = Sub::new(&h, "activity").await;
+    let (_, fresh) = fresh(&h, "activity").await;
+    assert_eq!(sub.model, fresh);
+    assert_eq!(sub.model.items.len(), 1);
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscribe_that_cant_read_activity_tells_the_others_to_start_again() {
+    let _breaking = BREAKING.lock().await;
+    common::api::log();
+    let (h, mut app, _fake) = setup(Options::default()).await;
+    let p1 = propose(&mut app, "k1").await;
+    app.ok("proposals.dismiss", json!({"id": p1})).await;
+    let mut sub = Sub::new(&h, "activity").await;
+    assert_eq!(sub.model.items.len(), 1);
+    let before = failures("Activity");
+    // Unreadable with nothing changed: the next subscribe's page fails, and Activity is lost
+    // for the subscriber before it too.
+    let good = stored(&h, "proposals", "state", &p1);
+    store_sql(&h, BAD_PROPOSAL, &[&p1]);
+    refused(&h, "activity", "Activity couldn't be read").await;
+    lagged(&mut sub).await;
+    refused(&h, "activity", "Activity couldn't be read").await;
+    assert_eq!(failures("Activity"), before + 1, "one line per failure");
+    store_sql(
+        &h,
+        "UPDATE proposals SET state = ?2 WHERE id = ?1",
+        &[&p1, &good],
+    );
+    let again = Sub::new(&h, "activity").await;
+    assert_eq!(again.model.items.len(), 1);
+    assert!(common::api::log().contains("Activity reads again"));
+    h.stop_now().await;
 }

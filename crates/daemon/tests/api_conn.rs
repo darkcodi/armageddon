@@ -83,10 +83,14 @@ async fn a_line_of_16_mib_is_read_and_one_byte_more_closes_the_connection() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plain_client_reads_and_operates_and_each_decide_method_is_forbidden() {
-    // Every decide method, M4's too, with its golden's params.
+    // Every decide method this daemon serves, M4's too, with its golden's params. One not
+    // served is `unknown_method` for anyone (api_order.rs).
     let decide: Vec<(&str, Value)> = Method::ALL
         .iter()
-        .filter(|m| m.capability() == armageddon_proto::local_api::Capability::Decide)
+        .filter(|m| {
+            m.capability() == armageddon_proto::local_api::Capability::Decide
+                && armageddond::api::methods::serves(**m, false)
+        })
         .map(|m| {
             let golden = common::golden::load(&format!("methods/{}.json", m.as_str()));
             (m.as_str(), golden["request"]["params"].clone())

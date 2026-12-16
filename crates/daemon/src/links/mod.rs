@@ -666,10 +666,11 @@ impl Links {
 
     /// What the executor calls a bridge's actions through: its client, at its hello's address
     /// with its own token, and its permits (SPEC §8.1's `limits.max_in_flight`). Refused, with
-    /// the reason, when the bridge can't be called: removed, stopped, not running, or no hello
-    /// since its process started. Nothing reached the bridge then.
-    pub fn action_caller(&self, id: &BridgeId) -> Result<ActionCaller, String> {
-        let callable = self.callable(id).map_err(|e| e.message)?;
+    /// the reason, when the bridge can't be called: `not_found` for a bridge it doesn't have
+    /// (never registered, or removed), `unavailable` for one stopped, not running, or with no
+    /// hello since its process started. Nothing reached the bridge then.
+    pub fn action_caller(&self, id: &BridgeId) -> Result<ActionCaller, ApiError> {
+        let callable = self.callable(id)?;
         Ok(ActionCaller {
             client: callable.client,
             permits: callable.permits,

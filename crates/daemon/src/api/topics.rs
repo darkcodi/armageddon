@@ -36,7 +36,7 @@ use armageddon_proto::local_api::{
 use armageddon_proto::{BridgeId, ScopeId, Timestamp};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
-use super::live::{self, Live};
+use super::live::{self, Live, Lost};
 use super::settled::Settled;
 use super::view;
 use crate::changes::Changes;
@@ -562,18 +562,28 @@ impl Task {
         let mut read = match read {
             Ok(read) => read,
             Err(e) => {
-                tracing::error!(error = %e, "couldn't read the Inbox and the workstreams");
+                // Failed whole: each topic it was reading is lost, as a part that fails is.
+                let lost = self.live.lose_all(inbox, workstreams, &e);
+                if page {
+                    self.page = Some(Err("Activity couldn't be read".to_owned()));
+                }
+                self.reset(lost);
                 return;
             }
         };
         // The store's words go to the log alone.
-        self.page = read.page.take().map(|page| {
-            page.map_err(|e| {
-                tracing::error!(error = %e, "couldn't read Activity");
-                "Activity couldn't be read".to_owned()
-            })
+        let page = read.page.take();
+        let mut pushes = self.live.take(read);
+        self.page = page.map(|page| match page {
+            Ok(page) => {
+                self.live.activity_reads();
+                Ok(page)
+            }
+            Err(e) => {
+                pushes.lost.activity |= self.live.lose_activity(&e);
+                Err("Activity couldn't be read".to_owned())
+            }
         });
-        let pushes = self.live.take(read);
         for change in pushes.inbox {
             self.inbox_hub.publish(&PushData::Inbox(change));
         }
@@ -587,6 +597,21 @@ impl Task {
         for item in pushes.activity {
             self.activity_hub
                 .publish(&PushData::Activity(Box::new(item)));
+        }
+        self.reset(pushes.lost);
+    }
+
+    /// Tells each subscriber of a topic `lost` to start again (`lagged`): what it holds can't
+    /// be vouched for, and a subscribe is refused until the topic reads again.
+    fn reset(&self, lost: Lost) {
+        if lost.inbox {
+            self.inbox_hub.reset();
+        }
+        if lost.workstreams {
+            self.workstreams_hub.reset();
+        }
+        if lost.activity {
+            self.activity_hub.reset();
         }
     }
 

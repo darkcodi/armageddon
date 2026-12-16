@@ -57,7 +57,7 @@ use armageddon_proto::local_api::proposals::{
 };
 use armageddon_proto::local_api::recent::{CheckAction, RecentItem};
 use armageddon_proto::local_api::workstreams::AddWatch;
-use armageddon_proto::local_api::{NoticeKind, ProposalBrief, StateName};
+use armageddon_proto::local_api::{ApiError, NoticeKind, ProposalBrief, StateName};
 use armageddon_proto::{ActionOutcome, BridgeId, IdempotencyKey};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
@@ -106,9 +106,11 @@ pub enum ExecutorError {
     Call(#[from] CallError),
     #[error(transparent)]
     Store(#[from] StoreCallError),
-    /// The bridge can't be called now, with links' reason: nothing was asked or recorded.
-    #[error("{0}")]
-    Unavailable(String),
+    /// The bridge can't be called, with links' refusal and its code: `not_found` for a bridge
+    /// the daemon doesn't have, `unavailable` for one it can't call now. Nothing was asked or
+    /// recorded.
+    #[error("{}", .0.message)]
+    Uncallable(ApiError),
 }
 
 /// The driver. Made with [`Executor::start`], inside the runtime; stopped with
@@ -299,13 +301,14 @@ impl Executor {
     /// `bridges.check_action`: asks the bridge about the key through the one road, waits for
     /// the answer to be recorded (at most [`ExecutorConfig::check_wait`]), and gives the action
     /// as Recent shows it now: `None` if Recent has no such action. A bridge that can't be called
-    /// is [`ExecutorError::Unavailable`], with nothing asked or recorded.
+    /// is [`ExecutorError::Uncallable`] (`not_found` for one the daemon doesn't have,
+    /// `unavailable` otherwise), with nothing asked or recorded.
     pub async fn check_action(
         &self,
         params: CheckAction,
     ) -> Result<Option<RecentItem>, ExecutorError> {
-        if let Err(why) = self.links.action_caller(&params.bridge) {
-            return Err(ExecutorError::Unavailable(why));
+        if let Err(refused) = self.links.action_caller(&params.bridge) {
+            return Err(ExecutorError::Uncallable(refused));
         }
         let bridge = params.bridge.clone();
         let key = params.idempotency_key.clone();
@@ -694,7 +697,7 @@ impl CallTask {
         let key = guard.key.clone();
         let caller = match links.action_caller(&bridge) {
             Ok(caller) => caller,
-            Err(why) => return guard.unreached(why),
+            Err(refused) => return guard.unreached(refused.message),
         };
         let prepared = match &what {
             Call::Post(body) => match PreparedAction::stored(key.clone(), body.clone()) {

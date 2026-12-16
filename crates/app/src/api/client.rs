@@ -155,6 +155,9 @@ pub struct Client {
     known: bool,
     /// Bumped on every change the views show.
     generation: u64,
+    /// How many times each bridge's log has been replaced by a snapshot: a `lagged` one shows
+    /// as a new count, and a log view shows that snapshot in place of what it showed.
+    log_snapshots: HashMap<BridgeId, u64>,
 }
 
 impl Client {
@@ -194,6 +197,7 @@ impl Client {
             known_at: None,
             known: false,
             generation: 0,
+            log_snapshots: HashMap::new(),
         }
     }
 
@@ -211,8 +215,14 @@ impl Client {
 
     /// A bridge's log as it is known with no daemon (fixture mode).
     pub fn restore_log(&mut self, id: BridgeId, page: LogPage) {
+        *self.log_snapshots.entry(id.clone()).or_default() += 1;
         self.data.logs.insert(id, page);
         self.generation += 1;
+    }
+
+    /// How many snapshots of `id`'s log have come: each replaced the one before.
+    pub fn log_snapshots(&self, id: &BridgeId) -> u64 {
+        self.log_snapshots.get(id).copied().unwrap_or(0)
     }
 
     /// Whether `topic`'s snapshot has come on this connection.
@@ -520,6 +530,7 @@ impl Client {
             Snapshot::Bridges(bridges) => self.data.bridges = bridges,
             Snapshot::Coverage(scopes) => self.data.coverage = scopes,
             Snapshot::BridgeLog(id, page) => {
+                *self.log_snapshots.entry(id.clone()).or_default() += 1;
                 self.data.logs.insert(id, page);
             }
             // M4's topics: the app doesn't watch them yet.

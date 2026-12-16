@@ -487,8 +487,16 @@ impl SettingsWindow {
             .and_then(|form| form.update(cx, |form, cx| form.json_part(window, cx)));
         let above = has_settings || can_do.is_some();
         let form = self.forms.get(&bridge.id).cloned();
+        let log = (matches!(bridge.mode, Mode::Command(_))
+            && store::acting("show-log", cx) == ButtonState::Ready)
+            .then(|| bridge.id.clone());
         column()
             .key_context(keys::BRIDGE_PAGE)
+            .on_action(cx.listener(move |this, _: &keys::ShowLog, window, cx| {
+                if let Some(id) = &log {
+                    this.open_log(id.clone(), window, cx);
+                }
+            }))
             .on_action(move |_: &keys::Save, window, cx| {
                 if let Some(form) = &form {
                     form.update(cx, |form, cx| form.save(window, cx));
@@ -653,10 +661,33 @@ impl SettingsWindow {
                     })),
             ));
         }
+        // Show log, at the left: a command bridge's process writes the log.
+        let log = matches!(bridge.mode, Mode::Command(_)).then(|| {
+            let id = bridge.id.clone();
+            div().debug_selector(|| "show-log".into()).child(
+                ui::button(
+                    "show-log",
+                    "Show log",
+                    ButtonKind::PlainForeground,
+                    ButtonHeight::Regular,
+                    store::acting("show-log", cx),
+                    cx,
+                )
+                .tooltip(if cfg!(target_os = "macos") {
+                    "⌘L"
+                } else {
+                    "Ctrl+L"
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_log(id.clone(), window, cx);
+                })),
+            )
+        });
         h_flex()
             .mt(px(12.))
             .gap(px(8.))
-            .justify_end()
+            .children(log)
+            .child(div().flex_1())
             .children(
                 buttons
                     .into_iter()

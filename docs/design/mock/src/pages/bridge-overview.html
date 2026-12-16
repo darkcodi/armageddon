@@ -18,7 +18,23 @@ attrs: data-snav="slack"
       <div class="gr cov axis"><div class="tl-axis"><span style="left:27.5%">18:00</span><span style="left:52.5%">00:00</span><span style="left:77.5%">06:00</span><span class="r">Now</span></div></div>
     </div>
 
-    <h3 class="group-label">Connection</h3>
+    <h2 class="sec-title" style="margin-top:40px">Settings</h2>
+    <div class="group form">
+      <div class="gr"><div class="gl">Token</div><div class="fc auto"><div class="secret"><span class="set">@i(lock sm)Set</span><button class="btn sm">Replace…</button><button class="btn sm">Clear</button></div></div></div>
+      <div class="gr"><div class="gl">Channels</div><div class="fc"><div class="strlist"><div class="input">C0123<button class="btn icon" title="Remove">@i(x)</button></div><div class="input">C0456<button class="btn icon" title="Remove">@i(x)</button></div></div><button class="addlink">@i(plus)Add channel</button></div></div>
+      <div class="gr"><div class="gl">Scan every</div><div class="fc"><div class="unit"><div class="input num">5</div>min</div></div></div>
+      <div class="gr"><div class="gl">Your handle</div><div class="fc"><div class="input">zzz</div></div></div>
+    </div>
+    <div class="save-row"><span class="grow"></span><button class="btn" disabled>Revert</button><button class="btn primary" title="⌘S" disabled>Save</button></div>
+
+    <h3 class="group-label" style="margin-top:40px">What it can do</h3>
+    <div class="group caps">
+      <div class="gr"><span class="lab">Reports</span><span class="val">Direct messages, channel messages, thread replies, mentions of @zzz</span></div>
+      <div class="gr"><span class="lab">Can do</span><span class="val">Reply in a thread, react to a message</span></div>
+      <div class="gr"><span class="lab">Answers</span><span class="val">Read a thread, search messages</span></div>
+    </div>
+
+    <h3 class="group-label" style="margin-top:40px">Connection</h3>
     <div class="group">
       <div class="gr"><span class="gl">Mode</span><span class="v">Command</span></div>
       <div class="gr"><span class="gl">Program</span><span class="v mono">slack-bridge --workspace acme</span></div>

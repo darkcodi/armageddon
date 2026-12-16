@@ -29,6 +29,10 @@ actions!(
         FocusPrevious,
         /// Save what is edited: a bridge's Settings.
         Save,
+        /// Copy all a view shows: a bridge's log.
+        CopyAll,
+        /// A command bridge's log, from its page.
+        ShowLog,
     ]
 );
 
@@ -36,6 +40,8 @@ actions!(
 pub const SHELL: &str = "Shell";
 /// The key context of a list of rows that Up and Down move through.
 pub const ROWS: &str = "Rows";
+/// The key context of a bridge's log, whose lines ⌘⇧C copies.
+pub const LOG: &str = "BridgeLog";
 /// The key context of a bridge's page, whose Settings ⌘S saves.
 pub const BRIDGE_PAGE: &str = "BridgePage";
 
@@ -68,6 +74,8 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("space", Choose, Some(ROWS)),
         KeyBinding::new("escape", Dismiss, Some(SHELL)),
         KeyBinding::new(secondary!("s"), Save, Some(BRIDGE_PAGE)),
+        KeyBinding::new(secondary!("shift-c"), CopyAll, Some(LOG)),
+        KeyBinding::new(secondary!("l"), ShowLog, Some(BRIDGE_PAGE)),
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrevious, None),
     ]);

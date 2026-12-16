@@ -6,6 +6,7 @@
 pub mod add_dialog;
 mod bridge_pages;
 pub mod form_view;
+pub mod log_view;
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;

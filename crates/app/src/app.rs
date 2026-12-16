@@ -33,11 +33,16 @@ pub struct Args {
 }
 
 /// A dialog the command line opens over Settings, for its picture.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Asking {
     Confirm(Confirming),
     Add(AddFrame),
     Form(FormFrame),
+    /// The shown bridge's log, searching `query`, at its `n`th match.
+    Log {
+        query: String,
+        n: usize,
+    },
 }
 
 impl Args {
@@ -86,13 +91,19 @@ impl Args {
                     })?;
                     parsed.dialog = Some(Asking::Form(frame));
                 }
+                "--log" => {
+                    let query = args.next().context("--log needs what to search for")?;
+                    let n = args.next_if(|a| a.parse::<usize>().is_ok());
+                    let n = n.and_then(|n| n.parse().ok()).unwrap_or(1);
+                    parsed.dialog = Some(Asking::Log { query, n });
+                }
                 "--version" => {
                     println!("armageddon {}", env!("CARGO_PKG_VERSION"));
                     std::process::exit(0);
                 }
                 other => {
                     bail!(
-                        "unknown argument {other:?} (armageddon [--fixture PATH] [--settings [PAGE]] [--dialog remove|regenerate] [--add FRAME] [--form FRAME])"
+                        "unknown argument {other:?} (armageddon [--fixture PATH] [--settings [PAGE]] [--dialog remove|regenerate] [--add FRAME] [--form FRAME] [--log QUERY [N]])"
                     )
                 }
             }
@@ -276,6 +287,13 @@ fn open_settings_asking(page: Option<Page>, dialog: Option<Asking>, cx: &mut App
                     Asking::Confirm(dialog) => view.confirm(dialog, window, cx),
                     Asking::Add(frame) => view.open_add_at(frame, window, cx),
                     Asking::Form(frame) => view.show_form_frame(frame, window, cx),
+                    Asking::Log { query, n } => {
+                        if let Page::Bridge(id) = view.page().clone()
+                            && let Some(log) = view.open_log(id, window, cx)
+                        {
+                            log.update(cx, |log, cx| log.search_for(&query, n, window, cx));
+                        }
+                    }
                 });
             });
         }
@@ -404,5 +422,18 @@ mod tests {
         assert_eq!(args.dialog, Some(Asking::Add(AddFrame::Waiting(Kind::Url))));
         assert_eq!(args.settings, Some(Page::Bridges));
         assert!(parse(&["--add", "4"]).is_err());
+        let args = parse(&["--settings", "bridge:slack", "--log", "429", "2"]).unwrap();
+        let log = Asking::Log {
+            query: "429".into(),
+            n: 2,
+        };
+        assert_eq!(args.dialog, Some(log));
+        let args = parse(&["--log", "rate", "--fixture", "x.json"]).unwrap();
+        let log = Asking::Log {
+            query: "rate".into(),
+            n: 1,
+        };
+        assert_eq!(args.dialog, Some(log));
+        assert!(parse(&["--log"]).is_err());
     }
 }

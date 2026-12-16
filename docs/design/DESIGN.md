@@ -57,13 +57,13 @@ Contents: [Principles](#principles) · [Answers to §13](#answers-to-13) · [Lay
 | Part | Size | What |
 | --- | --- | --- |
 | Window | 1440 × 900 (works to 1024 × 680) | One surface. Content is `background`; the sidebar and the Ask panel are `chrome` |
-| Sidebar | 240 | Traffic lights and the sidebar toggle in its top 52 px. Inbox (amber count), Agents, Pins, Activity. *Workstreams*, one 28 px row each with its state glyph. At the bottom: a one-line health note (only when a source is behind) and Settings |
+| Sidebar | 240 | Traffic lights and the sidebar toggle in its top 52 px. Inbox (amber count), Agents, Pins, Activity. *Workstreams*, one 28 px row each with its state glyph. At the bottom: a one-line health note (only when a source is behind) and Settings. Its head and its foot stay put; the rows between them scroll |
 | Tools | top right | Focus (shows `1 h 32 min` when on), Search `⌘K`, Ask `⌘.`. On Linux the window controls follow them |
 | Pane bar | 52 | Each pane's top. A list pane puts its title here (15/600); a single page puts a 22/600 title in its content instead |
 | Inbox list | 360 | Rows of 52: title (13/500) and age, one quiet line under it. Grouped by workstream; suggestions last |
 | Card | column of 680, centred | Title 22/600, one meta line, the preview, the buttons right-aligned under it, *Details* |
 | Ask panel | 360 | Right side, `chrome` background. An overlay at narrow widths |
-| Settings window | same shell | Its own sidebar: Bridges (each bridge as a sub-row with its state glyph), Autonomy, Rules and memory, Attention, Agents, Appearance, General |
+| Settings window | same shell | Its own sidebar: Bridges (each bridge as a sub-row with its state glyph), Autonomy, Rules and memory, Attention, Agents, Appearance, General. Its head and its foot stay put; the rows between them scroll |
 
 Narrow (1024 × 680): the sidebar hides (the toggle brings it back as an overlay), the list
 stays, side columns fold away. Below a window width of 1360 (the sidebar, the list and the card's

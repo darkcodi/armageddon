@@ -356,21 +356,26 @@ pub fn ring_shown(focus: &gpui::FocusHandle, window: &gpui::Window) -> bool {
     focus.is_focused(window) && window.last_input_was_keyboard()
 }
 
+/// How far the focus ring reaches outside its control: the 2 px gap and the 2 px ring.
+pub const RING_OUTSET: f32 = 4.;
+
 /// DESIGN §Accessibility's focus ring for a control with no fill of its own (rows, icon
 /// buttons), as a child of the control: 2 px of `ring` outside a 2 px gap of `surface`, what
 /// the control sits on, both hollow, so the control's own fill shows through unchanged. It is
 /// painted after everything else in the window, so a neighbour drawn later (the selected row
-/// below) can't cover its edge. `radius` is the control's corner radius.
+/// below) can't cover its edge, and clipped where the control is clipped, widened by the ring
+/// itself: a row scrolled under a sidebar's head takes its ring with it. `radius` is the
+/// control's corner radius.
 pub fn focus_ring_over(radius: f32, surface: Hsla, cx: &App) -> impl IntoElement {
     let ring = cx.theme().ring;
-    gpui::deferred(
+    OverNeighbours(
         div()
             .absolute()
-            .top(px(-4.))
-            .left(px(-4.))
-            .right(px(-4.))
-            .bottom(px(-4.))
-            .rounded(px(radius + 4.))
+            .top(px(-RING_OUTSET))
+            .left(px(-RING_OUTSET))
+            .right(px(-RING_OUTSET))
+            .bottom(px(-RING_OUTSET))
+            .rounded(px(radius + RING_OUTSET))
             .border_2()
             .border_color(ring)
             .child(
@@ -379,8 +384,65 @@ pub fn focus_ring_over(radius: f32, surface: Hsla, cx: &App) -> impl IntoElement
                     .rounded(px(radius + 2.))
                     .border_2()
                     .border_color(surface),
-            ),
+            )
+            .into_any_element(),
     )
+}
+
+/// GPUI's `deferred`, painted after everything else, but kept inside the clip it is laid out in
+/// (widened by [`RING_OUTSET`]), where `deferred` drops every clip.
+struct OverNeighbours(gpui::AnyElement);
+
+impl gpui::Element for OverNeighbours {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut gpui::Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.0.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        window: &mut gpui::Window,
+        _: &mut App,
+    ) {
+        let child = std::mem::replace(&mut self.0, gpui::Empty.into_any_element());
+        let clip = gpui::ContentMask {
+            bounds: window.content_mask().bounds.dilate(px(RING_OUTSET)),
+        };
+        let offset = window.element_offset();
+        window.defer_draw(child, offset, 0, Some(clip));
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        _: &mut (),
+        _: &mut gpui::Window,
+        _: &mut App,
+    ) {
+    }
 }
 
 /// The icon button, disabled: as it is enabled, at [`DISABLED_OPACITY`]. A plain `Div` with no

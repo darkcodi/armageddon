@@ -4,9 +4,10 @@
 
 use gpui::{
     AnyElement, App, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _, px,
+    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use crate::chrome;
@@ -66,6 +67,10 @@ pub struct SettingsWindow {
     focus: FocusHandle,
     /// One per nav row, in `pages()` order.
     row_focus: Vec<FocusHandle>,
+    /// The nav's scrolled rows.
+    scroll: ScrollHandle,
+    /// The row last scrolled into view because it took the focus.
+    revealed: Option<usize>,
 }
 
 impl SettingsWindow {
@@ -75,6 +80,8 @@ impl SettingsWindow {
             page,
             focus: cx.focus_handle(),
             row_focus: Vec::new(),
+            scroll: ScrollHandle::new(),
+            revealed: None,
         };
         this.row_focus = this.pages().iter().map(|_| cx.focus_handle()).collect();
         this
@@ -125,9 +132,23 @@ impl SettingsWindow {
             .iter()
             .position(|p| *p == Page::Autonomy)
             .unwrap_or(pages.len());
-        let rows = |range: std::ops::Range<usize>| {
-            v_flex().children(range.map(|ix| self.row(ix, pages[ix], window, cx)))
-        };
+        // The head (the bar's 52 px) stays put; every row below it scrolls, each a child of the
+        // scrolled list at its index in `pages()`.
+        let list = v_flex()
+            .id("settings-rows")
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll()
+            .size_full()
+            .px(px(10.))
+            .pb(px(12.))
+            .children(pages.iter().enumerate().map(|(ix, page)| {
+                let row = self.row(ix, *page, window, cx);
+                if ix == rest_from {
+                    div().mt(px(20.)).child(row).into_any_element()
+                } else {
+                    row
+                }
+            }));
         v_flex()
             .id("settings-nav")
             // In the window's tab order: the nav, then the page.
@@ -146,8 +167,6 @@ impl SettingsWindow {
             .border_r_1()
             .border_color(border)
             .pt(px(BAR_HEIGHT))
-            .px(px(10.))
-            .pb(px(12.))
             .child(
                 div()
                     .absolute()
@@ -157,8 +176,25 @@ impl SettingsWindow {
                     .h(px(BAR_HEIGHT))
                     .child(drag),
             )
-            .child(rows(0..rest_from))
-            .child(rows(rest_from..pages.len()).mt(px(20.)))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .vertical_scrollbar(&self.scroll),
+            )
+    }
+
+    /// A row that takes the focus scrolls into view, only when the focus moves to it.
+    fn reveal_focus(&mut self, window: &Window) {
+        let focused = self.row_focus.iter().position(|f| f.is_focused(window));
+        if focused != self.revealed {
+            if let Some(ix) = focused {
+                self.scroll.scroll_to_item(ix);
+            }
+            self.revealed = focused;
+        }
     }
 
     fn row(&self, ix: usize, page: Page, window: &Window, cx: &Context<Self>) -> AnyElement {
@@ -171,6 +207,7 @@ impl SettingsWindow {
             .tab_index(ix as isize)
             .tab_stop(true);
         let row = ui::nav_row(("settings-row", ix), &focus, selected, 6., window, cx)
+            .debug_selector(move || format!("settings-row-{ix}"))
             .on_click(cx.listener(move |this, _, window, cx| this.show(page, window, cx)));
         let label = |s: SharedString| {
             text(13., 400, theme.sidebar_foreground, s)
@@ -316,6 +353,7 @@ impl Focusable for SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.reveal_focus(window);
         let nav = self.nav(window, cx).into_any_element();
         let content = self.content(window, cx).into_any_element();
         let controls = chrome::draws_controls(window).then(|| {
@@ -368,6 +406,57 @@ mod tests {
         cx.update(|window, cx| view.read(cx).focus.clone().focus(window, cx));
         cx.run_until_parked();
         (view, cx)
+    }
+
+    fn row_bounds(cx: &mut VisualTestContext, ix: usize) -> gpui::Bounds<gpui::Pixels> {
+        cx.debug_bounds(format!("settings-row-{ix}").leak())
+            .expect("the row is drawn")
+    }
+
+    /// 27 bridges in a 1440 × 900 window: the nav runs past the bottom.
+    fn crowded(cx: &mut TestAppContext) -> (Entity<SettingsWindow>, &mut VisualTestContext) {
+        let names: Vec<String> = (0..27).map(|i| format!("bridge{i}")).collect();
+        let bridges: Vec<(&str, BridgeHealth)> = names
+            .iter()
+            .map(|n| (n.as_str(), BridgeHealth::Ok))
+            .collect();
+        let (view, cx) = open(&bridges, cx);
+        cx.simulate_resize(gpui::size(px(1440.), px(900.)));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn with_many_bridges_the_nav_scrolls_to_general(cx: &mut TestAppContext) {
+        let (view, cx) = crowded(cx);
+        let general = cx.update(|_, cx| view.read(cx).pages().len() - 1);
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).pages()[general]),
+            Page::General
+        );
+        assert!(row_bounds(cx, general).top() >= px(900.), "below the fold");
+        let at = row_bounds(cx, 3).center();
+        cx.simulate_event(gpui::ScrollEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-2000.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let shown = row_bounds(cx, general);
+        assert_eq!(shown.bottom(), px(900. - 12.));
+    }
+
+    #[gpui::test]
+    fn a_nav_row_that_takes_the_focus_scrolls_into_view(cx: &mut TestAppContext) {
+        let (view, cx) = crowded(cx);
+        let general = cx.update(|_, cx| view.read(cx).pages().len() - 1);
+        cx.update(|window, cx| view.read(cx).row_focus[general].clone().focus(window, cx));
+        cx.run_until_parked();
+        let shown = row_bounds(cx, general);
+        assert!(
+            shown.top() >= px(BAR_HEIGHT) && shown.bottom() <= px(900.),
+            "{shown:?}"
+        );
     }
 
     #[gpui::test]

@@ -4,9 +4,10 @@
 
 use gpui::{
     AnyElement, App, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
-    div, prelude::FluentBuilder as _, px,
+    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
+use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use crate::chrome;
@@ -53,6 +54,10 @@ pub struct Shell {
     toggle: FocusHandle,
     /// One per sidebar row, in `rows()` order.
     row_focus: Vec<FocusHandle>,
+    /// The sidebar's scrolled rows.
+    scroll: ScrollHandle,
+    /// The row last scrolled into view because it took the focus.
+    revealed: Option<usize>,
 }
 
 impl Shell {
@@ -65,6 +70,8 @@ impl Shell {
             focus: cx.focus_handle(),
             toggle: cx.focus_handle(),
             row_focus: Vec::new(),
+            scroll: ScrollHandle::new(),
+            revealed: None,
         };
         shell.row_focus = shell.rows().iter().map(|_| cx.focus_handle()).collect();
         shell
@@ -178,6 +185,20 @@ impl Shell {
         }
     }
 
+    /// A row that takes the focus, by Tab, Up or Down or a shortcut, scrolls into view. Only
+    /// when the focus moves: scrolling away from a focused row leaves it.
+    fn reveal_focus(&mut self, window: &Window) {
+        let focused = self.row_focus.iter().position(|f| f.is_focused(window));
+        if focused != self.revealed {
+            if let Some(ix) = focused
+                && !matches!(self.rows().get(ix), Some(Row::Health | Row::Settings))
+            {
+                self.scroll.scroll_to_item(ix);
+            }
+            self.revealed = focused;
+        }
+    }
+
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay_open {
             self.overlay_open = false;
@@ -221,23 +242,26 @@ impl Shell {
         let row_el =
             |ix: usize, this: &Self, cx: &Context<Self>| this.row(ix, rows[ix], window, cx);
 
-        let mut places = v_flex();
-        let mut workstreams = v_flex();
-        let mut foot = h_flex().mt_auto().gap(px(4.)).items_center();
+        // The head (the bar's 52 px) and the foot (health and Settings) stay put; the rows
+        // between them scroll, each a child of the scrolled list, at its index in `rows()`.
+        let mut list = v_flex()
+            .id("sidebar-rows")
+            .track_scroll(&self.scroll)
+            .overflow_y_scroll()
+            .size_full()
+            .px(px(10.));
+        let mut foot = h_flex()
+            .flex_none()
+            .px(px(10.))
+            .gap(px(4.))
+            .items_center()
+            .debug_selector(|| "sidebar-foot".into());
         for (ix, row) in rows.iter().enumerate() {
             match row {
-                Row::Place(Place::Workstreams) => {}
-                Row::Place(Place::Workstream(_)) => {
-                    workstreams = workstreams.child(row_el(ix, self, cx))
-                }
-                Row::Place(_) => places = places.child(row_el(ix, self, cx)),
                 Row::Health | Row::Settings => foot = foot.child(row_el(ix, self, cx)),
+                _ => list = list.child(row_el(ix, self, cx)),
             }
         }
-        let head_ix = rows
-            .iter()
-            .position(|r| *r == Row::Place(Place::Workstreams))
-            .unwrap_or(4);
 
         v_flex()
             .id("sidebar")
@@ -257,7 +281,6 @@ impl Shell {
             .border_r_1()
             .border_color(border)
             .pt(px(BAR_HEIGHT))
-            .px(px(10.))
             .pb(px(12.))
             .when(overlay, |s| s.absolute().top_0().left_0().shadow_lg())
             .child(
@@ -269,9 +292,14 @@ impl Shell {
                     .h(px(BAR_HEIGHT))
                     .child(drag),
             )
-            .child(places)
-            .child(self.row(head_ix, Row::Place(Place::Workstreams), window, cx))
-            .child(workstreams)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list)
+                    .vertical_scrollbar(&self.scroll),
+            )
             .child(foot)
             .text_color(foreground)
             .into_any_element()
@@ -288,6 +316,7 @@ impl Shell {
             .tab_stop(true);
         let radius = if row == Row::Settings { 8. } else { 6. };
         let base = ui::nav_row(("sidebar-row", ix), &focus, selected, radius, window, cx)
+            .debug_selector(move || format!("sidebar-row-{ix}"))
             .on_click(cx.listener(move |this, _, window, cx| this.choose(row, window, cx)));
         let place = |name: &'static str, label: &'static str| {
             (
@@ -401,6 +430,7 @@ impl Focusable for Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.keep_focus_drawn(window, cx);
+        self.reveal_focus(window);
         let narrow = Self::is_narrow(window);
         let sidebar = self
             .sidebar_visible(window)
@@ -606,6 +636,96 @@ mod tests {
         // And g a goes to Agents.
         cx.simulate_keystrokes("g a");
         assert_eq!(cx.update(|_, cx| shell.read(cx).place()), Place::Agents);
+    }
+
+    /// `n` workstreams, with a source behind so the health line shows.
+    fn with_workstreams(n: usize) -> Snapshot {
+        Snapshot {
+            workstreams: (0..n)
+                .map(|i| Workstream {
+                    id: format!("w{i}"),
+                    title: format!("Workstream {i}"),
+                    state: WorkstreamState::Next,
+                })
+                .collect(),
+            ..snapshot()
+        }
+    }
+
+    /// Where sidebar row `ix` was drawn. (A selector must live for the test: each is leaked.)
+    fn row_bounds(cx: &mut VisualTestContext, ix: usize) -> Option<gpui::Bounds<gpui::Pixels>> {
+        cx.debug_bounds(format!("sidebar-row-{ix}").leak())
+    }
+
+    fn sized(
+        snapshot: Snapshot,
+        width: f32,
+        height: f32,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Shell>, &mut VisualTestContext) {
+        let (shell, cx) = open(width, cx);
+        cx.update(|_, cx| shell.update(cx, |shell, cx| shell.set_snapshot(snapshot, cx)));
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        (shell, cx)
+    }
+
+    #[gpui::test]
+    fn with_many_workstreams_the_foot_stays_in_the_window(cx: &mut TestAppContext) {
+        let (shell, cx) = sized(with_workstreams(18), 1440., 680., cx);
+        let rows = cx.update(|_, cx| shell.read(cx).rows());
+        assert!(rows.contains(&Row::Health));
+        let foot = cx.debug_bounds("sidebar-foot").expect("the foot");
+        assert_eq!(foot.size.height, px(ROW_HEIGHT));
+        assert_eq!(foot.bottom(), px(680. - 12.));
+        // Health and Settings are in it, drawn.
+        for ix in [rows.len() - 2, rows.len() - 1] {
+            let row = row_bounds(cx, ix).unwrap();
+            assert!(foot.contains(&row.center()), "row {ix}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_row_that_takes_the_focus_scrolls_into_view(cx: &mut TestAppContext) {
+        let (shell, cx) = sized(with_workstreams(18), 1440., 680., cx);
+        let last = 4 + 18;
+        let row = |cx: &mut VisualTestContext| row_bounds(cx, last);
+        let foot = cx.debug_bounds("sidebar-foot").unwrap();
+        assert!(
+            row(cx).unwrap().top() >= foot.top(),
+            "below the fold at first"
+        );
+        cx.update(|window, cx| shell.read(cx).row_focus[last].clone().focus(window, cx));
+        cx.run_until_parked();
+        let shown = row(cx).unwrap();
+        assert!(shown.top() >= px(BAR_HEIGHT), "{shown:?}");
+        assert!(shown.bottom() <= foot.top(), "{shown:?} {foot:?}");
+        // Up walks back, and the rows follow.
+        cx.update(|window, cx| shell.read(cx).row_focus[0].clone().focus(window, cx));
+        cx.run_until_parked();
+        let first = cx.debug_bounds("sidebar-row-0").unwrap();
+        assert_eq!(first.top(), px(BAR_HEIGHT));
+    }
+
+    #[gpui::test]
+    fn the_wheel_scrolls_the_rows_between_head_and_foot(cx: &mut TestAppContext) {
+        let (_, cx) = sized(with_workstreams(18), 1440., 680., cx);
+        let foot = cx.debug_bounds("sidebar-foot").unwrap();
+        assert_eq!(foot.bottom(), px(680. - 12.));
+        let at = cx.debug_bounds("sidebar-row-6").unwrap().center();
+        cx.simulate_event(gpui::ScrollEvent {
+            position: at,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-2000.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let last = row_bounds(cx, 4 + 18).unwrap();
+        assert_eq!(last.bottom(), foot.top());
+        assert_eq!(
+            cx.debug_bounds("sidebar-foot").unwrap(),
+            foot,
+            "the foot stays put"
+        );
     }
 
     #[gpui::test]

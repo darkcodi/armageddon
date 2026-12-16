@@ -1,6 +1,53 @@
-[package]
-name = "armageddon"
+# The Armageddon workspace (docs/IMPLEMENTATION_PLAN.md §3.1).
+#
+# Dependencies are pinned exactly here and taken by each crate with
+# `name.workspace = true`, and Cargo.lock is committed, so a build is exactly
+# what was reviewed. Moving one is a change of its own. Keep the lists sorted.
+
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+# Spikes (M0) are throwaway Cargo workspaces of their own.
+exclude = ["spikes"]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100"
+publish = false
 
-[dependencies]
+[workspace.dependencies]
+# Ours.
+armageddon-agents = { path = "crates/agents" }
+armageddon-bridge = { path = "crates/bridge" }
+armageddon-core = { path = "crates/core" }
+armageddon-proto = { path = "crates/proto" }
+
+# Theirs.
+
+[workspace.lints.rust]
+# The few places that need `unsafe` (peer credentials, process groups and
+# signals) allow it locally, next to a SAFETY comment.
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+mem_forget = "deny"
+# No panics on data from outside: a malformed bridge body, model answer or
+# file becomes an error, never a crash of the daemon. Tests may unwrap
+# (clippy.toml); a justified exception in code says why, next to the line.
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+# `&s[..n]` panics in the middle of a character; `str::get` doesn't.
+string_slice = "deny"
+exit = "deny"
+undocumented_unsafe_blocks = "deny"
+
+# Dependencies optimised, our code not: GPUI and SQLite are slow unoptimised.
+[profile.dev.package."*"]
+opt-level = 2

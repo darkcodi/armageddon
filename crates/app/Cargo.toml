@@ -1,0 +1,12 @@
+[package]
+name = "armageddon"
+description = "The Armageddon app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

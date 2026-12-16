@@ -1,0 +1,64 @@
+# Runs `cargo xtask ci` (fmt, clippy -D warnings, tests, cargo deny) on Linux
+# and macOS, the two platforms Armageddon ships on (plan §1).
+#
+# Everything the tests touch is local: mock bridges on loopback, a stand-in
+# for the Claude Code CLI, temporary databases and folders. No token, login or
+# network service is needed, and none should be added here. Live checks
+# against Claude Code (`armctl doctor --probe`) are done by hand.
+#
+# Hardening:
+# - The only action is GitHub's own `actions/checkout`, pinned to a full
+#   commit hash. Updating it is a reviewed change, never automatic.
+# - The workflow token has no permissions by default; the job asks only for
+#   read access, and the checkout doesn't keep it. No job uses a secret.
+# - The compiler comes from rust-toolchain.toml and the dependencies from
+#   Cargo.lock (`--locked`). cargo-deny is a fixed version built with its own
+#   lock file.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "3"
+
+jobs:
+  ci:
+    name: ci (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: System libraries (Linux)
+        if: runner.os == 'Linux'
+        # What GPUI links on Linux: Wayland, X11 with xkbcommon, fontconfig.
+        run: >
+          sudo apt-get update &&
+          sudo apt-get install -y --no-install-recommends
+          libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev
+          libx11-xcb-dev libfontconfig-dev libfreetype-dev libvulkan-dev
+      - name: Toolchain
+        run: rustup toolchain install --no-self-update
+      - name: Install cargo-deny
+        run: cargo install cargo-deny --version 0.22.3 --locked
+      - name: cargo xtask ci
+        run: cargo xtask ci

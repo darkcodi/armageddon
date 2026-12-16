@@ -28,6 +28,7 @@ pub mod coverage;
 pub mod events;
 pub mod hello;
 pub mod method;
+pub mod paths;
 pub mod status;
 pub mod topics;
 pub mod wire;

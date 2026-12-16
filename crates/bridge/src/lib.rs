@@ -1,6 +1,8 @@
 //! Both ends of the bridge protocol's daemon → bridge half (SPEC §9, §17):
 //! - [`client`] (feature `client`): the daemon's client for one bridge;
-//! - [`sdk`] (feature `sdk`): the SDK a bridge is written with, which serves §9 and pushes §8.
+//! - [`sdk`] (feature `sdk`): the SDK a bridge is written with, which serves §9 and pushes §8;
+//! - [`testing`] (feature `testing`, for tests only): a fake daemon and a virtual clock to run a
+//!   bridge against.
 //!
 //! [`Pacer`] is shared by both, so every wait runs on a clock tests can replace.
 
@@ -22,3 +24,6 @@ pub use client::{
 
 #[cfg(feature = "sdk")]
 pub mod sdk;
+
+#[cfg(feature = "testing")]
+pub mod testing;

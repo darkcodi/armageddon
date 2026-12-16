@@ -505,7 +505,8 @@ async fn scan_is_declared_only_when_a_scope_has_an_interval() {
         })
         .await;
     let hello = seen.iter().rfind(|s| s.path == "/v1/hello").unwrap();
-    assert!(kinds(hello).contains(&"scan".to_owned()));
+    // First, as SPEC §8.1's example has it.
+    assert_eq!(kinds(hello)[0], "scan");
     assert_eq!(ask(&started, &call(1, "scan", json!({}))).await.0, 202);
     // `{}` scans the scopes with an interval alone.
     outcome(&daemon, 1).await;
@@ -807,7 +808,12 @@ async fn tick(watcher: &Watcher, daemon: &FakeDaemon, clock: &FakeClock, by: u64
 /// [`start`] on a clock that moves only when the test moves it, so no deadline passes on its
 /// own.
 async fn begin(watcher: Watcher, daemon: &FakeDaemon, dir: &std::path::Path) -> Started {
-    start_with(watcher, daemon, dir, FakeClock::manual(), |_| {}).await
+    begin_with(watcher, daemon, dir).await
+}
+
+/// [`begin`] with any bridge.
+async fn begin_with(bridge: impl Bridge, daemon: &FakeDaemon, dir: &std::path::Path) -> Started {
+    start_with(bridge, daemon, dir, FakeClock::manual(), |_| {}).await
 }
 
 async fn started_on(
@@ -1255,4 +1261,114 @@ async fn a_scan_request_whose_turn_comes_after_its_deadline_scans_nothing() {
         "{:?}",
         reports(&daemon)
     );
+}
+
+/// A complete report of `room:ops` over `[from, to)`, as a bridge pushes its own.
+fn own_report(from: &str, to: &str) -> armageddon_proto::ScanReport {
+    serde_json::from_value(json!({
+        "scan_id": "own-1",
+        "scope": "room:ops",
+        "window": {"from": from, "to": to},
+        "status": "complete",
+        "events": 0,
+        "started_at": to,
+        "finished_at": to
+    }))
+    .unwrap()
+}
+
+/// A complete report the bridge pushes itself moves where the SDK's scans resume, by the rule
+/// the SDK's own follow: once it is queued, whatever the daemon then makes of it. The daemon
+/// refuses both reports here, the bridge's and the SDK's, and each moves the point alike.
+#[tokio::test]
+async fn a_complete_report_the_bridge_pushes_moves_where_scans_resume() {
+    let daemon = FakeDaemon::start(|seen, _| match seen.path.as_str() {
+        "/v1/scans" => Reply::Error(422, "invalid_report", None),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    let watcher = Watcher::new(&[("ops", Some(300))]);
+    watcher.unset.store(true, Ordering::SeqCst);
+    let started = started_on(&watcher, &daemon, dir.path(), &clock).await;
+    let pushed = own_report("2026-12-15T08:00:00Z", "2026-12-15T09:30:00Z");
+    started.ctx().push_scan(Vec::new(), pushed).await.unwrap();
+    // A partial one moves nothing.
+    let mut partial = own_report("2026-12-15T09:30:00Z", "2026-12-15T09:50:00Z");
+    partial.status = armageddon_proto::ScanStatus::Partial;
+    partial.scan_id = "own-2".try_into().unwrap();
+    partial.error = Some(armageddon_proto::ErrorDetail::new(
+        ErrorCode::RateLimited,
+        "slow",
+    ));
+    started.ctx().push_scan(Vec::new(), partial).await.unwrap();
+
+    watcher.unset.store(false, Ordering::SeqCst);
+    started.ctx().reconfigure();
+    until("the first scan", || watcher.scans().len() == 1).await;
+    // Its report reaches the daemon, which refuses it; then the scheduler waits.
+    until("the scan's report", || {
+        reports(&daemon)
+            .iter()
+            .any(|r| r["scan_id"] != "own-1" && r["scan_id"] != "own-2")
+    })
+    .await;
+    until("the scheduler to wait", || waits(&clock) > 0).await;
+    clock.advance(Duration::from_secs(300));
+    until("the second scan", || watcher.scans().len() == 2).await;
+    // From the pushed report's end, less the overlap; then from the refused scan's end.
+    assert_eq!(
+        watcher.windows_of("room:ops"),
+        ["09:25..10:00", "09:55..10:05"]
+    );
+}
+
+/// A bridge rate-limited until 11:40.
+#[derive(Clone)]
+struct Limited;
+
+impl Bridge for Limited {
+    fn describe(&self) -> Describe {
+        Describe::new("Limited", "1.0.0", "echo").event_kinds(["message.channel"])
+    }
+
+    async fn configure(&self, _settings: &Settings, _ctx: &Ctx) -> Configured {
+        Configured::degraded("Rate-limited").until("2026-12-15T11:40:00Z".parse().unwrap())
+    }
+}
+
+/// `Configured::until` reaches the daemon in the status push that follows hello.
+#[tokio::test]
+async fn a_configured_until_is_told_to_the_daemon() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let _started = begin_with(Limited, &daemon, dir.path()).await;
+    let seen = daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/status"))
+        .await;
+    let status = seen.iter().find(|s| s.path == "/v1/status").unwrap();
+    assert_eq!(
+        status.body,
+        json!({"state": "degraded", "message": "Rate-limited", "until": "2026-12-15T11:40:00Z"})
+    );
+}
+
+/// `Ctx::sleep` waits on the SDK's clock: it ends when the clock has moved, not before.
+#[tokio::test]
+async fn ctx_sleep_waits_on_the_sdks_clock() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    let watcher = Watcher::new(&[]);
+    let started = started_on(&watcher, &daemon, dir.path(), &clock).await;
+    let ctx = started.ctx().clone();
+    let slept = tokio::spawn(async move { ctx.sleep(Duration::from_secs(90)).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!slept.is_finished());
+    clock.advance(Duration::from_secs(60));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!slept.is_finished());
+    clock.advance(Duration::from_secs(30));
+    tokio::time::timeout(WITHIN, slept).await.unwrap().unwrap();
 }

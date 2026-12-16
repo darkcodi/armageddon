@@ -18,8 +18,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasher, RandomState};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use armageddon_proto::error::from_slice;
@@ -103,6 +103,10 @@ impl State {
 pub(crate) struct Scans {
     path: PathBuf,
     state: tokio::sync::Mutex<State>,
+    /// The `to` of each `complete` report queued since the state last took them: the SDK's own
+    /// and those a bridge pushes itself, alike. A std mutex, never held across an `.await`, so
+    /// a `push_scan` from inside `scan` can't wait on the scan that holds `state`.
+    queued: std::sync::Mutex<HashMap<ScopeId, Timestamp>>,
 }
 
 impl Scans {
@@ -132,7 +136,32 @@ impl Scans {
         Self {
             path,
             state: tokio::sync::Mutex::new(state),
+            queued: std::sync::Mutex::default(),
         }
+    }
+
+    /// A `complete` report of `scope` up to `to` is in the outbox: its point moves there, by
+    /// the next [`take_queued`](Self::take_queued).
+    pub(crate) fn queued(&self, scope: &ScopeId, to: Timestamp) {
+        let mut queued = self.queued.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = queued.entry(scope.clone()).or_insert(to);
+        if *at < to {
+            *at = to;
+        }
+    }
+
+    /// Moves each point to the complete reports queued since the last time, and saves when one
+    /// moved. The one rule by which a point moves, whoever pushed the report.
+    async fn take_queued(&self, state: &mut State, log: &Log) {
+        let queued =
+            std::mem::take(&mut *self.queued.lock().unwrap_or_else(PoisonError::into_inner));
+        if queued.is_empty() {
+            return;
+        }
+        for (scope, to) in queued {
+            state.advance(&scope, to);
+        }
+        self.save(state, log).await;
     }
 
     async fn save(&self, state: &State, log: &Log) {
@@ -216,6 +245,7 @@ pub(crate) async fn scheduler<B: Bridge>(shared: Arc<Shared>, bridge: Arc<B>) {
 /// complete and ended before now.
 async fn scheduled<B: Bridge>(shared: &Arc<Shared>, bridge: &B, scope: &Scope) -> bool {
     let mut state = shared.scans.state.lock().await;
+    shared.scans.take_queued(&mut state, &shared.log).await;
     let now = shared.clock.now();
     if !state.knows(&scope.id) && !seed(shared, &mut state, now).await {
         return false;
@@ -225,10 +255,7 @@ async fn scheduled<B: Bridge>(shared: &Arc<Shared>, bridge: &B, scope: &Scope) -
         return false;
     };
     let stepped = step(shared, bridge, scope, window, None, None).await;
-    if stepped.complete {
-        state.advance(&scope.id, window.to());
-        shared.scans.save(&state, &shared.log).await;
-    }
+    shared.scans.take_queued(&mut state, &shared.log).await;
     stepped.complete && window.to() < now
 }
 
@@ -269,6 +296,7 @@ pub(crate) async fn requested<B: Bridge>(
         cut: false,
     };
     let mut state = shared.scans.state.lock().await;
+    shared.scans.take_queued(&mut state, &shared.log).await;
     for scope in &scopes {
         let now = shared.clock.now();
         if now >= call.deadline {
@@ -293,10 +321,7 @@ pub(crate) async fn requested<B: Bridge>(
         let asked = Some((&call.request_id, call.deadline));
         let stepped = step(shared, bridge, scope, window, asked, run.as_ref()).await;
         done.pushed = done.pushed.saturating_add(stepped.pushed);
-        if stepped.complete {
-            state.advance(&scope.id, window.to());
-            shared.scans.save(&state, &shared.log).await;
-        }
+        shared.scans.take_queued(&mut state, &shared.log).await;
         if stepped.cut {
             done.cut = true;
             break;

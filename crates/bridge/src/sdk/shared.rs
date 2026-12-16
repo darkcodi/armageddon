@@ -168,7 +168,7 @@ impl Shared {
             Some(configured) => StatusPush {
                 state: configured.state,
                 message: configured.message.clone(),
-                until: None,
+                until: configured.until,
             },
             None => status(BridgeState::Degraded, "Starting"),
         });
@@ -326,7 +326,8 @@ impl Shared {
             (own.configured.clone(), Self::own_status(&own))
         };
         let configured = configured.unwrap_or_else(Configured::ok);
-        // `scan` is the SDK's: declared when the bridge scans, whatever the bridge described.
+        // `scan` is the SDK's: declared when the bridge scans, whatever the bridge described,
+        // and first, as SPEC §8.1's example has it.
         let mut request_kinds = self.described.request_kinds.clone();
         request_kinds.retain(|d| d.kind != StandardRequestKind::Scan);
         if configured
@@ -334,12 +335,15 @@ impl Shared {
             .iter()
             .any(|s| s.interval_seconds.is_some())
         {
-            request_kinds.push(RequestKindDecl {
-                kind: StandardRequestKind::Scan.into(),
-                label: None,
-                params_schema: None,
-                result_schema: None,
-            });
+            request_kinds.insert(
+                0,
+                RequestKindDecl {
+                    kind: StandardRequestKind::Scan.into(),
+                    label: None,
+                    params_schema: None,
+                    result_schema: None,
+                },
+            );
         }
         let mut scopes = Bounded::new();
         for scope in configured.scopes {

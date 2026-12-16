@@ -6,6 +6,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::Pacer;
+
 use armageddon_proto::actions::ActionRequest;
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::{Account, ActionKindDecl, BridgeInfo, RequestKindDecl, Scope};
@@ -14,7 +16,7 @@ use armageddon_proto::requests::RequestCall;
 use armageddon_proto::vocab::{StandardActionKind, StandardRequestKind};
 use armageddon_proto::{
     ActionKind, BridgeState, ErrorCode, Event, EventKind, PreconditionName, RequestKind,
-    ScanReport, StatusPush, System, Timestamp, Window,
+    ScanReport, ScanStatus, StatusPush, System, Timestamp, Window,
 };
 use serde_json::Value;
 
@@ -401,6 +403,7 @@ impl Describe {
 pub struct Configured {
     pub(crate) state: BridgeState,
     pub(crate) message: Option<String>,
+    pub(crate) until: Option<Timestamp>,
     pub(crate) account: Option<Account>,
     pub(crate) scopes: Vec<Scope>,
 }
@@ -410,6 +413,7 @@ impl Configured {
         Self {
             state,
             message,
+            until: None,
             account: None,
             scopes: Vec::new(),
         }
@@ -433,6 +437,14 @@ impl Configured {
     /// Can't work; `message` says why.
     pub fn error(message: impl Into<String>) -> Self {
         Self::with(BridgeState::Error, Some(message.into()))
+    }
+
+    /// When the state is expected to end, e.g. a rate limit's: "Rate-limited until 11:40"
+    /// (SPEC §8.5). Configure runs again only when asked, so a bridge calls
+    /// [`Ctx::reconfigure`] once it has passed.
+    pub fn until(mut self, at: Timestamp) -> Self {
+        self.until = Some(at);
+        self
     }
 
     /// Who actions are performed as (SPEC §8.1).
@@ -508,6 +520,10 @@ impl Ctx {
     /// the report is sent only after all of them are (SPEC §8.2, §11.2). If the daemon rejects
     /// one of the events, the report goes as `partial`.
     ///
+    /// A `complete` report moves where the SDK's scans of its scope resume to the end of its
+    /// window, by the rule the SDK's own scans follow: once it is in the outbox. A bridge that
+    /// backfills or scans its own way isn't scanned over again.
+    ///
     /// At the outbox's cap the call is refused whole ([`PushError::Full`]) and nothing of it is
     /// kept: report the scan `failed` instead (a call with no events is always taken), and
     /// scan the window again later. After [`PushError::Io`], part of the call may still be
@@ -526,7 +542,16 @@ impl Ctx {
             scan: Some(report.scan_id.clone()),
             body: serde_json::to_vec(&report).map_err(|e| PushError::Encode(e.to_string()))?,
         });
-        self.0.push(items).await
+        self.0.push(items).await?;
+        if report.status == ScanStatus::Complete {
+            self.0.scans.queued(&report.scope, report.window.to());
+        }
+        Ok(())
+    }
+
+    /// Waits `duration` on the SDK's clock, so a test's clock moves it.
+    pub async fn sleep(&self, duration: Duration) {
+        self.0.clock.sleep(duration).await;
     }
 
     /// Whether events are being refused at the outbox's cap.

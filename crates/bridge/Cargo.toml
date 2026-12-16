@@ -26,6 +26,9 @@ sdk = [
 # Named steps where a test stops the bridge or runs a hook (`sdk::CrashPoint`). Only this
 # crate's own tests turn it on, through their dependency on the crate itself.
 crash-points = ["sdk"]
+# `testing`: a fake daemon and a virtual clock, for the tests of the SDK, of bridges built on it
+# and of whatever runs one in-process. Never in a build that ships.
+testing = ["sdk", "tokio/time"]
 
 [dependencies]
 armageddon-proto.workspace = true
@@ -39,7 +42,7 @@ thiserror.workspace = true
 tokio = { workspace = true, features = ["time"] }
 
 [dev-dependencies]
-armageddon-bridge = { path = ".", default-features = false, features = ["crash-points"] }
+armageddon-bridge = { path = ".", default-features = false, features = ["crash-points", "testing"] }
 axum.workspace = true
 futures-core.workspace = true
 tempfile.workspace = true

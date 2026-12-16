@@ -161,22 +161,7 @@ pub async fn run<B: Bridge>(bridge: B) -> ExitCode {
 
 /// Runs a bridge with `env` given: how a URL-mode bridge starts (SPEC §7.3).
 pub async fn run_with<B: Bridge>(bridge: B, env: Env) -> ExitCode {
-    let log = Log::stderr();
-    let running = match Sdk::new(bridge, env).log(log.clone()).start().await {
-        Ok(running) => running,
-        Err(e) => {
-            log.error(e.to_string());
-            return ExitCode::from(e.exit_code());
-        }
-    };
-    if let Err(e) = stop_signal().await {
-        log.error(format!("the stop signals can't be watched: {e}"));
-        running.stop(Duration::ZERO).await;
-        return ExitCode::FAILURE;
-    }
-    log.info("stopping");
-    running.stop(SHUTDOWN_DRAIN).await;
-    ExitCode::SUCCESS
+    Sdk::new(bridge, env).run().await
 }
 
 async fn stop_signal() -> std::io::Result<()> {
@@ -227,6 +212,27 @@ impl<B: Bridge> Sdk<B> {
     pub fn log(mut self, log: Log) -> Self {
         self.log = log;
         self
+    }
+
+    /// Starts, and runs until `SIGTERM` or `SIGINT`, as [`run_with`] does, on this clock and
+    /// log: a bridge that plays its own time, as the mock with `--now`.
+    pub async fn run(self) -> ExitCode {
+        let log = self.log.clone();
+        let running = match self.start().await {
+            Ok(running) => running,
+            Err(e) => {
+                log.error(e.to_string());
+                return ExitCode::from(e.exit_code());
+            }
+        };
+        if let Err(e) = stop_signal().await {
+            log.error(format!("the stop signals can't be watched: {e}"));
+            running.stop(Duration::ZERO).await;
+            return ExitCode::FAILURE;
+        }
+        log.info("stopping");
+        running.stop(SHUTDOWN_DRAIN).await;
+        ExitCode::SUCCESS
     }
 
     /// Opens the state, starts serving on `127.0.0.1`, configures the bridge and says hello.

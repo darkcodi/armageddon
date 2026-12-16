@@ -1219,7 +1219,7 @@ fn a_worktree_whose_path_has_a_space_is_never_split() {
     for cmd in [
         format!("cat \"{w}/src/x\""),
         format!("cat '{w}/src/x'"),
-        "ls $PWD/src".to_owned(),
+        "ls \"$PWD/src\"".to_owned(),
         "cat \"${PWD}/src/x\"".to_owned(),
         "cat \"$PWD/src/x\"".to_owned(),
         format!("cat \"{w}/my dir/x\""),
@@ -1296,4 +1296,84 @@ fn pwd_with_an_operator_cant_be_checked() {
     for cmd in ["ls ${PWD}/src", "ls ${PWD}", "echo ${PWD}${PWD}/src"] {
         assert_eq!(bash(&t, cmd), Verdict::Pass, "{cmd}");
     }
+}
+
+// --- M6-fence-ifs: an unquoted `$PWD` splits where the worktree's path has a space ---
+
+/// A worktree whose folder's name holds `sep`.
+fn tree_named(name: &str) -> Tree {
+    let dir = tempfile::Builder::new().prefix("hook").tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap().join(name);
+    let w = root.join("wt");
+    let outside = root.join("elsewhere");
+    std::fs::create_dir_all(w.join("src")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    Tree {
+        _dir: dir,
+        w,
+        outside,
+    }
+}
+
+#[test]
+fn an_unquoted_pwd_in_a_spaced_worktree_is_denied() {
+    let t = spaced_tree();
+    for cmd in [
+        "ls $PWD/src",
+        "touch $PWD/src/new",
+        "rm -rf ${PWD}/src",
+        "cp src/x $PWD/src/y",
+        "ls $PWD",
+        "echo \"$(ls $PWD/src)\"",
+        "echo \"`ls $PWD/src`\"",
+        "echo \"$(echo \"$(ls $PWD)\")\"",
+        "echo $(echo \"x\") $PWD",
+        "echo \"a\" $PWD/src",
+        "echo 'a' $PWD/src",
+        "echo \\\\$PWD/src",
+        "echo $( (ls) ) $PWD",
+        "echo \"it's\" $PWD/src",
+        "echo \"$( (ls); ls $PWD )\"",
+    ] {
+        assert_eq!(denied(&bash(&t, cmd)), hook::PWD_UNQUOTED, "{cmd}");
+    }
+    for cmd in [
+        "ls \"$PWD/src\"",
+        "cat \"${PWD}/src/x\"",
+        "echo '$PWD'",
+        "echo \"'$PWD'\"",
+        "echo \\$PWD",
+        "echo \"\\$PWD\"",
+        "echo $PWDX",
+        "echo $PWD_X",
+        "echo ${PWDX}",
+        "echo \"$(echo x)\" \"$PWD/src\"",
+        "echo \"`echo x`\" \"$PWD/src\"",
+        "echo $( (ls) ) \"$PWD\"",
+        "echo \"$( (ls) ) $PWD\"",
+    ] {
+        assert_ne!(
+            bash(&t, cmd),
+            Verdict::Deny(hook::PWD_UNQUOTED.to_owned()),
+            "{cmd}"
+        );
+    }
+    assert_eq!(bash(&t, "ls \"$PWD/src\""), Verdict::Pass);
+    assert_eq!(bash(&t, "echo '$PWD'"), Verdict::Pass);
+}
+
+#[test]
+fn an_unquoted_pwd_splits_at_a_tab_or_newline_too_and_nowhere_else() {
+    for name in ["tab\there", "line\nbreak"] {
+        let t = tree_named(name);
+        assert_eq!(
+            denied(&bash(&t, "ls $PWD/src")),
+            hook::PWD_UNQUOTED,
+            "{name:?}"
+        );
+    }
+    let t = tree();
+    assert_eq!(bash(&t, "ls $PWD/src"), Verdict::Pass);
+    let t = tree_named("no-space");
+    assert_eq!(bash(&t, "ls $PWD/src"), Verdict::Pass);
 }

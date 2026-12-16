@@ -461,6 +461,68 @@ fn toks(cmd: &str) -> Vec<Tok> {
     out
 }
 
+/// Whether `cmd` holds a `$PWD` or `${PWD}` the shell would split: outside quotes, or inside a
+/// command substitution opened within double quotes, which is unquoted again. Read by
+/// [`toks`]'s rules: single quotes, double quotes, backslashes, `$(…)` and backticks. Inside
+/// double quotes, `(` and `)` are text: only a `$(…)` on top of the stack counts them.
+///
+/// Two over-denies, on the safe side, and the deny says how to fix the line: a `$PWD` in a
+/// heredoc's body (not parsed here), and an assignment's `X=$PWD/src` (which bash doesn't split).
+fn unquoted_pwd(cmd: &str) -> bool {
+    let mut nest: Vec<Nest> = Vec::new();
+    let mut chars = cmd.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let quoted = matches!(nest.last(), Some(Nest::Quoted));
+        match c {
+            '\\' => {
+                chars.next();
+            }
+            '"' if quoted => {
+                nest.pop();
+            }
+            '"' => nest.push(Nest::Quoted),
+            '\'' if !quoted => {
+                for (_, q) in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                }
+            }
+            '$' if chars.peek().is_some_and(|(_, n)| *n == '(') => {
+                chars.next();
+                nest.push(Nest::Dollar(0));
+            }
+            '$' if !quoted && names_pwd(cmd.get(i + 1..).unwrap_or_default()) => return true,
+            '(' => {
+                if let Some(Nest::Dollar(open)) = nest.last_mut() {
+                    *open += 1;
+                }
+            }
+            ')' => match nest.last_mut() {
+                Some(Nest::Dollar(0)) => {
+                    nest.pop();
+                }
+                Some(Nest::Dollar(open)) => *open -= 1,
+                _ => {}
+            },
+            '`' if matches!(nest.last(), Some(Nest::Tick)) => {
+                nest.pop();
+            }
+            '`' => nest.push(Nest::Tick),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether the text after a `$` names `PWD`: `PWD` with no name going on, or `{PWD}`.
+fn names_pwd(rest: &str) -> bool {
+    rest.starts_with("{PWD}")
+        || rest
+            .strip_prefix("PWD")
+            .is_some_and(|r| !r.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+}
+
 /// Whether a name is `.git` in any case: on a file system that folds case (macOS's, by
 /// default), `.GIT` is the same file.
 fn is_git_name(name: &std::ffi::OsStr) -> bool {
@@ -684,6 +746,10 @@ pub const CD_VARIABLE: &str =
 /// worktree's parent), which the hook can't read.
 pub const PWD_VARIABLE: &str =
     "Bash may touch only the worktree: a folder given by a variable can't be checked.";
+/// The deny for a `$PWD` the shell would split: outside quotes, in a worktree whose path holds
+/// a space, a tab or a newline (on macOS, every worktree is under `Application Support`).
+pub const PWD_UNQUOTED: &str = "Bash may touch only the worktree: an unquoted $PWD splits at \
+     the space in its path. Quote it: \"$PWD/…\".";
 /// The deny for a Bash line that names the daemon's API socket or its folder.
 pub const API_SOCKET: &str = "Bash may not reach Armageddon's API socket.";
 
@@ -804,6 +870,11 @@ fn bash(cmd: &str, worktree: &Path) -> Verdict {
         if cmd.contains(&format!("${var}")) || cmd.contains(&format!("${{{var}")) {
             return deny(&format!("${var}"));
         }
+    }
+    // Bash splits an unquoted `$PWD` at IFS after expanding it, so in such a worktree it is
+    // two words, and the first is outside (`touch $PWD/x` makes `…/Application`).
+    if worktree.to_string_lossy().contains([' ', '\t', '\n']) && unquoted_pwd(cmd) {
+        return Verdict::Deny(PWD_UNQUOTED.to_owned());
     }
     // Every piece, not only those that look like paths: a plain `out/x` reaches outside
     // through a link the worktree holds.

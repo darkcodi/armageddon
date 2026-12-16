@@ -29,10 +29,11 @@ use armageddon_proto::Timestamp;
 use rusqlite::{Connection, TransactionBehavior};
 
 pub use agents::{
-    AgentsError, FETCH_AGAIN, Fetched, LedgerCharge, LedgerEntry, LedgerReservation, MAX_ENTRIES,
-    MAX_FETCHED, MAX_FETCHED_BYTES, MAX_HOST_BYTES, MAX_INTAKE_BATCH, MAX_INTAKE_BYTES,
-    MAX_LEDGER_SESSION_BYTES, MAX_REF_BYTES, MAX_THREAD_BYTES, MayPropose, Missing, RunOf,
-    RunOutcome, SessionRecord, StoredSession, StoredTriage, TRIAGE_KEPT_NS, TriageWrite,
+    AgentsError, AskChanges, AskSaved, FETCH_AGAIN, Fetched, Interrupted, LedgerCharge,
+    LedgerEntry, LedgerReservation, MAX_ASK_KEY_BYTES, MAX_ENTRIES, MAX_FETCHED, MAX_FETCHED_BYTES,
+    MAX_HOST_BYTES, MAX_INTAKE_BATCH, MAX_INTAKE_BYTES, MAX_LEDGER_SESSION_BYTES, MAX_REF_BYTES,
+    MAX_RULE_BYTES, MAX_THREAD_BYTES, MayPropose, Missing, NewAsk, RunEnded, RunOf, RunOutcome,
+    Saved, SessionRecord, StoredSession, StoredTriage, TRIAGE_KEPT_NS, TriageWrite,
 };
 pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 pub use events::{Revision, StoredEvent};

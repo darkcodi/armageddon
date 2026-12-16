@@ -1,5 +1,5 @@
 use super::super::sessions::sql;
-use super::super::{entries, fetched, ledger, runs, sessions, triage};
+use super::super::{asks, entries, fetched, ledger, runs, sessions, triage};
 use super::*;
 use crate::store::events::EVENT_COLUMNS;
 
@@ -8,7 +8,7 @@ use crate::store::events::EVENT_COLUMNS;
 fn each_hot_query_searches_an_index() {
     let store = Store::open_in_memory().unwrap();
     let after = triage::AFTER.replace("{EVENT_COLUMNS}", EVENT_COLUMNS);
-    let queries: [(&str, String, Vec<&dyn rusqlite::ToSql>); 14] = [
+    let queries: [(&str, String, Vec<&dyn rusqlite::ToSql>); 25] = [
         ("a session by id", sql(sessions::BY_ID), vec![&"ses_x"]),
         (
             "an earlier page",
@@ -65,6 +65,45 @@ fn each_hot_query_searches_an_index() {
             "the events after the intake's cursor",
             after,
             vec![&0, &500],
+        ),
+        (
+            "the waiting asks, newest first",
+            asks::sql(asks::WAITING),
+            vec![&100],
+        ),
+        ("how many asks wait", asks::WAITING_COUNT.into(), vec![]),
+        ("an ask's row by id", asks::sql(asks::BY_ID), vec![&"ask_x"]),
+        ("an ask's row by seq", asks::sql(asks::BY_SEQ), vec![&1]),
+        ("an ask by id", asks::HELD.into(), vec![&"ask_x"]),
+        (
+            "an ask by (session, key)",
+            asks::BY_KEY.into(),
+            vec![&1, &"k"],
+        ),
+        (
+            "whether an ask waits on its session",
+            asks::WAITS_ON.into(),
+            vec![&"ask_x", &1],
+        ),
+        (
+            "a session's waiting asks",
+            asks::OF_SESSION.into(),
+            vec![&1],
+        ),
+        (
+            "a run's waiting permission requests",
+            asks::OF_RUN.into(),
+            vec![&1],
+        ),
+        (
+            "a workstream's waiting asks",
+            asks::IN_WORKSTREAM.into(),
+            vec![&"ws_x"],
+        ),
+        (
+            "the rules of a workstream and role",
+            asks::RULES.into(),
+            vec![&"ws_x", &"coder"],
         ),
         (
             "a run by its id",

@@ -28,7 +28,7 @@ fn ns(hm: &str) -> i64 {
 fn a_session_runs_one_run_at_a_time() {
     let mut store = Store::open_in_memory().unwrap();
     let r = record(1, AgentRole::Assistant, "09:00");
-    store.save_session(&r).unwrap();
+    store.save_session(&r, t("12:00")).unwrap();
     assert_eq!(store.start_run(&r.id, "run-a", t("09:01")).unwrap(), 1);
     assert!(matches!(
         store.start_run(&r.id, "run-b", t("09:02")),
@@ -43,14 +43,14 @@ fn a_session_runs_one_run_at_a_time() {
         })
     );
     store
-        .end_run(&r.id, RunOutcome::Rested, t("09:05"))
+        .end_run(&r.id, RunOutcome::Rested, t("09:05"), None)
         .unwrap();
     assert_eq!(
         run_row(&store, "run-a"),
         (ns("09:01"), Some(ns("09:05")), Some("rested".into()))
     );
     assert!(matches!(
-        store.end_run(&r.id, RunOutcome::Rested, t("09:06")),
+        store.end_run(&r.id, RunOutcome::Rested, t("09:06"), None),
         Err(AgentsError::Conflict(_))
     ));
     // The resume: a second run. A run id is never given twice.
@@ -63,7 +63,7 @@ fn a_session_runs_one_run_at_a_time() {
     assert!(!store.run_of("run-a").unwrap().unwrap().open);
     // Ended before it began, by a clock stepped back: at its start.
     store
-        .end_run(&r.id, RunOutcome::Failed, t("09:00"))
+        .end_run(&r.id, RunOutcome::Failed, t("09:00"), None)
         .unwrap();
     assert_eq!(
         run_row(&store, "run-b"),
@@ -71,7 +71,7 @@ fn a_session_runs_one_run_at_a_time() {
     );
     // Another session's runs are its own.
     let other = record(2, AgentRole::Assistant, "09:00");
-    store.save_session(&other).unwrap();
+    store.save_session(&other, t("12:00")).unwrap();
     assert_eq!(store.start_run(&other.id, "run-c", t("09:11")).unwrap(), 1);
     assert_eq!(store.run_of("nothing").unwrap(), None);
     assert!(matches!(
@@ -90,7 +90,7 @@ fn a_session_runs_one_run_at_a_time() {
 fn a_restart_ends_the_runs_under_way() {
     let mut store = Store::open_in_memory().unwrap();
     let mut a = record(1, AgentRole::Assistant, "09:00");
-    store.save_session(&a).unwrap();
+    store.save_session(&a, t("12:00")).unwrap();
     store.start_run(&a.id, "run-a", t("09:01")).unwrap();
     go(&mut store, &mut a, Name::Working, "09:01").unwrap();
     store
@@ -100,16 +100,16 @@ fn a_restart_ends_the_runs_under_way() {
         .append_entry(&a.id, t("09:07"), &words("two"))
         .unwrap();
     let b = record(2, AgentRole::Assistant, "09:00");
-    store.save_session(&b).unwrap();
+    store.save_session(&b, t("12:00")).unwrap();
     store.start_run(&b.id, "run-b", t("09:02")).unwrap();
     let c = record(3, AgentRole::Assistant, "09:00");
-    store.save_session(&c).unwrap();
+    store.save_session(&c, t("12:00")).unwrap();
     store.start_run(&c.id, "run-c", t("09:02")).unwrap();
     store
-        .end_run(&c.id, RunOutcome::Parked, t("09:04"))
+        .end_run(&c.id, RunOutcome::Parked, t("09:04"), None)
         .unwrap();
 
-    assert_eq!(store.interrupt_runs().unwrap(), 2);
+    assert_eq!(store.interrupt_runs().unwrap().runs, 2);
     assert_eq!(
         run_row(&store, "run-a"),
         (ns("09:01"), Some(ns("09:07")), Some("interrupted".into()))
@@ -122,7 +122,7 @@ fn a_restart_ends_the_runs_under_way() {
         run_row(&store, "run-c"),
         (ns("09:02"), Some(ns("09:04")), Some("parked".into()))
     );
-    assert_eq!(store.interrupt_runs().unwrap(), 0);
+    assert_eq!(store.interrupt_runs().unwrap().runs, 0);
     // A session's state is the host's to write: untouched.
     assert_eq!(
         store.agent_session_record(&a.id).unwrap().unwrap().record,
@@ -135,7 +135,7 @@ fn a_restart_ends_the_runs_under_way() {
 fn the_database_keeps_runs_whole() {
     let mut store = Store::open_in_memory().unwrap();
     let r = record(1, AgentRole::Assistant, "09:00");
-    store.save_session(&r).unwrap();
+    store.save_session(&r, t("12:00")).unwrap();
     store.start_run(&r.id, "run-a", t("09:01")).unwrap();
     let conn = store.connection();
     for set in ["run_id = 'x'", "n = 5", "started_at = 1", "session_seq = 2"] {

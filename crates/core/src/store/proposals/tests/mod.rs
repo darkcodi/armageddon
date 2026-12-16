@@ -3,6 +3,7 @@
 
 mod activity;
 mod activity_migration;
+mod asks_migration;
 mod autonomy;
 mod autonomy_model;
 mod bytes;

@@ -20,7 +20,7 @@ use crate::store::events::read_event;
 use crate::store::{Store, StoreError};
 
 /// What the list and a page show of `id`; `None` when there is no such workstream. `needs_you`
-/// counts its proposals waiting on you.
+/// counts its proposals waiting on you and its sessions' asks waiting for you.
 pub(super) fn head(
     conn: &Connection,
     id: &WorkstreamId,
@@ -40,7 +40,7 @@ pub(super) fn head(
             id: id.clone(),
             title,
             state: read_state(&state)?,
-            needs_you,
+            needs_you: needs_you.saturating_add(crate::store::agents::asks::waiting_in(conn, id)?),
             priority: None,
             updated_at: at(updated_at),
         })

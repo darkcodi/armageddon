@@ -1,6 +1,7 @@
-//! The agents' half of the store (M6): their sessions and runs, their transcripts, the
-//! governor's ledger, what each run fetched, triage's records and the intake's cursor. All of
-//! it is here so a restart loses nothing but the processes (I5).
+//! The agents' half of the store (M6): their sessions and runs, their transcripts, what they
+//! ask of you and the rules you made, the governor's ledger, what each run fetched, triage's
+//! records and the intake's cursor. All of it is here so a restart loses nothing but the
+//! processes (I5).
 //!
 //! Core doesn't depend on crates/agents: it keeps proto's types (a session's state, its
 //! entries) and rows of its own, and the host's record beside them as JSON it never reads. The
@@ -11,6 +12,7 @@
 //!
 //! Each method is one transaction, IMMEDIATE when it writes.
 
+pub(super) mod asks;
 mod entries;
 mod fetched;
 mod ledger;
@@ -22,17 +24,21 @@ pub(super) mod triage;
 mod tests;
 
 use armageddon_proto::Timestamp;
+use armageddon_proto::local_api::agents::asks::AskState;
 use armageddon_proto::local_api::ids::SessionId;
 use rusqlite::{Connection, OptionalExtension};
 
 use super::StoreError;
 use super::time::to_ns;
 
+pub use asks::{AskChanges, AskSaved, MAX_ASK_KEY_BYTES, MAX_RULE_BYTES, NewAsk};
 pub use entries::MAX_ENTRIES;
 pub use fetched::{FETCH_AGAIN, Fetched, MAX_FETCHED, MAX_FETCHED_BYTES, MAX_REF_BYTES, Missing};
 pub use ledger::{LedgerCharge, LedgerEntry, LedgerReservation, MAX_LEDGER_SESSION_BYTES};
-pub use runs::{RunOf, RunOutcome};
-pub use sessions::{MAX_HOST_BYTES, MAX_THREAD_BYTES, MayPropose, SessionRecord, StoredSession};
+pub use runs::{Interrupted, RunEnded, RunOf, RunOutcome};
+pub use sessions::{
+    MAX_HOST_BYTES, MAX_THREAD_BYTES, MayPropose, Saved, SessionRecord, StoredSession,
+};
 pub use triage::{MAX_INTAKE_BATCH, MAX_INTAKE_BYTES, StoredTriage, TRIAGE_KEPT_NS, TriageWrite};
 
 /// Why an agents' call did nothing. Each maps to one answer of the local API.
@@ -44,6 +50,10 @@ pub enum AgentsError {
     /// `conflict`: another drafter, one not ended, works this thread.
     #[error("{current} drafts in this thread")]
     DrafterBusy { current: SessionId },
+    /// `conflict`: the ask no longer waits; `state` says how it ended and when, for the
+    /// daemon to word ("the ask was answered at 11:24").
+    #[error("the ask no longer waits")]
+    AskEnded { state: AskState },
     /// `conflict`: the call doesn't fit where the session is.
     #[error("{0}")]
     Conflict(String),

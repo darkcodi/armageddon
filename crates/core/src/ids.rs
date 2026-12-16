@@ -1,11 +1,11 @@
 //! The ids the daemon makes (SPEC §6.3 and the local API's): a prefix and a ULID. `req_` for a
 //! request, `act_` for an action's idempotency key, `prop_`, `ws_` and `actv_` for a proposal, a
 //! workstream and an item of Activity, `note_`, `watch_` and `cmt_` for a workstream's note,
-//! watch and commitment, `ses_` for an agent's session.
+//! watch and commitment, `ses_` for an agent's session, `ask_` for what an agent asks of you.
 
 use std::fmt::Display;
 
-use armageddon_proto::local_api::ids::SessionId;
+use armageddon_proto::local_api::ids::{AskId, SessionId};
 use armageddon_proto::local_api::{
     ActivityId, CommitmentId, NoteId, ProposalId, WatchId, WorkstreamId,
 };
@@ -54,6 +54,10 @@ pub fn commitment_id(now: Timestamp) -> Result<CommitmentId, RandomError> {
 
 pub fn session_id(now: Timestamp) -> Result<SessionId, RandomError> {
     prefixed("ses_", now)
+}
+
+pub fn ask_id(now: Timestamp) -> Result<AskId, RandomError> {
+    prefixed("ask_", now)
 }
 
 fn prefixed<T>(prefix: &str, now: Timestamp) -> Result<T, RandomError>
@@ -107,6 +111,7 @@ mod tests {
         assert!(watch_id(now).unwrap().as_str().starts_with("watch_"));
         assert!(commitment_id(now).unwrap().as_str().starts_with("cmt_"));
         assert!(session_id(now).unwrap().as_str().starts_with("ses_"));
+        assert!(ask_id(now).unwrap().as_str().starts_with("ask_"));
         assert_ne!(idempotency_key(now).unwrap(), idempotency_key(now).unwrap());
     }
 

@@ -3,7 +3,7 @@
 //! a change is a new step at the end.
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
 /// (<https://sqlite.org/lang_altertable.html#otheralter>): `migrate` runs them with
@@ -993,4 +993,72 @@ CREATE TABLE agent_intake (
   only   INTEGER PRIMARY KEY CHECK (only = 1),
   cursor INTEGER NOT NULL CHECK (cursor >= 0)
 ) STRICT;
+"#;
+
+/// Version 13 (M6-core-asks): what agents ask of you (I6), and the rules you made.
+/// - `agent_asks`: each permission request and question (`ask_`), by its session's key for it,
+///   in the run it was asked in. `what` is proto's `AskWhat` as JSON, `rule` the host's rule
+///   that "Always allow in this workstream" would make (set exactly when `what` offers one).
+///   It waits, then ends once: answered (`answer`, `answered_by` you or a rule), withdrawn,
+///   or expired; what was asked never changes, and an ended ask never changes again.
+///   `needs_you` is exactly while it waits, and `agent_asks_waiting` holds those, newest first.
+/// - `agent_rules`: each rule you made with "Always allow in this workstream", for its
+///   workstream and its session's role, from the ask it answered. Core keeps it as the host's
+///   JSON; the host matches it.
+/// - `agent_sessions_workstream`: a workstream's sessions, for its waiting asks.
+const V13: &str = r#"
+CREATE TABLE agent_asks (
+  seq         INTEGER PRIMARY KEY,
+  id          TEXT NOT NULL UNIQUE,
+  session_seq INTEGER NOT NULL REFERENCES agent_sessions (seq),
+  run_seq     INTEGER NOT NULL REFERENCES agent_runs (seq),
+  ask_key     TEXT NOT NULL CHECK (length(CAST(ask_key AS BLOB)) BETWEEN 1 AND 256),
+  kind        TEXT NOT NULL CHECK (kind IN ('permission', 'question')),
+  what        TEXT NOT NULL CHECK (json_valid(what) AND json_extract(what, '$.ask') IS kind),
+  rule        TEXT CHECK (rule IS NULL OR json_valid(rule)),
+  asked_at    INTEGER NOT NULL,
+  state_name  TEXT NOT NULL
+              CHECK (state_name IN ('waiting', 'answered', 'withdrawn', 'expired')),
+  answer      TEXT CHECK (answer IS NULL OR json_valid(answer)),
+  answered_by TEXT CHECK (answered_by IN ('you', 'rule')),
+  ended_at    INTEGER,
+  needs_you   INTEGER GENERATED ALWAYS AS (state_name = 'waiting') VIRTUAL,
+  UNIQUE (session_seq, ask_key),
+  CHECK ((rule IS NULL) = (json_extract(what, '$.always_allow') IS NULL)),
+  CHECK ((state_name = 'answered') = (answer IS NOT NULL)),
+  CHECK ((answer IS NULL) = (answered_by IS NULL)),
+  CHECK ((state_name = 'waiting') = (ended_at IS NULL)),
+  CHECK (ended_at IS NULL OR ended_at >= asked_at),
+  CHECK (answered_by IS NOT 'rule'
+         OR (kind = 'permission' AND json_extract(answer, '$.choice') IS 'allow_once')),
+  CHECK (state_name <> 'expired' OR kind = 'permission'),
+  CHECK (json_extract(answer, '$.choice') IS NOT 'always_allow' OR rule IS NOT NULL)
+) STRICT;
+CREATE INDEX agent_asks_waiting ON agent_asks (state_name, asked_at DESC, seq DESC)
+  WHERE state_name = 'waiting';
+CREATE INDEX agent_asks_of_session ON agent_asks (session_seq, state_name);
+CREATE INDEX agent_asks_of_run ON agent_asks (run_seq, state_name);
+CREATE TRIGGER agent_asks_never_change
+BEFORE UPDATE OF seq, id, session_seq, run_seq, ask_key, kind, what, rule, asked_at ON agent_asks
+BEGIN SELECT RAISE(ABORT, 'an ask is what was asked'); END;
+CREATE TRIGGER agent_asks_end_once BEFORE UPDATE ON agent_asks WHEN OLD.state_name <> 'waiting'
+BEGIN SELECT RAISE(ABORT, 'an ask ends once'); END;
+CREATE TRIGGER agent_asks_stay BEFORE DELETE ON agent_asks
+BEGIN SELECT RAISE(ABORT, 'an ask is kept'); END;
+
+CREATE TABLE agent_rules (
+  seq           INTEGER PRIMARY KEY,
+  workstream_id TEXT NOT NULL REFERENCES workstreams (id),
+  role          TEXT NOT NULL
+                CHECK (role IN ('drafter', 'assistant', 'investigator', 'reviewer', 'coder')),
+  rule          TEXT NOT NULL CHECK (json_valid(rule)),
+  made_at       INTEGER NOT NULL,
+  ask_seq       INTEGER NOT NULL UNIQUE REFERENCES agent_asks (seq)
+) STRICT;
+CREATE INDEX agent_rules_of ON agent_rules (workstream_id, role);
+CREATE TRIGGER agent_rules_never_change BEFORE UPDATE ON agent_rules
+BEGIN SELECT RAISE(ABORT, 'a rule is what it was made as'); END;
+
+CREATE INDEX agent_sessions_workstream ON agent_sessions (workstream_id)
+  WHERE workstream_id IS NOT NULL;
 "#;

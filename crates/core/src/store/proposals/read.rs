@@ -109,6 +109,9 @@ impl Store {
     ///
     /// `behind` holds the scopes coverage finds stale or failing; the daemon adds the bridges
     /// its runtime finds degraded or failed (I5).
+    ///
+    /// The agents' asks waiting for you, newest first, beside the rows; `needs_you` counts
+    /// them with the proposals that need you.
     pub fn inbox(&self, now: jiff::Timestamp, midnight: Timestamp) -> Result<Inbox, StoreError> {
         let mut stmt = self.conn.prepare_cached(&inbox_rows())?;
         let mut rows = stmt.query([i64::try_from(MAX_INBOX_ROWS).unwrap_or(i64::MAX)])?;
@@ -118,11 +121,13 @@ impl Store {
         }
         let total = self.count(&format!("state_name IN {IN_INBOX}"), [])?;
         let shown = u32::try_from(briefs.len()).unwrap_or(u32::MAX);
+        let (asks, waiting) = crate::store::agents::asks::inbox(&self.conn)?;
+        let asks_shown = u32::try_from(asks.len()).unwrap_or(u32::MAX);
         let mut inbox = Inbox::new(
             briefs,
             total.saturating_sub(shown),
             Summary {
-                needs_you: self.count("needs_you = 1", [])?,
+                needs_you: self.count("needs_you = 1", [])?.saturating_add(waiting),
                 counts: Counts {
                     deferred: self.count("state_name = 'deferred'", [])?,
                     hidden: self.count("state_name = 'hidden'", [])?,
@@ -135,6 +140,8 @@ impl Store {
                 watching: self.watching()?,
             },
         );
+        inbox.asks = asks;
+        inbox.asks_more = waiting.saturating_sub(asks_shown);
         inbox.fit();
         Ok(inbox)
     }

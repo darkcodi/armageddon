@@ -2,10 +2,14 @@
 //! endpoint's). Never on the wire; what a run fetched hangs from it.
 
 use armageddon_proto::Timestamp;
+use armageddon_proto::local_api::agents::SessionBrief;
 use armageddon_proto::local_api::ids::SessionId;
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
+use super::asks::{AskChanges, names_a_waiting_ask, withdraw_run};
+use super::sessions::{SessionRecord, save_in};
 use super::{AgentsError, conflict, invalid, known_session, ns};
+use crate::store::time::from_ns;
 use crate::store::{Store, StoreError};
 
 /// A run id, in bytes.
@@ -34,6 +38,24 @@ impl RunOutcome {
             Self::Interrupted => "interrupted",
         }
     }
+}
+
+/// What the daemon's start found under way.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Interrupted {
+    /// The runs ended, `interrupted`.
+    pub runs: usize,
+    /// Their permission requests, withdrawn: their processes are gone. Questions wait on.
+    pub asks: AskChanges,
+}
+
+/// What a run's end did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunEnded {
+    /// The session, when the call wrote it, fit.
+    pub session: Option<SessionBrief>,
+    /// The permission requests it withdrew, and the asks the session's move withdrew.
+    pub asks: AskChanges,
 }
 
 /// A run, by its id.
@@ -92,14 +114,21 @@ impl Store {
         u32::try_from(n).map_err(|e| StoreError::decode("a run's n", e).into())
     }
 
-    /// The run of `session` under way ends, at `at` or its start if later. `conflict` when
-    /// none is under way.
+    /// The run of `session` under way ends, at `at` or its start if later, and its permission
+    /// requests still waiting are withdrawn: its process is gone. A question waits on. `next`,
+    /// the session's next record, is written in the same transaction, after the withdrawals;
+    /// without it, ending the run is `conflict` when it withdraws the ask the session needs
+    /// you for. `conflict` too when no run is under way.
     pub fn end_run(
         &mut self,
         session: &SessionId,
         outcome: RunOutcome,
         at: Timestamp,
-    ) -> Result<(), AgentsError> {
+        next: Option<&SessionRecord>,
+    ) -> Result<RunEnded, AgentsError> {
+        if next.is_some_and(|r| &r.id != session) {
+            return Err(invalid("session", "the run's own session"));
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -111,10 +140,28 @@ impl Store {
         let Some((run, started)) = open else {
             return Err(conflict("no run of this session is under way"));
         };
+        let ended = ns(at)?.max(started);
         tx.prepare_cached("UPDATE agent_runs SET ended_at = ?2, outcome = ?3 WHERE seq = ?1")?
-            .execute(params![run, ns(at)?.max(started), outcome.as_str()])?;
+            .execute(params![run, ended, outcome.as_str()])?;
+        let mut asks = AskChanges {
+            asked: Vec::new(),
+            removed: withdraw_run(&tx, run, from_ns(ended))?,
+        };
+        let brief = match next {
+            Some(record) => {
+                let (mut brief, withdrawn) = save_in(&tx, record, from_ns(ended))?;
+                asks.removed.extend(withdrawn);
+                brief.fit();
+                Some(brief)
+            }
+            None => None,
+        };
+        names_a_waiting_ask(&tx, seq)?;
         tx.commit()?;
-        Ok(())
+        Ok(RunEnded {
+            session: brief,
+            asks,
+        })
     }
 
     /// A run by its id: its session, its `n`, and whether it is under way.
@@ -141,21 +188,38 @@ impl Store {
 
     /// At the daemon's start, before anything runs: every run still under way ended with it,
     /// `interrupted`, at the latest of its start and its session's last entry (the last thing
-    /// known to have happened). Answers how many.
-    pub fn interrupt_runs(&mut self) -> Result<usize, StoreError> {
+    /// known to have happened). Their permission requests still waiting are withdrawn at
+    /// that time, in the same transaction; a question waits on.
+    ///
+    /// The one call that may leave a session needing you for an ask that has ended: core
+    /// can't make the host's record. The host's restart rule moves each such session at each
+    /// start, before anything runs, from [`Store::open_agent_sessions`] (to queued, or
+    /// failed as interrupted), so it holds after a crash too.
+    pub fn interrupt_runs(&mut self) -> Result<Interrupted, AgentsError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let ended = tx
+        let ended: Vec<(i64, i64)> = tx
             .prepare_cached(
                 "UPDATE agent_runs SET outcome = 'interrupted', ended_at = max(started_at,
                    coalesce((SELECT e.at FROM agent_entries e
                              WHERE e.session_seq = agent_runs.session_seq
                              ORDER BY e.n DESC LIMIT 1), started_at))
-                 WHERE ended_at IS NULL",
+                 WHERE ended_at IS NULL
+                 RETURNING seq, ended_at",
             )?
-            .execute([])?;
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        let mut out = Interrupted {
+            runs: ended.len(),
+            asks: AskChanges::default(),
+        };
+        for (run, at) in ended {
+            out.asks
+                .removed
+                .extend(withdraw_run(&tx, run, from_ns(at))?);
+        }
         tx.commit()?;
-        Ok(ended)
+        Ok(out)
     }
 }

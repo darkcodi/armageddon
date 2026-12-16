@@ -5,7 +5,7 @@ use crate::store::{
 
 fn running(store: &mut Store, n: u32, run: &str) -> SessionId {
     let r = record(n, AgentRole::Investigator, "09:00");
-    store.save_session(&r).unwrap();
+    store.save_session(&r, t("12:00")).unwrap();
     store.start_run(&r.id, run, t("09:00")).unwrap();
     r.id
 }
@@ -32,7 +32,9 @@ fn a_fetched_object_is_found_and_a_made_up_one_is_not() {
     let other = running(&mut store, 2, "run-2");
     assert_eq!(store.fetched(&other, "o1").unwrap(), Err(Missing::Never));
     // A later run of the session still finds it; fetched again, the newest is found.
-    store.end_run(&s, RunOutcome::Rested, t("09:03")).unwrap();
+    store
+        .end_run(&s, RunOutcome::Rested, t("09:03"), None)
+        .unwrap();
     store.start_run(&s, "run-3", t("09:04")).unwrap();
     assert_eq!(store.fetched(&s, "o1").unwrap(), Ok(object("PAY-42")));
     store
@@ -50,7 +52,9 @@ fn a_fetched_object_is_found_and_a_made_up_one_is_not() {
 fn a_record_needs_a_run_under_way() {
     let mut store = Store::open_in_memory().unwrap();
     let s = running(&mut store, 1, "run-1");
-    store.end_run(&s, RunOutcome::Rested, t("09:01")).unwrap();
+    store
+        .end_run(&s, RunOutcome::Rested, t("09:01"), None)
+        .unwrap();
     assert!(matches!(
         store.record_fetched("run-1", "o1", &object("x"), t("09:02")),
         Err(AgentsError::Conflict(_))
@@ -192,7 +196,9 @@ fn a_ref_is_found_while_any_run_keeps_it() {
     store
         .record_fetched("run-1", "o1", &object("first"), t("09:01"))
         .unwrap();
-    store.end_run(&s, RunOutcome::Rested, t("09:02")).unwrap();
+    store
+        .end_run(&s, RunOutcome::Rested, t("09:02"), None)
+        .unwrap();
     store.start_run(&s, "run-2", t("09:03")).unwrap();
     store
         .record_fetched("run-2", "o1", &object("second"), t("09:04"))

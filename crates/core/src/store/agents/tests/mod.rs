@@ -1,3 +1,4 @@
+mod asks;
 mod entries;
 mod explain;
 mod fetched;
@@ -6,15 +7,16 @@ mod runs;
 mod sessions;
 mod triage;
 
+use armageddon_proto::local_api::agents::asks::{AskBrief, AskWhat};
 use armageddon_proto::local_api::agents::{SessionBrief, SessionState};
-use armageddon_proto::local_api::ids::{ModelName, SessionId, WorkstreamId};
+use armageddon_proto::local_api::ids::{AskId, ModelName, SessionId, WorkstreamId};
 use armageddon_proto::local_api::proposals::AgentRole;
 use armageddon_proto::{BridgeId, Event, LoopbackUrl, PerItem, Timestamp};
 use rusqlite::params;
 use serde_json::json;
 
 use super::sessions::Name;
-use super::{AgentsError, MayPropose, SessionRecord};
+use super::{AgentsError, MayPropose, NewAsk, SessionRecord};
 use crate::store::{Mode, Registration, Store};
 
 /// `2026-12-15T{hm}:00Z`.
@@ -72,8 +74,73 @@ pub(super) fn record(n: u32, role: AgentRole, at: &str) -> SessionRecord {
     }
 }
 
-/// `r` moved to `name` at `at`, its end and running time as the host sets them.
+/// The `n`th ask of session `s`: its id from the session's.
+pub(super) fn ask_id(s: &SessionId, n: u32) -> AskId {
+    assert!(n < 10);
+    let tail: String = s.as_str().chars().skip(10).collect();
+    AskId::try_from(format!("ask_01JFQ{n}{tail}").as_str()).unwrap()
+}
+
+/// A question.
+pub(super) fn question() -> AskWhat {
+    serde_json::from_value(json!({"ask": "question",
+        "question": "Round once on the total?",
+        "choices": [{"title": "Round once"}, {"title": "Add a line"}]}))
+    .unwrap()
+}
+
+/// A permission request for a Bash command; `rule`: it offers "Always allow".
+pub(super) fn permission(command: &str, rule: bool) -> AskWhat {
+    let mut what = json!({"ask": "permission", "tool": {"text": "Bash", "chars": 4},
+        "call": {"call": "bash", "command": command}});
+    if rule {
+        what["always_allow"] = json!({"rule": "bash", "prefix": ["cargo", "test"]});
+    }
+    serde_json::from_value(what).unwrap()
+}
+
+/// The host's rule for `permission(_, true)`.
+pub(super) const RULE: &str = r#"{"matcher":{"bash":["cargo","test"]}}"#;
+
+/// The `n`th ask of `r`, asking `what` at `at`, keyed `k{n}`.
+pub(super) fn new_ask(r: &SessionRecord, n: u32, what: AskWhat, at: &str) -> NewAsk {
+    let rule = match &what {
+        AskWhat::Permission(p) => p.always_allow.as_ref().map(|_| RULE.to_owned()),
+        AskWhat::Question(_) => None,
+    };
+    NewAsk {
+        id: ask_id(&r.id, n),
+        session: r.id.clone(),
+        key: format!("k{n}"),
+        what,
+        rule,
+        asked_at: t(at),
+        by_rule: false,
+    }
+}
+
+/// `r` needing you for `ask`, its brief as the session keeps it (fit).
+pub(super) fn needing(r: &SessionRecord, ask: &NewAsk) -> SessionRecord {
+    let mut r = r.clone();
+    let mut brief = AskBrief {
+        id: ask.id.clone(),
+        what: ask.what.clone(),
+    };
+    brief.fit();
+    r.state = SessionState::NeedsYou {
+        ask: Box::new(brief),
+    };
+    r.ended_at = None;
+    r.running_since = None;
+    r
+}
+
+/// `r` moved to `name` at `at`, its end and running time as the host sets them. Needing you,
+/// it names its first ask, a question.
 pub(super) fn moved(r: &SessionRecord, name: Name, at: &str) -> SessionRecord {
+    if name == Name::NeedsYou {
+        return needing(r, &new_ask(r, 1, question(), at));
+    }
     let mut r = r.clone();
     r.state = state(name, at);
     r.ended_at = matches!(name, Name::Done | Name::Failed | Name::Stopped).then(|| t(at));
@@ -89,7 +156,17 @@ pub(super) fn go(
     at: &str,
 ) -> Result<SessionBrief, AgentsError> {
     let next = moved(r, name, at);
-    let out = store.save_session(&next)?;
+    let first = ask_id(&r.id, 1);
+    let out = if name == Name::NeedsYou && store.ask_row(&first).unwrap().is_none() {
+        // A run to ask in, unless one is under way.
+        let _ = store.start_run(&r.id, &format!("run-{}-{at}", r.id), t(at));
+        store
+            .ask(&new_ask(r, 1, question(), at), Some(&next))?
+            .session
+            .unwrap()
+    } else {
+        store.save_session(&next, t(at))?.brief
+    };
     *r = next;
     Ok(out)
 }

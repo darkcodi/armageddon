@@ -53,6 +53,7 @@ fn a_version_11_database_gains_the_agents_tables() {
     let mut kept = Vec::new();
     {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(super::asks_migration::UNDO_V13).unwrap();
         conn.execute_batch(UNDO_V12).unwrap();
         let fresh = Connection::open_in_memory().unwrap();
         for step in &MIGRATIONS[..11] {
@@ -70,7 +71,7 @@ fn a_version_11_database_gains_the_agents_tables() {
     );
 
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 12);
+    assert_eq!(store.schema_version().unwrap(), Store::known_version());
     for (table, cols, before) in &kept {
         assert_eq!(&rows(store.connection(), table, cols), before, "{table}");
     }
@@ -97,7 +98,10 @@ fn a_version_11_database_gains_the_agents_tables() {
         cost_micros: None,
         host: "{}".into(),
     };
-    let brief = store.save_session(&session).unwrap();
+    let brief = store
+        .save_session(&session, t("12:00").into())
+        .unwrap()
+        .brief;
     assert_eq!(brief.workstream.unwrap().id, workstream);
     assert_eq!(store.intake_cursor().unwrap(), None);
     assert_eq!(store.begin_intake().unwrap(), newest);

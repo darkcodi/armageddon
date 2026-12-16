@@ -101,6 +101,7 @@ fn a_version_9_database_keeps_every_row() {
     let mut want = Vec::new();
     {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(super::asks_migration::UNDO_V13).unwrap();
         conn.execute_batch(super::runs_migration::UNDO_V12).unwrap();
         conn.execute_batch(super::sources_migration::UNDO_V11)
             .unwrap();
@@ -175,6 +176,7 @@ fn a_rebuild_that_leaves_a_row_referring_to_nothing_is_refused() {
     std::fs::copy(&source, &path).unwrap();
     {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(super::asks_migration::UNDO_V13).unwrap();
         conn.execute_batch(super::runs_migration::UNDO_V12).unwrap();
         conn.execute_batch(super::sources_migration::UNDO_V11)
             .unwrap();

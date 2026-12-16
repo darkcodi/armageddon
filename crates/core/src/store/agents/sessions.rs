@@ -2,13 +2,15 @@
 
 use armageddon_proto::Timestamp;
 use armageddon_proto::ids::{BridgeId, EventId};
+use armageddon_proto::local_api::agents::asks::AskRow;
 use armageddon_proto::local_api::agents::{
     AgentList, AgentPage, ListAgents, MAX_CURRENT, SessionBrief, SessionState,
 };
 use armageddon_proto::local_api::ids::{Cursor, LiveId, ModelName, SessionId, WorkstreamId};
 use armageddon_proto::local_api::proposals::{AgentRole, page_limit};
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
+use super::asks::{AskChanges, waits_on, withdraw_session};
 use super::{AgentsError, conflict, from_col, invalid, known_session, ns, u64_col};
 use crate::store::proposals::workstream_title;
 use crate::store::time::from_ns;
@@ -58,6 +60,15 @@ pub struct SessionRecord {
     /// The rest of the host's record, as JSON core keeps and never reads; at most
     /// [`MAX_HOST_BYTES`].
     pub host: String,
+}
+
+/// What a write of a session did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Saved {
+    /// The session's brief, fit.
+    pub brief: SessionBrief,
+    /// The asks it withdrew, moving off `needs_you`.
+    pub asks: AskChanges,
 }
 
 /// A session as the store holds it.
@@ -430,113 +441,25 @@ impl Store {
     /// agreeing (an end exactly when ended, a running time only while running). A drafter
     /// not ended for a thread another drafter not ended works is
     /// [`AgentsError::DrafterBusy`]. A live session keeps the pid the app gave while it stays
-    /// live as the same `live`. Answers the session's brief, fit.
-    pub fn save_session(&mut self, r: &SessionRecord) -> Result<SessionBrief, AgentsError> {
-        check(r)?;
+    /// live as the same `live`.
+    ///
+    /// Its asks: a state `needs_you` names one of its asks that waits, and moving off
+    /// `needs_you` withdraws every ask of it still waiting, at `at`. Answers the session's
+    /// brief, fit, and the asks withdrawn.
+    pub fn save_session(&mut self, r: &SessionRecord, at: Timestamp) -> Result<Saved, AgentsError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let was = read(&tx, &r.id)?;
-        let from = was.as_ref().map(|w| Name::of(&w.record.state));
-        let to = Name::of(&r.state);
-        if !allowed(from, to) {
-            return Err(conflict(format!(
-                "a session {} can't become {}",
-                from.map_or("not yet made", Name::as_str),
-                to.as_str()
-            )));
-        }
-        if let Some(was) = &was {
-            same_session(&was.record, r)?;
-            if from == Some(Name::Live)
-                && to == Name::Live
-                && live_of(&was.record.state) != live_of(&r.state)
-            {
-                return Err(conflict(
-                    "a live session is live as one `live` until handed back",
-                ));
-            }
-        }
-        if let Some(thread) = &r.thread
-            && !to.ended()
-            && let Some(current) = drafter(&tx, thread, &r.id)?
-        {
-            return Err(AgentsError::DrafterBusy { current });
-        }
-        let state = serde_json::to_string(&fitted(r))
-            .map_err(|e| StoreError::decode("a session's state", e))?;
-        let live = live_of(&r.state).map(LiveId::as_str);
-        let opt = |t: Option<Timestamp>| t.map(ns).transpose();
-        let cost = r
-            .cost_micros
-            .map(|c| u64_col(c, "cost_micros"))
-            .transpose()?;
-        let ran = u64_col(r.ran_ms, "ran_ms")?;
-        match &was {
-            None => {
-                let (bridge, r#in) = match &r.proposes {
-                    MayPropose::Any => (None, None),
-                    MayPropose::Reply { bridge, r#in } => {
-                        (Some(bridge.as_str()), Some(r#in.as_str()))
-                    }
-                };
-                tx.prepare_cached(
-                    "INSERT INTO agent_sessions (id, role, workstream_id, thread, proposes_bridge,
-                       proposes_in, cwd, claude, model, state, state_name, live_id, started_at,
-                       ended_at, ran_ms, running_since, cost_micros, host)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                       ?16, ?17, ?18)",
-                )?
-                .execute(params![
-                    r.id.as_str(),
-                    role_name(r.role),
-                    r.workstream.as_ref().map(WorkstreamId::as_str),
-                    r.thread,
-                    bridge,
-                    r#in,
-                    r.cwd,
-                    r.claude,
-                    r.model.as_str(),
-                    state,
-                    to.as_str(),
-                    live,
-                    ns(r.started_at)?,
-                    opt(r.ended_at)?,
-                    ran,
-                    opt(r.running_since)?,
-                    cost,
-                    r.host,
-                ])
-                .map_err(|e| unknown_workstream(e, r))?;
-            }
-            Some(was) => {
-                let keep_pid = from == Some(Name::Live) && to == Name::Live;
-                tx.prepare_cached(
-                    "UPDATE agent_sessions SET model = ?2, state = ?3, state_name = ?4,
-                       live_id = ?5, live_pid = CASE WHEN ?6 THEN live_pid END, ended_at = ?7,
-                       ran_ms = ?8, running_since = ?9, cost_micros = ?10, host = ?11
-                     WHERE id = ?1",
-                )?
-                .execute(params![
-                    was.record.id.as_str(),
-                    r.model.as_str(),
-                    state,
-                    to.as_str(),
-                    live,
-                    keep_pid,
-                    opt(r.ended_at)?,
-                    ran,
-                    opt(r.running_since)?,
-                    cost,
-                    r.host,
-                ])?;
-            }
-        }
-        let saved = read(&tx, &r.id)?.ok_or(AgentsError::NotFound("session"))?;
-        let mut b = brief(&tx, &saved.record)?;
+        let (mut brief, removed) = save_in(&tx, r, at)?;
         tx.commit()?;
-        b.fit();
-        Ok(b)
+        brief.fit();
+        Ok(Saved {
+            brief,
+            asks: AskChanges {
+                asked: Vec::new(),
+                removed,
+            },
+        })
     }
 
     /// A session as the store holds it.
@@ -652,6 +575,129 @@ impl Store {
         out.next = next(&ends, out.sessions.len(), more || shed > 0)?;
         Ok(out)
     }
+}
+
+/// Writes `r` within `tx`, checked against where the session was (see
+/// [`Store::save_session`]): its brief, before it is fit, and the asks it withdrew.
+pub(super) fn save_in(
+    tx: &Transaction,
+    r: &SessionRecord,
+    at: Timestamp,
+) -> Result<(SessionBrief, Vec<AskRow>), AgentsError> {
+    check(r)?;
+    let was = read(tx, &r.id)?;
+    let from = was.as_ref().map(|w| Name::of(&w.record.state));
+    let to = Name::of(&r.state);
+    if !allowed(from, to) {
+        return Err(conflict(format!(
+            "a session {} can't become {}",
+            from.map_or("not yet made", Name::as_str),
+            to.as_str()
+        )));
+    }
+    if let Some(was) = &was {
+        same_session(&was.record, r)?;
+        if from == Some(Name::Live)
+            && to == Name::Live
+            && live_of(&was.record.state) != live_of(&r.state)
+        {
+            return Err(conflict(
+                "a live session is live as one `live` until handed back",
+            ));
+        }
+    }
+    if let SessionState::NeedsYou { ask } = &r.state {
+        let waits = match &was {
+            Some(_) => waits_on(tx, known_session(tx, &r.id)?, &ask.id)?,
+            None => false,
+        };
+        if !waits {
+            return Err(conflict(format!(
+                "a session needs you for an ask of its own that waits, and {} doesn't",
+                ask.id
+            )));
+        }
+    }
+    if let Some(thread) = &r.thread
+        && !to.ended()
+        && let Some(current) = drafter(tx, thread, &r.id)?
+    {
+        return Err(AgentsError::DrafterBusy { current });
+    }
+    let state = serde_json::to_string(&fitted(r))
+        .map_err(|e| StoreError::decode("a session's state", e))?;
+    let live = live_of(&r.state).map(LiveId::as_str);
+    let opt = |t: Option<Timestamp>| t.map(ns).transpose();
+    let cost = r
+        .cost_micros
+        .map(|c| u64_col(c, "cost_micros"))
+        .transpose()?;
+    let ran = u64_col(r.ran_ms, "ran_ms")?;
+    match &was {
+        None => {
+            let (bridge, r#in) = match &r.proposes {
+                MayPropose::Any => (None, None),
+                MayPropose::Reply { bridge, r#in } => (Some(bridge.as_str()), Some(r#in.as_str())),
+            };
+            tx.prepare_cached(
+                "INSERT INTO agent_sessions (id, role, workstream_id, thread, proposes_bridge,
+                   proposes_in, cwd, claude, model, state, state_name, live_id, started_at,
+                   ended_at, ran_ms, running_since, cost_micros, host)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
+                   ?16, ?17, ?18)",
+            )?
+            .execute(params![
+                r.id.as_str(),
+                role_name(r.role),
+                r.workstream.as_ref().map(WorkstreamId::as_str),
+                r.thread,
+                bridge,
+                r#in,
+                r.cwd,
+                r.claude,
+                r.model.as_str(),
+                state,
+                to.as_str(),
+                live,
+                ns(r.started_at)?,
+                opt(r.ended_at)?,
+                ran,
+                opt(r.running_since)?,
+                cost,
+                r.host,
+            ])
+            .map_err(|e| unknown_workstream(e, r))?;
+        }
+        Some(was) => {
+            let keep_pid = from == Some(Name::Live) && to == Name::Live;
+            tx.prepare_cached(
+                "UPDATE agent_sessions SET model = ?2, state = ?3, state_name = ?4,
+                   live_id = ?5, live_pid = CASE WHEN ?6 THEN live_pid END, ended_at = ?7,
+                   ran_ms = ?8, running_since = ?9, cost_micros = ?10, host = ?11
+                 WHERE id = ?1",
+            )?
+            .execute(params![
+                was.record.id.as_str(),
+                r.model.as_str(),
+                state,
+                to.as_str(),
+                live,
+                keep_pid,
+                opt(r.ended_at)?,
+                ran,
+                opt(r.running_since)?,
+                cost,
+                r.host,
+            ])?;
+        }
+    }
+    let withdrawn = if from == Some(Name::NeedsYou) && to != Name::NeedsYou {
+        withdraw_session(tx, known_session(tx, &r.id)?, at)?
+    } else {
+        Vec::new()
+    };
+    let saved = read(tx, &r.id)?.ok_or(AgentsError::NotFound("session"))?;
+    Ok((brief(tx, &saved.record)?, withdrawn))
 }
 
 /// The cursor after the `kept`th of `ends`, when more come after it.

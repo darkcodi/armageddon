@@ -144,6 +144,8 @@ async fn each_keyring_failure_says_what_the_keyring_did_on_register_and_regenera
 async fn a_bridge_the_keyring_stops_at_start_says_what_the_keyring_did() {
     let cases = [
         (SecretsError::Absent("no secret service".into()), "absent"),
+        // No session bus: read again until there is one, absent meanwhile.
+        (SecretsError::Unavailable("no session bus".into()), "absent"),
         (SecretsError::NoAccess("prompt dismissed".into()), "refused"),
     ];
     for (error, said) in cases {
@@ -172,4 +174,53 @@ async fn a_bridge_the_keyring_stops_at_start_says_what_the_keyring_did() {
         assert_eq!(wiki["status"]["keyring"], said, "{error:?}: {wiki}");
         h.stop_now().await;
     }
+}
+
+/// While the read at start hasn't answered, the bridge waits on the keyring: no answer. And a
+/// bridge the person enables again is read again, and says what the keyring did this time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_waiting_or_read_again_says_what_the_keyring_did() {
+    let fake = Failing::new();
+    let mut h = started(fake.clone()).await;
+    let mut app = h.app().await;
+    app.ok(
+        "bridges.register",
+        url("wiki", "Wiki", "http://127.0.0.1:9"),
+    )
+    .await;
+
+    fake.hang.store(true, Ordering::SeqCst);
+    h.restart().await;
+    let mut app = h.app().await;
+    let status = app.ok("bridges.get", json!({"id": "wiki"})).await["status"].clone();
+    assert_eq!(
+        (&status["state"], &status["keyring"]),
+        (&json!("blocked"), &json!("no_answer")),
+        "{status}"
+    );
+    fake.hang.store(false, Ordering::SeqCst);
+    fake.fail(Some(SecretsError::NoAccess("prompt dismissed".into())));
+    h.restart().await;
+    let mut app = h.app().await;
+    until("the read at start to be refused", async || {
+        app.ok("bridges.get", json!({"id": "wiki"})).await["status"]["keyring"] == "refused"
+    })
+    .await;
+
+    // Enabled again, it is read again: the keyring isn't there this time.
+    fake.fail(Some(SecretsError::Absent("no secret service".into())));
+    let refused = app
+        .err(
+            "bridges.set_enabled",
+            json!({"id": "wiki", "enabled": true}),
+        )
+        .await;
+    assert_eq!(keyring(&refused), "absent", "{refused}");
+    let status = app.ok("bridges.get", json!({"id": "wiki"})).await["status"].clone();
+    assert_eq!(
+        (&status["reason"], &status["keyring"]),
+        (&json!("keyring_unavailable"), &json!("absent")),
+        "{status}"
+    );
+    h.stop_now().await;
 }

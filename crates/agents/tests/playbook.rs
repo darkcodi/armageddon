@@ -11,6 +11,7 @@ use armageddon_agents::playbook::reply::{
 };
 use armageddon_agents::prompt::Nonce;
 use armageddon_agents::triage::{Kind, Playbook, Verdict, Why};
+use armageddon_proto::hello::Account;
 use armageddon_proto::ids::BridgeId;
 use armageddon_proto::{Event, Timestamp};
 use serde_json::{Value, json};
@@ -85,6 +86,23 @@ fn in_thread(n: u32, text: &str, asks: bool) -> Event {
         "scope": "channel:C0123", "subject": SAM, "text": text,
         "actor": {"id": "U0X", "name": "x"}, "mentions_me": asks,
     }))
+}
+
+/// The person's accounts, as the Slack and Jira scenarios' hellos give them.
+fn me() -> Vec<(BridgeId, Account)> {
+    vec![
+        (
+            slack(),
+            serde_json::from_value(
+                json!({"id": "U0ZZZ", "name": "zzz", "display_name": "Zed Ward"}),
+            )
+            .unwrap(),
+        ),
+        (
+            BridgeId::try_from("jira").unwrap(),
+            serde_json::from_value(json!({"id": "557058:zed", "name": "zed"})).unwrap(),
+        ),
+    ]
 }
 
 fn data(run: &ReplyRun) -> Value {
@@ -185,6 +203,7 @@ fn dana_run() -> ReplyRun {
     ReplyRun::new(
         g,
         &[sam(), dana()],
+        &me(),
         Some("Release 2.31"),
         now(),
         Nonce::fixed(FIXED),
@@ -221,6 +240,10 @@ fn danas_mention_gives_the_drafters_run() {
             "subject": SAM,
             "subject_title": "#team-payments: release planning",
             "location": "team-payments",
+            "me": [
+                {"bridge": "slack", "id": "U0ZZZ", "name": "zzz", "display_name": "Zed Ward"},
+                {"bridge": "jira", "id": "557058:zed", "name": "zed"},
+            ],
             "workstream": "Release 2.31",
             "events": [
                 {"ref": "e1", "id": SAM, "kind": "message.channel",
@@ -241,7 +264,7 @@ fn danas_mention_gives_the_drafters_run() {
 #[test]
 fn an_ask_missing_from_the_stored_thread_is_still_there() {
     let g = &group(vec![ask(dana())])[0];
-    let run = ReplyRun::new(g, &[sam()], None, now(), Nonce::fixed(FIXED)).unwrap();
+    let run = ReplyRun::new(g, &[sam()], &[], None, now(), Nonce::fixed(FIXED)).unwrap();
     let d = data(&run);
     assert_eq!(d["events"].as_array().unwrap().len(), 2);
     assert_eq!(d["answer"], "e2");
@@ -258,7 +281,7 @@ fn a_long_thread_keeps_the_latest_and_every_ask() {
     let late_ask = in_thread(45, "@zzz and now?", true);
     thread.push(late_ask.clone());
     let g = &group(vec![ask(early_ask.clone()), ask(late_ask.clone())])[0];
-    let run = ReplyRun::new(g, &thread, None, now(), Nonce::fixed(FIXED)).unwrap();
+    let run = ReplyRun::new(g, &thread, &[], None, now(), Nonce::fixed(FIXED)).unwrap();
     let d = data(&run);
     let events = d["events"].as_array().unwrap();
     assert_eq!(events.len(), THREAD_KEPT);
@@ -281,14 +304,14 @@ fn a_long_text_is_cut_and_marked() {
     let mut long = dana();
     long.text = Some("é".repeat(TEXT_KEPT + 1).try_into().unwrap());
     let g = &group(vec![ask(long)])[0];
-    let run = ReplyRun::new(g, &[], None, now(), Nonce::fixed(FIXED)).unwrap();
+    let run = ReplyRun::new(g, &[], &[], None, now(), Nonce::fixed(FIXED)).unwrap();
     let e = &data(&run)["events"][0];
     assert_eq!(e["text"].as_str().unwrap().chars().count(), TEXT_KEPT);
     assert_eq!(e["truncated"], true);
     let mut at = dana();
     at.text = Some("é".repeat(TEXT_KEPT).try_into().unwrap());
     let g = &group(vec![ask(at)])[0];
-    let run = ReplyRun::new(g, &[], None, now(), Nonce::fixed(FIXED)).unwrap();
+    let run = ReplyRun::new(g, &[], &[], None, now(), Nonce::fixed(FIXED)).unwrap();
     assert!(data(&run)["events"][0].get("truncated").is_none());
 }
 
@@ -322,6 +345,7 @@ fn every_event_text_stays_inside_the_data_block() {
         let run = ReplyRun::new(
             &g,
             &[sam()],
+            &me(),
             c.workstream.as_deref(),
             now(),
             Nonce::fixed(FIXED),
@@ -365,4 +389,41 @@ fn how_long_ago_is_worked_out_in_code() {
     ] {
         assert_eq!(ago(now, at(t)), want, "{t}");
     }
+}
+
+#[test]
+fn more_asks_than_are_kept_keep_the_latest_and_the_answer() {
+    let asks: Vec<Event> = (1..=35)
+        .map(|n| in_thread(n, &format!("@zzz q{n}"), true))
+        .collect();
+    let groups = group(asks.iter().cloned().map(ask).collect());
+    assert_eq!(groups.len(), 1);
+    let g = &groups[0];
+    assert_eq!(g.answer.id, asks[34].id);
+    let run = ReplyRun::new(g, &asks, &[], None, now(), Nonce::fixed(FIXED)).unwrap();
+    let d = data(&run);
+    let events = d["events"].as_array().unwrap();
+    assert_eq!(events.len(), THREAD_KEPT);
+    let ids: Vec<&str> = events.iter().map(|e| e["id"].as_str().unwrap()).collect();
+    let latest: Vec<&str> = asks[5..].iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, latest);
+    assert_eq!(d["answer"], format!("e{THREAD_KEPT}"));
+    assert_eq!(events[THREAD_KEPT - 1]["id"], asks[34].id.as_str());
+    let refs: Vec<String> = (1..=THREAD_KEPT).map(|i| format!("e{i}")).collect();
+    assert_eq!(d["asking"], json!(refs));
+    assert_eq!(d["omitted"], 5);
+}
+
+#[test]
+fn the_instructions_say_who_the_person_is() {
+    let run = dana_run();
+    assert!(
+        run.system
+            .contains("me lists the person's account on each bridge")
+    );
+    assert!(run.system.contains("never by their name"));
+    // With no accounts given, there's no me.
+    let g = &group(vec![ask(dana())])[0];
+    let bare = ReplyRun::new(g, &[], &[], None, now(), Nonce::fixed(FIXED)).unwrap();
+    assert!(data(&bare).get("me").is_none());
 }

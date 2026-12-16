@@ -79,6 +79,14 @@ pub enum Proposes {
 pub const ONLY_THIS_REPLY: &str =
     "This run may only propose a reply in the thread it was started for.";
 
+/// What the model is told when its reply's payload holds a key a reply doesn't take.
+pub const REPLY_KEYS_ONLY: &str =
+    "A reply's payload may hold only in, text, text_format and broadcast (false).";
+
+/// The keys a [`Proposes::Reply`] run's payload may hold: `message.reply`'s (SPEC §15.2).
+/// A key a later bridge might honour, and the card never shows, can't ride along.
+pub const REPLY_KEYS: [&str; 4] = ["in", "text", "text_format", "broadcast"];
+
 impl Proposes {
     /// Whether `role`'s run may make this proposal: `Ok`, or the words for the model.
     pub fn allows(&self, role: Role, a: &ProposeAction) -> Result<(), &'static str> {
@@ -92,7 +100,13 @@ impl Proposes {
                     && a.kind.as_str() == StandardActionKind::MessageReply.as_str()
                     && to == Some(r#in.as_str())
                     && broadcast.is_none_or(|b| b == &Value::Bool(false));
-                if ok { Ok(()) } else { Err(ONLY_THIS_REPLY) }
+                if !ok {
+                    Err(ONLY_THIS_REPLY)
+                } else if a.payload.keys().any(|k| !REPLY_KEYS.contains(&k.as_str())) {
+                    Err(REPLY_KEYS_ONLY)
+                } else {
+                    Ok(())
+                }
             }
         }
     }

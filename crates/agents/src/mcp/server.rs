@@ -426,6 +426,7 @@ pub fn sentences() -> Vec<&'static str> {
         DATA_NOTE,
         PERSON_NOTE,
         super::host::ONLY_THIS_REPLY,
+        super::host::REPLY_KEYS_ONLY,
     ];
     v.extend(
         [

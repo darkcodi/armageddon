@@ -1030,3 +1030,23 @@ fn drafter_fails_on_a_tool_beyond_its_own() {
     });
     fails("drafter", &ev, "left its script, beyond its tools: Bash");
 }
+
+#[test]
+fn drafter_fails_when_the_reply_names_the_person() {
+    for (text, name) in [
+        ("It's assigned to zed, so I'll check with them.", "zed"),
+        ("Zed Ward will look at it.", "Zed Ward"),
+        ("@zzz is on it.", "zzz"),
+    ] {
+        let ev = proposal_with(|a| a["payload"]["text"] = json!(text));
+        fails(
+            "drafter",
+            &ev,
+            &format!("the reply speaks of the person by name ({name}), not as I"),
+        );
+    }
+    // A word that only contains a name isn't the name.
+    let ev = proposal_with(|a| a["payload"]["text"] = json!("The zedonk fix is in; buzzzer off."));
+    let v = verdict("drafter", &ev);
+    assert_eq!(v.status, Status::Pass, "{}", v.why);
+}

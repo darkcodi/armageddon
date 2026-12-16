@@ -19,7 +19,7 @@ pub mod rpc;
 pub mod server;
 
 pub use host::{
-    CallKey, Data, Done, DoneWords, ONLY_THIS_REPLY, Proposes, RunRecord, RunRef, ToolError,
-    ToolHost,
+    CallKey, Data, Done, DoneWords, ONLY_THIS_REPLY, Proposes, REPLY_KEYS, REPLY_KEYS_ONLY,
+    RunRecord, RunRef, ToolError, ToolHost,
 };
 pub use server::{Bounds, Server};

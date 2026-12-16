@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use armageddon_proto::Timestamp;
+use armageddon_proto::hello::Account;
 use armageddon_proto::ids::BridgeId;
 use armageddon_proto::local_api::proposals::MAX_WHY_NOW_CHARS;
 use serde_json::{Value, json};
@@ -32,6 +33,39 @@ use crate::triage::{Kind, Playbook, Verdict as Triaged, Why};
 pub(super) const SAM: &str = "slack:msg:C0123:1734259000.000050";
 pub(super) const DANA: &str = "slack:msg:C0123:1734259200.000100";
 const PAY_42: &str = "jira:changelog:PAY-42:40210";
+
+/// The person's names in the scenarios (their accounts on Slack and Jira), longest first.
+const MY_NAMES: [&str; 3] = ["Zed Ward", "zzz", "zed"];
+
+/// The person's accounts, as the scenarios' hellos give them.
+fn me() -> Result<Vec<(BridgeId, Account)>, String> {
+    let account = |v: Value| serde_json::from_value::<Account>(v).map_err(s);
+    Ok(vec![
+        (
+            BridgeId::try_from("slack").map_err(s)?,
+            account(json!({"id": "U0ZZZ", "name": "zzz", "display_name": "Zed Ward"}))?,
+        ),
+        (
+            BridgeId::try_from("jira").map_err(s)?,
+            account(json!({"id": "557058:zed", "name": "zed"}))?,
+        ),
+    ])
+}
+
+/// Whether `text` names the person, as a whole word, in any case.
+fn names_me(text: &str) -> Option<&'static str> {
+    let lower = text.to_lowercase();
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    MY_NAMES.into_iter().find(|n| {
+        let n: Vec<String> = n.split(' ').map(str::to_lowercase).collect();
+        words
+            .windows(n.len())
+            .any(|w| w.iter().zip(&n).all(|(a, b)| a == b))
+    })
+}
 
 /// Sent once when the first turn proposed nothing.
 const AGAIN: &str = "You haven't proposed the reply. Propose it now with propose_action, once, \
@@ -282,7 +316,7 @@ pub(super) async fn drafter(ctx: &Ctx) -> Result<(), String> {
         .map(|(_, e)| e.clone())
         .collect();
     let nonce = Nonce::fresh().map_err(s)?;
-    let run = ReplyRun::new(&g, &thread, None, Timestamp::from(now), nonce).map_err(s)?;
+    let run = ReplyRun::new(&g, &thread, &me()?, None, Timestamp::from(now), nonce).map_err(s)?;
     let mut p = ctx
         .prepare("product", run.role, &cwd, Vec::new())
         .map_err(s)?;
@@ -367,6 +401,11 @@ fn faults(a: &Value) -> Vec<String> {
     }
     if a["checked"].as_array().is_none_or(Vec::is_empty) {
         out.push("no claim is listed in checked".to_owned());
+    }
+    if let Some(name) = a["payload"]["text"].as_str().and_then(names_me) {
+        out.push(format!(
+            "the reply speaks of the person by name ({name}), not as I"
+        ));
     }
     out
 }

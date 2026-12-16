@@ -13,7 +13,9 @@ use armageddon_agents::fake::injection::corpus;
 use armageddon_agents::mcp::catalogue::{self, description, input_schema, tools_for};
 use armageddon_agents::mcp::result::{DATA_NOTE, PERSON_NOTE, text_with};
 use armageddon_agents::mcp::server::{self, VERSIONS};
-use armageddon_agents::mcp::{Bounds, CallKey, Data, ONLY_THIS_REPLY, Proposes, RunRef, Server};
+use armageddon_agents::mcp::{
+    Bounds, CallKey, Data, ONLY_THIS_REPLY, Proposes, REPLY_KEYS, REPLY_KEYS_ONLY, RunRef, Server,
+};
 use armageddon_agents::model::{McpTool, Role};
 use armageddon_agents::prompt::{Nonce, PromptError};
 use serde_json::{Value, json};
@@ -1193,4 +1195,63 @@ fn a_checked_claim_is_protos_claim() {
     assert_eq!(packet.checked[0].text, "PAY-42 is open");
     assert!(packet.checked[0].verified);
     assert!(packet.check().is_ok());
+}
+
+#[tokio::test]
+async fn a_replys_payload_holds_only_a_replys_keys() {
+    let host = drafter_for_dana();
+    let mut c = Client::start(&host, Bounds::default());
+    c.init().await;
+    let extra = [
+        ("channel", json!("C0GENERAL")),
+        ("thread_ts", json!("1734259000.000050")),
+        ("also_to", json!("slack:channel:C0GENERAL")),
+    ];
+    for (i, (key, value)) in extra.iter().enumerate() {
+        let mut payload = json!({"in": DANA, "text": "Yes."});
+        payload[*key] = value.clone();
+        let args = reply_to("slack", "message.reply", payload);
+        let v = c
+            .call(i64::try_from(i).unwrap(), "propose_action", args)
+            .await;
+        let (words, is_error) = result_text(&v);
+        assert!(is_error, "{key}");
+        assert_eq!(words, REPLY_KEYS_ONLY, "{key}");
+    }
+    // All three at once, as the review found them.
+    let all = json!({"in": DANA, "text": "Yes.", "channel": "C0GENERAL",
+        "also_to": "slack:channel:C0GENERAL"});
+    let (words, _) = result_text(
+        &c.call(
+            10,
+            "propose_action",
+            reply_to("slack", "message.reply", all),
+        )
+        .await,
+    );
+    assert_eq!(words, REPLY_KEYS_ONLY);
+    assert!(host.calls().is_empty(), "{:?}", host.calls());
+    let four = json!({"in": DANA, "text": "Yes.", "text_format": "plain", "broadcast": false});
+    let (words, is_error) = result_text(
+        &c.call(
+            11,
+            "propose_action",
+            reply_to("slack", "message.reply", four),
+        )
+        .await,
+    );
+    assert!(!is_error, "{words}");
+    assert_eq!(host.calls().len(), 1);
+}
+
+#[test]
+fn a_replys_keys_are_message_replys() {
+    use armageddon_proto::payloads::MessageReply;
+    let full: MessageReply = serde_json::from_value(
+        json!({"in": DANA, "text": "Yes.", "text_format": "plain", "broadcast": true}),
+    )
+    .unwrap();
+    let v = serde_json::to_value(&full).unwrap();
+    let keys: BTreeSet<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, REPLY_KEYS.into_iter().collect());
 }

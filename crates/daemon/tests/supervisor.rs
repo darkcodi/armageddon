@@ -74,7 +74,7 @@ fn fixture(timing: Timing) -> Fixture {
 }
 
 fn id(s: &str) -> BridgeId {
-    BridgeId::parse(s).unwrap()
+    BridgeId::try_from(s).unwrap()
 }
 
 fn sh(bridge: &str, script: &str) -> Launch {
@@ -276,7 +276,7 @@ async fn a_registration_may_not_set_armageddon_variables() {
 #[test]
 fn bridge_ids_follow_the_spec_grammar() {
     for ok in ["slack", "a", "jira-2", "0abc", &"a".repeat(40)] {
-        assert!(BridgeId::parse(ok).is_ok(), "{ok}");
+        assert!(BridgeId::try_from(ok).is_ok(), "{ok}");
     }
     for bad in [
         "",
@@ -288,7 +288,7 @@ fn bridge_ids_follow_the_spec_grammar() {
         "a.b",
         &"a".repeat(41),
     ] {
-        assert!(BridgeId::parse(bad).is_err(), "{bad}");
+        assert!(BridgeId::try_from(bad).is_err(), "{bad}");
     }
 }
 

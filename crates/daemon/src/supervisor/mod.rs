@@ -27,35 +27,8 @@ use jiff::Timestamp;
 use tokio::sync::watch;
 
 /// A bridge's id, SPEC §6.3: `[a-z0-9][a-z0-9-]{0,39}`. It names the bridge's state
-/// folder, so the grammar also keeps it from ever being `..` or holding a `/`.
-// TODO(M2-bridges): use M1-proto's BridgeId once it lands.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct BridgeId(String);
-
-impl BridgeId {
-    pub fn parse(s: &str) -> Result<Self, SupervisorError> {
-        let mut chars = s.chars();
-        let first_ok = chars
-            .next()
-            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit());
-        let rest_ok = chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-        if first_ok && rest_ok && s.len() <= 40 {
-            Ok(Self(s.to_owned()))
-        } else {
-            Err(SupervisorError::BadId(s.to_owned()))
-        }
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-impl fmt::Display for BridgeId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
+/// folder, and the grammar keeps it from ever being `..` or holding a `/`.
+pub use armageddon_proto::BridgeId;
 
 /// How a bridge is started, as registered (SPEC §7.1).
 #[derive(Debug, Clone)]
@@ -155,7 +128,6 @@ pub const LAST_LINES: usize = 20;
 
 #[derive(Debug)]
 pub enum SupervisorError {
-    BadId(String),
     ReservedVariable(String),
     AlreadyRunning(BridgeId),
     /// A stop is under way: start it again once [`Supervisor::stop`] has returned.
@@ -167,7 +139,6 @@ pub enum SupervisorError {
 impl fmt::Display for SupervisorError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::BadId(id) => write!(f, "not a bridge id: {id:?}"),
             Self::ReservedVariable(name) => write!(f, "{name} is set by the daemon"),
             Self::AlreadyRunning(id) => write!(f, "bridge {id} is already running"),
             Self::Stopping(id) => write!(f, "bridge {id} is still stopping"),

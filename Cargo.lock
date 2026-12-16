@@ -72,6 +72,7 @@ name = "armageddond"
 version = "0.1.0"
 dependencies = [
  "armageddon-core",
+ "armageddon-proto",
  "jiff",
  "libc",
  "tempfile",

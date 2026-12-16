@@ -39,7 +39,7 @@ async fn a_bridge_that_keeps_exiting_does_not_spin() {
         timing: Timing::default(),
         clock: Arc::new(SystemClock),
     });
-    let id = BridgeId::parse("slack").unwrap();
+    let id = BridgeId::try_from("slack").unwrap();
     let before = cpu();
     sup.start(Launch {
         id: id.clone(),

@@ -39,6 +39,10 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+// The monograms and identity colours, shared with the app's agreement test (crates/app).
+mod identity;
+use identity::{person, person_colour, source_colour, source_names};
+
 struct Page {
     id: String,
     meta: BTreeMap<String, String>,
@@ -437,7 +441,7 @@ fn expand_macros(s: &str) -> String {
             )),
             "@src(" => {
                 let (display, mono) = source_names(name);
-                let idx = fnv1a(&format!("s/{}", name.to_lowercase())) % 8;
+                let idx = source_colour(name);
                 out.push_str(&format!(
                     "<span class=\"src id-{idx}{}{extra}\" title=\"{display}\">{mono}</span>",
                     if extra.is_empty() { "" } else { " " }
@@ -445,7 +449,7 @@ fn expand_macros(s: &str) -> String {
             }
             _ => {
                 let (full, initials) = person(name);
-                let idx = fnv1a(&format!("p/{}", name.to_lowercase())) % 8;
+                let idx = person_colour(name);
                 out.push_str(&format!(
                     "<span class=\"av id-{idx}{}{extra}\" title=\"{full}\">{initials}</span>",
                     if extra.is_empty() { "" } else { " " }
@@ -456,56 +460,6 @@ fn expand_macros(s: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// FNV-1a, 32 bit. The app hashes `s/<bridge name>` and `p/<handle>` into the 8 identity colours.
-fn fnv1a(s: &str) -> u32 {
-    let mut h: u32 = 0x811c_9dc5;
-    for b in s.bytes() {
-        h ^= b as u32;
-        h = h.wrapping_mul(0x0100_0193);
-    }
-    h
-}
-
-/// Display name and monogram. The monogram is the first two letters of the display name; the
-/// second is upper-case only when the display name has an inner capital (GitLab → GL).
-fn source_names(name: &str) -> (String, String) {
-    let display = match name {
-        "slack" => "Slack",
-        "jira" => "Jira",
-        "gitlab" => "GitLab",
-        "splunk" => "Splunk",
-        "confluence" => "Confluence",
-        "pagerduty" => "PagerDuty",
-        "sentry" => "Sentry",
-        "github" => "GitHub",
-        "armageddon" => "Armageddon",
-        other => other,
-    }
-    .to_string();
-    let chars: Vec<char> = display.chars().collect();
-    let inner_cap = chars.iter().skip(1).position(|c| c.is_uppercase());
-    let mono = match inner_cap {
-        Some(i) => format!("{}{}", chars[0].to_ascii_uppercase(), chars[i + 1]),
-        None => chars.iter().take(2).enumerate().map(|(i, c)| if i == 0 { c.to_ascii_uppercase() } else { c.to_ascii_lowercase() }).collect(),
-    };
-    (display, mono)
-}
-
-fn person(handle: &str) -> (String, String) {
-    let full = match handle {
-        "zzz" => "Zed Ward",
-        "dana" => "Dana Kim",
-        "sam" => "Sam Patel",
-        "priya" => "Priya Nair",
-        "marco" => "Marco Rossi",
-        "lee" => "Lee Chen",
-        "ana" => "Ana Souza",
-        other => other,
-    };
-    let initials: String = full.split_whitespace().filter_map(|w| w.chars().next()).take(2).collect::<String>().to_uppercase();
-    (full.to_string(), initials)
 }
 
 // ---------------------------------------------------------------------------------------------

@@ -40,6 +40,7 @@ Without a server, `out/index.html` also works straight from disk after `build`.
 
 | Path | What |
 | --- | --- |
+| `identity.rs` | Monograms, initials and identity colours (FNV-1a). Shared with the app's test that the two agree |
 | `src/app.css` | Tokens (CSS variables, dark and light), the window, and every shared component. **The source of the token JSON** |
 | `src/css/*.css` | Styles for one area: `global` (Inbox states, palette, focus, offline), `work` (workstreams, board, briefing, first run), `bridges`, `agents` (agents and the Ask panel), `pins`, `settings`, `sheets` |
 | `src/shell.html` | The window: traffic lights, sidebar toggle, tools, sidebar, content, Ask panel, overlay. No title strip, no status bar |

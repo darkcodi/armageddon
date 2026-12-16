@@ -35,7 +35,8 @@ pub enum Acted {
     /// Refused before attempting, e.g. a precondition that no longer holds.
     Rejected(ErrorDetail),
     /// The bridge can't tell whether it happened (the outside call timed out). The person
-    /// checks. It stays the key's outcome.
+    /// checks. It stays the key's outcome, unless the bridge finds out later and settles it
+    /// once with [`Ctx::settle`](super::Ctx::settle).
     Unknown(String),
 }
 
@@ -218,21 +219,26 @@ async fn run<B: Bridge>(shared: &Arc<Shared>, bridge: &B, key: IdempotencyKey) {
             return finish(shared, key, unknown).await;
         }
     };
-    let done = match acted {
+    let done = outcome_of(&key, acted, at);
+    finish(shared, key, done).await;
+}
+
+/// The outcome `acted` comes to, for `key`, at `at`.
+pub(crate) fn outcome_of(key: &IdempotencyKey, acted: Acted, at: Timestamp) -> ActionOutcome {
+    match acted {
         Acted::Succeeded(receipt) => ActionOutcome {
             receipt: Some(receipt),
-            ..outcome(&key, ActionStatus::Succeeded, at, None)
+            ..outcome(key, ActionStatus::Succeeded, at, None)
         },
-        Acted::Failed(error) => outcome(&key, ActionStatus::Failed, at, Some(error)),
-        Acted::Rejected(error) => outcome(&key, ActionStatus::Rejected, at, Some(error)),
+        Acted::Failed(error) => outcome(key, ActionStatus::Failed, at, Some(error)),
+        Acted::Rejected(error) => outcome(key, ActionStatus::Rejected, at, Some(error)),
         Acted::Unknown(why) => outcome(
-            &key,
+            key,
             ActionStatus::Unknown,
             at,
             Some(ErrorDetail::new(ErrorCode::UpstreamError, why)),
         ),
-    };
-    finish(shared, key, done).await;
+    }
 }
 
 /// Calls `act` (or performs `test.echo`), and says so once it runs past its deadline.

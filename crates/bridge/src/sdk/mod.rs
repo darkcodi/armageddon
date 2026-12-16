@@ -80,6 +80,7 @@ pub use clock::{Clock, SystemClock};
 pub use env::{
     EX_CONFIG, Env, EnvError, Token, VAR_BRIDGE_ID, VAR_PROTOCOL, VAR_STATE_DIR, VAR_TOKEN, VAR_URL,
 };
+pub use keys::SettleError;
 pub use log::{Level, Log};
 pub use outbox::{DEFAULT_CAP, MAX_ITEM_BYTES, PushError};
 pub use points::{CrashPoint, PAUSE_VAR};

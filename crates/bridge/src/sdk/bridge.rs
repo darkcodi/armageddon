@@ -15,12 +15,13 @@ use armageddon_proto::limits::DEFAULT_MAX_IN_FLIGHT;
 use armageddon_proto::requests::RequestCall;
 use armageddon_proto::vocab::{StandardActionKind, StandardRequestKind};
 use armageddon_proto::{
-    ActionKind, BridgeState, ErrorCode, Event, EventKind, PreconditionName, RequestKind,
-    ScanReport, ScanStatus, StatusPush, System, Timestamp, Window,
+    ActionKind, BridgeState, ErrorCode, Event, EventKind, IdempotencyKey, PreconditionName,
+    RequestKind, ScanReport, ScanStatus, StatusPush, System, Timestamp, Window,
 };
 use serde_json::Value;
 
-use super::actions::Acted;
+use super::actions::{Acted, outcome_of};
+use super::keys::SettleError;
 use super::log::Level;
 use super::outbox::{DEFAULT_CAP, Kind, NewItem, PushError};
 use super::requests::Answered;
@@ -507,6 +508,27 @@ impl Ctx {
     /// hello follows (SPEC §7.5).
     pub fn reconfigure(&self) {
         self.0.request_configure();
+    }
+
+    /// Settles an action whose outcome was `unknown`, once the bridge finds out what happened
+    /// (SPEC §12.5). `acted` is [`Acted::Succeeded`] or [`Acted::Failed`]. The settled outcome
+    /// replaces the `unknown` for good: it is kept and delivered as an outcome is, durably and
+    /// at least once, the same bytes each time, and `GET /v1/actions/{key}` answers it.
+    ///
+    /// Refused, with nothing kept or sent: any other `acted`, a key never received or still
+    /// running, an outcome that isn't `unknown`, and a second settle.
+    pub async fn settle(&self, key: &IdempotencyKey, acted: Acted) -> Result<(), SettleError> {
+        if !matches!(acted, Acted::Succeeded(_) | Acted::Failed(_)) {
+            return Err(SettleError::NotAnOutcome);
+        }
+        let outcome = outcome_of(key, acted, self.now());
+        let keys = self.0.keys.clone();
+        let key = key.clone();
+        tokio::task::spawn_blocking(move || keys.settle(&key, &outcome))
+            .await
+            .map_err(|e| SettleError::Io(std::io::Error::other(e)))??;
+        self.0.wake.notify_one();
+        Ok(())
     }
 
     /// Pushes events that belong to no scan, such as a webhook's. When it returns `Ok`, they

@@ -11,6 +11,7 @@
 //! | `received` | the action passed its checks, before `202`; with the action itself | yes |
 //! | `started` | right before `act` is called | yes, before `act` |
 //! | `final` | `act` returned, or the action was refused (`push: false`: the `422` was its outcome) | yes |
+//! | `settled` | an `unknown` outcome replaced, once, by what the bridge found out (SPEC §12.5) | yes |
 //! | `sent` | the outcome is in the outbox | no |
 //!
 //! # Why an action never runs twice
@@ -23,10 +24,13 @@
 //! | `received` | queued again: `act` was never called |
 //! | `started` | final `unknown`, pushed, never run again: `act` may have run |
 //! | `final` | that outcome pushed again, byte for byte: it may not have reached the outbox |
+//! | `settled` | the settled outcome pushed again, byte for byte, likewise |
 //! | `sent` | nothing |
 //!
-//! So an outcome is never lost, and a key with a `final` is never given another one (SPEC §12.5).
-//! At worst the same outcome goes twice, which the daemon takes as a duplicate.
+//! So an outcome is never lost, and a key with a `final` is never given another one, but for
+//! the one `settled` an `unknown` may have (SPEC §12.5), which is refused unless the outcome is
+//! `unknown` and was never settled before. At worst the same outcome goes twice, which the
+//! daemon takes as a duplicate.
 //!
 //! A record damaged in the middle of the journal (not a torn tail: only the disk does that) may
 //! have been a `started`. Then no key is run again: each one at `received` becomes `unknown`.
@@ -89,6 +93,11 @@ enum Record {
         outcome: String,
         push: bool,
     },
+    /// The outcome that replaced an `unknown`, as it is pushed.
+    Settled {
+        key: IdempotencyKey,
+        outcome: String,
+    },
     Sent {
         key: IdempotencyKey,
     },
@@ -104,6 +113,8 @@ struct Key {
     outcome: Option<String>,
     push: bool,
     sent: bool,
+    /// An `unknown` was replaced: no outcome replaces it again.
+    replaced: bool,
 }
 
 impl Key {
@@ -127,6 +138,23 @@ fn read_outcome(item: &str) -> Option<ActionOutcome> {
         Ok(Outcome::Action(outcome)) => Some(outcome),
         _ => None,
     }
+}
+
+/// Why [`Ctx::settle`](super::Ctx::settle) refused, or couldn't keep, a settle.
+#[derive(Debug, thiserror::Error)]
+pub enum SettleError {
+    #[error("no action with this key was received")]
+    NotFound,
+    #[error("the action hasn't finished")]
+    NotFinal,
+    #[error("its outcome isn't unknown: only an unknown outcome is settled")]
+    NotUnknown,
+    #[error("its unknown outcome was settled already")]
+    AlreadySettled,
+    #[error("an unknown outcome is settled only as succeeded or failed")]
+    NotAnOutcome,
+    #[error("the settled outcome can't be kept: {0}")]
+    Io(#[from] io::Error),
 }
 
 /// What a `POST /v1/actions` comes to.
@@ -361,6 +389,7 @@ impl KeyStore {
                     outcome: Some(item),
                     push: false,
                     sent: false,
+                    replaced: false,
                 },
             );
             return Ok(Accept::Refused(Box::new(outcome)));
@@ -389,6 +418,7 @@ impl KeyStore {
                 outcome: None,
                 push: true,
                 sent: false,
+                replaced: false,
             },
         );
         self.points.at(CrashPoint::ActionReceived);
@@ -485,6 +515,44 @@ impl KeyStore {
         if push {
             self.push_outcome(inner, key)?;
         }
+        Ok(())
+    }
+
+    /// Replaces a key's `unknown` outcome with `outcome`, once (SPEC §12.5): its `settled`
+    /// record, synced; then the outcome into the outbox; then `sent`. Refused, with nothing
+    /// written, for a key never received, still running, whose outcome isn't `unknown`, or
+    /// settled before. Blocks on the disk.
+    pub(crate) fn settle(
+        &self,
+        key: &IdempotencyKey,
+        outcome: &ActionOutcome,
+    ) -> Result<(), SettleError> {
+        let mut inner = self.lock();
+        let state = inner.keys.get(key).ok_or(SettleError::NotFound)?;
+        let stored = state.outcome.as_deref().ok_or(SettleError::NotFinal)?;
+        if state.replaced {
+            return Err(SettleError::AlreadySettled);
+        }
+        let status = read_outcome(stored).map(|o| o.status);
+        if status != Some(ActionStatus::Unknown) {
+            return Err(SettleError::NotUnknown);
+        }
+        let item = outcome_item(outcome)?;
+        let mut buffer = Vec::new();
+        frame(
+            &Record::Settled {
+                key: key.clone(),
+                outcome: item.clone(),
+            },
+            &mut buffer,
+        )?;
+        self.append(&mut inner, &buffer, true)?;
+        if let Some(state) = inner.keys.get_mut(key) {
+            state.outcome = Some(item);
+            state.replaced = true;
+            state.sent = false;
+        }
+        self.push_outcome(&mut inner, key)?;
         Ok(())
     }
 
@@ -586,6 +654,17 @@ impl KeyStore {
                     },
                     &mut buffer,
                 )?;
+                // The settled outcome is the one kept: written again as settled, so it is
+                // never replaced a second time.
+                if key.replaced {
+                    frame(
+                        &Record::Settled {
+                            key: name.clone(),
+                            outcome: outcome.clone(),
+                        },
+                        &mut buffer,
+                    )?;
+                }
                 if key.sent {
                     frame(&Record::Sent { key: name.clone() }, &mut buffer)?;
                 }
@@ -639,6 +718,7 @@ fn apply(keys: &mut HashMap<IdempotencyKey, Key>, order: &mut Vec<IdempotencyKey
                     outcome: None,
                     push: true,
                     sent: false,
+                    replaced: false,
                 },
             );
         }
@@ -655,6 +735,16 @@ fn apply(keys: &mut HashMap<IdempotencyKey, Key>, order: &mut Vec<IdempotencyKey
                 state.outcome = Some(outcome);
                 state.push = push;
                 state.action = None;
+            }
+        }
+        Record::Settled { key, outcome } => {
+            if let Some(state) = keys.get_mut(&key)
+                && state.outcome.is_some()
+                && !state.replaced
+            {
+                state.outcome = Some(outcome);
+                state.replaced = true;
+                state.sent = false;
             }
         }
         Record::Sent { key } => {
@@ -853,6 +943,124 @@ mod tests {
         // Sent now: the next open sends nothing.
         drop(opened);
         assert!(open(dir.path(), at(2)).outcomes().is_empty());
+    }
+
+    /// Key `n`, taken, started and finished `unknown`, its outcome drained from the outbox.
+    fn unknown_key(opened: &Opened, n: u32) {
+        take(&opened.store, n, at(0));
+        opened.store.begin(&key(n), at(0)).unwrap();
+        let unknown = outcome(&key(n), ActionStatus::Unknown, at(0), None);
+        opened.store.finish(&key(n), &unknown, at(0)).unwrap();
+        assert_eq!(opened.outcomes().len(), 1);
+    }
+
+    fn journal_len(dir: &Path) -> u64 {
+        fs::metadata(dir.join("actions").join(JOURNAL))
+            .unwrap()
+            .len()
+    }
+
+    /// SPEC §12.5: an `unknown` replaced once. The settled outcome goes once, is what GET
+    /// answers, and goes again at the next open, byte for byte, if it never reached the outbox.
+    #[test]
+    fn a_settle_replaces_an_unknown_once_and_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let settled = {
+            let opened = open(dir.path(), at(0));
+            unknown_key(&opened, 1);
+            let done = succeeded(1, at(1));
+            opened.store.settle(&key(1), &done).unwrap();
+            let item = outcome_item(&done).unwrap();
+            assert_eq!(opened.bodies(), [format!("{{\"outcomes\":[{item}]}}")]);
+            assert!(matches!(
+                opened.store.get(&key(1)),
+                Some(ActionReply::Final { outcome }) if *outcome == done
+            ));
+            item
+        };
+        // Sent: the next open sends nothing.
+        assert!(open(dir.path(), at(2)).outcomes().is_empty());
+
+        // `settled` on disk, but not in the outbox: as if the bridge died between them.
+        let dir = tempfile::tempdir().unwrap();
+        let stored = {
+            let opened = open(dir.path(), at(0));
+            unknown_key(&opened, 1);
+            let failed = outcome(
+                &key(1),
+                ActionStatus::Failed,
+                at(1),
+                Some(ErrorDetail::new(ErrorCode::NotFound, "the thread is gone")),
+            );
+            let item = outcome_item(&failed).unwrap();
+            let mut inner = opened.store.lock();
+            let mut buffer = Vec::new();
+            frame(
+                &Record::Settled {
+                    key: key(1),
+                    outcome: item.clone(),
+                },
+                &mut buffer,
+            )
+            .unwrap();
+            opened.store.append(&mut inner, &buffer, true).unwrap();
+            item
+        };
+        assert_ne!(stored, settled);
+        let opened = open(dir.path(), at(2));
+        assert_eq!(opened.bodies(), [format!("{{\"outcomes\":[{stored}]}}")]);
+        // Once settled, always: the open compacted the journal, and kept that it was.
+        assert!(matches!(
+            opened.store.settle(&key(1), &succeeded(1, at(2))),
+            Err(SettleError::AlreadySettled)
+        ));
+        drop(opened);
+        let opened = open(dir.path(), at(3));
+        assert!(opened.outcomes().is_empty());
+        assert!(matches!(
+            opened.store.settle(&key(1), &succeeded(1, at(3))),
+            Err(SettleError::AlreadySettled)
+        ));
+    }
+
+    /// A second settle, a settle of an outcome that isn't `unknown`, of a key never received
+    /// or still running: each refused, with nothing written or sent.
+    #[test]
+    fn a_settle_is_refused_unless_the_outcome_is_an_unsettled_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let opened = open(dir.path(), at(0));
+        unknown_key(&opened, 1);
+        opened.store.settle(&key(1), &succeeded(1, at(1))).unwrap();
+        assert_eq!(opened.outcomes().len(), 1);
+
+        take(&opened.store, 2, at(0));
+        opened.store.begin(&key(2), at(0)).unwrap();
+        opened
+            .store
+            .finish(&key(2), &succeeded(2, at(0)), at(0))
+            .unwrap();
+        take(&opened.store, 3, at(0));
+        assert_eq!(opened.outcomes().len(), 1);
+
+        let before = journal_len(dir.path());
+        for (n, refused) in [
+            (1, "AlreadySettled"),
+            (2, "NotUnknown"),
+            (3, "NotFinal"),
+            (4, "NotFound"),
+        ] {
+            let error = opened
+                .store
+                .settle(&key(n), &succeeded(n, at(1)))
+                .unwrap_err();
+            assert_eq!(format!("{error:?}"), refused, "key {n}");
+        }
+        assert_eq!(journal_len(dir.path()), before, "nothing written");
+        assert!(opened.outcomes().is_empty(), "nothing sent");
+        assert!(matches!(
+            opened.store.get(&key(2)),
+            Some(ActionReply::Final { outcome }) if outcome.status == ActionStatus::Succeeded
+        ));
     }
 
     #[test]

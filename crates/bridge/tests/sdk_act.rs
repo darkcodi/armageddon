@@ -12,11 +12,11 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 use armageddon_bridge::sdk::{
-    Acted, Bridge, Configured, CrashPoint, Ctx, Describe, Level, Settings,
+    Acted, Bridge, Configured, CrashPoint, Ctx, Describe, Level, Settings, SettleError,
 };
 use armageddon_proto::actions::{ActionRequest, Receipt};
 use armageddon_proto::error::Problem;
-use armageddon_proto::{BridgeState, ErrorCode, Ref};
+use armageddon_proto::{BridgeState, ErrorCode, IdempotencyKey, Ref};
 use serde_json::{Value, json};
 use support::*;
 use tokio::sync::Notify;
@@ -37,6 +37,8 @@ struct Actor {
     holding: Arc<AtomicU32>,
     /// `hold`s let go and finished.
     released: Arc<AtomicU32>,
+    /// The `Ctx` `act` was given, which a bridge may keep to settle an `unknown` later.
+    kept: Arc<Mutex<Option<Ctx>>>,
 }
 
 impl Actor {
@@ -82,6 +84,7 @@ impl Bridge for Actor {
             .lock()
             .unwrap()
             .push(action.idempotency_key.as_str().to_owned());
+        *self.kept.lock().unwrap() = Some(ctx.clone());
         match action.payload["do"].as_str().unwrap_or_default() {
             "hold" => {
                 self.holding.fetch_add(1, Ordering::SeqCst);
@@ -414,6 +417,84 @@ async fn what_act_answers_is_the_outcome() {
         .collect();
     assert_eq!(order, [key(1), key(2), key(3), key(4)]);
     assert!(!actor.late.load(Ordering::SeqCst));
+}
+
+/// SPEC §12.5: a bridge that finds out settles an `unknown` once, as succeeded or failed. The
+/// daemon gets the settled outcome as GET then answers it; anything else is refused and sends
+/// nothing.
+#[tokio::test]
+async fn an_unknown_is_settled_once_and_get_answers_what_was_pushed() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let actor = Actor::default();
+    let started = start(actor.clone(), &daemon, dir.path()).await;
+    assert_eq!(post(&started, &mark(1, "unknown")).await.0, 202);
+    assert_eq!(outcome(&daemon, &key(1)).await["status"], "unknown");
+    assert_eq!(post(&started, &mark(2, "succeed")).await.0, 202);
+    assert_eq!(outcome(&daemon, &key(2)).await["status"], "succeeded");
+    let ctx = actor.kept.lock().unwrap().clone().unwrap();
+    let id = |n| IdempotencyKey::try_from(key(n)).unwrap();
+    let pushed = |n| {
+        daemon
+            .outcomes()
+            .into_iter()
+            .filter(|o| o["idempotency_key"] == key(n))
+            .collect::<Vec<_>>()
+    };
+
+    for not_an_outcome in [
+        Acted::unknown("still no idea"),
+        Acted::precondition_failed("exists", "nothing"),
+    ] {
+        assert!(matches!(
+            ctx.settle(&id(1), not_an_outcome).await,
+            Err(SettleError::NotAnOutcome)
+        ));
+    }
+    let receipt = Receipt {
+        r#ref: Some(Ref::try_from("echo:msg:ops:10").unwrap()),
+        ..Receipt::default()
+    };
+    ctx.settle(&id(1), Acted::succeeded(receipt)).await.unwrap();
+    wait_until("the settled outcome", || pushed(1).len() == 2).await;
+    let settled = pushed(1).pop().unwrap();
+    assert_eq!(settled["status"], "succeeded");
+    assert_eq!(settled["receipt"]["ref"], "echo:msg:ops:10");
+    let (status, answer) = get(&started, &key(1)).await;
+    assert_eq!(status, 200);
+    // A pushed item carries its type (SPEC §8.4); the outcome is otherwise the same.
+    let mut untyped = settled.clone();
+    assert_eq!(
+        untyped.as_object_mut().unwrap().remove("type").unwrap(),
+        "action"
+    );
+    assert_eq!(
+        answer["outcome"], untyped,
+        "what GET answers is what was pushed"
+    );
+
+    assert!(matches!(
+        ctx.settle(&id(1), Acted::failed(ErrorCode::NotFound, "gone"))
+            .await,
+        Err(SettleError::AlreadySettled)
+    ));
+    assert!(matches!(
+        ctx.settle(&id(2), Acted::failed(ErrorCode::NotFound, "gone"))
+            .await,
+        Err(SettleError::NotUnknown)
+    ));
+    assert!(matches!(
+        ctx.settle(&id(3), Acted::failed(ErrorCode::NotFound, "gone"))
+            .await,
+        Err(SettleError::NotFound)
+    ));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        (pushed(1).len(), pushed(2).len()),
+        (2, 1),
+        "nothing more sent"
+    );
+    assert_eq!(actor.acts_of(&key(1)), 1);
 }
 
 /// SPEC §12.3: an action that waited in the queue past its deadline is never begun.

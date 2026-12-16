@@ -46,7 +46,7 @@ pub const WATCH_LIFE: jiff::SignedDuration = jiff::SignedDuration::from_hours(14
 pub const WATCH_GRACE: jiff::SignedDuration = jiff::SignedDuration::from_hours(1);
 
 /// A workstream's state as stored.
-fn state_str(state: WorkstreamState) -> &'static str {
+pub(super) fn state_str(state: WorkstreamState) -> &'static str {
     match state {
         WorkstreamState::Next => "next",
         WorkstreamState::Doing => "doing",
@@ -154,12 +154,14 @@ pub(super) const EXPIRED: &str = "SELECT id, workstream_id, proposal_id, watch, 
 
 /// Gives `workstream` the links `refs`, after those it has, each once, and links every event
 /// already stored that names one: as its subject, or among its refs. A new workstream's links
-/// (`dev.propose`, and a suggestion's "Start a workstream").
+/// (`dev.propose`, and a suggestion's "Start a workstream"). A ref linked here for the first
+/// time withdraws a suggestion to start a workstream for it ([`super::suggest::linked`]).
 pub(super) fn link(
     conn: &Connection,
     workstream: &WorkstreamId,
     refs: &[Ref],
     now: jiff::Timestamp,
+    out: &mut Executed,
 ) -> Result<(), StoreError> {
     let at = now_ns(now)?;
     let mut n: i64 = conn
@@ -177,6 +179,7 @@ pub(super) fn link(
             continue;
         }
         n += 1;
+        super::suggest::linked(conn, r, now, out)?;
         let mut found: Vec<(i64, i64)> = Vec::new();
         for query in [BY_SUBJECT, BY_REF] {
             let mut stmt = conn.prepare_cached(query)?;

@@ -248,7 +248,7 @@ impl Store {
     /// overrides, so a bridge added again under the id starts at *Ask*. Its events and scan
     /// reports stay; with no declared scopes, its coverage is archived. Every live countdown of
     /// its proposals, yours too, goes back to pending, since nothing was sent: `changed` names
-    /// them.
+    /// them. A suggestion to finish setting it up, if undecided, is withdrawn: `withdrawn`.
     pub fn forget_bridge(
         &mut self,
         id: &BridgeId,
@@ -259,6 +259,7 @@ impl Store {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut out = Executed::default();
         super::proposals::forget_countdowns(&tx, id, now, &mut out)?;
+        super::proposals::needs_settings(&tx, id, false, now, &mut out)?;
         for table in ["bridges", "hellos", "scopes"] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE bridge_id = ?1"),

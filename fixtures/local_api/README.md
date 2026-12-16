@@ -19,7 +19,7 @@ countdown on Priya's deploy message; `inbox-many`'s 54 decisions; and each propo
 | `objects/bridge-states.json` | Every `BridgeStatus`, each exit kind and each blocked reason |
 | `objects/log-lines.json` | Both bridge streams, and every daemon event and stop reason |
 | `objects/payload-hashes.json` | The hash the app sends with an approval, for each card's action and JCS's escapes: kind, payload, preconditions, the canonical body and its SHA-256 |
-| `objects/proposal-states.json` | Every `ProposalState`, each with whether it needs you |
+| `objects/proposal-states.json` | Every `ProposalState`, each with whether it needs you (a suggestion withdrawn last) |
 | `objects/previews.json` | The Inbox's cards as `proposals.get` answers them: each action with its packet, context, revisions and hash, and the three suggestions |
 | `objects/inbox-many.json` | `inbox-many`'s Inbox: 54 decisions in eleven workstreams |
 

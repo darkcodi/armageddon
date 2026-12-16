@@ -101,7 +101,11 @@ fn the_inbox_holds_what_waits_and_counts_the_rest() {
     );
     let inbox = store.inbox(t("11:24"), t("09:00").into()).unwrap();
     let rows: Vec<&ProposalId> = inbox.rows.iter().map(|r| &r.id).collect();
-    assert_eq!(rows, [&s, &ids[5], &ids[4], &ids[0]], "newest first");
+    assert_eq!(
+        rows,
+        [&ids[5], &ids[4], &ids[0], &s],
+        "newest first, the suggestion last"
+    );
     assert_eq!(inbox.more, 0);
     assert_eq!(
         inbox.summary.needs_you, 3,

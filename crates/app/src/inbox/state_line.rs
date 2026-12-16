@@ -229,6 +229,8 @@ pub fn line(f: &Facts) -> Option<Line> {
             "Accepted",
             format!(" at {}", at(when)),
         ),
+        // A suggestion whose facts went away: the Inbox and its filters never show it.
+        ProposalState::Withdrawn { .. } => return None,
     })
 }
 

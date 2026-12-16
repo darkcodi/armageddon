@@ -84,6 +84,8 @@ fn a_version_8_database_keeps_every_row_and_gains_its_targets() {
     let mut want = Vec::new();
     {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(&super::suggest_migration::undo_v10())
+            .unwrap();
         conn.execute_batch(UNDO_V9).unwrap();
         let fresh = Connection::open_in_memory().unwrap();
         for step in &MIGRATIONS[..8] {

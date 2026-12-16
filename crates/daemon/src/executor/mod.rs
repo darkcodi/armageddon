@@ -232,6 +232,8 @@ impl Executor {
             returned: _,
             stale: _,
             activity: _,
+            suggested: _,
+            withdrawn: _,
         } = executed;
         for effect in effects {
             match effect {
@@ -400,6 +402,8 @@ impl Executor {
                     returned: Vec::new(),
                     stale: Vec::new(),
                     activity: Vec::new(),
+                    suggested: Vec::new(),
+                    withdrawn: Vec::new(),
                 },
             ))
         })

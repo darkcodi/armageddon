@@ -13,6 +13,8 @@
 //!   and hold what you watch for, promised and noted.
 //! - **Your own event** is matched to the action it is the result of, whichever comes first
 //!   ([`results`]); a change to the event a card acts on makes it **stale** ([`stale`]).
+//! - **Suggestions** ([`suggest`]): the daemon's own, from playbooks with no model; nothing
+//!   approves one into a send.
 //! - **Autonomy** ([`autonomy`]) decides what a proposal's level does when it is made, and
 //!   whether Approve sends at once or counts down.
 //! - **Answers and refusals are proto's local-API types**: a [`ProposalBrief`], a `conflict`
@@ -45,11 +47,13 @@ mod read;
 mod recent;
 mod results;
 mod stale;
+mod suggest;
 #[cfg(test)]
 mod tests;
 mod workstreams;
 
 pub(in crate::store) use countdown::forget as forget_countdowns;
+pub(in crate::store) use suggest::needs_settings;
 pub(in crate::store) use workstreams::Arrived;
 pub use workstreams::{WATCH_GRACE, WATCH_LIFE};
 
@@ -401,7 +405,8 @@ fn answer(conn: &Connection, id: &ProposalId) -> Result<ProposalBrief, StoreErro
 /// What an event `bridge` brought does here, inside ingest's transaction, for every event
 /// stored (new, updated or a duplicate) as `rowid`: your own is matched to the action it is the
 /// result of, first, so it fires no watch ([`results`]); it joins its workstreams and may fire a
-/// watch ([`workstreams`]); a change to a card's target stales it ([`stale`]).
+/// watch ([`workstreams`]); a ticket assigned to you may suggest a workstream ([`suggest`]); a
+/// change to a card's target stales it ([`stale`]).
 pub(in crate::store) fn ingested(
     conn: &Connection,
     bridge: &BridgeId,
@@ -413,6 +418,7 @@ pub(in crate::store) fn ingested(
 ) -> Result<(), StoreError> {
     results::ingested(conn, bridge, rowid, event, arrived, out)?;
     workstreams::ingested(conn, bridge, rowid, event, arrived, now, out)?;
+    suggest::ingested(conn, bridge, event, arrived, now, out)?;
     stale::ingested(conn, bridge, event, arrived, now, out)
 }
 
@@ -501,6 +507,7 @@ fn state_str(name: StateName) -> &'static str {
         StateName::Rejected => "rejected",
         StateName::Dismissed => "dismissed",
         StateName::Accepted => "accepted",
+        StateName::Withdrawn => "withdrawn",
     }
 }
 

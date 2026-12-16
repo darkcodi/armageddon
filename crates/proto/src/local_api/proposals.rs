@@ -694,6 +694,12 @@ pub enum ProposalState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workstream: Option<WorkstreamId>,
     },
+    /// A suggestion whose facts went away before you decided: its bridge no longer needs
+    /// settings, or its ticket was linked another way. Neither dismissed nor accepted, it
+    /// leaves the Inbox and is in no filter.
+    Withdrawn {
+        at: Timestamp,
+    },
 }
 
 /// A state's name on the wire, as `conflict` gives it.
@@ -714,6 +720,7 @@ pub enum StateName {
     Rejected,
     Dismissed,
     Accepted,
+    Withdrawn,
 }
 
 impl ProposalState {
@@ -734,7 +741,8 @@ impl ProposalState {
             | Self::Hidden { .. }
             | Self::Rejected { .. }
             | Self::Dismissed { .. }
-            | Self::Accepted { .. } => false,
+            | Self::Accepted { .. }
+            | Self::Withdrawn { .. } => false,
         }
     }
 
@@ -754,6 +762,7 @@ impl ProposalState {
             Self::Rejected { .. } => StateName::Rejected,
             Self::Dismissed { .. } => StateName::Dismissed,
             Self::Accepted { .. } => StateName::Accepted,
+            Self::Withdrawn { .. } => StateName::Withdrawn,
         }
     }
 }

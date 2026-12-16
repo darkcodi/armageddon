@@ -1359,7 +1359,8 @@ fn every_proposal_state_has_a_fixture() {
             Hidden,
             Rejected,
             Dismissed,
-            Accepted
+            Accepted,
+            Withdrawn
         ]
     );
 }

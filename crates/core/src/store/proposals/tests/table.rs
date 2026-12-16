@@ -4,8 +4,8 @@
 
 use armageddon_proto::local_api::autonomy::{Level, SetAutonomy};
 use armageddon_proto::local_api::proposals::{
-    ApproveGroup, CancelCountdown, CheckedBy, ConfirmedBy, Defer, DeferProposal, DismissProposal,
-    RejectProposal, RestoreProposal, RuleTitle, SaveDraft, SendFeedback, SendStep,
+    AcceptSuggestion, ApproveGroup, CancelCountdown, CheckedBy, ConfirmedBy, Defer, DeferProposal,
+    DismissProposal, RejectProposal, RestoreProposal, RuleTitle, SaveDraft, SendFeedback, SendStep,
 };
 use armageddon_proto::local_api::{
     ApiErrorCode, Approval, Approver, ProposalConflict, ProposalId, ProposalState, RuleId,
@@ -29,9 +29,10 @@ enum Call {
     Restore,
     Feedback,
     Cancel,
+    Accept,
 }
 
-const CALLS: [Call; 11] = [
+const CALLS: [Call; 12] = [
     Call::Approve,
     Call::Edit,
     Call::Group,
@@ -43,6 +44,7 @@ const CALLS: [Call; 11] = [
     Call::Restore,
     Call::Feedback,
     Call::Cancel,
+    Call::Accept,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,15 +63,15 @@ use Expect::{Conflict as C, Same, Suggestion as S, To};
 
 /// An action's row of the table, by its state: approve, edit_and_approve, approve_group,
 /// save_draft with a payload, save_draft without, defer, reject, dismiss, restore, feedback,
-/// cancel_countdown.
-fn action_row(state: StateName) -> [Expect; 11] {
+/// cancel_countdown, and `suggestions.accept`, which an action refuses at `id`.
+fn action_row(state: StateName) -> [Expect; 12] {
     let [a, b, c, d, e, f, g, h, i, j] = action_row_10(state);
     let cancel = if state == StateName::CountingDown {
         To(StateName::Pending)
     } else {
         C
     };
-    [a, b, c, d, e, f, g, h, i, j, cancel]
+    [a, b, c, d, e, f, g, h, i, j, cancel, S]
 }
 
 fn action_row_10(state: StateName) -> [Expect; 10] {
@@ -152,14 +154,20 @@ fn action_row_10(state: StateName) -> [Expect; 10] {
             Same,
         ],
         Rejected | Dismissed => [C, C, C, C, Same, C, C, C, To(Pending), Same],
-        Accepted => panic!("only a suggestion is accepted"),
+        Accepted | Withdrawn => panic!("only a suggestion is accepted or withdrawn"),
     }
 }
 
-/// A suggestion's row: nothing approves it, drafts it or rejects it, and it never counts down.
-fn suggestion_row(state: StateName) -> [Expect; 11] {
+/// A suggestion's row: nothing approves it, drafts it or rejects it, it never counts down, and
+/// it is accepted from pending only.
+fn suggestion_row(state: StateName) -> [Expect; 12] {
     let [a, b, c, d, e, f, g, h, i, j] = suggestion_row_10(state);
-    [a, b, c, d, e, f, g, h, i, j, C]
+    let accept = if state == StateName::Pending {
+        To(StateName::Accepted)
+    } else {
+        C
+    };
+    [a, b, c, d, e, f, g, h, i, j, C, accept]
 }
 
 fn suggestion_row_10(state: StateName) -> [Expect; 10] {
@@ -180,7 +188,7 @@ fn suggestion_row_10(state: StateName) -> [Expect; 10] {
         ],
         Hidden => [S, S, S, S, S, C, S, To(Dismissed), To(Pending), Same],
         Dismissed => [S, S, S, S, S, C, S, C, To(Pending), Same],
-        Accepted => [S, S, S, S, S, C, S, C, C, Same],
+        Accepted | Withdrawn => [S, S, S, S, S, C, S, C, C, Same],
         other => panic!("a suggestion is never {other:?}"),
     }
 }
@@ -201,12 +209,13 @@ const ACTION_STATES: [StateName; 13] = [
     StateName::Dismissed,
 ];
 
-const SUGGESTION_STATES: [StateName; 5] = [
+const SUGGESTION_STATES: [StateName; 6] = [
     StateName::Pending,
     StateName::Deferred,
     StateName::Hidden,
     StateName::Dismissed,
     StateName::Accepted,
+    StateName::Withdrawn,
 ];
 
 fn at(hm: &str) -> Timestamp {
@@ -276,6 +285,7 @@ fn state(name: StateName, approval: Option<&Approval>) -> ProposalState {
             at: at("11:21"),
             workstream: None,
         },
+        StateName::Withdrawn => ProposalState::Withdrawn { at: at("11:21") },
     }
 }
 
@@ -424,6 +434,11 @@ fn run(store: &mut Store, id: &ProposalId, call: Call) -> Result<Option<StateNam
             return Ok(None);
         }
         Call::Cancel => store.cancel_countdown(&CancelCountdown { id: id.clone() }, now)?,
+        Call::Accept => {
+            store
+                .accept_suggestion(&AcceptSuggestion { id: id.clone() }, now)?
+                .0
+        }
     };
     assert_eq!(
         brief.needs_you,
@@ -508,7 +523,11 @@ fn check(
             assert_fixture_form(&store, id);
             let approving = matches!(call, Call::Approve | Call::Edit | Call::Group);
             let sending = name == StateName::Sending;
-            let decided = sending || matches!(call, Call::Defer | Call::Reject | Call::Dismiss);
+            let decided = sending
+                || matches!(
+                    call,
+                    Call::Defer | Call::Reject | Call::Dismiss | Call::Accept
+                );
             assert_eq!(
                 count(&store, "approvals"),
                 approvals + i64::from(approving),
@@ -714,6 +733,9 @@ fn run_unknown(store: &mut Store, id: &ProposalId, call: Call) -> Result<(), Cal
         ),
         Call::Cancel => store
             .cancel_countdown(&CancelCountdown { id: id.clone() }, now)
+            .map(drop),
+        Call::Accept => store
+            .accept_suggestion(&AcceptSuggestion { id: id.clone() }, now)
             .map(drop),
     }
 }

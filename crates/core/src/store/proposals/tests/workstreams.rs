@@ -50,7 +50,7 @@ fn new_ws(store: &mut Store, title: &str, refs: &[&str], now: jiff::Timestamp) -
     )
     .unwrap();
     let refs: Vec<Ref> = refs.iter().map(|x| r(x)).collect();
-    link(conn, &id, &refs, now).unwrap();
+    link(conn, &id, &refs, now, &mut Executed::default()).unwrap();
     id
 }
 
@@ -601,6 +601,7 @@ fn since_you_last_looked_holds_what_came_after() {
         &ws,
         &[r("gitlab:mr:pay/api!123")],
         t("11:05"),
+        &mut Executed::default(),
     )
     .unwrap();
 

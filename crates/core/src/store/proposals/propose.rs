@@ -137,6 +137,7 @@ impl Store {
         }
 
         let at = ns(Timestamp::from(now))?;
+        let mut out = Executed::default();
         let workstream = match workstream {
             Some(Workstream::Existing(id)) => {
                 workstreams::touch(&tx, &id, now)?;
@@ -149,7 +150,7 @@ impl Store {
                      VALUES (?1, ?2, 'next', ?3, ?3)",
                 )?
                 .execute(params![id.as_str(), title, at])?;
-                workstreams::link(&tx, &id, &links, now)?;
+                workstreams::link(&tx, &id, &links, now, &mut out)?;
                 Some(id)
             }
             None => None,
@@ -194,7 +195,6 @@ impl Store {
             json(Some(author))?,
             at
         ])?;
-        let mut out = Executed::default();
         match decided.level {
             Level::Ask | Level::Never => {}
             Level::Countdown { seconds } => {
@@ -222,7 +222,9 @@ enum Workstream {
     New(String, Vec<Ref>),
 }
 
-fn json<T: serde::Serialize + ?Sized>(value: Option<&T>) -> Result<Option<String>, StoreError> {
+pub(super) fn json<T: serde::Serialize + ?Sized>(
+    value: Option<&T>,
+) -> Result<Option<String>, StoreError> {
     value
         .map(|v| serde_json::to_string(v).map_err(|e| StoreError::decode("proposal", e)))
         .transpose()

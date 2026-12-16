@@ -3,7 +3,13 @@
 //! a change is a new step at the end.
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10];
+
+/// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
+/// (<https://sqlite.org/lang_altertable.html#otheralter>): `migrate` runs them with
+/// `foreign_keys` off around their transaction, which the pragma can't change inside one, and
+/// commits only once `foreign_key_check` finds nothing.
+pub const REBUILDS: &[i64] = &[10];
 
 /// Times are integer nanoseconds since 1970, UTC ([`super::time`]).
 const V1: &str = r#"
@@ -708,4 +714,76 @@ CREATE INDEX proposals_by_target ON proposals (bridge_id, target)
   WHERE target IS NOT NULL AND state_name IN ('pending', 'counting_down');
 
 CREATE INDEX actions_by_bridge ON actions (bridge_id, reserved_at, idempotency_key);
+"#;
+
+/// Version 10 (M4-core-suggest): the daemon's own suggestions.
+/// - `proposals` is rebuilt ([`REBUILDS`]) for one more state, `withdrawn`: a suggestion whose
+///   facts went away before you decided. SQLite can't change a CHECK in place. The rows, the
+///   indexes and the one trigger on it are as they were; `actions_go_to_their_proposals_bridge`,
+///   another table's trigger that names it, is dropped first and made again after, so the rename
+///   meets no reference to a table that is gone.
+/// - `proposals.suggestion_key`: a playbook's once-only, unique while held
+///   (`proposals_by_suggestion_key`). `workstream.start:<ticket ref>` is never released;
+///   `bridge.setup:<bridge>` is released, set NULL, when the bridge no longer needs settings. A
+///   key is set once and only ever released (`proposals_suggestion_key_released`).
+const V10: &str = r#"
+CREATE TABLE proposals_v10 (
+  seq            INTEGER PRIMARY KEY,
+  id             TEXT NOT NULL UNIQUE,
+  workstream_id  TEXT REFERENCES workstreams (id),
+  created_at     INTEGER NOT NULL,
+  about          TEXT,
+  place          TEXT,
+  cause          TEXT,
+  why_now        TEXT,
+  bridge_id      TEXT,
+  kind           TEXT,
+  suggestion     TEXT,
+  revision       INTEGER,
+  state          TEXT NOT NULL,
+  state_name     TEXT NOT NULL CHECK (state_name IN ('pending', 'counting_down', 'sending', 'sent',
+                   'failed', 'not_sent', 'unknown', 'expired', 'stale', 'deferred', 'hidden',
+                   'rejected', 'dismissed', 'accepted', 'withdrawn')),
+  state_at       INTEGER NOT NULL,
+  needs_you      INTEGER NOT NULL CHECK (needs_you IN (0, 1)),
+  dev_key        TEXT UNIQUE,
+  deferred_until INTEGER,
+  target         TEXT,
+  suggestion_key TEXT,
+  CHECK (bridge_id IS NOT NULL AND kind IS NOT NULL AND revision IS NOT NULL AND suggestion IS NULL
+      OR bridge_id IS NULL AND kind IS NULL AND revision IS NULL AND suggestion IS NOT NULL),
+  CHECK (suggestion_key IS NULL OR suggestion IS NOT NULL),
+  FOREIGN KEY (id, revision) REFERENCES revisions (proposal_id, n) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+INSERT INTO proposals_v10 (seq, id, workstream_id, created_at, about, place, cause, why_now,
+    bridge_id, kind, suggestion, revision, state, state_name, state_at, needs_you, dev_key,
+    deferred_until, target)
+  SELECT seq, id, workstream_id, created_at, about, place, cause, why_now, bridge_id, kind,
+    suggestion, revision, state, state_name, state_at, needs_you, dev_key, deferred_until, target
+  FROM proposals;
+DROP TRIGGER actions_go_to_their_proposals_bridge;
+DROP TABLE proposals;
+ALTER TABLE proposals_v10 RENAME TO proposals;
+
+CREATE INDEX proposals_by_state      ON proposals (state_name, seq);
+CREATE INDEX proposals_needing_you   ON proposals (seq) WHERE needs_you = 1;
+CREATE INDEX proposals_by_workstream ON proposals (workstream_id, seq);
+CREATE TRIGGER proposals_never_change
+BEFORE UPDATE OF id, bridge_id, kind, created_at, dev_key ON proposals
+BEGIN SELECT RAISE(ABORT, 'what a proposal is never changes'); END;
+CREATE INDEX proposals_deferred_until ON proposals (deferred_until)
+  WHERE deferred_until IS NOT NULL;
+CREATE INDEX proposals_decided_by_workstream ON proposals (workstream_id, state_at, seq)
+  WHERE state_name IN ('sent', 'rejected', 'dismissed', 'accepted');
+CREATE INDEX proposals_by_target ON proposals (bridge_id, target)
+  WHERE target IS NOT NULL AND state_name IN ('pending', 'counting_down');
+CREATE TRIGGER actions_go_to_their_proposals_bridge BEFORE INSERT ON actions
+WHEN NEW.bridge_id IS NOT (SELECT bridge_id FROM proposals WHERE id = NEW.proposal_id)
+BEGIN SELECT RAISE(ABORT, 'an action never goes to another bridge than its proposal''s'); END;
+
+CREATE UNIQUE INDEX proposals_by_suggestion_key ON proposals (suggestion_key)
+  WHERE suggestion_key IS NOT NULL;
+CREATE TRIGGER proposals_suggestion_key_released BEFORE UPDATE OF suggestion_key ON proposals
+WHEN NEW.suggestion_key IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'a suggestion''s key is only ever released'); END;
 "#;

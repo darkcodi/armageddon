@@ -16,6 +16,8 @@ mod migration;
 mod propose;
 mod results;
 mod stale;
+mod suggest;
+mod suggest_migration;
 mod table;
 mod workstreams;
 mod workstreams_migration;

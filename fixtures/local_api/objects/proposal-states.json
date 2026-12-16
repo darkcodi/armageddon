@@ -650,5 +650,22 @@
       "at": "2026-12-15T11:24:00Z",
       "workstream": "ws_01JFW0000000000000000PAY57"
     }
+  },
+  {
+    "id": "prop_01JFP000000000000000000008",
+    "created_at": "2026-12-13T11:24:00Z",
+    "what": {
+      "type": "suggestion",
+      "suggestion": "bridge.setup",
+      "bridge": "confluence"
+    },
+    "cause": {
+      "cause": "needs_settings",
+      "bridge": "confluence"
+    },
+    "state": {
+      "state": "withdrawn",
+      "at": "2026-12-15T11:30:00Z"
+    }
   }
 ]

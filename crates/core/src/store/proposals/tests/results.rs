@@ -465,6 +465,7 @@ fn a_result_is_never_new_input() {
         &ws,
         &[Ref::try_from(THREAD).unwrap()],
         t("08:00"),
+        &mut Executed::default(),
     )
     .unwrap();
     store
@@ -640,6 +641,7 @@ fn watched(store: &mut Store) -> WorkstreamId {
         &ws,
         &[Ref::try_from(THREAD).unwrap()],
         t("08:00"),
+        &mut Executed::default(),
     )
     .unwrap();
     store

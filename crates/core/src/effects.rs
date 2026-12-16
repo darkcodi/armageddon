@@ -94,6 +94,10 @@ pub struct Executed {
     /// Activity items whose current state changed past their proposal's: a result matched to
     /// their action, or the first answer after it. The daemon pushes each on `activity`.
     pub activity: Vec<ActivityId>,
+    /// Suggestions made: new Inbox rows that need you.
+    pub suggested: Vec<ProposalId>,
+    /// Suggestions withdrawn before you decided: gone from the Inbox, or from *Deferred*.
+    pub withdrawn: Vec<ProposalId>,
 }
 
 impl Executed {

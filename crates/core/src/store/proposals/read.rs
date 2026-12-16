@@ -25,6 +25,14 @@ pub(super) const IN_INBOX: &str = "('pending', 'stale', 'unknown', 'failed', 'no
 /// The states the *Decided* filter shows, and `decided_today` counts.
 const DECIDED: &str = "('sent', 'rejected', 'dismissed', 'accepted')";
 
+/// The Inbox's rows, at most `?1`: newest first, suggestions after the rest.
+pub(super) fn inbox_rows() -> String {
+    format!(
+        "SELECT {ROW_COLUMNS} FROM proposals WHERE state_name IN {IN_INBOX}
+         ORDER BY suggestion IS NOT NULL, seq DESC LIMIT ?1"
+    )
+}
+
 impl Store {
     /// `proposals.get`: the whole proposal, its current revision as it would be sent, then
     /// [`Proposal::fit`].
@@ -95,16 +103,14 @@ impl Store {
         Ok(page)
     }
 
-    /// The `inbox` snapshot at `now`: its rows newest first, then [`Inbox::fit`]. `midnight` is
+    /// The `inbox` snapshot at `now`: its rows newest first, suggestions after the rest (DESIGN:
+    /// "suggestions last"), so they are the first left out past the bound; then [`Inbox::fit`]. `midnight` is
     /// the start of today on the machine's calendar, which the daemon knows and core doesn't.
     ///
     /// `behind` holds the scopes coverage finds stale or failing; the daemon adds the bridges
     /// its runtime finds degraded or failed (I5).
     pub fn inbox(&self, now: jiff::Timestamp, midnight: Timestamp) -> Result<Inbox, StoreError> {
-        let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {ROW_COLUMNS} FROM proposals WHERE state_name IN {IN_INBOX}
-             ORDER BY seq DESC LIMIT ?1"
-        ))?;
+        let mut stmt = self.conn.prepare_cached(&inbox_rows())?;
         let mut rows = stmt.query([i64::try_from(MAX_INBOX_ROWS).unwrap_or(i64::MAX)])?;
         let mut briefs = Vec::new();
         while let Some(row) = rows.next()? {

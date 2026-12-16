@@ -34,8 +34,8 @@ pub mod topics;
 pub mod wire;
 
 pub use bridges::{
-    Bridge, BridgeLine, BridgeStatus, BridgeToken, DaemonEvent, DaemonLine, Event, HelloFacts,
-    LogLevel, LogLine, Mode, NewMode,
+    ActionKindFacts, Bridge, BridgeLine, BridgeStatus, BridgeToken, DaemonEvent, DaemonLine, Event,
+    HelloFacts, LogLevel, LogLine, Mode, NewMode, RequestKindFacts,
 };
 pub use coverage::{ScopeCoverage, ScopeHealth, ScopeSummary, Segment};
 pub use hello::{ClientHello, ClientKind, DecideRefused, HelloResult};

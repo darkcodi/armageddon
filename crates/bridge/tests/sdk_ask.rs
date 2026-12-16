@@ -135,7 +135,7 @@ impl Bridge for Watcher {
             .event_kinds(["message.channel"])
             .request("thread")
             .request("object")
-            .request("search")
+            .request_labelled("search", "Search rooms")
     }
 
     async fn configure(&self, _settings: &Settings, _ctx: &Ctx) -> Configured {
@@ -468,6 +468,13 @@ async fn scan_is_declared_only_when_a_scope_has_an_interval() {
         .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/hello"))
         .await;
     assert_eq!(kinds(&seen[0]), ["thread", "object", "search", "test.ping"]);
+    // A label goes as it was described; none, no key.
+    let declared = &seen[0].body["request_kinds"];
+    assert_eq!(
+        declared[2],
+        json!({"kind": "search", "label": "Search rooms"})
+    );
+    assert_eq!(declared[0], json!({"kind": "thread"}));
     let (status, error, _) = ask(&hooks, &call(1, "scan", json!({}))).await;
     assert_eq!(
         (status, &error["error"]["code"]),

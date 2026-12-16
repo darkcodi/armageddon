@@ -316,7 +316,7 @@ pub struct HelloFacts {
     pub scopes: Vec<Scope>,
     pub event_kinds: Vec<EventKind>,
     pub action_kinds: Vec<ActionKindFacts>,
-    pub request_kinds: Vec<RequestKind>,
+    pub request_kinds: Vec<RequestKindFacts>,
     /// Whether it declared a settings schema: whether there is a form.
     pub has_settings: bool,
 }
@@ -342,10 +342,26 @@ impl HelloFacts {
                     preconditions: decl.preconditions.clone(),
                 })
                 .collect(),
-            request_kinds: hello.request_kinds.iter().map(|d| d.kind.clone()).collect(),
+            request_kinds: hello
+                .request_kinds
+                .iter()
+                .map(|decl| RequestKindFacts {
+                    kind: decl.kind.clone(),
+                    label: decl.label.clone(),
+                })
+                .collect(),
             has_settings: hello.settings_schema.is_some(),
         }
     }
+}
+
+/// A request kind a bridge answers, without its schemas.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RequestKindFacts {
+    pub kind: RequestKind,
+    /// What the app shows for it: "Search pages".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 /// An action kind a bridge performs, without its payload schema.

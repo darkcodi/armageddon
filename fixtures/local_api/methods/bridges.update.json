@@ -72,7 +72,7 @@
         "scopes": [],
         "event_kinds": [
           "message.mention",
-          "message.reply"
+          "message.thread_reply"
         ],
         "action_kinds": [
           {
@@ -87,9 +87,17 @@
           }
         ],
         "request_kinds": [
-          "search",
-          "object",
-          "test.ping"
+          {
+            "kind": "search",
+            "label": "Search pages"
+          },
+          {
+            "kind": "object",
+            "label": "Read a page"
+          },
+          {
+            "kind": "test.ping"
+          }
         ],
         "has_settings": true
       },

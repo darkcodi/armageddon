@@ -155,6 +155,13 @@
         "kind": {
           "$ref": "#/$defs/RequestKind"
         },
+        "label": {
+          "description": "A few words the app shows for what the bridge answers: \"Search pages\".",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "params_schema": true,
         "result_schema": true
       },

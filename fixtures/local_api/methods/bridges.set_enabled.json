@@ -59,8 +59,16 @@
           }
         ],
         "request_kinds": [
-          "search",
-          "test.ping"
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "search",
+            "label": "Run a search"
+          },
+          {
+            "kind": "test.ping"
+          }
         ],
         "has_settings": true
       },

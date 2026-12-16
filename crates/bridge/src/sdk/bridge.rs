@@ -161,7 +161,16 @@ pub struct Describe {
     settings_schema: Option<Value>,
     event_kinds: Vec<String>,
     actions: Vec<(String, String, Option<Value>, Vec<String>)>,
-    requests: Vec<(String, Option<Value>, Option<Value>)>,
+    requests: Vec<Asked>,
+}
+
+/// A request kind as [`Describe`] was told it.
+#[derive(Clone, Debug)]
+struct Asked {
+    kind: String,
+    label: Option<String>,
+    params_schema: Option<Value>,
+    result_schema: Option<Value>,
 }
 
 impl Describe {
@@ -231,20 +240,42 @@ impl Describe {
     /// A standard request kind it answers (SPEC §13.4). `scan` and `test.ping` are the SDK's:
     /// `scan` is declared once a scope has an interval.
     pub fn request(mut self, kind: impl Into<String>) -> Self {
-        self.requests.push((kind.into(), None, None));
+        self.requests.push(Asked {
+            kind: kind.into(),
+            label: None,
+            params_schema: None,
+            result_schema: None,
+        });
         self
     }
 
-    /// A vendor request kind (`x.<system>.<name>`), with the schemas of its params and result
-    /// (SPEC §13.4).
+    /// A standard request kind it answers, with the few words the app shows for it: "Search
+    /// pages" (SPEC §8.1).
+    pub fn request_labelled(mut self, kind: impl Into<String>, label: impl Into<String>) -> Self {
+        self.requests.push(Asked {
+            kind: kind.into(),
+            label: Some(label.into()),
+            params_schema: None,
+            result_schema: None,
+        });
+        self
+    }
+
+    /// A vendor request kind (`x.<system>.<name>`), with its label and the schemas of its params
+    /// and result (SPEC §13.4).
     pub fn vendor_request(
         mut self,
         kind: impl Into<String>,
+        label: impl Into<String>,
         params_schema: Value,
         result_schema: Value,
     ) -> Self {
-        self.requests
-            .push((kind.into(), Some(params_schema), Some(result_schema)));
+        self.requests.push(Asked {
+            kind: kind.into(),
+            label: Some(label.into()),
+            params_schema: Some(params_schema),
+            result_schema: Some(result_schema),
+        });
         self
     }
 
@@ -306,12 +337,13 @@ impl Describe {
             });
         }
         let mut request_kinds = Vec::new();
-        for (i, (kind, params_schema, result_schema)) in self.requests.into_iter().enumerate() {
-            match RequestKind::try_from(kind.as_str()) {
+        for (i, asked) in self.requests.into_iter().enumerate() {
+            match RequestKind::try_from(asked.kind.as_str()) {
                 Ok(kind) => request_kinds.push(RequestKindDecl {
                     kind,
-                    params_schema,
-                    result_schema,
+                    label: asked.label,
+                    params_schema: asked.params_schema,
+                    result_schema: asked.result_schema,
                 }),
                 Err(e) => problems.push(Problem::new(format!("request_kinds[{i}]"), e.to_string())),
             }
@@ -322,6 +354,7 @@ impl Describe {
         {
             request_kinds.push(RequestKindDecl {
                 kind: StandardRequestKind::TestPing.into(),
+                label: None,
                 params_schema: None,
                 result_schema: None,
             });

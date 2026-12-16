@@ -93,9 +93,20 @@
               }
             ],
             "request_kinds": [
-              "thread",
-              "search",
-              "test.ping"
+              {
+                "kind": "scan"
+              },
+              {
+                "kind": "thread",
+                "label": "Read a thread"
+              },
+              {
+                "kind": "search",
+                "label": "Search messages"
+              },
+              {
+                "kind": "test.ping"
+              }
             ],
             "has_settings": true
           },
@@ -182,9 +193,20 @@
               }
             ],
             "request_kinds": [
-              "object",
-              "search",
-              "test.ping"
+              {
+                "kind": "scan"
+              },
+              {
+                "kind": "object",
+                "label": "Read an issue"
+              },
+              {
+                "kind": "search",
+                "label": "Search issues"
+              },
+              {
+                "kind": "test.ping"
+              }
             ],
             "has_settings": true
           },
@@ -272,10 +294,24 @@
               }
             ],
             "request_kinds": [
-              "object",
-              "change.diff",
-              "search",
-              "test.ping"
+              {
+                "kind": "scan"
+              },
+              {
+                "kind": "object",
+                "label": "Pipeline status"
+              },
+              {
+                "kind": "change.diff",
+                "label": "Read a file"
+              },
+              {
+                "kind": "search",
+                "label": "Find MRs"
+              },
+              {
+                "kind": "test.ping"
+              }
             ],
             "has_settings": true
           },
@@ -341,8 +377,16 @@
               }
             ],
             "request_kinds": [
-              "search",
-              "test.ping"
+              {
+                "kind": "scan"
+              },
+              {
+                "kind": "search",
+                "label": "Run a search"
+              },
+              {
+                "kind": "test.ping"
+              }
             ],
             "has_settings": true
           },
@@ -394,7 +438,7 @@
             "scopes": [],
             "event_kinds": [
               "message.mention",
-              "message.reply"
+              "message.thread_reply"
             ],
             "action_kinds": [
               {
@@ -409,9 +453,17 @@
               }
             ],
             "request_kinds": [
-              "search",
-              "object",
-              "test.ping"
+              {
+                "kind": "search",
+                "label": "Search pages"
+              },
+              {
+                "kind": "object",
+                "label": "Read a page"
+              },
+              {
+                "kind": "test.ping"
+              }
             ],
             "has_settings": true
           },
@@ -506,10 +558,24 @@
               }
             ],
             "request_kinds": [
-              "object",
-              "change.diff",
-              "search",
-              "test.ping"
+              {
+                "kind": "scan"
+              },
+              {
+                "kind": "object",
+                "label": "Pipeline status"
+              },
+              {
+                "kind": "change.diff",
+                "label": "Read a file"
+              },
+              {
+                "kind": "search",
+                "label": "Find MRs"
+              },
+              {
+                "kind": "test.ping"
+              }
             ],
             "has_settings": true
           },

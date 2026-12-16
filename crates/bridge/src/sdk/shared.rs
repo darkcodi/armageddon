@@ -336,6 +336,7 @@ impl Shared {
         {
             request_kinds.push(RequestKindDecl {
                 kind: StandardRequestKind::Scan.into(),
+                label: None,
                 params_schema: None,
                 result_schema: None,
             });

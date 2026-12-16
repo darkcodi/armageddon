@@ -196,6 +196,9 @@ pub struct ActionKindDecl {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct RequestKindDecl {
     pub kind: RequestKind,
+    /// A few words the app shows for what the bridge answers: "Search pages".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params_schema: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -343,6 +346,35 @@ mod tests {
             "action_kinds": [{"kind": "test.echo", "label": "Test", "preconditions": []}],
             "request_kinds": [{"kind": "test.ping"}]
         })
+    }
+
+    /// A request kind's label is kept, and one without a label is written without the key, as
+    /// it came.
+    #[test]
+    fn a_request_kind_label_is_kept_and_an_absent_one_is_not_written() {
+        let mut value = hello();
+        value["request_kinds"] = json!([
+            {"kind": "search", "label": "Search pages"},
+            {"kind": "test.ping"}
+        ]);
+        let parsed: Hello = from_value(value.clone()).unwrap();
+        assert_eq!(
+            parsed.request_kinds[0].label.as_deref(),
+            Some("Search pages")
+        );
+        assert_eq!(parsed.request_kinds[1].label, None);
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap()["request_kinds"],
+            value["request_kinds"]
+        );
+        // The facts the local API shows carry it.
+        let facts =
+            crate::local_api::HelloFacts::from_hello(&parsed, jiff::Timestamp::UNIX_EPOCH.into());
+        assert_eq!(
+            facts.request_kinds[0].label.as_deref(),
+            Some("Search pages")
+        );
+        assert_eq!(facts.request_kinds[1].label, None);
     }
 
     #[test]

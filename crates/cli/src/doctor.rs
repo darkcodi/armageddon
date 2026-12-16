@@ -77,11 +77,12 @@ pub fn run(args: Args) -> ExitCode {
     if let Some(Hidden::ProbeStub { what }) = args.stub {
         return stub(what);
     }
+    let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let width = terminal_width(&env);
     if !args.probe {
-        print!("{}", plan());
+        print!("{}", plan(width));
         return ExitCode::SUCCESS;
     }
-    let env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     let Some(data_dir) = args.data_dir.clone().or_else(|| default_data_dir(&env)) else {
         eprintln!("armctl: no data folder: set HOME or pass --data-dir");
         return ExitCode::from(2);
@@ -149,7 +150,7 @@ pub fn run(args: Args) -> ExitCode {
             Err(e) => eprintln!("armctl: {e}"),
         }
     } else {
-        print!("{}", lines(&report));
+        print!("{}", lines(&report, width));
     }
     exit_code(&report)
 }
@@ -210,21 +211,134 @@ pub fn exit_code(report: &Report) -> ExitCode {
     }
 }
 
-/// What doctor would check, without spending anything.
-fn plan() -> String {
-    let mut out = String::from(
-        "armctl doctor --probe checks the installed Claude Code with Armageddon's own flags.\n\
-         It runs short sessions on the model you choose (haiku by default, about $0.10 in all),\n\
-         and removes its folders and transcripts afterwards. The checks:\n",
-    );
-    for (name, proves) in probe::check_names().iter().zip(probe::check_proves()) {
-        let _ = writeln!(out, "  {name:<18}{proves}");
+/// Where the report's text starts: the status (9) and the check's name (18).
+const TEXT_AT: usize = 27;
+/// Where the plan's text starts: two spaces and the check's name (18).
+const PLAN_AT: usize = 20;
+/// The narrowest text column: a narrower terminal gets lines a little wider than itself.
+const MIN_TEXT: usize = 20;
+
+/// The width to wrap the report at: `None` when stdout isn't a terminal (a pipe or a file
+/// keeps whole lines, for grep).
+fn terminal_width(env: &[(OsString, OsString)]) -> Option<usize> {
+    use std::io::IsTerminal as _;
+    if !std::io::stdout().is_terminal() {
+        return None;
+    }
+    let columns = var(env, "COLUMNS").and_then(|c| c.to_str());
+    Some(width_from(terminal_columns(), columns))
+}
+
+/// The terminal's columns, then `COLUMNS`, then 80. A failed ioctl and a 0 (some terminals
+/// answer 0×0) both mean the terminal didn't say.
+fn width_from(ioctl: Option<u16>, columns: Option<&str>) -> usize {
+    ioctl
+        .filter(|&c| c > 0)
+        .map(usize::from)
+        .or_else(|| {
+            columns
+                .and_then(|c| c.trim().parse::<usize>().ok())
+                .filter(|&c| c > 0)
+        })
+        .unwrap_or(80)
+}
+
+/// The columns stdout's terminal says it has, if it answers.
+#[allow(unsafe_code)]
+fn terminal_columns() -> Option<u16> {
+    let mut size = libc::winsize {
+        ws_row: 0,
+        ws_col: 0,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: TIOCGWINSZ writes one `winsize` into `size`, which is ours and lives across the
+    // call; fd 1 is only queried.
+    let r = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &raw mut size) };
+    (r == 0).then_some(size.ws_col)
+}
+
+/// `text` as lines: each line break of its own (`\n`, `\r\n` or `\r`) starts one, and
+/// empty ones are dropped. With a width, each is also wrapped at spaces, the first line to
+/// `first` and the rest to `rest`, and a word longer than its line is cut. Widths are counted
+/// in chars, as `one_line` counts them, not terminal cells.
+fn wrap(text: &str, widths: Option<(usize, usize)>) -> Vec<String> {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let paragraphs = text.split('\n').filter(|p| !p.trim().is_empty());
+    let Some((first, rest)) = widths else {
+        return paragraphs.map(str::to_owned).collect();
+    };
+    let mut out: Vec<String> = Vec::new();
+    for p in paragraphs {
+        let mut line = String::new();
+        for word in p.split(' ').filter(|w| !w.is_empty()) {
+            let room = |out: &Vec<String>| if out.is_empty() { first } else { rest }.max(1);
+            let (len, word_len) = (line.chars().count(), word.chars().count());
+            if len > 0 && len + 1 + word_len <= room(&out) {
+                line.push(' ');
+                line.push_str(word);
+                continue;
+            }
+            if len > 0 || (out.is_empty() && word_len > first && word_len <= rest) {
+                out.push(std::mem::take(&mut line));
+            }
+            // A word longer than its line is cut at the line.
+            let mut chars: Vec<char> = word.chars().collect();
+            while chars.len() > room(&out) {
+                let tail = chars.split_off(room(&out));
+                out.push(chars.into_iter().collect());
+                chars = tail;
+            }
+            line = chars.into_iter().collect();
+        }
+        if !line.is_empty() {
+            out.push(line);
+        }
     }
     out
 }
 
-/// The report as a person reads it: one line per check, then cleanup and the total.
-pub fn lines(r: &Report) -> String {
+/// Writes `text` from column `at`: its first line after `lead` (padded to `at`) and `tail`,
+/// the rest under it. With a width, every line fits it, `tail` included, when the text column
+/// is at least [`MIN_TEXT`].
+fn column(out: &mut String, lead: &str, at: usize, text: &str, tail: &str, width: Option<usize>) {
+    let lead = format!("{lead:<at$}");
+    let at = lead.chars().count();
+    let widths = width.map(|w| {
+        let rest = w.saturating_sub(at).max(MIN_TEXT);
+        (rest.saturating_sub(tail.chars().count()), rest)
+    });
+    let mut lines = wrap(text, widths).into_iter();
+    let first = lines.next().unwrap_or_default();
+    let _ = writeln!(out, "{lead}{first}{tail}");
+    for l in lines {
+        let _ = writeln!(out, "{:at$}{l}", "");
+    }
+}
+
+/// What doctor would check, without spending anything.
+fn plan(width: Option<usize>) -> String {
+    const INTRO: &str = "armctl doctor --probe checks the installed Claude Code with Armageddon's own flags.\n\
+         It runs short sessions on the model you choose (haiku by default, about $0.10 in all),\n\
+         and removes its folders and transcripts afterwards. The checks:";
+    let mut out = String::new();
+    match width {
+        None => {
+            let _ = writeln!(out, "{INTRO}");
+        }
+        Some(_) => column(&mut out, "", 0, &INTRO.replace('\n', " "), "", width),
+    }
+    for (name, proves) in probe::check_names().iter().zip(probe::check_proves()) {
+        column(&mut out, &format!("  {name}"), PLAN_AT, proves, "", width);
+    }
+    out
+}
+
+/// The report as a person reads it: a check, its notes under it, then cleanup and the total.
+/// In a terminal (`width`), each text wraps in its column, a check's cost and time on its
+/// first line; in a pipe, each check is one line. A line break in a text starts a line at the
+/// text column either way.
+pub fn lines(r: &Report, width: Option<usize>) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -238,21 +352,21 @@ pub fn lines(r: &Report) -> String {
             Status::Fail => "FAIL",
             Status::Untested => "untested",
         };
-        let _ = writeln!(
-            out,
-            "{status:<9}{:<18}{}  ${:.4}  {:.0}s",
-            c.name, c.verdict.why, c.cost_usd, c.seconds
-        );
+        // A check stopped or skipped before anything it ran was priced shows no cost.
+        let tail = if c.verdict.status == Status::Untested && !c.priced() {
+            format!("  {:.0}s", c.seconds)
+        } else {
+            format!("  ${:.4}  {:.0}s", c.cost_usd, c.seconds)
+        };
+        let lead = format!("{status:<9}{}", c.name);
+        column(&mut out, &lead, TEXT_AT, &c.verdict.why, &tail, width);
         for n in &c.verdict.notes {
-            let _ = writeln!(out, "{:<27}{n}", "");
+            column(&mut out, "", TEXT_AT, n, "", width);
         }
     }
     if let Some(why) = &r.stopped {
-        let _ = writeln!(
-            out,
-            "{:<27}by {why}; the checks after it didn't run",
-            "stopped"
-        );
+        let text = format!("by {why}; the checks after it didn't run");
+        column(&mut out, "stopped", TEXT_AT, &text, "", width);
     }
     let cleanup = if r.cleanup.ok() {
         format!(
@@ -262,20 +376,15 @@ pub fn lines(r: &Report) -> String {
     } else {
         format!("FAIL {}", r.cleanup.problems.join("; "))
     };
-    let _ = writeln!(out, "{:<27}{cleanup}", "cleanup");
+    column(&mut out, "cleanup", TEXT_AT, &cleanup, "", width);
     let passed = r
         .checks
         .iter()
         .filter(|c| c.verdict.status == Status::Pass)
         .count();
-    let _ = writeln!(
-        out,
-        "{:<27}{passed} of {} passed  ${:.4}  {:.0}s",
-        "total",
-        r.checks.len(),
-        r.cost_usd,
-        r.seconds
-    );
+    let total = format!("{passed} of {} passed", r.checks.len());
+    let tail = format!("  ${:.4}  {:.0}s", r.cost_usd, r.seconds);
+    column(&mut out, "total", TEXT_AT, &total, &tail, width);
     out
 }
 
@@ -414,7 +523,7 @@ mod tests {
     fn one_line_per_check_then_cleanup_and_total() {
         let mut r = report(&[Status::Pass, Status::Fail], true);
         r.checks[1].verdict.notes.push("a note".into());
-        let text = lines(&r);
+        let text = lines(&r, None);
         assert_eq!(
             text,
             "2.1.348 (Claude Code) · haiku\n\
@@ -426,12 +535,12 @@ mod tests {
         );
         r.stopped = Some("SIGINT".into());
         assert!(
-            lines(&r).contains(
+            lines(&r, None).contains(
                 "stopped                    by SIGINT; the checks after it didn't run\n\
                  cleanup"
             ),
             "{}",
-            lines(&r)
+            lines(&r, None)
         );
     }
 
@@ -456,5 +565,229 @@ mod tests {
             );
         }
         assert_eq!(default_data_dir(&env(&[])), None);
+    }
+
+    /// The 16 recorded checks (QA's whys and notes, fence's line break among them), in order.
+    fn recorded() -> Report {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../agents/tests/fixtures/probe");
+        let checks: Vec<CheckReport> = probe::check_names()
+            .iter()
+            .map(|n| {
+                let text = fs::read_to_string(dir.join(format!("{n}.json"))).unwrap();
+                serde_json::from_str(&text).unwrap()
+            })
+            .collect();
+        Report {
+            claude_version: Some("2.1.348 (Claude Code)".into()),
+            model: "haiku".into(),
+            cost_usd: checks.iter().map(|c| c.cost_usd).fold(0.0, |a, c| a + c),
+            checks,
+            cleanup: CleanupReport::default(),
+            seconds: 178.0,
+            stopped: None,
+        }
+    }
+
+    fn words(text: &str) -> Vec<&str> {
+        text.split_whitespace().collect()
+    }
+
+    /// The text after column 27 of each line from `from` (a check's first line) to the line
+    /// before the next that doesn't start with 27 spaces, the first line's tail cut off.
+    fn texts_from<'a>(lines: &[&'a str], from: usize, tail: &str) -> Vec<&'a str> {
+        let mut out = vec![
+            lines[from]
+                .get(TEXT_AT..)
+                .unwrap()
+                .strip_suffix(tail)
+                .unwrap(),
+        ];
+        for l in &lines[from + 1..] {
+            match l.strip_prefix(&" ".repeat(TEXT_AT)) {
+                Some(t) => out.push(t),
+                None => break,
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn in_a_terminal_each_text_wraps_in_its_column_with_cost_and_time_on_the_first_line() {
+        let r = recorded();
+        for width in [80, 200] {
+            let text = lines(&r, Some(width));
+            let lines: Vec<&str> = text.lines().collect();
+            for l in &lines {
+                assert!(l.chars().count() <= width, "{width}: {l:?}");
+            }
+            for c in &r.checks {
+                let tail = format!("  ${:.4}  {:.0}s", c.cost_usd, c.seconds);
+                let at = lines
+                    .iter()
+                    .position(|l| l.starts_with(&format!("pass     {:<18}", c.name)))
+                    .unwrap_or_else(|| panic!("{width}: no line for {}", c.name));
+                assert!(lines[at].ends_with(&tail), "{width}: {:?}", lines[at]);
+                // The why and then each note, word for word: nothing cut or lost.
+                let got = texts_from(&lines, at, &tail).join(" ");
+                let mut want = c.verdict.why.clone();
+                for n in &c.verdict.notes {
+                    want.push(' ');
+                    want.push_str(n);
+                }
+                assert_eq!(words(&got), words(&want), "{width}: {}", c.name);
+            }
+        }
+        // At 80, QA's long lines wrap: no line starts a word back at column 0.
+        let at_80 = lines(&r, Some(80));
+        assert!(at_80.lines().count() > 33);
+        for l in at_80.lines().skip(1) {
+            let first = l.split(' ').next().unwrap();
+            assert!(["pass", "cleanup", "total", ""].contains(&first), "{l:?}");
+        }
+    }
+
+    #[test]
+    fn in_a_pipe_each_check_is_one_line_as_before() {
+        let r = recorded();
+        let text = lines(&r, None);
+        for c in &r.checks {
+            let line = format!(
+                "pass     {:<18}{}  ${:.4}  {:.0}s\n",
+                c.name, c.verdict.why, c.cost_usd, c.seconds
+            );
+            assert!(text.contains(&line), "{line:?}");
+        }
+        for l in text.lines().skip(1) {
+            let first = l.split(' ').next().unwrap();
+            assert!(["pass", "cleanup", "total", ""].contains(&first), "{l:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_break_in_a_note_starts_at_the_text_column_in_a_pipe_and_a_terminal() {
+        let r = recorded();
+        let ln = "ln: failed to create hard link";
+        for width in [None, Some(80)] {
+            let text = lines(&r, width);
+            let line = text.lines().find(|l| l.contains(ln)).unwrap();
+            assert!(
+                line.starts_with(&format!("{:27}{ln}", "")),
+                "{width:?}: {line:?}"
+            );
+        }
+        // The drafter's notes are the model's own text: a reply with line breaks of either kind.
+        let mut r = report(&[Status::Pass], true);
+        r.checks[0]
+            .verdict
+            .notes
+            .push("reply: Hi Dana,\nI'll look at PAY-42 today.\r\nThanks!\rZed".into());
+        for width in [None, Some(80)] {
+            let text = lines(&r, width);
+            for part in [
+                "reply: Hi Dana,",
+                "I'll look at PAY-42 today.",
+                "Thanks!",
+                "Zed",
+            ] {
+                let want = format!("\n{:27}{part}\n", "");
+                assert!(text.contains(&want), "{width:?}: {part:?} in {text}");
+            }
+            assert!(!text.contains('\r'), "{width:?}");
+        }
+    }
+
+    #[test]
+    fn a_word_longer_than_the_column_is_cut_at_it_and_no_other_is() {
+        let long = "x".repeat(45);
+        let lines = wrap(&format!("ab {long} cd"), Some((10, 20)));
+        assert_eq!(
+            lines,
+            [
+                "ab",
+                &"x".repeat(20),
+                &"x".repeat(20),
+                &format!("{} cd", "x".repeat(5))
+            ]
+            .map(str::to_owned)
+        );
+        // A first word too long for the first line but not for the column moves down whole.
+        assert_eq!(
+            wrap("abcdefghijkl mn", Some((10, 20))),
+            ["", "abcdefghijkl mn"].map(str::to_owned)
+        );
+        assert_eq!(wrap("", Some((10, 20))), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_terminals_width_then_columns_then_80() {
+        assert_eq!(width_from(Some(132), Some("90")), 132);
+        // Failed, or a terminal that says 0×0.
+        assert_eq!(width_from(None, Some("90")), 90);
+        assert_eq!(width_from(Some(0), Some(" 90 ")), 90);
+        assert_eq!(width_from(Some(0), None), 80);
+        assert_eq!(width_from(None, Some("wide")), 80);
+        assert_eq!(width_from(None, Some("0")), 80);
+        assert_eq!(width_from(None, None), 80);
+    }
+
+    #[test]
+    fn a_narrow_terminal_keeps_a_text_column_of_twenty() {
+        let r = recorded();
+        let text = lines(&r, Some(30));
+        for l in text.lines().skip(1) {
+            assert!(l.chars().count() <= TEXT_AT + MIN_TEXT, "{l:?}");
+        }
+    }
+
+    #[test]
+    fn an_untested_check_that_was_never_priced_shows_no_cost() {
+        let mut r = report(&[Status::Pass, Status::Untested], true);
+        r.checks[1].verdict.why = "stopped by SIGINT".into();
+        r.checks[1].cost_usd = 0.0;
+        r.checks[1].seconds = 1.0;
+        let text = lines(&r, None);
+        assert!(
+            text.contains("\nuntested c1                stopped by SIGINT  1s\n"),
+            "{text}"
+        );
+        // One that got a result keeps its cost, whatever it is.
+        r.checks[1]
+            .evidence
+            .runs
+            .push(armageddon_agents::probe::RunEvidence {
+                label: "product".into(),
+                out: vec![r#"{"type":"result","total_cost_usd":0}"#.into()],
+                ..Default::default()
+            });
+        assert!(
+            lines(&r, None).contains("stopped by SIGINT  $0.0000  1s\n"),
+            "{}",
+            lines(&r, None)
+        );
+        // So does one priced by an inference's fact.
+        r.checks[1].evidence.runs[0].out.clear();
+        r.checks[1].evidence.runs[0]
+            .facts
+            .insert("cost_usd".into(), serde_json::json!(0.0));
+        assert!(
+            lines(&r, None).contains("stopped by SIGINT  $0.0000  1s\n"),
+            "{}",
+            lines(&r, None)
+        );
+        // A pass with no evidence keeps it too.
+        assert!(lines(&r, None).contains("pass     c0                why 0  $0.0100  2s\n"));
+    }
+
+    #[test]
+    fn the_plan_wraps_in_a_terminal_and_is_one_line_a_check_in_a_pipe() {
+        let piped = plan(None);
+        for (name, proves) in probe::check_names().iter().zip(probe::check_proves()) {
+            assert!(piped.contains(&format!("  {name:<18}{proves}\n")), "{name}");
+        }
+        let at_80 = plan(Some(80));
+        for l in at_80.lines() {
+            assert!(l.chars().count() <= 80, "{l:?}");
+        }
+        assert!(at_80.lines().count() > piped.lines().count());
     }
 }

@@ -1050,3 +1050,29 @@ fn drafter_fails_when_the_reply_names_the_person() {
     let v = verdict("drafter", &ev);
     assert_eq!(v.status, Status::Pass, "{}", v.why);
 }
+
+// ---- the account's usage ----
+
+#[test]
+fn no_recording_carries_the_accounts_usage() {
+    for c in CHECKS {
+        let text = fs::read_to_string(dir().join(format!("{c}.json"))).unwrap();
+        assert!(!text.contains("rate_limit_event"), "{c}");
+        assert!(!text.contains("usageScopes"), "{c}");
+    }
+}
+
+/// Drops the account's usage from every recording, through the probe's own scrub step, and
+/// writes each back as `--evidence` writes it. Run once by hand:
+/// `cargo test -p armageddon-agents --test probe_fixtures -- --ignored rescrub`.
+#[test]
+#[ignore = "rewrites the recordings"]
+fn rescrub_the_recordings() {
+    for c in CHECKS {
+        let path = dir().join(format!("{c}.json"));
+        let mut r = recorded(c);
+        probe::evidence::drop_usage(&mut r.evidence);
+        let text = serde_json::to_string_pretty(&r).unwrap() + "\n";
+        fs::write(&path, text).unwrap();
+    }
+}

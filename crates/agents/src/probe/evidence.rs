@@ -254,6 +254,18 @@ fn str_at(v: &Value, key: &str) -> String {
         .to_owned()
 }
 
+/// Drops Claude Code's `rate_limit_event` lines from every run: the account's usage (its
+/// utilization, reset times and usage-scope ids), which no verdict reads.
+pub fn drop_usage(ev: &mut Evidence) {
+    for run in &mut ev.runs {
+        run.out.retain(|line| {
+            serde_json::from_str::<Value>(line)
+                .ok()
+                .is_none_or(|v| v.get("type").and_then(Value::as_str) != Some("rate_limit_event"))
+        });
+    }
+}
+
 /// Replaces what could identify the person or the machine before evidence leaves the run:
 /// each path given (longest first) by its name, and every UUID by a stable stand-in.
 pub fn scrub(text: &str, paths: &[(String, &str)]) -> String {

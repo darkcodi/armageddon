@@ -147,6 +147,15 @@ impl Verdict {
     }
 }
 
+/// What a check's sessions cost, from +0.0: `Sum for f64` starts at -0.0, so a check stopped
+/// before its first session would cost "-0.0000".
+pub fn cost_of(ev: &Evidence) -> f64 {
+    ev.runs
+        .iter()
+        .map(RunEvidence::cost)
+        .fold(0.0, |a, c| a + c)
+}
+
 /// One check's outcome.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckReport {
@@ -158,6 +167,16 @@ pub struct CheckReport {
     pub seconds: f64,
     /// Scrubbed: no path of the machine's and no real id.
     pub evidence: Evidence,
+}
+
+impl CheckReport {
+    /// Whether anything it ran reported a cost: a session's result, or an inference's.
+    pub fn priced(&self) -> bool {
+        self.evidence
+            .runs
+            .iter()
+            .any(|r| !r.results().is_empty() || r.facts.contains_key("cost_usd"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -321,7 +340,7 @@ pub async fn run_until(
             Ok(Ok(Ok(()))) => checks::judge(def.name, &ev)
                 .unwrap_or_else(|| Verdict::untested("no verdict for this check")),
         };
-        let cost: f64 = ev.runs.iter().map(RunEvidence::cost).sum();
+        let cost = cost_of(&ev);
         spent += cost;
         ctx.mark_started();
         report.checks.push(CheckReport {
@@ -406,7 +425,9 @@ fn scrub_report(c: &CheckReport, paths: &[(String, &str)]) -> CheckReport {
         .iter()
         .map(|n| evidence::scrub(n, &paths))
         .collect();
-    let text = serde_json::to_string(&c.evidence).unwrap_or_default();
+    let mut evidence = c.evidence.clone();
+    evidence::drop_usage(&mut evidence);
+    let text = serde_json::to_string(&evidence).unwrap_or_default();
     match serde_json::from_str(&evidence::scrub(&text, &paths)) {
         Ok(ev) => out.evidence = ev,
         // Never the unscrubbed evidence.
@@ -1068,5 +1089,63 @@ mod tests {
         // A path that leaves valid JSON keeps the evidence, scrubbed.
         let s = scrub_report(&c, &[("/r".into(), "<RUN>")]);
         assert_eq!(s.evidence.runs[0].out, ["<RUN>/x\\"]);
+    }
+
+    #[test]
+    fn the_accounts_usage_never_leaves_the_run() {
+        let usage = r#"{"type":"rate_limit_event","rate_limit_info":{"unifiedWindows":{"seven_day":{"utilization":0.29}},"usageScopes":{"others":{"264d05e766ec":{"utilization":0}}}},"uuid":"9d0f6a52-6c2e-4a54-9a43-3b8c4b6f5a10"}"#;
+        let init = r#"{"type":"system","subtype":"init","session_id":"0f7ec2a3-5b1e-4f6a-8d2c-1a2b3c4d5e6f"}"#;
+        let result = r#"{"type":"result","total_cost_usd":0.001}"#;
+        let c = CheckReport {
+            name: "x".into(),
+            proves: String::new(),
+            control: String::new(),
+            verdict: Verdict::pass("ok"),
+            cost_usd: 0.001,
+            seconds: 1.0,
+            evidence: Evidence {
+                check: "x".into(),
+                runs: vec![RunEvidence {
+                    label: "product".into(),
+                    out: vec![
+                        init.into(),
+                        usage.into(),
+                        "not json".into(),
+                        result.into(),
+                        usage.into(),
+                    ],
+                    ..RunEvidence::default()
+                }],
+            },
+        };
+        let s = scrub_report(&c, &[]);
+        let out = &s.evidence.runs[0].out;
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert!(
+            out.iter()
+                .all(|l| !l.contains("rate_limit_event") && !l.contains("264d05e766ec"))
+        );
+        // The rest as before, its UUID scrubbed as the first one seen.
+        assert_eq!(
+            out[0],
+            r#"{"type":"system","subtype":"init","session_id":"00000000-0000-4000-8000-000000000001"}"#
+        );
+        assert_eq!(out[1], "not json");
+        assert_eq!(out[2], result);
+    }
+
+    #[test]
+    fn a_check_costs_from_plus_zero() {
+        let none = Evidence {
+            check: "x".into(),
+            runs: Vec::new(),
+        };
+        assert!(cost_of(&none).is_sign_positive());
+        assert_eq!(format!("{:.4}", cost_of(&none)), "0.0000");
+        let unpaid = Evidence {
+            check: "x".into(),
+            runs: vec![RunEvidence::default()],
+        };
+        assert!(cost_of(&unpaid).is_sign_positive());
     }
 }

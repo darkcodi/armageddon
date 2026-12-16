@@ -742,3 +742,36 @@ async fn a_stop_while_claude_reports_its_version_is_a_stop() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_check_stopped_before_it_records_a_run_costs_nothing_not_minus_zero() {
+    // schema records its run only when its call returns: stopped while the call hangs, as
+    // QA's Ctrl-C did, it has none.
+    let p = Probe::new(&json!({"inference": ["hang"], "turns": []}));
+    let cfg = p.config(&["schema", "mcp"]);
+    let log = p.log.clone();
+    let stop = async move {
+        while !log.join("stdin.txt").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        "SIGINT".to_owned()
+    };
+    let r = within(
+        Duration::from_secs(20),
+        "the stopped probe",
+        probe::run_until(cfg, stop),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.stopped.as_deref(), Some("SIGINT"));
+    let whys: Vec<&str> = r.checks.iter().map(|c| c.verdict.why.as_str()).collect();
+    assert_eq!(r.checks.len(), 1, "{whys:?} {:?}", r.claude_version);
+    let c = &r.checks[0];
+    assert_eq!(c.verdict.why, "stopped by SIGINT");
+    assert!(c.evidence.runs.is_empty(), "{:?}", c.evidence.runs);
+    assert!(c.cost_usd.is_sign_positive(), "{}", c.cost_usd);
+    assert_eq!(format!("{:.4}", c.cost_usd), "0.0000");
+    assert!(!c.priced());
+    assert!(r.cost_usd.is_sign_positive());
+}

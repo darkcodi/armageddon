@@ -745,6 +745,15 @@ fn unquote(word: &str) -> String {
 /// The mock's `.input` in the form: 28 tall, rounded 8, the input fill (the background in the
 /// dark), a 1 px line, the ring and the selection's halo while focused, red when it has a
 /// problem.
+/// A field's fill: the window's background in dark, the input background in light.
+fn field_fill(cx: &App) -> gpui::Hsla {
+    if cx.theme().mode.is_dark() {
+        cx.theme().background
+    } else {
+        States::current(cx).input_background.0
+    }
+}
+
 fn field(
     input: &Entity<InputState>,
     mono: bool,
@@ -755,11 +764,7 @@ fn field(
 ) -> gpui::Div {
     let theme = cx.theme();
     let states = States::current(cx);
-    let fill = if theme.mode.is_dark() {
-        theme.background
-    } else {
-        states.input_background.0
-    };
+    let fill = field_fill(cx);
     let focused = input.focus_handle(cx).is_focused(window);
     let line = if problem {
         states.failed.solid.0
@@ -776,15 +781,26 @@ fn field(
         .px_0()
         .py_0()
         .text_size(px(size))
-        .when(mono, |s| s.font_family(MONO))
-        .when_some(suffix, |s, suffix| s.suffix(suffix))
-        // Its suffix keeps a gap on its right the frame doesn't have.
-        .pr_0();
+        .when(mono, |s| s.font_family(MONO));
+    // A suffix goes after the input, not in its own suffix, which keeps 11 px on its right
+    // the frame doesn't have (QA 8f779cc/02): the frame's lock is the field's padding from
+    // its edge.
+    let element = match suffix {
+        Some(suffix) => h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().child(element))
+            .child(div().flex_none().child(suffix))
+            .into_any_element(),
+        None => element.into_any_element(),
+    };
     h_flex()
         .h(px(28.))
         .min_w_0()
         .flex_1()
-        .px(px(10.))
+        // The mock's border is an inset shadow, inside its 10 px: here it takes 1 of them.
+        .px(px(9.))
         .rounded(px(8.))
         .bg(fill)
         .border_1()
@@ -1123,12 +1139,7 @@ impl AddDialog {
     /// Copy, and the note with Regenerate….
     fn token_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = cx.theme();
-        let states = States::current(cx);
-        let fill = if theme.mode.is_dark() {
-            theme.background
-        } else {
-            states.input_background.0
-        };
+        let fill = field_fill(cx);
         // JetBrains Mono's 0.6 em advance and the mock's 0.08 em between, each dot at its own
         // place (see the page's token row).
         const DOT: f32 = 12. * (0.6 + 0.08);

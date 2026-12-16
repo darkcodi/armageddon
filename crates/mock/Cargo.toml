@@ -1,0 +1,26 @@
+[package]
+name = "armageddon-mock"
+description = "A bridge built on the SDK that plays scenarios: Armageddon's stand-in for real sources, in tests, QA and the demo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+armageddon-bridge = { workspace = true, features = ["sdk"] }
+armageddon-proto.workspace = true
+jiff.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
+toml.workspace = true
+
+[dev-dependencies]
+armageddon-bridge = { workspace = true, features = ["sdk", "testing"] }
+reqwest.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+
+[lints]
+workspace = true

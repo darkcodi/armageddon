@@ -21,6 +21,7 @@ publish = false
 armageddon-agents = { path = "crates/agents" }
 armageddon-bridge = { path = "crates/bridge", default-features = false }
 armageddon-core = { path = "crates/core" }
+armageddon-mock = { path = "crates/mock" }
 armageddon-proto = { path = "crates/proto" }
 
 # Theirs.
@@ -75,6 +76,8 @@ sha2 = "=0.11.3"
 tempfile = "=3.27.0"
 thiserror = "=2.0.21"
 tokio = { version = "=1.54.2", default-features = false }
+# The mock bridge's scenarios (fixtures/scenarios): reading TOML into serde types, nothing else.
+toml = { version = "=1.2.3", default-features = false, features = ["std", "serde", "parse"] }
 # Driving a router in the daemon's unit tests; axum depends on it already.
 tower = { version = "=0.5.3", default-features = false, features = ["util"] }
 # A panic in a handler answers 500 with SPEC §16's body.

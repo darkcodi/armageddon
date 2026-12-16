@@ -1,0 +1,427 @@
+//! Actions change the mock's world, and end as the scenario, a flag or a queued outcome says;
+//! requests are answered from the world.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod common;
+
+use std::time::Duration;
+
+use armageddon_bridge::sdk::{Bridge, Scanned};
+use armageddon_bridge::testing::{FakeClock, FakeDaemon};
+use armageddon_mock::{Mock, Outcome, Scenario, executions, queue};
+use armageddon_proto::hello::Scope;
+use armageddon_proto::{Timestamp, Window};
+use common::*;
+use serde_json::{Value, json};
+
+const SAM: &str = "slack:msg:C0123:1734259000.000050";
+const DANA: &str = "slack:msg:C0123:1734259200.000100";
+
+fn reply(text: &str) -> Value {
+    json!({"in": DANA, "text": text, "text_format": "plain"})
+}
+
+/// The ref and url a reply made at the story's now has: Slack's ts is its time.
+fn made_now() -> (String, String) {
+    let secs = now().as_jiff().as_second();
+    (
+        format!("slack:msg:C0123:{secs}.000000"),
+        format!("https://acme.slack.com/archives/C0123/p{secs}000000"),
+    )
+}
+
+async fn thread(played: &Played, daemon: &FakeDaemon, of: &str) -> Vec<Value> {
+    let (outcome, events) = ask(played, daemon, "thread", json!({"ref": of})).await;
+    assert_eq!(outcome["status"], "completed", "{outcome}");
+    events
+}
+
+/// Asks the mock, as the daemon would, and waits for the outcome: it and the events pushed for
+/// the request.
+async fn ask(
+    played: &Played,
+    daemon: &FakeDaemon,
+    kind: &str,
+    params: Value,
+) -> (Value, Vec<Value>) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    let id = format!(
+        "req_01JFAX3K6Q0W8M9V2B7N4C{:04}",
+        NEXT.fetch_add(1, Ordering::SeqCst)
+    );
+    let body = json!({
+        "request_id": id,
+        "kind": kind,
+        "params": params,
+        "deadline": "2099-01-01T00:00:00Z"
+    });
+    let (status, answer) = call(
+        http()
+            .post(played.url("/v1/requests"))
+            .body(serde_json::to_vec(&body).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 202, "{answer}");
+    let mut found = None;
+    until("the request's outcome", || {
+        found = daemon
+            .outcomes()
+            .into_iter()
+            .find(|o| o["request_id"] == id.as_str());
+        found.is_some()
+    })
+    .await;
+    let events = events(daemon)
+        .into_iter()
+        .filter(|e| e["request_id"] == id.as_str())
+        .collect();
+    (found.unwrap(), events)
+}
+
+fn ids(events: &[Value]) -> Vec<&str> {
+    events.iter().map(|e| e["id"].as_str().unwrap()).collect()
+}
+
+async fn scan(mock: &Mock, played: &Played, id: &str, from: &str, to: &str) -> Vec<Value> {
+    let scope = Scope {
+        id: id.parse().unwrap(),
+        label: id.into(),
+        kind: "channel".into(),
+        interval_seconds: Some(60),
+    };
+    let window = Window::new(
+        Timestamp::parse(from).unwrap(),
+        Timestamp::parse(to).unwrap(),
+    )
+    .unwrap();
+    let Scanned::Complete(events) = mock.scan(&scope, window, played.running.ctx()).await else {
+        panic!("not complete");
+    };
+    events
+        .into_iter()
+        .map(|e| serde_json::to_value(e).unwrap())
+        .collect()
+}
+
+async fn slack(mock: Mock, daemon: &FakeDaemon, dir: &std::path::Path) -> (Played, FakeClock) {
+    let clock = FakeClock::manual_at(now());
+    (play(mock, daemon, dir, &clock).await, clock)
+}
+
+/// A reply is a message by the account in the thread: its receipt names it, the next scan of
+/// its channel finds it (not the mentions scope, a search for mentions), and so does `thread`.
+#[tokio::test]
+async fn a_reply_is_in_the_world_as_its_receipt_says() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::new(Scenario::named("slack").unwrap());
+    let (played, clock) = slack(mock.clone(), &daemon, dir.path()).await;
+    assert_eq!(ids(&thread(&played, &daemon, DANA).await), [SAM, DANA]);
+
+    let (status, _) = act(&played, 1, "message.reply", reply("Looking now"), json!({})).await;
+    assert_eq!(status, 202);
+    let outcome = outcome(&daemon, 1).await;
+    let (r#ref, url) = made_now();
+    assert_eq!(outcome["status"], "succeeded", "{outcome}");
+    assert_eq!(outcome["receipt"]["ref"], r#ref.as_str());
+    assert_eq!(outcome["receipt"]["url"], url.as_str());
+
+    clock.advance(Duration::from_secs(1));
+    let scanned = scan(
+        &mock,
+        &played,
+        "channel:C0123",
+        "2026-12-15T11:00:00Z",
+        "2026-12-15T11:25:00Z",
+    )
+    .await;
+    assert_eq!(ids(&scanned), [r#ref.as_str()]);
+    let made = &scanned[0];
+    assert_eq!(made["kind"], "message.thread_reply");
+    assert_eq!(made["subject"], SAM);
+    assert_eq!(made["subject_title"], "#team-payments: release planning");
+    assert_eq!(made["actor"]["id"], "U0ZZZ");
+    assert_eq!(made["text"], "Looking now");
+    assert_eq!(made["occurred_at"], "2026-12-15T11:24:00Z");
+    assert_eq!(made["scope"], "channel:C0123");
+    assert!(
+        scan(
+            &mock,
+            &played,
+            "mentions",
+            "2026-12-15T11:00:00Z",
+            "2026-12-15T11:25:00Z"
+        )
+        .await
+        .is_empty()
+    );
+    assert_eq!(
+        ids(&thread(&played, &daemon, SAM).await),
+        [SAM, DANA, r#ref.as_str()]
+    );
+    assert_eq!(executions(dir.path()).unwrap()[&key(1)], 1);
+}
+
+/// `not_replied_since` holds until the account replies in the thread after that time.
+#[tokio::test]
+async fn not_replied_since_is_checked_against_the_world() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (played, _clock) = slack(
+        Mock::new(Scenario::named("slack").unwrap()),
+        &daemon,
+        dir.path(),
+    )
+    .await;
+    let since = |t: &str| json!({"not_replied_since": t});
+    act(
+        &played,
+        1,
+        "message.reply",
+        reply("first"),
+        since("2026-12-15T10:00:00Z"),
+    )
+    .await;
+    assert_eq!(outcome(&daemon, 1).await["status"], "succeeded");
+
+    // A rejected call leaves a queued outcome for the next.
+    queue(
+        dir.path(),
+        "message.reply",
+        &"unknown:lost".parse().unwrap(),
+    )
+    .unwrap();
+    act(
+        &played,
+        2,
+        "message.reply",
+        reply("second"),
+        since("2026-12-15T11:00:00Z"),
+    )
+    .await;
+    let refused = outcome(&daemon, 2).await;
+    assert_eq!(refused["status"], "rejected", "{refused}");
+    assert_eq!(refused["error"]["code"], "precondition_failed");
+    assert_eq!(refused["error"]["field"], "preconditions.not_replied_since");
+
+    act(
+        &played,
+        3,
+        "message.reply",
+        reply("third"),
+        since("2026-12-15T11:30:00Z"),
+    )
+    .await;
+    assert_eq!(outcome(&daemon, 3).await["status"], "unknown");
+    assert_eq!(
+        thread(&played, &daemon, DANA).await.len(),
+        4,
+        "the second isn't in it"
+    );
+}
+
+/// A queued outcome is for the next call alone; failed changes nothing; then the scenario's.
+#[tokio::test]
+async fn a_queued_outcome_is_for_the_next_call_alone() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (played, _clock) = slack(
+        Mock::new(Scenario::named("slack").unwrap()),
+        &daemon,
+        dir.path(),
+    )
+    .await;
+    let failed: Outcome = "failed:upstream_error:Slack answered 500".parse().unwrap();
+    queue(dir.path(), "message.reply", &failed).unwrap();
+
+    act(&played, 1, "message.reply", reply("one"), json!({})).await;
+    let first = outcome(&daemon, 1).await;
+    assert_eq!(first["status"], "failed", "{first}");
+    assert_eq!(first["error"]["code"], "upstream_error");
+    assert_eq!(first["error"]["message"], "Slack answered 500");
+    assert_eq!(
+        thread(&played, &daemon, DANA).await.len(),
+        2,
+        "nothing happened"
+    );
+
+    act(&played, 2, "message.reply", reply("two"), json!({})).await;
+    assert_eq!(outcome(&daemon, 2).await["status"], "succeeded");
+    assert_eq!(thread(&played, &daemon, DANA).await.len(), 3);
+    assert!(
+        queue(dir.path(), "test.echo", &failed).is_err(),
+        "the SDK's own"
+    );
+}
+
+/// An outcome set for every call (`--outcome`) holds after a queued one; `unknown` did post.
+#[tokio::test]
+async fn a_set_outcome_holds_for_every_call_and_unknown_did_post() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::new(Scenario::named("slack").unwrap()).outcome(
+        "message.reply",
+        "unknown:the answer never came".parse().unwrap(),
+    );
+    let (played, _clock) = slack(mock, &daemon, dir.path()).await;
+    queue(dir.path(), "message.reply", &Outcome::Succeeded).unwrap();
+    for n in 1..=3 {
+        act(
+            &played,
+            n,
+            "message.reply",
+            reply(&format!("n{n}")),
+            json!({}),
+        )
+        .await;
+    }
+    let mut statuses = Vec::new();
+    for n in 1..=3 {
+        statuses.push(outcome(&daemon, n).await["status"].clone());
+    }
+    assert_eq!(statuses, ["succeeded", "unknown", "unknown"]);
+    assert_eq!(
+        thread(&played, &daemon, DANA).await.len(),
+        5,
+        "an unknown one did post"
+    );
+}
+
+/// `hold` waits on the SDK's clock before it ends.
+#[tokio::test]
+async fn a_held_action_ends_once_its_time_has_passed() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (played, clock) = slack(
+        Mock::new(Scenario::named("slack").unwrap()),
+        &daemon,
+        dir.path(),
+    )
+    .await;
+    queue(
+        dir.path(),
+        "message.reply",
+        &"hold:30:failed:unavailable".parse().unwrap(),
+    )
+    .unwrap();
+    act(&played, 1, "message.reply", reply("slow"), json!({})).await;
+    until("the hold", || {
+        clock.sleeps().contains(&Duration::from_secs(30))
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(daemon.outcomes().is_empty(), "not before its time");
+    clock.advance(Duration::from_secs(30));
+    let ended = outcome(&daemon, 1).await;
+    assert_eq!(
+        (&ended["status"], &ended["error"]["code"]),
+        (&json!("failed"), &json!("unavailable"))
+    );
+}
+
+/// The mock counts its executions per key: the same key sent twice runs once.
+#[tokio::test]
+async fn executions_are_counted_per_key() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (played, _clock) = slack(
+        Mock::new(Scenario::named("slack").unwrap()),
+        &daemon,
+        dir.path(),
+    )
+    .await;
+    act(&played, 1, "message.reply", reply("once"), json!({})).await;
+    outcome(&daemon, 1).await;
+    act(&played, 1, "message.reply", reply("once"), json!({})).await;
+    act(
+        &played,
+        2,
+        "message.react",
+        json!({"on": DANA, "emoji": "eyes"}),
+        json!({}),
+    )
+    .await;
+    outcome(&daemon, 2).await;
+    let counts = executions(dir.path()).unwrap();
+    assert_eq!(counts.len(), 2, "{counts:?}");
+    assert_eq!((counts[&key(1)], counts[&key(2)]), (1, 1));
+}
+
+/// Requests read the world: `search` newest first and within a scope, and `not_found` for
+/// what isn't there.
+#[tokio::test]
+async fn requests_are_answered_from_the_world() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (played, _clock) = slack(
+        Mock::new(Scenario::named("slack").unwrap()),
+        &daemon,
+        dir.path(),
+    )
+    .await;
+    let (_, found) = ask(&played, &daemon, "search", json!({"query": "RELEASE"})).await;
+    assert_eq!(ids(&found), [DANA, SAM]);
+    let (_, found) = ask(
+        &played,
+        &daemon,
+        "search",
+        json!({"query": "release", "scope": "mentions"}),
+    )
+    .await;
+    assert_eq!(ids(&found), [DANA]);
+    let (missing, _) = ask(
+        &played,
+        &daemon,
+        "thread",
+        json!({"ref": "slack:msg:C0123:1.000000"}),
+    )
+    .await;
+    assert_eq!(missing["status"], "failed", "{missing}");
+    assert_eq!(missing["error"]["code"], "not_found");
+}
+
+/// A reply to a Confluence comment on a page is a comment by the account: it shows where the
+/// comment was found but in the mentions search, and its receipt links to it on the page.
+#[tokio::test]
+async fn a_reply_to_a_page_comment_shows_where_the_comment_was() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mock = Mock::new(Scenario::named("confluence").unwrap());
+    let (played, clock) = slack(mock.clone(), &daemon, dir.path()).await;
+    let set = json!({
+        "base_revision": "r0",
+        "values": {"base_url": "https://acme.atlassian.net/wiki"},
+        "secrets": {"api_token": "test-secret-value"}
+    });
+    assert_eq!(put_settings(&played, &set).await.0, 200);
+    let mention = "confluence:comment:88213";
+    act(
+        &played,
+        1,
+        "message.reply",
+        json!({"in": mention, "text": "Checking"}),
+        json!({}),
+    )
+    .await;
+    let done = outcome(&daemon, 1).await;
+    assert_eq!(done["status"], "succeeded", "{done}");
+    let made = done["receipt"]["ref"].as_str().unwrap().to_owned();
+    assert!(made.starts_with("confluence:comment:"), "{made}");
+    assert_eq!(
+        done["receipt"]["url"],
+        format!(
+            "https://acme.atlassian.net/wiki/spaces/PAY/pages/4411?focusedCommentId={}",
+            made.rsplit(':').next().unwrap()
+        )
+    );
+
+    clock.advance(Duration::from_secs(1));
+    let (from, to) = ("2026-12-15T11:00:00Z", "2026-12-15T11:25:00Z");
+    let comments = scan(&mock, &played, "comments", from, to).await;
+    assert_eq!(ids(&comments), [made.as_str()]);
+    assert_eq!(comments[0]["subject"], "confluence:page:4411");
+    assert_eq!(comments[0]["subject_title"], "Refunds: rounding rules");
+    assert!(scan(&mock, &played, "mentions", from, to).await.is_empty());
+}

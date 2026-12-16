@@ -1,0 +1,175 @@
+# Slack, as BRIEF §10 tells it and fixtures/local_api shows it, at 11:24 on 2026-12-15.
+# Times are the story's: "10:00" is on 2026-12-15, "-1d 15:30" the day before. Message ids
+# keep the goldens' Slack ts (which read as 2024-12-15, at the same time of day).
+
+now = "2026-12-15T11:24:00Z"
+history = "24h"
+
+[bridge]
+name = "slack-bridge"
+version = "1.4.2"
+system = "slack"
+account = { id = "U0ZZZ", name = "zzz", display_name = "Zed" }
+event_kinds = ["message.mention", "message.dm", "message.channel", "message.thread_reply"]
+requests = [
+    { kind = "thread", label = "Read a thread" },
+    { kind = "search", label = "Search messages" },
+]
+
+[settings]
+schema = { type = "object", properties = { channels = { type = "array", title = "Channels", items = { type = "string" } }, my_handle = { type = "string", title = "Your handle" }, interval_minutes = { type = "integer", title = "Scan every", minimum = 1, x-unit = "min" }, api_token = { type = "string", title = "Token", format = "secret" } } }
+
+[[action]]
+kind = "message.reply"
+label = "Reply in a thread"
+preconditions = ["not_replied_since"]
+
+[[action]]
+kind = "message.react"
+label = "React to a message"
+
+[[action]]
+kind = "test.echo"
+label = "Echo"
+
+[[scope]]
+id = "channel:C0123"
+label = "#team-payments"
+kind = "channel"
+every = "1m"
+history = [{ until = "11:23" }]
+
+[[scope]]
+id = "channel:C0456"
+label = "#checkout-oncall"
+kind = "channel"
+every = "1m"
+history = [{ until = "11:23" }]
+
+[[scope]]
+id = "dms"
+label = "Direct messages"
+kind = "dms"
+every = "1m"
+history = [{ until = "11:23" }]
+
+[[scope]]
+id = "mentions"
+label = "Mentions of @zzz"
+kind = "search"
+every = "2m"
+history = [{ until = "11:23" }]
+
+[people]
+dana = { id = "U0DANA", name = "dana", display_name = "Dana K." }
+sam = { id = "U0SAM", name = "sam", display_name = "Sam P." }
+priya = { id = "U0PRIYA", name = "priya", display_name = "Priya N." }
+marco = { id = "U0MARCO", name = "marco", display_name = "Marco R." }
+
+[locations]
+team-payments = { ref = "slack:channel:C0123", label = "#team-payments", url = "https://acme.slack.com/archives/C0123" }
+checkout-oncall = { ref = "slack:channel:C0456", label = "#checkout-oncall", url = "https://acme.slack.com/archives/C0456" }
+dm-marco = { ref = "slack:channel:D0MARCO", label = "Marco R.", url = "https://acme.slack.com/archives/D0MARCO" }
+
+# Yesterday afternoon.
+
+[[event]]
+id = "slack:msg:C0123:1734185100.000200"
+kind = "message.channel"
+in = ["channel:C0123"]
+at = "-1d 14:05"
+by = "marco"
+text = "Proration tests are flaky on CI again, I'll look after lunch."
+text_format = "plain"
+location = "team-payments"
+url = "https://acme.slack.com/archives/C0123/p1734185100000200"
+
+[[event]]
+id = "slack:msg:C0456:1734194400.000300"
+kind = "message.channel"
+in = ["channel:C0456"]
+at = "-1d 16:40"
+by = "priya"
+text = "Staging certificates expire on Friday. OPS-7 has the plan."
+text_format = "plain"
+location = "checkout-oncall"
+url = "https://acme.slack.com/archives/C0456/p1734194400000300"
+
+[[event]]
+id = "slack:msg:C0123:1734196800.000400"
+kind = "message.channel"
+in = ["channel:C0123"]
+at = "-1d 17:20"
+by = "sam"
+text = "pay/api!118 is up for review: the retry budget for the payment client."
+text_format = "plain"
+location = "team-payments"
+url = "https://acme.slack.com/archives/C0123/p1734196800000400"
+refs = ["gitlab:mr:pay/api!118"]
+
+# This morning.
+
+[[event]]
+id = "slack:msg:C0123:1734251460.000500"
+kind = "message.channel"
+in = ["channel:C0123"]
+at = "08:31"
+by = "dana"
+text = "Standup moved to 9:30 today."
+text_format = "plain"
+location = "team-payments"
+url = "https://acme.slack.com/archives/C0123/p1734251460000500"
+
+[[event]]
+id = "slack:msg:D0MARCO:1734253920.000600"
+kind = "message.dm"
+in = ["dms"]
+at = "09:12"
+by = "marco"
+text = "Could you look at !120 when you get a minute? test_proration fails since the minor-units change."
+text_format = "plain"
+location = "dm-marco"
+url = "https://acme.slack.com/archives/D0MARCO/p1734253920000600"
+refs = ["gitlab:mr:pay/api!120"]
+
+# Sam asks, Dana mentions @zzz: the thread of BRIEF's first card.
+
+[[event]]
+id = "slack:msg:C0123:1734259000.000050"
+kind = "message.channel"
+in = ["channel:C0123"]
+at = "09:56:40"
+by = "sam"
+text = "Release is Thursday, anything blocking?"
+text_format = "plain"
+subject_title = "#team-payments: release planning"
+location = "team-payments"
+url = "https://acme.slack.com/archives/C0123/p1734259000000050"
+
+[[event]]
+id = "slack:msg:C0123:1734259200.000100"
+kind = "message.mention"
+in = ["channel:C0123", "mentions"]
+at = "10:00"
+by = "dana"
+subject = "slack:msg:C0123:1734259000.000050"
+subject_title = "#team-payments: release planning"
+text = "@zzz can you look at PAY-42 before the release?"
+text_format = "plain"
+mentions_me = true
+location = "team-payments"
+url = "https://acme.slack.com/archives/C0123/p1734259200000100"
+refs = ["jira:issue:PAY-42"]
+
+# Priya's deploy message, which BRIEF's countdown card reacts to with 👀.
+
+[[event]]
+id = "slack:msg:C0456:1734260280.000700"
+kind = "message.channel"
+in = ["channel:C0456"]
+at = "10:58"
+by = "priya"
+text = "v2.31.0 is rolling out to production."
+text_format = "plain"
+location = "checkout-oncall"
+url = "https://acme.slack.com/archives/C0456/p1734260280000700"

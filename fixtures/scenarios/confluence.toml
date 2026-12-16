@@ -1,0 +1,88 @@
+# Confluence, as fixtures/local_api shows it: it needs a base URL and a token. Once they're
+# set it watches page comments and mentions of @zzz (bridge-add-3's frame).
+# Times are the story's: "10:00" is on 2026-12-15, "-1d 15:30" the day before.
+
+now = "2026-12-15T11:24:00Z"
+history = "24h"
+
+[bridge]
+name = "confluence-bridge"
+version = "0.3.1"
+system = "confluence"
+account = { id = "557058:zzz", name = "zzz", display_name = "Zed" }
+event_kinds = ["message.mention", "message.thread_reply"]
+requests = [
+    { kind = "search", label = "Search pages" },
+    { kind = "object", label = "Read a page" },
+]
+
+[settings]
+schema = { type = "object", properties = { base_url = { type = "string", title = "Base URL", format = "uri" }, api_token = { type = "string", title = "Token", format = "secret" } } }
+needs = ["base_url", "api_token"]
+needs_message = "Needs a base URL and a token"
+
+[[action]]
+kind = "message.reply"
+label = "Reply to a comment"
+
+[[action]]
+kind = "test.echo"
+label = "Echo"
+
+[[scope]]
+id = "comments"
+label = "Page comments"
+kind = "space"
+every = "5m"
+history = [{ until = "11:20" }]
+
+[[scope]]
+id = "mentions"
+label = "Mentions of @zzz"
+kind = "search"
+every = "5m"
+history = [{ until = "11:20" }]
+
+[people]
+dana = { id = "557058:dana", name = "dana", display_name = "Dana Kim" }
+sam = { id = "557058:sam", name = "sam", display_name = "Sam Patel" }
+
+[locations]
+refund-rules = { ref = "confluence:page:4411", label = "Refunds: rounding rules", url = "https://acme.atlassian.net/wiki/spaces/PAY/pages/4411" }
+
+[[object]]
+ref = "confluence:page:4411"
+scope = "comments"
+title = "Refunds: rounding rules"
+url = "https://acme.atlassian.net/wiki/spaces/PAY/pages/4411"
+text = "Refunds are computed in minor units and rounded half to even, per currency."
+text_format = "plain"
+fields = { space = "PAY" }
+
+[[event]]
+id = "confluence:comment:88190"
+kind = "message.thread_reply"
+in = ["comments"]
+at = "-1d 17:10"
+by = "sam"
+subject = "confluence:comment:88177"
+subject_title = "Refunds: rounding rules"
+text = "Agreed, half to even matches what Finance expects."
+text_format = "plain"
+location = "refund-rules"
+url = "https://acme.atlassian.net/wiki/spaces/PAY/pages/4411?focusedCommentId=88190"
+
+[[event]]
+id = "confluence:comment:88213"
+kind = "message.mention"
+in = ["comments", "mentions"]
+at = "09:40"
+by = "dana"
+subject = "confluence:page:4411"
+subject_title = "Refunds: rounding rules"
+text = "@zzz could you check the rounding table before Thursday's release?"
+text_format = "plain"
+mentions_me = true
+location = "refund-rules"
+url = "https://acme.atlassian.net/wiki/spaces/PAY/pages/4411?focusedCommentId=88213"
+refs = ["jira:issue:PAY-42"]

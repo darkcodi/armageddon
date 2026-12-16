@@ -1,0 +1,720 @@
+//! The mock as a [`Bridge`]: configure, scans, actions and requests, all from its world.
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use armageddon_bridge::sdk::{
+    Acted, Answered, Bridge, Configured, Ctx, Describe, Level, Options, Scanned, Settings,
+};
+use armageddon_proto::actions::{ActionRequest, Receipt};
+use armageddon_proto::error::Problem;
+use armageddon_proto::hello::Scope;
+use armageddon_proto::requests::{ChangeDiffResult, ObjectResult, RequestCall};
+use armageddon_proto::{ErrorCode, Event, ScanReport, ScanStatus, Timestamp, Window};
+use jiff::SignedDuration;
+use serde_json::{Map, Value, json};
+
+use crate::outcome::{self, Outcome};
+use crate::scenario::{Item, Scenario, Story, later};
+use crate::world::World;
+
+/// The longest window a history report covers, as the SDK's own scans.
+const HISTORY_STEP: SignedDuration = SignedDuration::from_hours(1);
+
+/// A bridge that plays a [`Scenario`]. Give it to the SDK like any bridge:
+/// `Sdk::new(Mock::new(scenario), env)`.
+#[derive(Clone)]
+pub struct Mock {
+    story: Arc<crate::scenario::Story>,
+    sticky: Arc<HashMap<String, Outcome>>,
+    world: Arc<Mutex<Option<World>>>,
+    /// Held while an execution is counted.
+    counting: Arc<Mutex<()>>,
+    /// Set once a health `until` has passed and configure was asked to run again.
+    recovered: Arc<AtomicBool>,
+    options: Options,
+}
+
+impl Mock {
+    pub fn new(scenario: Scenario) -> Self {
+        Self {
+            story: scenario.0,
+            sticky: Arc::default(),
+            world: Arc::default(),
+            counting: Arc::default(),
+            recovered: Arc::default(),
+            options: Options::default(),
+        }
+    }
+
+    /// How the SDK runs the mock: a small outbox, say, to see what a full one does.
+    pub fn options(mut self, options: Options) -> Self {
+        self.options = options;
+        self
+    }
+
+    /// Every call of action `kind` ends as `outcome`, unless one is queued
+    /// ([`queue`](crate::queue)): what `--outcome KIND=SPEC` sets.
+    pub fn outcome(mut self, kind: impl Into<String>, outcome: Outcome) -> Self {
+        Arc::make_mut(&mut self.sticky).insert(kind.into(), outcome);
+        self
+    }
+
+    /// Runs `f` on the world, opening it first: the first start sets the story's now to the
+    /// clock's. Blocks on the disk, briefly.
+    fn with_world<R>(&self, ctx: &Ctx, f: impl FnOnce(&mut World) -> R) -> io::Result<R> {
+        let mut world = self.world.lock().unwrap_or_else(PoisonError::into_inner);
+        if world.is_none() {
+            *world = Some(World::open(ctx.state_dir(), &self.story, ctx.now())?);
+        }
+        match world.as_mut() {
+            Some(world) => Ok(f(world)),
+            None => Err(io::Error::other("the world isn't open")),
+        }
+    }
+
+    fn scope(&self, id: &str) -> Option<&crate::scenario::ScopeDef> {
+        self.story.scopes.iter().find(|s| s.scope.id.as_str() == id)
+    }
+
+    /// Pushes the first start's history, then marks it played. Pushed is queued in the SDK's
+    /// durable outbox, which delivers it at least once from there, across restarts; a restart
+    /// before the last push plays it again, with the same scan ids.
+    async fn play_history(&self, ctx: &Ctx) {
+        let reports = match self.with_world(ctx, |w| history(&self.story, w, ctx.now())) {
+            Ok(Ok(reports)) => reports,
+            Ok(Err(e)) => {
+                ctx.log(
+                    Level::Error,
+                    format!("mock: the history can't be made: {e}"),
+                );
+                return;
+            }
+            Err(e) => {
+                ctx.log(Level::Error, format!("mock: the world can't be read: {e}"));
+                return;
+            }
+        };
+        for (events, report) in reports {
+            if let Err(e) = ctx.push_scan(events, report).await {
+                ctx.log(
+                    Level::Warn,
+                    format!("mock: the history can't be queued ({e}); it plays at the next start"),
+                );
+                return;
+            }
+        }
+        match self.with_world(ctx, World::set_played) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) | Err(e) => ctx.log(
+                Level::Warn,
+                format!("mock: the history is queued, but that can't be saved ({e})"),
+            ),
+        }
+    }
+
+    /// The outcome for this call of `kind`: one queued, else the sticky one, else the
+    /// scenario's.
+    fn outcome_for(&self, kind: &str, ctx: &Ctx) -> Outcome {
+        match outcome::take(ctx.state_dir(), kind) {
+            Ok(Some(Ok(outcome))) => return outcome,
+            Ok(Some(Err(e))) => ctx.log(
+                Level::Warn,
+                format!("mock: a queued outcome for {kind} can't be read ({e}); it is dropped"),
+            ),
+            Ok(None) => {}
+            Err(e) => ctx.log(
+                Level::Warn,
+                format!("mock: the queued outcomes for {kind} can't be read ({e})"),
+            ),
+        }
+        if let Some(outcome) = self.sticky.get(kind) {
+            return outcome.clone();
+        }
+        self.story
+            .actions
+            .iter()
+            .find(|a| a.kind == kind)
+            .map_or(Outcome::Succeeded, |a| a.outcome.clone())
+    }
+
+    /// `Err` with the rejection when a precondition doesn't hold in the world.
+    fn check_preconditions(&self, action: &ActionRequest, world: &World) -> Result<(), Acted> {
+        let story = &self.story;
+        let target = |field: &str| action.payload.get(field).and_then(Value::as_str);
+        for (name, expected) in action.preconditions.as_map() {
+            match name.as_str() {
+                "not_replied_since" => {
+                    let (Some(since), Some(target)) = (
+                        expected.as_str().and_then(|t| Timestamp::parse(t).ok()),
+                        target("in"),
+                    ) else {
+                        continue;
+                    };
+                    let root = world.item(story, target).map_or(target, Item::subject);
+                    let me = story.account.as_ref().map(|a| a.id.as_str());
+                    let replied = world
+                        .items(story)
+                        .filter(|i| i.subject() == root && i.actor_id() == me && me.is_some())
+                        .map(|i| world.real(i.at))
+                        .filter(|at| *at > since)
+                        .max();
+                    if let Some(at) = replied {
+                        return Err(Acted::precondition_failed(name, format!("a reply at {at}")));
+                    }
+                }
+                "ticket_status" | "change_head_sha" => {
+                    let (field, target) = if name == "ticket_status" {
+                        ("status", target("ticket"))
+                    } else {
+                        ("head_sha", target("change"))
+                    };
+                    let found = target
+                        .and_then(|t| world.object(story, t))
+                        .and_then(|o| o.body.get("fields")?.get(field).cloned());
+                    if found.as_ref() != Some(expected) {
+                        let found = found.map_or("nothing".to_owned(), |f| match f {
+                            Value::String(s) => s,
+                            other => other.to_string(),
+                        });
+                        return Err(Acted::precondition_failed(name, found));
+                    }
+                }
+                "exists" => {
+                    let target = ["in", "on", "ticket", "change", "to"]
+                        .iter()
+                        .find_map(|f| target(f));
+                    let exists = target.is_some_and(|t| {
+                        world.item(story, t).is_some() || world.object(story, t).is_some()
+                    });
+                    if !exists {
+                        return Err(Acted::precondition_failed(name, "nothing"));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// What the action does to the world: the happening it adds, as its receipt names it.
+    fn apply(
+        &self,
+        action: &ActionRequest,
+        world: &mut World,
+        now: Timestamp,
+    ) -> io::Result<Receipt> {
+        let story = &self.story;
+        let payload = &action.payload;
+        let text = |field: &str| payload.get(field).and_then(Value::as_str);
+        let me = story.account.as_ref().map(|a| json!(a));
+        let at = world.story(now);
+        let n = 1000 + world.added();
+        let added = match action.kind.as_str() {
+            "message.reply" => text("in").map(|target| {
+                let root_id = world
+                    .item(story, target)
+                    .map_or(target, Item::subject)
+                    .to_owned();
+                // The conversation's root, or what was replied to when the root is no message
+                // (a page): where the reply shows, and what it is about.
+                let anchor = world
+                    .item(story, &root_id)
+                    .or_else(|| world.item(story, target))
+                    .cloned();
+                let ts = now.as_jiff();
+                let (secs, micros) = (ts.as_second(), ts.subsec_microsecond());
+                // Slack names a message by its channel and time; the others number comments.
+                let id = if story.system == "slack" {
+                    let prefix = root_id
+                        .rsplit_once(':')
+                        .map_or(root_id.as_str(), |(p, _)| p);
+                    format!("{prefix}:{secs}.{micros:06}")
+                } else {
+                    format!("{}:comment:{n}", story.system)
+                };
+                let mut body = Map::new();
+                body.insert("kind".into(), json!("message.thread_reply"));
+                body.insert("subject".into(), json!(root_id));
+                if let Some(anchor) = &anchor {
+                    for field in ["subject_title", "location"] {
+                        if let Some(value) = anchor.body.get(field) {
+                            body.insert(field.into(), value.clone());
+                        }
+                    }
+                }
+                let url = anchor.as_ref().and_then(|a| {
+                    let place = a.body.get("location")?.get("url")?.as_str()?;
+                    Some(match story.system.as_str() {
+                        // Slack's link to a message: its channel's, `p`, and its ts's digits.
+                        "slack" => format!("{place}/p{secs}{micros:06}"),
+                        "confluence" | "jira" => format!("{place}?focusedCommentId={n}"),
+                        _ => place.to_owned(),
+                    })
+                });
+                let scopes = anchor.map_or_else(Vec::new, |a| self.watching(&a));
+                (id, scopes, body, url)
+            }),
+            "ticket.comment" | "change.comment" => {
+                let (field, kind, type_) = if action.kind.as_str() == "ticket.comment" {
+                    ("ticket", "ticket.commented", "comment")
+                } else {
+                    ("change", "change.commented", "note")
+                };
+                text(field).map(|target| {
+                    let key = target.splitn(3, ':').nth(2).unwrap_or(target);
+                    let id = format!("{}:{type_}:{key}:{n}", story.system);
+                    let mut body = Map::new();
+                    body.insert("kind".into(), json!(kind));
+                    body.insert("subject".into(), json!(target));
+                    let object = world.object(story, target);
+                    if let Some(title) = object.as_ref().and_then(|o| o.body.get("title")) {
+                        body.insert("subject_title".into(), title.clone());
+                    }
+                    if let Some(Value::Object(position)) = payload.get("position") {
+                        let mut fields = Map::new();
+                        for name in ["path", "line"] {
+                            if let Some(value) = position.get(name) {
+                                fields.insert(name.into(), value.clone());
+                            }
+                        }
+                        body.insert("fields".into(), Value::Object(fields));
+                    }
+                    let url = object
+                        .as_ref()
+                        .and_then(|o| o.body.get("url")?.as_str())
+                        .map(|page| match story.system.as_str() {
+                            "jira" => format!("{page}?focusedCommentId={n}"),
+                            "gitlab" => format!("{page}#note_{n}"),
+                            _ => page.to_owned(),
+                        });
+                    let scopes = object.and_then(|o| o.scope).into_iter().collect();
+                    (id, scopes, body, url)
+                })
+            }
+            "change.approve" => match text("change") {
+                Some(target) => {
+                    if let Some(object) = world.object(story, target) {
+                        let approvals = object
+                            .body
+                            .get("fields")
+                            .and_then(|f| f.get("approvals"))
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        world.set_field(target, "approvals", json!(approvals + 1))?;
+                    }
+                    let key = target.splitn(3, ':').nth(2).unwrap_or(target);
+                    let who = story.account.as_ref().map_or("me", |a| a.id.as_str());
+                    let id = format!("{}:approval:{key}:{who}", story.system);
+                    let mut body = Map::new();
+                    body.insert("kind".into(), json!("change.approved"));
+                    body.insert("subject".into(), json!(target));
+                    let object = world.object(story, target);
+                    let url = object
+                        .as_ref()
+                        .and_then(|o| Some(o.body.get("url")?.as_str()?.to_owned()));
+                    let scopes = object.and_then(|o| o.scope).into_iter().collect();
+                    Some((id, scopes, body, url))
+                }
+                None => None,
+            },
+            _ => None,
+        };
+        let Some((id, scopes, mut body, url)) = added else {
+            return Ok(Receipt::default());
+        };
+        body.insert("id".into(), json!(id));
+        if let Some(url) = &url {
+            body.insert("url".into(), json!(url));
+        }
+        if let Some(text) = text("text") {
+            body.insert("text".into(), json!(text));
+        }
+        if let Some(format) = text("text_format") {
+            body.insert("text_format".into(), json!(format));
+        }
+        if let Some(me) = me {
+            body.insert("actor".into(), me);
+        }
+        world.add(Item {
+            id: id.clone(),
+            scopes,
+            at,
+            body,
+        })?;
+        Ok(Receipt {
+            external_id: id
+                .rsplit_once(':')
+                .and_then(|(_, last)| last.to_owned().try_into().ok()),
+            r#ref: id.as_str().try_into().ok(),
+            url: url.and_then(|u| u.parse().ok()),
+        })
+    }
+
+    /// The scopes a reply in `root`'s conversation shows in: the root's, but for the
+    /// searches (a mention scope finds only mentions).
+    fn watching(&self, root: &Item) -> Vec<String> {
+        root.scopes
+            .iter()
+            .filter(|s| self.scope(s).is_some_and(|d| d.scope.kind != "search"))
+            .cloned()
+            .collect()
+    }
+
+    /// The events of `items`, each in `scope` or its first, at their real times.
+    fn events<'a>(
+        world: &World,
+        items: impl Iterator<Item = &'a Item>,
+        scope: Option<&str>,
+        now: Timestamp,
+    ) -> Vec<Event> {
+        items
+            .filter_map(|item| {
+                let scope = scope.or(item.scopes.first().map(String::as_str))?;
+                item.event(scope, world.real(item.at), now).ok()
+            })
+            .collect()
+    }
+}
+
+/// The first start's reports: each scope's history from `now − history`, in steps of at most
+/// an hour, cut at the edges of its spans. A gap sends nothing.
+fn history(
+    story: &Story,
+    world: &World,
+    now: Timestamp,
+) -> Result<Vec<(Vec<Event>, ScanReport)>, String> {
+    let mut reports = Vec::new();
+    for (index, def) in story.scopes.iter().enumerate() {
+        if def.scope.interval_seconds.is_none() {
+            continue;
+        }
+        let scope = def.scope.id.as_str();
+        let mut from = later(story.now, -story.history);
+        let mut n = 0;
+        for segment in &def.history {
+            let Some((status, error)) = &segment.reported else {
+                from = segment.until;
+                continue;
+            };
+            while from < segment.until {
+                let to = later(from, HISTORY_STEP).min(segment.until);
+                n += 1;
+                let finished = world.real(later(to, SignedDuration::from_secs(2))).min(now);
+                let events = if *status == ScanStatus::Failed {
+                    Vec::new()
+                } else {
+                    let found = world.items(story).filter(|i| {
+                        i.scopes.iter().any(|s| s == scope) && i.at >= from && i.at < to
+                    });
+                    Mock::events(world, found, Some(scope), finished)
+                };
+                let report = serde_json::from_value(json!({
+                    "scan_id": format!("h{index}-{n}"),
+                    "scope": scope,
+                    "window": {"from": world.real(from), "to": world.real(to)},
+                    "status": status,
+                    "events": events.len(),
+                    "started_at": world.real(to).min(now),
+                    "finished_at": finished,
+                    "error": error,
+                }))
+                .map_err(|e| format!("{scope}: {e}"))?;
+                reports.push((events, report));
+                from = to;
+            }
+        }
+    }
+    Ok(reports)
+}
+
+impl Bridge for Mock {
+    fn options(&self) -> Options {
+        self.options.clone()
+    }
+
+    fn describe(&self) -> Describe {
+        let story = &self.story;
+        let mut describe = Describe::new(&story.name, &story.version, &story.system)
+            .settings_schema(story.schema.clone())
+            .event_kinds(story.event_kinds.iter().cloned());
+        for action in &story.actions {
+            describe = describe.action(
+                action.kind.clone(),
+                action.label.clone(),
+                action.preconditions.iter().cloned(),
+            );
+        }
+        for (kind, label) in &story.requests {
+            describe = match label {
+                Some(label) => describe.request_labelled(kind.clone(), label.clone()),
+                None => describe.request(kind.clone()),
+            };
+        }
+        describe
+    }
+
+    /// Each value against its property in the scenario's schema: its type, an integer's
+    /// `minimum`, and a name the schema has.
+    fn validate(&self, settings: &Settings) -> Vec<Problem> {
+        let properties = self
+            .story
+            .schema
+            .get("properties")
+            .and_then(Value::as_object);
+        let mut problems = Vec::new();
+        for (name, value) in settings.values() {
+            let Some(property) = properties.and_then(|p| p.get(name)) else {
+                problems.push(Problem::new(name.clone(), "isn't a setting of this bridge"));
+                continue;
+            };
+            if value.is_null() {
+                continue;
+            }
+            let fits = match property.get("type").and_then(Value::as_str) {
+                Some("string") => value.is_string(),
+                Some("integer") => value.is_i64() || value.is_u64(),
+                Some("number") => value.is_number(),
+                Some("boolean") => value.is_boolean(),
+                Some("array") => value.is_array(),
+                Some("object") => value.is_object(),
+                _ => true,
+            };
+            if !fits {
+                let wanted = property
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("value");
+                problems.push(Problem::new(name.clone(), format!("must be a {wanted}")));
+                continue;
+            }
+            let minimum = property.get("minimum").and_then(Value::as_f64);
+            if let (Some(minimum), Some(n)) = (minimum, value.as_f64())
+                && n < minimum
+            {
+                problems.push(Problem::new(name.clone(), format!("at least {minimum}")));
+            }
+        }
+        problems
+    }
+
+    async fn configure(&self, settings: &Settings, ctx: &Ctx) -> Configured {
+        let story = &self.story;
+        let unset = |name: &String| {
+            settings.secret(name).is_none()
+                && settings
+                    .value::<Value>(name)
+                    .is_none_or(|v| v.is_null() || v == "")
+        };
+        if story.needs.iter().any(unset) {
+            return Configured::needs_settings(story.needs_message.clone());
+        }
+        let now = ctx.now();
+        let read = self.with_world(ctx, |w| {
+            let until = story.health.as_ref().and_then(|h| h.until);
+            (w.story(now), until.map(|u| w.real(u)), w.played())
+        });
+        let (story_now, real_until, played) = match read {
+            Ok(read) => read,
+            Err(e) => return Configured::error(format!("The mock's state can't be read: {e}")),
+        };
+        let mut configured = match &story.health {
+            Some(health) if health.until.is_none_or(|until| story_now < until) => {
+                let degraded = Configured::degraded(health.message.clone());
+                match real_until {
+                    Some(until) => degraded.until(until),
+                    None => degraded,
+                }
+            }
+            Some(_) => {
+                // Over already: no scan needs to configure again.
+                self.recovered.store(true, Ordering::SeqCst);
+                Configured::ok()
+            }
+            None => Configured::ok(),
+        };
+        if let Some(account) = &story.account {
+            configured = configured.account(account.clone());
+        }
+        for def in &story.scopes {
+            configured = configured.scope(def.scope.clone());
+        }
+        if !played {
+            self.play_history(ctx).await;
+        }
+        configured
+    }
+
+    async fn scan(&self, scope: &Scope, window: Window, ctx: &Ctx) -> Scanned {
+        let story = &self.story;
+        let Some(def) = self.scope(scope.id.as_str()) else {
+            return Scanned::failed(ErrorCode::Internal, "the mock has no such scope");
+        };
+        let now = ctx.now();
+        let found = self.with_world(ctx, |w| {
+            let (from, to) = (w.story(window.from()), w.story(window.to()));
+            let id = scope.id.as_str();
+            let items = w
+                .items(story)
+                .filter(|i| i.scopes.iter().any(|s| s == id) && i.at >= from && i.at < to);
+            (Self::events(w, items, Some(id), now), w.story(now))
+        });
+        let (events, story_now) = match found {
+            Ok(found) => found,
+            Err(e) => {
+                return Scanned::failed(ErrorCode::Internal, format!("the mock's state: {e}"));
+            }
+        };
+        let health_ended = story
+            .health
+            .as_ref()
+            .and_then(|h| h.until)
+            .is_some_and(|until| story_now >= until);
+        if health_ended && !self.recovered.swap(true, Ordering::SeqCst) {
+            ctx.reconfigure();
+        }
+        // A scan made while the live rule holds ends as it says.
+        match &def.live {
+            Some(live)
+                if story_now >= live.from && live.until.is_none_or(|until| story_now < until) =>
+            {
+                let (code, message) = (live.error.code.clone(), live.error.message.clone());
+                if live.status == ScanStatus::Failed {
+                    Scanned::failed(code, message)
+                } else {
+                    Scanned::partial(events, code, message)
+                }
+            }
+            _ => Scanned::complete(events),
+        }
+    }
+
+    async fn act(&self, action: &ActionRequest, ctx: &Ctx) -> Acted {
+        let key = action.idempotency_key.as_str();
+        let counted = {
+            let _counting = self.counting.lock().unwrap_or_else(PoisonError::into_inner);
+            outcome::count_execution(ctx.state_dir(), key)
+        };
+        if let Err(e) = counted {
+            ctx.log(
+                Level::Error,
+                format!("mock: {key}'s execution can't be counted: {e}"),
+            );
+            return Acted::failed(ErrorCode::Internal, "the mock can't count this execution");
+        }
+        match self.with_world(ctx, |w| self.check_preconditions(action, w)) {
+            Ok(Ok(())) => {}
+            Ok(Err(rejected)) => return rejected,
+            Err(e) => {
+                return Acted::failed(ErrorCode::Internal, format!("the mock's state: {e}"));
+            }
+        }
+        // Taken only for a call that gets this far: a rejected one leaves it queued.
+        let mut outcome = self.outcome_for(action.kind.as_str(), ctx);
+        loop {
+            match outcome {
+                Outcome::Hold { seconds, then } => {
+                    ctx.sleep(Duration::from_secs(seconds)).await;
+                    outcome = *then;
+                }
+                Outcome::Failed { code, message } => return Acted::failed(code, message),
+                Outcome::Succeeded | Outcome::Unknown { .. } => {
+                    let now = ctx.now();
+                    let applied = self.with_world(ctx, |w| self.apply(action, w, now));
+                    let receipt = match applied {
+                        Ok(Ok(receipt)) => receipt,
+                        Ok(Err(e)) | Err(e) => {
+                            ctx.log(Level::Error, format!("mock: {key} can't be applied: {e}"));
+                            return Acted::unknown("the mock's world can't be saved");
+                        }
+                    };
+                    return match outcome {
+                        Outcome::Unknown { why } => Acted::unknown(why),
+                        _ => Acted::succeeded(receipt),
+                    };
+                }
+            }
+        }
+    }
+
+    async fn request(&self, call: &RequestCall, ctx: &Ctx) -> Answered {
+        let story = &self.story;
+        let params = &call.params;
+        let wanted = params
+            .get("ref")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let now = ctx.now();
+        let answer = self.with_world(ctx, |w| -> Answered {
+            let story_now = w.story(now);
+            let not_found = |what: &str| Answered::failed(ErrorCode::NotFound, what.to_owned());
+            match call.kind.as_str() {
+                "thread" => {
+                    let root = w.item(story, wanted).map_or(wanted, Item::subject);
+                    let mut items: Vec<&Item> = w
+                        .items(story)
+                        .filter(|i| (i.id == root || i.subject() == root) && i.at <= story_now)
+                        .collect();
+                    if items.is_empty() {
+                        return not_found(&format!("there is no conversation {wanted}"));
+                    }
+                    items.sort_by_key(|i| i.at);
+                    Answered::events(Self::events(w, items.into_iter(), None, now))
+                }
+                "object" => match w.object(story, wanted).and_then(|o| {
+                    serde_json::from_value::<ObjectResult>(Value::Object(o.body)).ok()
+                }) {
+                    Some(object) => Answered::object(&object),
+                    None => not_found(&format!("there is no {wanted}")),
+                },
+                "change.diff" => match w
+                    .object(story, wanted)
+                    .and_then(|o| o.diff)
+                    .and_then(|d| serde_json::from_value::<ChangeDiffResult>(d).ok())
+                {
+                    Some(diff) => Answered::change_diff(&diff),
+                    None => not_found(&format!("{wanted} has no diff")),
+                },
+                "search" => {
+                    let query = params
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    let scope = params.get("scope").and_then(Value::as_str);
+                    let limit = params
+                        .get("limit")
+                        .and_then(Value::as_u64)
+                        .and_then(|l| usize::try_from(l).ok())
+                        .unwrap_or(50);
+                    let matches = |item: &Item| {
+                        ["text", "title", "subject_title"].iter().any(|field| {
+                            item.body
+                                .get(*field)
+                                .and_then(Value::as_str)
+                                .is_some_and(|t| t.to_lowercase().contains(&query))
+                        })
+                    };
+                    let mut items: Vec<&Item> = w
+                        .items(story)
+                        .filter(|i| i.at <= story_now && matches(i))
+                        .filter(|i| scope.is_none_or(|s| i.scopes.iter().any(|x| x == s)))
+                        .collect();
+                    items.sort_by_key(|i| std::cmp::Reverse(i.at));
+                    items.truncate(limit);
+                    Answered::events(Self::events(w, items.into_iter(), scope, now))
+                }
+                other => Answered::failed(
+                    ErrorCode::UnknownKind,
+                    format!("the mock answers no {other}"),
+                ),
+            }
+        });
+        answer.unwrap_or_else(|e| {
+            Answered::failed(ErrorCode::Internal, format!("the mock's state: {e}"))
+        })
+    }
+}

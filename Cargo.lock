@@ -373,6 +373,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "armageddon-mock"
+version = "0.1.0"
+dependencies = [
+ "armageddon-bridge",
+ "armageddon-proto",
+ "jiff 1.1.1",
+ "reqwest 0.13.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml 1.2.3+spec-1.1.0",
+]
+
+[[package]]
 name = "armageddon-proto"
 version = "0.1.0"
 dependencies = [
@@ -430,8 +446,12 @@ name = "armctl"
 version = "0.1.0"
 dependencies = [
  "armageddon-agents",
+ "armageddon-bridge",
+ "armageddon-mock",
  "clap",
+ "jiff 1.1.1",
  "libc",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "tempfile",

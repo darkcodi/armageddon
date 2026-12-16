@@ -1,0 +1,117 @@
+# Scenarios
+
+What the mock bridge plays (`crates/mock`, `armctl bridge mock --scenario NAME|PATH`). Each
+file is one bridge's story at the goldens' moment, 11:24 on 2026-12-15, and agrees with that
+bridge in `fixtures/local_api/`: the same name, version, account, scopes, kinds and labels, and
+the same events where the goldens show them. A test checks it.
+
+The built-in ones are compiled into the mock: `slack`, `confluence`. A file of your own runs
+with `--scenario path/to/it.toml`.
+
+## Time
+
+Every time is the story's: `10:00` is on the story's day, `-1d 17:20` the day before, or a
+whole RFC 3339 time. At the first start in a state folder the story's `now` becomes the
+clock's, and every time moves by as much; ids never move. `--now 11:24` (on a fresh state
+folder only) plays the story at its own times.
+
+## The file
+
+```toml
+now = "2026-12-15T11:24:00Z"   # the story's now
+history = "24h"                # how far back the first start's history goes (default 24h)
+
+[bridge]                       # hello: who it is and what it can do
+name = "slack-bridge"
+version = "1.4.2"
+system = "slack"
+account = { id = "U0ZZZ", name = "zzz", display_name = "Zed" }
+event_kinds = ["message.mention", "message.thread_reply"]
+requests = [{ kind = "thread", label = "Read a thread" }]
+
+[settings]
+schema = { type = "object", properties = { … } }   # values are checked against it
+needs = ["base_url", "api_token"]                    # needs_settings until each has a value
+needs_message = "Needs a base URL and a token"
+
+[health]                       # degraded with this message, until this time
+message = "Rate-limited"
+until = "11:40"
+
+[[action]]                     # each action kind it performs
+kind = "message.reply"
+label = "Reply in a thread"
+preconditions = ["not_replied_since"]
+outcome = "succeeded"          # the default; see Outcomes
+
+[[scope]]
+id = "channel:C0123"
+label = "#team-payments"
+kind = "channel"
+every = "1m"                   # its interval; none: scanned only when asked
+history = [                    # spans, in order, from now − history
+    { until = "02:10" },                                    # complete
+    { gap_until = "02:50" },                                # nothing reported
+    { until = "07:55", status = "failed", error = "upstream_error: GitLab answered 502" },
+    { until = "11:23" },
+]
+live = { from = "10:35", until = "11:40", status = "partial", error = "rate_limited: Rate-limited" }
+
+[people]                       # who `by` names; `me` is the account
+dana = { id = "U0DANA", name = "dana", display_name = "Dana K." }
+
+[locations]                    # what `location` names
+team-payments = { ref = "slack:channel:C0123", label = "#team-payments", url = "https://…" }
+
+[[event]]                      # what happened, in which scopes
+id = "slack:msg:C0123:1734259200.000100"
+kind = "message.mention"
+in = ["channel:C0123", "mentions"]
+at = "10:00"
+by = "dana"
+subject = "slack:msg:C0123:1734259000.000050"   # the conversation's root; itself if none
+subject_title = "#team-payments: release planning"
+text = "@zzz can you look at PAY-42 before the release?"
+text_format = "plain"
+mentions_me = true
+location = "team-payments"
+url = "https://…"
+refs = ["jira:issue:PAY-42"]
+fields = { }
+
+[[object]]                     # what `object` and `change.diff` answer
+ref = "confluence:page:4411"
+scope = "comments"             # where comments made on it show
+title = "Refunds: rounding rules"
+url = "https://…"
+text = "…"
+text_format = "plain"
+fields = { space = "PAY" }
+diff = { head_sha = "…", base_sha = "…", files = [] }
+```
+
+Unknown fields are refused, and so is a reference to a person, location, scope or kind that
+isn't there, each at its path.
+
+## Scans
+
+The first start pushes each scope's history as scan reports, in windows of at most an hour,
+with the events in each (none in a failed span). Then the SDK scans on its interval, from where
+the history ended. A scan reports the world's events in its window, the same every time, and
+ends as `live` says while it holds.
+
+## Actions
+
+An action is checked against the world first (`not_replied_since`, `ticket_status`,
+`change_head_sha`, `exists`), then ends as, in order:
+
+1. one queued for its next call: `armctl bridge mock-next --state-dir DIR KIND SPEC`;
+2. one set for every call: `--outcome KIND=SPEC`;
+3. the scenario's `outcome`, or `succeeded`.
+
+SPEC is `succeeded`, `failed:<code>[:<words>]`, `unknown[:<words>]` or
+`hold:<seconds>[:<then>]`. A succeeded or unknown action changes the world: a reply is a
+message by the account in the thread, a comment one on the ticket or change, an approval one
+more approval. `test.echo` is the SDK's own and can't be steered.
+
+The state folder's `mock/executions.json` counts how many times each key was executed.

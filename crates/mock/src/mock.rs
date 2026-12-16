@@ -547,8 +547,7 @@ fn ticket_change(
     };
     let mut body = Map::new();
     let mut fields = Map::new();
-    let set;
-    if kind == "ticket.transition" {
+    let set = if kind == "ticket.transition" {
         let to = text("to_status")?;
         let from = field("status");
         body.insert("kind".into(), json!("ticket.transitioned"));
@@ -560,7 +559,7 @@ fn ticket_change(
             fields.insert("from_status".into(), json!(from));
         }
         fields.insert("to_status".into(), json!(to));
-        set = vec![("status", json!(to))];
+        vec![("status", json!(to))]
     } else {
         // `me` is the account; anyone else as the source names them.
         let who = match text("assignee")? {
@@ -570,8 +569,8 @@ fn ticket_change(
         body.insert("kind".into(), json!("ticket.assigned"));
         body.insert("text".into(), json!(format!("Assigned to {who}")));
         fields.insert("assignee".into(), json!(who));
-        set = vec![("assignee", json!(who))];
-    }
+        vec![("assignee", json!(who))]
+    };
     body.insert("text_format".into(), json!("plain"));
     body.insert("subject".into(), json!(target));
     if let Some(title) = object.body.get("title") {

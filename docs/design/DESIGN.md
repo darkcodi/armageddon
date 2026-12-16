@@ -259,10 +259,14 @@ app's, except `{msg}`, the bridge's own message, shown as it came.
   in another year, " until 3 Nov 2025, 11:40").
 - **acts as.** The head line adds " · acts as @zzz" whenever the bridge's hello named an
   account.
+- **Add bridge's steps.** A command bridge takes two: "1 of 2" the program, "2 of 2" connecting.
+  Its token goes into the program's environment by itself, so it has no token step. A URL
+  bridge takes three: "1 of 3" its name and address, "2 of 3" its access token, "3 of 3"
+  connecting. The last step is worded as below in both.
 - **Durations.** Under 10 s with one decimal ("0.4 s"); under a minute in seconds; under an
   hour "25 min"; then "1 h 9 min" (or "3 h"); from 48 h, "2 d".
 
-| State | List line | Head line (under the page's title) | Add bridge, step 3 | Its action |
+| State | List line | Head line (under the page's title) | Add bridge, last step | Its action |
 | --- | --- | --- | --- | --- |
 | starting, command | ⟳ Starting | ⟳ Starting | ⟳ Waiting for {name} to connect… / This usually takes a few seconds | – |
 | starting, URL | ⟳ Waiting for it to connect | ⟳ Waiting for it to connect | ⟳ Waiting for {name} to connect… / It connects once it has the token | – |
@@ -270,13 +274,13 @@ app's, except `{msg}`, the bridge's own message, shown as it came.
 | ok, a scope stale | ◌ No complete scan for 25 min | the same | as ok | – |
 | ok, a scope failing | ✕ 1 scope keeps failing (2 scopes keep failing) | the same | as ok | – |
 | degraded | ◌ {msg} until 11:40, else Working partly | the same | as ok | – |
-| needs_settings | ● Needs settings | ● {msg}, else Needs settings | ● {name} is connected / Version 0.3.1 · it needs its settings | Open settings (step 3's main button) |
+| needs_settings | ● Needs settings | ● {msg}, else Needs settings | ● {name} is connected / Version 0.3.1 · it needs its settings | Open settings (the last step's main button) |
 | error | ✕ {msg}, else Not working | the same | ✕ Couldn't connect to {name} / {msg}, else It says it isn't working | Try again |
 | stopped | – Off; the row dimmed, its switch off | – Off | – | – (the switch) |
 | unreachable | ✕ Not answering | ✕ Not answering since 11:05 | ✕ Couldn't connect to {name} / It stopped answering | Try again |
 | exited, a status, before hello | ✕ Stopped before it said hello | ✕ The program stopped before it said hello | ✕ Couldn't connect to {name} / The program stopped before it said hello | Try again |
 | exited, a status, after hello | ✕ Stopped with status 2 | ✕ The program stopped with status 2 | ✕ Couldn't connect to {name} / The program stopped with status 2 | Try again |
-| exited, status 78 | ✕ Not set up right | ✕ The program says it isn't set up right | ✕ Couldn't connect to {name} / The program says it isn't set up right | Restart (page), Try again (step 3) |
+| exited, status 78 | ✕ Not set up right | ✕ The program says it isn't set up right | ✕ Couldn't connect to {name} / The program says it isn't set up right | Restart (page), Try again (last step) |
 | exited, a signal | ✕ Ended by signal 9 | ✕ The program was ended by signal 9 | ✕ Couldn't connect to {name} / The program was ended by signal 9 | Try again |
 | exited, program not found | ✕ Program not found | ✕ Armageddon couldn't find {program} | ✕ Couldn't connect to {name} / Armageddon couldn't find {program} | Back, then Continue |
 | exited, not allowed to run | ✕ Not allowed to run | ✕ Armageddon isn't allowed to run {program} | ✕ Couldn't connect to {name} / Armageddon isn't allowed to run {program} | Back, then Continue |
@@ -287,10 +291,10 @@ app's, except `{msg}`, the bridge's own message, shown as it came.
 | blocked, keyring locked | ◌ Waiting for the keyring | ◌ Waiting for the keyring to unlock | ◌ Waiting for the keyring to unlock / It goes on by itself once the keyring opens | – |
 | removing | ✕ Removal didn't finish | ✕ Removing it didn't finish | – | Remove, with no dialog: it was confirmed once |
 
-**Step 3 holds.** Once it says it couldn't connect, it stays so until a hello comes or Try again
+**The last step holds.** Once it says it couldn't connect, it stays so until a hello comes or Try again
 is pressed, even while the daemon starts the program again on its own.
 
-**Under the words, step 3 shows the end of the log**: the bridge's last lines as they came, a
+**Under the words, the last step shows the end of the log**: the bridge's last lines as they came, a
 leading level word in its colour, then the app's line for how the program ended: `exited with
 status 2 after 0.4 s`, `ended by signal 9 after 1 h 9 min`, or the system's own words when it
 couldn't be started.
@@ -344,11 +348,11 @@ Each frame is `mock/png/<frame>.dark.png` and `mock/png/<frame>.light.png`, at 2
 
 | Frame | Size | What it shows |
 | --- | --- | --- |
-| [`bridge-add-1`](mock/png/bridge-add-1.dark.png) | 1440×900 | Add bridge · 1 Program (command mode) |
-| [`bridge-add-2`](mock/png/bridge-add-2.dark.png) | 1440×900 | Add bridge · 2 Access token (URL mode) |
-| [`bridge-add-3`](mock/png/bridge-add-3.dark.png) | 1440×900 | Add bridge · 3 Connected |
-| [`bridge-add-3-error`](mock/png/bridge-add-3-error.dark.png) | 1440×900 | Add bridge · 3 Couldn't connect |
-| [`bridge-add-3-waiting`](mock/png/bridge-add-3-waiting.dark.png) | 1440×900 | Add bridge · 3 Waiting for the bridge |
+| [`bridge-add-1`](mock/png/bridge-add-1.dark.png) | 1440×900 | Add bridge · 1 of 2 Program (command mode) |
+| [`bridge-add-2`](mock/png/bridge-add-2.dark.png) | 1440×900 | Add bridge · 2 of 3 Access token (URL mode) |
+| [`bridge-add-3`](mock/png/bridge-add-3.dark.png) | 1440×900 | Add bridge · 2 of 2 Connected (command mode) |
+| [`bridge-add-3-error`](mock/png/bridge-add-3-error.dark.png) | 1440×900 | Add bridge · 2 of 2 Couldn't connect (command mode) |
+| [`bridge-add-3-waiting`](mock/png/bridge-add-3-waiting.dark.png) | 1440×900 | Add bridge · 2 of 2 Waiting for the bridge (command mode) |
 | [`bridge-coverage`](mock/png/bridge-coverage.dark.png) | 1440×900 | Bridge · Splunk coverage (stale, with an overnight gap) |
 | [`bridge-log`](mock/png/bridge-log.dark.png) | 1440×900 | Bridge · Slack log (command mode) |
 | [`bridge-overview`](mock/png/bridge-overview.dark.png) | 1440×900 | Bridge · Slack (command mode, all fresh) |

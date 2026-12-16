@@ -17,8 +17,13 @@
 //! - **When the window closes** with no answer from the bridge at all, the action is `unknown`
 //!   (§17.2), unless no Post ever connected: then it expires at its deadline. Once the bridge
 //!   has answered, a Get 15 minutes after the deadline settles it (§12.6).
-//! - **What a `404` proves:** within 7 days of the last Post that may have reached the bridge,
-//!   that it never arrived; after them, nothing. Past the deadline it never leads to a Post.
+//! - **What a `404` proves:** within 7 days of the first Post that may have reached the bridge
+//!   (the bridge's own 7 days start no earlier), that it never arrived; after them, nothing.
+//!   Past the deadline it never leads to a Post.
+//! - **Once the bridge has acknowledged a key** (a Post answered `202`, `pending`, final or
+//!   `409`; any Get answered `pending` or final; an outcome recorded), it holds it for 7 days
+//!   (SPEC §9.5). A `404` then means it lost its store: an anomaly, and the action is
+//!   `unknown`. It is never sent again and never expires.
 //! - **Outcomes** ([`outcomes`]): the same one again is a duplicate; `unknown` is replaced once.
 //! - **The card follows** the action while the action is the proposal's current one.
 
@@ -253,6 +258,8 @@ struct Action {
     loaded_wake: Option<(Timestamp, WakeFor)>,
     misses: u32,
     heard_at: Option<Timestamp>,
+    /// When the bridge first acknowledged the key: it never forgets it before 7 days.
+    acked_at: Option<Timestamp>,
     /// The bridge's outcome as recorded, in JCS, and parsed.
     outcome: Option<(String, ActionOutcome)>,
     outcomes: u32,
@@ -268,7 +275,7 @@ struct Action {
 const ACTION_COLUMNS: &str = "a.idempotency_key, a.proposal_id, a.bridge_id, a.revision, a.state, \
      a.call, a.calling, a.wake_at, a.wake_for, a.misses, a.heard_at, a.outcome, a.outcomes, \
      a.unknown_by, a.settled_at, a.finding, a.answered, a.answered_at, a.asks, a.last_ask_at, \
-     p.by, p.at, p.deadline";
+     p.by, p.at, p.deadline, a.acked_at";
 
 fn checked<T>(what: &'static str, text: &str) -> Result<T, StoreError>
 where
@@ -348,6 +355,7 @@ fn read_action(row: &rusqlite::Row<'_>) -> Result<Action, StoreError> {
         },
         asks: row.get(18)?,
         last_ask_at: row.get::<_, Option<i64>>(19)?.map(from_ns),
+        acked_at: row.get::<_, Option<i64>>(23)?.map(from_ns),
     })
 }
 
@@ -400,7 +408,7 @@ fn save(conn: &Connection, a: &Action) -> Result<(), StoreError> {
         "UPDATE actions SET state = ?2, call = ?3, calling = ?4, wake_at = ?5, wake_for = ?6,
            misses = ?7, heard_at = ?8, outcome = ?9, outcomes = ?10, unknown_by = ?11,
            settled_at = ?12, finding = ?13, answered = ?14, answered_at = ?15, asks = ?16,
-           last_ask_at = ?17, receipt_ref = ?18
+           last_ask_at = ?17, receipt_ref = ?18, acked_at = ?19
          WHERE idempotency_key = ?1",
     )?
     .execute(params![
@@ -425,6 +433,7 @@ fn save(conn: &Connection, a: &Action) -> Result<(), StoreError> {
         a.asks,
         opt_ns(a.last_ask_at)?,
         receipt_ref,
+        opt_ns(a.acked_at)?,
     ])?;
     Ok(())
 }
@@ -451,8 +460,16 @@ impl Posts {
         self.reached < MAX_POSTS && self.time_open(now)
     }
 
-    /// Whether a `404` at `now` still proves the bridge never got any of them.
+    /// Whether a `404` at `now` still proves the bridge never got any of them: within 7 days of
+    /// the first, since the bridge can't have taken the key earlier than that, though a Post
+    /// that arrived late may have been taken later.
     fn remembered(&self, now: Timestamp) -> bool {
+        self.first.is_some_and(|first| later(first, MEMORY) >= now)
+    }
+
+    /// Whether the bridge may still hold the key at `now`, so asking is worth it: within 7 days
+    /// of the last Post that may have reached it.
+    fn may_hold(&self, now: Timestamp) -> bool {
         self.last.is_some_and(|last| later(last, MEMORY) >= now)
     }
 }
@@ -584,6 +601,12 @@ fn ask(
         call: a.call,
     });
     Ok(())
+}
+
+/// The bridge has acknowledged the key: it holds it for 7 days (SPEC §9.5).
+fn acked(a: &mut Action, now: Timestamp) {
+    a.heard_at.get_or_insert(now);
+    a.acked_at.get_or_insert(now);
 }
 
 fn anomaly(a: &Action, what: String, out: &mut Executed) {

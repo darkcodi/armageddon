@@ -255,3 +255,60 @@ fn a_post_goes_in_time_unsettled_and_at_most_five_reach() {
         "a Post for a settled action",
     );
 }
+
+#[test]
+fn a_key_the_bridge_acknowledged_stays_so() {
+    let (mut store, _, key, call) = one();
+    let k = key.as_str();
+    store
+        .post_answered(
+            &key,
+            call,
+            PostAnswer::Reply(armageddon_proto::ActionReply::Accepted),
+            at("11:24", 1),
+        )
+        .unwrap();
+    let acked: Option<i64> = store
+        .connection()
+        .query_row(
+            "SELECT acked_at FROM actions WHERE idempotency_key = ?1",
+            [k],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(acked.is_some(), "a 202 acknowledges the key");
+    refused(
+        &store,
+        "UPDATE actions SET acked_at = NULL WHERE idempotency_key = ?1",
+        [k],
+        "an acknowledgement cleared",
+    );
+    refused(
+        &store,
+        "UPDATE actions SET acked_at = 1 WHERE idempotency_key = ?1",
+        [k],
+        "an acknowledgement moved",
+    );
+    for to in ["expired", "not_sent"] {
+        refused(
+            &store,
+            "UPDATE actions SET state = ?2 WHERE idempotency_key = ?1",
+            [k, to],
+            "an acknowledged key expired unsent",
+        );
+    }
+    refused(
+        &store,
+        "INSERT INTO action_calls (idempotency_key, n, call, why, at) VALUES (?1, 50, 'post', 'retry', ?2)",
+        params![k, at("11:24", 2).as_nanosecond() as i64],
+        "a Post for a key the bridge acknowledged",
+    );
+    // A Get is fine.
+    store
+        .connection()
+        .execute(
+            "INSERT INTO action_calls (idempotency_key, n, call, why, at) VALUES (?1, 50, 'get', 'retry', ?2)",
+            params![k, at("11:24", 2).as_nanosecond() as i64],
+        )
+        .unwrap();
+}

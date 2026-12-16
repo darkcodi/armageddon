@@ -17,6 +17,11 @@
 //! | `GET`: `404` | [`GetAnswer::NotFound`] |
 //! | `GET`: anything else, connected or not | [`GetAnswer::NoAnswer`] |
 //!
+//! **Every `Post` and every `Get` is answered exactly once**, even when the task carrying it
+//! dies or is cancelled: then with `NoAnswer`. An effect never answered leaves its action
+//! waiting, with its call in flight, until the daemon restarts and calls
+//! [`Store::resume`](crate::store::Store::resume).
+//!
 //! A pushed outcome (`POST /v1/outcomes`, an action's) goes to
 //! [`Store::outcome_pushed`](crate::store::Store::outcome_pushed), whose [`Pushed`] says how to
 //! answer the bridge for that item.

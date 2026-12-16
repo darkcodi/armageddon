@@ -343,14 +343,14 @@ fn expect(setup: Setup, input: Input) -> (ActionState, Out) {
                 (S::SentGet, I::GetNotFound) => (A::Sent, Post),
                 (S::SentGet, I::GetNoAnswer) => (A::Sent, Nothing),
                 (S::DeadlineGet, I::GetPending | I::GetNoAnswer) => (A::Unknown, Nothing),
-                (S::DeadlineGet, I::GetNotFound) => (A::Expired, Nothing),
+                // The bridge took it (`202`, `409`): a 404 means it lost its store.
+                (S::DeadlineGet, I::GetNotFound | I::GetNotFoundLate) => (A::Unknown, Nothing),
                 (S::UnknownCheck, I::GetPending | I::GetNotFound | I::GetNoAnswer) => same,
+                (S::UnknownCheck, I::GetNotFoundLate) => same,
                 (S::SentGet | S::DeadlineGet | S::UnknownCheck, I::GetFinal) => {
                     (A::Succeeded, Nothing)
                 }
-                (S::SentGet | S::DeadlineGet | S::UnknownCheck, I::GetNotFoundLate) => {
-                    (A::Expired, Nothing)
-                }
+                (S::SentGet, I::GetNotFoundLate) => (A::Expired, Nothing),
                 _ => same,
             }
         }
@@ -401,6 +401,25 @@ fn expect(setup: Setup, input: Input) -> (ActionState, Out) {
             }
         }
     }
+}
+
+/// How many anomalies `input` reports in `setup`.
+fn anomalies(setup: Setup, input: Input) -> usize {
+    use Input as I;
+    use Setup as S;
+    usize::from(matches!(
+        (setup, input),
+        (S::SentPost | S::SettledInFlight, I::PostConflict)
+            | (
+                S::DeadlineGet | S::UnknownCheck,
+                I::GetNotFound | I::GetNotFoundLate
+            )
+            | (
+                S::ExpiredNever | S::NotSent,
+                I::PushSucceeded | I::PushFailed | I::PushUnknown
+            )
+            | (S::ExpiredAfter, I::PushSucceeded | I::PushUnknown)
+    ))
 }
 
 /// Applies `input` at its time after `now`.
@@ -511,6 +530,12 @@ fn every_state_against_every_input() {
             let (state_after, calls) = expect(setup, input);
             assert_eq!(state(&store, &key), state_after, "{case}: {executed:?}");
             assert_eq!(out, calls, "{case}: {executed:?}");
+            let reported = executed
+                .effects
+                .iter()
+                .filter(|e| matches!(e, Effect::Anomaly { .. }))
+                .count();
+            assert_eq!(reported, anomalies(setup, input), "{case}: {executed:?}");
             if matches!(input, Input::PostStale | Input::GetStale) {
                 assert_eq!(
                     dump(&store),

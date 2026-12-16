@@ -18,13 +18,17 @@
 //! - a proposal's card is its current action's;
 //! - an honest bridge causes no anomaly.
 //!
+//! Sometimes the bridge forgets: its store is wiped, keys and queued pushes. Then a key the
+//! executor knows the bridge acknowledged must never be posted again nor become expired or not
+//! sent, an anomaly is allowed, and the cards of the keys it lost may disagree with what it did.
+//!
 //! Then the world settles (the bridge up, every answer delivered, time past every deadline) and
 //! every action must end final or unknown.
 //!
 //! In CI, 64 cases on a fixed seed, a few seconds; `ARMAGEDDON_PROPTEST_CASES` runs more. A run
 //! holds at most 6 actions and 80 steps, and the drain at most 400 rounds.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use armageddon_proto::local_api::proposals::{AnswerUnknown, ConfirmedBy};
 use armageddon_proto::local_api::recent::CheckAction;
@@ -89,6 +93,8 @@ enum Op {
     Up,
     Answer(usize, bool),
     Check(usize),
+    /// The bridge's store is wiped.
+    Forget,
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -121,6 +127,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Up),
         1 => (any::<usize>(), any::<bool>()).prop_map(|(j, p)| Op::Answer(j, p)),
         1 => any::<usize>().prop_map(Op::Check),
+        1 => Just(Op::Forget),
     ]
 }
 
@@ -140,6 +147,8 @@ struct Entry {
 struct Bridge {
     down: bool,
     keys: BTreeMap<String, Entry>,
+    /// What it held before its store was wiped.
+    lost: BTreeMap<String, Entry>,
     /// Outcomes to push, at least once.
     pushes: Vec<ActionOutcome>,
 }
@@ -255,6 +264,13 @@ impl Bridge {
 
     fn performed(&self, key: &IdempotencyKey) -> bool {
         self.keys.get(key.as_str()).is_some_and(|e| e.performed)
+            || self.lost.get(key.as_str()).is_some_and(|e| e.performed)
+    }
+
+    /// Its store is wiped.
+    fn forget(&mut self) {
+        self.lost.append(&mut self.keys);
+        self.pushes.clear();
     }
 }
 
@@ -268,6 +284,12 @@ struct World {
     /// Each key's body as first seen, and its outcome as last seen.
     bodies: BTreeMap<String, Vec<u8>>,
     outcomes: BTreeMap<String, Option<String>>,
+    /// Keys the store says the bridge acknowledged, as of the last step.
+    acked: BTreeSet<String>,
+    /// Whether the bridge has forgotten, so anomalies may come.
+    forgot: bool,
+    /// Anomalies of a 404 for a key the bridge took.
+    lost_404s: u32,
     log: Vec<String>,
 }
 
@@ -281,6 +303,9 @@ impl World {
             flight: Vec::new(),
             bodies: BTreeMap::new(),
             outcomes: BTreeMap::new(),
+            acked: BTreeSet::new(),
+            forgot: false,
+            lost_404s: 0,
             log: Vec::new(),
         }
     }
@@ -308,6 +333,10 @@ impl World {
                         body(&self.store, key),
                         "a Post carries the stored bytes"
                     );
+                    assert!(
+                        !self.acked.contains(key.as_str()),
+                        "{key}: the bridge acknowledged it, and it is posted again"
+                    );
                     let request: ActionRequest = serde_json::from_slice(sent).unwrap();
                     assert!(
                         self.now < request.deadline.as_jiff(),
@@ -319,7 +348,12 @@ impl World {
                 }
                 Effect::Get { .. } => self.flight.push(effect),
                 Effect::WakeAt { .. } => {}
-                Effect::Anomaly { what, .. } => panic!("an honest bridge, an anomaly: {what}"),
+                Effect::Anomaly { what, .. } => {
+                    assert!(self.forgot, "an honest bridge, an anomaly: {what}");
+                    if what.contains("then answered 404") {
+                        self.lost_404s += 1;
+                    }
+                }
             }
         }
     }
@@ -392,7 +426,9 @@ impl World {
             .store
             .outcome_pushed(&bridge("slack"), o.clone(), self.now)
             .unwrap();
-        if current.as_ref() == Some(&o) {
+        if current.as_ref() == Some(&o)
+            && !self.bridge.lost.contains_key(o.idempotency_key.as_str())
+        {
             assert!(
                 matches!(pushed, Pushed::Recorded | Pushed::Duplicate),
                 "the bridge's current outcome is taken: {pushed:?} for {o:?}"
@@ -476,6 +512,10 @@ impl World {
                     assert_eq!(answered.is_ok(), unknown, "{answered:?}");
                 }
             }
+            Op::Forget => {
+                self.bridge.forget();
+                self.forgot = true;
+            }
             Op::Check(j) => {
                 let keys = self.actions();
                 if !keys.is_empty() {
@@ -505,7 +545,7 @@ impl World {
             .query_row("SELECT count(*) FROM approvals", [], |r| r.get(0))
             .unwrap();
         assert_eq!(approvals as usize, keys.len(), "an action per approval");
-        for seen in self.bridge.keys.keys() {
+        for seen in self.bridge.keys.keys().chain(self.bridge.lost.keys()) {
             assert!(
                 keys.iter().any(|k| k.as_str() == seen),
                 "the bridge saw {seen}, which no approval made"
@@ -521,7 +561,10 @@ impl World {
 
             let performed = self.bridge.performed(key);
             let action = self.store.action_state(key).unwrap().unwrap();
+            let lost = self.bridge.lost.contains_key(key.as_str());
             match &action {
+                // What it lost, it may have done again, or never said.
+                _ if lost => {}
                 ProposalState::Sent {
                     confirmed: ConfirmedBy::Bridge,
                     ..
@@ -575,13 +618,34 @@ impl World {
                     |r| r.get(0),
                 )
                 .unwrap();
+            let acked: Option<i64> = self
+                .store
+                .connection()
+                .query_row(
+                    "SELECT acked_at FROM actions WHERE idempotency_key = ?1",
+                    [key.as_str()],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if acked.is_some() {
+                assert!(
+                    !matches!(state, ActionState::Expired | ActionState::NotSent),
+                    "{key}: acknowledged, then {state:?}"
+                );
+                self.acked.insert(key.as_str().to_owned());
+            } else {
+                assert!(
+                    !self.acked.contains(key.as_str()),
+                    "{key}: no longer acknowledged"
+                );
+            }
             if connected == 0 {
                 assert_ne!(
                     state,
                     ActionState::Unknown,
                     "{key}: unknown, never connected"
                 );
-                assert!(!performed, "{key}: performed, never connected");
+                assert!(lost || !performed, "{key}: performed, never connected");
             }
 
             if let Some(calling) = &calling {
@@ -658,6 +722,11 @@ impl World {
             .unwrap()
             .map(Result::unwrap)
             .collect();
+        if self.lost_404s > 0 {
+            *seen
+                .entry("anomaly: 404 for a key the bridge took".into())
+                .or_default() += 1;
+        }
         for what in ends.into_iter().chain(answers) {
             *seen.entry(what).or_default() += 1;
         }
@@ -748,6 +817,7 @@ fn an_honest_bridge_and_a_daemon_that_fails() {
         "expired/daemon",
         "get deadline no_answer",
         "post resume accepted",
+        "anomaly: 404 for a key the bridge took",
     ] {
         assert!(seen.contains_key(end), "no run reached `{end}`: {seen:#?}");
     }

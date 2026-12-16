@@ -8,8 +8,8 @@ use rusqlite::{Connection, TransactionBehavior};
 use super::outcomes::{record, valid};
 use super::send::send;
 use super::{
-    Action, ActionState, Calling, UnknownBy, WakeFor, Why, anomaly, ask, backoff, finish, later,
-    load, log_answer, never_began, posts, unknown_daemon, wait_deadline,
+    Action, ActionState, Calling, UnknownBy, WakeFor, Why, acked, anomaly, ask, backoff, finish,
+    later, load, log_answer, never_began, posts, unknown_daemon, wait_deadline,
 };
 use crate::effects::{Executed, GetAnswer, PostAnswer};
 use crate::store::{Store, StoreError};
@@ -58,7 +58,7 @@ impl Store {
             }
             PostAnswer::Reply(ActionReply::Final { outcome }) => {
                 log_answer(&tx, key, call, "final", now)?;
-                a.heard_at.get_or_insert(now);
+                acked(&mut a, now);
                 if valid(&a, &outcome) {
                     record(&tx, &mut a, *outcome, now, &mut out)?;
                 } else {
@@ -85,7 +85,7 @@ impl Store {
             }
             PostAnswer::Conflict(error) => {
                 log_answer(&tx, key, call, "conflict", now)?;
-                a.heard_at.get_or_insert(now);
+                acked(&mut a, now);
                 anomaly(
                     &a,
                     format!(
@@ -130,7 +130,7 @@ impl Store {
         match answer {
             GetAnswer::Reply(ActionReply::Final { outcome }) => {
                 logged(&tx, &a, kind, call, "final", now)?;
-                a.heard_at.get_or_insert(now);
+                acked(&mut a, now);
                 if valid(&a, &outcome) {
                     record(&tx, &mut a, *outcome, now, &mut out)?;
                 } else {
@@ -146,7 +146,7 @@ impl Store {
                 logged(&tx, &a, kind, call, "pending", now)?;
                 if kind == Calling::Deadline {
                     // Still nothing 15 minutes after the deadline (SPEC §12.6).
-                    a.heard_at.get_or_insert(now);
+                    acked(&mut a, now);
                     if a.state.open() {
                         unknown_daemon(&mut a, now);
                     }
@@ -187,7 +187,7 @@ fn logged(
 /// The bridge has it (`202`, `pending`): its outcome will be pushed; ask 15 minutes after the
 /// deadline if none comes.
 fn taken(a: &mut Action, now: Timestamp) {
-    a.heard_at.get_or_insert(now);
+    acked(a, now);
     if matches!(a.state, ActionState::Sent | ActionState::Accepted) {
         a.state = ActionState::Accepted;
         a.misses = 0;
@@ -195,7 +195,7 @@ fn taken(a: &mut Action, now: Timestamp) {
     }
 }
 
-/// A `404`: what it proves depends on when.
+/// A `404`: what it proves depends on whether the bridge took the key, and when.
 fn not_found(
     conn: &Connection,
     a: &mut Action,
@@ -209,6 +209,19 @@ fn not_found(
         || (a.state == ActionState::Unknown && a.unknown_by == Some(UnknownBy::Daemon));
     if sent.reached > 0 && !sent.remembered(now) {
         // Past the bridge's 7 days, a 404 proves nothing (SPEC §9.5).
+        if a.state.open() {
+            unknown_daemon(a, now);
+        }
+        return Ok(());
+    }
+    if a.acked_at.is_some() {
+        // The bridge took it and must still hold it (SPEC §9.5): it lost its store. What it
+        // did with the key can't be known now, and it may do it again if sent.
+        anomaly(
+            a,
+            format!("the bridge took {}, then answered 404 for it", a.key),
+            out,
+        );
         if a.state.open() {
             unknown_daemon(a, now);
         }

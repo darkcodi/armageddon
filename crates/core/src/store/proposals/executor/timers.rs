@@ -124,7 +124,7 @@ impl Store {
             if matches!(a.wake, Some((_, WakeFor::Send))) && a.state.open() {
                 a.wake = None;
                 send(&tx, &mut a, Why::Retry, now, &mut out)?;
-            } else if a.state == ActionState::Unknown && posts(&tx, &a.key)?.remembered(now) {
+            } else if a.state == ActionState::Unknown && posts(&tx, &a.key)?.may_hold(now) {
                 ask(&tx, &mut a, Calling::Check, Why::Retry, now, &mut out)?;
             }
             finish(&tx, &a, now, &mut out)?;

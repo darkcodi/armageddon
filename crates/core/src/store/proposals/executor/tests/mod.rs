@@ -1,6 +1,7 @@
 //! The executor's tests: SPEC §21.3 and §21.4, every state against every input, the check
 //! before sending, the database's own rules, and a model of an honest bridge driven at random.
 
+mod acked;
 mod calls;
 mod check;
 mod db;

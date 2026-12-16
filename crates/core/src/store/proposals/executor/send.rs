@@ -12,6 +12,7 @@ use crate::effects::{Effect, Executed};
 use crate::store::StoreError;
 
 /// Posts `a` again, or says why not:
+/// - once the bridge has acknowledged the key, never: the Get after the deadline settles it;
 /// - at or after the deadline, nothing begins: it never did (`expired`), or a Post that may have
 ///   reached the bridge is settled by the Get 15 minutes after the deadline;
 /// - with the window spent (five Posts that may have reached the bridge, 10 minutes since the
@@ -28,6 +29,11 @@ pub(super) fn send(
     out: &mut Executed,
 ) -> Result<(), StoreError> {
     if !a.state.open() || a.calling.is_some() {
+        return Ok(());
+    }
+    if a.acked_at.is_some() {
+        // The bridge holds it: never sent again; the Get after the deadline settles it.
+        wait_deadline(a);
         return Ok(());
     }
     let sent = posts(conn, &a.key)?;

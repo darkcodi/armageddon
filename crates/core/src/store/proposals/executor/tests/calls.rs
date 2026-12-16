@@ -281,12 +281,12 @@ fn the_bridges_word_wins_over_yours() {
 
 /// The most rows `action_calls` holds for one action, against bridges that answer as badly as
 /// they can: refusing connections and saying hello at once after each (flapping), resetting
-/// Posts, leaving Gets unanswered, and answering `pending` then `404`. The bound holds, and the
-/// action still ends.
+/// Posts, leaving Gets unanswered, answering `pending` then `404`, or `404` now and then to a key
+/// it never acknowledged. The bound holds, and the action still ends.
 #[test]
 fn one_action_makes_a_bounded_number_of_calls() {
     let mut most = 0;
-    for adversary in 0..4u32 {
+    for adversary in 0..5u32 {
         let (mut store, _, key, call) = one();
         let mut queue = first_post(&store, &key, call).effects;
         let mut now = t("11:24");
@@ -321,7 +321,7 @@ fn one_action_makes_a_bounded_number_of_calls() {
                 Effect::Get { key, call, .. } => {
                     let answer = match (adversary, n % 3) {
                         (1 | 3, 0) => GetAnswer::Reply(ActionReply::Pending),
-                        (1 | 3, 1) => GetAnswer::NotFound,
+                        (1 | 3, 1) | (4, 0) => GetAnswer::NotFound,
                         _ => GetAnswer::NoAnswer("timeout".into()),
                     };
                     store.get_answered(&key, call, answer, now).unwrap()
@@ -346,6 +346,25 @@ fn one_action_makes_a_bounded_number_of_calls() {
             all.len()
         );
         assert!(!state(&store, &key).open(), "{adversary}: it ends");
+        let posts = all.iter().filter(|(c, _, _)| c == "post").count();
+        if adversary == 4 {
+            // Never acknowledged: 404s send again, up to five that may reach it.
+            assert_eq!(reached, 5, "{adversary}");
+        } else if adversary % 2 == 1 {
+            // `pending` acknowledged the key: its 404 is the bridge's lost store, never a
+            // reason to send again.
+            assert_eq!(
+                (posts, state(&store, &key)),
+                (1, ActionState::Unknown),
+                "{adversary}"
+            );
+        } else {
+            assert_eq!(
+                (reached, state(&store, &key)),
+                (0, ActionState::Expired),
+                "{adversary}"
+            );
+        }
         most = most.max(all.len());
         eprintln!(
             "adversary {adversary}: {} rows, {} Posts, {reached} reached, ends {:?}",

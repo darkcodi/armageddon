@@ -21,7 +21,7 @@ use rusqlite::{Connection, TransactionBehavior};
 
 use super::check::cut;
 use super::{
-    Action, ActionState, Finding, UnknownBy, anomaly, finish, load, posts, settle, state_of,
+    Action, ActionState, Finding, UnknownBy, acked, anomaly, finish, load, posts, settle, state_of,
 };
 use crate::effects::{Executed, Pushed};
 use crate::store::{Store, StoreError};
@@ -178,6 +178,10 @@ impl Store {
             return Ok((Pushed::NotFound, out));
         }
         let pushed = record(&tx, &mut a, outcome, now, &mut out)?;
+        if pushed == Pushed::Recorded {
+            // The bridge pushes only what it holds. (A `422`'s outcome, made up here, isn't.)
+            acked(&mut a, now);
+        }
         finish(&tx, &a, now, &mut out)?;
         tx.commit()?;
         Ok((pushed, out))

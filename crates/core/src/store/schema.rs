@@ -322,11 +322,15 @@ CREATE INDEX events_by_location ON events (bridge_id, json_extract(event, '$.loc
 ///   again, or ask 15 minutes after the deadline.
 /// - `outcome` is the bridge's outcome as received, in JCS; `outcomes` how many were recorded
 ///   (an `unknown` is replaced once). `receipt_ref` finds the action from your own event.
+/// - `acked_at` is when the bridge first acknowledged the key (a Post answered `202`, `pending`,
+///   final or `409`, a Get answered `pending` or final, an outcome recorded): it holds the key
+///   for 7 days, so the key is never sent again.
 /// - `action_calls` holds each Post and each Get of the executor's own loop with its answer. The
 ///   asks it makes when the bridge comes back or you press *Check* are counted in `asks`.
 ///
 /// The database keeps the rules too: a state is one of nine; a bridge's final outcome never
-/// changes; an action that never reached the bridge never becomes sent; an outcome is replaced
+/// changes; an action that never reached the bridge never becomes sent; one the bridge
+/// acknowledged stays acknowledged, never expires or becomes not sent, and gets no Post; an outcome is replaced
 /// only when it was `unknown`, once, by `succeeded` or `failed`; no Post at or after the
 /// deadline, none for an action settled, at most five that may have reached the bridge, and at
 /// most 64 calls for an action.
@@ -348,6 +352,7 @@ ALTER TABLE actions ADD COLUMN answered_at INTEGER;
 ALTER TABLE actions ADD COLUMN asks INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE actions ADD COLUMN last_ask_at INTEGER;
 ALTER TABLE actions ADD COLUMN receipt_ref TEXT;
+ALTER TABLE actions ADD COLUMN acked_at INTEGER;
 
 CREATE INDEX actions_by_receipt ON actions (bridge_id, receipt_ref) WHERE receipt_ref IS NOT NULL;
 CREATE INDEX actions_waking ON actions (wake_at) WHERE wake_at IS NOT NULL;
@@ -373,6 +378,12 @@ WHEN OLD.state IN ('expired', 'not_sent') AND NEW.state IS NOT OLD.state
                       WHERE c.idempotency_key = NEW.idempotency_key AND c.call = 'post'
                         AND c.answer IS NOT 'not_delivered'))
 BEGIN SELECT RAISE(ABORT, 'an action that never reached the bridge never happened'); END;
+CREATE TRIGGER actions_acked_stays BEFORE UPDATE OF acked_at ON actions
+WHEN OLD.acked_at IS NOT NULL AND NEW.acked_at IS NOT OLD.acked_at
+BEGIN SELECT RAISE(ABORT, 'a key the bridge acknowledged stays acknowledged'); END;
+CREATE TRIGGER actions_acked_happened BEFORE UPDATE OF state, acked_at ON actions
+WHEN NEW.acked_at IS NOT NULL AND NEW.state IN ('expired', 'not_sent')
+BEGIN SELECT RAISE(ABORT, 'a key the bridge acknowledged never expires unsent'); END;
 CREATE TRIGGER actions_outcome_once BEFORE UPDATE OF outcome ON actions
 WHEN OLD.outcome IS NOT NULL AND NEW.outcome IS NOT OLD.outcome
   AND (NEW.outcome IS NULL OR OLD.outcomes >= 2
@@ -404,6 +415,10 @@ WHEN NEW.call = 'post'
   AND (SELECT state FROM actions WHERE idempotency_key = NEW.idempotency_key)
       NOT IN ('reserved', 'sent', 'accepted')
 BEGIN SELECT RAISE(ABORT, 'no Post for an action settled'); END;
+CREATE TRIGGER action_calls_post_unacked BEFORE INSERT ON action_calls
+WHEN NEW.call = 'post'
+  AND (SELECT acked_at FROM actions WHERE idempotency_key = NEW.idempotency_key) IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'a key the bridge acknowledged is never sent again'); END;
 CREATE TRIGGER action_calls_five_posts BEFORE INSERT ON action_calls
 WHEN NEW.call = 'post'
   AND (SELECT count(*) FROM action_calls

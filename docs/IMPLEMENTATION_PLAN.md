@@ -52,6 +52,8 @@ Found while reading. All are small; they're done in M0 so nobody builds against 
 | F6 | SPEC §12.2 | "Canonical JSON (keys sorted, no insignificant whitespace)" doesn't define key order or number format | Name RFC 8785 (JCS) |
 | F7 | vision.md §UI and roadmap | They describe a title bar, status bar and Bridges tab that DESIGN v2 removed; the roadmap is superseded by this plan | Point both here and to DESIGN.md |
 
+Done: F1, F2, F4 and F7. F3, F5 and F6 are SPEC edits, made with M1-proto.
+
 Checked and fine:
 - The installed Claude Code is 2.1.348 (vision cites 2.1.347). It has every flag vision relies on,
   plus `--tools`, `--restricted`, `--max-budget-usd` and `--no-session-persistence`, which this

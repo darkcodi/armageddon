@@ -113,13 +113,13 @@ bearer token in both directions, and it also tells the daemon which bridge is pu
 | `POST /v1/events` | A batch of events. Idempotent by `(bridge, id)`; retries and overlaps are expected. Rejected events come back by index with the reason |
 | `POST /v1/scans` | A **scan report** per run: scopes, the window `[from, to]` covered, status (`complete`, `partial`, `failed`), counts, error. Coverage and staleness are computed from these |
 | `POST /v1/outcomes` | The result of an action or request: receipt (external id, permalink) or failure, keyed by idempotency key or request id |
-| `POST /v1/status` | Optional: one human-readable line ("rate-limited until 10:40") for the Bridges tab |
+| `POST /v1/status` | Optional: one human-readable line ("rate-limited until 10:40") for the bridge's page in Settings |
 
 ### Daemon → bridge (rare, async)
 
 | Endpoint | Purpose |
 | --- | --- |
-| `GET /v1/health` | Liveness, for "Test" in the Bridges tab |
+| `GET /v1/health` | Liveness, for "Test" on the bridge's page in Settings |
 | `GET /v1/settings`, `PUT /v1/settings` | The bridge's own settings (channels to watch, your handle, interval…), edited in the app through a form generated from its settings schema. Fields marked `"format": "secret"` are write-only: never sent back, shown as "set" |
 | `POST /v1/actions` | Execute one approved action: kind, exact payload, `idempotency_key`. Answers `202`; the outcome arrives at `/v1/outcomes` |
 | `POST /v1/requests` | Ask for what events didn't carry: a whole thread, an MR diff, query results, "scan scope X now". Answers `202`; the answer arrives as events tagged with `request_id`, or as an outcome |
@@ -232,8 +232,9 @@ trait Inference {               // one structured call: Claude now, Ollama later
 permission prompts**, so the Armada-style approval bar under an agent works without reading
 anyone's screen.
 
-**Roles → runtime/model in config**: `assistant`, `planner`, `reviewer`, `coder`,
-`investigator`, `triage`, `summarize`. Moving `triage` to Ollama later is one line.
+**Roles → runtime/model in config**: `assistant`, `drafter`, `reviewer`, `coder` and
+`investigator` run as sessions; `triage` and `summarize` are single calls. Triage and playbooks
+do the planning, so there is no planner role. Moving `triage` to Ollama later is one line.
 
 **What agents can do** (via the daemon's MCP server, scoped per role and run):
 read workstreams and **stored events** (full-text search over everything bridges have pushed);
@@ -267,6 +268,10 @@ out as you, so each card names who it posts as and where ("Posts as you in #team
 in thread"), and `ask` stays the default until you change it.
 
 ## UI (GPUI + gpui-component)
+
+**Superseded by [design/DESIGN.md](design/DESIGN.md)** (design v2) and its frames. DESIGN has
+no title bar, no status bar and no Bridges tab: bridges live in the Settings window. This section
+is the original sketch, kept for its reasoning.
 
 The full screen-by-screen spec for the designer is [design/BRIEF.md](design/BRIEF.md).
 
@@ -319,6 +324,9 @@ and end-of-day summary, and a three-step first run.
 
 ## Roadmap sketch
 
+**Superseded by [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md)**, which turns this sketch into
+milestones. Kept for its reasoning.
+
 0. **Spikes**
    - A GPUI window with gpui-component (sidebar, tabs, a card list, a table).
    - A terminal component: candidates are `gpui-libghostty`, `boltz-terminal`, `bezel-terminal`,
@@ -341,6 +349,9 @@ and end-of-day summary, and a three-step first run.
 5. **Then**: rules and memory from feedback, briefings, countdown autonomy, Pi + Ollama.
 
 ## Open questions
+
+Each has a recommendation in the plan's §8: D1 (port or rewrite Jarvis), D4 (macOS
+distribution).
 
 - How much of Jarvis's code to port (proposal, policy, executor, Claude runner and its live
   checks) versus rewrite smaller.

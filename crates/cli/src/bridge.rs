@@ -1,5 +1,6 @@
 //! `armctl bridge`: the mock bridge, which plays a scenario from `fixtures/scenarios/` as a
-//! real bridge would, for the app, the daemon and QA to work against.
+//! real bridge would, for the app, the daemon and QA to work against; and the checker, which
+//! plays the daemon and drives a bridge through SPEC §20.2's checks.
 
 use std::process::ExitCode;
 
@@ -18,6 +19,41 @@ pub struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Check a bridge against SPEC §20.2. The checker plays the daemon on a port of its own and
+    /// drives the bridge through the fourteen checks, one line each: pass, FAIL with what it
+    /// saw, or not run with why. It exits 1 when a check fails. It sends no action but
+    /// test.echo, and it writes the bridge's settings (check 4): check a bridge with a state of
+    /// its own.
+    Check {
+        /// Start the bridge: its program and arguments, split at spaces
+        /// ("armctl bridge mock --scenario slack"). It runs in a fresh folder of the checker's,
+        /// kept when a check fails.
+        #[arg(
+            long,
+            value_name = "COMMAND",
+            required_unless_present = "url",
+            conflicts_with = "url"
+        )]
+        command: Option<String>,
+        /// Check a URL-mode bridge serving at this address. The checker prints its own address
+        /// and a token first: start the bridge with them as ARMAGEDDON_URL and ARMAGEDDON_TOKEN.
+        #[arg(long, value_name = "BASE_URL")]
+        url: Option<String>,
+        /// A JSON file, {"values": {…}, "secrets": {…}}: the settings check 4 sets, so a bridge
+        /// that needs them is configured for checks 12 and 13. Without it, check 4 sets the
+        /// values it finds and a test secret.
+        #[arg(long, value_name = "FILE")]
+        settings: Option<std::path::PathBuf>,
+        /// The token the bridge is started with [default: a new one].
+        #[arg(long, value_name = "TOKEN")]
+        token: Option<String>,
+        /// The checker's port [default: one the system picks].
+        #[arg(long, value_name = "PORT", default_value_t = 0)]
+        port: u16,
+        /// Seconds the first hello may take [default: 30 with --command, 300 with --url].
+        #[arg(long, value_name = "SECONDS")]
+        wait: Option<u64>,
+    },
     /// Run the mock bridge, as the daemon runs a bridge. It reads ARMAGEDDON_URL (the
     /// daemon's), ARMAGEDDON_BRIDGE_ID, ARMAGEDDON_TOKEN, ARMAGEDDON_PROTOCOL (1) and
     /// ARMAGEDDON_STATE_DIR (its own folder, which keeps its story). Under that folder's mock/,
@@ -81,6 +117,14 @@ fn outcome_for_kind(text: &str) -> Result<(String, Outcome), String> {
 
 pub fn run(args: Args) -> ExitCode {
     match args.command {
+        Command::Check {
+            command,
+            url,
+            settings,
+            token,
+            port,
+            wait,
+        } => check(command, url, settings, token, port, wait),
         Command::Mock {
             scenario,
             now,
@@ -94,6 +138,104 @@ pub fn run(args: Args) -> ExitCode {
             outcome,
         } => mock_next(&state_dir, &kind, &outcome),
     }
+}
+
+/// The most a `--settings` file may hold.
+const MAX_SETTINGS_FILE: u64 = 1 << 20;
+
+fn check(
+    command: Option<String>,
+    url: Option<String>,
+    settings: Option<std::path::PathBuf>,
+    token: Option<String>,
+    port: u16,
+    wait: Option<u64>,
+) -> ExitCode {
+    let refuse = |message: String| {
+        eprintln!("armctl: {message}");
+        ExitCode::from(EX_CONFIG)
+    };
+    let target = match (command, url) {
+        (Some(command), _) => {
+            let words: Vec<String> = command.split_whitespace().map(str::to_owned).collect();
+            if words.is_empty() {
+                return refuse("--command is empty".to_owned());
+            }
+            armageddon_check::Target::Command(words)
+        }
+        (None, Some(url)) => match armageddon_proto::LoopbackUrl::try_from(url.as_str()) {
+            Ok(url) => armageddon_check::Target::Url(url),
+            Err(e) => return refuse(format!("--url {url}: {e}")),
+        },
+        (None, None) => return refuse("give --command or --url".to_owned()),
+    };
+    let settings = match settings {
+        None => None,
+        Some(path) => match read_settings(&path) {
+            Ok(value) => Some(value),
+            Err(e) => return refuse(format!("--settings {}: {e}", path.display())),
+        },
+    };
+    let url_mode = matches!(target, armageddon_check::Target::Url(_));
+    let options = armageddon_check::Options {
+        target,
+        settings,
+        token,
+        port,
+        wait: wait.map(std::time::Duration::from_secs),
+    };
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => return refuse(format!("the runtime can't start: {e}")),
+    };
+    let report = runtime.block_on(armageddon_check::run(options, |address, token| {
+        if url_mode {
+            println!(
+                "the checker listens at {address}: start the bridge with \
+                 ARMAGEDDON_URL={address} ARMAGEDDON_TOKEN={token}"
+            );
+        }
+    }));
+    match report {
+        Ok(report) => {
+            print!("{}", report.lines());
+            if report.failed() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(e) => refuse(e.to_string()),
+    }
+}
+
+/// A `--settings` file: one JSON object with `values` and `secrets`, each an object.
+fn read_settings(path: &std::path::Path) -> Result<serde_json::Value, String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut text = Vec::new();
+    file.take(MAX_SETTINGS_FILE + 1)
+        .read_to_end(&mut text)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > MAX_SETTINGS_FILE {
+        return Err(format!("over {MAX_SETTINGS_FILE} bytes"));
+    }
+    let value: serde_json::Value = serde_json::from_slice(&text).map_err(|e| e.to_string())?;
+    for field in ["values", "secrets"] {
+        if !value[field].is_object() && !value[field].is_null() {
+            return Err(format!("{field} must be an object"));
+        }
+    }
+    let mut value = value;
+    for field in ["values", "secrets"] {
+        if value[field].is_null() {
+            value[field] = serde_json::json!({});
+        }
+    }
+    Ok(value)
 }
 
 /// Queues an outcome where a mock has run, and says what it queued, so a typo shows.

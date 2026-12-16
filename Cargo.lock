@@ -359,6 +359,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "armageddon-check"
+version = "0.1.0"
+dependencies = [
+ "armageddon-bridge",
+ "armageddon-core",
+ "armageddon-proto",
+ "armageddond",
+ "axum",
+ "jiff 1.1.1",
+ "libc",
+ "reqwest 0.13.5",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "armageddon-core"
 version = "0.1.0"
 dependencies = [
@@ -465,6 +482,7 @@ version = "0.1.0"
 dependencies = [
  "armageddon-agents",
  "armageddon-bridge",
+ "armageddon-check",
  "armageddon-core",
  "armageddon-mock",
  "armageddon-proto",

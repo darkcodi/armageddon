@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 armageddon-agents.workspace = true
 armageddon-bridge = { workspace = true, features = ["sdk", "faults"] }
+armageddon-check = { path = "../check" }
 armageddon-mock.workspace = true
 armageddon-proto.workspace = true
 clap.workspace = true

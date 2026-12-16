@@ -426,7 +426,7 @@ there are many (`system/thinking_tokens`, `rate_limit_event`, and others).
 | M3 | App shell and bridges | The app runs, and its Settings window manages real bridges | Not started |
 | M4 | The decision loop | Approve, send and outcome, end to end, with no agent | Not started |
 | M5 | Attention | Palette, focus, briefings, first run | Not started |
-| M6 | Agents | Claude Code drafts the cards; sessions you can watch, answer and take over | Not started |
+| M6 | Agents | Claude Code drafts the cards; sessions you can watch, answer and take over | In progress: M6-runtime (the runtime traits, the Claude Code driver, roles as data, and fakes) has landed |
 | M7 | Ask | The assistant panel and Walk me through | Not started |
 | M8 | Playbooks | GitLab review, Jira and Slack, Splunk, then the coder | Not started |
 | M9 | Board, pins, learning | The board, pins, and rules and memory from your feedback | Not started |

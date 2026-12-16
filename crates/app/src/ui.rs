@@ -90,17 +90,29 @@ impl<T: Styled> StyledExt for T {}
 
 /// A workstream's state glyph, in a 16 px box (DESIGN §Icons).
 pub fn state_glyph(state: WorkstreamState, cx: &App) -> gpui::Div {
-    let states = States::current(cx);
-    let muted = cx.theme().muted_foreground;
+    let colour = state_colour(state, cx);
     let inner = match state {
-        WorkstreamState::NeedsYou => dot(states.needs_you.solid.0).into_any_element(),
-        // Muted, as frame `inbox` draws it: only needs-you takes a colour in the sidebar.
-        WorkstreamState::Working => icon("ws-doing", 16, muted).into_any_element(),
-        WorkstreamState::Waiting => icon("clock", 16, muted).into_any_element(),
-        WorkstreamState::Next => icon("circle", 16, muted).into_any_element(),
-        WorkstreamState::Done => icon("circle-check", 16, muted).into_any_element(),
+        WorkstreamState::NeedsYou => dot(colour).into_any_element(),
+        WorkstreamState::Working => icon("ws-doing", 16, colour).into_any_element(),
+        WorkstreamState::Waiting => icon("clock", 16, colour).into_any_element(),
+        WorkstreamState::Next => icon("circle", 16, colour).into_any_element(),
+        WorkstreamState::Done => icon("circle-check", 16, colour).into_any_element(),
     };
     glyph_box().child(inner)
+}
+
+/// A state glyph's colour, wherever it's drawn: its state's (the needs-you dot is the solid
+/// amber; the working glyph the working colour), and muted for waiting, next and done, as the
+/// frames draw them.
+pub fn state_colour(state: WorkstreamState, cx: &App) -> Hsla {
+    let states = States::current(cx);
+    match state {
+        WorkstreamState::NeedsYou => states.needs_you.solid.0,
+        WorkstreamState::Working => states.working.foreground.0,
+        WorkstreamState::Waiting | WorkstreamState::Next | WorkstreamState::Done => {
+            cx.theme().muted_foreground
+        }
+    }
 }
 
 /// The 16 px box a glyph sits in, centred.
@@ -169,4 +181,43 @@ fn badge(letters: String, colour: Hsla, side: f32, radius: f32, font: f32) -> gp
         .font_family(SANS)
         .text_color(gpui::white())
         .child(letters)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_component::{Theme, ThemeMode};
+
+    use super::*;
+
+    #[gpui::test]
+    fn state_glyphs_take_their_state_colour(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx).unwrap();
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                Theme::change(mode, None, cx);
+                let states = States::current(cx);
+                let (needs, working) = (states.needs_you.solid.0, states.working.foreground.0);
+                let muted = cx.theme().muted_foreground;
+                assert_eq!(
+                    state_colour(WorkstreamState::NeedsYou, cx),
+                    needs,
+                    "{mode:?}"
+                );
+                assert_eq!(
+                    state_colour(WorkstreamState::Working, cx),
+                    working,
+                    "{mode:?}"
+                );
+                assert_ne!(working, muted, "{mode:?}");
+                for quiet in [
+                    WorkstreamState::Waiting,
+                    WorkstreamState::Next,
+                    WorkstreamState::Done,
+                ] {
+                    assert_eq!(state_colour(quiet, cx), muted, "{mode:?} {quiet:?}");
+                }
+            }
+        });
+    }
 }

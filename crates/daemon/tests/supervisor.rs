@@ -802,3 +802,23 @@ async fn a_just_started_bridge_reads_starting() {
     assert_eq!(f.sup.status(&id("slack")), Some(RunState::Starting));
     f.sup.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_symlink_planted_as_the_state_folder_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture(quick());
+    let target = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(target.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::create_dir_all(f.dir.path().join("bridges")).unwrap();
+    std::os::unix::fs::symlink(target.path(), f.dir.path().join("bridges/slack")).unwrap();
+    assert!(matches!(
+        f.sup.start(sh("slack", "exit 0")),
+        Err(SupervisorError::StateDir(_))
+    ));
+    let mode = std::fs::metadata(target.path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o755, "the link's target was left alone");
+}

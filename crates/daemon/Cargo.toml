@@ -10,12 +10,21 @@ publish.workspace = true
 armageddon-core.workspace = true
 armageddon-proto.workspace = true
 jiff.workspace = true
+keyring-core.workspace = true
 libc.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
 
+# The keyring's store for each OS, linked directly (the S4 answer).
+[target.'cfg(target_os = "macos")'.dependencies]
+apple-native-keyring-store.workspace = true
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+zbus-secret-service-keyring-store.workspace = true
+
 [dev-dependencies]
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 
 [lints]

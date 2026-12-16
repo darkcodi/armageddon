@@ -17,7 +17,11 @@ all-features = false
 # with its id and the reason, reviewed like any other change.
 unmaintained = "all"
 yanked = "deny"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0370", reason = "zvariant: unmaintained only: merged into zbus 6, which the Secret Service keyring store doesn't use yet. Leave when zbus-secret-service-keyring-store moves to zbus 6" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names: unmaintained only: merged into zbus 6, which the Secret Service keyring store doesn't use yet. Leave when zbus-secret-service-keyring-store moves to zbus 6" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: unmaintained only: merged into zbus 6, which the Secret Service keyring store doesn't use yet. Leave when zbus-secret-service-keyring-store moves to zbus 6" },
+]
 
 [licenses]
 # Permissive licenses only. Anything else needs a reviewed entry here.

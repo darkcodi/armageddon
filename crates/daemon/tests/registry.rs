@@ -1,0 +1,1067 @@
+//! The bridge registry against a real store on disk, real bridge processes, and secrets in
+//! memory (never the person's keyring).
+
+// Test helpers state what they expect with unwrap and panic, as tests do; clippy.toml's test
+// allowance covers #[test] functions only, not the helpers beside them.
+#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use armageddon_core::bridge_run::backoff::Backoff;
+use armageddon_core::clock::SystemClock;
+use armageddon_core::secrets::{BridgeSecrets, MemorySecrets, Secrets, SecretsError};
+use armageddon_core::store::{Mode, Store};
+use armageddon_core::token::Token;
+use armageddon_proto::{BridgeId, Event, PerItem};
+use armageddond::registry::{
+    BridgeError, Lookup, NewBridge, NewMode, NewVar, Paths, Registry, RegistryConfig, RegistryError,
+};
+use armageddond::store::{StoreHandle, StoreThread};
+use armageddond::supervisor::{RunState, Supervisor, SupervisorConfig, Timing};
+use sha2::{Digest as _, Sha256};
+
+const SECRET: &str = "hunter2-confluence-api-key";
+
+fn id(s: &str) -> BridgeId {
+    BridgeId::try_from(s).unwrap()
+}
+
+/// The daemon's parts over one data folder.
+struct Daemon {
+    registry: Arc<Registry>,
+    sup: Arc<Supervisor>,
+    store: StoreHandle,
+    thread: StoreThread,
+}
+
+async fn open(data: &Path, secrets: Arc<dyn Secrets>, timeout: Duration) -> Daemon {
+    open_with(data, secrets, timeout, SECOND).await
+}
+
+async fn open_with(
+    data: &Path,
+    secrets: Arc<dyn Secrets>,
+    timeout: Duration,
+    retry: Duration,
+) -> Daemon {
+    open_full(data, secrets, timeout, retry, Lookup::from_env()).await
+}
+
+async fn open_full(
+    data: &Path,
+    secrets: Arc<dyn Secrets>,
+    timeout: Duration,
+    retry: Duration,
+    lookup: Lookup,
+) -> Daemon {
+    let paths = Paths {
+        data_dir: data.to_owned(),
+        daemon_url: "http://127.0.0.1:47998".into(),
+    };
+    let store = Store::open(&paths.database()).unwrap();
+    let (thread, handle) = StoreThread::spawn(store, 64).unwrap();
+    let sup = Arc::new(Supervisor::new(SupervisorConfig {
+        daemon_url: paths.daemon_url.clone(),
+        state_root: paths.state_root(),
+        inherited_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+        timing: Timing {
+            grace: Duration::from_millis(300),
+            backoff: Backoff::new(
+                Duration::from_millis(20),
+                Duration::from_millis(160),
+                Duration::from_millis(500),
+            ),
+        },
+        clock: Arc::new(SystemClock),
+    }));
+    let registry = Registry::load(
+        RegistryConfig {
+            paths,
+            keyring_timeout: timeout,
+            keyring_retry: retry,
+            clock: Arc::new(SystemClock),
+            lookup,
+        },
+        handle.clone(),
+        secrets,
+        sup.clone(),
+    )
+    .await
+    .unwrap();
+    Daemon {
+        registry,
+        sup,
+        store: handle,
+        thread,
+    }
+}
+
+impl Daemon {
+    /// Stops every bridge and closes the store.
+    async fn close(self) {
+        self.sup.shutdown().await;
+        drop(self.registry);
+        drop(self.store);
+        let thread = self.thread;
+        tokio::task::spawn_blocking(move || thread.join())
+            .await
+            .unwrap();
+    }
+}
+
+const SECOND: Duration = Duration::from_secs(1);
+
+/// Writes the hash of its token and its secret variable into its state folder, then waits.
+const RECORDER: &str = r#"d="$ARMAGEDDON_STATE_DIR"
+printf %s "$ARMAGEDDON_TOKEN" | { sha256sum 2>/dev/null || shasum -a 256; } | cut -d' ' -f1 > "$d/t"
+printf %s "$CONFLUENCE_TOKEN" > "$d/s"
+mv "$d/t" "$d/token.sha256"
+exec sleep 1000"#;
+
+fn command(bridge: &str) -> NewBridge {
+    NewBridge {
+        id: bridge.into(),
+        name: "Confluence".into(),
+        mode: NewMode::Command {
+            // A bare name, found on the daemon's PATH.
+            program: "sh".into(),
+            args: vec!["-c".into(), RECORDER.into()],
+            cwd: None,
+            env: vec![
+                NewVar {
+                    name: "CONFLUENCE_USER".into(),
+                    value: "zed@acme.dev".into(),
+                    secret: false,
+                },
+                NewVar {
+                    name: "CONFLUENCE_TOKEN".into(),
+                    value: SECRET.into(),
+                    secret: true,
+                },
+            ],
+        },
+    }
+}
+
+fn url(bridge: &str) -> NewBridge {
+    NewBridge {
+        id: bridge.into(),
+        name: "GitLab".into(),
+        mode: NewMode::Url {
+            url: "http://127.0.0.1:47900".into(),
+        },
+    }
+}
+
+fn item(secrets: &MemorySecrets, bridge: &str) -> Option<BridgeSecrets> {
+    secrets
+        .get(&format!("bridge/{bridge}"))
+        .unwrap()
+        .map(|json| BridgeSecrets::from_json(&json).unwrap())
+}
+
+fn sha256(text: &str) -> String {
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Waits for `path` to hold `want`.
+async fn file_holds(path: &Path, want: &str) {
+    let deadline = Instant::now() + 10 * SECOND;
+    loop {
+        let got = std::fs::read_to_string(path).unwrap_or_default();
+        if got.trim() == want {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{} holds {got:?}, not {want:?}",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn running(sup: &Supervisor, bridge: &str) -> bool {
+    matches!(sup.status(&id(bridge)), Some(RunState::Running { .. }))
+}
+
+async fn until_running(sup: &Supervisor, bridge: &str) {
+    let deadline = Instant::now() + 10 * SECOND;
+    while !running(sup, bridge) {
+        assert!(
+            Instant::now() < deadline,
+            "{bridge}: {:?}",
+            sup.status(&id(bridge))
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|w| w == needle.as_bytes())
+}
+
+/// The database file and its WAL, as bytes.
+fn database_bytes(data: &Path) -> Vec<u8> {
+    let mut bytes = std::fs::read(data.join("armageddon.db")).unwrap();
+    bytes.extend(std::fs::read(data.join("armageddon.db-wal")).unwrap_or_default());
+    bytes
+}
+
+// Register ------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_registered_bridge_has_a_token_in_the_keyring_and_nowhere_in_the_database() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::new());
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    let bridge = d.registry.register(command("confluence")).await.unwrap();
+    assert_eq!(bridge.error, None);
+
+    let Mode::Command(spec) = &bridge.registration.mode else {
+        panic!("{bridge:?}")
+    };
+    assert_eq!(spec.program, "sh", "as entered");
+    assert!(
+        spec.path.starts_with('/') && spec.path.ends_with("/sh"),
+        "{}",
+        spec.path
+    );
+    assert_eq!(secrets.users(), ["bridge/confluence"]);
+    let item = item(&secrets, "confluence").unwrap();
+    let token = item.token.expose().to_owned();
+    assert_eq!(Token::parse(&token).unwrap(), item.token);
+    assert_eq!(item.env["CONFLUENCE_TOKEN"].expose(), SECRET);
+    assert_eq!(d.registry.resolve(&token), Some(id("confluence")));
+    assert_eq!(d.registry.resolve("armb_nottherealtoken"), None);
+
+    // The process got both.
+    let state = data.path().join("bridges/confluence");
+    file_holds(&state.join("token.sha256"), &sha256(&token)).await;
+    file_holds(&state.join("s"), SECRET).await;
+
+    // Neither is in the database: not in the file and its WAL while open, nor in the file
+    // once closed (which checkpoints the WAL into it).
+    let bytes = database_bytes(data.path());
+    assert!(
+        contains(&bytes, "zed@acme.dev"),
+        "the search reads the file"
+    );
+    assert!(!contains(&bytes, &token) && !contains(&bytes, token.get(5..).unwrap()));
+    assert!(!contains(&bytes, SECRET));
+    d.close().await;
+    let bytes = database_bytes(data.path());
+    assert!(contains(&bytes, "zed@acme.dev"));
+    assert!(!contains(&bytes, &token) && !contains(&bytes, token.get(5..).unwrap()));
+    assert!(!contains(&bytes, SECRET));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_registration_leaves_nothing_behind() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::new());
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    d.registry.register(url("gitlab")).await.unwrap();
+
+    let with = |f: &dyn Fn(&mut NewBridge)| {
+        let mut b = command("confluence");
+        f(&mut b);
+        b
+    };
+    let var = |name: &str| NewVar {
+        name: name.into(),
+        value: "x".into(),
+        secret: false,
+    };
+    let program = |p: &str| {
+        let p = p.to_owned();
+        move |b: &mut NewBridge| {
+            if let NewMode::Command { program, .. } = &mut b.mode {
+                *program = p.clone();
+            }
+        }
+    };
+    let cases: Vec<(NewBridge, &str)> = vec![
+        (with(&|b| b.id = "Confluence".into()), "BadId"),
+        (with(&|b| b.id = "../etc".into()), "BadId"),
+        (with(&|b| b.id = String::new()), "BadId"),
+        (with(&|b| b.name = "  ".into()), "BadName"),
+        (with(&program("bin/bridge")), "BadProgram"),
+        (with(&program("no-such-bridge-anywhere")), "BadProgram"),
+        (with(&program("")), "BadProgram"),
+        (
+            with(&|b| {
+                if let NewMode::Command { env, .. } = &mut b.mode {
+                    env.push(var("ARMAGEDDON_TOKEN"));
+                }
+            }),
+            "BadVariable",
+        ),
+        (
+            with(&|b| {
+                if let NewMode::Command { env, .. } = &mut b.mode {
+                    env.push(var("CONFLUENCE_USER"));
+                }
+            }),
+            "BadVariable",
+        ),
+        (
+            with(&|b| {
+                if let NewMode::Command { env, .. } = &mut b.mode {
+                    env.push(var("A=B"));
+                }
+            }),
+            "BadVariable",
+        ),
+        (
+            NewBridge {
+                mode: NewMode::Url {
+                    url: "http://example.com:47900".into(),
+                },
+                ..url("elsewhere")
+            },
+            "BadUrl",
+        ),
+        (url("gitlab"), "Exists"),
+    ];
+    for (bridge, want) in cases {
+        let got = d.registry.register(bridge.clone()).await.unwrap_err();
+        assert!(format!("{got:?}").starts_with(want), "{bridge:?}: {got:?}");
+    }
+    let missing = d
+        .registry
+        .register(with(&program("no-such-bridge-anywhere")))
+        .await
+        .unwrap_err();
+    assert!(
+        missing.to_string().contains("give the full path"),
+        "{missing}"
+    );
+
+    // A row the registry doesn't know of makes the insert fail, after the keyring write: the
+    // keyring item is deleted again.
+    let mut ghost = d.store.call(|s| s.bridges()).await.unwrap().remove(0);
+    ghost.id = id("ghost");
+    d.store
+        .call(move |s| s.insert_bridge(&ghost))
+        .await
+        .unwrap();
+    let got = d.registry.register(url("ghost")).await.unwrap_err();
+    assert!(format!("{got:?}").starts_with("Store"), "{got:?}");
+
+    assert_eq!(secrets.users(), ["bridge/gitlab"]);
+    let rows = d.store.call(|s| s.bridges()).await.unwrap();
+    let ids: Vec<_> = rows.iter().map(|r| r.id.to_string()).collect();
+    assert_eq!(ids, ["ghost", "gitlab"]);
+    assert!(!data.path().join("bridges/confluence").exists());
+    d.close().await;
+}
+
+// Regenerate ----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn regenerating_refuses_the_old_token_at_once_and_restarts_with_the_new() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::new());
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    d.registry.register(command("confluence")).await.unwrap();
+    let old = item(&secrets, "confluence").unwrap().token;
+    let state = data.path().join("bridges/confluence");
+    file_holds(&state.join("token.sha256"), &sha256(old.expose())).await;
+
+    assert_eq!(
+        d.registry.regenerate(&id("confluence")).await.unwrap(),
+        None
+    );
+    let new = item(&secrets, "confluence").unwrap();
+    assert_ne!(new.token, old);
+    assert_eq!(d.registry.resolve(old.expose()), None);
+    assert_eq!(
+        d.registry.resolve(new.token.expose()),
+        Some(id("confluence"))
+    );
+    assert_eq!(new.env["CONFLUENCE_TOKEN"].expose(), SECRET);
+
+    // The bridge runs again, with the new token and its secret.
+    file_holds(&state.join("token.sha256"), &sha256(new.token.expose())).await;
+    file_holds(&state.join("s"), SECRET).await;
+    until_running(&d.sup, "confluence").await;
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_url_bridge_gets_its_new_token_and_only_url_bridges_reveal_theirs() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::new());
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    d.registry.register(url("gitlab")).await.unwrap();
+    d.registry.register(command("confluence")).await.unwrap();
+    let shown = d.registry.token(&id("gitlab")).await.unwrap();
+    assert_eq!(shown, item(&secrets, "gitlab").unwrap().token);
+    assert!(matches!(
+        d.registry.token(&id("confluence")).await,
+        Err(RegistryError::NotRevealed(_))
+    ));
+
+    let new = d.registry.regenerate(&id("gitlab")).await.unwrap().unwrap();
+    assert_eq!(d.registry.resolve(shown.expose()), None);
+    assert_eq!(d.registry.resolve(new.expose()), Some(id("gitlab")));
+    assert_eq!(d.registry.token(&id("gitlab")).await.unwrap(), new);
+    d.close().await;
+}
+
+// Enable ----------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_enabled_stops_and_starts_a_command_bridge() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::new());
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    d.registry.register(command("confluence")).await.unwrap();
+    until_running(&d.sup, "confluence").await;
+    let token = item(&secrets, "confluence").unwrap().token;
+
+    d.registry
+        .set_enabled(&id("confluence"), false)
+        .await
+        .unwrap();
+    assert_eq!(d.sup.status(&id("confluence")), Some(RunState::Stopped));
+    let rows = d.store.call(|s| s.bridges()).await.unwrap();
+    assert!(!rows[0].enabled);
+    assert!(
+        !d.registry
+            .get(&id("confluence"))
+            .unwrap()
+            .registration
+            .enabled
+    );
+    // A disabled bridge keeps its token: M2-ingest answers it 503.
+    assert_eq!(d.registry.resolve(token.expose()), Some(id("confluence")));
+
+    d.registry
+        .set_enabled(&id("confluence"), true)
+        .await
+        .unwrap();
+    until_running(&d.sup, "confluence").await;
+    assert!(d.store.call(|s| s.bridges()).await.unwrap()[0].enabled);
+    d.close().await;
+}
+
+// Remove ----------------------------------------------------------------------------------
+
+fn message(n: u32) -> PerItem<Event> {
+    serde_json::from_value(serde_json::json!({
+        "id": format!("confluence:page:{n}"), "kind": "ticket.updated",
+        "occurred_at": "2026-12-15T10:00:00Z", "scope": "space:ENG",
+        "subject": format!("confluence:page:{n}"), "text": "Release notes"
+    }))
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn removing_stops_and_forgets_the_bridge_but_keeps_its_events() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::new());
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    d.registry.register(command("confluence")).await.unwrap();
+    until_running(&d.sup, "confluence").await;
+    let token = item(&secrets, "confluence").unwrap().token;
+    let got = d
+        .store
+        .call(|s| s.ingest_events(&id("confluence"), &[message(1)], jiff::Timestamp::now()))
+        .await
+        .unwrap();
+    assert_eq!(got.accepted, 1);
+
+    d.registry.remove(&id("confluence")).await.unwrap();
+    assert_eq!(d.sup.status(&id("confluence")), None);
+    assert!(secrets.users().is_empty());
+    assert!(d.store.call(|s| s.bridges()).await.unwrap().is_empty());
+    assert!(d.registry.list().is_empty());
+    assert_eq!(d.registry.resolve(token.expose()), None);
+    assert!(!data.path().join("bridges/confluence").exists());
+    let kept = d
+        .store
+        .call(|s| s.event(&id("confluence"), &"confluence:page:1".try_into().unwrap()))
+        .await
+        .unwrap();
+    assert!(kept.is_some());
+    assert!(matches!(
+        d.registry.remove(&id("confluence")).await,
+        Err(RegistryError::Unknown(_))
+    ));
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_symlink_planted_as_the_state_folder_is_unlinked_not_followed() {
+    let data = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("precious"), "keep me").unwrap();
+    let secrets = Arc::new(MemorySecrets::new());
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    d.registry.register(url("gitlab")).await.unwrap();
+    d.registry.register(url("jira")).await.unwrap();
+    std::fs::create_dir_all(data.path().join("bridges")).unwrap();
+    let link = data.path().join("bridges/gitlab");
+    std::os::unix::fs::symlink(elsewhere.path(), &link).unwrap();
+    // A dangling one: following it finds nothing, but the link is there.
+    let dangling = data.path().join("bridges/jira");
+    std::os::unix::fs::symlink(elsewhere.path().join("nothing"), &dangling).unwrap();
+
+    d.registry.remove(&id("gitlab")).await.unwrap();
+    d.registry.remove(&id("jira")).await.unwrap();
+    for link in [&link, &dangling] {
+        assert!(
+            std::fs::symlink_metadata(link).is_err(),
+            "{} is gone",
+            link.display()
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(elsewhere.path().join("precious")).unwrap(),
+        "keep me"
+    );
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_registered_again_starts_with_no_hello() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::new());
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    d.registry.register(url("gitlab")).await.unwrap();
+    let hello: armageddon_proto::Hello = serde_json::from_value(serde_json::json!({
+        "protocol": "1.0", "bridge": {"name": "G", "version": "1"},
+        "base_url": "http://127.0.0.1:47900", "system": "gitlab", "state": "ok",
+        "scopes": [{"id": "mrs", "label": "MRs", "kind": "project", "interval_seconds": 300}],
+        "event_kinds": [], "action_kinds": [{"kind": "test.echo", "label": "T", "preconditions": []}],
+        "request_kinds": [{"kind": "test.ping"}]
+    }))
+    .unwrap();
+    d.store
+        .call(move |s| s.set_hello(&id("gitlab"), &hello, jiff::Timestamp::now()))
+        .await
+        .unwrap();
+    d.registry.remove(&id("gitlab")).await.unwrap();
+    d.registry.register(url("gitlab")).await.unwrap();
+    let scopes = d
+        .store
+        .call(|s| s.coverage_all(&id("gitlab"), jiff::Timestamp::now()))
+        .await
+        .unwrap();
+    assert!(scopes.is_empty());
+    d.close().await;
+}
+
+/// Memory secrets whose delete can be made to fail.
+struct Flaky {
+    inner: MemorySecrets,
+    fail_delete: AtomicBool,
+}
+
+impl Secrets for Flaky {
+    fn get(&self, user: &str) -> Result<Option<String>, SecretsError> {
+        self.inner.get(user)
+    }
+    fn set(&self, user: &str, secret: &str) -> Result<(), SecretsError> {
+        self.inner.set(user, secret)
+    }
+    fn delete(&self, user: &str) -> Result<(), SecretsError> {
+        if self.fail_delete.load(Ordering::SeqCst) {
+            return Err(SecretsError::NoAccess("locked".into()));
+        }
+        self.inner.delete(user)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_removal_cut_short_is_finished_at_the_next_start_never_undone() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(Flaky {
+        inner: MemorySecrets::new(),
+        fail_delete: AtomicBool::new(true),
+    });
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    d.registry.register(command("confluence")).await.unwrap();
+    until_running(&d.sup, "confluence").await;
+    let token = BridgeSecrets::from_json(&secrets.get("bridge/confluence").unwrap().unwrap())
+        .unwrap()
+        .token;
+
+    assert!(matches!(
+        d.registry.remove(&id("confluence")).await,
+        Err(RegistryError::Keyring(_))
+    ));
+    assert_eq!(d.registry.resolve(token.expose()), None);
+    assert_eq!(d.sup.status(&id("confluence")), None);
+    let shown = d.registry.get(&id("confluence")).unwrap();
+    assert!(shown.registration.removing);
+    assert!(matches!(shown.error, Some(BridgeError::Removal(_))));
+    d.close().await;
+
+    // Restarted while the keyring still refuses: not started, not mapped, still being removed.
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(d.sup.status(&id("confluence")), None);
+    assert_eq!(d.registry.resolve(token.expose()), None);
+    assert!(
+        d.registry
+            .get(&id("confluence"))
+            .unwrap()
+            .registration
+            .removing
+    );
+    d.close().await;
+
+    // Once the keyring answers, the removal completes.
+    secrets.fail_delete.store(false, Ordering::SeqCst);
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    assert!(d.registry.list().is_empty());
+    assert!(secrets.inner.users().is_empty());
+    assert!(d.store.call(|s| s.bridges()).await.unwrap().is_empty());
+    assert!(!data.path().join("bridges/confluence").exists());
+    d.close().await;
+}
+
+// Start -----------------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reopened_daemon_has_the_same_bridges_and_tokens() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::new());
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    d.registry.register(command("confluence")).await.unwrap();
+    d.registry.register(url("gitlab")).await.unwrap();
+    let before: Vec<_> = d.registry.list();
+    let tokens = [
+        item(&secrets, "confluence").unwrap().token,
+        item(&secrets, "gitlab").unwrap().token,
+    ];
+    d.close().await;
+
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    assert_eq!(d.registry.list(), before);
+    assert_eq!(
+        d.registry.resolve(tokens[0].expose()),
+        Some(id("confluence"))
+    );
+    assert_eq!(d.registry.resolve(tokens[1].expose()), Some(id("gitlab")));
+    until_running(&d.sup, "confluence").await;
+    let state = data.path().join("bridges/confluence");
+    file_holds(&state.join("token.sha256"), &sha256(tokens[0].expose())).await;
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_whose_token_is_missing_at_start_is_not_started_and_says_why() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::new());
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    d.registry.register(command("confluence")).await.unwrap();
+    d.registry.register(command("jira")).await.unwrap();
+    let lost = item(&secrets, "confluence").unwrap().token;
+    d.close().await;
+    secrets.delete("bridge/confluence").unwrap();
+
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    until_running(&d.sup, "jira").await;
+    let confluence = d.registry.get(&id("confluence")).unwrap();
+    assert_eq!(confluence.error, Some(BridgeError::TokenMissing));
+    assert_eq!(
+        BridgeError::TokenMissing.to_string(),
+        "its token isn't in the keyring"
+    );
+    assert_eq!(d.sup.status(&id("confluence")), None);
+    assert_eq!(d.registry.resolve(lost.expose()), None);
+    // Never a new token in secret.
+    assert!(item(&secrets, "confluence").is_none());
+    d.close().await;
+}
+
+// The keyring not answering -----------------------------------------------------------------
+
+/// Memory secrets that take `delay` for one user.
+struct Slow {
+    inner: MemorySecrets,
+    user: &'static str,
+    delay: Duration,
+}
+
+impl Slow {
+    fn wait(&self, user: &str) {
+        if user == self.user {
+            std::thread::sleep(self.delay);
+        }
+    }
+}
+
+impl Secrets for Slow {
+    fn get(&self, user: &str) -> Result<Option<String>, SecretsError> {
+        self.wait(user);
+        self.inner.get(user)
+    }
+    fn set(&self, user: &str, secret: &str) -> Result<(), SecretsError> {
+        self.wait(user);
+        self.inner.set(user, secret)
+    }
+    fn delete(&self, user: &str) -> Result<(), SecretsError> {
+        self.wait(user);
+        self.inner.delete(user)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyring_that_never_answers_fails_the_call_in_time_and_nothing_else_waits() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(Slow {
+        inner: MemorySecrets::new(),
+        user: "bridge/stuck",
+        // Long against the timeout; short enough for the runtime to end after the test.
+        delay: Duration::from_secs(2),
+    });
+    let d = open(data.path(), secrets.clone(), Duration::from_millis(200)).await;
+    d.registry.register(url("gitlab")).await.unwrap();
+    let gitlab = BridgeSecrets::from_json(&secrets.inner.get("bridge/gitlab").unwrap().unwrap())
+        .unwrap()
+        .token;
+
+    let started = Instant::now();
+    let stuck = tokio::spawn({
+        let registry = d.registry.clone();
+        async move { registry.register(url("stuck")).await }
+    });
+    // While it waits on the keyring: reads answer at once, and another bridge goes ahead.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let t = Instant::now();
+    assert_eq!(d.registry.resolve(gitlab.expose()), Some(id("gitlab")));
+    assert_eq!(d.registry.list().len(), 1);
+    assert!(t.elapsed() < Duration::from_millis(20), "{:?}", t.elapsed());
+    d.registry.register(url("jira")).await.unwrap();
+    assert!(started.elapsed() < Duration::from_millis(200));
+
+    let got = stuck.await.unwrap();
+    assert!(matches!(got, Err(RegistryError::KeyringTimeout)), "{got:?}");
+    assert!(started.elapsed() < SECOND, "{:?}", started.elapsed());
+    assert!(d.registry.get(&id("stuck")).is_none());
+    let rows: Vec<String> = d
+        .store
+        .call(|s| s.bridges())
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id.as_str().to_owned())
+        .collect();
+    assert_eq!(rows, ["gitlab", "jira"]);
+    d.close().await;
+}
+
+// A keyring locked at login --------------------------------------------------------------------
+
+/// Memory secrets whose reads wait until the gate opens: a keyring locked until the person
+/// answers the unlock dialog.
+struct Locked {
+    inner: Arc<MemorySecrets>,
+    open: std::sync::Mutex<bool>,
+    opened: std::sync::Condvar,
+    reads: std::sync::atomic::AtomicUsize,
+    /// How many reads wait for the gate; the ones after go straight through.
+    waiting: usize,
+    fail_delete: std::sync::atomic::AtomicBool,
+}
+
+impl Locked {
+    fn new(inner: Arc<MemorySecrets>) -> Self {
+        Self::first(inner, usize::MAX)
+    }
+
+    fn first(inner: Arc<MemorySecrets>, waiting: usize) -> Self {
+        Self {
+            waiting,
+            fail_delete: false.into(),
+            inner,
+            open: std::sync::Mutex::new(false),
+            opened: std::sync::Condvar::new(),
+            reads: 0.into(),
+        }
+    }
+
+    fn unlock(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+impl Secrets for Locked {
+    fn get(&self, user: &str) -> Result<Option<String>, SecretsError> {
+        // Only the first `waiting` reads wait.
+        if self.reads.fetch_add(1, Ordering::SeqCst) >= self.waiting {
+            return self.inner.get(user);
+        }
+        // A read under way has its answer already: it only hasn't come back yet.
+        let answer = self.inner.get(user);
+        let mut open = self.open.lock().unwrap();
+        while !*open {
+            open = self.opened.wait(open).unwrap();
+        }
+        answer
+    }
+    fn set(&self, user: &str, secret: &str) -> Result<(), SecretsError> {
+        self.inner.set(user, secret)
+    }
+    fn delete(&self, user: &str) -> Result<(), SecretsError> {
+        if self.fail_delete.load(Ordering::SeqCst) {
+            return Err(SecretsError::Failed("the keyring failed".into()));
+        }
+        self.inner.delete(user)
+    }
+}
+
+/// Registers a command bridge and a URL bridge, then closes, leaving their items in `secrets`.
+async fn two_bridges(data: &Path, secrets: &Arc<MemorySecrets>) -> [Token; 2] {
+    let d = open(data, secrets.clone(), SECOND).await;
+    d.registry.register(command("confluence")).await.unwrap();
+    d.registry.register(url("gitlab")).await.unwrap();
+    d.close().await;
+    [
+        item(secrets, "confluence").unwrap().token,
+        item(secrets, "gitlab").unwrap().token,
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_that_answers_after_load_maps_and_starts_its_bridge() {
+    let data = tempfile::tempdir().unwrap();
+    let memory = Arc::new(MemorySecrets::new());
+    let tokens = two_bridges(data.path(), &memory).await;
+
+    let locked = Arc::new(Locked::new(memory.clone()));
+    let t = Instant::now();
+    let d = open(data.path(), locked.clone(), Duration::from_millis(200)).await;
+    assert!(t.elapsed() < SECOND, "load waited {:?}", t.elapsed());
+    for b in ["confluence", "gitlab"] {
+        let error = d.registry.get(&id(b)).unwrap().error.unwrap();
+        assert_eq!(error.code(), "keyring_unavailable", "{b}");
+    }
+    assert_eq!(d.registry.resolve(tokens[0].expose()), None);
+    assert_eq!(d.sup.status(&id("confluence")), None);
+
+    // The person unlocks the keyring: no reload, and no second read.
+    locked.unlock();
+    until_running(&d.sup, "confluence").await;
+    assert_eq!(
+        d.registry.resolve(tokens[0].expose()),
+        Some(id("confluence"))
+    );
+    assert_eq!(d.registry.resolve(tokens[1].expose()), Some(id("gitlab")));
+    assert!(d.registry.list().iter().all(|b| b.error.is_none()));
+    assert_eq!(locked.reads.load(Ordering::SeqCst), 2);
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_removed_while_its_read_waits_stays_gone() {
+    let data = tempfile::tempdir().unwrap();
+    let memory = Arc::new(MemorySecrets::new());
+    let tokens = two_bridges(data.path(), &memory).await;
+
+    let locked = Arc::new(Locked::new(memory.clone()));
+    let d = open(data.path(), locked.clone(), Duration::from_millis(200)).await;
+    d.registry.remove(&id("confluence")).await.unwrap();
+    assert_eq!(memory.get("bridge/confluence"), Ok(None));
+    // The read under way still brings back the item it read before the removal.
+    locked.unlock();
+    let deadline = Instant::now() + 10 * SECOND;
+    while d.registry.resolve(tokens[1].expose()).is_none() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(d.registry.resolve(tokens[0].expose()), None);
+    assert!(d.registry.get(&id("confluence")).is_none());
+    assert_eq!(d.sup.status(&id("confluence")), None);
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_regenerated_while_the_read_at_start_waits_is_the_one_kept() {
+    let data = tempfile::tempdir().unwrap();
+    let memory = Arc::new(MemorySecrets::new());
+    let [command_token, old] = two_bridges(data.path(), &memory).await;
+
+    // The two reads at start wait; a read after them (the regenerate's) doesn't.
+    let locked = Arc::new(Locked::first(memory.clone(), 2));
+    let d = open(data.path(), locked.clone(), Duration::from_millis(200)).await;
+    let new = d.registry.regenerate(&id("gitlab")).await.unwrap().unwrap();
+    assert_eq!(d.registry.resolve(new.expose()), Some(id("gitlab")));
+
+    // The late read brings back the old item: too late, it changes nothing.
+    locked.unlock();
+    until_running(&d.sup, "confluence").await;
+    assert_eq!(
+        d.registry.resolve(command_token.expose()),
+        Some(id("confluence"))
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(d.registry.resolve(old.expose()), None);
+    assert_eq!(d.registry.resolve(new.expose()), Some(id("gitlab")));
+    assert!(d.registry.get(&id("gitlab")).unwrap().error.is_none());
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_left_marked_removing_while_its_read_waits_is_never_mapped_or_started() {
+    let data = tempfile::tempdir().unwrap();
+    let memory = Arc::new(MemorySecrets::new());
+    let tokens = two_bridges(data.path(), &memory).await;
+
+    let locked = Arc::new(Locked::new(memory.clone()));
+    let d = open(data.path(), locked.clone(), Duration::from_millis(200)).await;
+    locked.fail_delete.store(true, Ordering::SeqCst);
+    assert!(d.registry.remove(&id("confluence")).await.is_err());
+    let marked = d.registry.get(&id("confluence")).unwrap();
+    assert!(marked.registration.removing);
+
+    // Its item is still in the keyring, and the waiting read now returns it.
+    locked.unlock();
+    let deadline = Instant::now() + 10 * SECOND;
+    while d.registry.resolve(tokens[1].expose()).is_none() {
+        assert!(Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(d.registry.resolve(tokens[0].expose()), None);
+    assert_eq!(d.sup.status(&id("confluence")), None);
+    let still = d.registry.get(&id("confluence")).unwrap();
+    assert!(still.registration.removing);
+    assert_eq!(still.error.unwrap().code(), "removal_unfinished");
+    d.close().await;
+}
+
+/// Memory secrets that aren't reachable for the first `n` reads.
+struct NoBusYet {
+    inner: Arc<MemorySecrets>,
+    left: std::sync::atomic::AtomicUsize,
+}
+
+impl Secrets for NoBusYet {
+    fn get(&self, user: &str) -> Result<Option<String>, SecretsError> {
+        let before = self
+            .left
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        if before.is_ok() {
+            return Err(SecretsError::Unavailable("no session bus".into()));
+        }
+        self.inner.get(user)
+    }
+    fn set(&self, user: &str, secret: &str) -> Result<(), SecretsError> {
+        self.inner.set(user, secret)
+    }
+    fn delete(&self, user: &str) -> Result<(), SecretsError> {
+        self.inner.delete(user)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_keyring_with_no_bus_yet_is_tried_again_until_it_answers() {
+    let data = tempfile::tempdir().unwrap();
+    let memory = Arc::new(MemorySecrets::new());
+    let tokens = two_bridges(data.path(), &memory).await;
+    let secrets = Arc::new(NoBusYet {
+        inner: memory.clone(),
+        left: 4.into(),
+    });
+    let d = open_with(data.path(), secrets, SECOND, Duration::from_millis(50)).await;
+    until_running(&d.sup, "confluence").await;
+    assert_eq!(d.registry.resolve(tokens[1].expose()), Some(id("gitlab")));
+    assert!(d.registry.list().iter().all(|b| b.error.is_none()));
+    d.close().await;
+}
+
+// The program ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_program_is_kept_as_entered_and_its_resolved_path_is_what_runs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let data = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let on_path = tempfile::tempdir().unwrap();
+    // Each writes its own name, so the test sees which file ran.
+    let script = |path: &Path, name: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let body =
+            format!("#!/bin/sh\necho {name} > \"$ARMAGEDDON_STATE_DIR/ran\"\nexec sleep 30\n");
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let tilde = home.path().join("bin/tilde-bridge");
+    let bare = on_path.path().join("bare-bridge");
+    script(&tilde, "tilde");
+    script(&bare, "bare");
+    let lookup = Lookup {
+        home: Some(home.path().into()),
+        path: Some(on_path.path().into()),
+    };
+    let entered = |id_: &str, program: &str| NewBridge {
+        mode: NewMode::Command {
+            program: program.into(),
+            args: vec![],
+            cwd: None,
+            env: vec![],
+        },
+        ..command(id_)
+    };
+
+    let secrets = Arc::new(MemorySecrets::new());
+    let d = open_full(data.path(), secrets.clone(), SECOND, SECOND, lookup).await;
+    d.registry
+        .register(entered("tilde", "~/bin/tilde-bridge"))
+        .await
+        .unwrap();
+    d.registry
+        .register(entered("bare", "bare-bridge"))
+        .await
+        .unwrap();
+    let specs = |registry: &Registry| {
+        registry
+            .list()
+            .into_iter()
+            .map(|b| match b.registration.mode {
+                Mode::Command(spec) => (spec.program, spec.path),
+                Mode::Url(_) => panic!("a command bridge"),
+            })
+            .collect::<Vec<_>>()
+    };
+    let want = vec![
+        ("bare-bridge".to_owned(), bare.to_str().unwrap().to_owned()),
+        (
+            "~/bin/tilde-bridge".to_owned(),
+            tilde.to_str().unwrap().to_owned(),
+        ),
+    ];
+    assert_eq!(specs(&d.registry), want);
+    for name in ["tilde", "bare"] {
+        file_holds(&data.path().join(format!("bridges/{name}/ran")), name).await;
+    }
+    d.close().await;
+
+    // After a restart, with neither HOME nor PATH finding them, the stored paths still run.
+    for name in ["tilde", "bare"] {
+        std::fs::remove_file(data.path().join(format!("bridges/{name}/ran"))).unwrap();
+    }
+    let d = open_full(data.path(), secrets, SECOND, SECOND, Lookup::default()).await;
+    assert_eq!(specs(&d.registry), want);
+    for name in ["tilde", "bare"] {
+        file_holds(&data.path().join(format!("bridges/{name}/ran")), name).await;
+    }
+    d.close().await;
+}

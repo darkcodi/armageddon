@@ -1,7 +1,7 @@
 //! The supervisor for command-mode bridges (SPEC §7.2): starts each bridge's
 //! program, keeps its log, restarts it with backoff, and stops it with its children.
 //!
-//! The bridge registry (M2-bridges) drives it through [`Supervisor`]: start, stop,
+//! The bridge registry ([`crate::registry`]) drives it through [`Supervisor`]: start, stop,
 //! restart, remove, status and the log. Each bridge's [`RunState`] is also a
 //! `watch` channel, which the registry turns into SPEC §7.4's states: `Running`
 //! without a hello yet is `starting`; `BackingOff` and `ConfigError` are `exited`.
@@ -311,8 +311,17 @@ impl Supervisor {
 }
 
 /// Creates the bridge's state folder with mode 0700, and puts an existing one back
-/// to 0700.
+/// to 0700. A symlink in its place is refused: the bridge would write wherever it
+/// points, and the chmod would land on its target.
 fn make_state_dir(dir: &Path) -> io::Result<()> {
+    if let Ok(meta) = std::fs::symlink_metadata(dir)
+        && !meta.is_dir()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} is not a folder", dir.display()),
+        ));
+    }
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

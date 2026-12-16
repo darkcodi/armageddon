@@ -136,6 +136,21 @@ struct Fake {
 fn run() -> Res<u8> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--version"] {
+        // `FAKE_CLAUDE_VERSION_MS`: a `--version` that takes this long, its pid in
+        // `version.pid` under the log folder.
+        if let Some(ms) = std::env::var("FAKE_CLAUDE_VERSION_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            if let Some(log) = std::env::var_os("FAKE_CLAUDE_LOG") {
+                fs::create_dir_all(&log)?;
+                fs::write(
+                    Path::new(&log).join("version.pid"),
+                    std::process::id().to_string(),
+                )?;
+            }
+            std::thread::sleep(Duration::from_millis(ms));
+        }
         println!("9.9.9 (Fake Claude)");
         return Ok(0);
     }

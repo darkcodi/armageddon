@@ -34,7 +34,8 @@ fn files(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// Ends what the test started if it fails part way.
+/// Ends what the test started if it fails part way: only pids not yet reaped or seen gone,
+/// which no other process can have.
 struct Reap(Vec<u32>);
 
 impl Drop for Reap {
@@ -108,6 +109,8 @@ fn stopped_by(sig: libc::c_int, name: &str) {
         status = armctl.try_wait().unwrap();
         status.is_some()
     });
+    // Reaped: its number may be anyone's now.
+    reap.0.retain(|p| *p != armctl.id());
     assert!(t.elapsed() < Duration::from_secs(10));
     let out = armctl.wait_with_output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -115,6 +118,8 @@ fn stopped_by(sig: libc::c_int, name: &str) {
     assert!(stdout.contains(&format!("by {name}")), "{stdout}");
     assert!(stdout.contains("cleanup               ok"), "{stdout}");
     assert!(!alive(fake), "the fake claude is still running");
+    // Gone, so its number may be anyone's now too.
+    reap.0.clear();
     let probe = data.join("probe");
     assert!(
         files(&probe).is_empty() && fs::read_dir(&probe).unwrap().next().is_none(),
@@ -131,4 +136,54 @@ fn sigint_stops_the_probe_and_cleans_up() {
 #[test]
 fn sigterm_stops_the_probe_and_cleans_up() {
     stopped_by(libc::SIGTERM, "SIGTERM");
+}
+
+#[test]
+fn a_signal_while_claude_reports_its_version_exits_130() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let log = base.join("log");
+    let mut armctl: Child = Command::new(env!("CARGO_BIN_EXE_armctl"))
+        .args(["doctor", "--probe", "--only", "mcp", "--claude"])
+        .arg(env!("CARGO_BIN_EXE_armctl-fake-claude"))
+        .arg("--data-dir")
+        .arg(base.join("data"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &base)
+        .env("FAKE_CLAUDE_LOG", &log)
+        .env("FAKE_CLAUDE_VERSION_MS", "20000")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut reap = Reap(vec![armctl.id()]);
+    wait_for(Duration::from_secs(20), "the version step", || {
+        log.join("version.pid").exists()
+    });
+    let version: u32 = fs::read_to_string(log.join("version.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    reap.0.push(version);
+    assert!(signal(armctl.id(), libc::SIGINT));
+    let mut status = None;
+    wait_for(Duration::from_secs(10), "armctl's exit", || {
+        status = armctl.try_wait().unwrap();
+        status.is_some()
+    });
+    reap.0.retain(|p| *p != armctl.id());
+    let out = armctl.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(status.unwrap().code(), Some(130), "{stdout}");
+    assert!(
+        stdout.contains("stopped               by SIGINT"),
+        "{stdout}"
+    );
+    wait_for(Duration::from_secs(5), "the version step's end", || {
+        !alive(version)
+    });
+    reap.0.clear();
 }

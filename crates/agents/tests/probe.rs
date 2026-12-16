@@ -511,3 +511,48 @@ async fn the_sandbox_check_asks_once_more_when_calls_are_skipped() {
         argv[i + 1]
     );
 }
+
+#[tokio::test]
+async fn a_stop_while_claude_reports_its_version_is_a_stop() {
+    let p = Probe::new(&json!({}));
+    let mut cfg = p.config(&["mcp", "permission"]);
+    cfg.parent_env
+        .push(("FAKE_CLAUDE_VERSION_MS".into(), "20000".into()));
+    let log = p.log.clone();
+    let stop = async move {
+        while !log.join("version.pid").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        "SIGINT".to_owned()
+    };
+    let r = within(
+        Duration::from_secs(10),
+        "the stopped probe",
+        probe::run_until(cfg, stop),
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.stopped.as_deref(), Some("SIGINT"));
+    assert!(!r.passed());
+    assert_eq!(r.claude_version, None);
+    assert_eq!(r.checks.len(), 2);
+    for c in &r.checks {
+        assert_eq!(c.verdict.status, Status::Untested);
+        assert!(
+            c.verdict.why.contains("stopped by SIGINT"),
+            "{}",
+            c.verdict.why
+        );
+    }
+    let pid: i32 = fs::read_to_string(p.log.join("version.pid"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    within(Duration::from_secs(5), "the version step's end", async {
+        while alive(pid) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+}

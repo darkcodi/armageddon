@@ -57,7 +57,7 @@ impl ClaudeInference {
         schema: Value,
     ) -> Result<Generated<Value>, InferenceError> {
         let launch = self.launch(&req, &schema)?;
-        let raw = run_launch(&launch, req.prompt.into_bytes(), req.timeout, None).await?;
+        let raw = run_launch(&launch, req.prompt.into_bytes(), req.timeout).await?;
         read_result(&raw.stdout, &raw.stderr, raw.code)
     }
 }
@@ -71,14 +71,12 @@ pub(crate) struct RawCall {
 }
 
 /// Runs one call's process: the prompt on stdin, both outputs read to the end, the group
-/// ended on `timeout`, or at once if the call is dropped part way. Its group is added to
-/// `started`, when given, for a caller that must wait for it to end. Crate-private: the
+/// ended on `timeout`, or at once if the call is dropped part way. Crate-private: the
 /// probe runs controls with an edited argv through it.
 pub(crate) async fn run_launch(
     launch: &LaunchSpec,
     prompt: Vec<u8>,
     timeout: std::time::Duration,
-    started: Option<&group::Started>,
 ) -> Result<RawCall, InferenceError> {
     let mut child = Process::new(&launch.program)
         .args(&launch.args)
@@ -93,9 +91,6 @@ pub(crate) async fn run_launch(
         .spawn()
         .map_err(|e| InferenceError::Spawn(e.to_string()))?;
     let pgid = child.id();
-    if let (Some(p), Some(s)) = (pgid, started) {
-        group::note(s, p);
-    }
     // Ends the group however this returns, a dropped call included.
     let _end = group::KillOnDrop(pgid);
     let (Some(mut stdin), Some(mut stdout), Some(mut stderr)) =

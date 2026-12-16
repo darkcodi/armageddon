@@ -46,14 +46,16 @@ pub fn kill(pgid: u32) {
     let _ = signal(pgid, libc::SIGKILL);
 }
 
-/// The groups a caller started, to wait for before it removes what they wrote.
-pub(crate) type Started = Arc<Mutex<Vec<u32>>>;
+/// One group a session started: `Some(pgid)` until the session's own task has seen the group
+/// end, then `None`, so the number, free again, is never signalled after.
+pub(crate) type Slot = Arc<Mutex<Option<u32>>>;
 
-pub(crate) fn note(started: &Started, pgid: u32) {
-    started
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .push(pgid);
+/// The groups a caller's sessions started, each as its [`Slot`], to end and wait for before
+/// it removes what they wrote.
+pub(crate) type Started = Arc<Mutex<Vec<Slot>>>;
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Kills the group, if it is still there, when dropped.
@@ -73,51 +75,67 @@ impl Drop for KillOnDrop {
 const AFTER_KILL: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(20);
 
-/// Ends every group in `started`: SIGTERM, `grace` to end, then SIGKILL, and a wait for
-/// each to be gone. Returns those still there after that.
+/// The slots whose group may still be there.
+fn live(slots: &[Slot]) -> Vec<Slot> {
+    slots
+        .iter()
+        .filter(|s| lock(s).is_some_and(alive))
+        .cloned()
+        .collect()
+}
+
+/// Sends `sig` to each group still there. The slot is held while it is checked and
+/// signalled, so a session that has just seen its group end can't clear it in between.
+fn signal_live(slots: &[Slot], sig: libc::c_int) {
+    for s in slots {
+        let g = lock(s);
+        if let Some(pgid) = *g
+            && alive(pgid)
+        {
+            let _ = signal(pgid, sig);
+        }
+    }
+}
+
+fn pgids(slots: &[Slot]) -> Vec<u32> {
+    slots.iter().filter_map(|s| *lock(s)).collect()
+}
+
+/// Ends every group in `started` that its session hasn't seen end: SIGTERM, `grace` to
+/// end, then SIGKILL, and a wait for each to be gone. Returns those still there after that.
 pub(crate) async fn end_all(started: &Started, grace: Duration) -> Vec<u32> {
-    let groups = started
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let live = |gs: &[u32]| gs.iter().copied().filter(|g| alive(*g)).collect::<Vec<_>>();
-    let mut left = live(&groups);
-    left.iter().for_each(|g| term(*g));
+    let mut left = live(&lock(started));
+    signal_live(&left, libc::SIGTERM);
     let until = Instant::now() + grace;
     while !left.is_empty() && Instant::now() < until {
         tokio::time::sleep(POLL).await;
         left = live(&left);
     }
-    left.iter().for_each(|g| kill(*g));
+    signal_live(&left, libc::SIGKILL);
     let until = Instant::now() + AFTER_KILL;
     while !left.is_empty() && Instant::now() < until {
         tokio::time::sleep(POLL).await;
         left = live(&left);
     }
-    left
+    pgids(&left)
 }
 
 /// [`end_all`] for a caller that can't wait asynchronously (a `Drop`): it blocks.
 pub(crate) fn end_all_blocking(started: &Started, grace: Duration) -> Vec<u32> {
-    let groups = started
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
-    let live = |gs: &[u32]| gs.iter().copied().filter(|g| alive(*g)).collect::<Vec<_>>();
-    let mut left = live(&groups);
-    left.iter().for_each(|g| term(*g));
+    let mut left = live(&lock(started));
+    signal_live(&left, libc::SIGTERM);
     let until = Instant::now() + grace;
     while !left.is_empty() && Instant::now() < until {
         std::thread::sleep(POLL);
         left = live(&left);
     }
-    left.iter().for_each(|g| kill(*g));
+    signal_live(&left, libc::SIGKILL);
     let until = Instant::now() + AFTER_KILL;
     while !left.is_empty() && Instant::now() < until {
         std::thread::sleep(POLL);
         left = live(&left);
     }
-    left
+    pgids(&left)
 }
 
 #[cfg(test)]
@@ -138,7 +156,7 @@ mod tests {
         // Let the shell set its trap.
         tokio::time::sleep(Duration::from_millis(200)).await;
         let started = Started::default();
-        note(&started, pgid);
+        lock(&started).push(Arc::new(Mutex::new(Some(pgid))));
         let t = Instant::now();
         let left = end_all(&started, Duration::from_millis(300)).await;
         assert_eq!(left, Vec::<u32>::new());

@@ -654,14 +654,9 @@ async fn schema(ctx: &Ctx) -> Result<(), String> {
     };
     let schema = schema_for::<ProbeTriage>();
     let launch = inf.launch(&req, &schema).map_err(s)?;
-    let raw = run_launch(
-        &launch,
-        req.prompt.clone().into_bytes(),
-        req.timeout,
-        Some(&ctx.groups()),
-    )
-    .await
-    .map_err(s)?;
+    let raw = run_launch(&launch, req.prompt.clone().into_bytes(), req.timeout)
+        .await
+        .map_err(s)?;
     ctx.record_call("product", None, &raw.stdout, &raw.stderr, raw.code);
     let projects = cfg.claude_home().join("projects");
     ctx.fact(
@@ -675,14 +670,9 @@ async fn schema(ctx: &Ctx) -> Result<(), String> {
         "--json-schema",
         canonical(&schema).map_err(s)?,
     );
-    let raw = run_launch(
-        &control,
-        req.prompt.into_bytes(),
-        req.timeout,
-        Some(&ctx.groups()),
-    )
-    .await
-    .map_err(s)?;
+    let raw = run_launch(&control, req.prompt.into_bytes(), req.timeout)
+        .await
+        .map_err(s)?;
     ctx.record_call(
         "control",
         Some("--json-schema with its $schema kept"),

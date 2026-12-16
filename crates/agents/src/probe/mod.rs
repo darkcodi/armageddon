@@ -243,9 +243,9 @@ pub async fn run_until(
         v
     };
     let cfg = Arc::new(cfg);
-    let version = tokio::select! {
-        v = claude_version(&cfg) => v,
-        why = &mut stop => Err(format!("stopped by {why}")),
+    let (version, stopped) = tokio::select! {
+        v = claude_version(&cfg) => (v, None),
+        why = &mut stop => (Err(format!("stopped by {why}")), Some(why)),
     };
     let mut report = Report {
         claude_version: version.as_ref().ok().cloned(),
@@ -254,7 +254,7 @@ pub async fn run_until(
         cleanup: CleanupReport::default(),
         cost_usd: 0.0,
         seconds: 0.0,
-        stopped: None,
+        stopped,
     };
     if let Err(e) = version {
         for c in selected {
@@ -592,9 +592,15 @@ impl Ctx {
         let dir = run_dir.join(check);
         let wire = dir.join("wire");
         fs::create_dir_all(&wire)?;
+        let groups = pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .groups
+            .clone();
         let rt = ClaudeRuntime::new(cfg.claude.clone(), cfg.parent_env.clone())
             .with_grace(Duration::from_secs(3))
-            .with_wire_log(wire.clone());
+            .with_wire_log(wire.clone())
+            .with_started(groups);
         Ok(Self {
             cfg,
             dir,
@@ -714,17 +720,13 @@ impl Ctx {
     /// Starts the session with the product's own runtime and flags.
     pub async fn start(&self, p: &Prepared) -> Result<SessionHandle, RuntimeError> {
         self.register(p, None, p.spec.id.to_string(), true);
-        let h = self.rt.start(p.spec.clone()).await?;
-        self.started(&h);
-        Ok(h)
+        self.rt.start(p.spec.clone()).await
     }
 
     /// Resumes it, with the product's flags again (same wire files).
     pub async fn resume(&self, p: &Prepared) -> Result<SessionHandle, RuntimeError> {
         self.register(p, None, p.spec.id.to_string(), false);
-        let h = self.rt.resume(p.spec.clone()).await?;
-        self.started(&h);
-        Ok(h)
+        self.rt.resume(p.spec.clone()).await
     }
 
     /// A control: the product's command for `start`, changed by `edit`, which `what`
@@ -741,21 +743,12 @@ impl Ctx {
         let tap = format!("{}.{}", p.spec.id, p.label);
         self.register(p, Some(what.into()), tap.clone(), start == Start::New);
         let wire = WireTap::open(&self.wire, &tap).map_err(RuntimeError::Spawn)?;
-        let h = session::spawn(&launch, self.rt.grace(), Some(wire))?;
-        self.started(&h);
-        Ok(h)
-    }
-
-    /// Notes a session's process group, which must end before cleanup.
-    fn started(&self, h: &SessionHandle) {
-        if let Some(pid) = h.pid() {
-            group::note(&self.pend().groups, pid);
-        }
-    }
-
-    /// The groups the run started, for a call to add its own to.
-    pub fn groups(&self) -> group::Started {
-        self.pend().groups.clone()
+        session::spawn(
+            &launch,
+            self.rt.grace(),
+            Some(wire),
+            Some(&self.pend().groups.clone()),
+        )
     }
 
     /// Records a fact on a run's evidence.

@@ -53,6 +53,8 @@ pub struct ClaudeRuntime {
     grace: Duration,
     /// Where each session's raw wire goes, for the probe's evidence. Never the run's cwd.
     wire_log: Option<PathBuf>,
+    /// Where each session's group is listed until the session sees it end (the probe's).
+    started: Option<group::Started>,
 }
 
 impl ClaudeRuntime {
@@ -67,6 +69,7 @@ impl ClaudeRuntime {
             parent_env: parent_env.into_iter().collect(),
             grace: DEFAULT_GRACE,
             wire_log: None,
+            started: None,
         }
     }
 
@@ -80,6 +83,12 @@ impl ClaudeRuntime {
     /// outside the crate can log a real session's wire.
     pub(crate) fn with_wire_log(mut self, dir: PathBuf) -> Self {
         self.wire_log = Some(dir);
+        self
+    }
+
+    /// Lists each session's group in `started` until the session has seen it end.
+    pub(crate) fn with_started(mut self, started: group::Started) -> Self {
+        self.started = Some(started);
         self
     }
 
@@ -108,7 +117,7 @@ impl ClaudeRuntime {
             Some(dir) => Some(WireTap::open(dir, spec.id.as_str()).map_err(RuntimeError::Spawn)?),
             None => None,
         };
-        spawn(&launch, self.grace, tap)
+        spawn(&launch, self.grace, tap, self.started.as_ref())
     }
 }
 
@@ -134,11 +143,13 @@ impl AgentRuntime for ClaudeRuntime {
     }
 }
 
-/// Starts `launch` and the task that drives it. The process leads a group of its own.
+/// Starts `launch` and the task that drives it. The process leads a group of its own,
+/// listed in `started`, when given, until the task has seen it end.
 pub(crate) fn spawn(
     launch: &LaunchSpec,
     grace: Duration,
     tap: Option<WireTap>,
+    started: Option<&group::Started>,
 ) -> Result<SessionHandle, RuntimeError> {
     let mut child = Process::new(&launch.program)
         .args(&launch.args)
@@ -174,6 +185,11 @@ pub(crate) fn spawn(
     let (cmd_tx, cmd_rx) = mpsc::channel(16);
     let (ev_tx, ev_rx) = mpsc::channel(QUEUE);
     let slot = Arc::new(Mutex::new(Some(pid)));
+    if let Some(s) = started {
+        s.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(Arc::clone(&slot));
+    }
     let on_drop: DropHook = {
         let slot = Arc::clone(&slot);
         Box::new(move || {
@@ -288,7 +304,7 @@ async fn drive(mut io: Io, mut st: State, tasks: Vec<JoinHandle<()>>) {
                 st.killed = true;
             }
             _ = sleep(POLL), if st.exit.is_some() && !st.group_gone && !st.killed => {
-                st.group_gone = !group::alive(st.pgid);
+                st.check_group();
             }
             _ = sleep_until(pipes_until), if st.exit.is_some() && (st.stdout_open || st.stderr_open) => {
                 st.stdout_open = false;
@@ -397,7 +413,16 @@ impl State {
             // What is left of the group (the MCP server, a hook) goes too.
             self.begin_stop();
         } else {
+            self.check_group();
+        }
+    }
+
+    /// Whether the group has ended; once it has, its number is never signalled again.
+    fn check_group(&mut self) {
+        let mut slot = lock(&self.slot);
+        if !group::alive(self.pgid) {
             self.group_gone = true;
+            *slot = None;
         }
     }
 
@@ -595,6 +620,78 @@ async fn read_line_capped<R: AsyncBufRead + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The group ends while a process outside it (setsid) still holds the pipes, so the
+    /// session itself finishes only later: its number is forgotten at once all the same.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_group_is_forgotten_as_soon_as_it_is_seen_to_end() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launch = LaunchSpec {
+            program: "/bin/sh".into(),
+            // The sleep leaves the group before the shell, its leader, exits.
+            args: vec!["-c".into(), "setsid sleep 4 & sleep 0.5; exit 0".into()],
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            cwd: tmp.path().to_owned(),
+        };
+        let started = group::Started::default();
+        let _h = spawn(&launch, Duration::from_secs(3), None, Some(&started)).unwrap();
+        let slot = started.lock().unwrap()[0].clone();
+        // The shell exits at 0.5 s; the session would finish only at 2.5 s, once
+        // PIPES_AFTER_EXIT is over.
+        let cleared = tokio::time::timeout(Duration::from_millis(1800), async {
+            while slot.lock().unwrap().is_some() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await;
+        assert!(cleared.is_ok(), "the ended group is still listed");
+    }
+
+    #[tokio::test]
+    async fn a_session_that_ended_leaves_no_group_to_signal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let launch = LaunchSpec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "exit 0".into()],
+            env: vec![("PATH".into(), "/usr/bin:/bin".into())],
+            cwd: tmp.path().to_owned(),
+        };
+        let started = group::Started::default();
+        let mut h = spawn(&launch, Duration::from_secs(3), None, Some(&started)).unwrap();
+        let pgid = h.pid().unwrap();
+        // Listed while it may be there.
+        let listed: Vec<Option<u32>> = started
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| *s.lock().unwrap())
+            .collect();
+        assert!(listed == [Some(pgid)] || listed == [None], "{listed:?}");
+        let ended = tokio::time::timeout(Duration::from_secs(10), async {
+            while h.next_event().await.is_some() {}
+        })
+        .await;
+        assert!(ended.is_ok(), "the session didn't end");
+        // Seen to end: its number is free, and nothing may signal it again.
+        let listed: Vec<Option<u32>> = started
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| *s.lock().unwrap())
+            .collect();
+        assert_eq!(listed, [None]);
+        let t = std::time::Instant::now();
+        assert_eq!(
+            group::end_all(&started, Duration::from_secs(3)).await,
+            Vec::<u32>::new()
+        );
+        assert!(
+            t.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            t.elapsed()
+        );
+    }
 
     #[tokio::test]
     async fn long_lines_are_skipped_not_kept() {

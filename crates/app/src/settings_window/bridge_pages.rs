@@ -1432,7 +1432,20 @@ impl Line {
 
 #[cfg(test)]
 mod tests {
+    use gpui::TestAppContext;
+
     use super::*;
+    use crate::settings_window::tests::{id, states};
+
+    /// QA 660ae8e/notes: the fixture has GitLab's two projects, so its page draws Coverage as
+    /// frame bridge-settings-full does.
+    #[gpui::test]
+    fn gitlabs_page_draws_its_two_projects(cx: &mut TestAppContext) {
+        let (_view, cx) = states("inbox.json", Page::Bridge(id("gitlab")), cx);
+        assert!(cx.debug_bounds("scope-bar-0").is_some());
+        assert!(cx.debug_bounds("scope-bar-1").is_some());
+        assert!(cx.debug_bounds("scope-bar-2").is_none());
+    }
 
     const S: fn(u64) -> Option<Duration> = |s| Some(Duration::from_secs(s));
 

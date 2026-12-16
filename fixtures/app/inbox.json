@@ -622,6 +622,68 @@
         "failed_scans": 0
       },
       {
+        "bridge": "gitlab",
+        "scope": "project:pay/api",
+        "interval_seconds": 120,
+        "health": {
+          "state": "stale",
+          "since": "2026-12-15T10:40:00Z"
+        },
+        "complete_until": "2026-12-15T10:38:00Z",
+        "last_report": {
+          "scan_id": "gl-api-77",
+          "status": "partial",
+          "received_at": "2026-12-15T11:23:00Z"
+        },
+        "timeline": [
+          {
+            "from": "2026-12-14T11:24:00Z",
+            "to": "2026-12-15T10:40:00Z",
+            "status": "complete"
+          },
+          {
+            "from": "2026-12-15T10:40:00Z",
+            "to": "2026-12-15T11:24:00Z",
+            "status": "partial"
+          }
+        ],
+        "gaps": [],
+        "events": 46,
+        "late": 2,
+        "failed_scans": 0
+      },
+      {
+        "bridge": "gitlab",
+        "scope": "project:pay/web",
+        "interval_seconds": 300,
+        "health": {
+          "state": "stale",
+          "since": "2026-12-15T10:40:00Z"
+        },
+        "complete_until": "2026-12-15T10:35:00Z",
+        "last_report": {
+          "scan_id": "gl-web-77",
+          "status": "partial",
+          "received_at": "2026-12-15T11:23:00Z"
+        },
+        "timeline": [
+          {
+            "from": "2026-12-14T11:24:00Z",
+            "to": "2026-12-15T10:40:00Z",
+            "status": "complete"
+          },
+          {
+            "from": "2026-12-15T10:40:00Z",
+            "to": "2026-12-15T11:24:00Z",
+            "status": "partial"
+          }
+        ],
+        "gaps": [],
+        "events": 12,
+        "late": 0,
+        "failed_scans": 0
+      },
+      {
         "bridge": "splunk",
         "scope": "saved:checkout-p95",
         "interval_seconds": 300,

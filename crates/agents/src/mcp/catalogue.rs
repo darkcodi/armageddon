@@ -5,6 +5,10 @@
 
 use armageddon_proto::Timestamp;
 use armageddon_proto::ids::{BridgeId, EventId};
+use armageddon_proto::local_api::proposals::{
+    Claim, MAX_ALTERNATIVES, MAX_CLAIMS, MAX_PACKET_TEXT_CHARS, MAX_SOURCES, MAX_WHY_NOW_CHARS,
+    Packet, Provenance,
+};
 use armageddon_proto::vocab::{ActionKind, EventKind, RequestKind};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
@@ -110,7 +114,34 @@ pub struct PinSet {
     pub until: Option<Timestamp>,
 }
 
-/// Proposes an action for the person to approve.
+/// A claim the proposal relies on, and whether a source shows it: proto's `Claim`, with a
+/// schema for the model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CheckedClaim {
+    /// The claim, in a sentence.
+    #[schemars(length(min = 1, max = MAX_PACKET_TEXT_CHARS))]
+    pub text: String,
+    /// True only when a source you read shows it.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub verified: bool,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+impl From<CheckedClaim> for Claim {
+    fn from(c: CheckedClaim) -> Self {
+        Claim {
+            text: c.text,
+            verified: c.verified,
+        }
+    }
+}
+
+/// Proposes an action for the person to approve, with what its card shows.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ProposeAction {
@@ -120,12 +151,28 @@ pub struct ProposeAction {
     pub kind: ActionKind,
     /// The action's payload, as its kind defines it.
     pub payload: Map<String, Value>,
-    /// Why this should be done now, for the person: up to 2,000 characters.
-    #[schemars(length(min = 1, max = 2000))]
+    /// Why this should be done now, for the person: one short sentence.
+    #[schemars(length(min = 1, max = MAX_WHY_NOW_CHARS))]
     pub why_now: String,
-    /// The events this proposal is based on: 1 to 20.
-    #[schemars(length(min = 1, max = 20))]
+    /// The events this proposal is based on.
+    #[schemars(length(min = 1, max = MAX_SOURCES))]
     pub sources: Vec<EventRef>,
+    /// What the action does, when the payload alone doesn't say it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_PACKET_TEXT_CHARS))]
+    pub summary: Option<String>,
+    /// Each claim the proposal relies on, and whether a source shows it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAX_CLAIMS))]
+    pub checked: Vec<CheckedClaim>,
+    /// What could go wrong, if anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = MAX_PACKET_TEXT_CHARS))]
+    pub risk: Option<String>,
+    /// Other things the person could do instead.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAX_ALTERNATIVES), inner(length(min = 1, max = MAX_PACKET_TEXT_CHARS)))]
+    pub alternatives: Vec<String>,
     /// The workstream it belongs to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 128))]
@@ -231,11 +278,53 @@ impl Check for PinSet {
     }
 }
 
+impl ProposeAction {
+    /// The packet's parts the model writes, as proto's [`Packet`]; the daemon sets the
+    /// provenance, the time and the sources' labels.
+    pub fn packet(&self, provenance: Provenance, prepared_at: Timestamp) -> Packet {
+        Packet {
+            why_now: self.why_now.clone(),
+            summary: self.summary.clone(),
+            sources: Vec::new(),
+            checked: self.checked.iter().cloned().map(Claim::from).collect(),
+            risk: self.risk.clone(),
+            alternatives: self.alternatives.clone(),
+            provenance,
+            prepared_at,
+        }
+    }
+}
+
 impl Check for ProposeAction {
     fn check(&self) -> Result<(), String> {
         object("payload", &self.payload)?;
-        chars("why_now", &self.why_now, 1, 2000)?;
-        count("sources", self.sources.len(), 1, 20)?;
+        count("sources", self.sources.len(), 1, MAX_SOURCES)?;
+        // The packet's bounds, in proto's words, so a call that passes makes a proposal the
+        // store takes.
+        let packet = self.packet(
+            Provenance::Dev,
+            Timestamp::from(jiff::Timestamp::UNIX_EPOCH),
+        );
+        if let Err(problems) = packet.check() {
+            return Err(problems
+                .iter()
+                .map(|p| {
+                    let path = p.path.strip_prefix("packet.").unwrap_or(&p.path);
+                    format!("{path}: {}", p.message)
+                })
+                .collect::<Vec<_>>()
+                .join("; "));
+        }
+        // The card shows no empty line: stricter than the packet, which takes one.
+        let texts = self.summary.iter().map(|t| ("summary".to_owned(), t));
+        let texts = texts.chain(self.risk.iter().map(|t| ("risk".to_owned(), t)));
+        let claims = self.checked.iter().enumerate();
+        let texts = texts.chain(claims.map(|(i, c)| (format!("checked[{i}].text"), &c.text)));
+        let alternatives = self.alternatives.iter().enumerate();
+        let mut texts = texts.chain(alternatives.map(|(i, a)| (format!("alternatives[{i}]"), a)));
+        if let Some((path, _)) = texts.find(|(_, t)| t.is_empty()) {
+            return Err(format!("{path}: at least 1 character"));
+        }
         if let Some(w) = &self.workstream {
             workstream("workstream", w)?;
         }
@@ -303,8 +392,10 @@ pub fn description(tool: McpTool) -> &'static str {
         McpTool::ProposeAction => {
             "Proposes an action, such as a reply or a ticket comment, for the person to \
              approve. It never sends anything: the person sees the proposal in Armageddon \
-             and decides. Name the events it is based on. Repeating the same proposal \
-             returns the first one."
+             and decides. Say why now, name the events it is based on, and list the claims \
+             it relies on with whether a source shows each; a summary, the risk and \
+             alternatives are there when they help the person decide. Repeating the same \
+             proposal returns the first one."
         }
         McpTool::AskUser => {
             "Asks the person a question. The answer doesn't come back from this call: it \

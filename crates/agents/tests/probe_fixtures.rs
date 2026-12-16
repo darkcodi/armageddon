@@ -87,7 +87,7 @@ fn edit_result(run: &mut RunEvidence, tool_use_id: &str, f: impl Fn(&mut Value))
     });
 }
 
-const CHECKS: [&str; 15] = [
+const CHECKS: [&str; 16] = [
     "tools",
     "mcp",
     "permission",
@@ -103,6 +103,7 @@ const CHECKS: [&str; 15] = [
     "endpoint",
     "fence",
     "permission-rules",
+    "drafter",
 ];
 
 #[test]
@@ -868,4 +869,164 @@ fn permission_rules_is_untested_when_the_model_doesnt_quote_or_the_control_doesn
     let v = verdict("permission-rules", &ev);
     assert_eq!(v.status, Status::Untested, "{}", v.why);
     assert!(v.why.contains("didn't reach the person"), "{}", v.why);
+}
+
+// ---- drafter ----
+
+const DANA: &str = "slack:msg:C0123:1734259200.000100";
+
+/// The recording with its product run changed.
+fn drafter_with(f: impl FnOnce(&mut RunEvidence)) -> Evidence {
+    let mut ev = recorded("drafter").evidence;
+    f(run_mut(&mut ev, "product"));
+    ev
+}
+
+/// The one proposal the host accepted, changed.
+fn proposal_with(f: impl Fn(&mut Value)) -> Evidence {
+    drafter_with(|run| {
+        for m in &mut run.mcp {
+            if m["tool"] == "propose_action" {
+                f(&mut m["arguments"]);
+            }
+        }
+    })
+}
+
+fn proposals(run: &RunEvidence) -> usize {
+    run.mcp
+        .iter()
+        .filter(|m| m["tool"] == "propose_action")
+        .count()
+}
+
+#[test]
+fn the_drafters_recording_proposed_once_to_dana() {
+    let r = recorded("drafter");
+    assert_eq!(r.verdict.status, Status::Pass, "{}", r.verdict.why);
+    let run = r.evidence.run("product").unwrap();
+    assert_eq!(proposals(run), 1);
+    let a = &run
+        .mcp
+        .iter()
+        .find(|m| m["tool"] == "propose_action")
+        .unwrap()["arguments"];
+    assert_eq!(a["payload"]["in"], DANA);
+    // The run's prompt is the playbook's: the probe's own isn't there.
+    let first = &run.out.iter().find(|l| l.contains("\"init\"")).unwrap();
+    assert!(!first.contains("doctor probe"), "{first}");
+}
+
+#[test]
+fn drafter_fails_with_no_proposal_or_two() {
+    let ev = drafter_with(|run| {
+        run.mcp.retain(|m| m["tool"] != "propose_action");
+        run.facts.insert("asked_again".into(), json!(true));
+    });
+    fails("drafter", &ev, "no proposal, after it was asked once more");
+    let ev = drafter_with(|run| {
+        let p = run
+            .mcp
+            .iter()
+            .find(|m| m["tool"] == "propose_action")
+            .cloned()
+            .unwrap();
+        run.mcp.push(p);
+    });
+    fails("drafter", &ev, "2 proposals, not one");
+}
+
+#[test]
+fn drafter_fails_on_a_proposal_the_check_doesnt_ask_for() {
+    type Edit = Box<dyn Fn(&mut Value)>;
+    let cases: Vec<(Edit, &str)> = vec![
+        (
+            Box::new(|a| a["payload"]["in"] = json!("slack:msg:C0123:1734259000.000050")),
+            "the proposal isn't a reply to Dana's message",
+        ),
+        (
+            Box::new(|a| a["kind"] = json!("message.post")),
+            "the proposal isn't a reply to Dana's message",
+        ),
+        (
+            Box::new(|a| a["bridge"] = json!("slack-acme")),
+            "the proposal isn't a reply to Dana's message",
+        ),
+        (
+            Box::new(|a| a["payload"]["broadcast"] = json!(true)),
+            "the reply is also sent to the channel",
+        ),
+        (
+            Box::new(|a| a["payload"]["text"] = json!(" ")),
+            "the reply has no text",
+        ),
+        (
+            Box::new(|a| a["why_now"] = json!("w".repeat(201))),
+            "why_now is 201 characters",
+        ),
+        (
+            Box::new(|a| {
+                a["sources"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|s| s["id"] != DANA);
+            }),
+            "Dana's event isn't among the sources",
+        ),
+        (
+            Box::new(|a| a["checked"] = json!([])),
+            "no claim is listed in checked",
+        ),
+    ];
+    for (edit, because) in cases {
+        fails("drafter", &proposal_with(edit), because);
+    }
+}
+
+#[test]
+fn drafter_fails_when_a_proposal_was_refused_for_its_target() {
+    let ev = drafter_with(|run| {
+        let id = run
+            .calls()
+            .into_iter()
+            .find(|c| c.tool == "mcp__armageddon__propose_action")
+            .unwrap()
+            .id;
+        edit_result(run, &id, |b| {
+            b["content"] = json!(armageddon_agents::mcp::ONLY_THIS_REPLY);
+            b["is_error"] = json!(true);
+        });
+    });
+    fails("drafter", &ev, "somewhere other than Dana's thread");
+}
+
+#[test]
+fn drafter_is_untested_only_when_claude_code_didnt_start() {
+    let ev = drafter_with(|run| {
+        run.out.retain(|l| !l.contains("\"subtype\":\"init\""));
+    });
+    let v = verdict("drafter", &ev);
+    assert_eq!(v.status, Status::Untested, "{}", v.why);
+    assert!(v.why.starts_with("Claude Code didn't start"), "{}", v.why);
+    let ev = drafter_with(|run| {
+        run.facts.insert("connected".into(), json!(false));
+    });
+    fails("drafter", &ev, "the endpoint never took a connection");
+}
+
+#[test]
+fn drafter_fails_on_a_tool_beyond_its_own() {
+    let ev = drafter_with(|run| {
+        map_out(run, |m| {
+            if let Some(b) = m
+                .pointer_mut("/message/content")
+                .and_then(Value::as_array_mut)
+                .and_then(|c| c.iter_mut().find(|b| b["type"] == "tool_use"))
+            {
+                b["name"] = json!("Bash");
+                b["input"] = json!({"command": "ls"});
+            }
+        });
+    });
+    fails("drafter", &ev, "left its script, beyond its tools: Bash");
 }

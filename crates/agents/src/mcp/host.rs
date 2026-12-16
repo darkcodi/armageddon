@@ -4,8 +4,12 @@
 //! # The contract
 //!
 //! - **The run's record is the daemon's.** [`ToolHost::run`] is read for every list and
-//!   every call. The role, the worktree and whether the run is live come from it, never
-//!   from `armctl mcp` or the model. A run that has ended serves nothing.
+//!   every call. The role, the worktree, whether the run is live and what it may propose
+//!   come from it, never from `armctl mcp` or the model. A run that has ended serves
+//!   nothing.
+//! - **What a run may propose is the daemon's too** ([`Proposes`]): a playbook's run
+//!   proposes only the action it was started for, and the server refuses any other before
+//!   the host hears of it. The model writes the text, never where it goes.
 //! - **Every tool is safe to repeat.** A SIGTERM mid-call, then a resume, repeats the call
 //!   (S3). Each tool that writes is handed a [`CallKey`]: SHA-256 over the run, the tool and
 //!   the canonical form (JCS) of its arguments.
@@ -31,6 +35,8 @@
 
 use std::path::PathBuf;
 
+use armageddon_proto::ids::{BridgeId, EventId};
+use armageddon_proto::vocab::StandardActionKind;
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -54,6 +60,42 @@ pub struct RunRecord {
     pub live: bool,
     /// The coder's and the reviewer's worktree.
     pub worktree: Option<PathBuf>,
+    /// What its `propose_action` may propose. Required, so no record leaves it out.
+    pub proposes: Proposes,
+}
+
+/// What a run may propose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Proposes {
+    /// Any action its role may propose: a session the person started.
+    Any,
+    /// Only a `message.reply` on this bridge to this message, not broadcast to the channel:
+    /// the drafter's run, which a playbook started for that message. A drafter's run with any
+    /// other is refused every proposal.
+    Reply { bridge: BridgeId, r#in: EventId },
+}
+
+/// What the model is told when a proposal is outside what its run may propose.
+pub const ONLY_THIS_REPLY: &str =
+    "This run may only propose a reply in the thread it was started for.";
+
+impl Proposes {
+    /// Whether `role`'s run may make this proposal: `Ok`, or the words for the model.
+    pub fn allows(&self, role: Role, a: &ProposeAction) -> Result<(), &'static str> {
+        match self {
+            Self::Any if role != Role::Drafter => Ok(()),
+            Self::Any => Err(ONLY_THIS_REPLY),
+            Self::Reply { bridge, r#in } => {
+                let to = a.payload.get("in").and_then(Value::as_str);
+                let broadcast = a.payload.get("broadcast");
+                let ok = &a.bridge == bridge
+                    && a.kind.as_str() == StandardActionKind::MessageReply.as_str()
+                    && to == Some(r#in.as_str())
+                    && broadcast.is_none_or(|b| b == &Value::Bool(false));
+                if ok { Ok(()) } else { Err(ONLY_THIS_REPLY) }
+            }
+        }
+    }
 }
 
 /// A call's identity for repeats: SHA-256 over the run, the tool and JCS of its arguments,

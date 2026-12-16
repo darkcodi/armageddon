@@ -255,6 +255,7 @@ impl<H: ToolHost + 'static> Server<H> {
                 return Some(rpc::result(id, call_result(TOO_MANY.to_owned(), true)));
             }
             let (host, run, bounds) = (Arc::clone(&self.host), self.run.clone(), self.bounds);
+            let record = record.clone();
             let (calls2, tx2, key2, idk2) =
                 (Arc::clone(calls), tx.clone(), key.clone(), idk.clone());
             let task = tokio::spawn(async move {
@@ -263,7 +264,15 @@ impl<H: ToolHost + 'static> Server<H> {
                 }
                 let answer = tokio::time::timeout(
                     bounds.call_time,
-                    dispatch(&*host, &run, tool, &args, key2.clone(), bounds.result),
+                    dispatch(
+                        &*host,
+                        &run,
+                        &record,
+                        tool,
+                        &args,
+                        key2.clone(),
+                        bounds.result,
+                    ),
                 )
                 .await;
                 // Whoever takes the call out of the map answers for it.
@@ -352,10 +361,12 @@ fn bad(problem: String, max: usize) -> Value {
     )
 }
 
-/// Reads the arguments as the tool's type, then calls the host.
+/// Reads the arguments as the tool's type, then calls the host. A proposal the run's record
+/// doesn't allow is refused here, and the host never hears of it.
 async fn dispatch<H: ToolHost>(
     host: &H,
     run: &RunRef,
+    record: &RunRecord,
     tool: McpTool,
     args: &Value,
     key: Option<CallKey>,
@@ -388,7 +399,14 @@ async fn dispatch<H: ToolHost>(
         McpTool::WorkstreamNote => writing!(catalogue::WorkstreamNote, workstream_note),
         McpTool::BridgeRequest => writing!(catalogue::BridgeRequest, bridge_request),
         McpTool::PinSet => writing!(catalogue::PinSet, pin_set),
-        McpTool::ProposeAction => writing!(catalogue::ProposeAction, propose_action),
+        McpTool::ProposeAction => match args_of::<catalogue::ProposeAction>(args) {
+            Ok(a) => match (record.proposes.allows(record.role, &a), key) {
+                (Err(words), _) => shown(words, None, true, max),
+                (Ok(()), None) => bad("the arguments have no canonical form".into(), max),
+                (Ok(()), Some(k)) => wrote(host.propose_action(run, k, a).await, max),
+            },
+            Err(e) => bad(e, max),
+        },
         McpTool::AskUser => writing!(catalogue::AskUser, ask_user),
     }
 }
@@ -407,6 +425,7 @@ pub fn sentences() -> Vec<&'static str> {
         WORKSTREAM,
         DATA_NOTE,
         PERSON_NOTE,
+        super::host::ONLY_THIS_REPLY,
     ];
     v.extend(
         [

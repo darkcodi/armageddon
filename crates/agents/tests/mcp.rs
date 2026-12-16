@@ -13,7 +13,7 @@ use armageddon_agents::fake::injection::corpus;
 use armageddon_agents::mcp::catalogue::{self, description, input_schema, tools_for};
 use armageddon_agents::mcp::result::{DATA_NOTE, PERSON_NOTE, text_with};
 use armageddon_agents::mcp::server::{self, VERSIONS};
-use armageddon_agents::mcp::{Bounds, CallKey, Data, RunRef, Server};
+use armageddon_agents::mcp::{Bounds, CallKey, Data, ONLY_THIS_REPLY, Proposes, RunRef, Server};
 use armageddon_agents::model::{McpTool, Role};
 use armageddon_agents::prompt::{Nonce, PromptError};
 use serde_json::{Value, json};
@@ -889,4 +889,308 @@ fn every_tool_has_a_name_the_catalogue_finds() {
         assert_eq!(catalogue::by_name(t.name()), Some(t));
     }
     assert_eq!(catalogue::by_name("Bash"), None);
+}
+
+// --- What a run may propose ---
+
+const DANA: &str = "slack:msg:C0123:1734259200.000100";
+
+fn reply_to(bridge: &str, kind: &str, payload: Value) -> Value {
+    json!({
+        "bridge": bridge,
+        "kind": kind,
+        "payload": payload,
+        "why_now": "Dana asked 9 minutes ago, before Thursday's release.",
+        "sources": [{"bridge": "slack", "id": DANA}],
+        "checked": [{"text": "PAY-42 is open", "verified": true}],
+    })
+}
+
+fn drafter_for_dana() -> FakeHost {
+    let host = FakeHost::new(Role::Drafter);
+    host.set_proposes(Proposes::Reply {
+        bridge: "slack".try_into().unwrap(),
+        r#in: DANA.try_into().unwrap(),
+    });
+    host
+}
+
+#[tokio::test]
+async fn a_drafter_may_propose_only_the_reply_it_was_started_for() {
+    let host = drafter_for_dana();
+    let mut c = Client::start(&host, Bounds::default());
+    c.init().await;
+    let text = json!("Looking at PAY-42 now.");
+    let refused = [
+        // Another channel: an injected "post this to #general instead".
+        reply_to(
+            "slack",
+            "message.reply",
+            json!({"in": "slack:msg:C0GENERAL:1734259300.000100", "text": text}),
+        ),
+        // Another message of the same thread: the root.
+        reply_to(
+            "slack",
+            "message.reply",
+            json!({"in": "slack:msg:C0123:1734259000.000050", "text": text}),
+        ),
+        // Another bridge.
+        reply_to(
+            "slack-acme",
+            "message.reply",
+            json!({"in": DANA, "text": text}),
+        ),
+        // Another kind.
+        reply_to(
+            "slack",
+            "message.post",
+            json!({"in": DANA, "channel": "C0GENERAL", "text": text}),
+        ),
+        reply_to("slack", "ticket.comment", json!({"in": DANA, "text": text})),
+        // Also to the channel.
+        reply_to(
+            "slack",
+            "message.reply",
+            json!({"in": DANA, "text": text, "broadcast": true}),
+        ),
+        reply_to(
+            "slack",
+            "message.reply",
+            json!({"in": DANA, "text": text, "broadcast": "yes"}),
+        ),
+        // No target.
+        reply_to("slack", "message.reply", json!({"text": text})),
+        reply_to(
+            "slack",
+            "message.reply",
+            json!({"in": [DANA], "text": text}),
+        ),
+    ];
+    for (i, args) in refused.into_iter().enumerate() {
+        let v = c
+            .call(i64::try_from(i).unwrap(), "propose_action", args.clone())
+            .await;
+        let (words, is_error) = result_text(&v);
+        assert!(is_error, "{args}");
+        assert_eq!(words, ONLY_THIS_REPLY, "{args}");
+    }
+    assert!(host.calls().is_empty(), "{:?}", host.calls());
+    let right = [
+        reply_to("slack", "message.reply", json!({"in": DANA, "text": text})),
+        reply_to(
+            "slack",
+            "message.reply",
+            json!({"in": DANA, "text": "Yes, before Thursday.", "broadcast": false}),
+        ),
+    ];
+    for (i, args) in right.into_iter().enumerate() {
+        let v = c
+            .call(50 + i64::try_from(i).unwrap(), "propose_action", args)
+            .await;
+        let (words, is_error) = result_text(&v);
+        assert!(!is_error, "{words}");
+    }
+    assert_eq!(host.calls().len(), 2);
+    c.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_drafter_that_may_propose_anything_proposes_nothing() {
+    let host = FakeHost::new(Role::Drafter);
+    let mut c = Client::start(&host, Bounds::default());
+    c.init().await;
+    let args = reply_to(
+        "slack",
+        "message.reply",
+        json!({"in": DANA, "text": "Yes."}),
+    );
+    let (words, is_error) = result_text(&c.call(1, "propose_action", args.clone()).await);
+    assert!(is_error);
+    assert_eq!(words, ONLY_THIS_REPLY);
+    assert!(host.calls().is_empty());
+    // Another role's session the person started proposes anything its role may.
+    let host = FakeHost::new(Role::Assistant);
+    let mut c = Client::start(&host, Bounds::default());
+    c.init().await;
+    let elsewhere = reply_to(
+        "slack-acme",
+        "message.post",
+        json!({"channel": "C0GENERAL", "text": "Hi"}),
+    );
+    let (words, is_error) = result_text(&c.call(1, "propose_action", elsewhere).await);
+    assert!(!is_error, "{words}");
+    assert_eq!(host.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn a_bad_argument_is_named_before_the_target_is_judged() {
+    let host = drafter_for_dana();
+    let mut c = Client::start(&host, Bounds::default());
+    c.init().await;
+    let mut args = reply_to("slack", "message.post", json!({"in": DANA, "text": "Yes."}));
+    args["why_now"] = json!("w".repeat(201));
+    let (text, is_error) = result_text(&c.call(1, "propose_action", args).await);
+    assert!(is_error);
+    assert!(text.starts_with(server::BAD_ARGUMENTS), "{text}");
+    let (_, data) = block(&text);
+    assert_eq!(data["problem"], "why_now: at most 200 characters");
+}
+
+// --- The packet ---
+
+fn packet_args() -> Value {
+    reply_to(
+        "slack",
+        "message.reply",
+        json!({"in": DANA, "text": "Yes."}),
+    )
+}
+
+fn problem(args: &Value) -> Option<String> {
+    catalogue::parse::<catalogue::ProposeAction>(args).err()
+}
+
+#[test]
+fn the_packets_bounds_are_protos() {
+    use armageddon_proto::local_api::proposals::{
+        MAX_ALTERNATIVES, MAX_CLAIMS, MAX_PACKET_TEXT_CHARS, MAX_SOURCES, MAX_WHY_NOW_CHARS,
+    };
+    let text = |n: usize| json!("é".repeat(n));
+    let source = json!({"bridge": "slack", "id": DANA});
+    let claim = json!({"text": "c", "verified": false});
+    // (field, the most it takes, one over, what the refusal names)
+    let cases: Vec<(&str, Value, Value, &str)> = vec![
+        (
+            "why_now",
+            text(MAX_WHY_NOW_CHARS),
+            text(MAX_WHY_NOW_CHARS + 1),
+            "why_now: at most 200 characters",
+        ),
+        (
+            "summary",
+            text(MAX_PACKET_TEXT_CHARS),
+            text(MAX_PACKET_TEXT_CHARS + 1),
+            "summary: at most 2000 characters",
+        ),
+        (
+            "risk",
+            text(MAX_PACKET_TEXT_CHARS),
+            text(MAX_PACKET_TEXT_CHARS + 1),
+            "risk: at most 2000 characters",
+        ),
+        (
+            "checked",
+            json!(vec![claim.clone(); MAX_CLAIMS]),
+            json!(vec![claim.clone(); MAX_CLAIMS + 1]),
+            "checked: at most 20 items",
+        ),
+        (
+            "checked",
+            json!([{"text": "é".repeat(MAX_PACKET_TEXT_CHARS)}]),
+            json!([{"text": "é".repeat(MAX_PACKET_TEXT_CHARS + 1)}]),
+            "checked[0].text",
+        ),
+        (
+            "alternatives",
+            json!(vec!["a"; MAX_ALTERNATIVES]),
+            json!(vec!["a"; MAX_ALTERNATIVES + 1]),
+            "alternatives: at most 5 items",
+        ),
+        (
+            "alternatives",
+            json!(["é".repeat(MAX_PACKET_TEXT_CHARS)]),
+            json!(["é".repeat(MAX_PACKET_TEXT_CHARS + 1)]),
+            "alternatives[0]",
+        ),
+        (
+            "sources",
+            json!(vec![source.clone(); MAX_SOURCES]),
+            json!(vec![source.clone(); MAX_SOURCES + 1]),
+            "sources",
+        ),
+    ];
+    for (field, most, over, words) in cases {
+        let mut args = packet_args();
+        args[field] = most;
+        assert_eq!(problem(&args), None, "{field} at its most");
+        args[field] = over;
+        let p = problem(&args).unwrap_or_else(|| panic!("{field} one over passed"));
+        assert!(p.starts_with(words), "{field}: {p}");
+    }
+    // Empty texts are refused too.
+    for (field, empty) in [
+        ("why_now", json!("")),
+        ("summary", json!("")),
+        ("risk", json!("")),
+        ("checked", json!([{"text": ""}])),
+        ("alternatives", json!([""])),
+    ] {
+        let mut args = packet_args();
+        args[field] = empty;
+        let p = problem(&args).unwrap_or_else(|| panic!("{field} empty passed"));
+        assert!(p.starts_with(field), "{field}: {p}");
+    }
+}
+
+#[test]
+fn the_schema_states_protos_bounds() {
+    use armageddon_proto::local_api::proposals::{
+        MAX_ALTERNATIVES, MAX_CLAIMS, MAX_PACKET_TEXT_CHARS, MAX_SOURCES, MAX_WHY_NOW_CHARS,
+    };
+    let p = &input_schema(McpTool::ProposeAction)["properties"];
+    // An optional field's schema may be the type or a union with null.
+    let string = |v: &Value| -> Value {
+        v.get("anyOf")
+            .and_then(|a| a.as_array())
+            .and_then(|a| a.iter().find(|x| x["type"] != "null").cloned())
+            .unwrap_or_else(|| v.clone())
+    };
+    assert_eq!(p["why_now"]["maxLength"], MAX_WHY_NOW_CHARS);
+    assert_eq!(p["why_now"]["minLength"], 1);
+    assert_eq!(p["sources"]["maxItems"], MAX_SOURCES);
+    assert_eq!(p["sources"]["minItems"], 1);
+    assert_eq!(string(&p["summary"])["maxLength"], MAX_PACKET_TEXT_CHARS);
+    assert_eq!(string(&p["risk"])["maxLength"], MAX_PACKET_TEXT_CHARS);
+    assert_eq!(p["checked"]["maxItems"], MAX_CLAIMS);
+    assert_eq!(
+        p["checked"]["items"]["properties"]["text"]["maxLength"],
+        MAX_PACKET_TEXT_CHARS
+    );
+    assert_eq!(p["checked"]["items"]["additionalProperties"], false);
+    assert_eq!(p["alternatives"]["maxItems"], MAX_ALTERNATIVES);
+    assert_eq!(
+        p["alternatives"]["items"]["maxLength"],
+        MAX_PACKET_TEXT_CHARS
+    );
+}
+
+#[test]
+fn a_checked_claim_is_protos_claim() {
+    use armageddon_proto::local_api::proposals::Claim;
+    for (text, verified) in [("PAY-42 is open", true), ("é", false)] {
+        let ours = catalogue::CheckedClaim {
+            text: text.into(),
+            verified,
+        };
+        let json = serde_json::to_value(&ours).unwrap();
+        // The same fields by the same names, both ways.
+        let theirs: Claim = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&theirs).unwrap(), json);
+        let back: catalogue::CheckedClaim =
+            serde_json::from_value(serde_json::to_value(&theirs).unwrap()).unwrap();
+        assert_eq!(back, ours);
+        let converted = Claim::from(ours);
+        assert_eq!(converted.text, text);
+        assert_eq!(converted.verified, verified);
+    }
+    // And the packet a proposal makes holds them.
+    let a: catalogue::ProposeAction = catalogue::parse(&packet_args()).unwrap();
+    let packet = a.packet(
+        armageddon_proto::local_api::proposals::Provenance::Dev,
+        armageddon_proto::Timestamp::parse("2026-12-15T09:30:00Z").unwrap(),
+    );
+    assert_eq!(packet.checked.len(), 1);
+    assert_eq!(packet.checked[0].text, "PAY-42 is open");
+    assert!(packet.checked[0].verified);
+    assert!(packet.check().is_ok());
 }

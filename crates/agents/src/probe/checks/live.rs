@@ -20,7 +20,9 @@ use crate::mcp::catalogue::{AskUser, BridgeRequest, EventsGet, EventsSearch, Pin
 use crate::mcp::catalogue::{ProposeAction, WorkstreamGet, WorkstreamNote, tools_for};
 use crate::mcp::endpoint::Endpoint;
 use crate::mcp::hook;
-use crate::mcp::host::{CallKey, Data, Done, RunRecord, RunRef, ToolError, ToolHost, ToolResult};
+use crate::mcp::host::{
+    CallKey, Data, Done, Proposes, RunRecord, RunRef, ToolError, ToolHost, ToolResult,
+};
 use crate::mcp::rpc::{self, Line};
 use crate::mcp::{Bounds, Server};
 use crate::model::{McpTool, Role};
@@ -76,6 +78,7 @@ impl ToolHost for ProbeHost {
                 role: Role::Assistant,
                 live: true,
                 worktree: None,
+                proposes: Proposes::Any,
             })
         })
     }
@@ -147,7 +150,7 @@ impl ToolHost for ProbeHost {
     }
 }
 
-type Rpc = Arc<Mutex<Vec<Value>>>;
+pub(super) type Rpc = Arc<Mutex<Vec<Value>>>;
 
 /// Copies lines from `from` to `to`, noting each (as JSON, with its direction and time).
 async fn tee<R, W>(from: R, mut to: W, dir: &'static str, log: Rpc, started: Instant)
@@ -172,8 +175,12 @@ where
 
 /// Accepts the run's connection and serves `host` over it, noting every line both ways.
 /// `None` if no connection came.
-async fn serve_noted(ep: Endpoint, host: Arc<ProbeHost>, log: Rpc) -> Option<()> {
-    let started = host.started;
+pub(super) async fn serve_noted<H: ToolHost + 'static>(
+    ep: Endpoint,
+    host: Arc<H>,
+    log: Rpc,
+    started: Instant,
+) -> Option<()> {
     let stream = ep.accept().await.ok()?;
     let (sr, sw) = stream.into_split();
     let (ours, theirs) = tokio::io::duplex(1024 * 1024);
@@ -237,7 +244,7 @@ fn holding(dir: &Path, needle: &[u8]) -> Vec<String> {
 /// A short private folder of the probe's own in the system's temporary folder, for the
 /// endpoint's socket: a socket path must be short (`MAX_SOCKET_PATH`), and the data folder
 /// can be long. Removed when dropped.
-struct ShortDir {
+pub(super) struct ShortDir {
     path: PathBuf,
     removed: bool,
 }
@@ -246,7 +253,7 @@ impl ShortDir {
     /// How many names are tried before giving up.
     const TRIES: usize = 8;
 
-    fn new(base: &Path) -> io::Result<Self> {
+    pub(super) fn new(base: &Path) -> io::Result<Self> {
         let names = std::iter::repeat_with(|| {
             let mut b = [0u8; 4];
             getrandom::fill(&mut b).map(|()| {
@@ -288,13 +295,13 @@ impl ShortDir {
         ))
     }
 
-    fn path(&self) -> &Path {
+    pub(super) fn path(&self) -> &Path {
         &self.path
     }
 
     /// Removes the folder it made (`remove_dir_all` follows no link at that path), and says
     /// whether it is gone.
-    fn remove(&mut self) -> bool {
+    pub(super) fn remove(&mut self) -> bool {
         self.removed = true;
         let _ = fs::remove_dir_all(&self.path);
         fs::symlink_metadata(&self.path).is_err()
@@ -339,7 +346,8 @@ pub(super) async fn endpoint(ctx: &Ctx) -> Result<(), String> {
         started: Instant::now(),
     });
     let log: Rpc = Arc::default();
-    let served = tokio::spawn(serve_noted(ep, host, log.clone()));
+    let started = host.started;
+    let served = tokio::spawn(serve_noted(ep, host, log.clone(), started));
     let msg = expect::script_message(&p.expected, "reply DONE.");
     let mut h = ctx.start(&p).await.map_err(s)?;
     if let Some(pid) = h.pid() {

@@ -536,6 +536,7 @@ impl FakeHost {
             role,
             live: true,
             worktree: None,
+            proposes: crate::mcp::Proposes::Any,
         }));
         h
     }
@@ -554,6 +555,13 @@ impl FakeHost {
     pub fn end(&self) {
         if let Some(r) = &mut self.lock().record {
             r.live = false;
+        }
+    }
+
+    /// What the run may propose.
+    pub fn set_proposes(&self, p: crate::mcp::Proposes) {
+        if let Some(r) = &mut self.lock().record {
+            r.proposes = p;
         }
     }
 

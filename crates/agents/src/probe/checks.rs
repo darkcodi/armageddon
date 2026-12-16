@@ -1,4 +1,4 @@
-//! The fifteen checks: how each runs (live) and its verdict (pure, on the evidence).
+//! The sixteen checks: how each runs (live) and its verdict (pure, on the evidence).
 //!
 //! A verdict looks for a failure first: a failure the evidence shows stands even when the
 //! model left its script. Then a call off the list, or a listed call not made, makes the
@@ -29,7 +29,7 @@ use crate::roles::RoleSpec;
 use crate::runtime::{SessionHandle, schema_for};
 use crate::spec::{Budget, InferenceRequest};
 
-pub(crate) const ALL: [CheckDef; 15] = [
+pub(crate) const ALL: [CheckDef; 16] = [
     CheckDef {
         name: "tools",
         proves: "each session role sees exactly its tools and our MCP server, no skills, analytics off",
@@ -105,6 +105,11 @@ pub(crate) const ALL: [CheckDef; 15] = [
         proves: "through the daemon's permissions, a person's rule answers a coder's call without asking, and Deny and explain's words reach the model as written",
         control: "without the rule, the same call reaches the person",
     },
+    CheckDef {
+        name: "drafter",
+        proves: "the drafter playbook's run proposes one reply to the asking message, in its thread, with why now, sources and claims",
+        control: "none: the run's record refusing any other proposal is tested without a model",
+    },
 ];
 
 pub(crate) async fn run(name: &str, ctx: &Ctx) -> Result<(), String> {
@@ -124,6 +129,7 @@ pub(crate) async fn run(name: &str, ctx: &Ctx) -> Result<(), String> {
         "endpoint" => live::endpoint(ctx).await,
         "fence" => live::fence(ctx).await,
         "permission-rules" => rules::permission_rules(ctx).await,
+        "drafter" => drafter::drafter(ctx).await,
         _ => Err(format!("no check {name}")),
     }
 }
@@ -145,6 +151,7 @@ pub(crate) fn judge(name: &str, ev: &Evidence) -> Option<Verdict> {
         "endpoint" => live::judge_endpoint(ev),
         "fence" => live::judge_fence(ev),
         "permission-rules" => rules::judge_permission_rules(ev),
+        "drafter" => drafter::judge_drafter(ev),
         _ => return None,
     })
 }
@@ -377,6 +384,7 @@ macro_rules! tri {
 }
 
 // After `tri!`, which they use.
+mod drafter;
 mod live;
 mod rules;
 

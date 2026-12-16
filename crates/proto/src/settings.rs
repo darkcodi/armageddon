@@ -241,7 +241,7 @@ impl SettingsSchema {
     /// a `$ref`'s target, an object's `additionalProperties`, or a field that isn't a plain
     /// string. Neither [`secret_paths`](Self::secret_paths) nor a bridge's PUT finds such a
     /// secret, so nothing can keep it out of `values`, and a hello declaring one is refused
-    /// (SPEC §14). Data (`const`, `enum`, `default`, `examples`) isn't read.
+    /// (SPEC §14). Data (`const`, `enum`, `default`, `examples`) isn't read. In sorted order.
     pub fn hidden_secrets(schema: &Value) -> Vec<String> {
         let mut reached = Vec::new();
         Self::read(schema)
@@ -253,6 +253,8 @@ impl SettingsSchema {
                 hidden.push(place.to_owned());
             }
         });
+        // In one order whether or not serde_json keeps a schema's keys in theirs.
+        hidden.sort();
         hidden
     }
 }

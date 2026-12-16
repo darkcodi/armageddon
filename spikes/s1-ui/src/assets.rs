@@ -160,13 +160,13 @@ pub const SANS: &str = "Inter";
 pub const DISPLAY: &str = "Inter Display";
 
 /// Inter 4.1 and JetBrains Mono 2.304, both SIL OFL 1.1; see
-/// assets/fonts/SOURCES.md.
+/// crates/app/assets/fonts/SOURCES.md (moved there in M3-shell).
 pub const FONT_FILES: &[&[u8]] = &[
-    include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-    include_bytes!("../assets/fonts/Inter-Medium.ttf"),
-    include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
-    include_bytes!("../assets/fonts/InterDisplay-SemiBold.ttf"),
-    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+    include_bytes!("../../../crates/app/assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../../../crates/app/assets/fonts/Inter-Medium.ttf"),
+    include_bytes!("../../../crates/app/assets/fonts/Inter-SemiBold.ttf"),
+    include_bytes!("../../../crates/app/assets/fonts/InterDisplay-SemiBold.ttf"),
+    include_bytes!("../../../crates/app/assets/fonts/JetBrainsMono-Regular.ttf"),
 ];
 
 pub fn load_fonts(cx: &mut App) -> Result<()> {

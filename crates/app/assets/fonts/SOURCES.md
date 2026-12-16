@@ -27,4 +27,4 @@ Static files, not `InterVariable.ttf`: GPUI 0.3.0's Linux text system opens
 every face at weight 400, so the variable font's weight axis is never set and
 500 and 600 draw as 400.
 
-For M3, vendor these seven files as they are into `crates/app/assets/fonts/`.
+The app embeds them from here (`crates/app/src/assets.rs`).

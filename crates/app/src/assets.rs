@@ -1,0 +1,220 @@
+//! Icons and fonts, all embedded.
+//!
+//! Icons come from three places, looked up in this order:
+//! 1. ours, from docs/design/mock/src/icons (the build script embeds that folder);
+//! 2. the Lucide icons the screens name, chosen at compile time from gpui-kit-assets;
+//! 3. gpui-kit-assets' own set, which gpui-component's controls draw (chevrons, checks, …).
+//!
+//! Lucide draws at `stroke-width="2"` on a 24 grid. DESIGN wants the same ~1.2 px line at every
+//! size: 1.75 at 16 px, 2 at 14, 1.5 at 20, 1.25 at 28, and the mock's Linux window controls draw
+//! their 12 px glyphs at 2.5. GPUI rasterises an SVG as it is, so a sized path
+//! (`icons/16/inbox.svg`) serves the file with its stroke rewritten.
+
+use std::borrow::Cow;
+
+use gpui::{App, AssetSource, Result, SharedString};
+use gpui_kit_assets::{Assets as KitAssets, icon_assets};
+
+// Lucide 1.43.0. Nine of the mock's names were renamed upstream (spike S1): history →
+// rotate-ccw-clock, filter → funnel, file-json → file-braces, trash-2 → trash, text →
+// text-align-start, circle-help → circle-question-mark, message-circle-question →
+// message-circle-question-mark, shield-question → shield-question-mark, smile-plus →
+// face-slightly-smiling-plus.
+icon_assets!(
+    Lucide,
+    [
+        Bell,
+        Cable,
+        Check,
+        ChevronRight,
+        Circle,
+        CircleCheck,
+        CircleDashed,
+        CircleX,
+        Clock,
+        Ellipsis,
+        EyeOff,
+        Footprints,
+        Hash,
+        Inbox,
+        LayoutGrid,
+        ListChecks,
+        Minus,
+        PanelLeft,
+        Power,
+        RotateCcwClock,
+        Search,
+        Settings,
+        ShieldCheck,
+        Square,
+        SquareTerminal,
+        SunMoon,
+        X,
+    ]
+);
+
+/// Ours: `("icons/<name>.svg", bytes)`, from docs/design/mock/src/icons.
+const CUSTOM: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/custom_icons.rs"));
+
+/// The icon sizes DESIGN names, with the stroke each one draws at.
+pub const SIZES: &[(u32, &str)] = &[
+    (12, "2.5"),
+    (14, "2"),
+    (16, "1.75"),
+    (20, "1.5"),
+    (28, "1.25"),
+];
+
+/// The app's asset source: icons only (fonts are loaded into the text system at start).
+pub struct Assets;
+
+impl Assets {
+    fn load_plain(path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if let Some((_, bytes)) = CUSTOM.iter().find(|(p, _)| *p == path) {
+            return Ok(Some(Cow::Borrowed(*bytes)));
+        }
+        if let Some(bytes) = Lucide.load(path)? {
+            return Ok(Some(bytes));
+        }
+        // The kit answers an unknown path with an error; GPUI only needs to know it isn't there.
+        Ok(KitAssets.load(path).ok().flatten())
+    }
+}
+
+impl AssetSource for Assets {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        match sized(path) {
+            Some((stroke, plain)) => {
+                Ok(Self::load_plain(&plain)?.map(|svg| restroke(&svg, stroke)))
+            }
+            None => Self::load_plain(path),
+        }
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut all: Vec<SharedString> = CUSTOM
+            .iter()
+            .map(|(p, _)| *p)
+            .filter(|p| p.starts_with(path))
+            .map(SharedString::from)
+            .collect();
+        all.extend(Lucide.list(path)?);
+        all.extend(KitAssets.list(path)?);
+        all.sort();
+        all.dedup();
+        Ok(all)
+    }
+}
+
+/// `icons/16/inbox.svg` → the stroke for 16, and `icons/inbox.svg`.
+fn sized(path: &str) -> Option<(&'static str, String)> {
+    let rest = path.strip_prefix("icons/")?;
+    let (size, name) = rest.split_once('/')?;
+    let size: u32 = size.parse().ok()?;
+    let stroke = SIZES.iter().find(|(s, _)| *s == size)?.1;
+    Some((stroke, format!("icons/{name}")))
+}
+
+/// Rewrites the 24-grid stroke of 2 (and only that) to `stroke`. Our own icons that draw at
+/// another width on purpose (app-mark's 2.4) keep it.
+fn restroke(svg: &[u8], stroke: &str) -> Cow<'static, [u8]> {
+    let text = String::from_utf8_lossy(svg);
+    Cow::Owned(
+        text.replace("stroke-width=\"2\"", &format!("stroke-width=\"{stroke}\""))
+            .into_bytes(),
+    )
+}
+
+/// The path of icon `name` (a Lucide or custom file name) drawn at `size`.
+pub fn icon_path(name: &str, size: u32) -> SharedString {
+    format!("icons/{size}/{name}.svg").into()
+}
+
+/// Inter for text up to 15 px, Inter Display from 20 px (DESIGN §Type). Static faces: GPUI can't
+/// set a variable font's axes (spike S1).
+pub const SANS: &str = "Inter";
+pub const DISPLAY: &str = "Inter Display";
+pub const MONO: &str = "JetBrains Mono";
+
+/// Inter 4.1 and JetBrains Mono 2.304 (SIL OFL 1.1); see assets/fonts/SOURCES.md.
+pub const FONT_FILES: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+    include_bytes!("../assets/fonts/Inter-Medium.ttf"),
+    include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/InterDisplay-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf"),
+];
+
+/// Adds the bundled fonts to GPUI's text system. Call once, before the first window.
+pub fn load_fonts(cx: &mut App) -> Result<()> {
+    cx.text_system()
+        .add_fonts(FONT_FILES.iter().map(|f| Cow::Borrowed(*f)).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(path: &str) -> String {
+        let bytes = Assets
+            .load(path)
+            .unwrap()
+            .unwrap_or_else(|| panic!("{path} missing"));
+        String::from_utf8(bytes.into_owned()).unwrap()
+    }
+
+    #[test]
+    fn sized_paths_get_the_stroke_for_their_size() {
+        assert!(load("icons/12/x.svg").contains("stroke-width=\"2.5\""));
+        assert!(load("icons/14/inbox.svg").contains("stroke-width=\"2\""));
+        assert!(load("icons/16/inbox.svg").contains("stroke-width=\"1.75\""));
+        assert!(load("icons/20/inbox.svg").contains("stroke-width=\"1.5\""));
+        assert!(load("icons/28/inbox.svg").contains("stroke-width=\"1.25\""));
+        assert!(!load("icons/16/inbox.svg").contains("stroke-width=\"2\""));
+        // The unsized path is the file as it ships.
+        assert!(load("icons/inbox.svg").contains("stroke-width=\"2\""));
+    }
+
+    #[test]
+    fn every_custom_icon_in_the_mock_folder_is_embedded() {
+        let folder = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../docs/design/mock/src/icons"
+        );
+        let mut on_disk: Vec<String> = std::fs::read_dir(folder)
+            .unwrap()
+            .map(|e| format!("icons/{}", e.unwrap().file_name().to_string_lossy()))
+            .filter(|p| p.ends_with(".svg"))
+            .collect();
+        on_disk.sort();
+        let embedded: Vec<String> = CUSTOM.iter().map(|(p, _)| p.to_string()).collect();
+        assert_eq!(embedded, on_disk);
+        assert!(embedded.contains(&"icons/ws-doing.svg".to_string()));
+    }
+
+    #[test]
+    fn custom_icons_keep_their_own_strokes() {
+        // app-mark draws at 2.4 on purpose: not a Lucide stroke, left alone.
+        assert!(load("icons/16/app-mark.svg").contains("stroke-width=\"2.4\""));
+        assert!(load("icons/16/ws-doing.svg").contains("stroke-width=\"1.75\""));
+    }
+
+    #[test]
+    fn component_icons_still_resolve() {
+        load("icons/chevron-down.svg");
+        load("icons/check.svg");
+    }
+
+    #[test]
+    fn unknown_sizes_and_names_are_not_found() {
+        assert!(Assets.load("icons/16/not-an-icon.svg").unwrap().is_none());
+        assert!(Assets.load("icons/15/inbox.svg").unwrap().is_none());
+    }
+
+    #[test]
+    fn fonts_are_truetype() {
+        for font in FONT_FILES {
+            assert_eq!(&font[..4], &[0, 1, 0, 0], "TrueType outlines (sfnt 1.0)");
+        }
+    }
+}

@@ -24,6 +24,7 @@ armageddon-core = { path = "crates/core" }
 armageddon-proto = { path = "crates/proto" }
 
 # Theirs.
+anyhow = "=1.0.105"
 apple-native-keyring-store = { version = "=1.0.3", features = ["keychain"] }
 # The daemon's HTTP for bridges, and the fake bridge in the bridge client's tests.
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }

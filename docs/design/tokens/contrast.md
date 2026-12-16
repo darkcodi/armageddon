@@ -53,6 +53,7 @@ Every text/background and indicator/background pair in `armageddon-theme.json` a
 | dark | text | white / identity 6 | 4.85 |
 | dark | text | white / identity 7 | 5.51 |
 | dark | ui | ring / background | 7.32 |
+| dark | text | terminal.cyan / code.background | 9.31 |
 | light | text | foreground / background | 17.74 |
 | light | text | muted.foreground / background | 6.26 |
 | light | text | muted.foreground / chrome | 5.65 |
@@ -102,3 +103,4 @@ Every text/background and indicator/background pair in `armageddon-theme.json` a
 | light | text | white / identity 6 | 4.85 |
 | light | text | white / identity 7 | 5.51 |
 | light | ui | ring / background | 5.17 |
+| light | text | terminal.cyan / code.background | 4.87 |

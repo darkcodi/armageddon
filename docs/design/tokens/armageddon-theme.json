@@ -126,7 +126,8 @@
         "base.magenta": "#bf5af2",
         "base.magenta.light": "#bf5af21f",
         "base.cyan": "#66d4cf",
-        "base.cyan.light": "#0a6cf026"
+        "base.cyan.light": "#0a6cf026",
+        "terminal.cyan": "#66d4cf"
       },
       "highlight": {
         "editor.background": "#1f1f21",
@@ -272,7 +273,8 @@
         "base.magenta": "#9a45c4",
         "base.magenta.light": "#af52de1a",
         "base.cyan": "#0f9488",
-        "base.cyan.light": "#0071e31a"
+        "base.cyan.light": "#0071e31a",
+        "terminal.cyan": "#0b7a70"
       },
       "highlight": {
         "editor.background": "#f7f7f9",

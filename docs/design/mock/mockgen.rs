@@ -689,6 +689,7 @@ mod tokens {
         ("base.blue", "work-solid"), ("base.blue.light", "work-bg"), ("base.green", "good-solid"), ("base.green.light", "good-bg"),
         ("base.red", "fail-solid"), ("base.red.light", "fail-bg"), ("base.yellow", "needs-solid"), ("base.yellow.light", "needs-bg"),
         ("base.magenta", "degr-solid"), ("base.magenta.light", "degr-bg"), ("base.cyan", "chart-2"), ("base.cyan.light", "work-bg"),
+        ("terminal.cyan", "terminal-cyan"),
     ];
 
     const SYNTAX: &[(&str, &str)] = &[

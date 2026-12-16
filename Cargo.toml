@@ -28,6 +28,9 @@ armageddon-proto = { path = "crates/proto" }
 
 # Theirs.
 anyhow = "=1.0.105"
+# Open live's terminal (spike S2): the PTY, its reader thread and the grid. No winit, no
+# config files: default features off.
+alacritty_terminal = { version = "=0.26.0", default-features = false }
 apple-native-keyring-store = { version = "=1.0.3", features = ["keychain"] }
 # Linux: the desktop's settings portal, at the version and features GPUI reads it with.
 ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "settings"] }

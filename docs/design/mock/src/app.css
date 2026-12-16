@@ -81,6 +81,7 @@
   --id-4: #a34d5c; --id-5: #5b5bb0; --id-6: #2f7d78; --id-7: #7d6450;
 
   --chart-1: #5ea2ff; --chart-2: #66d4cf; --chart-3: #ff8ab5; --chart-4: #8d8d93; --chart-5: #a3d977;
+  --terminal-cyan: #66d4cf; /* Open live's terminal, ANSI 6 and 14 (DESIGN, Agents) */
   --chart-grid: #ffffff14;
 
   --syn-keyword: #ff7ab2; --syn-fn: #67b7a4; --syn-type: #dabaff; --syn-string: #ff8170; --syn-number: #d9c97c;
@@ -151,6 +152,7 @@
   --quiet-bg: #0000000a;  --quiet-fg: #6e6e73;  --quiet-border: #0000001f;  --quiet-solid: #8a8a8f;  --quiet-solid-fg: #1d1d1f;
 
   --chart-1: #0071e3; --chart-2: #0f9488; --chart-3: #d6407f; --chart-4: #8e8e93; --chart-5: #5f9a2e;
+  --terminal-cyan: #0b7a70; /* base.cyan darkened to 4.5 on code-background */
   --chart-grid: #0000000f;
 
   --syn-keyword: #ad3da4; --syn-fn: #326d74; --syn-type: #703daa; --syn-string: #c41a16; --syn-number: #1c00cf;

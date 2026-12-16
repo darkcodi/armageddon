@@ -242,6 +242,36 @@ Settings shows the same pill over its column.
 the message field, and as a card in the Inbox. *Open live* hands you the terminal; the agent
 pauses until *Hand back*.
 
+**Terminal** (Open live). JetBrains Mono 12/20, ligatures off, on `code.background` in a panel
+of radius 12, padding 16/20 and a 1 px inset `border.subtle`. Text is `foreground`, dim text
+`foreground.subtle`, the cursor a `foreground` block, hollow while the window is inactive, and
+the selection `selection.background` over `code.background`. The 16 colours are tokens, each at least 4.5 on
+`code.background` but black and bright black in dark and the two whites in light, as in every
+terminal palette:
+
+| # | Dark | Light |
+| --- | --- | --- |
+| 0 black | `input.border` | `foreground` |
+| 1 red | `base.red` | `state.failed` fg |
+| 2 green | `base.green` | `base.green` |
+| 3 yellow | `base.yellow` | `state.needs_you` fg |
+| 4 blue | `ring` | `link` |
+| 5 magenta | `base.magenta` | `base.magenta` |
+| 6 cyan | `terminal.cyan` | `terminal.cyan` |
+| 7 white | `muted.foreground` | `state.quiet` solid |
+| 8 bright black | `state.quiet` solid | `muted.foreground` |
+| 9 bright red | `state.failed` fg | `state.failed` fg |
+| 10 bright green | `state.good` fg | `state.good` fg |
+| 11 bright yellow | `state.needs_you` fg | `state.needs_you` fg |
+| 12 bright blue | `link` | `link` |
+| 13 bright magenta | `state.degraded` fg | `state.degraded` fg |
+| 14 bright cyan | `terminal.cyan` | `terminal.cyan` |
+| 15 bright white | `foreground` | `input.border` |
+
+16–255 are xterm's. Any other dim colour is two-thirds of it over `code.background`. A program's own colours (OSC
+4, 10, 11, 12) win. Box-drawing and block characters are drawn as shapes, so lines join across
+rows.
+
 **Board.** Drag a workstream between columns; the drop slot shows where it lands. A
 workstream with pending decisions stays in Needs you until they're decided.
 

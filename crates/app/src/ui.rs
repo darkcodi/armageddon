@@ -9,7 +9,7 @@ use gpui::{
     ParentElement as _, SharedString, Styled, Transformation, div, percentage, point, px, svg,
 };
 use gpui_component::Disableable as _;
-use gpui_component::button::{Button, ButtonVariants as _};
+use gpui_component::button::{Button, ButtonRounded, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, FocusableExt, Sizable as _, Size};
 
 use crate::assets::{DISPLAY, SANS, icon_path};
@@ -186,6 +186,8 @@ fn badge(letters: String, colour: Hsla, side: f32, radius: f32, font: f32) -> gp
 pub enum ButtonHeight {
     Regular,
     Main,
+    /// The mock's `.btn.sm`: 24 tall with 8 a side, 12 px text, its corners 6.
+    Small,
 }
 
 /// A labelled button's kind. M3 draws only the primary; DESIGN's others come with the items
@@ -212,7 +214,7 @@ pub enum ButtonState {
 pub const DISABLED_OPACITY: f32 = 0.4;
 
 /// A labelled button as DESIGN draws it: 13 px medium text, 28 tall with 12 a side, or 32 with
-/// 16. The library sizes buttons in rem (13 px here) and sets a medium button's label at 0.875
+/// 16; small, 12 px text, 24 tall with 8 a side. The library sizes buttons in rem (13 px here) and sets a medium button's label at 0.875
 /// rem; its large size has 1 rem text, and the height and padding are set over it. Its focus
 /// ring is DESIGN's, as on every other control, in place of the library's own.
 ///
@@ -233,6 +235,7 @@ pub fn button(
     let (h, side) = match height {
         ButtonHeight::Regular => (28., 12.),
         ButtonHeight::Main => (32., 16.),
+        ButtonHeight::Small => (24., 8.),
     };
     let theme = cx.theme();
     let (bg, fg) = match kind {
@@ -246,13 +249,36 @@ pub fn button(
     let button = match kind {
         ButtonKind::Primary => button.primary(),
     };
+    // The library's sizes set no 12 px label: a small button's label is its own text in the
+    // button's colours, and the label its name.
+    let small = height == ButtonHeight::Small;
+    let button = if small {
+        button
+            .rounded(ButtonRounded::Size(px(6.)))
+            .accessibility_label(label.clone())
+    } else {
+        button
+    };
+    // On its own element: the library sets its size's text inside the button.
+    let small_label = || {
+        div()
+            .text_size(px(12.))
+            .line_height(px(16.))
+            .child(label.clone())
+    };
+    let labelled = |button: Button| {
+        if small {
+            button.child(small_label())
+        } else {
+            button.label(label.clone())
+        }
+    };
     let button = match state {
-        ButtonState::Ready => button.label(label),
+        ButtonState::Ready => labelled(button),
         // GPUI fades each shape on its own, where CSS's opacity fades the button as one layer:
         // a faded label would show the faded fill through it. So the fill is faded, and the label
         // takes the colour the faded button gives it over the window's background.
-        ButtonState::Disabled => button
-            .label(label)
+        ButtonState::Disabled => labelled(button)
             .disabled(true)
             .bg(bg.opacity(DISABLED_OPACITY))
             .text_color(theme.background.blend(fg.opacity(DISABLED_OPACITY))),
@@ -267,7 +293,11 @@ pub fn button(
                     .items_center()
                     .gap(px(6.))
                     .child(spinner("spinner", fg))
-                    .child(label),
+                    .child(if small {
+                        small_label()
+                    } else {
+                        div().child(label.clone())
+                    }),
             ),
     };
     StyledExt::focus_ring(FocusableExt::focus_ring(button, false), cx)
@@ -527,6 +557,19 @@ mod tests {
                     ButtonHeight::Regular,
                     ButtonState::Busy,
                 ))
+                .child(counted(
+                    "small",
+                    "Start",
+                    ButtonHeight::Small,
+                    ButtonState::Ready,
+                ))
+                .child(counted(
+                    "small-busy",
+                    "Start",
+                    ButtonHeight::Small,
+                    ButtonState::Busy,
+                ))
+                .child(fit("start").child(text(12., 500, fg, "Start")))
                 .child(fit("approve").child(text(13., 500, fg, "Approve")))
                 .child(fit("sending").child(text(13., 500, fg, "Sending")))
         }
@@ -580,6 +623,14 @@ mod tests {
         let main = bounds(cx, "main").size;
         assert_eq!(main.height, px(32.));
         assert_eq!(main.width, approve.width + px(2. * 16.));
+        // The mock's `.btn.sm`: 12 px text, 24 tall, 8 a side.
+        let start = bounds(cx, "start").size;
+        let small = bounds(cx, "small").size;
+        assert_eq!(small.height, px(24.));
+        assert_eq!(small.width, start.width + px(2. * 8.));
+        // Busy, the spinner and its gap before the same 12 px label.
+        let busy = bounds(cx, "small-busy").size;
+        assert_eq!(busy.width, start.width + px(14. + 6. + 2. * 8.));
     }
 
     #[gpui::test]
@@ -635,8 +686,8 @@ mod tests {
             cx.simulate_click(centre, gpui::Modifiers::default());
         }
         assert_eq!(*clicks.borrow(), vec!["regular"]);
-        // Tab, then Enter, four times: only the two ready buttons take the focus, in turn.
-        for _ in 0..4 {
+        // Tab, then Enter, six times: only the three ready buttons take the focus, in turn.
+        for _ in 0..6 {
             cx.update(|window, cx| {
                 window.focus_next(cx);
                 window.draw(cx).clear(cx);
@@ -651,7 +702,9 @@ mod tests {
         }
         assert_eq!(
             *clicks.borrow(),
-            vec!["regular", "regular", "main", "regular", "main"]
+            vec![
+                "regular", "regular", "main", "small", "regular", "main", "small"
+            ]
         );
     }
 

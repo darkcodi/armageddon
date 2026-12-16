@@ -29,11 +29,10 @@ use armageddon_proto::{
 };
 use serde_json::Value;
 
-/// The ref an action acts on: the message answered or reacted to, the channel posted in, the
-/// ticket, the change, the project. `None` for `test.echo`, a vendor kind, or a payload without
-/// it (which its check refuses).
-pub fn target(kind: &ActionKind, payload: &Value) -> Option<Ref> {
-    let field = match kind.standard()? {
+/// The payload field that names what a kind acts on: `in`, `to`, `on`, `ticket`, `change` or
+/// `project`. `None` for `test.echo` and a vendor kind, which act on nothing core knows.
+pub fn target_field(kind: &ActionKind) -> Option<&'static str> {
+    Some(match kind.standard()? {
         StandardActionKind::MessageReply => "in",
         StandardActionKind::MessageSend => "to",
         StandardActionKind::MessageReact => "on",
@@ -43,7 +42,14 @@ pub fn target(kind: &ActionKind, payload: &Value) -> Option<Ref> {
         StandardActionKind::ChangeComment | StandardActionKind::ChangeApprove => "change",
         StandardActionKind::ChangeOpen => "project",
         StandardActionKind::TestEcho => return None,
-    };
+    })
+}
+
+/// The ref an action acts on: the message answered or reacted to, the channel posted in, the
+/// ticket, the change, the project, from its [`target_field`]. `None` for `test.echo`, a vendor
+/// kind, or a payload without a ref there (which propose and edit_and_approve refuse).
+pub fn target(kind: &ActionKind, payload: &Value) -> Option<Ref> {
+    let field = target_field(kind)?;
     Ref::try_from(payload.get(field)?.as_str()?).ok()
 }
 

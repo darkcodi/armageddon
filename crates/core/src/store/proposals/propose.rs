@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 
 use super::approve::reserve;
-use super::autonomy::{level_of, never};
+use super::autonomy::{level_of, never, readable_target};
 use super::{
     CallError, PayloadCheck, checked, countdown, invalid, invalid_all, load_or_not_found,
     not_found, ns, state_str,
@@ -111,6 +111,7 @@ impl Store {
         check
             .check(&params.bridge, &params.kind, &params.payload)
             .map_err(invalid_all)?;
+        readable_target(&params.kind, &params.payload)?;
         let context = Context {
             events,
             objects: params.context.objects.clone(),

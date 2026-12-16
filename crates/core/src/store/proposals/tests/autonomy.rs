@@ -943,3 +943,133 @@ pub(super) fn exec_event() -> Value {
         "actor": {"id": "U0ROB", "name": "rob"},
         "location": {"label": "#exec", "ref": "slack:channel:C0999"}})
 }
+
+/// Lead's round 2: a target named in a form that isn't a ref is refused at propose, at its
+/// field, whatever the payload check said, and nothing is written. Here the send would have gone
+/// by auto to the place the person set to Never.
+#[test]
+fn a_target_that_isnt_a_ref_is_refused_at_propose() {
+    let rows: [(usize, &str, Value); 3] = [
+        (
+            3,
+            "payload.to",
+            json!({"to": "C0999", "text": "Deploying now"}),
+        ),
+        (
+            0,
+            "payload.in",
+            json!({"in": "C0123/1734259200.000100", "text": "Yes"}),
+        ),
+        (
+            1,
+            "payload.ticket",
+            json!({"ticket": "PAY-42", "to_status": "In Review"}),
+        ),
+    ];
+    for (card, path, payload) in rows {
+        let mut store = world();
+        declare_scopes(&mut store);
+        set(&mut store, "slack", "message.send", None, Level::Auto).unwrap();
+        set(
+            &mut store,
+            "slack",
+            "message.send",
+            Some("channel:C0999"),
+            Level::Never,
+        )
+        .unwrap();
+        let mut params = dev(&previews()[card], "bad");
+        params.payload = payload;
+        let before = dump(&store);
+        assert_invalid_at(
+            store.propose(&params, &Author::Dev, &Accept, t("11:18")),
+            path,
+        );
+        assert_eq!(dump(&store), before, "{path}: nothing written");
+    }
+}
+
+/// So no revision made later lacks a readable target: edit_and_approve refuses it too.
+#[test]
+fn a_target_that_isnt_a_ref_is_refused_at_edit_and_approve() {
+    let mut store = world();
+    let (proposed, _) = store
+        .propose(&to_exec("exec"), &Author::Dev, &Accept, t("11:18"))
+        .unwrap();
+    let id = proposed.proposal;
+    let params = edit_params(&store, &id, json!({"to": "C0999", "text": "Deploying now"}));
+    let before = dump(&store);
+    assert_invalid_at(
+        store.edit_and_approve(&params, &Accept, t("11:19")),
+        "payload.to",
+    );
+    assert_eq!(dump(&store), before);
+    let What::Action(brief) = get(&store, &id).brief.what else {
+        panic!("a suggestion")
+    };
+    assert_eq!(brief.revision, 1);
+}
+
+/// A payload stored before this rule, with no readable target, is decided as an unknown
+/// target: with an override of its kind, *Ask* at most, so Approve at a countdown sends at
+/// once rather than counting down by a level that might not hold there.
+#[test]
+fn a_stored_target_that_isnt_a_ref_is_decided_as_unknown() {
+    let mut store = world();
+    declare_scopes(&mut store);
+    let (proposed, _) = store
+        .propose(&to_exec("exec"), &Author::Dev, &Accept, t("11:18"))
+        .unwrap();
+    let id = proposed.proposal;
+    // Revision 2, written as a payload from before propose refused it.
+    store
+        .connection()
+        .execute_batch(&format!(
+            "INSERT INTO revisions (proposal_id, n, payload, preconditions, payload_hash, author,
+               created_at)
+             SELECT proposal_id, 2, '{{\"text\":\"Deploying now\",\"to\":\"C0999\"}}',
+               preconditions, payload_hash, author, created_at
+             FROM revisions WHERE proposal_id = '{id}';
+             UPDATE proposals SET revision = 2 WHERE id = '{id}';"
+        ))
+        .unwrap();
+    set(
+        &mut store,
+        "slack",
+        "message.send",
+        None,
+        Level::Countdown { seconds: 30 },
+    )
+    .unwrap();
+    set(
+        &mut store,
+        "slack",
+        "message.send",
+        Some("channel:C0456"),
+        Level::Never,
+    )
+    .unwrap();
+    let stored = json!({"text": "Deploying now", "to": "C0999"});
+    let decided = level_of(
+        store.connection(),
+        &bridge("slack"),
+        &kind("message.send"),
+        &stored,
+    )
+    .unwrap();
+    assert_eq!(
+        decided,
+        Decided {
+            level: Level::Ask,
+            scope: None
+        }
+    );
+    let approved = store
+        .approve(&approve_params(&store, &id), t("11:19"))
+        .unwrap();
+    assert_eq!(
+        approved.answer.state.name(),
+        armageddon_proto::local_api::StateName::Sending,
+        "sent at once by you, not counted down by the level"
+    );
+}

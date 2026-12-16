@@ -5,7 +5,8 @@
 //! The model keeps the levels as the person set them, and the scopes each target was reported
 //! under, and decides a target's level its own way: a target no scope has reported, with an
 //! override of its kind, is at the more cautious of its kind's level and *Ask*. A post to
-//! #exec, which no report names until one does, reaches it. After every step:
+//! #exec, which no report names until one does, reaches it; one whose target isn't a ref is
+//! refused at its field. After every step:
 //!
 //! - each new approval is the one its call makes: `by: you` from an approval, or `by` the level
 //!   that stood for its bridge, kind and target's scopes when it was made (*Auto* only when
@@ -99,6 +100,10 @@ enum Op {
     Propose {
         card: usize,
     },
+    /// A proposal whose target isn't a ref.
+    Unreadable {
+        card: usize,
+    },
     Approve {
         p: usize,
     },
@@ -137,6 +142,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (0..SCOPES.len()).prop_map(|scope| Op::Report { scope }),
         1 => Just(Op::ReportExec),
         3 => (0..CARDS.len()).prop_map(|card| Op::Propose { card }),
+        1 => (0..CARDS.len()).prop_map(|card| Op::Unreadable { card }),
         2 => (0..8_usize).prop_map(|p| Op::Approve { p }),
         1 => (0..8_usize).prop_map(|p| Op::Edit { p }),
         1 => (0..8_usize).prop_map(|p| Op::Draft { p }),
@@ -434,6 +440,20 @@ impl World {
             Op::ReportExec => {
                 report(&mut self.store, "slack", exec_event());
                 self.scopes[EXEC].insert(4);
+            }
+            Op::Unreadable { card } => {
+                let what = kind(KINDS[CARD_KIND[card]]);
+                let field = crate::basis::target_field(&what).unwrap();
+                let mut params = dev(&previews()[CARDS[card]], &format!("k{}", self.step));
+                params.payload[field] = json!("C0999");
+                let proposals = count(&self.store, "proposals");
+                assert_invalid_at(
+                    self.store.propose(&params, &Author::Dev, &Accept, self.now),
+                    &format!("payload.{field}"),
+                );
+                assert_eq!(self.keys(), before);
+                assert_eq!(count(&self.store, "proposals"), proposals);
+                self.seen.insert("an unreadable target refused");
             }
             Op::Propose { card } => {
                 let level = self.level(card);
@@ -751,6 +771,7 @@ fn autonomy_holds_whatever_the_person_and_time_do() {
         "withdrawn by a draft",
         "cancelled",
         "an unknown target with an override",
+        "an unreadable target refused",
         "post by you",
         "post by countdown",
         "post by auto",

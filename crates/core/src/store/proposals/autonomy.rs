@@ -19,6 +19,9 @@
 //! Deleted events count: the scope was reported. A reply to a thread's root takes only the
 //! root's scopes, never its replies'.
 //!
+//! - **A target its payload must name as a ref** (`in`, `to`, `on`, `ticket`, `change`,
+//!   `project`) and doesn't is refused at propose and at edit_and_approve
+//!   ([`readable_target`]); one stored before is decided as an unknown target, below.
 //! - **A target no scope has reported yet** (a quiet channel, a ticket never seen) is in no
 //!   scope we know. When the kind has an override, one may be meant for it, so the level is the
 //!   more cautious of the kind's and *Ask*: the person decides, and *Never* stays *Never*. With
@@ -143,46 +146,31 @@ pub(super) fn level_of(
     payload: &Value,
 ) -> Result<Decided, StoreError> {
     let roles = roles(kind);
-    if let (Some(target), Some(first), Some(last)) =
-        (basis::target(kind, payload), roles.first(), roles.last())
-    {
-        let mut stmt = conn.prepare_cached(OVERRIDES)?;
-        let mut rows = stmt.query(params![
-            bridge.as_str(),
-            kind.as_str(),
-            target.as_str(),
-            first.as_str(),
-            last.as_str()
-        ])?;
-        let mut most: Option<Decided> = None;
-        while let Some(row) = rows.next()? {
-            let scope: ScopeId = checked("scope", row.get(0)?)?;
-            let level = read_level(&row.get::<_, String>(1)?, row.get(2)?)?;
-            if most
-                .as_ref()
-                .is_none_or(|m| caution(level) > caution(m.level))
-            {
-                most = Some(Decided {
-                    level,
-                    scope: Some(scope),
-                });
-            }
-        }
+    if let (Some(first), Some(last)) = (roles.first(), roles.last()) {
+        let target = basis::target(kind, payload);
+        let most = match &target {
+            Some(target) => most_cautious_override(conn, bridge, kind, target, *first, *last)?,
+            None => None,
+        };
         if let Some(most) = most {
             return Ok(most);
         }
-        // A target no scope has reported yet: an exception may be meant for it, and nothing
-        // says whether. With one set for the kind, the person decides.
+        // A target no scope has reported yet, or one its payload doesn't name readably (stored
+        // before propose refused it): an exception may be meant for it, and nothing says
+        // whether. With one set for the kind, the person decides.
         let overridden = conn
             .prepare_cached(ANY_OVERRIDE)?
             .exists(params![bridge.as_str(), kind.as_str()])?;
         if overridden {
-            let known = conn.prepare_cached(KNOWN)?.exists(params![
-                bridge.as_str(),
-                target.as_str(),
-                first.as_str(),
-                last.as_str()
-            ])?;
+            let known = match &target {
+                Some(target) => conn.prepare_cached(KNOWN)?.exists(params![
+                    bridge.as_str(),
+                    target.as_str(),
+                    first.as_str(),
+                    last.as_str()
+                ])?,
+                None => false,
+            };
             if !known {
                 return Ok(Decided {
                     level: most_cautious(kind_level(conn, bridge, kind)?, Level::Ask),
@@ -195,6 +183,53 @@ pub(super) fn level_of(
         level: kind_level(conn, bridge, kind)?,
         scope: None,
     })
+}
+
+/// The most cautious override of `kind` whose scope `target` was reported under.
+fn most_cautious_override(
+    conn: &Connection,
+    bridge: &BridgeId,
+    kind: &ActionKind,
+    target: &armageddon_proto::Ref,
+    first: Role,
+    last: Role,
+) -> Result<Option<Decided>, StoreError> {
+    let mut stmt = conn.prepare_cached(OVERRIDES)?;
+    let mut rows = stmt.query(params![
+        bridge.as_str(),
+        kind.as_str(),
+        target.as_str(),
+        first.as_str(),
+        last.as_str()
+    ])?;
+    let mut most: Option<Decided> = None;
+    while let Some(row) = rows.next()? {
+        let scope: ScopeId = checked("scope", row.get(0)?)?;
+        let level = read_level(&row.get::<_, String>(1)?, row.get(2)?)?;
+        if most
+            .as_ref()
+            .is_none_or(|m| caution(level) > caution(m.level))
+        {
+            most = Some(Decided {
+                level,
+                scope: Some(scope),
+            });
+        }
+    }
+    Ok(most)
+}
+
+/// `invalid_params` at `payload.<field>` when a kind that acts on something names it in a form
+/// that isn't a ref: its level couldn't be decided from its scopes, so it is never made. What
+/// the daemon's payload check said doesn't matter here.
+pub(super) fn readable_target(kind: &ActionKind, payload: &Value) -> Result<(), CallError> {
+    match basis::target_field(kind) {
+        Some(field) if basis::target(kind, payload).is_none() => Err(invalid(
+            &format!("payload.{field}"),
+            format!("{kind} needs a ref in {field}"),
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// The more cautious of two levels.

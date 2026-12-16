@@ -11,7 +11,7 @@ use armageddon_proto::{ActionContext, ActionRequest, OpaqueId, PayloadHash, Time
 use jiff::SignedDuration;
 use rusqlite::{Connection, TransactionBehavior, params};
 
-use super::autonomy::level_of;
+use super::autonomy::{level_of, readable_target};
 use super::{
     APPROVABLE, Approved, CallError, Happened, Kind, PayloadCheck, Row, add_activity, answer,
     approver_str, conflict, invalid, invalid_all, load, load_or_not_found, not_found, ns, revision,
@@ -253,6 +253,7 @@ impl Store {
             .map_err(|e| invalid("payload", e.to_string()))?;
         let payload =
             jcs::to_string(&params.payload).map_err(|e| invalid("payload", e.to_string()))?;
+        readable_target(kind, &params.payload)?;
         if hash != params.payload_hash {
             return Err(conflict(vec![row.conflict()]));
         }

@@ -32,7 +32,7 @@ use armageddon_proto::local_api::coverage::{CoverageReport, DEFAULT_RANGE};
 use armageddon_proto::local_api::events::{FoundEvent, SearchResult};
 use armageddon_proto::local_api::status::Status;
 use armageddon_proto::local_api::{
-    API_VERSION, ApiError, ApiErrorCode, Empty, KeyringFailure, MAX_LINE, NewMode, Params,
+    API_VERSION, ApiError, ApiErrorCode, Empty, MAX_LINE, NewMode, Params,
 };
 use armageddon_proto::{BridgeId, Timestamp};
 use serde::Serialize;
@@ -364,17 +364,6 @@ fn new_mode(mode: NewMode) -> RegistryMode {
     }
 }
 
-/// What the keyring did, when it is why a registry call failed. A gone item or a missing
-/// secret is no keyring failure: the keyring answered.
-fn keyring_failure(e: &RegistryError) -> Option<KeyringFailure> {
-    match e {
-        RegistryError::Keyring(e) => Some(e.failure()),
-        RegistryError::KeyringTimeout => Some(KeyringFailure::NoAnswer),
-        RegistryError::BadItem(_) => Some(KeyringFailure::Unreadable),
-        _ => None,
-    }
-}
-
 /// A registry error on the wire, for `method`: its code, and for a refusal the field's path; for
 /// one the keyring caused, what it did, logged at warn with why. The message is for logs and
 /// armctl, and never holds a value.
@@ -382,7 +371,7 @@ pub fn registry_error(method: &'static str) -> impl Fn(RegistryError) -> ApiErro
     move |e| {
         use ApiErrorCode as C;
         let message = e.to_string();
-        if let Some(failure) = keyring_failure(&e) {
+        if let Some(failure) = e.keyring_failure() {
             tracing::warn!(
                 method,
                 keyring = %failure,
@@ -431,6 +420,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use armageddon_core::secrets::{BridgeSecrets, SecretsError};
+    use armageddon_proto::local_api::KeyringFailure;
 
     use super::*;
 

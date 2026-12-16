@@ -38,8 +38,8 @@ use armageddon_bridge::{BridgeClient, Timeouts};
 use armageddon_core::bridge_state::{self, Facts, Health, Process, Reported};
 use armageddon_core::store::StoredHello;
 use armageddon_core::token::Token;
-use armageddon_proto::local_api::bridges::{BlockedReason, HelloFacts};
-use armageddon_proto::local_api::{ApiError, ApiErrorCode, BridgeStatus};
+use armageddon_proto::local_api::bridges::{BlockedReason, HelloFacts, HelloRefused};
+use armageddon_proto::local_api::{ApiError, ApiErrorCode, BridgeStatus, KeyringFailure};
 use armageddon_proto::vocab::RequestKind;
 use armageddon_proto::{BridgeId, BridgeState, Hello, LoopbackUrl, Revision, ScopeId};
 use jiff::Timestamp;
@@ -138,6 +138,8 @@ struct Link {
     restart_required: Option<Timestamp>,
     /// The newest settings revision a settings call saw (local_api's `settings_revision`).
     settings_revision: Option<Revision>,
+    /// The last hello refused since one was taken. Kept in memory only: a restart forgets it.
+    refused: Option<HelloRefused>,
     health_task: Option<JoinHandle<()>>,
     requests: JoinSet<()>,
 }
@@ -156,6 +158,7 @@ impl Link {
             health: Health::default(),
             restart_required: None,
             settings_revision: None,
+            refused: None,
             health_task: None,
             requests: JoinSet::new(),
         }
@@ -179,6 +182,8 @@ pub struct Registered {
     pub enabled: bool,
     pub removing: bool,
     pub blocked: Option<BlockedReason>,
+    /// With `blocked: keyring_unavailable`, what the keyring did.
+    pub keyring: Option<KeyringFailure>,
     pub registered_at: Timestamp,
 }
 
@@ -503,12 +508,22 @@ impl Links {
         self.set_known(id, hello, schemas, at);
     }
 
+    /// A hello was refused: the bridge's status shows why until a hello is taken.
+    pub fn hello_refused(&self, id: &BridgeId, refusal: HelloRefused) {
+        match lock(&self.bridges).get_mut(id) {
+            Some(link) => link.refused = Some(refusal),
+            None => return,
+        }
+        self.config.changes.bridge(id);
+    }
+
     fn set_known(&self, id: &BridgeId, hello: &Hello, schemas: Schemas, at: Timestamp) {
         let known = Arc::new(Known::new(hello, schemas, at));
         let mut bridges = lock(&self.bridges);
         let Some(link) = bridges.get_mut(id) else {
             return;
         };
+        link.refused = None;
         let moved = link
             .known
             .as_ref()
@@ -703,8 +718,8 @@ impl Links {
             enabled: registered.enabled,
             removing: registered.removing,
             blocked: registered.blocked,
-            keyring: None,
-            hello_refused: None,
+            keyring: registered.keyring.clone(),
+            hello_refused: link.and_then(|l| l.refused.clone()),
             process,
             waiting_since: link.map_or(registered.registered_at, |l| l.waiting_since),
             reported: newest(pushed.clone(), hello.clone()),

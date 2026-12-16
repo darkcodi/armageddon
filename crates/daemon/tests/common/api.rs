@@ -216,6 +216,12 @@ impl Harness {
 
     /// POSTs `body` to ingest as `bridge`; returns the status and the body.
     pub async fn push(&self, bridge: &str, path: &str, body: &Value) -> (u16, Value) {
+        self.push_raw(bridge, path, serde_json::to_vec(body).unwrap())
+            .await
+    }
+
+    /// POSTs `bytes`, JSON or not, to ingest as `bridge`; returns the status and the body.
+    pub async fn push_raw(&self, bridge: &str, path: &str, bytes: Vec<u8>) -> (u16, Value) {
         let response = self
             .http
             .post(format!("{}{path}", self.base))
@@ -224,7 +230,7 @@ impl Harness {
                 format!("Bearer {}", self.token(bridge).expose()),
             )
             .header("content-type", "application/json")
-            .body(serde_json::to_vec(body).unwrap())
+            .body(bytes)
             .send()
             .await
             .unwrap();

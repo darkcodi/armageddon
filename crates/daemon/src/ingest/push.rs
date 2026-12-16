@@ -6,8 +6,10 @@
 use std::sync::Arc;
 
 use armageddon_core::store::{Recorded, Store, StoreError};
+use armageddon_core::token::mask_all;
 use armageddon_proto::error::from_slice;
 use armageddon_proto::hello::DaemonInfo;
+use armageddon_proto::local_api::bridges::{HelloRefused, MAX_REFUSED_PROBLEMS};
 use armageddon_proto::{
     ErrorCode, ErrorDetail, EventsPush, Hello, HelloResponse, Outcome, OutcomesPush, PerItem,
     Problem, ProtocolVersion, PushResponse, Rejection, RequestId, ScansPush, StatusPush,
@@ -142,7 +144,42 @@ fn gate<T>(result: Result<Result<T, HelloRequired>, ApiError>) -> Result<T, ApiE
 
 /// `POST /v1/hello` (SPEC §8.1).
 pub async fn hello(State(ingest): State<Ingest>, request: Request) -> Response {
-    answer(hello_inner(&ingest, request).await)
+    let caller = request.extensions().get::<Caller>().map(|c| c.0.clone());
+    let result = hello_inner(&ingest, request).await;
+    if let (Err(stop), Some(caller)) = (&result, caller)
+        && let Some(refusal) = refusal(&stop.error, ingest.clock.now())
+    {
+        ingest.links.hello_refused(&caller, refusal);
+    }
+    answer(result)
+}
+
+/// What a refused hello leaves on the bridge's status: its problems, or a body that couldn't be
+/// read as a hello as one problem, with its field as the path. A refusal of the token, or one
+/// for time, says nothing of the hello, and leaves nothing. Tokens are masked: a problem can
+/// quote what was sent.
+fn refusal(error: &ApiError, at: jiff::Timestamp) -> Option<HelloRefused> {
+    let detail = &error.detail;
+    let masked = |p: &Problem| {
+        Problem::new(
+            mask_all(&p.path).into_owned(),
+            mask_all(&p.message).into_owned(),
+        )
+    };
+    let problems = match detail.code {
+        ErrorCode::InvalidHello => detail
+            .problems
+            .iter()
+            .take(MAX_REFUSED_PROBLEMS)
+            .map(masked)
+            .collect(),
+        ErrorCode::InvalidJson | ErrorCode::TooLarge => vec![masked(&Problem::new(
+            detail.field.clone().unwrap_or_default(),
+            detail.message.clone(),
+        ))],
+        _ => return None,
+    };
+    Some(HelloRefused::new(at.into(), problems))
 }
 
 async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse, usize), Stop> {

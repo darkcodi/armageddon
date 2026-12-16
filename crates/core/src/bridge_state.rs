@@ -5,7 +5,7 @@
 //!
 //! 1. `removing`: a removal that didn't finish;
 //! 2. `stopped`: disabled;
-//! 3. `blocked`: its keyring item is gone, or the keyring didn't answer;
+//! 3. `blocked`: its keyring item is gone, or the keyring couldn't be used (`keyring` says how);
 //! 4. `exited`: a command bridge's process ended unasked, and is backing off or waiting for the
 //!    person;
 //! 5. `starting`: a command bridge whose current process hasn't said hello yet, or a URL bridge

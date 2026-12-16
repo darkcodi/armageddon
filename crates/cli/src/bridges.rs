@@ -37,8 +37,8 @@ fn list(target: &Target) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Id, state, name, the status's message when it has one (the bridge's own words, on one line
-/// of at most 100 characters), and its scopes when any are stale or broken.
+/// Id, state, name, why when the status says (on one line of at most 100 characters), and its
+/// scopes when any are stale or broken.
 fn line(b: &Value) -> String {
     let text = |v: &Value| v.as_str().unwrap_or("?").to_owned();
     let mut line = format!(
@@ -47,7 +47,7 @@ fn line(b: &Value) -> String {
         text(&b["status"]["state"]).replace('_', " "),
         text(&b["name"])
     );
-    if let Some(message) = b["status"]["message"].as_str().map(|m| one_line(m, 100))
+    if let Some(message) = why(&b["status"]).map(|m| one_line(&m, 100))
         && !message.is_empty()
     {
         line.push_str(": ");
@@ -65,6 +65,31 @@ fn line(b: &Value) -> String {
         ));
     }
     line
+}
+
+/// Why, as the status says: the bridge's own words; else the refused hello's first problem;
+/// else what the keyring did.
+fn why(status: &Value) -> Option<String> {
+    if let Some(message) = status["message"].as_str() {
+        return Some(message.to_owned());
+    }
+    if let Some(problem) = status["hello_refused"]["problems"].get(0) {
+        let path = problem["path"].as_str().unwrap_or_default();
+        let message = problem["message"].as_str().unwrap_or_default();
+        return Some(match path {
+            "" => format!("hello refused: {message}"),
+            path => format!("hello refused: {path}: {message}"),
+        });
+    }
+    let words = match status["keyring"].as_str()? {
+        "absent" => "there is no keyring",
+        "no_answer" => "the keyring didn't answer",
+        "refused" => "the keyring refused",
+        "unreadable" => "the keyring's item doesn't read back",
+        "failed" => "the keyring failed",
+        other => return Some(format!("the keyring: {other}")),
+    };
+    Some(words.to_owned())
 }
 
 #[cfg(test)]
@@ -98,5 +123,53 @@ mod tests {
         assert!(message.starts_with("two lines"), "{line}");
         assert!(!message.chars().any(char::is_control), "{line:?}");
         assert_eq!(message.chars().count(), 100, "{line}");
+    }
+
+    #[test]
+    fn a_refused_hello_or_the_keyring_says_why_after_the_name() {
+        let coverage = json!({"fresh": 0, "stale": 0, "broken": 0, "archived": 0});
+        let mut b = json!({"id": "jira", "name": "Jira", "coverage": coverage,
+                           "status": {"state": "exited", "since": "2026-12-16T10:00:00Z",
+                                      "hello_refused": {"at": "2026-12-16T09:59:59Z",
+                                          "problems": [
+                                              {"path": "scopes[1].id", "message": "dms is\ndeclared twice"},
+                                              {"path": "base_url", "message": "elsewhere"}]}}});
+        assert_eq!(
+            super::line(&b),
+            format!(
+                "{:<20} {:<15} Jira: hello refused: scopes[1].id: dms is declared twice",
+                "jira", "exited"
+            )
+        );
+        b["status"]["hello_refused"]["problems"] =
+            json!([{"path": "", "message": "not JSON at line 1"}]);
+        assert!(super::line(&b).ends_with("Jira: hello refused: not JSON at line 1"));
+
+        b["status"] = json!({"state": "blocked", "since": "2026-12-16T10:00:00Z",
+                             "reason": "keyring_unavailable", "keyring": "absent"});
+        assert_eq!(
+            super::line(&b),
+            format!("{:<20} {:<15} Jira: there is no keyring", "jira", "blocked")
+        );
+        for (keyring, words) in [
+            ("no_answer", "the keyring didn't answer"),
+            ("refused", "the keyring refused"),
+            ("unreadable", "the keyring's item doesn't read back"),
+            ("failed", "the keyring failed"),
+            ("newer", "the keyring: newer"),
+        ] {
+            b["status"]["keyring"] = json!(keyring);
+            assert!(
+                super::line(&b).ends_with(&format!("Jira: {words}")),
+                "{keyring}"
+            );
+        }
+        // A token missing says nothing more than its state.
+        b["status"] = json!({"state": "blocked", "since": "2026-12-16T10:00:00Z",
+                             "reason": "token_missing"});
+        assert_eq!(
+            super::line(&b),
+            format!("{:<20} {:<15} Jira", "jira", "blocked")
+        );
     }
 }

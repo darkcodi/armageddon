@@ -31,6 +31,7 @@ use armageddon_core::clock::Clock;
 use armageddon_core::secrets::{self, BridgeSecrets, SecretValue, Secrets, SecretsError};
 use armageddon_core::store::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 use armageddon_core::token::{Digest, Token};
+use armageddon_proto::local_api::KeyringFailure;
 use armageddon_proto::local_api::bridges::{BlockedReason, StopReason};
 use armageddon_proto::{BridgeId, LoopbackUrl};
 
@@ -161,9 +162,9 @@ pub struct Bridge {
 pub enum BridgeError {
     /// Never answered by a new token in secret: a URL bridge would break without a word.
     TokenMissing,
-    /// The keyring failed or hasn't answered yet (locked at login, say). A read that is still
-    /// waiting maps and starts the bridge when it answers.
-    KeyringUnavailable(String),
+    /// The keyring couldn't be used, and what it did: locked at login, say, or not there. A
+    /// read that is still waiting maps and starts the bridge when it answers.
+    KeyringUnavailable(KeyringFailure, String),
     /// The keyring item isn't a bridge's.
     BadItem,
     /// A secret variable's value isn't in the keyring.
@@ -179,7 +180,7 @@ impl BridgeError {
     pub fn code(&self) -> &'static str {
         match self {
             Self::TokenMissing => "token_missing",
-            Self::KeyringUnavailable(_) => "keyring_unavailable",
+            Self::KeyringUnavailable(..) => "keyring_unavailable",
             Self::BadItem => "keyring_item_unreadable",
             Self::SecretMissing(_) => "secret_missing",
             Self::Start(_) => "start_failed",
@@ -192,7 +193,9 @@ impl fmt::Display for BridgeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::TokenMissing => f.write_str("its token isn't in the keyring"),
-            Self::KeyringUnavailable(e) => write!(f, "the keyring didn't answer: {e}"),
+            Self::KeyringUnavailable(failure, e) => {
+                write!(f, "the keyring couldn't be used ({failure}): {e}")
+            }
             Self::BadItem => f.write_str("its keyring item doesn't read back"),
             Self::SecretMissing(name) => write!(f, "{name} isn't in the keyring"),
             Self::Start(e) => write!(f, "it couldn't start: {e}"),
@@ -243,6 +246,17 @@ pub enum RegistryError {
 }
 
 impl RegistryError {
+    /// What the keyring did, when it is why this failed. A gone item or a missing secret is no
+    /// keyring failure: the keyring answered.
+    pub fn keyring_failure(&self) -> Option<KeyringFailure> {
+        match self {
+            Self::Keyring(e) => Some(e.failure()),
+            Self::KeyringTimeout => Some(KeyringFailure::NoAnswer),
+            Self::BadItem(_) => Some(KeyringFailure::Unreadable),
+            _ => None,
+        }
+    }
+
     fn invalid(path: impl Into<String>, why: impl Into<String>) -> Self {
         Self::Invalid {
             path: path.into(),
@@ -352,7 +366,10 @@ impl Registry {
         for registration in registrations {
             let id = registration.id.clone();
             let removing = registration.removing;
-            let waiting = BridgeError::KeyringUnavailable("waiting for the keyring".into());
+            let waiting = BridgeError::KeyringUnavailable(
+                KeyringFailure::NoAnswer,
+                "waiting for the keyring".into(),
+            );
             registry.put(Bridge {
                 registration,
                 error: (!removing).then_some(waiting),
@@ -620,7 +637,10 @@ impl Registry {
             Err(e) => {
                 let error = match &e {
                     RegistryError::BadItem(_) => BridgeError::BadItem,
-                    other => BridgeError::KeyringUnavailable(other.to_string()),
+                    other => BridgeError::KeyringUnavailable(
+                        other.keyring_failure().unwrap_or(KeyringFailure::Failed),
+                        other.to_string(),
+                    ),
                 };
                 self.set_error(id, Some(error));
                 return Err(e);
@@ -728,18 +748,22 @@ impl Registry {
     /// Where a bridge stands, for the app (SPEC §7.4), and the facts beside it.
     pub fn status(&self, id: &BridgeId) -> Option<LinkStatus> {
         let bridge = self.get(id)?;
-        let blocked = match &bridge.error {
+        let (blocked, keyring) = match &bridge.error {
             Some(BridgeError::TokenMissing | BridgeError::BadItem) => {
-                Some(BlockedReason::TokenMissing)
+                (Some(BlockedReason::TokenMissing), None)
             }
-            Some(BridgeError::KeyringUnavailable(_)) => Some(BlockedReason::KeyringUnavailable),
-            _ => None,
+            Some(BridgeError::KeyringUnavailable(failure, _)) => (
+                Some(BlockedReason::KeyringUnavailable),
+                Some(failure.clone()),
+            ),
+            _ => (None, None),
         };
         let registered = Registered {
             url_mode: matches!(bridge.registration.mode, Mode::Url(_)),
             enabled: bridge.registration.enabled,
             removing: bridge.registration.removing,
             blocked,
+            keyring,
             registered_at: bridge.registration.created_at.as_jiff(),
         };
         Some(self.links.status(id, &registered))
@@ -958,7 +982,7 @@ impl Registry {
         let item = match read {
             Ok(Some(json)) => BridgeSecrets::from_json(&json).map_err(|_| BridgeError::BadItem),
             Ok(None) => Err(BridgeError::TokenMissing),
-            Err(e) => Err(BridgeError::KeyringUnavailable(e.to_string())),
+            Err(e) => Err(BridgeError::KeyringUnavailable(e.failure(), e.to_string())),
         };
         match item {
             Err(error) => self.set_error(id, Some(error)),
@@ -1189,7 +1213,13 @@ async fn read_at_start(registry: std::sync::Weak<Registry>, id: BridgeId) {
             if this.live(&id).is_err() {
                 return;
             }
-            this.set_error(&id, Some(BridgeError::KeyringUnavailable(e.clone())));
+            this.set_error(
+                &id,
+                Some(BridgeError::KeyringUnavailable(
+                    KeyringFailure::Absent,
+                    e.clone(),
+                )),
+            );
             drop(this);
             tokio::time::sleep(retry).await;
             continue;

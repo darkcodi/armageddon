@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use armageddon_core::secrets::{MemorySecrets, Secrets, SecretsError};
-use common::api::{Harness, Options, url};
+use common::api::{Harness, Options, until, url};
 use serde_json::{Value, json};
 
 /// A keyring that fails as it is told, or hangs past the daemon's wait.
@@ -135,4 +135,41 @@ async fn each_keyring_failure_says_what_the_keyring_did_on_register_and_regenera
         .await;
     assert_eq!(registered["id"], "confluence");
     h.stop_now().await;
+}
+
+/// A registered bridge whose token read at start finds no keyring is blocked with the keyring
+/// absent, not waiting for an unlock; a refused read says refused. Both through `bridges.get`
+/// and the bridges topic.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_the_keyring_stops_at_start_says_what_the_keyring_did() {
+    let cases = [
+        (SecretsError::Absent("no secret service".into()), "absent"),
+        (SecretsError::NoAccess("prompt dismissed".into()), "refused"),
+    ];
+    for (error, said) in cases {
+        let fake = Failing::new();
+        let mut h = started(fake.clone()).await;
+        let mut app = h.app().await;
+        app.ok(
+            "bridges.register",
+            url("wiki", "Wiki", "http://127.0.0.1:9"),
+        )
+        .await;
+        fake.fail(Some(error.clone()));
+        h.restart().await;
+        let mut app = h.app().await;
+        let mut status = Value::Null;
+        until("the read at start to fail", async || {
+            status = app.ok("bridges.get", json!({"id": "wiki"})).await["status"].clone();
+            status["keyring"] == said
+        })
+        .await;
+        assert_eq!(status["state"], "blocked", "{error:?}: {status}");
+        assert_eq!(status["reason"], "keyring_unavailable", "{status}");
+        let subscribed = app.ok("subscribe", json!({"topic": "bridges"})).await;
+        let wiki = &subscribed["snapshot"][0];
+        assert_eq!(wiki["id"], "wiki");
+        assert_eq!(wiki["status"]["keyring"], said, "{error:?}: {wiki}");
+        h.stop_now().await;
+    }
 }

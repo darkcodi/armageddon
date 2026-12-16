@@ -10,9 +10,10 @@ here depends on them.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as in RFC 2119.
 
-JSON Schemas for every message will be generated from the daemon's Rust types into
-`protocol/v1/schemas/`. Until they exist, this document is the only normative source. Once they
-exist, a disagreement between the two is a bug in one of them.
+JSON Schemas (draft 2020-12) for every message are in [`schemas/`](schemas/README.md), generated
+from the protocol crate's Rust types. Its README maps each file to its section here, and says
+what the schemas can't express. A disagreement between a schema and this document is a bug in
+one of them.
 
 ---
 
@@ -363,7 +364,7 @@ Request:
 | `account` | no | **Who actions are performed as**: the source's user id, handle and display name. The app shows it on every card ("Posts as @zzz"), and the daemon uses it to recognise the user's own activity |
 | `scopes` | yes | What the bridge watches. Each has an `id` (§6.3), a `label`, a free-form `kind` (`channel`, `search`, `project`, `queue`, …) and `interval_seconds`, how often it is scanned. `null` means "on events only" (e.g. real webhooks), which is never counted as stale |
 | `event_kinds` | yes | The kinds it may emit (§15.1) |
-| `action_kinds` | yes | The actions it performs. `payload_schema` is a JSON Schema (draft 2020-12) for the payload; it is `null` for a standard kind (§15.2), whose schema is this spec's. `preconditions` lists the precondition names it checks (§12.4). `test.echo` MUST be present |
+| `action_kinds` | yes | The actions it performs. `payload_schema` is a JSON Schema (draft 2020-12) for the payload; it is `null` for a standard kind (§15.2), whose schema is `schemas/action-payload/<kind>.json`. `preconditions` lists the precondition names it checks (§12.4). `test.echo` MUST be present |
 | `request_kinds` | yes | The requests it answers. `params_schema` and `result_schema` are optional for non-standard kinds. `test.ping` MUST be present |
 | `settings_schema` | no | §14. Absent means the bridge has no settings the app can edit |
 | `limits.max_in_flight` | no | How many daemon calls it accepts at once (default 4) |
@@ -380,8 +381,12 @@ Response `200`:
 ```
 
 Errors: `422 invalid_hello`, with `error.problems: [{ "path": "scopes[1].id", "message": "…" }]`
-(§16.1), for duplicate scope ids, an invalid schema, a non-loopback `base_url`, or a missing
-`test.echo` or `test.ping`.
+(§16.1), one for each of these it finds:
+- a scope id declared twice, or an action or request kind declared twice;
+- a missing `test.echo` or `test.ping`;
+- a vendor action kind without a `payload_schema` (§15.4);
+- a standard action kind with a precondition §15.2 doesn't list for it;
+- an invalid schema, or a non-loopback `base_url`.
 
 ### 8.2 `POST /v1/events`
 
@@ -887,6 +892,9 @@ results are still accepted and stored.
 Vendor kinds are `x.<system>.<name>`, with `params_schema` and `result_schema` declared in
 hello.
 
+The schemas of the standard kinds are `schemas/request-params/<kind>.json` and, for `object`,
+`change.diff` and `test.ping`, `schemas/request-result/<kind>.json`.
+
 ---
 
 ## 14. Settings schema
@@ -997,6 +1005,7 @@ bridge sends them, they MUST mean this.
 ### 15.2 Action kinds
 
 Standard payloads. The daemon validates proposals against these before the user can approve.
+Each has its schema in `schemas/action-payload/<kind>.json`.
 
 | Kind | Payload | Preconditions a bridge may support |
 | --- | --- | --- |

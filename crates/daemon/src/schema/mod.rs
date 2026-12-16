@@ -252,17 +252,18 @@ pub fn first_problem(schema: &Compiled, value: &Value) -> Option<String> {
     schema.slot.quiet(true);
     let error = validator.validate(value).err();
     let failure = schema.slot.quiet(false);
-    let error = match (error, failure) {
-        (Some(error), _) => error,
-        (None, Some((address, message))) => match pointer_to(value, address) {
+    // Validation stops at its first error, so a failure kept in the slot came before it.
+    let error = match (failure, error) {
+        (Some((address, message)), _) => match pointer_to(value, address) {
             Some(pointer) => return Some(problem(&dotted(&pointer), message)),
             // A value jsonschema made for the keyword (a property's name): small, so it is
-            // located the usual way.
+            // located the usual way, the slot no longer quiet.
             None => match validator.validate(value).err() {
                 Some(error) => error,
                 None => return Some(message),
             },
         },
+        (None, Some(error)) => error,
         // The locator holds what the schema doesn't: two `oneOf` branches both hold.
         (None, None) => {
             return Some(
@@ -548,6 +549,19 @@ mod tests {
         assert_eq!(
             problem.as_deref(),
             Some("headers: \"Bad\" does not match \"^x-[a-z]+$\"")
+        );
+    }
+
+    #[test]
+    fn the_first_problem_is_named_whichever_keyword_finds_it() {
+        let schema = compile(&json!({"type": "array", "items": {
+            "type": "string", "pattern": "^[a-z]+$"}}))
+        .unwrap();
+        // [1] fails our pattern, [2] too, [3] jsonschema's own type.
+        let problem = first_problem(&schema, &json!(["a", "B", "C", 3]));
+        assert_eq!(
+            problem.as_deref(),
+            Some("[1]: \"B\" does not match \"^[a-z]+$\"")
         );
     }
 

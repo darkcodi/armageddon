@@ -82,8 +82,10 @@ Before `READY`, once for the whole item:
 
 ## Lanes
 
-- One builder for each track of plan §5: protocol, daemon, app and agents. Lanes work in
-  different crates, so their items don't touch the same files.
+- One builder for each track of plan §5: protocol, daemon, core, app and agents. Lanes work in
+  different crates, so their items don't touch the same files. Core and daemon share
+  `crates/core`'s store: only the core lane changes its schema and migrations
+  (`store/schema.rs`), and the daemon lane asks the lead for a store change it needs.
 - A builder works in its own worktree, `../armageddon-HANDLE`, one item at a time, each item on a
   branch `HANDLE/CODE` from the current `main`.
 - The lead writes the next item while builders build, and reads a `READY` before anything else.

@@ -365,8 +365,9 @@ there are many (`system/thinking_tokens`, `rate_limit_event`, and others).
   opt-out kept there would otherwise be undone. With it, `init` reports
   `analytics_disabled: true`, and all twelve checks pass. `doctor --probe` runs with the
   daemon's exact environment, so a change in behaviour shows there.
-- **The coder needs socat on Linux** (`sudo dnf install socat`). That's your decision, and it's
-  on the decisions pin. Until you answer, the coder is off.
+- **The coder needs socat on Linux.** You installed it on 2026-12-15 (socat 1.8.1.3), so the
+  coder can run sandboxed here. Whether the sandbox, once it runs, blocks the four escapes above
+  is M6's to prove, with `doctor --probe`.
 
 ### 3.6 The app
 

@@ -160,6 +160,24 @@ impl Shell {
         cx.notify();
     }
 
+    /// What has the focus stays on screen: when a row it's on isn't drawn any more (a resize
+    /// across the breakpoint hides the sidebar, or the health line goes), the focus goes back to
+    /// the window, as when the toggle hides the sidebar. Otherwise the keys would go to a handle
+    /// in no element, and reach nothing.
+    fn keep_focus_drawn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let drawn = if self.sidebar_visible(window) {
+            self.rows().len()
+        } else {
+            0
+        };
+        if self.row_focus[drawn.min(self.row_focus.len())..]
+            .iter()
+            .any(|f| f.is_focused(window))
+        {
+            self.focus.focus(window, cx);
+        }
+    }
+
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay_open {
             self.overlay_open = false;
@@ -382,6 +400,7 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.keep_focus_drawn(window, cx);
         let narrow = Self::is_narrow(window);
         let sidebar = self
             .sidebar_visible(window)
@@ -557,6 +576,35 @@ mod tests {
         });
         cx.simulate_keystrokes("down enter");
         assert!(!visible(cx));
+        assert_eq!(cx.update(|_, cx| shell.read(cx).place()), Place::Agents);
+    }
+
+    #[gpui::test]
+    fn narrowing_with_a_row_focused_leaves_the_keys_working(cx: &mut TestAppContext) {
+        let (shell, cx) = open(1440., cx);
+        cx.update(|window, cx| shell.read(cx).row_focus[1].clone().focus(window, cx));
+        cx.run_until_parked();
+        assert_eq!(focused_row(&shell, cx), Some(1));
+        cx.simulate_resize(size(px(1024.), px(680.)));
+        cx.run_until_parked();
+        let visible = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| shell.read(cx).sidebar_visible(window))
+        };
+        assert!(!visible(cx));
+        // The toggle's shortcut still reaches the shell, and brings the sidebar over the content.
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-alt-s"
+        } else {
+            "ctrl-alt-s"
+        });
+        assert!(visible(cx));
+        cx.simulate_keystrokes("escape");
+        assert!(!visible(cx));
+        // Tab reaches a control: the toggle, the one drawn.
+        cx.simulate_keystrokes("tab");
+        assert!(cx.update(|window, cx| shell.read(cx).toggle.is_focused(window)));
+        // And g a goes to Agents.
+        cx.simulate_keystrokes("g a");
         assert_eq!(cx.update(|_, cx| shell.read(cx).place()), Place::Agents);
     }
 

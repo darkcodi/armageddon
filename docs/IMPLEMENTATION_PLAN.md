@@ -811,14 +811,14 @@ the API is agreed with M2 first.
   - the bridge page: overview (enable, Test, Scan now, Restart, Remove); the generated settings
     form, covering every SPEC §14 construct, write-only secrets, field errors from `422` problems,
     "changed elsewhere" and "restart required"; coverage with its timeline; what the bridge can
-    do; recent requests and results; and the log.
+    do; and the log. Its recent requests and results come with M4.
 - Dialogs: remove a bridge, regenerate a token.
 - `Armageddon.app` on macOS, the `.desktop` file on Linux, the app icon.
 
 **Frames**: `bridges`, `bridges-empty`, `bridge-add-1`, `bridge-add-2`, `bridge-add-3`,
 `bridge-add-3-waiting`, `bridge-add-3-error`, `bridge-overview`, `bridge-settings`,
-`bridge-settings-full`, `bridge-coverage`, `bridge-log`, `offline`, `dialogs` (the bridge
-dialogs), `sheet-components`, `app-icon`.
+`bridge-settings-full` (its Recent group comes with M4's executor), `bridge-coverage`,
+`bridge-log`, `offline`, `dialogs` (the bridge dialogs), `sheet-components`, `app-icon`.
 
 **Done when** every frame is reproduced from fixtures at its size, in both themes, and compared
 side by side with its PNG; and live, against the daemon and the mock, you can add a command
@@ -850,6 +850,8 @@ Daemon:
   The vision sketched this for later, but it belongs here: approvals must model "approved by policy"
   from the start, and the countdown card is a P0 frame.
 - Activity, each item with its current state.
+- A bridge's Recent: its requests and actions, newest first, with who asked and how each ended
+  (the local API's `bridges.recent`, which the proto lane adds).
 
 App:
 - The Inbox:
@@ -863,6 +865,7 @@ App:
   - the loading state, and the quiet and degraded empty states;
   - narrow and wide layouts, and the keyboard map.
 - The workstream page and Activity.
+- A bridge's Recent group on its page, with *Check* on an action whose outcome is unknown.
 - Toasts and OS notifications.
 - Settings → Autonomy, with its warning and the confirmation before an outward kind is set to
   Auto.

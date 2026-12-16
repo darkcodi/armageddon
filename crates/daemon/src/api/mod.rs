@@ -165,12 +165,27 @@ pub fn socket_folder(socket: &Path) -> Result<(), SocketError> {
     }
 }
 
-/// The socket, bound and not served yet.
+/// The socket, bound and not served yet. Dropped, its file goes with it: a start that fails
+/// after the bind leaves no socket nothing listens on.
 pub struct ApiSocket {
     listener: UnixListener,
+    file: SocketFile,
+}
+
+/// The socket's file, removed when this is dropped, and only if it is still the one bound: a
+/// later daemon's own isn't touched.
+struct SocketFile {
     path: PathBuf,
-    /// The bound file's (dev, inode): it is removed at stop only if it is still this one.
-    file: (u64, u64),
+    /// The bound file's (dev, inode).
+    id: (u64, u64),
+}
+
+impl Drop for SocketFile {
+    fn drop(&mut self) {
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.id) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
 }
 
 impl ApiSocket {
@@ -198,13 +213,14 @@ impl ApiSocket {
             }
         }
         let listener = UnixListener::bind(path).map_err(io)?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(io)?;
         let meta = std::fs::symlink_metadata(path).map_err(io)?;
-        Ok(Self {
-            listener,
+        // From here on, a failure removes the file.
+        let file = SocketFile {
             path: path.to_owned(),
-            file: (meta.dev(), meta.ino()),
-        })
+            id: (meta.dev(), meta.ino()),
+        };
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(io)?;
+        Ok(Self { listener, file })
     }
 }
 
@@ -217,19 +233,15 @@ pub struct ApiServer {
     accept: JoinHandle<JoinSet<()>>,
     calls: Arc<Calls>,
     call_grace: Duration,
-    path: PathBuf,
-    file: (u64, u64),
+    /// Removed when the server is dropped, at the end of [`ApiServer::shutdown`] at the latest.
+    file: SocketFile,
 }
 
 impl ApiServer {
     pub fn serve(socket: ApiSocket, ctx: Arc<Ctx>, config: ApiConfig) -> Self {
         let (stop, stopped) = watch::channel(false);
         let calls = Arc::new(Calls::default());
-        let ApiSocket {
-            listener,
-            path,
-            file,
-        } = socket;
+        let ApiSocket { listener, file } = socket;
         let accept = tokio::spawn(accept(
             listener,
             ctx,
@@ -242,7 +254,6 @@ impl ApiServer {
             accept,
             calls,
             call_grace: config.call_grace,
-            path,
             file,
         }
     }
@@ -270,9 +281,7 @@ impl ApiServer {
             connections.abort_all();
             while connections.join_next().await.is_some() {}
         }
-        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.file) {
-            let _ = std::fs::remove_file(&self.path);
-        }
+        drop(self.file);
     }
 }
 

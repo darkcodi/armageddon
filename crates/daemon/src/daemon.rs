@@ -211,145 +211,245 @@ impl Daemon {
         let data_lock = Lock::take(&data_dir.join("daemon.lock"))?;
         api::socket_folder(&socket).map_err(socket_error)?;
         let socket_lock = Lock::take(&lock_path(&socket))?;
-        let api_socket = ApiSocket::bind(&socket).await.map_err(socket_error)?;
-
-        let store = Store::open(&data_dir.join("armageddon.db"))
-            .map_err(|e| StartError::Other(format!("the database: {e}")))?;
-        let (store_thread, store) = StoreThread::spawn(store, DEFAULT_CAPACITY)
-            .map_err(|e| StartError::Other(format!("the store's thread: {e}")))?;
-        let parts = Parts {
-            store: store.clone(),
-            store_thread,
-            supervisor: None,
-            links: None,
-        };
-
-        let ingest_config = IngestConfig {
+        // The port after the socket's lock, so a second daemon on this socket is refused by the
+        // lock; and before the socket's file and the store, so a port taken leaves nothing.
+        let listener = IngestListener::bind(IngestConfig {
             listen,
             ..tuning.ingest
-        };
-        let listener = match IngestListener::bind(ingest_config).await {
-            Ok(listener) => listener,
-            Err(e) => {
-                parts.close().await;
-                return Err(match e {
-                    BindError::NotLoopback(_) => StartError::Config(e.to_string()),
-                    BindError::Io(_, ref io) if io.kind() == io::ErrorKind::AddrInUse => {
-                        StartError::PortTaken(e.to_string())
-                    }
-                    BindError::Io(..) => StartError::Other(e.to_string()),
-                });
-            }
-        };
-        let addr = listener.local_addr();
-        let daemon_url = format!("http://{addr}");
-
-        let changes = Arc::new(Changes::new());
-        let clock: Arc<dyn Clock> = timer.clone();
-        let supervisor = Arc::new(Supervisor::new(SupervisorConfig {
-            daemon_url: daemon_url.clone(),
-            state_root: data_dir.join("bridges"),
-            inherited_env: tuning.inherited_env,
-            timing: tuning.timing,
-            clock: clock.clone(),
-            changes: changes.clone(),
-        }));
-        let board = Arc::new(StatusBoard::with_changes(changes.clone()));
-        let links = Links::new(
-            LinksConfig {
-                changes: changes.clone(),
-                ..tuning.links
-            },
-            timer.clone(),
-            store.clone(),
-            board.clone(),
-            supervisor.clone(),
-        );
-        let parts = Parts {
-            supervisor: Some(supervisor.clone()),
-            links: Some(links.clone()),
-            ..parts
-        };
-        let registry = match Registry::load(
-            RegistryConfig {
-                paths: Paths {
-                    data_dir: data_dir.clone(),
-                    daemon_url,
-                },
-                keyring_timeout: tuning.keyring_timeout,
-                interactive_timeout: tuning.interactive_timeout,
-                keyring_retry: tuning.keyring_retry,
-                clock: clock.clone(),
-                lookup: tuning.lookup,
-            },
-            store.clone(),
-            secrets,
-            supervisor.clone(),
-            links.clone(),
-        )
+        })
         .await
-        {
-            Ok(registry) => registry,
-            Err(e) => {
-                drop(links);
-                drop(supervisor);
-                parts.close().await;
-                return Err(StartError::Other(format!("the bridges: {e}")));
-            }
-        };
+        .map_err(bind_error)?;
+        let api_socket = ApiSocket::bind(&socket).await.map_err(socket_error)?;
 
-        let ingest = listener.serve(registry.clone(), store.clone(), board.clone(), clock);
-        let (topics_stop, topics_stopped) = watch::channel(false);
-        let (topics, topics_task) = Topics::start(
-            registry.clone(),
-            store.clone(),
-            timer.clone(),
-            changes,
-            tuning.limits.topic_capacity,
-            topics_stopped,
-        );
-        let app = match app_path {
-            Some(path) => std::fs::canonicalize(&path).unwrap_or(path),
-            None => api::peer::app_beside_daemon().unwrap_or_else(|e| {
-                tracing::warn!(error = %e, "no app beside the daemon: no client may decide");
-                PathBuf::new()
-            }),
-        };
-        let ctx = Arc::new(Ctx {
-            registry: registry.clone(),
-            supervisor: supervisor.clone(),
-            store: store.clone(),
-            status_board: board,
-            topics,
-            timer,
-            info: Info {
-                started_at: started_at.into(),
+        // What `assemble` opens that must be closed in order, filled as it goes. On a failure
+        // its locals, every other handle to the store among them, are gone when it returns, so
+        // closing these waits on nothing; the socket's file went with `api_socket`.
+        let mut parts = None;
+        let assembled = assemble(
+            Pieces {
                 data_dir,
                 socket: socket.clone(),
-                port: addr.port(),
+                secrets,
+                timer,
+                app_path,
+                tuning,
+                started_at,
             },
-        });
-        let api = ApiServer::serve(
+            listener,
             api_socket,
-            ctx,
-            ApiConfig {
-                app,
-                limits: tuning.limits,
-                call_grace: tuning.call_grace,
+            &mut parts,
+        )
+        .await;
+        match (assembled, parts) {
+            (Ok(a), Some(parts)) => {
+                tracing::info!(socket = %socket.display(), addr = %a.addr, "the daemon is running");
+                Ok(Running {
+                    api: a.api,
+                    ingest: a.ingest,
+                    topics_stop: a.topics_stop,
+                    topics_task: a.topics_task,
+                    registry: a.registry,
+                    parts,
+                    addr: a.addr,
+                    socket,
+                    _locks: [socket_lock, data_lock],
+                })
+            }
+            (Ok(a), None) => {
+                // Not reached: `assemble` fills the parts before it can succeed.
+                drop(a);
+                Err(StartError::Other("the daemon's parts went missing".into()))
+            }
+            (Err(e), parts) => {
+                if let Some(parts) = parts {
+                    parts.close().await;
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+/// What [`assemble`] builds the daemon from.
+struct Pieces {
+    data_dir: PathBuf,
+    socket: PathBuf,
+    secrets: Arc<dyn Secrets>,
+    timer: Arc<dyn Timer>,
+    app_path: Option<PathBuf>,
+    tuning: Tuning,
+    started_at: jiff::Timestamp,
+}
+
+/// What [`assemble`] gives back, beside the parts.
+struct Assembled {
+    api: ApiServer,
+    ingest: IngestServer,
+    topics_stop: watch::Sender<bool>,
+    topics_task: JoinHandle<()>,
+    registry: Arc<Registry>,
+    addr: SocketAddr,
+}
+
+/// The store, the bridges and the API, on the port and socket `start` took. What must be
+/// closed in order goes into `parts` as soon as it exists.
+async fn assemble(
+    pieces: Pieces,
+    listener: IngestListener,
+    api_socket: ApiSocket,
+    parts: &mut Option<Parts>,
+) -> Result<Assembled, StartError> {
+    let Pieces {
+        data_dir,
+        socket,
+        secrets,
+        timer,
+        app_path,
+        tuning,
+        started_at,
+    } = pieces;
+    let database = data_dir.join("armageddon.db");
+    private_database(&database).map_err(|e| StartError::Other(format!("the database: {e}")))?;
+    let store =
+        Store::open(&database).map_err(|e| StartError::Other(format!("the database: {e}")))?;
+    let (store_thread, store) = StoreThread::spawn(store, DEFAULT_CAPACITY)
+        .map_err(|e| StartError::Other(format!("the store's thread: {e}")))?;
+    *parts = Some(Parts {
+        store: store.clone(),
+        store_thread,
+        supervisor: None,
+        links: None,
+    });
+
+    let addr = listener.local_addr();
+    let daemon_url = format!("http://{addr}");
+    let changes = Arc::new(Changes::new());
+    let clock: Arc<dyn Clock> = timer.clone();
+    let supervisor = Arc::new(Supervisor::new(SupervisorConfig {
+        daemon_url: daemon_url.clone(),
+        state_root: data_dir.join("bridges"),
+        inherited_env: tuning.inherited_env,
+        timing: tuning.timing,
+        clock: clock.clone(),
+        changes: changes.clone(),
+    }));
+    let board = Arc::new(StatusBoard::with_changes(changes.clone()));
+    let links = Links::new(
+        LinksConfig {
+            changes: changes.clone(),
+            ..tuning.links
+        },
+        timer.clone(),
+        store.clone(),
+        board.clone(),
+        supervisor.clone(),
+    );
+    if let Some(parts) = parts.as_mut() {
+        parts.supervisor = Some(supervisor.clone());
+        parts.links = Some(links.clone());
+    }
+    let registry = match Registry::load(
+        RegistryConfig {
+            paths: Paths {
+                data_dir: data_dir.clone(),
+                daemon_url,
             },
-        );
-        tracing::info!(socket = %socket.display(), %addr, "the daemon is running");
-        Ok(Running {
-            api,
-            ingest,
-            topics_stop,
-            topics_task,
-            registry,
-            parts,
-            addr,
-            socket,
-            _locks: [socket_lock, data_lock],
-        })
+            keyring_timeout: tuning.keyring_timeout,
+            interactive_timeout: tuning.interactive_timeout,
+            keyring_retry: tuning.keyring_retry,
+            clock: clock.clone(),
+            lookup: tuning.lookup,
+        },
+        store.clone(),
+        secrets,
+        supervisor.clone(),
+        links.clone(),
+    )
+    .await
+    {
+        Ok(registry) => registry,
+        Err(e) => return Err(StartError::Other(format!("the bridges: {e}"))),
+    };
+
+    let ingest = listener.serve(registry.clone(), store.clone(), board.clone(), clock);
+    let (topics_stop, topics_stopped) = watch::channel(false);
+    let (topics, topics_task) = Topics::start(
+        registry.clone(),
+        store.clone(),
+        timer.clone(),
+        changes,
+        tuning.limits.topic_capacity,
+        topics_stopped,
+    );
+    let app = match app_path {
+        Some(path) => std::fs::canonicalize(&path).unwrap_or(path),
+        None => api::peer::app_beside_daemon().unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "no app beside the daemon: no client may decide");
+            PathBuf::new()
+        }),
+    };
+    let ctx = Arc::new(Ctx {
+        registry: registry.clone(),
+        supervisor: supervisor.clone(),
+        store: store.clone(),
+        status_board: board,
+        topics,
+        timer,
+        info: Info {
+            started_at: started_at.into(),
+            data_dir,
+            socket: socket.clone(),
+            port: addr.port(),
+        },
+    });
+    let api = ApiServer::serve(
+        api_socket,
+        ctx,
+        ApiConfig {
+            app,
+            limits: tuning.limits,
+            call_grace: tuning.call_grace,
+        },
+    );
+    Ok(Assembled {
+        api,
+        ingest,
+        topics_stop,
+        topics_task,
+        registry,
+        addr,
+    })
+}
+
+/// The database and its -wal and -shm are the person's alone (0600), whatever the folder's
+/// mode: made so before SQLite opens it, which gives the -wal and -shm the database's mode.
+/// Those of an earlier build are narrowed.
+fn private_database(database: &Path) -> io::Result<()> {
+    drop(
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(database)?,
+    );
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = database.as_os_str().to_owned();
+        name.push(suffix);
+        match std::fs::set_permissions(&name, std::fs::Permissions::from_mode(0o600)) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            other => other?,
+        }
+    }
+    Ok(())
+}
+
+fn bind_error(e: BindError) -> StartError {
+    match e {
+        BindError::NotLoopback(_) => StartError::Config(e.to_string()),
+        BindError::Io(_, ref io) if io.kind() == io::ErrorKind::AddrInUse => {
+            StartError::PortTaken(e.to_string())
+        }
+        BindError::Io(..) => StartError::Other(e.to_string()),
     }
 }
 

@@ -8,9 +8,11 @@ publish.workspace = true
 
 [dependencies]
 armageddon-proto.workspace = true
+getrandom.workspace = true
 jiff.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

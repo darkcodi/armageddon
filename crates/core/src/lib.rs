@@ -4,5 +4,6 @@
 pub mod bridge_run;
 pub mod clock;
 pub mod coverage;
+pub mod secrets;
 pub mod store;
 pub mod token;

@@ -1,0 +1,222 @@
+//! Registered bridges (SPEC §7.1): who they are and how they run. Their secrets are in the
+//! keyring, never here ([`crate::secrets`]).
+
+use armageddon_proto::{BridgeId, LoopbackUrl, Timestamp};
+use rusqlite::{Connection, TransactionBehavior, params};
+
+use super::time::{from_ns, to_ns};
+use super::{Store, StoreError};
+
+/// A bridge as registered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Registration {
+    pub id: BridgeId,
+    /// The display name.
+    pub name: String,
+    pub created_at: Timestamp,
+    pub enabled: bool,
+    /// Its removal has begun and must be finished, never undone.
+    pub removing: bool,
+    pub mode: Mode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// The daemon starts it (SPEC §7.2).
+    Command(CommandSpec),
+    /// It runs on its own and pushes to the daemon (SPEC §7.3).
+    Url(LoopbackUrl),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandSpec {
+    /// As the person entered it (`gitlab-bridge`, `~/bin/confluence-bridge`): what the app
+    /// shows and edits.
+    pub program: String,
+    /// The absolute path `program` resolved to when it was entered: what runs. It isn't
+    /// resolved again at start, since the daemon's PATH under systemd or launchd isn't the
+    /// shell's.
+    pub path: String,
+    pub args: Vec<String>,
+    /// The working folder; the bridge's state folder when `None`.
+    pub cwd: Option<String>,
+    /// Its own variables, in order.
+    pub env: Vec<EnvVar>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EnvVar {
+    pub name: String,
+    pub value: EnvValue,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EnvValue {
+    Plain(String),
+    /// Locked in the app: its value is in the keyring.
+    Secret,
+}
+
+fn decode<T>(what: &'static str) -> impl Fn(T) -> StoreError
+where
+    T: std::fmt::Display,
+{
+    move |e| StoreError::decode(what, e)
+}
+
+impl Store {
+    /// Adds a registration. Fails if the id is taken.
+    pub fn insert_bridge(&mut self, bridge: &Registration) -> Result<(), StoreError> {
+        let created_at = to_ns(bridge.created_at).ok_or(StoreError::Clock(bridge.created_at))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (mode, program, path, args, cwd, url) = match &bridge.mode {
+            Mode::Command(c) => (
+                "command",
+                Some(c.program.as_str()),
+                Some(c.path.as_str()),
+                Some(serde_json::Value::from(c.args.clone()).to_string()),
+                c.cwd.as_deref(),
+                None,
+            ),
+            Mode::Url(url) => ("url", None, None, None, None, Some(url.as_str())),
+        };
+        tx.execute(
+            "INSERT INTO bridges
+               (bridge_id, name, created_at, enabled, removing, mode, program, path, args, cwd,
+                url)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                bridge.id.as_str(),
+                bridge.name,
+                created_at,
+                bridge.enabled,
+                bridge.removing,
+                mode,
+                program,
+                path,
+                args,
+                cwd,
+                url
+            ],
+        )?;
+        if let Mode::Command(c) = &bridge.mode {
+            for (position, var) in (0i64..).zip(&c.env) {
+                let (secret, value) = match &var.value {
+                    EnvValue::Plain(v) => (false, Some(v.as_str())),
+                    EnvValue::Secret => (true, None),
+                };
+                tx.execute(
+                    "INSERT INTO bridge_env (bridge_id, position, name, secret, value)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![bridge.id.as_str(), position, var.name, secret, value],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Every registration, by id.
+    pub fn bridges(&self) -> Result<Vec<Registration>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT bridge_id, name, created_at, enabled, removing, mode, program, path, args,
+                    cwd, url
+             FROM bridges ORDER BY bridge_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            let id = BridgeId::try_from(id).map_err(decode("bridge id"))?;
+            let mode: String = row.get(5)?;
+            let mode = match mode.as_str() {
+                "command" => {
+                    let args: Option<String> = row.get(8)?;
+                    let args: Vec<String> = serde_json::from_str(args.as_deref().unwrap_or("[]"))
+                        .map_err(decode("arguments"))?;
+                    let program: Option<String> = row.get(6)?;
+                    let path: Option<String> = row.get(7)?;
+                    Mode::Command(CommandSpec {
+                        program: program.unwrap_or_default(),
+                        path: path.unwrap_or_default(),
+                        args,
+                        cwd: row.get(9)?,
+                        env: env(&self.conn, &id)?,
+                    })
+                }
+                _ => {
+                    let url: Option<String> = row.get(10)?;
+                    Mode::Url(
+                        LoopbackUrl::try_from(url.unwrap_or_default()).map_err(decode("url"))?,
+                    )
+                }
+            };
+            out.push(Registration {
+                id,
+                name: row.get(1)?,
+                created_at: from_ns(row.get(2)?),
+                enabled: row.get(3)?,
+                removing: row.get(4)?,
+                mode,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Sets whether the bridge runs. `false` when there is no such bridge.
+    pub fn set_bridge_enabled(&mut self, id: &BridgeId, enabled: bool) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE bridges SET enabled = ?2 WHERE bridge_id = ?1",
+            params![id.as_str(), enabled],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Marks the bridge as being removed: from now on it is never mapped or started again.
+    /// `false` when there is no such bridge.
+    pub fn mark_bridge_removing(&mut self, id: &BridgeId) -> Result<bool, StoreError> {
+        let changed = self.conn.execute(
+            "UPDATE bridges SET removing = 1 WHERE bridge_id = ?1",
+            params![id.as_str()],
+        )?;
+        Ok(changed == 1)
+    }
+
+    /// Deletes the bridge's registration, its hello and its scopes. Its events and scan reports
+    /// stay; with no declared scopes, its coverage is archived.
+    pub fn forget_bridge(&mut self, id: &BridgeId) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for table in ["bridges", "hellos", "scopes"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE bridge_id = ?1"),
+                [id.as_str()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn env(conn: &Connection, id: &BridgeId) -> Result<Vec<EnvVar>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT name, secret, value FROM bridge_env WHERE bridge_id = ?1 ORDER BY position",
+    )?;
+    let mut rows = stmt.query([id.as_str()])?;
+    let mut vars = Vec::new();
+    while let Some(row) = rows.next()? {
+        let secret: bool = row.get(1)?;
+        let value: Option<String> = row.get(2)?;
+        vars.push(EnvVar {
+            name: row.get(0)?,
+            value: match (secret, value) {
+                (false, Some(v)) => EnvValue::Plain(v),
+                _ => EnvValue::Secret,
+            },
+        });
+    }
+    Ok(vars)
+}

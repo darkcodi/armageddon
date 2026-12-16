@@ -10,6 +10,7 @@
 //! the rest of its batch goes in. A failure of the database itself fails the whole call, and
 //! its transaction leaves nothing behind.
 
+mod bridges;
 mod events;
 mod scans;
 mod schema;
@@ -22,6 +23,7 @@ use std::time::Duration;
 use armageddon_proto::Timestamp;
 use rusqlite::{Connection, TransactionBehavior};
 
+pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 pub use events::{Revision, StoredEvent};
 pub use scans::{Coverage, ScansReceipt};
 pub use search::{DEFAULT_LIMIT, MAX_LIMIT, SearchQuery};

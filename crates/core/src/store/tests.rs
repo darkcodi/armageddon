@@ -164,3 +164,162 @@ fn fts_queries_are_quoted_words() {
     assert_eq!(fts_query("  * \" "), None);
     assert_eq!(fts_query(""), None);
 }
+
+mod bridges {
+    use armageddon_proto::{BridgeId, LoopbackUrl, ScanReport};
+
+    use super::super::bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
+    use super::*;
+
+    fn command(id: &str) -> Registration {
+        Registration {
+            id: BridgeId::try_from(id).unwrap(),
+            name: "Confluence".into(),
+            created_at: t("09:00").into(),
+            enabled: true,
+            removing: false,
+            mode: Mode::Command(CommandSpec {
+                program: "~/bin/confluence-bridge".into(),
+                path: "/home/zed/bin/confluence-bridge".into(),
+                args: vec!["--site".into(), "acme.atlassian.net".into()],
+                cwd: None,
+                env: vec![
+                    EnvVar {
+                        name: "CONFLUENCE_USER".into(),
+                        value: EnvValue::Plain("zed@acme.dev".into()),
+                    },
+                    EnvVar {
+                        name: "CONFLUENCE_TOKEN".into(),
+                        value: EnvValue::Secret,
+                    },
+                ],
+            }),
+        }
+    }
+
+    #[test]
+    fn registrations_round_trip_in_both_modes() {
+        let mut store = Store::open_in_memory().unwrap();
+        let url = Registration {
+            id: BridgeId::try_from("gitlab").unwrap(),
+            name: "GitLab".into(),
+            created_at: t("09:01").into(),
+            enabled: false,
+            removing: false,
+            mode: Mode::Url(LoopbackUrl::try_from("http://127.0.0.1:47900").unwrap()),
+        };
+        store.insert_bridge(&command("confluence")).unwrap();
+        store.insert_bridge(&url).unwrap();
+        assert_eq!(
+            store.bridges().unwrap(),
+            [command("confluence"), url.clone()]
+        );
+        assert!(
+            store.insert_bridge(&url).is_err(),
+            "an id is registered once"
+        );
+
+        let gitlab = BridgeId::try_from("gitlab").unwrap();
+        assert!(store.set_bridge_enabled(&gitlab, true).unwrap());
+        assert!(store.mark_bridge_removing(&gitlab).unwrap());
+        let got = store.bridges().unwrap();
+        assert!(got[1].enabled && got[1].removing);
+        let nobody = BridgeId::try_from("nobody").unwrap();
+        assert!(!store.set_bridge_enabled(&nobody, true).unwrap());
+    }
+
+    #[test]
+    fn the_schema_refuses_a_mixed_mode_and_a_secret_with_a_value() {
+        let store = Store::open_in_memory().unwrap();
+        let conn = store.connection();
+        let refused = [
+            // A URL on a command bridge.
+            "'command', 'x', '/bin/x', '[]', 'http://127.0.0.1:1'",
+            // A command bridge with no resolved path.
+            "'command', 'x', NULL, '[]', NULL",
+            // A resolved path on a URL bridge.
+            "'url', NULL, '/bin/x', NULL, 'http://127.0.0.1:1'",
+        ];
+        for values in refused {
+            let sql = format!(
+                "INSERT INTO bridges (bridge_id, name, created_at, enabled, mode, program, path,
+                                      args, url)
+                 VALUES ('x', 'X', 0, 1, {values})"
+            );
+            assert!(conn.execute(&sql, []).is_err(), "{values}");
+        }
+        conn.execute(
+            "INSERT INTO bridges (bridge_id, name, created_at, enabled, mode, program, path, args)
+             VALUES ('x', 'X', 0, 1, 'command', 'x', '/bin/x', '[]')",
+            [],
+        )
+        .unwrap();
+        assert!(
+            conn.execute(
+                "INSERT INTO bridge_env (bridge_id, position, name, secret, value)
+                 VALUES ('x', 0, 'TOKEN', 1, 'hunter2')",
+                [],
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn forgetting_a_bridge_keeps_its_events_and_reports() {
+        let id = BridgeId::try_from("confluence").unwrap();
+        let mut store = Store::open_in_memory().unwrap();
+        store.insert_bridge(&command("confluence")).unwrap();
+        let hello: armageddon_proto::Hello = serde_json::from_value(json!({
+            "protocol": "1.0", "bridge": {"name": "C", "version": "1"},
+            "base_url": "http://127.0.0.1:47900", "system": "confluence", "state": "ok",
+            "scopes": [{"id": "c", "label": "c", "kind": "space", "interval_seconds": 300}],
+            "event_kinds": [], "action_kinds": [{"kind": "test.echo", "label": "T", "preconditions": []}],
+            "request_kinds": [{"kind": "test.ping"}]
+        }))
+        .unwrap();
+        store.set_hello(&id, &hello, t("09:00")).unwrap();
+        store
+            .ingest_events(&id, &[message(1, "hello")], t("10:01"))
+            .unwrap();
+        let report: PerItem<ScanReport> = serde_json::from_value(json!({
+            "scan_id": "s1", "scope": "c",
+            "window": {"from": "2026-12-15T09:00:00Z", "to": "2026-12-15T10:00:00Z"},
+            "status": "complete", "events": 1,
+            "started_at": "2026-12-15T10:00:00Z", "finished_at": "2026-12-15T10:00:00Z"
+        }))
+        .unwrap();
+        store.ingest_scans(&id, &[report], t("10:02")).unwrap();
+
+        store.forget_bridge(&id).unwrap();
+        assert!(store.bridges().unwrap().is_empty());
+        assert_eq!(count(&store, "bridge_env"), 0);
+        assert_eq!(count(&store, "hellos"), 0);
+        assert_eq!(count(&store, "scopes"), 0);
+        assert_eq!(count(&store, "events"), 1);
+        assert_eq!(count(&store, "scan_reports"), 1);
+        assert!(store.coverage_all(&id, t("12:00")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_version_1_database_migrates_and_keeps_its_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("armageddon.db");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(super::super::schema::MIGRATIONS[0])
+                .unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+        }
+        {
+            let mut store = Store::open(&path).unwrap();
+            let id = BridgeId::try_from("slack").unwrap();
+            store
+                .ingest_events(&id, &[message(1, "hi")], t("10:00"))
+                .unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 2);
+        assert_eq!(count(&store, "events"), 1);
+        store.insert_bridge(&command("confluence")).unwrap();
+    }
+}

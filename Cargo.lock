@@ -58,11 +58,13 @@ name = "armageddon-core"
 version = "0.1.0"
 dependencies = [
  "armageddon-proto",
+ "getrandom",
  "jiff",
  "proptest",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "thiserror",
 ]

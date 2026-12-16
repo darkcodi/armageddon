@@ -1,6 +1,9 @@
-//! A bridge's secret (SPEC §4): `armb_` and 43 base64url characters.
+//! A bridge's secret (SPEC §4): 32 random bytes, base64url without padding, after `armb_`:
+//! 48 characters in all.
 
 use std::fmt;
+
+use sha2::{Digest as _, Sha256};
 
 /// The secret a bridge authenticates with. It never prints: `Debug` and `Display`
 /// show `armb_[redacted]`, so it can't reach a log by accident. Only
@@ -14,9 +17,67 @@ pub const REDACTED: &str = "armb_[redacted]";
 /// The part of every token that isn't secret.
 pub const PREFIX: &str = "armb_";
 
+/// How many random bytes a token carries.
+pub const RANDOM_BYTES: usize = 32;
+
+/// A token's length: the prefix and 43 base64url characters.
+pub const LEN: usize = 48;
+
+/// The OS gave no random bytes.
+#[derive(Debug, thiserror::Error)]
+#[error("the system's random number generator failed: {0}")]
+pub struct RandomError(String);
+
+/// A value that isn't a token's shape. It never carries the value.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("not a bridge token (armb_ and 43 base64url characters)")]
+pub struct NotAToken;
+
+/// SHA-256 of a token: what the daemon keys its token map on, so that no raw token is compared.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Digest([u8; 32]);
+
+impl fmt::Debug for Digest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Digest(..)")
+    }
+}
+
+impl Digest {
+    /// The digest of whatever was presented, a token or not.
+    pub fn of(presented: &str) -> Self {
+        Self(Sha256::digest(presented.as_bytes()).into())
+    }
+}
+
 impl Token {
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())
+    }
+
+    /// A new token from the OS's CSPRNG.
+    pub fn generate() -> Result<Self, RandomError> {
+        let mut bytes = [0u8; RANDOM_BYTES];
+        getrandom::fill(&mut bytes).map_err(|e| RandomError(e.to_string()))?;
+        Ok(Self(format!("{PREFIX}{}", base64url(&bytes))))
+    }
+
+    /// A token read back from somewhere (the keyring), if it has a token's shape.
+    pub fn parse(value: &str) -> Result<Self, NotAToken> {
+        let body = value.strip_prefix(PREFIX).ok_or(NotAToken)?;
+        let shaped = value.len() == LEN
+            && body
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if shaped {
+            Ok(Self(value.to_owned()))
+        } else {
+            Err(NotAToken)
+        }
+    }
+
+    pub fn digest(&self) -> Digest {
+        Digest::of(&self.0)
     }
 
     /// The secret itself. Every caller is a place the value is meant to go.
@@ -37,9 +98,112 @@ impl fmt::Display for Token {
     }
 }
 
+const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Base64url without padding (RFC 4648 §5).
+pub fn base64url(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk.first().copied().unwrap_or(0),
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = u32::from(b[0]) << 16 | u32::from(b[1]) << 8 | u32::from(b[2]);
+        // A chunk of k bytes gives k + 1 characters.
+        for i in 0..=chunk.len() {
+            let six = (n >> (18 - 6 * i)) & 0x3f;
+            out.push(char::from(ALPHABET[six as usize]));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
+
+    #[test]
+    fn base64url_matches_rfc_4648() {
+        // RFC 4648 §10, without padding, and the two characters base64url changes.
+        for (input, want) in [
+            ("", ""),
+            ("f", "Zg"),
+            ("fo", "Zm8"),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg"),
+            ("fooba", "Zm9vYmE"),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64url(input.as_bytes()), want);
+        }
+        assert_eq!(base64url(&[0xfb, 0xff, 0xbf]), "-_-_");
+    }
+
+    /// Base64url the slow way: every bit in turn.
+    fn by_bits(bytes: &[u8]) -> String {
+        let bits: Vec<u8> = bytes
+            .iter()
+            .flat_map(|b| (0..8).rev().map(move |i| (b >> i) & 1))
+            .collect();
+        bits.chunks(6)
+            .map(|six| {
+                let v = (0..6).fold(0usize, |v, i| {
+                    v << 1 | usize::from(six.get(i).copied().unwrap_or(0))
+                });
+                char::from(ALPHABET[v])
+            })
+            .collect()
+    }
+
+    proptest! {
+        #[test]
+        fn base64url_agrees_with_the_bit_by_bit_encoding(bytes in prop::collection::vec(any::<u8>(), 0..100)) {
+            prop_assert_eq!(base64url(&bytes), by_bits(&bytes));
+        }
+    }
+
+    #[test]
+    fn a_generated_token_has_spec_shape_and_never_repeats() {
+        let tokens: std::collections::HashSet<String> = (0..1000)
+            .map(|_| {
+                let t = Token::generate().unwrap();
+                assert_eq!(t.expose().len(), LEN);
+                assert!(t.expose().starts_with(PREFIX));
+                assert_eq!(Token::parse(t.expose()), Ok(t.clone()));
+                t.expose().to_owned()
+            })
+            .collect();
+        assert_eq!(tokens.len(), 1000);
+    }
+
+    #[test]
+    fn parse_refuses_what_is_not_a_token() {
+        let good = format!("{PREFIX}{}", "A".repeat(43));
+        assert!(Token::parse(&good).is_ok());
+        for bad in [
+            format!("{PREFIX}{}", "A".repeat(42)),
+            format!("{PREFIX}{}", "A".repeat(44)),
+            format!("armx_{}", "A".repeat(43)),
+            format!("{PREFIX}{}=", "A".repeat(42)),
+            format!("{PREFIX}{}+", "A".repeat(42)),
+            format!("{PREFIX}{}é", "A".repeat(41)),
+            String::new(),
+        ] {
+            assert_eq!(Token::parse(&bad), Err(NotAToken), "{bad}");
+        }
+    }
+
+    #[test]
+    fn digests_tell_tokens_apart_and_never_print() {
+        let a = Token::generate().unwrap();
+        let b = Token::generate().unwrap();
+        assert_eq!(a.digest(), Digest::of(a.expose()));
+        assert_ne!(a.digest(), b.digest());
+        assert_eq!(format!("{:?}", a.digest()), "Digest(..)");
+    }
 
     #[test]
     fn it_never_prints() {

@@ -3,7 +3,7 @@
 //! a change is a new step at the end.
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1];
+pub const MIGRATIONS: &[&str] = &[V1, V2];
 
 /// Times are integer nanoseconds since 1970, UTC ([`super::time`]).
 const V1: &str = r#"
@@ -88,4 +88,37 @@ CREATE VIRTUAL TABLE events_fts USING fts5 (
   content = '', contentless_delete = 1,
   tokenize = 'unicode61 remove_diacritics 2'
 );
+"#;
+
+/// Registered bridges (SPEC §7.1). A secret variable's value and the token are never here: they
+/// are in the keyring ([`crate::secrets`]).
+const V2: &str = r#"
+CREATE TABLE bridges (
+  bridge_id  TEXT PRIMARY KEY,
+  name       TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  enabled    INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+  removing   INTEGER NOT NULL DEFAULT 0 CHECK (removing IN (0, 1)),
+  mode       TEXT NOT NULL CHECK (mode IN ('command', 'url')),
+  program    TEXT,
+  path       TEXT,
+  args       TEXT,
+  cwd        TEXT,
+  url        TEXT,
+  CHECK (mode = 'command' AND program IS NOT NULL AND path IS NOT NULL AND args IS NOT NULL
+         AND url IS NULL
+      OR mode = 'url' AND url IS NOT NULL AND program IS NULL AND path IS NULL AND args IS NULL
+         AND cwd IS NULL)
+) STRICT;
+
+CREATE TABLE bridge_env (
+  bridge_id TEXT NOT NULL REFERENCES bridges (bridge_id) ON DELETE CASCADE,
+  position  INTEGER NOT NULL,
+  name      TEXT NOT NULL,
+  secret    INTEGER NOT NULL CHECK (secret IN (0, 1)),
+  value     TEXT,
+  CHECK ((secret = 1) = (value IS NULL)),
+  PRIMARY KEY (bridge_id, position),
+  UNIQUE (bridge_id, name)
+) STRICT;
 "#;

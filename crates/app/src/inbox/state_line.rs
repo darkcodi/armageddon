@@ -1,6 +1,8 @@
 //! Where a card is, in place of its buttons (frame `sheet-card-states`): one line says what
 //! happened, one button does the next thing. Amber only where you are needed (I6).
 
+use std::rc::Rc;
+
 use armageddon_proto::local_api::proposals::{Defer, ProposalState, What};
 use gpui::{
     AnyElement, App, FontWeight, Hsla, IntoElement, ParentElement as _, PathBuilder, Pixels, Point,
@@ -119,7 +121,8 @@ pub fn line(f: &Facts) -> Option<Line> {
                 Some(e) => format!(" {}", e.message),
                 None => " you said it didn't go through".to_owned(),
             };
-            Line::new(Mark::Icon("circle-x", Tone::Failed), bold, why).button("Try again")
+            // Try again waits for a method that serves it (a new approval, with a new key).
+            Line::new(Mark::Icon("circle-x", Tone::Failed), bold, why)
         }
         ProposalState::NotSent {
             precondition,
@@ -168,14 +171,12 @@ pub fn line(f: &Facts) -> Option<Line> {
                 format!("{what} changed"),
                 " since this was prepared",
             )
-            .button("Re-check")
         }
         ProposalState::Expired { .. } => Line::new(
             Mark::Icon("timer-off", Tone::Subtle),
             "Expired",
             " before it could be sent",
-        )
-        .button("Prepare again"),
+        ),
         ProposalState::Deferred { until } => {
             let rest = match until {
                 Defer::Time { at: t } => {
@@ -257,8 +258,28 @@ pub fn tone(tone: Tone, cx: &App) -> Hsla {
     }
 }
 
-/// The line, drawn: its mark, its words, its buttons. `id` keys its buttons.
-pub fn draw(line: &Line, id: &str, compact: bool, cx: &App) -> AnyElement {
+/// What a state line's button does, given the button's id.
+pub type OnButton = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+
+/// What a state line's buttons do: called with the button's label. `ready` is false while
+/// nothing can act (offline): the buttons are drawn disabled.
+pub struct Buttons {
+    pub ready: bool,
+    pub on: OnButton,
+}
+
+/// The line, drawn: its mark, its words, `more` (the card's ⋯) and its buttons. `id` keys its
+/// buttons; with no `act`, they do nothing (the sheet's).
+pub fn draw(
+    line: &Line,
+    id: &str,
+    compact: bool,
+    more: Option<AnyElement>,
+    act: Option<Buttons>,
+    cx: &App,
+) -> AnyElement {
+    let ready = act.as_ref().is_none_or(|a| a.ready);
+    let on = act.map(|a| a.on);
     let theme = cx.theme();
     let states = States::current(cx);
     let mark: AnyElement = match line.mark {
@@ -297,14 +318,26 @@ pub fn draw(line: &Line, id: &str, compact: bool, cx: &App) -> AnyElement {
         add(link, FontWeight::NORMAL, theme.link);
     }
     let buttons = line.buttons.iter().enumerate().map(|(i, (label, kind))| {
+        let state = if ready {
+            ButtonState::Ready
+        } else {
+            ButtonState::Disabled
+        };
         let b = ui::button(
             SharedString::from(format!("{id}-act-{i}")),
             label.clone(),
             *kind,
             ButtonHeight::Main,
-            ButtonState::Ready,
+            state,
             cx,
         );
+        let b = match (&on, ready) {
+            (Some(on), true) => {
+                let (on, label) = (on.clone(), label.clone());
+                b.on_click(move |_, window, cx| on(&label, window, cx))
+            }
+            _ => b,
+        };
         if line.opens && *kind == ButtonKind::PlainForeground {
             b.child(icon("arrow-up-right", 14, theme.foreground))
                 .into_any_element()
@@ -326,6 +359,7 @@ pub fn draw(line: &Line, id: &str, compact: bool, cx: &App) -> AnyElement {
                 .line_height(px(20.))
                 .child(StyledText::new(SharedString::from(words)).with_runs(runs)),
         )
+        .children(more)
         .children(buttons)
         .into_any_element()
 }
@@ -476,6 +510,37 @@ mod tests {
             assert!(
                 words.iter().any(|(s, w)| s == state && w == text),
                 "{state}: {words:?}"
+            );
+        }
+    }
+    /// Each line's buttons, all of them pressable: none waits for a method the local API
+    /// hasn't (Try again, Prepare again, Re-check).
+    #[test]
+    fn each_button_has_something_to_do() {
+        let buttons: Vec<(String, Vec<String>)> = lines()
+            .into_iter()
+            .filter_map(|(state, line, _)| {
+                line.map(|l| (state, l.buttons.into_iter().map(|(b, _)| b).collect()))
+            })
+            .collect();
+        let want: [(&str, &[&str]); 12] = [
+            ("counting_down", &["Cancel"]),
+            ("sending", &[]),
+            ("sent", &["View in Slack"]),
+            ("failed", &[]),
+            ("not_sent", &["Dismiss"]),
+            ("unknown", &["No", "Yes"]),
+            ("expired", &[]),
+            ("deferred", &["Restore"]),
+            ("rejected", &["Restore"]),
+            ("dismissed", &["Restore"]),
+            ("stale", &[]),
+            ("hidden", &["Show anyway"]),
+        ];
+        for (state, labels) in want {
+            assert!(
+                buttons.iter().any(|(s, b)| s == state && b == labels),
+                "{state}: {buttons:?}"
             );
         }
     }

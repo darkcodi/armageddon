@@ -3,7 +3,6 @@
 //! empty Inbox says. Each is the app's words over the daemon's facts; the only text a source
 //! wrote is a place's label, a bridge's needs message, and an agent's `why_now`, drawn as text.
 
-use armageddon_proto::events::Actor;
 use armageddon_proto::local_api::Bridge;
 use armageddon_proto::local_api::activity::Lag;
 use armageddon_proto::local_api::bridges::BridgeStatus;
@@ -14,6 +13,7 @@ use jiff::{Timestamp, ToSpan as _};
 
 use crate::identity;
 use crate::inbox::look;
+use crate::inbox::title::first_name;
 
 /// A span as the list says one: "3 min", "2 h", "26 h", "2 d". Coarser than a bridge's
 /// durations: a row has room for one unit. Rounds down; under a minute is "now".
@@ -29,15 +29,6 @@ pub fn span(secs: i64) -> String {
 /// A row's age: how long ago the proposal was made.
 pub fn age(brief: &ProposalBrief, now: Timestamp) -> String {
     span(now.as_second() - brief.created_at.as_jiff().as_second())
-}
-
-/// Someone as a row names them: the first word of their display name, else their handle.
-fn first_name(actor: &Actor) -> &str {
-    actor
-        .display_name
-        .as_deref()
-        .and_then(|n| n.split_whitespace().next())
-        .unwrap_or(&actor.name)
 }
 
 /// "You dismissed 5 this week": today, this week (from Monday), or since a day.
@@ -190,6 +181,18 @@ pub fn capital(s: &str) -> String {
         .next()
         .map(|c| c.to_uppercase().chain(chars).collect())
         .unwrap_or_default()
+}
+
+/// What a card says when its action didn't go: the daemon's own words, else why nothing was
+/// sent.
+pub fn refused(error: &crate::api::client::CallError) -> String {
+    use crate::api::client::CallError;
+    match error {
+        CallError::Api(e) => capital(&e.message),
+        CallError::Offline | CallError::Disconnected => "Armageddon isn't answering".to_owned(),
+        CallError::NotAllowed => "Armageddon doesn't allow this here".to_owned(),
+        other => capital(&other.to_string()),
+    }
 }
 
 /// What the empty Inbox says under its title while sources are behind: "GitLab is

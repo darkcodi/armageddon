@@ -301,6 +301,12 @@ impl Client {
         self.known_at
     }
 
+    /// The last seq applied of `topic`, once its snapshot came.
+    #[cfg(test)]
+    pub fn seq(&self, topic: &Topic) -> Option<u64> {
+        self.watched.get(topic).and_then(|w| w.seq)
+    }
+
     pub fn generation(&self) -> u64 {
         self.generation
     }

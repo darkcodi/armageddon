@@ -27,6 +27,15 @@ actions!(
         NextCard,
         PreviousCard,
         OpenCard,
+        /// The card's actions (DESIGN §Keyboard): A, E, D, ⇧D, R, X, Space and C.
+        ApproveCard,
+        EditCard,
+        DeferTomorrow,
+        DeferMenu,
+        RejectCard,
+        DismissCard,
+        ToggleDetails,
+        CancelCountdown,
         /// Close what is over the window: the narrow layout's sidebar.
         Dismiss,
         /// The next and previous control in the window's tab order.
@@ -59,6 +68,10 @@ pub const SHELL: &str = "Shell";
 pub const ROWS: &str = "Rows";
 /// The key context of the Inbox's list.
 pub const INBOX_LIST: &str = "InboxList";
+/// The key context of the Inbox's card; `editing` while its text is a field.
+pub const INBOX_CARD: &str = "InboxCard";
+/// Where a card's letter keys act: on the list, and on the card unless you are typing in it.
+const CARD_KEYS: [&str; 2] = ["InboxList", "InboxCard && !editing"];
 /// The key context of a bridge's log, whose lines ⌘⇧C copies.
 pub const LOG: &str = "BridgeLog";
 
@@ -95,6 +108,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("k", PreviousCard, Some(INBOX_LIST)),
         KeyBinding::new("up", PreviousCard, Some(INBOX_LIST)),
         KeyBinding::new("enter", OpenCard, Some(INBOX_LIST)),
+        KeyBinding::new(secondary!("enter"), ApproveCard, Some(INBOX_CARD)),
         // The Settings window's, wherever its focus is (settings_window::actions).
         KeyBinding::new(secondary!("s"), Save, None),
         KeyBinding::new(secondary!("shift-c"), CopyAll, Some(LOG)),
@@ -105,6 +119,18 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new(secondary!("w"), CloseWindow, None),
         KeyBinding::new(secondary!("q"), Quit, None),
     ]);
+    for context in CARD_KEYS {
+        cx.bind_keys([
+            KeyBinding::new("a", ApproveCard, Some(context)),
+            KeyBinding::new("e", EditCard, Some(context)),
+            KeyBinding::new("d", DeferTomorrow, Some(context)),
+            KeyBinding::new("shift-d", DeferMenu, Some(context)),
+            KeyBinding::new("r", RejectCard, Some(context)),
+            KeyBinding::new("x", DismissCard, Some(context)),
+            KeyBinding::new("space", ToggleDetails, Some(context)),
+            KeyBinding::new("c", CancelCountdown, Some(context)),
+        ]);
+    }
     // macOS's own, from its menus; the window manager has its own keys on Linux.
     #[cfg(target_os = "macos")]
     cx.bind_keys([

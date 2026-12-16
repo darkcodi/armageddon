@@ -23,6 +23,7 @@ use gpui_kit_assets::{Assets as KitAssets, icon_assets};
 icon_assets!(
     Lucide,
     [
+        Archive,
         ArrowRight,
         ArrowUpRight,
         Bell,

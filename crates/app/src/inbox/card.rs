@@ -5,8 +5,13 @@
 use std::rc::Rc;
 
 use armageddon_proto::local_api::Bridge;
+use armageddon_proto::local_api::Method;
 use armageddon_proto::local_api::bridges::HelloFacts;
-use armageddon_proto::local_api::proposals::{Proposal, ProposalState, Suggestion, What};
+use armageddon_proto::local_api::proposals::{
+    Approve, Defer, Draft, EditAndApprove, Proposal, ProposalBrief, ProposalState, SaveDraft,
+    Suggestion, WatchFor, What,
+};
+use armageddon_proto::{EventKind, PayloadHash};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _,
@@ -16,7 +21,10 @@ use gpui::{
 use gpui_component::input::{Textarea, TextareaState};
 use gpui_component::{ActiveTheme as _, Sizable as _, h_flex, v_flex};
 use jiff::tz::TimeZone;
+use jiff::{Timestamp, ToSpan as _};
 use serde_json::Value;
+
+use crate::api::store::Store;
 
 use crate::clock::Clock;
 use crate::identity;
@@ -29,6 +37,69 @@ use crate::theme::States;
 use crate::ui::{
     self, ButtonHeight, ButtonKind, ButtonState, IconSize, StyledExt as _, icon, text,
 };
+
+/// What the card asks the Inbox to send for it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Act {
+    /// Approve what the card shows: see [`Card::approval`].
+    Approve,
+    Defer(Defer),
+    Reject,
+    Dismiss,
+    CancelCountdown,
+    /// *Did it post?*: Yes or No.
+    AnswerUnknown(bool),
+    /// A suggestion's main button.
+    Accept,
+    /// ⋯ › Don't bring me things like this.
+    NotLikeThis,
+    /// *Restore* or *Show anyway*: back to pending.
+    Restore,
+}
+
+/// Approving what the card shows (I1): the revision shown as it is, or your text, an edit in
+/// the field or a draft kept, on the revision it was made from.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Approval {
+    Approve(Approve),
+    EditAndApprove(EditAndApprove),
+}
+
+/// The Defer menu's items, in order.
+const DEFER_IDS: [&str; 4] = [
+    "defer-hour",
+    "defer-tomorrow",
+    "defer-replies",
+    "defer-monday",
+];
+
+/// Tomorrow at 9:00 in `tz` (`D`).
+pub fn tomorrow_nine(now: Timestamp, tz: &TimeZone) -> Timestamp {
+    let today = now.to_zoned_datetime(tz.clone()).date();
+    nine_on(today.tomorrow().unwrap_or(today), now, tz)
+}
+
+/// Next Monday at 9:00 in `tz`, a week on if today is Monday.
+pub fn monday_nine(now: Timestamp, tz: &TimeZone) -> Timestamp {
+    let today = now.to_zoned_datetime(tz.clone()).date();
+    let ahead = 7 - i64::from(today.weekday().to_monday_zero_offset());
+    nine_on(today.checked_add(ahead.days()).unwrap_or(today), now, tz)
+}
+
+fn nine_on(day: jiff::civil::Date, now: Timestamp, tz: &TimeZone) -> Timestamp {
+    day.at(9, 0, 0, 0)
+        .to_zoned_datetime(tz.clone())
+        .map(|z| z.timestamp())
+        .unwrap_or(now)
+}
+
+/// A proposal's revision: an action's; a suggestion has one, 0.
+pub fn revision_of(brief: &ProposalBrief) -> u32 {
+    match &brief.what {
+        What::Action(a) => a.revision,
+        What::Suggestion(_) => 0,
+    }
+}
 
 /// The card's size: in the Inbox's content, or small, as the states sheet draws each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,7 +125,19 @@ pub struct Card {
     more_focus: FocusHandle,
     /// The card's own: Enter on its row gives it the keys.
     focus: FocusHandle,
+    /// ⋯ › Defer's choices, open.
+    defer_open: bool,
+    /// An edit you left without approving, shown in place of the payload.
+    draft: Option<Draft>,
+    /// The row has a newer revision than the one shown: nothing approves until it shows.
+    outdated: bool,
+    /// A call for this card is on its way.
+    busy: bool,
+    /// The daemon's words when it refused the last action.
+    refusal: Option<String>,
 }
+
+impl gpui::EventEmitter<Act> for Card {}
 
 impl Card {
     pub fn new(proposal: Proposal, bridges: &[Bridge], size: Size, cx: &mut Context<Self>) -> Self {
@@ -66,10 +149,25 @@ impl Card {
             What::Action(a) => a.bridge.as_str().to_owned(),
             What::Suggestion(_) => String::new(),
         };
+        // A draft made on the revision shown is what the card shows, and what Approve sends.
+        let mut proposal = proposal;
+        let revision = revision_of(&proposal.brief);
+        let draft = proposal.action.as_mut().and_then(|detail| {
+            let draft = detail.draft.take()?;
+            (draft.base_revision == revision).then(|| {
+                detail.payload = draft.payload.clone();
+                draft
+            })
+        });
         Self {
             hello: bridge.and_then(|b| b.hello.clone()),
             source,
             proposal,
+            draft,
+            defer_open: false,
+            outdated: false,
+            busy: false,
+            refusal: None,
             size,
             view: View {
                 compact: size == Size::Compact,
@@ -88,6 +186,177 @@ impl Card {
 
     pub fn proposal(&self) -> &Proposal {
         &self.proposal
+    }
+
+    /// The revision the card shows.
+    pub fn revision(&self) -> u32 {
+        revision_of(&self.proposal.brief)
+    }
+
+    /// The row's state, from the Inbox's pushes: the card's body stays the revision shown. A
+    /// newer revision marks it outdated until the Inbox shows that one.
+    pub fn set_state(&mut self, brief: &ProposalBrief, cx: &mut Context<Self>) {
+        self.proposal.brief.state = brief.state.clone();
+        self.proposal.brief.needs_you = brief.needs_you;
+        if revision_of(brief) > self.revision() {
+            self.outdated = true;
+        }
+        cx.notify();
+    }
+
+    pub fn outdated(&self) -> bool {
+        self.outdated
+    }
+
+    pub fn busy(&self) -> bool {
+        self.busy
+    }
+
+    /// A call for this card went out (true), or came back.
+    pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
+        self.busy = busy;
+        if busy {
+            self.refusal = None;
+            self.menu = false;
+        }
+        cx.notify();
+    }
+
+    /// The daemon refused: its words show above the buttons until the next action.
+    pub fn set_refusal(&mut self, words: Option<String>, cx: &mut Context<Self>) {
+        self.refusal = words;
+        cx.notify();
+    }
+
+    pub fn refusal(&self) -> Option<&str> {
+        self.refusal.as_deref()
+    }
+
+    pub fn draft(&self) -> Option<&Draft> {
+        self.draft.as_ref()
+    }
+
+    /// What Approve would send now, or `None` when nothing may be approved: the card isn't
+    /// pending, a newer revision is coming, or a call is on its way. It is what the card shows
+    /// (I1): the revision shown with its hash; or your text (the field's, else the draft's) as
+    /// `edit_and_approve` on the revision it was made from.
+    pub fn approval(&self, cx: &App) -> Option<Approval> {
+        if self.outdated || self.busy {
+            return None;
+        }
+        if !matches!(self.proposal.brief.state, ProposalState::Pending) {
+            return None;
+        }
+        let What::Action(brief) = &self.proposal.brief.what else {
+            return None;
+        };
+        let detail = self.proposal.action.as_ref()?;
+        let id = self.proposal.brief.id.clone();
+        let payload = self.edited_payload(cx)?;
+        if self.draft.is_none() && payload == detail.payload {
+            let payload_hash = self.proposal.payload_hash()?.ok()?;
+            return Some(Approval::Approve(Approve {
+                id,
+                revision: brief.revision,
+                payload_hash,
+            }));
+        }
+        let base_revision = self
+            .draft
+            .as_ref()
+            .map_or(brief.revision, |d| d.base_revision);
+        let payload_hash =
+            PayloadHash::of(brief.kind.as_str(), &payload, detail.preconditions.as_map()).ok()?;
+        Some(Approval::EditAndApprove(EditAndApprove {
+            id,
+            base_revision,
+            payload,
+            payload_hash,
+        }))
+    }
+
+    /// Leaving an edit unapproved: the field's text is kept as the draft, shown from now on, and
+    /// the call that saves it is given back. `None` when the text is as it was.
+    pub fn keep_draft(&mut self, cx: &mut Context<Self>) -> Option<SaveDraft> {
+        self.edit.as_ref()?;
+        let payload = self.edited_payload(cx)?;
+        let unchanged = self
+            .proposal
+            .action
+            .as_ref()
+            .is_some_and(|d| d.payload == payload);
+        self.edit = None;
+        cx.notify();
+        if unchanged {
+            return None;
+        }
+        let base_revision = self
+            .draft
+            .as_ref()
+            .map_or(self.revision(), |d| d.base_revision);
+        if let Some(detail) = self.proposal.action.as_mut() {
+            detail.payload = payload.clone();
+        }
+        self.draft = Some(Draft {
+            base_revision,
+            payload: payload.clone(),
+            saved_at: Clock::current(cx).into(),
+        });
+        Some(SaveDraft {
+            id: self.proposal.brief.id.clone(),
+            base_revision,
+            payload: Some(payload),
+        })
+    }
+
+    /// Defer's choices, in the menu's order: for an hour, until tomorrow 9:00 (`D`), until the
+    /// person it answers replies (a message, when their message is in its context), until
+    /// Monday.
+    pub fn defer_choices(&self, now: Timestamp, tz: &TimeZone) -> Vec<(String, Defer)> {
+        let at = |t: Timestamp| Defer::Time { at: t.into() };
+        let mut choices = vec![
+            ("For 1 hour".to_owned(), at(now + 1.hour())),
+            ("Until tomorrow 9:00".to_owned(), at(tomorrow_nine(now, tz))),
+        ];
+        if let Some((name, watch)) = self.reply_watch() {
+            choices.push((format!("Until {name} replies"), Defer::Event(watch)));
+        }
+        choices.push(("Until Monday".to_owned(), at(monday_nine(now, tz))));
+        choices
+    }
+
+    /// The watch "Until Dana replies" sets: the next reply in the thread of Dana's message.
+    fn reply_watch(&self) -> Option<(String, WatchFor)> {
+        let What::Action(action) = &self.proposal.brief.what else {
+            return None;
+        };
+        if !action.kind.as_str().starts_with("message.") {
+            return None;
+        }
+        let about = self.proposal.brief.about.as_ref()?;
+        let theirs = self
+            .proposal
+            .action
+            .as_ref()?
+            .context
+            .events
+            .iter()
+            .rev()
+            .find(|e| e.event.actor.as_ref().is_some_and(|a| a.id == about.id))?;
+        let kind = EventKind::try_from("message.thread_reply").ok()?;
+        Some((
+            crate::inbox::title::first_name(about),
+            WatchFor {
+                subject: theirs.event.subject.clone(),
+                kinds: vec![kind],
+                by: Some(about.clone()),
+            },
+        ))
+    }
+
+    pub fn toggle_details(&mut self, cx: &mut Context<Self>) {
+        self.details = !self.details;
+        cx.notify();
     }
 
     pub fn details_open(&self) -> bool {
@@ -238,9 +507,24 @@ impl Card {
         }
     }
 
+    /// Whether a button that sends `method` can act now: the daemon live and granting it, and
+    /// nothing of this card's on its way. A card with no store (the sheets) draws them ready.
+    fn ready(&self, method: Method, cx: &App) -> bool {
+        !self.busy && Store::global(cx).is_none_or(|store| store.read(cx).can(method.capability()))
+    }
+
+    fn state_of(ready: bool) -> ButtonState {
+        if ready {
+            ButtonState::Ready
+        } else {
+            ButtonState::Disabled
+        }
+    }
+
     fn acts(&self, cx: &mut Context<Self>, window: &Window) -> AnyElement {
         let main = ButtonHeight::Main;
         let id = self.proposal.brief.id.as_str().to_owned();
+        let approve_ready = self.ready(Method::ProposalsApprove, cx) && self.approval(cx).is_some();
         let row = h_flex()
             .w_full()
             .justify_end()
@@ -259,14 +543,19 @@ impl Card {
                     )
                     .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                 )
-                .child(ui::button(
-                    SharedString::from(format!("{id}-approve")),
-                    "Approve",
-                    ButtonKind::Primary,
-                    main,
-                    ButtonState::Ready,
-                    cx,
-                ))
+                .child(
+                    ui::button(
+                        SharedString::from(format!("{id}-approve")),
+                        "Approve",
+                        ButtonKind::Primary,
+                        main,
+                        Self::state_of(approve_ready),
+                        cx,
+                    )
+                    .when(approve_ready, |b| {
+                        b.on_click(cx.listener(|_, _, _, cx| cx.emit(Act::Approve)))
+                    }),
+                )
                 .into_any_element();
         }
         if let What::Suggestion(s) = &self.proposal.brief.what {
@@ -275,25 +564,73 @@ impl Card {
                 Suggestion::RuleAdd { .. } => "Add rule",
                 Suggestion::BridgeSetup { .. } => "Open settings",
             };
+            let dismiss = self.ready(Method::ProposalsDismiss, cx);
+            let take = self.ready(Method::SuggestionsAccept, cx);
             return row
-                .child(ui::button(
-                    SharedString::from(format!("{id}-not-now")),
-                    "Not now",
-                    ButtonKind::Secondary,
-                    main,
-                    ButtonState::Ready,
-                    cx,
-                ))
-                .child(ui::button(
-                    SharedString::from(format!("{id}-accept")),
-                    accept,
-                    ButtonKind::Primary,
-                    main,
-                    ButtonState::Ready,
-                    cx,
-                ))
+                .child(
+                    ui::button(
+                        SharedString::from(format!("{id}-not-now")),
+                        "Not now",
+                        ButtonKind::Secondary,
+                        main,
+                        Self::state_of(dismiss),
+                        cx,
+                    )
+                    .when(dismiss, |b| {
+                        b.on_click(cx.listener(|_, _, _, cx| cx.emit(Act::Dismiss)))
+                    }),
+                )
+                .child(
+                    ui::button(
+                        SharedString::from(format!("{id}-accept")),
+                        accept,
+                        ButtonKind::Primary,
+                        main,
+                        Self::state_of(take),
+                        cx,
+                    )
+                    .when(take, |b| {
+                        b.on_click(cx.listener(|_, _, _, cx| cx.emit(Act::Accept)))
+                    }),
+                )
                 .into_any_element();
         }
+        let edit_ready = !self.busy && !self.outdated;
+        row.child(self.more(window, cx))
+            .when(self.editable(), |s| {
+                s.child(
+                    ui::button(
+                        SharedString::from(format!("{id}-edit")),
+                        "Edit",
+                        ButtonKind::Secondary,
+                        main,
+                        Self::state_of(edit_ready),
+                        cx,
+                    )
+                    .when(edit_ready, |b| {
+                        b.on_click(cx.listener(|this, _, window, cx| this.edit(window, cx)))
+                    }),
+                )
+            })
+            .child(
+                ui::button(
+                    SharedString::from(format!("{id}-approve")),
+                    "Approve",
+                    ButtonKind::Primary,
+                    main,
+                    Self::state_of(approve_ready),
+                    cx,
+                )
+                .when(approve_ready, |b| {
+                    b.on_click(cx.listener(|_, _, _, cx| cx.emit(Act::Approve)))
+                }),
+            )
+            .into_any_element()
+    }
+
+    /// ⋯, and its menu while open.
+    fn more(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let id = self.proposal.brief.id.as_str().to_owned();
         let surface = cx.theme().background;
         let more = ui::icon_button_sized(
             SharedString::from(format!("{id}-more")),
@@ -306,71 +643,147 @@ impl Card {
         )
         .on_click(cx.listener(|this, _, _, cx| {
             this.menu = !this.menu;
+            this.defer_open = false;
             cx.notify();
         }));
         let menu = self.menu.then(|| self.more_menu(cx));
-        row.child(div().relative().child(more).children(menu))
-            .when(self.editable(), |s| {
-                s.child(
-                    ui::button(
-                        SharedString::from(format!("{id}-edit")),
-                        "Edit",
-                        ButtonKind::Secondary,
-                        main,
-                        ButtonState::Ready,
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| this.edit(window, cx))),
-                )
-            })
-            .child(ui::button(
-                SharedString::from(format!("{id}-approve")),
-                "Approve",
-                ButtonKind::Primary,
-                main,
-                ButtonState::Ready,
-                cx,
-            ))
+        div()
+            .relative()
+            .child(more)
+            .children(menu)
             .into_any_element()
     }
 
-    /// ⋯'s menu: the raw text, or the preview again.
+    /// Opens ⋯ with Defer's choices showing (⇧D).
+    pub fn open_defer(&mut self, cx: &mut Context<Self>) {
+        self.menu = true;
+        self.defer_open = true;
+        cx.notify();
+    }
+
+    /// ⋯'s menu (frame `inbox-more`): the raw text or the preview; Defer › its choices; Reject;
+    /// Dismiss; Don't bring me things like this. Walk me through and Investigate further come
+    /// with Ask, Feedback… with its own field.
     fn more_menu(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let words = if self.view.raw {
+        let theme = cx.theme().clone();
+        let subtle = States::current(cx).foreground_subtle.0;
+        let raw = if self.view.raw {
             "Show preview"
         } else {
             "Show raw"
         };
-        v_flex()
-            .absolute()
-            .top(px(36.))
-            .left_0()
-            .min_w(px(220.))
+        let operate = self.ready(Method::ProposalsDefer, cx);
+        let item = |id: &'static str,
+                    glyph: Option<&'static str>,
+                    words: String,
+                    key: Option<&'static str>| {
+            h_flex()
+                .id(id)
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(8.))
+                .rounded(px(6.))
+                .items_center()
+                .hover(|s| s.bg(theme.accent))
+                .children(glyph.map(|g| icon(g, 16, theme.muted_foreground)))
+                .child(text(13., 400, theme.popover_foreground, words))
+                .children(key.map(|k| div().ml_auto().pl(px(24.)).child(text(12., 400, subtle, k))))
+        };
+        let sep = || div().h(px(1.)).mx(px(8.)).my(px(4.)).bg(theme.border);
+        let act = |act: Act| {
+            cx.listener(move |this: &mut Self, _: &gpui::ClickEvent, _, cx| {
+                this.menu = false;
+                this.defer_open = false;
+                cx.emit(act.clone());
+                cx.notify();
+            })
+        };
+        let mut menu = v_flex()
+            .id("more-menu")
+            .min_w(px(244.))
             .p(px(4.))
             .rounded(px(10.))
             .bg(theme.popover)
             .shadow_lg()
             .border_1()
             .border_color(theme.border)
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.menu = false;
+                this.defer_open = false;
+                cx.notify();
+            }))
             .child(
-                h_flex()
-                    .id("show-raw")
-                    .h(px(28.))
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .hover(|s| s.bg(theme.accent))
-                    .child(text(13., 400, theme.popover_foreground, words))
-                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                        this.menu = false;
-                        cx.notify();
-                    }))
-                    .on_click(cx.listener(|this, _, _, cx| {
+                item("show-raw", None, raw.to_owned(), None).on_click(cx.listener(
+                    |this, _, _, cx| {
                         this.view.raw = !this.view.raw;
                         this.menu = false;
                         cx.notify();
-                    })),
-            )
+                    },
+                )),
+            );
+        let decided = matches!(self.proposal.brief.what, What::Action(_))
+            && !matches!(
+                self.proposal.brief.state,
+                ProposalState::Pending | ProposalState::Stale { .. }
+            );
+        if operate && !decided {
+            menu = menu
+                .child(sep())
+                .child(
+                    item("defer", Some("clock"), "Defer".to_owned(), None)
+                        .when(self.defer_open, |s| s.bg(theme.accent))
+                        .child(div().ml_auto().child(icon("chevron-right", 12, subtle)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.defer_open = !this.defer_open;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    item("reject", Some("x"), "Reject".to_owned(), Some("R"))
+                        .on_click(act(Act::Reject)),
+                )
+                .child(
+                    item("dismiss", Some("archive"), "Dismiss".to_owned(), Some("X"))
+                        .on_click(act(Act::Dismiss)),
+                )
+                .child(sep())
+                .child(
+                    item(
+                        "not-like-this",
+                        Some("eye-off"),
+                        "Don't bring me things like this".to_owned(),
+                        None,
+                    )
+                    .on_click(act(Act::NotLikeThis)),
+                );
+        }
+        let defer = (self.defer_open && operate && !decided).then(|| {
+            let now = Clock::current(cx);
+            let choices = self.defer_choices(now, &TimeZone::system());
+            v_flex()
+                .id("defer-menu")
+                .absolute()
+                .top(px(41.))
+                .right(px(248.))
+                .min_w(px(220.))
+                .p(px(4.))
+                .rounded(px(10.))
+                .bg(theme.popover)
+                .shadow_lg()
+                .border_1()
+                .border_color(theme.border)
+                .children(choices.into_iter().enumerate().map(|(i, (words, until))| {
+                    let key = (i == 1).then_some("D");
+                    item(DEFER_IDS[i.min(DEFER_IDS.len() - 1)], None, words, key)
+                        .on_click(act(Act::Defer(until)))
+                }))
+        });
+        div()
+            .absolute()
+            .top(px(36.))
+            .right_0()
+            .child(menu)
+            .children(defer)
             .into_any_element()
     }
 
@@ -611,9 +1024,69 @@ impl Render for Card {
                         .chain(std::iter::once(div().child(m).into_any_element()))
                 }));
         let acts = match &line {
-            Some(l) => state_line::draw(l, &id, compact, cx),
+            Some(l) => {
+                // A stale card offers only ⋯'s Defer, Reject and Dismiss.
+                let more = matches!(self.proposal.brief.state, ProposalState::Stale { .. })
+                    .then(|| self.more(window, cx));
+                let card = cx.entity().downgrade();
+                let state = &self.proposal.brief.state;
+                let receipt = match state {
+                    ProposalState::Sent {
+                        receipt: Some(receipt),
+                        ..
+                    } => receipt
+                        .url
+                        .as_ref()
+                        .and_then(|u| u.web())
+                        .map(str::to_owned),
+                    _ => None,
+                };
+                let on: state_line::OnButton =
+                    Rc::new(move |label: &str, _: &mut Window, cx: &mut App| {
+                        let act = match label {
+                            "Cancel" => Act::CancelCountdown,
+                            "No" => Act::AnswerUnknown(false),
+                            "Yes" => Act::AnswerUnknown(true),
+                            "Dismiss" => Act::Dismiss,
+                            "Restore" | "Show anyway" => Act::Restore,
+                            _ => {
+                                // View in Slack: the bridge's own link to what was sent.
+                                if let Some(url) = &receipt {
+                                    cx.open_url(url);
+                                }
+                                return;
+                            }
+                        };
+                        card.update(cx, |_, cx| cx.emit(act)).ok();
+                    });
+                let method = match state {
+                    ProposalState::CountingDown { .. } => Some(Method::ProposalsCancelCountdown),
+                    ProposalState::Unknown { .. } => Some(Method::ProposalsAnswerUnknown),
+                    ProposalState::NotSent { .. } => Some(Method::ProposalsDismiss),
+                    ProposalState::Deferred { .. }
+                    | ProposalState::Hidden { .. }
+                    | ProposalState::Rejected { .. }
+                    | ProposalState::Dismissed { .. } => Some(Method::ProposalsRestore),
+                    _ => None,
+                };
+                // View in Slack needs no method.
+                let ready = match method {
+                    Some(method) => self.ready(method, cx),
+                    None => matches!(state, ProposalState::Sent { .. }),
+                };
+                let buttons = state_line::Buttons { ready, on };
+                state_line::draw(l, &id, compact, more, Some(buttons), cx)
+            }
             None => self.acts(cx, window),
         };
+        let failed = States::current(cx).failed.foreground.0;
+        let refusal = self.refusal.clone().map(|words| {
+            h_flex()
+                .w_full()
+                .justify_end()
+                .mt(px(12.))
+                .child(text(13., 400, failed, words))
+        });
         let column = if compact {
             v_flex()
                 .w_full()
@@ -621,6 +1094,7 @@ impl Render for Card {
                 .child(text(12., 400, theme.muted_foreground, mini_meta).mb(px(12.)))
                 .child(shown)
                 .child(acts)
+                .children(refusal)
         } else {
             v_flex()
                 .w_full()
@@ -634,12 +1108,19 @@ impl Render for Card {
                 )
                 .child(div().mt(px(24.)).w_full().child(shown))
                 .child(acts)
+                .children(refusal)
                 .children(details)
         };
+        let mut context = gpui::KeyContext::default();
+        context.add(crate::keys::INBOX_CARD);
+        if self.edit.is_some() {
+            context.add("editing");
+        }
         if compact {
             column.track_focus(&self.focus).into_any_element()
         } else {
             h_flex()
+                .key_context(context)
                 .track_focus(&self.focus)
                 .w_full()
                 .justify_center()

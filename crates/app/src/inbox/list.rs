@@ -3,7 +3,15 @@
 //! last, and the selected row's card beside it. Or, with nothing in it, what that means: all
 //! quiet, sources behind, the Inbox unreadable, or not known yet.
 
+use std::collections::HashMap;
 use std::time::Duration;
+
+use armageddon_proto::local_api::proposals::{
+    AcceptSuggestion, AnswerUnknown, CancelCountdown as CancelCountdownCall, Defer, DeferProposal,
+    DismissProposal, RejectProposal, RestoreProposal, SaveDraft, SendFeedback,
+};
+use futures::FutureExt as _;
+use futures::future::LocalBoxFuture;
 
 use armageddon_proto::local_api::proposals::{Proposal, ProposalBrief, ProposalState, What};
 use armageddon_proto::local_api::{Bridge, ProposalId};
@@ -16,15 +24,19 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use jiff::tz::TimeZone;
 
+use crate::api::client::CallError;
 use crate::api::inbox::InboxState;
 use crate::api::store::Store;
 use crate::clock::Clock;
-use crate::inbox::card::{Card, Size as CardSize};
+use crate::inbox::card::{Act, Approval, Card, Size as CardSize, revision_of, tomorrow_nine};
 use crate::inbox::look::{cut, preview_box};
 use crate::inbox::state_line;
 use crate::inbox::title::title;
 use crate::inbox::words;
-use crate::keys::{self, Dismiss, NextCard, OpenBridges, OpenCard, PreviousCard};
+use crate::keys::{
+    self, ApproveCard, CancelCountdown, DeferMenu, DeferTomorrow, Dismiss, DismissCard, EditCard,
+    NextCard, OpenBridges, OpenCard, PreviousCard, RejectCard, ToggleDetails,
+};
 use crate::shell::BAR_HEIGHT;
 use crate::theme::States;
 use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, icon, text};
@@ -139,6 +151,21 @@ fn row_title(brief: &ProposalBrief, bridges: &[Bridge]) -> String {
     title(&proposal, hello)
 }
 
+/// An action's answer: the row as it now is, or nothing to put (feedback).
+type Answer = LocalBoxFuture<'static, Result<Option<ProposalBrief>, CallError>>;
+
+fn brief<F>(call: F) -> Answer
+where
+    F: std::future::Future<Output = Result<ProposalBrief, CallError>> + 'static,
+{
+    call.map(|r| r.map(Some)).boxed_local()
+}
+
+/// Whether a card's state still takes Defer, Reject and Dismiss: waiting for you, or stale.
+fn open_to_triage(state: &ProposalState) -> bool {
+    matches!(state, ProposalState::Pending | ProposalState::Stale { .. })
+}
+
 pub struct InboxView {
     /// The list's: J, K and Enter go to it.
     focus: FocusHandle,
@@ -146,7 +173,12 @@ pub struct InboxView {
     /// Where the selection is among the rows: J and K go on from there once its row has gone.
     at: usize,
     card: Option<(ProposalId, Entity<Card>)>,
+    _card_acts: Option<Subscription>,
     fetching: Option<(ProposalId, Task<()>)>,
+    /// `proposals.get`'s answers by id and revision: a card's body. Its state is the row's.
+    cache: HashMap<(ProposalId, u32), Proposal>,
+    /// The newer revision of the card shown, on its way.
+    refetching: Option<(ProposalId, u32, Task<()>)>,
     /// The daemon's words when the selected card couldn't be read.
     failed: Option<(ProposalId, String)>,
     /// Whether the Inbox is the window's place: its countdowns tick only then.
@@ -165,12 +197,22 @@ impl InboxView {
                 cx.notify();
             })
         });
+        // Closing the window keeps an edit left unapproved, as moving away does.
+        cx.on_release(|this: &mut Self, cx| {
+            if let Some((_, card)) = &this.card {
+                keep_draft(card, cx);
+            }
+        })
+        .detach();
         let mut view = Self {
             focus: cx.focus_handle(),
             selected: None,
             at: 0,
             card: None,
+            _card_acts: None,
             fetching: None,
+            cache: HashMap::new(),
+            refetching: None,
             failed: None,
             shown: true,
             ticking: false,
@@ -198,21 +240,75 @@ impl InboxView {
     /// The Inbox is the window's place, or not: a countdown ticks only while it shows.
     pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
         self.shown = shown;
-        if !shown {
-            self.ticker = None;
-            self.ticking = false;
+        if !shown && let Some((_, card)) = &self.card {
+            keep_draft(card, cx);
+        }
+        // A decided card stays until you leave: then the Inbox shows what is left.
+        if !shown
+            && let Some(id) = self.selected.clone()
+            && !Store::global(cx)
+                .and_then(|s| {
+                    s.read(cx)
+                        .inbox()
+                        .map(|i| i.rows.iter().any(|r| r.id == id))
+                })
+                .unwrap_or(false)
+        {
+            self.selected = None;
+            self.card = None;
+            self._card_acts = None;
         }
         cx.notify();
+    }
+
+    /// What the Inbox shows: [`shows`], but the list while the card of a row that just left is
+    /// shown, so its Sending… and Sent stay in view after the last row goes.
+    pub fn showing(&self, cx: &App) -> Shows {
+        let shows = Store::global(cx)
+            .map(|s| shows(s.read(cx)))
+            .unwrap_or(Shows::Loading);
+        match shows {
+            Shows::Quiet | Shows::Behind if self.shown_card().is_some() => Shows::List,
+            shows => shows,
+        }
     }
 
     /// Shows `card` as `id`'s, selected (`--card N`).
     pub fn show(&mut self, id: ProposalId, card: Entity<Card>, cx: &mut Context<Self>) {
         self.fetching = None;
         self.failed = None;
-        self.card = Some((id.clone(), card));
+        self.put_card(id.clone(), card, cx);
         self.selected = Some(id);
         self.follow(cx);
         cx.notify();
+    }
+
+    /// `card` is the one shown, `id`'s: its acts come here.
+    fn put_card(&mut self, id: ProposalId, card: Entity<Card>, cx: &mut Context<Self>) {
+        self._card_acts = Some(cx.subscribe(&card, |this, _, act: &Act, cx| {
+            this.act(act.clone(), cx);
+        }));
+        self.card = Some((id, card));
+    }
+
+    /// A card of `proposal`, its state the row's now.
+    fn new_card(&mut self, proposal: Proposal, cx: &mut Context<Self>) -> Entity<Card> {
+        let bridges = Store::global(cx)
+            .map(|s| s.read(cx).bridges().to_vec())
+            .unwrap_or_default();
+        let row = self.row_of(&proposal.brief.id, cx);
+        cx.new(|cx| {
+            let mut card = Card::new(proposal, &bridges, CardSize::Full, cx);
+            if let Some(row) = &row {
+                card.set_state(row, cx);
+            }
+            card
+        })
+    }
+
+    /// `id`'s row as the Inbox last said it: in the list, or the final brief of one gone.
+    fn row_of(&self, id: &ProposalId, cx: &App) -> Option<ProposalBrief> {
+        Store::global(cx)?.read(cx).inbox()?.find(id).cloned()
     }
 
     /// Keeps the selection on what the store now holds: the first row until one is chosen; a
@@ -239,6 +335,7 @@ impl InboxView {
                     self.at = ix;
                 } else if !kept && self.card.as_ref().is_none_or(|(c, _)| c == id) {
                     self.card = None;
+                    self._card_acts = None;
                     self.selected = None;
                     if let Some(next) = order.get(self.at.min(order.len().saturating_sub(1))) {
                         self.select(next.clone(), cx);
@@ -251,10 +348,73 @@ impl InboxView {
                 }
             }
         }
+        self.sync_card(cx);
     }
 
-    /// Selects `id`'s row, and fetches its card.
+    /// The card shown takes its row's state at once. A newer revision of it is fetched, and
+    /// shown in its place once here, unless you are editing it: until then nothing approves.
+    fn sync_card(&mut self, cx: &mut Context<Self>) {
+        let Some((id, card)) = self.card.clone() else {
+            return;
+        };
+        let Some(row) = self.row_of(&id, cx) else {
+            return;
+        };
+        card.update(cx, |card, cx| card.set_state(&row, cx));
+        if !card.read(cx).outdated() {
+            return;
+        }
+        let revision = revision_of(&row);
+        if let Some(proposal) = self.cache.get(&(id.clone(), revision)).cloned() {
+            if !card.read(cx).editing() {
+                let card = self.new_card(proposal, cx);
+                self.put_card(id, card, cx);
+                cx.notify();
+            }
+            return;
+        }
+        if self
+            .refetching
+            .as_ref()
+            .is_some_and(|(i, r, _)| i == &id && *r == revision)
+        {
+            return;
+        }
+        let Some(store) = Store::global(cx) else {
+            return;
+        };
+        let got = store.update(cx, |store, _| store.get_proposal(&id));
+        let task = cx.spawn(async move |this, cx| {
+            let got = got.await;
+            this.update(cx, |this, cx| {
+                this.refetching = None;
+                if let Ok(proposal) = got {
+                    let key = (proposal.brief.id.clone(), revision_of(&proposal.brief));
+                    this.cache.insert(key, proposal);
+                    this.sync_card(cx);
+                }
+            })
+            .ok();
+        });
+        self.refetching = Some((id, revision, task));
+    }
+
+    /// The card of the selected row, once it shows.
+    fn shown_card(&self) -> Option<Entity<Card>> {
+        self.card
+            .as_ref()
+            .filter(|(id, _)| self.selected.as_ref() == Some(id))
+            .map(|(_, card)| card.clone())
+    }
+
+    /// Selects `id`'s row, and shows its card: from the cache when its revision is there, else
+    /// fetched. Leaving a card you were editing keeps the edit as its draft.
     pub fn select(&mut self, id: ProposalId, cx: &mut Context<Self>) {
+        if self.selected.as_ref() != Some(&id)
+            && let Some((_, card)) = &self.card
+        {
+            keep_draft(card, cx);
+        }
         self.selected = Some(id.clone());
         if let Some(store) = Store::global(cx)
             && let Some(inbox) = store.read(cx).inbox()
@@ -270,6 +430,15 @@ impl InboxView {
             return;
         }
         self.failed = None;
+        let cached = self
+            .row_of(&id, cx)
+            .and_then(|row| self.cache.get(&(id.clone(), revision_of(&row))).cloned());
+        if let Some(proposal) = cached {
+            self.fetching = None;
+            let card = self.new_card(proposal, cx);
+            self.put_card(id, card, cx);
+            return;
+        }
         let Some(store) = Store::global(cx) else {
             return;
         };
@@ -278,21 +447,24 @@ impl InboxView {
         let task = cx.spawn(async move |this, cx| {
             let got = got.await;
             this.update(cx, |this, cx| {
+                if let Ok(proposal) = &got {
+                    let key = (proposal.brief.id.clone(), revision_of(&proposal.brief));
+                    this.cache.insert(key, proposal.clone());
+                }
                 if this.selected.as_ref() != Some(&fetched) {
                     return;
                 }
                 this.fetching = None;
                 match got {
                     Ok(proposal) => {
-                        let bridges = Store::global(cx)
-                            .map(|s| s.read(cx).bridges().to_vec())
-                            .unwrap_or_default();
-                        let card = cx.new(|cx| Card::new(proposal, &bridges, CardSize::Full, cx));
-                        this.card = Some((fetched, card));
+                        let card = this.new_card(proposal, cx);
+                        this.put_card(fetched, card, cx);
+                        this.sync_card(cx);
                     }
                     Err(e) => {
                         this.card = None;
-                        this.failed = Some((fetched, words::capital(&e.to_string())));
+                        this._card_acts = None;
+                        this.failed = Some((fetched, words::refused(&e)));
                     }
                 }
                 cx.notify();
@@ -300,6 +472,133 @@ impl InboxView {
             .ok();
         });
         self.fetching = Some((id, task));
+    }
+
+    /// Sends what the card asks. Approve sends what it shows (see [`Card::approval`]); Defer,
+    /// Reject, Dismiss and feedback only while it waits for you. The answer replaces the row at
+    /// once, unless the Inbox heard newer of it since; a refusal shows on the card and changes
+    /// nothing in the list.
+    fn act(&mut self, act: Act, cx: &mut Context<Self>) {
+        let Some(card) = self.shown_card() else {
+            return;
+        };
+        let (id, state, busy, approval, suggestion) = {
+            let c = card.read(cx);
+            (
+                c.proposal().brief.id.clone(),
+                c.proposal().brief.state.clone(),
+                c.busy(),
+                c.approval(cx),
+                matches!(c.proposal().brief.what, What::Suggestion(_)),
+            )
+        };
+        if busy {
+            return;
+        }
+        // A suggestion is approved by accepting it, and declined by dismissing it: A and R do
+        // what its two buttons do.
+        let act = match act {
+            Act::Approve if suggestion => Act::Accept,
+            Act::Reject if suggestion => Act::Dismiss,
+            act => act,
+        };
+        let Some(store) = Store::global(cx) else {
+            return;
+        };
+        let triage = open_to_triage(&state);
+        // Dismiss takes whatever waits for you but an outcome not yet known: Did it post? first.
+        let dismissable = state.needs_you() && !matches!(state, ProposalState::Unknown { .. });
+        let restorable = matches!(
+            state,
+            ProposalState::Deferred { .. }
+                | ProposalState::Hidden { .. }
+                | ProposalState::Rejected { .. }
+                | ProposalState::Dismissed { .. }
+        );
+        let approving = matches!(act, Act::Approve);
+        let mark = store.read(cx).inbox().map_or(0, |i| i.mark());
+        let sent = store.update(cx, |s, _| -> Option<Answer> {
+            Some(match act {
+                Act::Approve => match approval? {
+                    Approval::Approve(p) => brief(s.call(&p)),
+                    Approval::EditAndApprove(p) => brief(s.call(&p)),
+                },
+                Act::Defer(until) if triage => brief(s.call(&DeferProposal { id, until })),
+                Act::Reject if triage => brief(s.call(&RejectProposal { id, reason: None })),
+                Act::Dismiss if dismissable => brief(s.call(&DismissProposal { id })),
+                Act::Restore if restorable => brief(s.call(&RestoreProposal { id })),
+                Act::NotLikeThis if triage => s
+                    .call(&SendFeedback {
+                        id,
+                        not_like_this: true,
+                        text: None,
+                    })
+                    .map(|r| r.map(|_| None))
+                    .boxed_local(),
+                Act::CancelCountdown if matches!(state, ProposalState::CountingDown { .. }) => {
+                    brief(s.call(&CancelCountdownCall { id }))
+                }
+                Act::AnswerUnknown(posted) if matches!(state, ProposalState::Unknown { .. }) => {
+                    brief(s.call(&AnswerUnknown { id, posted }))
+                }
+                Act::Accept if matches!(state, ProposalState::Pending) => {
+                    brief(s.call(&AcceptSuggestion { id }))
+                }
+                _ => return None,
+            })
+        });
+        // Nothing was sent: no answer to wait for.
+        let Some(answer) = sent else {
+            return;
+        };
+        Self::await_answer(Some(card), answer, approving, mark, cx);
+    }
+
+    /// The row's Cancel: the countdown stops, whichever card shows.
+    fn cancel_countdown(&mut self, id: ProposalId, cx: &mut Context<Self>) {
+        let Some(store) = Store::global(cx) else {
+            return;
+        };
+        let mark = store.read(cx).inbox().map_or(0, |i| i.mark());
+        let answer =
+            brief(store.update(cx, |s, _| s.call(&CancelCountdownCall { id: id.clone() })));
+        let card = self
+            .card
+            .as_ref()
+            .filter(|(c, _)| c == &id)
+            .map(|(_, c)| c.clone());
+        Self::await_answer(card, answer, false, mark, cx);
+    }
+
+    fn await_answer(
+        card: Option<Entity<Card>>,
+        answer: Answer,
+        approving: bool,
+        mark: u64,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(card) = &card {
+            card.update(cx, |card, cx| card.set_busy(true, cx));
+        }
+        cx.spawn(async move |_, cx| {
+            let got = answer.await;
+            cx.update(|cx| {
+                if let Some(card) = &card {
+                    card.update(cx, |card, cx| {
+                        card.set_busy(false, cx);
+                        match &got {
+                            Ok(_) if approving => card.cancel(cx),
+                            Err(e) => card.set_refusal(Some(words::refused(e)), cx),
+                            Ok(_) => {}
+                        }
+                    });
+                }
+                if let (Ok(Some(brief)), Some(store)) = (got, Store::global(cx)) {
+                    store.update(cx, |store, cx| store.answer_row(brief, mark, cx));
+                }
+            });
+        })
+        .detach();
     }
 
     /// The list's child index of the `ix`th row: rows, group heads and all.
@@ -346,8 +645,16 @@ impl InboxView {
     }
 
     /// Esc from the card gives the keys back to the list.
+    /// Esc: an edit stops, kept as the draft, the card keeping the keys; from the card, the keys
+    /// go back to the list; from the list, to the shell.
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if self.focus.is_focused(window) {
+        if let Some(card) = self.shown_card()
+            && card.read(cx).editing()
+        {
+            keep_draft(&card, cx);
+            window.focus(&card.focus_handle(cx), cx);
+            self.sync_card(cx);
+        } else if self.focus.is_focused(window) {
             cx.propagate();
         } else {
             self.focus.focus(window, cx);
@@ -444,15 +751,32 @@ impl InboxView {
                 .flex_none()
                 .into_any_element(),
         };
+        let can = Store::global(cx).is_some_and(|s| {
+            s.read(cx)
+                .can(armageddon_proto::local_api::Method::ProposalsCancelCountdown.capability())
+        });
         let cancel = countdown.map(|_| {
-            ui::button(
+            let row = brief.id.clone();
+            let button = ui::button(
                 SharedString::from(format!("{}-row-cancel", brief.id.as_str())),
                 "Cancel",
                 ButtonKind::Secondary,
                 ButtonHeight::Small,
-                ButtonState::Ready,
+                if can {
+                    ButtonState::Ready
+                } else {
+                    ButtonState::Disabled
+                },
                 cx,
-            )
+            );
+            if can {
+                button.on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.cancel_countdown(row.clone(), cx);
+                }))
+            } else {
+                button
+            }
         });
         let hover = theme.list_hover;
         // The theme's list_active is capped at 0.2 alpha as gpui-component loads it: the
@@ -680,10 +1004,10 @@ impl InboxView {
                     .child(text(13., 400, cx.theme().muted_foreground, words.clone()))
                     .into_any_element(),
             )
+        } else if let Some(card) = self.shown_card() {
+            Some(card.into_any_element())
         } else {
-            self.card
-                .as_ref()
-                .map(|(_, card)| card.clone().into_any_element())
+            self.fetching.is_some().then(|| self.skeleton_card(cx))
         };
         div()
             .relative()
@@ -789,6 +1113,25 @@ impl InboxView {
     }
 }
 
+/// Keeps an edit left unapproved on `card` as its draft, and saves it: `proposals.save_draft`,
+/// its answer put in the row.
+fn keep_draft(card: &Entity<Card>, cx: &mut App) {
+    let Some(save): Option<SaveDraft> = card.update(cx, |card, cx| card.keep_draft(cx)) else {
+        return;
+    };
+    let Some(store) = Store::global(cx) else {
+        return;
+    };
+    let mark = store.read(cx).inbox().map_or(0, |i| i.mark());
+    let call = store.update(cx, |store, _| store.call(&save));
+    cx.spawn(async move |cx| {
+        if let Ok(brief) = call.await {
+            store.update(cx, |store, cx| store.answer_row(brief, mark, cx));
+        }
+    })
+    .detach();
+}
+
 /// Whether a row of the Inbox counts down now.
 fn counting_down(cx: &App) -> bool {
     Store::global(cx)
@@ -810,9 +1153,7 @@ impl Focusable for InboxView {
 
 impl Render for InboxView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let shows = Store::global(cx)
-            .map(|s| shows(s.read(cx)))
-            .unwrap_or(Shows::Loading);
+        let shows = self.showing(cx);
         let narrow = crate::shell::Shell::is_narrow(window);
         let content = match &shows {
             Shows::List => h_flex()
@@ -834,9 +1175,38 @@ impl Render for InboxView {
             .size_full()
             .when(shows != Shows::List, |s| s.track_focus(&self.focus))
             .on_action(cx.listener(Self::dismiss))
+            .on_action(cx.listener(|this, _: &ApproveCard, _, cx| this.act(Act::Approve, cx)))
+            .on_action(cx.listener(|this, _: &EditCard, window, cx| {
+                if let Some(card) = this.shown_card() {
+                    card.update(cx, |card, cx| card.edit(window, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &DeferTomorrow, _, cx| {
+                let at = tomorrow_nine(Clock::current(cx), &TimeZone::system());
+                this.act(Act::Defer(Defer::Time { at: at.into() }), cx);
+            }))
+            .on_action(cx.listener(|this, _: &DeferMenu, _, cx| {
+                if let Some(card) = this.shown_card() {
+                    card.update(cx, |card, cx| card.open_defer(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RejectCard, _, cx| this.act(Act::Reject, cx)))
+            .on_action(cx.listener(|this, _: &DismissCard, _, cx| this.act(Act::Dismiss, cx)))
+            .on_action(cx.listener(|this, _: &ToggleDetails, _, cx| {
+                if let Some(card) = this.shown_card() {
+                    card.update(cx, |card, cx| card.toggle_details(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &CancelCountdown, _, cx| {
+                this.act(Act::CancelCountdown, cx);
+            }))
             .child(content)
     }
 }
+
+#[cfg(test)]
+#[path = "list_acts_tests.rs"]
+mod acts_tests;
 
 #[cfg(test)]
 mod tests {

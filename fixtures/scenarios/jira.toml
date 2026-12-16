@@ -19,6 +19,9 @@ requests = [
 
 [settings]
 schema = { type = "object", properties = { site = { type = "string", title = "Site" }, projects = { type = "array", title = "Projects", items = { type = "string" } }, api_token = { type = "string", title = "Token", format = "secret" } } }
+revision = 1
+values = { site = "https://acme.atlassian.net", projects = ["PAY", "CHK"] }
+secrets = { api_token = "mock-token-not-real" }
 
 [[action]]
 kind = "ticket.comment"

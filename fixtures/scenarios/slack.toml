@@ -18,6 +18,11 @@ requests = [
 
 [settings]
 schema = { type = "object", properties = { channels = { type = "array", title = "Channels", items = { type = "string" } }, my_handle = { type = "string", title = "Your handle" }, interval_minutes = { type = "integer", title = "Scan every", minimum = 1, x-unit = "min" }, api_token = { type = "string", title = "Token", format = "secret" } } }
+# It starts as bridge-overview and methods/bridges.settings_get.json show it. The token is a
+# test value, never a real one: only secrets_set ever shows it.
+revision = 17
+values = { channels = ["C0123", "C0456"], interval_minutes = 5, my_handle = "zzz" }
+secrets = { api_token = "mock-token-not-real" }
 
 [[action]]
 kind = "message.reply"

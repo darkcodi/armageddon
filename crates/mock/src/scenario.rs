@@ -94,6 +94,14 @@ fn invalid(path: impl Into<String>, message: impl Into<String>) -> ScenarioError
     }
 }
 
+/// The settings a scenario starts with.
+#[derive(Clone, Debug)]
+pub(crate) struct StartingDef {
+    pub(crate) revision: u64,
+    pub(crate) values: serde_json::Map<String, Value>,
+    pub(crate) secrets: BTreeMap<String, String>,
+}
+
 /// A checked scenario, ready to play.
 #[derive(Clone, Debug)]
 pub struct Scenario(pub(crate) Arc<Story>);
@@ -259,6 +267,15 @@ struct RawSettings {
     /// The values whose change takes a restart (SPEC §9.3).
     #[serde(default)]
     restart_required: Vec<String>,
+    /// The revision the starting settings are at (`r<revision>`); 1 when only values or secrets
+    /// are given.
+    revision: Option<u64>,
+    /// The values it starts with on a fresh state folder.
+    #[serde(default)]
+    values: serde_json::Map<String, Value>,
+    /// The secrets it starts with set: test values, never real ones.
+    #[serde(default)]
+    secrets: BTreeMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -389,6 +406,8 @@ pub(crate) struct Story {
     pub(crate) needs_message: String,
     pub(crate) out_of_range: BTreeMap<String, String>,
     pub(crate) restart_required: Vec<String>,
+    /// The settings it starts with on a fresh state folder: revision, values and secrets.
+    pub(crate) starting: Option<StartingDef>,
     pub(crate) health: Option<HealthDef>,
     pub(crate) scopes: Vec<ScopeDef>,
     pub(crate) events: Vec<Item>,
@@ -781,6 +800,20 @@ impl Story {
         for name in raw.settings.out_of_range.keys() {
             property(format!("settings.out_of_range.{name}"), name)?;
         }
+        for name in raw.settings.values.keys() {
+            property(format!("settings.values.{name}"), name)?;
+        }
+        for name in raw.settings.secrets.keys() {
+            property(format!("settings.secrets.{name}"), name)?;
+        }
+        let starting = (raw.settings.revision.is_some()
+            || !raw.settings.values.is_empty()
+            || !raw.settings.secrets.is_empty())
+        .then(|| StartingDef {
+            revision: raw.settings.revision.unwrap_or(1),
+            values: raw.settings.values.clone(),
+            secrets: raw.settings.secrets.clone(),
+        });
         Ok(Self {
             id,
             file: None,
@@ -805,6 +838,7 @@ impl Story {
                 .unwrap_or_else(|| "Needs its settings".to_owned()),
             out_of_range: raw.settings.out_of_range,
             restart_required: raw.settings.restart_required,
+            starting,
             health,
             scopes,
             events,

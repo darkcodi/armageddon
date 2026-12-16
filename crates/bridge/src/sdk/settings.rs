@@ -25,6 +25,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::bridge::Starting;
 use super::fsutil::write_durably;
 
 /// The settings a bridge works with: the values the person set, with the schema's defaults for
@@ -144,6 +145,8 @@ pub(crate) struct SettingsStore {
     secret_names: BTreeSet<String>,
     secrets: Box<dyn SecretStore>,
     stored: Mutex<Stored>,
+    /// No settings.json was there when it opened.
+    fresh: bool,
 }
 
 impl std::fmt::Debug for SettingsStore {
@@ -162,11 +165,14 @@ impl SettingsStore {
         secrets: Box<dyn SecretStore>,
     ) -> io::Result<Self> {
         let path = state_dir.join("settings.json");
-        let mut stored: Stored = match std::fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("settings.json: {e}"))
-            })?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Stored::default(),
+        let (mut stored, fresh): (Stored, bool) = match std::fs::read(&path) {
+            Ok(bytes) => (
+                serde_json::from_slice(&bytes).map_err(|e| {
+                    io::Error::new(io::ErrorKind::InvalidData, format!("settings.json: {e}"))
+                })?,
+                false,
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (Stored::default(), true),
             Err(e) => return Err(e),
         };
         let schema = schema.map(SettingsSchema::read);
@@ -184,7 +190,48 @@ impl SettingsStore {
             secret_names,
             secrets,
             stored: Mutex::new(stored),
+            fresh,
         })
+    }
+
+    /// Writes the bridge's starting settings when the folder had none, as a `PUT` would, at
+    /// their own revision. A folder that has settings keeps them.
+    pub(crate) fn start_with(
+        &self,
+        starting: &Starting,
+        validate: impl FnOnce(&Settings) -> Vec<Problem>,
+    ) -> Result<(), PutError> {
+        if !self.fresh {
+            return Ok(());
+        }
+        let mut problems = Vec::new();
+        let mut name = |text: &str, under: &str| match Name::try_from(text) {
+            Ok(name) => Some(name),
+            Err(e) => {
+                problems.push(Problem::new(format!("{under}{text}"), e.to_string()));
+                None
+            }
+        };
+        let values = starting
+            .values
+            .iter()
+            .filter_map(|(n, v)| Some((name(n, "")?, v.clone())))
+            .collect();
+        let secrets = starting
+            .secrets
+            .iter()
+            .filter_map(|(n, v)| Some((name(n, "secrets.")?, Some(v.clone()))))
+            .collect();
+        if !problems.is_empty() {
+            return Err(PutError::Invalid(problems));
+        }
+        let put = SettingsPut {
+            base_revision: revision(0),
+            values,
+            secrets,
+        };
+        self.put_at(put, validate, Some(starting.revision))
+            .map(drop)
     }
 
     fn lock(&self) -> MutexGuard<'_, Stored> {
@@ -245,6 +292,16 @@ impl SettingsStore {
         put: SettingsPut,
         validate: impl FnOnce(&Settings) -> Vec<Problem>,
     ) -> Result<(Settings, Settings), PutError> {
+        self.put_at(put, validate, None)
+    }
+
+    /// A `PUT`, to revision `at` when given, else the next one.
+    fn put_at(
+        &self,
+        put: SettingsPut,
+        validate: impl FnOnce(&Settings) -> Vec<Problem>,
+        at: Option<u64>,
+    ) -> Result<(Settings, Settings), PutError> {
         let mut stored = self.lock();
         let current = revision(stored.revision);
         if put.base_revision != current {
@@ -291,7 +348,7 @@ impl SettingsStore {
             };
         }
         let old = self.settings(stored.revision, &stored.values, old_secrets);
-        let next = stored.revision + 1;
+        let next = at.unwrap_or(stored.revision + 1);
         let new = self.settings(next, &values, new_secrets);
         let problems = validate(&new);
         if !problems.is_empty() {
@@ -450,6 +507,68 @@ mod tests {
                 .mode();
             assert_eq!(mode & 0o777, 0o600, "{file}");
         }
+    }
+
+    fn starting(values: Value, secrets: &[(&str, &str)]) -> Starting {
+        Starting {
+            revision: 17,
+            values: values.as_object().unwrap().clone(),
+            secrets: secrets
+                .iter()
+                .map(|(n, v)| ((*n).to_owned(), Secret::new(*v)))
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_starting_settings_are_written_once_at_their_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = starting(json!({"room": "ops"}), &[("api_token", "mock-token")]);
+        store(dir.path()).start_with(&start, |_| vec![]).unwrap();
+        let store_ = store(dir.path());
+        let get = store_.get().unwrap();
+        assert_eq!(get.revision, "r17");
+        assert_eq!(get.values.len(), 1);
+        assert_eq!(get.secrets_set, ["api_token"]);
+        store_
+            .put(put("r17", json!({"room": "dev"}), json!({})), |_| vec![])
+            .unwrap();
+        // A folder with settings keeps them.
+        let again = store(dir.path());
+        again.start_with(&start, |_| vec![]).unwrap();
+        let current = again.current().unwrap();
+        assert_eq!(current.revision(), "r18");
+        assert_eq!(current.value::<String>("room").as_deref(), Some("dev"));
+    }
+
+    #[test]
+    fn starting_settings_a_put_would_refuse_are_refused_and_nothing_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let refused =
+            |start: Starting, validate: fn(&Settings) -> Vec<Problem>| match store(dir.path())
+                .start_with(&start, validate)
+            {
+                Err(PutError::Invalid(problems)) => {
+                    problems.into_iter().map(|p| p.path).collect::<Vec<_>>()
+                }
+                other => panic!("{other:?}"),
+            };
+        assert_eq!(
+            refused(starting(json!({"api_token": "x"}), &[]), |_| vec![]),
+            ["api_token"]
+        );
+        assert_eq!(
+            refused(starting(json!({}), &[("nope", "x")]), |_| vec![]),
+            ["secrets.nope"]
+        );
+        assert_eq!(
+            refused(starting(json!({"room": 3}), &[]), |_| vec![Problem::new(
+                "room", "a string"
+            )]),
+            ["room"]
+        );
+        assert!(!dir.path().join("settings.json").exists());
+        assert!(!dir.path().join("secrets.json").exists());
     }
 
     #[test]

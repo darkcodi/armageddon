@@ -165,6 +165,15 @@ pub struct Describe {
     event_kinds: Vec<String>,
     actions: Vec<(String, String, Option<Value>, Vec<String>)>,
     requests: Vec<Asked>,
+    starting: Option<Starting>,
+}
+
+/// The settings a bridge starts with on a state folder that has none yet.
+#[derive(Clone, Debug)]
+pub(crate) struct Starting {
+    pub(crate) revision: u64,
+    pub(crate) values: serde_json::Map<String, Value>,
+    pub(crate) secrets: std::collections::BTreeMap<String, armageddon_proto::Secret>,
 }
 
 /// A request kind as [`Describe`] was told it.
@@ -192,7 +201,26 @@ impl Describe {
             event_kinds: Vec::new(),
             actions: Vec::new(),
             requests: Vec::new(),
+            starting: None,
         }
+    }
+
+    /// The settings it starts with on a state folder that has none yet, at revision
+    /// `r<revision>` (at least 1): as though a `PUT` had set them, so [`Bridge::validate`]
+    /// checks them, `values` holds no secret, and each of `secrets` is a secret field of the
+    /// schema. They are written once; a `PUT` replaces them as any other.
+    pub fn starting_settings(
+        mut self,
+        revision: u64,
+        values: serde_json::Map<String, Value>,
+        secrets: impl IntoIterator<Item = (String, armageddon_proto::Secret)>,
+    ) -> Self {
+        self.starting = Some(Starting {
+            revision,
+            values,
+            secrets: secrets.into_iter().collect(),
+        });
+        self
     }
 
     /// The settings form (SPEC §14). Fields with `"format": "secret"` are kept as secrets.
@@ -289,6 +317,12 @@ impl Describe {
         let system = System::try_from(self.system.as_str());
         if let Err(e) = &system {
             problems.push(Problem::new("system", e.to_string()));
+        }
+        if self.starting.as_ref().is_some_and(|s| s.revision == 0) {
+            problems.push(Problem::new(
+                "starting_settings.revision",
+                "at least 1: r0 is a state folder with no settings",
+            ));
         }
         let mut event_kinds = Vec::new();
         for (i, kind) in self.event_kinds.iter().enumerate() {
@@ -387,6 +421,7 @@ impl Describe {
             },
             system,
             settings_schema: self.settings_schema,
+            starting: self.starting,
             event_kinds,
             action_kinds,
             request_kinds,

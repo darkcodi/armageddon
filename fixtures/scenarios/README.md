@@ -3,8 +3,12 @@
 What the mock bridge plays (`crates/mock`, `armctl bridge mock --scenario NAME|PATH`). Each
 file is one bridge's story at the goldens' moment, 11:24 on 2026-12-15, and agrees with that
 bridge in `fixtures/local_api/`: the same name, version, account, scopes, kinds and labels,
-the same events where the goldens show them, and the same objects and diffs in their contexts. Tests
-check each (`crates/mock/tests/scenarios.rs`, `fixtures_tie.rs`).
+the same settings, the same events where the goldens show them, and the same objects and diffs
+in their contexts. Tests check each (`crates/mock/tests/scenarios.rs`, `fixtures_tie.rs`). What
+stays different is listed in `fixtures/local_api/README.md`.
+
+`slack`, `jira`, `gitlab` and `splunk` start with their settings set, as the fixtures show
+them. `confluence` starts in `needs_settings`, as bridge-add-3 does.
 
 The built-in ones are compiled into the mock: `slack`, `jira`, `gitlab`, `splunk` and
 `confluence`. A file of your own runs with `--scenario path/to/it.toml`. It reads
@@ -13,7 +17,7 @@ The built-in ones are compiled into the mock: `slack`, `jira`, `gitlab`, `splunk
 bridge.
 
 A state folder keeps the story it began with: another scenario there is refused, as a file
-whose text has changed is. Use a fresh folder for each.
+whose text has changed is, each told by its name or its file. Use a fresh folder for each.
 
 ## Time
 
@@ -42,6 +46,9 @@ needs = ["base_url", "api_token"]                    # needs_settings until each
 needs_message = "Needs a base URL and a token"
 restart_required = ["base_url"]                      # a change to these restarts the bridge
 out_of_range = { budget = "At most 300 per minute" } # the words for a minimum or maximum missed
+revision = 9                                         # it starts at r9, with these, on a fresh
+values = { base_url = "https://gitlab.acme.dev" }    # folder; checked as a PUT's would be (a
+secrets = { token = "mock-token-not-real" }          # refused start exits 78). Test values only
 
 [health]                       # degraded with this message, until this time
 message = "Rate-limited"

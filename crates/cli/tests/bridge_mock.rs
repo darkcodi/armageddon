@@ -454,6 +454,31 @@ async fn a_scenario_files_story_is_named_by_its_file() {
     );
 }
 
+/// Starting settings the scenario's own checks refuse stop the mock with 78, naming the value;
+/// nothing is written and no hello is sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn starting_settings_the_mock_refuses_stop_it() {
+    let scratch = tempfile::tempdir().unwrap();
+    let file = scratch.path().join("zero.toml");
+    let slack = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/scenarios/slack.toml"),
+    )
+    .unwrap();
+    let start = "interval_minutes = 5,";
+    assert!(slack.contains(start));
+    std::fs::write(&file, slack.replace(start, "interval_minutes = 0,")).unwrap();
+    let daemon = FakeDaemon::accepting().await;
+    let state = scratch.path().join("state");
+    let out = Running::start(&daemon, &state, &["--scenario", file.to_str().unwrap()]).ended();
+    assert_eq!(out.status.code(), Some(78), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr),
+        "error the starting settings are refused: interval_minutes: at least 1\n"
+    );
+    assert!(!state.join("settings.json").exists());
+    assert!(daemon.seen().is_empty());
+}
+
 /// A daemon nothing should reach: a refused mock ends before it says hello.
 fn unreached_daemon() -> FakeDaemon {
     tokio::task::block_in_place(|| {

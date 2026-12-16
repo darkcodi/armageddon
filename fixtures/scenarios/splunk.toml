@@ -17,6 +17,9 @@ requests = [{ kind = "search", label = "Run a search" }]
 
 [settings]
 schema = { type = "object", properties = { base_url = { type = "string", title = "Splunk URL", format = "uri" }, app = { type = "string", title = "App" }, saved_searches = { type = "array", title = "Saved searches", items = { type = "string" } }, token = { type = "string", title = "Token", format = "secret" } } }
+revision = 1
+values = { base_url = "https://splunk.acme.dev", app = "search", saved_searches = ["checkout-p95", "payments-5xx"] }
+secrets = { token = "mock-token-not-real" }
 
 [[action]]
 kind = "test.echo"

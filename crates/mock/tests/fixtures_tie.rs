@@ -279,3 +279,37 @@ async fn the_fixtures_show_the_scenarios_own_events_and_objects() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Each bridge's settings in the fixtures (`bridges.settings_get`) are what its scenario starts
+/// with: the revision, the values, the secrets set, and the schema (QA c8e71eb/02).
+#[tokio::test]
+async fn the_fixtures_settings_are_the_scenarios_starting_ones() {
+    let methods = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/local_api/methods");
+    let mut tied = 0;
+    for entry in std::fs::read_dir(&methods).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if !name.starts_with("bridges.settings_get") {
+            continue;
+        }
+        let fixture: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let bridge = fixture["request"]["params"]["id"].as_str().unwrap();
+        let theirs = &fixture["response"]["result"];
+        let daemon = FakeDaemon::accepting().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (played, _clock) = story(bridge, &daemon, dir.path()).await;
+        let (status, own) = call(http().get(played.url("/v1/settings"))).await;
+        assert_eq!(status, 200, "{name}");
+        for field in ["revision", "values", "secrets_set"] {
+            assert_eq!(own[field], theirs["settings"][field], "{name}: {field}");
+        }
+        until("hello", || !hellos(&daemon).is_empty()).await;
+        assert_eq!(
+            hellos(&daemon)[0].body["settings_schema"],
+            theirs["schema"],
+            "{name}: the schema"
+        );
+        tied += 1;
+    }
+    assert!(tied >= 1, "slack's settings_get is tied");
+}

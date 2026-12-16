@@ -39,6 +39,7 @@ pub(crate) struct Described {
     pub(crate) info: BridgeInfo,
     pub(crate) system: System,
     pub(crate) settings_schema: Option<Value>,
+    pub(crate) starting: Option<super::bridge::Starting>,
     pub(crate) event_kinds: Vec<EventKind>,
     pub(crate) action_kinds: Vec<ActionKindDecl>,
     pub(crate) request_kinds: Vec<RequestKindDecl>,

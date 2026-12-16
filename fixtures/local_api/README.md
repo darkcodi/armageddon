@@ -53,6 +53,7 @@ each.
 | PAY-57 on the board and in the sidebar, while the Inbox suggests starting it | The list without it; `suggestions.accept` pushes it | The board is a later moment |
 | Four Slack scopes (bridge-overview) | Five in Slack's hello: #infra-deploys too, where Priya posted | The app's M3 frames render from its own fixtures (`fixtures/app`), which keep four |
 | Four Slack scopes (bridge-coverage) | Four in `topics/coverage.json` | It draws the coverage as that frame does |
+| Slack's last scan "214 events / 58 / 31 / 9" (bridge-overview) | The story's own counts, a few per scope | The frame counts a day's traffic; the story holds what the cards need |
 | The reviewer's card 38 min old, its packet "4 min ago", "Rename amt to amount" dismissed at 09:40 | Created 10:46, prepared 11:20, the nit made at 09:36 | Each as its own frame tells it |
 
 Slack ids carry their message's time. Those new in M4 (Priya's, Marco's in #billing-dev) follow

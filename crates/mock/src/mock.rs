@@ -621,6 +621,16 @@ impl Bridge for Mock {
         let mut describe = Describe::new(&story.name, &story.version, &story.system)
             .settings_schema(story.schema.clone())
             .event_kinds(story.event_kinds.iter().cloned());
+        if let Some(starting) = &story.starting {
+            describe = describe.starting_settings(
+                starting.revision,
+                starting.values.clone(),
+                starting
+                    .secrets
+                    .iter()
+                    .map(|(name, value)| (name.clone(), armageddon_proto::Secret::new(value))),
+            );
+        }
         for action in &story.actions {
             describe = describe.action(
                 action.kind.clone(),

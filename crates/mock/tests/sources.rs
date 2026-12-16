@@ -274,19 +274,18 @@ async fn gitlabs_settings_answer_as_the_goldens() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
     let (played, _clock) = story("gitlab", &daemon, dir.path()).await;
-    let refused_put = golden("errors/invalid_settings.json")["request"]["params"]["put"].clone();
-    let mut put = refused_put.clone();
-    put["base_revision"] = json!("r0");
+    // The goldens edit from r9, where the scenario starts.
+    let put = golden("errors/invalid_settings.json")["request"]["params"]["put"].clone();
     let (status, refused) = put_settings(&played, &put).await;
     assert_eq!(status, 422, "{refused}");
     let want = &golden("errors/invalid_settings.json")["response"]["error"]["problems"];
     assert_eq!(&refused["error"]["problems"], want);
 
-    let mut put = golden("methods/bridges.settings_put.json")["request"]["params"]["put"].clone();
-    put["base_revision"] = json!("r0");
+    let golden_put = golden("methods/bridges.settings_put.json");
+    let mut put = golden_put["request"]["params"]["put"].clone();
     let (status, taken) = put_settings(&played, &put).await;
     assert_eq!(status, 200, "{taken}");
-    assert_eq!(taken["restart_required"], true);
+    assert_eq!(taken, golden_put["response"]["result"]);
     put["base_revision"] = taken["revision"].clone();
     put["values"]["request_budget_per_min"] = json!(200);
     put.as_object_mut().unwrap().remove("secrets");
@@ -307,7 +306,6 @@ async fn a_value_out_of_range_is_told_its_bound() {
     let dir = tempfile::tempdir().unwrap();
     let (played, _clock) = at_now(mock, &daemon, dir.path()).await;
     let mut put = golden("methods/bridges.settings_put.json")["request"]["params"]["put"].clone();
-    put["base_revision"] = json!("r0");
     for (budget, words) in [(0, "at least 1"), (301, "at most 300")] {
         put["values"]["request_budget_per_min"] = json!(budget);
         let (status, refused) = put_settings(&played, &put).await;

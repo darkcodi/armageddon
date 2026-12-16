@@ -22,6 +22,11 @@ requests = [
 schema = { type = "object", properties = { base_url = { type = "string", title = "GitLab URL", format = "uri" }, projects = { type = "array", title = "Projects", items = { type = "string" } }, request_budget_per_min = { type = "integer", title = "Requests", minimum = 1, maximum = 300, x-unit = "/min" }, token = { type = "string", title = "Token", format = "secret" } } }
 out_of_range = { request_budget_per_min = "This GitLab allows at most 300 per minute" }
 restart_required = ["base_url", "projects"]
+# At r9, the revision methods/bridges.settings_put.json edits from: that PUT adds pay/web,
+# which takes a restart, and answers r10 as the golden does.
+revision = 9
+values = { base_url = "https://gitlab.acme.dev", projects = ["pay/api"], request_budget_per_min = 120 }
+secrets = { token = "mock-token-not-real" }
 
 [health]
 message = "Rate-limited"

@@ -114,6 +114,9 @@ pub enum StartError {
     StateDir(std::io::Error),
     #[error("the settings can't be read: {0}")]
     Settings(std::io::Error),
+    /// The bridge's starting settings don't pass its own checks.
+    #[error("the starting settings are refused: {}", problems(.0))]
+    Starting(Vec<Problem>),
     #[error("the outbox can't be opened: {0}")]
     Outbox(std::io::Error),
     #[error("the actions' journal can't be opened: {0}")]
@@ -139,7 +142,11 @@ impl StartError {
     /// a restart can't mend (SPEC §7.2); `1` otherwise.
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::Env(_) | Self::Describe(_) | Self::StateDir(_) | Self::Settings(_) => EX_CONFIG,
+            Self::Env(_)
+            | Self::Describe(_)
+            | Self::StateDir(_)
+            | Self::Settings(_)
+            | Self::Starting(_) => EX_CONFIG,
             Self::Outbox(_)
             | Self::Actions(_)
             | Self::Requests(_)
@@ -258,6 +265,17 @@ impl<B: Bridge> Sdk<B> {
         let settings =
             SettingsStore::open(&env.state_dir, described.settings_schema.as_ref(), secrets)
                 .map_err(StartError::Settings)?;
+        if let Some(starting) = &described.starting {
+            settings
+                .start_with(starting, |s| bridge.validate(s))
+                .map_err(|e| match e {
+                    settings::PutError::Invalid(problems) => StartError::Starting(problems),
+                    settings::PutError::Io(e) => StartError::Settings(e),
+                    settings::PutError::Conflict { current } => {
+                        StartError::Settings(std::io::Error::other(format!("already at {current}")))
+                    }
+                })?;
+        }
         let state_dir = env.state_dir.clone();
         let outbox = tokio::task::spawn_blocking({
             let dir = state_dir.join("outbox");

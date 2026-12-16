@@ -2129,20 +2129,65 @@ mod tests {
         );
     }
 
-    /// ⌘S saves, from a field of the page.
+    /// Where the focus is when ⌘S is pressed.
+    #[derive(Clone, Copy, Debug)]
+    enum Focus {
+        Field,
+        Sidebar,
+        Nothing,
+    }
+
+    /// ⌘S saves wherever the focus is in the window: in a field, on the sidebar's row, or on
+    /// nothing (QA 86b5b95/02).
     #[gpui::test]
-    async fn the_save_key_saves(cx: &mut TestAppContext) {
+    async fn the_save_key_saves_wherever_the_focus_is(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        for (n, focus) in [Focus::Field, Focus::Sidebar, Focus::Nothing]
+            .into_iter()
+            .enumerate()
+        {
+            type_into(&handle_input(&open, cx), "-", cx);
+            match focus {
+                Focus::Field => {}
+                Focus::Sidebar => cx.update(|window, cx| {
+                    let row = open.view.read(cx).row_focus[1].clone();
+                    row.focus(window, cx);
+                }),
+                Focus::Nothing => cx.update(|window, cx| window.blur(cx)),
+            }
+            cx.run_until_parked();
+            cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-s"
+            } else {
+                "ctrl-s"
+            });
+            assert!(
+                open.daemon.wait_for("bridges.settings_put", n + 1),
+                "{focus:?}"
+            );
+            until(&open.form, cx, |f| !f.saving).await;
+            cx.run_until_parked();
+        }
+        let puts = sent(&open.daemon, "bridges.settings_put");
+        assert_eq!(puts[0]["put"]["values"]["my_handle"], "zzz-");
+        assert_eq!(puts[2]["put"]["values"]["my_handle"], "zzz---");
+    }
+
+    /// ⌘S on a page that isn't a bridge's does nothing.
+    #[gpui::test]
+    async fn the_save_key_off_a_bridges_page_does_nothing(cx: &mut TestAppContext) {
         let (open, cx) = slack(cx).await;
         type_into(&handle_input(&open, cx), "-2", cx);
+        open.view
+            .update_in(cx, |v, window, cx| v.show(Page::Bridges, window, cx));
+        cx.run_until_parked();
         cx.simulate_keystrokes(if cfg!(target_os = "macos") {
             "cmd-s"
         } else {
             "ctrl-s"
         });
-        until(&open.form, cx, |f| !f.saving).await;
-        let puts = sent(&open.daemon, "bridges.settings_put");
-        assert_eq!(puts.len(), 1);
-        assert_eq!(puts[0]["put"]["values"]["my_handle"], "zzz-2");
+        cx.run_until_parked();
+        assert!(sent(&open.daemon, "bridges.settings_put").is_empty());
     }
 
     /// Keys, strings, numbers and words, and punctuation, each by its bytes; what isn't JSON

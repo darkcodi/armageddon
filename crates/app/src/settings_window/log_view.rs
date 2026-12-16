@@ -759,14 +759,15 @@ mod tests {
             .collect()
     }
 
-    /// Show log, or ⌘L on the page, opens the dialog; Escape closes it and stops watching.
+    /// Show log, or ⌘L wherever the focus is in the window (a field of the page, the sidebar,
+    /// nothing: QA 86b5b95/02), opens the dialog; Escape closes it and stops watching.
     #[gpui::test]
     async fn show_log_opens_the_log(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let daemon = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
         let store = live(dir.path(), cx);
         until(&store, cx, |s| s.client().live() && !s.bridges().is_empty()).await;
-        let (_, cx) = rooted_live("slack", cx).await;
+        let (view, cx) = rooted_live("slack", cx).await;
         click(cx, "show-log");
         assert!(has_dialog(cx));
         assert!(cx.debug_bounds("log-search").is_some());
@@ -777,14 +778,28 @@ mod tests {
                 .any(|r| r.method == "unsubscribe" && r.params["topic"] == "bridge_log:slack")
         }));
 
+        let show_log = |cx: &mut VisualTestContext| {
+            cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+                "cmd-l"
+            } else {
+                "ctrl-l"
+            });
+            cx.run_until_parked();
+        };
         // From a field of the page.
         click(cx, "settings-json");
-        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
-            "cmd-l"
-        } else {
-            "ctrl-l"
-        });
+        show_log(cx);
         assert!(has_dialog(cx));
+        cx.simulate_keystrokes("escape");
+        // From the sidebar's row.
+        cx.update(|window, cx| view.read(cx).row_focus[1].clone().focus(window, cx));
+        show_log(cx);
+        assert!(has_dialog(cx), "from the sidebar");
+        cx.simulate_keystrokes("escape");
+        // With nothing focused.
+        cx.update(|window, cx| window.blur(cx));
+        show_log(cx);
+        assert!(has_dialog(cx), "with nothing focused");
     }
 
     /// The topic's snapshot shows, then the lines before it, asked for with `before` while the

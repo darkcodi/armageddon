@@ -30,7 +30,6 @@ use crate::bridges::token::Token;
 use crate::bridges::words::{self, Action, At, Glyph, Line};
 use crate::clock::{Clock, when};
 use crate::dialogs::{self, Confirm};
-use crate::keys;
 use crate::theme::States;
 use crate::ui::{
     self, ButtonHeight, ButtonKind, ButtonState, Choice, StyledExt as _, dot, glyph_box, icon, text,
@@ -498,22 +497,7 @@ impl SettingsWindow {
             .cloned()
             .and_then(|form| form.update(cx, |form, cx| form.json_part(window, cx)));
         let above = has_settings || can_do.is_some();
-        let form = self.forms.get(&bridge.id).cloned();
-        let log = (matches!(bridge.mode, Mode::Command(_))
-            && store::acting("show-log", cx) == ButtonState::Ready)
-            .then(|| bridge.id.clone());
         column()
-            .key_context(keys::BRIDGE_PAGE)
-            .on_action(cx.listener(move |this, _: &keys::ShowLog, window, cx| {
-                if let Some(id) = &log {
-                    this.open_log(id.clone(), window, cx);
-                }
-            }))
-            .on_action(move |_: &keys::Save, window, cx| {
-                if let Some(form) = &form {
-                    form.update(cx, |form, cx| form.save(window, cx));
-                }
-            })
             .child(head)
             .children(coverage)
             .children(settings)

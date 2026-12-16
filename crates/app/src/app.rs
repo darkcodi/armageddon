@@ -169,6 +169,7 @@ fn actions(cx: &mut App) {
     cx.on_action(|_: &About, _| armageddon_desktop::about());
     // App-wide, not on a view: a dialog's fields are in gpui-component's Root, outside it.
     cx.on_action(|_: &CloseWindow, cx| to_active_window(cx, |w| w.remove_window()));
+    crate::settings_window::actions(cx);
     cx.on_action(|_: &Minimize, cx| to_active_window(cx, |w| w.minimize_window()));
 }
 

@@ -169,7 +169,58 @@ pub enum Confirming {
 /// How long Copy shows its check.
 pub const COPIED_SHOWN: Duration = Duration::from_secs(2);
 
+/// ⌘S and ⌘L act on the Settings window's bridge page wherever its focus is, as a menu's
+/// shortcut would: on the sidebar, on nothing, in a dialog's field (QA 86b5b95/02). They are
+/// the app's, so they reach here with nothing focused too.
+pub fn actions(cx: &mut App) {
+    cx.on_action(|_: &keys::Save, cx| on_page(cx, SettingsWindow::save_page));
+    cx.on_action(|_: &keys::ShowLog, cx| on_page(cx, SettingsWindow::show_page_log));
+}
+
+/// Runs `what` on the active window's Settings, once the action's window is back.
+fn on_page(cx: &mut App, what: fn(&mut SettingsWindow, &mut Window, &mut Context<SettingsWindow>)) {
+    let Some(active) = cx.active_window() else {
+        return;
+    };
+    cx.defer(move |cx| {
+        active
+            .update(cx, |_, window, cx| {
+                let Some(root) = window.root::<gpui_component::Root>().flatten() else {
+                    return;
+                };
+                let view = root.read(cx).view().clone();
+                if let Ok(settings) = view.downcast::<SettingsWindow>() {
+                    settings.update(cx, |settings, cx| what(settings, window, cx));
+                }
+            })
+            .ok();
+    });
+}
+
 impl SettingsWindow {
+    /// ⌘S: the bridge page's Save, if a bridge's page is shown.
+    pub fn save_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Page::Bridge(id) = &self.page
+            && let Some(form) = self.forms.get(id).cloned()
+        {
+            form.update(cx, |form, cx| form.save(window, cx));
+        }
+    }
+
+    /// ⌘L: the bridge page's Show log, if a command bridge's page is shown and the log can
+    /// be read.
+    pub fn show_page_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Page::Bridge(id) = &self.page else {
+            return;
+        };
+        let command = self.bridges.iter().any(|b| {
+            &b.id == id && matches!(b.mode, armageddon_proto::local_api::Mode::Command(_))
+        });
+        if command && crate::api::store::acting("show-log", cx) == crate::ui::ButtonState::Ready {
+            self.open_log(id.clone(), window, cx);
+        }
+    }
+
     pub fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = Store::global(cx);
         if let Some(store) = &store {
@@ -934,6 +985,11 @@ mod tests {
             gpui_component::Root::new(view, window, cx)
         });
         let view = made.borrow_mut().take().expect("the window was made");
+        // The app's own keys, on the active window, as the app has them.
+        cx.update(|window, cx| {
+            actions(cx);
+            window.activate_window();
+        });
         cx.run_until_parked();
         (view, cx)
     }

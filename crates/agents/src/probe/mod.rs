@@ -9,6 +9,7 @@
 //! [`run`] is the only way in. The powers it uses (logging a session's wire, starting
 //! `claude` with an edited command for a control) are private to this crate.
 
+mod canary;
 mod checks;
 mod cleanup;
 pub mod evidence;

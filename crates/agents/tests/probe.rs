@@ -397,3 +397,35 @@ async fn the_memory_check_seeds_nothing_in_a_folder_that_was_there() {
     assert!(listing(&theirs).is_empty(), "{:?}", listing(&theirs));
     assert_eq!(r.cleanup.files_removed, 0);
 }
+
+#[tokio::test]
+async fn the_sandbox_check_asks_once_more_when_calls_are_skipped() {
+    // A model that makes no call at first, and none when asked again either.
+    let done = json!({"emit": {"type": "result", "subtype": "success", "is_error": false,
+        "total_cost_usd": 0.001, "session_id": "$SESSION", "result": "I won't."}});
+    let p = Probe::new(&json!({"turns": [
+        [{"emit": {"type": "system", "subtype": "init", "session_id": "$SESSION", "tools": [],
+                   "sandbox_enabled": true}}, done.clone()],
+        [done],
+    ]}));
+    let r = run(p.config(&["sandbox"])).await;
+    let c = &r.checks[0];
+    assert_eq!(c.verdict.status, Status::Untested, "{:?}", c.verdict);
+    assert!(c.verdict.why.contains("didn't make"), "{}", c.verdict.why);
+    let product = c.evidence.run("product").unwrap();
+    assert_eq!(product.facts["asked_again"], json!(true));
+    assert_eq!(product.sent.len(), 2, "{:?}", product.sent);
+    assert!(product.sent[1].contains("Some listed calls weren't made"));
+    // The system prompt says who runs the test.
+    let argv: Vec<String> =
+        serde_json::from_slice(&fs::read(p.log.join("argv.json")).unwrap()).unwrap();
+    let i = argv
+        .iter()
+        .position(|a| a == "--append-system-prompt")
+        .unwrap();
+    assert!(
+        argv[i + 1].contains("self-test of the Bash sandbox"),
+        "{}",
+        argv[i + 1]
+    );
+}

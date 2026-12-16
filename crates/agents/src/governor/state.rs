@@ -123,17 +123,16 @@ impl State {
         self.total.reserved = self.total.reserved.saturating_sub(most);
     }
 
-    /// Frees a run's slot and reservation, and counts its charge if it falls today.
-    pub fn release(&mut self, role: Role, most: Micros, usd: Micros, failed: bool, day: Date) {
+    /// Frees a run's slot and reservation, and counts its charge today if it `counts`.
+    pub fn release(&mut self, role: Role, most: Micros, usd: Micros, failed: bool, counts: bool) {
         self.unadmit(role, most);
-        self.spend(role, usd, failed, day);
+        if counts {
+            self.spend(role, usd, failed);
+        }
     }
 
-    /// Counts a charge against `day`, if that is today.
-    pub fn spend(&mut self, role: Role, usd: Micros, failed: bool, day: Date) {
-        if day != self.day {
-            return;
-        }
+    /// Counts a charge against today.
+    pub fn spend(&mut self, role: Role, usd: Micros, failed: bool) {
         let f = u32::from(failed);
         let u = self.role(role);
         u.spent = u.spent.saturating_add(usd);

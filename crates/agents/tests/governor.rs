@@ -1345,3 +1345,90 @@ async fn a_handle_dropped_before_its_first_event_is_still_charged_its_cost() {
     let c = x.ledger.entries()[0].charge.unwrap();
     assert_eq!((c.usd, c.failed), (200_000, false));
 }
+
+// ---------------------------------------------------------------- a wall behind the day
+
+#[tokio::test]
+async fn a_charge_made_while_the_clock_reads_an_earlier_day_still_counts() {
+    let x = world(roomy().with(Role::Triage, Limit::new(1, 1.0))).await;
+    x.wall.set(ts("2027-01-09T12:00:00+01:00"));
+    ran(x.permit(Role::Triage, 0.6).await, 0.6).await;
+    let s = x.status();
+    assert_eq!(s.day, jiff::civil::date(2027, 1, 10));
+    assert_eq!(s.roles[&Role::Triage].spent_usd, 0.6);
+    assert_eq!(s.total.spent_usd, 0.6);
+    let t = x.ask(Role::Triage, 0.6);
+    waiting(&t).await;
+    t.abort();
+}
+
+#[tokio::test]
+async fn a_charge_made_after_moving_west_across_midnight_still_counts() {
+    let wall = ManualWall::new(ts("2027-01-10T00:30:00+01:00"), cet());
+    let x = world_with(
+        roomy().with(Role::Triage, Limit::new(1, 1.0)),
+        MemoryLedger::default(),
+        wall,
+    )
+    .await;
+    // 18:30 on the 9th in New York.
+    x.wall.set_tz(est());
+    ran(x.permit(Role::Triage, 0.6).await, 0.6).await;
+    let s = x.status();
+    assert_eq!(s.day, jiff::civil::date(2027, 1, 10));
+    assert_eq!(s.roles[&Role::Triage].spent_usd, 0.6);
+    let t = x.ask(Role::Triage, 0.6);
+    waiting(&t).await;
+    t.abort();
+}
+
+#[tokio::test]
+async fn while_the_clock_reads_an_earlier_day_the_day_turns_after_the_governors() {
+    let x = world(roomy().with(Role::Triage, Limit::new(1, 1.0))).await;
+    ran(x.permit(Role::Triage, 1.0).await, 1.0).await;
+    let t = x.ask(Role::Triage, 0.1);
+    waiting(&t).await;
+    x.wall.set(ts("2027-01-09T12:00:00+01:00"));
+    let turn = ts("2027-01-11T00:00:00+01:00");
+    match x.status().queue[0].waiting {
+        Waiting::RoleDay { next_at } => assert_eq!(next_at, turn),
+        other => panic!("{other:?}"),
+    }
+    // The wall's own midnight is not the turn.
+    x.wall.set(ts("2027-01-10T00:00:00+01:00"));
+    waiting(&t).await;
+    x.wall.set(turn);
+    w(t).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_run_left_open_yesterday_is_charged_to_yesterday() {
+    let x = reopened(vec![entry(
+        Role::Triage,
+        600_000,
+        "2027-01-09T23:00:00+01:00",
+        None,
+    )])
+    .await;
+    let c = x.ledger.entries()[0].charge.unwrap();
+    assert_eq!((c.usd, c.at), (600_000, ts("2027-01-09T23:00:00+01:00")));
+    assert_eq!(x.spent(Role::Triage), 0.0);
+    x.permit(Role::Triage, 1.0).await;
+}
+
+#[tokio::test]
+async fn a_charge_stamped_on_a_later_day_still_counts_after_a_restart() {
+    // The clock ran a day ahead, a run was charged, the clock was set right and the daemon
+    // restarted the same real day.
+    let x = reopened(vec![entry(
+        Role::Triage,
+        600_000,
+        "2027-01-11T09:00:00+01:00",
+        Some(600_000),
+    )])
+    .await;
+    assert_eq!(x.spent(Role::Triage), 0.6);
+    let t = x.ask(Role::Triage, 0.6);
+    waiting(&t).await;
+    t.abort();
+}

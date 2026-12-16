@@ -36,7 +36,7 @@ use tokio::sync::oneshot;
 use crate::model::Role;
 use crate::spec::Budget;
 pub use day::Micros;
-use day::{day_of, micros, next_day, usd};
+use day::{day_of, micros, next_day, start_of, usd};
 pub use ledger::{Charge, Entry, Ledger, LedgerError, MemoryLedger, Reservation, RunId};
 use state::{State, Waiter};
 pub use wall::{SystemWall, Wall};
@@ -192,9 +192,14 @@ impl Shared {
     }
 
     fn release(&self, role: Role, most: Micros, charge: Charge) {
-        let day = day_of(charge.at, &self.wall.tz());
-        let mut s = self.today();
-        s.release(role, most, charge.usd, charge.failed, day);
+        let (now, tz) = (self.wall.now(), self.wall.tz());
+        let mut s = self.lock();
+        s.roll(now, &tz);
+        // A charge is the governor's day's unless the wall has passed a midnight since it
+        // was made. Not the charge's own date: a wall that reads an earlier day than the
+        // governor's (a clock set back, a move west) would drop every charge.
+        let counts = day_of(charge.at, &tz) >= day_of(now, &tz);
+        s.release(role, most, charge.usd, charge.failed, counts);
         s.dispatch();
     }
 }
@@ -221,10 +226,7 @@ impl Governor {
     ) -> Result<Self, LedgerError> {
         let (now, tz) = (wall.now(), wall.tz());
         let today = day_of(now, &tz);
-        let start = today
-            .to_zoned_datetime(tz.clone())
-            .and_then(|z| z.start_of_day())
-            .map_or(now, |z| z.timestamp());
+        let start = start_of(today, &tz).unwrap_or(now);
         let mut state = State::new(limits, today);
         for e in ledger.since(start).await? {
             let r = &e.reservation;
@@ -241,7 +243,13 @@ impl Governor {
                     c
                 }
             };
-            state.spend(r.role, charge.usd, charge.failed, day_of(charge.at, &tz));
+            // A charge stamped on a later day (a clock that ran ahead, then set right
+            // before this restart) counted against that later day in memory: it counts
+            // here too, or the day would be handed out again.
+            let day = day_of(charge.at, &tz);
+            if day >= today {
+                state.spend(r.role, charge.usd, charge.failed);
+            }
         }
         Ok(Self {
             shared: Arc::new(Shared {
@@ -360,11 +368,19 @@ impl Governor {
     ///   `claude`. Ending idle sessions is the daemon's.
     /// - A run reserved before midnight and charged after counts against the new day: a
     ///   charge belongs to the day it is made.
+    /// - The day only moves forward. A clock that jumped forward and came back, or a move
+    ///   west across midnight, keeps the later day, and what it has spent, until the wall
+    ///   reaches the day after it or the daemon restarts. That fails closed: a day is never
+    ///   handed out twice.
     pub fn status(&self) -> Status {
         let sh = &self.shared;
         let (now, tz) = (sh.wall.now(), sh.wall.tz());
-        let next_at = next_day(now, &tz);
-        let s = sh.today();
+        let mut s = sh.lock();
+        s.roll(now, &tz);
+        // When the day really turns: at the wall's next midnight, or, while the wall reads
+        // a day before the governor's, at the start of the day after the governor's.
+        let after = s.day.tomorrow().ok().and_then(|d| start_of(d, &tz));
+        let next_at = after.map_or(next_day(now, &tz), |a| a.max(next_day(now, &tz)));
         let usage = |u: state::Use, l: Limit, queued: usize| Usage {
             running: u.running,
             at_once: l.at_once,

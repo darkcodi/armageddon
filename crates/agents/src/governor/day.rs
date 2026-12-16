@@ -40,6 +40,15 @@ pub fn day_of(at: Timestamp, tz: &TimeZone) -> Date {
     at.to_zoned_datetime(tz.clone()).date()
 }
 
+/// The first instant of the local day `day`: midnight, or the first instant that exists
+/// where midnight doesn't.
+pub fn start_of(day: Date, tz: &TimeZone) -> Option<Timestamp> {
+    day.to_zoned_datetime(tz.clone())
+        .and_then(|z| z.start_of_day())
+        .map(|z| z.timestamp())
+        .ok()
+}
+
 /// The first instant of the local day after the one `at` falls on: midnight, or the first
 /// instant that exists where midnight doesn't. 23- and 25-hour days turn where they should.
 pub fn next_day(at: Timestamp, tz: &TimeZone) -> Timestamp {

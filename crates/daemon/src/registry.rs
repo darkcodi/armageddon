@@ -337,17 +337,41 @@ impl Registry {
             .call(move |s| s.set_bridge_enabled(&row, enabled))
             .await?;
         self.update(id, |b| b.registration.enabled = enabled);
-        if !matches!(bridge.registration.mode, Mode::Command(_)) {
+        let command = matches!(bridge.registration.mode, Mode::Command(_));
+        if !enabled {
+            if command {
+                match self.supervisor.stop(id).await {
+                    Ok(()) | Err(SupervisorError::Unknown(_)) => {}
+                    Err(e) => return Err(RegistryError::Supervisor(e)),
+                }
+            }
             return Ok(());
         }
-        if enabled {
-            let item = self.read_item(id).await?;
-            self.start(id, &item);
-        } else {
-            match self.supervisor.stop(id).await {
-                Ok(()) | Err(SupervisorError::Unknown(_)) => {}
-                Err(e) => return Err(RegistryError::Supervisor(e)),
+        if !command && self.mapped(id) {
+            return Ok(());
+        }
+        // The item: a command bridge's variables, and an unmapped bridge's way back after a
+        // read at start that was refused (a dismissed unlock dialog). This is the one read
+        // again, and only because the person asked.
+        let item = match self.read_optional(id).await {
+            Ok(Some(item)) => item,
+            Ok(None) => {
+                self.set_error(id, Some(BridgeError::TokenMissing));
+                return Err(RegistryError::TokenMissing(id.clone()));
             }
+            Err(e) => {
+                let error = match &e {
+                    RegistryError::BadItem(_) => BridgeError::BadItem,
+                    other => BridgeError::KeyringUnavailable(other.to_string()),
+                };
+                self.set_error(id, Some(error));
+                return Err(e);
+            }
+        };
+        self.set_token(id, Some(item.token.digest()));
+        self.set_error(id, None);
+        if command {
+            self.start(id, &item);
         }
         Ok(())
     }
@@ -589,8 +613,11 @@ impl Registry {
         })
     }
 
-    /// Starts a command bridge; what goes wrong becomes its error.
+    /// Starts a command bridge; what goes wrong becomes its error. Its token is mapped in the
+    /// same step: no bridge runs with a token the map doesn't hold. Called under the bridge's
+    /// lock.
     fn start(&self, id: &BridgeId, item: &BridgeSecrets) {
+        self.set_token(id, Some(item.token.digest()));
         let Ok(launch) = self.launch(id, item) else {
             return;
         };

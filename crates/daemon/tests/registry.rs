@@ -946,19 +946,20 @@ async fn a_bridge_left_marked_removing_while_its_read_waits_is_never_mapped_or_s
     d.close().await;
 }
 
-/// Memory secrets that aren't reachable for the first `n` reads.
-struct NoBusYet {
+/// Memory secrets that answer the first `left` reads with `error`.
+struct Refusing {
     inner: Arc<MemorySecrets>,
     left: std::sync::atomic::AtomicUsize,
+    error: SecretsError,
 }
 
-impl Secrets for NoBusYet {
+impl Secrets for Refusing {
     fn get(&self, user: &str) -> Result<Option<String>, SecretsError> {
         let before = self
             .left
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
         if before.is_ok() {
-            return Err(SecretsError::Unavailable("no session bus".into()));
+            return Err(self.error.clone());
         }
         self.inner.get(user)
     }
@@ -975,14 +976,100 @@ async fn a_keyring_with_no_bus_yet_is_tried_again_until_it_answers() {
     let data = tempfile::tempdir().unwrap();
     let memory = Arc::new(MemorySecrets::new());
     let tokens = two_bridges(data.path(), &memory).await;
-    let secrets = Arc::new(NoBusYet {
+    let secrets = Arc::new(Refusing {
         inner: memory.clone(),
         left: 4.into(),
+        error: SecretsError::Unavailable("no session bus".into()),
     });
     let d = open_with(data.path(), secrets, SECOND, Duration::from_millis(50)).await;
     until_running(&d.sup, "confluence").await;
     assert_eq!(d.registry.resolve(tokens[1].expose()), Some(id("gitlab")));
     assert!(d.registry.list().iter().all(|b| b.error.is_none()));
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_refused_at_start_isnt_tried_again_and_set_enabled_is_the_way_back() {
+    let data = tempfile::tempdir().unwrap();
+    let memory = Arc::new(MemorySecrets::new());
+    let tokens = two_bridges(data.path(), &memory).await;
+    // The two reads at start, and the first set_enabled's: a dismissed unlock dialog.
+    let secrets = Arc::new(Refusing {
+        inner: memory.clone(),
+        left: 3.into(),
+        error: SecretsError::NoAccess("the person dismissed the dialog".into()),
+    });
+    let retry = Duration::from_millis(100);
+    let d = open_with(data.path(), secrets.clone(), SECOND, retry).await;
+    let code = |b: &str| d.registry.get(&id(b)).unwrap().error.map(|e| e.code());
+
+    // Well past the retry: nothing read again, so no dialog came back.
+    tokio::time::sleep(retry * 5).await;
+    for (b, token) in [("confluence", &tokens[0]), ("gitlab", &tokens[1])] {
+        assert_eq!(d.registry.resolve(token.expose()), None, "{b}");
+        assert_eq!(code(b), Some("keyring_unavailable"), "{b}");
+    }
+    assert_eq!(d.sup.status(&id("confluence")), None);
+
+    // A set_enabled whose read is refused says so on the bridge.
+    let refused = d.registry.set_enabled(&id("confluence"), true).await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(code("confluence"), Some("keyring_unavailable"));
+    assert_eq!(d.sup.status(&id("confluence")), None);
+
+    // The keyring answers now: each bridge comes back with the token it had.
+    d.registry
+        .set_enabled(&id("confluence"), true)
+        .await
+        .unwrap();
+    until_running(&d.sup, "confluence").await;
+    d.registry.set_enabled(&id("gitlab"), true).await.unwrap();
+    assert_eq!(
+        d.registry.resolve(tokens[0].expose()),
+        Some(id("confluence"))
+    );
+    assert_eq!(d.registry.resolve(tokens[1].expose()), Some(id("gitlab")));
+    assert_eq!((code("confluence"), code("gitlab")), (None, None));
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_enabled_whose_read_fails_says_why_on_the_bridge() {
+    let data = tempfile::tempdir().unwrap();
+    let memory = Arc::new(MemorySecrets::new());
+    two_bridges(data.path(), &memory).await;
+    let secrets = Arc::new(Refusing {
+        inner: memory.clone(),
+        left: 0.into(),
+        error: SecretsError::Failed("a D-Bus error".into()),
+    });
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    until_running(&d.sup, "confluence").await;
+    let confluence = id("confluence");
+    let code = || d.registry.get(&confluence).unwrap().error.map(|e| e.code());
+    assert_eq!(code(), None);
+
+    let refused = |want: &'static str| {
+        let d = &d;
+        let confluence = &confluence;
+        async move {
+            d.registry.set_enabled(confluence, false).await.unwrap();
+            let got = d.registry.set_enabled(confluence, true).await;
+            assert!(got.is_err(), "{want}: {got:?}");
+            let error = d.registry.get(confluence).unwrap().error.map(|e| e.code());
+            assert_eq!(error, Some(want));
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            assert!(!running(&d.sup, "confluence"), "{want}: not started");
+        }
+    };
+    secrets.left.store(1, Ordering::SeqCst);
+    refused("keyring_unavailable").await;
+    memory.delete("bridge/confluence").unwrap();
+    refused("token_missing").await;
+    memory
+        .set("bridge/confluence", "not a bridge's item")
+        .unwrap();
+    refused("keyring_item_unreadable").await;
     d.close().await;
 }
 

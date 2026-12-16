@@ -15,6 +15,7 @@ pub fn call_error(error: &CallError) -> &'static str {
         CallError::Busy => "Armageddon is busy. Try again",
         CallError::Disconnected => "Armageddon stopped before it answered",
         CallError::TooLarge => "That's too large to send",
+        CallError::Timeout => "Armageddon didn't answer",
     }
 }
 
@@ -71,6 +72,7 @@ mod tests {
             CallError::Busy,
             CallError::Disconnected,
             CallError::TooLarge,
+            CallError::Timeout,
         ] {
             assert!(!call_error(&e).is_empty(), "{e:?}");
         }

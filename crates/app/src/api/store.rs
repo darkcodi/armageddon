@@ -8,7 +8,7 @@
 //! Start, or a hello answered, starts the waits over.
 //!
 //! Everything that acts reads one switch, [`acting`], against the list of acting buttons,
-//! [`ACTING`]: Ready only when the daemon is live and granted the button's capability.
+//! [`ACTING`]: Ready only when the daemon is live and granted the capability its method needs.
 
 use std::future::Future;
 use std::io;
@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use armageddon_proto::local_api::paths::{self, PathError};
-use armageddon_proto::local_api::{Call, Capability, Topic};
+use armageddon_proto::local_api::{Call, Capability, Method, Topic};
 use futures::future::Either;
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Global, Task, WeakEntity};
 use jiff::Timestamp;
@@ -30,11 +30,21 @@ use crate::clock::Clock;
 use crate::model;
 use crate::ui::ButtonState;
 
-/// Every button that acts, on the pages that exist, with the capability it needs. A button
-/// reads its state through [`acting`], by its id here; one not listed is never Ready.
-pub const ACTING: &[(&str, Capability)] = &[
-    // Settings › Bridges, with none yet (frame `bridges-empty`).
-    ("add-bridge", Capability::Decide),
+/// Every button that acts, on the pages that exist, with the method it calls: its capability is
+/// the method's, so the two can't drift apart. A button reads its state through [`acting`], by
+/// its id here; one not listed is never Ready.
+pub const ACTING: &[(&str, Method)] = &[
+    // Settings › Bridges (frames `bridges`, `bridges-empty`).
+    ("add-bridge", Method::BridgesRegister),
+    // A bridge's page (frames `bridge-overview`, `bridge-coverage`).
+    ("bridge-enabled", Method::BridgesSetEnabled),
+    ("bridge-test", Method::BridgesTest),
+    ("bridge-scan", Method::BridgesScanNow),
+    ("bridge-restart", Method::BridgesRestart),
+    ("bridge-remove", Method::BridgesRemove),
+    ("token-reveal", Method::BridgesToken),
+    ("token-copy", Method::BridgesToken),
+    ("token-regenerate", Method::BridgesRegenerateToken),
 ];
 
 /// The waits between tries to connect: each failure waits the next, the last again and again.
@@ -124,6 +134,8 @@ pub struct Store {
     start_patience: Duration,
     /// Wakes the connecting task before its wait is out.
     wake: Option<flume::Sender<()>>,
+    /// Tells the pump a request went out, so it times the new deadline too.
+    rearm: Option<flume::Sender<()>>,
     cache: Option<PathBuf>,
     caching: Option<Task<()>>,
     /// The client's generation last drawn.
@@ -153,20 +165,20 @@ impl Store {
             client.restore(cached.data, cached.known_at);
         }
         let (wake, woken) = flume::bounded(1);
-        let supervisor =
-            match config.socket {
-                Ok(socket) => {
-                    let backoff = config.backoff;
-                    Some(cx.spawn(async move |this, cx| {
-                        supervise(this, socket, woken, backoff, cx).await
-                    }))
-                }
-                Err(e) => {
-                    super::log(format_args!("no daemon to connect to: {e}"));
-                    client.unreachable();
-                    None
-                }
-            };
+        let (rearm, rearmed) = flume::bounded(1);
+        let supervisor = match config.socket {
+            Ok(socket) => {
+                let backoff = config.backoff;
+                Some(cx.spawn(async move |this, cx| {
+                    supervise(this, socket, woken, rearmed, backoff, cx).await
+                }))
+            }
+            Err(e) => {
+                super::log(format_args!("no daemon to connect to: {e}"));
+                client.unreachable();
+                None
+            }
+        };
         Self {
             seen: client.generation(),
             client,
@@ -175,6 +187,7 @@ impl Store {
             start: Starting::Idle,
             start_patience: config.start_patience,
             wake: Some(wake),
+            rearm: Some(rearm),
             cache: config.cache,
             caching: None,
             was_live: false,
@@ -195,6 +208,7 @@ impl Store {
             start: Starting::Idle,
             start_patience: START_PATIENCE,
             wake: None,
+            rearm: None,
             cache: None,
             caching: None,
             seen: 0,
@@ -269,12 +283,14 @@ impl Store {
     /// A page shows `topic`.
     pub fn watch(&mut self, topic: Topic, cx: &mut Context<Self>) {
         self.client.watch(topic);
+        self.rearm();
         self.changed(cx);
     }
 
     /// A page stopped showing `topic`.
     pub fn unwatch(&mut self, topic: &Topic, cx: &mut Context<Self>) {
         self.client.unwatch(topic);
+        self.rearm();
         self.changed(cx);
     }
 
@@ -282,9 +298,18 @@ impl Store {
     pub fn call<C: Call>(
         &mut self,
         params: &C,
-    ) -> impl Future<Output = Result<C::Result, CallError>> + 'static {
+    ) -> impl Future<Output = Result<C::Result, CallError>> + 'static + use<C> {
         let answer = self.client.call(params);
+        self.rearm();
         async move { client::answer::<C>(answer?).await }
+    }
+
+    /// A request went out: the pump looks at the deadlines again.
+    fn rearm(&self) {
+        if let Some(rearm) = &self.rearm {
+            // Full means a look is already due.
+            let _ = rearm.try_send(());
+        }
     }
 
     /// The pill's Start: starts the daemon, and tries to connect at once.
@@ -425,7 +450,10 @@ impl Store {
 /// An acting button's state, from the one switch: Ready only when its capability can act now.
 /// A button not in [`ACTING`], or a window with no store, is Disabled.
 pub fn acting(id: &str, cx: &App) -> ButtonState {
-    let capability = ACTING.iter().find(|(i, _)| *i == id).map(|(_, c)| *c);
+    let capability = ACTING
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map(|(_, method)| method.capability());
     match (capability, Store::global(cx)) {
         (Some(capability), Some(store)) if store.read(cx).can(capability) => ButtonState::Ready,
         _ => ButtonState::Disabled,
@@ -437,6 +465,7 @@ async fn supervise(
     this: WeakEntity<Store>,
     socket: PathBuf,
     woken: flume::Receiver<()>,
+    rearmed: flume::Receiver<()>,
     backoff: Vec<Duration>,
     cx: &mut AsyncApp,
 ) {
@@ -459,8 +488,8 @@ async fn supervise(
                 }
                 let mut was_live = false;
                 loop {
-                    // The next event, or the oldest unanswered hello or subscribe running out
-                    // of patience, whichever comes first.
+                    // The next event, the first request still waiting running out of time, or a
+                    // new request, whose deadline may come first: whichever comes first.
                     let Ok(due) = this.update(cx, |this, _| this.client.due()) else {
                         return;
                     };
@@ -472,8 +501,10 @@ async fn supervise(
                         None => Either::Right(futures::future::pending::<()>()),
                     };
                     let next = events.recv_async();
-                    futures::pin_mut!(next, deadline);
-                    let batch: Vec<Event> = match futures::future::select(next, deadline).await {
+                    let rearm = rearmed.recv_async();
+                    futures::pin_mut!(next, deadline, rearm);
+                    let wait = futures::future::select(deadline, rearm);
+                    let batch: Vec<Event> = match futures::future::select(next, wait).await {
                         Either::Left((Ok(first), _)) => {
                             std::iter::once(first).chain(events.try_iter()).collect()
                         }
@@ -687,6 +718,85 @@ mod tests {
         });
     }
 
+    /// Calls `params` on a fake that never answers `method`, and gives back the store and the
+    /// call's result, which is `None` until it comes.
+    async fn unanswered<C: Call + 'static>(
+        method: &str,
+        params: C,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Store>,
+        Arc<Mutex<Option<Result<C::Result, CallError>>>>,
+        tempfile::TempDir,
+        FakeDaemon,
+    )
+    where
+        C::Result: Send,
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        fake.silence(method);
+        let store = open(config(dir.path(), never()), cx);
+        until(&store, cx, live).await;
+        let call = store.update(cx, |s, _| s.call(&params));
+        let result = Arc::new(Mutex::new(None));
+        let put = result.clone();
+        cx.spawn(async move |_| *put.lock().unwrap() = Some(call.await))
+            .detach();
+        assert!(fake.wait_for(method, 1));
+        cx.run_until_parked();
+        (store, result, dir, fake)
+    }
+
+    #[gpui::test]
+    async fn a_call_never_answered_fails_at_its_deadline_and_the_app_is_offline(
+        cx: &mut TestAppContext,
+    ) {
+        use armageddon_proto::local_api::bridges::GetBridge;
+        let get = GetBridge {
+            id: "slack".parse().unwrap(),
+        };
+        let (store, result, _dir, _fake) = unanswered("bridges.get", get, cx).await;
+        cx.executor()
+            .advance_clock(client::ANSWER_PATIENCE - Duration::from_millis(1));
+        cx.run_until_parked();
+        assert!(result.lock().unwrap().is_none());
+        assert!(store.read_with(cx, |s, _| s.client().live()));
+
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(
+            result.lock().unwrap().take().map(|r| r.map(|_| ())),
+            Some(Err(CallError::Timeout))
+        );
+        assert!(matches!(
+            store.read_with(cx, |s, _| s.pill()),
+            Some(Pill::Offline { .. })
+        ));
+    }
+
+    #[gpui::test]
+    async fn a_keyring_call_waits_past_the_daemons_120_s(cx: &mut TestAppContext) {
+        use armageddon_proto::local_api::bridges::RevealToken;
+        let reveal = RevealToken {
+            id: "splunk".parse().unwrap(),
+        };
+        let (store, result, _dir, _fake) = unanswered("bridges.token", reveal, cx).await;
+        cx.executor().advance_clock(Duration::from_secs(120));
+        cx.run_until_parked();
+        assert!(result.lock().unwrap().is_none());
+        assert!(store.read_with(cx, |s, _| s.client().live()));
+
+        cx.executor()
+            .advance_clock(client::KEYRING_PATIENCE - Duration::from_secs(120));
+        cx.run_until_parked();
+        assert_eq!(
+            result.lock().unwrap().take().map(|r| r.map(|_| ())),
+            Some(Err(CallError::Timeout))
+        );
+        assert!(!store.read_with(cx, |s, _| s.client().connected()));
+    }
+
     #[gpui::test]
     async fn the_daemon_goes_away_and_comes_back_with_no_restart(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
@@ -815,7 +925,12 @@ mod tests {
     async fn every_acting_button_reads_the_one_switch(cx: &mut TestAppContext) {
         assert!(!ACTING.is_empty());
         let states = |cx: &mut TestAppContext| -> Vec<(Capability, ButtonState)> {
-            cx.update(|cx| ACTING.iter().map(|(id, c)| (*c, acting(id, cx))).collect())
+            cx.update(|cx| {
+                ACTING
+                    .iter()
+                    .map(|(id, m)| (m.capability(), acting(id, cx)))
+                    .collect()
+            })
         };
         // No store at all: nothing acts.
         assert!(states(cx).iter().all(|(_, s)| *s == ButtonState::Disabled));
@@ -865,6 +980,27 @@ mod tests {
         assert_eq!(
             store.read_with(cx, |s, _| s.pill()),
             Some(Pill::Updated { restart: false })
+        );
+
+        // Read alone: nothing acts, Operate's buttons included.
+        let kinds: std::collections::HashSet<_> =
+            ACTING.iter().map(|(_, m)| m.capability()).collect();
+        assert!(kinds.contains(&Capability::Operate) && kinds.contains(&Capability::Decide));
+        fake.set_hello(Response {
+            id: 0,
+            outcome: Ok(json!({
+                "daemon_version": "0.1.0",
+                "api_version": 1,
+                "capabilities": ["read"],
+            })),
+        });
+        fake.hang_up();
+        until(&store, cx, |s| !s.client().live()).await;
+        cx.executor().advance_clock(Duration::from_millis(250));
+        until(&store, cx, |s| s.client().live()).await;
+        assert!(
+            states(cx).iter().all(|(_, s)| *s == ButtonState::Disabled),
+            "read only"
         );
     }
 

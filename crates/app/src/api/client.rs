@@ -10,11 +10,10 @@
 //!   over a gap: until the fresh snapshot comes, the old one stays and takes no pushes.
 //! - **Offline keeps what it knew.** When the connection ends, the data stays as it was then,
 //!   with that time, and every call fails until hello again.
-//! - **Answers in time.** Hello, and each subscribe the client sends on its own, is answered
-//!   within [`ANSWER_PATIENCE`] or the connection is closed as offline: a daemon that accepts
-//!   and never answers (wedged, or stopped with its socket still listening) shows the pill, not
-//!   old data as if it were current. Calls get their own deadlines per method, with the first
-//!   the UI makes (M3-bridges): the daemon holds a keyring call up to 120 s.
+//! - **Answers in time.** Every request is answered within its method's [`deadline`] or the
+//!   connection is closed as offline, and a call past it fails with [`CallError::Timeout`]: a
+//!   daemon that accepts and never answers (wedged, or stopped with its socket still listening)
+//!   shows the pill, not old data as if it were current.
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
@@ -27,7 +26,7 @@ use armageddon_proto::local_api::wire::{
 };
 use armageddon_proto::local_api::{
     Bridge, BridgesChange, Call, Capability, ClientHello, ClientKind, CoverageChange,
-    DecideRefused, HelloResult, PushData, ScopeSummary, Snapshot, Subscribed, Topic,
+    DecideRefused, HelloResult, Method, PushData, ScopeSummary, Snapshot, Subscribed, Topic,
 };
 use futures::channel::oneshot;
 use jiff::Timestamp;
@@ -75,10 +74,36 @@ pub enum CallError {
     /// The request would be over the line limit.
     #[error("too large")]
     TooLarge,
+    /// No answer within the method's [`deadline`]: the connection was closed as offline.
+    #[error("timed out")]
+    Timeout,
 }
 
-/// How long hello, and a subscribe the client sent on its own, may wait for its answer.
+/// How long most requests may wait for their answer: hello, subscribe, and calls the daemon
+/// answers from what it has.
 pub const ANSWER_PATIENCE: Duration = Duration::from_secs(10);
+
+/// A call the daemon answers by calling the bridge: past the bridge's own connect (2 s) and
+/// answer (10 s) limits, with room for the answer.
+pub const BRIDGE_PATIENCE: Duration = Duration::from_secs(20);
+
+/// A call that may wait on the keyring, which can ask the person (a macOS keychain prompt): the
+/// daemon gives the keyring up to 120 s, and this leaves room for its answer.
+pub const KEYRING_PATIENCE: Duration = Duration::from_secs(150);
+
+/// How long `method` may wait for its answer.
+pub fn deadline(method: Method) -> Duration {
+    match method {
+        Method::BridgesRegister
+        | Method::BridgesUpdate
+        | Method::BridgesRegenerateToken
+        | Method::BridgesRemove
+        | Method::BridgesToken
+        | Method::BridgesSettingsPut => KEYRING_PATIENCE,
+        Method::BridgesTest | Method::BridgesSettingsGet => BRIDGE_PATIENCE,
+        _ => ANSWER_PATIENCE,
+    }
+}
 
 /// The client's monotonic clock: the executor's in the app, so tests can advance it.
 pub type Monotonic = Box<dyn Fn() -> Instant>;
@@ -91,14 +116,14 @@ pub enum Flow {
 }
 
 /// One answer on its way: the daemon's reply to one call.
-pub type Answer = oneshot::Receiver<Response>;
+pub type Answer = oneshot::Receiver<Result<Response, CallError>>;
 
 enum Pending {
     Hello,
     Subscribe(Topic),
     /// An unsubscribe's answer, which nothing waits for.
     Quiet,
-    Call(oneshot::Sender<Response>),
+    Call(oneshot::Sender<Result<Response, CallError>>),
 }
 
 struct Watch {
@@ -111,8 +136,8 @@ struct Watch {
 pub struct Client {
     version: String,
     clock: Monotonic,
-    /// When each hello and subscribe still waiting was sent, by request id.
-    asked: HashMap<u64, Instant>,
+    /// Each request still waiting: by id, its method and when it runs out of time.
+    asked: HashMap<u64, (Method, Instant)>,
     conn: Option<Conn>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
@@ -286,32 +311,40 @@ impl Client {
         }
     }
 
-    /// When the oldest hello or subscribe still waiting runs out of patience, if one is waiting.
+    /// When the first request still waiting runs out of time, if one is waiting.
     pub fn due(&self) -> Option<Instant> {
-        self.asked
-            .values()
-            .min()
-            .map(|asked| *asked + ANSWER_PATIENCE)
+        self.asked.values().map(|(_, due)| *due).min()
     }
 
-    /// Closes the connection as offline, at `now`, if an answer is overdue. What was known is
+    /// Closes the connection as offline, at `now`, if an answer is overdue: the calls past their
+    /// deadline fail with [`CallError::Timeout`], the rest as on any close. What was known is
     /// kept, with the time it was last true.
     pub fn expire(&mut self, now: Timestamp) -> Flow {
         if self.conn.is_none() {
             return Flow::Closed;
         }
-        match self.due() {
-            Some(due) if due <= (self.clock)() => {
-                let what = if self.live() { "a subscribe" } else { "hello" };
-                super::log(format_args!(
-                    "the daemon didn't answer {what} within {} s",
-                    ANSWER_PATIENCE.as_secs()
-                ));
-                self.close(now);
-                Flow::Closed
+        let at = (self.clock)();
+        let overdue: Vec<(u64, Method)> = self
+            .asked
+            .iter()
+            .filter(|(_, (_, due))| *due <= at)
+            .map(|(id, (method, _))| (*id, *method))
+            .collect();
+        let Some((_, first)) = overdue.first() else {
+            return Flow::Open;
+        };
+        super::log(format_args!(
+            "the daemon didn't answer {} within {} s",
+            first.as_str(),
+            deadline(*first).as_secs()
+        ));
+        for (id, _) in &overdue {
+            if let Some(Pending::Call(tx)) = self.pending.remove(id) {
+                let _ = tx.send(Err(CallError::Timeout));
             }
-            _ => Flow::Open,
         }
+        self.close(now);
+        Flow::Closed
     }
 
     /// A page shows `topic`: subscribe, if it's the first.
@@ -377,9 +410,8 @@ impl Client {
             SendError::Full => CallError::Busy,
             SendError::Closed => CallError::Offline,
         })?;
-        if matches!(pending, Pending::Hello | Pending::Subscribe(_)) {
-            self.asked.insert(id, (self.clock)());
-        }
+        self.asked
+            .insert(id, (C::METHOD, (self.clock)() + deadline(C::METHOD)));
         self.pending.insert(id, pending);
         Ok(())
     }
@@ -418,7 +450,7 @@ impl Client {
             }
             Pending::Quiet => Flow::Open,
             Pending::Call(tx) => {
-                let _ = tx.send(response);
+                let _ = tx.send(Ok(response));
                 Flow::Open
             }
         }
@@ -559,7 +591,7 @@ fn apply(data: &mut Data, change: PushData) {
 
 /// The answer to a call, as its method's type.
 pub async fn answer<C: Call>(answer: Answer) -> Result<C::Result, CallError> {
-    let response = answer.await.map_err(|_| CallError::Disconnected)?;
+    let response = answer.await.map_err(|_| CallError::Disconnected)??;
     response.result::<C>().map_err(CallError::Api)
 }
 
@@ -639,7 +671,7 @@ mod tests {
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
                 if let Ok(Some(response)) = answer.try_recv() {
-                    let result = response.result::<C>().unwrap();
+                    let result = response.unwrap().result::<C>().unwrap();
                     return serde_json::to_value(result).unwrap();
                 }
                 let left = deadline.checked_duration_since(Instant::now()).unwrap();

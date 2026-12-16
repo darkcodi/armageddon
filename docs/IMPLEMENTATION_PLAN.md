@@ -117,10 +117,24 @@ protocol/v1/schemas/   generated from proto, committed, checked in CI
 
 ### 3.3 The local API
 
-- **Framing**: newline-delimited JSON on the Unix socket. A request `{id, method, params}` is
-  answered by `{id, result}` or `{id, error}`; after `subscribe`, the daemon pushes
-  `{topic, data}`. There's no HTTP here, so the app needs neither tokio nor an HTTP stack: a
-  reader thread feeds a channel that a GPUI task drains.
+- **Framing**: newline-delimited JSON on the Unix socket (0600, in a 0700 folder), at most 16 MiB
+  a line. A longer line closes the connection. S4 measured it.
+  - The first request is `hello`. It returns the API version and the capabilities granted to the
+    connection, so the app knows whether it may decide and can say so when it may not (after a
+    reinstall, until it restarts).
+  - A request `{id, method, params}` is answered by `{id, result}` or
+    `{id, error: {code, message}}`.
+  - After `subscribe`, the daemon pushes `{topic, seq, data}`. `seq` rises by one per push on a
+    topic, and the `subscribe` reply carries a snapshot and the `seq` it reflects.
+  - Each subscriber has a bounded queue. One more than 1,024 pushes behind gets
+    `{topic: "lagged", data: {topic, missed}}`, and its subscription ends. The client subscribes
+    again and takes a fresh snapshot. Nothing buffers without bound, and no gap goes unreported.
+  - There's no HTTP here, so the app needs neither tokio nor an HTTP stack. A reader thread
+    parses each line into a bounded flume channel. A GPUI task awaits `recv_async`, then drains
+    the rest with `try_iter`. When the channel is full, the reader waits, the socket fills, and
+    the lag rule takes over.
+  - If the socket answers, a second daemon refuses to start. A socket that refuses connections is
+    stale and is replaced.
 - **Content**: domain objects, plus facts only the domain can compute (who has waited since when,
   coverage per scope, needs-you counts). All wording is the app's, so the copy lives in one place.
 - **Capabilities**, per connection:
@@ -129,11 +143,13 @@ protocol/v1/schemas/   generated from proto, committed, checked in CI
 | --- | --- | --- |
 | `read` | Everything you can see | Every client |
 | `operate` | Defer, dismiss, notes, watches, scan now, start and stop agents | The app, `armctl`, the assistant |
-| `decide` | Approve, edit and approve, autonomy, rules, bridges and their secrets | The app only, recognised by peer credentials: `SO_PEERCRED` and `/proc/<pid>/exe` on Linux, `LOCAL_PEERPID` and `proc_pidpath` on macOS |
+| `decide` | Approve, edit and approve, autonomy, rules, bridges and their secrets | The app only, recognised by peer credentials once, at accept: the peer's uid must be ours, and its executable's path must be the `armageddon` beside the daemon's own (§3.7). A binary deleted since the app started fails |
 
 Agents reach the daemon through MCP, with their role's tools (§3.5). `armctl` has no `decide`
 verbs in v1. Processes that run as you are not a hard boundary, so the real guard is the tools:
-only the coder has a shell, and that shell is fenced. The peer check raises the bar for the rest.
+only the coder has a shell, and that shell is fenced. The peer check raises the bar for the rest:
+it stops `armctl` and other socket clients, not a process that runs the app's binary its own way
+(S4 answer).
 
 ### 3.4 The decision path
 
@@ -238,11 +254,11 @@ event ─▶ ingest: validate, dedupe, revisions, late ─▶ correlate: subject
 
 | | Linux | macOS |
 | --- | --- | --- |
-| Service | systemd user unit | launchd agent |
-| Keyring | Secret Service over D-Bus | Keychain |
+| Service | systemd user unit, `WantedBy=default.target`, no socket activation; the bus is found at `$XDG_RUNTIME_DIR/bus` | launchd agent, `RunAtLoad`, `KeepAlive` on failure, Aqua session |
+| Keyring | Secret Service over D-Bus, through zbus (no libdbus); `keyring-core` with its store built on demand | Keychain, through `apple-native-keyring-store` |
 | Notifications | `org.freedesktop.Notifications` | `UNUserNotificationCenter`, which needs an app bundle |
 | Window | Wayland and X11; the app draws its own window controls (frame `inbox-linux`) | Traffic lights inset into the sidebar |
-| Peer check | `SO_PEERCRED`, `/proc/<pid>/exe` | `LOCAL_PEERPID`, `proc_pidpath` |
+| Peer check | `SO_PEERCRED`, `/proc/<pid>/exe`, `SO_PEERPIDFD` against pid reuse | `getpeereid`, `LOCAL_PEERPID` (not tokio's `LOCAL_PEEREPID`), `proc_pidpath` |
 | Install | `cargo xtask install`: binaries, unit, `.desktop` file, icon | `cargo xtask bundle`: `Armageddon.app` and the launch agent |
 
 ## 4. Milestones
@@ -284,6 +300,142 @@ when it is done.
 | S2 Terminal | Can our own GPUI element host a full-screen TUI through `alacritty_terminal`, or is one of the other candidates vision names better? | `claude --resume <id>` is usable in the app: colours, cursor, resize, scrollback, selection and copy, paste, mouse, the alternate screen |
 | S3 Claude driver | Does the stream-json driver do everything §3.5 needs? | A scripted session calls our MCP tool; hits a tool outside its list and has the prompt answered by our host; returns `--json-schema` output; is interrupted mid-turn; resumes with the same id after an interactive `claude --resume` in between; reports usage and cost; has exactly the tools `--tools` names; and keeps no auto-memory. S3 also records whether Claude Code's own Bash sandbox setting can fence the coder at the OS level |
 | S4 API and service | Does newline-delimited JSON over a Unix socket feed GPUI smoothly without tokio, and does the service work on both OSes? | The app takes 50 pushes a second with no dropped frames; the peer check tells the app from `armctl`; the daemon, run as a systemd user unit and as a launchd agent, reads and writes a keyring item without a prompt |
+
+#### S4 answer: the daemon half
+
+The code is in [`spikes/s4-api/`](../spikes/s4-api/), and its README reruns every figure. Measured
+on 2026-12-15 on the Fedora host (Linux 7.2), release build. The app half, GPUI's frames while
+draining, belongs to the app lane. Here, a loop that drains every 1/120 s stands in for GPUI.
+
+**Framing works, with plenty of headroom.** The design is in §3.3. Pushes went daemon → socket →
+reader thread (which parses the JSON) → bounded flume channel (4,096) → a drain each frame:
+
+| Pushes a second | Payload | Latency p50 / p99 / max | Most in one frame | CPU, client / daemon |
+| --- | --- | --- | --- | --- |
+| 50 | 1 KiB | 4.6 / 8.3 / 8.5 ms | 1 | 0.3% / 0.3% |
+| 50 | 16 KiB | 4.4 / 8.3 / 8.5 ms | 1 | 0.3% / 0.5% |
+| 1,000 | 1 KiB | 4.2 / 8.3 / 8.7 ms | 10 | 0.6% / 0.8% |
+| 1,000 | 16 KiB | 4.2 / 8.3 / 8.6 ms | 10 | 1.2% / 1.4% |
+| 200,000 | 1 KiB | 4.0 / 8.2 / 8.5 ms | 2,043 | 20.5% / 14.7% |
+
+- Latency runs from the daemon stamping a push to the frame that drains it. Nearly all of it is
+  the wait for the next frame (8.3 ms at most).
+- No run lost a push. While 1,000 pushes a second flowed, a request's round trip had a p99 of
+  0.2 ms.
+- A client that stopped draining for 12 s at 1,000 a second took the daemon from 4.7 to a 5.8 MiB
+  peak. Once it drained the queue it got `lagged` (6,528 missed), subscribed again, and the
+  pushes resumed.
+- One reader serves both replies and pushes, in order, so a full channel also holds back replies.
+  The app must drain all the time, which a GPUI task awaiting `recv_async` does.
+
+**The peer check tells the app from `armctl` at 25–36 µs a connection** (p50; p99 39–86 µs). It
+runs once, at accept, and the hello reply carries its verdict.
+
+| Case | What the check concluded |
+| --- | --- |
+| The app; `armctl` | `read`, `operate`, `decide`; `read`, `operate` |
+| A renamed copy, or a copy in another folder | Other |
+| A hard link under another name | By path: other. By inode: the app |
+| The binary replaced while the app runs (renamed over, or deleted and copied) | `/proc/<pid>/exe` reads `… (deleted)`. By path: other until the app restarts. By inode it still matches, since it runs the inode the daemon saw at start; the *restarted* app then fails until the daemon restarts |
+| Connect, hand the socket to a helper, exec the real app | Checked at hello: the attacker always wins. Checked at accept: it won 1–2 times in 50, and every time against a daemon 50 ms slow to look |
+| `LD_PRELOAD` into the real app | Passes. It shows in `/proc/<pid>/environ` |
+| The app sets `PR_SET_DUMPABLE 0` | `/proc/<pid>/exe` gives EACCES, so other. Anti-ptrace hardening rules this check out |
+
+- **Compare by path**, against the daemon's sibling binaries (`current_exe()`'s folder: works for
+  `~/.local/bin`, `target/debug` and `Armageddon.app/Contents/MacOS`). macOS has no
+  `/proc/<pid>/exe` to stat, so an inode there would be the file at the path *now*. A hard link
+  still runs our own code. And the inode check fails every freshly installed app until the daemon
+  restarts. With paths, a running app loses `decide` after a reinstall until it restarts, and
+  hello tells it so.
+- **It stops** an agent or a script that uses `armctl` or its own socket client.
+- **It doesn't stop** a process running as you that runs our binary its own way: the exec race,
+  retried; `LD_PRELOAD`; a debugger over a child it started (`ptrace_scope` is 1 here, which allows
+  that). It doesn't stop one that rewrites the binary either. So the guard stays the agents'
+  tools, as above.
+- On Linux, `SO_PEERPIDFD` (6.5+) is polled after the `/proc` reads, so a pid reused meanwhile
+  counts as other.
+- On macOS, tokio's `peer_cred` reads `LOCAL_PEEREPID`, the *effective* pid, which a delegating
+  process can set to another's. The daemon calls `getsockopt(LOCAL_PEERPID)` itself. That path,
+  and `keyring` with its Keychain store, pass `cargo check --target aarch64-apple-darwin` with no
+  C build script, but nothing has run them. Unknown until a Mac runs them: what `proc_pidpath`
+  reports for a deleted binary.
+
+**The service.** The files are in `spikes/s4-api/service/`.
+
+- systemd: `Type=exec`, `Restart=on-failure`, `KillMode=mixed` (the daemon stops its own bridges
+  and agents), `RuntimeDirectory=armageddon`, `WantedBy=default.target`. `systemd-analyze --user
+  verify` passes. It needs no `PassEnvironment` and no bus address. There's no socket
+  activation: the daemon runs all the time, and the app connects with a short retry after
+  starting it.
+- launchd: `RunAtLoad`, `KeepAlive` on failure, `LimitLoadToSessionType Aqua` (the login
+  keychain), with absolute paths written in by the installer. The label `dev.armageddon.daemon`
+  holds a place until M3 picks the bundle id.
+
+**The keyring.**
+
+- On Linux, `keyring` 4.2.0 uses zbus with pure-Rust crypto. `cargo tree` has no `libdbus-sys` and
+  no OpenSSL, so no system package is needed. zbus runs its own executor and blocks its caller,
+  so the daemon calls it from `spawn_blocking` (checked).
+- Tested on a private bus with a throwaway gnome-keyring, never yours, in a user unit's
+  environment: `XDG_RUNTIME_DIR` set, `DBUS_SESSION_BUS_ADDRESS` unset. zbus found
+  `$XDG_RUNTIME_DIR/bus`. A write took 17–26 ms, a read under 1 ms, a delete 7–9 ms, with no
+  prompt. With no bus at all, it failed with `NoDefaultStore`.
+- With the collection locked, a write or read failed at once with `NoStorageAccess(Prompt)`; there
+  was no prompter. On a desktop the store calls `Unlock`, which shows the unlock dialog and blocks
+  until it's answered. So a keyring call never sits on a path that waits; it runs with a
+  timeout, and a failure shows as the bridge's error (§7).
+- `keyring`'s `Entry` picks its store once per process. If the bus isn't up at the first call,
+  every later call fails until the daemon restarts, and a unit can start before
+  `pam_gnome_keyring` has unlocked the keyring. So M2 links `keyring-core` with
+  `zbus-secret-service-keyring-store` and `apple-native-keyring-store` directly, as `keyring`'s
+  own docs advise apps to, and builds the store when it's needed, again after a failure.
+- A real session can't be tested here. These steps are for you, and touch only the item
+  `armageddon-s4-test`.
+
+On Linux (Fedora desktop), from `spikes/s4-api`:
+
+```sh
+cargo build --release && B=$PWD/target/release S=$XDG_RUNTIME_DIR/armageddon-s4/api.sock
+systemd-run --user --wait --pipe --collect $B/keyring-probe all
+systemd-run --user --unit armageddon-s4 --collect $B/armageddond --keyring-probe all --socket $S
+sleep 2; journalctl --user -u armageddon-s4 -o cat; $B/armageddon --socket $S; $B/armctl --socket $S
+systemctl --user stop armageddon-s4
+```
+
+What to look for:
+- `set`, `get` and `delete` are `Ok`, twice, with no dialog.
+- The first line shows which bus address a user service gets.
+- `armageddon` prints caps with `decide` and `"decided":true`; `armctl` prints `read`, `operate`
+  and `"error":"forbidden"`.
+
+On macOS, from `spikes/s4-api`:
+
+```sh
+cargo build --release && B=$PWD/target/release L=~/Library/LaunchAgents/dev.armageddon.s4.plist
+S="$HOME/Library/Application Support/Armageddon-s4/api.sock"
+cat > $L <<EOF
+<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+<key>Label</key><string>dev.armageddon.s4</string><key>RunAtLoad</key><true/>
+<key>LimitLoadToSessionType</key><string>Aqua</string>
+<key>ProgramArguments</key><array><string>$B/armageddond</string><string>--keyring-probe</string>
+<string>all</string><string>--socket</string><string>$S</string></array>
+<key>StandardOutPath</key><string>$HOME/Library/Logs/armageddon-s4.log</string>
+<key>StandardErrorPath</key><string>$HOME/Library/Logs/armageddon-s4.log</string></dict></plist>
+EOF
+launchctl bootstrap gui/$(id -u) $L; sleep 3; cat ~/Library/Logs/armageddon-s4.log
+$B/armageddon --socket "$S"; $B/armctl --socket "$S"; launchctl bootout gui/$(id -u)/dev.armageddon.s4
+$B/keyring-probe set && cargo rustc --release --bin keyring-probe -- -C debuginfo=1 && $B/keyring-probe get
+$B/keyring-probe delete; rm $L ~/Library/Logs/armageddon-s4.log
+```
+
+What to look for:
+- The log shows `set`, `get` and `delete` `Ok` with no dialog. If one asks, note its words.
+- `armageddon` and `armctl` print what they print on Linux.
+- After the rebuild (`cargo rustc … -C debuginfo=1` changes the binary), `get` probably shows
+  "keyring-probe wants to use your confidential information…". Note whether it does. If it
+  does, every rebuilt or reinstalled daemon will ask once per item, and M3 signs local builds
+  with a stable identity.
+- A "Background Items Added" notice is expected.
 
 **Done when** CI is green on both OSes and S1–S4 have written answers: the UI crates, the
 terminal approach, the API framing, and the Claude flags per role.

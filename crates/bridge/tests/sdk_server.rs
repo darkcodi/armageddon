@@ -346,3 +346,51 @@ async fn an_unknown_endpoint_or_method_gets_a_spec_error_body() {
         );
     }
 }
+
+/// A `validate` that panics answers `500` in fixed words and stores nothing; a
+/// `restart_required` that panics stores the settings and asks for a restart. Each is logged
+/// once.
+#[tokio::test]
+async fn a_panic_in_validate_or_restart_required_is_answered() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    let base = started.running.base_url().to_string();
+
+    let (status, reply) = put_settings(
+        &base,
+        &json!({"base_revision": "r0", "values": {"room": "panic"}}),
+    )
+    .await;
+    assert_eq!(status, 500, "{reply}");
+    assert_eq!(reply["error"]["code"], "internal");
+    assert_eq!(
+        reply["error"]["message"],
+        "the bridge failed while checking these settings"
+    );
+    let errors = started.lines.at(Level::Error);
+    assert_eq!(
+        errors.iter().filter(|l| l.contains("validate")).count(),
+        1,
+        "{errors:?}"
+    );
+
+    // Nothing was stored: r0 is still the base.
+    let (status, reply) = put_settings(
+        &base,
+        &json!({"base_revision": "r0", "values": {"room": "ops", "interval_minutes": 99}}),
+    )
+    .await;
+    assert_eq!(status, 200, "{reply}");
+    assert_eq!(reply["restart_required"], true);
+    let errors = started.lines.at(Level::Error);
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|l| l.contains("restart_required"))
+            .count(),
+        1,
+        "{errors:?}"
+    );
+    assert!(!started.lines.text().contains("fell over"));
+}

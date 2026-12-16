@@ -68,6 +68,7 @@ impl Bridge for Actor {
 
     fn check_payload(&self, action: &ActionRequest) -> Vec<Problem> {
         match action.payload.get("do").and_then(Value::as_str) {
+            Some("panic-check") => panic!("check_payload fell over"),
             Some(_) => Vec::new(),
             None => vec![Problem::new("do", "say what to do")],
         }
@@ -580,6 +581,36 @@ async fn a_panic_in_act_makes_that_action_unknown_and_the_next_still_runs() {
         "{errors:?}"
     );
     assert!(!started.lines.text().contains("secret-ish"));
+}
+
+/// A panic in `check_payload` answers `500` in fixed words, keeps nothing, and is logged; the next
+/// action is served.
+#[tokio::test]
+async fn a_panic_in_check_payload_is_a_500_and_nothing_is_kept() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let actor = Actor::default();
+    let started = start(actor.clone(), &daemon, dir.path()).await;
+    let (status, error) = post(&started, &mark(1, "panic-check")).await;
+    assert_eq!(status, 500);
+    assert_eq!(error["error"]["code"], "internal");
+    assert_eq!(
+        error["error"]["message"],
+        "the bridge failed while checking this action"
+    );
+    let errors = started.lines.at(Level::Error);
+    assert_eq!(
+        errors.iter().filter(|l| l.contains(&key(1))).count(),
+        1,
+        "{errors:?}"
+    );
+    assert!(!started.lines.text().contains("fell over"));
+    assert_eq!(post(&started, &mark(2, "succeed")).await.0, 202);
+    assert_eq!(outcome(&daemon, &key(2)).await["status"], "succeeded");
+    // Nothing was kept: the key is unknown, and checked again.
+    assert_eq!(get(&started, &key(1)).await.0, 404);
+    assert_eq!(post(&started, &mark(1, "panic-check")).await.0, 500);
+    assert_eq!(actor.acts_of(&key(1)), 0);
 }
 
 /// A bridge whose `configure` panics the first time only.

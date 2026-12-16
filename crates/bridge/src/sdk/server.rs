@@ -7,7 +7,9 @@ use armageddon_proto::actions::{ActionReply, ActionRequest};
 use armageddon_proto::error::from_slice;
 use armageddon_proto::limits::MAX_CALL_BODY_BYTES;
 use armageddon_proto::requests::{RequestCall, RequestReply};
-use armageddon_proto::{ErrorBody, ErrorCode, ErrorDetail, Health, SettingsPut, SettingsPutReply};
+use armageddon_proto::{
+    ErrorBody, ErrorCode, ErrorDetail, Health, Problem, SettingsPut, SettingsPutReply,
+};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -21,6 +23,7 @@ use serde::Serialize;
 
 use super::actions;
 use super::auth::TokenCheck;
+use super::guard::{Panicked, caught};
 use super::keys::Accept;
 use super::requests;
 use super::settings::{PutError, Settings};
@@ -180,15 +183,46 @@ async fn settings_put(
     let shared = app.shared.clone();
     let hooks = app.hooks.clone();
     let stored = tokio::task::spawn_blocking(move || {
-        shared
-            .settings
-            .put(put, |settings| hooks.validate(settings))
-            .map(|(old, new)| {
-                let restart_required = hooks.restart_required(&old, &new);
-                (new.revision().clone(), restart_required)
+        // A `validate` that panics stores nothing: one problem stands in for its answer.
+        let mut panicked = false;
+        let stored = shared.settings.put(put, |settings| {
+            caught(|| hooks.validate(settings)).unwrap_or_else(|Panicked| {
+                panicked = true;
+                vec![Problem::new("", "validate panicked")]
             })
+        });
+        if panicked {
+            shared
+                .log
+                .error("settings: validate panicked; the settings are refused");
+            return Err(None);
+        }
+        // Stored: a `restart_required` that panics asks for the restart, the safe side.
+        stored.map_err(Some).map(|(old, new)| {
+            let restart_required =
+                caught(|| hooks.restart_required(&old, &new)).unwrap_or_else(|Panicked| {
+                    shared.log.error(
+                        "settings: restart_required panicked; the settings are stored and a \
+                         restart is asked for",
+                    );
+                    true
+                });
+            (new.revision().clone(), restart_required)
+        })
     })
     .await;
+    let stored = match stored {
+        Ok(Err(None)) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                "the bridge failed while checking these settings",
+            );
+        }
+        Ok(Ok(stored)) => Ok(Ok(stored)),
+        Ok(Err(Some(e))) => Ok(Err(e)),
+        Err(e) => Err(e),
+    };
     match stored {
         Ok(Ok((revision, restart_required))) => {
             app.shared.request_configure();
@@ -235,7 +269,6 @@ async fn settings_put(
     }
 }
 
-/// Actions and requests arrive with the SDK's second half (M1-sdk-work).
 /// `POST /v1/actions` (SPEC §9.4).
 async fn action_post(
     State(app): State<Arc<App>>,
@@ -260,7 +293,17 @@ async fn action_post(
         }
     };
     let now = app.shared.clock.now();
-    let refusal = actions::check(&app.shared, app.hooks.as_ref(), &action, now);
+    let Ok(refusal) = actions::check(&app.shared, app.hooks.as_ref(), &action, now) else {
+        app.shared.log.error(format!(
+            "actions: check_payload panicked on {}; the action is refused",
+            action.idempotency_key
+        ));
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "the bridge failed while checking this action",
+        );
+    };
     let keys = app.shared.keys.clone();
     let accepted =
         tokio::task::spawn_blocking(move || keys.accept(action, hash, refusal, now)).await;

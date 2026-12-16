@@ -372,11 +372,17 @@ impl Bridge for Room {
     fn validate(&self, settings: &Settings) -> Vec<Problem> {
         match settings.value::<String>("room") {
             Some(room) if room.is_empty() => vec![Problem::new("room", "Set a room")],
+            Some(room) if room == "panic" => panic!("validate fell over"),
             _ => Vec::new(),
         }
     }
 
     fn restart_required(&self, old: &Settings, new: &Settings) -> bool {
+        assert_ne!(
+            new.value::<u32>("interval_minutes"),
+            Some(99),
+            "restart_required fell over"
+        );
         old.value::<u32>("interval_minutes") != new.value::<u32>("interval_minutes")
     }
 

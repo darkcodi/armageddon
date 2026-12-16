@@ -17,7 +17,7 @@ use armageddon_proto::{ErrorCode, ErrorDetail, IdempotencyKey, Timestamp};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::bridge::{Bridge, Ctx};
-use super::guard::{Panicked, guarded};
+use super::guard::{Panicked, caught, guarded};
 use super::keys::{Begin, elapsed, outcome};
 use super::points::CrashPoint;
 use super::server::Hooks;
@@ -65,19 +65,21 @@ impl Acted {
 }
 
 /// The `422`s of SPEC §9.4, in the order they are checked: `None` when the action may be taken.
+/// `Err` when the bridge's `check_payload` panicked.
 pub(crate) fn check(
     shared: &Shared,
     hooks: &dyn Hooks,
     action: &ActionRequest,
     now: Timestamp,
-) -> Option<ErrorDetail> {
+) -> Result<Option<ErrorDetail>, Panicked> {
+    let refused = |detail| Ok(Some(detail));
     let Some(declared) = shared
         .described
         .action_kinds
         .iter()
         .find(|d| d.kind == action.kind)
     else {
-        return Some(ErrorDetail::new(
+        return refused(ErrorDetail::new(
             ErrorCode::UnknownKind,
             format!("this bridge doesn't perform {}", action.kind.as_str()),
         ));
@@ -88,7 +90,7 @@ pub(crate) fn check(
         .map(|name| name.as_str().to_owned())
         .collect();
     if let Some(first) = unsupported.first() {
-        return Some(
+        return refused(
             ErrorDetail::new(
                 ErrorCode::UnsupportedPrecondition,
                 format!("this bridge doesn't check {}", unsupported.join(", ")),
@@ -101,19 +103,18 @@ pub(crate) fn check(
         let mut detail = e.to_detail();
         detail.code = ErrorCode::InvalidPayload;
         detail.field.get_or_insert_with(|| "payload".to_owned());
-        return Some(detail);
+        return refused(detail);
     }
     let problems: Vec<Problem> = if action.kind == StandardActionKind::TestEcho {
         Vec::new()
     } else {
-        hooks
-            .check_payload(action)
+        caught(|| hooks.check_payload(action))?
             .into_iter()
             .map(|p| Problem::new(format!("payload.{}", p.path), p.message))
             .collect()
     };
     if !problems.is_empty() {
-        return Some(
+        return refused(
             ErrorDetail::new(
                 ErrorCode::InvalidPayload,
                 format!(
@@ -126,9 +127,9 @@ pub(crate) fn check(
         );
     }
     if now > action.deadline {
-        return Some(expired(action.deadline));
+        return refused(expired(action.deadline));
     }
-    None
+    Ok(None)
 }
 
 fn expired(deadline: Timestamp) -> ErrorDetail {

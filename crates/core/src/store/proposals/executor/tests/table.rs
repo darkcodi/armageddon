@@ -13,7 +13,7 @@ use crate::effects::{GetAnswer, PostAnswer, Pushed};
 use crate::store::proposals::tests::{bridge, dump, previews};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Setup {
+pub(super) enum Setup {
     /// Approved at 11:24 (deadline 11:39): its Post in flight.
     SentPost,
     /// The Post went unanswered: a Get in flight.
@@ -89,10 +89,14 @@ enum Input {
     Resume,
     Hello,
     Check,
+    /// *Check*, and its Get answered `pending`.
+    CheckPending,
+    /// *Check*, and its Get answered with a `failed` outcome.
+    CheckFinal,
     AnswerYes,
 }
 
-const INPUTS: [Input; 21] = [
+const INPUTS: [Input; 23] = [
     Input::PostAccepted,
     Input::PostFinal,
     Input::PostRefused,
@@ -113,6 +117,8 @@ const INPUTS: [Input; 21] = [
     Input::Resume,
     Input::Hello,
     Input::Check,
+    Input::CheckPending,
+    Input::CheckFinal,
     Input::AnswerYes,
 ];
 
@@ -173,7 +179,7 @@ fn your_reply(store: &mut Store) {
 }
 
 /// A store with one action in `setup`: its proposal, key and the time it got there.
-fn set_up(setup: Setup) -> (Store, ProposalId, IdempotencyKey, jiff::Timestamp) {
+pub(super) fn set_up(setup: Setup) -> (Store, ProposalId, IdempotencyKey, jiff::Timestamp) {
     if setup == Setup::NotSent {
         let mut store = world();
         your_reply(&mut store);
@@ -393,6 +399,18 @@ fn expect(setup: Setup, input: Input) -> (ActionState, Out) {
                 (starts(setup), Get)
             }
         }
+        I::CheckPending | I::CheckFinal if in_flight => same,
+        I::CheckPending => match setup {
+            S::WaitSend | S::WaitGet | S::Accepted => (A::Accepted, Get),
+            // The bridge holds what it answered 404 for: it may still happen.
+            S::ExpiredAfter => (A::Unknown, Get),
+            _ => (starts(setup), Get),
+        },
+        I::CheckFinal => match setup {
+            S::WaitSend | S::WaitGet | S::Accepted => (A::Failed, Get),
+            S::UnknownBridge | S::UnknownDaemon => (A::Failed, Get),
+            _ => (starts(setup), Get),
+        },
         I::AnswerYes => {
             if unknown {
                 (A::Unknown, Nothing)
@@ -419,6 +437,11 @@ fn anomalies(setup: Setup, input: Input) -> usize {
                 I::PushSucceeded | I::PushFailed | I::PushUnknown
             )
             | (S::ExpiredAfter, I::PushSucceeded | I::PushUnknown)
+            // The bridge holds a key that never reached it, or one it answered 404 for.
+            | (S::ExpiredNever | S::NotSent, I::CheckPending | I::CheckFinal)
+            | (S::ExpiredAfter, I::CheckPending)
+            // The bridge refused it (`422`), then says it holds it or did it.
+            | (S::Rejected, I::CheckPending | I::PushSucceeded | I::PushUnknown)
     ))
 }
 
@@ -487,6 +510,28 @@ fn apply(
                 soon,
             )
             .unwrap(),
+        Input::CheckPending | Input::CheckFinal => {
+            let check = CheckAction {
+                bridge: slack.clone(),
+                idempotency_key: key.clone(),
+            };
+            let mut out = store.check_action(&check, soon).unwrap();
+            let asked = out.effects.iter().find_map(|e| match e {
+                Effect::Get { call, .. } => Some(*call),
+                _ => None,
+            });
+            if let Some(call) = asked {
+                let answer = if input == Input::CheckPending {
+                    GetAnswer::Reply(ActionReply::Pending)
+                } else {
+                    GetAnswer::Reply(final_reply(outcome(key, ActionStatus::Failed, soon)))
+                };
+                let more = store.get_answered(key, call, answer, soon).unwrap();
+                out.effects.extend(more.effects);
+                out.changed.extend(more.changed);
+            }
+            out
+        }
         Input::AnswerYes => {
             let params = AnswerUnknown {
                 id: id.clone(),
@@ -574,7 +619,7 @@ fn every_state_against_every_input() {
 #[test]
 fn each_push_is_answered() {
     use Pushed::{Conflict, Duplicate, Recorded};
-    let rows: [(Setup, ActionStatus, Pushed); 9] = [
+    let rows: [(Setup, ActionStatus, Pushed); 12] = [
         (Setup::Accepted, ActionStatus::Succeeded, Recorded),
         (Setup::Succeeded, ActionStatus::Failed, Conflict),
         (Setup::UnknownBridge, ActionStatus::Succeeded, Recorded),
@@ -584,6 +629,10 @@ fn each_push_is_answered() {
         (Setup::ExpiredAfter, ActionStatus::Succeeded, Recorded),
         (Setup::ExpiredAfter, ActionStatus::Failed, Duplicate),
         (Setup::NotSent, ActionStatus::Succeeded, Conflict),
+        // Refused with a 422, then the bridge's own word: rejected or failed agrees.
+        (Setup::Rejected, ActionStatus::Rejected, Duplicate),
+        (Setup::Rejected, ActionStatus::Failed, Duplicate),
+        (Setup::Rejected, ActionStatus::Succeeded, Conflict),
     ];
     for (setup, status, answer) in rows {
         let (mut store, _, key, now) = set_up(setup);
@@ -601,7 +650,9 @@ fn each_push_is_answered() {
             .count();
         let expected = usize::from(matches!(
             (setup, &pushed),
-            (Setup::ExpiredNever | Setup::NotSent, _) | (Setup::ExpiredAfter, Recorded)
+            (Setup::ExpiredNever | Setup::NotSent, _)
+                | (Setup::ExpiredAfter, Recorded)
+                | (Setup::Rejected, Conflict)
         ));
         assert_eq!(anomalies, expected, "{setup:?} × {status:?}: {out:?}");
     }

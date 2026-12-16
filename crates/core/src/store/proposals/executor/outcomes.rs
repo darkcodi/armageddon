@@ -91,6 +91,24 @@ pub(super) fn record(
                 }
             }
         }
+        // The executor's own `rejected`, from a `422`, the bridge never acknowledged: a Post
+        // that arrived in time but was slow at the bridge may have been taken after it, and
+        // been refused as queued past its deadline. Failed or rejected agrees: nothing happened.
+        ActionState::Rejected if super::refused(a) => {
+            if matches!(status, ActionStatus::Failed | ActionStatus::Rejected) {
+                return Ok(Pushed::Duplicate);
+            }
+            anomaly(
+                a,
+                format!(
+                    "the bridge refused {}, and then said it was {}",
+                    a.key,
+                    status_str(status)
+                ),
+                out,
+            );
+            false
+        }
         ActionState::Succeeded | ActionState::Failed | ActionState::Rejected => false,
     };
     if !takes {

@@ -603,10 +603,73 @@ fn ask(
     Ok(())
 }
 
-/// The bridge has acknowledged the key: it holds it for 7 days (SPEC §9.5).
+/// Whether the executor settled `a` as never begun: `expired` or `not_sent`.
+fn unsent(a: &Action) -> bool {
+    matches!(a.state, ActionState::Expired | ActionState::NotSent)
+}
+
+/// Whether `a` is `rejected` by a `422` only: the bridge refused it and kept nothing, and never
+/// acknowledged it otherwise.
+fn refused(a: &Action) -> bool {
+    a.state == ActionState::Rejected && a.acked_at.is_none()
+}
+
+/// The bridge has acknowledged the key: it holds it for 7 days (SPEC §9.5). Called once the
+/// action's state is known: one still `expired` or `not_sent` takes no acknowledgement (what
+/// moves it out is [`holds`], or an outcome recorded).
 fn acked(a: &mut Action, now: Timestamp) {
+    if unsent(a) || refused(a) {
+        return;
+    }
     a.heard_at.get_or_insert(now);
     a.acked_at.get_or_insert(now);
+}
+
+/// The bridge says it holds the key (`202`, `pending`, `409`), whatever the action's state.
+/// Returns whether the action takes it as held:
+/// - not for one that never reached the bridge (`expired` or `not_sent`, no Post that may have
+///   connected): the bridge claims a key it can't hold, an anomaly, and nothing changes;
+/// - for one in `expired` or `not_sent` that may have reached it, the bridge holds it after
+///   all, and it may still happen: an anomaly, and the executor's own `unknown`, acknowledged;
+/// - not for one the bridge refused with a `422`: it is final, so an anomaly and no change;
+/// - otherwise, acknowledged.
+fn holds(
+    conn: &Connection,
+    a: &mut Action,
+    now: Timestamp,
+    out: &mut Executed,
+) -> Result<bool, StoreError> {
+    if refused(a) {
+        anomaly(
+            a,
+            format!("the bridge refused {}, and then said it holds it", a.key),
+            out,
+        );
+        return Ok(false);
+    }
+    if !unsent(a) {
+        acked(a, now);
+        return Ok(true);
+    }
+    if posts(conn, &a.key)?.reached == 0 {
+        anomaly(
+            a,
+            format!("the bridge says it holds {}, which never reached it", a.key),
+            out,
+        );
+    } else {
+        anomaly(
+            a,
+            format!(
+                "the bridge answered 404 for {} past its deadline, and then that it holds it",
+                a.key
+            ),
+            out,
+        );
+        unknown_daemon(a, now);
+        acked(a, now);
+    }
+    Ok(false)
 }
 
 fn anomaly(a: &Action, what: String, out: &mut Executed) {

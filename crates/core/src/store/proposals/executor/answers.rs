@@ -9,7 +9,7 @@ use super::outcomes::{record, valid};
 use super::send::send;
 use super::{
     Action, ActionState, Calling, UnknownBy, WakeFor, Why, acked, anomaly, ask, backoff, finish,
-    later, load, log_answer, never_began, posts, unknown_daemon, wait_deadline,
+    holds, later, load, log_answer, never_began, posts, unknown_daemon, wait_deadline,
 };
 use crate::effects::{Executed, GetAnswer, PostAnswer};
 use crate::store::{Store, StoreError};
@@ -54,14 +54,15 @@ impl Store {
             }
             PostAnswer::Reply(ActionReply::Accepted | ActionReply::Pending) => {
                 log_answer(&tx, key, call, "accepted", now)?;
-                taken(&mut a, now);
+                taken(&tx, &mut a, now, &mut out)?;
             }
             PostAnswer::Reply(ActionReply::Final { outcome }) => {
                 log_answer(&tx, key, call, "final", now)?;
-                acked(&mut a, now);
                 if valid(&a, &outcome) {
                     record(&tx, &mut a, *outcome, now, &mut out)?;
+                    acked(&mut a, now);
                 } else {
+                    acked(&mut a, now);
                     anomaly(
                         &a,
                         format!("a final answer for {key} that isn't its own"),
@@ -85,7 +86,7 @@ impl Store {
             }
             PostAnswer::Conflict(error) => {
                 log_answer(&tx, key, call, "conflict", now)?;
-                acked(&mut a, now);
+                holds(&tx, &mut a, now, &mut out)?;
                 anomaly(
                     &a,
                     format!(
@@ -130,10 +131,11 @@ impl Store {
         match answer {
             GetAnswer::Reply(ActionReply::Final { outcome }) => {
                 logged(&tx, &a, kind, call, "final", now)?;
-                acked(&mut a, now);
                 if valid(&a, &outcome) {
                     record(&tx, &mut a, *outcome, now, &mut out)?;
+                    acked(&mut a, now);
                 } else {
+                    acked(&mut a, now);
                     anomaly(
                         &a,
                         format!("a final answer for {key} that isn't its own"),
@@ -146,12 +148,11 @@ impl Store {
                 logged(&tx, &a, kind, call, "pending", now)?;
                 if kind == Calling::Deadline {
                     // Still nothing 15 minutes after the deadline (SPEC §12.6).
-                    acked(&mut a, now);
-                    if a.state.open() {
+                    if holds(&tx, &mut a, now, &mut out)? && a.state.open() {
                         unknown_daemon(&mut a, now);
                     }
                 } else {
-                    taken(&mut a, now);
+                    taken(&tx, &mut a, now, &mut out)?;
                 }
             }
             GetAnswer::NotFound => {
@@ -186,13 +187,21 @@ fn logged(
 
 /// The bridge has it (`202`, `pending`): its outcome will be pushed; ask 15 minutes after the
 /// deadline if none comes.
-fn taken(a: &mut Action, now: Timestamp) {
-    acked(a, now);
+fn taken(
+    conn: &Connection,
+    a: &mut Action,
+    now: Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    if !holds(conn, a, now, out)? {
+        return Ok(());
+    }
     if matches!(a.state, ActionState::Sent | ActionState::Accepted) {
         a.state = ActionState::Accepted;
         a.misses = 0;
         wait_deadline(a);
     }
+    Ok(())
 }
 
 /// A `404`: what it proves depends on whether the bridge took the key, and when.

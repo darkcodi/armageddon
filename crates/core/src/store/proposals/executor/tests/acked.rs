@@ -299,3 +299,176 @@ fn a_pushed_outcome_acknowledges_the_key() {
     lost_store(&out);
     assert_eq!(state(&store, &key), ActionState::Unknown);
 }
+
+/// A Check of an action the executor settled as never begun, answered `pending` or final: the
+/// store call never fails, and the answer is taken as the action may take it.
+fn checked_after(
+    setup: super::table::Setup,
+    answer: impl FnOnce(&IdempotencyKey, jiff::Timestamp) -> GetAnswer,
+) -> (Store, IdempotencyKey, Executed) {
+    let (mut store, _, key, now) = super::table::set_up(setup);
+    let now = now.max(t("11:44"));
+    let get = check(&mut store, &key, now);
+    let answer = answer(&key, now);
+    let out = store
+        .get_answered(&key, get, answer, now)
+        .expect("the store takes the answer");
+    (store, key, out)
+}
+
+fn pending(_: &IdempotencyKey, _: jiff::Timestamp) -> GetAnswer {
+    GetAnswer::Reply(ActionReply::Pending)
+}
+
+fn finished(
+    status: armageddon_proto::ActionStatus,
+) -> impl Fn(&IdempotencyKey, jiff::Timestamp) -> GetAnswer {
+    move |key, now| GetAnswer::Reply(final_reply(outcome(key, status, now)))
+}
+
+fn acked_at(store: &Store, key: &IdempotencyKey) -> Option<i64> {
+    store
+        .connection()
+        .query_row(
+            "SELECT acked_at FROM actions WHERE idempotency_key = ?1",
+            [key.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn anomalies(out: &Executed) -> usize {
+    out.effects
+        .iter()
+        .filter(|e| matches!(e, Effect::Anomaly { .. }))
+        .count()
+}
+
+/// The lead's reproduction: 404 past the deadline (expired), then the bridge says `pending`.
+/// It holds the key after all: it may still happen, so unknown, acknowledged, with an anomaly.
+#[test]
+fn expired_after_a_post_then_pending_is_unknown() {
+    use super::table::Setup;
+    let (store, key, out) = checked_after(Setup::ExpiredAfter, pending);
+    assert_eq!(state(&store, &key), ActionState::Unknown);
+    assert!(acked_at(&store, &key).is_some());
+    assert_eq!(anomalies(&out), 1, "{out:?}");
+    assert!(!calls_out(&out));
+}
+
+/// Expired after a Post, then `final: failed`: it agrees nothing happened; no acknowledgement.
+#[test]
+fn expired_after_a_post_then_failed_stays_expired() {
+    use super::table::Setup;
+    let (store, key, out) = checked_after(
+        Setup::ExpiredAfter,
+        finished(armageddon_proto::ActionStatus::Failed),
+    );
+    assert_eq!(state(&store, &key), ActionState::Expired);
+    assert_eq!(acked_at(&store, &key), None);
+    assert_eq!(anomalies(&out), 0, "{out:?}");
+}
+
+/// Expired after a Post, then `final: succeeded`: recorded, then acknowledged.
+#[test]
+fn expired_after_a_post_then_succeeded_is_recorded() {
+    use super::table::Setup;
+    let (store, key, out) = checked_after(
+        Setup::ExpiredAfter,
+        finished(armageddon_proto::ActionStatus::Succeeded),
+    );
+    assert_eq!(state(&store, &key), ActionState::Succeeded);
+    assert!(acked_at(&store, &key).is_some());
+    assert_eq!(anomalies(&out), 1, "{out:?}");
+}
+
+/// Never reached the bridge (never connected, or not sent), yet it claims the key: an anomaly,
+/// and nothing changes.
+#[test]
+fn never_reached_then_the_bridge_claims_it_changes_nothing() {
+    use super::table::Setup;
+    for (setup, was) in [
+        (Setup::ExpiredNever, ActionState::Expired),
+        (Setup::NotSent, ActionState::NotSent),
+    ] {
+        for failed in [false, true] {
+            let (store, key, out) = if failed {
+                checked_after(setup, finished(armageddon_proto::ActionStatus::Failed))
+            } else {
+                checked_after(setup, pending)
+            };
+            assert_eq!(state(&store, &key), was, "{setup:?}");
+            assert_eq!(acked_at(&store, &key), None, "{setup:?}");
+            assert_eq!(anomalies(&out), 1, "{setup:?}: {out:?}");
+        }
+    }
+}
+
+/// A Post slow at the bridge, a later one refused with 422 past the deadline, then the slow one
+/// taken and refused as queued past its deadline: the bridge's `pending` changes nothing, and
+/// its `rejected` agrees with the 422.
+#[test]
+fn refused_then_held_by_a_slow_post_stays_rejected() {
+    use super::table::Setup;
+    let (mut store, key, out) = checked_after(Setup::Rejected, pending);
+    assert_eq!(state(&store, &key), ActionState::Rejected);
+    assert_eq!(acked_at(&store, &key), None);
+    assert_eq!(anomalies(&out), 1, "{out:?}");
+    let mut late = outcome(&key, armageddon_proto::ActionStatus::Rejected, t("11:45"));
+    late.error = Some(ErrorDetail::new(
+        ErrorCode::Expired,
+        "queued past its deadline",
+    ));
+    let (pushed, out) = store
+        .outcome_pushed(&bridge("slack"), late, t("11:45"))
+        .unwrap();
+    assert_eq!(pushed, crate::effects::Pushed::Duplicate);
+    assert!(out.effects.is_empty(), "{out:?}");
+    assert_eq!(state(&store, &key), ActionState::Rejected);
+}
+
+/// The Get after the deadline hears `pending` for an action the bridge never acknowledged
+/// before (only 404s and no answers): that `pending` acknowledges it, so a later 404 keeps it
+/// unknown.
+#[test]
+fn the_deadline_gets_pending_acknowledges_the_key() {
+    let (mut store, _, key, call) = one();
+    let reset = || PostAnswer::NoAnswer("reset".into());
+    let out = store
+        .post_answered(&key, call, reset(), at("11:24", 1))
+        .unwrap();
+    let out = store
+        .get_answered(&key, get_call(&out), GetAnswer::NotFound, at("11:24", 2))
+        .unwrap();
+    let (p2, _) = post(&out);
+    let mut out = store
+        .post_answered(&key, p2, reset(), at("11:24", 3))
+        .unwrap();
+    // The bridge answered (a 404): when the window closes, the Get after the deadline decides.
+    let mut now = at("11:24", 3);
+    while store.next_wake().unwrap().map(|w| w.as_jiff()) != Some(t("11:54")) {
+        if calls_out(&out) {
+            let timeout = GetAnswer::NoAnswer("timeout".into());
+            out = store
+                .get_answered(&key, get_call(&out), timeout, now)
+                .unwrap();
+        } else {
+            now = store.next_wake().unwrap().unwrap().as_jiff();
+            out = store.wake(now).unwrap();
+        }
+    }
+    assert_eq!(acked_at(&store, &key), None);
+    let out = store.wake(t("11:54")).unwrap();
+    let pending = GetAnswer::Reply(ActionReply::Pending);
+    store
+        .get_answered(&key, get_call(&out), pending, t("11:54"))
+        .unwrap();
+    assert_eq!(state(&store, &key), ActionState::Unknown);
+    assert!(acked_at(&store, &key).is_some());
+    let get = check(&mut store, &key, t("12:30"));
+    let out = store
+        .get_answered(&key, get, GetAnswer::NotFound, t("12:30"))
+        .unwrap();
+    lost_store(&out);
+    assert_eq!(state(&store, &key), ActionState::Unknown);
+}

@@ -18,6 +18,10 @@
 //! - a proposal's card is its current action's;
 //! - an honest bridge causes no anomaly.
 //!
+//! A Post may be slow at the bridge: it arrived in time, the daemon's call ended with no answer,
+//! and the bridge takes it later, maybe after it answered a Get with 404. Then it may hold a key
+//! the store expired: an anomaly is allowed for that, and the key is never posted again.
+//!
 //! Sometimes the bridge forgets: its store is wiped, keys and queued pushes. Then a key the
 //! executor knows the bridge acknowledged must never be posted again nor become expired or not
 //! sent, an anomaly is allowed, and the cards of the keys it lost may disagree with what it did.
@@ -58,6 +62,9 @@ enum Fate {
     LostAfter,
     /// Lost on the way: the bridge never read it.
     LostBefore,
+    /// Slow at the bridge: it arrived in time, but the bridge takes it only later (an
+    /// [`Op::Arrive`]), after the daemon's call ended with no answer and maybe after a Get.
+    Late,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -95,6 +102,8 @@ enum Op {
     Check(usize),
     /// The bridge's store is wiped.
     Forget,
+    /// The bridge takes a Post that was slow at it.
+    Arrive(usize),
 }
 
 fn op() -> impl Strategy<Value = Op> {
@@ -102,6 +111,7 @@ fn op() -> impl Strategy<Value = Op> {
         6 => Just(Fate::Normal),
         2 => Just(Fate::LostAfter),
         2 => Just(Fate::LostBefore),
+        2 => Just(Fate::Late),
     ];
     let work = prop_oneof![
         4 => Just(Work::Succeed),
@@ -128,6 +138,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => (any::<usize>(), any::<bool>()).prop_map(|(j, p)| Op::Answer(j, p)),
         1 => any::<usize>().prop_map(Op::Check),
         1 => Just(Op::Forget),
+        1 => any::<usize>().prop_map(Op::Arrive),
     ]
 }
 
@@ -147,6 +158,8 @@ struct Entry {
 struct Bridge {
     down: bool,
     keys: BTreeMap<String, Entry>,
+    /// Posts that arrived and that it hasn't taken yet: the key, the body, when they arrived.
+    slow: Vec<(IdempotencyKey, Vec<u8>, jiff::Timestamp)>,
     /// What it held before its store was wiped.
     lost: BTreeMap<String, Entry>,
     /// Outcomes to push, at least once.
@@ -271,6 +284,19 @@ impl Bridge {
     fn forget(&mut self) {
         self.lost.append(&mut self.keys);
         self.pushes.clear();
+        self.slow.clear();
+    }
+
+    /// Takes the `j`-th slow Post, as of when it arrived. Returns whether it was new to the
+    /// bridge.
+    fn arrive(&mut self, j: usize) -> bool {
+        if self.slow.is_empty() {
+            return false;
+        }
+        let (key, body, arrived) = self.slow.remove(j % self.slow.len());
+        let new = !self.keys.contains_key(key.as_str());
+        let answer = self.post(&key, &body, arrived);
+        new && matches!(answer, PostAnswer::Reply(ActionReply::Accepted))
     }
 }
 
@@ -290,6 +316,11 @@ struct World {
     forgot: bool,
     /// Anomalies of a 404 for a key the bridge took.
     lost_404s: u32,
+    /// Whether a slow Post was taken after the bridge had answered a Get: then the bridge may
+    /// hold a key the store expired.
+    raced: bool,
+    /// Anomalies of a key held after its 404 past the deadline.
+    held_after_404: u32,
     log: Vec<String>,
 }
 
@@ -306,6 +337,8 @@ impl World {
             acked: BTreeSet::new(),
             forgot: false,
             lost_404s: 0,
+            raced: false,
+            held_after_404: 0,
             log: Vec::new(),
         }
     }
@@ -348,6 +381,13 @@ impl World {
                 }
                 Effect::Get { .. } => self.flight.push(effect),
                 Effect::WakeAt { .. } => {}
+                Effect::Anomaly { what, .. }
+                    if self.raced
+                        && (what.contains("and then that it holds it")
+                            || what.contains("and then said it holds it")) =>
+                {
+                    self.held_after_404 += 1;
+                }
                 Effect::Anomaly { what, .. } => {
                     assert!(self.forgot, "an honest bridge, an anomaly: {what}");
                     if what.contains("then answered 404") {
@@ -392,6 +432,10 @@ impl World {
                             PostAnswer::NoAnswer("reset".into())
                         }
                         Fate::LostBefore => PostAnswer::NoAnswer("reset".into()),
+                        Fate::Late => {
+                            self.bridge.slow.push((key.clone(), body.clone(), now));
+                            PostAnswer::NoAnswer("timeout".into())
+                        }
                     }
                 };
                 self.store.post_answered(&key, call, answer, now).unwrap()
@@ -431,7 +475,10 @@ impl World {
         {
             assert!(
                 matches!(pushed, Pushed::Recorded | Pushed::Duplicate),
-                "the bridge's current outcome is taken: {pushed:?} for {o:?}"
+                "the bridge's current outcome is taken: {pushed:?} for {o:?}; {:?} {:?} {:#?}",
+                state(&self.store, &o.idempotency_key),
+                calls(&self.store, &o.idempotency_key),
+                self.log
             );
         }
         self.take(out);
@@ -510,6 +557,11 @@ impl World {
                         self.now,
                     );
                     assert_eq!(answered.is_ok(), unknown, "{answered:?}");
+                }
+            }
+            Op::Arrive(j) => {
+                if self.bridge.arrive(j) {
+                    self.raced = true;
                 }
             }
             Op::Forget => {
@@ -722,6 +774,11 @@ impl World {
             .unwrap()
             .map(Result::unwrap)
             .collect();
+        if self.held_after_404 > 0 {
+            *seen
+                .entry("anomaly: held after its 404".into())
+                .or_default() += 1;
+        }
         if self.lost_404s > 0 {
             *seen
                 .entry("anomaly: 404 for a key the bridge took".into())
@@ -733,11 +790,28 @@ impl World {
     }
 
     /// Lets the world settle: the bridge up, every call answered, the bridge finishing its work
-    /// and pushing it, time running past every deadline.
+    /// and pushing it, time running past every deadline. Slow Posts reach the bridge last, after
+    /// the Gets past the deadline; then *Check* asks about every action once.
     fn drain(&mut self) {
         if self.bridge.down {
             self.apply(&Op::Up);
         }
+        if !self.bridge.slow.is_empty() {
+            // Its Gets come after the deadline, before the slow Post is taken: the race.
+            let last: Option<i64> = self
+                .store
+                .connection()
+                .query_row("SELECT max(deadline) FROM approvals", [], |r| r.get(0))
+                .unwrap();
+            if let Some(last) = last {
+                let after = jiff::Timestamp::from_nanosecond(i128::from(last))
+                    .unwrap()
+                    .checked_add(SignedDuration::from_mins(1))
+                    .unwrap();
+                self.now = self.now.max(after);
+            }
+        }
+        let mut checked = false;
         for _ in 0..MAX_DRAIN {
             if !self.flight.is_empty() {
                 self.deliver(0, Fate::Normal);
@@ -749,6 +823,18 @@ impl World {
                 self.now = self.now.max(next.as_jiff());
                 let out = self.store.wake(self.now).unwrap();
                 self.take(out);
+            } else if !self.bridge.slow.is_empty() {
+                // Taken, and asked about at once (its Get comes before the bridge's work).
+                let key = self.bridge.slow[0].0.clone();
+                self.apply(&Op::Arrive(0));
+                if let Some(j) = self.actions().iter().position(|k| *k == key) {
+                    self.apply(&Op::Check(j));
+                }
+            } else if !checked {
+                checked = true;
+                for j in 0..self.actions().len() {
+                    self.apply(&Op::Check(j));
+                }
             } else {
                 break;
             }
@@ -818,6 +904,7 @@ fn an_honest_bridge_and_a_daemon_that_fails() {
         "get deadline no_answer",
         "post resume accepted",
         "anomaly: 404 for a key the bridge took",
+        "anomaly: held after its 404",
     ] {
         assert!(seen.contains_key(end), "no run reached `{end}`: {seen:#?}");
     }

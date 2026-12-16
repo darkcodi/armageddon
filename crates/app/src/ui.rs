@@ -353,9 +353,14 @@ pub const SPIN: Duration = Duration::from_secs(1);
 /// animation, so under reduced motion it holds still where the frames draw it, its gap at the
 /// top left (DESIGN §Accessibility).
 pub fn spinner(id: impl Into<gpui::ElementId>, color: Hsla) -> impl IntoElement {
+    spinner_sized(id, color, 14.)
+}
+
+/// [`spinner`] at `side` across: Add bridge's last step turns one of 28.
+pub fn spinner_sized(id: impl Into<gpui::ElementId>, color: Hsla, side: f32) -> impl IntoElement {
     svg()
         .path("icons/spin.svg")
-        .size(px(14.))
+        .size(px(side))
         .flex_none()
         .text_color(color.opacity(0.9))
         .with_animation(id, Animation::new(SPIN).repeat(), |svg, turned| {

@@ -39,6 +39,11 @@ use crate::{fixture, model};
 pub const ACTING: &[(&str, Method)] = &[
     // Settings › Bridges (frames `bridges`, `bridges-empty`).
     ("add-bridge", Method::BridgesRegister),
+    // Add bridge (frames `bridge-add-*`): Continue registers or updates; Try again restarts a
+    // command bridge and tests a URL one. Its token's buttons are the page's.
+    ("add-continue", Method::BridgesRegister),
+    ("add-restart", Method::BridgesRestart),
+    ("add-test", Method::BridgesTest),
     // A bridge's page (frames `bridge-overview`, `bridge-coverage`).
     ("bridge-enabled", Method::BridgesSetEnabled),
     ("bridge-test", Method::BridgesTest),

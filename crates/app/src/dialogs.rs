@@ -31,7 +31,7 @@ pub struct Confirm {
 }
 
 /// The mock's `--shadow-window`: a hairline ring, and a long soft drop.
-fn shadow(dark: bool) -> Vec<BoxShadow> {
+pub(crate) fn shadow(dark: bool) -> Vec<BoxShadow> {
     let (ring, drop) = if dark { (0.6, 0.55) } else { (0.14, 0.2) };
     vec![
         BoxShadow {

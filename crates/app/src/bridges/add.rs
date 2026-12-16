@@ -321,6 +321,31 @@ impl Add {
         }
     }
 
+    /// While a register refused as taken waits for its bridge to show: until when.
+    pub fn waiting_until(&self) -> Option<Timestamp> {
+        match self.registration {
+            Registration::Taken { until } => Some(until),
+            _ => None,
+        }
+    }
+
+    /// A flow at `step` with `fields`, registered as `id` when it is past the form: for the
+    /// `--add` pictures.
+    pub fn at(step: Step, fields: Fields, id: Option<BridgeId>) -> Self {
+        let registered = id.is_some();
+        Self {
+            step,
+            fields,
+            id,
+            registration: if registered {
+                Registration::Done
+            } else {
+                Registration::None
+            },
+            ..Self::new(Kind::Command)
+        }
+    }
+
     /// The flow's bridge, once it is registered.
     pub fn registered(&self) -> Option<&BridgeId> {
         match self.registration {

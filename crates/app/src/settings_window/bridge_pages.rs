@@ -154,8 +154,30 @@ fn now(cx: &App) -> (jiff::Timestamp, TimeZone) {
     (Clock::current(cx), TimeZone::system())
 }
 
+/// Add bridge…: opens the dialog, when the daemon would take a register.
+fn add_button(
+    label: &'static str,
+    kind: ButtonKind,
+    height: ButtonHeight,
+    cx: &mut Context<SettingsWindow>,
+) -> AnyElement {
+    let state = store::acting("add-bridge", cx);
+    let button = ui::button("add-bridge", label, kind, height, state, cx);
+    let button = if state == ButtonState::Ready {
+        button.on_click(cx.listener(|this, _, window, cx| {
+            this.open_add(window, cx);
+        }))
+    } else {
+        button
+    };
+    div()
+        .debug_selector(|| "add-bridge".into())
+        .child(button)
+        .into_any_element()
+}
+
 /// Bridges with none yet (frame `bridges-empty`).
-pub(super) fn no_bridges(cx: &App) -> impl IntoElement {
+pub(super) fn no_bridges(cx: &mut Context<SettingsWindow>) -> impl IntoElement {
     let theme = cx.theme();
     let subtle = States::current(cx).foreground_subtle.0;
     v_flex()
@@ -174,14 +196,7 @@ pub(super) fn no_bridges(cx: &App) -> impl IntoElement {
             .text_center(),
         )
         .child(
-            div().mt(px(16.)).child(ui::button(
-                "add-bridge",
-                "Add bridge",
-                ButtonKind::Primary,
-                ButtonHeight::Main,
-                store::acting("add-bridge", cx),
-                cx,
-            )),
+            div().mt(px(16.)).child(add_button("Add bridge", ButtonKind::Primary, ButtonHeight::Main, cx)),
         )
 }
 
@@ -198,12 +213,10 @@ impl SettingsWindow {
             .collect();
         column()
             .child(group(cx).children(rows))
-            .child(h_flex().mt(px(12.)).justify_end().child(ui::button(
-                "add-bridge",
+            .child(h_flex().mt(px(12.)).justify_end().child(add_button(
                 "Add bridge…",
                 ButtonKind::Secondary,
                 ButtonHeight::Regular,
-                store::acting("add-bridge", cx),
                 cx,
             )))
     }

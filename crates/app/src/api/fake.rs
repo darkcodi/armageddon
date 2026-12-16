@@ -138,6 +138,8 @@ struct State {
     hello: Option<Response>,
     /// Requests left unanswered (a slow daemon), by method.
     silent: Vec<String>,
+    /// Answers a test sets in place of the examples, by method.
+    answers: HashMap<String, Response>,
 }
 
 struct Shared {
@@ -239,6 +241,14 @@ impl FakeDaemon {
         self.shared.state().hello = Some(answer);
     }
 
+    /// Answers requests of `method` with `answer` (its id is rewritten) from now on, and no
+    /// longer leaves them unanswered.
+    pub fn answer_with(&self, method: &str, answer: Response) {
+        let mut state = self.shared.state();
+        state.silent.retain(|m| m != method);
+        state.answers.insert(method.to_owned(), answer);
+    }
+
     /// Leaves requests of `method` unanswered from now on.
     pub fn silence(&self, method: &str) {
         self.shared.state().silent.push(method.to_owned());
@@ -334,6 +344,10 @@ fn serve(stream: UnixStream, shared: Arc<Shared>) {
                 let mut hello = hello.clone();
                 hello.id = request.id;
                 Some(hello)
+            } else if let Some(set) = state.answers.get(&request.method) {
+                let mut set = set.clone();
+                set.id = request.id;
+                Some(set)
             } else {
                 Some(shared.goldens.answer(&request))
             }

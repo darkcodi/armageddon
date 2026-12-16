@@ -12,6 +12,7 @@ use crate::api::store::{self, Store, StoreHandle};
 use crate::clock::Clock;
 use crate::keys::{OpenBridges, OpenSettings};
 use crate::model::Snapshot;
+use crate::settings_window::add_dialog::AddFrame;
 use crate::settings_window::{Confirming, Page, SettingsWindow};
 use crate::shell::Shell;
 use crate::{assets, chrome, fixture, keys, reopen, theme};
@@ -24,8 +25,16 @@ pub struct Args {
     /// `--settings [PAGE]`: open the Settings window too, at `bridges` (the default) or the
     /// page [`Page::words`] names.
     pub settings: Option<Page>,
-    /// `--dialog remove|regenerate`: over a bridge's page, ask that, for its picture.
-    pub dialog: Option<Confirming>,
+    /// `--dialog remove|regenerate`: over a bridge's page, ask that; `--add FRAME`: Add bridge
+    /// at that frame, over Bridges. For their pictures.
+    pub dialog: Option<Asking>,
+}
+
+/// A dialog the command line opens over Settings, for its picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asking {
+    Confirm(Confirming),
+    Add(AddFrame),
 }
 
 impl Args {
@@ -51,11 +60,20 @@ impl Args {
                     });
                 }
                 "--dialog" => {
-                    parsed.dialog = Some(match args.next().as_deref() {
+                    parsed.dialog = Some(Asking::Confirm(match args.next().as_deref() {
                         Some("remove") => Confirming::Remove,
                         Some("regenerate") => Confirming::Regenerate,
                         other => bail!("--dialog takes remove or regenerate, not {other:?}"),
-                    });
+                    }));
+                }
+                "--add" => {
+                    let words = args.next();
+                    let frame = words.as_deref().and_then(AddFrame::from_words);
+                    let frame = frame.with_context(|| {
+                        format!("--add takes {}, not {words:?}", AddFrame::WORDS)
+                    })?;
+                    parsed.dialog = Some(Asking::Add(frame));
+                    parsed.settings.get_or_insert(Page::Bridges);
                 }
                 "--version" => {
                     println!("armageddon {}", env!("CARGO_PKG_VERSION"));
@@ -63,7 +81,7 @@ impl Args {
                 }
                 other => {
                     bail!(
-                        "unknown argument {other:?} (armageddon [--fixture PATH] [--settings [PAGE]] [--dialog remove|regenerate])"
+                        "unknown argument {other:?} (armageddon [--fixture PATH] [--settings [PAGE]] [--dialog remove|regenerate] [--add FRAME])"
                     )
                 }
             }
@@ -78,7 +96,7 @@ impl Args {
 pub struct Launch {
     fixture: Option<fixture::Fixture>,
     settings: Option<Page>,
-    dialog: Option<Confirming>,
+    dialog: Option<Asking>,
 }
 
 impl Launch {
@@ -220,7 +238,7 @@ pub fn open_settings(page: Option<Page>, cx: &mut App) {
 }
 
 /// [`open_settings`], then, when it opens, asks `dialog` over its page.
-fn open_settings_asking(page: Option<Page>, dialog: Option<Confirming>, cx: &mut App) {
+fn open_settings_asking(page: Option<Page>, dialog: Option<Asking>, cx: &mut App) {
     let settings = cx.global::<Windows>().settings.clone();
     if let Some((handle, view)) = settings {
         let shown = handle.update(cx, |_, window, cx| {
@@ -243,7 +261,10 @@ fn open_settings_asking(page: Option<Page>, dialog: Option<Confirming>, cx: &mut
             // Once the Root, whose layer the dialog is drawn on, is there.
             let asking = view.clone();
             window.defer(cx, move |window, cx| {
-                asking.update(cx, |view, cx| view.confirm(dialog, window, cx));
+                asking.update(cx, |view, cx| match dialog {
+                    Asking::Confirm(dialog) => view.confirm(dialog, window, cx),
+                    Asking::Add(frame) => view.open_add_at(frame, window, cx),
+                });
             });
         }
         if let Some(handle) = window.window_handle().downcast::<Root>() {
@@ -286,6 +307,7 @@ pub fn fail() -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bridges::add::Kind;
 
     /// Restart notes the windows open then, Settings at its page; one that was closed isn't.
     #[gpui::test]
@@ -361,10 +383,14 @@ mod tests {
         assert!(parse(&["--fixture"]).is_err());
         assert!(parse(&["--frobnicate"]).is_err());
         let args = parse(&["--settings", "bridge:gitlab", "--dialog", "remove"]).unwrap();
-        assert_eq!(args.dialog, Some(Confirming::Remove));
+        assert_eq!(args.dialog, Some(Asking::Confirm(Confirming::Remove)));
         let args = parse(&["--dialog", "regenerate"]).unwrap();
-        assert_eq!(args.dialog, Some(Confirming::Regenerate));
+        assert_eq!(args.dialog, Some(Asking::Confirm(Confirming::Regenerate)));
         assert!(parse(&["--dialog"]).is_err());
         assert!(parse(&["--dialog", "delete"]).is_err());
+        let args = parse(&["--add", "3-waiting-url"]).unwrap();
+        assert_eq!(args.dialog, Some(Asking::Add(AddFrame::Waiting(Kind::Url))));
+        assert_eq!(args.settings, Some(Page::Bridges));
+        assert!(parse(&["--add", "4"]).is_err());
     }
 }

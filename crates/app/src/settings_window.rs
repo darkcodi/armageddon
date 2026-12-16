@@ -3,6 +3,7 @@
 //! Settings' pages. Bridges lists the daemon's bridges, each with a page of its own
 //! ([`bridge_pages`]); the other pages are empty until their items.
 
+pub mod add_dialog;
 mod bridge_pages;
 
 use std::collections::{HashMap, HashSet};
@@ -574,7 +575,7 @@ mod tests {
     }
     use crate::model::BridgeHealth;
 
-    fn id(s: &str) -> BridgeId {
+    pub(super) fn id(s: &str) -> BridgeId {
         s.try_into().unwrap()
     }
 
@@ -780,7 +781,7 @@ mod tests {
 
     /// Settings at `page` in a window of its own under a `Root`, as the app opens it: the
     /// dialogs' layer is the Root's.
-    fn rooted(
+    pub(super) fn rooted(
         page: Page,
         cx: &mut TestAppContext,
     ) -> (Entity<SettingsWindow>, &mut VisualTestContext) {
@@ -879,7 +880,7 @@ mod tests {
     }
 
     /// A live store on the fake daemon listening in `dir`, as the app makes one.
-    fn live(dir: &std::path::Path, cx: &mut TestAppContext) -> Entity<Store> {
+    pub(super) fn live(dir: &std::path::Path, cx: &mut TestAppContext) -> Entity<Store> {
         let cache = dir.join("cache").join(crate::api::cache::FILE);
         cx.executor().allow_parking();
         cx.update(|cx| {
@@ -922,7 +923,7 @@ mod tests {
     }
 
     /// The app in fixture mode with `file`'s bridges, Settings open at `page`.
-    fn states<'a>(
+    pub(super) fn states<'a>(
         file: &str,
         page: Page,
         cx: &'a mut TestAppContext,
@@ -1236,12 +1237,12 @@ mod tests {
         assert_eq!(fetched(cx).1, Some(again));
     }
 
-    fn has_dialog(cx: &mut VisualTestContext) -> bool {
+    pub(super) fn has_dialog(cx: &mut VisualTestContext) -> bool {
         use gpui_component::WindowExt as _;
         cx.update(|window, cx| window.has_active_dialog(cx))
     }
 
-    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+    pub(super) fn click(cx: &mut VisualTestContext, selector: &'static str) {
         let at = cx.debug_bounds(selector).expect(selector).center();
         cx.simulate_click(at, gpui::Modifiers::default());
         cx.run_until_parked();
@@ -1315,7 +1316,7 @@ mod tests {
 
     /// Waits, parked, until `done` holds of `entity`: what wakes it comes from the connection's
     /// threads. The test's own timeout ends a wait that never ends.
-    async fn until<T: 'static>(
+    pub(super) async fn until<T: 'static>(
         entity: &Entity<T>,
         cx: &mut TestAppContext,
         done: impl Fn(&T) -> bool,
@@ -1336,7 +1337,7 @@ mod tests {
     }
 
     /// The fake daemon's token for its URL bridge, Splunk (`bridges.token.json`).
-    const SECRET: &str = "armb_TESTONLYnotarealtoken0000000000000000000";
+    pub(super) const SECRET: &str = "armb_TESTONLYnotarealtoken0000000000000000000";
 
     /// Reveal asks for the token and shows it; again, hides it, and the window forgets it.
     /// Copy puts it on the clipboard and keeps nothing. Another page forgets it too. And

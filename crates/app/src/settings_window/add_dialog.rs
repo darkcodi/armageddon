@@ -1,0 +1,2286 @@
+//! Add bridge (frames `bridge-add-1`, `-2`, `-3`, `-3-waiting`, `-3-error`): a dialog over
+//! Settings › Bridges that draws [`Add`], the flow, and runs what it asks for through the store.
+
+use std::rc::Rc;
+use std::time::Duration;
+
+use armageddon_proto::local_api::bridges::{
+    BridgeLine, LogLevel, LogLine, RegenerateToken, RevealToken,
+};
+use armageddon_proto::local_api::{Bridge, Call};
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div,
+    prelude::FluentBuilder as _, px,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
+
+use super::{COPIED_SHOWN, Page, SettingsWindow};
+use crate::api::store::{self, Store};
+use crate::assets::MONO;
+use crate::bridges::add::{Add, Answer, Called, Effect, EnvRow, Field, Kind, Outcome, Step};
+use crate::bridges::token::Token;
+use crate::bridges::words::{self, Glyph, Last};
+use crate::clock::Clock;
+use crate::dialogs;
+use crate::theme::States;
+use crate::ui::{
+    self, ButtonHeight, ButtonKind, ButtonState, IconSize, StyledExt as _, icon, text,
+};
+
+/// The dialog's width (the mock's `.dialog.add`).
+pub const WIDTH: f32 = 560.;
+/// The form's label column (the mock's `.mform`).
+const LABELS: f32 = 104.;
+
+/// An environment row's fields and buttons.
+struct EnvInputs {
+    name: Entity<InputState>,
+    value: Entity<InputState>,
+    lock: FocusHandle,
+    remove: FocusHandle,
+}
+
+/// What the last step shows of a failure while it holds: its words and the end of its log.
+#[derive(Clone)]
+struct Held {
+    last: Last,
+    lines: Vec<BridgeLine>,
+    ended: Option<String>,
+}
+
+pub struct AddDialog {
+    add: Add,
+    settings: WeakEntity<SettingsWindow>,
+    name: Entity<InputState>,
+    program: Entity<InputState>,
+    folder: Entity<InputState>,
+    address: Entity<InputState>,
+    /// The field a new argument is typed in, while it is open.
+    arg: Option<Entity<InputState>>,
+    env: Vec<EnvInputs>,
+    mode_focus: FocusHandle,
+    add_arg_focus: FocusHandle,
+    add_var_focus: FocusHandle,
+    /// The footer's buttons: the one before the last, and the last.
+    buttons: [FocusHandle; 2],
+    token_focus: [FocusHandle; 2],
+    /// The URL bridge's token, while step 2 shows it.
+    token: Option<Token>,
+    token_busy: bool,
+    copied: bool,
+    held: Option<Held>,
+    _copied_ends: Option<Task<()>>,
+    _wake: Option<Task<()>>,
+    _subscriptions: Vec<Subscription>,
+    /// The flow's own bridge in an `--add` picture, which the fixture behind doesn't have.
+    pictured: Option<Bridge>,
+}
+
+impl AddDialog {
+    pub fn new(
+        kind: Kind,
+        settings: WeakEntity<SettingsWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let field = |placeholder: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+        };
+        let name = field("", window, cx);
+        let program = field("", window, cx);
+        let folder = field("Optional", window, cx);
+        let address = field("http://127.0.0.1:47830", window, cx);
+        let mut subscriptions = Vec::new();
+        for (input, which) in [
+            (&name, Field::Name),
+            (&program, Field::Program),
+            (&folder, Field::Folder),
+            (&address, Field::Address),
+        ] {
+            subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                move |this, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.read_fields(cx);
+                        this.add.edited(which);
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+        if let Some(store) = Store::global(cx) {
+            subscriptions.push(cx.observe_in(&store, window, |this, _, window, cx| {
+                this.look(window, cx);
+            }));
+        }
+        let focus = |cx: &mut Context<Self>| cx.focus_handle().tab_stop(true);
+        Self {
+            add: Add::new(kind),
+            settings,
+            name,
+            program,
+            folder,
+            address,
+            arg: None,
+            env: Vec::new(),
+            mode_focus: focus(cx),
+            add_arg_focus: focus(cx),
+            add_var_focus: focus(cx),
+            buttons: [focus(cx), focus(cx)],
+            token_focus: [focus(cx), focus(cx)],
+            token: None,
+            token_busy: false,
+            copied: false,
+            held: None,
+            _copied_ends: None,
+            _wake: None,
+            _subscriptions: subscriptions,
+            pictured: None,
+        }
+    }
+
+    /// The bridges the daemon shows, and whether it hears the app now.
+    fn known(&self, cx: &App) -> (Vec<Bridge>, bool) {
+        let (mut known, live) = match Store::global(cx) {
+            Some(store) => {
+                let store = store.read(cx);
+                (store.bridges().to_vec(), store.client().live())
+            }
+            None => (Vec::new(), false),
+        };
+        known.extend(self.pictured.clone());
+        (known, live)
+    }
+
+    /// The field that takes the focus as the dialog opens.
+    pub fn first_focus(&self, cx: &App) -> FocusHandle {
+        self.name.focus_handle(cx)
+    }
+
+    /// The flow, for tests and the `--add` pictures.
+    pub fn flow(&mut self) -> &mut Add {
+        &mut self.add
+    }
+
+    /// Fills the inputs from the flow's fields (the `--add` pictures set the fields first).
+    pub fn show_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let f = self.add.fields.clone();
+        for (input, value) in [
+            (&self.name, f.name.as_str()),
+            (&self.program, f.program.as_str()),
+            (&self.folder, f.folder.as_str()),
+            (&self.address, f.address.as_str()),
+        ] {
+            let value = value.to_owned();
+            input.update(cx, |input, cx| input.set_value(value, window, cx));
+        }
+        self.env.clear();
+        for row in &f.env {
+            self.push_env_inputs(row, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The form's fields, read from its inputs.
+    fn read_fields(&mut self, cx: &App) {
+        let value = |input: &Entity<InputState>| input.read(cx).value().to_string();
+        let fields = &mut self.add.fields;
+        fields.name = value(&self.name);
+        fields.program = value(&self.program);
+        fields.folder = value(&self.folder);
+        fields.address = value(&self.address);
+        for (row, inputs) in fields.env.iter_mut().zip(&self.env) {
+            row.name = value(&inputs.name);
+            *row.value = inputs.value.read(cx).value().to_string();
+        }
+    }
+
+    fn push_env_inputs(&mut self, row: &EnvRow, window: &mut Window, cx: &mut Context<Self>) {
+        let ix = self.env.len();
+        let name = cx.new(|cx| InputState::new(window, cx).default_value(row.name.clone()));
+        let kept = if row.kept { "Kept" } else { "" };
+        let value = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(kept)
+                .masked(row.secret)
+                .default_value(row.value.as_str().to_owned())
+        });
+        for (input, field) in [(&name, Field::EnvName(ix)), (&value, Field::EnvValue(ix))] {
+            self._subscriptions.push(cx.subscribe_in(
+                input,
+                window,
+                move |this, _, event: &InputEvent, _, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.read_fields(cx);
+                        this.add.edited(field);
+                        cx.notify();
+                    }
+                },
+            ));
+        }
+        let focus = |cx: &mut Context<Self>| cx.focus_handle().tab_stop(true);
+        self.env.push(EnvInputs {
+            name,
+            value,
+            lock: focus(cx),
+            remove: focus(cx),
+        });
+    }
+
+    fn add_variable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let row = EnvRow::default();
+        self.push_env_inputs(&row, window, cx);
+        self.add.fields.env.push(row);
+        if let Some(inputs) = self.env.last() {
+            inputs.name.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn remove_variable(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.env.len() {
+            self.env.remove(ix);
+            self.add.fields.env.remove(ix);
+            self.add
+                .problems
+                .retain(|p| !matches!(p, Field::EnvName(i) | Field::EnvValue(i) if *i >= ix));
+            cx.notify();
+        }
+    }
+
+    /// The lock: a secret is masked and kept in the keyring; one already kept, opened, is to be
+    /// typed again.
+    fn toggle_secret(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(row), Some(inputs)) = (self.add.fields.env.get_mut(ix), self.env.get(ix)) else {
+            return;
+        };
+        row.secret = !row.secret;
+        row.kept = false;
+        let secret = row.secret;
+        inputs
+            .value
+            .update(cx, |input, cx| input.set_masked(secret, window, cx));
+        cx.notify();
+    }
+
+    /// The `+` after the arguments: a field for one more.
+    fn open_arg(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.arg.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            self._subscriptions.push(cx.subscribe_in(
+                &input,
+                window,
+                |this, input, event: &InputEvent, window, cx| match event {
+                    // A space ends a word unless it is inside quotes.
+                    InputEvent::Change => {
+                        let text = input.read(cx).value().to_string();
+                        if text.ends_with(' ') && !opens_quote(&text) {
+                            this.commit_arg(window, cx);
+                        }
+                    }
+                    InputEvent::Blur => this.commit_arg(window, cx),
+                    _ => {}
+                },
+            ));
+            self.arg = Some(input);
+        }
+        if let Some(input) = &self.arg {
+            input.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The argument typed becomes a chip, its quotes taken off; an empty one closes the field.
+    fn commit_arg(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.arg.clone() else {
+            return;
+        };
+        let text = input.read(cx).value().to_string();
+        let word = unquote(text.trim());
+        if word.is_empty() {
+            self.arg = None;
+        } else {
+            self.add.fields.args.push(word);
+            self.add.edited(Field::Arg(self.add.fields.args.len() - 1));
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        cx.notify();
+    }
+
+    fn remove_arg(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix < self.add.fields.args.len() {
+            self.add.fields.args.remove(ix);
+            self.add
+                .problems
+                .retain(|p| !matches!(p, Field::Arg(i) if *i >= ix));
+            cx.notify();
+        }
+    }
+
+    fn set_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        if self.add.fields.kind != kind {
+            self.add.fields.kind = kind;
+            self.add.problems.clear();
+            cx.notify();
+        }
+    }
+
+    /// Enter: the focused button, as a click on it; an open argument becomes a chip; else the
+    /// main button.
+    pub fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = &self.arg
+            && input.focus_handle(cx).is_focused(window)
+        {
+            self.commit_arg(window, cx);
+            return;
+        }
+        let [before, last] = self.buttons.clone();
+        if before.is_focused(window) {
+            self.secondary(window, cx);
+        } else if last.is_focused(window) || !self.footer_focused(window) {
+            self.main(window, cx);
+        }
+    }
+
+    fn footer_focused(&self, window: &Window) -> bool {
+        self.buttons.iter().any(|b| b.is_focused(window))
+    }
+
+    /// The main button: Continue, Done or Try again.
+    fn main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match (self.add.step, self.outcome(cx)) {
+            (Step::Connect, Outcome::Failed) => {
+                if store::acting(self.try_again_id(), cx) != ButtonState::Ready {
+                    return;
+                }
+                let effect = self.add.try_again();
+                self.held = None;
+                self.run(effect.into_iter().collect(), window, cx);
+            }
+            (Step::Connect, Outcome::Waiting) => {}
+            _ => {
+                if self.add.step == Step::Form
+                    && store::acting("add-continue", cx) != ButtonState::Ready
+                {
+                    return;
+                }
+                self.read_fields(cx);
+                let (known, _) = self.known(cx);
+                let effect = self.add.next(&known);
+                self.run(effect.into_iter().collect(), window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// The button before the main one: Cancel on the form, else Back (and Cancel while
+    /// waiting, the last of the two).
+    fn secondary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.add.step {
+            Step::Form => self.cancel(window, cx),
+            _ => self.back(cx),
+        }
+    }
+
+    fn back(&mut self, cx: &mut Context<Self>) {
+        self.add.back();
+        self.held = None;
+        self.left_token();
+        cx.notify();
+    }
+
+    /// Cancel, Escape: the dialog closes at once, and a bridge it registered is removed.
+    pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (_, live) = self.known(cx);
+        let effects = self.add.cancel(live);
+        self.run(effects, window, cx);
+    }
+
+    /// The token goes as soon as its step does.
+    fn left_token(&mut self) {
+        if self.add.step != Step::Token {
+            self.token = None;
+            self.copied = false;
+        }
+    }
+
+    fn outcome(&self, cx: &App) -> Outcome {
+        let (known, _) = self.known(cx);
+        self.add.outcome(&known)
+    }
+
+    fn try_again_id(&self) -> &'static str {
+        match self.add.fields.kind {
+            Kind::Command => "add-restart",
+            Kind::Url => "add-test",
+        }
+    }
+
+    /// The store changed: the flow settles a lost register and follows its bridge.
+    fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (known, live) = self.known(cx);
+        let effect = self.add.look(&known, live, Clock::current(cx));
+        if let Some(bridge) = self.add.bridge(&known)
+            && self.add.step == Step::Connect
+            && crate::bridges::add::outcome_of(bridge) == Outcome::Failed
+        {
+            let lines = match &bridge.status {
+                armageddon_proto::local_api::BridgeStatus::Exited { last_lines, .. } => last_lines
+                    .iter()
+                    .filter_map(|l| match l {
+                        LogLine::Stdout(l) | LogLine::Stderr(l) => Some(l.clone()),
+                        LogLine::Daemon(_) => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            self.held = Some(Held {
+                last: words::last_step(bridge),
+                lines,
+                ended: words::ended(&bridge.status),
+            });
+        }
+        if let Some(bridge) = self.add.bridge(&known)
+            && crate::bridges::add::outcome_of(bridge) == Outcome::Connected
+        {
+            self.held = None;
+        }
+        self.run(effect.into_iter().collect(), window, cx);
+        self.wake_when_due(window, cx);
+        cx.notify();
+    }
+
+    /// A register refused as taken waits for its bridge to show; at the end of the wait the
+    /// flow looks once more.
+    fn wake_when_due(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(until) = self.add.waiting_until() else {
+            self._wake = None;
+            return;
+        };
+        let left = until.duration_since(Clock::current(cx));
+        let left = Duration::try_from(left).unwrap_or_default() + Duration::from_secs(1);
+        self._wake = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(left).await;
+            this.update_in(cx, |this, window, cx| this.look(window, cx))
+                .ok();
+        }));
+    }
+
+    /// Runs what the flow asks for.
+    fn run(&mut self, effects: Vec<Effect>, window: &mut Window, cx: &mut Context<Self>) {
+        for effect in effects {
+            match effect {
+                Effect::Register(params) => {
+                    self.call(Called::Register, params, |_| Answer::Done, window, cx)
+                }
+                Effect::Update(params) => {
+                    self.call(Called::Update, params, |_| Answer::Done, window, cx)
+                }
+                Effect::Look(params) => self.call(
+                    Called::Look,
+                    params,
+                    |bridge| Answer::Found(Some(Box::new(bridge))),
+                    window,
+                    cx,
+                ),
+                Effect::Restart(params) => {
+                    self.call(Called::Restart, params, |_| Answer::Done, window, cx)
+                }
+                Effect::Test(params) => {
+                    self.call(Called::Test, params, |_| Answer::Done, window, cx)
+                }
+                // The dialog doesn't wait: the call goes on after it closes.
+                Effect::Remove(params) => {
+                    if let Some(store) = Store::global(cx) {
+                        let answer = store.update(cx, |store, _| store.call(&params));
+                        cx.spawn(async move |_, _| {
+                            if let Err(e) = answer.await {
+                                eprintln!(
+                                    "armageddon: couldn't remove the half-added bridge {}: {e}",
+                                    params.id
+                                );
+                            }
+                        })
+                        .detach();
+                    }
+                }
+                Effect::Close(page) => {
+                    self.token = None;
+                    window.close_dialog(cx);
+                    if let Some(id) = page {
+                        self.settings
+                            .update(cx, |settings, cx| {
+                                settings.show(Page::Bridge(id), window, cx)
+                            })
+                            .ok();
+                    }
+                }
+            }
+        }
+        self.left_token();
+    }
+
+    fn call<C: Call + 'static>(
+        &mut self,
+        called: Called,
+        params: C,
+        read: fn(C::Result) -> Answer,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(store) = Store::global(cx) else {
+            return;
+        };
+        let answer = store.update(cx, |store, _| store.call(&params));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = answer.await;
+            this.update_in(cx, |this, window, cx| {
+                let answer = match result {
+                    Ok(result) => read(result),
+                    Err(e) => Answer::of(&e),
+                };
+                let (known, _) = this.known(cx);
+                let effect = this
+                    .add
+                    .answered(called, answer, &known, Clock::current(cx));
+                this.show_kept(window, cx);
+                this.run(effect.into_iter().collect(), window, cx);
+                this.wake_when_due(window, cx);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A secret the daemon now keeps: its field is emptied, and says so.
+    fn show_kept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (row, inputs) in self.add.fields.env.iter().zip(&self.env) {
+            if row.kept && row.value.is_empty() && !inputs.value.read(cx).value().is_empty() {
+                inputs.value.update(cx, |input, cx| {
+                    input.set_value("", window, cx);
+                    input.set_placeholder("Kept", window, cx);
+                });
+            }
+        }
+    }
+
+    /// Reveal: the token, asked for now and shown until step 2 is left; again, it hides.
+    fn reveal(&mut self, cx: &mut Context<Self>) {
+        if self.token.take().is_some() {
+            cx.notify();
+            return;
+        }
+        self.fetch_token(false, cx);
+    }
+
+    /// Copy: the token to the clipboard, and kept nowhere else.
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(token) = &self.token {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(token.expose().to_owned()));
+            self.show_copied(cx);
+            return;
+        }
+        self.fetch_token(true, cx);
+    }
+
+    fn fetch_token(&mut self, copy: bool, cx: &mut Context<Self>) {
+        let (Some(store), Some(id)) = (Store::global(cx), self.add.registered().cloned()) else {
+            return;
+        };
+        if self.token_busy {
+            return;
+        }
+        self.token_busy = true;
+        let answer = store.update(cx, |store, _| store.call(&RevealToken { id }));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = answer.await;
+            this.update(cx, |this, cx| {
+                this.token_busy = false;
+                if let Ok(answer) = result {
+                    let token = Token::from(answer);
+                    if copy {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                            token.expose().to_owned(),
+                        ));
+                        this.show_copied(cx);
+                    } else if this.add.step == Step::Token {
+                        this.token = Some(token);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn show_copied(&mut self, cx: &mut Context<Self>) {
+        self.copied = true;
+        self._copied_ends = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_SHOWN).await;
+            this.update(cx, |this, cx| {
+                this.copied = false;
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    /// Regenerate…: asks first, then a new token; one shown is fetched again.
+    fn regenerate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.add.registered().cloned() else {
+            return;
+        };
+        let name = self.add.fields.name.trim().to_owned();
+        let this = cx.weak_entity();
+        dialogs::confirm(
+            dialogs::Confirm {
+                title: format!("Regenerate {name}'s token?"),
+                body: "The current token stops working at once. Paste the new one into the \
+                       bridge's settings."
+                    .into(),
+                action: "Regenerate",
+                state: Rc::new(|cx| store::acting("token-regenerate", cx)),
+                on_confirm: Rc::new(move |_, cx| {
+                    let Some(store) = Store::global(cx) else {
+                        return;
+                    };
+                    let answer = store.update(cx, |store, _| {
+                        store.call(&RegenerateToken { id: id.clone() })
+                    });
+                    let this = this.clone();
+                    cx.spawn(async move |cx| {
+                        if answer.await.is_ok() {
+                            this.update(cx, |this, cx| {
+                                if this.token.take().is_some() {
+                                    this.fetch_token(false, cx);
+                                }
+                            })
+                            .ok();
+                        }
+                    })
+                    .detach();
+                }),
+            },
+            window,
+            cx,
+        );
+    }
+}
+
+/// Whether `text` leaves a quote open: a space inside it is part of the word.
+fn opens_quote(text: &str) -> bool {
+    let quotes = |q: char| text.chars().filter(|c| *c == q).count();
+    quotes('"') % 2 == 1 || quotes('\'') % 2 == 1
+}
+
+/// A word with the quotes around it taken off.
+fn unquote(word: &str) -> String {
+    for q in ['"', '\''] {
+        if let Some(inner) = word.strip_prefix(q).and_then(|w| w.strip_suffix(q)) {
+            return inner.to_owned();
+        }
+    }
+    word.to_owned()
+}
+
+// ---- Drawing -------------------------------------------------------------------------------
+
+/// The mock's `.input` in the form: 28 tall, rounded 8, the input fill (the background in the
+/// dark), a 1 px line, the ring and the selection's halo while focused, red when it has a
+/// problem.
+fn field(
+    input: &Entity<InputState>,
+    mono: bool,
+    problem: bool,
+    suffix: Option<AnyElement>,
+    window: &Window,
+    cx: &App,
+) -> gpui::Div {
+    let theme = cx.theme();
+    let states = States::current(cx);
+    let fill = if theme.mode.is_dark() {
+        theme.background
+    } else {
+        states.input_background.0
+    };
+    let focused = input.focus_handle(cx).is_focused(window);
+    let line = if problem {
+        states.failed.solid.0
+    } else if focused {
+        theme.ring
+    } else {
+        theme.input
+    };
+    // The input pads and sizes itself; what is set on it comes last.
+    let size = if mono { 12. } else { 13. };
+    let element = Input::new(input)
+        .appearance(false)
+        .h(px(26.))
+        .px_0()
+        .py_0()
+        .text_size(px(size))
+        .when(mono, |s| s.font_family(MONO))
+        .when_some(suffix, |s, suffix| s.suffix(suffix))
+        // Its suffix keeps a gap on its right the frame doesn't have.
+        .pr_0();
+    h_flex()
+        .h(px(28.))
+        .min_w_0()
+        .flex_1()
+        .px(px(10.))
+        .rounded(px(8.))
+        .bg(fill)
+        .border_1()
+        .border_color(line)
+        .when(focused && !problem, |s| {
+            s.shadow(vec![gpui::BoxShadow {
+                color: theme.selection,
+                offset: gpui::point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(3.),
+                inset: false,
+            }])
+        })
+        .child(div().flex_1().min_w_0().child(element))
+}
+
+/// A form row: its label right-aligned in the 104 px column, what it holds beside it.
+fn row(label: &'static str, value: impl IntoElement, cx: &App) -> gpui::Div {
+    h_flex()
+        .items_start()
+        .gap(px(12.))
+        .child(
+            div()
+                .w(px(LABELS))
+                .flex_none()
+                .flex()
+                .justify_end()
+                .child(text(13., 400, cx.theme().muted_foreground, label).line_height(px(28.))),
+        )
+        .child(v_flex().flex_1().min_w_0().gap(px(6.)).child(value))
+}
+
+fn hint(words: impl Into<SharedString>, cx: &App) -> gpui::Div {
+    text(12., 400, States::current(cx).foreground_subtle.0, words).line_height(px(16.))
+}
+
+/// A problem's words under its field.
+fn problem(field: Field, cx: &App) -> gpui::Div {
+    text(
+        12.,
+        400,
+        States::current(cx).failed.foreground.0,
+        field.problem(),
+    )
+    .line_height(px(16.))
+}
+
+impl AddDialog {
+    fn has(&self, field: Field) -> bool {
+        self.add.problems.contains(&field)
+    }
+
+    fn form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let kind = self.add.fields.kind;
+        let this = cx.weak_entity();
+        let mode = ui::segmented(
+            "add-mode",
+            &["Command", "URL"],
+            usize::from(kind == Kind::Url),
+            &self.mode_focus,
+            move |ix, _, cx| {
+                let kind = if ix == 0 { Kind::Command } else { Kind::Url };
+                this.update(cx, |this, cx| this.set_kind(kind, cx)).ok();
+            },
+            window,
+            cx,
+        )
+        .debug_selector(|| "add-mode".into());
+        let mode_hint = match kind {
+            Kind::Command => "Armageddon starts the program and keeps it running",
+            Kind::Url => "The bridge runs on its own and connects to Armageddon",
+        };
+        let mut form = v_flex()
+            .mt(px(20.))
+            .gap(px(12.))
+            .child(row(
+                "Name",
+                v_flex()
+                    .gap(px(6.))
+                    .child(
+                        field(&self.name, false, self.has(Field::Name), None, window, cx)
+                            .debug_selector(|| "add-name".into()),
+                    )
+                    .when(self.has(Field::Name), |s| s.child(problem(Field::Name, cx))),
+                cx,
+            ))
+            .child(row(
+                "Mode",
+                v_flex()
+                    .gap(px(6.))
+                    .items_start()
+                    .child(mode)
+                    .child(hint(mode_hint, cx)),
+                cx,
+            ));
+        form = match kind {
+            Kind::Command => form
+                .child(row(
+                    "Program",
+                    v_flex()
+                        .gap(px(6.))
+                        .child(
+                            field(
+                                &self.program,
+                                true,
+                                self.has(Field::Program),
+                                None,
+                                window,
+                                cx,
+                            )
+                            .debug_selector(|| "add-program".into()),
+                        )
+                        .when(self.has(Field::Program), |s| {
+                            s.child(problem(Field::Program, cx))
+                        }),
+                    cx,
+                ))
+                .child(row("Arguments", self.arguments(window, cx), cx))
+                .child(row("Environment", self.environment(window, cx), cx))
+                .child(row(
+                    "Folder",
+                    v_flex()
+                        .gap(px(6.))
+                        .child(field(
+                            &self.folder,
+                            true,
+                            self.has(Field::Folder),
+                            None,
+                            window,
+                            cx,
+                        ))
+                        .when(self.has(Field::Folder), |s| {
+                            s.child(problem(Field::Folder, cx))
+                        }),
+                    cx,
+                )),
+            Kind::Url => {
+                let form = form.child(row(
+                    "Address",
+                    v_flex()
+                        .gap(px(6.))
+                        .child(
+                            field(
+                                &self.address,
+                                true,
+                                self.has(Field::Address),
+                                None,
+                                window,
+                                cx,
+                            )
+                            .debug_selector(|| "add-address".into()),
+                        )
+                        .when(self.has(Field::Address), |s| {
+                            s.child(problem(Field::Address, cx))
+                        }),
+                    cx,
+                ));
+                if self.add.step == Step::Token {
+                    form.child(row("Access token", self.token_row(window, cx), cx))
+                } else {
+                    form
+                }
+            }
+        };
+        form.when(self.has(Field::Form), |s| {
+            s.child(
+                h_flex()
+                    .pl(px(LABELS + 12.))
+                    .child(problem(Field::Form, cx)),
+            )
+        })
+    }
+
+    /// The mock's `.argv`: a chip per argument, with its ×, then `+` (or the field for one more).
+    fn arguments(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = cx.theme();
+        let states = States::current(cx);
+        let subtle = states.foreground_subtle.0;
+        let failed = states.failed.solid.0;
+        let chips = self.add.fields.args.iter().enumerate().map(|(ix, arg)| {
+            let wrong = self.add.problems.contains(&Field::Arg(ix));
+            h_flex()
+                .id(("arg", ix))
+                .debug_selector(move || format!("add-arg-{ix}"))
+                .h(px(24.))
+                .pl(px(8.))
+                .pr(px(4.))
+                .gap(px(4.))
+                .rounded(px(6.))
+                .bg(theme.secondary)
+                .when(wrong, |s| s.border_1().border_color(failed))
+                .child(text(12., 400, theme.foreground, arg.clone()).font_family(MONO))
+                .child(
+                    div()
+                        .id(("arg-remove", ix))
+                        .cursor_pointer()
+                        .child(icon("x", 12, subtle))
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_arg(ix, cx))),
+                )
+                .into_any_element()
+        });
+        let wrong_arg = self
+            .add
+            .problems
+            .iter()
+            .find(|p| matches!(p, Field::Arg(_)))
+            .copied();
+        let more: AnyElement = match &self.arg {
+            // Backspace in an empty field takes the last argument back.
+            Some(input) => div()
+                .w(px(160.))
+                .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                    let empty = this
+                        .arg
+                        .as_ref()
+                        .is_some_and(|input| input.read(cx).value().is_empty());
+                    if event.keystroke.key == "backspace" && empty {
+                        let last = this.add.fields.args.len().saturating_sub(1);
+                        this.remove_arg(last, cx);
+                    }
+                }))
+                .child(field(input, true, false, None, window, cx))
+                .into_any_element(),
+            None => ui::icon_button_sized(
+                "add-arg",
+                "plus",
+                IconSize::Small,
+                &self.add_arg_focus,
+                cx.theme().popover,
+                window,
+                cx,
+            )
+            .debug_selector(|| "add-arg".into())
+            .on_click(cx.listener(|this, _, window, cx| this.open_arg(window, cx)))
+            .into_any_element(),
+        };
+        v_flex()
+            .gap(px(6.))
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap(px(6.))
+                    .min_h(px(28.))
+                    .children(chips)
+                    .child(more),
+            )
+            .children(wrong_arg.map(|f| problem(f, cx)))
+    }
+
+    /// The mock's `.env`: a row per variable (name, value with its lock, −), then Add variable.
+    fn environment(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let link = cx.theme().link;
+        let subtle = States::current(cx).foreground_subtle.0;
+        let popover = cx.theme().popover;
+        let mut rows = v_flex().gap(px(6.));
+        for (ix, inputs) in self.env.iter().enumerate() {
+            let Some(row) = self.add.fields.env.get(ix) else {
+                continue;
+            };
+            let lock_icon = if row.secret { "lock" } else { "lock-open" };
+            let lock_colour = if row.secret { link } else { subtle };
+            let lock = div()
+                .id(("env-lock", ix))
+                .debug_selector(move || format!("add-env-lock-{ix}"))
+                .track_focus(&inputs.lock)
+                .cursor_pointer()
+                .child(icon(lock_icon, 14, lock_colour))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.toggle_secret(ix, window, cx)),
+                )
+                .into_any_element();
+            let wrong_name = self.add.problems.contains(&Field::EnvName(ix));
+            let wrong_value = self.add.problems.contains(&Field::EnvValue(ix));
+            rows = rows.child(
+                h_flex()
+                    .gap(px(6.))
+                    // The mock's columns, 1fr and 1.2fr.
+                    .child(
+                        div()
+                            .flex_grow(1.)
+                            .flex_basis(px(0.))
+                            .min_w_0()
+                            .child(field(&inputs.name, true, wrong_name, None, window, cx)),
+                    )
+                    .child(
+                        div()
+                            .flex_grow(1.2)
+                            .flex_basis(px(0.))
+                            .min_w_0()
+                            .child(field(
+                                &inputs.value,
+                                true,
+                                wrong_value,
+                                Some(lock),
+                                window,
+                                cx,
+                            )),
+                    )
+                    .child(
+                        ui::icon_button_sized(
+                            ("env-remove", ix),
+                            "minus",
+                            IconSize::Small,
+                            &inputs.remove,
+                            popover,
+                            window,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_variable(ix, cx))),
+                    ),
+            );
+            for (wrong, f) in [
+                (wrong_name, Field::EnvName(ix)),
+                (wrong_value, Field::EnvValue(ix)),
+            ] {
+                if wrong {
+                    rows = rows.child(problem(f, cx));
+                }
+            }
+        }
+        rows.child(
+            h_flex()
+                .id("add-variable")
+                .debug_selector(|| "add-variable".into())
+                .track_focus(&self.add_var_focus)
+                .h(px(24.))
+                .gap(px(6.))
+                .cursor_pointer()
+                .child(icon("plus", 14, link))
+                .child(text(13., 400, link, "Add variable"))
+                .on_click(cx.listener(|this, _, window, cx| this.add_variable(window, cx))),
+        )
+    }
+
+    /// Step 2's token (the mock's `.token`): masked, or shown once revealed, then Reveal and
+    /// Copy, and the note with Regenerate….
+    fn token_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
+        let theme = cx.theme();
+        let states = States::current(cx);
+        let fill = if theme.mode.is_dark() {
+            theme.background
+        } else {
+            states.input_background.0
+        };
+        // JetBrains Mono's 0.6 em advance and the mock's 0.08 em between, each dot at its own
+        // place (see the page's token row).
+        const DOT: f32 = 12. * (0.6 + 0.08);
+        const DOTS: usize = 31;
+        let value: AnyElement = match &self.token {
+            Some(token) => text(12., 400, theme.foreground, token.expose().to_owned())
+                .font_family(MONO)
+                .min_w_0()
+                .truncate()
+                .into_any_element(),
+            None => div()
+                .relative()
+                .h(px(16.))
+                .w(px(DOTS as f32 * DOT))
+                .children((0..DOTS).map(|i| {
+                    div()
+                        .absolute()
+                        .left(px(i as f32 * DOT))
+                        .child(text(12., 400, theme.foreground, "•").font_family(MONO))
+                }))
+                .into_any_element(),
+        };
+        let reveal_icon = if self.token.is_some() {
+            "eye-off"
+        } else {
+            "eye"
+        };
+        let copy_icon = if self.copied { "check" } else { "copy" };
+        let [reveal_focus, copy_focus] = self.token_focus.clone();
+        v_flex()
+            .gap(px(6.))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(28.))
+                            .px(px(10.))
+                            .rounded(px(8.))
+                            .bg(fill)
+                            .border_1()
+                            .border_color(theme.input)
+                            .debug_selector(|| "add-token".into())
+                            .child(value),
+                    )
+                    .child(self.token_button(
+                        "token-reveal",
+                        reveal_icon,
+                        "Reveal",
+                        &reveal_focus,
+                        |this, cx| this.reveal(cx),
+                        window,
+                        cx,
+                    ))
+                    .child(self.token_button(
+                        "token-copy",
+                        copy_icon,
+                        "Copy",
+                        &copy_focus,
+                        |this, cx| this.copy(cx),
+                        window,
+                        cx,
+                    )),
+            )
+            .child(
+                h_flex()
+                    .child(hint("Paste it into the bridge's settings.\u{a0}", cx))
+                    .child(
+                        div().debug_selector(|| "add-regenerate".into()).child(
+                            ui::button(
+                                "add-regenerate",
+                                "Regenerate…",
+                                ButtonKind::Link,
+                                ButtonHeight::Small,
+                                store::acting("token-regenerate", cx),
+                                cx,
+                            )
+                            .text_size(px(12.))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.regenerate(window, cx)),
+                            ),
+                        ),
+                    ),
+            )
+    }
+
+    /// The mock's `.btn.icon.filled` beside the token: Reveal or Copy, taking the click only
+    /// when ready.
+    #[allow(clippy::too_many_arguments)]
+    fn token_button(
+        &self,
+        id: &'static str,
+        name: &'static str,
+        tip: &'static str,
+        focus: &FocusHandle,
+        act: fn(&mut AddDialog, &mut Context<AddDialog>),
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let state = if self.token_busy {
+            ButtonState::Busy
+        } else {
+            store::acting(id, cx)
+        };
+        let button = if state == ButtonState::Ready {
+            ui::icon_button(id, name, focus, cx.theme().popover, window, cx)
+                .bg(cx.theme().secondary)
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                })
+                .on_click(cx.listener(move |this, _, _, cx| act(this, cx)))
+                .into_any_element()
+        } else {
+            ui::icon_button_disabled(name, cx).into_any_element()
+        };
+        div().debug_selector(move || id.into()).child(button)
+    }
+
+    /// The last step (frames `bridge-add-3`, `-3-waiting`, `-3-error`).
+    fn connect(&self, cx: &App) -> gpui::Div {
+        let theme = cx.theme();
+        let states = States::current(cx);
+        let (known, _) = self.known(cx);
+        let bridge = self.add.bridge(&known);
+        let outcome = self.add.outcome(&known);
+        let held = (outcome == Outcome::Failed)
+            .then(|| self.held.clone())
+            .flatten();
+        let last = match (&held, bridge) {
+            (Some(held), _) => held.last.clone(),
+            (None, Some(bridge)) => words::last_step(bridge),
+            (None, None) => Last {
+                glyph: Glyph::Working,
+                title: format!("Waiting for {} to connect…", self.add.fields.name.trim()),
+                line: match self.add.fields.kind {
+                    Kind::Command => "This usually takes a few seconds".into(),
+                    Kind::Url => "It connects once it has the token".into(),
+                },
+            },
+        };
+        let mark: AnyElement = match last.glyph {
+            Glyph::Working => spinner(states.working.solid.0).into_any_element(),
+            Glyph::Good => icon("circle-check", 28, states.good.foreground.0).into_any_element(),
+            Glyph::Failed => icon("circle-x", 28, states.failed.foreground.0).into_any_element(),
+            Glyph::Degraded => {
+                icon("circle-dashed", 28, states.degraded.foreground.0).into_any_element()
+            }
+            Glyph::Needs => ui::dot(states.needs_you.solid.0)
+                .size(px(12.))
+                .into_any_element(),
+            Glyph::None => div().into_any_element(),
+        };
+        let centre = v_flex()
+            .items_center()
+            .gap(px(4.))
+            .pt(px(28.))
+            .px(px(8.))
+            .pb(px(8.))
+            .child(div().mb(px(12.)).child(mark))
+            .child(
+                text(15., 600, theme.foreground, last.title.clone())
+                    .line_height(px(22.))
+                    .debug_selector(|| "add-title".into()),
+            )
+            .child(
+                text(13., 400, theme.muted_foreground, last.line.clone())
+                    .max_w(px(380.))
+                    .text_center()
+                    .whitespace_normal()
+                    .debug_selector(|| "add-line".into()),
+            );
+        let facts = match (outcome, bridge) {
+            (Outcome::Connected, Some(bridge)) => words::facts(bridge),
+            _ => Vec::new(),
+        };
+        let can_fill = if theme.mode.is_dark() {
+            theme.background
+        } else {
+            states.surface.0
+        };
+        let border = theme.border;
+        v_flex()
+            .child(centre)
+            .when(!facts.is_empty(), |s| {
+                s.child(
+                    v_flex()
+                        .mt(px(20.))
+                        .rounded(px(10.))
+                        .bg(can_fill)
+                        .debug_selector(|| "add-facts".into())
+                        .children(facts.into_iter().enumerate().map(|(ix, (what, said))| {
+                            h_flex()
+                                .relative()
+                                .items_start()
+                                .gap(px(12.))
+                                .px(px(14.))
+                                .py(px(10.))
+                                .when(ix > 0, |s| {
+                                    s.child(
+                                        div()
+                                            .absolute()
+                                            .top_0()
+                                            .left(px(14.))
+                                            .right_0()
+                                            .h(px(1.))
+                                            .bg(border),
+                                    )
+                                })
+                                .child(div().w(px(96.)).flex_none().child(text(
+                                    13.,
+                                    400,
+                                    theme.muted_foreground,
+                                    what,
+                                )))
+                                .child(
+                                    text(13., 400, theme.foreground, said)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .whitespace_normal(),
+                                )
+                        })),
+                )
+            })
+            .when_some(
+                held.filter(|h| !h.lines.is_empty() || h.ended.is_some()),
+                |s, held| s.child(log_box(&held, cx)),
+            )
+    }
+
+    fn footer(&mut self, cx: &mut Context<Self>) -> gpui::Div {
+        let [before, last] = self.buttons.clone();
+        let outcome = self.outcome(cx);
+        let busy = self.add.busy();
+        let busy = |state: ButtonState| {
+            if busy && state == ButtonState::Ready {
+                ButtonState::Busy
+            } else {
+                state
+            }
+        };
+        type Act = fn(&mut AddDialog, &mut Window, &mut Context<AddDialog>);
+        let back: Act = |this, _, cx| this.back(cx);
+        let cancel: Act = |this, window, cx| this.cancel(window, cx);
+        let main: Act = |this, window, cx| this.main(window, cx);
+        let ready = ButtonState::Ready;
+        // Each button's id, words and act, the main one's state too.
+        type Before = Option<(&'static str, &'static str, Act)>;
+        type Main = (&'static str, &'static str, ButtonState, Act);
+        let (first, second): (Before, Main) = match (self.add.step, outcome) {
+            (Step::Connect, Outcome::Connected) => (None, ("add-done", "Done", ready, main)),
+            (Step::Connect, Outcome::Waiting) => (
+                Some(("add-back", "Back", back)),
+                ("add-cancel", "Cancel", ready, cancel),
+            ),
+            (Step::Connect, Outcome::Failed) => (
+                Some(("add-back", "Back", back)),
+                (
+                    "add-try-again",
+                    "Try again",
+                    busy(store::acting(self.try_again_id(), cx)),
+                    main,
+                ),
+            ),
+            (Step::Form, _) => (
+                Some(("add-cancel", "Cancel", cancel)),
+                ("add-continue", "Continue", self.continue_state(cx), main),
+            ),
+            (Step::Token, _) => (
+                Some(("add-back", "Back", back)),
+                ("add-continue", "Continue", self.continue_state(cx), main),
+            ),
+        };
+        // Cancel while waiting is the second, and not the main one.
+        let second_kind = if second.0 == "add-cancel" {
+            ButtonKind::Secondary
+        } else {
+            ButtonKind::Primary
+        };
+        let mut buttons: Vec<AnyElement> = Vec::new();
+        if let Some((id, label, act)) = first {
+            buttons.push(footer_button(
+                id,
+                label,
+                ButtonKind::Secondary,
+                ready,
+                &before,
+                act,
+                cx,
+            ));
+        }
+        let (id, label, state, act) = second;
+        buttons.push(footer_button(id, label, second_kind, state, &last, act, cx));
+        h_flex()
+            .mt(px(24.))
+            .justify_end()
+            .gap(px(8.))
+            .children(buttons)
+    }
+
+    /// Continue: on the form, once it is filled and the daemon would take a register; busy
+    /// while the flow's call is out.
+    fn continue_state(&self, cx: &App) -> ButtonState {
+        let state = store::acting("add-continue", cx);
+        if self.add.step == Step::Form && !self.add.filled() {
+            ButtonState::Disabled
+        } else if self.add.busy() && state == ButtonState::Ready {
+            ButtonState::Busy
+        } else {
+            state
+        }
+    }
+}
+
+/// A footer button: its click acts only when the button is ready.
+fn footer_button(
+    id: &'static str,
+    label: &'static str,
+    kind: ButtonKind,
+    state: ButtonState,
+    focus: &FocusHandle,
+    act: fn(&mut AddDialog, &mut Window, &mut Context<AddDialog>),
+    cx: &mut Context<AddDialog>,
+) -> AnyElement {
+    let button = ui::button(id, label, kind, ButtonHeight::Regular, state, cx).track_focus(focus);
+    let button = if state == ButtonState::Ready {
+        button.on_click(cx.listener(move |this, _, window, cx| act(this, window, cx)))
+    } else {
+        button
+    };
+    div()
+        .debug_selector(move || id.into())
+        .child(button)
+        .into_any_element()
+}
+
+/// The last step's spinner: the mock's `.spin`, 28 across in the working colour.
+fn spinner(color: Hsla) -> impl IntoElement {
+    ui::spinner_sized("add-spin", color, 28.)
+}
+
+/// The end of the log (the mock's `.errbox`): the bridge's lines as they came, a leading level
+/// word in its colour, then how the program ended.
+fn log_box(held: &Held, cx: &App) -> AnyElement {
+    let states = States::current(cx);
+    let muted = cx.theme().muted_foreground;
+    let failed = states.failed.foreground.0;
+    let warned = states.degraded.foreground.0;
+    const SHOWN: usize = 6;
+    let skip = held.lines.len().saturating_sub(SHOWN);
+    let lines = held.lines.iter().skip(skip).map(|line| {
+        let colour = match line.level {
+            Some(LogLevel::Error) => Some(failed),
+            Some(LogLevel::Warn) => Some(warned),
+            _ => None,
+        };
+        let (word, rest) = match colour {
+            Some(_) => level_split(line),
+            None => (None, line.text.as_str()),
+        };
+        h_flex()
+            .min_w_0()
+            .children(word.map(|w| code(w.to_owned(), colour.unwrap_or(muted))))
+            .child(code(rest.to_owned(), muted).truncate())
+            .into_any_element()
+    });
+    v_flex()
+        .mt(px(16.))
+        .rounded(px(8.))
+        .bg(states.code_background.0)
+        .px(px(14.))
+        .py(px(10.))
+        .debug_selector(|| "add-log".into())
+        .children(lines)
+        .children(held.ended.clone().map(|e| code(e, muted)))
+        .into_any_element()
+}
+
+/// The mock's `.errbox` text: JetBrains Mono 12 on 20 px lines.
+fn code(words: impl Into<SharedString>, colour: Hsla) -> gpui::Div {
+    text(12., 400, colour, words)
+        .font_family(MONO)
+        .line_height(px(20.))
+}
+
+/// A line's leading level word, "error:" or "WARNING", apart from the rest (which keeps its
+/// space), when the word is the one its level was read from.
+fn level_split(line: &BridgeLine) -> (Option<&str>, &str) {
+    let words: &[&str] = match line.level {
+        Some(LogLevel::Error) => &["error", "err", "fatal"],
+        Some(LogLevel::Warn) => &["warn", "warning"],
+        _ => &[],
+    };
+    let first = line.text.split(' ').next().unwrap_or_default();
+    let bare = first.trim_end_matches(':');
+    match line.text.strip_prefix(first) {
+        Some(rest) if !first.is_empty() && words.iter().any(|w| bare.eq_ignore_ascii_case(w)) => {
+            (Some(first), rest)
+        }
+        _ => (None, &line.text),
+    }
+}
+
+impl Render for AddDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (step, of) = self.add.counted();
+        let body = match self.add.step {
+            Step::Form | Step::Token => self.form(window, cx).into_any_element(),
+            Step::Connect => self.connect(cx).into_any_element(),
+        };
+        let footer = self.footer(cx);
+        let theme = cx.theme();
+        v_flex()
+            .id("add-bridge")
+            .debug_selector(|| "add-dialog".into())
+            .child(
+                h_flex()
+                    .items_baseline()
+                    .gap(px(12.))
+                    .child(text(15., 600, theme.foreground, "Add bridge").line_height(px(22.)))
+                    .child(
+                        text(
+                            12.,
+                            400,
+                            States::current(cx).foreground_subtle.0,
+                            format!("{step} of {of}"),
+                        )
+                        .ml_auto()
+                        .tabular()
+                        .debug_selector(|| "add-step".into()),
+                    ),
+            )
+            .child(body)
+            .child(footer)
+    }
+}
+
+impl SettingsWindow {
+    /// Add bridge…: the dialog over the Bridges page.
+    pub fn open_add(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<AddDialog> {
+        let settings = cx.weak_entity();
+        let view = cx.new(|cx| AddDialog::new(Kind::Command, settings, window, cx));
+        open(view.clone(), window, cx);
+        view
+    }
+}
+
+/// Opens `view` on the dialog layer: Enter and Escape go to it, and a click outside does nothing.
+fn open(view: Entity<AddDialog>, window: &mut Window, cx: &mut App) {
+    let focus = view.read(cx).first_focus(cx);
+    window.open_dialog(cx, move |dialog, _, cx| {
+        let theme = cx.theme();
+        let (enter, escape) = (view.clone(), view.clone());
+        dialog
+            .w(px(WIDTH))
+            .close_button(false)
+            .centered()
+            .p(px(24.))
+            .pb(px(20.))
+            .bg(theme.popover)
+            .border_0()
+            .rounded(px(14.))
+            .shadow(dialogs::shadow(theme.mode.is_dark()))
+            .overlay_closable(false)
+            .on_ok(move |_, window, cx| {
+                enter.update(cx, |view, cx| view.enter(window, cx));
+                false
+            })
+            .on_cancel(move |_, window, cx| {
+                escape.update(cx, |view, cx| view.cancel(window, cx));
+                false
+            })
+            .child(view.clone())
+    });
+    focus.focus(window, cx);
+}
+
+/// What `--add` draws, for the pictures: frame `bridge-add-1`, `-2`, `-3`, `-3-waiting` or
+/// `-3-error`, and the URL bridge's where it differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddFrame {
+    Form(Kind),
+    Token,
+    Waiting(Kind),
+    Connected(Kind),
+    Failed,
+}
+
+impl AddFrame {
+    pub const WORDS: &str = "1, 1-url, 2, 3, 3-url, 3-waiting, 3-waiting-url or 3-error";
+
+    pub fn from_words(words: &str) -> Option<Self> {
+        Some(match words {
+            "1" => AddFrame::Form(Kind::Command),
+            "1-url" => AddFrame::Form(Kind::Url),
+            "2" => AddFrame::Token,
+            "3" => AddFrame::Connected(Kind::Command),
+            "3-url" => AddFrame::Connected(Kind::Url),
+            "3-waiting" => AddFrame::Waiting(Kind::Command),
+            "3-waiting-url" => AddFrame::Waiting(Kind::Url),
+            "3-error" => AddFrame::Failed,
+            _ => return None,
+        })
+    }
+
+    fn kind(self) -> Kind {
+        match self {
+            AddFrame::Form(kind) | AddFrame::Waiting(kind) | AddFrame::Connected(kind) => kind,
+            AddFrame::Token => Kind::Url,
+            AddFrame::Failed => Kind::Command,
+        }
+    }
+
+    /// The form as the frames fill it in.
+    fn fields(self) -> crate::bridges::add::Fields {
+        use crate::bridges::add::Fields;
+        let kind = self.kind();
+        match kind {
+            Kind::Command => Fields {
+                name: "Confluence".into(),
+                kind,
+                program: "~/bin/confluence-bridge".into(),
+                args: vec!["--site".into(), "acme.atlassian.net".into()],
+                env: vec![
+                    EnvRow {
+                        name: "CONFLUENCE_USER".into(),
+                        value: "zed@acme.dev".to_owned().into(),
+                        secret: false,
+                        kept: false,
+                    },
+                    // Twelve characters, as the frame's dots: not a token.
+                    EnvRow {
+                        name: "CONFLUENCE_TOKEN".into(),
+                        value: "not-a-secret".to_owned().into(),
+                        secret: true,
+                        kept: false,
+                    },
+                ],
+                folder: String::new(),
+                address: String::new(),
+            },
+            Kind::Url => Fields {
+                name: "Confluence".into(),
+                kind,
+                address: "http://127.0.0.1:47830".into(),
+                ..Fields::default()
+            },
+        }
+    }
+
+    /// The flow's own bridge as the frame shows it, under the id a second Confluence takes.
+    fn bridge(self) -> Option<Bridge> {
+        let mode = match self.kind() {
+            Kind::Command => {
+                serde_json::json!({"mode": "command", "program": "~/bin/confluence-bridge",
+                "args": ["--site", "acme.atlassian.net"]})
+            }
+            Kind::Url => serde_json::json!({"mode": "url", "base_url": "http://127.0.0.1:47830"}),
+        };
+        let (status, hello) = match self {
+            AddFrame::Form(_) | AddFrame::Token => return None,
+            AddFrame::Waiting(_) => (
+                serde_json::json!({"state": "starting", "since": "2026-12-15T11:23:58Z"}),
+                serde_json::Value::Null,
+            ),
+            AddFrame::Connected(_) => (
+                serde_json::json!({"state": "ok", "since": "2026-12-15T11:23:59Z"}),
+                serde_json::json!({
+                    "at": "2026-12-15T11:23:59Z", "protocol": "1.0", "name": "confluence-bridge",
+                    "version": "0.3.1", "system": "confluence",
+                    "account": {"id": "557058:zzz", "name": "zzz"},
+                    "scopes": [
+                        {"id": "comments", "label": "Page comments", "kind": "space", "interval_seconds": 60},
+                        {"id": "mentions", "label": "Mentions of @zzz", "kind": "search", "interval_seconds": 120},
+                    ],
+                    "event_kinds": ["message.mention"],
+                    "action_kinds": [
+                        {"kind": "comment.create", "label": "Comment on a page"},
+                        {"kind": "message.reply", "label": "Reply to a comment"},
+                    ],
+                    "request_kinds": [
+                        {"kind": "scan"}, {"kind": "search", "label": "Search pages"},
+                        {"kind": "object", "label": "Read a page"}, {"kind": "test.ping"},
+                    ],
+                    "has_settings": false,
+                }),
+            ),
+            AddFrame::Failed => (
+                serde_json::json!({
+                    "state": "exited", "since": "2026-12-15T11:23:59Z",
+                    "exit": {"kind": "code", "code": 2}, "started_at": "2026-12-15T11:23:58.600Z",
+                    "said_hello": false,
+                    "last_lines": [{"stream": "stderr", "seq": 1, "at": "2026-12-15T11:23:58.900Z",
+                        "level": "error", "text": "error: CONFLUENCE_BASE_URL is not set"}],
+                }),
+                serde_json::Value::Null,
+            ),
+        };
+        let bridge = serde_json::json!({
+            "id": "confluence-2", "name": "Confluence", "mode": mode, "enabled": true,
+            "registered_at": "2026-12-15T11:23:58Z", "status": status, "hello": hello,
+            "coverage": {"fresh": 0, "stale": 0, "broken": 0, "archived": 0},
+        });
+        match serde_json::from_value(bridge) {
+            Ok(bridge) => Some(bridge),
+            Err(e) => {
+                eprintln!("armageddon: the --add picture's bridge doesn't read: {e}");
+                None
+            }
+        }
+    }
+}
+
+impl SettingsWindow {
+    /// Add bridge, opened at `frame` for its picture.
+    pub fn open_add_at(&mut self, frame: AddFrame, window: &mut Window, cx: &mut Context<Self>) {
+        let view = self.open_add(window, cx);
+        view.update(cx, |view, cx| {
+            let pictured = frame.bridge();
+            let id = pictured.as_ref().map(|b| b.id.clone()).or_else(|| {
+                (frame == AddFrame::Token)
+                    .then(|| "confluence-2".parse().ok())
+                    .flatten()
+            });
+            let step = match frame {
+                AddFrame::Form(_) => Step::Form,
+                AddFrame::Token => Step::Token,
+                _ => Step::Connect,
+            };
+            view.add = Add::at(step, frame.fields(), id);
+            view.pictured = pictured;
+            view.show_fields(window, cx);
+            view.look(window, cx);
+            // As after Continue: the main button, which shows no ring until Tab.
+            match frame {
+                AddFrame::Form(Kind::Command) => view.program.focus_handle(cx).focus(window, cx),
+                AddFrame::Form(Kind::Url) => {}
+                _ => view.buttons[1].focus(window, cx),
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use armageddon_proto::local_api::wire::Response;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::api::fake::FakeDaemon;
+    use crate::bridges::add::Fields;
+    use crate::settings_window::tests::{click, has_dialog, id, live, rooted, states, until};
+
+    struct Adding {
+        dir: tempfile::TempDir,
+        daemon: FakeDaemon,
+        store: Entity<Store>,
+        view: Entity<SettingsWindow>,
+        dialog: Entity<AddDialog>,
+    }
+
+    /// The app on the fake daemon, Settings at Bridges, Add bridge open in `kind`'s mode.
+    async fn adding(kind: Kind, cx: &mut TestAppContext) -> (Adding, &mut VisualTestContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        let store = live(dir.path(), cx);
+        until(&store, cx, |s| s.client().live() && !s.bridges().is_empty()).await;
+        let (view, cx) = rooted(Page::Bridges, cx);
+        let dialog = cx.update(|window, cx| view.update(cx, |v, cx| v.open_add(window, cx)));
+        cx.update(|_, cx| dialog.update(cx, |d, cx| d.set_kind(kind, cx)));
+        cx.run_until_parked();
+        let adding = Adding {
+            dir,
+            daemon,
+            store,
+            view,
+            dialog,
+        };
+        (adding, cx)
+    }
+
+    /// Fills the form's inputs with `fill`'s fields, as if typed.
+    fn fill(
+        dialog: &Entity<AddDialog>,
+        cx: &mut VisualTestContext,
+        fill: impl FnOnce(&mut Fields),
+    ) {
+        cx.update(|window, cx| {
+            dialog.update(cx, |d, cx| {
+                fill(&mut d.add.fields);
+                d.show_fields(window, cx);
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    fn command(f: &mut Fields) {
+        f.name = "Confluence".into();
+        f.program = "~/bin/confluence-bridge".into();
+        f.args = vec!["--site".into(), "acme.atlassian.net".into()];
+    }
+
+    fn url(f: &mut Fields) {
+        f.name = "Confluence".into();
+        f.address = "http://127.0.0.1:47830".into();
+    }
+
+    /// Each `method` request's params, in order.
+    fn sent(daemon: &FakeDaemon, method: &str) -> Vec<Value> {
+        daemon
+            .received()
+            .into_iter()
+            .filter(|r| r.method == method)
+            .map(|r| r.params)
+            .collect()
+    }
+
+    /// Pushes `bridge` on the bridges topic at `seq` (the example snapshot is at 412).
+    fn push(daemon: &FakeDaemon, seq: u64, bridge: Value) {
+        let line = json!({"topic": "bridges", "seq": seq, "data": {"change": "changed", "bridge": bridge}});
+        let mut line = serde_json::to_vec(&line).unwrap();
+        line.push(b'\n');
+        daemon.send(&line).unwrap();
+    }
+
+    /// A second Confluence, as the daemon shows it: `status` and, when connected, a hello.
+    fn confluence_2(mode: Value, status: Value, hello: bool) -> Value {
+        let mut bridge = json!({
+            "id": "confluence-2", "name": "Confluence", "mode": mode, "enabled": true,
+            "registered_at": "2026-12-15T11:24:00Z", "status": status,
+            "coverage": {"fresh": 0, "stale": 0, "broken": 0, "archived": 0},
+        });
+        if hello {
+            bridge["hello"] = json!({
+                "at": "2026-12-15T11:24:01Z", "protocol": "1.0", "name": "confluence-bridge",
+                "version": "0.3.1", "system": "confluence", "scopes": [], "event_kinds": [],
+                "action_kinds": [], "request_kinds": [], "has_settings": false,
+            });
+        }
+        bridge
+    }
+
+    fn command_mode() -> Value {
+        json!({"mode": "command", "program": "~/bin/confluence-bridge",
+            "args": ["--site", "acme.atlassian.net"], "env": []})
+    }
+
+    fn flow<R>(
+        dialog: &Entity<AddDialog>,
+        cx: &mut VisualTestContext,
+        read: impl FnOnce(&AddDialog, &App) -> R,
+    ) -> R {
+        cx.update(|_, cx| read(dialog.read(cx), cx))
+    }
+
+    #[gpui::test]
+    fn add_bridge_opens_the_dialog_and_escape_closes_it(cx: &mut TestAppContext) {
+        let (_view, cx) = states("inbox.json", Page::Bridges, cx);
+        click(cx, "add-bridge");
+        assert!(has_dialog(cx));
+        assert!(cx.debug_bounds("add-dialog").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!has_dialog(cx));
+    }
+
+    /// What is typed reaches the flow: the name as it is typed, and Continue disabled until
+    /// the form is filled.
+    #[gpui::test]
+    async fn what_is_typed_is_what_is_sent(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        let continue_state =
+            |cx: &mut VisualTestContext| flow(&a.dialog, cx, |d, cx| d.continue_state(cx));
+        assert_eq!(continue_state(cx), ButtonState::Disabled);
+        cx.simulate_input("Confluence");
+        cx.run_until_parked();
+        assert_eq!(
+            flow(&a.dialog, cx, |d, _| d.add.fields.name.clone()),
+            "Confluence"
+        );
+        fill(&a.dialog, cx, |f| {
+            f.program = "~/bin/confluence-bridge".into()
+        });
+        assert_eq!(continue_state(cx), ButtonState::Ready);
+
+        // The `+`: a word and a space make an argument, quotes keep a space in one, and
+        // Backspace in the empty field takes the last back.
+        click(cx, "add-arg");
+        cx.simulate_input("--site ");
+        cx.simulate_input("\"Acme Wiki\" ");
+        cx.simulate_input("extra ");
+        cx.run_until_parked();
+        let args =
+            |cx: &mut VisualTestContext| flow(&a.dialog, cx, |d, _| d.add.fields.args.clone());
+        assert_eq!(args(cx), ["--site", "Acme Wiki", "extra"]);
+        cx.simulate_keystrokes("backspace");
+        assert_eq!(args(cx), ["--site", "Acme Wiki"]);
+
+        // Enter in a field is Continue.
+        cx.update(|window, cx| {
+            let name = a.dialog.read(cx).name.clone();
+            name.update(cx, |n, cx| n.focus(window, cx));
+        });
+        cx.simulate_keystrokes("enter");
+        until(&a.dialog, cx, |d| d.add.step == Step::Connect).await;
+        let sent = sent(&a.daemon, "bridges.register");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["name"], "Confluence");
+        assert_eq!(sent[0]["mode"]["program"], "~/bin/confluence-bridge");
+        assert_eq!(sent[0]["mode"]["args"], json!(["--site", "Acme Wiki"]));
+    }
+
+    /// A command bridge: the form, then the last step ("2 of 2"), which follows the bridge until
+    /// it says hello; Done shows its page. Its id is the next free one: Confluence is taken.
+    #[gpui::test]
+    async fn a_command_bridge_registers_then_connects_in_two_steps(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, command);
+        assert_eq!(flow(&a.dialog, cx, |d, _| d.add.counted()), (1, 2));
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| d.add.step == Step::Connect).await;
+        let sent = sent(&a.daemon, "bridges.register");
+        assert_eq!(sent[0]["id"], "confluence-2");
+        assert_eq!(
+            sent[0]["mode"]["args"],
+            json!(["--site", "acme.atlassian.net"])
+        );
+        assert_eq!(flow(&a.dialog, cx, |d, _| d.add.counted()), (2, 2));
+        assert_eq!(flow(&a.dialog, cx, |d, cx| d.outcome(cx)), Outcome::Waiting);
+
+        let starting = json!({"state": "starting", "since": "2026-12-15T11:24:00Z"});
+        push(
+            &a.daemon,
+            413,
+            confluence_2(command_mode(), starting, false),
+        );
+        let ok = json!({"state": "ok", "since": "2026-12-15T11:24:01Z"});
+        push(&a.daemon, 414, confluence_2(command_mode(), ok, true));
+        until(&a.dialog, cx, |d| {
+            d.held.is_none() && d.add.registered().is_some()
+        })
+        .await;
+        until(&a.store, cx, |s| {
+            s.bridges()
+                .iter()
+                .any(|b| b.hello.is_some() && b.id == id("confluence-2"))
+        })
+        .await;
+        assert_eq!(
+            flow(&a.dialog, cx, |d, cx| d.outcome(cx)),
+            Outcome::Connected
+        );
+
+        click(cx, "add-done");
+        assert!(!has_dialog(cx));
+        let page = cx.update(|_, cx| a.view.read(cx).page.clone());
+        assert_eq!(page, Page::Bridge(id("confluence-2")));
+    }
+
+    /// A URL bridge: its name and address, then its token ("2 of 3"), then the last step. The
+    /// token is asked for on Reveal, and goes as soon as its step does.
+    #[gpui::test]
+    async fn a_url_bridge_takes_three_steps_and_its_token_goes_with_step_two(
+        cx: &mut TestAppContext,
+    ) {
+        let (a, cx) = adding(Kind::Url, cx).await;
+        fill(&a.dialog, cx, url);
+        assert_eq!(flow(&a.dialog, cx, |d, _| d.add.counted()), (1, 3));
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| d.add.step == Step::Token).await;
+        assert_eq!(
+            sent(&a.daemon, "bridges.register")[0]["mode"]["base_url"],
+            "http://127.0.0.1:47830"
+        );
+        assert_eq!(flow(&a.dialog, cx, |d, _| d.add.counted()), (2, 3));
+        assert!(
+            sent(&a.daemon, "bridges.token").is_empty(),
+            "asked for only on Reveal"
+        );
+
+        click(cx, "token-reveal");
+        until(&a.dialog, cx, |d| d.token.is_some()).await;
+        click(cx, "add-back");
+        assert!(
+            flow(&a.dialog, cx, |d, _| d.token.is_none()),
+            "Back drops it"
+        );
+
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| d.add.step == Step::Token).await;
+        click(cx, "token-reveal");
+        until(&a.dialog, cx, |d| d.token.is_some()).await;
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| d.add.step == Step::Connect).await;
+        assert!(
+            flow(&a.dialog, cx, |d, _| d.token.is_none()),
+            "Continue drops it"
+        );
+        assert_eq!(flow(&a.dialog, cx, |d, _| d.add.counted()), (3, 3));
+        assert_eq!(sent(&a.daemon, "bridges.register").len(), 1);
+        assert!(
+            sent(&a.daemon, "bridges.update").is_empty(),
+            "nothing changed"
+        );
+    }
+
+    /// Back, a change, Continue: the bridge registered is updated, never registered again.
+    #[gpui::test]
+    async fn back_then_continue_updates_and_never_registers_again(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, command);
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| d.add.step == Step::Connect).await;
+        click(cx, "add-back");
+        fill(&a.dialog, cx, |f| {
+            f.program = "/opt/confluence-bridge".into()
+        });
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| {
+            d.add.step == Step::Connect && !d.add.busy()
+        })
+        .await;
+        let updates = sent(&a.daemon, "bridges.update");
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0]["id"], "confluence-2");
+        assert_eq!(updates[0]["mode"]["program"], "/opt/confluence-bridge");
+        assert_eq!(sent(&a.daemon, "bridges.register").len(), 1);
+    }
+
+    /// Cancel, once registered: the dialog closes at once, and the bridge is removed.
+    #[gpui::test]
+    async fn cancel_removes_what_it_registered(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, command);
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| d.add.step == Step::Connect).await;
+        click(cx, "add-cancel");
+        assert!(!has_dialog(cx));
+        assert!(a.daemon.wait_for("bridges.remove", 1));
+        assert_eq!(sent(&a.daemon, "bridges.remove")[0]["id"], "confluence-2");
+    }
+
+    /// The last step holds a failure, with the end of the log; Try again restarts a command
+    /// bridge, and tests a URL one.
+    #[gpui::test]
+    async fn try_again_restarts_a_command_bridge(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, command);
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| d.add.step == Step::Connect).await;
+        let exited = json!({"state": "exited", "since": "2026-12-15T11:24:01Z",
+            "exit": {"kind": "code", "code": 2}, "started_at": "2026-12-15T11:24:00.600Z",
+            "said_hello": false, "last_lines": [{"stream": "stderr", "seq": 1,
+            "at": "2026-12-15T11:24:00.900Z", "level": "error",
+            "text": "error: CONFLUENCE_BASE_URL is not set"}]});
+        push(&a.daemon, 413, confluence_2(command_mode(), exited, false));
+        until(&a.dialog, cx, |d| d.held.is_some()).await;
+        let held = flow(&a.dialog, cx, |d, _| d.held.clone()).unwrap();
+        assert_eq!(
+            held.ended.as_deref(),
+            Some("exited with status 2 after 0.4 s")
+        );
+        assert_eq!(held.lines.len(), 1);
+        assert!(cx.debug_bounds("add-log").is_some());
+        click(cx, "add-try-again");
+        assert!(a.daemon.wait_for("bridges.restart", 1));
+        assert_eq!(sent(&a.daemon, "bridges.restart")[0]["id"], "confluence-2");
+        assert!(
+            flow(&a.dialog, cx, |d, _| d.held.is_none()),
+            "Try again lets the failure go"
+        );
+    }
+
+    #[gpui::test]
+    async fn try_again_tests_a_url_bridge(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Url, cx).await;
+        fill(&a.dialog, cx, url);
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| d.add.step == Step::Token).await;
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| d.add.step == Step::Connect).await;
+        let mode = json!({"mode": "url", "base_url": "http://127.0.0.1:47830"});
+        let unreachable =
+            json!({"state": "unreachable", "since": "2026-12-15T11:24:01Z", "failures": 3});
+        push(&a.daemon, 413, confluence_2(mode, unreachable, true));
+        until(&a.dialog, cx, |d| d.held.is_some()).await;
+        click(cx, "add-try-again");
+        assert!(a.daemon.wait_for("bridges.test", 1));
+        assert!(sent(&a.daemon, "bridges.restart").is_empty());
+    }
+
+    /// invalid_params: each problem at its field, the error's own path too; nothing moves on.
+    #[gpui::test]
+    async fn invalid_params_are_said_at_their_fields(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        let refusal: Response = serde_json::from_value(json!({"id": 0, "error": {
+        "code": "invalid_params", "message": "2 problems", "path": "name",
+        "problems": [
+            {"path": "mode.program", "message": "no such file"},
+            {"path": "mode.args[1]", "message": "not UTF-8"},
+        ]}}))
+        .unwrap();
+        a.daemon.answer_with("bridges.register", refusal);
+        fill(&a.dialog, cx, command);
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| !d.add.problems.is_empty()).await;
+        let problems = flow(&a.dialog, cx, |d, _| d.add.problems.clone());
+        assert_eq!(problems, [Field::Name, Field::Program, Field::Arg(1)]);
+        assert_eq!(flow(&a.dialog, cx, |d, _| d.add.step), Step::Form);
+        // Editing a field takes its problem away.
+        cx.update(|window, cx| {
+            let name = a.dialog.read(cx).name.clone();
+            name.update(cx, |n, cx| n.focus(window, cx));
+        });
+        cx.simulate_input("!");
+        cx.run_until_parked();
+        let problems = flow(&a.dialog, cx, |d, _| d.add.problems.clone());
+        assert_eq!(problems, [Field::Program, Field::Arg(1)]);
+    }
+
+    /// The daemon goes while the form is open: Continue is disabled and nothing is sent.
+    #[gpui::test]
+    async fn offline_in_the_middle_registers_nothing(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, command);
+        let Adding {
+            daemon,
+            store,
+            dialog,
+            ..
+        } = a;
+        drop(daemon);
+        until(&store, cx, |s| !s.client().live()).await;
+        assert_eq!(
+            flow(&dialog, cx, |d, cx| d.continue_state(cx)),
+            ButtonState::Disabled
+        );
+        click(cx, "add-continue");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(flow(&dialog, cx, |d, _| d.add.registered().cloned()), None);
+        assert_eq!(flow(&dialog, cx, |d, _| d.add.step), Step::Form);
+        assert!(has_dialog(cx));
+    }
+
+    /// Register's answer is lost with the connection; the daemon finishes it after the
+    /// reconnect. The flow sends it again under the same id, is told it's taken, and waits:
+    /// the bridge that shows is what it sent, so it is this flow's. One bridge, and step 2.
+    #[gpui::test]
+    async fn a_lost_register_finished_later_is_one_bridge(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, command);
+        a.daemon.silence("bridges.register");
+        click(cx, "add-continue");
+        assert!(a.daemon.wait_for("bridges.register", 1));
+        let conflict: Response = serde_json::from_value(json!({"id": 0, "error": {
+            "code": "conflict", "message": "the id is taken"}}))
+        .unwrap();
+        a.daemon.answer_with("bridges.register", conflict);
+        a.daemon.hang_up();
+        until(&a.store, cx, |s| !s.client().live()).await;
+        until(&a.store, cx, |s| s.client().live()).await;
+        until(&a.dialog, cx, |d| d.add.waiting_until().is_some()).await;
+        let registers = sent(&a.daemon, "bridges.register");
+        assert_eq!(registers.len(), 2);
+        assert!(registers.iter().all(|r| r["id"] == "confluence-2"));
+        assert_eq!(
+            flow(&a.dialog, cx, |d, _| d.add.step),
+            Step::Form,
+            "it waits"
+        );
+
+        let starting = json!({"state": "starting", "since": "2026-12-15T11:24:00Z"});
+        push(
+            &a.daemon,
+            413,
+            confluence_2(command_mode(), starting, false),
+        );
+        until(&a.dialog, cx, |d| d.add.step == Step::Connect).await;
+        assert_eq!(
+            sent(&a.daemon, "bridges.register").len(),
+            2,
+            "never a third"
+        );
+        let confluences = a.store.read_with(cx, |s, _| {
+            s.bridges()
+                .iter()
+                .filter(|b| b.name == "Confluence")
+                .count()
+        });
+        assert_eq!(confluences, 2, "the one there before, and this one");
+        assert_eq!(
+            flow(&a.dialog, cx, |d, _| d.add.registered().cloned()),
+            Some(id("confluence-2"))
+        );
+    }
+
+    /// A secret goes to the daemon once, in register; once answered, what was typed is gone,
+    /// from the flow and its field, and an update after leaves it as the daemon keeps it. It is
+    /// in no Debug and never in the cache.
+    #[gpui::test]
+    async fn a_typed_secret_goes_once_and_is_dropped_once_answered(cx: &mut TestAppContext) {
+        const TYPED: &str = "typed-SECRET-4f9e";
+        let (a, cx) = adding(Kind::Command, cx).await;
+        let cache = a.dir.path().join("cache").join(crate::api::cache::FILE);
+        fill(&a.dialog, cx, |f| {
+            command(f);
+            f.env = vec![EnvRow {
+                name: "CONFLUENCE_TOKEN".into(),
+                value: TYPED.to_owned().into(),
+                secret: true,
+                kept: false,
+            }];
+        });
+        assert!(
+            !format!("{:?}", flow(&a.dialog, cx, |d, _| format!("{:?}", d.add))).contains(TYPED)
+        );
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| d.add.step == Step::Connect).await;
+        let registered = sent(&a.daemon, "bridges.register");
+        assert_eq!(registered[0]["mode"]["env"][0]["value"], TYPED);
+
+        let row = flow(&a.dialog, cx, |d, cx| {
+            (
+                d.add.fields.env[0].clone(),
+                d.env[0].value.read(cx).value().to_string(),
+            )
+        });
+        assert!(
+            row.0.value.is_empty() && row.0.kept,
+            "dropped once answered"
+        );
+        assert_eq!(row.1, "", "and gone from its field");
+
+        click(cx, "add-back");
+        fill(&a.dialog, cx, |f| {
+            f.program = "/opt/confluence-bridge".into()
+        });
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| {
+            d.add.step == Step::Connect && !d.add.busy()
+        })
+        .await;
+        let updated = sent(&a.daemon, "bridges.update");
+        assert_eq!(
+            updated[0]["mode"]["env"][0]["value"],
+            Value::Null,
+            "kept, not sent again"
+        );
+        assert_eq!(updated[0]["mode"]["env"][0]["secret"], true);
+        let everything = format!("{:?}", a.daemon.received());
+        assert_eq!(everything.matches(TYPED).count(), 1, "sent once");
+
+        cx.executor().advance_clock(crate::api::store::CACHE_EVERY);
+        cx.run_until_parked();
+        let cached = std::fs::read_to_string(&cache).unwrap();
+        assert!(!cached.contains(TYPED));
+    }
+
+    #[test]
+    fn a_level_word_is_split_off_only_when_it_is_the_lines_level() {
+        let line = |level: Option<LogLevel>, text: &str| BridgeLine {
+            seq: 1,
+            at: "2026-12-15T11:24:00Z".parse().unwrap(),
+            level,
+            text: text.into(),
+            cut: false,
+        };
+        let e = line(
+            Some(LogLevel::Error),
+            "error: CONFLUENCE_BASE_URL is not set",
+        );
+        assert_eq!(
+            level_split(&e),
+            (Some("error:"), " CONFLUENCE_BASE_URL is not set")
+        );
+        let w = line(Some(LogLevel::Warn), "WARNING retrying");
+        assert_eq!(level_split(&w), (Some("WARNING"), " retrying"));
+        let t = line(Some(LogLevel::Error), "2026-12-15T11:24:00Z ERROR x");
+        assert_eq!(level_split(&t), (None, "2026-12-15T11:24:00Z ERROR x"));
+        let n = line(None, "error: x");
+        assert_eq!(level_split(&n), (None, "error: x"));
+    }
+
+    #[test]
+    fn every_frame_reads_back_and_draws_its_own_bridge() {
+        for words in [
+            "1",
+            "1-url",
+            "2",
+            "3",
+            "3-url",
+            "3-waiting",
+            "3-waiting-url",
+            "3-error",
+        ] {
+            let frame = AddFrame::from_words(words).unwrap();
+            let has_bridge = !matches!(frame, AddFrame::Form(_) | AddFrame::Token);
+            assert_eq!(frame.bridge().is_some(), has_bridge, "{words}");
+        }
+        assert_eq!(AddFrame::from_words("4"), None);
+    }
+}

@@ -40,6 +40,8 @@ icon_assets!(
         Inbox,
         LayoutGrid,
         ListChecks,
+        Lock,
+        LockOpen,
         Minus,
         PanelLeft,
         Power,

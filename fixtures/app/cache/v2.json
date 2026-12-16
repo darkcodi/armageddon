@@ -1,0 +1,2339 @@
+{
+  "format": 2,
+  "known_at": "2026-12-15T10:58:00Z",
+  "bridges": [
+    {
+      "id": "slack",
+      "name": "Slack",
+      "mode": {
+        "mode": "command",
+        "program": "slack-bridge",
+        "args": [
+          "--workspace",
+          "acme"
+        ],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "ok",
+        "since": "2026-12-15T08:02:06Z"
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:06Z",
+        "protocol": "1.0",
+        "name": "slack-bridge",
+        "version": "1.4.2",
+        "system": "slack",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "channel:C0123",
+            "label": "#team-payments",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "channel:C0456",
+            "label": "#checkout-oncall",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "dms",
+            "label": "Direct messages",
+            "kind": "dms",
+            "interval_seconds": 60
+          },
+          {
+            "id": "mentions",
+            "label": "Mentions of @zzz",
+            "kind": "search",
+            "interval_seconds": 120
+          }
+        ],
+        "event_kinds": [
+          "message.mention",
+          "message.dm",
+          "message.channel",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply in a thread",
+            "preconditions": [
+              "not_replied_since"
+            ]
+          },
+          {
+            "kind": "message.react",
+            "label": "React to a message",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "thread",
+            "label": "Read a thread"
+          },
+          {
+            "kind": "search",
+            "label": "Search messages"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 4,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "jira",
+      "name": "Jira",
+      "mode": {
+        "mode": "command",
+        "program": "jira-bridge",
+        "args": [
+          "--site",
+          "acme.atlassian.net"
+        ],
+        "env": [
+          {
+            "name": "JIRA_USER",
+            "value": "zed@acme.dev"
+          },
+          {
+            "name": "JIRA_TOKEN",
+            "value": null,
+            "secret": true
+          }
+        ]
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:20:00Z",
+      "status": {
+        "state": "ok",
+        "since": "2026-12-15T08:02:07Z"
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:07Z",
+        "protocol": "1.0",
+        "name": "jira-bridge",
+        "version": "0.9.3",
+        "system": "jira",
+        "account": {
+          "id": "557058:zed",
+          "name": "zed"
+        },
+        "scopes": [
+          {
+            "id": "project:PAY",
+            "label": "PAY",
+            "kind": "project",
+            "interval_seconds": 300
+          },
+          {
+            "id": "project:CHK",
+            "label": "CHK",
+            "kind": "project",
+            "interval_seconds": 300
+          }
+        ],
+        "event_kinds": [
+          "ticket.assigned",
+          "ticket.commented",
+          "ticket.mentioned",
+          "ticket.transitioned"
+        ],
+        "action_kinds": [
+          {
+            "kind": "ticket.comment",
+            "label": "Comment on an issue",
+            "preconditions": [
+              "ticket_status"
+            ]
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "object",
+            "label": "Read an issue"
+          },
+          {
+            "kind": "search",
+            "label": "Search issues"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 2,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "4",
+      "process_started_at": "2026-12-15T08:02:05Z",
+      "last_seen_at": "2026-12-15T11:22:10Z"
+    },
+    {
+      "id": "gitlab",
+      "name": "GitLab",
+      "mode": {
+        "mode": "command",
+        "program": "gitlab-bridge",
+        "args": [
+          "--url",
+          "https://gitlab.acme.dev"
+        ],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-02T10:02:00Z",
+      "status": {
+        "state": "degraded",
+        "since": "2026-12-15T11:02:13Z",
+        "message": "Rate-limited",
+        "until": "2026-12-15T11:40:00Z"
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:09Z",
+        "protocol": "1.0",
+        "name": "gitlab-bridge",
+        "version": "2.1.0",
+        "system": "gitlab",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "project:pay/api",
+            "label": "pay/api",
+            "kind": "project",
+            "interval_seconds": 120
+          },
+          {
+            "id": "project:pay/web",
+            "label": "pay/web",
+            "kind": "project",
+            "interval_seconds": 300
+          }
+        ],
+        "event_kinds": [
+          "change.opened",
+          "change.updated",
+          "change.commented",
+          "change.review_requested",
+          "pipeline.failed"
+        ],
+        "action_kinds": [
+          {
+            "kind": "change.comment",
+            "label": "Comment on a line",
+            "preconditions": [
+              "change_head_sha"
+            ]
+          },
+          {
+            "kind": "change.approve",
+            "label": "Approve an MR",
+            "preconditions": [
+              "change_head_sha"
+            ]
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "object",
+            "label": "Pipeline status"
+          },
+          {
+            "kind": "change.diff",
+            "label": "Read a file"
+          },
+          {
+            "kind": "search",
+            "label": "Find MRs"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 2,
+        "broken": 0,
+        "archived": 0,
+        "behind_since": "2026-12-15T10:35:00Z"
+      },
+      "settings_revision": "r9",
+      "restart_required": true,
+      "process_started_at": "2026-12-15T08:02:06Z",
+      "last_seen_at": "2026-12-15T11:23:30Z"
+    },
+    {
+      "id": "splunk",
+      "name": "Splunk",
+      "mode": {
+        "mode": "url",
+        "base_url": "http://127.0.0.1:47831"
+      },
+      "enabled": true,
+      "registered_at": "2026-12-03T16:40:00Z",
+      "status": {
+        "state": "ok",
+        "since": "2026-12-15T08:03:00Z"
+      },
+      "hello": {
+        "at": "2026-12-15T08:03:00Z",
+        "protocol": "1.0",
+        "name": "splunk-bridge",
+        "version": "1.0.4",
+        "system": "splunk",
+        "account": {
+          "id": "zzz",
+          "name": "zzz"
+        },
+        "scopes": [
+          {
+            "id": "saved:checkout-p95",
+            "label": "checkout-p95",
+            "kind": "saved search",
+            "interval_seconds": 300
+          },
+          {
+            "id": "saved:payments-5xx",
+            "label": "payments-5xx",
+            "kind": "saved search",
+            "interval_seconds": 300
+          }
+        ],
+        "event_kinds": [
+          "alert.fired",
+          "alert.resolved",
+          "query.threshold_breached"
+        ],
+        "action_kinds": [
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "search",
+            "label": "Run a search"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 2,
+        "broken": 0,
+        "archived": 0,
+        "behind_since": "2026-12-15T10:59:00Z"
+      },
+      "settings_revision": "3",
+      "last_seen_at": "2026-12-15T11:23:02Z"
+    },
+    {
+      "id": "confluence",
+      "name": "Confluence",
+      "mode": {
+        "mode": "command",
+        "program": "~/bin/confluence-bridge",
+        "args": [
+          "--site",
+          "acme.atlassian.net"
+        ],
+        "env": [
+          {
+            "name": "CONFLUENCE_USER",
+            "value": "zed@acme.dev"
+          },
+          {
+            "name": "CONFLUENCE_TOKEN",
+            "value": null,
+            "secret": true
+          }
+        ]
+      },
+      "enabled": true,
+      "registered_at": "2026-12-15T10:41:00Z",
+      "status": {
+        "state": "needs_settings",
+        "since": "2026-12-15T10:41:03Z",
+        "message": "Needs a base URL and a token"
+      },
+      "hello": {
+        "at": "2026-12-15T10:41:03Z",
+        "protocol": "1.0",
+        "name": "confluence-bridge",
+        "version": "0.3.1",
+        "system": "confluence",
+        "scopes": [],
+        "event_kinds": [
+          "message.mention",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply to a comment",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "search",
+            "label": "Search pages"
+          },
+          {
+            "kind": "object",
+            "label": "Read a page"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "1",
+      "process_started_at": "2026-12-15T10:41:02Z",
+      "last_seen_at": "2026-12-15T10:41:03Z"
+    },
+    {
+      "id": "starting",
+      "name": "Starting",
+      "mode": {
+        "mode": "command",
+        "program": "starting-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "starting",
+        "since": "2026-12-15T10:00:00Z"
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "waiting",
+      "name": "Waiting",
+      "mode": {
+        "mode": "url",
+        "base_url": "http://127.0.0.1:47831"
+      },
+      "enabled": true,
+      "registered_at": "2026-12-03T16:40:00Z",
+      "status": {
+        "state": "starting",
+        "since": "2026-12-15T10:00:00Z"
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "3",
+      "last_seen_at": "2026-12-15T11:23:02Z"
+    },
+    {
+      "id": "fresh",
+      "name": "All fresh",
+      "mode": {
+        "mode": "command",
+        "program": "fresh-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "ok",
+        "since": "2026-12-15T10:00:00Z"
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:06Z",
+        "protocol": "1.0",
+        "name": "slack-bridge",
+        "version": "1.4.2",
+        "system": "slack",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "channel:C0123",
+            "label": "#team-payments",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "channel:C0456",
+            "label": "#checkout-oncall",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "dms",
+            "label": "Direct messages",
+            "kind": "dms",
+            "interval_seconds": 60
+          },
+          {
+            "id": "mentions",
+            "label": "Mentions of @zzz",
+            "kind": "search",
+            "interval_seconds": 120
+          }
+        ],
+        "event_kinds": [
+          "message.mention",
+          "message.dm",
+          "message.channel",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply in a thread",
+            "preconditions": [
+              "not_replied_since"
+            ]
+          },
+          {
+            "kind": "message.react",
+            "label": "React to a message",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "thread",
+            "label": "Read a thread"
+          },
+          {
+            "kind": "search",
+            "label": "Search messages"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 4,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "stale",
+      "name": "Stale",
+      "mode": {
+        "mode": "command",
+        "program": "stale-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "ok",
+        "since": "2026-12-15T10:00:00Z"
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:06Z",
+        "protocol": "1.0",
+        "name": "slack-bridge",
+        "version": "1.4.2",
+        "system": "slack",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "channel:C0123",
+            "label": "#team-payments",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "channel:C0456",
+            "label": "#checkout-oncall",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "dms",
+            "label": "Direct messages",
+            "kind": "dms",
+            "interval_seconds": 60
+          },
+          {
+            "id": "mentions",
+            "label": "Mentions of @zzz",
+            "kind": "search",
+            "interval_seconds": 120
+          }
+        ],
+        "event_kinds": [
+          "message.mention",
+          "message.dm",
+          "message.channel",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply in a thread",
+            "preconditions": [
+              "not_replied_since"
+            ]
+          },
+          {
+            "kind": "message.react",
+            "label": "React to a message",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "thread",
+            "label": "Read a thread"
+          },
+          {
+            "kind": "search",
+            "label": "Search messages"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 2,
+        "stale": 2,
+        "broken": 0,
+        "archived": 0,
+        "behind_since": "2026-12-15T10:59:00Z"
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "failing",
+      "name": "Failing",
+      "mode": {
+        "mode": "command",
+        "program": "failing-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "ok",
+        "since": "2026-12-15T10:00:00Z"
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:06Z",
+        "protocol": "1.0",
+        "name": "slack-bridge",
+        "version": "1.4.2",
+        "system": "slack",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "channel:C0123",
+            "label": "#team-payments",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "channel:C0456",
+            "label": "#checkout-oncall",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "dms",
+            "label": "Direct messages",
+            "kind": "dms",
+            "interval_seconds": 60
+          },
+          {
+            "id": "mentions",
+            "label": "Mentions of @zzz",
+            "kind": "search",
+            "interval_seconds": 120
+          }
+        ],
+        "event_kinds": [
+          "message.mention",
+          "message.dm",
+          "message.channel",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply in a thread",
+            "preconditions": [
+              "not_replied_since"
+            ]
+          },
+          {
+            "kind": "message.react",
+            "label": "React to a message",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "thread",
+            "label": "Read a thread"
+          },
+          {
+            "kind": "search",
+            "label": "Search messages"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 2,
+        "stale": 1,
+        "broken": 1,
+        "archived": 0,
+        "behind_since": "2026-12-15T10:59:00Z"
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "degraded",
+      "name": "Degraded",
+      "mode": {
+        "mode": "command",
+        "program": "degraded-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "degraded",
+        "since": "2026-12-15T10:00:00Z",
+        "message": "Rate-limited",
+        "until": "2026-12-15T11:40:00Z"
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:06Z",
+        "protocol": "1.0",
+        "name": "slack-bridge",
+        "version": "1.4.2",
+        "system": "slack",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "channel:C0123",
+            "label": "#team-payments",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "channel:C0456",
+            "label": "#checkout-oncall",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "dms",
+            "label": "Direct messages",
+            "kind": "dms",
+            "interval_seconds": 60
+          },
+          {
+            "id": "mentions",
+            "label": "Mentions of @zzz",
+            "kind": "search",
+            "interval_seconds": 120
+          }
+        ],
+        "event_kinds": [
+          "message.mention",
+          "message.dm",
+          "message.channel",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply in a thread",
+            "preconditions": [
+              "not_replied_since"
+            ]
+          },
+          {
+            "kind": "message.react",
+            "label": "React to a message",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "thread",
+            "label": "Read a thread"
+          },
+          {
+            "kind": "search",
+            "label": "Search messages"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 4,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "needs",
+      "name": "Needs settings",
+      "mode": {
+        "mode": "command",
+        "program": "needs-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "needs_settings",
+        "since": "2026-12-15T10:00:00Z",
+        "message": "Needs a base URL and a token"
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:06Z",
+        "protocol": "1.0",
+        "name": "slack-bridge",
+        "version": "1.4.2",
+        "system": "slack",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "channel:C0123",
+            "label": "#team-payments",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "channel:C0456",
+            "label": "#checkout-oncall",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "dms",
+            "label": "Direct messages",
+            "kind": "dms",
+            "interval_seconds": 60
+          },
+          {
+            "id": "mentions",
+            "label": "Mentions of @zzz",
+            "kind": "search",
+            "interval_seconds": 120
+          }
+        ],
+        "event_kinds": [
+          "message.mention",
+          "message.dm",
+          "message.channel",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply in a thread",
+            "preconditions": [
+              "not_replied_since"
+            ]
+          },
+          {
+            "kind": "message.react",
+            "label": "React to a message",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "thread",
+            "label": "Read a thread"
+          },
+          {
+            "kind": "search",
+            "label": "Search messages"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "error",
+      "name": "Error",
+      "mode": {
+        "mode": "command",
+        "program": "error-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "error",
+        "since": "2026-12-15T10:00:00Z",
+        "message": "Token expired"
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:06Z",
+        "protocol": "1.0",
+        "name": "slack-bridge",
+        "version": "1.4.2",
+        "system": "slack",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "channel:C0123",
+            "label": "#team-payments",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "channel:C0456",
+            "label": "#checkout-oncall",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "dms",
+            "label": "Direct messages",
+            "kind": "dms",
+            "interval_seconds": 60
+          },
+          {
+            "id": "mentions",
+            "label": "Mentions of @zzz",
+            "kind": "search",
+            "interval_seconds": 120
+          }
+        ],
+        "event_kinds": [
+          "message.mention",
+          "message.dm",
+          "message.channel",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply in a thread",
+            "preconditions": [
+              "not_replied_since"
+            ]
+          },
+          {
+            "kind": "message.react",
+            "label": "React to a message",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "thread",
+            "label": "Read a thread"
+          },
+          {
+            "kind": "search",
+            "label": "Search messages"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 4,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "off",
+      "name": "Off",
+      "mode": {
+        "mode": "command",
+        "program": "off-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": false,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "stopped",
+        "since": "2026-12-15T10:00:00Z"
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:06Z",
+        "protocol": "1.0",
+        "name": "slack-bridge",
+        "version": "1.4.2",
+        "system": "slack",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "channel:C0123",
+            "label": "#team-payments",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "channel:C0456",
+            "label": "#checkout-oncall",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "dms",
+            "label": "Direct messages",
+            "kind": "dms",
+            "interval_seconds": 60
+          },
+          {
+            "id": "mentions",
+            "label": "Mentions of @zzz",
+            "kind": "search",
+            "interval_seconds": 120
+          }
+        ],
+        "event_kinds": [
+          "message.mention",
+          "message.dm",
+          "message.channel",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply in a thread",
+            "preconditions": [
+              "not_replied_since"
+            ]
+          },
+          {
+            "kind": "message.react",
+            "label": "React to a message",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "thread",
+            "label": "Read a thread"
+          },
+          {
+            "kind": "search",
+            "label": "Search messages"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 4,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "unreachable",
+      "name": "Unreachable",
+      "mode": {
+        "mode": "url",
+        "base_url": "http://127.0.0.1:47831"
+      },
+      "enabled": true,
+      "registered_at": "2026-12-03T16:40:00Z",
+      "status": {
+        "state": "unreachable",
+        "since": "2026-12-15T11:06:00Z",
+        "failures": 3
+      },
+      "hello": {
+        "at": "2026-12-15T08:03:00Z",
+        "protocol": "1.0",
+        "name": "splunk-bridge",
+        "version": "1.0.4",
+        "system": "splunk",
+        "account": {
+          "id": "zzz",
+          "name": "zzz"
+        },
+        "scopes": [
+          {
+            "id": "saved:checkout-p95",
+            "label": "checkout-p95",
+            "kind": "saved search",
+            "interval_seconds": 300
+          },
+          {
+            "id": "saved:payments-5xx",
+            "label": "payments-5xx",
+            "kind": "saved search",
+            "interval_seconds": 300
+          }
+        ],
+        "event_kinds": [
+          "alert.fired",
+          "alert.resolved",
+          "query.threshold_breached"
+        ],
+        "action_kinds": [
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "search",
+            "label": "Run a search"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 2,
+        "broken": 0,
+        "archived": 0,
+        "behind_since": "2026-12-15T10:59:00Z"
+      },
+      "settings_revision": "3",
+      "last_seen_at": "2026-12-15T11:05:00Z"
+    },
+    {
+      "id": "before-hello",
+      "name": "Before hello",
+      "mode": {
+        "mode": "command",
+        "program": "before-hello-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "exited",
+        "since": "2026-12-15T11:20:00Z",
+        "exit": {
+          "kind": "code",
+          "code": 2
+        },
+        "started_at": "2026-12-15T11:19:59.6Z",
+        "said_hello": false,
+        "last_lines": []
+      },
+      "coverage": {
+        "fresh": 4,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "status",
+      "name": "Status 2",
+      "mode": {
+        "mode": "command",
+        "program": "status-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "exited",
+        "since": "2026-12-15T11:20:00Z",
+        "exit": {
+          "kind": "code",
+          "code": 2
+        },
+        "started_at": "2026-12-15T11:19:59.6Z",
+        "restart_at": "2026-12-15T11:41:00Z",
+        "said_hello": true,
+        "last_lines": []
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:06Z",
+        "protocol": "1.0",
+        "name": "slack-bridge",
+        "version": "1.4.2",
+        "system": "slack",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "channel:C0123",
+            "label": "#team-payments",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "channel:C0456",
+            "label": "#checkout-oncall",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "dms",
+            "label": "Direct messages",
+            "kind": "dms",
+            "interval_seconds": 60
+          },
+          {
+            "id": "mentions",
+            "label": "Mentions of @zzz",
+            "kind": "search",
+            "interval_seconds": 120
+          }
+        ],
+        "event_kinds": [
+          "message.mention",
+          "message.dm",
+          "message.channel",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply in a thread",
+            "preconditions": [
+              "not_replied_since"
+            ]
+          },
+          {
+            "kind": "message.react",
+            "label": "React to a message",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "thread",
+            "label": "Read a thread"
+          },
+          {
+            "kind": "search",
+            "label": "Search messages"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 4,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "config",
+      "name": "Exit 78",
+      "mode": {
+        "mode": "command",
+        "program": "config-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "exited",
+        "since": "2026-12-15T11:20:00Z",
+        "exit": {
+          "kind": "code",
+          "code": 78
+        },
+        "started_at": "2026-12-15T11:19:59.6Z",
+        "said_hello": true,
+        "last_lines": []
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:06Z",
+        "protocol": "1.0",
+        "name": "slack-bridge",
+        "version": "1.4.2",
+        "system": "slack",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "channel:C0123",
+            "label": "#team-payments",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "channel:C0456",
+            "label": "#checkout-oncall",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "dms",
+            "label": "Direct messages",
+            "kind": "dms",
+            "interval_seconds": 60
+          },
+          {
+            "id": "mentions",
+            "label": "Mentions of @zzz",
+            "kind": "search",
+            "interval_seconds": 120
+          }
+        ],
+        "event_kinds": [
+          "message.mention",
+          "message.dm",
+          "message.channel",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply in a thread",
+            "preconditions": [
+              "not_replied_since"
+            ]
+          },
+          {
+            "kind": "message.react",
+            "label": "React to a message",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "thread",
+            "label": "Read a thread"
+          },
+          {
+            "kind": "search",
+            "label": "Search messages"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 4,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "signal",
+      "name": "Signal",
+      "mode": {
+        "mode": "command",
+        "program": "signal-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "exited",
+        "since": "2026-12-15T11:20:00Z",
+        "exit": {
+          "kind": "signal",
+          "signal": 9
+        },
+        "started_at": "2026-12-15T11:19:59.6Z",
+        "restart_at": "2026-12-15T11:24:30Z",
+        "said_hello": true,
+        "last_lines": []
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:06Z",
+        "protocol": "1.0",
+        "name": "slack-bridge",
+        "version": "1.4.2",
+        "system": "slack",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "channel:C0123",
+            "label": "#team-payments",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "channel:C0456",
+            "label": "#checkout-oncall",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "dms",
+            "label": "Direct messages",
+            "kind": "dms",
+            "interval_seconds": 60
+          },
+          {
+            "id": "mentions",
+            "label": "Mentions of @zzz",
+            "kind": "search",
+            "interval_seconds": 120
+          }
+        ],
+        "event_kinds": [
+          "message.mention",
+          "message.dm",
+          "message.channel",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply in a thread",
+            "preconditions": [
+              "not_replied_since"
+            ]
+          },
+          {
+            "kind": "message.react",
+            "label": "React to a message",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "thread",
+            "label": "Read a thread"
+          },
+          {
+            "kind": "search",
+            "label": "Search messages"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 4,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "not-found",
+      "name": "Not found",
+      "mode": {
+        "mode": "command",
+        "program": "not-found-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "exited",
+        "since": "2026-12-15T11:20:00Z",
+        "exit": {
+          "kind": "spawn_failed",
+          "failure": "not_found"
+        },
+        "started_at": "2026-12-15T11:19:59.6Z",
+        "said_hello": false,
+        "last_lines": []
+      },
+      "coverage": {
+        "fresh": 4,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "not-allowed",
+      "name": "Not allowed",
+      "mode": {
+        "mode": "command",
+        "program": "not-allowed-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "exited",
+        "since": "2026-12-15T11:20:00Z",
+        "exit": {
+          "kind": "spawn_failed",
+          "failure": "permission_denied"
+        },
+        "started_at": "2026-12-15T11:19:59.6Z",
+        "said_hello": false,
+        "last_lines": []
+      },
+      "coverage": {
+        "fresh": 4,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "cant-start",
+      "name": "Couldn’t start",
+      "mode": {
+        "mode": "command",
+        "program": "cant-start-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "exited",
+        "since": "2026-12-15T11:20:00Z",
+        "exit": {
+          "kind": "spawn_failed",
+          "failure": "other"
+        },
+        "started_at": "2026-12-15T11:19:59.6Z",
+        "said_hello": false,
+        "last_lines": []
+      },
+      "coverage": {
+        "fresh": 4,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "token-missing",
+      "name": "Token missing",
+      "mode": {
+        "mode": "command",
+        "program": "token-missing-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "blocked",
+        "since": "2026-12-15T10:00:00Z",
+        "reason": "token_missing"
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:06Z",
+        "protocol": "1.0",
+        "name": "slack-bridge",
+        "version": "1.4.2",
+        "system": "slack",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "channel:C0123",
+            "label": "#team-payments",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "channel:C0456",
+            "label": "#checkout-oncall",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "dms",
+            "label": "Direct messages",
+            "kind": "dms",
+            "interval_seconds": 60
+          },
+          {
+            "id": "mentions",
+            "label": "Mentions of @zzz",
+            "kind": "search",
+            "interval_seconds": 120
+          }
+        ],
+        "event_kinds": [
+          "message.mention",
+          "message.dm",
+          "message.channel",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply in a thread",
+            "preconditions": [
+              "not_replied_since"
+            ]
+          },
+          {
+            "kind": "message.react",
+            "label": "React to a message",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "thread",
+            "label": "Read a thread"
+          },
+          {
+            "kind": "search",
+            "label": "Search messages"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 4,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "keyring",
+      "name": "Keyring locked",
+      "mode": {
+        "mode": "command",
+        "program": "keyring-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "blocked",
+        "since": "2026-12-15T10:00:00Z",
+        "reason": "keyring_unavailable"
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:06Z",
+        "protocol": "1.0",
+        "name": "slack-bridge",
+        "version": "1.4.2",
+        "system": "slack",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "channel:C0123",
+            "label": "#team-payments",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "channel:C0456",
+            "label": "#checkout-oncall",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "dms",
+            "label": "Direct messages",
+            "kind": "dms",
+            "interval_seconds": 60
+          },
+          {
+            "id": "mentions",
+            "label": "Mentions of @zzz",
+            "kind": "search",
+            "interval_seconds": 120
+          }
+        ],
+        "event_kinds": [
+          "message.mention",
+          "message.dm",
+          "message.channel",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply in a thread",
+            "preconditions": [
+              "not_replied_since"
+            ]
+          },
+          {
+            "kind": "message.react",
+            "label": "React to a message",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "thread",
+            "label": "Read a thread"
+          },
+          {
+            "kind": "search",
+            "label": "Search messages"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 4,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "removing",
+      "name": "Removing",
+      "mode": {
+        "mode": "command",
+        "program": "removing-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": false,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "removing",
+        "since": "2026-12-15T10:00:00Z"
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:06Z",
+        "protocol": "1.0",
+        "name": "slack-bridge",
+        "version": "1.4.2",
+        "system": "slack",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "channel:C0123",
+            "label": "#team-payments",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "channel:C0456",
+            "label": "#checkout-oncall",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "dms",
+            "label": "Direct messages",
+            "kind": "dms",
+            "interval_seconds": 60
+          },
+          {
+            "id": "mentions",
+            "label": "Mentions of @zzz",
+            "kind": "search",
+            "interval_seconds": 120
+          }
+        ],
+        "event_kinds": [
+          "message.mention",
+          "message.dm",
+          "message.channel",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply in a thread",
+            "preconditions": [
+              "not_replied_since"
+            ]
+          },
+          {
+            "kind": "message.react",
+            "label": "React to a message",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "thread",
+            "label": "Read a thread"
+          },
+          {
+            "kind": "search",
+            "label": "Search messages"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 4,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "long",
+      "name": "Payments incident tracker for the checkout and billing teams in the EU",
+      "mode": {
+        "mode": "command",
+        "program": "long-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "ok",
+        "since": "2026-12-15T10:00:00Z"
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:06Z",
+        "protocol": "1.0",
+        "name": "slack-bridge",
+        "version": "1.4.2",
+        "system": "slack",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "channel:C0123",
+            "label": "#team-payments",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "channel:C0456",
+            "label": "#checkout-oncall",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "dms",
+            "label": "Direct messages",
+            "kind": "dms",
+            "interval_seconds": 60
+          },
+          {
+            "id": "mentions",
+            "label": "Mentions of @zzz",
+            "kind": "search",
+            "interval_seconds": 120
+          }
+        ],
+        "event_kinds": [
+          "message.mention",
+          "message.dm",
+          "message.channel",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply in a thread",
+            "preconditions": [
+              "not_replied_since"
+            ]
+          },
+          {
+            "kind": "message.react",
+            "label": "React to a message",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "thread",
+            "label": "Read a thread"
+          },
+          {
+            "kind": "search",
+            "label": "Search messages"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 4,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    }
+  ],
+  "coverage": [
+    {
+      "bridge": "slack",
+      "scope": "channel:C0123",
+      "interval_seconds": 60,
+      "health": {
+        "state": "fresh"
+      },
+      "complete_until": "2026-12-15T11:23:00Z",
+      "last_report": {
+        "scan_id": "s-8821",
+        "status": "complete",
+        "received_at": "2026-12-15T11:23:04Z"
+      }
+    },
+    {
+      "bridge": "slack",
+      "scope": "channel:C0456",
+      "interval_seconds": 60,
+      "health": {
+        "state": "fresh"
+      },
+      "complete_until": "2026-12-15T11:23:00Z",
+      "last_report": {
+        "scan_id": "s-8822",
+        "status": "complete",
+        "received_at": "2026-12-15T11:23:04Z"
+      }
+    },
+    {
+      "bridge": "slack",
+      "scope": "dms",
+      "interval_seconds": 60,
+      "health": {
+        "state": "fresh"
+      },
+      "complete_until": "2026-12-15T11:23:00Z",
+      "last_report": {
+        "scan_id": "s-8823",
+        "status": "complete",
+        "received_at": "2026-12-15T11:23:04Z"
+      }
+    },
+    {
+      "bridge": "slack",
+      "scope": "mentions",
+      "interval_seconds": 120,
+      "health": {
+        "state": "fresh"
+      },
+      "complete_until": "2026-12-15T11:23:00Z",
+      "last_report": {
+        "scan_id": "s-8824",
+        "status": "complete",
+        "received_at": "2026-12-15T11:23:04Z"
+      }
+    },
+    {
+      "bridge": "gitlab",
+      "scope": "project:pay/api",
+      "interval_seconds": 120,
+      "health": {
+        "state": "stale",
+        "since": "2026-12-15T10:44:00Z"
+      },
+      "complete_until": "2026-12-15T10:38:00Z",
+      "last_report": {
+        "scan_id": "api-991",
+        "status": "partial",
+        "received_at": "2026-12-15T11:22:00Z"
+      }
+    },
+    {
+      "bridge": "gitlab",
+      "scope": "project:pay/web",
+      "interval_seconds": 300,
+      "health": {
+        "state": "stale",
+        "since": "2026-12-15T10:50:00Z"
+      },
+      "complete_until": "2026-12-15T10:35:00Z",
+      "last_report": {
+        "scan_id": "web-412",
+        "status": "partial",
+        "received_at": "2026-12-15T11:20:00Z"
+      }
+    },
+    {
+      "bridge": "splunk",
+      "scope": "saved:checkout-p95",
+      "interval_seconds": 300,
+      "health": {
+        "state": "stale",
+        "since": "2026-12-15T11:14:00Z"
+      },
+      "complete_until": "2026-12-15T10:59:00Z",
+      "last_report": {
+        "scan_id": "cp95-4471",
+        "status": "partial",
+        "received_at": "2026-12-15T11:23:02Z"
+      }
+    },
+    {
+      "bridge": "splunk",
+      "scope": "saved:payments-5xx",
+      "interval_seconds": 300,
+      "health": {
+        "state": "stale",
+        "since": "2026-12-15T11:14:00Z"
+      },
+      "complete_until": "2026-12-15T10:59:00Z",
+      "last_report": {
+        "scan_id": "p5xx-4470",
+        "status": "partial",
+        "received_at": "2026-12-15T11:23:01Z"
+      }
+    }
+  ]
+}

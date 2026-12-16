@@ -30,8 +30,10 @@ use super::client::Data;
 
 /// The file's name in the cache folder.
 pub const FILE: &str = "last-state.json";
-/// This layout's number. Another number is read as no cache.
-pub const FORMAT: u32 = 1;
+/// This layout's number. Another number is read as no cache. Bump it with any change that a
+/// file of the last number no longer reads as, or that writes it differently: the test
+/// `the_cached_shape_is_its_formats` holds a file of each number and fails until then.
+pub const FORMAT: u32 = 2;
 /// A file larger than this is not read.
 pub const MAX_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -208,6 +210,51 @@ mod tests {
 
     fn at() -> Timestamp {
         "2026-12-15T10:58:00Z".parse().unwrap()
+    }
+
+    /// Every bridge state the app draws, as well as the API examples'.
+    fn every_state() -> Data {
+        let mut data = data();
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app/bridge-states.json");
+        let fixture = crate::fixture::parse(&fs::read_to_string(&path).unwrap(), &path).unwrap();
+        data.bridges.extend(fixture.api.bridges);
+        data
+    }
+
+    /// QA 660ae8e/notes: the cache's shape changed under the same FORMAT, so a cache from
+    /// before failed to read. A file of this FORMAT, kept as a golden, must read and write back
+    /// as itself; `ARMAGEDDON_WRITE_GOLDEN=1` writes the golden of a new FORMAT.
+    #[test]
+    fn the_cached_shape_is_its_formats() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../fixtures/app/cache/v{FORMAT}.json"));
+        if std::env::var_os("ARMAGEDDON_WRITE_GOLDEN").is_some() {
+            let bytes = encode(&every_state(), at()).unwrap();
+            let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let mut text = serde_json::to_string_pretty(&value).unwrap();
+            text.push('\n');
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, text).unwrap();
+        }
+        let golden: serde_json::Value = match fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap(),
+            Err(_) => panic!(
+                "no golden for FORMAT {FORMAT} at {}: write it with ARMAGEDDON_WRITE_GOLDEN=1",
+                path.display()
+            ),
+        };
+        let cached = try_read(&path).unwrap_or_else(|why| {
+            panic!("a FORMAT {FORMAT} cache no longer reads ({why}): bump FORMAT")
+        });
+        let cached = cached.expect("the golden");
+        assert!(cached.data.bridges.len() > 5 && !cached.data.coverage.is_empty());
+        let again: serde_json::Value =
+            serde_json::from_slice(&encode(&cached.data, cached.known_at).unwrap()).unwrap();
+        assert!(
+            again == golden,
+            "a FORMAT {FORMAT} cache is written differently now: bump FORMAT"
+        );
     }
 
     #[test]

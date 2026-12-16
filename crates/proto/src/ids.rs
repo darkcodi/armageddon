@@ -239,7 +239,11 @@ checked_string! {
 }
 
 /// Checks `prefix` followed by exactly 26 ASCII letters and digits (a ULID, SPEC §6.3).
-fn check_prefixed_ulid(value: &str, what: &str, prefix: &str) -> Result<(), InvalidValue> {
+pub(crate) fn check_prefixed_ulid(
+    value: &str,
+    what: &str,
+    prefix: &str,
+) -> Result<(), InvalidValue> {
     let Some(rest) = value.strip_prefix(prefix) else {
         return Err(InvalidValue::invalid(
             what,

@@ -14,37 +14,70 @@
 //!   behind gets `lagged` and its subscription ends.
 //!
 //! **Wording.** No sentence of the daemon's crosses this API: only states, numbers, times,
-//! names and ids, which the app words; the daemon's own log lines are events. The free text is
-//! the bridges' own, passed on as it came (a state's `message`, scope and action labels, a
-//! `422`'s problems, a bridge's log lines), and the OS's words for a failed spawn. An error's
-//! `message` is for logs and `armctl`; the app words each `code` itself.
+//! names and ids, which the app words; the daemon's own log lines are events. An error's
+//! `message` is for logs and `armctl`; the app words each `code` itself. The free text that
+//! does cross is someone else's, passed on as it came, and the app shows it as theirs, never as
+//! its own words:
+//!
+//! - **the bridges' and the sources'**: a state's `message`, scope and action labels, a `422`'s
+//!   problems, a bridge's log lines, events and objects, an outcome's error, a workstream's or a
+//!   link's title taken from a ticket or an MR;
+//! - **the OS's**: its words for a failed spawn;
+//! - **the person's own**: notes, commitments, a reject's reason, feedback, an edited payload, a
+//!   rule's name, a workstream's title;
+//! - **agent text**, from an agent or a playbook: a proposal's [`Packet`] and payload, a
+//!   suggestion's goal and a suggested rule's name, a chart's title. The app shows it as data,
+//!   attributed to who prepared it, never in its own voice.
 //!
 //! **Types.** Times are RFC 3339 [`Timestamp`](crate::Timestamp)s, ids are proto's checked ids,
 //! and unknown fields are ignored, as in the bridge protocol. The examples both sides build
 //! against are in `fixtures/local_api/`.
 
+pub mod activity;
+pub mod autonomy;
 pub mod bridges;
 pub mod coverage;
+pub mod dev;
 pub mod events;
 pub mod hello;
+pub mod ids;
+pub mod inbox;
 pub mod method;
 pub mod paths;
+pub mod proposals;
+pub mod recent;
 pub mod status;
 pub mod topics;
 pub mod wire;
+pub mod workstreams;
 
+pub use activity::{ActivityItem, Happened, Lag};
+pub use autonomy::{Autonomy, Level};
 pub use bridges::{
     ActionKindFacts, Bridge, BridgeLine, BridgeStatus, BridgeToken, DaemonEvent, DaemonLine, Event,
     HelloFacts, LogLevel, LogLine, Mode, NewMode, RequestKindFacts,
 };
 pub use coverage::{ScopeCoverage, ScopeHealth, ScopeSummary, Segment};
 pub use hello::{ClientHello, ClientKind, DecideRefused, HelloResult};
+pub use ids::{
+    ActivityId, CommitmentId, Cursor, NoteId, ProposalId, RuleId, WatchId, WorkstreamId,
+};
+pub use inbox::{Behind, Inbox, InboxChange, Notice, NoticeKind, Summary};
 pub use method::{Call, Capability, Empty, Method, Params};
-pub use topics::{BridgesChange, CoverageChange, PushData, Snapshot, Subscribed, Topic};
+pub use proposals::{
+    ActionBrief, ActionDetail, AgentRole, Approval, Approver, Cause, Context, Packet, Proposal,
+    ProposalBrief, ProposalState, Provenance, Suggestion, What, gist,
+};
+pub use recent::RecentItem;
+pub use topics::{
+    BridgesChange, CoverageChange, PushData, Snapshot, Subscribed, Topic, WorkstreamsChange,
+};
 pub use wire::{
     ApiError, ApiErrorCode, CallFailure, ErrorDetails, Incoming, Lagged, LineError, LineSplitter,
-    MAX_LINE, Push, Request, Response, ServerLine, encode_line, read_line, read_line_capped,
+    MAX_LINE, ProposalConflict, Push, Request, Response, ServerLine, encode_line, read_line,
+    read_line_capped,
 };
+pub use workstreams::{Workstream, WorkstreamHead, WorkstreamState};
 
 /// The version of this API. The app and the daemon ship together, so `hello` refuses any other.
 pub const API_VERSION: u32 = 1;

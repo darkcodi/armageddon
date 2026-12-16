@@ -332,7 +332,7 @@ Each frame is `mock/png/<frame>.dark.png` and `mock/png/<frame>.light.png`, at 2
 | [`inbox-move`](mock/png/inbox-move.dark.png) | 1440×900 | Inbox · move a Jira ticket |
 | [`inbox-mr`](mock/png/inbox-mr.dark.png) | 1440×900 | Inbox · comment on an MR line |
 | [`inbox-mr-full`](mock/png/inbox-mr-full.dark.png) | 1440×1120 | Inbox · MR comment, details open |
-| [`inbox-post`](mock/png/inbox-post.dark.png) | 1440×900 | Inbox · post in a channel, with a chart |
+| [`inbox-post`](mock/png/inbox-post.dark.png) | 1440×900 | Inbox · post in a channel, with a chart: the chart is the proposal's evidence, shown under the message and not sent |
 | [`inbox-quiet`](mock/png/inbox-quiet.dark.png) | 1440×900 | Inbox · all quiet |
 | [`inbox-suggestion`](mock/png/inbox-suggestion.dark.png) | 1440×900 | Inbox · a suggestion (nothing leaves this machine) |
 | [`inbox-triage`](mock/png/inbox-triage.dark.png) | 1440×900 | Inbox · one card at a time |

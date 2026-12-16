@@ -70,11 +70,17 @@ fn result_again(method: Method, value: &Value) -> Value {
     fn of<C: Call>(value: &Value) -> Value {
         again::<C::Result>(value)
     }
+    use armageddon_proto::local_api::activity::ListActivity;
+    use armageddon_proto::local_api::autonomy::{GetAutonomy, RemoveOverride, SetAutonomy};
     use armageddon_proto::local_api::bridges::*;
     use armageddon_proto::local_api::coverage::GetCoverage;
+    use armageddon_proto::local_api::dev::DevPropose;
     use armageddon_proto::local_api::events::SearchEvents;
+    use armageddon_proto::local_api::proposals::*;
+    use armageddon_proto::local_api::recent::{CheckAction, GetRecent};
     use armageddon_proto::local_api::status::GetStatus;
     use armageddon_proto::local_api::topics::{Subscribe, Unsubscribe};
+    use armageddon_proto::local_api::workstreams::*;
     match method {
         Method::Hello => of::<ClientHello>(value),
         Method::Status => of::<GetStatus>(value),
@@ -102,6 +108,36 @@ fn result_again(method: Method, value: &Value) -> Value {
             serde_json::to_value(Subscribed::new(subscribed.seq, &snapshot).unwrap()).unwrap()
         }
         Method::Unsubscribe => of::<Unsubscribe>(value),
+        Method::WorkstreamsList => of::<ListWorkstreams>(value),
+        Method::WorkstreamsGet => of::<GetWorkstream>(value),
+        Method::WorkstreamsTimeline => of::<GetTimeline>(value),
+        Method::ProposalsGet => of::<GetProposal>(value),
+        Method::ProposalsList => of::<ListProposals>(value),
+        Method::ActivityList => of::<ListActivity>(value),
+        Method::AutonomyGet => of::<GetAutonomy>(value),
+        Method::BridgesRecent => of::<GetRecent>(value),
+        Method::ProposalsDefer => of::<DeferProposal>(value),
+        Method::ProposalsReject => of::<RejectProposal>(value),
+        Method::ProposalsDismiss => of::<DismissProposal>(value),
+        Method::ProposalsRestore => of::<RestoreProposal>(value),
+        Method::ProposalsFeedback => of::<SendFeedback>(value),
+        Method::ProposalsCancelCountdown => of::<CancelCountdown>(value),
+        Method::ProposalsSaveDraft => of::<SaveDraft>(value),
+        Method::ProposalsRecheck => of::<Recheck>(value),
+        Method::WorkstreamsNote => of::<AddNote>(value),
+        Method::WorkstreamsWatch => of::<AddWatch>(value),
+        Method::WorkstreamsMarkLooked => of::<MarkLooked>(value),
+        Method::WorkstreamsSetState => of::<SetWorkstreamState>(value),
+        Method::CommitmentsAdd => of::<AddCommitment>(value),
+        Method::BridgesCheckAction => of::<CheckAction>(value),
+        Method::DevPropose => of::<DevPropose>(value),
+        Method::ProposalsApprove => of::<Approve>(value),
+        Method::ProposalsEditAndApprove => of::<EditAndApprove>(value),
+        Method::ProposalsApproveGroup => of::<ApproveGroup>(value),
+        Method::ProposalsAnswerUnknown => of::<AnswerUnknown>(value),
+        Method::SuggestionsAccept => of::<AcceptSuggestion>(value),
+        Method::AutonomySet => of::<SetAutonomy>(value),
+        Method::AutonomyRemoveOverride => of::<RemoveOverride>(value),
     }
 }
 
@@ -504,7 +540,9 @@ fn unknown_fields_are_ignored_everywhere() {
 }
 
 /// Plan §3.3's table: read for what you can see; operate for scan now, test, restart and
-/// enable; decide for bridges' registration, tokens, removal and settings.
+/// enable, and for defer, dismiss, notes, watches and what else sends nothing; decide for
+/// bridges' registration, tokens, removal and settings, and for approve, edit and approve,
+/// autonomy and rules.
 #[test]
 fn every_method_needs_the_capability_of_plan_3_3() {
     use Capability::{Decide, Operate, Read};
@@ -529,6 +567,36 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("events.search", Read),
         ("subscribe", Read),
         ("unsubscribe", Read),
+        ("workstreams.list", Read),
+        ("workstreams.get", Read),
+        ("workstreams.timeline", Read),
+        ("proposals.get", Read),
+        ("proposals.list", Read),
+        ("activity.list", Read),
+        ("autonomy.get", Read),
+        ("bridges.recent", Read),
+        ("proposals.defer", Operate),
+        ("proposals.reject", Operate),
+        ("proposals.dismiss", Operate),
+        ("proposals.restore", Operate),
+        ("proposals.feedback", Operate),
+        ("proposals.cancel_countdown", Operate),
+        ("proposals.save_draft", Operate),
+        ("proposals.recheck", Operate),
+        ("workstreams.note", Operate),
+        ("workstreams.watch", Operate),
+        ("workstreams.mark_looked", Operate),
+        ("workstreams.set_state", Operate),
+        ("commitments.add", Operate),
+        ("bridges.check_action", Operate),
+        ("dev.propose", Operate),
+        ("proposals.approve", Decide),
+        ("proposals.edit_and_approve", Decide),
+        ("proposals.approve_group", Decide),
+        ("proposals.answer_unknown", Decide),
+        ("suggestions.accept", Decide),
+        ("autonomy.set", Decide),
+        ("autonomy.remove_override", Decide),
     ];
     assert_eq!(table.len(), Method::ALL.len());
     for (name, capability) in table {
@@ -592,7 +660,7 @@ fn server_lines_are_a_reply_a_push_or_lagged_and_nothing_else() {
     for bad in [
         json!({"result": {}}),
         json!({"topic": "bridges", "data": {}}),
-        json!({"topic": "inbox", "seq": 1, "data": {}}),
+        json!({"topic": "drafts", "seq": 1, "data": {}}),
         json!({"topic": "lagged", "data": {"topic": "bridges"}}),
     ] {
         assert!(parse(bad.clone()).is_err(), "{bad}");

@@ -6,17 +6,30 @@ use std::fmt;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use super::activity::{ActivityPage, ListActivity};
+use super::autonomy::{Autonomy, GetAutonomy, RemoveOverride, SetAutonomy};
 use super::bridges::{
     Bridge, BridgeList, GetBridge, GetBridgeLog, GetSettings, ListBridges, LogPage, PutSettings,
     RegenerateToken, RegisterBridge, RemoveBridge, RestartBridge, RevealToken, ScanNow,
     ScanStarted, SetBridgeEnabled, Settings, TestBridge, TestResult, TokenReveal, UpdateBridge,
 };
 use super::coverage::{CoverageReport, GetCoverage};
+use super::dev::{DevPropose, Proposed};
 use super::events::{SearchEvents, SearchResult};
 use super::hello::{ClientHello, HelloResult};
+use super::proposals::{
+    AcceptSuggestion, AnswerUnknown, Approve, ApproveGroup, CancelCountdown, DeferProposal,
+    DismissProposal, EditAndApprove, GetProposal, GroupApproved, ListProposals, Proposal,
+    ProposalBrief, ProposalPage, Recheck, RejectProposal, RestoreProposal, SaveDraft, SendFeedback,
+};
+use super::recent::{CheckAction, GetRecent, RecentItem, RecentPage};
 use super::status::{GetStatus, Status};
 use super::topics::{Subscribe, Subscribed, Unsubscribe};
 use super::wire::{ApiError, Request, params_as};
+use super::workstreams::{
+    AddCommitment, AddNote, AddWatch, Commitment, GetTimeline, GetWorkstream, ListWorkstreams,
+    MarkLooked, Note, SetWorkstreamState, TimelinePage, Workstream, WorkstreamHead, WorkstreamList,
+};
 use crate::settings::SettingsPutReply;
 
 /// What a connection may do (plan §3.3). Granted once, at accept, by the peer check; hello
@@ -26,10 +39,12 @@ use crate::settings::SettingsPutReply;
 pub enum Capability {
     /// Everything you can see. Every client.
     Read,
-    /// Scan now, test, restart, enable; later defer, dismiss, notes, watches, agents. The app,
-    /// `armctl`, the assistant.
+    /// What sends nothing and changes no rule: scan now, test, restart, enable; defer, reject,
+    /// dismiss, restore, feedback, cancel a countdown, drafts, notes, watches, commitments;
+    /// later agents. The app, `armctl`, the assistant.
     Operate,
-    /// Approve, autonomy, rules, bridges and their secrets. The app only.
+    /// What sends, or sets what may send: approve, edit and approve, answer *Did it post?*,
+    /// autonomy, rules (a suggestion accepted), bridges and their secrets. The app only.
     Decide,
 }
 
@@ -165,6 +180,41 @@ methods! {
     EventsSearch = "events.search", Read, SearchEvents => SearchResult;
     Subscribe = "subscribe", Read, Subscribe => Subscribed;
     Unsubscribe = "unsubscribe", Read, Unsubscribe => Empty;
+
+    // M4: the decision loop.
+    WorkstreamsList = "workstreams.list", Read, ListWorkstreams => WorkstreamList;
+    WorkstreamsGet = "workstreams.get", Read, GetWorkstream => Workstream;
+    WorkstreamsTimeline = "workstreams.timeline", Read, GetTimeline => TimelinePage;
+    ProposalsGet = "proposals.get", Read, GetProposal => Proposal;
+    ProposalsList = "proposals.list", Read, ListProposals => ProposalPage;
+    ActivityList = "activity.list", Read, ListActivity => ActivityPage;
+    AutonomyGet = "autonomy.get", Read, GetAutonomy => Autonomy;
+    BridgesRecent = "bridges.recent", Read, GetRecent => RecentPage;
+    ProposalsDefer = "proposals.defer", Operate, DeferProposal => ProposalBrief;
+    ProposalsReject = "proposals.reject", Operate, RejectProposal => ProposalBrief;
+    ProposalsDismiss = "proposals.dismiss", Operate, DismissProposal => ProposalBrief;
+    ProposalsRestore = "proposals.restore", Operate, RestoreProposal => ProposalBrief;
+    ProposalsFeedback = "proposals.feedback", Operate, SendFeedback => Empty;
+    ProposalsCancelCountdown = "proposals.cancel_countdown", Operate, CancelCountdown => ProposalBrief;
+    ProposalsSaveDraft = "proposals.save_draft", Operate, SaveDraft => ProposalBrief;
+    ProposalsRecheck = "proposals.recheck", Operate, Recheck => ProposalBrief;
+    WorkstreamsNote = "workstreams.note", Operate, AddNote => Note;
+    WorkstreamsWatch = "workstreams.watch", Operate, AddWatch => super::proposals::Watch;
+    WorkstreamsMarkLooked = "workstreams.mark_looked", Operate, MarkLooked => Empty;
+    WorkstreamsSetState = "workstreams.set_state", Operate, SetWorkstreamState => WorkstreamHead;
+    CommitmentsAdd = "commitments.add", Operate, AddCommitment => Commitment;
+    /// Asks the bridge for an action's outcome now; never sends it again.
+    BridgesCheckAction = "bridges.check_action", Operate, CheckAction => RecentItem;
+    /// Served only by a daemon started with `--dev`; any other answers `unknown_method`.
+    DevPropose = "dev.propose", Operate, DevPropose => Proposed;
+    ProposalsApprove = "proposals.approve", Decide, Approve => ProposalBrief;
+    ProposalsEditAndApprove = "proposals.edit_and_approve", Decide, EditAndApprove => ProposalBrief;
+    ProposalsApproveGroup = "proposals.approve_group", Decide, ApproveGroup => GroupApproved;
+    ProposalsAnswerUnknown = "proposals.answer_unknown", Decide, AnswerUnknown => ProposalBrief;
+    /// Runs a suggestion; one of them adds a rule, which is `decide`.
+    SuggestionsAccept = "suggestions.accept", Decide, AcceptSuggestion => ProposalBrief;
+    AutonomySet = "autonomy.set", Decide, SetAutonomy => Autonomy;
+    AutonomyRemoveOverride = "autonomy.remove_override", Decide, RemoveOverride => Autonomy;
 }
 
 impl fmt::Display for Method {

@@ -6,6 +6,13 @@
 //! | `bridges` | every [`Bridge`] | [`BridgesChange`]: a bridge changed, or was removed |
 //! | `coverage` | every scope's [`ScopeSummary`] | [`CoverageChange`]: a scope's summary changed (stale by time alone included), or a bridge was removed |
 //! | `bridge_log:<id>` | the newest [`LOG_PAGE`](super::bridges::LOG_PAGE) lines, as a [`LogPage`] | each new [`LogLine`] |
+//! | `inbox` | the [`Inbox`]: rows, the needs-you count, counts, what is behind, what is watched | [`InboxChange`]: a row came or changed, a row left in its final state, or the summary changed |
+//! | `workstreams` | every [`WorkstreamHead`] not done or archived | [`WorkstreamsChange`]: a workstream changed (its decisions, state or title), or left the list |
+//! | `activity` | the newest [`PAGE`](super::proposals::PAGE) items, as an [`ActivityPage`] | an [`ActivityItem`], new or whose state changed: replace the one with its id, or add it |
+//! | `notifications` | `[]`: notices are moments | a [`Notice`] per toast or system banner |
+//!
+//! A workstream's page asks `workstreams.get` again when a push for it comes on `workstreams`, as
+//! a card asks `proposals.get` again when its row is pushed and it needs more than the row.
 //!
 //! Timelines aren't pushed: a page that shows one asks `coverage` again for its range when a
 //! push for that bridge comes. A removed bridge's log topic simply stops; its removal comes on
@@ -21,9 +28,13 @@ use crate::error::{ItemError, from_value};
 use crate::ids::BridgeId;
 use crate::limits::InvalidValue;
 
+use super::activity::{ActivityItem, ActivityPage};
 use super::bridges::{Bridge, LogLine, LogPage};
 use super::coverage::ScopeSummary;
+use super::ids::WorkstreamId;
+use super::inbox::{Inbox, InboxChange, Notice};
 use super::wire::{LAGGED, Push};
+use super::workstreams::WorkstreamHead;
 
 /// What a client can subscribe to.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -32,6 +43,10 @@ pub enum Topic {
     Coverage,
     /// `bridge_log:<id>`: one command-mode bridge's log.
     BridgeLog(BridgeId),
+    Inbox,
+    Workstreams,
+    Activity,
+    Notifications,
 }
 
 const BRIDGE_LOG: &str = "bridge_log:";
@@ -42,6 +57,10 @@ impl fmt::Display for Topic {
             Self::Bridges => f.write_str("bridges"),
             Self::Coverage => f.write_str("coverage"),
             Self::BridgeLog(id) => write!(f, "{BRIDGE_LOG}{id}"),
+            Self::Inbox => f.write_str("inbox"),
+            Self::Workstreams => f.write_str("workstreams"),
+            Self::Activity => f.write_str("activity"),
+            Self::Notifications => f.write_str("notifications"),
         }
     }
 }
@@ -53,6 +72,10 @@ impl FromStr for Topic {
         match text {
             "bridges" => Ok(Self::Bridges),
             "coverage" => Ok(Self::Coverage),
+            "inbox" => Ok(Self::Inbox),
+            "workstreams" => Ok(Self::Workstreams),
+            "activity" => Ok(Self::Activity),
+            "notifications" => Ok(Self::Notifications),
             _ => match text.strip_prefix(BRIDGE_LOG) {
                 Some(id) => id.parse().map(Self::BridgeLog),
                 None if text == LAGGED => Err(InvalidValue::invalid(
@@ -113,6 +136,12 @@ impl Subscribed {
             Snapshot::BridgeLog(id, page) => {
                 (Topic::BridgeLog(id.clone()), serde_json::to_value(page)?)
             }
+            Snapshot::Inbox(inbox) => (Topic::Inbox, serde_json::to_value(inbox)?),
+            Snapshot::Workstreams(heads) => (Topic::Workstreams, serde_json::to_value(heads)?),
+            Snapshot::Activity(page) => (Topic::Activity, serde_json::to_value(page)?),
+            Snapshot::Notifications(notices) => {
+                (Topic::Notifications, serde_json::to_value(notices)?)
+            }
         };
         Ok(Self {
             topic,
@@ -128,6 +157,10 @@ impl Subscribed {
             Topic::Bridges => Snapshot::Bridges(from_value(value)?),
             Topic::Coverage => Snapshot::Coverage(from_value(value)?),
             Topic::BridgeLog(id) => Snapshot::BridgeLog(id.clone(), from_value(value)?),
+            Topic::Inbox => Snapshot::Inbox(Box::new(from_value(value)?)),
+            Topic::Workstreams => Snapshot::Workstreams(from_value(value)?),
+            Topic::Activity => Snapshot::Activity(from_value(value)?),
+            Topic::Notifications => Snapshot::Notifications(from_value(value)?),
         })
     }
 }
@@ -138,6 +171,11 @@ pub enum Snapshot {
     Bridges(Vec<Bridge>),
     Coverage(Vec<ScopeSummary>),
     BridgeLog(BridgeId, LogPage),
+    Inbox(Box<Inbox>),
+    Workstreams(Vec<WorkstreamHead>),
+    Activity(ActivityPage),
+    /// Always empty: see the module doc.
+    Notifications(Vec<Notice>),
 }
 
 /// A push's `data` on `bridges`: `{"change": "changed", "bridge": {...}}` or
@@ -169,12 +207,25 @@ pub enum CoverageChange {
     },
 }
 
+/// A push's `data` on `workstreams`: `{"change": "changed", "workstream": {...}}` or
+/// `{"change": "removed", "id": "ws_…"}` (done, archived).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum WorkstreamsChange {
+    Changed { workstream: WorkstreamHead },
+    Removed { id: WorkstreamId },
+}
+
 /// A push's `data`, as its topic's type.
 #[derive(Clone, Debug, PartialEq)]
 pub enum PushData {
     Bridges(BridgesChange),
     Coverage(CoverageChange),
     BridgeLog(BridgeId, LogLine),
+    Inbox(InboxChange),
+    Workstreams(WorkstreamsChange),
+    Activity(Box<ActivityItem>),
+    Notifications(Box<Notice>),
 }
 
 impl Push {
@@ -185,6 +236,12 @@ impl Push {
             PushData::Coverage(change) => (Topic::Coverage, serde_json::to_value(change)?),
             PushData::BridgeLog(id, line) => {
                 (Topic::BridgeLog(id.clone()), serde_json::to_value(line)?)
+            }
+            PushData::Inbox(change) => (Topic::Inbox, serde_json::to_value(change)?),
+            PushData::Workstreams(change) => (Topic::Workstreams, serde_json::to_value(change)?),
+            PushData::Activity(item) => (Topic::Activity, serde_json::to_value(item)?),
+            PushData::Notifications(notice) => {
+                (Topic::Notifications, serde_json::to_value(notice)?)
             }
         };
         Ok(Self {
@@ -201,6 +258,10 @@ impl Push {
             Topic::Bridges => PushData::Bridges(from_value(value)?),
             Topic::Coverage => PushData::Coverage(from_value(value)?),
             Topic::BridgeLog(id) => PushData::BridgeLog(id.clone(), from_value(value)?),
+            Topic::Inbox => PushData::Inbox(from_value(value)?),
+            Topic::Workstreams => PushData::Workstreams(from_value(value)?),
+            Topic::Activity => PushData::Activity(Box::new(from_value(value)?)),
+            Topic::Notifications => PushData::Notifications(Box::new(from_value(value)?)),
         })
     }
 }

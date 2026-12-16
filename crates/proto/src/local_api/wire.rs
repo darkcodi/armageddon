@@ -21,6 +21,7 @@ use crate::error::{ItemError, Problem, from_value};
 use crate::ids::Revision;
 use crate::serde_util::or_default;
 
+use super::ids::ProposalId;
 use super::method::{Call, Capability, Method};
 use super::topics::Topic;
 
@@ -277,6 +278,26 @@ pub struct ErrorDetails {
     /// `unavailable` after a call to the bridge failed: how it failed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure: Option<CallFailure>,
+    /// `conflict` on proposals: each one that isn't as the call expected, with its current
+    /// revision and state. A group's approval lists every one that differs.
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub conflicts: Vec<ProposalConflict>,
+}
+
+/// A proposal as it stands, for a `conflict`: the app reloads it and shows it again.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalConflict {
+    pub id: ProposalId,
+    /// The current revision; `None` for a suggestion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<u32>,
+    /// [`ProposalState::name`](super::proposals::ProposalState::name): `sending` when a cancel
+    /// lost the race with its countdown, `sent` when the daemon learned an unknown's outcome.
+    pub state: String,
 }
 
 impl ApiError {
@@ -357,7 +378,8 @@ pub enum ApiErrorCode {
     NotFound,
     /// The params don't parse or break a rule; `path` says where.
     InvalidParams,
-    /// A settings revision moved on (`revision` is the current one), or a bridge id is taken.
+    /// A settings revision moved on (`revision` is the current one), a bridge id is taken, or a
+    /// proposal isn't at the revision or in a state the call needs (`conflicts`).
     Conflict,
     /// The bridge can't be called now (no hello yet, stopped, blocked), or a call to it failed
     /// (`failure` says how).

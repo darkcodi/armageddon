@@ -450,7 +450,10 @@ version = "0.1.0"
 dependencies = [
  "armageddon-agents",
  "armageddon-bridge",
+ "armageddon-core",
  "armageddon-mock",
+ "armageddon-proto",
+ "armageddond",
  "clap",
  "jiff 1.1.1",
  "libc",

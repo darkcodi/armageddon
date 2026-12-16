@@ -10,6 +10,7 @@ publish.workspace = true
 armageddon-agents.workspace = true
 armageddon-bridge = { workspace = true, features = ["sdk"] }
 armageddon-mock.workspace = true
+armageddon-proto.workspace = true
 clap.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "time", "process", "signal", "macros"] }
@@ -20,6 +21,9 @@ serde.workspace = true
 [dev-dependencies]
 # The MCP relay's tests serve a fake host on a real endpoint.
 armageddon-agents = { workspace = true, features = ["fake"] }
+armageddon-core.workspace = true
+# armctl's commands against a daemon in-process.
+armageddond = { path = "../daemon" }
 armageddon-bridge = { workspace = true, features = ["sdk", "testing"] }
 jiff.workspace = true
 reqwest.workspace = true

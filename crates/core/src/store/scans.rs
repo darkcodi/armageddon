@@ -1,0 +1,430 @@
+//! The current hello's scopes, scan reports in (SPEC §8.3, §11.1, §11.2), and coverage out
+//! (§8.6, §11.3).
+
+use std::collections::BTreeSet;
+
+use armageddon_proto::scans::{LastReport, ScopeCoverage};
+use armageddon_proto::{
+    BridgeId, CoverageResponse, ErrorCode, ErrorDetail, Hello, PerItem, PushResponse, Rejection,
+    ScanId, ScanReport, ScanStatus, ScopeId, Timestamp,
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use super::time::{from_ns, seconds, to_ns};
+use super::{Store, StoreError, now_ns};
+use crate::coverage::{self, Health, HealthInput, Interval, Span};
+
+/// How far ahead of the daemon's clock a window may end before it is clamped (SPEC §11.2).
+pub const CLAMP_AHEAD_SECONDS: u64 = 5 * 60;
+
+/// The answer to a batch of scan reports, and which reports were clamped (SPEC §11.2), for the
+/// daemon to log as warnings.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScansReceipt {
+    pub response: PushResponse,
+    /// The indexes, in the batch, of the reports whose `window.to` was clamped to now.
+    pub clamped: Vec<u32>,
+}
+
+/// One scope's coverage (SPEC §11.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Coverage {
+    pub scope: ScopeId,
+    /// From the bridge's current hello; `None` too when the hello no longer declares it.
+    pub interval_seconds: Option<u32>,
+    pub health: Health,
+    /// The largest `window.to` among its `complete` reports (SPEC §8.6).
+    pub complete_until: Option<Timestamp>,
+    /// The latest report to arrive.
+    pub last_report: Option<LastReport>,
+    /// The union of its `complete` windows, sorted and disjoint, inside the range asked for.
+    pub covered: Vec<Span>,
+    /// What the union misses inside the range asked for; with no range, between its first and
+    /// last covered moments.
+    pub gaps: Vec<Span>,
+    /// Events that arrived after a `complete` report covering them (SPEC §10.4).
+    pub late: u64,
+}
+
+fn status_str(status: ScanStatus) -> &'static str {
+    match status {
+        ScanStatus::Complete => "complete",
+        ScanStatus::Partial => "partial",
+        ScanStatus::Failed => "failed",
+    }
+}
+
+fn status_of(text: &str) -> Result<ScanStatus, StoreError> {
+    match text {
+        "complete" => Ok(ScanStatus::Complete),
+        "partial" => Ok(ScanStatus::Partial),
+        "failed" => Ok(ScanStatus::Failed),
+        other => Err(StoreError::decode("scan status", other)),
+    }
+}
+
+/// `at` in nanoseconds, saturating at the ends of what the store holds.
+fn saturating_ns(at: Timestamp) -> i64 {
+    to_ns(at).unwrap_or(if at.as_jiff() < jiff::Timestamp::UNIX_EPOCH {
+        i64::MIN
+    } else {
+        i64::MAX
+    })
+}
+
+/// The union of `scope`'s `complete` windows.
+pub(super) fn complete_coverage(
+    conn: &Connection,
+    bridge: &BridgeId,
+    scope: &ScopeId,
+) -> Result<Vec<Interval>, StoreError> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT window_from, window_to FROM scan_reports
+         WHERE bridge_id = ?1 AND scope = ?2 AND status = 'complete'",
+    )?;
+    let windows = stmt
+        .query_map(params![bridge.as_str(), scope.as_str()], |row| {
+            Ok(Interval::new(row.get(0)?, row.get(1)?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(coverage::merge(windows))
+}
+
+/// The largest `window.to` among `scope`'s `complete` reports (SPEC §8.6), an empty window's
+/// included.
+fn complete_until(
+    conn: &Connection,
+    bridge: &BridgeId,
+    scope: &ScopeId,
+) -> Result<Option<i64>, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT max(window_to) FROM scan_reports
+             WHERE bridge_id = ?1 AND scope = ?2 AND status = 'complete'",
+        )?
+        .query_row(params![bridge.as_str(), scope.as_str()], |row| row.get(0))?)
+}
+
+impl Store {
+    /// Keeps `hello` as `bridge`'s current one, with its scopes: a scope keeps the time it was
+    /// first declared for as long as each hello declares it. The caller has checked the hello
+    /// ([`Hello::check`]).
+    pub fn set_hello(
+        &mut self,
+        bridge: &BridgeId,
+        hello: &Hello,
+        now: jiff::Timestamp,
+    ) -> Result<(), StoreError> {
+        let now = now_ns(now)?;
+        let json = serde_json::to_string(hello).map_err(|e| StoreError::decode("hello", e))?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.prepare_cached(
+            "INSERT INTO hellos (bridge_id, hello, received_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (bridge_id) DO UPDATE SET hello = excluded.hello,
+               received_at = excluded.received_at",
+        )?
+        .execute(params![bridge.as_str(), json, now])?;
+        let mut declared = BTreeSet::new();
+        for scope in hello.scopes.iter() {
+            declared.insert(scope.id.as_str());
+            tx.prepare_cached(
+                "INSERT INTO scopes (bridge_id, scope, label, kind, interval_seconds, declared_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (bridge_id, scope) DO UPDATE SET label = excluded.label,
+                   kind = excluded.kind, interval_seconds = excluded.interval_seconds",
+            )?
+            .execute(params![
+                bridge.as_str(),
+                scope.id.as_str(),
+                scope.label,
+                scope.kind,
+                scope.interval_seconds,
+                now
+            ])?;
+        }
+        let gone: Vec<String> = tx
+            .prepare_cached("SELECT scope FROM scopes WHERE bridge_id = ?1")?
+            .query_map([bridge.as_str()], |row| row.get(0))?
+            .collect::<Result<Vec<String>, _>>()?
+            .into_iter()
+            .filter(|scope| !declared.contains(scope.as_str()))
+            .collect();
+        for scope in gone {
+            tx.prepare_cached("DELETE FROM scopes WHERE bridge_id = ?1 AND scope = ?2")?
+                .execute(params![bridge.as_str(), scope])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Takes a batch of scan reports from `bridge` (SPEC §8.3). A report is rejected by its
+    /// index when it is invalid, fails [`ScanReport::check`], or names a scope the current hello
+    /// doesn't declare. A window ending more than 5 minutes after `now` ends at `now` instead
+    /// (SPEC §11.2). A `scan_id` already stored is accepted and not stored again: the first copy
+    /// wins.
+    pub fn ingest_scans(
+        &mut self,
+        bridge: &BridgeId,
+        items: &[PerItem<ScanReport>],
+        now: jiff::Timestamp,
+    ) -> Result<ScansReceipt, StoreError> {
+        let now = now_ns(now)?;
+        let limit = now.saturating_add(seconds(CLAMP_AHEAD_SECONDS));
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let declared: BTreeSet<String> = tx
+            .prepare_cached("SELECT scope FROM scopes WHERE bridge_id = ?1")?
+            .query_map([bridge.as_str()], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        let mut receipt = ScansReceipt::default();
+        for (index, item) in (0u32..).zip(items) {
+            let report = match item {
+                PerItem::Valid(report) => report,
+                invalid => {
+                    receipt
+                        .response
+                        .rejected
+                        .extend(Rejection::of(index, invalid));
+                    continue;
+                }
+            };
+            let times = match check(report, &declared) {
+                Ok(times) => times,
+                Err(error) => {
+                    receipt.response.rejected.push(Rejection {
+                        index,
+                        id: None,
+                        error,
+                    });
+                    continue;
+                }
+            };
+            let [mut from, mut to, started_at, finished_at] = times;
+            let clamped = to > limit;
+            if clamped {
+                to = now;
+                from = from.min(now);
+            }
+            let json =
+                serde_json::to_string(report).map_err(|e| StoreError::decode("report", e))?;
+            let inserted = tx
+                .prepare_cached(
+                    "INSERT INTO scan_reports
+                       (bridge_id, scan_id, run_id, scope, window_from, window_to, status, events,
+                        started_at, finished_at, received_at, clamped, request_id, report)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+                     ON CONFLICT (bridge_id, scan_id) DO NOTHING",
+                )?
+                .execute(params![
+                    bridge.as_str(),
+                    report.scan_id.as_str(),
+                    report.run_id.as_ref().map(|r| r.as_str()),
+                    report.scope.as_str(),
+                    from,
+                    to,
+                    status_str(report.status),
+                    report.events,
+                    started_at,
+                    finished_at,
+                    now,
+                    clamped,
+                    report.request_id.as_ref().map(|r| r.as_str()),
+                    json,
+                ])?;
+            if inserted == 1 && clamped {
+                receipt.clamped.push(index);
+            }
+            receipt.response.accepted = receipt.response.accepted.saturating_add(1);
+        }
+        tx.commit()?;
+        Ok(receipt)
+    }
+
+    /// The coverage of one scope of `bridge`, inside `range` if given.
+    pub fn coverage(
+        &self,
+        bridge: &BridgeId,
+        scope: &ScopeId,
+        range: Option<Span>,
+        now: jiff::Timestamp,
+    ) -> Result<Coverage, StoreError> {
+        let now = now_ns(now)?;
+        let declared: Option<(Option<u32>, i64)> = self
+            .conn
+            .prepare_cached(
+                "SELECT interval_seconds, declared_at FROM scopes
+                 WHERE bridge_id = ?1 AND scope = ?2",
+            )?
+            .query_row(params![bridge.as_str(), scope.as_str()], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?;
+        let (interval_seconds, declared_at) = declared.unwrap_or((None, now));
+
+        let merged = complete_coverage(&self.conn, bridge, scope)?;
+        let complete_until = complete_until(&self.conn, bridge, scope)?;
+
+        let mut latest = Vec::with_capacity(3);
+        let mut last_report = None;
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT scan_id, status, received_at FROM scan_reports
+             WHERE bridge_id = ?1 AND scope = ?2 ORDER BY seq DESC LIMIT 3",
+        )?;
+        let mut rows = stmt.query(params![bridge.as_str(), scope.as_str()])?;
+        while let Some(row) = rows.next()? {
+            let status = status_of(&row.get::<_, String>(1)?)?;
+            if last_report.is_none() {
+                let scan_id: String = row.get(0)?;
+                last_report = Some(LastReport {
+                    scan_id: ScanId::try_from(scan_id)
+                        .map_err(|e| StoreError::decode("scan id", e))?,
+                    status,
+                    received_at: from_ns(row.get(2)?),
+                });
+            }
+            latest.push(status);
+        }
+
+        let late: i64 = self
+            .conn
+            .prepare_cached(
+                "SELECT count(*) FROM events WHERE bridge_id = ?1 AND scope = ?2 AND late = 1",
+            )?
+            .query_row(params![bridge.as_str(), scope.as_str()], |row| row.get(0))?;
+        let late = u64::try_from(late).unwrap_or(0);
+
+        let range = match range {
+            Some(span) => Some(Interval::new(
+                saturating_ns(span.from),
+                saturating_ns(span.to),
+            )),
+            None => merged
+                .first()
+                .zip(merged.last())
+                .map(|(first, last)| Interval::new(first.from, last.to)),
+        };
+        let (covered, gaps) = match range {
+            Some(range) => (
+                coverage::clip(&merged, range),
+                coverage::gaps(&merged, range),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+
+        Ok(Coverage {
+            scope: scope.clone(),
+            interval_seconds,
+            health: coverage::health(HealthInput {
+                latest: &latest,
+                interval_seconds,
+                complete_until,
+                declared_at,
+                now,
+            }),
+            complete_until: complete_until.map(from_ns),
+            last_report,
+            covered: covered.into_iter().map(Span::from).collect(),
+            gaps: gaps.into_iter().map(Span::from).collect(),
+            late,
+        })
+    }
+
+    /// The coverage of every scope the bridge's current hello declares, by scope id.
+    pub fn coverage_all(
+        &self,
+        bridge: &BridgeId,
+        now: jiff::Timestamp,
+    ) -> Result<Vec<Coverage>, StoreError> {
+        self.declared_scopes(bridge)?
+            .iter()
+            .map(|scope| self.coverage(bridge, scope, None, now))
+            .collect()
+    }
+
+    /// `GET /v1/coverage` (SPEC §8.6), for the scopes of the current hello.
+    pub fn coverage_response(&self, bridge: &BridgeId) -> Result<CoverageResponse, StoreError> {
+        let mut scopes = Vec::new();
+        for scope in self.declared_scopes(bridge)? {
+            let complete_until = complete_until(&self.conn, bridge, &scope)?;
+            let last: Option<(String, String, i64)> = self
+                .conn
+                .prepare_cached(
+                    "SELECT scan_id, status, received_at FROM scan_reports
+                     WHERE bridge_id = ?1 AND scope = ?2 ORDER BY seq DESC LIMIT 1",
+                )?
+                .query_row(params![bridge.as_str(), scope.as_str()], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                })
+                .optional()?;
+            let last_report = match last {
+                Some((scan_id, status, received_at)) => Some(LastReport {
+                    scan_id: ScanId::try_from(scan_id)
+                        .map_err(|e| StoreError::decode("scan id", e))?,
+                    status: status_of(&status)?,
+                    received_at: from_ns(received_at),
+                }),
+                None => None,
+            };
+            scopes.push(ScopeCoverage {
+                scope,
+                complete_until: complete_until.map(from_ns),
+                last_report,
+            });
+        }
+        Ok(CoverageResponse { scopes })
+    }
+
+    fn declared_scopes(&self, bridge: &BridgeId) -> Result<Vec<ScopeId>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare_cached("SELECT scope FROM scopes WHERE bridge_id = ?1 ORDER BY scope")?;
+        let mut rows = stmt.query([bridge.as_str()])?;
+        let mut scopes = Vec::new();
+        while let Some(row) = rows.next()? {
+            let scope: String = row.get(0)?;
+            scopes.push(ScopeId::try_from(scope).map_err(|e| StoreError::decode("scope", e))?);
+        }
+        Ok(scopes)
+    }
+}
+
+/// The report's times in nanoseconds (window from and to, started, finished), or why it is
+/// rejected.
+fn check(report: &ScanReport, declared: &BTreeSet<String>) -> Result<[i64; 4], ErrorDetail> {
+    let problems = report.check();
+    if let Some(first) = problems.first() {
+        let message = problems
+            .iter()
+            .map(|p| p.message.as_str())
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(ErrorDetail::new(ErrorCode::InvalidField, message)
+            .with_field(first.path.clone())
+            .with_problems(problems));
+    }
+    if !declared.contains(report.scope.as_str()) {
+        return Err(ErrorDetail::new(
+            ErrorCode::InvalidField,
+            format!("{} is not a scope of the current hello", report.scope),
+        )
+        .with_field("scope"));
+    }
+    let ns = |at: Timestamp, field: &str| {
+        to_ns(at).ok_or_else(|| {
+            ErrorDetail::new(
+                ErrorCode::InvalidField,
+                format!("{at} is outside 1677 to 2262"),
+            )
+            .with_field(field)
+        })
+    };
+    Ok([
+        ns(report.window.from(), "window.from")?,
+        ns(report.window.to(), "window.to")?,
+        ns(report.started_at, "started_at")?,
+        ns(report.finished_at, "finished_at")?,
+    ])
+}

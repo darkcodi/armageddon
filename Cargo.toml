@@ -30,6 +30,7 @@ jsonschema = { version = "=0.66.1", default-features = false }
 libc = "=0.2.191"
 proptest = "=1.12.0"
 regex = "=1.13.2"
+rusqlite = { version = "=0.44.0", features = ["bundled"] }
 ryu-js = "=1.0.4"
 schemars = "=1.2.3"
 serde = { version = "=1.0.230", features = ["derive"] }

@@ -1,0 +1,310 @@
+{
+  "now": "2026-12-15T11:24:00Z",
+  "bridges": [
+    {
+      "id": "slack",
+      "name": "Slack",
+      "mode": {
+        "mode": "command",
+        "program": "slack-bridge",
+        "args": [
+          "--workspace",
+          "acme"
+        ],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "ok",
+        "since": "2026-12-15T08:02:06Z"
+      },
+      "hello": {
+        "at": "2026-12-15T08:02:06Z",
+        "protocol": "1.0",
+        "name": "slack-bridge",
+        "version": "1.4.2",
+        "system": "slack",
+        "account": {
+          "id": "U0ZZZ",
+          "name": "zzz",
+          "display_name": "Zed"
+        },
+        "scopes": [
+          {
+            "id": "channel:C0123",
+            "label": "#team-payments",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "channel:C0456",
+            "label": "#checkout-oncall",
+            "kind": "channel",
+            "interval_seconds": 60
+          },
+          {
+            "id": "dms",
+            "label": "Direct messages",
+            "kind": "dms",
+            "interval_seconds": 60
+          },
+          {
+            "id": "mentions",
+            "label": "Mentions of @zzz",
+            "kind": "search",
+            "interval_seconds": 120
+          }
+        ],
+        "event_kinds": [
+          "message.mention",
+          "message.dm",
+          "message.channel",
+          "message.thread_reply"
+        ],
+        "action_kinds": [
+          {
+            "kind": "message.reply",
+            "label": "Reply in a thread",
+            "preconditions": [
+              "not_replied_since"
+            ]
+          },
+          {
+            "kind": "message.react",
+            "label": "React to a message",
+            "preconditions": []
+          },
+          {
+            "kind": "test.echo",
+            "label": "Echo",
+            "preconditions": []
+          }
+        ],
+        "request_kinds": [
+          {
+            "kind": "scan"
+          },
+          {
+            "kind": "thread",
+            "label": "Read a thread"
+          },
+          {
+            "kind": "search",
+            "label": "Search messages"
+          },
+          {
+            "kind": "test.ping"
+          }
+        ],
+        "has_settings": true
+      },
+      "coverage": {
+        "fresh": 3,
+        "stale": 1,
+        "broken": 0,
+        "archived": 1,
+        "behind_since": "2026-12-15T11:20:00Z"
+      },
+      "settings_revision": "r17",
+      "process_started_at": "2026-12-15T08:02:04Z",
+      "last_seen_at": "2026-12-15T11:23:41Z"
+    }
+  ],
+  "coverage": {
+    "from": "2026-12-14T11:24:00Z",
+    "to": "2026-12-15T11:24:00Z",
+    "scopes": [
+      {
+        "bridge": "slack",
+        "scope": "channel:C0123",
+        "interval_seconds": 60,
+        "health": {
+          "state": "fresh"
+        },
+        "complete_until": "2026-12-15T11:23:00Z",
+        "last_report": {
+          "scan_id": "slack-1-9001",
+          "status": "complete",
+          "received_at": "2026-12-15T11:23:00Z"
+        },
+        "timeline": [
+          {
+            "from": "2026-12-14T11:24:00Z",
+            "to": "2026-12-15T11:23:00Z",
+            "status": "complete"
+          }
+        ],
+        "gaps": [
+          {
+            "from": "2026-12-15T11:23:00Z",
+            "to": "2026-12-15T11:24:00Z"
+          }
+        ],
+        "events": 214,
+        "late": 0,
+        "failed_scans": 0
+      },
+      {
+        "bridge": "slack",
+        "scope": "channel:C0456",
+        "interval_seconds": 60,
+        "health": {
+          "state": "stale",
+          "since": "2026-12-15T11:23:00Z"
+        },
+        "complete_until": "2026-12-15T11:20:00Z",
+        "last_report": {
+          "scan_id": "slack-2-9001",
+          "status": "complete",
+          "received_at": "2026-12-15T11:20:00Z"
+        },
+        "timeline": [
+          {
+            "from": "2026-12-14T11:24:00Z",
+            "to": "2026-12-15T11:20:00Z",
+            "status": "complete"
+          }
+        ],
+        "gaps": [
+          {
+            "from": "2026-12-15T11:20:00Z",
+            "to": "2026-12-15T11:24:00Z"
+          }
+        ],
+        "events": 58,
+        "late": 0,
+        "failed_scans": 0
+      },
+      {
+        "bridge": "slack",
+        "scope": "dms",
+        "interval_seconds": 60,
+        "health": {
+          "state": "fresh"
+        },
+        "complete_until": "2026-12-15T11:24:00Z",
+        "last_report": {
+          "scan_id": "slack-3-9001",
+          "status": "complete",
+          "received_at": "2026-12-15T11:24:00Z"
+        },
+        "timeline": [
+          {
+            "from": "2026-12-14T11:24:00Z",
+            "to": "2026-12-15T11:24:00Z",
+            "status": "complete"
+          }
+        ],
+        "gaps": [],
+        "events": 31,
+        "late": 0,
+        "failed_scans": 0
+      },
+      {
+        "bridge": "slack",
+        "scope": "mentions",
+        "interval_seconds": 120,
+        "health": {
+          "state": "fresh"
+        },
+        "complete_until": "2026-12-15T11:22:00Z",
+        "last_report": {
+          "scan_id": "slack-4-9001",
+          "status": "complete",
+          "received_at": "2026-12-15T11:22:00Z"
+        },
+        "timeline": [
+          {
+            "from": "2026-12-14T11:24:00Z",
+            "to": "2026-12-15T11:22:00Z",
+            "status": "complete"
+          }
+        ],
+        "gaps": [
+          {
+            "from": "2026-12-15T11:22:00Z",
+            "to": "2026-12-15T11:24:00Z"
+          }
+        ],
+        "events": 9,
+        "late": 0,
+        "failed_scans": 0
+      },
+      {
+        "bridge": "slack",
+        "scope": "channel:C0789",
+        "health": {
+          "state": "archived"
+        },
+        "complete_until": "2026-12-15T11:23:00Z",
+        "last_report": {
+          "scan_id": "slack-1-8990",
+          "status": "complete",
+          "received_at": "2026-12-15T11:23:00Z"
+        },
+        "timeline": [
+          {
+            "from": "2026-12-14T11:24:00Z",
+            "to": "2026-12-15T11:23:00Z",
+            "status": "complete"
+          }
+        ],
+        "gaps": [
+          {
+            "from": "2026-12-15T11:23:00Z",
+            "to": "2026-12-15T11:24:00Z"
+          }
+        ],
+        "events": 214,
+        "late": 0,
+        "failed_scans": 0
+      }
+    ]
+  },
+  "settings": {
+    "slack": {
+      "settings": {
+        "revision": "r17",
+        "values": {
+          "channels": [
+            "C0123",
+            "C0456"
+          ],
+          "interval_minutes": 5,
+          "my_handle": "zzz"
+        },
+        "secrets_set": [
+          "api_token"
+        ]
+      },
+      "schema": {
+        "type": "object",
+        "properties": {
+          "channels": {
+            "type": "array",
+            "title": "Channels",
+            "items": {
+              "type": "string"
+            }
+          },
+          "my_handle": {
+            "type": "string",
+            "title": "Your handle"
+          },
+          "interval_minutes": {
+            "type": "integer",
+            "title": "Scan every",
+            "minimum": 1,
+            "x-unit": "min"
+          },
+          "api_token": {
+            "type": "string",
+            "title": "Token",
+            "format": "secret"
+          }
+        }
+      }
+    }
+  }
+}

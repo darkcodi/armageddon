@@ -1494,6 +1494,66 @@ mod tests {
         file
     }
 
+    /// QA 2d4363a/01: every bar ends where the track does, at 1440 and 1024 wide, a No data
+    /// end (stale, archived and less than a pixel long) inside it like the others.
+    #[gpui::test]
+    fn a_no_data_end_ends_with_the_others(cx: &mut TestAppContext) {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/app/slack-archived.json");
+        let (_, cx) = states_from(&file, Page::Bridge(id("slack")), cx);
+        for width in [1440., 1024.] {
+            cx.simulate_resize(gpui::size(px(width), px(2000.)));
+            cx.run_until_parked();
+            let mut ends = 0;
+            for row in 0..5 {
+                let bar = cx
+                    .debug_bounds(format!("scope-bar-{row}").leak())
+                    .unwrap_or_else(|| panic!("{width}: bar {row}"));
+                let (end, no_data) = match cx.debug_bounds(format!("scope-end-{row}").leak()) {
+                    Some(end) => (end, true),
+                    None => (
+                        cx.debug_bounds(format!("scope-last-{row}").leak())
+                            .unwrap_or_else(|| panic!("{width}: bar {row}'s end")),
+                        false,
+                    ),
+                };
+                ends += usize::from(no_data);
+                assert!(
+                    (end.right() - bar.right()).abs() <= px(0.5),
+                    "{width}: bar {row} ends at {:?}, its track at {:?}",
+                    end.right(),
+                    bar.right()
+                );
+                assert!(end.left() >= bar.left(), "{width}: {end:?} in {bar:?}");
+            }
+            assert_eq!(
+                ends, 2,
+                "{width}: the stale and the archived end in No data"
+            );
+        }
+    }
+
+    /// QA 2d4363a/02: an archived scope isn't scanned, nor filled by events: its head is its
+    /// label (the id, while no declaration names it) and "Archived", with no words between.
+    #[gpui::test]
+    fn an_archived_scopes_head_is_its_label(cx: &mut TestAppContext) {
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/app/slack-archived.json");
+        let (_, cx) = states_from(&file, Page::Bridge(id("slack")), cx);
+        assert!(
+            cx.debug_bounds("scope-kind-0").is_some(),
+            "a fresh scope's kind"
+        );
+        assert!(
+            cx.debug_bounds("scope-label-4").is_some(),
+            "the archived scope's label"
+        );
+        assert!(
+            cx.debug_bounds("scope-kind-4").is_none(),
+            "an archived scope's head says nothing between its label and Archived"
+        );
+    }
+
     /// QA 34fbb34/01: scans on time reach the daemon a few seconds after a full interval. While
     /// every scope is fresh, a gap at the bars' end is the scan under way: no No data, so no
     /// legend, and nothing below it moves. A scope the daemon calls stale shows its end as No
@@ -1524,9 +1584,9 @@ mod tests {
         let end = cx
             .debug_bounds("scope-end-0")
             .expect("the stale scope's end is No data");
-        // At the bar's end, its dashed border's width aside.
+        // At the bar's end, inside its track.
         assert!(
-            (end.right() - bar.right()).abs() <= px(2.),
+            (end.right() - bar.right()).abs() <= px(0.5),
             "{end:?} ends {bar:?}"
         );
         assert!(

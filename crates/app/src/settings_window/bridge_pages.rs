@@ -1235,13 +1235,16 @@ fn scope_row(
     let label = declared
         .map(|d| d.label.clone())
         .unwrap_or_else(|| scope.scope.as_str().to_owned());
-    let kind = match declared {
-        Some(d) => format!(
+    // An archived scope is no longer declared: not scanned, nor filled by events, so its head
+    // is its label and "Archived" (QA 2d4363a/02).
+    let kind = match (declared, &scope.health) {
+        (_, ScopeHealth::Archived) => None,
+        (Some(d), _) => Some(format!(
             "{} · {}",
             words::scope_kind(&d.kind),
             words::interval(scope.interval_seconds)
-        ),
-        None => words::interval(scope.interval_seconds),
+        )),
+        (None, _) => Some(words::interval(scope.interval_seconds)),
     };
     let state = words::scope_state(&scope.health);
     let state_colour = match state.glyph {
@@ -1291,7 +1294,12 @@ fn scope_row(
                         .min_w_0()
                         .truncate(),
                 )
-                .child(text(12., 400, subtle, kind).whitespace_nowrap().flex_none())
+                .children(kind.map(|kind| {
+                    text(12., 400, subtle, kind)
+                        .debug_selector(move || format!("scope-kind-{ix}"))
+                        .whitespace_nowrap()
+                        .flex_none()
+                }))
                 .child(
                     h_flex()
                         .debug_selector(move || format!("scope-state-{ix}"))
@@ -1468,14 +1476,20 @@ fn bar(
             s.when(i == 0, |s| s.rounded_l(px(4.)))
                 .when(i == last, |s| s.rounded_r(px(4.)))
         };
-        let base = round(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left(gpui::relative(piece.x0))
-                .w(gpui::relative(piece.x1 - piece.x0)),
-        );
+        // The last stretch is placed from the track's end: a box is never narrower than its
+        // border, so a No data end shorter than its two dashes grows back over the bar, not past
+        // its end (QA 2d4363a/01).
+        let placed = div()
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .w(gpui::relative(piece.x1 - piece.x0));
+        let placed = if i == last {
+            placed.right(gpui::relative(1. - piece.x1))
+        } else {
+            placed.left(gpui::relative(piece.x0))
+        };
+        let base = round(placed);
         let drawn = match piece.kind {
             Kind::Before => base,
             Kind::Complete => base.bg(complete_colour(cx)),
@@ -1486,16 +1500,18 @@ fn bar(
                 .top(px(-1.))
                 .bottom(px(-1.))
                 .rounded(px(3.))
+                // At the end, the track's round end, as the mock's `.end`.
+                .when(i == last, |s| s.rounded_r(px(4.)))
                 .bg(surface)
                 .border(px(1.5))
                 .border_dashed()
                 .border_color(subtle),
         };
-        // A bar ending in No data, for the tests.
-        let drawn = if i == last && piece.kind == Kind::NoData {
-            drawn.debug_selector(move || format!("scope-end-{row}"))
-        } else {
-            drawn
+        // A bar's last stretch, and one ending in No data, for the tests.
+        let drawn = match (i == last, piece.kind) {
+            (true, Kind::NoData) => drawn.debug_selector(move || format!("scope-end-{row}")),
+            (true, _) => drawn.debug_selector(move || format!("scope-last-{row}")),
+            _ => drawn,
         };
         // The stretch's words show in a bubble of the page's own, above the bar: gpui's tooltip
         // can only open below the pointer.

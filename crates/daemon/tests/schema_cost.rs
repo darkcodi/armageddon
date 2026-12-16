@@ -3,6 +3,10 @@
 //! ever refused here, never validated; what is validated is accepted, and checked well within
 //! the bound, so a regression that multiplies its cost fails a test rather than the host.
 //!
+//! The bounds are on the measuring thread's CPU time ([`measure`]), so a busy machine never
+//! fails them: each sits about the geometric middle of what it takes in debug and what the
+//! failure it guards takes, written beside it.
+//!
 //! The timings for READY, in release, by hand:
 //! `cargo test -p armageddond --release --test schema_cost -- --ignored --nocapture`
 
@@ -57,19 +61,57 @@ fn alone() -> MutexGuard<'static, ()> {
     ALONE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// What `f` took, and the most it held beyond what was held before it.
+/// A CPU clock: what this thread, or the whole process, has run.
+fn cpu(clock: libc::clockid_t) -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec this function owns, for the call to fill.
+    #[allow(unsafe_code)]
+    let r = unsafe { libc::clock_gettime(clock, &mut ts) };
+    assert_eq!(
+        r,
+        0,
+        "clock_gettime({clock}): {}",
+        std::io::Error::last_os_error()
+    );
+    Duration::new(
+        u64::try_from(ts.tv_sec).unwrap(),
+        u32::try_from(ts.tv_nsec).unwrap(),
+    )
+}
+
+/// The CPU time `f` took on this thread, and the most it held beyond what was held before it.
+///
+/// CPU time, not wall time: a busy machine makes `f` wait, never run longer, so a bound fails
+/// only when the code gets slower. `f` must do its work on this thread; the process's CPU time
+/// is read too, and work done on other threads fails the test, so a pool can't hide a cost.
+/// Every test here holds [`alone`], so the binary's other threads are idle meanwhile.
 fn measure<T>(f: impl FnOnce() -> T) -> (T, Duration, usize) {
     let before = HELD.load(Ordering::Relaxed);
     PEAK.store(before, Ordering::Relaxed);
-    let t = Instant::now();
+    let (thread0, process0) = (
+        cpu(libc::CLOCK_THREAD_CPUTIME_ID),
+        cpu(libc::CLOCK_PROCESS_CPUTIME_ID),
+    );
     let out = f();
-    let took = t.elapsed();
+    let took = cpu(libc::CLOCK_THREAD_CPUTIME_ID) - thread0;
+    let process = cpu(libc::CLOCK_PROCESS_CPUTIME_ID) - process0;
+    let elsewhere = process.saturating_sub(took);
+    assert!(
+        elsewhere <= ELSEWHERE.max(took / 10),
+        "the measured work ran on other threads: {took:?} on this one, {process:?} in all"
+    );
     (
         out,
         took,
         PEAK.load(Ordering::Relaxed).saturating_sub(before),
     )
 }
+
+/// What other threads may run while one measures: libtest's own, and the allocator's counters.
+const ELSEWHERE: Duration = Duration::from_millis(50);
 
 const MIB: usize = 1024 * 1024;
 
@@ -134,7 +176,13 @@ fn shapes_that_cost_seconds_are_refused() {
 #[test]
 fn the_widest_accepted_shapes_are_checked_within_the_bound() {
     let _alone = alone();
-    let bound = Duration::from_secs(2);
+    // Each bound below is CPU time on this thread: what it takes in debug, the bound, and what
+    // the failure it guards takes, measured with that slow path put back (READY M2-cost-cpu).
+    // ~10–30 µs (chain), ~4–24 ms (ladders), ~0.6 ms (comment tree) debug; bound 0.1 s; the
+    // ladders with no application limit, at their deepest (19): 0.18–0.38 s valid, 0.72 s
+    // invalid. The chain and the comment tree are fixed shapes no slow path reaches; chain(5)'s
+    // seconds are refused above.
+    let bound = Duration::from_millis(100);
     // The chain at its deepest accepted, on what it holds and what it doesn't.
     let schema = accepted(&chain(4));
     for value in [json!(5), json!("x")] {
@@ -219,10 +267,12 @@ fn unique_items_that_round_to_one_number_are_checked_within_the_bound() {
         .collect();
     let schema = accepted(&json!({"type": "array", "uniqueItems": true}));
     let valid = Value::Array(pairs.clone());
+    // CPU time: ~70 ms debug; bound 2 s; hashed by the f64, as jsonschema hashes: 37 s.
     let (problem, took, _) = measure(|| first_problem(&schema, &valid));
     assert_eq!(problem, None);
     assert!(took < Duration::from_secs(2), "{took:?}");
     pairs.push(json!([base + 7, base]));
+    // CPU time: ~150 ms debug; bound 2 s; hashed by the f64: as the valid one, it reads them all.
     let (problem, took, _) = measure(|| first_problem(&schema, &Value::Array(pairs)));
     assert_eq!(problem.as_deref(), Some("items [7] and [95000] are equal"));
     assert!(took < Duration::from_secs(2), "{took:?}");
@@ -284,9 +334,11 @@ fn unique_items_count_for_every_value_under_their_array() {
     let _alone = alone();
     // 63 on one array of 500,000 distinct integers took 6.7 s: refused, as the 64 applications
     // allow it.
+    // CPU time: ~0.5–2 ms debug; bound 0.1 s; no slow path of the analysis was found (with its
+    // work unbounded and no cycle check, it refuses in ~2 ms): the bound is its own cost alone.
     let (why, took, _) = measure(|| refused(&unique_flat(63)));
     println!("63 uniqueItems refused in {took:.2?}");
-    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(took < Duration::from_millis(100), "{took:?}");
     assert!(
         why.starts_with(": the value itself is under more than 4 uniqueItems"),
         "{why}"
@@ -294,9 +346,10 @@ fn unique_items_count_for_every_value_under_their_array() {
     // 62 on each level of a recursion took 0.31 s more a level, 45 s at serde_json's 128.
     let deep = json!({"$defs": {"n": {"allOf": vec![json!({"uniqueItems": true}); 62],
         "items": {"$ref": "#/$defs/n"}}}, "$ref": "#/$defs/n"});
+    // CPU time: ~0.4 ms debug; bound 0.1 s; as above, no slow path of the analysis was found.
     let (why, took, _) = measure(|| refused(&deep));
     println!("62 uniqueItems in a cycle refused in {took:.2?}");
-    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(took < Duration::from_millis(100), "{took:?}");
     assert!(
         why.starts_with("$defs.n.allOf[0].uniqueItems: a uniqueItems in a $ref cycle"),
         "{why}"
@@ -311,9 +364,12 @@ fn unique_items_count_for_every_value_under_their_array() {
         (unique_flat(4), &objects),
     ] {
         let schema = accepted(&schema);
+        // CPU time: ~1.2 s (flat), ~0.4 s (nested), ~0.85 s (objects) debug; bound 30 s; items
+        // told apart by a hash they all share: over 900 s. jsonschema's own uniqueItems takes
+        // 0.16 s here: not a slow path on these values.
         let (problem, took, _) = measure(|| first_problem(&schema, value));
         assert_eq!(problem, None);
-        assert!(took < Duration::from_secs(3), "{took:?}");
+        assert!(took < Duration::from_secs(30), "{took:?}");
     }
 }
 
@@ -352,9 +408,12 @@ fn a_pattern_costs_one_step_per_byte_whatever_it_is() {
     let text = String::from_utf8(text).unwrap();
     let schema = accepted(&json!({"type": "array", "items": {"allOf": vec![thrash(k); 63]}}));
     let value = json!([text]);
+    // CPU time: ~0.95 s debug; bound 30 s; jsonschema's engine (regex's lazy DFA) with K
+    // unbounded, at K = 1000: over 900 s (50 s in release on one application). At the K accepted
+    // here it takes 0.37 s: the slow path is the pattern that thrashes, which the budget refuses.
     let (problem, took, held) = measure(|| first_problem(&schema, &value));
     assert_eq!(problem, None);
-    assert!(took < Duration::from_secs(2), "K = {k}: {took:?}");
+    assert!(took < Duration::from_secs(30), "K = {k}: {took:?}");
     assert!(held < MIB, "{held}");
 }
 
@@ -375,13 +434,15 @@ fn a_schema_s_patterns_are_built_within_their_budget() {
             .collect();
         json!({"properties": properties})
     };
+    // CPU time: ~0.25 s debug; bound 7 s; with no budget, every DFA built: ~200 s.
     let (why, took, held) = measure(|| compile(&many(1000, 400)).err().unwrap());
     assert_eq!(why.at, "properties.p0.pattern", "{why:?}");
     assert!(
-        took < Duration::from_secs(2) && held < 16 * MIB,
+        took < Duration::from_secs(7) && held < 16 * MIB,
         "{took:?} {held}"
     );
     // Smaller ones, accepted one by one, until together they would pass 4 MiB.
+    // CPU time: ~0.64 s debug; bound 3 s; with no budget, all 400 built: 14–16 s.
     let (why, took, held) = measure(|| compile(&many(250, 400)).err().unwrap());
     assert!(
         why.message.contains("together are larger than 4 MiB"),

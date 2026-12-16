@@ -926,3 +926,111 @@ fn a_lookaround_on_the_default_engine_costs_what_the_daemon_avoids() {
         t.elapsed()
     );
 }
+
+/// What the process holds now, from the kernel: VmRSS in /proc/self/status.
+#[cfg(target_os = "linux")]
+fn rss() -> usize {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let kib: usize = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        .unwrap();
+    kib * 1024
+}
+
+/// A hello whose schemas are `schemas` and a payload schema padded so they come to `bytes`.
+fn hello_of(mut schemas: Value, bytes: usize) -> armageddon_proto::Hello {
+    let size = |v: &Value| serde_json::to_vec(v).unwrap().len();
+    let mut hello = json!({
+        "protocol": "1.0",
+        "bridge": {"name": "Test", "version": "0.1.0"},
+        "base_url": "http://127.0.0.1:47900",
+        "system": "slack",
+        "state": "ok",
+        "scopes": [],
+        "event_kinds": [],
+        "action_kinds": [{"kind": "test.echo", "label": "Test"}],
+        "request_kinds": [{"kind": "test.ping"}]
+    });
+    if let Some(settings) = schemas.get_mut("settings").map(Value::take) {
+        hello["settings_schema"] = settings;
+    }
+    if let Some(Value::Array(requests)) = schemas.get_mut("requests").map(Value::take) {
+        for (i, params) in requests.into_iter().enumerate() {
+            hello["request_kinds"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"kind": format!("x.test.r{i}"), "params_schema": params}));
+        }
+    }
+    let parsed: armageddon_proto::Hello = serde_json::from_value(hello.clone()).unwrap();
+    let empty = json!({"type": "object", "title": ""});
+    let pad = bytes - parsed.schema_bytes() - size(&empty);
+    hello["action_kinds"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind": "x.test.pad", "label": "Pad",
+            "payload_schema": {"type": "object", "title": "x".repeat(pad)}}));
+    let hello: armageddon_proto::Hello = serde_json::from_value(hello).unwrap();
+    assert_eq!(hello.schema_bytes(), bytes);
+    hello
+}
+
+/// A tree of objects `levels` deep, `width` properties each, strings at its leaves.
+fn tree(levels: u32, width: usize) -> Value {
+    if levels == 0 {
+        return json!({"type": "string"});
+    }
+    let properties: serde_json::Map<String, Value> = (0..width)
+        .map(|i| (format!("p{i}"), tree(levels - 1, width)))
+        .collect();
+    json!({"type": "object", "properties": properties})
+}
+
+#[test]
+#[ignore = "a measurement, by hand: SPEC §8.1's figure for the hello's schema bound"]
+#[cfg(target_os = "linux")]
+fn the_hello_schema_bound_measured() {
+    use armageddon_proto::limits::MAX_HELLO_SCHEMA_BYTES as AT;
+    let _alone = alone();
+    let mode = armageddon_core::store::Mode::Url("http://127.0.0.1:47900".try_into().unwrap());
+    let flat: serde_json::Map<String, Value> = (0..9_000)
+        .map(|i| (format!("p{i:05}"), json!({"type": "string"})))
+        .collect();
+    let enums: Vec<Value> = (0..99)
+        .map(|r| {
+            let words: Vec<String> = (0..200).map(|w| format!("w{r}x{w}")).collect();
+            json!({"type": "object", "properties": {"q": {"enum": words}}})
+        })
+        .collect();
+    let shapes = [
+        (
+            "flat: string properties",
+            json!({"settings": {"type": "object", "properties": flat}}),
+        ),
+        ("a tree 4 deep, 9 wide", json!({"settings": tree(4, 9)})),
+        (
+            "99 request kinds, an enum of 200 each",
+            json!({"requests": enums}),
+        ),
+    ];
+    for (name, schemas) in shapes {
+        let hello = hello_of(schemas, AT);
+        let before = rss();
+        let (result, took, peak) = measure(|| armageddond::ingest::hello::check(&hello, &mode));
+        let after = rss();
+        let held = result.map(|_| "accepted").unwrap_or_else(|p| {
+            panic!("{name}: refused: {:?}", p.first());
+        });
+        println!(
+            "{name}: {held}; {} KiB of schemas; the allocator's peak {}; RSS {} -> {} (+{}); \
+             {took:?} CPU",
+            AT / 1024,
+            mb(peak),
+            mb(before),
+            mb(after),
+            mb(after.saturating_sub(before)),
+        );
+    }
+}

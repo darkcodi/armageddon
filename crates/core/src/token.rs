@@ -98,6 +98,34 @@ impl fmt::Display for Token {
     }
 }
 
+/// `text` with every token in it, whoever's, replaced by [`REDACTED`]: `armb_` followed by one
+/// or more base64url characters, up to the first character that isn't one. A bare `armb_`, and
+/// `REDACTED` itself, stay as they are. For logs, where any token might turn up.
+pub fn mask_all(text: &str) -> std::borrow::Cow<'_, str> {
+    let is_token_char = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    if !text.contains(PREFIX) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(PREFIX) {
+        let (before, from) = rest.split_at(at);
+        out.push_str(before);
+        let after = from.get(PREFIX.len()..).unwrap_or("");
+        let body = after
+            .find(|c: char| !is_token_char(c))
+            .unwrap_or(after.len());
+        if body == 0 {
+            out.push_str(PREFIX);
+        } else {
+            out.push_str(REDACTED);
+        }
+        rest = after.get(body..).unwrap_or("");
+    }
+    out.push_str(rest);
+    std::borrow::Cow::Owned(out)
+}
+
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// Base64url without padding (RFC 4648 §5).
@@ -122,6 +150,41 @@ pub fn base64url(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
+
+    #[test]
+    fn every_token_in_a_text_is_masked_and_nothing_else() {
+        let token = Token::generate().unwrap();
+        let t = token.expose();
+        let cases = [
+            (t.to_owned(), REDACTED.to_owned()),
+            (format!("Bearer {t}."), format!("Bearer {REDACTED}.")),
+            (format!("{t}{t} x {t}"), format!("{REDACTED} x {REDACTED}")),
+            ("armb_q8Hk".to_owned(), REDACTED.to_owned()),
+            (
+                "armb_ is the prefix".to_owned(),
+                "armb_ is the prefix".to_owned(),
+            ),
+            (format!("path=/v1/{t}?a"), format!("path=/v1/{REDACTED}?a")),
+            (REDACTED.to_owned(), REDACTED.to_owned()),
+            ("narmb_x armb_".to_owned(), format!("n{REDACTED} armb_")),
+            ("é armb_ü".to_owned(), "é armb_ü".to_owned()),
+            ("nothing here".to_owned(), "nothing here".to_owned()),
+        ];
+        for (text, want) in cases {
+            assert_eq!(mask_all(&text), want, "{text}");
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn no_token_survives_masking(prefix in ".{0,20}", suffix in ".{0,20}") {
+            let token = Token::generate().unwrap();
+            let text = format!("{prefix}{}{suffix}", token.expose());
+            let masked = mask_all(&text);
+            prop_assert!(!masked.contains(token.expose()));
+            prop_assert!(!masked.contains(token.expose().get(5..20).unwrap()));
+        }
+    }
 
     use super::*;
 

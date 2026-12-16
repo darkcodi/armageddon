@@ -377,6 +377,15 @@ impl Store {
         Ok(CoverageResponse { scopes })
     }
 
+    /// Whether `bridge` has a hello on record: none means its pushes get `hello_required`
+    /// (SPEC §7.4). Kept across restarts; removing the bridge forgets it.
+    pub fn has_hello(&self, bridge: &BridgeId) -> Result<bool, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT 1 FROM hellos WHERE bridge_id = ?1")?
+            .exists([bridge.as_str()])?)
+    }
+
     fn declared_scopes(&self, bridge: &BridgeId) -> Result<Vec<ScopeId>, StoreError> {
         let mut stmt = self
             .conn

@@ -277,7 +277,14 @@ mod bridges {
             "request_kinds": [{"kind": "test.ping"}]
         }))
         .unwrap();
+        assert!(!store.has_hello(&id).unwrap());
         store.set_hello(&id, &hello, t("09:00")).unwrap();
+        assert!(store.has_hello(&id).unwrap());
+        assert!(
+            !store
+                .has_hello(&BridgeId::try_from("other").unwrap())
+                .unwrap()
+        );
         store
             .ingest_events(&id, &[message(1, "hello")], t("10:01"))
             .unwrap();
@@ -294,6 +301,7 @@ mod bridges {
         assert!(store.bridges().unwrap().is_empty());
         assert_eq!(count(&store, "bridge_env"), 0);
         assert_eq!(count(&store, "hellos"), 0);
+        assert!(!store.has_hello(&id).unwrap());
         assert_eq!(count(&store, "scopes"), 0);
         assert_eq!(count(&store, "events"), 1);
         assert_eq!(count(&store, "scan_reports"), 1);

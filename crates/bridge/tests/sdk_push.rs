@@ -832,7 +832,13 @@ async fn what_configure_pushes_after_a_put_goes_only_after_the_hello_that_follow
         .collect();
     assert_eq!(
         calls,
-        ["/v1/hello", "/v1/hello", "/v1/hello", "/v1/events", "/v1/scans"],
+        [
+            "/v1/hello",
+            "/v1/hello",
+            "/v1/hello",
+            "/v1/events",
+            "/v1/scans"
+        ],
         "the history went before the hello that declares its scope"
     );
 }

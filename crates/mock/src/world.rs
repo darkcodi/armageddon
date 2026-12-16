@@ -20,6 +20,10 @@ struct Saved {
     /// folder from before it was kept.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     scenario: Option<String>,
+    /// The scenario file it started from, in full; absent for a built-in one, and in a folder
+    /// from before it was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path: Option<PathBuf>,
     /// The clock's time at the first start, when the story's now was set to it.
     started_at: Timestamp,
     /// How far every story time is moved: the first start's time less the story's now.
@@ -50,6 +54,8 @@ pub struct Begun {
     pub started_at: Timestamp,
     /// Its scenario ([`Scenario::id`](crate::Scenario::id)), when the folder says.
     pub scenario: Option<String>,
+    /// The scenario file it started from, when it was a file's and the folder says.
+    pub path: Option<PathBuf>,
     /// Where it is kept: the state folder's `mock/`.
     pub at: PathBuf,
 }
@@ -62,6 +68,7 @@ pub fn story_in(state_dir: &Path) -> io::Result<Option<Begun>> {
             Ok(Some(Begun {
                 started_at: saved.started_at,
                 scenario: saved.scenario,
+                path: saved.path,
                 at: state_dir.join("mock"),
             }))
         }
@@ -70,13 +77,44 @@ pub fn story_in(state_dir: &Path) -> io::Result<Option<Begun>> {
     }
 }
 
-/// Why a scenario can't play in a folder that holds `theirs`.
-pub(crate) fn another_story(theirs: &str, state_dir: &Path) -> String {
-    format!(
-        "this state folder has the story of {theirs} at {}: play that scenario, or use a fresh \
-         folder",
-        state_dir.join("mock").display()
-    )
+/// Why `scenario` can't play where `begun` is, or `None` when it can: its story is the one
+/// the folder holds.
+pub fn another_story(begun: &Begun, scenario: &crate::Scenario) -> Option<String> {
+    let theirs = begun.scenario.as_deref()?;
+    refusal(theirs, begun.path.as_deref(), &scenario.0, &begun.at)
+}
+
+/// The words for a folder at `at` (its `mock/`) holding the story of `theirs`, started from the
+/// file at `path` if it was a file's, where `story` would play.
+fn refusal(theirs: &str, path: Option<&Path>, story: &Story, at: &Path) -> Option<String> {
+    if theirs == story.id {
+        return None;
+    }
+    if !theirs.starts_with("file:") {
+        return Some(format!(
+            "this state folder has the story of {theirs} at {}: play that scenario, or use a \
+             fresh folder",
+            at.display()
+        ));
+    }
+    Some(match path {
+        Some(path) if story.file.as_deref() == Some(path) => format!(
+            "this state folder has the story of {} as it was when it started; the file has \
+             changed since: use a fresh folder",
+            path.display()
+        ),
+        Some(path) => format!(
+            "this state folder has the story of a scenario file ({}) at {}: play that file, or \
+             use a fresh folder",
+            path.display(),
+            at.display()
+        ),
+        None => format!(
+            "this state folder has the story of a scenario file at {}: play that file, or use \
+             a fresh folder",
+            at.display()
+        ),
+    })
 }
 
 impl World {
@@ -90,9 +128,14 @@ impl World {
                 })?;
                 // Another scenario's story would push its events as this one's.
                 if let Some(theirs) = &saved.scenario
-                    && *theirs != story.id
+                    && let Some(refused) = refusal(
+                        theirs,
+                        saved.path.as_deref(),
+                        story,
+                        &state_dir.join("mock"),
+                    )
                 {
-                    return Err(io::Error::other(another_story(theirs, state_dir)));
+                    return Err(io::Error::other(refused));
                 }
                 Ok(Self { path, saved })
             }
@@ -102,6 +145,7 @@ impl World {
                     path,
                     saved: Saved {
                         scenario: Some(story.id.clone()),
+                        path: story.file.clone(),
                         started_at: now,
                         shift_seconds: shift.as_secs(),
                         played: false,

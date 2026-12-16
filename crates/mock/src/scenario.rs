@@ -105,14 +105,22 @@ impl Scenario {
             .iter()
             .find(|(n, _)| *n == name)
             .ok_or_else(|| ScenarioError::Unknown(name.to_owned()))?;
-        Self::parse_as(text, (*name).to_owned())
+        Self::parse_as(text, (*name).to_owned(), None)
     }
 
     /// A scenario in a file of its own.
     pub fn read(path: &Path) -> Result<Self, ScenarioError> {
         let text =
             std::fs::read_to_string(path).map_err(|e| ScenarioError::Io(path.to_owned(), e))?;
-        Self::parse_as(&text, format!("file:{:016x}", fnv1a(text.as_bytes())))
+        // Where it is, whatever way it was named, so a state folder can say which file.
+        let file = std::fs::canonicalize(path)
+            .or_else(|_| std::path::absolute(path))
+            .unwrap_or_else(|_| path.to_owned());
+        Self::parse_as(
+            &text,
+            format!("file:{:016x}", fnv1a(text.as_bytes())),
+            Some(file),
+        )
     }
 
     /// `NAME` of a built-in scenario, or else the path of one.
@@ -129,10 +137,10 @@ impl Scenario {
     /// A scenario given as text. It is known by its text's hash, so a state folder keeps the
     /// story it began with.
     pub fn parse(text: &str) -> Result<Self, ScenarioError> {
-        Self::parse_as(text, format!("text:{:016x}", fnv1a(text.as_bytes())))
+        Self::parse_as(text, format!("text:{:016x}", fnv1a(text.as_bytes())), None)
     }
 
-    fn parse_as(text: &str, id: String) -> Result<Self, ScenarioError> {
+    fn parse_as(text: &str, id: String, file: Option<PathBuf>) -> Result<Self, ScenarioError> {
         // TOML's own mistakes keep the parser's words, lines and all; the scenario's shape is
         // checked after, so a mistake in it is told at its path.
         let table: toml::Table = text
@@ -144,13 +152,20 @@ impl Scenario {
                 let message = e.into_inner().message().to_owned();
                 shape_error(&path, &message)
             })?;
-        Ok(Self(Arc::new(Story::resolve(raw, id)?)))
+        let mut story = Story::resolve(raw, id)?;
+        story.file = file;
+        Ok(Self(Arc::new(story)))
     }
 
     /// What the scenario is known by in a state folder: a built-in one's name, or its text's
     /// hash.
     pub fn id(&self) -> &str {
         &self.0.id
+    }
+
+    /// The file it was read from, in full; `None` for a built-in one.
+    pub fn file(&self) -> Option<&Path> {
+        self.0.file.as_deref()
     }
 
     /// The story's now: what its times are written against.
@@ -357,6 +372,8 @@ struct RawObject {
 pub(crate) struct Story {
     /// What it is known by: see [`Scenario::id`].
     pub(crate) id: String,
+    /// The file it was read from, in full; `None` for a built-in one or text.
+    pub(crate) file: Option<PathBuf>,
     pub(crate) now: Timestamp,
     /// How far back the first start's history begins.
     pub(crate) history: SignedDuration,
@@ -766,6 +783,7 @@ impl Story {
         }
         Ok(Self {
             id,
+            file: None,
             now,
             history,
             name: bridge.name.clone(),

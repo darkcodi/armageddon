@@ -379,6 +379,88 @@ async fn another_scenario_on_a_folder_with_a_story_is_refused() {
     assert!(other.seen().is_empty());
 }
 
+/// A scenario file's story is named by its file: changed since it started, or another
+/// scenario playing there. The same text at another path is the same story (QA 158338f/01).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_scenario_files_story_is_named_by_its_file() {
+    let scratch = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(scratch.path()).unwrap();
+    let mine = root.join("mine.toml");
+    let slack = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/scenarios/slack.toml"),
+    )
+    .unwrap();
+    std::fs::write(&mine, &slack).unwrap();
+    let state = root.join("state");
+    let daemon = FakeDaemon::accepting().await;
+    let first = Running::start(&daemon, &state, &["--scenario", mine.to_str().unwrap()]);
+    until("hello", || !daemon.of("/v1/hello").is_empty()).await;
+    assert!(first.stop().status.success());
+    let at = state.join("mock");
+    let refused_with = |args: &[&str]| {
+        let other = unreached_daemon();
+        let out = Running::start(&other, &state, args).ended();
+        assert_eq!(out.status.code(), Some(78), "{out:?}");
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+
+    // The same text at another path: the same story.
+    let copy = root.join("copy.toml");
+    std::fs::write(&copy, &slack).unwrap();
+    let again = Running::start(&daemon, &state, &["--scenario", copy.to_str().unwrap()]);
+    until("a second hello", || daemon.of("/v1/hello").len() >= 2).await;
+    assert!(again.stop().status.success());
+
+    std::fs::write(&mine, slack.replace("1.4.2", "9.9.9")).unwrap();
+    assert_eq!(
+        refused_with(&["--scenario", mine.to_str().unwrap()]),
+        format!(
+            "error --scenario {}: this state folder has the story of {} as it was when it \
+             started; the file has changed since: use a fresh folder\n",
+            mine.display(),
+            mine.display()
+        )
+    );
+    let file_story = format!(
+        "this state folder has the story of a scenario file ({}) at {}: play that file, or use \
+         a fresh folder\n",
+        mine.display(),
+        at.display()
+    );
+    assert_eq!(
+        refused_with(&["--scenario", "slack"]),
+        format!("error --scenario slack: {file_story}")
+    );
+    let other = root.join("other.toml");
+    std::fs::write(&other, slack.replace("1.4.2", "2.0.0")).unwrap();
+    assert_eq!(
+        refused_with(&["--scenario", other.to_str().unwrap()]),
+        format!("error --scenario {}: {file_story}", other.display())
+    );
+
+    // A folder from before the path was kept.
+    let world = at.join("world.json");
+    let mut saved: Value = serde_json::from_slice(&std::fs::read(&world).unwrap()).unwrap();
+    assert_eq!(saved["path"], json!(mine.to_str().unwrap()));
+    saved.as_object_mut().unwrap().remove("path");
+    std::fs::write(&world, serde_json::to_vec(&saved).unwrap()).unwrap();
+    assert_eq!(
+        refused_with(&["--scenario", "slack"]),
+        format!(
+            "error --scenario slack: this state folder has the story of a scenario file at {}: \
+             play that file, or use a fresh folder\n",
+            at.display()
+        )
+    );
+}
+
+/// A daemon nothing should reach: a refused mock ends before it says hello.
+fn unreached_daemon() -> FakeDaemon {
+    tokio::task::block_in_place(|| {
+        tokio::runtime::Handle::current().block_on(FakeDaemon::accepting())
+    })
+}
+
 /// mock-next where no mock has run is refused, and makes nothing.
 #[test]
 fn mock_next_where_no_mock_has_run_is_refused() {

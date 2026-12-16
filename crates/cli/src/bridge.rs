@@ -4,7 +4,7 @@
 use std::process::ExitCode;
 
 use armageddon_bridge::sdk::{Env, Log, Sdk};
-use armageddon_mock::{Begun, Mock, Outcome, Scenario, StoryClock, queue, story_in};
+use armageddon_mock::{Mock, Outcome, Scenario, StoryClock, another_story, queue, story_in};
 use clap::Subcommand;
 
 /// The exit code for what a restart can't mend (SPEC §7.2).
@@ -148,18 +148,8 @@ fn mock(
         Ok(begun) => begun,
         Err(e) => return refuse(format!("the mock's state can't be read: {e}")),
     };
-    if let Some(Begun {
-        scenario: Some(theirs),
-        at,
-        ..
-    }) = &begun
-        && theirs != scenario.id()
-    {
-        return refuse(format!(
-            "--scenario {name}: this state folder has the story of {theirs} at {}: play that \
-             scenario, or use a fresh folder",
-            at.display()
-        ));
+    if let Some(refused) = begun.as_ref().and_then(|b| another_story(b, &scenario)) {
+        return refuse(format!("--scenario {name}: {refused}"));
     }
     let clock = match now {
         None => None,

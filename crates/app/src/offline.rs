@@ -18,7 +18,7 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
 use crate::api::store::{Pill, Starting, Store};
-use crate::clock::Clock;
+use crate::clock::{Clock, when};
 use crate::theme::States;
 use crate::ui::{self, icon, text};
 
@@ -69,16 +69,6 @@ pub fn words(pill: Pill, now: Timestamp, tz: &TimeZone) -> Words {
                 Starting::Failed => Action::StartAgain,
             }),
         },
-    }
-}
-
-/// `at` as the pill says it: its time on `now`'s day, and its day too on another.
-pub fn when(at: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
-    let at = at.to_zoned_datetime(tz.clone());
-    if at.date() == now.to_zoned_datetime(tz.clone()).date() {
-        at.strftime("%H:%M").to_string()
-    } else {
-        at.strftime("%-d %b, %H:%M").to_string()
     }
 }
 
@@ -216,7 +206,9 @@ mod tests {
         cx.update(|cx| {
             gpui_component::init(cx);
             crate::theme::init(cx).unwrap();
-            let store = cx.new(|_| Store::fixture());
+            let store = cx.new(|_| {
+                Store::fixture(Default::default(), "2026-12-15T11:24:00Z".parse().unwrap())
+            });
             cx.set_global(StoreHandle(store));
         });
         let (_shell, main) = cx.add_window_view(|_, cx| Shell::new(Snapshot::default(), cx));

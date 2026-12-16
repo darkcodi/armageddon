@@ -2,6 +2,7 @@
 
 use gpui::{App, Global};
 use jiff::Timestamp;
+use jiff::tz::TimeZone;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Clock {
@@ -30,6 +31,21 @@ impl Clock {
     }
 }
 
+/// `at` as the app says a time: on `now`'s day "11:40", on another day "14 Dec, 10:58", in
+/// another year "3 Nov 2025, 10:58" (DESIGN, Offline; Bridge states' "until").
+pub fn when(at: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
+    let at = at.to_zoned_datetime(tz.clone());
+    let today = now.to_zoned_datetime(tz.clone()).date();
+    let format = if at.date() == today {
+        "%H:%M"
+    } else if at.year() == today.year() {
+        "%-d %b, %H:%M"
+    } else {
+        "%-d %b %Y, %H:%M"
+    };
+    at.strftime(format).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -40,6 +56,46 @@ mod tests {
         let clock = Clock::Fixed(at);
         assert_eq!(clock.now(), at);
         assert_eq!(clock.now(), clock.now());
+    }
+
+    fn at(s: &str) -> Timestamp {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_time_today_is_its_time() {
+        let now = at("2026-12-15T11:24:00Z");
+        assert_eq!(
+            when(at("2026-12-15T11:40:00Z"), now, &TimeZone::UTC),
+            "11:40"
+        );
+    }
+
+    #[test]
+    fn a_time_on_another_day_has_its_day() {
+        let now = at("2026-12-15T11:24:00Z");
+        assert_eq!(
+            when(at("2026-12-14T10:58:00Z"), now, &TimeZone::UTC),
+            "14 Dec, 10:58"
+        );
+    }
+
+    #[test]
+    fn a_time_in_another_year_has_its_year() {
+        let now = at("2026-12-15T11:24:00Z");
+        assert_eq!(
+            when(at("2025-11-03T10:58:00Z"), now, &TimeZone::UTC),
+            "3 Nov 2025, 10:58"
+        );
+        // New Year's Eve, seen on New Year's Day.
+        assert_eq!(
+            when(
+                at("2026-12-31T23:30:00Z"),
+                at("2027-01-01T09:00:00Z"),
+                &TimeZone::UTC
+            ),
+            "31 Dec 2026, 23:30"
+        );
     }
 
     #[gpui::test]

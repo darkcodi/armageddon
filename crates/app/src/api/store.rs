@@ -27,8 +27,8 @@ use super::conn::{Conn, Event};
 use super::restart::{self, Binary};
 use super::{cache, dev, start};
 use crate::clock::Clock;
-use crate::model;
 use crate::ui::ButtonState;
+use crate::{fixture, model};
 
 /// Every button that acts, on the pages that exist, with the method it calls: its capability is
 /// the method's, so the two can't drift apart. A button reads its state through [`acting`], by
@@ -199,10 +199,25 @@ impl Store {
         }
     }
 
-    /// Fixture mode's store: what the fixture shows, with no daemon.
-    pub fn fixture() -> Self {
+    /// Fixture mode's store: what the fixture's daemon says, as if it had said it, with no
+    /// daemon. The pages read it as they read a live store.
+    pub fn fixture(api: fixture::Api, now: Timestamp) -> Self {
+        let mut client = Client::new(env!("CARGO_PKG_VERSION"));
+        let coverage = api
+            .coverage
+            .as_ref()
+            .map(|report| report.scopes.iter().map(|s| s.summary()).collect())
+            .unwrap_or_default();
+        client.restore(
+            client::Data {
+                bridges: api.bridges,
+                coverage,
+                logs: Default::default(),
+            },
+            now,
+        );
         Self {
-            client: Client::new(env!("CARGO_PKG_VERSION")),
+            client,
             mode: Mode::Fixture,
             starter: None,
             start: Starting::Idle,
@@ -265,12 +280,17 @@ impl Store {
     /// The shell's snapshot: `base` (a fixture's, or empty) with the bridges the daemon last
     /// described, once any are known.
     pub fn snapshot(&self, base: &model::Snapshot) -> model::Snapshot {
-        if matches!(self.mode, Mode::Fixture) || !self.client.known() {
-            return base.clone();
+        let offline = matches!(self.pill(), Some(Pill::Offline { .. }));
+        if !self.client.known() {
+            return model::Snapshot {
+                offline,
+                ..base.clone()
+            };
         }
         let data = self.client.data();
         model::Snapshot {
             bridges: data.bridges.iter().map(model::Bridge::from_api).collect(),
+            offline,
             ..base.clone()
         }
     }
@@ -798,6 +818,26 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn offline_the_sidebar_names_no_source_as_behind(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        let store = open(config(dir.path(), never()), cx);
+        until(&store, cx, live).await;
+        let line = |cx: &mut TestAppContext| {
+            store.read_with(cx, |s, _| {
+                s.snapshot(&model::Snapshot::default()).health_line()
+            })
+        };
+        // GitLab and Splunk are behind in the API's examples.
+        assert_eq!(line(cx).as_deref(), Some("2 sources are behind"));
+
+        fake.hang_up();
+        drop(fake);
+        until(&store, cx, |s| s.client().offline()).await;
+        assert_eq!(line(cx), None);
+    }
+
+    #[gpui::test]
     async fn the_daemon_goes_away_and_comes_back_with_no_restart(cx: &mut TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
@@ -1051,7 +1091,9 @@ mod tests {
     #[gpui::test]
     fn a_fixture_draws_with_everything_ready_and_no_pill(cx: &mut TestAppContext) {
         let store = cx.update(|cx| {
-            let store = cx.new(|_| Store::fixture());
+            let store = cx.new(|_| {
+                Store::fixture(Default::default(), "2026-12-15T11:24:00Z".parse().unwrap())
+            });
             cx.set_global(StoreHandle(store.clone()));
             store
         });

@@ -95,16 +95,15 @@ fn reduce_motion_pinned() -> bool {
 }
 
 pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
-    let fixture = launch.fixture.is_some();
-    let (snapshot, clock) = match launch.fixture {
-        Some(f) => (f.snapshot, Clock::Fixed(f.now)),
+    let (snapshot, clock, api) = match launch.fixture {
+        Some(f) => (f.snapshot, Clock::Fixed(f.now), Some((f.api, f.now))),
         // What the daemon says comes through the store.
-        None => (Snapshot::default(), Clock::System),
+        None => (Snapshot::default(), Clock::System, None),
     };
     init(clock, cx)?;
     // One store for the app, which every window reads: a fixture's draws with no daemon.
-    let store = if fixture {
-        cx.new(|_| Store::fixture())
+    let store = if let Some((api, now)) = api {
+        cx.new(|_| Store::fixture(api, now))
     } else {
         let config = store::Config::host();
         // Linux's GPUI would read the path again at restart, when an install has made it

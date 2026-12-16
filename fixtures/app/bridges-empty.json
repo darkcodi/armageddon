@@ -1,6 +1,8 @@
 {
   "now": "2026-12-15T11:24:00Z",
-  "inbox": { "needs_you": 0 },
+  "inbox": {
+    "needs_you": 0
+  },
   "workstreams": [],
   "bridges": []
 }

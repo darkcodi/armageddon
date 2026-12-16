@@ -446,24 +446,27 @@ mod tests {
         bridges: &[(&str, BridgeHealth)],
         cx: &'a mut TestAppContext,
     ) -> (Entity<SettingsWindow>, &'a mut VisualTestContext) {
+        let api: Vec<_> = bridges
+            .iter()
+            .map(|(n, h)| crate::bridges::sample(n, *h))
+            .collect();
+        let snapshot = Snapshot {
+            bridges: api.iter().map(Bridge::from_api).collect(),
+            ..Snapshot::default()
+        };
         cx.update(|cx| {
             gpui_component::init(cx);
             crate::theme::init(cx).unwrap();
             keys::bind(cx);
             // As the app draws a fixture: everything acts, no daemon.
-            let store = cx.new(|_| Store::fixture());
+            let api = crate::fixture::Api {
+                bridges: api,
+                coverage: None,
+            };
+            let now = "2026-12-15T11:24:00Z".parse().unwrap();
+            let store = cx.new(|_| Store::fixture(api, now));
             cx.set_global(crate::api::store::StoreHandle(store));
         });
-        let snapshot = Snapshot {
-            bridges: bridges
-                .iter()
-                .map(|(n, h)| Bridge {
-                    name: n.to_string(),
-                    health: *h,
-                })
-                .collect(),
-            ..Snapshot::default()
-        };
         let (view, cx) = cx
             .add_window_view(|window, cx| SettingsWindow::new(snapshot, Page::Bridges, window, cx));
         cx.update(|window, cx| view.read(cx).focus.clone().focus(window, cx));
@@ -598,10 +601,10 @@ mod tests {
         cx.update(|window, cx| view.update(cx, |v, cx| v.show(Page::Bridge(1), window, cx)));
         let autonomy = cx.update(|_, cx| view.read(cx).row_focus[3].clone());
         let slack_only = Snapshot {
-            bridges: vec![Bridge {
-                name: "slack".into(),
-                health: BridgeHealth::Ok,
-            }],
+            bridges: vec![Bridge::from_api(&crate::bridges::sample(
+                "slack",
+                BridgeHealth::Ok,
+            ))],
             ..Snapshot::default()
         };
         cx.update(|window, cx| view.update(cx, |v, cx| v.set_snapshot(slack_only, window, cx)));

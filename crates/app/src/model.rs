@@ -9,18 +9,16 @@ use serde::Deserialize;
 use crate::identity;
 
 /// The app's state as the daemon would report it.
-#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Snapshot {
     /// The time the snapshot reflects. A fixture's fixed "now".
-    #[serde(default)]
     pub now: Option<jiff::Timestamp>,
-    #[serde(default)]
     pub inbox: Inbox,
-    #[serde(default)]
     pub workstreams: Vec<Workstream>,
-    #[serde(default)]
     pub bridges: Vec<Bridge>,
+    /// The daemon isn't running: what is shown is the last known state, and nothing is being
+    /// watched.
+    pub offline: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
@@ -49,16 +47,14 @@ pub enum WorkstreamState {
     Done,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Bridge {
     /// The bridge's name, as in its manifest: `slack`, `gitlab`, …
     pub name: String,
     pub health: BridgeHealth,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeHealth {
     Ok,
     /// Stale, partial or rate-limited: what arrives may be missing something.
@@ -100,19 +96,19 @@ impl Bridge {
 
 impl Snapshot {
     /// The sidebar's one health line (DESIGN §Behaviour, Source health), or `None` when every
-    /// source is fresh. A failed bridge is behind too: nothing it watches arrives.
+    /// source is fresh, or while the daemon isn't running: nothing is watched then, and the pill
+    /// says so. A failed bridge is behind too: nothing it watches arrives.
     pub fn health_line(&self) -> Option<String> {
+        if self.offline {
+            return None;
+        }
         let behind: Vec<String> = self
             .bridges
             .iter()
             .filter(|b| matches!(b.health, BridgeHealth::Behind | BridgeHealth::Failed))
             .map(Bridge::display_name)
             .collect();
-        match behind.as_slice() {
-            [] => None,
-            [one] => Some(format!("{one} is behind")),
-            [init @ .., last] => Some(format!("{} and {last} are behind", init.join(", "))),
-        }
+        crate::bridges::words::health_line(&behind)
     }
 }
 
@@ -181,42 +177,34 @@ mod tests {
     }
 
     #[test]
-    fn the_health_line_names_what_is_behind() {
+    fn the_health_line_names_one_behind_and_counts_more() {
         use BridgeHealth::*;
         assert_eq!(with(&[]).health_line(), None);
         assert_eq!(
-            with(&[("slack", Ok), ("jira", NeedsSettings)]).health_line(),
+            with(&[("Slack", Ok), ("Jira", NeedsSettings)]).health_line(),
             None
         );
         assert_eq!(
-            with(&[("gitlab", Behind)]).health_line().as_deref(),
+            with(&[("GitLab", Behind)]).health_line().as_deref(),
             Some("GitLab is behind")
         );
         assert_eq!(
-            with(&[("slack", Ok), ("gitlab", Behind), ("splunk", Behind)])
+            with(&[("Slack", Ok), ("GitLab", Behind), ("Splunk", Failed)])
                 .health_line()
                 .as_deref(),
-            Some("GitLab and Splunk are behind")
-        );
-        assert_eq!(
-            with(&[("gitlab", Behind), ("splunk", Failed), ("jira", Behind)])
-                .health_line()
-                .as_deref(),
-            Some("GitLab, Splunk and Jira are behind")
+            Some("2 sources are behind")
         );
     }
 
     #[test]
-    fn a_snapshot_refuses_unknown_keys_and_states() {
-        assert!(
-            serde_json::from_str::<Snapshot>(r#"{"inbox": {"needs_you": 1}, "extra": 1}"#).is_err()
-        );
-        let bad_state = r#"{"workstreams": [{"id": "a", "title": "A", "state": "sleeping"}]}"#;
-        assert!(serde_json::from_str::<Snapshot>(bad_state).is_err());
-        let ok = r#"{"workstreams": [{"id": "a", "title": "A", "state": "needs_you"}]}"#;
-        assert_eq!(
-            serde_json::from_str::<Snapshot>(ok).unwrap().workstreams[0].state,
-            WorkstreamState::NeedsYou
-        );
+    fn offline_there_is_no_health_line() {
+        use BridgeHealth::*;
+        let two_behind = with(&[("Slack", Ok), ("GitLab", Behind), ("Splunk", Behind)]);
+        assert!(two_behind.health_line().is_some(), "live");
+        let offline = Snapshot {
+            offline: true,
+            ..two_behind
+        };
+        assert_eq!(offline.health_line(), None);
     }
 }

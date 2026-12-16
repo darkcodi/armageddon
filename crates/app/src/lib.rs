@@ -3,6 +3,7 @@
 pub mod api;
 pub mod app;
 pub mod assets;
+pub mod bridges;
 pub mod chrome;
 pub mod clock;
 pub mod emoji;

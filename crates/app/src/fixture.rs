@@ -3,9 +3,12 @@
 
 use std::path::{Path, PathBuf};
 
+use armageddon_proto::local_api::Bridge;
+use armageddon_proto::local_api::coverage::CoverageReport;
 use jiff::Timestamp;
+use serde::Deserialize;
 
-use crate::model::Snapshot;
+use crate::model::{self, Inbox, Snapshot, Workstream};
 
 /// Why a fixture can't be drawn, in one line that says each thing once: the OS's error is in
 /// the words, not a source after them, and a place is given only when there is one.
@@ -32,6 +35,32 @@ pub enum FixtureError {
 pub struct Fixture {
     pub snapshot: Snapshot,
     pub now: Timestamp,
+    /// What the daemon says, in the local API's own shapes: the store holds it.
+    pub api: Api,
+}
+
+/// A fixture's daemon: its bridges and, for the bridges' pages, their coverage.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Api {
+    pub bridges: Vec<Bridge>,
+    /// The `coverage` answer for the 24 hours ending at the fixture's now.
+    pub coverage: Option<CoverageReport>,
+}
+
+/// A fixture file: the shell's parts as the shell has them, the daemon's as the API sends them.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct File {
+    #[serde(default)]
+    now: Option<Timestamp>,
+    #[serde(default)]
+    inbox: Inbox,
+    #[serde(default)]
+    workstreams: Vec<Workstream>,
+    #[serde(default)]
+    bridges: Vec<Bridge>,
+    #[serde(default)]
+    coverage: Option<CoverageReport>,
 }
 
 pub fn load(path: &Path) -> Result<Fixture, FixtureError> {
@@ -44,7 +73,7 @@ pub fn load(path: &Path) -> Result<Fixture, FixtureError> {
 
 pub fn parse(text: &str, path: &Path) -> Result<Fixture, FixtureError> {
     let de = &mut serde_json::Deserializer::from_str(text);
-    let snapshot: Snapshot = serde_path_to_error::deserialize(de).map_err(|e| {
+    let file: File = serde_path_to_error::deserialize(de).map_err(|e| {
         // The root reads as "." and a place serde couldn't follow as "?".
         let at = e.path().to_string();
         FixtureError::Parse {
@@ -53,10 +82,24 @@ pub fn parse(text: &str, path: &Path) -> Result<Fixture, FixtureError> {
             message: e.inner().to_string(),
         }
     })?;
-    let now = snapshot.now.ok_or_else(|| FixtureError::NoNow {
+    let now = file.now.ok_or_else(|| FixtureError::NoNow {
         path: path.to_owned(),
     })?;
-    Ok(Fixture { snapshot, now })
+    let snapshot = Snapshot {
+        now: Some(now),
+        inbox: file.inbox,
+        workstreams: file.workstreams,
+        bridges: file.bridges.iter().map(model::Bridge::from_api).collect(),
+        offline: false,
+    };
+    Ok(Fixture {
+        snapshot,
+        now,
+        api: Api {
+            bridges: file.bridges,
+            coverage: file.coverage,
+        },
+    })
 }
 
 fn at_prefix(at: Option<&str>) -> String {
@@ -97,13 +140,13 @@ mod tests {
         );
         assert_eq!(
             f.snapshot.health_line().as_deref(),
-            Some("GitLab and Splunk are behind")
+            Some("2 sources are behind")
         );
         let confluence = f
             .snapshot
             .bridges
             .iter()
-            .find(|b| b.name == "confluence")
+            .find(|b| b.name == "Confluence")
             .unwrap();
         assert_eq!(confluence.health, BridgeHealth::NeedsSettings);
     }
@@ -142,6 +185,7 @@ mod tests {
             "x.json: key must be a string at line 1 column 2"
         );
         assert_eq!(say("{}"), "x.json: a fixture needs its \"now\"");
+        assert!(say(r#"{"now": "2026-12-15T11:24:00Z", "extra": 1}"#).contains("extra"));
         let missing = load(Path::new("/nonexistent/x.json")).unwrap_err();
         assert_eq!(
             format!("{:#}", anyhow::Error::from(missing)),

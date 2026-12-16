@@ -9,11 +9,20 @@ publish.workspace = true
 [dependencies]
 armageddon-core.workspace = true
 armageddon-proto.workspace = true
+axum.workspace = true
+flate2.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 jiff.workspace = true
+jsonschema.workspace = true
 keyring-core.workspace = true
 libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
@@ -25,9 +34,10 @@ apple-native-keyring-store.workspace = true
 zbus-secret-service-keyring-store.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
+reqwest.workspace = true
 sha2.workspace = true
 tempfile.workspace = true
+tower.workspace = true
 
 [lints]
 workspace = true

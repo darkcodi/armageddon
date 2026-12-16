@@ -8,7 +8,7 @@ use jiff::{SignedDuration, Timestamp, ToSpan as _};
 /// What a stretch of the bar shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kind {
-    /// Before the bridge was registered: an empty track.
+    /// Before both its registration and its first report: an empty track.
     Before,
     /// No report covers it: the dashed outline.
     NoData,
@@ -47,8 +47,9 @@ pub struct Piece {
 
 /// The bar for `[from, to)`, `to` being now: each report's stretch clipped to the range, the
 /// best status winning where reports overlap, no data where none reaches, and the empty track
-/// before `registered_at`. A stretch of no data at the end no longer than `interval` is the
-/// scan running now: the last stretch carries on to the end.
+/// before both `registered_at` and the first report (a bridge may report time before it was
+/// added: SPEC §11.2's windows may be in the past). A stretch of no data at the end no longer
+/// than `interval` is the scan running now: the last stretch carries on to the end.
 pub fn track(
     from: Timestamp,
     to: Timestamp,
@@ -59,7 +60,10 @@ pub fn track(
     if to <= from {
         return Vec::new();
     }
-    let start = registered_at.clamp(from, to);
+    let first = reports.iter().map(|(a, ..)| *a).min();
+    let start = first
+        .map_or(registered_at, |first| first.min(registered_at))
+        .clamp(from, to);
     // One sweep: each report opens at its start and closes at its end, clipped to the range;
     // between two edges the best open status wins. Sorting is the only cost: n log n for the
     // daemon's sorted, disjoint timeline (proto's `ScopeCoverage.timeline`), and still right
@@ -77,7 +81,7 @@ pub fn track(
             edges.push((b, -1, rank));
         }
     }
-    // Registration splits a stretch, as an edge that opens nothing.
+    // The track's start splits a stretch, as an edge that opens nothing.
     edges.push((start, 0, 0));
     edges.sort_by_key(|(at, ..)| *at);
     const RANKED: [Kind; 3] = [Kind::Failed, Kind::Partial, Kind::Complete];
@@ -246,6 +250,65 @@ mod tests {
         assert!((pieces[1].x0 - 0.6153).abs() < 0.0001, "{}", pieces[1].x0);
         assert!((pieces[1].x1 - pieces[1].x0 - 0.0278).abs() < 0.0001);
         assert_eq!((pieces[0].x0, pieces[2].x1), (0., 1.));
+    }
+
+    /// QA c8e71eb/01: a bridge that reports time from before it was added (the mock's day of
+    /// history, a bridge's backfill) has it drawn; a gap after its first report is no data;
+    /// only the time before both is the empty track.
+    #[test]
+    fn history_from_before_registration_is_drawn() {
+        let registered = at("2026-12-15T11:00:00Z");
+        let pieces = track(
+            at(FROM),
+            at(TO),
+            registered,
+            Some(300),
+            &[
+                (
+                    at("2026-12-14T18:00:00Z"),
+                    at("2026-12-15T02:10:00Z"),
+                    Complete,
+                ),
+                (
+                    at("2026-12-15T02:50:00Z"),
+                    at("2026-12-15T07:23:00Z"),
+                    Complete,
+                ),
+                (
+                    at("2026-12-15T07:23:00Z"),
+                    at("2026-12-15T08:08:00Z"),
+                    Failed,
+                ),
+                (at("2026-12-15T08:08:00Z"), at(TO), Complete),
+            ],
+        );
+        assert_eq!(
+            show(&pieces),
+            [
+                "Before 11:24–18:00",
+                "Complete 18:00–02:10",
+                "NoData 02:10–02:50",
+                "Complete 02:50–07:23",
+                "Failed 07:23–08:08",
+                "Complete 08:08–11:24",
+            ]
+        );
+        // Reports that start after registration: the empty track still ends at registration.
+        let later = track(
+            at(FROM),
+            at(TO),
+            registered,
+            Some(300),
+            &[(at("2026-12-15T11:10:00Z"), at(TO), Complete)],
+        );
+        assert_eq!(
+            show(&later),
+            [
+                "Before 11:24–11:00",
+                "NoData 11:00–11:10",
+                "Complete 11:10–11:24"
+            ]
+        );
     }
 
     #[test]

@@ -1523,13 +1523,22 @@ fn connection(bridge: &Bridge, at: At, token: Option<AnyElement>, cx: &App) -> i
             rows.into_iter()
                 .enumerate()
                 .map(|(ix, (label, value, mono))| {
+                    // The label keeps its width on one line; the value takes the rest, cut
+                    // with "…" (QA c8e71eb/03: a long program left the label none).
                     let value = text(if mono { 12. } else { 13. }, 400, muted, value)
+                        .flex_1()
                         .min_w_0()
+                        .text_right()
                         .truncate()
                         .when(mono, |s| s.font_family(MONO));
                     group_row(ix == 0, cx)
-                        .child(text(13., 400, fg, label).flex_1().min_w_0())
-                        .child(value)
+                        .child(
+                            text(13., 400, fg, label)
+                                .flex_none()
+                                .whitespace_nowrap()
+                                .debug_selector(move || format!("connection-label-{ix}")),
+                        )
+                        .child(value.debug_selector(move || format!("connection-value-{ix}")))
                 }),
         )
         .children(token)
@@ -1573,6 +1582,35 @@ mod tests {
         assert!(cx.debug_bounds("scope-bar-0").is_some());
         assert!(cx.debug_bounds("scope-bar-1").is_some());
         assert!(cx.debug_bounds("scope-bar-2").is_none());
+    }
+
+    /// QA c8e71eb/03: a long program, at the narrowest Settings window, leaves Connection's
+    /// "Program" whole on one line; the value takes the rest and is cut.
+    #[gpui::test]
+    fn a_long_program_leaves_its_label_whole(cx: &mut TestAppContext) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
+        let mut fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("inbox.json")).unwrap()).unwrap();
+        let program = format!("/home/someone/src/{}/target/debug/armctl", "a".repeat(80));
+        fixture["bridges"][0]["mode"]["program"] = program.into();
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("long-program.json");
+        std::fs::write(&file, serde_json::to_vec(&fixture).unwrap()).unwrap();
+        let (_view, cx) =
+            crate::settings_window::tests::states_from(&file, Page::Bridge(id("slack")), cx);
+        // The window's narrowest (app.rs: 1024 × 680), tall enough to lay Connection out.
+        cx.simulate_resize(gpui::size(px(1024.), px(2400.)));
+        cx.run_until_parked();
+        let label = cx
+            .debug_bounds("connection-label-1")
+            .expect("Program's label");
+        let value = cx
+            .debug_bounds("connection-value-1")
+            .expect("Program's value");
+        assert_eq!(label.size.height, px(20.), "one line: {label:?}");
+        assert!(label.size.width > px(45.), "its text's width: {label:?}");
+        assert!(value.left() >= label.right(), "{label:?} {value:?}");
+        assert!(value.size.height <= px(20.), "cut, not wrapped: {value:?}");
     }
 
     const S: fn(u64) -> Option<Duration> = |s| Some(Duration::from_secs(s));

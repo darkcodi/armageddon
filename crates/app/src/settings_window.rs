@@ -1094,7 +1094,7 @@ mod tests {
     }
 
     /// As [`states`], from a fixture anywhere.
-    fn states_from<'a>(
+    pub(super) fn states_from<'a>(
         file: &std::path::Path,
         page: Page,
         cx: &'a mut TestAppContext,

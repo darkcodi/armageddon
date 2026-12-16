@@ -33,6 +33,12 @@
 //! doesn't, it asks [`locate`]'s locator where, which never builds the error lists `anyOf` and
 //! `oneOf` carry: one per branch, per item, per path, which cost hundreds of megabytes on a big
 //! value. A problem is at most [`MAX_PROBLEM_BYTES`].
+//!
+//! **Our keywords' failures.** jsonschema copies the value into the error whenever a custom
+//! keyword fails (its wrapper calls `to_owned`): for `uniqueItems` on a 4 MiB array, about
+//! 69 MB. So while [`first_problem`] locates, `pattern` and `uniqueItems` leave their failure in
+//! the schema's [`Slot`] instead, as the address of the value that failed, and let validation go
+//! on; the problem's place is found by one walk of the value, comparing addresses.
 
 pub mod graph;
 mod locate;
@@ -41,7 +47,7 @@ pub mod unique;
 
 pub use pattern::Patterns;
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use jsonschema::error::ValidationErrorKind;
 use jsonschema::{PatternOptions, ValidationError, Validator};
@@ -62,6 +68,55 @@ pub const MAX_PROBLEM_BYTES: usize = 512;
 pub struct Compiled {
     check: Validator,
     locate: Option<Validator>,
+    /// Where `pattern` and `uniqueItems` leave a failure while [`first_problem`] locates.
+    slot: Arc<Slot>,
+    /// Held for the whole of one [`first_problem`]: a compiled schema is shared, and one call
+    /// must not read another's failure.
+    call: Mutex<()>,
+}
+
+/// A failure our keywords found: the address of the value that failed, and what.
+type Failure = (usize, String);
+
+/// Where our keywords leave a failure. Outside [`first_problem`] they fail as any keyword does.
+#[derive(Debug, Default)]
+pub struct Slot(Mutex<SlotState>);
+
+#[derive(Debug, Default)]
+struct SlotState {
+    /// Leave failures here rather than in an error.
+    quiet: bool,
+    first: Option<Failure>,
+}
+
+impl Slot {
+    fn state(&self) -> std::sync::MutexGuard<'_, SlotState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A keyword's failure at `instance`: kept here while quiet, else an error as usual.
+    pub(crate) fn fail<'i>(
+        &self,
+        instance: &'i Value,
+        message: String,
+    ) -> Result<(), ValidationError<'i>> {
+        let mut state = self.state();
+        if !state.quiet {
+            return Err(ValidationError::custom(message));
+        }
+        if state.first.is_none() {
+            state.first = Some((std::ptr::from_ref(instance) as usize, message));
+        }
+        Ok(())
+    }
+
+    fn quiet(&self, quiet: bool) -> Option<Failure> {
+        let mut state = self.state();
+        state.quiet = quiet;
+        state.first.take()
+    }
 }
 
 impl std::fmt::Debug for Compiled {
@@ -139,32 +194,46 @@ pub fn compile_with(schema: &Value, patterns: &Arc<Patterns>) -> Result<Compiled
             })?;
         }
     }
-    let check = build(schema, patterns).map_err(|e| SchemaError {
+    let slot = Arc::new(Slot::default());
+    let check = build(schema, patterns, &slot).map_err(|e| SchemaError {
         at: dotted(e.instance_path().as_str()),
         message: format!("not a usable JSON Schema: {e}"),
     })?;
     // The locator is the daemon's own rewrite of an accepted schema, so it compiles; were it not
     // to, problems would lose their place, not their truth.
-    let locate = match build(&locate::locator(&graph, schema), patterns) {
+    let locate = match build(&locate::locator(&graph, schema), patterns, &slot) {
         Ok(locate) => Some(locate),
         Err(e) => {
             tracing::error!(error = %e, "a schema's locator didn't compile");
             None
         }
     };
-    Ok(Compiled { check, locate })
+    Ok(Compiled {
+        check,
+        locate,
+        slot,
+        call: Mutex::new(()),
+    })
 }
 
-fn build(schema: &Value, patterns: &Arc<Patterns>) -> Result<Validator, ValidationError<'static>> {
+fn build(
+    schema: &Value,
+    patterns: &Arc<Patterns>,
+    slot: &Arc<Slot>,
+) -> Result<Validator, ValidationError<'static>> {
     jsonschema::draft202012::options()
         // No regex of a bridge's is compiled by jsonschema: `pattern` is the daemon's own and
         // `patternProperties` is refused. The limit stays, a second wall.
         .with_pattern_options(PatternOptions::regex().size_limit(PATTERN_SIZE_LIMIT))
         .with_retriever(Refuse)
-        .with_keyword("uniqueItems", unique::factory)
+        .with_keyword("uniqueItems", {
+            let slot = slot.clone();
+            move |_, value, _| unique::factory(value, slot.clone())
+        })
         .with_keyword("pattern", {
             let patterns = patterns.clone();
-            move |_, value, _| patterns.keyword(value)
+            let slot = slot.clone();
+            move |_, value, _| patterns.keyword(value, slot.clone())
         })
         .build(schema)
 }
@@ -175,13 +244,31 @@ pub fn first_problem(schema: &Compiled, value: &Value) -> Option<String> {
     if schema.check.is_valid(value) {
         return None;
     }
-    let error = match &schema.locate {
-        Some(locate) => locate.validate(value).err(),
-        None => schema.check.validate(value).err(),
-    };
-    let Some(error) = error else {
+    let _call = schema
+        .call
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let validator = schema.locate.as_ref().unwrap_or(&schema.check);
+    schema.slot.quiet(true);
+    let error = validator.validate(value).err();
+    let failure = schema.slot.quiet(false);
+    let error = match (error, failure) {
+        (Some(error), _) => error,
+        (None, Some((address, message))) => match pointer_to(value, address) {
+            Some(pointer) => return Some(problem(&dotted(&pointer), message)),
+            // A value jsonschema made for the keyword (a property's name): small, so it is
+            // located the usual way.
+            None => match validator.validate(value).err() {
+                Some(error) => error,
+                None => return Some(message),
+            },
+        },
         // The locator holds what the schema doesn't: two `oneOf` branches both hold.
-        return Some("doesn't match its schema (more than one of a oneOf's branches)".to_owned());
+        (None, None) => {
+            return Some(
+                "doesn't match its schema (more than one of a oneOf's branches)".to_owned(),
+            );
+        }
     };
     let at = dotted(error.instance_path().as_str());
     let message = match error.kind() {
@@ -196,12 +283,43 @@ pub fn first_problem(schema: &Compiled, value: &Value) -> Option<String> {
         },
         _ => error.to_string(),
     };
+    Some(problem(&at, message))
+}
+
+/// `at: message`, or `message` at the value itself, cut to [`MAX_PROBLEM_BYTES`].
+fn problem(at: &str, message: String) -> String {
     let problem = if at.is_empty() {
         message
     } else {
         format!("{at}: {message}")
     };
-    Some(cut(problem, MAX_PROBLEM_BYTES))
+    cut(problem, MAX_PROBLEM_BYTES)
+}
+
+/// The JSON pointer of the value inside `root` at `address`, or `None` if none is there. One
+/// walk, with a stack of its own, copying no value.
+fn pointer_to(root: &Value, address: usize) -> Option<String> {
+    let mut stack: Vec<(&Value, String)> = vec![(root, String::new())];
+    while let Some((value, pointer)) = stack.pop() {
+        if std::ptr::from_ref(value) as usize == address {
+            return Some(pointer);
+        }
+        match value {
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    stack.push((item, format!("{pointer}/{i}")));
+                }
+            }
+            Value::Object(map) => {
+                for (key, item) in map {
+                    let key = key.replace('~', "~0").replace('/', "~1");
+                    stack.push((item, format!("{pointer}/{key}")));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// `text`, at most `max` bytes, ending on a character's boundary, with `…` where it was cut.
@@ -417,6 +535,46 @@ mod tests {
             first_problem(&not, &json!([1, null])).as_deref(),
             Some("[1]: matches what its not forbids")
         );
+    }
+
+    #[test]
+    fn a_property_name_that_fails_its_pattern_is_named_at_its_object() {
+        // jsonschema gives `propertyNames` a value of its own for each name: not in the value's
+        // tree, so it is located the usual way.
+        let schema = compile(&json!({"properties": {"headers": {
+            "propertyNames": {"pattern": "^x-[a-z]+$"}}}}))
+        .unwrap();
+        let problem = first_problem(&schema, &json!({"headers": {"x-ok": 1, "Bad": 2}}));
+        assert_eq!(
+            problem.as_deref(),
+            Some("headers: \"Bad\" does not match \"^x-[a-z]+$\"")
+        );
+    }
+
+    #[test]
+    fn calls_at_once_on_one_schema_each_get_their_own_failure() {
+        let schema = compile(&json!({"type": "array", "items": {"properties": {
+            "tags": {"uniqueItems": true},
+            "name": {"pattern": "^[a-z]+$"}}}}))
+        .unwrap();
+        let mut repeated = vec![json!({"tags": [1, 2], "name": "a"}); 8];
+        repeated[3] = json!({"tags": [5, 5], "name": "a"});
+        let mut misnamed = vec![json!({"tags": [1], "name": "a"}); 8];
+        misnamed[6] = json!({"tags": [1], "name": "A"});
+        let (repeated, misnamed) = (Value::Array(repeated), Value::Array(misnamed));
+        std::thread::scope(|threads| {
+            for (value, want) in [
+                (&repeated, "[3].tags: items [0] and [1] are equal"),
+                (&misnamed, "[6].name: \"A\" does not match \"^[a-z]+$\""),
+            ] {
+                let schema = &schema;
+                threads.spawn(move || {
+                    for _ in 0..2000 {
+                        assert_eq!(first_problem(schema, value).as_deref(), Some(want));
+                    }
+                });
+            }
+        });
     }
 
     #[test]

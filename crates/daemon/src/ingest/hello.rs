@@ -7,9 +7,9 @@ use std::sync::Arc;
 
 use armageddon_core::store::Mode;
 use armageddon_proto::hello::{Warning, WarningCode};
+use armageddon_proto::limits::MAX_HELLO_SCHEMA_BYTES;
 use armageddon_proto::vocab::RequestKind;
 use armageddon_proto::{Hello, Problem};
-use serde_json::Value;
 
 use crate::schema::{self, Compiled};
 
@@ -46,11 +46,16 @@ pub fn check(hello: &Hello, registered: &Mode) -> Result<Schemas, Vec<Problem>> 
             ),
         ));
     }
+    // Compiling takes about 190 times a schema's size in memory: schemas over SPEC §8.1's
+    // bound, which `Hello::check` names, are refused before any is compiled.
+    if hello.schema_bytes() > MAX_HELLO_SCHEMA_BYTES {
+        return Err(problems);
+    }
     let mut compiled = HashMap::new();
     // One hello's patterns are built once, within one budget (`schema::pattern`); after one is
     // refused, nothing more is built and the hello is refused at it.
     let patterns = schema::Patterns::new();
-    for (path, schema) in schemas(hello) {
+    for (path, schema) in hello.schemas() {
         if patterns.stopped() {
             break;
         }
@@ -95,24 +100,60 @@ pub fn warnings(hello: &Hello) -> Vec<Warning> {
         .collect()
 }
 
-/// Every schema a hello carries, with its path.
-fn schemas(hello: &Hello) -> Vec<(String, &Value)> {
-    let mut out = Vec::new();
-    if let Some(schema) = &hello.settings_schema {
-        out.push(("settings_schema".to_owned(), schema));
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use armageddon_proto::ids::LoopbackUrl;
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// A hello whose schemas come to `bytes` exactly, one of them with a pattern that needs
+    /// backtracking (refused when it is compiled).
+    fn hello(bytes: usize) -> Hello {
+        let settings = json!({"type": "object", "properties": {
+            "handle": {"type": "string", "pattern": "^(?=.*[a-z])\\w+$"}}});
+        let empty = json!({"type": "object", "title": ""});
+        let size = |v: &Value| serde_json::to_vec(v).unwrap().len();
+        let pad = bytes - size(&settings) - size(&empty);
+        serde_json::from_value(json!({
+            "protocol": "1.0",
+            "bridge": {"name": "Test", "version": "0.1.0"},
+            "base_url": "http://127.0.0.1:47900",
+            "system": "slack",
+            "state": "ok",
+            "scopes": [],
+            "event_kinds": [],
+            "action_kinds": [
+                {"kind": "test.echo", "label": "Test"},
+                {"kind": "x.slack.huddle", "label": "H",
+                 "payload_schema": {"type": "object", "title": "x".repeat(pad)}}
+            ],
+            "request_kinds": [{"kind": "test.ping"}],
+            "settings_schema": settings
+        }))
+        .unwrap()
     }
-    for (i, action) in hello.action_kinds.iter().enumerate() {
-        if let Some(schema) = &action.payload_schema {
-            out.push((format!("action_kinds[{i}].payload_schema"), schema));
-        }
+
+    fn paths(hello: &Hello) -> Vec<String> {
+        let mode = Mode::Url(LoopbackUrl::try_from("http://127.0.0.1:47900").unwrap());
+        check(hello, &mode)
+            .err()
+            .unwrap()
+            .into_iter()
+            .map(|p| p.path)
+            .collect()
     }
-    for (i, request) in hello.request_kinds.iter().enumerate() {
-        if let Some(schema) = &request.params_schema {
-            out.push((format!("request_kinds[{i}].params_schema"), schema));
-        }
-        if let Some(schema) = &request.result_schema {
-            out.push((format!("request_kinds[{i}].result_schema"), schema));
-        }
+
+    #[test]
+    fn schemas_over_the_bound_are_refused_before_any_is_compiled() {
+        let at = hello(MAX_HELLO_SCHEMA_BYTES);
+        assert_eq!(at.schema_bytes(), MAX_HELLO_SCHEMA_BYTES);
+        // At the bound, each schema is compiled, and the pattern is refused at its place.
+        assert_eq!(paths(&at), ["settings_schema.properties.handle.pattern"]);
+        // Past it, nothing is compiled: only the size is named.
+        let past = hello(MAX_HELLO_SCHEMA_BYTES + 1);
+        assert_eq!(paths(&past), ["action_kinds[1].payload_schema"]);
     }
-    out
 }

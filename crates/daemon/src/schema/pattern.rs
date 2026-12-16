@@ -121,12 +121,14 @@ impl Patterns {
     pub fn keyword<'a>(
         &self,
         value: &'a Value,
+        slot: Arc<super::Slot>,
     ) -> Result<Box<dyn for<'i> Keyword<'i>>, ValidationError<'a>> {
         let pattern = value.as_str().unwrap_or_default();
         match self.get(pattern) {
             Some(dfa) => Ok(Box::new(Matcher {
                 dfa,
                 pattern: pattern.to_owned(),
+                slot,
             })),
             None => Err(ValidationError::custom(format!(
                 "the pattern {pattern:?} wasn't prepared"
@@ -236,18 +238,29 @@ fn ascii_words(hir: Hir) -> Hir {
 struct Matcher {
     dfa: Arc<Dfa>,
     pattern: String,
+    slot: Arc<super::Slot>,
 }
+
+/// The most of a string a failed match's message quotes.
+const QUOTED_CHARS: usize = 64;
 
 impl<'i> Keyword<'i> for Matcher {
     fn validate(&self, instance: &'i Value) -> Result<(), ValidationError<'i>> {
         if self.is_valid(instance) {
-            Ok(())
-        } else {
-            Err(ValidationError::custom(format!(
-                "{instance} does not match {:?}",
-                self.pattern
-            )))
+            return Ok(());
         }
+        let quoted = match instance {
+            Value::String(text) if text.chars().count() > QUOTED_CHARS => {
+                let mut start: String = text.chars().take(QUOTED_CHARS).collect();
+                start.push('…');
+                Value::String(start).to_string()
+            }
+            other => other.to_string(),
+        };
+        self.slot.fail(
+            instance,
+            format!("{quoted} does not match {:?}", self.pattern),
+        )
     }
 
     fn is_valid(&self, instance: &'i Value) -> bool {

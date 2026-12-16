@@ -10,36 +10,37 @@
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 
-use jsonschema::paths::Location;
 use jsonschema::{Keyword, ValidationError};
 use jsonschema_value::cmp::equal;
-use serde_json::{Map, Number, Value};
+use serde_json::{Number, Value};
+use std::sync::Arc;
 
-/// Builds the keyword for `uniqueItems: <value>`; jsonschema's meta-schema has checked it is a
-/// boolean.
-pub fn factory<'a>(
-    _: &'a Map<String, Value>,
-    value: &'a Value,
-    _: Location,
-) -> Result<Box<dyn for<'i> Keyword<'i>>, ValidationError<'a>> {
+/// Builds the keyword for `uniqueItems: <value>`, failing into `slot`; jsonschema's meta-schema
+/// has checked it is a boolean.
+pub fn factory(
+    value: &Value,
+    slot: Arc<super::Slot>,
+) -> Result<Box<dyn for<'i> Keyword<'i>>, ValidationError<'_>> {
     Ok(Box::new(UniqueItems {
         on: value.as_bool() == Some(true),
         keys: RandomState::new(),
+        slot,
     }))
 }
 
 struct UniqueItems {
     on: bool,
     keys: RandomState,
+    slot: Arc<super::Slot>,
 }
 
 impl<'i> Keyword<'i> for UniqueItems {
     fn validate(&self, instance: &'i Value) -> Result<(), ValidationError<'i>> {
         match self.first_repeat(instance) {
             None => Ok(()),
-            Some((i, j)) => Err(ValidationError::custom(format!(
-                "items [{i}] and [{j}] are equal"
-            ))),
+            Some((i, j)) => self
+                .slot
+                .fail(instance, format!("items [{i}] and [{j}] are equal")),
         }
     }
 
@@ -203,6 +204,7 @@ mod tests {
         UniqueItems {
             on: true,
             keys: RandomState::new(),
+            slot: Arc::default(),
         }
         .first_repeat(&items)
     }

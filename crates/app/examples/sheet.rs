@@ -4,14 +4,15 @@
 //! It draws what GPUI can hold still: each control at rest, disabled and loading. Tab gives
 //! keyboard focus to the Focused column's controls in turn, then to a sidebar row, as a person
 //! would. Hover and pressed are pictures taken with the pointer. The frame's other controls
-//! (secondary, plain and destructive buttons, sizes, fields, choices, inbox rows, references,
+//! (secondary, plain and destructive buttons, sizes, choices, inbox rows, references,
 //! menus, toasts, tooltips, banners, progress, disclosure, dialogs) come with the items that use
 //! them; their places are left blank.
 
 use gpui::{
-    AnyElement, App, AppContext as _, Context, FocusHandle, Hsla, InteractiveElement as _,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, Render, Styled as _, Window, div, px,
 };
+use gpui_component::input::InputState;
 use gpui_component::{ActiveTheme as _, Root, h_flex, v_flex};
 
 use armageddon::model::WorkstreamState;
@@ -51,10 +52,12 @@ struct Sheet {
     row: FocusHandle,
     /// The segmented controls' choices, so a click shows.
     modes: [usize; 2],
+    /// The Fields grid's text fields, by row (Text, Secret, Search) and column.
+    fields: Vec<Vec<Option<Entity<InputState>>>>,
 }
 
 impl Sheet {
-    fn new(cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut next = 0;
         let mut stop = || {
             next += 1;
@@ -73,7 +76,116 @@ impl Sheet {
             row: stop(),
             focus: cx.focus_handle(),
             modes: [0, 0],
+            fields: Self::field_inputs(window, cx),
         }
+    }
+
+    /// The Fields grid's inputs, as the frame fills them: Empty, Filled, Focused, Error and
+    /// Disabled. A secret is masked, as the app masks every secret.
+    fn field_inputs(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Vec<Option<Entity<InputState>>>> {
+        let mut input = |value: &str, placeholder: &str, secret: bool| {
+            let (value, placeholder) = (value.to_owned(), placeholder.to_owned());
+            Some(cx.new(|cx| {
+                let mut state = InputState::new(window, cx)
+                    .placeholder(placeholder)
+                    .masked(secret);
+                state.set_value(value, window, cx);
+                state
+            }))
+        };
+        vec![
+            vec![
+                input("", "Title", false),
+                input("Refund rounding", "", false),
+                input("Refund rounding", "", false),
+                input("https://wiki.", "", false),
+                input("Read only", "", false),
+            ],
+            vec![
+                input("", "Not set", false),
+                input("glpat-123456", "", true),
+                input("glpat-", "", true),
+                input("glpa", "", true),
+                input("glpat-12", "", true),
+            ],
+            vec![
+                input("", "Search", false),
+                input("pay-42", "", false),
+                input("pay-42", "", false),
+                None,
+                None,
+            ],
+        ]
+    }
+
+    /// The Fields grid: Text, Secret, Select and Search, empty, filled, focused, with a
+    /// problem and disabled, then the line on a field's problem.
+    fn fields(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use armageddon::ui::FieldLook;
+        let subtle = States::current(cx).foreground_subtle.0;
+        let muted = cx.theme().muted_foreground;
+        let cell = || div().w(px(COLUMN)).flex_none().flex().items_center();
+        let head = |s: &'static str| cell().child(text(12., 400, subtle, s)).into_any_element();
+        let row = |h: f32, cells: Vec<AnyElement>| h_flex().gap(px(24.)).h(px(h)).children(cells);
+        let look = |col: usize| FieldLook {
+            focused: col == 2,
+            problem: col == 3,
+            disabled: col == 4,
+        };
+        let text_row = |name: &'static str,
+                        inputs: &[Option<Entity<InputState>>],
+                        mono: bool,
+                        search: bool| {
+            let mut cells = vec![label(name, muted)];
+            for (col, input) in inputs.iter().enumerate() {
+                let field = input.as_ref().map(|input| {
+                    // An empty secret is a placeholder in the sans field.
+                    let mono = mono && col > 0;
+                    let prefix = search.then(|| icon("search", 14, subtle).into_any_element());
+                    ui::text_field(input, mono, look(col), prefix, None, window, cx).flex_1()
+                });
+                cells.push(cell().children(field).into_any_element());
+            }
+            row(28., cells)
+        };
+        let selects = (0..5).map(|col| {
+            let shown = (col > 0).then(|| "Every 5 min".into());
+            cell()
+                .child(ui::select_box(shown, "Choose", look(col), cx).flex_1())
+                .into_any_element()
+        });
+        let red = States::current(cx).failed.foreground.0;
+        v_flex()
+            .gap(px(16.))
+            .child(row(
+                16.,
+                std::iter::once(cell().into_any_element())
+                    .chain(["Empty", "Filled", "Focused", "Error", "Disabled"].map(head))
+                    .collect(),
+            ))
+            .child(text_row("Text", &self.fields[0], false, false))
+            .child(text_row("Secret", &self.fields[1], true, false))
+            .child(row(
+                28.,
+                std::iter::once(label("Select", muted))
+                    .chain(selects)
+                    .collect(),
+            ))
+            .child(text_row("Search", &self.fields[2], false, true))
+            .child(
+                h_flex()
+                    .mt(px(-4.))
+                    .child(text(
+                        12.,
+                        400,
+                        muted,
+                        "An error reads under its field in 12 px red text: ",
+                    ))
+                    .child(text(12., 400, red, "Must start with https://")),
+            )
     }
 
     fn buttons(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -521,6 +633,7 @@ impl Sheet {
 impl Render for Sheet {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let buttons = self.buttons(window, cx).into_any_element();
+        let fields = self.fields(window, cx).into_any_element();
         let choices = self.choices(window, cx).into_any_element();
         let sidebar_rows = self.sidebar_rows(window, cx).into_any_element();
         let theme = cx.theme();
@@ -548,8 +661,13 @@ impl Render for Sheet {
             )
             .child(h2("Buttons"))
             .child(buttons)
-            // Fields: not in M3.
-            .child(div().h(px(FIELDS_HEIGHT)).flex_none())
+            .child(
+                v_flex()
+                    .h(px(FIELDS_HEIGHT))
+                    .flex_none()
+                    .child(h2("Fields"))
+                    .child(fields),
+            )
             .child(
                 h_flex()
                     .items_start()
@@ -598,7 +716,7 @@ fn main() {
             let options = chrome::options("Components", WIDTH, HEIGHT, (WIDTH, 800.), cx);
             cx.open_window(options, |window, cx| {
                 armageddon::theme::follow_system(window, cx);
-                let sheet = cx.new(Sheet::new);
+                let sheet = cx.new(|cx| Sheet::new(window, cx));
                 window.focus(&sheet.read(cx).focus.clone(), cx);
                 cx.new(|cx| Root::new(sheet, window, cx))
             })

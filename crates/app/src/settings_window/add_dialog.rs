@@ -14,7 +14,7 @@ use gpui::{
     StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div,
     prelude::FluentBuilder as _, px,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 
 use super::{COPIED_SHOWN, Page, SettingsWindow};
@@ -742,18 +742,7 @@ fn unquote(word: &str) -> String {
 
 // ---- Drawing -------------------------------------------------------------------------------
 
-/// The mock's `.input` in the form: 28 tall, rounded 8, the input fill (the background in the
-/// dark), a 1 px line, the ring and the selection's halo while focused, red when it has a
-/// problem.
-/// A field's fill: the window's background in dark, the input background in light.
-fn field_fill(cx: &App) -> gpui::Hsla {
-    if cx.theme().mode.is_dark() {
-        cx.theme().background
-    } else {
-        States::current(cx).input_background.0
-    }
-}
-
+/// A field of the form ([`ui::text_field`]), red with a problem.
 fn field(
     input: &Entity<InputState>,
     mono: bool,
@@ -762,59 +751,11 @@ fn field(
     window: &Window,
     cx: &App,
 ) -> gpui::Div {
-    let theme = cx.theme();
-    let states = States::current(cx);
-    let fill = field_fill(cx);
-    let focused = input.focus_handle(cx).is_focused(window);
-    let line = if problem {
-        states.failed.solid.0
-    } else if focused {
-        theme.ring
-    } else {
-        theme.input
+    let look = ui::FieldLook {
+        problem,
+        ..Default::default()
     };
-    // The input pads and sizes itself; what is set on it comes last.
-    let size = if mono { 12. } else { 13. };
-    let element = Input::new(input)
-        .appearance(false)
-        .h(px(26.))
-        .px_0()
-        .py_0()
-        .text_size(px(size))
-        .when(mono, |s| s.font_family(MONO));
-    // A suffix goes after the input, not in its own suffix, which keeps 11 px on its right
-    // the frame doesn't have (QA 8f779cc/02): the frame's lock is the field's padding from
-    // its edge.
-    let element = match suffix {
-        Some(suffix) => h_flex()
-            .flex_1()
-            .min_w_0()
-            .gap(px(8.))
-            .child(div().flex_1().min_w_0().child(element))
-            .child(div().flex_none().child(suffix))
-            .into_any_element(),
-        None => element.into_any_element(),
-    };
-    h_flex()
-        .h(px(28.))
-        .min_w_0()
-        .flex_1()
-        // The mock's border is an inset shadow, inside its 10 px: here it takes 1 of them.
-        .px(px(9.))
-        .rounded(px(8.))
-        .bg(fill)
-        .border_1()
-        .border_color(line)
-        .when(focused && !problem, |s| {
-            s.shadow(vec![gpui::BoxShadow {
-                color: theme.selection,
-                offset: gpui::point(px(0.), px(0.)),
-                blur_radius: px(0.),
-                spread_radius: px(3.),
-                inset: false,
-            }])
-        })
-        .child(div().flex_1().min_w_0().child(element))
+    ui::text_field(input, mono, look, None, suffix, window, cx).flex_1()
 }
 
 /// A form row: its label right-aligned in the 104 px column, what it holds beside it.
@@ -1071,7 +1012,7 @@ impl AddDialog {
                 .cursor_pointer()
                 .child(icon(lock_icon, 14, lock_colour))
                 .when(ui::ring_shown(&inputs.lock, window), |s| {
-                    s.child(ui::focus_ring_over(4., field_fill(cx), cx))
+                    s.child(ui::focus_ring_over(4., ui::field_fill(cx), cx))
                 })
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.toggle_secret(ix, window, cx)),
@@ -1155,7 +1096,7 @@ impl AddDialog {
     /// Copy, and the note with Regenerate….
     fn token_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let theme = cx.theme();
-        let fill = field_fill(cx);
+        let fill = ui::field_fill(cx);
         // JetBrains Mono's 0.6 em advance and the mock's 0.08 em between, each dot at its own
         // place (see the page's token row).
         const DOT: f32 = 12. * (0.6 + 0.08);

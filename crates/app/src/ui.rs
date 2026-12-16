@@ -10,7 +10,7 @@ use gpui::{
 };
 use gpui_component::Disableable as _;
 use gpui_component::button::{Button, ButtonCustomVariant, ButtonRounded, ButtonVariants as _};
-use gpui_component::{ActiveTheme as _, FocusableExt, Sizable as _, Size};
+use gpui_component::{ActiveTheme as _, FocusableExt, Sizable as _, Size, h_flex};
 
 use crate::assets::{DISPLAY, SANS, icon_path};
 use crate::identity;
@@ -873,6 +873,220 @@ impl ThumbShadow for gpui::Div {
             inset: false,
         }])
     }
+}
+
+// The mock's fields: `.input` and what is built on it (DESIGN, Components › Fields).
+
+/// A field's fill: the window's background in dark, the input background in light.
+pub fn field_fill(cx: &App) -> Hsla {
+    if cx.theme().mode.is_dark() {
+        cx.theme().background
+    } else {
+        States::current(cx).input_background.0
+    }
+}
+
+/// How a field is drawn besides what it holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FieldLook {
+    pub focused: bool,
+    pub problem: bool,
+    pub disabled: bool,
+}
+
+/// The mock's `.input`: 28 tall, rounded 8, 10 a side, the field's fill in a 1 px line, the
+/// ring and the selection's halo while focused, the failed colour's line with a problem, and
+/// DESIGN's disabled look. What it holds sits in a row 8 apart.
+pub fn field_box(look: FieldLook, cx: &App) -> gpui::Div {
+    use gpui::prelude::FluentBuilder as _;
+    let theme = cx.theme();
+    let line = if look.problem {
+        States::current(cx).failed.solid.0
+    } else if look.focused {
+        theme.ring
+    } else {
+        theme.input
+    };
+    h_flex()
+        .h(px(28.))
+        .min_w_0()
+        .gap(px(8.))
+        // The mock's line is an inset shadow, inside its 10 px: here it takes 1 of them.
+        .px(px(9.))
+        .rounded(px(8.))
+        .bg(field_fill(cx))
+        .border_1()
+        .border_color(line)
+        .when(look.focused && !look.problem && !look.disabled, |s| {
+            s.shadow(vec![BoxShadow {
+                color: theme.selection,
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(3.),
+                inset: false,
+            }])
+        })
+        .when(look.disabled, |s| s.opacity(DISABLED_OPACITY))
+}
+
+/// A text field: `input` in a [`field_box`], 13 px (12 px mono), with what goes before it (a
+/// search icon) and after it (a lock, a unit). The input pads and sizes itself, so what is set
+/// on it comes last; a suffix goes after it, not in its own suffix, which keeps 11 px on its
+/// right the frame doesn't have (QA 8f779cc/02).
+pub fn text_field(
+    input: &gpui::Entity<gpui_component::input::InputState>,
+    mono: bool,
+    look: FieldLook,
+    prefix: Option<gpui::AnyElement>,
+    suffix: Option<gpui::AnyElement>,
+    window: &gpui::Window,
+    cx: &App,
+) -> gpui::Div {
+    use gpui::Focusable as _;
+    use gpui::prelude::FluentBuilder as _;
+    use gpui_component::input::Input;
+    let focused = input.focus_handle(cx).is_focused(window);
+    let size = if mono { 12. } else { 13. };
+    let element = Input::new(input)
+        .appearance(false)
+        .disabled(look.disabled)
+        .h(px(26.))
+        .px_0()
+        .py_0()
+        .text_size(px(size))
+        .when(mono, |s| s.font_family(crate::assets::MONO));
+    field_box(
+        FieldLook {
+            focused: focused || look.focused,
+            ..look
+        },
+        cx,
+    )
+    .children(prefix)
+    .child(div().flex_1().min_w_0().child(element))
+    .children(suffix.map(|s| div().flex_none().child(s)))
+}
+
+/// The mock's `.select`: what is chosen (or `placeholder`, subtle), and a chevron at the end.
+pub fn select_box(
+    shown: Option<SharedString>,
+    placeholder: &str,
+    look: FieldLook,
+    cx: &App,
+) -> gpui::Div {
+    let theme = cx.theme();
+    let subtle = States::current(cx).foreground_subtle.0;
+    let label = match shown {
+        Some(label) => text(13., 400, theme.foreground, label),
+        None => text(13., 400, subtle, SharedString::from(placeholder.to_owned())),
+    };
+    field_box(look, cx)
+        .child(
+            label
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis(),
+        )
+        // Lucide's chevron sits inside its box; the mock's is drawn 1 px from the padding.
+        .child(
+            icon("chevron-down", 14, theme.muted_foreground)
+                .flex_none()
+                .relative()
+                .left(px(3.5))
+                .top(px(-0.5)),
+        )
+}
+
+/// The mock's `.ferr`: a problem under its field, 12 px in the failed colour after
+/// `circle-alert`.
+pub fn field_problem(message: impl Into<SharedString>, cx: &App) -> gpui::Div {
+    let red = States::current(cx).failed.foreground.0;
+    h_flex()
+        .items_start()
+        .gap(px(6.))
+        .child(icon("circle-alert", 14, red).flex_none().mt(px(1.)))
+        .child(text(12., 400, red, message).flex_1().min_w_0())
+}
+
+/// The mock's `.banner`: an icon, "**Title** · line" in the muted colour, and at most one small
+/// button, on the surface, rounded 12.
+pub fn notice_banner(
+    icon_name: &str,
+    title: impl Into<SharedString>,
+    line: impl Into<SharedString>,
+    action: Option<gpui::AnyElement>,
+    cx: &App,
+) -> gpui::Div {
+    let theme = cx.theme();
+    let subtle = States::current(cx).foreground_subtle.0;
+    let title: SharedString = title.into();
+    let bold = title.len();
+    let words = {
+        let words = gpui::StyledText::new(format!("{title} · {}", line.into()));
+        words.with_highlights([(
+            0..bold,
+            gpui::HighlightStyle {
+                color: Some(theme.foreground),
+                font_weight: Some(gpui::FontWeight::MEDIUM),
+                ..Default::default()
+            },
+        )])
+    };
+    h_flex()
+        .gap(px(12.))
+        .pl(px(16.))
+        .pr(px(12.))
+        .py(px(10.))
+        .min_h(px(48.))
+        .rounded(px(12.))
+        .bg(States::current(cx).surface.0)
+        .child(icon(icon_name, 16, subtle).flex_none())
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(13.))
+                .line_height(px(line_height(13.)))
+                .text_color(theme.muted_foreground)
+                .child(words),
+        )
+        .children(action)
+}
+
+/// The mock's `.addlink`: `plus` and the label in the link colour, 24 tall.
+pub fn add_link(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    focus: &gpui::FocusHandle,
+    disabled: bool,
+    on_click: impl Fn(&mut gpui::Window, &mut App) + 'static,
+    window: &gpui::Window,
+    cx: &App,
+) -> gpui::AnyElement {
+    use gpui::prelude::FluentBuilder as _;
+    use gpui::{InteractiveElement as _, StatefulInteractiveElement as _};
+    let link = cx.theme().link;
+    let body = h_flex()
+        .relative()
+        .h(px(24.))
+        .gap(px(6.))
+        .px(px(4.))
+        .ml(px(-4.))
+        .rounded(px(6.))
+        .child(icon("plus", 14, link))
+        .child(text(13., 400, link, label));
+    if disabled {
+        return body.opacity(DISABLED_OPACITY).into_any_element();
+    }
+    let ring = ring_shown(focus, window);
+    body.id(id)
+        .track_focus(focus)
+        .cursor_pointer()
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .when(ring, |s| s.child(focus_ring_over(6., field_fill(cx), cx)))
+        .into_any_element()
 }
 
 #[cfg(test)]

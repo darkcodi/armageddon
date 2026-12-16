@@ -184,7 +184,7 @@ pub(crate) struct Entry {
 impl Entry {
     /// The same record: what `delivered` removes, as two copies of a bridge can give two items
     /// one `seq`.
-    fn is(&self, other: &Entry) -> bool {
+    pub(crate) fn is(&self, other: &Entry) -> bool {
         self.segment == other.segment && self.at == other.at && self.check == other.check
     }
 }
@@ -206,9 +206,11 @@ pub(crate) struct Batch {
 }
 
 impl Batch {
-    /// Its first item, as (segment, record start): what tells this batch from the next.
-    pub(crate) fn first_item(&self) -> Option<(u64, u64)> {
-        self.entries.first().map(|e| (u64::from(e.segment), e.at))
+    /// Whether each of its items is one of `items`: a batch sent again, or what is left of it.
+    pub(crate) fn within(&self, items: &[Entry]) -> bool {
+        self.entries
+            .iter()
+            .all(|e| items.iter().any(|item| item.is(e)))
     }
 
     /// The batch, named without its content: its kind and count, its first and last `seq`, and
@@ -663,21 +665,31 @@ impl Outbox {
         self.lock().pending_bytes
     }
 
+    /// The next batch, with nothing refused: [`Self::next_batch_of`]`(None)`.
+    #[cfg(test)]
+    pub(crate) fn next_batch(&self) -> io::Result<Option<Batch>> {
+        self.next_batch_of(None)
+    }
+
     /// The next batch: the longest run of one kind at the head of the queue, within SPEC §18's
     /// count and its 8 MiB body. A report whose scan is tainted goes as `partial`.
+    ///
+    /// While the queue starts with items of `refused` (a batch the daemon couldn't read), only
+    /// those: it is sent again as it was, and what joined it since goes in the next batch, once.
+    /// A queue that no longer starts with one of them gives its next batch as usual.
     ///
     /// Every item in it is read back and checked to be its own record first. If one isn't, the
     /// outbox changed under this bridge: it says so, reads itself again from disk, and builds
     /// the batch again; a second mismatch is an error, tried again after the pusher's backoff.
-    pub(crate) fn next_batch(&self) -> io::Result<Option<Batch>> {
-        match self.try_next_batch()? {
+    pub(crate) fn next_batch_of(&self, refused: Option<&[Entry]>) -> io::Result<Option<Batch>> {
+        match self.try_next_batch(refused)? {
             Ok(batch) => Ok(batch),
             Err(why) => {
                 {
                     let mut inner = self.lock();
                     self.changed(&mut inner, &why)?;
                 }
-                self.try_next_batch()?.map_err(|why| {
+                self.try_next_batch(refused)?.map_err(|why| {
                     io::Error::other(format!(
                         "the outbox changed under this bridge again ({why})"
                     ))
@@ -687,16 +699,22 @@ impl Outbox {
     }
 
     /// The next batch, or `Err` with why an item of it isn't its record on disk.
-    fn try_next_batch(&self) -> io::Result<Result<Option<Batch>, String>> {
+    fn try_next_batch(
+        &self,
+        refused: Option<&[Entry]>,
+    ) -> io::Result<Result<Option<Batch>, String>> {
         let (candidates, taints) = {
             let inner = self.lock();
-            let Some(kind) = inner.queue.front().map(|e| e.kind) else {
+            let Some(front) = inner.queue.front() else {
                 return Ok(Ok(None));
             };
+            let kind = front.kind;
+            let of = |e: &Entry| refused.is_some_and(|items| items.iter().any(|r| r.is(e)));
+            let again = of(front);
             let candidates: Vec<Entry> = inner
                 .queue
                 .iter()
-                .take_while(|e| e.kind == kind)
+                .take_while(|e| e.kind == kind && (!again || of(e)))
                 .take(kind.per_batch())
                 .cloned()
                 .collect();

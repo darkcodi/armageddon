@@ -25,7 +25,7 @@ use armageddon_proto::{ErrorCode, EventsResponse, PushResponse, Rejection, ScanI
 
 use super::daemon::Answer;
 use super::hello::REFUSED_RETRY;
-use super::outbox::{Batch, Kind};
+use super::outbox::{Batch, Entry, Kind};
 use super::shared::Shared;
 use crate::Pacer;
 
@@ -61,14 +61,18 @@ pub(crate) fn jitter(wait: Duration) -> Duration {
 pub(crate) async fn pusher(shared: Arc<Shared>) {
     let mut gate = shared.gate.subscribe();
     let mut backoff = Backoff::default();
-    // The first item of the last batch the daemon couldn't read: a second time, it is dropped.
-    let mut unreadable: Option<(u64, u64)> = None;
+    // The items of the last batch the daemon couldn't read (400 invalid_json). They go again
+    // alone, through a wait or a hello in between; refused so a second time, they are dropped.
+    // What joined them since is sent once before it can be.
+    let mut unreadable: Option<Vec<Entry>> = None;
     loop {
         if gate.wait_for(|open| *open).await.is_err() {
             return;
         }
         let outbox = shared.outbox.clone();
-        let next = tokio::task::spawn_blocking(move || outbox.next_batch()).await;
+        let refused = unreadable.clone();
+        let next =
+            tokio::task::spawn_blocking(move || outbox.next_batch_of(refused.as_deref())).await;
         // A read again, here or by a push since the last batch, may have lost items.
         shared.set_outbox_lost(shared.outbox.lost());
         let batch = match next {
@@ -86,6 +90,13 @@ pub(crate) async fn pusher(shared: Arc<Shared>) {
             }
             Err(_) => return,
         };
+        // A batch that isn't the unreadable one, or part of it, means that one is gone.
+        if unreadable
+            .as_ref()
+            .is_some_and(|items| !batch.within(items))
+        {
+            unreadable = None;
+        }
         match shared
             .daemon
             .post(batch.kind.path(), batch.body.clone())
@@ -127,7 +138,7 @@ pub(crate) async fn pusher(shared: Arc<Shared>) {
                 stalled(&shared, wait).await;
             }
             Answer::Refused { status: 400, error }
-                if error.code == ErrorCode::InvalidJson && unreadable != batch.first_item() =>
+                if error.code == ErrorCode::InvalidJson && unreadable.is_none() =>
             {
                 shared.log.error(format!(
                     "the daemon couldn't read {} (400 invalid_json): {}; reading the outbox \
@@ -135,7 +146,7 @@ pub(crate) async fn pusher(shared: Arc<Shared>) {
                     batch.described(),
                     armageddon_proto::text::cleaned(&error.message, MAX_MESSAGE_CHARS)
                 ));
-                unreadable = batch.first_item();
+                unreadable = Some(batch.entries.clone());
                 shared.set_sent_unreadable(true);
                 let outbox = shared.outbox.clone();
                 let reloaded =

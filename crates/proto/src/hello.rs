@@ -787,6 +787,55 @@ mod tests {
         assert_eq!(kept.message.unwrap(), "m".repeat(300));
     }
 
+    mod cleaned_texts {
+        use proptest::prelude::*;
+
+        use super::*;
+        use crate::text::{ESCAPED, cleaned};
+
+        /// A character of each class SPEC §8.1 refuses, each range of [`ESCAPED`] reached;
+        /// line breaks; and the ordinary text they sit in: letters, spaces, CJK, an emoji, a
+        /// combining mark and "…".
+        fn a_char() -> impl Strategy<Value = char> {
+            let refused = (0..ESCAPED.len()).prop_flat_map(|i| {
+                let (lo, hi) = ESCAPED[i];
+                (lo..=hi).prop_filter_map("a scalar value", char::from_u32)
+            });
+            prop_oneof![
+                3 => refused,
+                1 => prop::sample::select(vec![
+                    '\n', '\r', '\t', '\u{85}', '\u{2028}', '\u{2029}', '\u{202e}', '\u{2066}',
+                    '\u{200b}', '\u{feff}', '\u{e0041}',
+                ]),
+                4 => prop::sample::select(vec![
+                    'a', 'Z', '7', ' ', ' ', '#', '-', '…', '日', '本', '🦀', '\u{301}', 'é', '\u{3000}',
+                ]),
+                1 => any::<char>(),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(2048))]
+
+            /// What the SDK cleans a remote's text into is never what the daemon refuses: a
+            /// scope's label and the account's names, cleaned to 100 characters, pass
+            /// [`Hello::check`] itself.
+            #[test]
+            fn a_cleaned_label_always_passes_the_hellos_check(
+                chars in prop::collection::vec(a_char(), 0..320),
+            ) {
+                let raw: String = chars.into_iter().collect();
+                let text = cleaned(&raw, MAX_LABEL_CHARS);
+                let mut value = hello();
+                value["scopes"] = json!([{"id": "c", "label": text, "kind": "channel"}]);
+                value["account"] = json!({"id": "u", "name": text, "display_name": text});
+                let parsed: Hello = crate::error::from_value(value).unwrap();
+                let problems = parsed.check();
+                prop_assert!(problems.is_empty(), "{raw:?} cleaned to {text:?}: {problems:?}");
+            }
+        }
+    }
+
     #[test]
     fn unknown_warning_codes_survive() {
         let response: HelloResponse = from_value(json!({

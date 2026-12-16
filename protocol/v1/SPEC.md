@@ -425,6 +425,11 @@ Errors: `422 invalid_hello`, with `error.problems: [{ "path": "scopes[1].id", "m
   `additionalItems`: the daemon bounds what checking a value against a bridge's schema costs.
   The problem names the schema's path and, for the count, an example place in the value.
 
+A bridge cleans a text it takes from the remote (a scope's label, the account's names) before
+declaring it, removing the characters refused above and cutting it to 100 characters; the SDK
+does so.
+The daemon still refuses one that isn't sent clean.
+
 ### 8.2 `POST /v1/events`
 
 Request: `{ "events": [ <event>, … ] }`, with 1 to 500 events (§10 defines an event).

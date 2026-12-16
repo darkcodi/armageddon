@@ -386,28 +386,72 @@ fn a_bridge_that_ends_before_its_hello_fails_check_1_at_once_with_its_logs_last_
     );
 }
 
+/// QA 32b4e40: a channel named with U+202E kept the bridge from ever saying hello. The SDK
+/// cleans the label it takes from the remote, so check 1 passes.
+#[test]
+fn a_scope_label_with_u202e_is_cleaned_and_passes_check_1() {
+    let dir = tempfile::tempdir().unwrap();
+    let named = slack_with(
+        dir.path(),
+        "id = \"channel:C0123\"\nlabel = \"#team-payments\"",
+        "id = \"channel:C0123\"\nlabel = \"#team-\u{202e}gnp.exe\"",
+    );
+    let ran = check(
+        dir.path(),
+        &format!("--scenario {named}"),
+        &["--wait", "120"],
+    );
+    assert!(
+        ran.line(1).starts_with("pass      1  hello"),
+        "{}",
+        ran.stdout
+    );
+}
+
 /// QA a9b4cf5/01: a bridge that refuses its own hello keeps running and says nothing more.
-/// Check 1 ends on the SDK's line saying so, and names it, whatever the machine's load: the
-/// wait is only the bound.
+/// What configure adds (a scope declared twice) still can be refused: check 1 ends on the SDK's
+/// line saying so, and names it, whatever the machine's load: the wait is only the bound.
 #[test]
 fn a_bridge_that_refuses_its_own_hello_fails_check_1_naming_its_path() {
     let dir = tempfile::tempdir().unwrap();
     let bad = slack_with(
         dir.path(),
-        "id = \"channel:C0123\"\nlabel = \"#team-payments\"",
-        "id = \"channel:C0123\"\nlabel = \"#team-\u{202e}gnp.exe\"",
+        "[[scope]]\nid = \"dms\"",
+        "[[scope]]\nid = \"channel:C0123\"\nlabel = \"#again\"\nkind = \"channel\"\n\n\
+         [[scope]]\nid = \"dms\"",
     );
     let started = Instant::now();
     let ran = check(dir.path(), &format!("--scenario {bad}"), &["--wait", "120"]);
     assert_eq!(
         ran.line(1),
         "FAIL      1  hello           the bridge refused its own hello: hello is invalid: \
-         scopes[0].label: holds U+202E, which hides or reorders what is shown (SPEC §8.1)"
+         scopes[3].id: channel:C0123 is declared twice (SPEC §8.1)"
     );
     assert!(
         started.elapsed() < Duration::from_secs(60),
         "{:?}",
         started.elapsed()
+    );
+}
+
+/// The author's own texts aren't the remote's, and aren't cleaned: an action kind's label with
+/// U+202E ends the bridge at once (exit 78), and check 1 says so with the SDK's words.
+#[test]
+fn a_kinds_label_with_u202e_ends_the_bridge_and_fails_check_1_at_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad = slack_with(dir.path(), r#"label = "Echo""#, "label = \"Ec\u{202e}ho\"");
+    let started = Instant::now();
+    let ran = check(dir.path(), &format!("--scenario {bad}"), &["--wait", "120"]);
+    assert!(
+        started.elapsed() < Duration::from_secs(60),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        ran.line(1),
+        "FAIL      1  hello           the bridge ended before its hello: exit status 78; its log \
+         ends: the bridge describes itself wrongly: action_kinds[3].label: holds U+202E, which \
+         hides or reorders what is shown (SPEC §8.1)"
     );
 }
 

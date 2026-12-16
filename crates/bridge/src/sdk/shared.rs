@@ -257,7 +257,12 @@ impl Shared {
         self.own().told = Some(status);
     }
 
-    pub(crate) fn set_configured(&self, configured: Configured) {
+    /// What configure found, its remote's texts cleaned (each cleaning logged once, here) so
+    /// the hello it makes isn't refused for a channel's name.
+    pub(crate) fn set_configured(&self, mut configured: Configured) {
+        for line in super::remote_text::clean(&mut configured) {
+            self.log.warn(line);
+        }
         {
             let mut own = self.own();
             own.configured = Some(configured);

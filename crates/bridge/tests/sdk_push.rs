@@ -1034,6 +1034,239 @@ async fn a_400_invalid_json_twice_for_one_batch_drops_it_and_goes_on() {
     assert!(text.contains("; it is dropped"), "{text}");
 }
 
+/// The bridge, configured on a manual clock, once its hello says `ok`.
+async fn configured_manually(daemon: &FakeDaemon, dir: &std::path::Path) -> Started {
+    let started = start_with(Room::default(), daemon, dir, FakeClock::manual(), |_| {}).await;
+    let (status, _) = put_settings(
+        started.running.base_url().as_ref(),
+        &json!({"base_revision": "r0", "values": {"room": "ops"}}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter()
+                .any(|s| s.path == "/v1/hello" && s.body["state"] == "ok")
+        })
+        .await;
+    started
+}
+
+/// Moves the manual clock on a minute at a time until `done`, so each backoff ends.
+async fn advancing(
+    daemon: &FakeDaemon,
+    clock: &FakeClock,
+    done: impl Fn(&[Seen]) -> bool,
+) -> Vec<Seen> {
+    let start = std::time::Instant::now();
+    loop {
+        let seen = daemon.seen();
+        if done(&seen) {
+            return seen;
+        }
+        assert!(start.elapsed() < WITHIN, "{seen:#?}");
+        clock.advance(Duration::from_secs(60));
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The scan ids of each push to `/v1/scans`, in order.
+fn scans_sent(daemon: &FakeDaemon) -> Vec<Vec<String>> {
+    daemon
+        .of("/v1/scans")
+        .iter()
+        .map(|s| {
+            s.body["scans"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|r| r["scan_id"].as_str().unwrap().to_owned())
+                .collect()
+        })
+        .collect()
+}
+
+/// QA d90b197/01: a scan joined the outbox after its batch was refused `400 invalid_json`, so
+/// the batch sent again had grown, and its second refusal dropped both. Only what the daemon
+/// couldn't read twice is dropped: the refused batch goes again as it was, and the scan that
+/// joined since is sent as new, once. A `503` between the two refusals doesn't change which
+/// batch it is.
+#[tokio::test]
+async fn a_second_400_drops_only_the_batch_refused_twice_and_sends_what_joined_it() {
+    for between in [false, true] {
+        let daemon = FakeDaemon::start(move |seen, n| match (seen.path.as_str(), n, between) {
+            ("/v1/scans", 0, _) | ("/v1/scans", 1, false) | ("/v1/scans", 2, true) => {
+                Reply::Error(400, "invalid_json", None)
+            }
+            ("/v1/scans", 1, true) => Reply::Error(503, "unavailable", None),
+            _ => Reply::Default,
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let started = configured_manually(&daemon, dir.path()).await;
+        started
+            .ctx()
+            .push_scan(vec![], report("s-1", 0))
+            .await
+            .unwrap();
+        daemon
+            .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/scans"))
+            .await;
+        // The pusher waits on the clock before it sends again: s-2 is in the outbox by then.
+        started
+            .ctx()
+            .push_scan(vec![], report("s-2", 0))
+            .await
+            .unwrap();
+        let tries = if between { 4 } else { 3 };
+        advancing(&daemon, &started.clock, |s| {
+            s.iter().filter(|s| s.path == "/v1/scans").count() == tries
+        })
+        .await;
+        let mut expected = vec![vec!["s-1"]; tries - 1];
+        expected.push(vec!["s-2"]);
+        assert_eq!(scans_sent(&daemon), expected, "a 503 between: {between}");
+        let text = started.lines.text();
+        assert!(
+            text.contains("the daemon refused 1 scan (seq 1 to 1, the first in segment 1 at byte "),
+            "{text}"
+        );
+        assert!(text.contains("; it is dropped"), "{text}");
+        assert!(!text.contains("2 scans"), "{text}");
+    }
+}
+
+/// The same for events: an event that joined after its batch was refused is sent once, as new,
+/// and only the event refused twice is dropped.
+#[tokio::test]
+async fn a_second_400_drops_only_the_events_refused_twice() {
+    let daemon = FakeDaemon::start(|seen, n| match (seen.path.as_str(), n) {
+        ("/v1/events", 0 | 1) => Reply::Error(400, "invalid_json", None),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = configured_manually(&daemon, dir.path()).await;
+    started.ctx().push_events(vec![event(1)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/events"))
+        .await;
+    started.ctx().push_events(vec![event(2)]).await.unwrap();
+    advancing(&daemon, &started.clock, |s| {
+        s.iter().filter(|s| s.path == "/v1/events").count() == 3
+    })
+    .await;
+    let sent: Vec<Vec<String>> = daemon
+        .of("/v1/events")
+        .iter()
+        .map(Seen::event_ids)
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            vec!["echo:msg:ops:1"],
+            vec!["echo:msg:ops:1"],
+            vec!["echo:msg:ops:2"]
+        ]
+    );
+    let text = started.lines.text();
+    assert!(
+        text.contains("the daemon refused 1 event (seq 1 to 1, "),
+        "{text}"
+    );
+    assert!(text.contains("; it is dropped"), "{text}");
+}
+
+/// A scan's events refused twice are dropped, and its report, behind them, goes `partial`:
+/// the scan can't say it is complete without them. An event pushed meanwhile is sent after it.
+#[tokio::test]
+async fn a_scans_events_refused_twice_are_dropped_and_its_report_goes_partial() {
+    let daemon = FakeDaemon::start(|seen, n| match (seen.path.as_str(), n) {
+        ("/v1/events", 0 | 1) => Reply::Error(400, "invalid_json", None),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = configured_manually(&daemon, dir.path()).await;
+    started
+        .ctx()
+        .push_scan(vec![event(1)], report("s-1", 1))
+        .await
+        .unwrap();
+    daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/events"))
+        .await;
+    started.ctx().push_events(vec![event(2)]).await.unwrap();
+    advancing(&daemon, &started.clock, |s| {
+        s.iter().filter(|s| s.path == "/v1/events").count() == 3
+    })
+    .await;
+    let sent: Vec<Vec<String>> = daemon
+        .of("/v1/events")
+        .iter()
+        .map(Seen::event_ids)
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            vec!["echo:msg:ops:1"],
+            vec!["echo:msg:ops:1"],
+            vec!["echo:msg:ops:2"]
+        ]
+    );
+    let reports = daemon.of("/v1/scans");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(reports[0].body["scans"][0]["scan_id"], "s-1");
+    assert_eq!(reports[0].body["scans"][0]["status"], "partial");
+}
+
+/// The batch the daemon couldn't read is lost when the outbox is read again (its record
+/// damaged on disk), so the next batch is another. That one's first `400 invalid_json` is a
+/// first: it is read again and sent again, never dropped after being sent once.
+#[tokio::test]
+async fn a_first_400_after_the_refused_batch_was_lost_is_handled_as_a_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let segment = dir.path().join("outbox").join("00000001.seg");
+    let daemon = FakeDaemon::start(move |seen, n| match (seen.path.as_str(), n) {
+        ("/v1/scans", 0) => {
+            // s-1's record is the segment's last: its last byte, in its body, fails its check,
+            // and the read again that follows this answer loses it.
+            let mut bytes = std::fs::read(&segment).unwrap();
+            *bytes.last_mut().unwrap() ^= 0xff;
+            std::fs::write(&segment, &bytes).unwrap();
+            Reply::Error(400, "invalid_json", None)
+        }
+        ("/v1/scans", 1) => Reply::Error(400, "invalid_json", None),
+        _ => Reply::Default,
+    })
+    .await;
+    let started = configured_manually(&daemon, dir.path()).await;
+    started
+        .ctx()
+        .push_scan(vec![], report("s-1", 0))
+        .await
+        .unwrap();
+    daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/scans"))
+        .await;
+    started
+        .ctx()
+        .push_scan(vec![], report("s-2", 0))
+        .await
+        .unwrap();
+    advancing(&daemon, &started.clock, |s| {
+        s.iter().filter(|s| s.path == "/v1/scans").count() == 3
+    })
+    .await;
+    assert_eq!(scans_sent(&daemon), [vec!["s-1"], vec!["s-2"], vec!["s-2"]]);
+    let text = started.lines.text();
+    assert!(
+        text.contains("the daemon couldn't read 1 scan (seq 2 to 2, "),
+        "{text}"
+    );
+    assert!(!text.contains("it is dropped"), "{text}");
+}
+
 /// An item the outbox accepted and can no longer read is lost: an error line names it, and the
 /// bridge says `degraded` until it restarts, since an event outside any scan has no report
 /// to go `partial`.

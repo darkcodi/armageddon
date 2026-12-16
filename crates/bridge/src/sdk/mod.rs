@@ -63,6 +63,7 @@ mod log;
 mod outbox;
 mod points;
 mod push;
+mod remote_text;
 mod requests;
 mod scans;
 mod server;

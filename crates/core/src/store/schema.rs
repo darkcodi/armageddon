@@ -3,7 +3,7 @@
 //! a change is a new step at the end.
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9];
 
 /// Times are integer nanoseconds since 1970, UTC ([`super::time`]).
 const V1: &str = r#"
@@ -660,4 +660,52 @@ CREATE INDEX proposals_deferred_until ON proposals (deferred_until)
   WHERE deferred_until IS NOT NULL;
 CREATE INDEX proposals_decided_by_workstream ON proposals (workstream_id, state_at, seq)
   WHERE state_name IN ('sent', 'rejected', 'dismissed', 'accepted');
+"#;
+
+/// Version 9 (M4-core-activity): your own event matched to an action's receipt, a proposal's
+/// target, and a bridge's Recent.
+/// - `action_results`: each event, of `actor.is_me`, that is a succeeded action's result: its id
+///   or one of its refs is the action's `receipt_ref`, on the action's bridge. Many to many: an
+///   action's posted message and your later event naming it are both its results, and an event
+///   naming two receipts is a result of both. `action_results_by_action` finds an action's.
+///   Never changed or removed.
+/// - `proposals.target`: the ref the current revision acts on, as `basis::target` reads it from
+///   the payload (`in`, `to`, `on`, `ticket`, `change` or `project`, by kind); NULL for
+///   `test.echo` and a vendor kind. Backfilled from each current revision the same way.
+///   `proposals_by_target` finds the cards a changed target stales at ingest: those `pending`
+///   or `counting_down`.
+/// - `actions_by_bridge`: a bridge's actions by the time they were reserved, for Recent.
+const V9: &str = r#"
+CREATE TABLE action_results (
+  event           INTEGER NOT NULL REFERENCES events (rowid),
+  idempotency_key TEXT NOT NULL REFERENCES actions (idempotency_key),
+  PRIMARY KEY (event, idempotency_key)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX action_results_by_action ON action_results (idempotency_key, event);
+CREATE TRIGGER action_results_never_change BEFORE UPDATE ON action_results
+BEGIN SELECT RAISE(ABORT, 'an action''s result is never changed'); END;
+CREATE TRIGGER action_results_stay BEFORE DELETE ON action_results
+BEGIN SELECT RAISE(ABORT, 'an action''s result is never removed'); END;
+
+ALTER TABLE proposals ADD COLUMN target TEXT;
+UPDATE proposals SET target = (
+  SELECT CASE json_type(r.payload, x.path) WHEN 'text' THEN json_extract(r.payload, x.path) END
+  FROM revisions r,
+       (SELECT CASE proposals.kind
+                 WHEN 'message.reply'     THEN '$.in'
+                 WHEN 'message.send'      THEN '$.to'
+                 WHEN 'message.react'     THEN '$.on'
+                 WHEN 'ticket.comment'    THEN '$.ticket'
+                 WHEN 'ticket.transition' THEN '$.ticket'
+                 WHEN 'ticket.assign'     THEN '$.ticket'
+                 WHEN 'change.comment'    THEN '$.change'
+                 WHEN 'change.approve'    THEN '$.change'
+                 WHEN 'change.open'       THEN '$.project'
+               END AS path) x
+  WHERE r.proposal_id = proposals.id AND r.n = proposals.revision AND x.path IS NOT NULL)
+WHERE revision IS NOT NULL;
+CREATE INDEX proposals_by_target ON proposals (bridge_id, target)
+  WHERE target IS NOT NULL AND state_name IN ('pending', 'counting_down');
+
+CREATE INDEX actions_by_bridge ON actions (bridge_id, reserved_at, idempotency_key);
 "#;

@@ -9,7 +9,7 @@ use armageddon_proto::{
 };
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
 
-use super::proposals::{Arrived, workstreams_ingested};
+use super::proposals::{Arrived, ingested as proposals_ingested};
 use super::time::{from_ns, to_ns};
 use super::{Store, StoreError, now_ns, scans};
 use crate::coverage::{Interval, covers};
@@ -240,7 +240,7 @@ fn ingest_one(
             None => false,
         };
         let rowid = insert(tx, bridge, event, occurred_at, observed_at, now, late)?;
-        workstreams_ingested(tx, bridge, rowid, event, Arrived::New, clock, out)?;
+        proposals_ingested(tx, bridge, rowid, event, Arrived::New, clock, out)?;
         return Ok(Ok(Outcome::Accepted));
     };
     let known = Known {
@@ -268,7 +268,7 @@ fn ingest_one(
     // A tombstone always gives occurred_at, so `current` has the incoming one.
     if same {
         refresh(tx, &known, current, occurred_at, observed_at, now, None)?;
-        workstreams_ingested(
+        proposals_ingested(
             tx,
             bridge,
             known.rowid,
@@ -304,7 +304,7 @@ fn ingest_one(
             now,
             Some(now),
         )?;
-        workstreams_ingested(
+        proposals_ingested(
             tx,
             bridge,
             known.rowid,

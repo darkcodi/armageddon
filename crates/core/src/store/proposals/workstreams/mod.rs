@@ -238,7 +238,8 @@ pub(in crate::store) fn ingested(
             out.touched(id);
         }
     }
-    if arrived == Arrived::New && !event.deleted {
+    // Your own event that is an action's result is no news (`results`).
+    if arrived == Arrived::New && !event.deleted && !super::results::is_result(conn, rowid)? {
         fire(conn, bridge, rowid, event, &refs, now, out)?;
     }
     Ok(())
@@ -397,7 +398,7 @@ fn undefer(
     if !deferred {
         return Ok(());
     }
-    set_state(conn, id, &ProposalState::Pending, now)?;
+    set_state(conn, id, &super::stale::back(conn, &row)?, now)?;
     if let Some(workstream) = &row.workstream {
         touch(conn, workstream, now)?;
         out.touched(workstream);

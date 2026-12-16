@@ -175,6 +175,7 @@ fn approve_row(
             conn,
             &row.id,
             &approval.idempotency_key,
+            &ProposalState::Pending,
             now,
             &mut Executed::default(),
         )?;
@@ -282,13 +283,18 @@ impl Store {
                 &tx,
                 &row.id,
                 &approval.idempotency_key,
+                &ProposalState::Pending,
                 now,
                 &mut Executed::default(),
             )?;
             row.state = ProposalState::Pending;
         }
-        tx.prepare_cached("UPDATE proposals SET revision = ?2 WHERE id = ?1")?
-            .execute(params![row.id.as_str(), next])?;
+        tx.prepare_cached("UPDATE proposals SET revision = ?2, target = ?3 WHERE id = ?1")?
+            .execute(params![
+                row.id.as_str(),
+                next,
+                crate::basis::target(kind, &params.payload).map(|r| r.as_str().to_owned())
+            ])?;
         *n = next;
         let mut out = Executed::default();
         approve_row(&tx, &row, now, &mut out)?;

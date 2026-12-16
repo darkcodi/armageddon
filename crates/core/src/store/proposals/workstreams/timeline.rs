@@ -104,6 +104,8 @@ pub(in crate::store::proposals) const EVENTS: &str =
                                  FROM workstream_events w JOIN events e ON e.rowid = w.event
                                  WHERE w.workstream_id = ?1 AND (w.occurred_at, w.event) < (?2, ?3)
                                    AND {filter}
+                                   AND NOT EXISTS (SELECT 1 FROM action_results r
+                                                   WHERE r.event = w.event)
                                  ORDER BY w.occurred_at DESC, w.event DESC LIMIT ?4";
 
 /// The decided proposals after `before`, newest first: one range of

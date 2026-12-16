@@ -1,6 +1,8 @@
 //! The proposals store's tests, on the fixtures' story: Dana's reply, PAY-42's move, the
 //! comment on pay/api!118, the post in #checkout-oncall and the reaction to Priya's message.
 
+mod activity;
+mod activity_migration;
 mod autonomy;
 mod autonomy_model;
 mod bytes;
@@ -12,6 +14,8 @@ mod inbox;
 mod invariants;
 mod migration;
 mod propose;
+mod results;
+mod stale;
 mod table;
 mod workstreams;
 mod workstreams_migration;

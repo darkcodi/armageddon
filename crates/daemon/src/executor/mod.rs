@@ -226,10 +226,12 @@ impl Executor {
         let Executed {
             effects,
             changed,
-            // M4-api pushes these on their topics (workstreams, the Inbox).
+            // M4-api pushes these on their topics (workstreams, the Inbox, Activity).
             workstreams: _,
             watches: _,
             returned: _,
+            stale: _,
+            activity: _,
         } = executed;
         for effect in effects {
             match effect {
@@ -396,6 +398,8 @@ impl Executor {
                     workstreams: Vec::new(),
                     watches: Vec::new(),
                     returned: Vec::new(),
+                    stale: Vec::new(),
+                    activity: Vec::new(),
                 },
             ))
         })

@@ -26,7 +26,7 @@
 //! [`Store::outcome_pushed`](crate::store::Store::outcome_pushed), whose [`Pushed`] says how to
 //! answer the bridge for that item.
 
-use armageddon_proto::local_api::{ProposalId, StateName, WatchId, WorkstreamId};
+use armageddon_proto::local_api::{ActivityId, ProposalId, StateName, WatchId, WorkstreamId};
 use armageddon_proto::{ActionReply, BridgeId, ErrorDetail, EventId, IdempotencyKey, Timestamp};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +88,12 @@ pub struct Executed {
     /// Deferred proposals back to pending, in the Inbox again: by their time, or their watch
     /// firing or expiring. None was approved or sent by it.
     pub returned: Vec<ProposalId>,
+    /// Cards made stale at ingest by a change to their target. One that was counting down is
+    /// in [`Executed::changed`] too, its countdown withdrawn.
+    pub stale: Vec<ProposalId>,
+    /// Activity items whose current state changed past their proposal's: a result matched to
+    /// their action, or the first answer after it. The daemon pushes each on `activity`.
+    pub activity: Vec<ActivityId>,
 }
 
 impl Executed {

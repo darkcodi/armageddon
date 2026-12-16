@@ -818,6 +818,15 @@ fn finish(
     out: &mut Executed,
 ) -> Result<(), StoreError> {
     save(conn, a)?;
+    // Every road to `succeeded` ends here: your own event with the receipt is its result.
+    if a.state == ActionState::Succeeded
+        && let Some(receipt) = a
+            .outcome
+            .as_ref()
+            .and_then(|(_, o)| o.receipt.as_ref()?.r#ref.as_ref())
+    {
+        super::results::settled(conn, &a.bridge, &a.key, receipt.as_str(), out)?;
+    }
     if let Some((at, _)) = a.wake
         && a.wake != a.loaded_wake
     {
@@ -870,6 +879,15 @@ pub(super) fn start(
     let now = Timestamp::from(now);
     send::send(conn, &mut a, Why::Send, now, out)?;
     finish(conn, &a, now, out)
+}
+
+/// The card state the action `key` gives, whether or not it is its proposal's current one;
+/// `None` for a key no action has.
+pub(in crate::store::proposals) fn card_of(
+    conn: &Connection,
+    key: &IdempotencyKey,
+) -> Result<Option<ProposalState>, StoreError> {
+    load(conn, key)?.map(|a| card(&a)).transpose()
 }
 
 impl crate::store::Store {

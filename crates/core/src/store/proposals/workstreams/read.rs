@@ -130,6 +130,8 @@ pub(in crate::store::proposals) const SINCE_LOOKED: &str =
                                          e.seen_at, e.observed_at, e.revision, e.late
                                        FROM workstream_events w JOIN events e ON e.rowid = w.event
                                        WHERE w.workstream_id = ?1 AND w.arrived_at > ?2
+                                         AND NOT EXISTS (SELECT 1 FROM action_results r
+                                                         WHERE r.event = w.event)
                                        ORDER BY w.arrived_at DESC, w.occurred_at DESC,
                                          w.event DESC
                                        LIMIT ?3";
@@ -230,7 +232,9 @@ impl Store {
         }
         let since_total: u32 = conn
             .prepare_cached(
-                "SELECT count(*) FROM workstream_events WHERE workstream_id = ?1 AND arrived_at > ?2",
+                "SELECT count(*) FROM workstream_events w
+                 WHERE w.workstream_id = ?1 AND w.arrived_at > ?2
+                   AND NOT EXISTS (SELECT 1 FROM action_results r WHERE r.event = w.event)",
             )?
             .query_row(params![id.as_str(), since], |row| row.get(0))?;
         let since_looked_more = more(since_total, since_looked.len());

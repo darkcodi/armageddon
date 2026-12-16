@@ -89,6 +89,7 @@ impl Store {
                         &tx,
                         &row.id,
                         &approval.idempotency_key,
+                        &ProposalState::Pending,
                         now,
                         &mut Executed::default(),
                     )?;
@@ -199,14 +200,20 @@ impl Store {
         params: &RestoreProposal,
         now: jiff::Timestamp,
     ) -> Result<ProposalBrief, CallError> {
-        let to = ProposalState::Pending;
-        self.dispose(
+        // One whose target changed while it was away comes back stale (`stale`).
+        self.dispose_with(
             &params.id,
             &RESTORABLE,
             ForSuggestion::Allowed,
-            to,
+            ProposalState::Pending,
             false,
             now,
+            |tx, row| {
+                if let Some(stale) = super::stale::changed(tx, row)? {
+                    set_state(tx, &row.id, &stale, now)?;
+                }
+                Ok(())
+            },
         )
     }
 

@@ -184,7 +184,7 @@ event ─▶ ingest: validate, dedupe, revisions, late ─▶ correlate: subject
 | Failed | `failed`, or `rejected` for a reason not listed below |
 | Not sent: conditions changed | `rejected` with `precondition_failed`, or the daemon's own check before sending |
 | Unknown | `unknown`: amber until you answer *Did it post?* |
-| Stale | The source changed after drafting; it must be re-checked before it can be approved |
+| Stale | Its target changed after drafting; it must be re-checked before it can be approved |
 | Expired | The deadline passed before the action began |
 | Deferred, Dismissed, Hidden by a rule | Dispositions of the proposal |
 

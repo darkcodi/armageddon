@@ -9,7 +9,7 @@ use super::*;
 use crate::store::schema::MIGRATIONS;
 
 /// The tables that hold rows.
-fn tables(conn: &Connection) -> Vec<String> {
+pub(super) fn tables(conn: &Connection) -> Vec<String> {
     conn.prepare(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
            AND name NOT LIKE 'events_fts%' ORDER BY rowid",
@@ -21,7 +21,7 @@ fn tables(conn: &Connection) -> Vec<String> {
     .collect()
 }
 
-fn columns(conn: &Connection, table: &str, schema: &str) -> Vec<String> {
+pub(super) fn columns(conn: &Connection, table: &str, schema: &str) -> Vec<String> {
     conn.prepare(&format!(
         "SELECT name FROM pragma_table_info('{table}', '{schema}')"
     ))
@@ -33,7 +33,7 @@ fn columns(conn: &Connection, table: &str, schema: &str) -> Vec<String> {
 }
 
 /// Every table, index and trigger, each as its SQL with its spaces collapsed.
-fn schema(conn: &Connection) -> Vec<String> {
+pub(super) fn schema(conn: &Connection) -> Vec<String> {
     let mut all: Vec<String> = conn
         .prepare("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE sql IS NOT NULL")
         .unwrap()
@@ -55,7 +55,7 @@ fn schema(conn: &Connection) -> Vec<String> {
 }
 
 /// Every row of `table`, as its version-7 `columns`, in their order.
-fn rows(conn: &Connection, table: &str, columns: &[String]) -> Vec<String> {
+pub(super) fn rows(conn: &Connection, table: &str, columns: &[String]) -> Vec<String> {
     let list = columns.join(", ");
     let order: Vec<String> = (1..=columns.len()).map(|n| n.to_string()).collect();
     let mut stmt = conn
@@ -115,13 +115,15 @@ fn a_version_7_database_keeps_every_row() {
         reply(&mut source, "counting");
     }
 
-    // A version-7 database with those rows: the store, with V8 undone. Its schema is exactly a
+    // A version-7 database with those rows: the store, with V9 and V8 undone. Its schema is exactly a
     // fresh version 7's, so the rows are as real calls left them, every trigger passed.
     let path = dir.path().join("v7.db");
     std::fs::copy(&source_path, &path).unwrap();
     let mut want = Vec::new();
     {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(super::activity_migration::UNDO_V9)
+            .unwrap();
         conn.execute_batch(
             "DROP TABLE workstream_links; DROP TABLE workstream_events; DROP TABLE event_refs;
              DROP TABLE notes; DROP TABLE commitments; DROP TABLE watches;

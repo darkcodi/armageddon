@@ -11,6 +11,8 @@
 //!   `WakeAt` of when it comes back or ends ([`workstreams`]).
 //! - **Workstreams** ([`workstreams`]) link events by exact refs, inside ingest's transaction,
 //!   and hold what you watch for, promised and noted.
+//! - **Your own event** is matched to the action it is the result of, whichever comes first
+//!   ([`results`]); a change to the event a card acts on makes it **stale** ([`stale`]).
 //! - **Autonomy** ([`autonomy`]) decides what a proposal's level does when it is made, and
 //!   whether Approve sends at once or counts down.
 //! - **Answers and refusals are proto's local-API types**: a [`ProposalBrief`], a `conflict`
@@ -32,6 +34,7 @@
 //! The rules of each call against each state are [`proposals`](armageddon_proto::local_api::proposals)'
 //! docs; the table in `tests/table.rs` checks every one.
 
+mod activity;
 mod approve;
 mod autonomy;
 mod countdown;
@@ -39,12 +42,15 @@ mod dispositions;
 mod executor;
 mod propose;
 mod read;
+mod recent;
+mod results;
+mod stale;
 #[cfg(test)]
 mod tests;
 mod workstreams;
 
 pub(in crate::store) use countdown::forget as forget_countdowns;
-pub(in crate::store) use workstreams::{Arrived, ingested as workstreams_ingested};
+pub(in crate::store) use workstreams::Arrived;
 pub use workstreams::{WATCH_GRACE, WATCH_LIFE};
 
 use armageddon_proto::error::Problem;
@@ -391,6 +397,24 @@ fn answer(conn: &Connection, id: &ProposalId) -> Result<ProposalBrief, StoreErro
 
 // ---------------------------------------------------------------------------------------------
 // Writes every call shares.
+
+/// What an event `bridge` brought does here, inside ingest's transaction, for every event
+/// stored (new, updated or a duplicate) as `rowid`: your own is matched to the action it is the
+/// result of, first, so it fires no watch ([`results`]); it joins its workstreams and may fire a
+/// watch ([`workstreams`]); a change to a card's target stales it ([`stale`]).
+pub(in crate::store) fn ingested(
+    conn: &Connection,
+    bridge: &BridgeId,
+    rowid: i64,
+    event: &armageddon_proto::Event,
+    arrived: Arrived,
+    now: jiff::Timestamp,
+    out: &mut crate::effects::Executed,
+) -> Result<(), StoreError> {
+    results::ingested(conn, bridge, rowid, event, arrived, out)?;
+    workstreams::ingested(conn, bridge, rowid, event, arrived, now, out)?;
+    stale::ingested(conn, bridge, event, arrived, now, out)
+}
 
 /// Moves `id` to `state` at `now`: the state, its name for the indexes, whether it needs you, and
 /// a deferral's time for [`Store::next_wake`](crate::store::Store::next_wake), all from the one

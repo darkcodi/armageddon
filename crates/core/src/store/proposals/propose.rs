@@ -159,8 +159,8 @@ impl Store {
         tx.prepare_cached(
             "INSERT INTO proposals
                (id, workstream_id, created_at, about, place, cause, why_now, bridge_id, kind,
-                revision, state, state_name, state_at, needs_you, dev_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?3, ?12, ?13)",
+                revision, state, state_name, state_at, needs_you, dev_key, target)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?3, ?12, ?13, ?14)",
         )?
         .execute(params![
             id.as_str(),
@@ -175,7 +175,8 @@ impl Store {
             json(Some(&pending))?,
             state_str(pending.name()),
             pending.needs_you(),
-            params.key.as_str()
+            params.key.as_str(),
+            basis::target(&params.kind, &params.payload).map(|r| r.as_str().to_owned())
         ])?;
         tx.prepare_cached(
             "INSERT INTO revisions

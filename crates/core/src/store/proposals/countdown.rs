@@ -9,7 +9,7 @@
 //!   down goes at once, and its deadline decides: past it, the executor makes it `expired`.
 //! - **Withdrawn** back to `pending`, with no Activity item, by a cancel, a new revision (a
 //!   draft, an edit), a level that no longer allows it (only those `by: countdown`), or its
-//!   bridge's removal ([`withdraw`]).
+//!   bridge's removal; or to `stale`, by a change to its target ([`withdraw`]).
 //! - An approval covers its revision only: a live countdown's approval is always the
 //!   proposal's current revision's.
 
@@ -89,11 +89,12 @@ pub(super) fn start(
 }
 
 /// Withdraws the countdown `key` of `proposal`: its approval is withdrawn, its row gone, and
-/// the proposal pending again, with no Activity item. `changed` says so.
+/// the proposal `to`, pending again or stale, with no Activity item. `changed` says so.
 pub(super) fn withdraw(
     conn: &Connection,
     proposal: &ProposalId,
     key: &IdempotencyKey,
+    to: &ProposalState,
     now: jiff::Timestamp,
     out: &mut Executed,
 ) -> Result<(), StoreError> {
@@ -101,12 +102,12 @@ pub(super) fn withdraw(
         .execute(params![key.as_str(), ns(now.into())?])?;
     conn.prepare_cached("DELETE FROM countdowns WHERE idempotency_key = ?1")?
         .execute([key.as_str()])?;
-    set_state(conn, proposal, &ProposalState::Pending, now)?;
+    set_state(conn, proposal, to, now)?;
     out.changed.push(Changed {
         proposal: proposal.clone(),
         key: key.clone(),
         from: StateName::CountingDown,
-        to: StateName::Pending,
+        to: to.name(),
     });
     Ok(())
 }
@@ -165,7 +166,7 @@ pub(super) fn recheck(
             level,
             armageddon_proto::local_api::autonomy::Level::Countdown { .. }
         ) {
-            withdraw(conn, &id, &key, now, out)?;
+            withdraw(conn, &id, &key, &ProposalState::Pending, now, out)?;
         }
     }
     Ok(())
@@ -180,7 +181,7 @@ pub(in crate::store) fn forget(
     out: &mut Executed,
 ) -> Result<(), StoreError> {
     for (key, id) in live(conn, "p.bridge_id = ?1", [bridge.as_str()])? {
-        withdraw(conn, &id, &key, now, out)?;
+        withdraw(conn, &id, &key, &ProposalState::Pending, now, out)?;
     }
     for table in ["autonomy_levels", "autonomy_overrides"] {
         conn.execute(
@@ -248,6 +249,7 @@ impl Store {
             &tx,
             &row.id,
             &approval.idempotency_key,
+            &ProposalState::Pending,
             now,
             &mut Executed::default(),
         )?;

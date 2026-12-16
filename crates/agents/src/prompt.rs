@@ -24,61 +24,9 @@ use std::io;
 
 use serde::Serialize;
 
-/// The characters escaped in a data block: Unicode 18.0's Default_Ignorable_Code_Point
-/// (DerivedCoreProperties.txt), every Cc and Cf (UnicodeData.txt), and U+2028 and U+2029.
-/// That is bidi controls, zero-width characters, the Hangul fillers, variation selectors,
-/// tag characters and the rest of U+E0000–E0FFF: what is drawn as nothing, or reorders what
-/// is drawn. Sorted, not overlapping, inclusive.
-pub const ESCAPED: [(u32, u32); 27] = [
-    (0x0000, 0x001F),
-    (0x007F, 0x009F),
-    (0x00AD, 0x00AD),
-    (0x034F, 0x034F),
-    (0x0600, 0x0605),
-    (0x061C, 0x061C),
-    (0x06DD, 0x06DD),
-    (0x070F, 0x070F),
-    (0x0890, 0x0891),
-    (0x08E2, 0x08E2),
-    (0x115F, 0x1160),
-    (0x17B4, 0x17B5),
-    (0x180B, 0x180F),
-    (0x200B, 0x200F),
-    (0x2028, 0x202E),
-    (0x2060, 0x206F),
-    (0x3164, 0x3164),
-    (0xFE00, 0xFE0F),
-    (0xFEFF, 0xFEFF),
-    (0xFFA0, 0xFFA0),
-    (0xFFF0, 0xFFFB),
-    (0x110BD, 0x110BD),
-    (0x110CD, 0x110CD),
-    (0x13430, 0x1343F),
-    (0x1BCA0, 0x1BCA3),
-    (0x1D173, 0x1D17A),
-    (0xE0000, 0xE0FFF),
-];
-
-/// Whether `c` is written as an escape in a data block.
-pub fn is_escaped(c: char) -> bool {
-    let c = u32::from(c);
-    ESCAPED
-        .binary_search_by(|&(lo, hi)| {
-            if hi < c {
-                std::cmp::Ordering::Less
-            } else if lo > c {
-                std::cmp::Ordering::Greater
-            } else {
-                std::cmp::Ordering::Equal
-            }
-        })
-        .is_ok()
-}
-
-/// Removes every escaped character: for model text shown as such (a `why_now`).
-pub fn without_escaped(text: &str) -> String {
-    text.chars().filter(|c| !is_escaped(*c)).collect()
-}
+/// The characters escaped in a data block, and checked for in a bridge's short texts:
+/// proto's table.
+pub use armageddon_proto::text::{ESCAPED, is_escaped, without_escaped};
 
 /// A prompt's nonce: 128 random bits, written as 32 lowercase hex digits.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -324,38 +272,6 @@ impl serde_json::ser::Formatter for Escaping {
 mod tests {
     use super::*;
     use serde_json::{Value, json};
-
-    #[test]
-    fn the_table_is_sorted_and_apart() {
-        for w in ESCAPED.windows(2) {
-            let [(a0, a1), (b0, _)] = [w[0], w[1]];
-            assert!(a0 <= a1 && a1 + 1 < b0, "{w:x?}");
-        }
-        for c in [
-            '\u{0}',
-            '\u{7f}',
-            '\u{9f}',
-            '\u{202e}',
-            '\u{3164}',
-            '\u{e0041}',
-            '\u{2029}',
-        ] {
-            assert!(is_escaped(c), "{c:?}");
-        }
-        for c in [
-            'a',
-            ' ',
-            'é',
-            'Я',
-            '＜',
-            '‹',
-            '\u{a0}',
-            '\u{2027}',
-            '\u{e1000}',
-        ] {
-            assert!(!is_escaped(c), "{c:?}");
-        }
-    }
 
     #[test]
     fn escaped_characters_read_back_exactly() {

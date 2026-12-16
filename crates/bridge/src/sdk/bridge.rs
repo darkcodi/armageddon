@@ -11,8 +11,9 @@ use crate::Pacer;
 use armageddon_proto::actions::ActionRequest;
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::{Account, ActionKindDecl, BridgeInfo, RequestKindDecl, Scope};
-use armageddon_proto::limits::DEFAULT_MAX_IN_FLIGHT;
+use armageddon_proto::limits::{DEFAULT_MAX_IN_FLIGHT, MAX_PRECONDITIONS};
 use armageddon_proto::requests::RequestCall;
+use armageddon_proto::text::Bounded;
 use armageddon_proto::vocab::{StandardActionKind, StandardRequestKind};
 use armageddon_proto::{
     ActionKind, BridgeState, ErrorCode, Event, EventKind, IdempotencyKey, PreconditionName,
@@ -355,11 +356,22 @@ impl Describe {
                     )),
                 }
             }
+            let count = names.len();
+            let Ok(preconditions) = names.try_into() else {
+                problems.push(Problem::new(
+                    format!("action_kinds[{i}].preconditions"),
+                    format!(
+                        "{count} declared; an action kind declares at most {MAX_PRECONDITIONS} \
+                         (SPEC §8.1)"
+                    ),
+                ));
+                continue;
+            };
             action_kinds.push(ActionKindDecl {
                 kind,
                 label,
                 payload_schema,
-                preconditions: names,
+                preconditions,
             });
         }
         if !action_kinds
@@ -370,7 +382,7 @@ impl Describe {
                 kind: StandardActionKind::TestEcho.into(),
                 label: "Test".to_owned(),
                 payload_schema: None,
-                preconditions: Vec::new(),
+                preconditions: Bounded::new(),
             });
         }
         let mut request_kinds = Vec::new();

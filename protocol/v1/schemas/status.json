@@ -36,6 +36,8 @@
   "description": "`POST /v1/status`: a one-line state change (SPEC §8.5).",
   "properties": {
     "message": {
+      "description": "Kept as at most 300 characters, without those that hide or reorder text: the daemon cleans and cuts it as it reads it (SPEC §8.5).",
+      "maxLength": 300,
       "type": [
         "string",
         "null"

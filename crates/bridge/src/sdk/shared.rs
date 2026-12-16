@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use armageddon_proto::hello::{ActionKindDecl, BridgeInfo, HelloLimits, RequestKindDecl, Scope};
-use armageddon_proto::limits::MAX_SCOPES;
+use armageddon_proto::limits::{MAX_MESSAGE_CHARS, MAX_SCOPES};
 use armageddon_proto::text::Bounded;
 use armageddon_proto::vocab::StandardRequestKind;
 use armageddon_proto::{
@@ -106,6 +106,15 @@ impl std::fmt::Debug for Shared {
     }
 }
 
+/// `status` with its message as the daemon keeps it: often an outside system's error text, so
+/// it is cleaned and cut rather than refused (SPEC §8.5).
+fn cleaned(mut status: StatusPush) -> StatusPush {
+    status.message = status
+        .message
+        .map(|m| armageddon_proto::text::cleaned(&m, MAX_MESSAGE_CHARS));
+    status
+}
+
 fn status(state: BridgeState, message: impl Into<String>) -> StatusPush {
     StatusPush {
         state,
@@ -189,7 +198,7 @@ impl Shared {
                 "Events are waiting to be sent: the outbox is full",
             );
         }
-        current
+        cleaned(current)
     }
 
     /// The state health answers: `error` while the daemon refuses the token or hello, else the
@@ -200,10 +209,10 @@ impl Shared {
             return status(BridgeState::Error, "The daemon refused this bridge's token");
         }
         if let Some(why) = &own.hello_refused {
-            return status(
+            return cleaned(status(
                 BridgeState::Error,
                 format!("The daemon refused this bridge's hello: {why}"),
-            );
+            ));
         }
         Self::own_status(&own)
     }
@@ -372,9 +381,9 @@ impl Shared {
             message: state.message,
             account: configured.account,
             scopes,
-            event_kinds: d.event_kinds.clone(),
-            action_kinds: d.action_kinds.clone(),
-            request_kinds,
+            event_kinds: bounded(d.event_kinds.clone(), "event_kinds")?,
+            action_kinds: bounded(d.action_kinds.clone(), "action_kinds")?,
+            request_kinds: bounded(request_kinds, "request_kinds")?,
             settings_schema: d.settings_schema.clone(),
             limits: Some(HelloLimits {
                 max_in_flight: Some(d.max_in_flight),
@@ -425,4 +434,18 @@ impl Shared {
             })
             .collect()
     }
+}
+
+/// `items` as a hello's list, or the problem at `path` when there are too many.
+fn bounded<T, const MAX: usize>(
+    items: Vec<T>,
+    path: &str,
+) -> Result<Bounded<T, MAX>, Vec<armageddon_proto::Problem>> {
+    let count = items.len();
+    Bounded::try_from(items).map_err(|_| {
+        vec![armageddon_proto::Problem::new(
+            path,
+            format!("{count} declared; a bridge declares at most {MAX} (SPEC §8.1)"),
+        )]
+    })
 }

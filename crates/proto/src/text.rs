@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::limits::{
     InvalidValue, MAX_ACTION_TEXT_CHARS, MAX_CONTEXT_TEXT_BYTES, MAX_FIELD_STRING_BYTES,
-    MAX_RAW_BYTES, MAX_RESULT_BYTES, MAX_TEXT_BYTES,
+    MAX_LABEL_CHARS, MAX_MESSAGE_CHARS, MAX_RAW_BYTES, MAX_RESULT_BYTES, MAX_TEXT_BYTES,
 };
 use crate::macros::checked_string;
 
@@ -50,6 +50,98 @@ checked_string! {
         Ok(())
     };
     schema = {"type": "string", "maxLength": MAX_ACTION_TEXT_CHARS, "description": "At most 40,000 characters"};
+}
+
+/// The characters a text can't show safely: Unicode 18.0's Default_Ignorable_Code_Point
+/// (DerivedCoreProperties.txt), every Cc and Cf (UnicodeData.txt), and U+2028 and U+2029.
+/// That is bidi controls, zero-width characters, the Hangul fillers, variation selectors,
+/// tag characters and the rest of U+E0000–E0FFF: what is drawn as nothing, or reorders what
+/// is drawn. Sorted, not overlapping, inclusive.
+pub const ESCAPED: [(u32, u32); 27] = [
+    (0x0000, 0x001F),
+    (0x007F, 0x009F),
+    (0x00AD, 0x00AD),
+    (0x034F, 0x034F),
+    (0x0600, 0x0605),
+    (0x061C, 0x061C),
+    (0x06DD, 0x06DD),
+    (0x070F, 0x070F),
+    (0x0890, 0x0891),
+    (0x08E2, 0x08E2),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x200B, 0x200F),
+    (0x2028, 0x202E),
+    (0x2060, 0x206F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFEFF, 0xFEFF),
+    (0xFFA0, 0xFFA0),
+    (0xFFF0, 0xFFFB),
+    (0x110BD, 0x110BD),
+    (0x110CD, 0x110CD),
+    (0x13430, 0x1343F),
+    (0x1BCA0, 0x1BCA3),
+    (0x1D173, 0x1D17A),
+    (0xE0000, 0xE0FFF),
+];
+
+/// Whether `c` is one of [`ESCAPED`]: refused in a hello's short texts (SPEC §8.1), cleaned
+/// from runtime messages, and written as an escape in an agent's data block.
+pub fn is_escaped(c: char) -> bool {
+    let c = u32::from(c);
+    ESCAPED
+        .binary_search_by(|&(lo, hi)| {
+            if hi < c {
+                std::cmp::Ordering::Less
+            } else if lo > c {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        })
+        .is_ok()
+}
+
+/// Removes every character of [`ESCAPED`]: for text shown as such (a model's `why_now`).
+pub fn without_escaped(text: &str) -> String {
+    text.chars().filter(|c| !is_escaped(*c)).collect()
+}
+
+/// Why `text` can't be one of a hello's short texts (SPEC §8.1): over `max` characters, or
+/// holding a character of [`ESCAPED`], the first named by its code point. `None` if it can.
+pub fn short_text_problem(text: &str, max: usize) -> Option<String> {
+    if let Some(c) = text.chars().find(|c| is_escaped(*c)) {
+        return Some(format!(
+            "holds U+{:04X}, which hides or reorders what is shown",
+            u32::from(c)
+        ));
+    }
+    let chars = text.chars().count();
+    (chars > max).then(|| format!("{chars} characters; at most {max}"))
+}
+
+/// `text` without the characters of [`ESCAPED`], and cut to at most `max` characters with
+/// "…" where it was cut: what is kept of a runtime message (SPEC §8.5, §9.1).
+pub fn cleaned(text: &str, max: usize) -> String {
+    let kept = without_escaped(text);
+    if kept.chars().count() <= max {
+        return kept;
+    }
+    let mut cut: String = kept.chars().take(max.saturating_sub(1)).collect();
+    cut.push('…');
+    cut
+}
+
+/// A runtime `message`, [`cleaned`] to [`MAX_MESSAGE_CHARS`] as it is read.
+pub fn cleaned_message<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.map(|m| cleaned(&m, MAX_MESSAGE_CHARS)))
+}
+
+/// A health answer's `version`, [`cleaned`] to [`MAX_LABEL_CHARS`] as it is read.
+pub fn cleaned_version<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.map(|v| cleaned(&v, MAX_LABEL_CHARS)))
 }
 
 fn bytes_at_most(value: &str, what: &str, limit: usize) -> Result<(), InvalidValue> {
@@ -376,6 +468,70 @@ pub(crate) fn compact_size(value: &Value) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_table_is_sorted_and_apart() {
+        for w in ESCAPED.windows(2) {
+            let [(a0, a1), (b0, _)] = [w[0], w[1]];
+            assert!(a0 <= a1 && a1 + 1 < b0, "{w:x?}");
+        }
+        for c in [
+            '\u{0}',
+            '\u{7f}',
+            '\u{9f}',
+            '\u{202e}',
+            '\u{3164}',
+            '\u{e0041}',
+            '\u{2029}',
+        ] {
+            assert!(is_escaped(c), "{c:?}");
+        }
+        for c in [
+            'a',
+            ' ',
+            'é',
+            'Я',
+            '＜',
+            '‹',
+            '\u{a0}',
+            '\u{2027}',
+            '\u{e1000}',
+        ] {
+            assert!(!is_escaped(c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn a_short_text_is_refused_past_its_bound_or_with_a_character_it_cant_show() {
+        assert_eq!(short_text_problem(&"é".repeat(100), 100), None);
+        assert_eq!(
+            short_text_problem(&"é".repeat(101), 100).as_deref(),
+            Some("101 characters; at most 100")
+        );
+        for (text, code) in [
+            ("abc\u{202e}cba", "U+202E"),
+            ("line\u{2028}two", "U+2028"),
+            ("tab\there", "U+0009"),
+            ("zero\u{200b}width", "U+200B"),
+            ("tag\u{e0041}", "U+E0041"),
+        ] {
+            let problem = short_text_problem(text, 100).unwrap();
+            assert!(problem.starts_with(&format!("holds {code},")), "{problem}");
+        }
+    }
+
+    #[test]
+    fn a_runtime_message_is_cleaned_and_cut_at_its_bound() {
+        assert_eq!(cleaned("ok", 300), "ok");
+        assert_eq!(cleaned(&"a".repeat(300), 300), "a".repeat(300));
+        let cut = cleaned(&"я".repeat(301), 300);
+        assert_eq!(cut.chars().count(), 300);
+        assert!(cut.ends_with("я…"), "{cut}");
+        assert_eq!(cleaned("evil\u{202e}txt.exe\u{2029}", 300), "eviltxt.exe");
+        // Cleaned first, then cut: what is dropped doesn't count.
+        let padded = format!("{}{}", "\u{200b}".repeat(50), "b".repeat(300));
+        assert_eq!(cleaned(&padded, 300), "b".repeat(300));
+    }
 
     #[test]
     fn every_bounded_text_is_too_large_one_past_its_limit() {

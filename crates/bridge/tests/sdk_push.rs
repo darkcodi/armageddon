@@ -493,6 +493,38 @@ async fn a_status_goes_at_once_and_the_latest_wins() {
     assert_eq!(health(&started).await["message"], "Behind by 2 hours");
 }
 
+/// A status message is often an outside system's error text: the SDK cleans and cuts it, so
+/// the daemon and health get at most 300 characters with nothing that hides or reorders text.
+#[tokio::test]
+async fn a_status_message_is_cleaned_and_cut_before_it_is_told() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    // Once the hello is taken, so the status goes as a push of its own.
+    started.ctx().push_events(vec![event(1)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/events"))
+        .await;
+    let raw = format!("source says \u{202e}gnp.exe\u{2028}{}", "x".repeat(400));
+    started
+        .ctx()
+        .set_status(BridgeState::Degraded, Some(raw), None);
+    let seen = daemon
+        .wait_for(WITHIN, |s| {
+            s.iter()
+                .any(|s| s.path == "/v1/status" && s.body["state"] == "degraded")
+        })
+        .await;
+    let told = seen.iter().rfind(|s| s.path == "/v1/status").unwrap().body["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(told.chars().count(), 300);
+    assert!(told.starts_with("source says gnp.exexxx"), "{told}");
+    assert!(told.ends_with("x…"), "{told}");
+    assert_eq!(health(&started).await["message"], told.as_str());
+}
+
 /// At the cap, events are refused whole, and the bridge says it is degraded; reports are still
 /// taken.
 #[tokio::test]

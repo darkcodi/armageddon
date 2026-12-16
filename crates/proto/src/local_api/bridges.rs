@@ -333,14 +333,14 @@ impl HelloFacts {
             system: hello.system.clone(),
             account: hello.account.clone(),
             scopes: hello.scopes.to_vec(),
-            event_kinds: hello.event_kinds.clone(),
+            event_kinds: hello.event_kinds.to_vec(),
             action_kinds: hello
                 .action_kinds
                 .iter()
                 .map(|decl| ActionKindFacts {
                     kind: decl.kind.clone(),
                     label: decl.label.clone(),
-                    preconditions: decl.preconditions.clone(),
+                    preconditions: decl.preconditions.to_vec(),
                 })
                 .collect(),
             request_kinds: hello

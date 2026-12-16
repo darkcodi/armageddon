@@ -10,9 +10,12 @@ use serde_json::{Value, json};
 
 use crate::error::Problem;
 use crate::ids::{BridgeId, LoopbackUrl, OpaqueId, ProtocolVersion, ScopeId, System};
-use crate::limits::{DEFAULT_MAX_IN_FLIGHT, MAX_SCOPES};
+use crate::limits::{
+    DEFAULT_MAX_IN_FLIGHT, MAX_HELLO_SCHEMA_BYTES, MAX_KINDS, MAX_LABEL_CHARS, MAX_MESSAGE_CHARS,
+    MAX_PRECONDITIONS, MAX_SCOPES,
+};
 use crate::serde_util::{allow_null, is_default, or_default};
-use crate::text::Bounded;
+use crate::text::{Bounded, cleaned_message, cleaned_version, short_text_problem};
 use crate::time::Timestamp;
 use crate::vocab::{
     ActionKind, EventKind, PreconditionName, RequestKind, StandardActionKind, StandardRequestKind,
@@ -29,19 +32,21 @@ pub struct Hello {
     /// The ref system this bridge speaks for.
     pub system: System,
     pub state: BridgeState,
+    /// At most 300 characters, none of them one that hides or reorders text (SPEC §8.1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 300))]
     pub message: Option<String>,
     /// Who actions are performed as.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<Account>,
     /// What the bridge watches; at most 200.
     pub scopes: Bounded<Scope, MAX_SCOPES>,
-    /// The kinds it may emit.
-    pub event_kinds: Vec<EventKind>,
-    /// The actions it performs. `test.echo` must be one (SPEC §8.1).
-    pub action_kinds: Vec<ActionKindDecl>,
-    /// The requests it answers. `test.ping` must be one.
-    pub request_kinds: Vec<RequestKindDecl>,
+    /// The kinds it may emit; at most 100.
+    pub event_kinds: Bounded<EventKind, MAX_KINDS>,
+    /// The actions it performs; at most 100. `test.echo` must be one (SPEC §8.1).
+    pub action_kinds: Bounded<ActionKindDecl, MAX_KINDS>,
+    /// The requests it answers; at most 100. `test.ping` must be one.
+    pub request_kinds: Bounded<RequestKindDecl, MAX_KINDS>,
     /// The bridge's settings as a JSON Schema (SPEC §14). Absent: nothing the app can edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub settings_schema: Option<Value>,
@@ -56,6 +61,105 @@ impl Hello {
             .as_ref()
             .and_then(|l| l.max_in_flight)
             .unwrap_or(DEFAULT_MAX_IN_FLIGHT)
+    }
+
+    /// Each schema the hello carries, with its path: settings, then each action kind's payload,
+    /// then each request kind's params and result.
+    pub fn schemas(&self) -> Vec<(String, &Value)> {
+        let mut out = Vec::new();
+        if let Some(schema) = &self.settings_schema {
+            out.push(("settings_schema".to_owned(), schema));
+        }
+        for (i, a) in self.action_kinds.iter().enumerate() {
+            if let Some(schema) = &a.payload_schema {
+                out.push((format!("action_kinds[{i}].payload_schema"), schema));
+            }
+        }
+        for (i, r) in self.request_kinds.iter().enumerate() {
+            if let Some(schema) = &r.params_schema {
+                out.push((format!("request_kinds[{i}].params_schema"), schema));
+            }
+            if let Some(schema) = &r.result_schema {
+                out.push((format!("request_kinds[{i}].result_schema"), schema));
+            }
+        }
+        out
+    }
+
+    /// The size of the hello's schemas together, as compact JSON.
+    pub fn schema_bytes(&self) -> usize {
+        self.schemas().iter().map(|(_, s)| json_bytes(s)).sum()
+    }
+
+    /// Over [`MAX_HELLO_SCHEMA_BYTES`]: one problem, at the schema that passes the bound.
+    fn schema_size_problem(&self) -> Option<Problem> {
+        let total = self.schema_bytes();
+        if total <= MAX_HELLO_SCHEMA_BYTES {
+            return None;
+        }
+        let mut sum = 0;
+        let at = self
+            .schemas()
+            .into_iter()
+            .find(|(_, s)| {
+                sum += json_bytes(s);
+                sum > MAX_HELLO_SCHEMA_BYTES
+            })
+            .map_or_else(|| "settings_schema".to_owned(), |(path, _)| path);
+        Some(Problem::new(
+            at,
+            format!(
+                "the hello's schemas hold {total} bytes together; at most \
+                 {MAX_HELLO_SCHEMA_BYTES}, since compiling one takes about 190 times its size in \
+                 memory (SPEC §8.1)"
+            ),
+        ))
+    }
+
+    /// The texts the app shows, each at most its bound and with nothing that hides or reorders
+    /// what is shown (SPEC §8.1).
+    fn text_problems(&self) -> Vec<Problem> {
+        let mut texts: Vec<(String, &str, usize)> = vec![
+            ("bridge.name".to_owned(), &self.bridge.name, MAX_LABEL_CHARS),
+            (
+                "bridge.version".to_owned(),
+                &self.bridge.version,
+                MAX_LABEL_CHARS,
+            ),
+        ];
+        if let Some(message) = &self.message {
+            texts.push(("message".to_owned(), message, MAX_MESSAGE_CHARS));
+        }
+        if let Some(account) = &self.account {
+            if let Some(name) = &account.name {
+                texts.push(("account.name".to_owned(), name, MAX_LABEL_CHARS));
+            }
+            if let Some(name) = &account.display_name {
+                texts.push(("account.display_name".to_owned(), name, MAX_LABEL_CHARS));
+            }
+        }
+        for (i, scope) in self.scopes.iter().enumerate() {
+            texts.push((format!("scopes[{i}].label"), &scope.label, MAX_LABEL_CHARS));
+            texts.push((format!("scopes[{i}].kind"), &scope.kind, MAX_LABEL_CHARS));
+        }
+        for (i, a) in self.action_kinds.iter().enumerate() {
+            texts.push((
+                format!("action_kinds[{i}].label"),
+                &a.label,
+                MAX_LABEL_CHARS,
+            ));
+        }
+        for (i, r) in self.request_kinds.iter().enumerate() {
+            if let Some(label) = &r.label {
+                texts.push((format!("request_kinds[{i}].label"), label, MAX_LABEL_CHARS));
+            }
+        }
+        texts
+            .into_iter()
+            .filter_map(|(path, text, max)| {
+                short_text_problem(text, max).map(|why| Problem::new(path, why))
+            })
+            .collect()
     }
 
     /// The rules that span fields, each with SPEC's path, for `422 invalid_hello` (SPEC §8.1).
@@ -144,6 +248,9 @@ impl Hello {
                 "a settings schema is a JSON object (SPEC §14)",
             ));
         }
+        problems.extend(self.text_problems());
+        problems.extend(self.schema_size_problem());
+
         if let Some(schema) = &self.settings_schema {
             for place in crate::settings::SettingsSchema::hidden_secrets(schema) {
                 let path = if place.is_empty() {
@@ -162,10 +269,30 @@ impl Hello {
     }
 }
 
+/// The size of `value` as compact JSON, counted without building it.
+fn json_bytes(value: &Value) -> usize {
+    struct Count(usize);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 += buf.len();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut count = Count(0);
+    // Writing a `Value` to a writer that never fails can't fail.
+    let _ = serde_json::to_writer(&mut count, value);
+    count.0
+}
+
 /// The bridge, for display.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct BridgeInfo {
+    #[schemars(length(max = 100))]
     pub name: String,
+    #[schemars(length(max = 100))]
     pub version: String,
 }
 
@@ -175,8 +302,10 @@ pub struct BridgeInfo {
 pub struct Account {
     pub id: OpaqueId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 100))]
     pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 100))]
     pub display_name: Option<String>,
 }
 
@@ -184,8 +313,10 @@ pub struct Account {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Scope {
     pub id: ScopeId,
+    #[schemars(length(max = 100))]
     pub label: String,
     /// Free-form: `channel`, `search`, `project`, `queue`, …
+    #[schemars(length(max = 100))]
     pub kind: String,
     /// How often it is scanned. `null` means on events only, which is never counted as stale.
     #[serde(default)]
@@ -196,14 +327,15 @@ pub struct Scope {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct ActionKindDecl {
     pub kind: ActionKind,
+    #[schemars(length(max = 100))]
     pub label: String,
     /// A JSON Schema for the payload; `null` for a standard kind, whose schema is SPEC's.
     #[serde(default)]
     pub payload_schema: Option<Value>,
-    /// The preconditions the bridge checks for this kind (SPEC §12.4).
+    /// The preconditions the bridge checks for this kind (SPEC §12.4); at most 20.
     #[serde(default, deserialize_with = "or_default")]
     #[schemars(transform = allow_null)]
-    pub preconditions: Vec<PreconditionName>,
+    pub preconditions: Bounded<PreconditionName, MAX_PRECONDITIONS>,
 }
 
 /// A request kind a bridge answers.
@@ -212,6 +344,7 @@ pub struct RequestKindDecl {
     pub kind: RequestKind,
     /// A few words the app shows for what the bridge answers: "Search pages".
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 100))]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub params_schema: Option<Value>,
@@ -326,7 +459,14 @@ impl fmt::Display for BridgeState {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct StatusPush {
     pub state: BridgeState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Kept as at most 300 characters, without those that hide or reorder text: the daemon
+    /// cleans and cuts it as it reads it (SPEC §8.5).
+    #[serde(
+        default,
+        deserialize_with = "cleaned_message",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(length(max = 300))]
     pub message: Option<String>,
     /// When the condition is expected to end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -337,9 +477,21 @@ pub struct StatusPush {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct Health {
     pub state: BridgeState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Cleaned and cut to 300 characters as it is read, as status's is (SPEC §9.1).
+    #[serde(
+        default,
+        deserialize_with = "cleaned_message",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(length(max = 300))]
     pub message: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// Cleaned and cut to 100 characters as it is read.
+    #[serde(
+        default,
+        deserialize_with = "cleaned_version",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(length(max = 100))]
     pub version: Option<String>,
 }
 
@@ -478,6 +630,161 @@ mod tests {
             (err.code, err.field.as_deref()),
             (ErrorCode::TooLarge, Some("scopes"))
         );
+    }
+
+    fn problems(value: Value) -> Vec<(String, String)> {
+        from_value::<Hello>(value)
+            .unwrap()
+            .check()
+            .into_iter()
+            .map(|p| (p.path, p.message))
+            .collect()
+    }
+
+    #[test]
+    fn each_short_text_is_bounded_and_shows_nothing_hidden_at_its_path() {
+        let paths = [
+            "bridge.name",
+            "bridge.version",
+            "account.name",
+            "account.display_name",
+            "scopes[0].label",
+            "scopes[0].kind",
+            "action_kinds[0].label",
+            "request_kinds[0].label",
+        ];
+        let with = |text: &str| {
+            let mut value = hello();
+            value["bridge"] = json!({"name": text, "version": text});
+            value["account"] = json!({"id": "U1", "name": text, "display_name": text});
+            value["scopes"] = json!([{"id": "a", "label": text, "kind": text}]);
+            value["action_kinds"][0]["label"] = json!(text);
+            value["request_kinds"][0]["label"] = json!(text);
+            value
+        };
+        assert_eq!(problems(with(&"é".repeat(100))), []);
+        let over = problems(with(&"é".repeat(101)));
+        assert_eq!(over.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), paths);
+        assert!(
+            over.iter().all(|p| p.1 == "101 characters; at most 100"),
+            "{over:?}"
+        );
+        for hidden in [
+            "\u{202e}",
+            "\u{2028}",
+            "\u{2029}",
+            "\u{200b}",
+            "\u{7}",
+            "\u{e0041}",
+        ] {
+            let found = problems(with(&format!("Pay{hidden}ments")));
+            assert_eq!(found.len(), paths.len(), "{hidden:?}: {found:?}");
+            assert!(
+                found.iter().all(|p| p.1.starts_with("holds U+")),
+                "{found:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn hello_s_message_is_bounded_at_300_and_refused_past_it() {
+        let mut value = hello();
+        value["message"] = json!("m".repeat(300));
+        assert_eq!(problems(value.clone()), []);
+        value["message"] = json!("m".repeat(301));
+        assert_eq!(
+            problems(value.clone()),
+            [(
+                "message".to_owned(),
+                "301 characters; at most 300".to_owned()
+            )]
+        );
+        value["message"] = json!("Set the \u{202e}token");
+        assert_eq!(problems(value)[0].0, "message");
+    }
+
+    #[test]
+    fn each_list_of_kinds_holds_at_most_100_and_preconditions_20() {
+        for (field, item) in [
+            ("event_kinds", json!("message.dm")),
+            ("action_kinds", json!({"kind": "test.echo", "label": "T"})),
+            ("request_kinds", json!({"kind": "test.ping"})),
+        ] {
+            let mut value = hello();
+            value[field] = json!(vec![item.clone(); 100]);
+            assert!(from_value::<Hello>(value.clone()).is_ok(), "{field}");
+            value[field] = json!(vec![item; 101]);
+            let err = from_value::<Hello>(value).unwrap_err();
+            assert_eq!(
+                (err.code, err.field.as_deref()),
+                (ErrorCode::TooLarge, Some(field))
+            );
+        }
+        let mut value = hello();
+        value["action_kinds"][0]["preconditions"] = json!(vec!["thread_exists"; 20]);
+        assert!(from_value::<Hello>(value.clone()).is_ok());
+        value["action_kinds"][0]["preconditions"] = json!(vec!["thread_exists"; 21]);
+        let err = from_value::<Hello>(value).unwrap_err();
+        assert_eq!(
+            (err.code, err.field.as_deref()),
+            (ErrorCode::TooLarge, Some("action_kinds[0].preconditions"))
+        );
+    }
+
+    /// A hello whose schemas come to `bytes` exactly: a settings schema of string properties,
+    /// and a payload schema whose title makes up the rest.
+    fn with_schemas(bytes: usize) -> Value {
+        let properties: serde_json::Map<String, Value> = (0..8000)
+            .map(|i| (format!("p{i:05}"), json!({"type": "string"})))
+            .collect();
+        let settings = json!({"type": "object", "properties": properties});
+        let empty = json!({"type": "object", "title": ""});
+        let pad = bytes - json_bytes(&settings) - json_bytes(&empty);
+        let mut value = hello();
+        value["settings_schema"] = settings;
+        value["action_kinds"][0]["payload_schema"] =
+            json!({"type": "object", "title": "x".repeat(pad)});
+        value
+    }
+
+    #[test]
+    fn the_schemas_together_are_bounded_at_256_kib_and_named_where_they_pass_it() {
+        let at = from_value::<Hello>(with_schemas(MAX_HELLO_SCHEMA_BYTES)).unwrap();
+        assert_eq!(at.schema_bytes(), MAX_HELLO_SCHEMA_BYTES);
+        assert_eq!(at.check(), []);
+        let past = from_value::<Hello>(with_schemas(MAX_HELLO_SCHEMA_BYTES + 1)).unwrap();
+        assert_eq!(past.schema_bytes(), MAX_HELLO_SCHEMA_BYTES + 1);
+        let found: Vec<_> = past
+            .check()
+            .into_iter()
+            .map(|p| (p.path, p.message))
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, "action_kinds[0].payload_schema");
+        assert!(
+            found[0]
+                .1
+                .starts_with("the hello's schemas hold 262145 bytes together; at most 262144"),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_runtime_message_is_cleaned_as_it_is_read() {
+        let raw = format!("Rate-limited \u{202e}{}", "z".repeat(400));
+        let value = json!({"state": "degraded", "message": raw});
+        let status: StatusPush = from_value(value.clone()).unwrap();
+        let health: Health = from_value(value).unwrap();
+        for message in [status.message.unwrap(), health.message.unwrap()] {
+            assert_eq!(message.chars().count(), 300);
+            assert!(message.starts_with("Rate-limited zz") && message.ends_with("z…"));
+        }
+        let health: Health =
+            from_value(json!({"state": "ok", "version": format!("1.{}\u{2028}", "9".repeat(200))}))
+                .unwrap();
+        assert_eq!(health.version.unwrap().chars().count(), 100);
+        let kept: Health = from_value(json!({"state": "ok", "message": "m".repeat(300)})).unwrap();
+        assert_eq!(kept.message.unwrap(), "m".repeat(300));
     }
 
     #[test]

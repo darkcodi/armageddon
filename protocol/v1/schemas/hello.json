@@ -5,6 +5,7 @@
       "description": "Who actions are performed as: the source's user id, handle and display name. The app shows it on every card, and the daemon uses it to recognise the user's own activity.",
       "properties": {
         "display_name": {
+          "maxLength": 100,
           "type": [
             "string",
             "null"
@@ -14,6 +15,7 @@
           "$ref": "#/$defs/OpaqueId"
         },
         "name": {
+          "maxLength": 100,
           "type": [
             "string",
             "null"
@@ -38,6 +40,7 @@
           "$ref": "#/$defs/ActionKind"
         },
         "label": {
+          "maxLength": 100,
           "type": "string"
         },
         "payload_schema": {
@@ -46,10 +49,11 @@
         },
         "preconditions": {
           "default": [],
-          "description": "The preconditions the bridge checks for this kind (SPEC §12.4).",
+          "description": "The preconditions the bridge checks for this kind (SPEC §12.4); at most 20.",
           "items": {
             "$ref": "#/$defs/PreconditionName"
           },
+          "maxItems": 20,
           "type": [
             "array",
             "null"
@@ -66,9 +70,11 @@
       "description": "The bridge, for display.",
       "properties": {
         "name": {
+          "maxLength": 100,
           "type": "string"
         },
         "version": {
+          "maxLength": 100,
           "type": "string"
         }
       },
@@ -157,6 +163,7 @@
         },
         "label": {
           "description": "A few words the app shows for what the bridge answers: \"Search pages\".",
+          "maxLength": 100,
           "type": [
             "string",
             "null"
@@ -188,9 +195,11 @@
         },
         "kind": {
           "description": "Free-form: `channel`, `search`, `project`, `queue`, …",
+          "maxLength": 100,
           "type": "string"
         },
         "label": {
+          "maxLength": 100,
           "type": "string"
         }
       },
@@ -225,10 +234,11 @@
       "description": "Who actions are performed as."
     },
     "action_kinds": {
-      "description": "The actions it performs. `test.echo` must be one (SPEC §8.1).",
+      "description": "The actions it performs; at most 100. `test.echo` must be one (SPEC §8.1).",
       "items": {
         "$ref": "#/$defs/ActionKindDecl"
       },
+      "maxItems": 100,
       "type": "array"
     },
     "base_url": {
@@ -239,10 +249,11 @@
       "$ref": "#/$defs/BridgeInfo"
     },
     "event_kinds": {
-      "description": "The kinds it may emit.",
+      "description": "The kinds it may emit; at most 100.",
       "items": {
         "$ref": "#/$defs/EventKind"
       },
+      "maxItems": 100,
       "type": "array"
     },
     "limits": {
@@ -256,6 +267,8 @@
       ]
     },
     "message": {
+      "description": "At most 300 characters, none of them one that hides or reorders text (SPEC §8.1).",
+      "maxLength": 300,
       "type": [
         "string",
         "null"
@@ -265,10 +278,11 @@
       "$ref": "#/$defs/ProtocolVersion"
     },
     "request_kinds": {
-      "description": "The requests it answers. `test.ping` must be one.",
+      "description": "The requests it answers; at most 100. `test.ping` must be one.",
       "items": {
         "$ref": "#/$defs/RequestKindDecl"
       },
+      "maxItems": 100,
       "type": "array"
     },
     "scopes": {

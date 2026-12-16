@@ -41,6 +41,17 @@ pub const MAX_RAW_BYTES: usize = 256 * 1024;
 pub const MAX_ID_BYTES: usize = 512;
 /// Scopes one bridge declares.
 pub const MAX_SCOPES: usize = 200;
+/// Action kinds, request kinds and event kinds one bridge declares, each.
+pub const MAX_KINDS: usize = 100;
+/// Preconditions one action kind declares.
+pub const MAX_PRECONDITIONS: usize = 20;
+/// A hello's short texts the app shows: labels, names and the bridge's version (SPEC §8.1).
+pub const MAX_LABEL_CHARS: usize = 100;
+/// A `message` in hello, status and health (SPEC §8.1, §8.5, §9.1).
+pub const MAX_MESSAGE_CHARS: usize = 300;
+/// A hello's schemas together, as compact JSON: settings, payload, params and result schemas.
+/// Compiling one takes about 190 times its size in memory (SPEC §8.1).
+pub const MAX_HELLO_SCHEMA_BYTES: usize = 256 * 1024;
 /// A request's `result`, measured as compact JSON.
 pub const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 /// The `text` of an action, in characters (SPEC §15.2).

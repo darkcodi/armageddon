@@ -214,7 +214,7 @@ fn declared(
         .action_kinds
         .into_iter()
         .find(|d| d.kind.as_str() == kind.as_str())
-        .map(|d| d.preconditions))
+        .map(|d| d.preconditions.into_vec()))
 }
 
 /// Every stored event with this id, on any bridge (ids are unique per bridge, SPEC §6.2).

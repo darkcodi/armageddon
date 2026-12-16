@@ -31,6 +31,8 @@
   "description": "`GET /v1/health` (SPEC §9.1).",
   "properties": {
     "message": {
+      "description": "Cleaned and cut to 300 characters as it is read, as status's is (SPEC §9.1).",
+      "maxLength": 300,
       "type": [
         "string",
         "null"
@@ -40,6 +42,8 @@
       "$ref": "#/$defs/BridgeState"
     },
     "version": {
+      "description": "Cleaned and cut to 100 characters as it is read.",
+      "maxLength": 100,
       "type": [
         "string",
         "null"

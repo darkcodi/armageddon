@@ -3,7 +3,9 @@
 //! approvals, cancels, wakes and time passing.
 //!
 //! The model keeps the levels as the person set them, and the scopes each target was reported
-//! under, and decides a target's level its own way. After every step:
+//! under, and decides a target's level its own way: a target no scope has reported, with an
+//! override of its kind, is at the more cautious of its kind's level and *Ask*. A post to
+//! #exec, which no report names until one does, reaches it. After every step:
 //!
 //! - each new approval is the one its call makes: `by: you` from an approval, or `by` the level
 //!   that stood for its bridge, kind and target's scopes when it was made (*Auto* only when
@@ -31,21 +33,25 @@ use jiff::SignedDuration;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
 
-use super::autonomy::{dana_under, declare_scopes, kind, scope};
+use super::autonomy::{dana_under, declare_scopes, exec_event, kind, report, scope, to_exec};
 use super::*;
 use crate::effects::Effect;
 
 const SEED: [u8; 32] = *b"armageddon M4-core-autonomy seed";
 const MAX_STEPS: usize = 60;
 
-/// The cards proposed: Dana's reply, the post in #checkout-oncall, the reaction to Priya.
-const CARDS: [usize; 3] = [0, 3, 4];
+/// The cards proposed: Dana's reply, the post in #checkout-oncall, the reaction to Priya, and
+/// a post to #exec (the fourth, made from the second), each with its kind.
+const CARDS: [usize; 4] = [0, 3, 4, 3];
+const CARD_KIND: [usize; 4] = [0, 1, 2, 1];
+const EXEC: usize = 3;
 const KINDS: [&str; 3] = ["message.reply", "message.send", "message.react"];
-const SCOPES: [&str; 4] = [
+const SCOPES: [&str; 5] = [
     "mentions",
     "channel:C0123",
     "channel:C0456",
     "channel:C0789",
+    "channel:C0999",
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -88,6 +94,8 @@ enum Op {
     Report {
         scope: usize,
     },
+    /// A message in #exec, found through its channel.
+    ReportExec,
     Propose {
         card: usize,
     },
@@ -127,6 +135,7 @@ fn op() -> impl Strategy<Value = Op> {
         ),
         1 => (0..KINDS.len(), 0..SCOPES.len()).prop_map(|(kind, scope)| Op::Remove { kind, scope }),
         1 => (0..SCOPES.len()).prop_map(|scope| Op::Report { scope }),
+        1 => Just(Op::ReportExec),
         3 => (0..CARDS.len()).prop_map(|card| Op::Propose { card }),
         2 => (0..8_usize).prop_map(|p| Op::Approve { p }),
         1 => (0..8_usize).prop_map(|p| Op::Edit { p }),
@@ -166,7 +175,7 @@ struct World {
     levels: BTreeMap<usize, Level>,
     overrides: BTreeMap<(usize, usize), Level>,
     /// The scopes each card's target was reported under.
-    scopes: [BTreeSet<usize>; 3],
+    scopes: [BTreeSet<usize>; 4],
     /// Each proposal made, with its card.
     proposals: Vec<(ProposalId, usize)>,
     approvals: BTreeMap<String, Made>,
@@ -185,11 +194,13 @@ impl World {
             step: 0,
             levels: BTreeMap::new(),
             overrides: BTreeMap::new(),
-            // Dana's message under mentions; Marco's in #checkout-oncall; Priya's in #design-review.
+            // Dana's message under mentions; Marco's in #checkout-oncall; Priya's in
+            // #design-review; nothing yet in #exec.
             scopes: [
                 BTreeSet::from([0]),
                 BTreeSet::from([2]),
                 BTreeSet::from([3]),
+                BTreeSet::new(),
             ],
             proposals: Vec::new(),
             approvals: BTreeMap::new(),
@@ -201,12 +212,25 @@ impl World {
 
     /// The level the model gives card `card`'s target now.
     fn level(&self, card: usize) -> Level {
-        self.overrides
+        let kind = CARD_KIND[card];
+        let own = self.levels.get(&kind).copied().unwrap_or(Level::Ask);
+        let applying = self
+            .overrides
             .iter()
-            .filter(|((k, s), _)| *k == card && self.scopes[card].contains(s))
+            .filter(|((k, s), _)| *k == kind && self.scopes[card].contains(s))
             .map(|(_, level)| *level)
-            .max_by_key(|level| rank(*level))
-            .unwrap_or_else(|| self.levels.get(&card).copied().unwrap_or(Level::Ask))
+            .max_by_key(|level| rank(*level));
+        if let Some(level) = applying {
+            return level;
+        }
+        let overridden = self.overrides.keys().any(|(k, _)| *k == kind);
+        if overridden && self.scopes[card].is_empty() {
+            return [own, Level::Ask]
+                .into_iter()
+                .max_by_key(|l| rank(*l))
+                .unwrap();
+        }
+        own
     }
 
     fn pick(&self, p: usize) -> Option<(ProposalId, usize)> {
@@ -323,14 +347,14 @@ impl World {
     /// *Countdown*.
     fn rechecked(&self, kind: usize) {
         for (id, card) in &self.proposals {
-            if *card != kind {
+            if CARD_KIND[*card] != kind {
                 continue;
             }
             if let ProposalState::CountingDown { approval, .. } = self.state(id)
                 && approval.by == Approver::Countdown
             {
                 assert!(
-                    matches!(self.level(kind), Level::Countdown { .. }),
+                    matches!(self.level(*card), Level::Countdown { .. }),
                     "{id} counts down by a level no longer at Countdown"
                 );
             }
@@ -407,9 +431,23 @@ impl World {
                 dana_under(&mut self.store, SCOPES[s]);
                 self.scopes[0].insert(s);
             }
+            Op::ReportExec => {
+                report(&mut self.store, "slack", exec_event());
+                self.scopes[EXEC].insert(4);
+            }
             Op::Propose { card } => {
                 let level = self.level(card);
-                let params = dev(&previews()[CARDS[card]], &format!("k{}", self.step));
+                let key = format!("k{}", self.step);
+                let params = if card == EXEC {
+                    if self.scopes[EXEC].is_empty()
+                        && self.overrides.keys().any(|(k, _)| *k == CARD_KIND[EXEC])
+                    {
+                        self.seen.insert("an unknown target with an override");
+                    }
+                    to_exec(&key)
+                } else {
+                    dev(&previews()[CARDS[card]], &key)
+                };
                 let result = self.store.propose(&params, &Author::Dev, &Accept, self.now);
                 if level == Level::Never {
                     assert_invalid_at(result, "kind");
@@ -712,6 +750,7 @@ fn autonomy_holds_whatever_the_person_and_time_do() {
         "withdrawn by a level",
         "withdrawn by a draft",
         "cancelled",
+        "an unknown target with an override",
         "post by you",
         "post by countdown",
         "post by auto",

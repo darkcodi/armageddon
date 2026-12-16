@@ -18,6 +18,14 @@
 //!
 //! Deleted events count: the scope was reported. A reply to a thread's root takes only the
 //! root's scopes, never its replies'.
+//!
+//! - **A target no scope has reported yet** (a quiet channel, a ticket never seen) is in no
+//!   scope we know. When the kind has an override, one may be meant for it, so the level is the
+//!   more cautious of the kind's and *Ask*: the person decides, and *Never* stays *Never*. With
+//!   no override of the kind, there is no exception to miss: the kind's level.
+//! - **The limit of what the daemon knows.** A hello declares a scope's label, never the place
+//!   it covers, so a target's scopes are those it was found through so far. An override applies
+//!   to a target once an event of it is reported under the scope.
 
 use armageddon_proto::error::Problem;
 use armageddon_proto::local_api::autonomy::{
@@ -113,6 +121,15 @@ pub(super) const OVERRIDES: &str = "SELECT o.scope, o.level, o.seconds FROM auto
                      AND t.scope = o.scope)
      ORDER BY o.scope";
 
+/// Whether the kind (`?1`, `?2`) has any override.
+pub(super) const ANY_OVERRIDE: &str =
+    "SELECT 1 FROM autonomy_overrides WHERE bridge_id = ?1 AND kind = ?2 LIMIT 1";
+
+/// Whether any scope has reported the target `?2` of bridge `?1` in one of two roles (`?3`,
+/// `?4`).
+pub(super) const KNOWN: &str = "SELECT 1 FROM target_scopes
+     WHERE bridge_id = ?1 AND ref = ?2 AND role IN (?3, ?4) LIMIT 1";
+
 /// A kind's own level.
 pub(super) const KIND_LEVEL: &str =
     "SELECT level, seconds FROM autonomy_levels WHERE bridge_id = ?1 AND kind = ?2";
@@ -154,11 +171,35 @@ pub(super) fn level_of(
         if let Some(most) = most {
             return Ok(most);
         }
+        // A target no scope has reported yet: an exception may be meant for it, and nothing
+        // says whether. With one set for the kind, the person decides.
+        let overridden = conn
+            .prepare_cached(ANY_OVERRIDE)?
+            .exists(params![bridge.as_str(), kind.as_str()])?;
+        if overridden {
+            let known = conn.prepare_cached(KNOWN)?.exists(params![
+                bridge.as_str(),
+                target.as_str(),
+                first.as_str(),
+                last.as_str()
+            ])?;
+            if !known {
+                return Ok(Decided {
+                    level: most_cautious(kind_level(conn, bridge, kind)?, Level::Ask),
+                    scope: None,
+                });
+            }
+        }
     }
     Ok(Decided {
         level: kind_level(conn, bridge, kind)?,
         scope: None,
     })
+}
+
+/// The more cautious of two levels.
+fn most_cautious(a: Level, b: Level) -> Level {
+    if caution(b) > caution(a) { b } else { a }
 }
 
 /// The kind's own level, *Ask* with no row.

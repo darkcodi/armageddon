@@ -7,7 +7,7 @@ use armageddon_proto::local_api::autonomy::{
 use armageddon_proto::local_api::{ApiErrorCode, ProposalState};
 use armageddon_proto::{ActionKind, PerItem, ScopeId};
 
-use super::super::autonomy::{Decided, KIND_LEVEL, OVERRIDES, level_of};
+use super::super::autonomy::{ANY_OVERRIDE, Decided, KIND_LEVEL, KNOWN, OVERRIDES, level_of};
 use super::*;
 use crate::effects::Executed;
 
@@ -49,6 +49,7 @@ pub(super) fn declare_scopes(store: &mut Store) {
                 ("channel:C0456", "#checkout-oncall"),
                 ("channel:C0789", "#design-review"),
                 ("dms", "Direct messages"),
+                ("channel:C0999", "#exec"),
             ],
         ),
         ("jira", &[("project:PAY", "PAY")]),
@@ -708,6 +709,8 @@ fn each_lookup_uses_its_index() {
             ],
         ),
         (KIND_LEVEL, vec!["slack", "message.send"]),
+        (ANY_OVERRIDE, vec!["slack", "message.send"]),
+        (KNOWN, vec!["slack", "slack:channel:C0999", "subject", "id"]),
     ] {
         let conn = store.connection();
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
@@ -784,4 +787,159 @@ fn proposals_already_pending_are_left_as_they_are() {
         assert_eq!(out, Executed::default());
         assert_eq!(get(&store, &id).brief.state, ProposalState::Pending);
     }
+}
+
+/// Lead's review: a quiet channel set to Never, while its kind is at Auto.
+#[test]
+fn lead_a_quiet_place_at_never_isnt_sent_by_auto() {
+    let mut store = world();
+    store
+        .set_hello(
+            &bridge("slack"),
+            &hello_with(
+                "slack",
+                world_kinds("slack"),
+                &[
+                    ("channel:C0123", "#team-payments"),
+                    ("channel:C0999", "#exec"),
+                ],
+            ),
+            t("08:30"),
+        )
+        .unwrap();
+    set(&mut store, "slack", "message.send", None, Level::Auto).unwrap();
+    set(
+        &mut store,
+        "slack",
+        "message.send",
+        Some("channel:C0999"),
+        Level::Never,
+    )
+    .unwrap();
+    let payload = json!({"to": "slack:channel:C0999", "text": "Deploying now"});
+    let decided = level_of(
+        store.connection(),
+        &bridge("slack"),
+        &kind("message.send"),
+        &payload,
+    )
+    .unwrap();
+    assert_ne!(decided.level, Level::Auto, "{decided:?}");
+}
+
+/// A post to #exec, a place no report has named yet.
+pub(super) fn to_exec(key: &str) -> DevPropose {
+    let mut params = dev(&previews()[3], key);
+    params.payload = json!({"to": "slack:channel:C0999", "text": "Deploying now"});
+    params
+}
+
+/// With an override of its kind, a target no scope has reported waits for you: at *Auto* it is
+/// pending, nothing reserved or posted; at a countdown, pending with no countdown.
+#[test]
+fn an_unknown_target_with_an_override_of_its_kind_waits_for_you() {
+    for level in [Level::Auto, Level::Countdown { seconds: 30 }] {
+        let mut store = world();
+        declare_scopes(&mut store);
+        set(&mut store, "slack", "message.send", None, level).unwrap();
+        set(
+            &mut store,
+            "slack",
+            "message.send",
+            Some("channel:C0999"),
+            Level::Never,
+        )
+        .unwrap();
+        let (proposed, out) = store
+            .propose(&to_exec("exec"), &Author::Dev, &Accept, t("11:18"))
+            .unwrap();
+        assert_eq!(out, Executed::default(), "{level:?}");
+        assert_eq!(
+            get(&store, &proposed.proposal).brief.state,
+            ProposalState::Pending,
+            "{level:?}"
+        );
+        assert_eq!(
+            (count(&store, "approvals"), count(&store, "countdowns")),
+            (0, 0)
+        );
+    }
+}
+
+/// The kind at *Never* stays *Never* for an unknown target, whatever its overrides elsewhere.
+#[test]
+fn an_unknown_target_of_a_kind_at_never_is_refused() {
+    let mut store = world();
+    declare_scopes(&mut store);
+    set(&mut store, "slack", "message.send", None, Level::Never).unwrap();
+    set(
+        &mut store,
+        "slack",
+        "message.send",
+        Some("channel:C0456"),
+        Level::Auto,
+    )
+    .unwrap();
+    let before = dump(&store);
+    let error = refused(store.propose(&to_exec("exec"), &Author::Dev, &Accept, t("11:18")));
+    assert_eq!(error.message, "The person set this kind to Never");
+    assert_eq!(dump(&store), before);
+}
+
+/// With no override of its kind, an unknown target has no exception to miss: its kind's level.
+#[test]
+fn an_unknown_target_with_no_override_keeps_its_kinds_level() {
+    let mut store = world();
+    declare_scopes(&mut store);
+    set(&mut store, "slack", "message.send", None, Level::Auto).unwrap();
+    // Another kind's override changes nothing for this one.
+    set(
+        &mut store,
+        "slack",
+        "message.reply",
+        Some("channel:C0999"),
+        Level::Never,
+    )
+    .unwrap();
+    let (proposed, out) = store
+        .propose(&to_exec("exec"), &Author::Dev, &Accept, t("11:18"))
+        .unwrap();
+    assert_eq!(
+        get(&store, &proposed.proposal).brief.state.name(),
+        armageddon_proto::local_api::StateName::Sending
+    );
+    assert!(matches!(
+        out.effects[0],
+        crate::effects::Effect::Post { .. }
+    ));
+}
+
+/// Once an event at #exec is reported under its scope, the override applies.
+#[test]
+fn a_report_at_the_place_brings_its_override() {
+    let mut store = world();
+    declare_scopes(&mut store);
+    set(&mut store, "slack", "message.send", None, Level::Auto).unwrap();
+    set(
+        &mut store,
+        "slack",
+        "message.send",
+        Some("channel:C0999"),
+        Level::Never,
+    )
+    .unwrap();
+    report(&mut store, "slack", exec_event());
+    let before = dump(&store);
+    let error = refused(store.propose(&to_exec("exec"), &Author::Dev, &Accept, t("11:18")));
+    assert_eq!(error.message, "The person set this kind to Never in #exec");
+    assert_eq!(dump(&store), before);
+}
+
+/// A message in #exec, found through its channel.
+pub(super) fn exec_event() -> Value {
+    json!({"id": "slack:msg:C0999:1765796000.000100", "kind": "message.channel",
+        "occurred_at": "2026-12-15T10:50:00Z", "scope": "channel:C0999",
+        "subject": "slack:msg:C0999:1765796000.000100", "text": "deploy at noon",
+        "actor": {"id": "U0ROB", "name": "rob"},
+        "location": {"label": "#exec", "ref": "slack:channel:C0999"}})
 }

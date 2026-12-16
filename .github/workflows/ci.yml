@@ -14,12 +14,13 @@
 # - The compiler comes from rust-toolchain.toml and the dependencies from
 #   Cargo.lock (`--locked`). cargo-deny is a fixed version built with its own
 #   lock file.
+#
+# Off by the person's choice (16 Dec 2026): it runs only when started by hand
+# (Actions → ci → Run workflow), so a push starts nothing. Linux runs the same
+# `cargo xtask ci` locally before every landing.
 name: ci
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
 
 permissions: {}

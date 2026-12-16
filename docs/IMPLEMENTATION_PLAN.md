@@ -239,7 +239,7 @@ claude -p --verbose --input-format stream-json --output-format stream-json
                "permissions": {"allow": [<the role's pre-allowed MCP tools>]},
                "hooks": {"PreToolUse": [<armctl hook>]}}'
   --model <the role's> --append-system-prompt <the role's prompt>
-  --max-budget-usd <the run's budget> --include-partial-messages
+  [--max-budget-usd <the run's budget>, only when one is set] --include-partial-messages
 env: CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1,
      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1; CLAUDE_CONFIG_DIR kept if set (it says where
      the sign-in lives); every other CLAUDE*, every ANTHROPIC_*, ARMAGEDDON_* and
@@ -252,7 +252,7 @@ Each triage or summarize call:
 claude -p --output-format json --json-schema <schema> --system-prompt <the role's prompt>
   --tools "" --restricted --disable-slash-commands --strict-mcp-config
   --no-session-persistence --settings '{"autoMemoryEnabled": false}'
-  --model haiku --max-budget-usd <n>
+  --model haiku [--max-budget-usd <n>, only when one is set]
 the prompt goes on stdin; the answer is the result's structured_output
 ```
 
@@ -267,7 +267,7 @@ So the driver drops it. The rest of the schema, `$defs` and `$ref` included, wor
 | `assistant` | `""` | read, `workstream_note`, `pin_set`, `propose_action`, `ask_user` | Anything else | |
 | `investigator` | `""` | read, `propose_action` | `bridge_request`, which the daemon answers itself for pre-allowed searches | |
 | `reviewer` | `"Read,Grep,Glob"` | read, `propose_action` | Anything else | `--restricted` refuses Read, Grep and Glob outside the worktree, symlinks followed, without asking (the spike's `confine` check) |
-| `coder` | `"Read,Grep,Glob,Edit,Write,Bash"` | read, `propose_action` | Every `Bash` call (`Edit` and `Write` too in the default mode; untested) | `"sandbox": {"enabled": true, "failIfUnavailable": true, "allowUnsandboxedCommands": false}`. The daemon refuses anything outside the worktree; `armctl hook` does the same as a `PreToolUse` hook |
+| `coder` | `"Read,Grep,Glob,Edit,Write,Bash"` | read, `propose_action` | Every `Bash` call (`Edit` and `Write` too in the default mode; untested) | `"sandbox": {"enabled": true, "failIfUnavailable": true, "allowUnsandboxedCommands": false}`. The daemon refuses anything outside the worktree; `armctl hook` does the same as a `PreToolUse` hook. Reads stay open, the person's choice on 16 Dec: the sandbox hides no folder, so what the coder reads can reach the model provider |
 
 "read" is `events_search`, `events_get` and `workstream_get`, spelled
 `mcp__armageddon__<tool>` in rules and on the wire.
@@ -423,7 +423,7 @@ there are many (`system/thinking_tokens`, `rate_limit_event`, and others).
 
 | # | Milestone | Ends with | Status |
 | --- | --- | --- | --- |
-| M0 | Groundwork and spikes | A workspace with CI on both OSes; the four riskiest unknowns answered | In progress: the workspace, F1, F2, F4, F7, S1, S3 and S4 have landed; S2 comes after M3 |
+| M0 | Groundwork and spikes | A workspace with CI on both OSes; the four riskiest unknowns answered | In progress: the workspace, F1, F2, F4, F7, S1, S3 and S4 have landed; S2 comes after M3. GitHub CI is off, the person's choice on 16 Dec: it runs only when started by hand. Linux runs `cargo xtask ci` here before every landing. For macOS, proto, bridge, mock, agents and armctl type-check here for aarch64-apple-darwin; M0-mac-check adds core, the daemon and the app (SQLite's C and GPUI's Metal shaders stop them today) and puts it in `cargo xtask ci` |
 | M1 | Protocol v1 in code | `armctl bridge check` passes against `armctl bridge mock`; bridges can be built elsewhere | In progress: M1-proto (the wire types, JCS, F3, F5, F6), M1-schemas, M1-client, M1-sdk-push (the bridge SDK's push half: hello, settings, health, and events and scans through an outbox on disk), M1-sdk-act (actions at most once per key, through a journal synced at each step) and M1-sdk-ask (requests and scans, each ended by its deadline or a bound), M1-label (a request kind's label, which the app shows) and M1-mock-a (the mock bridge's engine, `armctl bridge mock`, and the Slack and Confluence scenarios) have landed |
 | M2 | Daemon core | Bridges connect; events, coverage and requests are stored and live over the API | In progress: M2-supervisor (command-mode bridges, SPEC §7.2), M2-store (events, scans, coverage and search in SQLite), M2-api-types (the local API's contract and its fixtures), M2-registry (bridges, their tokens in the keyring, the store's writer thread), M2-ingest (the HTTP server for bridges, SPEC §8), M2-bridges (the daemon calls its bridges: health, settings, requests and their deadlines) and M2-schema-cost (what checking a value against a bridge's schema costs, bounded: its patterns, enums and uniqueItems) have landed |
 | M3 | App shell and bridges | The app runs, and its Settings window manages real bridges | In progress: M3-shell (the main window's shell, the Settings window, the theme, fonts and icons, fixture mode and the component sheet), M3-client (the local API client, the cache of what was last known, the offline pill with Start and Restart) and M3-bridges (the Bridges list, a bridge's page with its coverage, the Remove and Regenerate dialogs, the token row) have landed |
@@ -918,8 +918,10 @@ day; and after a simulated night (SPEC §21.6) the morning briefing names the ga
 
 - `agents`:
   - the traits, and the Claude Code runtime from S3;
-  - the roles of §3.5, with budgets per run and per day, and a limit on how many run at once;
-  - Settings → Agents sets the model, budget and concurrency for each role.
+  - the roles of §3.5, with a limit on how many run at once. No budget limits a run: that is the
+    person's choice (16 Dec). Budgets per run and per day stay possible, off unless set;
+  - Settings → Agents sets the model and concurrency for each role, and a budget only if the
+    person wants one.
 - The MCP server and `armctl mcp`; `armctl hook`, with the coder's fence.
 - Permission prompts, shown as Inbox cards and as session bars: Allow once, Always allow in this
   workstream, Deny, Deny and explain.
@@ -943,7 +945,7 @@ day; and after a simulated night (SPEC §21.6) the morning briefing names the ga
   Activity;
 - an investigator's permission request appears in the Inbox and on its session;
 - Open live and Hand back continue the same session;
-- a run that reaches its budget stops;
+- with no budget set, nothing stops a run for its cost; with one set, a run that reaches it stops;
 - the injection corpus passes.
 
 ### M7 · Ask
@@ -1062,7 +1064,7 @@ comment you approve.
 | The keyring is locked or missing | It's detected and shown as a bridge error. There's never a silent plaintext fallback |
 | An agent with a shell reaches the API socket | `decide` is for the app only. Only the coder has a shell; other roles have no built-in tools. The coder runs in Claude Code's sandbox with `failIfUnavailable`, so it doesn't start without one (S3: on Linux that needs bubblewrap and socat, and without `failIfUnavailable` it runs unsandboxed). Every Bash call also asks the daemon, and `armctl hook` checks it |
 | Bridges report `complete` too eagerly | Late events are counted and shown per scope; checks 12 and 13 catch it |
-| Model cost | Batched triage; a per-run `--max-budget-usd` and a daily budget; cost shown per agent |
+| Model cost | Batched triage; cost shown per agent. Budgets per run and per day exist but are off, the person's choice |
 | macOS notifications and the Keychain behave differently outside an app bundle | `Armageddon.app` is built from M3, not at the end |
 | Scope: Jarvis is about 60k lines, Armada about 225k | P0 first; every milestone ends usable; §9 says what we don't build |
 

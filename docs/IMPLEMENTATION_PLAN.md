@@ -266,7 +266,7 @@ event ─▶ ingest: validate, dedupe, revisions, late ─▶ correlate: subject
 | # | Milestone | Ends with | Status |
 | --- | --- | --- | --- |
 | M0 | Groundwork and spikes | A workspace with CI on both OSes; the four riskiest unknowns answered | In progress: the workspace, F1, F2, F4, F7 and S4 (daemon half) have landed |
-| M1 | Protocol v1 in code | `armctl bridge check` passes against `armctl bridge mock`; bridges can be built elsewhere | Not started |
+| M1 | Protocol v1 in code | `armctl bridge check` passes against `armctl bridge mock`; bridges can be built elsewhere | In progress: M1-proto (the wire types, JCS, F3, F5, F6) has landed |
 | M2 | Daemon core | Bridges connect; events, coverage and requests are stored and live over the API | Not started |
 | M3 | App shell and bridges | The app runs, and its Settings window manages real bridges | Not started |
 | M4 | The decision loop | Approve, send and outcome, end to end, with no agent | Not started |

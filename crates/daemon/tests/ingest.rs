@@ -1136,8 +1136,9 @@ async fn only_loopback_is_listened_on() {
 #[tokio::test]
 async fn a_hello_s_patterns_are_built_within_one_budget() {
     let (_data, d, token) = ready(config()).await;
-    // A hello of 2,000 vendor kinds, each with a pattern whose automaton is just over 1 MiB:
-    // refused at the first, building nothing more.
+    // A hello of 99 vendor kinds (100 at most, with test.ping), each with a pattern whose
+    // automaton is just over 1 MiB, or about 256 KiB: refused at the first, or where they pass
+    // 4 MiB together, building nothing more.
     let kinds = |n: usize, count: usize| -> Value {
         let mut kinds = vec![json!({"kind": "test.ping"})];
         kinds.extend((0..count).map(|i| {
@@ -1151,7 +1152,7 @@ async fn a_hello_s_patterns_are_built_within_one_budget() {
         (250, "together are larger than 4 MiB"),
     ] {
         let started = Instant::now();
-        let found = problems(&d, &token, |h| h["request_kinds"] = kinds(n, 2000)).await;
+        let found = problems(&d, &token, |h| h["request_kinds"] = kinds(n, 99)).await;
         let took = started.elapsed();
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(

@@ -242,6 +242,11 @@ code, .mono, pre { font-family: "JetBrains Mono", ui-monospace, monospace; font-
 .nav { display: flex; flex-direction: column; }
 .nav-item, .ws-row { height: 28px; display: flex; align-items: center; gap: 8px; padding: 0 8px; border-radius: 6px; color: var(--sidebar-foreground); white-space: nowrap; min-width: 0; }
 .nav-item .i, .ws-row .i { color: var(--muted-foreground); }
+/* A state glyph keeps its state colour in a row: as heavy as the rule above, as .empty's are. */
+.nav-item .i.t-needs, .ws-row .i.t-needs { color: var(--needs-fg); } .nav-item .i.t-work, .ws-row .i.t-work { color: var(--work-fg); }
+.nav-item .i.t-good, .ws-row .i.t-good { color: var(--good-fg); } .nav-item .i.t-wait, .ws-row .i.t-wait { color: var(--wait-fg); }
+.nav-item .i.t-degr, .ws-row .i.t-degr { color: var(--degr-fg); } .nav-item .i.t-fail, .ws-row .i.t-fail { color: var(--fail-fg); }
+.nav-item .i.t-quiet, .ws-row .i.t-quiet { color: var(--quiet-fg); }
 .nav-item .n { margin-left: auto; font-size: 12px; color: var(--muted-foreground); font-variant-numeric: tabular-nums; }
 .nav-item .n.needs { color: var(--needs-fg); font-weight: 600; }
 .sb-head { display: flex; align-items: center; height: 28px; padding: 0 8px; margin-top: 20px; font-size: 12px; font-weight: 500; color: var(--muted-foreground); }
@@ -249,6 +254,8 @@ code, .mono, pre { font-family: "JetBrains Mono", ui-monospace, monospace; font-
 .sb-foot { margin-top: auto; display: flex; align-items: center; gap: 4px; }
 .sb-health { flex: 1; min-width: 0; height: 28px; display: flex; align-items: center; gap: 8px; padding: 0 8px; border-radius: 6px; color: var(--muted-foreground); font-size: 12px; white-space: nowrap; }
 .sb-health .i { color: var(--degr-fg); }
+/* One line (DESIGN §Behaviour): what doesn't fit ends in an ellipsis, short of Settings. */
+.sb-health .ht { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .win[data-health="ok"] .sb-health { visibility: hidden; }
 
 .win[data-nav="inbox"] .nav-item[data-k="inbox"], .win[data-nav="agents"] .nav-item[data-k="agents"],

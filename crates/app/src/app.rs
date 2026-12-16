@@ -20,27 +20,42 @@ use crate::{assets, chrome, fixture, keys, theme};
 pub struct Args {
     /// `--fixture PATH`: draw this snapshot, at its "now", with no daemon.
     pub fixture: Option<PathBuf>,
-    /// `--settings`: open the Settings window too.
-    pub settings: bool,
+    /// `--settings [PAGE]`: open the Settings window too, at `bridges` (the default) or
+    /// `bridge:ID`.
+    pub settings: Option<Page>,
 }
 
 impl Args {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self> {
         let mut parsed = Args::default();
-        let mut args = args.into_iter();
+        let mut args = args.into_iter().peekable();
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "--fixture" => {
                     let path = args.next().context("--fixture needs a path")?;
                     parsed.fixture = Some(path.into());
                 }
-                "--settings" => parsed.settings = true,
+                "--settings" => {
+                    let page = args.next_if(|a| !a.starts_with("--"));
+                    parsed.settings = Some(match page.as_deref() {
+                        None | Some("bridges") => Page::Bridges,
+                        Some(page) => match page.strip_prefix("bridge:") {
+                            Some(id) => Page::Bridge(
+                                armageddon_proto::BridgeId::try_from(id)
+                                    .map_err(|e| anyhow::anyhow!("--settings {page}: {e}"))?,
+                            ),
+                            None => bail!("--settings takes bridges or bridge:ID, not {page:?}"),
+                        },
+                    });
+                }
                 "--version" => {
                     println!("armageddon {}", env!("CARGO_PKG_VERSION"));
                     std::process::exit(0);
                 }
                 other => {
-                    bail!("unknown argument {other:?} (armageddon [--fixture PATH] [--settings])")
+                    bail!(
+                        "unknown argument {other:?} (armageddon [--fixture PATH] [--settings [bridges|bridge:ID]])"
+                    )
                 }
             }
         }
@@ -53,7 +68,7 @@ impl Args {
 #[derive(Debug)]
 pub struct Launch {
     fixture: Option<fixture::Fixture>,
-    settings: bool,
+    settings: Option<Page>,
 }
 
 impl Launch {
@@ -67,7 +82,6 @@ impl Launch {
 
 /// The app's windows and what they show.
 struct Windows {
-    snapshot: Snapshot,
     settings: Option<(WindowHandle<Root>, Entity<SettingsWindow>)>,
 }
 
@@ -115,10 +129,7 @@ pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
         cx.new(|cx| Store::live(config, cx))
     };
     cx.set_global(StoreHandle(store));
-    cx.set_global(Windows {
-        snapshot: snapshot.clone(),
-        settings: None,
-    });
+    cx.set_global(Windows { settings: None });
 
     let options = chrome::options("Armageddon", 1440., 900., (1024., 680.), cx);
     let opened = cx.open_window(options, move |window, cx| {
@@ -128,8 +139,8 @@ pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
         cx.new(|cx| Root::new(shell, window, cx))
     });
     report(opened, "the main window", true, cx);
-    if launch.settings {
-        open_settings(None, cx);
+    if let Some(page) = launch.settings {
+        open_settings(Some(page), cx);
     }
     cx.activate(true);
     Ok(())
@@ -137,14 +148,11 @@ pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
 
 /// Brings the Settings window forward, opening it if it isn't open, at `page` if given.
 pub fn open_settings(page: Option<Page>, cx: &mut App) {
-    let (settings, snapshot) = {
-        let windows = cx.global::<Windows>();
-        (windows.settings.clone(), windows.snapshot.clone())
-    };
+    let settings = cx.global::<Windows>().settings.clone();
     if let Some((handle, view)) = settings {
         let shown = handle.update(cx, |_, window, cx| {
             window.activate_window();
-            if let Some(page) = page {
+            if let Some(page) = page.clone() {
                 view.update(cx, |view, cx| view.show(page, window, cx));
             }
         });
@@ -156,7 +164,7 @@ pub fn open_settings(page: Option<Page>, cx: &mut App) {
     let opened = cx.open_window(options, move |window, cx| {
         theme::follow_system(window, cx);
         let page = page.unwrap_or(Page::Bridges);
-        let view = cx.new(|cx| SettingsWindow::new(snapshot, page, window, cx));
+        let view = cx.new(|cx| SettingsWindow::new(page, window, cx));
         window.focus(&view.focus_handle(cx), cx);
         if let Some(handle) = window.window_handle().downcast::<Root>() {
             cx.global_mut::<Windows>().settings = Some((handle, view.clone()));
@@ -208,7 +216,15 @@ mod tests {
         assert_eq!(parse(&[]).unwrap(), Args::default());
         let args = parse(&["--fixture", "fixtures/app/inbox.json", "--settings"]).unwrap();
         assert_eq!(args.fixture, Some(PathBuf::from("fixtures/app/inbox.json")));
-        assert!(args.settings);
+        assert_eq!(args.settings, Some(Page::Bridges));
+        let args = parse(&["--settings", "bridge:splunk", "--fixture", "f.json"]).unwrap();
+        assert_eq!(
+            args.settings,
+            Some(Page::Bridge("splunk".try_into().unwrap()))
+        );
+        assert_eq!(args.fixture, Some(PathBuf::from("f.json")));
+        assert!(parse(&["--settings", "bridge:Not An Id"]).is_err());
+        assert!(parse(&["--settings", "autonomy"]).is_err());
         assert!(parse(&["--fixture"]).is_err());
         assert!(parse(&["--frobnicate"]).is_err());
     }

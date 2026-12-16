@@ -72,6 +72,47 @@ pub fn words(pill: Pill, now: Timestamp, tz: &TimeZone) -> Words {
     }
 }
 
+/// The pill's width, when it shows: measured from its words as [`pill`] sets them, so what sits
+/// beside it (Settings' title) can end before it.
+pub fn pill_width(window: &gpui::Window, cx: &App) -> Option<f32> {
+    let store = Store::global(cx)?;
+    let pill = store.read(cx).pill()?;
+    let words = words(pill, Clock::current(cx), &TimeZone::system());
+    let measure = |s: &str, size: f32, weight: gpui::FontWeight| -> f32 {
+        let mut font = gpui::font(crate::assets::SANS);
+        font.weight = weight;
+        let run = gpui::TextRun {
+            len: s.len(),
+            font,
+            color: gpui::black(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let line = window
+            .text_system()
+            .shape_line(s.to_owned().into(), px(size), &[run], None);
+        // Laid out, a text takes its width rounded up to the pixel.
+        f32::from(line.width()).ceil()
+    };
+    let regular = gpui::FontWeight::NORMAL;
+    // 12 in, the 16 px icon, then each part 8 after the last.
+    let mut width = 12. + 16. + 8. + measure(words.says, 13., regular);
+    if let Some(showing) = &words.showing {
+        width += 8. + measure(showing, 13., regular) + 4.;
+    }
+    match words.action {
+        Some(action) => {
+            let busy = matches!(action, Action::Start(ui::ButtonState::Busy));
+            let label = measure(action.label(), 12., gpui::FontWeight::MEDIUM);
+            // A small button: 8 a side, the spinner and its gap before the label while busy.
+            width += 8. + 8. + label + 8. + if busy { 14. + 6. } else { 0. } + 4.;
+        }
+        None => width += 12.,
+    }
+    Some(width)
+}
+
 /// The pill, centred at the top of the content it is put in (which must be `relative`), when
 /// the app's store has one to show.
 pub fn pill(cx: &App) -> Option<AnyElement> {
@@ -138,6 +179,7 @@ pub fn pill(cx: &App) -> Option<AnyElement> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -151,6 +193,11 @@ mod tests {
 
     /// An app whose store has no daemon to reach: offline, knowing nothing.
     fn offline_app(dir: &std::path::Path, cx: &mut TestAppContext) {
+        offline_app_with(dir, None, cx);
+    }
+
+    /// The same, with a cache to show when `cache` is given.
+    fn offline_app_with(dir: &std::path::Path, cache: Option<PathBuf>, cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_component::init(cx);
             crate::theme::init(cx).unwrap();
@@ -158,7 +205,7 @@ mod tests {
             cx.set_global(Clock::Fixed(at("2026-12-15T11:23:00Z")));
             let config = Config {
                 socket: Ok(dir.join("api.sock")),
-                cache: None,
+                cache,
                 backoff: vec![Duration::from_secs(3600)],
                 start_patience: Duration::from_secs(10),
                 starter: Arc::new(|| Err(std::io::Error::other("no daemon here"))),
@@ -189,15 +236,63 @@ mod tests {
             px(SIDEBAR_WIDTH + (1440. - SIDEBAR_WIDTH) / 2.)
         );
 
-        let (_settings, settings) = cx.add_window_view(|window, cx| {
-            SettingsWindow::new(Snapshot::default(), Page::Bridges, window, cx)
-        });
+        let (_settings, settings) =
+            cx.add_window_view(|window, cx| SettingsWindow::new(Page::Bridges, window, cx));
         sized(settings);
         let pill = settings.debug_bounds("offline-pill").expect("the pill");
         assert_eq!((pill.top(), pill.size.height), (px(10.), px(32.)));
         assert_eq!(
             pill.center().x,
             px(SIDEBAR_WIDTH + (1440. - SIDEBAR_WIDTH) / 2.)
+        );
+    }
+
+    /// A long title ends with its ellipsis 16 before the pill, which is as wide as measured.
+    #[gpui::test]
+    fn a_long_title_ends_before_the_pill(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut bridge = crate::bridges::sample("Payments", crate::model::BridgeHealth::Ok);
+        bridge.name =
+            "Payments incident tracker for the checkout and billing teams in the EU".into();
+        let data = crate::api::client::Data {
+            bridges: vec![bridge.clone()],
+            coverage: Vec::new(),
+            logs: Default::default(),
+        };
+        let cache = dir.path().join("last-state.json");
+        std::fs::write(
+            &cache,
+            crate::api::cache::encode(&data, at("2026-12-15T11:20:00Z")).unwrap(),
+        )
+        .unwrap();
+        offline_app_with(dir.path(), Some(cache), cx);
+        let page = Page::Bridge(bridge.id.clone());
+        let (_settings, settings) =
+            cx.add_window_view(move |window, cx| SettingsWindow::new(page, window, cx));
+        sized(settings);
+        let pill = settings.debug_bounds("offline-pill").expect("the pill");
+        let title = settings.debug_bounds("settings-title").expect("the title");
+        assert_eq!(
+            title.right(),
+            pill.left() - px(crate::settings_window::TITLE_GAP)
+        );
+        let measured = settings
+            .update(|window, cx| pill_width(window, cx))
+            .unwrap();
+        assert!(
+            (measured - f32::from(pill.size.width)).abs() < 0.5,
+            "measured {measured}, drawn {:?}",
+            pill.size.width
+        );
+        // In the narrowest window the column starts 52 in, and the title still stops short.
+        settings.simulate_resize(size(px(1024.), px(680.)));
+        settings.run_until_parked();
+        let title = settings.debug_bounds("settings-title").unwrap();
+        let pill = settings.debug_bounds("offline-pill").unwrap();
+        assert_eq!(title.left(), px(SIDEBAR_WIDTH + 52.));
+        assert_eq!(
+            title.right(),
+            pill.left() - px(crate::settings_window::TITLE_GAP)
         );
     }
 

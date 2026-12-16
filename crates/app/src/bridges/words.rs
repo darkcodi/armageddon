@@ -2,6 +2,373 @@
 //! durations, kinds and intervals they use. The daemon sends states and facts; a bridge's own
 //! `message` is the one text shown as it came.
 
+use armageddon_proto::Timestamp as Wire;
+use armageddon_proto::local_api::bridges::TestResult;
+use armageddon_proto::local_api::bridges::{BlockedReason, Exit, SpawnFailure};
+use armageddon_proto::local_api::{Bridge, BridgeStatus, CallFailure, Mode};
+use jiff::tz::TimeZone;
+use jiff::{SignedDuration, Timestamp};
+
+use crate::clock::when;
+
+/// A line's glyph, which also colours its words (DESIGN, Bridge states: Glyphs).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Glyph {
+    /// ✓ circle-check, green. The list draws none: only what is wrong stands out there.
+    Good,
+    /// ◌ circle-dashed, amber.
+    Degraded,
+    /// ● the needs dot.
+    Needs,
+    /// ✕ circle-x, red.
+    Failed,
+    /// ⟳ the spinner.
+    Working,
+    /// – no glyph: the line is muted.
+    None,
+}
+
+/// A state's line: its glyph, its words, and what follows them muted (" · acts as @zzz").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Line {
+    pub glyph: Glyph,
+    pub words: String,
+    pub after: String,
+}
+
+impl Line {
+    fn new(glyph: Glyph, words: impl Into<String>) -> Self {
+        Self {
+            glyph,
+            words: words.into(),
+            after: String::new(),
+        }
+    }
+}
+
+/// What a bridge's state asks of the person on its page, beside Test, Scan now and Restart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// Its token is gone: Regenerate…, through its dialog.
+    Regenerate,
+    /// A removal that didn't finish: Remove, with no dialog, since it was confirmed once.
+    FinishRemoving,
+}
+
+/// The time words a line needs: now, and the zone its times are said in.
+#[derive(Clone, Copy, Debug)]
+pub struct At<'a> {
+    pub now: Timestamp,
+    pub tz: &'a TimeZone,
+}
+
+impl At<'_> {
+    fn when(&self, at: Wire) -> String {
+        when(at.as_jiff(), self.now, self.tz)
+    }
+
+    fn until(&self, until: Option<Wire>) -> String {
+        until
+            .map(|u| format!(" until {}", self.when(u)))
+            .unwrap_or_default()
+    }
+
+    fn since(&self, since: Wire) -> String {
+        duration(self.now.duration_since(since.as_jiff()))
+    }
+}
+
+/// A duration as the app says one (DESIGN, Bridge states: Durations): "0.4 s" under 10 s, "42 s"
+/// under a minute, "25 min" under an hour, "1 h 9 min" or "3 h" under 48 h, then "2 d". Each
+/// rounds down; a negative one is 0.
+pub fn duration(d: SignedDuration) -> String {
+    let ms = d.as_millis().max(0);
+    let s = ms / 1000;
+    match s {
+        _ if s < 10 => format!("{}.{} s", ms / 1000, ms % 1000 / 100),
+        _ if s < 60 => format!("{s} s"),
+        _ if s < 3600 => format!("{} min", s / 60),
+        _ if s < 48 * 3600 => match (s / 3600, s % 3600 / 60) {
+            (h, 0) => format!("{h} h"),
+            (h, m) => format!("{h} h {m} min"),
+        },
+        _ => format!("{} d", s / 86_400),
+    }
+}
+
+fn scopes(n: u32) -> String {
+    match n {
+        1 => "1 scope".into(),
+        n => format!("{n} scopes"),
+    }
+}
+
+/// An ok bridge's line, from its scopes: failing, then stale, then fresh.
+fn from_scopes(bridge: &Bridge, at: At) -> Option<Line> {
+    let c = bridge.coverage;
+    if c.broken > 0 {
+        let keeps = if c.broken == 1 { "keeps" } else { "keep" };
+        return Some(Line::new(
+            Glyph::Failed,
+            format!("{} {keeps} failing", scopes(c.broken)),
+        ));
+    }
+    if c.stale > 0 {
+        let words = match c.behind_since {
+            Some(since) => format!("No complete scan for {}", at.since(since)),
+            None => "No complete scan".into(),
+        };
+        return Some(Line::new(Glyph::Degraded, words));
+    }
+    None
+}
+
+fn fresh(bridge: &Bridge) -> String {
+    match bridge.coverage.fresh {
+        0 => "Connected".into(),
+        1 => "1 scope, fresh".into(),
+        n => format!("{n} scopes, all fresh"),
+    }
+}
+
+fn program(bridge: &Bridge) -> &str {
+    match &bridge.mode {
+        Mode::Command(c) => &c.program,
+        Mode::Url { .. } => "",
+    }
+}
+
+fn starting(bridge: &Bridge) -> Line {
+    match bridge.mode {
+        Mode::Command(_) => Line::new(Glyph::Working, "Starting"),
+        Mode::Url { .. } => Line::new(Glyph::Working, "Waiting for it to connect"),
+    }
+}
+
+/// An exit's words: the list's short ones, and the page's whole ones.
+fn exited(bridge: &Bridge, exit: &Exit, said_hello: bool) -> (String, String) {
+    let program = program(bridge);
+    let (short, whole) = match exit {
+        Exit::Signal { signal } => (
+            format!("Ended by signal {signal}"),
+            format!("The program was ended by signal {signal}"),
+        ),
+        // EX_CONFIG: the program says its configuration is wrong.
+        Exit::Code { code: 78 } => (
+            "Not set up right".into(),
+            "The program says it isn't set up right".into(),
+        ),
+        Exit::Code { .. } if !said_hello => (
+            "Stopped before it said hello".into(),
+            "The program stopped before it said hello".into(),
+        ),
+        Exit::Code { code } => (
+            format!("Stopped with status {code}"),
+            format!("The program stopped with status {code}"),
+        ),
+        Exit::SpawnFailed { failure } => match failure {
+            SpawnFailure::NotFound => (
+                "Program not found".into(),
+                format!("Armageddon couldn't find {program}"),
+            ),
+            SpawnFailure::PermissionDenied => (
+                "Not allowed to run".into(),
+                format!("Armageddon isn't allowed to run {program}"),
+            ),
+            SpawnFailure::Other => (
+                "Couldn't start".into(),
+                format!("Armageddon couldn't start {program}"),
+            ),
+        },
+    };
+    (short, whole)
+}
+
+/// The bridge's line in Settings › Bridges (frame `bridges`).
+pub fn list_line(bridge: &Bridge, at: At) -> Line {
+    use Glyph as G;
+    if !bridge.enabled {
+        return Line::new(G::None, "Off");
+    }
+    match &bridge.status {
+        BridgeStatus::Starting { .. } => {
+            from_scopes(bridge, at).unwrap_or_else(|| starting(bridge))
+        }
+        BridgeStatus::Ok { .. } => {
+            from_scopes(bridge, at).unwrap_or_else(|| Line::new(G::Good, fresh(bridge)))
+        }
+        BridgeStatus::Degraded { message, until, .. } => Line::new(
+            G::Degraded,
+            format!(
+                "{}{}",
+                message.as_deref().unwrap_or("Working partly"),
+                at.until(*until)
+            ),
+        ),
+        BridgeStatus::NeedsSettings { .. } => Line::new(G::Needs, "Needs settings"),
+        BridgeStatus::Error { message, until, .. } => Line::new(
+            G::Failed,
+            format!(
+                "{}{}",
+                message.as_deref().unwrap_or("Not working"),
+                at.until(*until)
+            ),
+        ),
+        BridgeStatus::Stopped { .. } => Line::new(G::None, "Off"),
+        BridgeStatus::Unreachable { .. } => Line::new(G::Failed, "Not answering"),
+        BridgeStatus::Exited {
+            exit, said_hello, ..
+        } => Line::new(G::Failed, exited(bridge, exit, *said_hello).0),
+        BridgeStatus::Blocked { reason, .. } => match reason {
+            BlockedReason::TokenMissing => Line::new(G::Failed, "Token missing"),
+            BlockedReason::KeyringUnavailable => Line::new(G::Degraded, "Waiting for the keyring"),
+        },
+        BridgeStatus::Removing { .. } => Line::new(G::Failed, "Removal didn't finish"),
+    }
+}
+
+/// The line under a bridge's page title (frames `bridge-overview`, `bridge-coverage`), with
+/// " · acts as @zzz" after it when the bridge's hello named an account.
+pub fn head_line(bridge: &Bridge, at: At) -> Line {
+    use Glyph as G;
+    let mut line = match &bridge.status {
+        _ if !bridge.enabled => Line::new(G::None, "Off"),
+        BridgeStatus::Ok { message, until, .. } => from_scopes(bridge, at).unwrap_or_else(|| {
+            let words = match message {
+                Some(m) => format!("{m}{}", at.until(*until)),
+                None => "Connected".into(),
+            };
+            Line::new(G::Good, words)
+        }),
+        BridgeStatus::NeedsSettings { message, until, .. } => Line::new(
+            G::Needs,
+            match message {
+                Some(m) => format!("{m}{}", at.until(*until)),
+                None => "Needs settings".into(),
+            },
+        ),
+        BridgeStatus::Unreachable { since, .. } => {
+            let since = bridge.last_seen_at.unwrap_or(*since);
+            Line::new(G::Failed, format!("Not answering since {}", at.when(since)))
+        }
+        BridgeStatus::Exited {
+            exit,
+            said_hello,
+            restart_at,
+            ..
+        } => {
+            let mut words = exited(bridge, exit, *said_hello).1;
+            if let Some(restart_at) = restart_at {
+                if restart_at.as_jiff().duration_since(at.now) <= SignedDuration::from_secs(60) {
+                    words.push_str(" · starting again");
+                } else {
+                    words.push_str(&format!(" · starting again at {}", at.when(*restart_at)));
+                }
+            }
+            Line::new(G::Failed, words)
+        }
+        BridgeStatus::Blocked { reason, .. } => match reason {
+            BlockedReason::TokenMissing => {
+                Line::new(G::Failed, "Its token is gone from the keyring")
+            }
+            BlockedReason::KeyringUnavailable => {
+                Line::new(G::Degraded, "Waiting for the keyring to unlock")
+            }
+        },
+        BridgeStatus::Removing { .. } => Line::new(G::Failed, "Removing it didn't finish"),
+        _ => list_line(bridge, at),
+    };
+    if let Some(account) = bridge.hello.as_ref().and_then(|h| h.account.as_ref())
+        && let Some(name) = account.name.as_deref().or(account.display_name.as_deref())
+    {
+        let at_sign = if account.name.is_some() && !name.starts_with('@') {
+            "@"
+        } else {
+            ""
+        };
+        line.after = format!(" · acts as {at_sign}{name}");
+    }
+    line
+}
+
+/// What the state asks of the person, if anything, beyond the page's usual buttons.
+pub fn action(bridge: &Bridge) -> Option<Action> {
+    match bridge.status {
+        BridgeStatus::Blocked {
+            reason: BlockedReason::TokenMissing,
+            ..
+        } => Some(Action::Regenerate),
+        BridgeStatus::Removing { .. } => Some(Action::FinishRemoving),
+        _ => None,
+    }
+}
+
+/// Whether Restart is offered: a command bridge that is on and not being removed. An exit that
+/// waits for the person (78, a failed spawn) needs it; any other running state may.
+pub fn can_restart(bridge: &Bridge) -> bool {
+    matches!(bridge.mode, Mode::Command(_))
+        && bridge.enabled
+        && !matches!(
+            bridge.status,
+            BridgeStatus::Removing { .. } | BridgeStatus::Stopped { .. }
+        )
+}
+
+/// Test's result, for the head line (DESIGN, Bridge states: Test). A call the daemon couldn't
+/// make, or answered with an error, is "Can't test it now".
+pub fn tested<E>(result: &Result<TestResult, E>) -> Line {
+    match result {
+        Ok(TestResult::Answered { took_ms, .. }) => {
+            Line::new(Glyph::Good, format!("Answered in {took_ms} ms"))
+        }
+        Ok(TestResult::Failed { failure, .. }) => {
+            let why = match failure {
+                CallFailure::Connect => "couldn't reach it".to_string(),
+                CallFailure::Timeout => "no answer in time".into(),
+                CallFailure::Network => "the connection broke".into(),
+                CallFailure::Unauthorized => "it refused the token".into(),
+                CallFailure::Status { status } => format!("it answered {status}"),
+                CallFailure::Malformed => "its answer wasn't valid".into(),
+                CallFailure::TooLarge => "its answer was too large".into(),
+            };
+            Line::new(Glyph::Failed, format!("Test failed: {why}"))
+        }
+        Err(_) => Line::new(Glyph::Failed, "Can't test it now"),
+    }
+}
+
+/// A command bridge's program as the person would type it: the program, then its arguments,
+/// each one with a space or a quote in it single-quoted.
+pub fn command_line(program: &str, args: &[String]) -> String {
+    let quoted = args.iter().map(|a| {
+        if a.is_empty()
+            || a.chars()
+                .any(|c| c.is_whitespace() || "'\"\\$`".contains(c))
+        {
+            format!("'{}'", a.replace('\'', "'\\''"))
+        } else {
+            a.clone()
+        }
+    });
+    std::iter::once(program.to_string())
+        .chain(quoted)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The bridge's mode and version for its row: "Command · 1.4.2", or the mode alone before a
+/// hello.
+pub fn mode_and_version(bridge: &Bridge) -> String {
+    let mode = match bridge.mode {
+        Mode::Command(_) => "Command",
+        Mode::Url { .. } => "URL",
+    };
+    match &bridge.hello {
+        Some(hello) => format!("{mode} · {}", hello.version),
+        None => mode.into(),
+    }
+}
+
 /// The sidebar's health line, for the bridges behind, by name: one is named, more are counted,
 /// so the line fits the sidebar where names don't (DESIGN, Source health).
 pub fn health_line(behind: &[String]) -> Option<String> {
@@ -15,6 +382,401 @@ pub fn health_line(behind: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn at(now: &str) -> (Timestamp, TimeZone) {
+        (now.parse().unwrap(), TimeZone::UTC)
+    }
+
+    /// A bridge as the daemon sends one, `status` and the rest laid over a command bridge that
+    /// said hello as @zzz.
+    fn bridge(status: serde_json::Value, more: serde_json::Value) -> Bridge {
+        let mut value = serde_json::json!({
+            "id": "slack",
+            "name": "Slack",
+            "mode": {"mode": "command", "program": "slack-bridge"},
+            "enabled": true,
+            "registered_at": "2026-12-01T09:00:00Z",
+            "status": status,
+            "coverage": {"fresh": 4, "stale": 0, "broken": 0, "archived": 0},
+        });
+        if let (Some(value), Some(more)) = (value.as_object_mut(), more.as_object()) {
+            for (k, v) in more {
+                value.insert(k.clone(), v.clone());
+            }
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn lines(b: &Bridge) -> (String, String) {
+        let (now, tz) = at("2026-12-15T11:24:00Z");
+        let at = At { now, tz: &tz };
+        let words = |l: Line| format!("{:?} {}{}", l.glyph, l.words, l.after);
+        (words(list_line(b, at)), words(head_line(b, at)))
+    }
+
+    fn exited(exit: serde_json::Value, hello: bool, restart_at: Option<&str>) -> Bridge {
+        let mut status = serde_json::json!({
+            "state": "exited", "since": "2026-12-15T11:20:00Z", "exit": exit,
+            "started_at": "2026-12-15T11:19:59.600Z", "said_hello": hello,
+        });
+        if let Some(r) = restart_at {
+            status["restart_at"] = r.into();
+        }
+        bridge(status, serde_json::json!({}))
+    }
+
+    #[test]
+    fn durations_as_design_says_them() {
+        let d = |ms: i64| duration(SignedDuration::from_millis(ms));
+        assert_eq!(d(400), "0.4 s");
+        assert_eq!(d(9_990), "9.9 s");
+        assert_eq!(d(42_000), "42 s");
+        assert_eq!(d(25 * 60_000 + 59_000), "25 min");
+        assert_eq!(d((69 * 60) * 1000), "1 h 9 min");
+        assert_eq!(d(3 * 3_600_000), "3 h");
+        assert_eq!(d(47 * 3_600_000 + 59 * 60_000), "47 h 59 min");
+        assert_eq!(d(48 * 3_600_000), "2 d");
+        assert_eq!(d(-5_000), "0.0 s");
+    }
+
+    #[test]
+    fn every_state_has_its_lines() {
+        let since = "2026-12-15T08:00:00Z";
+        let s = |state: &str| serde_json::json!({"state": state, "since": since});
+        let none = serde_json::json!({});
+        let url =
+            serde_json::json!({"mode": {"mode": "url", "base_url": "http://127.0.0.1:47831"}});
+        let cases: Vec<(Bridge, &str, &str)> = vec![
+            (
+                bridge(s("starting"), none.clone()),
+                "Working Starting",
+                "Working Starting",
+            ),
+            (
+                bridge(s("starting"), url.clone()),
+                "Working Waiting for it to connect",
+                "Working Waiting for it to connect",
+            ),
+            (
+                bridge(s("ok"), none.clone()),
+                "Good 4 scopes, all fresh",
+                "Good Connected",
+            ),
+            (
+                bridge(
+                    serde_json::json!({"state": "ok", "since": since, "message": "All quiet"}),
+                    none.clone(),
+                ),
+                "Good 4 scopes, all fresh",
+                "Good All quiet",
+            ),
+            (
+                bridge(
+                    s("ok"),
+                    serde_json::json!({"coverage": {"fresh": 1, "stale": 0, "broken": 0, "archived": 0}}),
+                ),
+                "Good 1 scope, fresh",
+                "Good Connected",
+            ),
+            (
+                bridge(
+                    s("ok"),
+                    serde_json::json!({"coverage": {"fresh": 0, "stale": 0, "broken": 0, "archived": 0}}),
+                ),
+                "Good Connected",
+                "Good Connected",
+            ),
+            (
+                bridge(
+                    s("ok"),
+                    serde_json::json!({"coverage": {"fresh": 2, "stale": 2, "broken": 0, "archived": 0,
+                        "behind_since": "2026-12-15T10:59:00Z"}}),
+                ),
+                "Degraded No complete scan for 25 min",
+                "Degraded No complete scan for 25 min",
+            ),
+            (
+                bridge(
+                    s("ok"),
+                    serde_json::json!({"coverage": {"fresh": 2, "stale": 1, "broken": 1, "archived": 0,
+                        "behind_since": "2026-12-15T10:59:00Z"}}),
+                ),
+                "Failed 1 scope keeps failing",
+                "Failed 1 scope keeps failing",
+            ),
+            (
+                bridge(
+                    s("ok"),
+                    serde_json::json!({"coverage": {"fresh": 0, "stale": 0, "broken": 2, "archived": 0}}),
+                ),
+                "Failed 2 scopes keep failing",
+                "Failed 2 scopes keep failing",
+            ),
+            (
+                bridge(
+                    serde_json::json!({"state": "degraded", "since": since, "message": "Rate-limited",
+                        "until": "2026-12-15T11:40:00Z"}),
+                    none.clone(),
+                ),
+                "Degraded Rate-limited until 11:40",
+                "Degraded Rate-limited until 11:40",
+            ),
+            (
+                bridge(
+                    serde_json::json!({"state": "degraded", "since": since,
+                        "until": "2026-12-16T11:40:00Z"}),
+                    none.clone(),
+                ),
+                "Degraded Working partly until 16 Dec, 11:40",
+                "Degraded Working partly until 16 Dec, 11:40",
+            ),
+            (
+                bridge(
+                    serde_json::json!({"state": "needs_settings", "since": since,
+                        "message": "Needs a base URL and a token"}),
+                    none.clone(),
+                ),
+                "Needs Needs settings",
+                "Needs Needs a base URL and a token",
+            ),
+            (
+                bridge(s("needs_settings"), none.clone()),
+                "Needs Needs settings",
+                "Needs Needs settings",
+            ),
+            (
+                bridge(
+                    serde_json::json!({"state": "error", "since": since, "message": "Token expired"}),
+                    none.clone(),
+                ),
+                "Failed Token expired",
+                "Failed Token expired",
+            ),
+            (
+                bridge(s("error"), none.clone()),
+                "Failed Not working",
+                "Failed Not working",
+            ),
+            (bridge(s("stopped"), none.clone()), "None Off", "None Off"),
+            (
+                bridge(s("ok"), serde_json::json!({"enabled": false})),
+                "None Off",
+                "None Off",
+            ),
+            (
+                bridge(
+                    serde_json::json!({"state": "unreachable", "since": "2026-12-15T11:06:00Z", "failures": 3}),
+                    serde_json::json!({"last_seen_at": "2026-12-15T11:05:00Z"}),
+                ),
+                "Failed Not answering",
+                "Failed Not answering since 11:05",
+            ),
+            (
+                exited(serde_json::json!({"kind": "code", "code": 2}), false, None),
+                "Failed Stopped before it said hello",
+                "Failed The program stopped before it said hello",
+            ),
+            (
+                exited(serde_json::json!({"kind": "code", "code": 2}), true, None),
+                "Failed Stopped with status 2",
+                "Failed The program stopped with status 2",
+            ),
+            (
+                exited(serde_json::json!({"kind": "code", "code": 78}), true, None),
+                "Failed Not set up right",
+                "Failed The program says it isn't set up right",
+            ),
+            (
+                exited(
+                    serde_json::json!({"kind": "signal", "signal": 9}),
+                    true,
+                    None,
+                ),
+                "Failed Ended by signal 9",
+                "Failed The program was ended by signal 9",
+            ),
+            (
+                exited(
+                    serde_json::json!({"kind": "spawn_failed", "failure": "not_found"}),
+                    false,
+                    None,
+                ),
+                "Failed Program not found",
+                "Failed Armageddon couldn't find slack-bridge",
+            ),
+            (
+                exited(
+                    serde_json::json!({"kind": "spawn_failed", "failure": "permission_denied"}),
+                    false,
+                    None,
+                ),
+                "Failed Not allowed to run",
+                "Failed Armageddon isn't allowed to run slack-bridge",
+            ),
+            (
+                exited(
+                    serde_json::json!({"kind": "spawn_failed", "failure": "other"}),
+                    false,
+                    None,
+                ),
+                "Failed Couldn't start",
+                "Failed Armageddon couldn't start slack-bridge",
+            ),
+            (
+                exited(
+                    serde_json::json!({"kind": "code", "code": 2}),
+                    true,
+                    Some("2026-12-15T11:41:00Z"),
+                ),
+                "Failed Stopped with status 2",
+                "Failed The program stopped with status 2 · starting again at 11:41",
+            ),
+            (
+                exited(
+                    serde_json::json!({"kind": "code", "code": 2}),
+                    true,
+                    Some("2026-12-15T11:24:40Z"),
+                ),
+                "Failed Stopped with status 2",
+                "Failed The program stopped with status 2 · starting again",
+            ),
+            (
+                bridge(
+                    serde_json::json!({"state": "blocked", "since": since, "reason": "token_missing"}),
+                    none.clone(),
+                ),
+                "Failed Token missing",
+                "Failed Its token is gone from the keyring",
+            ),
+            (
+                bridge(
+                    serde_json::json!({"state": "blocked", "since": since, "reason": "keyring_unavailable"}),
+                    none.clone(),
+                ),
+                "Degraded Waiting for the keyring",
+                "Degraded Waiting for the keyring to unlock",
+            ),
+            (
+                bridge(s("removing"), none.clone()),
+                "Failed Removal didn't finish",
+                "Failed Removing it didn't finish",
+            ),
+        ];
+        for (b, list, head) in cases {
+            assert_eq!(
+                lines(&b),
+                (list.to_string(), head.to_string()),
+                "{:?}",
+                b.status
+            );
+        }
+    }
+
+    #[test]
+    fn the_head_line_says_who_it_acts_as() {
+        let mut b = bridge(
+            serde_json::json!({"state": "ok", "since": "2026-12-15T08:00:00Z"}),
+            serde_json::json!({}),
+        );
+        let fixture = crate::fixture::parse(
+            include_str!("../../../../fixtures/app/inbox.json"),
+            std::path::Path::new("inbox.json"),
+        )
+        .unwrap();
+        let slack = fixture
+            .api
+            .bridges
+            .iter()
+            .find(|b| b.name == "Slack")
+            .unwrap();
+        b.hello = slack.hello.clone();
+        assert_eq!(lines(&b).1, "Good Connected · acts as @zzz");
+        fn account(b: &mut Bridge) -> &mut armageddon_proto::hello::Account {
+            b.hello.as_mut().and_then(|h| h.account.as_mut()).unwrap()
+        }
+        account(&mut b).name = None;
+        assert_eq!(lines(&b).1, "Good Connected · acts as Zed");
+        account(&mut b).display_name = None;
+        assert_eq!(lines(&b).1, "Good Connected");
+    }
+
+    #[test]
+    fn test_says_how_long_or_why_not() {
+        let answered: TestResult = serde_json::from_value(serde_json::json!({
+            "result": "answered", "at": "2026-12-15T11:24:00Z", "took_ms": 120,
+            "health": {"state": "ok"},
+        }))
+        .unwrap();
+        let line =
+            |r: &Result<TestResult, ()>| format!("{:?} {}", tested(r).glyph, tested(r).words);
+        assert_eq!(line(&Ok(answered)), "Good Answered in 120 ms");
+        let failed = |failure: serde_json::Value| -> Result<TestResult, ()> {
+            Ok(serde_json::from_value(serde_json::json!({
+                "result": "failed", "at": "2026-12-15T11:24:00Z", "failure": failure,
+            }))
+            .unwrap())
+        };
+        for (failure, why) in [
+            (serde_json::json!({"kind": "connect"}), "couldn't reach it"),
+            (serde_json::json!({"kind": "timeout"}), "no answer in time"),
+            (
+                serde_json::json!({"kind": "network"}),
+                "the connection broke",
+            ),
+            (
+                serde_json::json!({"kind": "unauthorized"}),
+                "it refused the token",
+            ),
+            (
+                serde_json::json!({"kind": "status", "status": 503}),
+                "it answered 503",
+            ),
+            (
+                serde_json::json!({"kind": "malformed"}),
+                "its answer wasn't valid",
+            ),
+            (
+                serde_json::json!({"kind": "too_large"}),
+                "its answer was too large",
+            ),
+        ] {
+            assert_eq!(line(&failed(failure)), format!("Failed Test failed: {why}"));
+        }
+        assert_eq!(line(&Err(())), "Failed Can't test it now");
+    }
+
+    #[test]
+    fn a_program_line_quotes_what_the_shell_would_split() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            command_line("slack-bridge", &args(&["--workspace", "acme"])),
+            "slack-bridge --workspace acme"
+        );
+        assert_eq!(
+            command_line("bridge", &args(&["--name", "My team", "it's", ""])),
+            "bridge --name 'My team' 'it'\\''s' ''"
+        );
+    }
+
+    #[test]
+    fn a_token_gone_asks_for_regenerate_and_a_removal_for_remove() {
+        let s = |v| bridge(v, serde_json::json!({}));
+        let since = "2026-12-15T08:00:00Z";
+        assert_eq!(
+            action(&s(
+                serde_json::json!({"state": "blocked", "since": since, "reason": "token_missing"})
+            )),
+            Some(Action::Regenerate)
+        );
+        assert_eq!(
+            action(&s(serde_json::json!({"state": "removing", "since": since}))),
+            Some(Action::FinishRemoving)
+        );
+        assert_eq!(
+            action(&s(serde_json::json!({"state": "ok", "since": since}))),
+            None
+        );
+    }
 
     #[test]
     fn the_health_line_names_one_and_counts_more() {

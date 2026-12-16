@@ -73,6 +73,11 @@ impl Bridge {
         let behind = bridge.coverage.stale + bridge.coverage.broken > 0;
         let health = match bridge.status {
             S::NeedsSettings { .. } => BridgeHealth::NeedsSettings,
+            // It goes on by itself once the keyring opens: behind, as its line says.
+            S::Blocked {
+                reason: armageddon_proto::local_api::bridges::BlockedReason::KeyringUnavailable,
+                ..
+            } => BridgeHealth::Behind,
             S::Error { .. }
             | S::Unreachable { .. }
             | S::Exited { .. }
@@ -117,6 +122,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_bridge_waiting_for_the_keyring_is_behind_and_one_without_its_token_failed() {
+        let mut bridge = crate::bridges::sample("Jira", BridgeHealth::Ok);
+        let blocked = |reason: &str| {
+            serde_json::from_value(serde_json::json!({
+                "state": "blocked", "since": "2026-12-15T10:00:00Z", "reason": reason,
+            }))
+            .unwrap()
+        };
+        bridge.status = blocked("keyring_unavailable");
+        assert_eq!(Bridge::from_api(&bridge).health, BridgeHealth::Behind);
+        bridge.status = blocked("token_missing");
+        assert_eq!(Bridge::from_api(&bridge).health, BridgeHealth::Failed);
+    }
+
+    #[test]
     fn the_daemons_bridges_take_the_health_the_sidebar_shows() {
         use armageddon_proto::local_api::BridgeStatus;
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/local_api");
@@ -154,6 +174,11 @@ mod tests {
             let expected = match status {
                 BridgeStatus::NeedsSettings { .. } => BridgeHealth::NeedsSettings,
                 BridgeStatus::Degraded { .. } => BridgeHealth::Behind,
+                // A locked keyring opens by itself: the bridge waits, behind.
+                BridgeStatus::Blocked {
+                    reason: armageddon_proto::local_api::bridges::BlockedReason::KeyringUnavailable,
+                    ..
+                } => BridgeHealth::Behind,
                 BridgeStatus::Ok { .. }
                 | BridgeStatus::Starting { .. }
                 | BridgeStatus::Stopped { .. } => BridgeHealth::Ok,

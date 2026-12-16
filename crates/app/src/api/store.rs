@@ -295,6 +295,15 @@ impl Store {
         }
     }
 
+    /// The bridges as the daemon last described them, live or cached; none while unknown.
+    pub fn bridges(&self) -> &[armageddon_proto::local_api::Bridge] {
+        if self.client.known() {
+            &self.client.data().bridges
+        } else {
+            &[]
+        }
+    }
+
     /// Whether the bridges are known, live or cached: an empty list then means none.
     pub fn knows_bridges(&self) -> bool {
         matches!(self.mode, Mode::Fixture) || self.client.known()

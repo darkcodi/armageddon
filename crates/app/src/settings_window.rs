@@ -1,29 +1,38 @@
-//! The Settings window (frames `bridges-empty`, and the nav of `settings-*`): its own window, with
-//! the same sidebar as the main one carrying Settings' pages. Pages are empty until their items;
-//! Bridges with no bridge shows its empty state.
+//! The Settings window (frames `bridges`, `bridges-empty`, `bridge-overview`, `bridge-coverage`,
+//! and the nav of `settings-*`): its own window, with the same sidebar as the main one carrying
+//! Settings' pages. Bridges lists the daemon's bridges, each with a page of its own
+//! ([`bridge_pages`]); the other pages are empty until their items.
 
+mod bridge_pages;
+
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+use armageddon_proto::BridgeId;
+use armageddon_proto::local_api::Bridge;
 use gpui::{
     AnyElement, App, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    Styled as _, Task, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
-use crate::api::store::{self, Store};
+use crate::api::store::Store;
+use crate::bridges::words::Line;
 use crate::keys::{self, Choose, NextRow, PreviousRow};
-use crate::model::{BridgeHealth, Snapshot};
+use crate::model::BridgeHealth;
 use crate::shell::{BAR_HEIGHT, SIDEBAR_WIDTH};
 use crate::theme::States;
 use crate::ui::{self, StyledExt as _, dot, glyph_box, icon, text};
-use crate::{chrome, offline};
+use crate::{chrome, model, offline};
 
 /// A page of Settings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Page {
     Bridges,
-    /// One bridge, by its index in the snapshot.
-    Bridge(usize),
+    /// One bridge, by its id: it keeps its page while others come and go.
+    Bridge(BridgeId),
     Autonomy,
     Rules,
     Attention,
@@ -43,18 +52,18 @@ impl Page {
         (Page::General, "settings", "General"),
     ];
 
-    pub fn title(self, snapshot: &Snapshot) -> SharedString {
+    pub fn title(&self, bridges: &[Bridge]) -> SharedString {
         match self {
             Page::Bridges => "Bridges".into(),
-            Page::Bridge(ix) => snapshot
-                .bridges
-                .get(ix)
-                .map(|b| b.display_name())
+            Page::Bridge(id) => bridges
+                .iter()
+                .find(|b| b.id == *id)
+                .map(|b| b.name.clone())
                 .unwrap_or_default()
                 .into(),
             other => Page::REST
                 .iter()
-                .find(|(p, ..)| *p == other)
+                .find(|(p, ..)| p == other)
                 .map(|(.., t)| *t)
                 .unwrap_or_default()
                 .into(),
@@ -62,102 +71,139 @@ impl Page {
     }
 }
 
+/// How long Test's result, or why an action failed, stays on the head line.
+pub const NOTE_SHOWN: Duration = Duration::from_secs(10);
+
+/// How often the pages draw again on their own, for the words that count time ("No complete
+/// scan for 25 min").
+pub const TICK: Duration = Duration::from_secs(30);
+
 pub struct SettingsWindow {
-    /// What the window was opened with; the daemon's state, once the store has any, is laid
-    /// over it.
-    base: Snapshot,
-    snapshot: Snapshot,
+    /// The daemon's bridges, as the store last had them.
+    bridges: Vec<Bridge>,
     page: Page,
     focus: FocusHandle,
     /// One per nav row, in `pages()` order.
     row_focus: Vec<FocusHandle>,
     /// The nav's scrolled rows.
     scroll: ScrollHandle,
+    /// The page's scrolled column.
+    page_scroll: ScrollHandle,
     /// The row last scrolled into view because it took the focus.
     revealed: Option<usize>,
+    /// Each bridge's switch, in the list and on its page.
+    switch_focus: HashMap<(BridgeId, bool), FocusHandle>,
+    /// Buttons waiting for the daemon's answer, by bridge and button id.
+    busy: HashSet<(BridgeId, &'static str)>,
+    /// A switch's new position, until the daemon answers.
+    enabling: HashMap<BridgeId, bool>,
+    /// Test's result, or why an action failed, on that bridge's head line for [`NOTE_SHOWN`].
+    note: Option<(BridgeId, Line)>,
+    _note_ends: Option<Task<()>>,
+    _ticking: Task<()>,
 }
 
 impl SettingsWindow {
-    pub fn new(
-        snapshot: Snapshot,
-        page: Page,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = Store::global(cx);
         if let Some(store) = &store {
             cx.observe_in(store, window, |this, store, window, cx| {
-                let snapshot = store.read(cx).snapshot(&this.base);
-                this.set_snapshot(snapshot, window, cx);
+                let bridges = store.read(cx).bridges().to_vec();
+                this.set_bridges(bridges, window, cx);
             })
             .detach();
         }
-        let shown = match &store {
-            Some(store) => store.read(cx).snapshot(&snapshot),
-            None => snapshot.clone(),
-        };
+        let bridges = store
+            .map(|store| store.read(cx).bridges().to_vec())
+            .unwrap_or_default();
+        let ticking = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    return;
+                }
+            }
+        });
         let mut this = Self {
-            base: snapshot,
-            snapshot: shown,
+            bridges,
             page,
             focus: cx.focus_handle(),
             row_focus: Vec::new(),
             scroll: ScrollHandle::new(),
+            page_scroll: ScrollHandle::new(),
             revealed: None,
+            switch_focus: HashMap::new(),
+            busy: HashSet::new(),
+            enabling: HashMap::new(),
+            note: None,
+            _note_ends: None,
+            _ticking: ticking,
         };
         this.row_focus = this.pages().iter().map(|_| cx.focus_handle()).collect();
+        if let Page::Bridge(id) = &this.page
+            && !this.bridges.iter().any(|b| b.id == *id)
+        {
+            this.page = Page::Bridges;
+        }
         this
     }
 
-    pub fn page(&self) -> Page {
-        self.page
+    pub fn page(&self) -> &Page {
+        &self.page
     }
 
-    /// Shows `snapshot`'s bridges. The nav's rows follow, each keeping its focus handle; a
-    /// bridge's page that is gone shows Bridges, and the focus on a row that is gone moves to
-    /// Bridges' row.
-    pub fn set_snapshot(
+    /// Shows `bridges`. Each nav row keeps its focus handle by its page; a bridge's page that is
+    /// gone shows Bridges, and the focus on a row that is gone moves to Bridges' row.
+    pub fn set_bridges(
         &mut self,
-        snapshot: Snapshot,
+        bridges: Vec<Bridge>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (before, after) = (self.snapshot.bridges.len(), snapshot.bridges.len());
-        self.snapshot = snapshot;
-        if before != after {
-            let focused = self.row_focus.iter().position(|f| f.is_focused(window));
-            let rest = self.row_focus.split_off(1 + before);
-            if after < before {
-                self.row_focus.truncate(1 + after);
-            } else {
-                self.row_focus.resize_with(1 + after, || cx.focus_handle());
-            }
-            self.row_focus.extend(rest);
-            if focused.is_some_and(|ix| ix > after && ix <= before) {
-                self.row_focus[0].focus(window, cx);
-            }
-        }
-        if let Page::Bridge(ix) = self.page
-            && ix >= after
+        let before: HashMap<Page, FocusHandle> = self
+            .pages()
+            .into_iter()
+            .zip(self.row_focus.drain(..))
+            .collect();
+        let focused = before
+            .iter()
+            .find(|(_, f)| f.is_focused(window))
+            .map(|(p, _)| p.clone());
+        self.bridges = bridges;
+        let pages = self.pages();
+        self.row_focus = pages
+            .iter()
+            .map(|p| before.get(p).cloned().unwrap_or_else(|| cx.focus_handle()))
+            .collect();
+        if let Some(gone) = focused
+            && !pages.contains(&gone)
         {
+            self.row_focus[0].focus(window, cx);
+        }
+        if !pages.contains(&self.page) {
             self.page = Page::Bridges;
         }
+        let ids: HashSet<&BridgeId> = self.bridges.iter().map(|b| &b.id).collect();
+        self.switch_focus.retain(|(id, _), _| ids.contains(id));
         cx.notify();
     }
 
     pub fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = page;
         if let Some(ix) = self.pages().iter().position(|p| *p == page) {
             self.row_focus[ix].focus(window, cx);
         }
+        if page != self.page {
+            self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
+        self.page = page;
         cx.notify();
     }
 
     /// The nav's pages, top to bottom.
     pub fn pages(&self) -> Vec<Page> {
         let mut pages = vec![Page::Bridges];
-        pages.extend((0..self.snapshot.bridges.len()).map(Page::Bridge));
-        pages.extend(Page::REST.iter().map(|(p, ..)| *p));
+        pages.extend(self.bridges.iter().map(|b| Page::Bridge(b.id.clone())));
+        pages.extend(Page::REST.iter().map(|(p, ..)| p.clone()));
         pages
     }
 
@@ -172,7 +218,7 @@ impl SettingsWindow {
     fn choose_focused(&mut self, _: &Choose, window: &mut Window, cx: &mut Context<Self>) {
         let pages = self.pages();
         if let Some(ix) = self.row_focus.iter().position(|f| f.is_focused(window)) {
-            self.show(pages[ix], window, cx);
+            self.show(pages[ix].clone(), window, cx);
         }
     }
 
@@ -195,8 +241,8 @@ impl SettingsWindow {
             .size_full()
             .px(px(10.))
             .pb(px(12.))
-            .children(pages.iter().enumerate().map(|(ix, page)| {
-                let row = self.row(ix, *page, window, cx);
+            .children(pages.into_iter().enumerate().map(|(ix, page)| {
+                let row = self.row(ix, page, window, cx);
                 if ix == rest_from {
                     div().mt(px(20.)).child(row).into_any_element()
                 } else {
@@ -260,23 +306,27 @@ impl SettingsWindow {
             .clone()
             .tab_index(ix as isize)
             .tab_stop(true);
-        let row = ui::nav_row(("settings-row", ix), &focus, selected, 6., window, cx)
-            .debug_selector(move || format!("settings-row-{ix}"))
-            .on_click(cx.listener(move |this, _, window, cx| this.show(page, window, cx)));
         let label = |s: SharedString| {
             text(13., 400, theme.sidebar_foreground, s)
                 .flex_1()
                 .min_w_0()
                 .truncate()
         };
-        match page {
+        let row = ui::nav_row(("settings-row", ix), &focus, selected, 6., window, cx)
+            .debug_selector(move || format!("settings-row-{ix}"));
+        match &page {
             Page::Bridges => row
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.show(Page::Bridges, window, cx)),
+                )
                 .child(icon("cable", 16, muted))
                 .child(label("Bridges".into()))
                 .into_any_element(),
-            Page::Bridge(i) => {
-                let bridge = &self.snapshot.bridges[i];
-                let glyph = match bridge.health {
+            Page::Bridge(id) => {
+                let Some(bridge) = self.bridges.iter().find(|b| b.id == *id) else {
+                    return row.into_any_element();
+                };
+                let glyph = match model::Bridge::from_api(bridge).health {
                     BridgeHealth::Ok => None,
                     BridgeHealth::Behind => Some(
                         icon("circle-dashed", 14, states.degraded.foreground.0).into_any_element(),
@@ -288,38 +338,61 @@ impl SettingsWindow {
                         Some(icon("circle-x", 14, states.failed.foreground.0).into_any_element())
                     }
                 };
-                row.pl(px(32.))
-                    .child(label(bridge.display_name().into()))
-                    .when_some(glyph, |s, g| s.child(glyph_box().child(g)))
-                    .into_any_element()
+                let name: SharedString = bridge.name.clone().into();
+                row.on_click(
+                    cx.listener(move |this, _, window, cx| this.show(page.clone(), window, cx)),
+                )
+                .pl(px(32.))
+                .child(label(name))
+                .when_some(glyph, |s, g| s.child(glyph_box().child(g)))
+                .into_any_element()
             }
             other => {
                 let (_, name, title) = Page::REST
                     .iter()
-                    .find(|(p, ..)| *p == other)
-                    .copied()
-                    .unwrap_or(Page::REST[0]);
-                row.child(icon(name, 16, muted))
-                    .child(label(title.into()))
-                    .into_any_element()
+                    .find(|(p, ..)| p == other)
+                    .cloned()
+                    .unwrap_or(Page::REST[0].clone());
+                row.on_click(
+                    cx.listener(move |this, _, window, cx| this.show(page.clone(), window, cx)),
+                )
+                .child(icon(name, 16, muted))
+                .child(label(title.into()))
+                .into_any_element()
             }
         }
     }
 
-    fn content(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let drag = chrome::drag_area("settings-content-bar", window, cx);
         let left = column_left(window);
-        let theme = cx.theme();
-        let body = match self.page {
+        let width = f32::from(window.viewport_size().width);
+        // The title ends with an ellipsis before the pill, 16 short of it.
+        let room = offline::pill_width(window, cx).map_or(width, |pill| {
+            SIDEBAR_WIDTH + (width - SIDEBAR_WIDTH) / 2. - pill / 2. - TITLE_GAP
+        });
+        let title_max = (room - SIDEBAR_WIDTH - left).max(0.);
+        let body = match self.page.clone() {
             // An empty list means none only once the bridges are known.
             Page::Bridges
-                if self.snapshot.bridges.is_empty()
+                if self.bridges.is_empty()
                     && Store::global(cx).is_none_or(|store| store.read(cx).knows_bridges()) =>
             {
-                Some(no_bridges(cx).into_any_element())
+                Some(bridge_pages::no_bridges(cx).into_any_element())
             }
+            Page::Bridges if !self.bridges.is_empty() => {
+                Some(self.list(window, cx).into_any_element())
+            }
+            Page::Bridge(id) => self
+                .bridges
+                .iter()
+                .find(|b| b.id == id)
+                .cloned()
+                .map(|bridge| self.bridge_page(&bridge, window, cx).into_any_element()),
             _ => None,
         };
+        let centred = matches!(self.page, Page::Bridges) && self.bridges.is_empty();
+        let theme = cx.theme();
         v_flex()
             .id("settings-content")
             .relative()
@@ -339,14 +412,15 @@ impl SettingsWindow {
                     .pl(px(left))
                     .pr(px(140.))
                     .child(drag)
-                    .child(text(
-                        15.,
-                        600,
-                        theme.foreground,
-                        self.page.title(&self.snapshot),
-                    )),
+                    .child(
+                        text(15., 600, theme.foreground, self.page.title(&self.bridges))
+                            .debug_selector(|| "settings-title".into())
+                            .min_w_0()
+                            .max_w(px(title_max))
+                            .truncate(),
+                    ),
             )
-            .child(
+            .child(if centred {
                 div()
                     .flex_1()
                     .flex()
@@ -354,11 +428,24 @@ impl SettingsWindow {
                     .justify_center()
                     // The empty state sits a bar's height above the middle, as in the mock.
                     .pb(px(BAR_HEIGHT))
-                    .children(body),
-            )
+                    .children(body)
+                    .into_any_element()
+            } else {
+                div()
+                    .id("settings-page")
+                    .flex_1()
+                    .min_h_0()
+                    .track_scroll(&self.page_scroll)
+                    .overflow_y_scroll()
+                    .children(body)
+                    .into_any_element()
+            })
             .children(offline::pill(cx))
     }
 }
+
+/// The least room between the title's end and the pill.
+pub const TITLE_GAP: f32 = 16.;
 
 /// Where Settings' 680 px column starts in the content pane (the mock's `calc(50% - 340px)`).
 fn column_left(window: &Window) -> f32 {
@@ -371,39 +458,6 @@ fn column_left_at(window_width: f32) -> f32 {
 
 /// The width of a Settings page's column.
 pub const COLUMN_WIDTH: f32 = 680.;
-
-/// Bridges with none yet (frame `bridges-empty`).
-fn no_bridges(cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    let subtle = States::current(cx).foreground_subtle.0;
-    v_flex()
-        .items_center()
-        .gap(px(4.))
-        .child(icon("cable", 28, subtle).mb(px(12.)))
-        .child(text(15., 600, theme.foreground, "No bridges yet"))
-        .child(
-            text(
-                13.,
-                400,
-                theme.muted_foreground,
-                "A bridge connects Armageddon to one place where your work arrives, like Slack or Jira",
-            )
-            .max_w(px(360.))
-            .text_center(),
-        )
-        .child(
-            div().mt(px(16.)).child(
-                ui::button(
-                    "add-bridge",
-                    "Add bridge",
-                    ui::ButtonKind::Primary,
-                    ui::ButtonHeight::Main,
-                    store::acting("add-bridge", cx),
-                    cx,
-                ),
-            ),
-        )
-}
 
 impl Focusable for SettingsWindow {
     fn focus_handle(&self, _: &App) -> FocusHandle {
@@ -440,7 +494,10 @@ mod tests {
     use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 
     use super::*;
-    use crate::model::Bridge;
+
+    fn id(s: &str) -> BridgeId {
+        s.try_into().unwrap()
+    }
 
     fn open<'a>(
         bridges: &[(&str, BridgeHealth)],
@@ -450,10 +507,6 @@ mod tests {
             .iter()
             .map(|(n, h)| crate::bridges::sample(n, *h))
             .collect();
-        let snapshot = Snapshot {
-            bridges: api.iter().map(Bridge::from_api).collect(),
-            ..Snapshot::default()
-        };
         cx.update(|cx| {
             gpui_component::init(cx);
             crate::theme::init(cx).unwrap();
@@ -467,8 +520,8 @@ mod tests {
             let store = cx.new(|_| Store::fixture(api, now));
             cx.set_global(crate::api::store::StoreHandle(store));
         });
-        let (view, cx) = cx
-            .add_window_view(|window, cx| SettingsWindow::new(snapshot, Page::Bridges, window, cx));
+        let (view, cx) =
+            cx.add_window_view(|window, cx| SettingsWindow::new(Page::Bridges, window, cx));
         cx.update(|window, cx| view.read(cx).focus.clone().focus(window, cx));
         cx.run_until_parked();
         (view, cx)
@@ -497,7 +550,7 @@ mod tests {
         let (view, cx) = crowded(cx);
         let general = cx.update(|_, cx| view.read(cx).pages().len() - 1);
         assert_eq!(
-            cx.update(|_, cx| view.read(cx).pages()[general]),
+            cx.update(|_, cx| view.read(cx).pages()[general].clone()),
             Page::General
         );
         assert!(row_bounds(cx, general).top() >= px(900.), "below the fold");
@@ -529,8 +582,8 @@ mod tests {
     fn the_nav_lists_bridges_under_bridges_then_the_rest(cx: &mut TestAppContext) {
         let (view, cx) = open(
             &[
-                ("slack", BridgeHealth::Ok),
-                ("gitlab", BridgeHealth::Behind),
+                ("Slack", BridgeHealth::Ok),
+                ("GitLab", BridgeHealth::Behind),
             ],
             cx,
         );
@@ -540,8 +593,8 @@ mod tests {
             pages,
             [
                 Bridges,
-                Bridge(0),
-                Bridge(1),
+                Bridge(id("slack")),
+                Bridge(id("gitlab")),
                 Autonomy,
                 Rules,
                 Attention,
@@ -550,10 +603,10 @@ mod tests {
                 General
             ]
         );
-        let snapshot = cx.update(|_, cx| view.read(cx).snapshot.clone());
+        let bridges = cx.update(|_, cx| view.read(cx).bridges.clone());
         let titles: Vec<_> = pages
             .iter()
-            .map(|p| p.title(&snapshot).to_string())
+            .map(|p| p.title(&bridges).to_string())
             .collect();
         assert_eq!(
             titles,
@@ -585,11 +638,14 @@ mod tests {
         };
         assert_eq!(focused(cx), Some(0), "Bridges first");
         cx.simulate_keystrokes("down down enter");
-        assert_eq!(cx.update(|_, cx| view.read(cx).page()), Page::Rules);
+        assert_eq!(cx.update(|_, cx| view.read(cx).page().clone()), Page::Rules);
         cx.simulate_keystrokes("tab tab");
         assert_eq!(focused(cx), Some(4));
         cx.simulate_keystrokes("up space");
-        assert_eq!(cx.update(|_, cx| view.read(cx).page()), Page::Attention);
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).page().clone()),
+            Page::Attention
+        );
     }
 
     #[gpui::test]
@@ -598,20 +654,16 @@ mod tests {
             &[("slack", BridgeHealth::Ok), ("jira", BridgeHealth::Behind)],
             cx,
         );
-        cx.update(|window, cx| view.update(cx, |v, cx| v.show(Page::Bridge(1), window, cx)));
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.show(Page::Bridge(id("jira")), window, cx))
+        });
         let autonomy = cx.update(|_, cx| view.read(cx).row_focus[3].clone());
-        let slack_only = Snapshot {
-            bridges: vec![Bridge::from_api(&crate::bridges::sample(
-                "slack",
-                BridgeHealth::Ok,
-            ))],
-            ..Snapshot::default()
-        };
-        cx.update(|window, cx| view.update(cx, |v, cx| v.set_snapshot(slack_only, window, cx)));
+        let slack_only = vec![crate::bridges::sample("slack", BridgeHealth::Ok)];
+        cx.update(|window, cx| view.update(cx, |v, cx| v.set_bridges(slack_only, window, cx)));
         cx.run_until_parked();
         cx.update(|window, cx| {
             let view = view.read(cx);
-            assert_eq!(view.page(), Page::Bridges);
+            assert_eq!(*view.page(), Page::Bridges);
             assert_eq!(view.row_focus.len(), view.pages().len());
             assert!(
                 view.row_focus[0].is_focused(window),
@@ -645,6 +697,105 @@ mod tests {
         assert_eq!(focused(cx), None);
         cx.simulate_keystrokes("tab");
         assert_eq!(focused(cx), Some(0));
+    }
+
+    /// The app in fixture mode with `file`'s bridges, Settings open at `page`.
+    fn states<'a>(
+        file: &str,
+        page: Page,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<SettingsWindow>, &'a mut VisualTestContext) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
+        let fixture = crate::fixture::load(&dir.join(file)).unwrap();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx).unwrap();
+            keys::bind(cx);
+            cx.set_global(crate::clock::Clock::Fixed(fixture.now));
+            let store = cx.new(|_| Store::fixture(fixture.api, fixture.now));
+            cx.set_global(crate::api::store::StoreHandle(store));
+        });
+        let (view, cx) =
+            cx.add_window_view(move |window, cx| SettingsWindow::new(page, window, cx));
+        cx.simulate_resize(gpui::size(px(1440.), px(2400.)));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn the_list_has_a_row_per_bridge_and_a_click_opens_its_page(cx: &mut TestAppContext) {
+        let (view, cx) = states("bridge-states.json", Page::Bridges, cx);
+        let count = cx.update(|_, cx| view.read(cx).bridges.len());
+        assert_eq!(count, 21);
+        for ix in 0..count {
+            assert!(
+                cx.debug_bounds(format!("bridge-row-{ix}").leak()).is_some(),
+                "{ix}"
+            );
+        }
+        // A good bridge's row has its words and no glyph; the others have both.
+        assert!(cx.debug_bounds("bridge-line-2").is_some());
+        let row = cx.debug_bounds("bridge-row-4").unwrap();
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).page().clone()),
+            Page::Bridge(id("failing"))
+        );
+    }
+
+    #[gpui::test]
+    fn a_click_on_a_rows_switch_doesnt_open_the_page(cx: &mut TestAppContext) {
+        let (view, cx) = states("inbox.json", Page::Bridges, cx);
+        let switch = cx.debug_bounds("list-switch-slack").unwrap();
+        cx.simulate_click(switch.center(), gpui::Modifiers::default());
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).page().clone()),
+            Page::Bridges
+        );
+        // No daemon in a fixture: the switch's call fails, and says so on the bridge's page.
+        let note = cx.update(|_, cx| view.read(cx).note.clone()).unwrap();
+        assert_eq!(note.0, id("slack"));
+        assert_eq!(note.1.words, "Armageddon isn't running");
+    }
+
+    #[gpui::test]
+    fn a_bridges_page_stays_while_others_come_and_go(cx: &mut TestAppContext) {
+        let (view, cx) = states("inbox.json", Page::Bridge(id("splunk")), cx);
+        let mut bridges = cx.update(|_, cx| view.read(cx).bridges.clone());
+        bridges.insert(0, crate::bridges::sample("Aardvark", BridgeHealth::Ok));
+        bridges.retain(|b| b.id != id("slack"));
+        cx.update(|window, cx| view.update(cx, |v, cx| v.set_bridges(bridges, window, cx)));
+        assert_eq!(
+            cx.update(|_, cx| view.read(cx).page().clone()),
+            Page::Bridge(id("splunk"))
+        );
+    }
+
+    /// Test's result shows on the head line for 10 s, then the state's line again.
+    #[gpui::test]
+    fn test_shows_its_result_for_ten_seconds(cx: &mut TestAppContext) {
+        let (view, cx) = states("inbox.json", Page::Bridge(id("slack")), cx);
+        let test = cx.debug_bounds("bridge-test").unwrap();
+        cx.simulate_click(test.center(), gpui::Modifiers::default());
+        let note = cx.update(|_, cx| view.read(cx).note.clone()).unwrap();
+        assert_eq!(note.1.words, "Can't test it now");
+        cx.executor()
+            .advance_clock(NOTE_SHOWN - Duration::from_millis(1));
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| view.read(cx).note.is_some()));
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        assert!(cx.update(|_, cx| view.read(cx).note.is_none()));
+    }
+
+    /// The head line's words and "· acts as @zzz" sit as one line, no gap between them.
+    #[gpui::test]
+    fn the_head_line_says_who_it_acts_as_with_no_gap(cx: &mut TestAppContext) {
+        let (_, cx) = states("inbox.json", Page::Bridge(id("slack")), cx);
+        let words = cx.debug_bounds("head-words").unwrap();
+        let after = cx.debug_bounds("head-after").unwrap();
+        assert_eq!(after.left(), words.right());
+        assert_eq!(after.top(), words.top());
     }
 
     #[test]

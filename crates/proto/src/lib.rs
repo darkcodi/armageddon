@@ -42,6 +42,7 @@ pub mod outcomes;
 pub mod payloads;
 pub mod requests;
 pub mod scans;
+pub mod settings;
 pub mod text;
 pub mod time;
 pub mod vocab;
@@ -65,6 +66,7 @@ pub use outcomes::Outcome;
 pub use payloads::{StandardPayload, TextFormat};
 pub use requests::{RequestCall, RequestOutcome, RequestReply, StandardParams};
 pub use scans::{CoverageResponse, ScanReport, ScanStatus, Window};
+pub use settings::{Secret, SettingsGet, SettingsPut, SettingsPutReply, SettingsSchema};
 pub use text::{
     ActionText, Batch, Bounded, BoundedJson, ContextText, FieldString, Raw, RequestResult, Text,
 };

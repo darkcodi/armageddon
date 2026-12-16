@@ -3,6 +3,7 @@
 //! (DESIGN, Bridge states).
 
 pub mod add;
+pub mod form;
 pub mod timeline;
 pub mod token;
 pub mod words;

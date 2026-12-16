@@ -870,3 +870,47 @@ fn nothing_is_sent_that_the_other_side_must_refuse() {
     assert!(encode_line_capped(&exactly, 10).is_ok());
     assert!(encode_line_capped(&exactly, 9).is_err());
 }
+
+/// The vectors the app hashes against before it approves (I1): each is a standard kind's
+/// payload with preconditions that kind may carry, and its canonical body and hash are proto's.
+#[test]
+fn the_payload_hash_vectors_are_protos_hashes() {
+    use armageddon_proto::StandardActionKind;
+    use armageddon_proto::actions::Preconditions;
+    use armageddon_proto::jcs::{PayloadHash, canonical_body};
+    use armageddon_proto::payloads::StandardPayload;
+
+    let Value::Array(vectors) = read(&fixtures().join("objects/payload-hashes.json")) else {
+        panic!("payload-hashes.json is a list");
+    };
+    assert!(vectors.len() >= 6);
+    for vector in &vectors {
+        let kind = vector["kind"].as_str().unwrap();
+        let standard = StandardActionKind::parse(kind).unwrap_or_else(|| panic!("{kind}"));
+        StandardPayload::parse(standard, &vector["payload"])
+            .unwrap_or_else(|e| panic!("{kind}: {e:?}"));
+        let preconditions: Preconditions =
+            serde_json::from_value(vector["preconditions"].clone()).unwrap();
+        let declared: Vec<&str> = standard
+            .preconditions()
+            .iter()
+            .map(|p| p.as_str())
+            .collect();
+        for name in preconditions.as_map().keys() {
+            assert!(
+                declared.contains(&name.as_str()),
+                "{kind} can't carry {name}"
+            );
+        }
+        let canonical = canonical_body(kind, &vector["payload"], preconditions.as_map()).unwrap();
+        assert_eq!(canonical, vector["canonical"].as_str().unwrap(), "{kind}");
+        let hash = PayloadHash::of(kind, &vector["payload"], preconditions.as_map()).unwrap();
+        assert_eq!(
+            hash.to_string(),
+            vector["payload_hash"].as_str().unwrap(),
+            "{kind}"
+        );
+        let typed: PayloadHash = serde_json::from_value(vector["payload_hash"].clone()).unwrap();
+        assert_eq!(typed, hash);
+    }
+}

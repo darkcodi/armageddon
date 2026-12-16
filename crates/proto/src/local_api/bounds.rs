@@ -106,6 +106,7 @@ pub const LINK_FIELDS: &[&str] = &[
     "author",
     "approvals",
     "approvals_required",
+    "pipeline_status",
     // Pipelines and deployments.
     "ref",
     "sha",

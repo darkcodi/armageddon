@@ -58,7 +58,9 @@ pub use batch::{
     EventsPush, EventsResponse, OutcomesPush, PerItem, PushResponse, Rejection, ScansPush,
 };
 pub use error::{ErrorBody, ErrorCode, ErrorDetail, ItemError, Problem, RetryDefault};
-pub use events::{Actor, Attachment, ContextItem, Event, FieldValue, Fields, Location};
+pub use events::{
+    Actor, Attachment, ContextItem, Event, FieldValue, Fields, Location, MessageFields, Reaction,
+};
 pub use hello::{BridgeState, Health, Hello, HelloResponse, StatusPush};
 pub use ids::{
     BranchName, BridgeId, CommitSha, EventId, IdempotencyKey, Link, LoopbackUrl, Name, OpaqueId,

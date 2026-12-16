@@ -456,7 +456,23 @@ impl Fields {
             path: self.string("path")?,
             line: self.count("line")?,
             resolved: self.flag("resolved")?,
+            pipeline_status: self.string("pipeline_status")?,
         })
+    }
+
+    /// The well-known fields of message events.
+    pub fn message(&self) -> Result<MessageFields, FieldProblem> {
+        let problem = FieldProblem {
+            field: "reactions",
+            expected: "a list of name:count, each count a whole number, 1 or more",
+        };
+        let reactions = self
+            .list("reactions")
+            .map_err(|_| problem.clone())?
+            .iter()
+            .map(|entry| Reaction::parse(entry.as_str()).ok_or(problem.clone()))
+            .collect::<Result<_, _>>()?;
+        Ok(MessageFields { reactions })
     }
 
     /// The well-known fields of pipeline and deployment events.
@@ -532,6 +548,41 @@ pub struct ChangeFields {
     pub path: Option<FieldString>,
     pub line: Option<u64>,
     pub resolved: Option<bool>,
+    /// The head pipeline's status, in the source's own word, as a pipeline's `status` gives it
+    /// (GitLab: `success`, `failed`, `running`…).
+    pub pipeline_status: Option<FieldString>,
+}
+
+/// Message fields (SPEC §15.1).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MessageFields {
+    /// The reactions on the message, as the source counts them.
+    pub reactions: Vec<Reaction>,
+}
+
+/// One reaction: `name:count` in `reactions`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Reaction {
+    /// The name `message.react`'s `emoji` takes: `eyes`.
+    pub name: String,
+    /// At least 1.
+    pub count: u64,
+}
+
+impl Reaction {
+    /// `name:count`, split at the last colon: the name may hold colons, the count is a whole
+    /// number, 1 or more, written without a sign or leading zeros.
+    pub fn parse(entry: &str) -> Option<Self> {
+        let (name, count) = entry.rsplit_once(':')?;
+        let digits = !count.is_empty() && count.bytes().all(|b| b.is_ascii_digit());
+        if name.is_empty() || !digits || count.starts_with('0') {
+            return None;
+        }
+        Some(Self {
+            name: name.to_owned(),
+            count: count.parse().ok()?,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -740,6 +791,55 @@ mod tests {
         assert_eq!(wrong.operations().unwrap_err().field, "severity");
         let negative: Fields = serde_json::from_value(json!({"approvals": -1})).unwrap();
         assert_eq!(negative.change().unwrap_err().field, "approvals");
+    }
+
+    /// `pipeline_status` is the source's word, a string; `reactions` are `name:count`, split
+    /// at the last colon, each count 1 or more.
+    #[test]
+    fn a_changes_pipeline_and_a_messages_reactions_read_strictly() {
+        let fields: Fields = serde_json::from_value(json!({
+            "pipeline_status": "success", "reactions": ["rocket:3", "eyes:1", "a:b:12"]
+        }))
+        .unwrap();
+        assert_eq!(
+            fields
+                .change()
+                .unwrap()
+                .pipeline_status
+                .as_ref()
+                .map(FieldString::as_str),
+            Some("success")
+        );
+        let reactions: Vec<(String, u64)> = fields
+            .message()
+            .unwrap()
+            .reactions
+            .into_iter()
+            .map(|r| (r.name, r.count))
+            .collect();
+        assert_eq!(
+            reactions,
+            [("rocket".into(), 3), ("eyes".into(), 1), ("a:b".into(), 12)]
+        );
+        assert_eq!(Fields::new().message().unwrap(), MessageFields::default());
+
+        let pipeline: Fields = serde_json::from_value(json!({"pipeline_status": 1})).unwrap();
+        assert_eq!(pipeline.change().unwrap_err().field, "pipeline_status");
+        for wrong in [
+            json!("eyes"),
+            json!(["eyes"]),
+            json!([":3"]),
+            json!(["eyes:"]),
+            json!(["eyes:0"]),
+            json!(["eyes:03"]),
+            json!(["eyes:-1"]),
+            json!(["eyes:+1"]),
+            json!(["eyes:1.5"]),
+            json!(["eyes:99999999999999999999"]),
+        ] {
+            let fields: Fields = serde_json::from_value(json!({"reactions": wrong})).unwrap();
+            assert_eq!(fields.message().unwrap_err().field, "reactions", "{wrong}");
+        }
     }
 
     #[test]

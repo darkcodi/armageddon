@@ -608,7 +608,7 @@ semantics and the standard kinds.
   "title": null,
   "text": "@zzz can you look at PAY-42 before the release?",
   "text_format": "plain",
-  "actor": { "id": "U0DANA", "name": "dana", "display_name": "Dana K.", "is_me": false, "is_bot": false },
+  "actor": { "id": "U0DANA", "name": "dana", "display_name": "Dana Kim", "is_me": false, "is_bot": false },
   "mentions_me": true,
   "location": { "ref": "slack:channel:C0123", "label": "#team-payments", "url": "https://acme.slack.com/archives/C0123" },
   "url": "https://acme.slack.com/archives/C0123/p1734259200000100",
@@ -975,7 +975,9 @@ breaks this form is rejected alone with `invalid_field` (§8.2).
 Bridges SHOULD use these kinds where they fit. The listed `fields` keys are well-known: when a
 bridge sends them, they MUST mean this.
 
-**Messages** (`subject`: the thread root)
+**Messages** (`subject`: the thread root). Fields: `reactions` (list), each `name:count`: the
+name as `message.react`'s `emoji` takes it, the count a whole number, 1 or more, split at the
+last colon (`["rocket:3", "eyes:1"]`).
 
 | Kind | When |
 | --- | --- |
@@ -998,7 +1000,9 @@ bridge sends them, they MUST mean this.
 
 **Changes** (merge and pull requests; `subject`: the MR or PR). Fields: `state`
 (`opened`/`merged`/`closed`), `draft`, `source_branch`, `target_branch`, `head_sha`, `author`,
-`reviewers` (list), `approvals` (number), `approvals_required` (number).
+`reviewers` (list), `approvals` (number), `approvals_required` (number), `pipeline_status`
+(the head pipeline's status in the source's own word, as a pipeline's `status` gives it:
+GitLab's `success`, `failed`, `running`…).
 
 | Kind | When |
 | --- | --- |

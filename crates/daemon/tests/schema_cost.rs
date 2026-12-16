@@ -108,6 +108,11 @@ fn shapes_that_cost_seconds_are_refused() {
         ("the ladder at 1 over 16", ladder(1, 16)),
         ("a recursion through two branches", following()),
         ("a comment tree whose kinds recurse", comments_inside()),
+        // 136 s on 4 MiB of `99999.0`: a number that isn't an i64 is compared with each member.
+        (
+            "an enum of 100,000 integers",
+            json!({"type": "array", "items": {"enum": (0..100_000).collect::<Vec<_>>()}}),
+        ),
     ] {
         let why = refused(&schema);
         assert!(
@@ -201,6 +206,181 @@ fn a_schema_at_the_limit_is_accepted_and_names_its_places() {
     );
     let why = refused(&at_limit(62));
     assert!(why.contains("a value at [0+] meets 65"), "{why}");
+}
+
+#[test]
+fn unique_items_that_round_to_one_number_are_checked_within_the_bound() {
+    let _alone = alone();
+    // About 4 MiB of distinct pairs of integers near 2^64, which all round to one f64: hashed
+    // by that f64, as jsonschema hashes them, each insert compared with every one before (17 s).
+    let base = 18_446_744_073_709_549_568u64 - 1000;
+    let mut pairs: Vec<Value> = (0..95_000u64)
+        .map(|k| json!([base + k % 2000, base + k / 2000]))
+        .collect();
+    let schema = accepted(&json!({"type": "array", "uniqueItems": true}));
+    let valid = Value::Array(pairs.clone());
+    let (problem, took, _) = measure(|| first_problem(&schema, &valid));
+    assert_eq!(problem, None);
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    pairs.push(json!([base + 7, base]));
+    let (problem, took, _) = measure(|| first_problem(&schema, &Value::Array(pairs)));
+    assert_eq!(problem.as_deref(), Some("items [7] and [95000] are equal"));
+    assert!(took < Duration::from_secs(2), "{took:?}");
+}
+
+/// The pattern regex's lazy DFA thrashes on: a word character `k` from the end of a repeat.
+fn thrash(k: usize) -> Value {
+    json!({"type": "string", "pattern": format!("^[\\s\\S]*\\w[\\s\\S]{{{k}}}$")})
+}
+
+#[test]
+fn a_pattern_costs_one_step_per_byte_whatever_it_is() {
+    let _alone = alone();
+    // On jsonschema's engine K = 1000 took 50 s on 4 MiB; here it is refused, as is K = 100.
+    for k in [100, 1000] {
+        let why = refused(&thrash(k));
+        assert!(
+            why.starts_with("pattern: this pattern's automaton is larger than 1 MiB"),
+            "{why}"
+        );
+    }
+    let k = (0..40)
+        .take_while(|&k| compile(&thrash(k)).is_ok())
+        .last()
+        .unwrap();
+    assert!(k >= 8, "{k}");
+    // 4 MiB of `a` and space with a word character k + 1 from the end: every application
+    // reads the whole string to find its match. 64 applications: the items subschema and 63.
+    let mut seed = 7u32;
+    let mut text: Vec<u8> = (0..4 * MIB)
+        .map(|_| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            if seed >> 16 & 1 == 0 { b'a' } else { b' ' }
+        })
+        .collect();
+    let at = text.len() - k - 1;
+    text[at] = b'a';
+    let text = String::from_utf8(text).unwrap();
+    let schema = accepted(&json!({"type": "array", "items": {"allOf": vec![thrash(k); 63]}}));
+    let value = json!([text]);
+    let (problem, took, held) = measure(|| first_problem(&schema, &value));
+    assert_eq!(problem, None);
+    assert!(took < Duration::from_secs(2), "K = {k}: {took:?}");
+    assert!(held < MIB, "{held}");
+}
+
+#[test]
+fn a_schema_s_patterns_are_built_within_their_budget() {
+    let _alone = alone();
+    // 400 patterns of ~1.5 MiB each in jsonschema's engine (586 MiB, your FIX's point 4): each
+    // one's DFA is over 1 MiB, so the first is refused and nothing more is built.
+    let many = |n: usize, count: usize| {
+        let properties: serde_json::Map<String, Value> = (0..count)
+            .map(|i| {
+                let pattern = format!("[\\s\\S]{{{n}}}x{i}");
+                (
+                    format!("p{i}"),
+                    json!({"type": "string", "pattern": pattern}),
+                )
+            })
+            .collect();
+        json!({"properties": properties})
+    };
+    let (why, took, held) = measure(|| compile(&many(1000, 400)).err().unwrap());
+    assert_eq!(why.at, "properties.p0.pattern", "{why:?}");
+    assert!(
+        took < Duration::from_secs(2) && held < 16 * MIB,
+        "{took:?} {held}"
+    );
+    // Smaller ones, accepted one by one, until together they would pass 4 MiB.
+    let (why, took, held) = measure(|| compile(&many(250, 400)).err().unwrap());
+    assert!(
+        why.message.contains("together are larger than 4 MiB"),
+        "{why:?}"
+    );
+    assert!(
+        took < Duration::from_secs(3) && held < 16 * MIB,
+        "{took:?} {held}"
+    );
+}
+
+#[test]
+#[ignore = "timings, by hand, in release"]
+fn the_slowest_pattern_builds() {
+    let _alone = alone();
+    let mut slowest: Vec<(Duration, String, bool)> = Vec::new();
+    type Family = (&'static str, Box<dyn Fn(usize) -> String>, Vec<usize>);
+    let families: Vec<Family> = vec![
+        (
+            "digits",
+            Box::new(|n| format!("x(?:\\d+,?){{1,{n}}}")),
+            (500..=3000).step_by(250).collect(),
+        ),
+        (
+            "words",
+            Box::new(|n| format!("x(?:[a-z]+[0-9]*){{1,{n}}}")),
+            (500..=3000).step_by(250).collect(),
+        ),
+        (
+            "pairs",
+            Box::new(|n| format!("x(?:[ab]+[cd]?){{1,{n}}}")),
+            (500..=3000).step_by(250).collect(),
+        ),
+        (
+            "dot",
+            Box::new(|n| format!("^.{{1,{n}}}$")),
+            (100..=1000).step_by(100).collect(),
+        ),
+        (
+            "any",
+            Box::new(|n| format!("[\\s\\S]{{{n}}}x")),
+            (100..=1000).step_by(100).collect(),
+        ),
+        (
+            "thrash",
+            Box::new(|n| format!("^[\\s\\S]*\\w[\\s\\S]{{{n}}}$")),
+            (4..=14).collect(),
+        ),
+        (
+            "letters",
+            Box::new(|n| format!("^\\p{{L}}{{1,{n}}}$")),
+            (5..=40).step_by(5).collect(),
+        ),
+    ];
+    for (name, pattern, sizes) in &families {
+        for &n in sizes {
+            let schema = json!({"pattern": pattern(n)});
+            let t = Instant::now();
+            let ok = compile(&schema).is_ok();
+            slowest.push((t.elapsed(), format!("{name} {n}: {}", pattern(n)), ok));
+        }
+    }
+    slowest.sort_by_key(|a| std::cmp::Reverse(a.0));
+    // The most a schema's patterns take: the slowest that is accepted, until the budget.
+    for n in [300, 600] {
+        let properties: serde_json::Map<String, Value> = (0..100)
+            .map(|i| {
+                let pattern = format!("[\\s\\S]{{{n}}}x{i}");
+                (
+                    format!("p{i}"),
+                    json!({"type": "string", "pattern": pattern}),
+                )
+            })
+            .collect();
+        let schema = json!({"properties": properties});
+        let (refused, took, held) = measure(|| compile(&schema).err());
+        println!(
+            "100 patterns [\\s\\S]{{{n}}}x<i>: {took:.2?}, held {} at most, refused at {:?}",
+            mb(held),
+            refused.map(|e| e.at)
+        );
+    }
+    for (took, what, ok) in slowest.iter().take(12) {
+        println!(
+            "{took:>10.2?} {} {what}",
+            if *ok { "accepted" } else { "refused " }
+        );
+    }
 }
 
 #[test]
@@ -398,6 +578,35 @@ fn the_bound_measured() {
         &of_items(comments_beside()),
         &threads,
         &Value::Array(bad_threads),
+    );
+    // The pattern regex's lazy DFA thrashes on, at the largest K accepted: 64 applications to a
+    // 4 MiB string that matches only at its end.
+    let k = (0..40)
+        .take_while(|&k| compile(&thrash(k)).is_ok())
+        .last()
+        .unwrap();
+    let mut text = "a ".repeat(2 * MIB).into_bytes();
+    let at = text.len() - k - 1;
+    text[at] = b'a';
+    let text = String::from_utf8(text).unwrap();
+    row(
+        &format!("a pattern, K = {k}, 64 times on one 4 MiB string"),
+        &json!({"type": "array", "items": {"allOf": vec![thrash(k); 63]}}),
+        &json!([text]),
+        &json!([text, 1, "no"]),
+    );
+    // Distinct pairs of integers near 2^64, which round to one f64.
+    let base = 18_446_744_073_709_549_568u64 - 1000;
+    let mut pairs: Vec<Value> = (0..95_000u64)
+        .map(|k| json!([base + k % 2000, base + k / 2000]))
+        .collect();
+    let valid_pairs = Value::Array(pairs.clone());
+    pairs.push(json!([base, base]));
+    row(
+        "uniqueItems, 95k pairs near 2^64",
+        &json!({"type": "array", "uniqueItems": true}),
+        &valid_pairs,
+        &Value::Array(pairs),
     );
     let any =
         json!({"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "object"}]});

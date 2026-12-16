@@ -398,13 +398,13 @@ async fn each_thing_section_8_1_lists_is_a_problem_of_its_own() {
             }),
         ),
         (
-            "settings_schema.patternProperties.(?<=x)y",
+            "settings_schema.propertyNames.pattern",
             Box::new(|h| {
-                h["settings_schema"] = json!({"patternProperties": {"(?<=x)y": {}}});
+                h["settings_schema"] = json!({"propertyNames": {"pattern": "(?<=x)y"}});
             }),
         ),
         (
-            "action_kinds[1].payload_schema.patternProperties.(a)\\1",
+            "action_kinds[1].payload_schema.patternProperties",
             Box::new(|h| {
                 push(
                     h,
@@ -1097,6 +1097,38 @@ async fn only_loopback_is_listened_on() {
         )
         .await;
         assert!(matches!(bound, Err(BindError::NotLoopback(_))), "{listen}");
+    }
+    d.close().await;
+}
+
+#[tokio::test]
+async fn a_hello_s_patterns_are_built_within_one_budget() {
+    let (_data, d, token) = ready(config()).await;
+    // A hello of 2,000 vendor kinds, each with a pattern whose automaton is just over 1 MiB:
+    // refused at the first, building nothing more.
+    let kinds = |n: usize, count: usize| -> Value {
+        let mut kinds = vec![json!({"kind": "test.ping"})];
+        kinds.extend((0..count).map(|i| {
+            json!({"kind": format!("x.slack.k{i}"),
+                   "params_schema": {"properties": {"q": {"pattern": format!("[\\s\\S]{{{n}}}x{i}")}}}})
+        }));
+        Value::Array(kinds)
+    };
+    for (n, words) in [
+        (1000, "larger than 1 MiB"),
+        (250, "together are larger than 4 MiB"),
+    ] {
+        let started = Instant::now();
+        let found = problems(&d, &token, |h| h["request_kinds"] = kinds(n, 2000)).await;
+        let took = started.elapsed();
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(
+            found[0].0.starts_with("request_kinds[")
+                && found[0].0.ends_with("properties.q.pattern"),
+            "{found:?}"
+        );
+        assert!(found[0].1.contains(words), "{found:?}");
+        assert!(took < 5 * SECOND, "{n}: {took:?}");
     }
     d.close().await;
 }

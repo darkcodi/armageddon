@@ -192,7 +192,7 @@ impl Views<'_, '_> {
                 out.insert(keyword.to_owned(), view);
             }
         }
-        for keyword in ["properties", "patternProperties", "dependentSchemas"] {
+        for keyword in ["properties", "dependentSchemas"] {
             if let Some(Value::Object(subs)) = map.get(keyword) {
                 let mut views = Map::new();
                 for name in subs.keys() {

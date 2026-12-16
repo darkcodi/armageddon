@@ -389,12 +389,16 @@ Errors: `422 invalid_hello`, with `error.problems: [{ "path": "scopes[1].id", "m
 - a standard action kind with a precondition §15.2 doesn't list for it;
 - an invalid schema, or a non-loopback `base_url`;
 - for a URL-mode bridge, a `base_url` other than the one registered for it (§7.1);
-- a `pattern` or a `patternProperties` key that needs backtracking (a lookahead, a lookbehind,
-  a backreference), or that compiles to more than 1 MiB: the daemon matches bridges' patterns
-  in linear time;
+- a `pattern` that needs backtracking (a lookahead, a lookbehind, a backreference), whose
+  automaton is larger than 1 MiB, or that brings the hello's patterns past 4 MiB together; or a
+  `patternProperties`. The daemon matches each pattern with an automaton built in full, in time
+  linear in the string whatever the pattern. A long count of a wide class (`.{1,1000}`) or a
+  character a fixed distance from the end of a repeat builds a large one: check lengths with
+  `minLength` and `maxLength`, and match member names with `propertyNames`. `\b` and `\B` are
+  ASCII word boundaries, as in ECMA 262;
 - a schema that has a `$ref` cycle that stays on one value, applies more than 64 subschemas to
-  one value (counted once per way each is reached; an `enum` other than of strings or of
-  integers, a `const` array or object, and `dependentRequired` count once more for each value
+  one value (counted once per way each is reached; an `enum` other than of more than ten
+  strings, a `const` array or object, and `dependentRequired` count once more for each value
   they hold), or uses `$id` below its root, `$dynamicRef`,
   `$dynamicAnchor`, `unevaluatedProperties`, `unevaluatedItems`, `dependencies` or
   `additionalItems`: the daemon bounds what checking a value against a bridge's schema costs.

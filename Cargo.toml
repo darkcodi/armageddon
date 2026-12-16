@@ -53,10 +53,14 @@ hyper-util = { version = "=0.1.22", default-features = false, features = ["tokio
 jiff = { version = "=1.1.1", default-features = false, features = ["std", "serde"] }
 # No HTTP or file resolution: a schema's `$ref` is never fetched.
 jsonschema = { version = "=0.66.1", default-features = false }
+jsonschema-regex = "=0.66.1"
+jsonschema-value = "=0.66.1"
 keyring-core = "=1.1.0"
 libc = "=0.2.191"
 proptest = "=1.12.0"
 regex = "=1.13.2"
+regex-syntax = { version = "=0.8.12", default-features = false, features = ["std", "unicode"] }
+regex-automata = { version = "=0.4.19", default-features = false, features = ["std", "syntax", "unicode", "dfa-build", "dfa-search"] }
 # HTTP/1 to loopback only, so no TLS at all, and no system proxy.
 reqwest = { version = "=0.13.5", default-features = false }
 rusqlite = { version = "=0.44.0", features = ["bundled"] }

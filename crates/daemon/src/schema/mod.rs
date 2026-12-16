@@ -5,8 +5,8 @@
 //! daemon or exhaust its memory (SPEC §8.1). So a schema is accepted only when:
 //! - it is self-contained: a `$ref` outside it is refused, and nothing is ever fetched;
 //! - it is draft 2020-12;
-//! - its patterns run on the linear-time `regex` engine, each compiled to at most
-//!   [`PATTERN_SIZE_LIMIT`]: a lookaround or backreference doesn't compile;
+//! - each `pattern` builds a full DFA of at most 1 MiB, and a hello's together hold at most
+//!   4 MiB ([`pattern`]); `patternProperties` is refused;
 //! - [`graph::check`] passes: no `$ref` cycle on one value, and at most
 //!   [`graph::MAX_APPLICATIONS`] subschema applications per value, each counted once per way it
 //!   is reached.
@@ -15,11 +15,16 @@
 //! million JSON values) applies at most 64 subschemas to each of its values, each subschema
 //! weighed by what its own keywords compare ([`graph::weight`]). The count is of every path, so
 //! it holds whatever the validator memoizes: an update of `jsonschema` can't undo it. Each
-//! keyword costs at most the value's size: `enum` of strings or integers is looked up by hash,
-//! other members and `const` are weighed, `required` stops at the first name missing, patterns
-//! run in linear time, and `format` and `content*` are annotations only in 2020-12 (a test holds
-//! that). Measured in release, the widest schemas accepted take about 2 s on a 4 MiB result, with
-//! the validator's own memo adding nothing measurable to the value's memory (see
+//! keyword costs at most the size of the value it applies to:
+//! - an `enum` of more than ten strings is looked up by hash; any other is weighed by its
+//!   members, and `const` and `dependentRequired` by theirs;
+//! - `required` stops at the first name missing;
+//! - `pattern` is the daemon's own DFA, one step per byte whatever the pattern ([`pattern`]);
+//! - `uniqueItems` is the daemon's own, hashing numbers by their exact value ([`unique`]);
+//! - `format` and `content*` are annotations only in 2020-12 (a test holds that).
+//!
+//! Measured in release, the widest schemas accepted take at most about 1.5 s on a 4 MiB result,
+//! with the validator's own memo adding nothing measurable to the value's memory (see
 //! `tests/schema_cost.rs`).
 //!
 //! **Problems.** [`first_problem`] asks the validator only whether a value holds. When it
@@ -29,6 +34,12 @@
 
 pub mod graph;
 mod locate;
+pub mod pattern;
+pub mod unique;
+
+pub use pattern::Patterns;
+
+use std::sync::Arc;
 
 use jsonschema::error::ValidationErrorKind;
 use jsonschema::{PatternOptions, ValidationError, Validator};
@@ -87,6 +98,12 @@ impl SchemaError {
 
 /// A bridge schema, checked and compiled; nothing else in the daemon builds a validator.
 pub fn compile(schema: &Value) -> Result<Compiled, SchemaError> {
+    compile_with(schema, &Patterns::new())
+}
+
+/// [`compile`], with the patterns of the hello `schema` is part of: built once for all its
+/// schemas, within the hello's budgets.
+pub fn compile_with(schema: &Value, patterns: &Arc<Patterns>) -> Result<Compiled, SchemaError> {
     if let Some(error) = outside_reference(schema) {
         return Err(error);
     }
@@ -111,22 +128,22 @@ pub fn compile(schema: &Value) -> Result<Compiled, SchemaError> {
             at: dotted(&r.at),
             message: r.message,
         })?;
-    let check = build(schema).map_err(|e| {
-        let at = dotted(e.instance_path().as_str());
-        let message = if at.ends_with("pattern") || at.contains("patternProperties") {
-            format!(
-                "a pattern must run in linear time: no lookaround or backreference, and at \
-                     most {} KiB compiled ({e})",
-                PATTERN_SIZE_LIMIT / 1024
-            )
-        } else {
-            format!("not a usable JSON Schema: {e}")
-        };
-        SchemaError { at, message }
+    // Every pattern, built before the validators that match with it.
+    for node in &graph.nodes {
+        if let Some(Value::String(text)) = node.value.get("pattern") {
+            patterns.prepare(text).map_err(|message| SchemaError {
+                at: dotted(&format!("{}/pattern", node.pointer)),
+                message,
+            })?;
+        }
+    }
+    let check = build(schema, patterns).map_err(|e| SchemaError {
+        at: dotted(e.instance_path().as_str()),
+        message: format!("not a usable JSON Schema: {e}"),
     })?;
     // The locator is the daemon's own rewrite of an accepted schema, so it compiles; were it not
     // to, problems would lose their place, not their truth.
-    let locate = match build(&locate::locator(&graph, schema)) {
+    let locate = match build(&locate::locator(&graph, schema), patterns) {
         Ok(locate) => Some(locate),
         Err(e) => {
             tracing::error!(error = %e, "a schema's locator didn't compile");
@@ -136,10 +153,17 @@ pub fn compile(schema: &Value) -> Result<Compiled, SchemaError> {
     Ok(Compiled { check, locate })
 }
 
-fn build(schema: &Value) -> Result<Validator, ValidationError<'static>> {
+fn build(schema: &Value, patterns: &Arc<Patterns>) -> Result<Validator, ValidationError<'static>> {
     jsonschema::draft202012::options()
+        // No regex of a bridge's is compiled by jsonschema: `pattern` is the daemon's own and
+        // `patternProperties` is refused. The limit stays, a second wall.
         .with_pattern_options(PatternOptions::regex().size_limit(PATTERN_SIZE_LIMIT))
         .with_retriever(Refuse)
+        .with_keyword("uniqueItems", unique::factory)
+        .with_keyword("pattern", {
+            let patterns = patterns.clone();
+            move |_, value, _| patterns.keyword(value)
+        })
         .build(schema)
 }
 
@@ -269,7 +293,7 @@ mod tests {
             json!({"properties": {"$ref": {"type": "string"}}}),
             // Linear patterns are fine.
             json!({"pattern": "^[a-z]+(-[a-z]+)*$"}),
-            json!({"patternProperties": {"^x-[a-z]+$": {}}}),
+            json!({"propertyNames": {"pattern": "^x-[a-z]+$"}}),
         ];
         for schema in ok {
             assert_eq!(compile(&schema).err(), None, "{schema}");
@@ -277,7 +301,7 @@ mod tests {
         let bad = [
             (json!(5), "", "not a JSON Schema"),
             (json!({"type": "nothing"}), "type", "not a JSON Schema"),
-            (json!({"pattern": "("}), "pattern", "linear time"),
+            (json!({"pattern": "("}), "pattern", "not a valid pattern"),
             (
                 json!({"$ref": "https://example.com/s.json"}),
                 "",
@@ -329,12 +353,12 @@ mod tests {
                 "prefixItems[0].pattern",
             ),
             (
-                json!({"patternProperties": {"(?=x)y": {}}}),
-                "patternProperties.(?=x)y",
+                json!({"propertyNames": {"pattern": "(?=x)y"}}),
+                "propertyNames.pattern",
             ),
             (
-                json!({"patternProperties": {"(a)\\1": {}}}),
-                "patternProperties.(a)\\1",
+                json!({"$defs": {"a": {"pattern": "(a)\\1"}}}),
+                "$defs.a.pattern",
             ),
         ] {
             let error = compile(&schema).unwrap_err();
@@ -410,6 +434,17 @@ mod tests {
     }
 
     #[test]
+    fn patterns_are_matched_by_the_daemon_s_automaton() {
+        // jsonschema's engine reads `\b` as a Unicode word boundary, so it finds none between
+        // `é` and `a`; the daemon's, as ECMA 262 says, finds one: the validator and the locator
+        // both match with the daemon's.
+        let schema = compile(&json!({"items": {"pattern": "\\bab"}})).unwrap();
+        assert_eq!(first_problem(&schema, &json!(["éab", "x ab"])), None);
+        let problem = first_problem(&schema, &json!(["éab", "xab"])).unwrap();
+        assert_eq!(problem, "[1]: \"xab\" does not match \"\\\\bab\"");
+    }
+
+    #[test]
     fn formats_and_contents_are_annotations() {
         // What the bound leans on: these check nothing in 2020-12, so decoding or parsing a
         // string never happens.
@@ -448,7 +483,7 @@ mod tests {
             json!({"minProperties": 1, "maxProperties": 2, "required": ["a"]}),
             json!({"dependentRequired": {"a": ["b"]}}),
             json!({"properties": {"a": {"type": "integer"}, "b": {"items": {"type": "string"}}}}),
-            json!({"patternProperties": {"^x": {"type": "null"}}, "additionalProperties": false}),
+            json!({"propertyNames": {"pattern": "^x"}, "properties": {"x1": {"type": "null"}}}),
             json!({"prefixItems": [{"type": "integer"}, {"type": "string"}], "items": false}),
             json!({"items": {"properties": {"n": {"minimum": 0}}}}),
             json!({"propertyNames": {"maxLength": 1}}),

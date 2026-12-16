@@ -47,8 +47,14 @@ pub fn check(hello: &Hello, registered: &Mode) -> Result<Schemas, Vec<Problem>> 
         ));
     }
     let mut compiled = HashMap::new();
+    // One hello's patterns are built once, within one budget (`schema::pattern`); after one is
+    // refused, nothing more is built and the hello is refused at it.
+    let patterns = schema::Patterns::new();
     for (path, schema) in schemas(hello) {
-        match schema::compile(schema) {
+        if patterns.stopped() {
+            break;
+        }
+        match schema::compile_with(schema, &patterns) {
             Ok(schema) => {
                 compiled.insert(path, Arc::new(schema));
             }

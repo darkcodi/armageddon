@@ -103,7 +103,12 @@ const IN_PLACE_ONE: [&str; 4] = ["not", "if", "then", "else"];
 /// Keywords whose value is a list of subschemas applied in place.
 const IN_PLACE_LIST: [&str; 3] = ["allOf", "anyOf", "oneOf"];
 /// Keywords the graph can't follow as the validator does, or whose cost it can't bound.
-const REFUSED: [(&str, &str); 6] = [
+const REFUSED: [(&str, &str); 7] = [
+    (
+        "patternProperties",
+        "patternProperties isn't supported in a bridge schema; use propertyNames with a pattern, \
+         and additionalProperties",
+    ),
     (
         "$dynamicRef",
         "dynamic references aren't supported in a bridge schema; use $ref",
@@ -568,9 +573,10 @@ pub fn weight(value: &Value) -> u64 {
     };
     let mut weight: u64 = 1;
     if let Some(Value::Array(members)) = map.get("enum") {
-        let hashed = members.len() > 1
-            && (members.iter().all(|m| m.is_string() || m.is_null())
-                || members.iter().all(|m| m.is_null() || m.as_i64().is_some()));
+        // Only more than ten strings (and null) are looked up by hash, whatever the value: ten or
+        // fewer are compared in turn, and an enum of integers is compared in turn for a number
+        // that isn't an i64 (`2.0`, `1e2`).
+        let hashed = members.len() > 10 && members.iter().all(|m| m.is_string() || m.is_null());
         if !hashed {
             weight = members
                 .iter()
@@ -795,7 +801,7 @@ mod tests {
         let forty = json!({"allOf": vec![json!(true); 39]});
         let apart = json!({"properties": {"a": forty, "b": forty}});
         assert_eq!(check(&apart), Ok(()));
-        let together = json!({"properties": {"a": forty}, "patternProperties": {"^a": forty}});
+        let together = json!({"properties": {"a": forty}, "allOf": [{"properties": {"a": forty}}]});
         assert!(
             refused(together)
                 .message
@@ -817,8 +823,14 @@ mod tests {
 
     #[test]
     fn a_subschema_weighs_what_it_compares() {
-        assert_eq!(weight(&json!({"enum": ["a", "b", null]})), 1);
-        assert_eq!(weight(&json!({"enum": [1, 2, null]})), 1);
+        let strings: Vec<Value> = (0..11).map(|i| json!(format!("s{i}"))).collect();
+        assert_eq!(weight(&json!({"enum": strings})), 1);
+        assert_eq!(weight(&json!({"enum": ["a", "b", null]})), 4);
+        assert_eq!(weight(&json!({"enum": [1, 2, null]})), 4);
+        // The enum of integers a number that isn't an i64 compares member by member.
+        let integers = json!({"items": {"enum": (0..100_000).collect::<Vec<_>>()}});
+        let why = refused(integers).message;
+        assert!(why.starts_with("a value at [0+] meets 100001 "), "{why}");
         assert_eq!(weight(&json!({"enum": [1.5, "a"]})), 3);
         assert_eq!(weight(&json!({"enum": [{"a": [1, 2]}]})), 5);
         assert_eq!(weight(&json!({"const": "x"})), 1);

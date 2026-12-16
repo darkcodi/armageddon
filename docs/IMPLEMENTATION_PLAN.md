@@ -240,8 +240,10 @@ claude -p --verbose --input-format stream-json --output-format stream-json
                "hooks": {"PreToolUse": [<armctl hook>]}}'
   --model <the role's> --append-system-prompt <the role's prompt>
   --max-budget-usd <the run's budget> --include-partial-messages
-env: CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1;
-     every CLAUDE*, ANTHROPIC_* and credential-like variable removed
+env: CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1,
+     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1; CLAUDE_CONFIG_DIR kept if set (it says where
+     the sign-in lives); every other CLAUDE*, and every ANTHROPIC_* and credential-like
+     variable, removed
 ```
 
 Each triage or summarize call:
@@ -260,7 +262,7 @@ the prompt goes on stdin; the answer is the result's structured_output
 | `drafter` | `""` | read, `propose_action` | Anything else | |
 | `assistant` | `""` | read, `workstream_note`, `pin_set`, `propose_action`, `ask_user` | Anything else | |
 | `investigator` | `""` | read, `propose_action` | `bridge_request`, which the daemon answers itself for pre-allowed searches | |
-| `reviewer` | `"Read,Grep,Glob"` | read, `propose_action` | Anything else | `--restricted` keeps the file tools inside the worktree |
+| `reviewer` | `"Read,Grep,Glob"` | read, `propose_action` | Anything else | `--restricted` refuses Read, Grep and Glob outside the worktree, symlinks followed, without asking (the spike's `confine` check) |
 | `coder` | `"Read,Grep,Glob,Edit,Write,Bash"` | read, `propose_action` | Every `Bash` call (`Edit` and `Write` too in the default mode; untested) | `"sandbox": {"enabled": true, "failIfUnavailable": true, "allowUnsandboxedCommands": false}`. The daemon refuses anything outside the worktree; `armctl hook` does the same as a `PreToolUse` hook |
 
 "read" is `events_search`, `events_get` and `workstream_get`, spelled
@@ -322,6 +324,13 @@ there are many (`system/thinking_tokens`, `rate_limit_event`, and others).
   context. `includeGitInstructions: false` (or `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`)
   removes it. The `instructionFiles` setting isn't needed: it is an option of the built-in
   `agents-md` plugin and only decides how AGENTS.md and CLAUDE.md combine.
+- **The file tools are confined**: under `--restricted`, Read, Grep and Glob refuse a path
+  outside the worktree, whether given absolute, through `../`, or through a symlink inside it
+  (which an MR can add). Claude Code refuses these itself, without asking the host, even when
+  the host would allow everything. The model sees "… is outside …" or "… resolves through a
+  symlink to …". Without `--restricted`, each one asks the host ("Path is outside allowed
+  working directories"), and allowing lets it through. So the reviewer needs no hook to stay
+  in its worktree.
 - **Hooks** from `--settings` run under `--restricted`. A `PreToolUse` hook gets
   `{session_id, cwd, tool_name, tool_input, tool_use_id, …}` on stdin, and
   `{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"…"}}`
@@ -330,8 +339,7 @@ there are many (`system/thinking_tokens`, `rate_limit_event`, and others).
   host lacks socat, and the sandbox then **fails open**: one warning on stderr, and every
   command runs unsandboxed. With the sandbox off and the host allowing every prompt, the
   coder's Bash wrote outside the worktree, read a file outside it, and reached a Unix socket and
-  a loopback port. With
-  `failIfUnavailable: true`, Claude Code refuses to start (`result` with
+  a loopback port. With `failIfUnavailable: true`, Claude Code refuses to start (`result` with
   `startup_failure_reason: "sandbox_required_unavailable"`), which is what the coder needs.
   Whether the sandbox, once it runs, blocks those four is still untested, and macOS is untested
   too. Under `--restricted`, every Bash call reaches the daemon as a `can_use_tool` first, with
@@ -343,21 +351,22 @@ there are many (`system/thinking_tokens`, `rate_limit_event`, and others).
   on Haiku 5.5 (the first, uncached call costs most), 1.4–3 s each. `structured_output`
   validated every time, and `--no-session-persistence` left no transcript.
 
-**Open points**
+**Decided after S3**
 
-- **Your session picker.** Session transcripts live under `~/.claude/projects/`, keyed by the
-  cwd. `claude --resume` lists the current folder's, so sessions stay out of your picker in your
-  own repos only if the daemon keeps every per-run folder and worktree under its own data
-  folder, never inside your checkouts. Nothing else keeps them apart: no flag moves
-  transcripts. `CLAUDE_CONFIG_DIR` would, but it needs a sign-in of its own (untested).
+- **Your session picker.** Transcripts live under `~/.claude/projects/`, keyed by the cwd, and
+  `claude --resume` lists the current folder's. So every per-run folder and worktree lives under
+  the daemon's own data folder, never inside a checkout of yours. No flag moves transcripts.
 - **Trust for Open live.** An interactive `claude` asks "Do you trust this folder?" the first
-  time, and the default answer exits. Trusting a folder covers the plain folders under it but
-  not a git repository under it: each worktree is trusted by its own root, so each one asks
-  once. The answer is written to your `~/.claude.json`. Headless runs never ask.
-- **The coder needs socat on Linux** (`sudo dnf install socat`), or it can't start. That's your
-  call. Until then, the coder is off.
-- **Claude Code's own traffic.** `init` reports `analytics_disabled: false`.
-  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` would turn that off for our runs (untested).
+  time, and the default answer exits. A trusted folder covers the plain folders under it, but
+  not a git repository under it, so each worktree asks once. You answer it in the app's
+  terminal. The daemon never writes `~/.claude.json`. Headless runs never ask.
+- **Claude Code's own traffic.** Every `claude` the daemon starts gets
+  `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. `--restricted` ignores your settings, so an
+  opt-out kept there would otherwise be undone. With it, `init` reports
+  `analytics_disabled: true`, and all twelve checks pass. `doctor --probe` runs with the
+  daemon's exact environment, so a change in behaviour shows there.
+- **The coder needs socat on Linux** (`sudo dnf install socat`). That's your decision, and it's
+  on the decisions pin. Until you answer, the coder is off.
 
 ### 3.6 The app
 

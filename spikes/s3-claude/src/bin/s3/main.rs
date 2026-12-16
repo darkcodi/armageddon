@@ -305,6 +305,7 @@ fn checks() -> Vec<(&'static str, CheckFn)> {
         ("sandbox", more::check_sandbox),
         ("instructions", more::check_instructions),
         ("hooks", more::check_hooks),
+        ("confine", more::check_confine),
     ]
 }
 

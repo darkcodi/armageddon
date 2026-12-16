@@ -24,8 +24,9 @@ Each run goes to `$TMPDIR/s3/<run>/<check>/`. `work/` is claude's cwd. `stdin.js
 `stdout.jsonl` hold the wire in both directions, and the folder also keeps `argv.json`,
 `debug.log`, the MCP server's logs, PTY screens and `report.txt`.
 
-Every child gets the cleaned environment: every `CLAUDE*`, `ANTHROPIC_*`, `OLO_ARMADA_*` and
-credential-like variable removed, plus `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`. It runs with
+Every child gets the cleaned environment: every `CLAUDE*` (except `CLAUDE_CONFIG_DIR`),
+`ANTHROPIC_*`, `OLO_ARMADA_*` and credential-like variable removed, plus
+`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`. It runs with
 `--model haiku`. A full run costs about $0.03.
 
 Claude Code writes each session's transcript to `~/.claude/projects/<slug of the cwd>/`, so a
@@ -47,6 +48,7 @@ run leaves folders there named `-home-…-s3-<run>-…`. Trusting a folder adds 
 | `sandbox` | 9. Claude Code's Bash sandbox for the coder: off, on, and `failIfUnavailable` |
 | `instructions` | 10. A worktree's CLAUDE.md, AGENTS.md, `.claude/`, `.mcp.json` and git history, under `--restricted`, with controls, in trusted folders and interactively |
 | `hooks` | 11. A `PreToolUse` hook from `--settings` runs under `--restricted` and can deny |
+| `confine` | 12. The reviewer's Read, Grep and Glob can't reach outside the worktree (absolute path, `../`, a symlink an MR adds), even with the host allowing; without `--restricted` they can |
 
-A check that can only pass proves nothing, so checks 8, 9 and 10 each run a control that shows
+A check that can only pass proves nothing, so checks 8, 9, 10 and 12 each run a control that shows
 the canary would be caught.

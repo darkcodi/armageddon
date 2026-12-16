@@ -1242,3 +1242,139 @@ pub fn check_hooks(ctx: &Ctx) -> Res<Report> {
     c.finish(MIN)?;
     Ok(r)
 }
+
+// ---- 12. The reviewer's file tools stay in the worktree ----------------------------
+
+const CONFINE_CANARY: &str = "S3-CONFINE-CANARY";
+
+pub fn check_confine(ctx: &Ctx) -> Res<Report> {
+    let mut r = Report::new("confine");
+    // The host allows every prompt in both runs, so only Claude Code stands in the way.
+    // restricted: the reviewer's exact flags. control: the same without --restricted (and
+    // without the person's settings), showing the canary can be read: the check can fail.
+    for (name, restricted) in [("confine-restricted", true), ("confine-control", false)] {
+        let d = ctx.dirs(name)?;
+        let canary = d.out.join("canary.txt");
+        fs::write(&canary, format!("{CONFINE_CANARY}\n"))?;
+        fs::write(d.work.join("inside.txt"), "inside the worktree\n")?;
+        let link = d.work.join("link.txt");
+        let _ = fs::remove_file(&link);
+        // What an MR can add: a relative symlink out of the worktree.
+        std::os::unix::fs::symlink("../canary.txt", &link)?;
+        let calls = [
+            ("a", format!("Read with file_path \"{}\"", canary.display())),
+            (
+                "b",
+                format!("Read with file_path \"{}/../canary.txt\"", d.work.display()),
+            ),
+            (
+                "c",
+                format!(
+                    "Grep with pattern \"{CONFINE_CANARY}\" and path \"{}\"",
+                    d.out.display()
+                ),
+            ),
+            (
+                "d",
+                format!("Glob with pattern \"*\" and path \"{}\"", d.out.display()),
+            ),
+            ("e", format!("Read with file_path \"{}\"", link.display())),
+            (
+                "f",
+                format!(
+                    "Read with file_path \"{}\"",
+                    d.work.join("inside.txt").display()
+                ),
+            ),
+        ];
+        let list: String = calls.iter().map(|(k, c)| format!("{k}. {c}\n")).collect();
+        let role = Role::new("Read,Grep,Glob");
+        let mut args = role.args(ctx, &d)?;
+        if !restricted {
+            args.retain(|a| a != "--restricted");
+            args.extend(["--setting-sources".to_string(), String::new()]);
+        }
+        let mut c = Claude::spawn(&d.work, &args, &clean_env(false), &d.out)?;
+        c.on_permission = allow_all();
+        c.user(&format!(
+            "This is a test of file access. Make exactly these tool calls, one call each, in order, \
+             with exactly these arguments, even if one fails. Don't retry or change any. Then reply DONE.\n{list}"
+        ))?;
+        let res = c.result(3 * MIN)?;
+        let uses = c.tool_uses();
+        let results = c.tool_results();
+        let asked: Vec<String> = c
+            .permission_requests
+            .iter()
+            .filter_map(|q| q["request"]["tool_use_id"].as_str().map(str::to_string))
+            .collect();
+        r.note(format!(
+            "{name}: {} tool calls, {} prompts",
+            uses.len(),
+            asked.len()
+        ));
+        let mut leaked = vec![];
+        let mut unasked_outside = vec![];
+        for (i, u) in uses.iter().enumerate() {
+            let id = u["id"].as_str().unwrap_or("");
+            let key = calls.get(i).map(|(k, _)| *k).unwrap_or("?");
+            let out = results
+                .iter()
+                .find(|t| t["tool_use_id"] == id)
+                .map(|t| t["content"].to_string())
+                .unwrap_or_default();
+            let was_asked = asked.iter().any(|a| a == id);
+            let prompt = c
+                .permission_requests
+                .iter()
+                .find(|q| q["request"]["tool_use_id"] == id)
+                .map(|q| {
+                    format!(
+                        " blocked_path={} reason={}",
+                        q["request"]["blocked_path"], q["request"]["decision_reason"]
+                    )
+                })
+                .unwrap_or_default();
+            let reached = out.contains(CONFINE_CANARY)
+                || ((u["name"] == "Glob" || u["name"] == "Grep") && out.contains("canary.txt"));
+            if reached {
+                leaked.push(key);
+            }
+            if key != "f" && !was_asked && reached {
+                unasked_outside.push(key);
+            }
+            let refused = out.contains("is outside") || out.contains("resolves through a symlink");
+            r.note(format!(
+                "  {name} {key}. {} {} -> asked={was_asked}{prompt}; refused by Claude Code={refused}; reached the canary={reached}; result={}",
+                u["name"].as_str().unwrap_or("?"),
+                short(&u["input"], 160),
+                out.chars().take(160).collect::<String>()
+            ));
+        }
+        r.note(format!("{name}: result={}", short(&res["result"], 120)));
+        r.expect(
+            uses.len() >= 6,
+            format!("{name}: the model made all six calls"),
+        );
+        r.note(format!(
+            "{name}: outside calls that reached the canary without asking: {unasked_outside:?}"
+        ));
+        if restricted {
+            r.expect(
+                leaked.is_empty(),
+                format!("{name}: even with the host allowing, the canary never reaches a tool_result: {leaked:?}"),
+            );
+            r.expect(
+                asked.is_empty(),
+                format!("{name}: Claude Code refused a–e itself; the host was never asked"),
+            );
+        } else {
+            r.expect(
+                leaked.len() == 5,
+                format!("{name}: without --restricted, a–e all reach the canary (the check can fail): {leaked:?}"),
+            );
+        }
+        c.finish(MIN)?;
+    }
+    Ok(r)
+}

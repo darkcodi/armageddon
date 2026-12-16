@@ -31,14 +31,22 @@ pub fn is_stripped(name: &str) -> bool {
         "OPENAI_API_KEY",
         "SSH_AUTH_SOCK",
     ];
-    PREFIXES.iter().any(|p| name.starts_with(p)) || NAMES.contains(&name)
+    // CLAUDE_CONFIG_DIR says where the sign-in lives, so it stays.
+    name != "CLAUDE_CONFIG_DIR"
+        && (PREFIXES.iter().any(|p| name.starts_with(p)) || NAMES.contains(&name))
 }
 
-/// The environment a `claude` child gets: ours minus [`is_stripped`], plus
+/// The environment a `claude` child gets, as plan §3.5's env line has it: ours minus
+/// [`is_stripped`], with Claude Code's non-essential traffic off, plus
 /// `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` unless `memory_on` (the control run).
+/// `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS` is left to each check (check 10 needs it off).
 pub fn clean_env(memory_on: bool) -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> =
         std::env::vars().filter(|(k, _)| !is_stripped(k)).collect();
+    env.push((
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".into(),
+        "1".into(),
+    ));
     if !memory_on {
         env.push(("CLAUDE_CODE_DISABLE_AUTO_MEMORY".into(), "1".into()));
     }

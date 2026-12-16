@@ -100,7 +100,7 @@ async fn a_comment_on_a_line_of_118_is_a_note_at_its_head() {
         diff["files"][0]["diff"]
             .as_str()
             .unwrap()
-            .contains("+        loop {")
+            .contains("+                Err(_) if self.budget.take() => attempt += 1,")
     );
 
     let comment = |text: &str| {

@@ -33,8 +33,9 @@ needs you exactly when its state does, and every answer is within its bounds (`f
 nothing); the tests check each.
 
 The scenarios (`fixtures/scenarios/`) tell the same story: every scenario event a fixture shows
-is the scenario's own, but for when it was observed and by which scan, and every object in a
-context is what the scenario's `object` answers. `crates/mock/tests/fixtures_tie.rs` checks
+is the scenario's own, but for when it was observed and by which scan, every object in a
+context is what the scenario's `object` answers, and every diff in one is what its
+`change.diff` answers. `crates/mock/tests/fixtures_tie.rs` checks
 each.
 
 ## The differences that stay

@@ -86,36 +86,23 @@ fields = { state = "opened", author = "sam", source_branch = "retry-budget", tar
 
 [object.diff]
 head_sha = "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e"
-base_sha = "5d0e8b31c7a94f26e1b3d8c05a7f9e24b6c1d307"
+base_sha = "5e0f2a7c9b4d1e6a3f8c0b2d7e9a4c6f1b3d5e80"
 
 [[object.diff.files]]
 path = "src/client.rs"
 status = "modified"
 diff = '''
-@@ -117,11 +117,14 @@ impl PaymentClient {
-     pub async fn charge(&self, req: &ChargeRequest) -> Result<Charge, ClientError> {
--        let mut attempts = 0;
--        loop {
--            attempts += 1;
--            match self.send(req).await {
--                Ok(charge) => return Ok(charge),
--                Err(e) if attempts < self.max_retries && e.is_retryable() => continue,
--                Err(e) => return Err(e),
--            }
--        }
-+        loop {
-+            match self.send(req).await {
-+                Ok(charge) => return Ok(charge),
-+                Err(e) if e.is_retryable() => {
-+                    if !self.budget.try_take() {
-+                        self.budget.refilled().await;
-+                    }
-+                    continue;
-+                }
-+                Err(e) => return Err(e),
-+            }
-+        }
-     }
+@@ -113,9 +113,9 @@ impl PaymentClient {
+     pub async fn charge(&self, req: &ChargeRequest) -> Result<Receipt> {
+         let mut attempt = 0;
+         loop {
+             match self.send(req).await {
+                 Ok(r) => return Ok(r),
+-                Err(_) if attempt < self.max_retries => attempt += 1,
++                Err(_) if self.budget.take() => attempt += 1,
+                 Err(e) => return Err(e.into()),
+             }
+         }
 '''
 
 [[object.diff.files]]

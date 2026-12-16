@@ -1,7 +1,7 @@
 //! The local API's fixtures, the cards and the mock tell one story: every scenario event a
 //! fixture shows (`{"bridge": …, "event": {…}}`) is the event its bridge's scenario reports,
-//! and every object a fixture's or a card's context holds is what the scenario's `object`
-//! answers. Only what a scan sets
+//! every object a fixture's or a card's context holds is what the scenario's `object`
+//! answers, and every diff one holds is what its `change.diff` answers for the change. Only what a scan sets
 //! differs: `observed_at` and `scan_id`. The fixtures are on the story's clock, so the mock is
 //! played at the story's now, unshifted.
 
@@ -26,6 +26,8 @@ struct Found {
     events: BTreeMap<String, Vec<(Place, Value)>>,
     /// Per bridge: the context objects, with their place.
     objects: BTreeMap<String, Vec<(Place, Value)>>,
+    /// Per bridge: the context diffs, with their place and the change the payload names.
+    diffs: BTreeMap<String, Vec<(Place, String, Value)>>,
 }
 
 fn walk(value: &Value, place: &str, found: &mut Found) {
@@ -49,6 +51,18 @@ fn walk(value: &Value, place: &str, found: &mut Found) {
                     .entry(bridge.clone())
                     .or_default()
                     .push((place.to_owned(), object.clone()));
+            }
+            // An action's payload names the change its context's diff is of.
+            if let (Some(Value::String(change)), Some(diff)) = (
+                map.get("payload").and_then(|p| p.get("change")),
+                map.get("context").and_then(|c| c.get("diff")),
+            ) && let Some(Value::String(bridge)) = diff.get("bridge")
+            {
+                found.diffs.entry(bridge.clone()).or_default().push((
+                    format!("{place}.context.diff"),
+                    change.clone(),
+                    diff["diff"].clone(),
+                ));
             }
             for (key, inner) in map {
                 walk(inner, &format!("{place}.{key}"), found);
@@ -171,6 +185,46 @@ async fn tie(bridge: &str, found: &Found) -> Vec<String> {
             wrong.push(format!("{place}: {ref}: {difference}"));
         }
     }
+    // A context's diff may hold some of the change's files: each as the answer has it.
+    for (place, change, diff) in found.diffs.get(bridge).into_iter().flatten() {
+        let (answer, _) = ask(
+            &played,
+            &daemon,
+            "change.diff",
+            serde_json::json!({"ref": change}),
+        )
+        .await;
+        if answer["status"] != "completed" {
+            wrong.push(format!(
+                "{place}: {bridge} can't answer {change}'s diff: {answer}"
+            ));
+            continue;
+        }
+        let answered = &answer["result"];
+        for sha in ["head_sha", "base_sha"] {
+            if diff[sha] != answered[sha] {
+                wrong.push(format!(
+                    "{place}: {change}: {sha}: {} ≠ {}",
+                    diff[sha], answered[sha]
+                ));
+            }
+        }
+        for file in diff["files"].as_array().into_iter().flatten() {
+            let own = answered["files"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|f| f["path"] == file["path"]);
+            match own {
+                None => wrong.push(format!("{place}: {change} has no file {}", file["path"])),
+                Some(own) => {
+                    for difference in differences(file, own) {
+                        wrong.push(format!("{place}: {change}: {}: {difference}", file["path"]));
+                    }
+                }
+            }
+        }
+    }
     wrong
 }
 
@@ -189,7 +243,23 @@ async fn the_fixtures_show_the_scenarios_own_events_and_objects() {
             .map(|(place, object)| (format!("cards/{place}"), object));
         found.objects.entry(bridge).or_default().extend(objects);
     }
-    let bridges: Vec<&String> = found.events.keys().chain(found.objects.keys()).collect();
+    for (bridge, diffs) in cards.diffs {
+        let diffs = diffs
+            .into_iter()
+            .map(|(place, change, diff)| (format!("cards/{place}"), change, diff));
+        found.diffs.entry(bridge).or_default().extend(diffs);
+    }
+    assert_eq!(
+        found.diffs.values().map(Vec::len).sum::<usize>(),
+        2,
+        "the reviewer's preview and its card hold !118's diff"
+    );
+    let bridges: Vec<&String> = found
+        .events
+        .keys()
+        .chain(found.objects.keys())
+        .chain(found.diffs.keys())
+        .collect();
     assert!(
         found.events.values().map(Vec::len).sum::<usize>() >= 20,
         "the fixtures show the story's events"

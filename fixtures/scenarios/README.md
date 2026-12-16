@@ -3,7 +3,7 @@
 What the mock bridge plays (`crates/mock`, `armctl bridge mock --scenario NAME|PATH`). Each
 file is one bridge's story at the goldens' moment, 11:24 on 2026-12-15, and agrees with that
 bridge in `fixtures/local_api/`: the same name, version, account, scopes, kinds and labels,
-the same events where the goldens show them, and the same objects in their contexts. Tests
+the same events where the goldens show them, and the same objects and diffs in their contexts. Tests
 check each (`crates/mock/tests/scenarios.rs`, `fixtures_tie.rs`).
 
 The built-in ones are compiled into the mock: `slack`, `jira`, `gitlab`, `splunk` and

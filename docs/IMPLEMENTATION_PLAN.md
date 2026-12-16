@@ -242,8 +242,8 @@ claude -p --verbose --input-format stream-json --output-format stream-json
   --max-budget-usd <the run's budget> --include-partial-messages
 env: CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1,
      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1; CLAUDE_CONFIG_DIR kept if set (it says where
-     the sign-in lives); every other CLAUDE*, and every ANTHROPIC_* and credential-like
-     variable, removed
+     the sign-in lives); every other CLAUDE*, every ANTHROPIC_*, ARMAGEDDON_* and
+     OLO_ARMADA_*, SSH_AUTH_SOCK, and every credential-like variable, removed
 ```
 
 Each triage or summarize call:
@@ -255,6 +255,10 @@ claude -p --output-format json --json-schema <schema> --system-prompt <the role'
   --model haiku --max-budget-usd <n>
 the prompt goes on stdin; the answer is the result's structured_output
 ```
+
+`--json-schema` turns down a schema with a top-level `"$schema"`: 2.1.348 exits 1 with nothing
+on stdout ("no schema with key or ref …/draft/2020-12/schema"), and schemars writes that key.
+So the driver drops it. The rest of the schema, `$defs` and `$ref` included, works as given.
 
 | Role | `--tools` | Pre-allowed in `permissions.allow` | Asks the daemon (`can_use_tool`) | Also |
 | --- | --- | --- | --- | --- |

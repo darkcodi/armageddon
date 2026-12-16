@@ -105,6 +105,18 @@ Before `READY`, once for the whole item:
   grow until the host runs out of memory (one did: 55 GB in three minutes). Run tests that
   could run away with each test binary capped at 16 GiB:
   `--config 'target.x86_64-unknown-linux-gnu.runner=["prlimit","--as=17179869184","--"]'`.
+- The disk is shared too, and cargo keeps every old build of our own crates (one folder held
+  792 of the daemon's, 123 GB). When your item lands, with no cargo running in your folder,
+  prune it: our crates' builds older than six hours, and the incremental caches.
+
+  ```sh
+  for t in target/debug target/aarch64-apple-darwin/debug; do
+    p=$(ls -d $t/build/armageddon $t/build/armageddond $t/build/armctl $t/build/armageddon-* \
+      $t/build/xtask 2>/dev/null)
+    [ -n "$p" ] && find $p -mindepth 1 -maxdepth 1 -type d -mmin +360 -exec rm -rf {} +
+    rm -rf $t/incremental
+  done
+  ```
 
 ## Review
 

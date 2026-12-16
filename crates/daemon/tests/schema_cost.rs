@@ -228,6 +228,95 @@ fn unique_items_that_round_to_one_number_are_checked_within_the_bound() {
     assert!(took < Duration::from_secs(2), "{took:?}");
 }
 
+/// `n` uniqueItems on one array.
+fn unique_flat(n: usize) -> Value {
+    json!({"allOf": vec![json!({"uniqueItems": true}); n]})
+}
+
+/// One uniqueItems at each of `n` levels of arrays.
+fn unique_nested(n: usize) -> Value {
+    (0..n).fold(
+        json!({}),
+        |inner, _| json!({"uniqueItems": true, "items": inner}),
+    )
+}
+
+/// Arrays `levels` deep around about `bytes` of distinct integers, each array of `width` items
+/// but the innermost.
+fn nested_integers(bytes: usize, levels: u32, width: usize) -> Value {
+    let inner = bytes / 8 / width.pow(levels - 1);
+    let mut next = 1_000_000u64;
+    fn build(levels: u32, width: usize, inner: usize, next: &mut u64) -> Value {
+        if levels == 1 {
+            let items = (0..inner).map(|_| {
+                *next += 1;
+                json!(*next)
+            });
+            return Value::Array(items.collect());
+        }
+        Value::Array(
+            (0..width)
+                .map(|_| build(levels - 1, width, inner, next))
+                .collect(),
+        )
+    }
+    build(levels, width, inner, &mut next)
+}
+
+/// About `bytes` of distinct objects of 26 small members.
+fn small_objects(bytes: usize) -> Value {
+    let one: serde_json::Map<String, Value> =
+        ('a'..='z').map(|c| (c.to_string(), json!(0))).collect();
+    let size = serde_json::to_vec(&one).unwrap().len() + 6;
+    Value::Array(
+        (0..bytes / size)
+            .map(|i| {
+                let mut o = one.clone();
+                o.insert("a".into(), json!(i));
+                Value::Object(o)
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn unique_items_count_for_every_value_under_their_array() {
+    let _alone = alone();
+    // 63 on one array of 500,000 distinct integers took 6.7 s: refused, as the 64 applications
+    // allow it.
+    let (why, took, _) = measure(|| refused(&unique_flat(63)));
+    println!("63 uniqueItems refused in {took:.2?}");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(
+        why.starts_with(": the value itself is under more than 4 uniqueItems"),
+        "{why}"
+    );
+    // 62 on each level of a recursion took 0.31 s more a level, 45 s at serde_json's 128.
+    let deep = json!({"$defs": {"n": {"allOf": vec![json!({"uniqueItems": true}); 62],
+        "items": {"$ref": "#/$defs/n"}}}, "$ref": "#/$defs/n"});
+    let (why, took, _) = measure(|| refused(&deep));
+    println!("62 uniqueItems in a cycle refused in {took:.2?}");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(
+        why.starts_with("$defs.n.allOf[0].uniqueItems: a uniqueItems in a $ref cycle"),
+        "{why}"
+    );
+    // The widest accepted: 4 on one array, and 4 levels of arrays, on 4 MiB.
+    let flat = Value::Array(distinct_integers(4 * MIB));
+    let nested = nested_integers(4 * MIB, 4, 16);
+    let objects = small_objects(4 * MIB);
+    for (schema, value) in [
+        (unique_flat(4), &flat),
+        (unique_nested(4), &nested),
+        (unique_flat(4), &objects),
+    ] {
+        let schema = accepted(&schema);
+        let (problem, took, _) = measure(|| first_problem(&schema, value));
+        assert_eq!(problem, None);
+        assert!(took < Duration::from_secs(3), "{took:?}");
+    }
+}
+
 /// The pattern regex's lazy DFA thrashes on: a word character `k` from the end of a repeat.
 fn thrash(k: usize) -> Value {
     json!({"type": "string", "pattern": format!("^[\\s\\S]*\\w[\\s\\S]{{{k}}}$")})
@@ -425,6 +514,11 @@ fn memory() {
 }
 
 /// About `bytes` of a bridge result: an array of one-digit numbers.
+/// About `bytes` of distinct integers, from 1000000: 500,000 in 4 MiB.
+fn distinct_integers(bytes: usize) -> Vec<Value> {
+    (0..bytes / 8).map(|i| json!(1_000_000 + i)).collect()
+}
+
 fn numbers(bytes: usize) -> Vec<Value> {
     (0..bytes / 2).map(|i| json!(i % 10)).collect()
 }
@@ -607,6 +701,56 @@ fn the_bound_measured() {
         &json!({"type": "array", "uniqueItems": true}),
         &valid_pairs,
         &Value::Array(pairs),
+    );
+    // uniqueItems: one on 500k distinct integers, and the widest accepted.
+    let mut repeat = distinct_integers(four);
+    let unique = Value::Array(repeat.clone());
+    repeat.push(repeat[0].clone());
+    let repeat = Value::Array(repeat);
+    row(
+        "uniqueItems, 500k distinct integers",
+        &json!({"uniqueItems": true}),
+        &unique,
+        &repeat,
+    );
+    row(
+        "4 uniqueItems, 500k distinct integers",
+        &unique_flat(4),
+        &unique,
+        &repeat,
+    );
+    // With the widest items besides: distinct values are longer, so fewer.
+    let mut both = distinct(63);
+    both["allOf"] = unique_flat(4)["allOf"].clone();
+    row(
+        "4 uniqueItems and 63 distinct per item, 500k distinct integers",
+        &both,
+        &unique,
+        &repeat,
+    );
+    let nested = nested_integers(four, 4, 16);
+    let mut broken = nested.clone();
+    broken[0][0][0][1] = broken[0][0][0][0].clone();
+    row(
+        "uniqueItems at 4 levels of arrays, integers",
+        &unique_nested(4),
+        &nested,
+        &broken,
+    );
+    let objects = small_objects(four);
+    let mut broken = objects.clone();
+    if let Some(items) = broken.as_array_mut() {
+        let first = items[0].clone();
+        items.push(first);
+    }
+    row(
+        &format!(
+            "4 uniqueItems, {} objects of 26 members",
+            objects.as_array().map_or(0, Vec::len)
+        ),
+        &unique_flat(4),
+        &objects,
+        &broken,
     );
     let any =
         json!({"anyOf": [{"type": "array", "items": {"type": "string"}}, {"type": "object"}]});

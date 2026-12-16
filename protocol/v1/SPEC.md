@@ -399,7 +399,9 @@ Errors: `422 invalid_hello`, with `error.problems: [{ "path": "scopes[1].id", "m
 - a schema that has a `$ref` cycle that stays on one value, applies more than 64 subschemas to
   one value (counted once per way each is reached; an `enum` other than of more than ten
   strings, a `const` array or object, and `dependentRequired` count once more for each value
-  they hold), or uses `$id` below its root, `$dynamicRef`,
+  they hold), puts more than four `uniqueItems` on one value and the arrays it is in (each
+  reads every value under its array; counted the same way), has a `uniqueItems` in a `$ref` cycle
+  that descends into the value, or uses `$id` below its root, `$dynamicRef`,
   `$dynamicAnchor`, `unevaluatedProperties`, `unevaluatedItems`, `dependencies` or
   `additionalItems`: the daemon bounds what checking a value against a bridge's schema costs.
   The problem names the schema's path and, for the count, an example place in the value.

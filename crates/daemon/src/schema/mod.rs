@@ -20,7 +20,9 @@
 //!   members, and `const` and `dependentRequired` by theirs;
 //! - `required` stops at the first name missing;
 //! - `pattern` is the daemon's own DFA, one step per byte whatever the pattern ([`pattern`]);
-//! - `uniqueItems` is the daemon's own, hashing numbers by their exact value ([`unique`]);
+//! - `uniqueItems` is the daemon's own, hashing numbers by their exact value ([`unique`]); it
+//!   reads every value under its array, so the graph allows at most [`graph::MAX_UNIQUE`] on one
+//!   value and the arrays it is in, and none in a cycle that descends;
 //! - `format` and `content*` are annotations only in 2020-12 (a test holds that).
 //!
 //! Measured in release, the widest schemas accepted take at most about 1.5 s on a 4 MiB result,

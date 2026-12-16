@@ -15,6 +15,11 @@
 //!   way they are reached, and each weighs [`weight`]. A value can never be checked against more,
 //!   whatever the validator memoizes, so checking a value costs at most that many subschemas'
 //!   own keywords, each of which costs at most the value's size.
+//! - **At most [`MAX_UNIQUE`] `uniqueItems` on a value and the arrays around it.** A
+//!   `uniqueItems` hashes every value under the array it applies to, so each value is read once
+//!   for each one applied to it or to an array it is in, counted once per way it is reached. One
+//!   applied in place from a `$ref` cycle that descends into the value would apply at every level
+//!   of it, so that is refused in its own words.
 //! - **Only what this graph models.** `$id` below the root, `$dynamicRef`, `$dynamicAnchor`,
 //!   `unevaluatedProperties`, `unevaluatedItems`, `dependencies` and `additionalItems` are
 //!   refused: either the graph can't follow them as the validator does, or (the `unevaluated`
@@ -30,6 +35,10 @@ use serde_json::Value;
 
 /// The most subschema applications one value may meet, counted once per way each is reached.
 pub const MAX_APPLICATIONS: u64 = 64;
+
+/// The most `uniqueItems` that may apply to one value and to the arrays it is in, counted once
+/// per way each is reached: each hashes every value under its array.
+pub const MAX_UNIQUE: u64 = 4;
 
 /// The most work the walk itself does before it gives up on a schema: a schema whose sets of
 /// subschemas per value keep changing is refused rather than explored without end.
@@ -302,7 +311,108 @@ impl<'s> Graph<'s> {
     /// Checks the rules in the module's docs on a graph [`Graph::build`] accepted.
     pub fn check(&self) -> Result<(), Refusal> {
         self.no_cycle_in_place()?;
+        self.no_unique_in_a_cycle()?;
         self.applications()
+    }
+
+    /// Whether `node` asks for unique items.
+    fn unique(&self, node: usize) -> bool {
+        self.nodes[node].value.get("uniqueItems") == Some(&Value::Bool(true))
+    }
+
+    /// Refuses a `uniqueItems` applied in place from a node on a cycle: the cycle descends (one in
+    /// place is refused before), so it would apply again at each level, under the one before.
+    fn no_unique_in_a_cycle(&self) -> Result<(), Refusal> {
+        let mut seen: BTreeSet<usize> = BTreeSet::new();
+        let mut stack: Vec<usize> = self.on_cycles();
+        while let Some(node) = stack.pop() {
+            if seen.len() as u64 > MAX_WORK {
+                return Err(too_intricate());
+            }
+            if seen.insert(node) {
+                stack.extend(self.nodes[node].in_place.iter().map(|&(to, _)| to));
+            }
+        }
+        // The nearest the root (nodes are numbered breadth first), so the refusal doesn't
+        // depend on the walk's order.
+        match seen.into_iter().find(|&node| self.unique(node)) {
+            Some(node) => Err(Refusal::new(
+                format!("{}/uniqueItems", self.nodes[node].pointer),
+                "a uniqueItems in a $ref cycle that descends into the value: it would apply at \
+                 every level, each time reading every value under it; apply it outside the cycle",
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// The nodes on a cycle of any edges, in place or to a child (Tarjan's strongly connected
+    /// components, iteratively).
+    fn on_cycles(&self) -> Vec<usize> {
+        let n = self.nodes.len();
+        let edges = |node: usize| {
+            let node = &self.nodes[node];
+            node.in_place
+                .iter()
+                .map(|&(to, _)| to)
+                .chain(node.children.iter().map(|&(to, _)| to))
+                .collect::<Vec<_>>()
+        };
+        let mut index: Vec<Option<usize>> = vec![None; n];
+        let mut low: Vec<usize> = vec![0; n];
+        let mut on_stack: Vec<bool> = vec![false; n];
+        let mut stack: Vec<usize> = Vec::new();
+        let mut next = 0;
+        let mut found = Vec::new();
+        for start in 0..n {
+            if index[start].is_some() {
+                continue;
+            }
+            let mut calls: Vec<(usize, Vec<usize>, usize)> = vec![(start, edges(start), 0)];
+            index[start] = Some(next);
+            low[start] = next;
+            next += 1;
+            stack.push(start);
+            on_stack[start] = true;
+            while let Some((node, out, i)) = calls.last_mut() {
+                let node = *node;
+                if let Some(&to) = out.get(*i) {
+                    *i += 1;
+                    match index[to] {
+                        None => {
+                            index[to] = Some(next);
+                            low[to] = next;
+                            next += 1;
+                            stack.push(to);
+                            on_stack[to] = true;
+                            calls.push((to, edges(to), 0));
+                        }
+                        Some(seen) if on_stack[to] => low[node] = low[node].min(seen),
+                        Some(_) => {}
+                    }
+                    continue;
+                }
+                calls.pop();
+                if let Some((parent, _, _)) = calls.last() {
+                    low[*parent] = low[*parent].min(low[node]);
+                }
+                if Some(low[node]) == index[node] {
+                    let mut component = Vec::new();
+                    while let Some(member) = stack.pop() {
+                        on_stack[member] = false;
+                        component.push(member);
+                        if member == node {
+                            break;
+                        }
+                    }
+                    // No node has an edge to itself: a child is another subschema, and a $ref
+                    // to itself is a cycle in place, refused before.
+                    if component.len() > 1 {
+                        found.extend(component);
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// The node at `pointer`, if the graph has one there.
@@ -367,13 +477,35 @@ impl<'s> Graph<'s> {
     /// Walks the sets of subschemas a value can meet, refusing one past [`MAX_APPLICATIONS`].
     fn applications(&self) -> Result<(), Refusal> {
         let mut work: u64 = 0;
-        let mut seen: HashSet<Vec<(usize, u64)>> = HashSet::new();
-        let mut queue: VecDeque<(Vec<(usize, u64)>, String)> = VecDeque::new();
-        let root = vec![(0, 1)];
+        // A place is the subschemas it enters by, and the `uniqueItems` on the arrays above it.
+        type State = (Vec<(usize, u64)>, u64);
+        let mut seen: HashSet<State> = HashSet::new();
+        let mut queue: VecDeque<(State, String)> = VecDeque::new();
+        let root = (vec![(0, 1)], 0);
         seen.insert(root.clone());
         queue.push_back((root, String::new()));
-        while let Some((entries, place)) = queue.pop_front() {
+        while let Some(((entries, above), place)) = queue.pop_front() {
             let counts = self.in_place(&entries, &mut work)?;
+            let unique = counts
+                .iter()
+                .filter(|&(&node, _)| self.unique(node))
+                .fold(above, |sum, (_, &count)| sum.saturating_add(count))
+                .min(MAX_UNIQUE + 1);
+            if unique > MAX_UNIQUE {
+                let place = if place.is_empty() {
+                    "the value itself".to_owned()
+                } else {
+                    format!("a value at {place}")
+                };
+                return Err(Refusal::new(
+                    "",
+                    format!(
+                        "{place} is under more than {MAX_UNIQUE} uniqueItems (on it and on the \
+                         arrays it is in, each counted once per way it is reached): each reads \
+                         every value under its array; check uniqueness at fewer levels"
+                    ),
+                ));
+            }
             let total = counts.iter().fold(0u64, |sum, (&node, &count)| {
                 sum.saturating_add(count.saturating_mul(self.nodes[node].weight))
             });
@@ -397,6 +529,7 @@ impl<'s> Graph<'s> {
                 if work > MAX_WORK {
                     return Err(too_intricate());
                 }
+                let next = (next, unique);
                 if seen.insert(next.clone()) {
                     queue.push_back((next, step.after(&place)));
                 }
@@ -793,6 +926,82 @@ mod tests {
             ]
         }}, "$ref": "#/$defs/c"});
         assert_eq!(check(&beside), Ok(()));
+    }
+
+    #[test]
+    fn unique_items_count_on_a_value_and_the_arrays_around_it() {
+        let unique = json!({"uniqueItems": true});
+        // On one value.
+        let flat = |n: usize| json!({"allOf": vec![unique.clone(); n]});
+        assert_eq!(check(&flat(4)), Ok(()));
+        let r = refused(flat(5));
+        assert!(
+            r.message
+                .starts_with("the value itself is under more than 4 uniqueItems"),
+            "{r:?}"
+        );
+        assert!(
+            refused(flat(63))
+                .message
+                .contains("check uniqueness at fewer levels")
+        );
+        // `false` asks nothing.
+        assert_eq!(
+            check(&json!({"allOf": vec![json!({"uniqueItems": false}); 63]})),
+            Ok(())
+        );
+        // On arrays inside arrays: each one's hash reads the arrays under it.
+        let nested = |n: usize| {
+            (0..n).fold(
+                json!({}),
+                |inner, _| json!({"uniqueItems": true, "items": inner}),
+            )
+        };
+        assert_eq!(check(&nested(4)), Ok(()));
+        let r = refused(nested(5));
+        assert!(
+            r.message
+                .starts_with("a value at [0+][0+][0+][0+] is under more than 4"),
+            "{r:?}"
+        );
+        // Each way it is reached counts.
+        let twice = json!({"$defs": {"u": {"uniqueItems": true}},
+            "items": {"allOf": [{"$ref": "#/$defs/u"}, {"$ref": "#/$defs/u"}]},
+            "allOf": [{"$ref": "#/$defs/u"}, {"$ref": "#/$defs/u"}]});
+        assert_eq!(check(&twice), Ok(()));
+        let mut thrice = twice.clone();
+        thrice["uniqueItems"] = json!(true);
+        assert!(
+            refused(thrice)
+                .message
+                .starts_with("a value at [0+] is under more than 4")
+        );
+        // Side by side they don't add up: a tree with a list of unique tags at each level.
+        let tree = json!({"$defs": {"t": {"properties": {
+            "tags": {"uniqueItems": true, "items": {"type": "string"}},
+            "kids": {"items": {"$ref": "#/$defs/t"}}}}}, "$ref": "#/$defs/t"});
+        assert_eq!(check(&tree), Ok(()));
+    }
+
+    #[test]
+    fn a_unique_items_in_a_descending_cycle_is_refused_at_it() {
+        let unique = json!({"uniqueItems": true});
+        let deep = json!({"$defs": {"n": {"allOf": vec![unique; 2],
+            "items": {"$ref": "#/$defs/n"}}}, "$ref": "#/$defs/n"});
+        let r = refused(deep);
+        assert!(r.at.starts_with("/$defs/n/allOf/"), "{r:?}");
+        assert!(r.at.ends_with("/uniqueItems"), "{r:?}");
+        assert!(r.message.contains("cycle that descends"), "{r:?}");
+        let itself = json!({"uniqueItems": true, "items": {"$ref": "#"}});
+        assert_eq!(refused(itself).at, "/uniqueItems");
+        // Through a child, then in place.
+        let through = json!({"$defs": {"a": {"items": {"$ref": "#/$defs/b"}},
+            "b": {"uniqueItems": true, "allOf": [{"$ref": "#/$defs/a"}]}}, "$ref": "#/$defs/a"});
+        assert_eq!(refused(through).at, "/$defs/b/uniqueItems");
+        // On a step of a cycle of three children: the cycle is found whole, not in pieces.
+        let three = json!({"$defs": {"n": {"items": {"uniqueItems": true,
+            "items": {"items": {"$ref": "#/$defs/n"}}}}}, "$ref": "#/$defs/n"});
+        assert_eq!(refused(three).at, "/$defs/n/items/uniqueItems");
     }
 
     #[test]

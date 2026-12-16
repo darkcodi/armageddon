@@ -57,15 +57,64 @@ impl UniqueItems {
         if !self.on || items.len() < 2 {
             return None;
         }
-        let mut seen: HashMap<u64, Vec<usize>> = HashMap::with_capacity(items.len());
-        for (j, item) in items.iter().enumerate() {
-            let alike = seen.entry(hash(&self.keys, item)).or_default();
-            if let Some(&i) = alike.iter().find(|&&i| equal(&items[i], item)) {
-                return Some((i, j));
-            }
-            alike.push(j);
+        first_repeat_by(items, |item| hash(&self.keys, item))
+    }
+}
+
+/// The first item of `items` equal to one before it, and that one, telling items apart first by
+/// `hash`, under which equal items must hash alike.
+fn first_repeat_by(items: &[Value], hash: impl Fn(&Value) -> u64) -> Option<(usize, usize)> {
+    // The first item of each hash; the others of a hash only when two differ, which the keyed
+    // hash makes rare.
+    let mut first: HashMap<u64, usize, Keyed> =
+        HashMap::with_capacity_and_hasher(items.len(), Keyed);
+    let mut more: HashMap<u64, Vec<usize>, Keyed> = HashMap::default();
+    for (j, item) in items.iter().enumerate() {
+        let hash = hash(item);
+        let i = *first.entry(hash).or_insert(j);
+        if i == j {
+            continue;
         }
-        None
+        if equal(&items[i], item) {
+            return Some((i, j));
+        }
+        let others = more.entry(hash).or_default();
+        if let Some(&i) = others.iter().find(|&&i| equal(&items[i], item)) {
+            return Some((i, j));
+        }
+        others.push(j);
+    }
+    None
+}
+
+/// The tables' hasher: their keys are already keyed hashes, so it passes them through.
+#[derive(Clone, Copy, Default)]
+struct Keyed;
+
+impl BuildHasher for Keyed {
+    type Hasher = Through;
+
+    fn build_hasher(&self) -> Through {
+        Through(0)
+    }
+}
+
+struct Through(u64);
+
+impl Hasher for Through {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // Only `u64` keys come here; any other input is folded in, still correct.
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(b);
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
     }
 }
 
@@ -190,5 +239,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn items_whose_hashes_collide_are_still_told_apart() {
+        // A hash that sends every item to one of two buckets, so most items share a hash with
+        // others that differ.
+        let parity = |item: &Value| item.as_u64().map_or(2, |n| n % 2);
+        let items: Vec<Value> = (0..20).map(|n| json!(n)).collect();
+        assert_eq!(first_repeat_by(&items, parity), None);
+        assert_eq!(first_repeat_by(&items, |_| 0), None);
+        let mut again = items.clone();
+        again.push(json!(13));
+        assert_eq!(first_repeat_by(&again, parity), Some((13, 20)));
+        assert_eq!(first_repeat_by(&again, |_| 0), Some((13, 20)));
+        again.push(json!(4));
+        assert_eq!(first_repeat_by(&again, |_| 7), Some((13, 20)));
     }
 }

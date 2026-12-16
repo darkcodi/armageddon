@@ -386,6 +386,7 @@ name = "armageddond"
 version = "0.1.0"
 dependencies = [
  "apple-native-keyring-store",
+ "armageddon-bridge",
  "armageddon-core",
  "armageddon-proto",
  "axum",

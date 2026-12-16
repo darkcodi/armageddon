@@ -53,6 +53,12 @@ fn a_reopened_store_has_lost_nothing() {
     assert_eq!(store.coverage(&b, &a, None, now("10:06")).unwrap(), before);
     assert_eq!(store.search(&SearchQuery::new("second")).unwrap().len(), 1);
     assert_eq!(store.search(&SearchQuery::new("first")).unwrap().len(), 0);
+    // The hello, which the daemon calls the bridge by until it says hello again.
+    let hellos = store.hellos().unwrap();
+    assert_eq!(hellos.len(), 1);
+    assert_eq!(hellos[0].bridge, b);
+    assert_eq!(hellos[0].hello, hello(&[("a", Some(300))]));
+    assert_eq!(hellos[0].received_at, now("09:00"));
 }
 
 #[test]

@@ -27,7 +27,7 @@ use rusqlite::{Connection, TransactionBehavior};
 pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 pub use events::{Revision, StoredEvent};
 pub use requests::{NewRequest, Recorded, RequestState, ResultCheck, StoredOutcome, StoredRequest};
-pub use scans::{Coverage, ScansReceipt};
+pub use scans::{Coverage, ScansReceipt, StoredHello};
 pub use search::{DEFAULT_LIMIT, MAX_LIMIT, SearchQuery};
 
 /// How long a write waits for another connection's lock before it fails.

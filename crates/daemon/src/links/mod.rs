@@ -1,0 +1,614 @@
+//! The daemon calling its bridges (SPEC §9): health every 60 s, Test, settings, requests, Scan
+//! now, and each bridge's state for the app (§7.4).
+//!
+//! A bridge is called by what its latest accepted hello says (its `base_url`, its kinds and
+//! schemas, its `max_in_flight`) with the token the registry gives. A command bridge is called
+//! only once its current process has said hello: before that, the hello on record is the last
+//! process's, and its port is gone. A URL bridge is called by its stored hello after a restart
+//! of the daemon or an enable, since nothing tells it to say hello again.
+//!
+//! Every call holds one of the bridge's `max_in_flight` permits (§9). Health takes one only if
+//! one is free, and skips the check otherwise: a busy bridge isn't an unhealthy one.
+//!
+//! # Locks and waits
+//!
+//! - `bridges` and `previous` are std mutexes. No guard of either is held across an `.await`,
+//!   nor while calling the supervisor, the store or the status board, so their holders never
+//!   wait on anything but each other, and only `previous` is taken while `bridges` is held.
+//! - The registry calls Links under its own per-bridge lock; Links never calls the registry.
+//!   The supervisor is read before `bridges` is taken.
+//! - [`Links::hello_accepted`] runs on the store's writer thread. It takes `bridges` briefly
+//!   and spawns through the runtime [`Handle`] Links keeps: no await, no network, nothing slow.
+//!   Since no holder of `bridges` waits on the store, the writer thread can't deadlock on it.
+//! - To stop a bridge's tasks, its link is taken out of the map (or its tasks out of the link)
+//!   under the guard, the guard is dropped, and only then are the tasks aborted and awaited.
+
+mod calls;
+mod health;
+mod requests;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
+
+use armageddon_bridge::{BridgeClient, Timeouts};
+use armageddon_core::bridge_state::{self, Facts, Health, Process, Reported};
+use armageddon_core::store::StoredHello;
+use armageddon_core::token::Token;
+use armageddon_proto::local_api::bridges::BlockedReason;
+use armageddon_proto::local_api::{ApiError, ApiErrorCode, BridgeStatus};
+use armageddon_proto::vocab::RequestKind;
+use armageddon_proto::{BridgeId, BridgeState, Hello, LoopbackUrl, ScopeId};
+use jiff::Timestamp;
+use serde_json::Value;
+use tokio::runtime::Handle;
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::{JoinHandle, JoinSet};
+
+pub use requests::check_result;
+
+use crate::ingest::StatusBoard;
+use crate::ingest::hello::Schemas;
+use crate::store::StoreHandle;
+use crate::supervisor::{LAST_LINES, RunState, Supervisor};
+use crate::timer::Timer;
+
+/// How often a bridge's health is checked (SPEC §9.1).
+pub const HEALTH_EVERY: Duration = Duration::from_secs(60);
+
+/// How many requests a bridge may have open (created or sent) at once; past it, a new one is
+/// `unavailable`. Bounds the tasks and rows one bridge can make the daemon hold.
+pub const MAX_OPEN_REQUESTS: u32 = 64;
+
+#[derive(Clone, Debug)]
+pub struct LinksConfig {
+    pub health_every: Duration,
+    pub max_open_requests: u32,
+    pub timeouts: Timeouts,
+}
+
+impl Default for LinksConfig {
+    fn default() -> Self {
+        Self {
+            health_every: HEALTH_EVERY,
+            max_open_requests: MAX_OPEN_REQUESTS,
+            timeouts: Timeouts::default(),
+        }
+    }
+}
+
+/// What a bridge's latest hello says that calling it needs.
+#[derive(Debug)]
+pub struct Known {
+    /// When the daemon accepted it.
+    pub at: Timestamp,
+    pub base_url: LoopbackUrl,
+    pub state: BridgeState,
+    pub message: Option<String>,
+    pub max_in_flight: u32,
+    pub request_kinds: HashSet<RequestKind>,
+    pub scopes: Vec<ScopeId>,
+    pub settings_schema: Option<Value>,
+    pub schemas: Schemas,
+}
+
+impl Known {
+    pub fn new(hello: &Hello, schemas: Schemas, at: Timestamp) -> Self {
+        Self {
+            at,
+            base_url: hello.base_url.clone(),
+            state: hello.state,
+            message: hello.message.clone(),
+            max_in_flight: hello.max_in_flight().max(1),
+            request_kinds: hello.request_kinds.iter().map(|r| r.kind.clone()).collect(),
+            scopes: hello.scopes.iter().map(|s| s.id.clone()).collect(),
+            settings_schema: hello.settings_schema.clone(),
+            schemas,
+        }
+    }
+}
+
+/// One bridge, as Links knows it.
+struct Link {
+    url_mode: bool,
+    enabled: bool,
+    /// When it last became able to start: registered, enabled, or the daemon started.
+    waiting_since: Timestamp,
+    token: Option<Token>,
+    known: Option<Arc<Known>>,
+    /// Built from `known.base_url` and `token`; rebuilt only when either changes, so the health
+    /// counter it holds survives a hello that changes neither.
+    client: Option<Arc<BridgeClient>>,
+    permits: Arc<Semaphore>,
+    health: Health,
+    /// Command mode: the start of the process that answered `restart_required` (SPEC §9.3).
+    restart_required: Option<Timestamp>,
+    health_task: Option<JoinHandle<()>>,
+    requests: JoinSet<()>,
+}
+
+impl Link {
+    fn new(url_mode: bool, enabled: bool, since: Timestamp) -> Self {
+        Self {
+            url_mode,
+            enabled,
+            waiting_since: since,
+            token: None,
+            known: None,
+            client: None,
+            permits: Arc::new(Semaphore::new(1)),
+            health: Health::default(),
+            restart_required: None,
+            health_task: None,
+            requests: JoinSet::new(),
+        }
+    }
+}
+
+/// A bridge ready to be called: its client, its permits and its hello.
+#[derive(Clone)]
+struct Callable {
+    client: Arc<BridgeClient>,
+    permits: Arc<Semaphore>,
+    known: Arc<Known>,
+    /// Command mode: when its process started.
+    process_since: Option<Timestamp>,
+}
+
+/// What the registry knows of a bridge, for its state.
+#[derive(Clone, Debug)]
+pub struct Registered {
+    pub url_mode: bool,
+    pub enabled: bool,
+    pub removing: bool,
+    pub blocked: Option<BlockedReason>,
+    pub registered_at: Timestamp,
+}
+
+/// A bridge's state and the facts beside it (local_api's `Bridge`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkStatus {
+    pub status: BridgeStatus,
+    pub restart_required: bool,
+    pub process_started_at: Option<Timestamp>,
+    pub last_seen_at: Option<Timestamp>,
+}
+
+pub struct Links {
+    me: Weak<Links>,
+    config: LinksConfig,
+    timer: Arc<dyn Timer>,
+    store: StoreHandle,
+    board: Arc<StatusBoard>,
+    supervisor: Arc<Supervisor>,
+    runtime: Handle,
+    bridges: Mutex<HashMap<BridgeId, Link>>,
+    /// The state each bridge was last given, for its `since`.
+    previous: Mutex<HashMap<BridgeId, BridgeStatus>>,
+    /// Wakes the sweeper: a request with an earlier deadline than it sleeps for.
+    sweep: Arc<Notify>,
+    sweeper: Mutex<Option<JoinHandle<()>>>,
+    /// The bridges' tasks running: health loops and requests.
+    tasks: Arc<AtomicUsize>,
+    /// Set by [`Links::shutdown`]: nothing new starts.
+    closed: AtomicBool,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Counts a task while it lives, however it ends.
+struct Counted(Arc<AtomicUsize>);
+
+impl Counted {
+    fn new(tasks: &Arc<AtomicUsize>) -> Self {
+        tasks.fetch_add(1, Ordering::SeqCst);
+        Self(tasks.clone())
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+impl Links {
+    /// Starts the request sweeper. Called inside the daemon's runtime, whose handle it keeps.
+    pub fn new(
+        config: LinksConfig,
+        timer: Arc<dyn Timer>,
+        store: StoreHandle,
+        board: Arc<StatusBoard>,
+        supervisor: Arc<Supervisor>,
+    ) -> Arc<Self> {
+        let runtime = Handle::current();
+        let links = Arc::new_cyclic(|me| Self {
+            me: me.clone(),
+            config,
+            timer,
+            store,
+            board,
+            supervisor,
+            runtime,
+            bridges: Mutex::new(HashMap::new()),
+            previous: Mutex::new(HashMap::new()),
+            sweep: Arc::new(Notify::new()),
+            sweeper: Mutex::new(None),
+            tasks: Arc::new(AtomicUsize::new(0)),
+            closed: AtomicBool::new(false),
+        });
+        let sweeper = links.runtime.spawn(requests::sweeper(
+            links.timer.clone(),
+            links.store.clone(),
+            links.sweep.clone(),
+        ));
+        *lock(&links.sweeper) = Some(sweeper);
+        links
+    }
+
+    /// Ends the sweeper and every bridge's tasks, and returns once they have ended. Nothing new
+    /// starts after it. The daemon calls it as it stops, before closing the store: the tasks
+    /// hold the store's handle.
+    pub async fn shutdown(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+        let sweeper = lock(&self.sweeper).take();
+        let mut health = Vec::new();
+        let mut requests = Vec::new();
+        for link in lock(&self.bridges).values_mut() {
+            health.extend(link.health_task.take());
+            requests.push(std::mem::take(&mut link.requests));
+        }
+        for task in sweeper.into_iter().chain(health) {
+            task.abort();
+            let _ = task.await;
+        }
+        for mut set in requests {
+            set.abort_all();
+            while set.join_next().await.is_some() {}
+        }
+    }
+
+    fn closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// How many of the bridges' tasks are running: health loops and requests being sent.
+    pub fn tasks(&self) -> usize {
+        self.tasks.load(Ordering::SeqCst)
+    }
+
+    /// A bridge the registry has: registered, or loaded at start.
+    pub fn add(&self, id: &BridgeId, url_mode: bool, enabled: bool, since: Timestamp) {
+        let mut bridges = lock(&self.bridges);
+        bridges
+            .entry(id.clone())
+            .or_insert_with(|| Link::new(url_mode, enabled, since));
+    }
+
+    /// The hellos on record at start, with their schemas compiled: what a URL bridge is called
+    /// by until it says hello again. One that no longer passes the daemon's checks is left out.
+    pub async fn restore(&self, registered: Vec<(BridgeId, armageddon_core::store::Mode)>) {
+        let hellos = match self.store.call(|s| s.hellos()).await {
+            Ok(hellos) => hellos,
+            Err(e) => {
+                tracing::error!(error = %e, "couldn't read the bridges' hellos");
+                return;
+            }
+        };
+        let modes: HashMap<BridgeId, armageddon_core::store::Mode> =
+            registered.into_iter().collect();
+        for StoredHello {
+            bridge,
+            hello,
+            received_at,
+        } in hellos
+        {
+            let Some(mode) = modes.get(&bridge).cloned() else {
+                continue;
+            };
+            let checked = tokio::task::spawn_blocking(move || {
+                crate::ingest::hello::check(&hello, &mode).map(|schemas| (hello, schemas))
+            })
+            .await;
+            match checked {
+                Ok(Ok((hello, schemas))) => self.set_known(&bridge, &hello, schemas, received_at),
+                Ok(Err(_)) | Err(_) => tracing::warn!(
+                    bridge = bridge.as_str(),
+                    "the hello on record no longer passes the daemon's checks; waiting for a new one"
+                ),
+            }
+        }
+    }
+
+    /// The token the bridge is called with: the registry's, whenever it maps one.
+    pub fn set_token(&self, id: &BridgeId, token: Option<Token>) {
+        let mut bridges = lock(&self.bridges);
+        let Some(link) = bridges.get_mut(id) else {
+            return;
+        };
+        if link.token.as_ref().map(Token::expose) != token.as_ref().map(Token::expose) {
+            link.token = token;
+            self.rebuild(link);
+        }
+        self.ensure_health(id, link);
+    }
+
+    /// The bridge is enabled again: it may be called once it can be, and its health is checked.
+    pub fn enable(&self, id: &BridgeId) {
+        let now = self.timer.now();
+        let mut bridges = lock(&self.bridges);
+        let Some(link) = bridges.get_mut(id) else {
+            return;
+        };
+        if !link.enabled {
+            link.enabled = true;
+            link.waiting_since = now;
+            link.health = Health::default();
+            self.rebuild(link);
+        }
+        self.ensure_health(id, link);
+    }
+
+    /// The bridge is disabled: its health loop ends, and nothing calls it. Returns once the loop
+    /// has ended. Requests being sent finish as they would.
+    pub async fn disable(&self, id: &BridgeId) {
+        let task = {
+            let mut bridges = lock(&self.bridges);
+            let Some(link) = bridges.get_mut(id) else {
+                return;
+            };
+            link.enabled = false;
+            link.health_task.take()
+        };
+        if let Some(task) = task {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    /// The bridge is removed: everything of it ends, requests being sent included. Returns once
+    /// all of it has.
+    pub async fn forget(&self, id: &BridgeId) {
+        let link = lock(&self.bridges).remove(id);
+        lock(&self.previous).remove(id);
+        self.board.forget(id);
+        if let Some(mut link) = link {
+            if let Some(task) = link.health_task.take() {
+                task.abort();
+                let _ = task.await;
+            }
+            link.requests.abort_all();
+            while link.requests.join_next().await.is_some() {}
+        }
+    }
+
+    /// A hello was accepted. Runs on the store's writer thread, inside the job that stored it.
+    pub fn hello_accepted(&self, id: &BridgeId, hello: &Hello, schemas: Schemas, at: Timestamp) {
+        self.set_known(id, hello, schemas, at);
+    }
+
+    fn set_known(&self, id: &BridgeId, hello: &Hello, schemas: Schemas, at: Timestamp) {
+        let known = Arc::new(Known::new(hello, schemas, at));
+        let mut bridges = lock(&self.bridges);
+        let Some(link) = bridges.get_mut(id) else {
+            return;
+        };
+        let moved = link
+            .known
+            .as_ref()
+            .is_none_or(|k| k.base_url != known.base_url);
+        if link
+            .known
+            .as_ref()
+            .is_none_or(|k| k.max_in_flight != known.max_in_flight)
+        {
+            // Calls holding the old permits finish on them.
+            link.permits = Arc::new(Semaphore::new(known.max_in_flight as usize));
+        }
+        link.known = Some(known);
+        if moved {
+            self.rebuild(link);
+        }
+        self.ensure_health(id, link);
+    }
+
+    /// A new client for the link's address and token, or none while either is missing.
+    fn rebuild(&self, link: &mut Link) {
+        link.client = match (&link.known, &link.token) {
+            (Some(known), Some(token)) => {
+                match BridgeClient::with_timeouts(
+                    known.base_url.clone(),
+                    token.expose(),
+                    self.config.timeouts,
+                ) {
+                    Ok(client) => Some(Arc::new(client)),
+                    Err(e) => {
+                        tracing::error!(error = %e, "couldn't make a client for a bridge");
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
+        link.health = Health::default();
+    }
+
+    /// Starts the health loop of an enabled link with a hello, unless it runs already.
+    fn ensure_health(&self, id: &BridgeId, link: &mut Link) {
+        let running = link.health_task.as_ref().is_some_and(|t| !t.is_finished());
+        if running || !link.enabled || link.known.is_none() || self.closed() {
+            return;
+        }
+        let counted = Counted::new(&self.tasks);
+        link.health_task = Some(self.runtime.spawn(health::run(
+            self.me.clone(),
+            id.clone(),
+            self.timer.clone(),
+            self.config.health_every,
+            counted,
+        )));
+    }
+
+    /// The bridge, if it can be called now, or why not.
+    fn callable(&self, id: &BridgeId) -> Result<Callable, ApiError> {
+        let run = self.supervisor.status(id);
+        let bridges = lock(&self.bridges);
+        let link = bridges
+            .get(id)
+            .ok_or_else(|| ApiError::new(ApiErrorCode::NotFound, format!("no bridge {id}")))?;
+        let unavailable = |why: &str| ApiError::new(ApiErrorCode::Unavailable, why);
+        if self.closed() {
+            return Err(unavailable("the daemon is stopping"));
+        }
+        if !link.enabled {
+            return Err(unavailable("the bridge is stopped"));
+        }
+        let known = link
+            .known
+            .clone()
+            .ok_or_else(|| unavailable("the bridge hasn't said hello yet"))?;
+        let client = link
+            .client
+            .clone()
+            .ok_or_else(|| unavailable("the bridge's token isn't known yet"))?;
+        let process_since = if link.url_mode {
+            None
+        } else {
+            match run {
+                Some(RunState::Running { since, .. }) if since <= known.at => Some(since),
+                Some(RunState::Running { .. }) => {
+                    return Err(unavailable("the bridge is starting: no hello yet"));
+                }
+                _ => return Err(unavailable("the bridge isn't running")),
+            }
+        };
+        Ok(Callable {
+            client,
+            permits: link.permits.clone(),
+            known,
+            process_since,
+        })
+    }
+
+    /// The hello's facts, for checking results: `None` before a hello.
+    pub fn known(&self, id: &BridgeId) -> Option<Arc<Known>> {
+        lock(&self.bridges).get(id).and_then(|l| l.known.clone())
+    }
+
+    /// Whether a command bridge's settings wait for a restart: from a `restart_required` answer
+    /// until its process next starts. Always false for a URL bridge.
+    pub fn restart_required(&self, id: &BridgeId) -> bool {
+        let run = self.supervisor.status(id);
+        let asked = lock(&self.bridges)
+            .get(id)
+            .filter(|l| !l.url_mode)
+            .and_then(|l| l.restart_required);
+        let Some(asked) = asked else {
+            return false;
+        };
+        match run {
+            Some(RunState::Running { since, .. }) => since == asked,
+            Some(RunState::Exited { started_at, .. }) => started_at == asked,
+            _ => true,
+        }
+    }
+
+    /// Where the bridge stands, and the facts beside it.
+    pub fn status(&self, id: &BridgeId, registered: &Registered) -> LinkStatus {
+        let now = self.timer.now();
+        let (process, process_started_at) = if registered.url_mode {
+            (None, None)
+        } else {
+            match self.supervisor.status(id) {
+                Some(RunState::Starting { since }) => (Some(Process::Starting { since }), None),
+                Some(RunState::Running { since, .. }) => {
+                    (Some(Process::Running { since }), Some(since))
+                }
+                Some(RunState::Exited {
+                    exit,
+                    started_at,
+                    ended_at,
+                    restart_at,
+                }) => (
+                    Some(Process::Exited {
+                        exit,
+                        started_at,
+                        ended_at,
+                        restart_at,
+                        last_lines: self.supervisor.tail(id, LAST_LINES),
+                    }),
+                    None,
+                ),
+                Some(RunState::Stopping | RunState::Stopped) | None => (Some(Process::Idle), None),
+            }
+        };
+        let restart_required = self.restart_required(id);
+        let pushed = self.board.get(id).map(|b| Reported {
+            at: b.at,
+            state: b.state,
+            message: b.message,
+            until: b.until.map(|u| u.as_jiff()),
+        });
+        let bridges = lock(&self.bridges);
+        let link = bridges.get(id);
+        let hello = link.and_then(|l| l.known.as_ref()).map(|k| Reported {
+            at: k.at,
+            state: k.state,
+            message: k.message.clone(),
+            until: None,
+        });
+        let facts = Facts {
+            now,
+            enabled: registered.enabled,
+            removing: registered.removing,
+            blocked: registered.blocked,
+            process,
+            waiting_since: link.map_or(registered.registered_at, |l| l.waiting_since),
+            reported: newest(pushed.clone(), hello.clone()),
+            hello: hello.clone(),
+            health: link.map(|l| l.health.clone()).unwrap_or_default(),
+        };
+        let last_seen_at = [
+            hello.map(|h| h.at),
+            pushed.map(|p| p.at),
+            link.and_then(|l| l.health.last.as_ref().map(|h| h.at)),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
+        let mut previous = lock(&self.previous);
+        let status = bridge_state::status(&facts, previous.get(id));
+        previous.insert(id.clone(), status.clone());
+        LinkStatus {
+            status,
+            restart_required,
+            process_started_at,
+            last_seen_at,
+        }
+    }
+}
+
+/// The newer of two reports.
+fn newest(a: Option<Reported>, b: Option<Reported>) -> Option<Reported> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if b.at > a.at { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
+impl Drop for Links {
+    fn drop(&mut self) {
+        if let Some(sweeper) = lock(&self.sweeper).take() {
+            sweeper.abort();
+        }
+        for link in lock(&self.bridges).values_mut() {
+            if let Some(task) = link.health_task.take() {
+                task.abort();
+            }
+            link.requests.abort_all();
+        }
+    }
+}

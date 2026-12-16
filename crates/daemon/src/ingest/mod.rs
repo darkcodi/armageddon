@@ -8,7 +8,7 @@
 mod auth;
 mod body;
 mod error;
-mod hello;
+pub mod hello;
 mod push;
 pub mod status;
 
@@ -32,6 +32,7 @@ use tower_http::catch_panic::CatchPanicLayer;
 pub use error::DISABLED_RETRY_AFTER;
 pub use status::{BridgeStatus, StatusBoard};
 
+use crate::links::Links;
 use crate::registry::Registry;
 use crate::store::StoreHandle;
 
@@ -77,6 +78,7 @@ pub enum BindError {
 #[derive(Clone)]
 struct Ingest {
     registry: Arc<Registry>,
+    links: Arc<Links>,
     store: StoreHandle,
     status: Arc<StatusBoard>,
     clock: Arc<dyn Clock>,
@@ -111,6 +113,7 @@ impl IngestServer {
             .local_addr()
             .map_err(|e| BindError::Io(config.listen, e))?;
         let ingest = Ingest {
+            links: registry.links().clone(),
             registry,
             store,
             status,

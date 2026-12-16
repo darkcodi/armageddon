@@ -105,6 +105,14 @@ fn complete_until(
         .query_row(params![bridge.as_str(), scope.as_str()], |row| row.get(0))?)
 }
 
+/// A bridge's current hello as stored.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredHello {
+    pub bridge: BridgeId,
+    pub hello: Hello,
+    pub received_at: jiff::Timestamp,
+}
+
 impl Store {
     /// Keeps `hello` as `bridge`'s current one, with its scopes: a scope keeps the time it was
     /// first declared for as long as each hello declares it. The caller has checked the hello
@@ -375,6 +383,26 @@ impl Store {
             });
         }
         Ok(CoverageResponse { scopes })
+    }
+
+    /// Every bridge's current hello, with when it was received: what the daemon calls a bridge
+    /// by after a restart, before the bridge says hello again.
+    pub fn hellos(&self) -> Result<Vec<StoredHello>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT bridge_id, hello, received_at FROM hellos ORDER BY bridge_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let bridge: String = row.get(0)?;
+            let hello: String = row.get(1)?;
+            out.push(StoredHello {
+                bridge: BridgeId::try_from(bridge).map_err(|e| StoreError::decode("hello", e))?,
+                hello: serde_json::from_str(&hello).map_err(|e| StoreError::decode("hello", e))?,
+                received_at: from_ns(row.get(2)?).as_jiff(),
+            });
+        }
+        Ok(out)
     }
 
     /// Whether `bridge` has a hello on record: none means its pushes get `hello_required`

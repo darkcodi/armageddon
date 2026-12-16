@@ -25,9 +25,10 @@ use armageddon_core::clock::Clock;
 use armageddon_core::secrets::{self, BridgeSecrets, SecretValue, Secrets, SecretsError};
 use armageddon_core::store::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 use armageddon_core::token::{Digest, Token};
-use armageddon_proto::local_api::bridges::StopReason;
+use armageddon_proto::local_api::bridges::{BlockedReason, StopReason};
 use armageddon_proto::{BridgeId, LoopbackUrl};
 
+use crate::links::{LinkStatus, Links, Registered};
 use crate::store::{StoreCallError, StoreHandle};
 use crate::supervisor::{BridgeCommand, Launch, Supervisor, SupervisorError};
 
@@ -202,6 +203,11 @@ pub enum RegistryError {
     NotRevealed(BridgeId),
     #[error("bridge {0}'s token isn't in the keyring")]
     TokenMissing(BridgeId),
+    /// `bridges.restart` on a URL bridge: whoever runs it restarts it.
+    #[error("bridge {0} is run outside Armageddon; restart it where it runs")]
+    NotCommand(BridgeId),
+    #[error("bridge {0} is stopped")]
+    Disabled(BridgeId),
     #[error("{0} isn't in the keyring")]
     SecretMissing(String),
     #[error("{0}")]
@@ -231,6 +237,7 @@ pub struct Registry {
     store: StoreHandle,
     secrets: Arc<dyn Secrets>,
     supervisor: Arc<Supervisor>,
+    links: Arc<Links>,
     tokens: Map<Digest, BridgeId>,
     bridges: RwLock<Arc<BTreeMap<BridgeId, Bridge>>>,
     locks: Mutex<HashMap<BridgeId, Arc<tokio::sync::Mutex<()>>>>,
@@ -249,6 +256,7 @@ impl Registry {
         store: StoreHandle,
         secrets: Arc<dyn Secrets>,
         supervisor: Arc<Supervisor>,
+        links: Arc<Links>,
     ) -> Result<Arc<Self>, RegistryError> {
         let registry = Arc::new(Self {
             paths: config.paths,
@@ -259,11 +267,20 @@ impl Registry {
             store,
             secrets,
             supervisor,
+            links,
             tokens: RwLock::new(Arc::new(HashMap::new())),
             bridges: RwLock::new(Arc::new(BTreeMap::new())),
             locks: Mutex::new(HashMap::new()),
         });
         let registrations = registry.store.call(|s| s.bridges()).await?;
+        let now = registry.clock.now();
+        let mut live = Vec::new();
+        for r in registrations.iter().filter(|r| !r.removing) {
+            let url = matches!(r.mode, Mode::Url(_));
+            registry.links.add(&r.id, url, r.enabled, now);
+            live.push((r.id.clone(), r.mode.clone()));
+        }
+        registry.links.restore(live).await;
         let deadline = tokio::time::Instant::now() + registry.keyring_timeout;
         let mut reads = Vec::new();
         for registration in registrations {
@@ -320,7 +337,8 @@ impl Registry {
             registration,
             error: None,
         });
-        self.set_token(&id, Some(item.token.digest()));
+        self.links.add(&id, !command, true, self.clock.now());
+        self.set_token(&id, Some(&item.token));
         if command {
             self.start(&id, &item);
         }
@@ -340,6 +358,7 @@ impl Registry {
         self.update(id, |b| b.registration.enabled = enabled);
         let command = matches!(bridge.registration.mode, Mode::Command(_));
         if !enabled {
+            self.links.disable(id).await;
             if command {
                 match self.supervisor.stop(id, StopReason::Disabled).await {
                     Ok(()) | Err(SupervisorError::Unknown(_)) => {}
@@ -348,6 +367,7 @@ impl Registry {
             }
             return Ok(());
         }
+        self.links.enable(id);
         if !command && self.mapped(id) {
             return Ok(());
         }
@@ -369,7 +389,7 @@ impl Registry {
                 return Err(e);
             }
         };
-        self.set_token(id, Some(item.token.digest()));
+        self.set_token(id, Some(&item.token));
         self.set_error(id, None);
         if command {
             self.start(id, &item);
@@ -400,7 +420,7 @@ impl Registry {
         let user = secrets::user(id);
         let json = item.to_json();
         self.keyring(move |s| s.set(&user, &json)).await?;
-        self.set_token(id, Some(item.token.digest()));
+        self.set_token(id, Some(&item.token));
         self.set_error(id, None);
 
         match &bridge.registration.mode {
@@ -437,12 +457,65 @@ impl Registry {
             .await?;
         self.update(id, |b| b.registration.removing = true);
         self.set_token(id, None);
+        self.links.forget(id).await;
         self.supervisor.remove(id).await;
         let result = self.finish_removal(id).await;
         if let Err(e) = &result {
             self.set_error(id, Some(BridgeError::Removal(e.to_string())));
         }
         result
+    }
+
+    /// Restarts a command bridge's process (`bridges.restart`): with its keyring item read
+    /// again, since the person asked. A URL bridge is restarted by whoever runs it.
+    pub async fn restart(&self, id: &BridgeId) -> Result<(), RegistryError> {
+        let lock = self.lock_for(id);
+        let _guard = lock.lock().await;
+        let bridge = self.live(id)?;
+        if !matches!(bridge.registration.mode, Mode::Command(_)) {
+            return Err(RegistryError::NotCommand(id.clone()));
+        }
+        if !bridge.registration.enabled {
+            return Err(RegistryError::Disabled(id.clone()));
+        }
+        let item = self.read_item(id).await?;
+        self.set_token(id, Some(&item.token));
+        let launch = self.launch(id, &item)?;
+        match self.supervisor.restart(launch, StopReason::Restart).await {
+            Ok(_) => {
+                self.set_error(id, None);
+                Ok(())
+            }
+            Err(e) => {
+                self.set_error(id, Some(BridgeError::Start(e.to_string())));
+                Err(RegistryError::Supervisor(e))
+            }
+        }
+    }
+
+    /// Where a bridge stands, for the app (SPEC §7.4), and the facts beside it.
+    pub fn status(&self, id: &BridgeId) -> Option<LinkStatus> {
+        let bridge = self.get(id)?;
+        let blocked = match &bridge.error {
+            Some(BridgeError::TokenMissing | BridgeError::BadItem) => {
+                Some(BlockedReason::TokenMissing)
+            }
+            Some(BridgeError::KeyringUnavailable(_)) => Some(BlockedReason::KeyringUnavailable),
+            _ => None,
+        };
+        let registered = Registered {
+            url_mode: matches!(bridge.registration.mode, Mode::Url(_)),
+            enabled: bridge.registration.enabled,
+            removing: bridge.registration.removing,
+            blocked,
+            registered_at: bridge.registration.created_at.as_jiff(),
+        };
+        Some(self.links.status(id, &registered))
+    }
+
+    /// The bridges' calls: health, settings, requests.
+    pub fn links(&self) -> &Arc<Links> {
+        &self.links
     }
 
     /// A URL bridge's token, for the person to copy into it. A command bridge's is never shown.
@@ -571,7 +644,7 @@ impl Registry {
         match item {
             Err(error) => self.set_error(id, Some(error)),
             Ok(item) => {
-                self.set_token(id, Some(item.token.digest()));
+                self.set_token(id, Some(&item.token));
                 self.set_error(id, None);
                 if bridge.registration.enabled
                     && matches!(bridge.registration.mode, Mode::Command(_))
@@ -625,7 +698,7 @@ impl Registry {
     /// same step: no bridge runs with a token the map doesn't hold. Called under the bridge's
     /// lock.
     fn start(&self, id: &BridgeId, item: &BridgeSecrets) {
-        self.set_token(id, Some(item.token.digest()));
+        self.set_token(id, Some(&item.token));
         let Ok(launch) = self.launch(id, item) else {
             return;
         };
@@ -718,15 +791,19 @@ impl Registry {
         self.update(id, |b| b.error = error);
     }
 
-    /// Maps `id` to `digest` alone, or to nothing.
-    fn set_token(&self, id: &BridgeId, digest: Option<Digest>) {
-        let mut guard = self.tokens.write().unwrap_or_else(PoisonError::into_inner);
-        let mut next = (**guard).clone();
-        next.retain(|_, owner| owner != id);
-        if let Some(digest) = digest {
-            next.insert(digest, id.clone());
+    /// Maps `id` to `token` alone, or to nothing, and gives Links the token it calls the
+    /// bridge with.
+    fn set_token(&self, id: &BridgeId, token: Option<&Token>) {
+        {
+            let mut guard = self.tokens.write().unwrap_or_else(PoisonError::into_inner);
+            let mut next = (**guard).clone();
+            next.retain(|_, owner| owner != id);
+            if let Some(token) = token {
+                next.insert(token.digest(), id.clone());
+            }
+            *guard = Arc::new(next);
         }
-        *guard = Arc::new(next);
+        self.links.set_token(id, token.cloned());
     }
 }
 

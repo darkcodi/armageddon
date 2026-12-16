@@ -1,0 +1,314 @@
+//! Requests (SPEC §9.6, §13): checked, stored as `created`, then sent by a task of their own
+//! with the same `request_id` and bytes on every retry. The task ends when the send does; a
+//! request's deadline is kept by one sweeper for every bridge, which marks each open request
+//! past its deadline `expired`, after a restart too. An outcome, on time or late, decides the
+//! final state (§13.2: late results are still stored).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use armageddon_bridge::{BridgeClient, CallError, PreparedRequest, RequestDelivery, TokioPacer};
+use armageddon_core::ids::request_id;
+use armageddon_core::store::{NewRequest, ResultCheck};
+use armageddon_proto::local_api::{ApiError, ApiErrorCode};
+use armageddon_proto::requests::{ChangeDiffResult, ObjectResult, PingResult};
+use armageddon_proto::vocab::{RequestKind, StandardRequestKind};
+use armageddon_proto::{
+    BridgeId, ErrorCode, ErrorDetail, RequestCall, RequestId, RequestOutcome, ScopeId, Timestamp,
+};
+use jiff::SignedDuration;
+use serde::de::DeserializeOwned;
+use serde_json::{Map, Value, json};
+use tokio::sync::{Notify, Semaphore};
+
+use super::{Counted, Known, Links, lock};
+use crate::ingest::hello::Schemas;
+use crate::schema;
+use crate::store::{StoreCallError, StoreHandle};
+use crate::timer::{RECHECK, Timer};
+
+/// How long a Scan now may run (SPEC §13.4's `scan`, from the app).
+pub const SCAN_NOW_DEADLINE: Duration = Duration::from_secs(5 * 60);
+
+impl Links {
+    /// Starts a request: checked, stored, and sent by a task of its own. Gives its id.
+    pub async fn request(
+        &self,
+        id: &BridgeId,
+        kind: RequestKind,
+        params: Map<String, Value>,
+        deadline: jiff::Timestamp,
+    ) -> Result<RequestId, ApiError> {
+        let callable = self.callable(id)?;
+        let now = self.timer.now();
+        if deadline <= now {
+            return Err(ApiError::invalid_params(
+                Some("deadline".into()),
+                "the deadline has passed",
+            ));
+        }
+        if !callable.known.request_kinds.contains(&kind) {
+            return Err(ApiError::invalid_params(
+                Some("kind".into()),
+                format!("the bridge doesn't answer {kind} requests"),
+            ));
+        }
+        let call = RequestCall {
+            request_id: request_id(now).map_err(|e| {
+                ApiError::new(ApiErrorCode::Internal, format!("no request id: {e:?}"))
+            })?,
+            kind: kind.clone(),
+            params,
+            deadline: deadline.into(),
+        };
+        check_params(&call, &callable.known.schemas)?;
+        let prepared = PreparedRequest::new(&call)
+            .map_err(|e| ApiError::invalid_params(Some("params".into()), e.to_string()))?;
+
+        let row = NewRequest {
+            id: call.request_id.clone(),
+            bridge: id.clone(),
+            kind,
+            params: call.params.clone(),
+            deadline: call.deadline,
+        };
+        let max = self.config.max_open_requests;
+        let stored = self
+            .store
+            .call(move |s| {
+                if s.open_requests(&row.bridge)? >= max {
+                    return Ok(false);
+                }
+                s.new_request(&row, now)?;
+                Ok(true)
+            })
+            .await
+            .map_err(|e| ApiError::new(ApiErrorCode::Internal, e.to_string()))?;
+        if !stored {
+            return Err(ApiError::new(
+                ApiErrorCode::Unavailable,
+                format!("the bridge has {max} requests open; try again when one ends"),
+            ));
+        }
+        self.sweep.notify_one();
+
+        let send = Send {
+            bridge: id.clone(),
+            kind: call.kind.clone(),
+            client: callable.client,
+            permits: callable.permits,
+            known: callable.known,
+            prepared,
+            deadline,
+            timer: self.timer.clone(),
+            store: self.store.clone(),
+            _counted: Counted::new(&self.tasks),
+        };
+        if let Some(link) = lock(&self.bridges).get_mut(id)
+            && !self.closed()
+        {
+            while link.requests.try_join_next().is_some() {}
+            link.requests.spawn_on(send.run(), &self.runtime);
+        }
+        Ok(call.request_id)
+    }
+
+    /// `bridges.scan_now`: a `scan` request for `scopes`, or all of them, due in 5 minutes.
+    pub async fn scan_now(
+        &self,
+        id: &BridgeId,
+        scopes: Vec<ScopeId>,
+    ) -> Result<RequestId, ApiError> {
+        if let Some(known) = self.known(id) {
+            for (i, scope) in scopes.iter().enumerate() {
+                if !known.scopes.contains(scope) {
+                    return Err(ApiError::invalid_params(
+                        Some(format!("scopes[{i}]")),
+                        format!("{scope} isn't one of the bridge's scopes"),
+                    ));
+                }
+            }
+        }
+        let params = if scopes.is_empty() {
+            Map::new()
+        } else {
+            let mut params = Map::new();
+            params.insert("scopes".into(), json!(scopes));
+            params
+        };
+        let deadline = self
+            .timer
+            .now()
+            .checked_add(
+                SignedDuration::try_from(SCAN_NOW_DEADLINE).unwrap_or(SignedDuration::ZERO),
+            )
+            .map_err(|e| ApiError::new(ApiErrorCode::Internal, e.to_string()))?;
+        let kind = RequestKind::from(StandardRequestKind::Scan);
+        self.request(id, kind, params, deadline).await
+    }
+}
+
+/// The params as the kind wants them: a standard kind's by proto's types, a vendor kind's by
+/// its hello's `params_schema`.
+fn check_params(call: &RequestCall, schemas: &Schemas) -> Result<(), ApiError> {
+    if let Some(parsed) = call.standard_params() {
+        return parsed.map(|_| ()).map_err(ApiError::from);
+    }
+    if let Some(validator) = schemas.params.get(&call.kind)
+        && let Some(problem) = schema::first_problem(validator, &Value::Object(call.params.clone()))
+    {
+        return Err(ApiError::invalid_params(Some("params".into()), problem));
+    }
+    Ok(())
+}
+
+/// Whether an outcome's result is what its kind gives: a standard kind's by proto's types, a
+/// vendor kind's by its hello's `result_schema`. A result that isn't is stored, marked, with
+/// the first problem. CPU work on up to 4 MiB: run it on a blocking thread.
+pub fn check_result(
+    kind: &RequestKind,
+    outcome: &RequestOutcome,
+    schemas: &Schemas,
+) -> ResultCheck {
+    let Some(result) = &outcome.result else {
+        return ResultCheck::None;
+    };
+    fn read<T: DeserializeOwned>(outcome: &RequestOutcome) -> ResultCheck {
+        match outcome.result_as::<T>() {
+            Some(Err(e)) => ResultCheck::Invalid(match e.field {
+                Some(field) => format!("{field}: {}", e.message),
+                None => e.message,
+            }),
+            _ => ResultCheck::Valid,
+        }
+    }
+    match kind.standard() {
+        Some(StandardRequestKind::Object) => read::<ObjectResult>(outcome),
+        Some(StandardRequestKind::ChangeDiff) => read::<ChangeDiffResult>(outcome),
+        Some(StandardRequestKind::TestPing) => read::<PingResult>(outcome),
+        Some(
+            standard @ (StandardRequestKind::Scan
+            | StandardRequestKind::Thread
+            | StandardRequestKind::Search),
+        ) => ResultCheck::Invalid(format!(
+            "{standard}'s answer is events: it has no result (SPEC §13.4)"
+        )),
+        None => match schemas.results.get(kind) {
+            Some(validator) => match schema::first_problem(validator, result.as_value()) {
+                Some(problem) => ResultCheck::Invalid(problem),
+                None => ResultCheck::Valid,
+            },
+            None => ResultCheck::Valid,
+        },
+    }
+}
+
+/// One request being sent.
+struct Send {
+    bridge: BridgeId,
+    kind: RequestKind,
+    client: Arc<BridgeClient>,
+    permits: Arc<Semaphore>,
+    known: Arc<Known>,
+    prepared: PreparedRequest,
+    deadline: jiff::Timestamp,
+    timer: Arc<dyn Timer>,
+    store: StoreHandle,
+    _counted: Counted,
+}
+
+impl Send {
+    /// The time left before the deadline, by the daemon's clock.
+    fn left(&self) -> Duration {
+        Duration::try_from(self.deadline.duration_since(self.timer.now())).unwrap_or_default()
+    }
+
+    /// Waits for a permit, then sends, holding it through every retry, then records how the
+    /// send ended. Gives up at the deadline: the sweeper marks the request then.
+    async fn run(self) {
+        let permit =
+            match tokio::time::timeout(self.left(), self.permits.clone().acquire_owned()).await {
+                Ok(Ok(permit)) => permit,
+                _ => return,
+            };
+        let sent = self
+            .client
+            .send_request(&self.prepared, self.left(), &TokioPacer::start())
+            .await;
+        drop(permit);
+        let id = self.prepared.id().clone();
+        let bridge = self.bridge.clone();
+        let now = self.timer.now();
+        let recorded = match sent.delivery {
+            RequestDelivery::Accepted => self.store.call(move |s| s.request_sent(&id, now)).await,
+            RequestDelivery::Final(outcome) => {
+                let kind = self.kind.clone();
+                let known = self.known.clone();
+                let checked = tokio::task::spawn_blocking(move || {
+                    let check = check_result(&kind, &outcome, &known.schemas);
+                    (outcome, check)
+                })
+                .await;
+                let Ok((outcome, check)) = checked else {
+                    return;
+                };
+                self.store
+                    .call(move |s| s.record_outcome(&bridge, &outcome, &check, now).map(|_| ()))
+                    .await
+            }
+            RequestDelivery::Refused(error) | RequestDelivery::Failed(error) => {
+                let detail = detail(&error);
+                self.store
+                    .call(move |s| s.request_failed(&id, &detail, now))
+                    .await
+            }
+        };
+        if let Err(e) = recorded {
+            tracing::error!(error = %e, "couldn't record how a request was sent");
+        }
+    }
+}
+
+/// Why a request couldn't be delivered: the bridge's own error when it gave one.
+fn detail(error: &CallError) -> ErrorDetail {
+    match error {
+        CallError::Status {
+            error: Some(detail),
+            ..
+        }
+        | CallError::Unauthorized(Some(detail)) => detail.clone(),
+        CallError::Expired => ErrorDetail::new(ErrorCode::Expired, error.to_string()),
+        other => ErrorDetail::new(ErrorCode::Unavailable, other.to_string()),
+    }
+}
+
+/// The one task that keeps every request's deadline: at each wake it marks every open request
+/// past its deadline `expired`, then sleeps until the earliest open deadline, at most a minute
+/// at a time, or until a new request is made. Ends when the store closes.
+pub(super) async fn sweeper(timer: Arc<dyn Timer>, store: StoreHandle, sweep: Arc<Notify>) {
+    loop {
+        let now = timer.now();
+        let next = store
+            .call(move |s| {
+                s.expire_requests(now)?;
+                s.next_deadline()
+            })
+            .await;
+        let next: Option<Timestamp> = match next {
+            Ok(next) => next,
+            Err(StoreCallError::Closed) => return,
+            Err(e) => {
+                tracing::error!(error = %e, "couldn't expire requests");
+                None
+            }
+        };
+        let recheck = now
+            .checked_add(SignedDuration::try_from(RECHECK).unwrap_or(SignedDuration::ZERO))
+            .unwrap_or(now);
+        let wake = next.map_or(recheck, |n| n.as_jiff().min(recheck));
+        tokio::select! {
+            () = timer.sleep_until(wake) => {}
+            () = sweep.notified() => {}
+        }
+    }
+}

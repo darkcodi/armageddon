@@ -5,12 +5,12 @@
 
 use std::sync::Arc;
 
-use armageddon_core::store::{Store, StoreError};
+use armageddon_core::store::{Recorded, Store, StoreError};
 use armageddon_proto::error::from_slice;
 use armageddon_proto::hello::DaemonInfo;
 use armageddon_proto::{
-    ErrorCode, ErrorDetail, EventsPush, Hello, HelloResponse, OutcomesPush, PerItem, Problem,
-    ProtocolVersion, PushResponse, Rejection, ScansPush, StatusPush,
+    ErrorCode, ErrorDetail, EventsPush, Hello, HelloResponse, Outcome, OutcomesPush, PerItem,
+    Problem, ProtocolVersion, PushResponse, Rejection, RequestId, ScansPush, StatusPush,
 };
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
@@ -24,6 +24,7 @@ use super::body;
 use super::error::ApiError;
 use super::hello;
 use super::status::BridgeStatus;
+use crate::links::check_result;
 use crate::store::StoreCallError;
 
 /// A push stopped before its work, with what the log line needs.
@@ -167,7 +168,7 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
     let checked = Arc::new(parsed);
     let checking = checked.clone();
     let checks = tokio::task::spawn_blocking(move || hello::check(&checking, &mode));
-    let _schemas = match tokio::time::timeout_at(push.deadline, checks).await {
+    let schemas = match tokio::time::timeout_at(push.deadline, checks).await {
         Err(_) => {
             return Err(stop(ApiError::unavailable(
                 "the hello's schemas took too long to check",
@@ -187,6 +188,7 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
     let id = push.caller.clone();
     let board = ingest.status.clone();
     let clock = ingest.clock.clone();
+    let links = ingest.links.clone();
     ingest
         .store(push.deadline, move |s| {
             let now = clock.now();
@@ -200,6 +202,7 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
                     at: now,
                 },
             );
+            links.hello_accepted(&id, &checked, schemas, now);
             Ok(())
         })
         .await
@@ -278,8 +281,10 @@ pub async fn scans(State(ingest): State<Ingest>, request: Request) -> Response {
     )
 }
 
-/// `POST /v1/outcomes` (SPEC §8.4). No action or request can be waiting yet (requests come in
-/// M2-bridges, actions in M4), so every outcome is for an unknown key.
+/// `POST /v1/outcomes` (SPEC §8.4). A request's outcome is checked against its kind's result
+/// type or schema, on a blocking thread, then recorded in one store job: the first is stored,
+/// the same one again is a duplicate, a different one is `conflict` (§13.3). No action can be
+/// waiting yet (M4), so an action's outcome is for an unknown key.
 pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Response {
     answer(
         async {
@@ -288,39 +293,123 @@ pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Respons
             let parsed: OutcomesPush =
                 from_slice(&push.bytes).map_err(|e| sized(ApiError::body(&e), size))?;
             let id = push.caller;
-            let result = ingest
+
+            // Each valid request outcome, by its index in the batch.
+            let mut requests = Vec::new();
+            let mut rejected = Vec::new();
+            for (index, item) in (0u32..).zip(parsed.outcomes.iter()) {
+                if let Some(rejection) = Rejection::of(index, item) {
+                    rejected.push(rejection);
+                    continue;
+                }
+                match item.valid() {
+                    Some(Outcome::Request(outcome)) => match outcome.check().first() {
+                        Some(problem) => rejected.push(Rejection {
+                            index,
+                            id: None,
+                            error: ErrorDetail::new(ErrorCode::InvalidField, &problem.message)
+                                .with_field(problem.path.clone()),
+                        }),
+                        None => requests.push((index, outcome.clone())),
+                    },
+                    _ => rejected.push(not_found(index, "no action is waiting for this outcome")),
+                }
+            }
+
+            let ids: Vec<RequestId> = requests.iter().map(|(_, o)| o.request_id.clone()).collect();
+            let bridge = id.clone();
+            let kinds = ingest
                 .store(push.deadline, move |s| {
-                    Ok(if s.has_hello(&id)? {
-                        Ok(())
-                    } else {
-                        Err(HelloRequired)
-                    })
+                    if !s.has_hello(&bridge)? {
+                        return Ok(Err(HelloRequired));
+                    }
+                    let ids: Vec<&RequestId> = ids.iter().collect();
+                    Ok(Ok(s.request_kinds(&bridge, &ids)?))
                 })
                 .await;
-            gate(result).map_err(|e| sized(e, size))?;
-            let rejected = (0u32..)
-                .zip(parsed.outcomes.iter())
-                .map(|(index, item)| {
-                    Rejection::of(index, item).unwrap_or_else(|| Rejection {
+            let kinds = gate(kinds).map_err(|e| sized(e, size))?;
+
+            let schemas = ingest
+                .links
+                .known(&id)
+                .map(|k| k.schemas.clone())
+                .unwrap_or_default();
+            let checking = tokio::task::spawn_blocking(move || {
+                requests
+                    .into_iter()
+                    .map(|(index, outcome)| {
+                        let check = kinds
+                            .get(&outcome.request_id)
+                            .map(|kind| check_result(kind, &outcome, &schemas));
+                        (index, outcome, check)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let checked = match tokio::time::timeout_at(push.deadline, checking).await {
+                Ok(Ok(checked)) => checked,
+                Ok(Err(_)) => {
+                    return Err(sized(
+                        ApiError::internal("a result couldn't be checked"),
+                        size,
+                    ));
+                }
+                Err(_) => {
+                    return Err(sized(
+                        ApiError::unavailable("the daemon didn't finish in time; send it again"),
+                        size,
+                    ));
+                }
+            };
+
+            let clock = ingest.clock.clone();
+            let bridge = id.clone();
+            let recorded = ingest
+                .store(push.deadline, move |s| {
+                    let now = clock.now();
+                    let mut out = Vec::with_capacity(checked.len());
+                    for (index, outcome, check) in checked {
+                        let recorded = match check {
+                            Some(check) => s.record_outcome(&bridge, &outcome, &check, now)?,
+                            None => Recorded::Unknown,
+                        };
+                        out.push((index, recorded));
+                    }
+                    Ok(out)
+                })
+                .await
+                .map_err(|e| sized(e, size))?;
+
+            let mut accepted = 0;
+            for (index, recorded) in recorded {
+                match recorded {
+                    Recorded::Stored | Recorded::Duplicate => accepted += 1,
+                    Recorded::Conflict => rejected.push(Rejection {
                         index,
                         id: None,
                         error: ErrorDetail::new(
-                            ErrorCode::NotFound,
-                            "no action or request is waiting for this outcome",
+                            ErrorCode::Conflict,
+                            "a different outcome for this request is already stored; an \
+                             outcome is final (SPEC §13.3)",
                         ),
-                    })
-                })
-                .collect();
-            Ok((
-                PushResponse {
-                    accepted: 0,
-                    rejected,
-                },
-                size,
-            ))
+                    }),
+                    Recorded::Unknown => {
+                        rejected.push(not_found(index, "no request is waiting for this outcome"));
+                    }
+                }
+            }
+            rejected.sort_by_key(|r| r.index);
+            Ok((PushResponse { accepted, rejected }, size))
         }
         .await,
     )
+}
+
+fn not_found(index: u32, message: &str) -> Rejection {
+    Rejection {
+        index,
+        id: None,
+        error: ErrorDetail::new(ErrorCode::NotFound, message),
+    }
 }
 
 /// `POST /v1/status` (SPEC §8.5): 204.

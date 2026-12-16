@@ -4,6 +4,8 @@
 // Each test file uses its own part of this.
 #![allow(dead_code)]
 
+pub mod fake;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,9 +17,11 @@ use armageddon_core::store::Store;
 use armageddon_core::token::Token;
 use armageddon_proto::{BridgeId, ErrorBody};
 use armageddond::ingest::{IngestConfig, IngestServer, StatusBoard};
+use armageddond::links::{Links, LinksConfig};
 use armageddond::registry::{Lookup, NewBridge, NewMode, Paths, Registry, RegistryConfig};
 use armageddond::store::{StoreHandle, StoreThread};
 use armageddond::supervisor::{Supervisor, SupervisorConfig, Timing};
+use armageddond::timer::{SystemTimer, Timer};
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 
@@ -37,6 +41,7 @@ pub fn config() -> IngestConfig {
 
 pub struct Daemon {
     pub registry: Arc<Registry>,
+    pub links: Arc<Links>,
     pub sup: Arc<Supervisor>,
     pub store: StoreHandle,
     thread: StoreThread,
@@ -78,6 +83,24 @@ impl Answer {
 }
 
 pub async fn start(data: &Path, secrets: Arc<MemorySecrets>, config: IngestConfig) -> Daemon {
+    start_with(
+        data,
+        secrets,
+        config,
+        Arc::new(SystemTimer),
+        LinksConfig::default(),
+    )
+    .await
+}
+
+/// The daemon with its calls to bridges on `timer`.
+pub async fn start_with(
+    data: &Path,
+    secrets: Arc<MemorySecrets>,
+    config: IngestConfig,
+    timer: Arc<dyn Timer>,
+    links: LinksConfig,
+) -> Daemon {
     let paths = Paths {
         data_dir: data.to_owned(),
         daemon_url: "http://127.0.0.1:47998".into(),
@@ -98,6 +121,8 @@ pub async fn start(data: &Path, secrets: Arc<MemorySecrets>, config: IngestConfi
         },
         clock: Arc::new(SystemClock),
     }));
+    let status = Arc::new(StatusBoard::new());
+    let links = Links::new(links, timer, handle.clone(), status.clone(), sup.clone());
     let registry = Registry::load(
         RegistryConfig {
             paths,
@@ -109,10 +134,10 @@ pub async fn start(data: &Path, secrets: Arc<MemorySecrets>, config: IngestConfi
         handle.clone(),
         secrets.clone(),
         sup.clone(),
+        links.clone(),
     )
     .await
     .unwrap();
-    let status = Arc::new(StatusBoard::new());
     let server = IngestServer::bind(
         config,
         registry.clone(),
@@ -126,6 +151,7 @@ pub async fn start(data: &Path, secrets: Arc<MemorySecrets>, config: IngestConfi
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     Daemon {
         registry,
+        links,
         sup,
         store: handle,
         thread,
@@ -235,7 +261,9 @@ impl Daemon {
     pub async fn close(self) {
         self.server.shutdown().await;
         self.sup.shutdown().await;
+        self.links.shutdown().await;
         drop(self.registry);
+        drop(self.links);
         drop(self.store);
         let thread = self.thread;
         tokio::task::spawn_blocking(move || thread.join())

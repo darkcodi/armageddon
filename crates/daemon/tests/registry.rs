@@ -16,11 +16,14 @@ use armageddon_core::secrets::{BridgeSecrets, MemorySecrets, Secrets, SecretsErr
 use armageddon_core::store::{Mode, Store};
 use armageddon_core::token::Token;
 use armageddon_proto::{BridgeId, Event, PerItem};
+use armageddond::ingest::StatusBoard;
+use armageddond::links::{Links, LinksConfig};
 use armageddond::registry::{
     BridgeError, Lookup, NewBridge, NewMode, NewVar, Paths, Registry, RegistryConfig, RegistryError,
 };
 use armageddond::store::{StoreHandle, StoreThread};
 use armageddond::supervisor::{RunState, Supervisor, SupervisorConfig, Timing};
+use armageddond::timer::SystemTimer;
 use sha2::{Digest as _, Sha256};
 
 const SECRET: &str = "hunter2-confluence-api-key";
@@ -77,6 +80,13 @@ async fn open_full(
         },
         clock: Arc::new(SystemClock),
     }));
+    let links = Links::new(
+        LinksConfig::default(),
+        Arc::new(SystemTimer),
+        handle.clone(),
+        Arc::new(StatusBoard::new()),
+        sup.clone(),
+    );
     let registry = Registry::load(
         RegistryConfig {
             paths,
@@ -88,6 +98,7 @@ async fn open_full(
         handle.clone(),
         secrets,
         sup.clone(),
+        links,
     )
     .await
     .unwrap();

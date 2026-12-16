@@ -249,7 +249,8 @@ The user registers a bridge in the app's Bridges tab with:
 - for `command`: the program, its arguments, extra environment variables and a working directory
 - for `url`: the bridge's base URL
 
-The daemon then generates the secret (§4).
+The daemon then generates the secret (§4). A disabled bridge's pushes get `503 unavailable` with
+`Retry-After: 60`, so it keeps its outbox and loses nothing.
 
 ### 7.2 Command mode
 
@@ -386,7 +387,8 @@ Errors: `422 invalid_hello`, with `error.problems: [{ "path": "scopes[1].id", "m
 - a missing `test.echo` or `test.ping`;
 - a vendor action kind without a `payload_schema` (§15.4);
 - a standard action kind with a precondition §15.2 doesn't list for it;
-- an invalid schema, or a non-loopback `base_url`.
+- an invalid schema, or a non-loopback `base_url`;
+- for a URL-mode bridge, a `base_url` other than the one registered for it (§7.1).
 
 ### 8.2 `POST /v1/events`
 

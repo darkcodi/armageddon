@@ -240,7 +240,8 @@ async fn jira_moves_and_assigns_issues_as_the_account() {
     assert_eq!(pay57["fields"]["assignee"], "zed");
 
     clock.advance(Duration::from_secs(1));
-    let (from, to) = ("2026-12-15T11:20:00Z", "2026-12-15T11:25:00Z");
+    // From after Dana's comment at 11:22: only what was made at now.
+    let (from, to) = ("2026-12-15T11:23:00Z", "2026-12-15T11:25:00Z");
     let found = scan(&mock, &played, "project:PAY", from, to).await;
     let receipts = [&moved, &assigned].map(|o| o["receipt"]["ref"].as_str().unwrap());
     assert_eq!(ids(&found), receipts);
@@ -363,7 +364,8 @@ async fn jira_comments_on_an_issue_in_the_status_it_expects() {
         format!("https://acme.atlassian.net/browse/PAY-42?focusedCommentId={n}")
     );
     clock.advance(Duration::from_secs(1));
-    let (from, to) = ("2026-12-15T11:20:00Z", "2026-12-15T11:25:00Z");
+    // From after Dana's comment at 11:22: only what was made at now.
+    let (from, to) = ("2026-12-15T11:23:00Z", "2026-12-15T11:25:00Z");
     let found = scan(&mock, &played, "project:PAY", from, to).await;
     assert_eq!(ids(&found), [made.as_str()]);
     assert_eq!(found[0]["kind"], "ticket.commented");

@@ -211,3 +211,18 @@ text_format = "plain"
 location = "pay"
 url = "https://acme.atlassian.net/browse/PAY-57"
 fields = { assignee = "zed" }
+
+# Two minutes before now: what a live scan finds, and a scan after it finds again.
+
+[[event]]
+id = "jira:comment:PAY-57:10301"
+kind = "ticket.commented"
+in = ["project:PAY"]
+at = "11:22"
+by = "dana"
+subject = "jira:issue:PAY-57"
+subject_title = "PAY-57 Refund webhook retries"
+text = "The retry backoff is in the runbook now."
+text_format = "plain"
+location = "pay"
+url = "https://acme.atlassian.net/browse/PAY-57?focusedCommentId=10301"

@@ -41,8 +41,14 @@ async fn checked(hello: Value) -> Report {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let run = tokio::spawn(armageddon_check::run(
         options(Duration::from_secs(20)),
-        move |address, token| {
-            let _ = tx.send((address.to_owned(), token.to_owned()));
+        move |listening: &armageddon_check::Listening| {
+            let token = listening
+                .env
+                .iter()
+                .find(|(k, _)| *k == "ARMAGEDDON_TOKEN")
+                .map(|(_, v)| v.clone())
+                .unwrap();
+            let _ = tx.send((listening.url.clone(), token));
         },
     ));
     let (address, token) = rx.await.unwrap();
@@ -58,11 +64,22 @@ async fn checked(hello: Value) -> Report {
         .await
         .unwrap();
     assert_eq!(answer.status(), 422);
-    tokio::time::timeout(Duration::from_secs(30), run)
+    let report = tokio::time::timeout(Duration::from_secs(30), run)
         .await
         .unwrap()
         .unwrap()
-        .unwrap()
+        .unwrap();
+    cleared(&report);
+    report
+}
+
+/// Removes the folder a URL-mode run keeps for the person's bridge, which this test played.
+fn cleared(report: &Report) {
+    let state = report
+        .still_running
+        .as_ref()
+        .expect("a URL-mode run keeps its folder");
+    std::fs::remove_dir_all(state.parent().unwrap()).unwrap();
 }
 
 fn only_check_one_failed(report: &Report) -> String {
@@ -111,16 +128,18 @@ async fn no_hello_fails_check_one_at_the_deadline_and_the_run_ends() {
     let started = Instant::now();
     let report = tokio::time::timeout(
         Duration::from_secs(30),
-        armageddon_check::run(options(Duration::from_secs(1)), |_, _| {}),
+        armageddon_check::run(options(Duration::from_secs(1)), |_| {}),
     )
     .await
     .unwrap()
     .unwrap();
     let why = only_check_one_failed(&report);
-    assert_eq!(why, "no hello within 1 s");
+    // With --url the checker has no log of the bridge's.
+    assert_eq!(why, "no hello within 1 s (SPEC §8.1)");
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(report.failed());
-    assert!(report.kept.is_none(), "a URL-mode run keeps no folder");
+    assert!(report.kept.is_none(), "{}", report.lines());
+    cleared(&report);
 }
 
 #[tokio::test]

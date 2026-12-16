@@ -1,32 +1,46 @@
-//! The bridge under check, when the checker starts it (`--command`): its environment, its log,
-//! and its end.
+//! The bridge under check, when the checker starts it (`--command`): its environment, its
+//! folder, its log, and its end.
 
-use std::path::Path;
-use std::process::Stdio;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::process::ExitStatusExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use tokio::process::{Child, Command};
 
+/// How much of a log's end is read for its last line.
+const TAIL_BYTES: u64 = 64 * 1024;
+/// The most characters of a log line a report shows.
+pub(crate) const TAIL_CHARS: usize = 200;
+
 /// The bridge's process. It is ended when dropped, if the checker hasn't ended it.
 pub(crate) struct Started {
     child: Option<Child>,
+    log: PathBuf,
 }
 
 impl Started {
     /// Starts `command` (a program and its arguments) as the daemon would (SPEC §7.2): from an
     /// empty environment, with what the daemon passes of its own and then SPEC's five
-    /// `ARMAGEDDON_*`, its output in `log`.
+    /// `ARMAGEDDON_*` (`env`), in its state folder, its output in `log` (0600, as the daemon's
+    /// files).
     pub(crate) fn start(
         command: &[String],
-        daemon: &str,
-        token: &str,
+        env: &[(&'static str, String)],
         state_dir: &Path,
         log: &Path,
     ) -> std::io::Result<Self> {
         let Some((program, args)) = command.split_first() else {
             return Err(std::io::Error::other("--command is empty"));
         };
-        let out = std::fs::File::create(log)?;
+        let out = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(log)?;
         let err = out.try_clone()?;
         // The daemon's own rule. A variable that isn't text is passed by no one.
         let inherited = armageddon_core::bridge_run::env::inherited(
@@ -37,24 +51,34 @@ impl Started {
             .args(args)
             .env_clear()
             .envs(inherited)
-            .env("ARMAGEDDON_URL", daemon)
-            .env("ARMAGEDDON_BRIDGE_ID", "check")
-            .env("ARMAGEDDON_TOKEN", token)
-            .env("ARMAGEDDON_PROTOCOL", "1")
-            .env("ARMAGEDDON_STATE_DIR", state_dir)
+            .envs(env.iter().map(|(k, v)| (*k, v)))
+            // As the daemon starts a bridge with no folder of its own (supervisor/run.rs).
+            .current_dir(state_dir)
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
             .kill_on_drop(true)
             .spawn()?;
-        Ok(Self { child: Some(child) })
+        Ok(Self {
+            child: Some(child),
+            log: log.to_owned(),
+        })
     }
 
-    /// Whether it has ended by itself, and how.
-    pub(crate) fn ended(&mut self) -> Option<std::process::ExitStatus> {
-        self.child
-            .as_mut()
-            .and_then(|c| c.try_wait().ok().flatten())
+    /// Where its output goes.
+    pub(crate) fn log(&self) -> &Path {
+        &self.log
+    }
+
+    /// When it ends by itself, how. Never, if that can't be known.
+    pub(crate) async fn exited(&mut self) -> ExitStatus {
+        match self.child.as_mut() {
+            Some(child) => match child.wait().await {
+                Ok(status) => status,
+                Err(_) => std::future::pending().await,
+            },
+            None => std::future::pending().await,
+        }
     }
 
     /// `SIGTERM`, then `SIGKILL` after 5 s (SPEC §7.2's grace is 10 s; the checker has no
@@ -75,6 +99,73 @@ impl Started {
     }
 }
 
+/// How a process ended, in words: "exit status 78", "killed by signal 9".
+pub(crate) fn said(status: ExitStatus) -> String {
+    match (status.code(), status.signal()) {
+        (Some(code), _) => format!("exit status {code}"),
+        (None, Some(signal)) => format!("killed by signal {signal}"),
+        (None, None) => status.to_string(),
+    }
+}
+
+/// The last line of the log at `path` with something in it, without its level word, its
+/// escape sequences and control characters, cut to [`TAIL_CHARS`]: a bridge's own text, made
+/// safe for a terminal. `None` when the log is empty or can't be read.
+pub(crate) fn log_tail(path: &Path) -> Option<String> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    file.seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
+        .ok()?;
+    let mut bytes = Vec::new();
+    file.take(TAIL_BYTES).read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let line = text
+        .split('\n')
+        .map(|l| armageddon_proto::text::cleaned(&without_sequences(l), usize::MAX))
+        .rfind(|l| !l.is_empty())?;
+    let line = ["error ", "warn ", "info ", "debug ", "trace "]
+        .iter()
+        .find_map(|level| line.strip_prefix(level))
+        .unwrap_or(&line);
+    Some(armageddon_proto::text::cleaned(line, TAIL_CHARS))
+}
+
+/// `line` without terminal escape sequences: CSI (`ESC [ … final`), OSC (`ESC ] … BEL` or
+/// `ESC \`) and the two-character ones. What is left of control characters, `cleaned` drops.
+fn without_sequences(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('[') => {
+                // Parameters and intermediates, up to the final byte.
+                for c in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                while let Some(c) = chars.next() {
+                    if c == '\u{7}' {
+                        break;
+                    }
+                    if c == '\u{1b}' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 #[allow(unsafe_code)]
 fn terminate(pid: u32) {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
@@ -84,5 +175,39 @@ fn terminate(pid: u32) {
     // still holds, so it can't have been reused.
     unsafe {
         libc::kill(pid, libc::SIGTERM);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    #[test]
+    fn a_logs_last_line_comes_without_its_level_escapes_or_controls_and_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("bridge.log");
+        std::fs::write(&log, "").unwrap();
+        assert_eq!(log_tail(&log), None);
+        std::fs::write(
+            &log,
+            "info listening\n\u{1b}[31merror\u{1b}[0m hello is \u{1b}]0;title\u{7}invalid:\u{1b}[2J \
+             scopes[0].label\u{7}\u{8}: holds U+202E\r\n\n  \n",
+        )
+        .unwrap();
+        assert_eq!(
+            log_tail(&log).unwrap(),
+            "hello is invalid: scopes[0].label: holds U+202E"
+        );
+        std::fs::write(&log, format!("warn {}\n", "x".repeat(500))).unwrap();
+        let cut = log_tail(&log).unwrap();
+        assert_eq!(cut.chars().count(), TAIL_CHARS);
+        assert!(cut.ends_with('…'));
+        // A long log: only its end is read.
+        let mut long = "y".repeat(200_000);
+        long.push_str("\nerror the end\n");
+        std::fs::write(&log, long).unwrap();
+        assert_eq!(log_tail(&log).unwrap(), "the end");
     }
 }

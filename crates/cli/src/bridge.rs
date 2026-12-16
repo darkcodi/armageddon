@@ -198,11 +198,22 @@ fn check(
         Ok(runtime) => runtime,
         Err(e) => return refuse(format!("the runtime can't start: {e}")),
     };
-    let report = runtime.block_on(armageddon_check::run(options, |address, token| {
+    let report = runtime.block_on(armageddon_check::run(options, |listening| {
         if url_mode {
+            // Each as a shell takes it: the state folder's path may hold a space.
+            let vars: Vec<String> = listening
+                .env
+                .iter()
+                .map(|(name, value)| {
+                    let value = shlex::try_quote(value)
+                        .map_or_else(|_| value.clone(), std::borrow::Cow::into_owned);
+                    format!("{name}={value}")
+                })
+                .collect();
             println!(
-                "the checker listens at {address}: start the bridge with \
-                 ARMAGEDDON_URL={address} ARMAGEDDON_TOKEN={token}"
+                "the checker listens at {}: start the bridge with {}",
+                listening.url,
+                vars.join(" ")
             );
         }
     }));

@@ -12,7 +12,8 @@ mod daemon;
 mod process;
 
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use armageddon_bridge::client::BridgeClient;
@@ -85,13 +86,24 @@ pub struct Report {
     pub checks: Vec<Check>,
     /// The checker's folder, kept when a check failed: the bridge's state and its log.
     pub kept: Option<PathBuf>,
+    /// With `--url`: the state folder the person's bridge runs on, which it still does.
+    pub still_running: Option<PathBuf>,
 }
 
 impl Report {
     pub fn passed(&self) -> usize {
+        self.count(|v| matches!(v, Verdict::Pass(_)))
+    }
+
+    pub fn not_run(&self) -> usize {
+        self.count(|v| matches!(v, Verdict::NotRun(_)))
+    }
+
+    /// Of the fourteen checks, how many have `verdict`; what concerns the whole run isn't one.
+    fn count(&self, verdict: impl Fn(&Verdict) -> bool) -> usize {
         self.checks
             .iter()
-            .filter(|c| matches!(c.verdict, Verdict::Pass(_)))
+            .filter(|c| c.number != 0 && verdict(&c.verdict))
             .count()
     }
 
@@ -112,12 +124,30 @@ impl Report {
             };
             let _ = writeln!(out, "{status:<9}{:>2}  {:<16}{why}", c.number, c.name);
         }
-        let _ = writeln!(out, "{} of {} passed", self.passed(), CHECKS.len());
+        let failed = self.count(|v| matches!(v, Verdict::Fail(_)));
+        let counts: Vec<String> = [
+            (self.passed(), "passed"),
+            (failed, "failed"),
+            (self.not_run(), "not run"),
+        ]
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+        let _ = writeln!(out, "{}", counts.join(", "));
         if let Some(kept) = &self.kept {
             let _ = writeln!(
                 out,
                 "the bridge's state and log are kept in {}",
                 kept.display()
+            );
+        }
+        if let Some(state) = &self.still_running {
+            let _ = writeln!(
+                out,
+                "the bridge you started is still running, on its state in {}: end it when \
+                 you're done",
+                state.display()
             );
         }
         out
@@ -139,11 +169,18 @@ impl std::error::Error for Unrunnable {}
 /// The run's own deadline, past the first hello's wait.
 const AFTER_HELLO: Duration = Duration::from_secs(4 * 60);
 
-/// Runs the checks. `announce` gets the checker's address and the token first: with `--url`,
-/// the person starts the bridge with them.
+/// Where the checker listens, and the environment a bridge is started with (SPEC §7.2's five
+/// `ARMAGEDDON_*`): with `--url`, the person starts the bridge with them.
+#[derive(Debug)]
+pub struct Listening {
+    pub url: String,
+    pub env: Vec<(&'static str, String)>,
+}
+
+/// Runs the checks. `announce` gets where the checker listens first.
 pub async fn run(
     options: Options,
-    announce: impl FnOnce(&str, &str),
+    announce: impl FnOnce(&Listening),
 ) -> Result<Report, Unrunnable> {
     let token = match &options.token {
         Some(token) => token.clone(),
@@ -165,29 +202,36 @@ pub async fn run(
     let served = daemon::Served::start(options.port, token.clone(), mode)
         .await
         .map_err(|e| Unrunnable(format!("can't serve on 127.0.0.1:{}: {e}", options.port)))?;
-    announce(&served.url, &token);
-
+    // 0700, its files 0600, as the daemon's (the bridge's state may hold what it fetched).
     let folder = tempfile::Builder::new()
         .prefix("armctl-check-")
+        .permissions(std::fs::Permissions::from_mode(0o700))
         .tempdir()
         .map_err(|e| Unrunnable(format!("no folder for the bridge: {e}")))?;
+    let state = folder.path().join("state");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&state)
+        .map_err(|e| Unrunnable(format!("{}: {e}", state.display())))?;
+    let log = folder.path().join("bridge.log");
+    let listening = Listening {
+        url: served.url.clone(),
+        env: vec![
+            ("ARMAGEDDON_URL", served.url.clone()),
+            ("ARMAGEDDON_TOKEN", token.clone()),
+            ("ARMAGEDDON_PROTOCOL", "1".to_owned()),
+            ("ARMAGEDDON_BRIDGE_ID", "check".to_owned()),
+            ("ARMAGEDDON_STATE_DIR", state.display().to_string()),
+        ],
+    };
+    announce(&listening);
+
     let started_at = Instant::now();
     let mut bridge = match &options.target {
-        Target::Command(command) => {
-            let state = folder.path().join("state");
-            std::fs::create_dir_all(&state)
-                .map_err(|e| Unrunnable(format!("{}: {e}", state.display())))?;
-            Some(
-                process::Started::start(
-                    command,
-                    &served.url,
-                    &token,
-                    &state,
-                    &folder.path().join("bridge.log"),
-                )
+        Target::Command(command) => Some(
+            process::Started::start(command, &listening.env, &state, &log)
                 .map_err(|e| Unrunnable(format!("{} can't start: {e}", command.join(" "))))?,
-            )
-        }
+        ),
         Target::Url(_) => None,
     };
     let wait = options.wait.unwrap_or(match options.target {
@@ -243,11 +287,38 @@ pub async fn run(
     if let Some(bridge) = bridge {
         bridge.stop().await;
     }
-    let mut report = Report { checks, kept: None };
-    if report.failed() && matches!(options.target, Target::Command(_)) {
-        report.kept = Some(folder.keep());
+    let mut report = Report {
+        checks,
+        kept: None,
+        still_running: None,
+    };
+    match options.target {
+        // The person's bridge runs on on its state: the folder stays, whatever came.
+        Target::Url(_) => report.still_running = Some(folder.keep().join("state")),
+        Target::Command(_) if report.failed() => report.kept = Some(folder.keep()),
+        Target::Command(_) => {}
     }
     Ok(report)
+}
+
+/// The section of SPEC whose rule each check tests, named once at the end of its FAIL line.
+fn section(number: u8) -> Option<&'static str> {
+    Some(match number {
+        1 => "§8.1",
+        2 => "§4",
+        3 => "§9.1",
+        4 => "§9.2–9.3",
+        5 => "§13",
+        6 | 7 => "§12.2",
+        8 => "§12.3",
+        9 => "§12.4",
+        10 => "§9.5",
+        11 => "§3",
+        12 => "§11.1",
+        13 => "§6.2",
+        14 => "§17.1",
+        _ => return None,
+    })
 }
 
 fn check(number: u8, verdict: Verdict) -> Check {
@@ -255,10 +326,47 @@ fn check(number: u8, verdict: Verdict) -> Check {
         .iter()
         .find(|(n, _)| *n == number)
         .map_or("run", |(_, name)| name);
+    let verdict = match (verdict, section(number)) {
+        (Verdict::Fail(why), Some(section)) => Verdict::Fail(format!("{why} (SPEC {section})")),
+        (verdict, _) => verdict,
+    };
     Check {
         number,
         name,
         verdict,
+    }
+}
+
+/// When the bridge the checker started ends; never, with `--url`.
+async fn ended(bridge: &mut Option<process::Started>) -> std::process::ExitStatus {
+    match bridge {
+        Some(bridge) => bridge.exited().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Check 1's words when no hello came: the bridge ended first, or the wait ran out; then how
+/// the bridge's log ends, if the checker has it.
+fn no_hello(ended: Option<std::process::ExitStatus>, wait: Duration, log: Option<&Path>) -> String {
+    let (what, whose) = match ended {
+        Some(status) => (
+            format!(
+                "the bridge ended before its hello: {}",
+                process::said(status)
+            ),
+            "its",
+        ),
+        None => (
+            format!("no hello within {} s", wait.as_secs()),
+            "the bridge's",
+        ),
+    };
+    match log {
+        None => what,
+        Some(log) => match process::log_tail(log) {
+            Some(line) => format!("{what}; {whose} log ends: {line}"),
+            None => format!("{what}; {whose} log is empty"),
+        },
     }
 }
 
@@ -278,17 +386,14 @@ async fn all(
             .map(|(n, _)| check(*n, Verdict::NotRun(why.to_owned())))
             .collect()
     };
-    let came = state.wait_for(wait, |s| !s.hellos.is_empty()).await;
-    if !came {
-        let ended = bridge
-            .as_mut()
-            .and_then(process::Started::ended)
-            .map(|status| format!(" (the bridge ended: {status})"))
-            .unwrap_or_default();
-        done.push(check(
-            1,
-            Verdict::Fail(format!("no hello within {} s{ended}", wait.as_secs())),
-        ));
+    // The first of a hello, the bridge's end, or the wait's.
+    let ended = tokio::select! {
+        _ = state.wait_for(wait, |s| !s.hellos.is_empty()) => None,
+        status = ended(bridge) => Some(status),
+    };
+    if state.seen().hellos.is_empty() {
+        let log = bridge.as_ref().map(process::Started::log);
+        done.push(check(1, Verdict::Fail(no_hello(ended, wait, log))));
         done.extend(not_run("no hello", 1));
         return;
     }

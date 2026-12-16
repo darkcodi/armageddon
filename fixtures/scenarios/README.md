@@ -162,3 +162,7 @@ each at its start.
 ```sh
 armctl bridge check --command "armctl bridge mock --scenario slack --fault unstable-ids"
 ```
+
+Each built-in scenario has an event in the minutes before its `now`, which both of the
+checker's scans find, so checks 12 and 13 test something on each and the clean mock passes all
+fourteen.

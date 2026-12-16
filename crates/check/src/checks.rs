@@ -145,11 +145,24 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// How many items a list names before "and N more".
+const LISTED: usize = 5;
+
+/// Items in a comma list: all of them up to five, past that the first five and how many more.
 fn list(items: &[String]) -> String {
+    cut(items, ", ")
+}
+
+/// A check's findings, one clause each, split by "; ", cut as [`list`] cuts.
+fn findings(items: &[String]) -> String {
+    cut(items, "; ")
+}
+
+fn cut(items: &[String], by: &str) -> String {
     match items.len() {
         0 => "nothing".to_owned(),
-        1..=3 => items.join(", "),
-        n => format!("{}, and {} more", items[..3].join(", "), n - 3),
+        n if n <= LISTED => items.join(by),
+        n => format!("{}{by}and {} more", items[..LISTED].join(by), n - LISTED),
     }
 }
 
@@ -213,7 +226,7 @@ impl Run {
         if wrong.is_empty() {
             Pass(format!("{} calls, each 401", calls.len() * 2))
         } else {
-            Fail(list(&wrong))
+            Fail(findings(&wrong))
         }
     }
 
@@ -286,7 +299,7 @@ impl Run {
                     .to_owned(),
             )
         } else {
-            Fail(list(&wrong))
+            Fail(findings(&wrong))
         }
     }
 
@@ -307,9 +320,11 @@ impl Run {
             Err(e) => return Fail(format!("GET /v1/settings: {e}")),
         };
         let mut values = serde_json::to_value(&got.values).unwrap_or(Value::Null);
+        // Each secret GET showed among its values: before the PUT, after it, or both.
+        let mut shown: BTreeMap<String, (bool, bool)> = BTreeMap::new();
         for path in &secrets {
             if value_at(&values, path).is_some() {
-                wrong.push(format!("GET shows the secret {path} among the values"));
+                shown.entry(path.clone()).or_default().0 = true;
                 // What the checker sends back holds no secret among the values.
                 remove_at(&mut values, path);
             }
@@ -377,23 +392,26 @@ impl Run {
                     code(&body),
                     body["error"]["message"].as_str().unwrap_or("")
                 ));
-                return Fail(list(&wrong));
+                return Fail(findings(&wrong));
             }
             Err(e) => return Fail(format!("the PUT: {e}")),
         }
         match self.client.settings().await {
             Ok(after) => {
-                let shown = serde_json::to_string(&after.values).unwrap_or_default();
+                let text = serde_json::to_string(&after.values).unwrap_or_default();
                 for (name, value) in &put_secrets {
                     if !after.secrets_set.iter().any(|s| s.as_str() == name) {
                         wrong.push(format!("the secret {name} set isn't in secrets_set"));
                     }
-                    if value.as_str().is_some_and(|v| shown.contains(v)) {
-                        wrong.push(format!("the secret {name} shows among the values"));
+                    if value.as_str().is_some_and(|v| text.contains(v)) {
+                        shown.entry(name.clone()).or_default().1 = true;
                     }
                 }
             }
             Err(e) => wrong.push(format!("GET after the PUT: {e}")),
+        }
+        for (name, when) in &shown {
+            wrong.push(leaked(name, *when));
         }
         let followed = self
             .state
@@ -412,17 +430,12 @@ impl Run {
         }
         if wrong.is_empty() {
             Pass(format!(
-                "GET withholds {} secret{}; 409, 422 with a path; the PUT set {}, and a hello followed",
-                secrets.len(),
-                if secrets.len() == 1 { "" } else { "s" },
-                if put_secrets.is_empty() {
-                    "no secret (the schema has none)".to_owned()
-                } else {
-                    put_secrets.keys().cloned().collect::<Vec<_>>().join(", ")
-                }
+                "GET withholds {}; 409, 422 with a path; the PUT set {}, and a hello followed",
+                plural(secrets.len(), "secret", "secrets"),
+                what_was_set(&put_values, &put_secrets, secrets.len())
             ))
         } else {
-            Fail(list(&wrong))
+            Fail(findings(&wrong))
         }
     }
 
@@ -450,22 +463,15 @@ impl Run {
         let first = self.raw.json("POST", "/v1/actions", &action).await;
         let second = self.raw.json("POST", "/v1/actions", &action).await;
         let six = 'six: {
-            let mut wrong = Vec::new();
             match &first {
                 Ok((202, _)) => {}
                 Ok((status, body)) => {
-                    break 'six Fail(format!("the first: {status} {body}, not 202"));
+                    break 'six Fail(format!(
+                        "the first POST got {}, not 202 accepted",
+                        answer(*status, body)
+                    ));
                 }
-                Err(e) => break 'six Fail(format!("the first: {e}")),
-            }
-            match &second {
-                Ok((200, body)) if matches!(body["status"].as_str(), Some("pending" | "final")) => {
-                }
-                Ok((status, body)) => wrong.push(format!(
-                    "the second, with the same key: {status} {}, not 200 pending or final",
-                    body["status"].as_str().unwrap_or(code(body))
-                )),
-                Err(e) => wrong.push(format!("the second: {e}")),
+                Err(e) => break 'six Fail(format!("the first POST: {e}")),
             }
             let Some(outcome) = self.outcome(&k, OUTCOME_WITHIN).await else {
                 break 'six Fail(format!("no outcome within {} s", OUTCOME_WITHIN.as_secs()));
@@ -473,8 +479,10 @@ impl Run {
             let third = self.raw.json("POST", "/v1/actions", &action).await;
             // An execution the second call started would push its own outcome.
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let outcomes = self.state.seen().outcome(&k);
-            let receipts: Vec<String> = outcomes
+            let receipts: Vec<String> = self
+                .state
+                .seen()
+                .outcome(&k)
                 .iter()
                 .map(|o| {
                     o["receipt"]["external_id"]
@@ -483,28 +491,11 @@ impl Run {
                         .to_owned()
                 })
                 .collect();
-            if receipts != ["echo-1"] {
-                wrong.push(format!(
-                    "{} execution{}: {}",
-                    receipts.len(),
-                    if receipts.len() == 1 { "" } else { "s" },
-                    receipts.join(", ")
-                ));
-            }
-            match third {
-                Ok((200, body))
-                    if body["status"] == "final"
-                        && body["outcome"]["receipt"] == outcome["receipt"]
-                        && body["outcome"]["status"] == outcome["status"] => {}
-                Ok((status, body)) => wrong.push(format!(
-                    "the third, after the outcome: {status} {body}, not the outcome again"
-                )),
-                Err(e) => wrong.push(format!("the third: {e}")),
-            }
+            let wrong = once(&receipts, &second, &third, &outcome);
             if wrong.is_empty() {
                 Pass("one execution, echo-1; the same answer each time".to_owned())
             } else {
-                Fail(list(&wrong))
+                Fail(findings(&wrong))
             }
         };
 
@@ -535,7 +526,7 @@ impl Run {
         let seven = if wrong.is_empty() {
             Pass("409 for another payload; none for the same in another key order".to_owned())
         } else {
-            Fail(list(&wrong))
+            Fail(findings(&wrong))
         };
         (six, seven)
     }
@@ -544,28 +535,31 @@ impl Run {
     pub(crate) async fn expired(&self) -> Verdict {
         let mut action = echo(&key(), "late");
         action["deadline"] = json!(at(-60));
-        self.refused(&action, "expired").await
+        self.refused(&action, "an action whose deadline has passed", "expired")
+            .await
     }
 
     /// Check 9: An action with an undeclared precondition gets `422 unsupported_precondition`.
     pub(crate) async fn precondition(&self) -> Verdict {
         let mut action = echo(&key(), "checked");
         action["preconditions"] = json!({"exists": true});
-        self.refused(&action, "unsupported_precondition").await
+        self.refused(
+            &action,
+            "an action with a precondition the bridge doesn't declare",
+            "unsupported_precondition",
+        )
+        .await
     }
 
-    async fn refused(&self, action: &Value, want: &str) -> Verdict {
+    /// `action`, which is `what`, must get `422 want`.
+    async fn refused(&self, action: &Value, what: &str, want: &str) -> Verdict {
         match self.raw.json("POST", "/v1/actions", action).await {
             Ok((422, body)) if code(&body) == want => Pass(format!("422 {want}")),
             Ok((status, body)) => Fail(format!(
-                "{status} {}, not 422 {want}",
-                if code(&body).is_empty() {
-                    body["status"].as_str().unwrap_or("")
-                } else {
-                    code(&body)
-                }
+                "{what} got {}, not 422 {want}",
+                answer(status, &body)
             )),
-            Err(e) => Fail(e),
+            Err(e) => Fail(format!("{what}: {e}")),
         }
     }
 
@@ -655,22 +649,23 @@ impl Run {
             events += before;
             if after > 0 {
                 wrong.push(format!(
-                    "{scan} ({}) came before {after} of its events",
+                    "the report of scan {scan} ({}) came before {after} of its events: a \
+                     report must come after all of them",
                     r.report.scope
                 ));
             } else if r.report.status == ScanStatus::Complete
                 && before < usize::try_from(r.report.events).unwrap_or(usize::MAX)
             {
                 wrong.push(format!(
-                    "{scan} ({}) says {} events, {before} came before it",
+                    "the report of scan {scan} ({}) says {} events, but {before} came before it",
                     r.report.scope, r.report.events
                 ));
             }
         }
         if !seen.refused_events.is_empty() {
             wrong.push(format!(
-                "{} events don't validate (SPEC §10): {}",
-                seen.refused_count,
+                "{} don't validate: {}",
+                plural(seen.refused_count, "event", "events"),
                 list(&seen.refused_events)
             ));
         }
@@ -682,19 +677,25 @@ impl Run {
         if !refused.is_empty() {
             wrong.push(format!("reports refused: {}", list(&refused)));
         }
-        if wrong.is_empty() {
+        if !wrong.is_empty() {
+            Fail(findings(&wrong))
+        } else if events == 0 {
+            NotRun(format!(
+                "{} reported, with no event to check against its report; scan a scope that \
+                 has events",
+                plural(ours.len(), "scope", "scopes")
+            ))
+        } else {
             Pass(format!(
                 "{} reported, {}, each before its report",
                 plural(ours.len(), "scope", "scopes"),
                 plural(events, "event", "events")
             ))
-        } else {
-            Fail(list(&wrong))
         }
     }
 
-    /// Check 13: A second `scan`: every two complete reports of a scope whose windows overlap give
-    /// the same ids for what is in the overlap, with no spurious edits.
+    /// Check 13: A second `scan`: every two reports of a scope whose windows overlap give the
+    /// same ids for what is in the overlap, with no spurious edits.
     pub(crate) async fn stable_ids(&self) -> Verdict {
         if !self.configured() {
             return NotRun(format!(
@@ -705,14 +706,32 @@ impl Run {
         if let Err(e) = self.scan().await {
             return Fail(e);
         }
-        let (compared, wrong) = compare_overlaps(&self.state.seen());
+        let overlaps = compare_overlaps(&self.state.seen());
+        let mut wrong = Vec::new();
+        if !overlaps.became.is_empty() {
+            let head = match overlaps.became.len() {
+                1 => "the same event came with another id in a later scan".to_owned(),
+                n => format!("{n} events came with another id in a later scan"),
+            };
+            wrong.push(format!("{head}: {}", list(&overlaps.became)));
+        }
+        wrong.extend(overlaps.other);
         if !wrong.is_empty() {
-            Fail(list(&wrong))
-        } else if compared == 0 {
-            Pass("no event lay where two complete reports overlap: nothing to compare".to_owned())
+            let mut line = findings(&wrong);
+            if !overlaps.became.is_empty() {
+                line.push_str(". An event's id must not change");
+            }
+            Fail(line)
+        } else if overlaps.compared == 0 {
+            NotRun(
+                "no event came in two reports of a scope whose windows overlap; scan a scope \
+                 that has events twice"
+                    .to_owned(),
+            )
         } else {
             Pass(format!(
-                "{compared} events where complete reports overlap, the same ids and content"
+                "{} where reports of a scope overlap, the same ids and content",
+                plural(overlaps.compared, "event", "events")
             ))
         }
     }
@@ -751,36 +770,7 @@ impl Run {
             self.state.script(path, &[]);
         }
         let seen = self.state.seen();
-        let mut wrong = Vec::new();
-        let mut refused = 0;
-        for (i, p) in seen.pushes.iter().enumerate().skip(first) {
-            if p.status == 200 {
-                continue;
-            }
-            refused += 1;
-            let again = seen.pushes[i + 1..]
-                .iter()
-                .find(|q| q.path == p.path && q.ids.iter().any(|id| p.ids.contains(id)));
-            let floor = if p.status == 429 { 2.0 } else { 0.8 };
-            match again {
-                None => wrong.push(format!(
-                    "{} {} answered {} never came again",
-                    p.ids.len(),
-                    p.path.trim_start_matches("/v1/"),
-                    p.status
-                )),
-                Some(q) => {
-                    let gap = q.at.duration_since(p.at).as_secs_f64();
-                    if gap < floor - 0.05 {
-                        wrong.push(format!(
-                            "{} answered {} came again after {gap:.2} s, before {floor} s",
-                            p.path.trim_start_matches("/v1/"),
-                            p.status
-                        ));
-                    }
-                }
-            }
-        }
+        let (refused, mut wrong) = resent(&seen, first);
         if !done && wrong.is_empty() {
             wrong.push(format!(
                 "within {} s the {} and what was refused didn't all come",
@@ -801,7 +791,7 @@ impl Run {
                 plural(refused, "push", "pushes")
             ))
         } else {
-            Fail(list(&wrong))
+            Fail(findings(&wrong))
         }
     }
 }
@@ -814,6 +804,158 @@ fn early(seen: &Seen, put: Instant) -> Vec<String> {
         .filter(|(when, _)| *when >= put)
         .map(|(_, why)| why.clone())
         .collect()
+}
+
+/// Check 14's findings over the pushes from the `first`th: how many were refused, and what
+/// never came again, grouped by kind, then what came again before its backoff.
+fn resent(seen: &Seen, first: usize) -> (usize, Vec<String>) {
+    let mut refused = 0;
+    // Refused and never sent again: by kind, how many, and the statuses.
+    let mut lost: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut lost_with: BTreeSet<u16> = BTreeSet::new();
+    // Sent again too soon: by kind and status, the shortest gap and the backoff.
+    let mut early: BTreeMap<(&str, u16), (f64, f64)> = BTreeMap::new();
+    for (i, p) in seen.pushes.iter().enumerate().skip(first) {
+        if p.status == 200 {
+            continue;
+        }
+        refused += 1;
+        let kind = p.path.trim_start_matches("/v1/");
+        let again = seen.pushes[i + 1..]
+            .iter()
+            .find(|q| q.path == p.path && q.ids.iter().any(|id| p.ids.contains(id)));
+        let floor = if p.status == 429 { 2.0 } else { 0.8 };
+        match again {
+            None => {
+                *lost.entry(kind).or_default() += 1;
+                lost_with.insert(p.status);
+            }
+            Some(q) => {
+                let gap = q.at.duration_since(p.at).as_secs_f64();
+                if gap < floor - 0.05 {
+                    let entry = early.entry((kind, p.status)).or_insert((gap, floor));
+                    entry.0 = entry.0.min(gap);
+                }
+            }
+        }
+    }
+    let mut wrong = Vec::new();
+    if !lost.is_empty() {
+        let n: usize = lost.values().sum();
+        // The most first, then by name.
+        let mut by_count: Vec<(&str, usize)> = lost.into_iter().collect();
+        by_count.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
+        let kinds: Vec<String> = by_count
+            .iter()
+            .map(|(kind, n)| match n {
+                1 => (*kind).to_owned(),
+                n => format!("{kind} ×{n}"),
+            })
+            .collect();
+        let statuses: Vec<String> = lost_with.iter().rev().map(u16::to_string).collect();
+        wrong.push(format!(
+            "{} refused with {} {} never sent again ({}): a bridge must retry after its backoff",
+            plural(n, "push", "pushes"),
+            statuses.join(" or "),
+            if n == 1 { "was" } else { "were" },
+            list(&kinds)
+        ));
+    }
+    for ((kind, status), (gap, floor)) in &early {
+        wrong.push(format!(
+            "{kind} refused with {status} came again after {gap:.2} s, before its {floor} s \
+             backoff"
+        ));
+    }
+    (refused, wrong)
+}
+
+/// A status and what it said: `202 accepted`, `422 expired`, or the status alone.
+fn answer(status: u16, body: &Value) -> String {
+    let said = body["status"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(code(body));
+    if said.is_empty() {
+        status.to_string()
+    } else {
+        format!("{status} {said}")
+    }
+}
+
+/// Check 6's findings: how often the key ran (`receipts`, one per outcome), then what the
+/// second `POST` and the third, after `outcome`, were answered.
+fn once(
+    receipts: &[String],
+    second: &Result<(u16, Value), String>,
+    third: &Result<(u16, Value), String>,
+    outcome: &Value,
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    let mut sorted = receipts.to_vec();
+    sorted.sort();
+    match sorted.as_slice() {
+        [one] if one == "echo-1" => {}
+        [one] => wrong.push(format!("the one execution's receipt is {one}, not echo-1")),
+        many => wrong.push(format!(
+            "the same key ran {} times ({}): it must run once",
+            many.len(),
+            list(&sorted)
+        )),
+    }
+    match second {
+        Ok((200, body)) if matches!(body["status"].as_str(), Some("pending" | "final")) => {}
+        Ok((status, body)) => wrong.push(format!(
+            "the second POST, with the same key, got {}, not 200 pending or final",
+            answer(*status, body)
+        )),
+        Err(e) => wrong.push(format!("the second POST: {e}")),
+    }
+    match third {
+        Ok((200, body))
+            if body["status"] == "final"
+                && body["outcome"]["receipt"] == outcome["receipt"]
+                && body["outcome"]["status"] == outcome["status"] => {}
+        Ok((200, body)) if body["status"] == "final" => wrong.push(
+            "the third POST, after the outcome, got 200 final with another outcome".to_owned(),
+        ),
+        Ok((status, body)) => wrong.push(format!(
+            "the third POST, after the outcome, got {}, not 200 final with the outcome",
+            answer(*status, body)
+        )),
+        Err(e) => wrong.push(format!("the third POST: {e}")),
+    }
+    wrong
+}
+
+/// One secret GET showed among its values, once, with when: `(before the PUT, after it)`.
+fn leaked(name: &str, (before, after): (bool, bool)) -> String {
+    let when = match (before, after) {
+        (true, true) => "before and after the PUT",
+        (true, false) => "before the PUT",
+        _ => "after the PUT",
+    };
+    format!(
+        "GET /v1/settings showed the secret {name} among its values, {when}: a secret shows \
+         only in secrets_set"
+    )
+}
+
+/// What check 4's `PUT` set: "3 values and the secret api_token". `declared`: how many
+/// secrets the schema has.
+fn what_was_set(values: &Value, secrets: &Map<String, Value>, declared: usize) -> String {
+    let values = values.as_object().map_or(0, Map::len);
+    let names: Vec<String> = secrets.keys().cloned().collect();
+    let secrets = match (names.len(), declared) {
+        (0, 0) => "no secret (the schema has none)".to_owned(),
+        (0, _) => "no secret".to_owned(),
+        (1, _) => format!("the secret {}", names[0]),
+        _ => format!("the secrets {}", list(&names)),
+    };
+    match values {
+        0 => secrets,
+        n => format!("{} and {secrets}", plural(n, "value", "values")),
+    }
 }
 
 /// Why no hello followed the `PUT`: the ones that came since the `before`th were refused, or
@@ -915,26 +1057,48 @@ fn reordered(value: &Value) -> Vec<u8> {
     out.into_bytes()
 }
 
-/// Check 13's comparison: per scope, every two complete reports whose windows overlap must
-/// have delivered the same ids for the events in the overlap, with the same content. How many
-/// events were compared, and what differs.
-pub(crate) fn compare_overlaps(seen: &Seen) -> (usize, Vec<String>) {
+/// What check 13's comparison found.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Overlaps {
+    /// How many events came in two reports of a scope whose windows overlap.
+    pub(crate) compared: usize,
+    /// Each event that came with another id, once: `X became Y (scope; scans A and B)`.
+    pub(crate) became: Vec<String>,
+    /// The rest, a clause each: ids one complete report has and the other lacks, and spurious
+    /// edits.
+    pub(crate) other: Vec<String>,
+}
+
+/// What makes two deliveries under different ids the same event: its kind, subject, time and
+/// content.
+type Same = (String, String, jiff::Timestamp, u64);
+
+/// Check 13's comparison: per scope, every two reports (complete or partial) whose windows
+/// overlap must have delivered the same ids for the events in the overlap, with the same
+/// content.
+///
+/// An id one report has and the other lacks is paired with one the other has and the first
+/// lacks when both are one event ([`Same`]), and only one to one: two events alike in all of
+/// it, each missed by a partial scan, aren't one event renamed. An id left unpaired is a fault
+/// only between two complete reports: a partial one may miss events, as it says.
+pub(crate) fn compare_overlaps(seen: &Seen) -> Overlaps {
     let mut by_report: BTreeMap<usize, Vec<&crate::daemon::Delivery>> = BTreeMap::new();
     for (d, tie) in seen.deliveries.iter().zip(seen.ties()) {
         if let Some(report) = tie {
             by_report.entry(report).or_default().push(d);
         }
     }
-    let complete: Vec<(usize, &ReportSeen)> = seen
+    let usable: Vec<(usize, &ReportSeen)> = seen
         .reports
         .iter()
         .enumerate()
-        .filter(|(_, r)| r.report.status == ScanStatus::Complete)
+        .filter(|(_, r)| matches!(r.report.status, ScanStatus::Complete | ScanStatus::Partial))
         .collect();
-    let mut compared = 0;
-    let mut wrong = Vec::new();
-    for (i, (ia, a)) in complete.iter().enumerate() {
-        for (ib, b) in &complete[i + 1..] {
+    let mut found = Overlaps::default();
+    let mut renamed: BTreeSet<(String, Same)> = BTreeSet::new();
+    let mut edited: BTreeSet<String> = BTreeSet::new();
+    for (i, (ia, a)) in usable.iter().enumerate() {
+        for (ib, b) in &usable[i + 1..] {
             if a.report.scope != b.report.scope {
                 continue;
             }
@@ -953,44 +1117,82 @@ pub(crate) fn compare_overlaps(seen: &Seen) -> (usize, Vec<String>) {
             if from >= to {
                 continue;
             }
-            let inside = |r: usize| -> BTreeMap<String, u64> {
+            let inside = |r: usize| -> BTreeMap<&str, &crate::daemon::Delivery> {
                 by_report
                     .get(&r)
                     .into_iter()
                     .flatten()
                     .filter(|d| d.occurred_at >= from && d.occurred_at < to)
-                    .map(|d| (d.id.clone(), d.content))
+                    .map(|d| (d.id.as_str(), *d))
                     .collect()
             };
             let (left, right) = (inside(*ia), inside(*ib));
-            let l: BTreeSet<&String> = left.keys().collect();
-            let r: BTreeSet<&String> = right.keys().collect();
-            if l != r {
-                let only = |x: &BTreeSet<&String>, y: &BTreeSet<&String>| -> Vec<String> {
-                    x.difference(y).map(|s| (*s).clone()).collect()
+            let (sa, sb) = (a.report.scan_id.as_str(), b.report.scan_id.as_str());
+            for (id, d) in &left {
+                let Some(other) = right.get(id) else {
+                    continue;
                 };
-                wrong.push(format!(
-                    "{} in [{from}, {to}): {} sent {} and {} sent {}",
-                    a.report.scope,
-                    a.report.scan_id,
-                    list(&only(&l, &r)),
-                    b.report.scan_id,
-                    list(&only(&r, &l))
-                ));
-                continue;
-            }
-            for (id, content) in &left {
-                compared += 1;
-                if right.get(id) != Some(content) {
-                    wrong.push(format!(
-                        "{id}: {} and {} differ in its text, title or deleted (a spurious edit)",
-                        a.report.scan_id, b.report.scan_id
+                found.compared += 1;
+                if other.content != d.content && edited.insert((*id).to_owned()) {
+                    found.other.push(format!(
+                        "{id}: scans {sa} and {sb} differ in its text, title or deleted (a \
+                         spurious edit)"
                     ));
+                }
+            }
+            let alone = |x: &BTreeMap<&str, &crate::daemon::Delivery>,
+                         y: &BTreeMap<&str, &crate::daemon::Delivery>|
+             -> BTreeMap<Same, Vec<String>> {
+                let mut by: BTreeMap<Same, Vec<String>> = BTreeMap::new();
+                for (id, d) in x {
+                    if !y.contains_key(id) {
+                        by.entry(same(d)).or_default().push((*id).to_owned());
+                    }
+                }
+                by
+            };
+            let (mut lone_a, mut lone_b) = (alone(&left, &right), alone(&right, &left));
+            let pairs: Vec<Same> = lone_a
+                .iter()
+                .filter(|(key, ids)| {
+                    ids.len() == 1 && lone_b.get(*key).is_some_and(|other| other.len() == 1)
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in pairs {
+                let (Some(was), Some(is)) = (lone_a.remove(&key), lone_b.remove(&key)) else {
+                    continue;
+                };
+                found.compared += 1;
+                let scope = a.report.scope.to_string();
+                if renamed.insert((scope.clone(), key)) {
+                    found.became.push(format!(
+                        "{} became {} ({scope}; scans {sa} and {sb})",
+                        was[0], is[0]
+                    ));
+                }
+            }
+            let complete =
+                a.report.status == ScanStatus::Complete && b.report.status == ScanStatus::Complete;
+            if complete {
+                for (lone, has, lacks) in [(&lone_a, sa, sb), (&lone_b, sb, sa)] {
+                    let ids: Vec<String> = lone.values().flatten().cloned().collect();
+                    if !ids.is_empty() {
+                        found.other.push(format!(
+                            "{} came in scan {has} but not in scan {lacks}, whose window holds {}",
+                            list(&ids),
+                            if ids.len() == 1 { "it" } else { "them" }
+                        ));
+                    }
                 }
             }
         }
     }
-    (compared, wrong)
+    found
+}
+
+fn same(d: &crate::daemon::Delivery) -> Same {
+    (d.kind.clone(), d.subject.clone(), d.occurred_at, d.content)
 }
 
 #[cfg(test)]
@@ -1001,12 +1203,26 @@ mod tests {
     use crate::daemon::Delivery;
 
     fn report(seq: u64, scan_id: &str, scope: &str, from: &str, to: &str) -> ReportSeen {
-        let report = serde_json::from_value(json!({
-            "scan_id": scan_id, "scope": scope, "status": "complete", "events": 1,
+        report_as(seq, scan_id, scope, from, to, "complete")
+    }
+
+    fn report_as(
+        seq: u64,
+        scan_id: &str,
+        scope: &str,
+        from: &str,
+        to: &str,
+        status: &str,
+    ) -> ReportSeen {
+        let mut item = json!({
+            "scan_id": scan_id, "scope": scope, "status": status, "events": 1,
             "window": {"from": format!("2026-12-15T{from}:00Z"), "to": format!("2026-12-15T{to}:00Z")},
             "started_at": "2026-12-15T11:00:00Z", "finished_at": "2026-12-15T11:00:01Z"
-        }))
-        .unwrap();
+        });
+        if status != "complete" {
+            item["error"] = json!({"code": "rate_limited", "message": "Rate-limited"});
+        }
+        let report = serde_json::from_value(item).unwrap();
         ReportSeen { seq, report }
     }
 
@@ -1016,6 +1232,8 @@ mod tests {
             id: id.to_owned(),
             scan_id: scan_id.map(str::to_owned),
             scope: Some("dms".to_owned()),
+            kind: "message.dm".to_owned(),
+            subject: "slack:channel:D0DANA".to_owned(),
             occurred_at: format!("2026-12-15T{at}:00Z").parse().unwrap(),
             content: crate::daemon::content_hash(&json!({"text": text})),
         }
@@ -1152,23 +1370,246 @@ mod tests {
             delivery(3, "a", None, "10:06", "x"),
             delivery(3, "late", None, "10:12", "y"),
         ]);
-        assert_eq!(same, (1, Vec::new()));
-
-        let (_, wrong) = two(vec![delivery(3, "a:s2", None, "10:06", "x")]);
-        assert_eq!(wrong.len(), 1);
-        assert!(
-            wrong[0].contains("s-1 sent a and s-2 sent a:s2"),
-            "{wrong:?}"
+        assert_eq!(
+            same,
+            Overlaps {
+                compared: 1,
+                ..Overlaps::default()
+            }
         );
 
-        let (_, wrong) = two(vec![delivery(3, "a", None, "10:06", "edited")]);
-        assert_eq!(wrong.len(), 1);
-        assert!(wrong[0].starts_with("a: s-1 and s-2 differ"), "{wrong:?}");
+        let renamed = two(vec![delivery(3, "a:s2", None, "10:06", "x")]);
+        assert_eq!(renamed.became, ["a became a:s2 (dms; scans s-1 and s-2)"]);
+        assert_eq!(renamed.other, Vec::<String>::new());
 
-        let (_, wrong) = two(Vec::new());
-        assert!(
-            wrong[0].ends_with("s-1 sent a and s-2 sent nothing"),
-            "{wrong:?}"
+        let edited = two(vec![delivery(3, "a", None, "10:06", "edited")]);
+        assert_eq!(
+            edited.other,
+            ["a: scans s-1 and s-2 differ in its text, title or deleted (a spurious edit)"]
+        );
+
+        let missing = two(Vec::new());
+        assert_eq!(
+            missing.other,
+            ["a came in scan s-1 but not in scan s-2, whose window holds it"]
+        );
+        // Another event at another time isn't the one renamed.
+        let other = two(vec![delivery(3, "b", None, "10:07", "x")]);
+        assert_eq!(other.became, Vec::<String>::new());
+        assert_eq!(other.other.len(), 2, "{other:?}");
+    }
+
+    /// QA b567722/01: one event under a new id in each of three scans was named six times, with
+    /// times to the second and to the nanosecond.
+    #[test]
+    fn an_event_renamed_in_three_overlapping_scans_is_named_once_without_times() {
+        let mut seen = Seen::default();
+        seen.reports = vec![
+            report(2, "h-1", "dms", "10:00", "10:10"),
+            report(4, "s-2", "dms", "10:05", "10:15"),
+            report(6, "s-3", "dms", "10:05", "10:20"),
+        ];
+        seen.deliveries = vec![
+            delivery(1, "a", None, "10:06", "x"),
+            delivery(3, "a:s2", None, "10:06", "x"),
+            delivery(5, "a:s3", None, "10:06", "x"),
+        ];
+        let found = compare_overlaps(&seen);
+        assert_eq!(found.became, ["a became a:s2 (dms; scans h-1 and s-2)"]);
+        assert_eq!(found.other, Vec::<String>::new());
+        assert_eq!(found.compared, 3);
+    }
+
+    /// GitLab's and Splunk's live scans are partial: an id that changed is still one.
+    #[test]
+    fn partial_reports_are_compared_and_an_id_one_lacks_is_no_fault() {
+        let mut seen = Seen::default();
+        seen.reports = vec![
+            report_as(2, "s-1", "dms", "10:00", "10:10", "partial"),
+            report_as(4, "s-2", "dms", "10:05", "10:15", "partial"),
+        ];
+        seen.deliveries = vec![
+            delivery(1, "a", None, "10:06", "x"),
+            delivery(1, "only-in-1", None, "10:07", "y"),
+            delivery(3, "a", None, "10:06", "x"),
+            delivery(3, "only-in-2", None, "10:08", "z"),
+        ];
+        assert_eq!(
+            compare_overlaps(&seen),
+            Overlaps {
+                compared: 1,
+                ..Overlaps::default()
+            }
+        );
+        seen.deliveries
+            .push(delivery(3, "b:s2", None, "10:09", "w"));
+        seen.deliveries.push(delivery(1, "b", None, "10:09", "w"));
+        let found = compare_overlaps(&seen);
+        assert_eq!(found.became, ["b became b:s2 (dms; scans s-1 and s-2)"]);
+        assert_eq!(found.other, Vec::<String>::new());
+    }
+
+    /// Two real events alike in kind, subject, time and content, each missed by one partial
+    /// scan, aren't one event renamed.
+    #[test]
+    fn two_alike_events_each_in_one_partial_report_only_are_no_fault() {
+        let mut seen = Seen::default();
+        seen.reports = vec![
+            report_as(2, "s-1", "dms", "10:00", "10:10", "partial"),
+            report_as(4, "s-2", "dms", "10:05", "10:15", "partial"),
+        ];
+        seen.deliveries = vec![
+            delivery(1, "one", None, "10:06", "ok"),
+            delivery(1, "two", None, "10:06", "ok"),
+            delivery(3, "three", None, "10:06", "ok"),
+        ];
+        assert_eq!(compare_overlaps(&seen), Overlaps::default());
+        // One to one: alike on both sides, two on the left, so nothing is paired.
+        seen.deliveries
+            .push(delivery(3, "four", None, "10:06", "ok"));
+        assert_eq!(compare_overlaps(&seen), Overlaps::default());
+        // The same between complete reports is said as ids one lacks, never as a rename.
+        for r in &mut seen.reports {
+            r.report.status = ScanStatus::Complete;
+            r.report.error = None;
+        }
+        let found = compare_overlaps(&seen);
+        assert_eq!(found.became, Vec::<String>::new());
+        assert_eq!(
+            found.other,
+            [
+                "one, two came in scan s-1 but not in scan s-2, whose window holds them",
+                "four, three came in scan s-2 but not in scan s-1, whose window holds them"
+            ]
+        );
+    }
+
+    /// Two messages of one thread at one second, with different words, each missed by one
+    /// scan: not one event renamed, since their content differs.
+    #[test]
+    fn events_alike_but_in_content_are_never_paired() {
+        let mut seen = Seen::default();
+        seen.reports = vec![
+            report_as(2, "s-1", "dms", "10:00", "10:10", "partial"),
+            report_as(4, "s-2", "dms", "10:05", "10:15", "partial"),
+        ];
+        seen.deliveries = vec![
+            delivery(1, "first", None, "10:06", "on it"),
+            delivery(3, "second", None, "10:06", "done"),
+        ];
+        assert_eq!(compare_overlaps(&seen), Overlaps::default());
+        for r in &mut seen.reports {
+            r.report.status = ScanStatus::Complete;
+            r.report.error = None;
+        }
+        let found = compare_overlaps(&seen);
+        assert_eq!(found.became, Vec::<String>::new());
+        assert_eq!(
+            found.other,
+            [
+                "first came in scan s-1 but not in scan s-2, whose window holds it",
+                "second came in scan s-2 but not in scan s-1, whose window holds it"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_list_names_five_and_past_that_how_many_more() {
+        let items = |n: usize| (1..=n).map(|i| format!("e{i}")).collect::<Vec<_>>();
+        assert_eq!(list(&items(5)), "e1, e2, e3, e4, e5");
+        assert_eq!(list(&items(7)), "e1, e2, e3, e4, e5, and 2 more");
+        assert_eq!(findings(&items(4)), "e1; e2; e3; e4");
+        assert_eq!(findings(&items(6)), "e1; e2; e3; e4; e5; and 1 more");
+    }
+
+    /// QA b567722/01: "the second, with the same key: 202 accepted, not 200 pending or final, 3
+    /// executions: echo-2, echo-1, echo-3, the third, after the outcome: 202 {...}, not the
+    /// outcome again".
+    #[test]
+    fn check_6_says_how_often_the_key_ran_then_each_answer() {
+        let outcome = json!({"status": "succeeded", "receipt": {"external_id": "echo-1"}});
+        let accepted: Result<(u16, Value), String> = Ok((202, json!({"status": "accepted"})));
+        let receipts = ["echo-2", "echo-1", "echo-3"].map(str::to_owned);
+        assert_eq!(
+            findings(&once(&receipts, &accepted, &accepted, &outcome)),
+            "the same key ran 3 times (echo-1, echo-2, echo-3): it must run once; the second \
+             POST, with the same key, got 202 accepted, not 200 pending or final; the third POST, \
+             after the outcome, got 202 accepted, not 200 final with the outcome"
+        );
+        let pending: Result<(u16, Value), String> = Ok((200, json!({"status": "pending"})));
+        let last: Result<(u16, Value), String> =
+            Ok((200, json!({"status": "final", "outcome": outcome.clone()})));
+        assert_eq!(
+            once(&["echo-1".to_owned()], &pending, &last, &outcome),
+            Vec::<String>::new()
+        );
+    }
+
+    /// QA b567722 notes: "the PUT set api_token" with base_url set too; QA 01: one leak said
+    /// twice in two orders.
+    #[test]
+    fn check_4_says_a_leak_once_with_when_and_what_the_put_set() {
+        assert_eq!(
+            leaked("api_token", (true, true)),
+            "GET /v1/settings showed the secret api_token among its values, before and after the \
+             PUT: a secret shows only in secrets_set"
+        );
+        assert!(leaked("api_token", (false, true)).contains(", after the PUT:"));
+        assert!(leaked("api_token", (true, false)).contains(", before the PUT:"));
+        let secret = json!({"api_token": "x"}).as_object().cloned().unwrap();
+        assert_eq!(
+            what_was_set(&json!({"base_url": "https://x"}), &secret, 1),
+            "1 value and the secret api_token"
+        );
+        assert_eq!(
+            what_was_set(&json!({"a": 1, "b": 2}), &Map::new(), 0),
+            "2 values and no secret (the schema has none)"
+        );
+    }
+
+    /// QA b567722/01: "1 scans answered 503 never came again, …, and 1 more".
+    #[test]
+    fn check_14_counts_pushes_by_kind_and_names_every_kind() {
+        let at = Instant::now();
+        let push = |after: u64, path: &str, id: &str, status: u16| crate::daemon::PushSeen {
+            at: at + Duration::from_millis(after),
+            path: path.to_owned(),
+            ids: vec![id.to_owned()],
+            status,
+        };
+        let mut seen = Seen::default();
+        seen.pushes = vec![
+            push(0, "/v1/scans", "s-1", 503),
+            push(10, "/v1/scans", "s-2", 429),
+            push(20, "/v1/events", "e-1", 503),
+            push(30, "/v1/outcomes", "k-1", 503),
+        ];
+        assert_eq!(
+            resent(&seen, 0),
+            (
+                4,
+                vec![
+                    "4 pushes refused with 503 or 429 were never sent again (scans ×2, events, \
+                     outcomes): a bridge must retry after its backoff"
+                        .to_owned()
+                ]
+            )
+        );
+        seen.pushes = vec![
+            push(0, "/v1/scans", "s-1", 429),
+            push(500, "/v1/scans", "s-1", 200),
+        ];
+        assert_eq!(
+            resent(&seen, 0).1,
+            ["scans refused with 429 came again after 0.50 s, before its 2 s backoff"]
+        );
+        seen.pushes = vec![push(0, "/v1/scans", "s-1", 503)];
+        assert_eq!(
+            resent(&seen, 0).1,
+            [
+                "1 push refused with 503 was never sent again (scans): a bridge must retry after \
+              its backoff"
+            ]
         );
     }
 }

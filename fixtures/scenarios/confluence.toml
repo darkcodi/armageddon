@@ -86,3 +86,18 @@ mentions_me = true
 location = "refund-rules"
 url = "https://acme.atlassian.net/wiki/spaces/PAY/pages/4411?focusedCommentId=88213"
 refs = ["jira:issue:PAY-42"]
+
+# Two minutes before now: what a live scan finds, and a scan after it finds again.
+
+[[event]]
+id = "confluence:comment:88220"
+kind = "message.thread_reply"
+in = ["comments"]
+at = "11:22"
+by = "sam"
+subject = "confluence:comment:88213"
+subject_title = "Refunds: rounding rules"
+text = "I've added JPY to the rounding table."
+text_format = "plain"
+location = "refund-rules"
+url = "https://acme.atlassian.net/wiki/spaces/PAY/pages/4411?focusedCommentId=88220"

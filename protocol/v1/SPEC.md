@@ -1270,8 +1270,9 @@ bridge through the protocol.
 - `armctl bridge check --command "<program> <args…>"` starts the bridge with the checker's URL
   and a test token, in the environment the daemon gives a bridge (§7.2). The command is split as
   a shell splits words, so quotes and backslashes keep spaces in a path.
-- `armctl bridge check --url <base_url>` checks a URL-mode bridge, which must be started with
-  `ARMAGEDDON_URL` pointing at the checker's address (printed first).
+- `armctl bridge check --url <base_url>` checks a URL-mode bridge, started with the five
+  variables the checker prints first (§7.2), its state in the checker's folder; the bridge is
+  left running when the checker ends.
 - `--settings <file>`, a JSON object `{"values": {…}, "secrets": {…}}`, is what check 4's
   successful `PUT` sets, so a bridge that needs settings is configured for checks 12 and 13.
   Without it, the `PUT` sends back the values `GET` gave, with a test secret.

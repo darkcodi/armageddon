@@ -44,6 +44,8 @@ pub(crate) struct Delivery {
     pub(crate) id: String,
     pub(crate) scan_id: Option<String>,
     pub(crate) scope: Option<String>,
+    pub(crate) kind: String,
+    pub(crate) subject: String,
     pub(crate) occurred_at: jiff::Timestamp,
     /// A hash of its `text`, `title` and `deleted`: what an edit changes (SPEC §10.3).
     pub(crate) content: u64,
@@ -475,6 +477,8 @@ fn events(seen: &mut Seen, items: &[Value]) -> Result<Taken, Response> {
             id,
             scan_id: item["scan_id"].as_str().map(str::to_owned),
             scope: item["scope"].as_str().map(str::to_owned),
+            kind: event.kind.to_string(),
+            subject: event.subject.to_string(),
             occurred_at: event.occurred_at.as_jiff(),
             content,
         });

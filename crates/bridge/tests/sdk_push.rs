@@ -812,10 +812,11 @@ async fn a_stopping_bridge_waits_for_a_push_on_its_way() {
 /// at once, its events kept.
 #[tokio::test]
 async fn an_unreachable_daemon_is_named_and_stopping_waits_for_nothing() {
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
+    // A port bound and never listened on, held to the end: a connect to it is refused, and no
+    // other process can take it meanwhile (one did, between a listener's drop and the push).
+    let held = tokio::net::TcpSocket::new_v4().unwrap();
+    held.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let port = held.local_addr().unwrap().port();
     let url = format!("http://127.0.0.1:{port}");
     let dir = tempfile::tempdir().unwrap();
     let lines = Lines::default();
@@ -839,6 +840,7 @@ async fn an_unreachable_daemon_is_named_and_stopping_waits_for_nothing() {
         "{:?}",
         stopping.elapsed()
     );
+    drop(held);
 }
 
 /// A bridge that pushes from configure, as the mock plays its history once its settings are

@@ -454,9 +454,10 @@ async fn a_reply_to_a_page_comment_shows_where_the_comment_was() {
     clock.advance(Duration::from_secs(1));
     let (from, to) = ("2026-12-15T11:00:00Z", "2026-12-15T11:25:00Z");
     let comments = scan(&mock, &played, "comments", from, to).await;
-    assert_eq!(ids(&comments), [made.as_str()]);
-    assert_eq!(comments[0]["subject"], "confluence:page:4411");
-    assert_eq!(comments[0]["subject_title"], "Refunds: rounding rules");
+    // Sam's comment at 11:22, then the reply.
+    assert_eq!(ids(&comments), ["confluence:comment:88220", made.as_str()]);
+    assert_eq!(comments[1]["subject"], "confluence:page:4411");
+    assert_eq!(comments[1]["subject_title"], "Refunds: rounding rules");
     assert!(scan(&mock, &played, "mentions", from, to).await.is_empty());
 }
 

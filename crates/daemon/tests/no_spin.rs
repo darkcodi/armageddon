@@ -37,6 +37,7 @@ async fn a_bridge_that_keeps_exiting_does_not_spin() {
     let sup = Supervisor::new(SupervisorConfig {
         daemon_url: "http://127.0.0.1:47999".to_owned(),
         state_root: dir.path().join("bridges"),
+        records: dir.path().join("run/groups"),
         inherited_env: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],
         timing: Timing::default(),
         clock: Arc::new(SystemClock),

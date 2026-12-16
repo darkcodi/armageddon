@@ -11,6 +11,8 @@ mod first_start;
 mod harness;
 mod heard;
 mod killed;
+#[cfg(target_os = "linux")]
+mod orphans;
 mod requests;
 mod scan_run;
 mod slept;

@@ -22,7 +22,7 @@ use support::*;
 const CHILD: &str = "ARMAGEDDON_TEST_SDK_LOCK_CHILD";
 const WITHIN: Duration = Duration::from_secs(30);
 
-/// The child: once configured, pushes an event every 100 ms, for as long as it runs.
+/// The child: once configured, pushes an event every 100 ms, for a minute at most.
 struct Ticker;
 
 static TICKING: AtomicBool = AtomicBool::new(false);
@@ -36,7 +36,7 @@ impl Bridge for Ticker {
         if !TICKING.swap(true, Ordering::SeqCst) {
             let ctx = ctx.clone();
             tokio::spawn(async move {
-                for n in 1.. {
+                for n in 1..=600 {
                     let _ = ctx.push_events(vec![event(n)]).await;
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }

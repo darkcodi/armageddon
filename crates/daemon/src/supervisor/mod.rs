@@ -10,9 +10,12 @@
 //! and how long it ran, a restart scheduled, a spawn that failed with the OS's words.
 
 mod group;
+mod leftovers;
 mod log;
 mod read;
+mod record;
 mod run;
+mod started;
 
 use std::collections::HashMap;
 use std::fmt;
@@ -93,6 +96,9 @@ pub struct SupervisorConfig {
     pub daemon_url: String,
     /// The folder holding each bridge's state folder (`…/armageddon/bridges`).
     pub state_root: PathBuf,
+    /// Where each running bridge's process group is recorded (`…/armageddon/run/groups`), for
+    /// [`Supervisor::end_leftovers`].
+    pub records: PathBuf,
     /// What bridges inherit of the daemon's environment:
     /// `armageddon_core::bridge_run::env::inherited(std::env::vars())`.
     pub inherited_env: Vec<(String, String)>,
@@ -127,6 +133,10 @@ pub enum RunState {
 
 /// The exit code that means "cannot run in this environment" (SPEC §7.2).
 pub const EX_CONFIG: i32 = 78;
+
+/// The exit code that means "another copy holds my state folder" (SPEC §7.2). It restarts
+/// after the backoff, as any exit.
+pub const EX_TEMPFAIL: i32 = 75;
 
 /// How many lines of the log an exited bridge's status carries (local_api's `last_lines`).
 pub const LAST_LINES: usize = 20;
@@ -216,7 +226,9 @@ impl Supervisor {
             | DaemonEvent::Stopping { .. }
             | DaemonEvent::Killed { .. }
             | DaemonEvent::Exited { .. }
-            | DaemonEvent::RestartScheduled { .. }) => event,
+            | DaemonEvent::RestartScheduled { .. }
+            | DaemonEvent::LeftoverEnded { .. }
+            | DaemonEvent::StateDirHeld { .. }) => event,
         };
         let at = self.cfg.clock.now();
         lock(&self.log_of(id)).push_event(at, event);

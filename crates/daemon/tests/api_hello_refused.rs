@@ -186,10 +186,11 @@ async fn a_bridge_that_exits_after_a_refused_hello_keeps_it_beside_its_exit() {
     let mut app = h.app().await;
     let go = h.home.join("go");
     let ran = h.home.join("ran");
-    // Exits once, when told; started again, it waits.
+    // Exits once, when told (or after 30 s, so a test that fails first leaves nothing waiting
+    // for long); started again, it waits.
     let script = format!(
         "if [ -e '{ran}' ]; then exec sleep 600; fi\n\
-         while [ ! -e '{go}' ]; do sleep 0.05; done\n\
+         n=0; while [ ! -e '{go}' ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n+1)); done\n\
          touch '{ran}'\nexit 3",
         ran = ran.display(),
         go = go.display(),

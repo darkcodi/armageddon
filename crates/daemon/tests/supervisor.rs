@@ -70,6 +70,7 @@ fn fixture(timing: Timing) -> Fixture {
     let sup = Supervisor::new(SupervisorConfig {
         daemon_url: URL.to_owned(),
         state_root: dir.path().join("bridges"),
+        records: dir.path().join("run/groups"),
         inherited_env: kv(&[("PATH", "/usr/bin:/bin"), ("HOME", "/home/test")]),
         timing,
         clock: Arc::new(SystemClock),
@@ -229,6 +230,7 @@ async fn a_bridge_sees_exactly_its_environment() {
     let sup = Supervisor::new(SupervisorConfig {
         daemon_url: URL.to_owned(),
         state_root: dir.path().join("bridges"),
+        records: dir.path().join("run/groups"),
         inherited_env: inherited(polluted),
         timing: one_run(),
         clock: Arc::new(SystemClock),

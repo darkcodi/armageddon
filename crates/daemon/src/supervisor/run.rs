@@ -16,7 +16,8 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use super::{EX_CONFIG, Launch, RunState, SupervisorConfig, group, read};
+use super::record::{self, Record};
+use super::{EX_CONFIG, EX_TEMPFAIL, Launch, RunState, SupervisorConfig, group, read, started};
 
 /// How long the readers may take to finish once the bridge's group is gone. Only a
 /// child that left the group (setsid) can hold a stream open past it.
@@ -103,6 +104,41 @@ impl Run {
         out
     }
 
+    /// Records the bridge's process group, for the next run of the daemon should this one be
+    /// killed (SPEC §7.2), on a blocking thread: the write is synced. Without a record, the
+    /// bridge's lock on its folder is the backstop.
+    async fn record(&self, pid: u32) {
+        let dir = self.cfg.records.clone();
+        let bridge = self.launch.id.clone();
+        let written = tokio::task::spawn_blocking(move || {
+            let start = started::start_time(pid)?;
+            let boot = started::boot_id()?;
+            record::write(
+                &dir,
+                &Record {
+                    bridge,
+                    pid,
+                    start,
+                    boot,
+                },
+            )
+        })
+        .await
+        .unwrap_or_else(|e| Err(std::io::Error::other(e)));
+        if let Err(e) = written {
+            tracing::warn!(bridge = %self.launch.id, pid, error = %e,
+                "the bridge's process couldn't be recorded: a daemon killed now would leave it");
+        }
+    }
+
+    /// Its process is reaped and its group cleared: nothing of it is left to end.
+    fn unrecord(&self) {
+        if let Err(e) = record::remove(&self.cfg.records, &self.launch.id) {
+            tracing::warn!(bridge = %self.launch.id, error = %e,
+                "the bridge's process record couldn't be removed");
+        }
+    }
+
     fn stop_asked(&self) -> bool {
         self.stop.borrow().is_some()
     }
@@ -138,6 +174,19 @@ fn spawn_failure(error: &std::io::Error) -> SpawnFailure {
         std::io::ErrorKind::PermissionDenied => SpawnFailure::PermissionDenied,
         _ => SpawnFailure::Other,
     }
+}
+
+/// The pid the bridge's lock on its state folder names (SPEC §7.2): its first bytes, trimmed.
+/// The file is the bridge's, so it is read as anything else it writes: bounded.
+fn holder(state_dir: &std::path::Path) -> Option<u32> {
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(state_dir.join("lock"))
+        .ok()?
+        .take(32)
+        .read_to_string(&mut text)
+        .ok()?;
+    text.trim().parse().ok()
 }
 
 fn ran_ms(started: Instant) -> u64 {
@@ -182,6 +231,7 @@ pub async fn bridge(mut run: Run) {
             }
             Ok(mut child) => {
                 let pid = child.id().unwrap_or_default();
+                run.record(pid).await;
                 run.set_state(RunState::Running {
                     pid,
                     since: started_at,
@@ -200,6 +250,7 @@ pub async fn bridge(mut run: Run) {
                             reason: run.stop_reason(),
                         });
                         let (status, killed) = group::terminate(pid, &mut child, grace).await;
+                        run.unrecord();
                         if killed {
                             run.event(DaemonEvent::Killed {
                                 after_seconds: u32::try_from(grace.as_secs()).unwrap_or(u32::MAX),
@@ -218,10 +269,16 @@ pub async fn bridge(mut run: Run) {
                         // An exit nobody asked for: whatever the bridge left in its group
                         // goes before anything restarts.
                         group::clear(pid, grace).await;
+                        run.unrecord();
                         finish(readers).await;
                         match status {
                             Ok(status) => {
                                 let exit = exit_of(&status);
+                                if exit == (Exit::Code { code: EX_TEMPFAIL }) {
+                                    run.event(DaemonEvent::StateDirHeld {
+                                        holder: holder(&run.state_dir),
+                                    });
+                                }
                                 run.event(DaemonEvent::Exited {
                                     exit,
                                     ran_ms: ran_ms(started),

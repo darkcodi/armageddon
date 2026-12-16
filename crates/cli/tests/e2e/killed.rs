@@ -93,7 +93,7 @@ impl Secrets for FileSecrets {
 /// them, as in any test run, it returns at once.
 #[test]
 #[ignore = "the daemon a test runs as a process of its own"]
-fn daemon_process() {
+pub(crate) fn daemon_process() {
     let (Some(root), Some(port)) = (std::env::var_os(ROOT), std::env::var_os(PORT)) else {
         return;
     };
@@ -120,13 +120,13 @@ fn daemon_process() {
 }
 
 /// This binary run as the daemon on `root`, once it serves.
-struct Process {
-    proc: Proc,
-    base: String,
+pub(crate) struct Process {
+    pub(crate) proc: Proc,
+    pub(crate) base: String,
 }
 
 impl Process {
-    fn start(root: &Path) -> Self {
+    pub(crate) fn start(root: &Path) -> Self {
         let port = free_port();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([

@@ -270,9 +270,16 @@ The daemon starts the program as the user, with:
   within that time.
 - **Restarts**: after an exit the daemon didn't ask for, it waits 1 s, 2 s, 4 s, … up to 5 min.
   The delay resets after 10 min of running.
+- **One copy**: the daemon runs at most one copy of a bridge at a time, its own restarts
+  included, and before it starts a bridge it ends any copy an earlier run of the daemon left.
+  `ARMAGEDDON_STATE_DIR` is that copy's alone. A bridge that keeps state there SHOULD hold an
+  exclusive lock on it for its life (the SDK holds `flock` on `<dir>/lock`) and, finding it
+  held, exit `75` without touching the folder.
 - **Exit code `78`** (`EX_CONFIG`) means "cannot run in this environment". The daemon does not
   restart the bridge and shows its last log lines. A bridge MUST NOT use 78 for missing settings
   (see §7.4).
+- **Exit code `75`** (`EX_TEMPFAIL`) means "another copy holds my state folder". The daemon
+  says so in the bridge's log and restarts it after the backoff, as after any exit.
 
 ### 7.3 URL mode
 

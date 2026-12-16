@@ -70,6 +70,7 @@ async fn open_full(
     let sup = Arc::new(Supervisor::new(SupervisorConfig {
         daemon_url: paths.daemon_url.clone(),
         state_root: paths.state_root(),
+        records: paths.data_dir.join("run/groups"),
         inherited_env: vec![("PATH".into(), "/usr/bin:/bin".into())],
         timing: Timing {
             grace: Duration::from_millis(300),

@@ -334,11 +334,15 @@ async fn assemble(
     let supervisor = Arc::new(Supervisor::new(SupervisorConfig {
         daemon_url: daemon_url.clone(),
         state_root: data_dir.join("bridges"),
+        records: data_dir.join("run/groups"),
         inherited_env: tuning.inherited_env,
         timing: tuning.timing,
         clock: clock.clone(),
         changes: changes.clone(),
     }));
+    // What a daemon killed on this folder left, before any bridge starts. `start` holds the
+    // data folder by now: a second daemon, refused, never gets here.
+    supervisor.end_leftovers().await;
     let board = Arc::new(StatusBoard::with_changes(changes.clone()));
     let links = Links::new(
         LinksConfig {

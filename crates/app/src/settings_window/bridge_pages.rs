@@ -415,9 +415,21 @@ impl SettingsWindow {
     }
 
     fn fetch_coverage(&mut self, id: BridgeId, cx: &mut Context<Self>) {
-        if let Some(store) = Store::global(cx) {
-            store.update(cx, |store, cx| store.fetch_coverage(id.clone(), cx));
+        let Some(store) = Store::global(cx) else {
+            return;
+        };
+        // Not connected, the call can't go and doesn't count: the page is new again, so it
+        // fetches as soon as the connection comes up.
+        if !store
+            .read(cx)
+            .can(armageddon_proto::local_api::Capability::Read)
+        {
+            self.coverage_for = None;
+            self.fetched_at = None;
+            self._coverage_due = None;
+            return;
         }
+        store.update(cx, |store, cx| store.fetch_coverage(id.clone(), cx));
         self.coverage_for = Some(id);
         self.fetched_at = Some(cx.background_executor().now());
         self.fetch_after(COVERAGE_EVERY, cx);

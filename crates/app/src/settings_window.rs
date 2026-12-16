@@ -1378,6 +1378,38 @@ mod tests {
         assert_eq!(fetched(cx).1, Some(again));
     }
 
+    /// A page open before the daemon answers (Settings opened at a bridge as the app starts,
+    /// or after a Restart) fetches its coverage as soon as the daemon does: the fetch that
+    /// couldn't go doesn't count.
+    #[gpui::test]
+    async fn a_page_open_before_the_daemon_answers_fetches_its_coverage_once_it_does(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::api::store::tests::cached(dir.path(), "2026-12-15T09:00:00Z".parse().unwrap());
+        let store = live(dir.path(), cx);
+        until(&store, cx, |s| s.knows_bridges() && !s.client().live()).await;
+        let (view, cx) = rooted(Page::Bridge(id("slack")), cx);
+        cx.run_until_parked();
+        let fetched = view.read_with(cx, |v, _| (v.coverage_for.clone(), v.fetched_at));
+        assert_eq!(
+            fetched,
+            (None, None),
+            "a fetch that couldn't go doesn't count"
+        );
+
+        let daemon = crate::api::fake::FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        // The store's next try, on the test clock.
+        cx.executor().advance_clock(Duration::from_millis(250));
+        until(&store, cx, |s| s.client().live()).await;
+        assert!(daemon.wait_for("coverage", 1), "asked at once");
+        until(&store, cx, |s| s.coverage(&id("slack")).is_some()).await;
+        assert_eq!(
+            view.read_with(cx, |v, _| v.coverage_for.clone()),
+            Some(id("slack"))
+        );
+    }
+
     pub(super) fn has_dialog(cx: &mut VisualTestContext) -> bool {
         use gpui_component::WindowExt as _;
         cx.update(|window, cx| window.has_active_dialog(cx))

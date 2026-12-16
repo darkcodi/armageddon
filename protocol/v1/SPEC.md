@@ -388,7 +388,10 @@ Errors: `422 invalid_hello`, with `error.problems: [{ "path": "scopes[1].id", "m
 - a vendor action kind without a `payload_schema` (§15.4);
 - a standard action kind with a precondition §15.2 doesn't list for it;
 - an invalid schema, or a non-loopback `base_url`;
-- for a URL-mode bridge, a `base_url` other than the one registered for it (§7.1).
+- for a URL-mode bridge, a `base_url` other than the one registered for it (§7.1);
+- a `pattern` or a `patternProperties` key that needs backtracking (a lookahead, a lookbehind,
+  a backreference), or that compiles to more than 1 MiB: the daemon matches bridges' patterns
+  in linear time.
 
 ### 8.2 `POST /v1/events`
 
@@ -883,6 +886,9 @@ results are still accepted and stored.
 - `status` is `completed` or `failed`.
 - `events` is how many events were pushed for this request.
 - `result` is set only for kinds whose answer isn't events (§13.4). It is at most 4 MiB.
+- A request's outcome is final. The same outcome sent again (equal in JCS, RFC 8785) is a
+  duplicate: accepted, and it changes nothing.
+- A different second outcome for the same `request_id` is rejected with `conflict`.
 
 ### 13.4 Standard request kinds
 

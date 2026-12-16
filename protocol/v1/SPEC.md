@@ -1120,7 +1120,7 @@ are retryable, other `4xx` are not.
 | Call | On a network error, timeout or `5xx` |
 | --- | --- |
 | `POST /v1/actions` | Never assumed lost. The daemon asks `GET /v1/actions/{key}`: `404` → sends again with the **same key**; `pending` or `final` → follows that. Up to 5 attempts over 10 min, then `unknown` |
-| `POST /v1/requests` | Retried with the same `request_id`, up to 3 times, then `failed` |
+| `POST /v1/requests` | Retried with the same `request_id`, up to 3 times (4 calls in all), then `failed` |
 | `GET /v1/health` | Counted toward `unreachable` (§9.1) |
 | `GET` and `PUT /v1/settings` | Shown to the user as failed; never retried automatically |
 
@@ -1141,6 +1141,7 @@ are retryable, other `4xx` are not.
 | --- | --- |
 | Push body (after decompression) | 8 MiB |
 | Daemon → bridge body | 1 MiB |
+| A bridge's answer to a daemon call | 1 MiB; 5 MiB for `POST /v1/requests` |
 | Events per batch | 500 |
 | Scan reports or outcomes per batch | 100 |
 | `text` | 64 KiB |

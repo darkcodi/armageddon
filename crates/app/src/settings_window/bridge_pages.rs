@@ -219,7 +219,7 @@ impl SettingsWindow {
         let fg = cx.theme().foreground;
         let subtle = States::current(cx).foreground_subtle.0;
         let line = words::list_line(bridge, at);
-        let off = !self.enabled(bridge);
+        let off = !self.enabled(bridge) && !matches!(bridge.status, BridgeStatus::Removing { .. });
         // Off, the name and the monogram are dimmed, as the mock's `.br-row.off`.
         let dim = if off { 0.55 } else { 1. };
         let colour = words_colour(line.glyph, cx);
@@ -515,6 +515,10 @@ impl SettingsWindow {
     /// Test, Scan now, Restart (a command bridge's), and what the state asks for (frame
     /// `bridge-overview`'s row; Show log comes with M3-forms).
     fn actions(&mut self, bridge: &Bridge, cx: &mut Context<Self>) -> AnyElement {
+        // A bridge being removed offers its one action, Remove, below.
+        if words::action(bridge) == Some(Action::FinishRemoving) {
+            return div().into_any_element();
+        }
         let mut buttons = Vec::new();
         // A URL bridge's Regenerate… is under its token row; a command bridge's token is out
         // of sight, and Regenerate… shows only once it is gone.
@@ -618,7 +622,7 @@ impl SettingsWindow {
                 div().debug_selector(|| "bridge-remove".into()).child(
                     ui::button(
                         "bridge-remove",
-                        "Remove bridge…",
+                        words::remove_label(bridge),
                         ButtonKind::PlainDanger,
                         ButtonHeight::Regular,
                         state,

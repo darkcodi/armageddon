@@ -796,6 +796,60 @@ mod tests {
         (view, cx)
     }
 
+    /// A bridge whose removal didn't finish comes disabled: it reads DESIGN's removing row, not
+    /// Off, in the list, the nav and its head, and its Remove has no ellipsis, as no dialog comes.
+    #[test]
+    fn a_removal_that_didnt_finish_reads_as_one_disabled_or_not() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
+        let fixture = crate::fixture::load(&dir.join("bridge-states.json")).unwrap();
+        let tz = jiff::tz::TimeZone::UTC;
+        let at = || At {
+            now: fixture.now,
+            tz: &tz,
+        };
+        let mut removing = fixture
+            .api
+            .bridges
+            .iter()
+            .find(|b| b.id == id("removing"))
+            .unwrap()
+            .clone();
+        assert!(
+            !removing.enabled,
+            "the fixture's is disabled, as the daemon's would be"
+        );
+        for enabled in [false, true] {
+            removing.enabled = enabled;
+            let list = words::list_line(&removing, at());
+            assert_eq!(
+                (list.glyph, list.words.as_str()),
+                (Glyph::Failed, "Removal didn't finish")
+            );
+            let head = words::head_line(&removing, at());
+            assert_eq!(
+                (head.glyph, head.words.as_str(), head.after.as_str()),
+                (
+                    Glyph::Failed,
+                    "Removing it didn't finish",
+                    " · acts as @zzz"
+                )
+            );
+            assert_eq!(
+                bridge_pages::nav_glyph(&removing, at()),
+                Some(Glyph::Failed)
+            );
+            assert_eq!(words::remove_label(&removing), "Remove");
+        }
+        let off = fixture
+            .api
+            .bridges
+            .iter()
+            .find(|b| b.id == id("off"))
+            .unwrap();
+        assert_eq!(words::list_line(off, at()).words, "Off");
+        assert_eq!(words::remove_label(off), "Remove bridge…");
+    }
+
     /// The nav took its glyph from the sidebar's health, where a failing scope is only behind,
     /// while the list said it fails. Both now say what the list's line says.
     #[test]
@@ -1166,6 +1220,9 @@ mod tests {
     #[gpui::test]
     fn a_removal_that_didnt_finish_is_finished_with_no_dialog(cx: &mut TestAppContext) {
         let (view, cx) = states("bridge-states.json", Page::Bridge(id("removing")), cx);
+        // Its one action is Remove: no Test, no Scan now.
+        assert!(cx.debug_bounds("bridge-test").is_none());
+        assert!(cx.debug_bounds("bridge-scan").is_none());
         click(cx, "bridge-remove");
         assert!(!has_dialog(cx));
         assert!(cx.update(|_, cx| view.read(cx).note.is_some()));

@@ -190,7 +190,7 @@ fn exited(bridge: &Bridge, exit: &Exit, said_hello: bool) -> (String, String) {
 /// The bridge's line in Settings › Bridges (frame `bridges`).
 pub fn list_line(bridge: &Bridge, at: At) -> Line {
     use Glyph as G;
-    if !bridge.enabled {
+    if is_off(bridge) {
         return Line::new(G::None, "Off");
     }
     match &bridge.status {
@@ -230,12 +230,27 @@ pub fn list_line(bridge: &Bridge, at: At) -> Line {
     }
 }
 
+/// Whether the bridge reads Off. A disabled bridge is stopped (DESIGN, Bridge states: "Which
+/// row"), all but one whose removal didn't finish: it is disabled too, and has its own row.
+pub fn is_off(bridge: &Bridge) -> bool {
+    !bridge.enabled && !matches!(bridge.status, BridgeStatus::Removing { .. })
+}
+
+/// The page's Remove: "Remove bridge…", which asks first, or "Remove" for a removal that didn't
+/// finish, which was confirmed once and goes on with no dialog.
+pub fn remove_label(bridge: &Bridge) -> &'static str {
+    match action(bridge) {
+        Some(Action::FinishRemoving) => "Remove",
+        _ => "Remove bridge…",
+    }
+}
+
 /// The line under a bridge's page title (frames `bridge-overview`, `bridge-coverage`), with
 /// " · acts as @zzz" after it when the bridge's hello named an account.
 pub fn head_line(bridge: &Bridge, at: At) -> Line {
     use Glyph as G;
     let mut line = match &bridge.status {
-        _ if !bridge.enabled => Line::new(G::None, "Off"),
+        _ if is_off(bridge) => Line::new(G::None, "Off"),
         BridgeStatus::Ok { message, until, .. } => from_scopes(bridge, at).unwrap_or_else(|| {
             let words = match message {
                 Some(m) => format!("{m}{}", at.until(*until)),

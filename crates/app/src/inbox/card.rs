@@ -765,7 +765,7 @@ fn suggestion(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::path::Path;
 
     use gpui::{TestAppContext, VisualTestContext, point};
@@ -781,7 +781,7 @@ mod tests {
     }
 
     /// The same, the proposal changed as JSON first.
-    fn opened_with(
+    pub(in crate::inbox) fn opened_with(
         cx: &mut TestAppContext,
         n: usize,
         change: impl FnOnce(&mut Value),

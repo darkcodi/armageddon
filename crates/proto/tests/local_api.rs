@@ -519,6 +519,34 @@ fn a_daemon_line_is_an_event_and_never_text() {
     }
 }
 
+#[test]
+fn an_anomaly_is_an_error_whose_words_are_cleaned_and_cut() {
+    let key: armageddon_proto::IdempotencyKey =
+        serde_json::from_value(json!("act_01JFAX3K6Q0W8M9V2B7N4C5D1E")).unwrap();
+    let long = format!("lost\n\t the \u{202e}key {}", "x".repeat(400));
+    let made = DaemonEvent::anomaly(key.clone(), &long);
+    let DaemonEvent::Anomaly { what, .. } = &made else {
+        panic!("not an anomaly")
+    };
+    assert!(what.starts_with("lost the key xx"), "{what}");
+    assert_eq!(what.chars().count(), 300);
+    assert!(what.ends_with('…'));
+    assert_eq!(
+        made.level(),
+        armageddon_proto::local_api::bridges::LogLevel::Error
+    );
+    assert_eq!(
+        DaemonEvent::Started.level(),
+        armageddon_proto::local_api::bridges::LogLevel::Info
+    );
+    // Read from the wire, the same words are cleaned the same way.
+    let read: DaemonEvent = serde_json::from_value(
+        json!({"kind": "anomaly", "key": "act_01JFAX3K6Q0W8M9V2B7N4C5D1E", "what": long}),
+    )
+    .unwrap();
+    assert_eq!(read, made);
+}
+
 /// Adds `"x_unknown": 1` to every object, but not inside the maps whose keys are data.
 /// Adds a key no type knows to every object, except inside the maps whose keys are data: a
 /// settings' values, a schema, fields, raw, a payload or its gist, preconditions, and a

@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::hello::{Account, Health, Hello, Scope};
-use crate::ids::{BridgeId, LoopbackUrl, ProtocolVersion, RequestId, Revision, ScopeId, System};
+use crate::ids::{
+    BridgeId, IdempotencyKey, LoopbackUrl, ProtocolVersion, RequestId, Revision, ScopeId, System,
+};
 use crate::serde_util::{is_default, or_default};
 use crate::settings::{Secret, SettingsGet, SettingsPut};
 use crate::time::Timestamp;
@@ -553,18 +555,49 @@ pub enum DaemonEvent {
         failure: SpawnFailure,
         os_error: String,
     },
+    /// The daemon met something about an action of this bridge that shouldn't happen (core's
+    /// `Effect::Anomaly`): a key the bridge lost, a final answer it changed. `what` can carry
+    /// the bridge's words, so it is cleaned and cut as a status message is (SPEC §8.5), both
+    /// when it is made ([`DaemonEvent::anomaly`]) and when it is read.
+    Anomaly {
+        key: IdempotencyKey,
+        #[serde(deserialize_with = "crate::text::cleaned_line")]
+        what: String,
+    },
 }
 
 impl DaemonEvent {
     /// Every known `kind`.
-    pub const KINDS: [&'static str; 6] = [
+    pub const KINDS: [&'static str; 7] = [
         "started",
         "stopping",
         "killed",
         "exited",
         "restart_scheduled",
         "spawn_failed",
+        "anomaly",
     ];
+
+    /// An anomaly, its `what` cleaned and cut to 300 characters.
+    pub fn anomaly(key: IdempotencyKey, what: &str) -> Self {
+        Self::Anomaly {
+            key,
+            what: crate::text::cleaned(what, crate::limits::MAX_MESSAGE_CHARS),
+        }
+    }
+
+    /// How much it matters: an anomaly is an error, and every other event is news.
+    pub fn level(&self) -> LogLevel {
+        match self {
+            Self::Anomaly { .. } => LogLevel::Error,
+            Self::Started
+            | Self::Stopping { .. }
+            | Self::Killed { .. }
+            | Self::Exited { .. }
+            | Self::RestartScheduled { .. }
+            | Self::SpawnFailed { .. } => LogLevel::Info,
+        }
+    }
 }
 
 impl Serialize for Event {

@@ -661,6 +661,8 @@ pub fn daemon_line(event: &armageddon_proto::local_api::bridges::Event, at: At) 
             )
         }
         E::SpawnFailed { os_error, .. } => format!("Couldn't start: {os_error}"),
+        // The daemon's words, as it gave them; the app lane words it.
+        E::Anomaly { what, .. } => what.clone(),
     }
 }
 

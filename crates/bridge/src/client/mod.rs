@@ -107,6 +107,14 @@ impl PreparedAction {
         })
     }
 
+    /// An action already serialised: the bytes the store kept when its key was reserved, sent
+    /// as they are, never serialised again. Refused, like [`new`](Self::new), when they are
+    /// over the 1 MiB a daemon call may carry (§18).
+    pub fn stored(key: IdempotencyKey, body: Vec<u8>) -> Result<Self, CallError> {
+        within_call_limit(body.len())?;
+        Ok(Self { key, body })
+    }
+
     pub fn key(&self) -> &IdempotencyKey {
         &self.key
     }
@@ -161,13 +169,17 @@ impl fmt::Debug for PreparedRequest {
 
 fn serialise<T: Serialize>(value: &T) -> Result<Vec<u8>, CallError> {
     let body = serde_json::to_vec(value).map_err(|e| CallError::Build(e.to_string()))?;
-    if body.len() > MAX_CALL_BODY_BYTES {
+    within_call_limit(body.len())?;
+    Ok(body)
+}
+
+fn within_call_limit(len: usize) -> Result<(), CallError> {
+    if len > MAX_CALL_BODY_BYTES {
         return Err(CallError::Build(format!(
-            "the body is {} bytes, over the {MAX_CALL_BODY_BYTES} a call may carry (SPEC §18)",
-            body.len()
+            "the body is {len} bytes, over the {MAX_CALL_BODY_BYTES} a call may carry (SPEC §18)"
         )));
     }
-    Ok(body)
+    Ok(())
 }
 
 /// One health check, and how many have failed in a row (SPEC §9.1).
@@ -471,6 +483,23 @@ mod tests {
     fn a_token_that_isnt_a_header_is_refused_without_showing_it() {
         let error = BridgeClient::new(base(), "armb_bad\nSECRET").unwrap_err();
         assert!(!format!("{error} {error:?}").contains("SECRET"));
+    }
+
+    #[test]
+    fn stored_bytes_are_sent_as_they_are_up_to_one_mib() {
+        let key = IdempotencyKey::try_from("act_01JFAX3K6Q0W8M9V2B7N4C5D1E").unwrap();
+        // Not what serde would write: a space, and keys out of order.
+        let body = br#"{"kind": "test.echo", "idempotency_key":"act_01JFAX3K6Q0W8M9V2B7N4C5D1E"}"#;
+        let stored = PreparedAction::stored(key.clone(), body.to_vec()).unwrap();
+        assert_eq!(stored.body(), body);
+        assert_eq!(stored.key(), &key);
+        let full = vec![b' '; MAX_CALL_BODY_BYTES];
+        assert!(PreparedAction::stored(key.clone(), full).is_ok());
+        let over = vec![b' '; MAX_CALL_BODY_BYTES + 1];
+        assert!(matches!(
+            PreparedAction::stored(key, over),
+            Err(CallError::Build(_))
+        ));
     }
 
     #[test]

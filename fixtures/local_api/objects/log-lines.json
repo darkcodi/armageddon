@@ -128,5 +128,15 @@
       "kind": "stopping",
       "reason": "shutdown"
     }
+  },
+  {
+    "stream": "daemon",
+    "seq": 9214,
+    "at": "2026-12-15T11:46:00Z",
+    "event": {
+      "kind": "anomaly",
+      "key": "act_01JFAX3K6Q0W8M9V2B7N4C5D1E",
+      "what": "the bridge answered 404 for a key it had taken: it lost the action"
+    }
   }
 ]

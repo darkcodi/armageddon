@@ -166,6 +166,11 @@ pub fn cleaned_message<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>
     Ok(Option::<String>::deserialize(d)?.map(|m| cleaned(&m, MAX_MESSAGE_CHARS)))
 }
 
+/// A required line of free text, [`cleaned`] to [`MAX_MESSAGE_CHARS`] as it is read.
+pub fn cleaned_line<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(cleaned(&String::deserialize(d)?, MAX_MESSAGE_CHARS))
+}
+
 /// A health answer's `version`, [`cleaned`] to [`MAX_LABEL_CHARS`] as it is read.
 pub fn cleaned_version<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     Ok(Option::<String>::deserialize(d)?.map(|v| cleaned(&v, MAX_LABEL_CHARS)))

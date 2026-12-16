@@ -60,31 +60,57 @@ pub fn track(
         return Vec::new();
     }
     let start = registered_at.clamp(from, to);
-    // Every edge inside the range, then the best kind over each stretch between two.
-    let mut edges = vec![from, start, to];
-    for (a, b, _) in reports {
-        edges.extend([(*a).clamp(from, to), (*b).clamp(from, to)]);
+    // One sweep: each report opens at its start and closes at its end, clipped to the range;
+    // between two edges the best open status wins. Sorting is the only cost: n log n for the
+    // daemon's sorted, disjoint timeline (proto's `ScopeCoverage.timeline`), and still right
+    // where reports overlap.
+    let mut edges: Vec<(Timestamp, i8, usize)> = Vec::with_capacity(reports.len() * 2 + 1);
+    for (a, b, status) in reports {
+        let (a, b) = ((*a).clamp(from, to), (*b).clamp(from, to));
+        if a < b {
+            let rank = match status {
+                Status::Failed => 0,
+                Status::Partial => 1,
+                Status::Complete => 2,
+            };
+            edges.push((a, 1, rank));
+            edges.push((b, -1, rank));
+        }
     }
-    edges.sort();
-    edges.dedup();
+    // Registration splits a stretch, as an edge that opens nothing.
+    edges.push((start, 0, 0));
+    edges.sort_by_key(|(at, ..)| *at);
+    const RANKED: [Kind; 3] = [Kind::Failed, Kind::Partial, Kind::Complete];
+    let mut open = [0u32; 3];
     let mut stretches: Vec<(Timestamp, Timestamp, Kind)> = Vec::new();
-    for pair in edges.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
+    let mut cursor = from;
+    let mut push = |a: Timestamp, b: Timestamp, open: &[u32; 3]| {
+        if b <= a {
+            return;
+        }
         let kind = if b <= start {
             Kind::Before
         } else {
-            reports
-                .iter()
-                .filter(|(f, t, _)| *f <= a && *t >= b)
-                .map(|(.., s)| Kind::from(*s))
-                .max()
-                .unwrap_or(Kind::NoData)
+            (0..3)
+                .rev()
+                .find(|&r| open[r] > 0)
+                .map_or(Kind::NoData, |r| RANKED[r])
         };
         match stretches.last_mut() {
             Some(last) if last.2 == kind => last.1 = b,
             _ => stretches.push((a, b, kind)),
         }
+    };
+    for (at, change, rank) in edges {
+        push(cursor, at, &open);
+        cursor = cursor.max(at);
+        match change {
+            1 => open[rank] += 1,
+            -1 => open[rank] = open[rank].saturating_sub(1),
+            _ => {}
+        }
     }
+    push(cursor, to, &open);
     // The scan under way: a short last gap belongs to the stretch before it.
     if let (Some(interval), [.., before, last]) = (interval, stretches.as_slice())
         && last.2 == Kind::NoData
@@ -338,6 +364,32 @@ mod tests {
         // 06:00 sits 30 min before the end of a range ending 06:30: too near "Now".
         let near = marks_words(at("2026-12-14T06:30:00Z"), at("2026-12-15T06:30:00Z"));
         assert_eq!(near, ["12:00", "18:00", "00:00"]);
+    }
+
+    /// A day whose status changes at every one-minute scan: 1,440 segments, as the daemon
+    /// sends them (sorted, disjoint). The bar is drawn at every hover and every tick, so this
+    /// says what one draw costs.
+    #[test]
+    fn a_day_of_one_minute_segments_is_one_walk() {
+        let from = at(FROM);
+        let reports: Vec<_> = (0..1440)
+            .map(|i| {
+                let a = from + jiff::SignedDuration::from_mins(i);
+                let status = if i % 2 == 0 { Complete } else { Partial };
+                (a, a + jiff::SignedDuration::from_mins(1), status)
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let pieces = track(from, at(TO), at("2026-12-01T00:00:00Z"), Some(60), &reports);
+        let took = started.elapsed();
+        eprintln!("1,440 segments: {took:?}");
+        assert_eq!(pieces.len(), 1440);
+        assert!(
+            pieces
+                .windows(2)
+                .all(|w| w[0].to == w[1].from && w[0].kind != w[1].kind)
+        );
+        assert!(took < std::time::Duration::from_millis(5), "{took:?}");
     }
 
     fn marks_words(from: Timestamp, to: Timestamp) -> Vec<String> {

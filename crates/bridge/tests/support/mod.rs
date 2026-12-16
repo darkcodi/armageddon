@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use armageddon_bridge::Pacer;
 use armageddon_bridge::sdk::{
-    Bridge, Clock, Configured, Ctx, Describe, Env, Level, Log, Options, Running, Sdk, Settings,
-    Token,
+    Bridge, Clock, Configured, CrashPoint, Ctx, Describe, Env, Level, Log, Options, Running, Sdk,
+    Settings, Token,
 };
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::Scope;
@@ -131,6 +131,14 @@ impl FakeDaemon {
     }
 
     /// The ids of every event pushed, in the order the pushes came.
+    /// Every outcome pushed, in order.
+    pub fn outcomes(&self) -> Vec<Value> {
+        self.of("/v1/outcomes")
+            .iter()
+            .flat_map(|s| s.body["outcomes"].as_array().cloned().unwrap_or_default())
+            .collect()
+    }
+
     pub fn event_ids(&self) -> Vec<String> {
         self.of("/v1/events")
             .iter()
@@ -245,14 +253,27 @@ fn json_response(status: u16, body: &Value) -> Response {
 }
 
 /// Virtual time: each wait is recorded and passes at once (after a real millisecond, so a
-/// retry loop can't spin).
+/// retry loop can't spin). A [`manual`](Self::manual) clock instead moves only when the test
+/// [`advance`](Self::advance)s it, and a wait ends once it has moved far enough.
 #[derive(Clone, Default)]
 pub struct FakeClock {
     elapsed: Arc<Mutex<Duration>>,
     sleeps: Arc<Mutex<Vec<Duration>>>,
+    manual: bool,
 }
 
 impl FakeClock {
+    pub fn manual() -> Self {
+        Self {
+            manual: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn advance(&self, by: Duration) {
+        *self.elapsed.lock().unwrap() += by;
+    }
+
     pub fn sleeps(&self) -> Vec<Duration> {
         self.sleeps.lock().unwrap().clone()
     }
@@ -264,9 +285,22 @@ impl Pacer for FakeClock {
     }
 
     fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + Send {
-        *self.elapsed.lock().unwrap() += duration;
         self.sleeps.lock().unwrap().push(duration);
-        tokio::time::sleep(Duration::from_millis(1))
+        let elapsed = self.elapsed.clone();
+        let manual = self.manual;
+        let until = {
+            let mut now = elapsed.lock().unwrap();
+            if !manual {
+                *now += duration;
+            }
+            *now + if manual { duration } else { Duration::ZERO }
+        };
+        async move {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            while manual && *elapsed.lock().unwrap() < until {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        }
     }
 }
 
@@ -389,11 +423,22 @@ impl Started {
 }
 
 pub async fn start(bridge: impl Bridge, daemon: &FakeDaemon, dir: &Path) -> Started {
-    let clock = FakeClock::default();
+    start_with(bridge, daemon, dir, FakeClock::default(), |_| {}).await
+}
+
+/// [`start`] on `clock`, with `hook` run at each crash point.
+pub async fn start_with(
+    bridge: impl Bridge,
+    daemon: &FakeDaemon,
+    dir: &Path,
+    clock: FakeClock,
+    hook: impl Fn(CrashPoint) + Send + Sync + 'static,
+) -> Started {
     let lines = Lines::default();
     let running = Sdk::new(bridge, env(&daemon.url, dir))
         .clock(clock.clone())
         .log(lines.log())
+        .at_points(hook)
         .start()
         .await
         .unwrap();

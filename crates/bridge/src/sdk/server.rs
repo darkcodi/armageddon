@@ -3,13 +3,14 @@
 
 use std::sync::Arc;
 
+use armageddon_proto::actions::{ActionReply, ActionRequest};
 use armageddon_proto::error::from_slice;
 use armageddon_proto::limits::MAX_CALL_BODY_BYTES;
 use armageddon_proto::{ErrorBody, ErrorCode, ErrorDetail, Health, SettingsPut, SettingsPutReply};
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
-use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Request, State};
 use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::middleware::{self, Next};
@@ -17,7 +18,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::Serialize;
 
+use super::actions;
 use super::auth::TokenCheck;
+use super::keys::Accept;
 use super::settings::{PutError, Settings};
 use super::shared::Shared;
 
@@ -25,6 +28,7 @@ use super::shared::Shared;
 pub(crate) trait Hooks: Send + Sync + 'static {
     fn validate(&self, settings: &Settings) -> Vec<armageddon_proto::Problem>;
     fn restart_required(&self, old: &Settings, new: &Settings) -> bool;
+    fn check_payload(&self, action: &ActionRequest) -> Vec<armageddon_proto::Problem>;
 }
 
 impl<B: super::Bridge> Hooks for B {
@@ -34,6 +38,10 @@ impl<B: super::Bridge> Hooks for B {
 
     fn restart_required(&self, old: &Settings, new: &Settings) -> bool {
         super::Bridge::restart_required(self, old, new)
+    }
+
+    fn check_payload(&self, action: &ActionRequest) -> Vec<armageddon_proto::Problem> {
+        super::Bridge::check_payload(self, action)
     }
 }
 
@@ -52,8 +60,8 @@ pub(crate) fn router(shared: Arc<Shared>, hooks: Arc<dyn Hooks>, token: TokenChe
     Router::new()
         .route("/v1/health", get(health))
         .route("/v1/settings", get(settings_get).put(settings_put))
-        .route("/v1/actions", post(not_yet))
-        .route("/v1/actions/{key}", get(not_yet))
+        .route("/v1/actions", post(action_post))
+        .route("/v1/actions/{key}", get(action_get))
         .route("/v1/requests", post(not_yet))
         .fallback(not_found)
         .method_not_allowed_fallback(method_not_allowed)
@@ -221,11 +229,86 @@ async fn settings_put(
 }
 
 /// Actions and requests arrive with the SDK's second half (M1-sdk-work).
+/// `POST /v1/actions` (SPEC §9.4).
+async fn action_post(
+    State(app): State<Arc<App>>,
+    bytes: Result<Bytes, BytesRejection>,
+) -> Response {
+    let bytes = match body(bytes) {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    let action: ActionRequest = match from_slice(&bytes) {
+        Ok(action) => action,
+        Err(e) => return detail(StatusCode::BAD_REQUEST, e.to_detail()),
+    };
+    let hash = match action.payload_hash() {
+        Ok(hash) => hash.to_string(),
+        Err(e) => {
+            return error(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                ErrorCode::InvalidPayload,
+                format!("the body can't be put in canonical form: {e}"),
+            );
+        }
+    };
+    let now = app.shared.clock.now();
+    let refusal = actions::check(&app.shared, app.hooks.as_ref(), &action, now);
+    let keys = app.shared.keys.clone();
+    let accepted =
+        tokio::task::spawn_blocking(move || keys.accept(action, hash, refusal, now)).await;
+    match accepted {
+        Ok(Ok(Accept::Taken)) => json(StatusCode::ACCEPTED, &ActionReply::Accepted),
+        Ok(Ok(Accept::Seen(reply))) => json(StatusCode::OK, &reply),
+        Ok(Ok(Accept::Refused(outcome))) => detail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            outcome
+                .error
+                .unwrap_or_else(|| ErrorDetail::new(ErrorCode::InvalidPayload, "refused")),
+        ),
+        Ok(Ok(Accept::Conflict)) => error(
+            StatusCode::CONFLICT,
+            ErrorCode::Conflict,
+            "this key was seen with a different kind, payload or preconditions",
+        ),
+        Ok(Err(e)) => {
+            app.shared
+                .log
+                .error(format!("actions: an action can't be recorded: {e}"));
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                "the action can't be recorded",
+            )
+        }
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "the action can't be recorded",
+        ),
+    }
+}
+
+/// `GET /v1/actions/{idempotency_key}` (SPEC §9.5).
+async fn action_get(State(app): State<Arc<App>>, Path(key): Path<String>) -> Response {
+    let reply = armageddon_proto::IdempotencyKey::try_from(key.as_str())
+        .ok()
+        .and_then(|key| app.shared.keys.get(&key));
+    match reply {
+        Some(reply) => json(StatusCode::OK, &reply),
+        None => error(
+            StatusCode::NOT_FOUND,
+            ErrorCode::NotFound,
+            "this key was never received",
+        ),
+    }
+}
+
 async fn not_yet(_body: Result<Bytes, BytesRejection>) -> Response {
     error(
         StatusCode::SERVICE_UNAVAILABLE,
         ErrorCode::Unavailable,
-        "this bridge doesn't take actions or requests yet",
+        "this bridge doesn't take requests yet",
     )
 }
 

@@ -334,6 +334,7 @@ dependencies = [
 name = "armageddon-bridge"
 version = "0.1.0"
 dependencies = [
+ "armageddon-bridge",
  "armageddon-proto",
  "axum",
  "futures-core",

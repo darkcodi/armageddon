@@ -5,16 +5,18 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 
+use armageddon_proto::actions::ActionRequest;
 use armageddon_proto::error::Problem;
 use armageddon_proto::hello::{Account, ActionKindDecl, BridgeInfo, RequestKindDecl, Scope};
 use armageddon_proto::limits::DEFAULT_MAX_IN_FLIGHT;
 use armageddon_proto::vocab::{StandardActionKind, StandardRequestKind};
 use armageddon_proto::{
-    ActionKind, BridgeState, Event, EventKind, PreconditionName, RequestKind, ScanReport,
-    StatusPush, System, Timestamp,
+    ActionKind, BridgeState, ErrorCode, Event, EventKind, PreconditionName, RequestKind,
+    ScanReport, StatusPush, System, Timestamp,
 };
 use serde_json::Value;
 
+use super::actions::Acted;
 use super::log::Level;
 use super::outbox::{DEFAULT_CAP, Kind, NewItem, PushError};
 use super::settings::{SecretStore, Settings};
@@ -40,6 +42,28 @@ pub trait Bridge: Send + Sync + 'static {
     /// At start, and after each accepted `PUT` or [`Ctx::reconfigure`]: the state, account and
     /// scopes hello announces. An unconfigured bridge answers [`Configured::needs_settings`].
     fn configure(&self, settings: &Settings, ctx: &Ctx) -> impl Future<Output = Configured> + Send;
+
+    /// Performs an action the person approved, exactly as sent (SPEC §12.1): not reworded, not
+    /// sent elsewhere, not split. The SDK calls it at most once per key, across restarts too,
+    /// only for a kind [`Describe`] declared, with only the preconditions declared for it, and
+    /// never after its deadline. Actions come one at a time, so a slow one holds up the rest:
+    /// give the outside calls your own timeouts, and answer [`Acted::Unknown`] when one runs
+    /// out. `test.echo` never comes here: the SDK performs it.
+    ///
+    /// Check every precondition the action carries before acting, and answer
+    /// [`Acted::precondition_failed`] when one doesn't hold.
+    fn act(&self, action: &ActionRequest, ctx: &Ctx) -> impl Future<Output = Acted> + Send {
+        let _ = (action, ctx);
+        async { Acted::failed(ErrorCode::Internal, "this bridge performs no actions") }
+    }
+
+    /// Problems with an action's payload, beyond what its kind's schema says: each one's path
+    /// below `payload`. Any problem refuses the action with `422 invalid_payload` before it is
+    /// taken (SPEC §9.4). A standard kind's payload is already read by its schema; a vendor
+    /// kind's is checked only here. Never called for `test.echo`.
+    fn check_payload(&self, _action: &ActionRequest) -> Vec<Problem> {
+        Vec::new()
+    }
 
     /// How the SDK runs this bridge.
     fn options(&self) -> Options {

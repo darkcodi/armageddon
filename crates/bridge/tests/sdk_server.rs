@@ -320,7 +320,7 @@ async fn settings_survive_a_restart() {
     assert_eq!(last.body["state"], "ok");
 }
 
-/// Actions and requests come with M1-sdk-work: until then they are `503`, a §16 body.
+/// Requests come with M1-sdk-ask: until then they are `503`, a §16 body.
 #[tokio::test]
 async fn an_unknown_endpoint_or_method_gets_a_spec_error_body() {
     let daemon = FakeDaemon::accepting().await;
@@ -329,7 +329,7 @@ async fn an_unknown_endpoint_or_method_gets_a_spec_error_body() {
     for (method, path, expected) in [
         ("GET", "/v1/nothing", 404),
         ("DELETE", "/v1/health", 405),
-        ("POST", "/v1/actions", 503),
+        ("POST", "/v1/requests", 503),
     ] {
         let (status, error) = body(
             http()

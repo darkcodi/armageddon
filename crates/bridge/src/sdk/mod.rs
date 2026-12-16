@@ -3,7 +3,9 @@
 //! - serves SPEC §9 on `127.0.0.1`, checking the token on every call in constant time;
 //! - says hello at start, even unconfigured, and after every change (§7.4, §7.5);
 //! - keeps the settings and their secrets (§9.2, §9.3, §14);
-//! - pushes through a durable outbox, at least once and in order (§17.1).
+//! - pushes through a durable outbox, at least once and in order (§17.1);
+//! - performs actions at most once per key, across restarts too, never after their deadline,
+//!   and `test.echo` itself (§9.4, §9.5, §12).
 //!
 //! ```no_run
 //! use armageddon_bridge::sdk::{self, Bridge, Configured, Ctx, Describe, Settings};
@@ -30,13 +32,15 @@
 //!
 //! # Its own state
 //!
-//! In `ARMAGEDDON_STATE_DIR`: `settings.json`, `secrets.json` and `outbox/`, all owner-only.
+//! In `ARMAGEDDON_STATE_DIR`: `settings.json`, `secrets.json`, `outbox/` and `actions/`, all
+//! owner-only.
 //!
 //! # Its log
 //!
 //! Each line on stderr is `<level> <text>` ([`Log`]). It says what the SDK did and why, and
 //! never holds a token or a secret.
 
+mod actions;
 mod auth;
 mod bridge;
 mod clock;
@@ -45,8 +49,10 @@ mod env;
 mod fsutil;
 mod hello;
 mod journal;
+mod keys;
 mod log;
 mod outbox;
+mod points;
 mod push;
 mod server;
 mod settings;
@@ -60,6 +66,7 @@ use armageddon_proto::LoopbackUrl;
 use armageddon_proto::error::Problem;
 use tokio::task::JoinHandle;
 
+pub use actions::Acted;
 pub use bridge::{Bridge, Configured, Ctx, Describe, Options};
 pub use clock::{Clock, SystemClock};
 pub use env::{
@@ -67,12 +74,15 @@ pub use env::{
 };
 pub use log::{Level, Log};
 pub use outbox::{DEFAULT_CAP, MAX_ITEM_BYTES, PushError};
+pub use points::{CrashPoint, PAUSE_VAR};
 pub use settings::{FileSecrets, SecretStore, Settings};
 
 use auth::TokenCheck;
 use clock::SharedClock;
 use daemon::Daemon;
+use keys::KeyStore;
 use outbox::Outbox;
+use points::Points;
 use settings::SettingsStore;
 use shared::Shared;
 
@@ -93,6 +103,8 @@ pub enum StartError {
     Settings(std::io::Error),
     #[error("the outbox can't be opened: {0}")]
     Outbox(std::io::Error),
+    #[error("the actions' journal can't be opened: {0}")]
+    Actions(std::io::Error),
     #[error("the daemon's client can't be made: {0}")]
     Client(String),
     #[error("can't serve on 127.0.0.1:{port}: {error}")]
@@ -113,7 +125,7 @@ impl StartError {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::Env(_) | Self::Describe(_) | Self::StateDir(_) | Self::Settings(_) => EX_CONFIG,
-            Self::Outbox(_) | Self::Client(_) | Self::Bind { .. } => 1,
+            Self::Outbox(_) | Self::Actions(_) | Self::Client(_) | Self::Bind { .. } => 1,
         }
     }
 }
@@ -167,6 +179,7 @@ pub struct Sdk<B> {
     env: Env,
     clock: SharedClock,
     log: Log,
+    points: Points,
 }
 
 impl<B: Bridge> Sdk<B> {
@@ -176,7 +189,16 @@ impl<B: Bridge> Sdk<B> {
             env,
             clock: SharedClock::new(SystemClock::new()),
             log: Log::stderr(),
+            points: Points::from_env(),
         }
+    }
+
+    /// Runs `hook` at each [`CrashPoint`] the bridge passes, in the SDK's own thread: a test
+    /// moves its clock there, say.
+    #[cfg(feature = "crash-points")]
+    pub fn at_points(mut self, hook: impl Fn(CrashPoint) + Send + Sync + 'static) -> Self {
+        self.points = self.points.with_hook(Arc::new(hook));
+        self
     }
 
     /// The clock every wait and every time runs on: tests pass a virtual one.
@@ -197,6 +219,7 @@ impl<B: Bridge> Sdk<B> {
             env,
             clock,
             log,
+            points,
         } = self;
         let options = bridge.options();
         let described = bridge
@@ -219,6 +242,19 @@ impl<B: Bridge> Sdk<B> {
         .await
         .map_err(|e| StartError::Outbox(std::io::Error::other(e)))?
         .map_err(StartError::Outbox)?;
+        let outbox = Arc::new(outbox);
+        let (queue, queued) = tokio::sync::mpsc::unbounded_channel();
+        let keys = tokio::task::spawn_blocking({
+            let dir = state_dir.join("actions");
+            let log = log.clone();
+            let outbox = outbox.clone();
+            let points = points.clone();
+            let now = clock.now();
+            move || KeyStore::open(&dir, log, outbox, points, queue, now)
+        })
+        .await
+        .map_err(|e| StartError::Actions(std::io::Error::other(e)))?
+        .map_err(StartError::Actions)?;
         let daemon = Daemon::new(env.daemon.clone(), &env.token).map_err(StartError::Client)?;
 
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", env.port))
@@ -241,9 +277,11 @@ impl<B: Bridge> Sdk<B> {
             clock,
             log.clone(),
             state_dir,
-            Arc::new(outbox),
+            outbox,
             daemon,
             settings,
+            Arc::new(keys),
+            points,
             described,
             base_url.clone(),
         ));
@@ -268,6 +306,7 @@ impl<B: Bridge> Sdk<B> {
 
         shared.request_configure();
         let tasks = vec![
+            tokio::spawn(actions::executor(shared.clone(), bridge.clone(), queued)),
             tokio::spawn(hello::announcer(shared.clone(), bridge)),
             tokio::spawn(push::pusher(shared.clone())),
             tokio::spawn(push::status_pusher(shared.clone())),

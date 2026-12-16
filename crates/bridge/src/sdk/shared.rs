@@ -16,8 +16,10 @@ use tokio::sync::{Notify, watch};
 use super::bridge::Configured;
 use super::clock::SharedClock;
 use super::daemon::Daemon;
+use super::keys::KeyStore;
 use super::log::Log;
 use super::outbox::{Kind, NewItem, Outbox, PushError};
+use super::points::Points;
 use super::settings::SettingsStore;
 
 /// What the announcer has been asked to do: configure again (then hello), or hello alone.
@@ -52,6 +54,8 @@ struct Own {
     hello_refused: Option<String>,
     /// Events were refused at the outbox's cap.
     outbox_full: bool,
+    /// An action is still running past its deadline.
+    act_overdue: bool,
     /// What the daemon last heard: hello's state, or the last status push.
     told: Option<StatusPush>,
 }
@@ -63,6 +67,8 @@ pub(crate) struct Shared {
     pub(crate) outbox: Arc<Outbox>,
     pub(crate) daemon: Daemon,
     pub(crate) settings: SettingsStore,
+    pub(crate) keys: Arc<KeyStore>,
+    pub(crate) points: Points,
     pub(crate) described: Described,
     pub(crate) base_url: LoopbackUrl,
     own: Mutex<Own>,
@@ -100,6 +106,8 @@ impl Shared {
         outbox: Arc<Outbox>,
         daemon: Daemon,
         settings: SettingsStore,
+        keys: Arc<KeyStore>,
+        points: Points,
         described: Described,
         base_url: LoopbackUrl,
     ) -> Self {
@@ -110,6 +118,8 @@ impl Shared {
             outbox,
             daemon,
             settings,
+            keys,
+            points,
             described,
             base_url,
             own: Mutex::new(Own {
@@ -118,6 +128,7 @@ impl Shared {
                 auth_failed: false,
                 hello_refused: None,
                 outbox_full: false,
+                act_overdue: false,
                 told: None,
             }),
             status_changed: watch::Sender::new(0),
@@ -146,6 +157,9 @@ impl Shared {
             },
             None => status(BridgeState::Degraded, "Starting"),
         });
+        if own.act_overdue && current.state == BridgeState::Ok {
+            current = status(BridgeState::Degraded, "An action has run past its deadline");
+        }
         if own.outbox_full && current.state == BridgeState::Ok {
             current = status(
                 BridgeState::Degraded,
@@ -197,6 +211,11 @@ impl Shared {
 
     pub(crate) fn set_status(&self, status: StatusPush) {
         self.own().status = Some(status);
+        self.changed();
+    }
+
+    pub(crate) fn set_act_overdue(&self, overdue: bool) {
+        self.own().act_overdue = overdue;
         self.changed();
     }
 

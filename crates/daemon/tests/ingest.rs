@@ -335,11 +335,11 @@ async fn each_thing_section_8_1_lists_is_a_problem_of_its_own() {
             "base_url",
             Box::new(|h| h["base_url"] = json!("http://localhost:47900")),
         ),
-        ("settings_schema", {
+        ("settings_schema.type", {
             let s = bad_schema.clone();
             Box::new(move |h| h["settings_schema"] = s)
         }),
-        ("action_kinds[1].payload_schema", {
+        ("action_kinds[1].payload_schema.type", {
             let s = bad_schema.clone();
             Box::new(move |h| {
                 push(
@@ -349,7 +349,7 @@ async fn each_thing_section_8_1_lists_is_a_problem_of_its_own() {
                 );
             })
         }),
-        ("request_kinds[1].params_schema", {
+        ("request_kinds[1].params_schema.type", {
             let s = bad_schema.clone();
             Box::new(move |h| {
                 push(
@@ -359,7 +359,7 @@ async fn each_thing_section_8_1_lists_is_a_problem_of_its_own() {
                 )
             })
         }),
-        ("request_kinds[1].result_schema", {
+        ("request_kinds[1].result_schema.type", {
             let s = bad_schema.clone();
             Box::new(move |h| {
                 push(
@@ -374,6 +374,42 @@ async fn each_thing_section_8_1_lists_is_a_problem_of_its_own() {
             Box::new(|h| {
                 h["settings_schema"] =
                     json!({"$schema": "http://json-schema.org/draft-07/schema#"});
+            }),
+        ),
+        // Patterns that need backtracking (SPEC §8.1), at the pattern's own place.
+        (
+            "settings_schema.properties.handle.pattern",
+            Box::new(|h| {
+                h["settings_schema"] =
+                    json!({"properties": {"handle": {"pattern": "^(?=.*[a-z])\\w+$"}}});
+            }),
+        ),
+        (
+            "request_kinds[1].params_schema.properties.q.pattern",
+            Box::new(|h| {
+                push(
+                    h,
+                    "request_kinds",
+                    json!({"kind": "x.slack.lookup",
+                           "params_schema": {"properties": {"q": {"pattern": "(\\w)\\1"}}}}),
+                );
+            }),
+        ),
+        (
+            "settings_schema.patternProperties.(?<=x)y",
+            Box::new(|h| {
+                h["settings_schema"] = json!({"patternProperties": {"(?<=x)y": {}}});
+            }),
+        ),
+        (
+            "action_kinds[1].payload_schema.patternProperties.(a)\\1",
+            Box::new(|h| {
+                push(
+                    h,
+                    "action_kinds",
+                    json!({"kind": "x.slack.huddle", "label": "H",
+                           "payload_schema": {"patternProperties": {"(a)\\1": {}}}}),
+                );
             }),
         ),
     ];

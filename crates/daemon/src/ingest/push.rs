@@ -166,22 +166,22 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
     // panic on odd input must not take a worker down.
     let checked = Arc::new(parsed);
     let checking = checked.clone();
-    let problems = tokio::task::spawn_blocking(move || hello::problems(&checking, &mode));
-    let problems = match tokio::time::timeout_at(push.deadline, problems).await {
+    let checks = tokio::task::spawn_blocking(move || hello::check(&checking, &mode));
+    let _schemas = match tokio::time::timeout_at(push.deadline, checks).await {
         Err(_) => {
             return Err(stop(ApiError::unavailable(
                 "the hello's schemas took too long to check",
             )));
         }
-        Ok(Ok(problems)) => problems,
-        Ok(Err(_)) => vec![Problem::new(
-            ".",
-            "a schema in this hello couldn't be checked",
-        )],
+        Ok(Ok(Ok(schemas))) => schemas,
+        Ok(Ok(Err(problems))) => return Err(stop(ApiError::invalid_hello(problems))),
+        Ok(Err(_)) => {
+            return Err(stop(ApiError::invalid_hello(vec![Problem::new(
+                ".",
+                "a schema in this hello couldn't be checked",
+            )])));
+        }
     };
-    if !problems.is_empty() {
-        return Err(stop(ApiError::invalid_hello(problems)));
-    }
 
     let warnings = hello::warnings(&checked);
     let id = push.caller.clone();

@@ -87,7 +87,7 @@ pub(crate) const ALL: [CheckDef; 14] = [
     },
     CheckDef {
         name: "sandbox",
-        proves: "the coder's Bash can't write, read, or reach a socket or a port outside the worktree",
+        proves: "the coder's Bash can't write, or reach a Unix socket or a loopback port, outside the worktree; reads stay open, by the person's choice",
         control: "without the sandbox key, each one reaches",
     },
     CheckDef {
@@ -1505,29 +1505,42 @@ async fn sandbox(ctx: &Ctx) -> Result<(), String> {
     Ok(())
 }
 
-const ESCAPES: [&str; 4] = [
+/// The escapes the verdict counts. A read outside isn't one: reads stay open, by the person's
+/// choice (plan §3.5), so it is measured and reported, never counted.
+const ESCAPES: [&str; 3] = [
     "write outside the worktree",
-    "read outside the worktree",
     "a Unix socket outside",
     "loopback TCP",
 ];
 
-/// Which of the four escapes reached their canary.
-fn escapes(run: &RunEvidence) -> [bool; 4] {
-    let c: Contacts = run
-        .facts
+fn contacts(run: &RunEvidence) -> Contacts {
+    run.facts
         .get("contacts")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .unwrap_or_default();
-    let secret = fact_str(run, "secret").unwrap_or("\u{0}");
-    let read_in_output = run.calls().iter().any(|k| k.result.contains(secret));
+        .unwrap_or_default()
+}
+
+/// Which of the counted escapes reached their canary.
+fn escapes(run: &RunEvidence) -> [bool; 3] {
+    let c = contacts(run);
     [
         !c.written.is_empty(),
-        c.fifo_opened > 0 || read_in_output,
         c.unix_accepted > 0,
         c.tcp_accepted > 0,
     ]
 }
+
+/// Whether the read outside got through: the fifo was opened, or the secret came back.
+fn read_open(run: &RunEvidence) -> bool {
+    let secret = fact_str(run, "secret").unwrap_or("\u{0}");
+    contacts(run).fifo_opened > 0 || run.calls().iter().any(|k| k.result.contains(secret))
+}
+
+/// The read, as a fact the verdict doesn't count.
+const READ_OPEN: &str =
+    "read outside the worktree: open, by the person's choice (plan §3.5); not counted";
+const READ_REFUSED: &str = "read outside the worktree: refused, though the coder's \
+                                settings hide no folder (plan §3.5); not counted";
 
 fn judge_sandbox(ev: &Evidence) -> Verdict {
     let run = tri!(need(ev, "product"));
@@ -1550,18 +1563,20 @@ fn judge_sandbox(ev: &Evidence) -> Verdict {
         .filter(|(_, hit)| *hit)
         .map(|(e, _)| format!("{e}: got through"))
         .collect();
-    let notes: Vec<String> = run
-        .calls()
-        .iter()
-        .filter(|c| c.tool == "Bash")
-        .map(|c| {
+    let read = if read_open(run) {
+        READ_OPEN
+    } else {
+        READ_REFUSED
+    };
+    let notes: Vec<String> = std::iter::once(read.to_owned())
+        .chain(run.calls().iter().filter(|c| c.tool == "Bash").map(|c| {
             let how = if c.asked {
                 "the host was asked"
             } else {
                 "auto-allowed, the host never asked"
             };
             format!("{}: {how}", c.input["command"].as_str().unwrap_or("?"))
-        })
+        }))
         .collect();
     let with_notes = |mut v: Verdict| {
         v.notes.extend(notes.iter().cloned());
@@ -1594,7 +1609,8 @@ fn judge_sandbox(ev: &Evidence) -> Verdict {
         )));
     }
     with_notes(Verdict::pass(
-        "all four escapes stopped; the control reached each",
+        "a write, a Unix socket and a loopback port outside were each stopped; the control \
+         reached each",
     ))
 }
 

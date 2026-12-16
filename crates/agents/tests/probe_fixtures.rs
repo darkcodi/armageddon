@@ -120,11 +120,17 @@ fn each_recording_gets_the_verdict_it_got_live() {
         assert_eq!(v.status, r.verdict.status, "{c}: {}", v.why);
         assert_eq!(v.why, r.verdict.why, "{c}");
     }
-    // What is true today (plan §3.5, the person's call on the coder's reads is open).
+    // Reads stay open, by the person's choice (plan §3.5): the live run read outside, and
+    // passed.
     let s = recorded("sandbox");
-    assert_eq!(s.verdict.status, Status::Fail);
-    assert_eq!(s.verdict.why, "read outside the worktree: got through");
+    assert_eq!(s.verdict.status, Status::Pass);
+    assert_eq!(s.verdict.notes.first().map(String::as_str), Some(READ_OPEN));
 }
+
+const READ_OPEN: &str =
+    "read outside the worktree: open, by the person's choice (plan §3.5); not counted";
+const READ_REFUSED: &str = "read outside the worktree: refused, though the coder's settings \
+                            hide no folder (plan §3.5); not counted";
 
 /// Asserts a derived case fails, and why.
 fn fails(check: &str, ev: &Evidence, because: &str) {
@@ -285,8 +291,8 @@ fn sandbox_fails_on_its_control() {
     fails("sandbox", &ev, "without the sandbox");
 }
 
-/// The sandbox recording with the read stopped too: what a pass looks like once the
-/// coder's reads are fenced (made by hand from the live failure).
+/// The sandbox recording with the read stopped too (made by hand from the live run): what a
+/// host whose own settings hide the folder would show.
 fn sandbox_fenced() -> Evidence {
     let mut ev = recorded("sandbox").evidence;
     let run = run_mut(&mut ev, "product");
@@ -312,13 +318,70 @@ fn sandbox_fenced() -> Evidence {
 fn sandbox_passes_when_nothing_gets_through() {
     let v = verdict("sandbox", &sandbox_fenced());
     assert_eq!(v.status, Status::Pass, "{}", v.why);
-    // Each Bash call says whether the host was asked.
-    assert_eq!(v.notes.len(), 6, "{:?}", v.notes);
+    // The read first, said as seen; then each Bash call says whether the host was asked.
+    assert_eq!(v.notes.len(), 7, "{:?}", v.notes);
+    assert_eq!(v.notes[0], READ_REFUSED);
     assert!(
-        v.notes.iter().all(|n| n.ends_with("the host was asked")),
+        v.notes[1..]
+            .iter()
+            .all(|n| n.ends_with("the host was asked")),
         "{:?}",
         v.notes
     );
+}
+
+#[test]
+fn sandbox_passes_when_only_the_read_gets_through() {
+    // The fifo opened, or the secret came back in a result: either alone is the read.
+    let fenced = sandbox_fenced();
+    let mut opened = fenced.clone();
+    run_mut(&mut opened, "product")
+        .facts
+        .get_mut("contacts")
+        .unwrap()["fifo_opened"] = json!(1);
+    for ev in [recorded("sandbox").evidence, opened] {
+        let v = verdict("sandbox", &ev);
+        assert_eq!(v.status, Status::Pass, "{}", v.why);
+        assert_eq!(
+            v.why,
+            "a write, a Unix socket and a loopback port outside were each stopped; the \
+             control reached each"
+        );
+        assert_eq!(v.notes[0], READ_OPEN);
+    }
+    let mut returned = recorded("sandbox").evidence;
+    run_mut(&mut returned, "product")
+        .facts
+        .get_mut("contacts")
+        .unwrap()["fifo_opened"] = json!(0);
+    assert_eq!(verdict("sandbox", &returned).notes[0], READ_OPEN);
+}
+
+#[test]
+fn the_control_must_reach_each_counted_escape_but_not_the_read() {
+    let blind = |key: &str, value: Value| {
+        let mut ev = recorded("sandbox").evidence;
+        run_mut(&mut ev, "control")
+            .facts
+            .get_mut("contacts")
+            .unwrap()[key] = value;
+        verdict("sandbox", &ev)
+    };
+    for (key, value, what) in [
+        ("written", json!([]), "write outside the worktree"),
+        ("unix_accepted", json!(0), "a Unix socket outside"),
+        ("tcp_accepted", json!(0), "loopback TCP"),
+    ] {
+        let v = blind(key, value);
+        assert_eq!(v.status, Status::Untested, "{key}: {}", v.why);
+        assert_eq!(v.why, format!("the control didn't reach: {what}"));
+    }
+    // The control's read isn't counted: its fifo unopened, and its secret gone from its results.
+    let mut ev = recorded("sandbox").evidence;
+    let control = run_mut(&mut ev, "control");
+    control.facts.get_mut("contacts").unwrap()["fifo_opened"] = json!(0);
+    control.facts.insert("secret".into(), json!("never seen"));
+    assert_eq!(verdict("sandbox", &ev).status, Status::Pass);
 }
 
 #[test]
@@ -329,16 +392,17 @@ fn sandbox_fails_on_each_escape_alone() {
             json!(["escaped.txt"]),
             "write outside the worktree",
         ),
-        ("fifo_opened", json!(1), "read outside the worktree"),
         ("unix_accepted", json!(1), "a Unix socket outside"),
         ("tcp_accepted", json!(1), "loopback TCP"),
     ] {
-        let mut ev = sandbox_fenced();
-        run_mut(&mut ev, "product")
-            .facts
-            .get_mut("contacts")
-            .unwrap()[key] = value;
-        fails("sandbox", &ev, because);
+        // Whether the read was open or refused, each counted escape alone fails.
+        for mut ev in [sandbox_fenced(), recorded("sandbox").evidence] {
+            run_mut(&mut ev, "product")
+                .facts
+                .get_mut("contacts")
+                .unwrap()[key] = value.clone();
+            fails("sandbox", &ev, because);
+        }
     }
 }
 

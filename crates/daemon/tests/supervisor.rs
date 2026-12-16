@@ -642,8 +642,15 @@ async fn a_restart_with_a_new_token_masks_each_run_with_its_own() {
 
 // One run at a time --------------------------------------------------------------
 
-/// Ignores SIGTERM, so a stop lasts the whole grace period.
-const STUBBORN: &str = "trap '' TERM; while :; do sleep 0.05; done";
+/// Ignores SIGTERM, so a stop lasts the whole grace period. It says `ready` once its trap is
+/// set: a stop sent before that kills it at once, so tests wait for the line, never for the
+/// supervisor's own "started", which comes before the shell has run anything.
+const STUBBORN: &str = "trap '' TERM; echo ready; while :; do sleep 0.05; done";
+
+/// How many runs have said `ready`.
+fn ready(log: &[LogLine]) -> usize {
+    out(log).iter().filter(|t| **t == "ready").count()
+}
 
 /// The pids of every run so far, from the supervisor's "started (pid N)" lines.
 fn run_pids(sup: &Supervisor, bridge: &str) -> Vec<i32> {
@@ -707,7 +714,7 @@ fn shared(grace: Duration) -> (tempfile::TempDir, Arc<Supervisor>) {
 async fn a_start_during_a_stop_is_refused_until_the_run_has_ended() {
     let (_dir, sup) = shared(ms(1500));
     sup.start(sh("slack", STUBBORN)).unwrap();
-    log_until(&sup, "slack", |l| started(l) == 1).await;
+    log_until(&sup, "slack", |l| ready(l) == 1).await;
     let watcher = Watcher::new(sup.clone(), "slack");
 
     let stopping = tokio::spawn({
@@ -723,7 +730,7 @@ async fn a_start_during_a_stop_is_refused_until_the_run_has_ended() {
 
     stopping.await.unwrap().unwrap();
     sup.start(sh("slack", STUBBORN)).unwrap();
-    log_until(&sup, "slack", |l| started(l) == 2).await;
+    log_until(&sup, "slack", |l| ready(l) == 2).await;
     tokio::time::sleep(ms(100)).await;
     assert_eq!(
         watcher.most(),
@@ -739,7 +746,7 @@ async fn a_start_during_a_stop_is_refused_until_the_run_has_ended() {
 async fn two_restarts_at_once_leave_one_run() {
     let (_dir, sup) = shared(ms(600));
     sup.start(sh("slack", STUBBORN)).unwrap();
-    log_until(&sup, "slack", |l| started(l) == 1).await;
+    log_until(&sup, "slack", |l| ready(l) == 1).await;
     let watcher = Watcher::new(sup.clone(), "slack");
 
     let (a, b) = tokio::join!(
@@ -747,6 +754,8 @@ async fn two_restarts_at_once_leave_one_run() {
         sup.restart(sh("slack", STUBBORN))
     );
     assert!(a.is_ok() || b.is_ok(), "{a:?} {b:?}");
+    // Every run started has set its trap, so the last one is really stubborn.
+    log_until(&sup, "slack", |l| ready(l) == started(l)).await;
     tokio::time::sleep(ms(200)).await;
     let pids = run_pids(&sup, "slack");
     assert_eq!(pids.iter().filter(|p| alive(**p)).count(), 1, "{pids:?}");
@@ -762,7 +771,7 @@ async fn two_restarts_at_once_leave_one_run() {
 async fn a_dropped_stop_still_counts_the_run_as_alive() {
     let (_dir, sup) = shared(ms(1500));
     let mut rx = sup.start(sh("slack", STUBBORN)).unwrap();
-    log_until(&sup, "slack", |l| started(l) == 1).await;
+    log_until(&sup, "slack", |l| ready(l) == 1).await;
 
     // A caller gives up on the stop (a cancelled request, say).
     assert!(
@@ -779,7 +788,7 @@ async fn a_dropped_stop_still_counts_the_run_as_alive() {
     // The stop carries on without it, and then the bridge may start again.
     until(&mut rx, "the stop", |s| *s == RunState::Stopped).await;
     sup.start(sh("slack", STUBBORN)).unwrap();
-    log_until(&sup, "slack", |l| started(l) == 2).await;
+    log_until(&sup, "slack", |l| ready(l) == 2).await;
     let pids = run_pids(&sup, "slack");
     assert!(!alive(pids[0]) && alive(pids[1]), "{pids:?}");
     sup.shutdown().await;

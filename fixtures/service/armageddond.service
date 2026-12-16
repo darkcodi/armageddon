@@ -1,0 +1,14 @@
+# armageddon-service: written by `armctl service install`, which may rewrite or remove it. Settings go in config.toml.
+[Unit]
+Description=Armageddon daemon
+
+[Service]
+Type=notify
+ExecStart="/opt/armageddon/bin/armageddond"
+Restart=on-failure
+RestartSec=5
+# 78: a configuration it can't use; 69: another daemon has its folder, socket or port.
+RestartPreventExitStatus=78 69
+
+[Install]
+WantedBy=default.target

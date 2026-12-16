@@ -1,0 +1,611 @@
+//! `armctl service` against a stand-in service manager: a script that records its arguments.
+//! No test runs the real `systemctl --user` or `launchctl`, or writes outside its own folder:
+//! armctl runs with a cleared environment, HOME in that folder, a PATH holding only the
+//! stand-ins, and the hidden flags pointing there too.
+
+#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::Arc;
+
+use armageddon_core::secrets::MemorySecrets;
+use armageddond::daemon::{Config, Daemon, Tuning};
+use armageddond::timer::SystemTimer;
+use serde_json::Value;
+
+const UNIT: &str = "armageddond.service";
+const LABEL: &str = "armageddon.daemon";
+
+#[derive(Clone, Copy, PartialEq)]
+enum Os {
+    Linux,
+    Macos,
+}
+
+impl Os {
+    fn flag(self) -> &'static str {
+        match self {
+            Os::Linux => "linux",
+            Os::Macos => "macos",
+        }
+    }
+
+    fn manager(self) -> &'static str {
+        match self {
+            Os::Linux => "systemctl",
+            Os::Macos => "launchctl",
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Os::Linux => UNIT,
+            Os::Macos => LABEL,
+        }
+    }
+
+    fn file_name(self) -> String {
+        match self {
+            Os::Linux => UNIT.to_owned(),
+            Os::Macos => format!("{LABEL}.plist"),
+        }
+    }
+}
+
+/// A folder holding HOME, the service's folder, the stand-in managers and two daemons.
+struct Place {
+    root: tempfile::TempDir,
+    os: Os,
+}
+
+impl Place {
+    fn new(os: Os) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let place = Self { root, os };
+        for folder in ["home", "bin", "services", "one", "two"] {
+            std::fs::create_dir(place.path(folder)).unwrap();
+        }
+        for name in ["systemctl", "launchctl"] {
+            let script = format!(
+                r#"#!/bin/sh
+PATH=/usr/bin:/bin
+printf '%s\n' "$*" >> '{calls}'
+code=$(sed -n "s|^$*=||p" '{fail}' 2>/dev/null)
+if [ -n "$code" ]; then echo "it failed" >&2; exit "$code"; fi
+case "$*" in
+  "--user show "*) cat '{state}' 2>/dev/null; exit 0 ;;
+  "print "*) if [ -f '{state}' ]; then cat '{state}'; exit 0; fi
+    echo 'Could not find service' >&2; exit 113 ;;
+esac
+exit 0
+"#,
+                calls = place.calls_file().display(),
+                state = place.path("state").display(),
+                fail = place.path("fail").display(),
+            );
+            executable(&place.path("bin").join(name), &script);
+        }
+        for daemon in ["one", "two"] {
+            executable(&place.daemon(daemon), "#!/bin/sh\nexit 0\n");
+        }
+        place
+    }
+
+    fn path(&self, rest: &str) -> PathBuf {
+        self.root.path().join(rest)
+    }
+
+    fn home(&self) -> PathBuf {
+        self.path("home")
+    }
+
+    fn calls_file(&self) -> PathBuf {
+        self.path("calls")
+    }
+
+    fn daemon(&self, which: &str) -> PathBuf {
+        self.path(which).join("armageddond")
+    }
+
+    fn file(&self) -> PathBuf {
+        self.path("services").join(self.os.file_name())
+    }
+
+    /// What the stand-in manager was asked, a line each.
+    fn calls(&self) -> Vec<String> {
+        std::fs::read_to_string(self.calls_file())
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The manager exits `code` when asked `args`.
+    fn fail(&self, args: &str, code: i32) {
+        std::fs::write(self.path("fail"), format!("{args}={code}\n")).unwrap();
+    }
+
+    /// What the manager says when asked how the service is.
+    fn set_state(&self, text: &str) {
+        std::fs::write(self.path("state"), text).unwrap();
+    }
+
+    /// `armctl service <args>` with the daemon in folder `daemon` as the binary beside it.
+    fn armctl(&self, daemon: &str, args: &[&str]) -> Output {
+        self.armctl_at(&self.daemon(daemon), args)
+    }
+
+    fn armctl_at(&self, daemon: &Path, args: &[&str]) -> Output {
+        let bin = self.path("bin");
+        Command::new(env!("CARGO_BIN_EXE_armctl"))
+            .env_clear()
+            .env("HOME", self.home())
+            .env("PATH", &bin)
+            .arg("service")
+            .args(args)
+            .args(["--os", self.os.flag()])
+            .arg("--service-dir")
+            .arg(self.path("services"))
+            .arg("--manager")
+            .arg(bin.join(self.os.manager()))
+            .arg("--daemon")
+            .arg(daemon)
+            .output()
+            .unwrap()
+    }
+
+    fn ok(&self, daemon: &str, args: &[&str]) -> String {
+        let output = self.armctl(daemon, args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            text(&output.stderr)
+        );
+        text(&output.stdout)
+    }
+
+    fn status(&self, socket: &Path, json: bool) -> String {
+        let socket = socket.display().to_string();
+        let mut args = vec!["status", "--socket", &socket];
+        if json {
+            args.push("--json");
+        }
+        self.ok("one", &args)
+    }
+
+    /// What installing the same file again asks the manager, in order, when the service
+    /// `runs` or isn't loaded.
+    fn ensures(&self, runs: bool) -> Vec<String> {
+        match self.os {
+            Os::Linux => vec![
+                format!("--user show {UNIT} --property=ActiveState --property=ExecMainStatus"),
+                "--user daemon-reload".to_owned(),
+                format!("--user enable --now {UNIT}"),
+            ],
+            Os::Macos => {
+                let mut calls = vec![format!("print gui/{}/{LABEL}", uid())];
+                if !runs {
+                    calls.push(format!("bootstrap gui/{} {}", uid(), self.file().display()));
+                }
+                calls.push(format!("kickstart gui/{}/{LABEL}", uid()));
+                calls
+            }
+        }
+    }
+
+    /// What installing anew asks the manager, in order.
+    fn installs(&self) -> Vec<String> {
+        match self.os {
+            Os::Linux => vec![
+                "--user daemon-reload".to_owned(),
+                format!("--user enable --now {UNIT}"),
+            ],
+            Os::Macos => vec![
+                format!("bootstrap gui/{} {}", uid(), self.file().display()),
+                format!("kickstart gui/{}/{LABEL}", uid()),
+            ],
+        }
+    }
+}
+
+/// What the manager says of a running service.
+fn running(os: Os) -> &'static str {
+    match os {
+        Os::Linux => "ExecMainStatus=0\nActiveState=active\n",
+        Os::Macos => {
+            "gui/501/armageddon.daemon = {\n\tstate = running\n\tlast exit code = (never exited)\n}\n"
+        }
+    }
+}
+
+fn executable(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// This account's uid, as launchctl's domain names it: the owner of a file it made.
+fn uid() -> u32 {
+    let probe = tempfile::NamedTempFile::new().unwrap();
+    probe.as_file().metadata().unwrap().uid()
+}
+
+fn mtime(path: &Path) -> (i64, i64) {
+    let meta = std::fs::metadata(path).unwrap();
+    (meta.mtime(), meta.mtime_nsec())
+}
+
+#[test]
+fn install_writes_its_file_then_starts_it_and_the_same_again_writes_and_restarts_nothing() {
+    for os in [Os::Linux, Os::Macos] {
+        let place = Place::new(os);
+        let said = place.ok("one", &["install"]);
+        let file = std::fs::read_to_string(place.file()).unwrap();
+        let marker = "armageddon-service: written by `armctl service install`";
+        let daemon = place.daemon("one").canonicalize().unwrap();
+        match os {
+            Os::Linux => {
+                assert!(
+                    file.lines()
+                        .next()
+                        .unwrap()
+                        .starts_with(&format!("# {marker}"))
+                );
+                let exec = format!("ExecStart=\"{}\"", daemon.display());
+                assert!(file.lines().any(|l| l == exec), "{file}");
+                assert!(file.lines().any(|l| l == "RestartPreventExitStatus=78 69"));
+                assert!(file.lines().any(|l| l == "Restart=on-failure"));
+                assert!(file.lines().any(|l| l == "Type=notify"));
+                assert!(!file.contains("Environment"), "{file}");
+                assert!(said.contains("while you're logged in"), "{said}");
+                assert!(said.contains("loginctl enable-linger"), "{said}");
+            }
+            Os::Macos => {
+                assert!(
+                    file.lines()
+                        .nth(2)
+                        .unwrap()
+                        .starts_with(&format!("<!-- {marker}"))
+                );
+                let program = format!("\t\t<string>{}</string>", daemon.display());
+                assert!(file.lines().any(|l| l == program), "{file}");
+                assert!(!file.contains("EnvironmentVariables"), "{file}");
+                let support = place.home().join("Library/Application Support/Armageddon");
+                for folder in [support.clone(), support.join("logs")] {
+                    let mode = std::fs::metadata(&folder).unwrap().mode() & 0o777;
+                    assert_eq!(mode, 0o700, "{}", folder.display());
+                }
+            }
+        }
+        assert_eq!(
+            std::fs::metadata(place.file()).unwrap().mode() & 0o777,
+            0o644
+        );
+        assert_eq!(place.calls(), place.installs());
+        let written = mtime(&place.file());
+        place.set_state(running(os));
+        let said = place.ok("one", &["install"]);
+        assert!(
+            said.contains(&format!("{} is installed and running", os.name())),
+            "{said}"
+        );
+        let again: Vec<String> = place.calls().split_off(place.installs().len());
+        assert_eq!(
+            again,
+            place.ensures(true),
+            "made sure it runs, and restarted nothing"
+        );
+        assert_eq!(mtime(&place.file()), written, "wrote nothing");
+    }
+}
+
+#[test]
+fn an_install_that_failed_to_start_it_starts_it_when_run_again() {
+    for os in [Os::Linux, Os::Macos] {
+        let place = Place::new(os);
+        let start = place.installs().last().unwrap().clone();
+        place.fail(&start, 1);
+        assert_eq!(place.armctl("one", &["install"]).status.code(), Some(1));
+        std::fs::remove_file(place.path("fail")).unwrap();
+        let before = place.calls().len();
+        let written = mtime(&place.file());
+        let said = place.ok("one", &["install"]);
+        assert!(
+            said.contains(&format!("{} was stopped, and is started", os.name())),
+            "{said}"
+        );
+        let after: Vec<String> = place.calls().split_off(before);
+        assert_eq!(after, place.ensures(false), "{}", os.flag());
+        assert!(after.contains(&start));
+        assert_eq!(mtime(&place.file()), written, "wrote nothing");
+    }
+}
+
+#[test]
+fn a_new_daemon_path_rewrites_the_file_and_restarts_the_service() {
+    for os in [Os::Linux, Os::Macos] {
+        let place = Place::new(os);
+        place.ok("one", &["install"]);
+        let said = place.ok("two", &["install"]);
+        assert!(said.contains("updated, and restarted"), "{said}");
+        let file = std::fs::read_to_string(place.file()).unwrap();
+        let two = place.daemon("two").canonicalize().unwrap();
+        assert!(file.contains(&two.display().to_string()), "{file}");
+        let one = place.daemon("one").canonicalize().unwrap();
+        assert!(!file.contains(&one.display().to_string()), "{file}");
+        let mut calls = place.installs();
+        calls.extend(match os {
+            Os::Linux => vec![
+                "--user daemon-reload".to_owned(),
+                format!("--user enable {UNIT}"),
+                format!("--user restart {UNIT}"),
+            ],
+            Os::Macos => {
+                let mut again = vec![format!("bootout gui/{}/{LABEL}", uid())];
+                again.extend(place.installs());
+                again
+            }
+        });
+        assert_eq!(place.calls(), calls);
+    }
+}
+
+#[test]
+fn a_file_armctl_didn_t_write_is_left_as_it_is() {
+    for os in [Os::Linux, Os::Macos] {
+        let place = Place::new(os);
+        place.ok("one", &["install"]);
+        let ours = std::fs::read_to_string(place.file()).unwrap();
+        let lines: Vec<&str> = ours.lines().collect();
+        let marker_at = if os == Os::Linux { 0 } else { 2 };
+        let marker = *lines.get(marker_at).unwrap();
+        let theirs = [
+            // Someone's own file.
+            ours.replace(marker, "# someone's own"),
+            // Ours, with the marker a line further down.
+            ours.replace(marker, &format!("\n{marker}")),
+        ];
+        for foreign in theirs {
+            std::fs::write(place.file(), &foreign).unwrap();
+            let calls = place.calls();
+            for action in ["install", "uninstall"] {
+                let output = place.armctl("two", &[action]);
+                assert_eq!(output.status.code(), Some(1), "{action}");
+                let said = text(&output.stderr);
+                assert!(
+                    said.contains(&place.file().display().to_string())
+                        && said.contains("wasn't written by armctl"),
+                    "{action}: {said}"
+                );
+                assert_eq!(std::fs::read_to_string(place.file()).unwrap(), foreign);
+                assert_eq!(place.calls(), calls, "{action} called nothing");
+            }
+        }
+    }
+}
+
+#[test]
+fn uninstall_stops_disables_and_removes_and_leaves_the_data_alone() {
+    for os in [Os::Linux, Os::Macos] {
+        let place = Place::new(os);
+        let data = place.home().join(match os {
+            Os::Linux => ".local/share/armageddon",
+            Os::Macos => "Library/Application Support/Armageddon",
+        });
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("armageddon.db"), "the person's").unwrap();
+        place.ok("one", &["install"]);
+        let installed = place.calls();
+        let said = place.ok("one", &["uninstall"]);
+        assert!(said.contains("stopped and removed"), "{said}");
+        assert!(!place.file().exists());
+        let calls: Vec<String> = place.calls().split_off(installed.len());
+        let expected = match os {
+            Os::Linux => vec![
+                format!("--user stop {UNIT}"),
+                format!("--user disable {UNIT}"),
+                "--user daemon-reload".to_owned(),
+            ],
+            Os::Macos => vec![format!("bootout gui/{}/{LABEL}", uid())],
+        };
+        assert_eq!(calls, expected);
+        assert_eq!(
+            std::fs::read_to_string(data.join("armageddon.db")).unwrap(),
+            "the person's"
+        );
+        if os == Os::Macos {
+            assert!(data.join("logs").is_dir());
+        }
+        // Not installed: says so, calls nothing.
+        let said = place.ok("one", &["uninstall"]);
+        assert!(said.contains("isn't installed"), "{said}");
+        assert_eq!(place.calls().len(), installed.len() + expected.len());
+    }
+}
+
+#[test]
+fn a_manager_call_that_fails_is_named_and_a_unit_systemd_doesn_t_know_is_stopped_already() {
+    let place = Place::new(Os::Linux);
+    place.fail(&format!("--user enable --now {UNIT}"), 1);
+    let output = place.armctl("one", &["install"]);
+    assert_eq!(output.status.code(), Some(1));
+    let said = text(&output.stderr);
+    let manager = place.path("bin/systemctl");
+    assert!(
+        said.contains(&format!(
+            "`{} --user enable --now {UNIT}` failed",
+            manager.display()
+        )) && said.contains("it failed")
+            && said.contains("`armctl service uninstall`, then `install`, starts over"),
+        "{said}"
+    );
+    // systemd doesn't know the unit (5): it isn't running, so uninstall goes on.
+    place.fail(&format!("--user stop {UNIT}"), 5);
+    place.ok("one", &["uninstall"]);
+    assert!(!place.file().exists());
+    // Any other failure stops it, and the file stays.
+    place.ok("one", &["install"]);
+    place.fail(&format!("--user stop {UNIT}"), 1);
+    assert_eq!(place.armctl("one", &["uninstall"]).status.code(), Some(1));
+    assert!(place.file().exists());
+}
+
+/// A daemon in-process on a socket of its own.
+fn in_process(
+    root: &Path,
+) -> (
+    tokio::runtime::Runtime,
+    armageddond::daemon::Running,
+    PathBuf,
+) {
+    let run = root.join("run");
+    std::fs::create_dir(&run).unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = run.join("api.sock");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let running = runtime
+        .block_on(Daemon::start(Config {
+            data_dir: root.join("data"),
+            socket: socket.clone(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            secrets: Arc::new(MemorySecrets::new()),
+            timer: Arc::new(SystemTimer),
+            app_path: None,
+            tuning: Tuning::default(),
+        }))
+        .unwrap();
+    (runtime, running, socket)
+}
+
+#[test]
+fn status_says_whether_it_is_installed_and_running_and_the_socket_answers() {
+    for os in [Os::Linux, Os::Macos] {
+        let place = Place::new(os);
+        let name = if os == Os::Linux {
+            UNIT.to_owned()
+        } else {
+            LABEL.to_owned()
+        };
+        let nobody = place.path("nobody.sock");
+        // Not installed.
+        let plain = place.status(&nobody, false);
+        assert_eq!(
+            plain,
+            format!(
+                "service  not installed ({name}): `armctl service install` sets it up\n\
+                 socket   doesn't answer ({})\n",
+                nobody.display()
+            )
+        );
+        let json: Value = serde_json::from_str(&place.status(&nobody, true)).unwrap();
+        assert_eq!(json["installed"], false);
+        assert_eq!(json["state"], "not installed");
+        assert_eq!(json["answers"], false);
+        // Installed, stopped by a config it can't use.
+        place.ok("one", &["install"]);
+        place.set_state(match os {
+            Os::Linux => "ExecMainStatus=78\nActiveState=failed\n",
+            Os::Macos => "gui/501/armageddon.daemon = {\n\tstate = not running\n\tlast exit code = 78: EX_CONFIG\n}\n",
+        });
+        let plain = place.status(&nobody, false);
+        let daemon = place.daemon("one").canonicalize().unwrap();
+        assert_eq!(
+            plain,
+            format!(
+                "service  installed, stopped: it exited 78, a configuration it can't use ({name}); \
+                 `armctl service install` starts it\n\
+                 file     {}\n\
+                 daemon   {}\n\
+                 socket   doesn't answer ({})\n",
+                place.file().display(),
+                daemon.display(),
+                nobody.display()
+            )
+        );
+        let json: Value = serde_json::from_str(&place.status(&nobody, true)).unwrap();
+        assert_eq!(json["state"], "stopped");
+        assert_eq!(json["last_exit"], 78);
+        assert_eq!(json["meaning"], "a configuration it can't use");
+        // Running, its socket answering.
+        place.set_state(match os {
+            Os::Linux => "ExecMainStatus=0\nActiveState=active\n",
+            Os::Macos => "gui/501/armageddon.daemon = {\n\tstate = running\n\tlast exit code = (never exited)\n}\n",
+        });
+        let (runtime, running, socket) = in_process(place.root.path());
+        let plain = place.status(&socket, false);
+        assert!(
+            plain.starts_with(&format!("service  installed, running ({name})\n")),
+            "{plain}"
+        );
+        assert!(
+            plain.ends_with(&format!("socket   answers ({})\n", socket.display())),
+            "{plain}"
+        );
+        let json: Value = serde_json::from_str(&place.status(&socket, true)).unwrap();
+        assert_eq!(json["installed"], true);
+        assert_eq!(json["ours"], true);
+        assert_eq!(json["name"], name.as_str());
+        assert_eq!(json["file"], place.file().display().to_string());
+        assert_eq!(json["daemon"], daemon.display().to_string());
+        assert_eq!(json["daemon_exists"], true);
+        assert_eq!(json["state"], "running");
+        assert_eq!(json["last_exit"], Value::Null);
+        assert_eq!(json["answers"], true);
+        runtime.block_on(running.stop());
+        // The binary moved away since install.
+        std::fs::remove_file(&daemon).unwrap();
+        let plain = place.status(&socket, false);
+        assert!(
+            plain.contains(&format!(
+                "daemon   {} isn't there any more: `armctl service install` points the service at \
+                 the one beside armctl\n",
+                daemon.display()
+            )),
+            "{plain}"
+        );
+        let json: Value = serde_json::from_str(&place.status(&socket, true)).unwrap();
+        assert_eq!(json["daemon_exists"], false);
+    }
+}
+
+#[test]
+fn the_unit_passes_systemd_analyze_verify() {
+    let Ok(analyze) = which("systemd-analyze") else {
+        eprintln!("no systemd-analyze here: skipped");
+        return;
+    };
+    let place = Place::new(Os::Linux);
+    // A path with what a unit must escape (`%`), or must leave as it is (`$`).
+    let odd = place.path("a b 100% $HOME;&");
+    std::fs::create_dir(&odd).unwrap();
+    let daemon = odd.join("armageddond");
+    executable(&daemon, "#!/bin/sh\nexit 0\n");
+    let output = place.armctl_at(&daemon, &["install"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let file = std::fs::read_to_string(place.file()).unwrap();
+    assert!(file.contains("100%% $HOME;&"), "{file}");
+    // It reads the file alone and installs nothing.
+    let output = Command::new(analyze)
+        .arg("verify")
+        .arg(place.file())
+        .env("HOME", place.home())
+        .output()
+        .unwrap();
+    let said = text(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    assert!(!said.contains(UNIT), "{said}");
+}
+
+fn which(name: &str) -> Result<PathBuf, ()> {
+    std::env::var_os("PATH")
+        .iter()
+        .flat_map(std::env::split_paths)
+        .map(|folder| folder.join(name))
+        .find(|path| path.is_file())
+        .ok_or(())
+}

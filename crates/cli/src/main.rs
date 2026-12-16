@@ -14,6 +14,7 @@ mod events;
 mod hook;
 mod mcp;
 mod scan;
+mod service;
 mod status;
 
 #[derive(Debug, Parser)]
@@ -21,7 +22,7 @@ mod status;
     name = "armctl",
     version,
     about = "Armageddon's command line",
-    after_help = "Exit codes: 0 done; 1 the daemon refused (code: message on stderr); 69 no daemon answers."
+    after_help = "Exit codes: 0 done; 1 the daemon refused (code: message on stderr), or `service` couldn't do it; 69 no daemon answers."
 )]
 struct Cli {
     #[command(flatten)]
@@ -50,6 +51,8 @@ enum Command {
     Coverage(coverage::Args),
     /// Ask a bridge to scan now.
     Scan(scan::Args),
+    /// The daemon as your own service: install, uninstall, status.
+    Service(service::Args),
 }
 
 fn main() -> ExitCode {
@@ -65,5 +68,6 @@ fn main() -> ExitCode {
         Command::Events(args) => events::run(args, before),
         Command::Coverage(args) => coverage::run(args, before),
         Command::Scan(args) => scan::run(args, before),
+        Command::Service(args) => service::run(args, before),
     }
 }

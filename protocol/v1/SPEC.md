@@ -1241,6 +1241,9 @@ bridge through the protocol.
   and a test token.
 - `armctl bridge check --url <base_url>` checks a URL-mode bridge, which must be started with
   `ARMAGEDDON_URL` pointing at the checker's address (printed first).
+- `--settings <file>`, a JSON object `{"values": {…}, "secrets": {…}}`, is what check 4's
+  successful `PUT` sets, so a bridge that needs settings is configured for checks 12 and 13.
+  Without it, the `PUT` sends back the values `GET` gave, with a test secret.
 
 | # | Check |
 | --- | --- |
@@ -1258,6 +1261,17 @@ bridge through the protocol.
 | 12 | A `scan` request (if the bridge is configured): events and scan reports arrive, every declared scope is reported, each report comes after its events, and every event validates against §10 |
 | 13 | **Stable ids**: a second `scan` of the same window gives the same ids for the same happenings, with no spurious edits |
 | 14 | Retry behaviour: the checker answers some pushes with `503` and `429`, and the bridge retries with backoff and loses nothing |
+
+- **1**: "valid" is what the daemon accepts: the checker runs the daemon's own check of a
+  hello (§8.1), schemas and patterns included.
+- **4**: after a successful `PUT`, a scan report for a scope that only the new hello declares
+  must not come before that hello.
+- **7**: the same action sent again with its object keys in another order is the same action,
+  and gets no `409`.
+- **12, 13**: an event belongs to the report with its `scan_id`; one without a `scan_id` belongs
+  to the next report of its scope. Check 13 compares every two `complete` reports of a scope
+  whose windows overlap, across the run: the events in the overlap must have the same ids, with
+  the same `text`, `title` and `deleted`.
 
 Checks 12 and 13 read the real outside system but never write to it. The checker sends no
 action except `test.echo`. It ends with a report: each check passed, failed (with what it

@@ -71,6 +71,8 @@ pub(crate) struct Seen {
     pub(crate) reports: Vec<ReportSeen>,
     /// Reports refused: when, and why, `scan_id (scope): why`.
     pub(crate) refused_reports: Vec<(Instant, String)>,
+    /// Of those, the ones for a scope the current hello doesn't declare.
+    pub(crate) undeclared: Vec<(Instant, String)>,
     pub(crate) outcomes: Vec<(u64, Value)>,
     pub(crate) pushes: Vec<PushSeen>,
     /// Pushes refused at the checker's own bound.
@@ -443,7 +445,7 @@ fn events(seen: &mut Seen, items: &[Value]) -> Result<Taken, Response> {
     ))
 }
 
-fn scans(seen: &mut Seen, items: &[Value]) -> Result<Taken, Response> {
+pub(crate) fn scans(seen: &mut Seen, items: &[Value]) -> Result<Taken, Response> {
     let mut accepted = 0;
     let mut refused = Vec::new();
     let declared: Vec<String> = seen
@@ -470,8 +472,11 @@ fn scans(seen: &mut Seen, items: &[Value]) -> Result<Taken, Response> {
             None => None,
         };
         if let Some(why) = why {
-            seen.refused_reports
-                .push((at, format!("{id} ({}): {why}", report.scope)));
+            let refusal = (at, format!("{id} ({}): {why}", report.scope));
+            if report.check().is_empty() {
+                seen.undeclared.push(refusal.clone());
+            }
+            seen.refused_reports.push(refusal);
             refused.push(rejected(index, &id, &why));
             continue;
         }

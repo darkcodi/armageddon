@@ -142,3 +142,22 @@ one. `test.echo` is the SDK's own and can't
 be steered. `mock-next` needs a folder a mock has run in, and says what it queued.
 
 The state folder's `mock/executions.json` counts how many times each key was executed.
+
+## Faults
+
+`--fault NAME` (repeatable) breaks one rule of SPEC §20.1 on purpose, so that
+`armctl bridge check` fails the check that rule belongs to, and only that one. The mock logs
+each at its start.
+
+| Fault | Breaks | Fails check |
+| --- | --- | --- |
+| `leak-secret` | `GET /v1/settings` shows the secrets among the values | 4 |
+| `double-execute` | `test.echo` runs again for a key it has seen | 6 |
+| `ignore-precondition` | an undeclared precondition is taken, not refused | 9 |
+| `report-before-events` | a scan's report goes before its events | 12 |
+| `unstable-ids` | each scan gives its events new ids | 13 |
+| `no-retry` | a push answered `503` or `429` is dropped, not tried again | 14 |
+
+```sh
+armctl bridge check --command "armctl bridge mock --scenario slack --fault unstable-ids"
+```

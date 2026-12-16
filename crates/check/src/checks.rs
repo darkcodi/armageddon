@@ -402,16 +402,7 @@ impl Run {
                 HELLO_AFTER_PUT.as_secs()
             ));
         }
-        let early: Vec<String> = self
-            .state
-            .seen()
-            .refused_reports
-            .iter()
-            .filter(|(when, why)| {
-                *when >= put_at && why.contains("not a scope of the current hello")
-            })
-            .map(|(_, why)| why.clone())
-            .collect();
+        let early = early(&self.state.seen(), put_at);
         if !early.is_empty() {
             wrong.push(format!(
                 "{} scan reports came before the hello that declares their scope: {}",
@@ -815,6 +806,16 @@ impl Run {
     }
 }
 
+/// The reports refused since `put` for a scope the hello then current didn't declare: made
+/// under the new settings, before the hello that declares them.
+fn early(seen: &Seen, put: Instant) -> Vec<String> {
+    seen.undeclared
+        .iter()
+        .filter(|(when, _)| *when >= put)
+        .map(|(_, why)| why.clone())
+        .collect()
+}
+
 /// Whether what `p` held came again in a push the checker took.
 fn redelivered(seen: &Seen, p: &crate::daemon::PushSeen) -> bool {
     seen.pushes
@@ -992,6 +993,49 @@ mod tests {
             occurred_at: format!("2026-12-15T{at}:00Z").parse().unwrap(),
             content: json!({"text": text, "title": null, "deleted": null}),
         }
+    }
+
+    #[test]
+    fn a_report_for_a_scope_the_hello_doesnt_declare_is_refused_and_counts_after_a_put() {
+        let mut seen = Seen::default();
+        let hello = serde_json::from_value(json!({
+            "protocol": "1.0", "bridge": {"name": "Test", "version": "0.1.0"},
+            "base_url": "http://127.0.0.1:9", "system": "slack", "state": "ok",
+            "scopes": [{"id": "dms", "label": "DMs", "kind": "search", "interval_seconds": 300}],
+            "event_kinds": ["message.dm"], "action_kinds": [], "request_kinds": []
+        }))
+        .unwrap();
+        seen.hellos.push(crate::daemon::HelloSeen {
+            at: Instant::now(),
+            outcome: Ok(hello),
+        });
+        let item = |scan_id: &str, scope: &str| {
+            json!({"scan_id": scan_id, "scope": scope, "status": "complete", "events": 0,
+                "window": {"from": "2026-12-15T10:00:00Z", "to": "2026-12-15T10:10:00Z"},
+                "started_at": "2026-12-15T11:00:00Z", "finished_at": "2026-12-15T11:00:01Z"})
+        };
+        let before = Instant::now();
+        crate::daemon::scans(&mut seen, &[item("s-1", "mentions")]).unwrap();
+        let put = Instant::now();
+        let (answer, _) =
+            crate::daemon::scans(&mut seen, &[item("s-2", "dms"), item("s-3", "mentions")])
+                .unwrap();
+        assert_eq!(answer["accepted"], 1);
+        assert_eq!(answer["rejected"][0]["index"], 1);
+        assert_eq!(seen.reports.len(), 1);
+        assert_eq!(early(&seen, before).len(), 2);
+        assert_eq!(
+            early(&seen, put),
+            [
+                "s-3 (mentions): mentions is not a scope of the current hello; it won't be sent again"
+            ]
+        );
+        // A report refused for itself isn't one made too early.
+        let mut bad = item("s-4", "mentions");
+        bad["status"] = json!("failed");
+        crate::daemon::scans(&mut seen, &[bad]).unwrap();
+        assert_eq!(seen.refused_reports.len(), 3);
+        assert_eq!(early(&seen, put).len(), 1);
     }
 
     #[test]

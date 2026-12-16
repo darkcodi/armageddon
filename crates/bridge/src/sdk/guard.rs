@@ -1,5 +1,6 @@
-//! Calls into the author's async code from the SDK's own tasks (`act`, `configure`): a panic in
-//! there ends that one call, never the task that made it. The panic's message is the author's
+//! Calls into the author's code: a panic in there ends that one call, never the task or the
+//! answer that made it. [`guarded`] is for the async hooks the SDK's tasks run (`act`,
+//! `configure`, `request`, `scan`); [`caught`] for the checks a handler runs. The panic's message is the author's
 //! text, so it goes only where the panic hook puts it (stderr, the bridge's log), never into an
 //! outcome or a status.
 
@@ -23,6 +24,11 @@ pub(crate) async fn guarded<F: Future>(future: F) -> Result<F::Output, Panicked>
         }
     })
     .await
+}
+
+/// Runs `check`, or says it panicked.
+pub(crate) fn caught<T>(check: impl FnOnce() -> T) -> Result<T, Panicked> {
+    catch_unwind(AssertUnwindSafe(check)).map_err(|_| Panicked)
 }
 
 #[cfg(test)]

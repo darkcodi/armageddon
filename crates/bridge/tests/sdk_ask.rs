@@ -63,7 +63,10 @@ impl Watcher {
             checked: Arc::default(),
             gate: Arc::default(),
             holding: Arc::default(),
-            options: Options::default(),
+            options: Options {
+                scan_timeout: SCAN_TIMEOUT,
+                ..Options::default()
+            },
         }
     }
 
@@ -173,6 +176,7 @@ impl Bridge for Watcher {
                 "the source slowed us down",
             ),
             Some("failed") => Scanned::failed(ErrorCode::UpstreamError, "the source is down"),
+            Some("hang") => std::future::pending().await,
             Some("panic") => panic!("the author's own words: secret-ish"),
             _ => Scanned::complete(vec![found(scope, window)]),
         }
@@ -187,6 +191,9 @@ impl Bridge for Watcher {
         if what.ends_with(":hold") {
             self.holding.fetch_add(1, Ordering::SeqCst);
             self.gate.notified().await;
+        }
+        if what.ends_with(":hang") {
+            std::future::pending::<()>().await;
         }
         if what.ends_with(":panic") {
             panic!("the author's own words: secret-ish");
@@ -212,6 +219,7 @@ impl Bridge for Watcher {
             .unwrap()
             .push(call.kind.as_str().to_owned());
         match call.params.get("ref").and_then(Value::as_str) {
+            Some(what) if what.ends_with(":panic-check") => panic!("the author's own words"),
             Some(what) if call.kind.as_str() == "object" && !what.starts_with("echo:") => {
                 vec![Problem::new("ref", "not one of this bridge's refs")]
             }
@@ -285,7 +293,7 @@ async fn test_ping_answers_pong_and_never_reaches_the_bridge() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
     let watcher = Watcher::new(&[]);
-    let started = start(watcher.clone(), &daemon, dir.path()).await;
+    let started = begin(watcher.clone(), &daemon, dir.path()).await;
     let (status, body, _) = ask(&started, &call(1, "test.ping", json!({}))).await;
     assert_eq!((status, &body), (202, &json!({"status": "accepted"})));
     let pong = outcome(&daemon, 1).await;
@@ -303,7 +311,7 @@ async fn a_request_id_sent_again_gets_pending_then_its_outcome() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
     let watcher = Watcher::new(&[]);
-    let started = start(watcher.clone(), &daemon, dir.path()).await;
+    let started = begin(watcher.clone(), &daemon, dir.path()).await;
     let held = call(1, "thread", json!({"ref": "echo:msg:ops:hold"}));
     assert_eq!(ask(&started, &held).await.0, 202);
     until("the request to hold", || {
@@ -328,7 +336,7 @@ async fn a_request_id_sent_again_gets_pending_then_its_outcome() {
 async fn unknown_fields_in_a_request_are_ignored() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let started = start(Watcher::new(&[]), &daemon, dir.path()).await;
+    let started = begin(Watcher::new(&[]), &daemon, dir.path()).await;
     let mut body = call(
         1,
         "thread",
@@ -344,8 +352,9 @@ async fn unknown_fields_in_a_request_are_ignored() {
 async fn undeclared_kinds_bad_params_unknown_scopes_and_late_requests_are_refused() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let watcher = Watcher::new(&[("ops", None)]);
-    let started = start(watcher.clone(), &daemon, dir.path()).await;
+    let clock = FakeClock::manual();
+    let watcher = Watcher::new(&[("ops", Some(300)), ("hooks", None)]);
+    let started = started_on(&watcher, &daemon, dir.path(), &clock).await;
     daemon
         .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/hello"))
         .await;
@@ -375,6 +384,13 @@ async fn undeclared_kinds_bad_params_unknown_scopes_and_late_requests_are_refuse
             call(4, "scan", json!({"scopes": ["room:ops", "room:nope"]})),
             "invalid_params",
             Some("params.scopes[1]"),
+        ),
+        // A scope watched by events alone isn't scanned.
+        (
+            7,
+            call(7, "scan", json!({"scopes": ["room:hooks"]})),
+            "invalid_params",
+            Some("params.scopes[0]"),
         ),
         (6, late, "expired", None),
     ] {
@@ -406,14 +422,37 @@ async fn undeclared_kinds_bad_params_unknown_scopes_and_late_requests_are_refuse
     assert_eq!(status, 202);
 }
 
-/// `scan` is declared, and taken, once the bridge has a scope.
+/// A panic in `check_params` answers `500` in fixed words, keeps nothing, and is logged; the next
+/// request is served.
 #[tokio::test]
-async fn scan_is_declared_once_the_bridge_has_a_scope() {
+async fn a_panic_in_check_params_is_a_500_and_nothing_is_kept() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let watcher = Watcher::new(&[("ops", None)]);
-    watcher.unset.store(true, Ordering::SeqCst);
-    let started = start(watcher.clone(), &daemon, dir.path()).await;
+    let watcher = Watcher::new(&[]);
+    let started = begin(watcher.clone(), &daemon, dir.path()).await;
+    let panics = call(1, "thread", json!({"ref": "echo:msg:ops:panic-check"}));
+    let (status, error, _) = ask(&started, &panics).await;
+    assert_eq!(status, 500);
+    assert_eq!(error["error"]["code"], "internal");
+    assert_eq!(
+        error["error"]["message"],
+        "the bridge failed while checking this request"
+    );
+    let errors = started.lines.at(Level::Error);
+    assert_eq!(
+        errors.iter().filter(|l| l.contains(&id(1))).count(),
+        1,
+        "{errors:?}"
+    );
+    assert_eq!(ask(&started, &call(2, "test.ping", json!({}))).await.0, 202);
+    // Nothing was kept: the same id is checked again.
+    assert_eq!(ask(&started, &panics).await.0, 500);
+}
+
+/// `scan` is declared, and taken, only when a scope has an interval: a bridge watched by events
+/// alone doesn't scan.
+#[tokio::test]
+async fn scan_is_declared_only_when_a_scope_has_an_interval() {
     let kinds = |hello: &Seen| -> Vec<String> {
         hello.body["request_kinds"]
             .as_array()
@@ -422,11 +461,29 @@ async fn scan_is_declared_once_the_bridge_has_a_scope() {
             .map(|k| k["kind"].as_str().unwrap().to_owned())
             .collect()
     };
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let hooks = begin(Watcher::new(&[("hooks", None)]), &daemon, dir.path()).await;
+    let seen = daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/hello"))
+        .await;
+    assert_eq!(kinds(&seen[0]), ["thread", "object", "search", "test.ping"]);
+    let (status, error, _) = ask(&hooks, &call(1, "scan", json!({}))).await;
+    assert_eq!(
+        (status, &error["error"]["code"]),
+        (422, &json!("unknown_kind"))
+    );
+
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    let watcher = Watcher::new(&[("ops", Some(300)), ("hooks", None)]);
+    watcher.unset.store(true, Ordering::SeqCst);
+    let started = started_on(&watcher, &daemon, dir.path(), &clock).await;
     let seen = daemon
         .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/hello"))
         .await;
     assert!(!kinds(&seen[0]).contains(&"scan".to_owned()));
-    assert!(kinds(&seen[0]).contains(&"test.ping".to_owned()));
     let (status, error, _) = ask(&started, &call(1, "scan", json!({}))).await;
     assert_eq!(
         (status, &error["error"]["code"]),
@@ -443,6 +500,9 @@ async fn scan_is_declared_once_the_bridge_has_a_scope() {
     let hello = seen.iter().rfind(|s| s.path == "/v1/hello").unwrap();
     assert!(kinds(hello).contains(&"scan".to_owned()));
     assert_eq!(ask(&started, &call(1, "scan", json!({}))).await.0, 202);
+    // `{}` scans the scopes with an interval alone.
+    outcome(&daemon, 1).await;
+    assert!(watcher.windows_of("room:hooks").is_empty());
 }
 
 /// One request past `max_in_flight` gets `429` with `Retry-After`; actions are never refused
@@ -453,7 +513,7 @@ async fn requests_past_max_in_flight_get_429_and_actions_still_queue() {
     let dir = tempfile::tempdir().unwrap();
     let mut watcher = Watcher::new(&[]);
     watcher.options.max_in_flight = 2;
-    let started = start(watcher.clone(), &daemon, dir.path()).await;
+    let started = begin(watcher.clone(), &daemon, dir.path()).await;
     for n in 1..=2 {
         let held = call(n, "thread", json!({"ref": "echo:msg:ops:hold"}));
         assert_eq!(ask(&started, &held).await.0, 202);
@@ -503,7 +563,7 @@ async fn requests_past_max_in_flight_get_429_and_actions_still_queue() {
 async fn a_request_answers_its_events_with_its_id_then_its_outcome() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let started = start(Watcher::new(&[]), &daemon, dir.path()).await;
+    let started = begin(Watcher::new(&[]), &daemon, dir.path()).await;
     let thread = call(1, "thread", json!({"ref": "echo:msg:ops:1"}));
     assert_eq!(ask(&started, &thread).await.0, 202);
     let done = outcome(&daemon, 1).await;
@@ -529,7 +589,7 @@ async fn a_request_answers_its_events_with_its_id_then_its_outcome() {
 async fn a_result_kind_answers_its_result_and_a_wrong_answer_fails() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let started = start(Watcher::new(&[]), &daemon, dir.path()).await;
+    let started = begin(Watcher::new(&[]), &daemon, dir.path()).await;
     let object = call(1, "object", json!({"ref": "echo:ticket:PAY-42"}));
     assert_eq!(ask(&started, &object).await.0, 202);
     let done = outcome(&daemon, 1).await;
@@ -559,7 +619,7 @@ async fn a_panic_in_request_fails_it_and_the_next_still_runs() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
     let watcher = Watcher::new(&[]);
-    let started = start(watcher.clone(), &daemon, dir.path()).await;
+    let started = begin(watcher.clone(), &daemon, dir.path()).await;
     let panics = call(1, "thread", json!({"ref": "echo:msg:ops:panic"}));
     assert_eq!(ask(&started, &panics).await.0, 202);
     let failed = outcome(&daemon, 1).await;
@@ -585,7 +645,7 @@ async fn stopping_lets_a_running_request_finish_and_one_cut_off_runs_again() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
     let watcher = Watcher::new(&[]);
-    let started = start(watcher.clone(), &daemon, dir.path()).await;
+    let started = begin(watcher.clone(), &daemon, dir.path()).await;
     let held = call(1, "thread", json!({"ref": "echo:msg:ops:hold"}));
     assert_eq!(ask(&started, &held).await.0, 202);
     until("it to hold", || watcher.holding.load(Ordering::SeqCst) == 1).await;
@@ -598,7 +658,7 @@ async fn stopping_lets_a_running_request_finish_and_one_cut_off_runs_again() {
     // Nothing waits for the rest of the drain once the work is done.
     assert!(released.elapsed() < Duration::from_secs(5));
 
-    let started = start(watcher.clone(), &daemon, dir.path()).await;
+    let started = begin(watcher.clone(), &daemon, dir.path()).await;
     let cut = call(2, "thread", json!({"ref": "echo:msg:ops:hold"}));
     assert_eq!(ask(&started, &cut).await.0, 202);
     until("it to hold", || watcher.holding.load(Ordering::SeqCst) == 2).await;
@@ -606,7 +666,7 @@ async fn stopping_lets_a_running_request_finish_and_one_cut_off_runs_again() {
     assert_eq!(daemon.outcomes().len(), 1);
 
     let again = Watcher::new(&[]);
-    let _restarted = start(again.clone(), &daemon, dir.path()).await;
+    let _restarted = begin(again.clone(), &daemon, dir.path()).await;
     until("it to run again", || {
         again.holding.load(Ordering::SeqCst) == 1
     })
@@ -622,47 +682,50 @@ async fn stopping_lets_a_running_request_finish_and_one_cut_off_runs_again() {
 async fn a_scan_request_scans_each_scope_and_reports_with_its_id() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let watcher = Watcher::new(&[("ops", None), ("dev", None)]);
-    let started = start(watcher.clone(), &daemon, dir.path()).await;
-    daemon
-        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/hello"))
-        .await;
+    let clock = FakeClock::manual();
+    let watcher = Watcher::new(&[("ops", Some(300)), ("dev", Some(600))]);
+    let started = started_on(&watcher, &daemon, dir.path(), &clock).await;
+    // The scheduler's own scans first; then it waits for the clock, which stays.
+    scanned(&watcher, &daemon, &clock, 2).await;
     assert_eq!(ask(&started, &call(1, "scan", json!({}))).await.0, 202);
     let done = outcome(&daemon, 1).await;
     assert_eq!(done["status"], "completed");
     assert_eq!(done["events"], 2);
 
-    let events: Vec<Value> = daemon
-        .of("/v1/events")
-        .iter()
-        .flat_map(|s| s.body["events"].as_array().cloned().unwrap())
-        .collect();
+    let mine = |path: &str, field: &str| -> Vec<Value> {
+        daemon
+            .of(path)
+            .iter()
+            .flat_map(|s| s.body[field].as_array().cloned().unwrap())
+            .filter(|item| item["request_id"] == id(1).as_str())
+            .collect()
+    };
+    let events = mine("/v1/events", "events");
     assert_eq!(events.len(), 2);
     for event in &events {
-        assert_eq!(event["request_id"], id(1).as_str());
         serde_json::from_value::<Event>(event.clone()).unwrap();
     }
-    let reports: Vec<Value> = daemon
-        .of("/v1/scans")
-        .iter()
-        .flat_map(|s| s.body["scans"].as_array().cloned().unwrap())
-        .collect();
+    let reports = mine("/v1/scans", "scans");
     let scopes: Vec<&str> = reports
         .iter()
         .map(|r| r["scope"].as_str().unwrap())
         .collect();
     assert_eq!(scopes, ["room:ops", "room:dev"]);
     for report in &reports {
-        assert_eq!(report["request_id"], id(1).as_str());
         assert_eq!(report["status"], "complete");
         assert_eq!(report["run_id"], reports[0]["run_id"]);
         serde_json::from_value::<armageddon_proto::ScanReport>(report.clone()).unwrap();
     }
     assert!(reports[0]["run_id"].is_string());
     assert_ne!(reports[0]["scan_id"], reports[1]["scan_id"]);
-    let events_at = index_of(&daemon, |s| s.path == "/v1/events");
-    let scans_at = index_of(&daemon, |s| s.path == "/v1/scans");
-    let outcome_at = index_of(&daemon, |s| s.path == "/v1/outcomes");
+    let has = |s: &Seen, field: &str| {
+        s.body[field]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|i| i["request_id"] == id(1).as_str()))
+    };
+    let events_at = index_of(&daemon, |s| has(s, "events"));
+    let scans_at = index_of(&daemon, |s| has(s, "scans"));
+    let outcome_at = index_of(&daemon, |s| has(s, "outcomes"));
     assert!(events_at < scans_at && scans_at < outcome_at);
 
     // One scope asked for: that one alone.
@@ -674,26 +737,70 @@ async fn a_scan_request_scans_each_scope_and_reports_with_its_id() {
     );
     outcome(&daemon, 2).await;
     let asked: Vec<String> = watcher.scans().into_iter().map(|(s, _)| s).collect();
-    assert_eq!(asked, ["room:ops", "room:dev", "room:dev"]);
+    assert_eq!(
+        asked,
+        ["room:ops", "room:dev", "room:ops", "room:dev", "room:dev"]
+    );
     // Each resumes where the last complete one ended.
     assert_eq!(
         watcher.windows_of("room:dev"),
-        ["09:00..10:00", "09:55..10:00"]
+        ["09:50..10:00", "09:55..10:00", "09:55..10:00"]
     );
 }
 
-/// Waits until `n` scans have run and the scheduler waits on the clock again, after its
-/// `slept`-th wait: a wait counts from when it begins, so the clock moves on only after.
-async fn scanned(watcher: &Watcher, clock: &FakeClock, n: usize, slept: usize) {
+/// Every report the daemon was sent, in order.
+fn reports(daemon: &FakeDaemon) -> Vec<Value> {
+    daemon
+        .of("/v1/scans")
+        .iter()
+        .flat_map(|s| s.body["scans"].as_array().cloned().unwrap())
+        .collect()
+}
+
+/// The tests' bound on a scan: no interval is this long, so the clock's sleeps tell a scan's
+/// bound from the scheduler's waits.
+const SCAN_TIMEOUT: Duration = Duration::from_secs(1777);
+
+/// How many times the scheduler has waited for the clock.
+fn waits(clock: &FakeClock) -> usize {
+    clock
+        .sleeps()
+        .iter()
+        .filter(|d| **d != SCAN_TIMEOUT)
+        .count()
+}
+
+/// Waits until `n` scans have run, the daemon has each one's report, and the scheduler waits on
+/// the clock again, after its `waited`-th wait: a wait counts from when it begins, so the clock
+/// moves on only after.
+async fn scanned_after(
+    watcher: &Watcher,
+    daemon: &FakeDaemon,
+    clock: &FakeClock,
+    n: usize,
+    waited: usize,
+) {
     until("the scans", || watcher.scans().len() == n).await;
-    until("the scheduler to wait", || clock.sleeps().len() > slept).await;
+    until("their reports", || reports(daemon).len() == n).await;
+    until("the scheduler to wait", || waits(clock) > waited).await;
+}
+
+/// [`scanned_after`] the start.
+async fn scanned(watcher: &Watcher, daemon: &FakeDaemon, clock: &FakeClock, n: usize) {
+    scanned_after(watcher, daemon, clock, n, 0).await;
 }
 
 /// Moves the clock on by `by` seconds, then waits as [`scanned`] does.
-async fn tick(watcher: &Watcher, clock: &FakeClock, by: u64, n: usize) {
-    let slept = clock.sleeps().len();
+async fn tick(watcher: &Watcher, daemon: &FakeDaemon, clock: &FakeClock, by: u64, n: usize) {
+    let waited = waits(clock);
     clock.advance(Duration::from_secs(by));
-    scanned(watcher, clock, n, slept).await;
+    scanned_after(watcher, daemon, clock, n, waited).await;
+}
+
+/// [`start`] on a clock that moves only when the test moves it, so no deadline passes on its
+/// own.
+async fn begin(watcher: Watcher, daemon: &FakeDaemon, dir: &std::path::Path) -> Started {
+    start_with(watcher, daemon, dir, FakeClock::manual(), |_| {}).await
 }
 
 async fn started_on(
@@ -713,9 +820,9 @@ async fn each_scope_is_scanned_on_its_interval_with_windows_that_overlap() {
     let clock = FakeClock::manual();
     let watcher = Watcher::new(&[("ops", Some(300)), ("dev", Some(600))]);
     let _started = started_on(&watcher, &daemon, dir.path(), &clock).await;
-    scanned(&watcher, &clock, 2, 0).await;
-    tick(&watcher, &clock, 300, 3).await;
-    tick(&watcher, &clock, 300, 5).await;
+    scanned(&watcher, &daemon, &clock, 2).await;
+    tick(&watcher, &daemon, &clock, 300, 3).await;
+    tick(&watcher, &daemon, &clock, 300, 5).await;
     assert_eq!(
         watcher.windows_of("room:ops"),
         ["09:55..10:00", "09:55..10:05", "10:00..10:10"]
@@ -867,9 +974,9 @@ async fn a_window_that_isnt_complete_comes_again() {
     let watcher = Watcher::new(&[("ops", Some(300))]);
     watcher.answer("room:ops", &["partial", "failed", "panic"]);
     let started = started_on(&watcher, &daemon, dir.path(), &clock).await;
-    scanned(&watcher, &clock, 1, 0).await;
+    scanned(&watcher, &daemon, &clock, 1).await;
     for n in 2..=5 {
-        tick(&watcher, &clock, 300, n).await;
+        tick(&watcher, &daemon, &clock, 300, n).await;
     }
     assert_eq!(
         watcher.windows_of("room:ops"),
@@ -916,8 +1023,8 @@ async fn at_the_outbox_cap_a_scan_is_failed_and_its_window_comes_again() {
     let mut watcher = Watcher::new(&[("ops", Some(300))]);
     watcher.options.outbox_cap = 1;
     let _started = started_on(&watcher, &daemon, dir.path(), &clock).await;
-    scanned(&watcher, &clock, 1, 0).await;
-    tick(&watcher, &clock, 300, 2).await;
+    scanned(&watcher, &daemon, &clock, 1).await;
+    tick(&watcher, &daemon, &clock, 300, 2).await;
     assert_eq!(
         watcher.windows_of("room:ops"),
         ["09:55..10:00", "09:55..10:05"]
@@ -939,7 +1046,7 @@ async fn requests_run_again_at_a_start_at_most_max_in_flight_at_once() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
     let watcher = Watcher::new(&[]);
-    let started = start(watcher.clone(), &daemon, dir.path()).await;
+    let started = begin(watcher.clone(), &daemon, dir.path()).await;
     for n in 1..=2 {
         let held = call(n, "thread", json!({"ref": "echo:msg:ops:hold"}));
         assert_eq!(ask(&started, &held).await.0, 202);
@@ -952,7 +1059,7 @@ async fn requests_run_again_at_a_start_at_most_max_in_flight_at_once() {
 
     let mut one = Watcher::new(&[]);
     one.options.max_in_flight = 1;
-    let _restarted = start(one.clone(), &daemon, dir.path()).await;
+    let _restarted = begin(one.clone(), &daemon, dir.path()).await;
     until("one to hold", || one.holding.load(Ordering::SeqCst) == 1).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(one.holding.load(Ordering::SeqCst), 1, "the other waits");
@@ -992,4 +1099,153 @@ async fn nothing_is_scanned_until_hello_is_accepted() {
     // Hello is tried again a minute later.
     clock.advance(Duration::from_secs(60));
     until("a scan", || watcher.scans().len() == 1).await;
+}
+
+/// A request still running at its deadline is cut off and fails `expired`, and its place is
+/// freed: past `max_in_flight` of them, requests are taken again.
+#[tokio::test]
+async fn a_request_past_its_deadline_is_cut_off_and_frees_its_place() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    let mut watcher = Watcher::new(&[]);
+    watcher.options.max_in_flight = 2;
+    let started = started_on(&watcher, &daemon, dir.path(), &clock).await;
+    for n in 1..=2 {
+        let hangs = call(n, "thread", json!({"ref": "echo:msg:ops:hang"}));
+        assert_eq!(ask(&started, &hangs).await.0, 202);
+    }
+    until("both to run", || watcher.asked.lock().unwrap().len() == 2).await;
+    assert_eq!(ask(&started, &call(3, "test.ping", json!({}))).await.0, 429);
+
+    clock.advance(Duration::from_secs(60 * 60));
+    for n in 1..=2 {
+        let expired = outcome(&daemon, n).await;
+        assert_eq!(expired["status"], "failed");
+        assert_eq!(expired["error"]["code"], "expired");
+    }
+    let warns = started.lines.at(Level::Warn);
+    assert_eq!(
+        warns.iter().filter(|l| l.contains(&id(1))).count(),
+        1,
+        "{warns:?}"
+    );
+    let mut ping = call(3, "test.ping", json!({}));
+    ping["deadline"] = json!("2026-12-15T11:15:00Z");
+    assert_eq!(ask(&started, &ping).await.0, 202);
+    assert_eq!(outcome(&daemon, 3).await["result"], json!({"pong": true}));
+}
+
+/// A `scan` request scans no further than its deadline: a scan running then is cut off and
+/// reported `failed`, and the outcome fails `expired`, counting the events already pushed.
+#[tokio::test]
+async fn a_scan_request_stops_at_its_deadline() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    let watcher = Watcher::new(&[("ops", Some(300)), ("dev", Some(600))]);
+    let started = started_on(&watcher, &daemon, dir.path(), &clock).await;
+    scanned(&watcher, &daemon, &clock, 2).await;
+    watcher.answer("room:dev", &["hang"]);
+    let mut scan = call(1, "scan", json!({}));
+    scan["deadline"] = json!("2026-12-15T10:05:00Z");
+    assert_eq!(ask(&started, &scan).await.0, 202);
+    until("dev's scan to begin", || watcher.scans().len() == 4).await;
+
+    clock.advance(Duration::from_secs(300));
+    let cut = outcome(&daemon, 1).await;
+    assert_eq!(cut["status"], "failed");
+    assert_eq!(cut["error"]["code"], "expired");
+    assert_eq!(cut["events"], 1, "ops's event went");
+    let reports: Vec<Value> = daemon
+        .of("/v1/scans")
+        .iter()
+        .flat_map(|s| s.body["scans"].as_array().cloned().unwrap())
+        .filter(|r| r["request_id"] == id(1).as_str())
+        .collect();
+    let statuses: Vec<(&str, &str)> = reports
+        .iter()
+        .map(|r| (r["scope"].as_str().unwrap(), r["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(statuses, [("room:ops", "complete"), ("room:dev", "failed")]);
+    assert_eq!(reports[1]["error"]["code"], "expired");
+}
+
+/// A scan that never returns is cut off at `scan_timeout`: its report goes `failed`, its window
+/// comes again, and scanning goes on, a `scan` request's too.
+#[tokio::test]
+async fn a_scan_that_never_returns_is_cut_off_and_scanning_goes_on() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    let mut watcher = Watcher::new(&[("ops", Some(300))]);
+    watcher.options.scan_timeout = Duration::from_secs(600);
+    watcher.answer("room:ops", &["hang"]);
+    let started = started_on(&watcher, &daemon, dir.path(), &clock).await;
+    until("the scan to begin", || watcher.scans().len() == 1).await;
+    // A scan request waits behind it.
+    assert_eq!(ask(&started, &call(1, "scan", json!({}))).await.0, 202);
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        clock.advance(Duration::from_secs(300));
+    }
+    let report = daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/scans"))
+        .await
+        .into_iter()
+        .find(|s| s.path == "/v1/scans")
+        .unwrap();
+    let report = &report.body["scans"][0];
+    assert_eq!(report["status"], "failed");
+    assert_eq!(report["error"]["code"], "upstream_error");
+    assert_eq!(
+        report["error"]["message"],
+        "the scan ran past 10 min and was cut off"
+    );
+    assert_eq!(outcome(&daemon, 1).await["status"], "completed");
+    // The request's scan, then the scheduler's next, each from where the cut one began.
+    until("the next scan", || watcher.scans().len() == 3).await;
+    assert_eq!(
+        watcher.windows_of("room:ops"),
+        ["09:55..10:00", "09:55..10:10", "10:05..10:10"]
+    );
+    let warns = started.lines.at(Level::Warn);
+    assert_eq!(
+        warns.iter().filter(|l| l.contains("cut off")).count(),
+        1,
+        "{warns:?}"
+    );
+}
+
+/// A `scan` request that gets its turn only after its deadline scans nothing, and fails
+/// `expired`.
+#[tokio::test]
+async fn a_scan_request_whose_turn_comes_after_its_deadline_scans_nothing() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = FakeClock::manual();
+    let watcher = Watcher::new(&[("ops", Some(300))]);
+    watcher.answer("room:ops", &["hang"]);
+    let started = started_on(&watcher, &daemon, dir.path(), &clock).await;
+    until("the scheduler's scan to begin", || {
+        watcher.scans().len() == 1
+    })
+    .await;
+    let mut scan = call(1, "scan", json!({}));
+    scan["deadline"] = json!("2026-12-15T10:05:00Z");
+    assert_eq!(ask(&started, &scan).await.0, 202);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Past the scheduler's bound on its scan, and the request's deadline.
+    clock.advance(SCAN_TIMEOUT);
+    let late = outcome(&daemon, 1).await;
+    assert_eq!(late["status"], "failed");
+    assert_eq!(late["error"]["code"], "expired");
+    assert_eq!(late["events"], 0);
+    assert!(
+        reports(&daemon)
+            .iter()
+            .all(|r| r["request_id"] != id(1).as_str()),
+        "{:?}",
+        reports(&daemon)
+    );
 }

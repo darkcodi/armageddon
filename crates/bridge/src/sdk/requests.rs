@@ -47,7 +47,7 @@ use tokio::task::JoinSet;
 
 use super::bridge::{Bridge, Ctx};
 use super::fsutil::{ensure_dir, open_append, write_durably};
-use super::guard::{Panicked, guarded};
+use super::guard::{Panicked, caught, guarded};
 use super::journal::{self, Stop};
 use super::keys::elapsed;
 use super::log::Log;
@@ -55,6 +55,7 @@ use super::outbox::{Kind, NewItem, Outbox, PushError};
 use super::scans;
 use super::server::Hooks;
 use super::shared::Shared;
+use crate::Pacer;
 
 /// How long a request id is kept once it is settled (SPEC §9.6).
 pub(crate) const KEEP: Duration = REQUEST_ID_RETENTION;
@@ -527,15 +528,26 @@ fn failed(id: &RequestId, at: Timestamp, error: ErrorDetail) -> RequestOutcome {
 }
 
 /// The `422` a request gets, if any (SPEC §9.6): an undeclared kind, params its kind's schema
-/// or the bridge's hook refuses, a scope the bridge doesn't have, or a deadline passed.
+/// or the bridge's hook refuses, a scope the bridge doesn't scan, or a deadline passed. `Err`
+/// when the bridge's hook panicked.
 pub(crate) fn check(
     shared: &Shared,
     hooks: &dyn Hooks,
     call: &RequestCall,
     now: Timestamp,
-) -> Option<ErrorDetail> {
+) -> Result<Option<ErrorDetail>, Panicked> {
+    Ok(refusal(shared, hooks, call, now)?.err())
+}
+
+fn refusal(
+    shared: &Shared,
+    hooks: &dyn Hooks,
+    call: &RequestCall,
+    now: Timestamp,
+) -> Result<Result<(), ErrorDetail>, Panicked> {
+    let refused = |detail| Ok(Err(detail));
     if !shared.declares_request(&call.kind) {
-        return Some(ErrorDetail::new(
+        return refused(ErrorDetail::new(
             ErrorCode::UnknownKind,
             format!("this bridge doesn't answer {}", call.kind.as_str()),
         ));
@@ -546,20 +558,23 @@ pub(crate) fn check(
             let mut detail = e.to_detail();
             detail.code = ErrorCode::InvalidParams;
             detail.field.get_or_insert_with(|| "params".to_owned());
-            return Some(detail);
+            return refused(detail);
         }
         Some(Ok(StandardParams::Scan(params))) => {
             let scopes = shared.scopes();
             for (i, wanted) in params.scopes.iter().enumerate() {
-                if !scopes.iter().any(|s| &s.id == wanted) {
-                    return Some(
-                        ErrorDetail::new(
-                            ErrorCode::InvalidParams,
-                            format!("this bridge has no scope {}", wanted.as_str()),
-                        )
+                let message = match scopes.iter().find(|s| &s.id == wanted) {
+                    None => format!("this bridge has no scope {}", wanted.as_str()),
+                    Some(scope) if scope.interval_seconds.is_none() => format!(
+                        "{} is watched by events alone: it isn't scanned",
+                        wanted.as_str()
+                    ),
+                    Some(_) => continue,
+                };
+                return refused(
+                    ErrorDetail::new(ErrorCode::InvalidParams, message)
                         .with_field(format!("params.scopes[{i}]")),
-                    );
-                }
+                );
             }
         }
         _ => {}
@@ -569,13 +584,12 @@ pub(crate) fn check(
         Some(StandardRequestKind::Scan | StandardRequestKind::TestPing)
     );
     if !own {
-        let problems: Vec<Problem> = hooks
-            .check_params(call)
+        let problems: Vec<Problem> = caught(|| hooks.check_params(call))?
             .into_iter()
             .map(|p| Problem::new(format!("params.{}", p.path), p.message))
             .collect();
         if !problems.is_empty() {
-            return Some(
+            return refused(
                 ErrorDetail::new(
                     ErrorCode::InvalidParams,
                     format!(
@@ -589,12 +603,12 @@ pub(crate) fn check(
         }
     }
     if now > call.deadline {
-        return Some(ErrorDetail::new(
+        return refused(ErrorDetail::new(
             ErrorCode::Expired,
             format!("its deadline, {}, has passed", call.deadline),
         ));
     }
-    None
+    Ok(Ok(()))
 }
 
 /// Runs each request taken, up to `max_in_flight` at once, until the bridge stops: from then on
@@ -630,18 +644,42 @@ async fn run<B: Bridge>(shared: Arc<Shared>, bridge: Arc<B>, id: RequestId) {
     let answered = match call.kind.standard() {
         Some(StandardRequestKind::TestPing) => Answered::serialized(&PingResult { pong: true }),
         Some(StandardRequestKind::Scan) => {
-            let events = scans::requested(&shared, bridge.as_ref(), &call).await;
-            return finish(&shared, &id, completed(&shared, &id, events, None)).await;
+            let scanned = scans::requested(&shared, bridge.as_ref(), &call).await;
+            let outcome = if scanned.cut {
+                RequestOutcome {
+                    events: scanned.pushed,
+                    ..failed(&id, shared.clock.now(), expired(call.deadline))
+                }
+            } else {
+                completed(&shared, &id, scanned.pushed, None)
+            };
+            return finish(&shared, &id, outcome).await;
         }
-        _ => match guarded(bridge.request(&call, &Ctx(shared.clone()))).await {
-            Ok(answered) => answered,
-            Err(Panicked) => {
-                shared
-                    .log
-                    .error(format!("requests: {id} panicked in request; it failed"));
-                Answered::failed(ErrorCode::Internal, REQUEST_PANICKED)
+        _ => {
+            // The daemon stops waiting at the deadline (SPEC §13.2), and a request is read-only
+            // (§13.1): one still running then is cut off, and its place freed.
+            let left = elapsed(shared.clock.now(), call.deadline);
+            let ctx = Ctx(shared.clone());
+            tokio::select! {
+                biased;
+                answered = guarded(bridge.request(&call, &ctx)) => match answered {
+                    Ok(answered) => answered,
+                    Err(Panicked) => {
+                        shared
+                            .log
+                            .error(format!("requests: {id} panicked in request; it failed"));
+                        Answered::failed(ErrorCode::Internal, REQUEST_PANICKED)
+                    }
+                },
+                () = shared.clock.sleep(left) => {
+                    shared.log.warn(format!(
+                        "requests: {id} ran past its deadline and was cut off; it failed"
+                    ));
+                    let outcome = failed(&id, shared.clock.now(), expired(call.deadline));
+                    return finish(&shared, &id, outcome).await;
+                }
             }
-        },
+        }
     };
     let outcome = answer(&shared, &call, answered).await;
     finish(&shared, &id, outcome).await;

@@ -173,11 +173,7 @@ pub(crate) async fn scheduler<B: Bridge>(shared: Arc<Shared>, bridge: Arc<B>) {
         let open = *gate.borrow_and_update();
         let now = shared.clock.now();
         let scopes: Vec<Scope> = if open && shared.scans_now() {
-            shared
-                .scopes()
-                .into_iter()
-                .filter(|s| s.interval_seconds.is_some())
-                .collect()
+            shared.scanned_scopes()
         } else {
             Vec::new()
         };
@@ -236,18 +232,27 @@ async fn scheduled<B: Bridge>(shared: &Arc<Shared>, bridge: &B, scope: &Scope) -
     stepped.complete && window.to() < now
 }
 
-/// A `scan` request (SPEC §13.4): the next step of each scope asked for (every scope when
-/// none is), now, with the request's id on each event and report. How many events it pushed.
+/// What a `scan` request came to.
+pub(crate) struct Requested {
+    /// How many events it pushed.
+    pub(crate) pushed: u32,
+    /// Its deadline came before every scope was scanned.
+    pub(crate) cut: bool,
+}
+
+/// A `scan` request (SPEC §13.4): the next step of each scope asked for (every scope scanned
+/// when none is), now, with the request's id on each event and report. No step runs past the
+/// request's deadline.
 pub(crate) async fn requested<B: Bridge>(
     shared: &Arc<Shared>,
     bridge: &B,
     call: &RequestCall,
-) -> u32 {
+) -> Requested {
     let params = match call.standard_params() {
         Some(Ok(StandardParams::Scan(params))) => params,
         _ => ScanParams::default(),
     };
-    let declared = shared.scopes();
+    let declared = shared.scanned_scopes();
     let scopes: Vec<Scope> = if params.scopes.is_empty() {
         declared
     } else {
@@ -259,10 +264,17 @@ pub(crate) async fn requested<B: Bridge>(
     };
     let run = OpaqueId::try_from(new_id("run")).ok();
     let request = Some(&call.request_id);
-    let mut pushed = 0u32;
+    let mut done = Requested {
+        pushed: 0,
+        cut: false,
+    };
     let mut state = shared.scans.state.lock().await;
     for scope in &scopes {
         let now = shared.clock.now();
+        if now >= call.deadline {
+            done.cut = true;
+            break;
+        }
         if !state.knows(&scope.id) && !seed(shared, &mut state, now).await {
             let Some(window) = window(shared, None, scope, now) else {
                 continue;
@@ -278,14 +290,19 @@ pub(crate) async fn requested<B: Bridge>(
         let Some(window) = window(shared, resume, scope, now) else {
             continue;
         };
-        let stepped = step(shared, bridge, scope, window, request, run.as_ref()).await;
-        pushed = pushed.saturating_add(stepped.pushed);
+        let asked = Some((&call.request_id, call.deadline));
+        let stepped = step(shared, bridge, scope, window, asked, run.as_ref()).await;
+        done.pushed = done.pushed.saturating_add(stepped.pushed);
         if stepped.complete {
             state.advance(&scope.id, window.to());
             shared.scans.save(&state, &shared.log).await;
         }
+        if stepped.cut {
+            done.cut = true;
+            break;
+        }
     }
-    pushed
+    done
 }
 
 /// Looks every scope up in the daemon's coverage: one with a `complete_until` resumes there,
@@ -363,29 +380,78 @@ struct Stepped {
     pushed: u32,
     /// The window was complete, and is in the outbox.
     complete: bool,
+    /// The scan was cut off at its request's deadline.
+    cut: bool,
 }
 
-/// Scans `scope` over `window`, and pushes what it found.
+/// Scans `scope` over `window`, for at most [`Options::scan_timeout`](super::Options) and never
+/// past the deadline of the request that asked, and pushes what it found.
 async fn step<B: Bridge>(
     shared: &Arc<Shared>,
     bridge: &B,
     scope: &Scope,
     window: Window,
-    request: Option<&RequestId>,
+    asked: Option<(&RequestId, Timestamp)>,
     run: Option<&OpaqueId>,
 ) -> Stepped {
     let started_at = shared.clock.now();
-    let scanned = match guarded(bridge.scan(scope, window, &Ctx(shared.clone()))).await {
-        Ok(scanned) => scanned,
-        Err(Panicked) => {
-            shared.log.error(format!(
-                "scans: {} panicked in scan; its report is failed",
-                scope.id.as_str()
-            ));
-            Scanned::failed(ErrorCode::Internal, SCAN_PANICKED)
+    let timeout = shared.described.scan_timeout;
+    let left = asked.map(|(_, deadline)| elapsed(started_at, deadline));
+    let by_deadline = left.is_some_and(|left| left < timeout);
+    let limit = left.map_or(timeout, |left| left.min(timeout));
+    let name = scope.id.as_str();
+    let mut cut = false;
+    let ctx = Ctx(shared.clone());
+    let scanned = tokio::select! {
+        biased;
+        scanned = guarded(bridge.scan(scope, window, &ctx)) => match scanned {
+            Ok(scanned) => scanned,
+            Err(Panicked) => {
+                shared
+                    .log
+                    .error(format!("scans: {name} panicked in scan; its report is failed"));
+                Scanned::failed(ErrorCode::Internal, SCAN_PANICKED)
+            }
+        },
+        () = shared.clock.sleep(limit) => {
+            if by_deadline {
+                cut = true;
+                shared.log.warn(format!(
+                    "scans: {name}'s scan was cut off at its request's deadline; its window \
+                     comes again"
+                ));
+                Scanned::failed(
+                    ErrorCode::Expired,
+                    "the scan request's deadline passed during this scan",
+                )
+            } else {
+                let took = span(timeout);
+                shared.log.warn(format!(
+                    "scans: {name}'s scan ran past {took} and was cut off; its window comes \
+                     again"
+                ));
+                Scanned::failed(
+                    ErrorCode::UpstreamError,
+                    format!("the scan ran past {took} and was cut off"),
+                )
+            }
         }
     };
-    report(shared, scope, window, scanned, started_at, request, run).await
+    let request = asked.map(|(id, _)| id);
+    Stepped {
+        cut,
+        ..report(shared, scope, window, scanned, started_at, request, run).await
+    }
+}
+
+/// `10 min`, or `90 s`.
+fn span(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds.is_multiple_of(60) {
+        format!("{} min", seconds / 60)
+    } else {
+        format!("{seconds} s")
+    }
 }
 
 /// Pushes a scan's events and its report. At the outbox's cap the report goes `failed`,
@@ -433,6 +499,7 @@ async fn report(
         Ok(()) => Stepped {
             pushed: found,
             complete: status == ScanStatus::Complete,
+            cut: false,
         },
         Err(PushError::Full) => {
             let full = ErrorDetail::new(
@@ -452,6 +519,7 @@ async fn report(
             Stepped {
                 pushed: 0,
                 complete: false,
+                cut: false,
             }
         }
         Err(e) => {
@@ -462,6 +530,7 @@ async fn report(
             Stepped {
                 pushed: 0,
                 complete: false,
+                cut: false,
             }
         }
     }

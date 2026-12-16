@@ -330,7 +330,17 @@ async fn request_post(
         Err(e) => return detail(StatusCode::BAD_REQUEST, e.to_detail()),
     };
     let now = app.shared.clock.now();
-    let refusal = requests::check(&app.shared, app.hooks.as_ref(), &call, now);
+    let Ok(refusal) = requests::check(&app.shared, app.hooks.as_ref(), &call, now) else {
+        app.shared.log.error(format!(
+            "requests: check_params panicked on {}; the request is refused",
+            call.request_id
+        ));
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "the bridge failed while checking this request",
+        );
+    };
     let store = app.shared.requests.clone();
     let most = app.shared.described.max_in_flight;
     let accepted =

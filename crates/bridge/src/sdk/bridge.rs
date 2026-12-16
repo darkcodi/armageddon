@@ -77,8 +77,9 @@ pub trait Bridge: Send + Sync + 'static {
     /// [`Options::scan_overlap`], to now, at most [`Options::scan_step`] long, so a bridge
     /// that slept catches up in steps (SPEC §21.6). Each scope with an interval is scanned on
     /// it while the bridge is `ok` or `degraded`; a `scan` request scans now. One scan runs at
-    /// a time. The events are pushed before the report, and a window comes again until it is
-    /// complete.
+    /// a time, for at most [`Options::scan_timeout`], and within a `scan` request's deadline.
+    /// The events are pushed before the report, and a window comes again until it is complete.
+    /// Only scopes with an interval are scanned, and `scan` is declared once one has.
     fn scan(
         &self,
         scope: &Scope,
@@ -93,8 +94,9 @@ pub trait Bridge: Send + Sync + 'static {
     /// `test.ping`, which the SDK answers. Requests are read-only: change nothing outside to
     /// answer one. `thread` and `search` answer [`Answered::events`]; `object` and
     /// `change.diff` a result of their shape. Several may run at once, up to
-    /// [`Options::max_in_flight`]. The SDK sets each event's `request_id`, and pushes the
-    /// events before the outcome.
+    /// [`Options::max_in_flight`], each until its deadline: one still running then is cut off,
+    /// and fails `expired`. The SDK sets each event's `request_id`, and pushes the events before
+    /// the outcome.
     fn request(&self, call: &RequestCall, ctx: &Ctx) -> impl Future<Output = Answered> + Send {
         let _ = (call, ctx);
         async { Answered::failed(ErrorCode::Internal, "this bridge answers no requests") }
@@ -132,6 +134,9 @@ pub struct Options {
     pub scan_overlap: Duration,
     /// The longest window: a scope far behind is caught up in steps this long.
     pub scan_step: Duration,
+    /// How long one scan may run: past it, the scan is cut off, reported `failed`, and its
+    /// window comes again.
+    pub scan_timeout: Duration,
 }
 
 impl Default for Options {
@@ -141,6 +146,7 @@ impl Default for Options {
             outbox_cap: DEFAULT_CAP,
             scan_overlap: Duration::from_secs(5 * 60),
             scan_step: Duration::from_secs(60 * 60),
+            scan_timeout: Duration::from_secs(10 * 60),
         }
     }
 }
@@ -223,7 +229,7 @@ impl Describe {
     }
 
     /// A standard request kind it answers (SPEC §13.4). `scan` and `test.ping` are the SDK's:
-    /// `scan` is declared once the bridge has a scope.
+    /// `scan` is declared once a scope has an interval.
     pub fn request(mut self, kind: impl Into<String>) -> Self {
         self.requests.push((kind.into(), None, None));
         self
@@ -323,6 +329,9 @@ impl Describe {
         if options.max_in_flight == 0 {
             problems.push(Problem::new("limits.max_in_flight", "at least 1"));
         }
+        if options.scan_timeout.is_zero() {
+            problems.push(Problem::new("options.scan_timeout", "longer than zero"));
+        }
         if options.scan_step <= options.scan_overlap {
             problems.push(Problem::new(
                 "options.scan_step",
@@ -348,6 +357,7 @@ impl Describe {
             max_in_flight: options.max_in_flight,
             scan_overlap: options.scan_overlap,
             scan_step: options.scan_step,
+            scan_timeout: options.scan_timeout,
         })
     }
 }
@@ -525,6 +535,7 @@ mod tests {
             .check(&Options {
                 max_in_flight: 0,
                 scan_step: Duration::from_secs(300),
+                scan_timeout: Duration::ZERO,
                 ..Options::default()
             })
             .unwrap_err();
@@ -537,6 +548,7 @@ mod tests {
                 "action_kinds[0].preconditions[0]",
                 "request_kinds[0]",
                 "limits.max_in_flight",
+                "options.scan_timeout",
                 "options.scan_step"
             ]
         );

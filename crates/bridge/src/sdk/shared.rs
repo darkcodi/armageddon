@@ -44,6 +44,7 @@ pub(crate) struct Described {
     pub(crate) max_in_flight: u32,
     pub(crate) scan_overlap: std::time::Duration,
     pub(crate) scan_step: std::time::Duration,
+    pub(crate) scan_timeout: std::time::Duration,
 }
 
 /// The bridge's own state, as health, hello and status show it.
@@ -291,11 +292,20 @@ impl Shared {
             )
     }
 
-    /// Whether hello declares `kind`: one the bridge described, `test.ping`, or `scan` once
-    /// there is a scope.
+    /// The scopes scanned: those with an interval.
+    pub(crate) fn scanned_scopes(&self) -> Vec<Scope> {
+        let mut scopes = self.scopes();
+        scopes.retain(|s| s.interval_seconds.is_some());
+        scopes
+    }
+
+    /// Whether hello declares `kind`: one the bridge described, `test.ping`, or `scan` once a
+    /// scope has an interval.
     pub(crate) fn declares_request(&self, kind: &RequestKind) -> bool {
+        if *kind == StandardRequestKind::Scan {
+            return !self.scanned_scopes().is_empty();
+        }
         self.described.request_kinds.iter().any(|d| &d.kind == kind)
-            || (*kind == StandardRequestKind::Scan && !self.scopes().is_empty())
     }
 
     /// Run configure again, then hello.
@@ -316,11 +326,13 @@ impl Shared {
             (own.configured.clone(), Self::own_status(&own))
         };
         let configured = configured.unwrap_or_else(Configured::ok);
+        // `scan` is the SDK's: declared when the bridge scans, whatever the bridge described.
         let mut request_kinds = self.described.request_kinds.clone();
-        if !configured.scopes.is_empty()
-            && !request_kinds
-                .iter()
-                .any(|d| d.kind == StandardRequestKind::Scan)
+        request_kinds.retain(|d| d.kind != StandardRequestKind::Scan);
+        if configured
+            .scopes
+            .iter()
+            .any(|s| s.interval_seconds.is_some())
         {
             request_kinds.push(RequestKindDecl {
                 kind: StandardRequestKind::Scan.into(),

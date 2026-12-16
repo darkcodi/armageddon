@@ -733,10 +733,12 @@ mod tests {
     #[test]
     fn a_narrow_terminal_keeps_a_text_column_of_twenty() {
         let r = recorded();
-        let text = lines(&r, Some(30));
-        for l in text.lines().skip(1) {
-            assert!(l.chars().count() <= TEXT_AT + MIN_TEXT, "{l:?}");
-        }
+        // At 30 columns the text column is still twenty: used to the full, not cut to three.
+        let widest = |text: &str| text.lines().skip(1).map(|l| l.chars().count()).max();
+        let report = lines(&r, Some(30));
+        assert_eq!(widest(&report), Some(TEXT_AT + MIN_TEXT), "{report}");
+        let plan = plan(Some(30));
+        assert_eq!(widest(&plan), Some(PLAN_AT + MIN_TEXT), "{plan}");
     }
 
     #[test]

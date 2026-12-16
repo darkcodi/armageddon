@@ -1,0 +1,224 @@
+//! Every inference call and every session through the governor: the daemon holds only
+//! these, so nothing reaches Claude Code without a permit.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use super::day::{Micros, micros};
+use super::{Governor, Outcome, Permit};
+use crate::model::{AgentEvent, RuntimeCaps};
+use crate::runtime::{
+    AgentRuntime, BoxFuture, Generated, Inference, InferenceError, RuntimeError, SessionHandle,
+};
+use crate::spec::{InferenceRequest, SessionSpec};
+
+/// An [`Inference`] whose calls each wait for a permit.
+pub struct GovernedInference<I> {
+    inner: I,
+    governor: Governor,
+}
+
+impl<I> GovernedInference<I> {
+    pub fn new(inner: I, governor: Governor) -> Self {
+        Self { inner, governor }
+    }
+}
+
+impl<I: Inference> Inference for GovernedInference<I> {
+    fn generate_json(
+        &self,
+        req: InferenceRequest,
+        schema: Value,
+    ) -> BoxFuture<'_, Result<Generated<Value>, InferenceError>> {
+        Box::pin(async move {
+            // A request that can't run never waits for a permit.
+            req.check()?;
+            let permit = self
+                .governor
+                .permit(req.role, req.budget)
+                .await
+                .map_err(InferenceError::Refused)?;
+            let r = self.inner.generate_json(req, schema).await;
+            let outcome = match &r {
+                Ok(g) => Outcome::Ran { cost: g.cost_usd },
+                // Nothing ran: a missing or signed-out `claude` doesn't spend the day.
+                Err(InferenceError::Spec(_) | InferenceError::Spawn(_)) => Outcome::NothingRan,
+                Err(e) => Outcome::Failed { cost: e.cost_usd() },
+            };
+            // A charge that can't be written still counts in the governor.
+            let _ = permit.finish(outcome).await;
+            r
+        })
+    }
+}
+
+/// An [`AgentRuntime`] whose sessions each hold a permit for as long as their process
+/// runs: from `start` or `resume` to `Exited`.
+pub struct GovernedRuntime<R> {
+    inner: R,
+    governor: Governor,
+    /// The most each session has cost so far, as Claude Code reports it.
+    totals: Arc<Mutex<HashMap<String, Micros>>>,
+}
+
+impl<R> GovernedRuntime<R> {
+    pub fn new(inner: R, governor: Governor) -> Self {
+        Self {
+            inner,
+            governor,
+            totals: Arc::default(),
+        }
+    }
+}
+
+impl<R: AgentRuntime> AgentRuntime for GovernedRuntime<R> {
+    fn capabilities(&self) -> RuntimeCaps {
+        self.inner.capabilities()
+    }
+
+    fn start(&self, spec: SessionSpec) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>> {
+        Box::pin(self.open(spec, false))
+    }
+
+    fn resume(&self, spec: SessionSpec) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>> {
+        Box::pin(self.open(spec, true))
+    }
+}
+
+impl<R: AgentRuntime> GovernedRuntime<R> {
+    async fn open(&self, spec: SessionSpec, resumed: bool) -> Result<SessionHandle, RuntimeError> {
+        spec.check()?;
+        let session = spec.id.as_str().to_owned();
+        // Claude Code's `total_cost_usd` is the session's, across resumes: a resumed
+        // process is charged what it adds. Unknown, the whole total is charged.
+        let known = self
+            .totals
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&session)
+            .copied();
+        let base = match (resumed, known) {
+            (false, _) => 0,
+            (true, Some(t)) => t,
+            (true, None) => self
+                .governor
+                .session_total(session.clone())
+                .await
+                .unwrap_or(0),
+        };
+        let permit = self
+            .governor
+            .permit_for(spec.role, spec.budget, Some(session.clone()))
+            .await
+            .map_err(RuntimeError::Refused)?;
+        let started = if resumed {
+            self.inner.resume(spec).await
+        } else {
+            self.inner.start(spec).await
+        };
+        match started {
+            Ok(h) => Ok(forward(h, permit, base, Arc::clone(&self.totals), session)),
+            Err(e) => {
+                let outcome = match e {
+                    RuntimeError::Spec(_) | RuntimeError::Spawn(_) => Outcome::NothingRan,
+                    _ => Outcome::Failed { cost: None },
+                };
+                let _ = permit.finish(outcome).await;
+                Err(e)
+            }
+        }
+    }
+}
+
+/// What a session's events say of its cost.
+#[derive(Debug, Default)]
+struct Seen {
+    /// The last `Result`'s `total_cost_usd`; `Some(None)` for a `Result` with none.
+    last: Option<Option<f64>>,
+    /// The last `Result` said it failed (a spent budget, an error during the turn).
+    last_failed: bool,
+    /// Events came after the last `Result`: a turn was under way.
+    in_flight: bool,
+}
+
+impl Seen {
+    fn see(&mut self, ev: &AgentEvent) {
+        match ev {
+            AgentEvent::Result(r) => {
+                self.last = Some(r.cost_usd);
+                self.last_failed = r.is_error;
+                self.in_flight = false;
+            }
+            // Not a turn's: a request withdrawn as a turn ends, a line of stderr.
+            AgentEvent::PermissionCancelled { .. }
+            | AgentEvent::Diagnostic { .. }
+            | AgentEvent::Exited { .. } => {}
+            _ => self.in_flight = self.last.is_some(),
+        }
+    }
+
+    /// The charge, whether it failed, and the session's total to remember.
+    fn charge(&self, base: Micros, most: Micros) -> (Micros, bool, Option<Micros>) {
+        let Some(last) = self.last else {
+            // No result: it never finished a turn.
+            return (most, true, None);
+        };
+        let total = last.and_then(micros);
+        // Claude Code's total is the session's, across turns and resumes (measured on
+        // 2.1.348): what this process added is past `base`. A total below it means the
+        // count started over, and is all this process's.
+        let added = total.map(|t| if t >= base { t - base } else { t });
+        match (added, self.in_flight) {
+            (Some(a), false) => (a, self.last_failed, total),
+            // Killed mid-turn: what that turn spent is unknown.
+            (Some(a), true) => (a.max(most), true, total),
+            (None, _) => (most, self.in_flight || self.last_failed, total),
+        }
+    }
+}
+
+/// Forwards a session's events, charging its permit when it exits, before `Exited` is
+/// passed on.
+fn forward(
+    handle: SessionHandle,
+    permit: Permit,
+    base: Micros,
+    totals: Arc<Mutex<HashMap<String, Micros>>>,
+    session: String,
+) -> SessionHandle {
+    let (commands, mut inner, pid, on_drop) = handle.into_parts();
+    let (tx, rx) = mpsc::channel(256);
+    tokio::spawn(async move {
+        let mut seen = Seen::default();
+        let mut out = Some(tx);
+        while let Some(ev) = inner.recv().await {
+            if let AgentEvent::Exited { .. } = ev {
+                let (usd, failed, total) = seen.charge(base, permit.most());
+                if let Some(t) = total {
+                    let mut m = totals.lock().unwrap_or_else(PoisonError::into_inner);
+                    let e = m.entry(session.clone()).or_default();
+                    *e = (*e).max(t);
+                }
+                let _ = permit.settle(usd, failed, total).await;
+                if let Some(tx) = &out {
+                    let _ = tx.send(ev).await;
+                }
+                return;
+            }
+            seen.see(&ev);
+            if let Some(tx) = &out
+                && tx.send(ev).await.is_err()
+            {
+                // The handle is gone, and its drop hook has ended the session: read on to
+                // `Exited`, to charge what it cost.
+                out = None;
+            }
+        }
+        // The runtime ended without `Exited`: the permit's drop charges its most.
+        drop(permit);
+    });
+    SessionHandle::new(commands, rx, pid, on_drop)
+}

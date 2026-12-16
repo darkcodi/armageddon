@@ -430,6 +430,117 @@ impl Inference for FakeInference {
     }
 }
 
+pub use crate::governor::MemoryLedger;
+
+/// A wall clock the test sets. Waits wake when it is set or moved past their time.
+#[derive(Clone)]
+pub struct ManualWall {
+    inner: Arc<Mutex<WallState>>,
+}
+
+struct WallState {
+    now: jiff::Timestamp,
+    tz: jiff::tz::TimeZone,
+    sleepers: Vec<(jiff::Timestamp, tokio::sync::oneshot::Sender<()>)>,
+}
+
+impl std::fmt::Debug for ManualWall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManualWall")
+            .field("now", &self.now())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ManualWall {
+    pub fn new(now: jiff::Timestamp, tz: jiff::tz::TimeZone) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(WallState {
+                now,
+                tz,
+                sleepers: Vec::new(),
+            })),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WallState> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn now(&self) -> jiff::Timestamp {
+        self.lock().now
+    }
+
+    /// Sets the clock, forward or back, and wakes every wait that has come due.
+    pub fn set(&self, now: jiff::Timestamp) {
+        let due = {
+            let mut w = self.lock();
+            w.now = now;
+            let (due, rest) = std::mem::take(&mut w.sleepers)
+                .into_iter()
+                .partition::<Vec<_>, _>(|(at, _)| *at <= now);
+            w.sleepers = rest;
+            due
+        };
+        for (_, tx) in due {
+            let _ = tx.send(());
+        }
+    }
+
+    pub fn advance(&self, by: jiff::SignedDuration) {
+        let now = self.now();
+        self.set(now.checked_add(by).unwrap_or(now));
+    }
+
+    pub fn set_tz(&self, tz: jiff::tz::TimeZone) {
+        self.lock().tz = tz;
+    }
+
+    /// How many waits are waiting.
+    pub fn sleepers(&self) -> usize {
+        let mut w = self.lock();
+        w.sleepers.retain(|(_, tx)| !tx.is_closed());
+        w.sleepers.len()
+    }
+
+    /// The earliest time a wait is waiting for.
+    pub fn next_wake(&self) -> Option<jiff::Timestamp> {
+        let mut w = self.lock();
+        w.sleepers.retain(|(_, tx)| !tx.is_closed());
+        w.sleepers.iter().map(|(at, _)| *at).min()
+    }
+}
+
+impl crate::governor::Wall for ManualWall {
+    fn now(&self) -> jiff::Timestamp {
+        self.lock().now
+    }
+
+    fn tz(&self) -> jiff::tz::TimeZone {
+        self.lock().tz.clone()
+    }
+
+    fn sleep_until(&self, at: jiff::Timestamp) -> BoxFuture<'static, ()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let due = {
+            let mut w = self.lock();
+            if at <= w.now {
+                true
+            } else {
+                w.sleepers.push((at, tx));
+                false
+            }
+        };
+        Box::pin(async move {
+            if !due {
+                let _ = rx.await;
+            }
+        })
+    }
+}
+
 /// The prompt-injection corpus (plan M6), for this crate's prompt tests and the daemon's
 /// end to end: events whose text, names, fields or `raw` try to pass as instructions.
 pub mod injection {

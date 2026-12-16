@@ -90,6 +90,9 @@ pub enum RuntimeError {
     NotPending(RequestId),
     #[error("{0}")]
     Other(String),
+    /// The governor won't let it start.
+    #[error("the governor refused it: {0}")]
+    Refused(crate::governor::Refused),
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -107,15 +110,30 @@ pub enum InferenceError {
     Failed {
         subtype: String,
         errors: Vec<String>,
+        /// What the call cost, as its result says: a failed call can still spend.
+        cost_usd: Option<f64>,
     },
     /// A result with no `structured_output`.
     #[error("the call gave no structured output")]
-    NoOutput,
+    NoOutput { cost_usd: Option<f64> },
     /// Output that doesn't read as the type asked for.
     #[error("the output doesn't match at {path}: {message}")]
     Mismatch { path: String, message: String },
     #[error("the call took longer than {0:?}")]
     Timeout(std::time::Duration),
+    /// The governor won't let it start.
+    #[error("the governor refused it: {0}")]
+    Refused(crate::governor::Refused),
+}
+
+impl InferenceError {
+    /// What the call cost, when it got as far as a result that says.
+    pub fn cost_usd(&self) -> Option<f64> {
+        match self {
+            Self::Failed { cost_usd, .. } | Self::NoOutput { cost_usd } => *cost_usd,
+            _ => None,
+        }
+    }
 }
 
 /// What a handle asks of the task that drives its session.
@@ -169,6 +187,22 @@ impl SessionHandle {
             pid,
             on_drop,
         }
+    }
+
+    /// The handle's parts, its drop hook taken out so it runs only where the parts go:
+    /// for a runtime that wraps another's sessions.
+    pub(crate) fn into_parts(
+        mut self,
+    ) -> (
+        mpsc::Sender<Command>,
+        mpsc::Receiver<AgentEvent>,
+        Option<u32>,
+        Option<DropHook>,
+    ) {
+        let hook = self.on_drop.take();
+        let (_, empty) = mpsc::channel(1);
+        let events = std::mem::replace(&mut self.events, empty);
+        (self.commands.clone(), events, self.pid, hook)
     }
 
     /// The process's id, for a runtime that has one. Its process group has the same id.

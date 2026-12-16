@@ -324,6 +324,7 @@ dependencies = [
  "armageddon-agents",
  "armageddon-proto",
  "getrandom 0.4.4",
+ "jiff 1.1.1",
  "libc",
  "proptest",
  "regex",

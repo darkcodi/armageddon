@@ -255,9 +255,12 @@ pub(crate) fn read_result(
         return Err(InferenceError::Failed {
             subtype: r.subtype,
             errors: r.errors,
+            cost_usd: r.cost_usd,
         });
     }
-    let value = r.structured_output.ok_or(InferenceError::NoOutput)?;
+    let value = r.structured_output.ok_or(InferenceError::NoOutput {
+        cost_usd: r.cost_usd,
+    })?;
     Ok(Generated {
         value,
         cost_usd: r.cost_usd,

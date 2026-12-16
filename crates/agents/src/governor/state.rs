@@ -1,0 +1,203 @@
+//! The governor's state: pure, behind one lock, never held across an await.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use jiff::Timestamp;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use tokio::sync::oneshot;
+
+use super::day::{Micros, day_of, micros};
+use super::{Limit, Limits, Refused};
+use crate::model::Role;
+
+/// What a waiter is told: it may take its permit, or it never will.
+pub(super) type Admission = Result<(), Refused>;
+
+#[derive(Debug)]
+pub(super) struct Waiter {
+    pub key: u64,
+    pub most: Micros,
+    pub since: Timestamp,
+    pub tx: Option<oneshot::Sender<Admission>>,
+}
+
+/// What a role, or all of them, is using today.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Use {
+    pub running: u32,
+    pub reserved: Micros,
+    pub spent: Micros,
+    pub failed: u32,
+}
+
+#[derive(Debug)]
+pub(super) struct State {
+    pub limits: Limits,
+    /// The local day `spent` and `failed` are for.
+    pub day: Date,
+    pub roles: BTreeMap<Role, Use>,
+    pub total: Use,
+    pub queues: BTreeMap<Role, VecDeque<Waiter>>,
+    /// Admitted by `dispatch`, not yet taken by their `permit()`.
+    pub admitted: BTreeSet<u64>,
+    pub next_key: u64,
+}
+
+fn per_day(l: Limit) -> Micros {
+    micros(l.per_day.as_usd()).unwrap_or(0)
+}
+
+impl State {
+    pub fn new(limits: Limits, day: Date) -> Self {
+        Self {
+            limits,
+            day,
+            roles: Role::ALL.iter().map(|r| (*r, Use::default())).collect(),
+            total: Use::default(),
+            queues: Role::ALL.iter().map(|r| (*r, VecDeque::new())).collect(),
+            admitted: BTreeSet::new(),
+            next_key: 0,
+        }
+    }
+
+    fn role(&mut self, role: Role) -> &mut Use {
+        self.roles.entry(role).or_default()
+    }
+
+    /// A new local day starts with nothing spent. Only forward: a clock set back keeps
+    /// today's spending, or setting it forward again would hand the day out twice.
+    pub fn roll(&mut self, now: Timestamp, tz: &TimeZone) {
+        let d = day_of(now, tz);
+        if d > self.day {
+            self.day = d;
+            for u in self
+                .roles
+                .values_mut()
+                .chain(std::iter::once(&mut self.total))
+            {
+                u.spent = 0;
+                u.failed = 0;
+            }
+        }
+    }
+
+    /// Why a run of `most` can never start, if it can't.
+    pub fn never(&self, role: Role, most: Micros) -> Option<Refused> {
+        let (l, t) = (self.limits.of(role), self.limits.total);
+        if l.at_once == 0 || t.at_once == 0 {
+            return Some(Refused::Off);
+        }
+        (most > per_day(l) || most > per_day(t)).then_some(Refused::MoreThanADay)
+    }
+
+    fn room(u: Use, l: Limit, most: Micros) -> (bool, bool) {
+        let slot = u.running < l.at_once;
+        let money = u.spent.saturating_add(u.reserved).saturating_add(most) <= per_day(l);
+        (slot, money)
+    }
+
+    /// Whether a run of `most` fits now: (a slot in both, money in the role's day, money
+    /// in the total's day).
+    pub fn fits(&self, role: Role, most: Micros) -> (bool, bool, bool) {
+        let u = self.roles.get(&role).copied().unwrap_or_default();
+        let (rs, rm) = Self::room(u, self.limits.of(role), most);
+        let (ts, tm) = Self::room(self.total, self.limits.total, most);
+        (rs && ts, rm, tm)
+    }
+
+    fn take_slot(&mut self, role: Role, most: Micros) {
+        let u = self.role(role);
+        u.running += 1;
+        u.reserved = u.reserved.saturating_add(most);
+        self.total.running += 1;
+        self.total.reserved = self.total.reserved.saturating_add(most);
+    }
+
+    /// Frees an admitted run's slot and reservation, charging nothing.
+    pub fn unadmit(&mut self, role: Role, most: Micros) {
+        let u = self.role(role);
+        u.running = u.running.saturating_sub(1);
+        u.reserved = u.reserved.saturating_sub(most);
+        self.total.running = self.total.running.saturating_sub(1);
+        self.total.reserved = self.total.reserved.saturating_sub(most);
+    }
+
+    /// Frees a run's slot and reservation, and counts its charge if it falls today.
+    pub fn release(&mut self, role: Role, most: Micros, usd: Micros, failed: bool, day: Date) {
+        self.unadmit(role, most);
+        self.spend(role, usd, failed, day);
+    }
+
+    /// Counts a charge against `day`, if that is today.
+    pub fn spend(&mut self, role: Role, usd: Micros, failed: bool, day: Date) {
+        if day != self.day {
+            return;
+        }
+        let f = u32::from(failed);
+        let u = self.role(role);
+        u.spent = u.spent.saturating_add(usd);
+        u.failed += f;
+        self.total.spent = self.total.spent.saturating_add(usd);
+        self.total.failed += f;
+    }
+
+    /// Takes the waiter out of its queue; whether it was there.
+    pub fn remove(&mut self, role: Role, key: u64) -> bool {
+        let Some(q) = self.queues.get_mut(&role) else {
+            return false;
+        };
+        let before = q.len();
+        q.retain(|w| w.key != key);
+        q.len() != before
+    }
+
+    /// Admits every queue's head that fits, in the order they asked, until none does. Only a
+    /// role's head is considered: one role's queue never holds up another's, and within a
+    /// role it is first in, first out.
+    pub fn dispatch(&mut self) {
+        loop {
+            let mut heads: Vec<(u64, Role)> = self
+                .queues
+                .iter()
+                .filter_map(|(r, q)| q.front().map(|w| (w.key, *r)))
+                .collect();
+            heads.sort_unstable();
+            let mut moved = false;
+            for (_, role) in heads {
+                let Some(most) = self
+                    .queues
+                    .get(&role)
+                    .and_then(|q| q.front())
+                    .map(|w| w.most)
+                else {
+                    continue;
+                };
+                let refused = self.never(role, most);
+                let (slot, rm, tm) = self.fits(role, most);
+                if refused.is_none() && !(slot && rm && tm) {
+                    continue;
+                }
+                let Some(mut w) = self.queues.get_mut(&role).and_then(VecDeque::pop_front) else {
+                    continue;
+                };
+                moved = true;
+                let admission = match refused {
+                    Some(r) => Err(r),
+                    None => {
+                        self.take_slot(role, most);
+                        self.admitted.insert(w.key);
+                        Ok(())
+                    }
+                };
+                if let Some(tx) = w.tx.take() {
+                    // A waiter gone already is undone by its own guard.
+                    let _ = tx.send(admission);
+                }
+            }
+            if !moved {
+                return;
+            }
+        }
+    }
+}

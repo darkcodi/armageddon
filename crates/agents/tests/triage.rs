@@ -352,6 +352,7 @@ async fn a_failed_call_leaves_its_events_unclassified() {
             InferenceError::Failed {
                 subtype: "error_max_budget_usd".into(),
                 errors: vec!["Reached maximum budget".into()],
+                cost_usd: None,
             },
             Failure::Failed,
         ),
@@ -359,7 +360,10 @@ async fn a_failed_call_leaves_its_events_unclassified() {
             InferenceError::Timeout(Duration::from_secs(120)),
             Failure::Timeout,
         ),
-        (InferenceError::NoOutput, Failure::NoOutput),
+        (
+            InferenceError::NoOutput { cost_usd: None },
+            Failure::NoOutput,
+        ),
         (InferenceError::Spawn("no claude".into()), Failure::Spawn),
         (
             InferenceError::Spec(armageddon_agents::SpecError::Budget(0.0)),

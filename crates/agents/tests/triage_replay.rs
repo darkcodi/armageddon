@@ -159,6 +159,7 @@ async fn a_call_that_fails_on_replay_is_reported() {
         Err(InferenceError::Failed {
             subtype: "error_max_budget_usd".into(),
             errors: vec!["Reached maximum budget".into()],
+            cost_usd: Some(0.01),
         })
     }));
     let r = replay(&rec, &fake, &cfg()).await;

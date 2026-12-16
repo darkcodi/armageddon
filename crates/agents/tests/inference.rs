@@ -204,7 +204,9 @@ async fn a_failed_result_is_failed() {
         r.unwrap_err(),
         InferenceError::Failed {
             subtype: "error_max_budget_usd".into(),
-            errors: vec!["Reached maximum budget ($0.05)".into()]
+            errors: vec!["Reached maximum budget ($0.05)".into()],
+            // A failed call still says what it spent, for the governor to charge.
+            cost_usd: Some(0.0002),
         }
     );
 }
@@ -232,7 +234,12 @@ async fn an_exit_without_a_result_keeps_stderr() {
 #[tokio::test]
 async fn a_result_without_output_is_no_output() {
     let (_d, r) = call(json!([result(json!({}))]), MINUTE).await;
-    assert_eq!(r.unwrap_err(), InferenceError::NoOutput);
+    assert_eq!(
+        r.unwrap_err(),
+        InferenceError::NoOutput {
+            cost_usd: Some(0.0002)
+        }
+    );
 }
 
 #[tokio::test]

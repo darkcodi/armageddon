@@ -192,6 +192,9 @@ pub enum Failure {
     /// Output that doesn't read as the answer.
     Output,
     Timeout,
+    /// The governor won't let it start: the role is off, or the call's budget is more
+    /// than a day's.
+    Refused,
 }
 
 impl Failure {
@@ -201,9 +204,10 @@ impl Failure {
             InferenceError::Spawn(_) => Self::Spawn,
             InferenceError::Exit { .. } => Self::Exit,
             InferenceError::Failed { .. } => Self::Failed,
-            InferenceError::NoOutput => Self::NoOutput,
+            InferenceError::NoOutput { .. } => Self::NoOutput,
             InferenceError::Mismatch { .. } => Self::Output,
             InferenceError::Timeout(_) => Self::Timeout,
+            InferenceError::Refused(_) => Self::Refused,
         }
     }
 }

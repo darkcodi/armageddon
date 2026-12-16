@@ -385,6 +385,17 @@ Errors: `422 invalid_hello`, with `error.problems: [{ "path": "scopes[1].id", "m
 (§16.1), one for each of these it finds:
 - a scope id declared twice, or an action or request kind declared twice;
 - a missing `test.echo` or `test.ping`;
+- a `bridge.name`, `bridge.version`, `account.name`, `account.display_name`, scope `label` or
+  `kind`, or action or request `label` over 100 characters, or a hello `message` over 300; or
+  one holding a character that hides or reorders what is shown (a control or format character,
+  U+2028, U+2029, or a default-ignorable one): the app shows these texts as they are, and such a
+  character lets one pass for another (`DMs ` with U+202E before `gnp.exe` shows as `DMs exe.png`);
+- more than 100 event kinds, action kinds or request kinds, or more than 20 preconditions for
+  one action kind;
+- schemas (`settings_schema`, `payload_schema`, `params_schema` and `result_schema`) of more
+  than 256 KiB together, as compact JSON. Compiling a schema takes up to about 175 times its size
+  in memory (a 46 MB peak at 256 KiB of string properties), so an over-size hello is refused
+  before any schema is compiled, the problem at the schema that passes the bound;
 - a vendor action kind without a `payload_schema` (§15.4);
 - a standard action kind with a precondition §15.2 doesn't list for it;
 - an invalid schema, or a non-loopback `base_url`;
@@ -453,6 +464,9 @@ Request: `{ "state": "degraded", "message": "Rate-limited by Slack until 10:40",
 A status push changes only the state and message shown in the app. Capabilities change only
 through hello.
 
+`message` is the outside system's report, so it is kept, never refused: the daemon drops the
+characters that hide or reorder text (§8.1) and cuts it to 300 characters, ending with `…`.
+
 ### 8.6 `GET /v1/coverage`
 
 This lets a bridge that lost its own state find where to resume.
@@ -485,6 +499,9 @@ Response `200`: `{ "state": "ok", "message": null, "version": "0.3.1" }`
 It MUST be cheap: no model calls, no calls to the outside system, an answer within 2 s. The
 daemon calls it every 60 s and when the user presses Test. Three failures in a row make the
 bridge `unreachable` in the app.
+
+As a status push's (§8.5), `message` is cleaned and cut to 300 characters by the daemon, and
+`version` to 100, never refused.
 
 ### 9.2 `GET /v1/settings`
 
@@ -1185,6 +1202,11 @@ are retryable, other `4xx` are not.
 | `raw` | 256 KiB |
 | Ids and refs | 512 bytes |
 | Scopes per bridge | 200 |
+| Event, action and request kinds per bridge | 100 of each |
+| Preconditions per action kind | 20 |
+| A hello's names, labels, kinds and versions | 100 characters |
+| A hello's, status's or health's `message` | 300 characters (status's and health's are cut) |
+| A hello's schemas together | 256 KiB |
 | Request `result` | 4 MiB |
 | Action `text` | 40,000 characters |
 | Idempotency keys remembered by a bridge | 7 days at least |

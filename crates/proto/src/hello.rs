@@ -110,8 +110,8 @@ impl Hello {
             at,
             format!(
                 "the hello's schemas hold {total} bytes together; at most \
-                 {MAX_HELLO_SCHEMA_BYTES}, since compiling one takes about 190 times its size in \
-                 memory (SPEC §8.1)"
+                 {MAX_HELLO_SCHEMA_BYTES}, since compiling one takes up to about 175 times its \
+                 size in memory (SPEC §8.1)"
             ),
         ))
     }

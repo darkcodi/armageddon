@@ -46,7 +46,7 @@ pub fn check(hello: &Hello, registered: &Mode) -> Result<Schemas, Vec<Problem>> 
             ),
         ));
     }
-    // Compiling takes about 190 times a schema's size in memory: schemas over SPEC §8.1's
+    // Compiling takes up to about 175 times a schema's size in memory: schemas over SPEC §8.1's
     // bound, which `Hello::check` names, are refused before any is compiled.
     if hello.schema_bytes() > MAX_HELLO_SCHEMA_BYTES {
         return Err(problems);

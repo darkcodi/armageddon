@@ -132,13 +132,11 @@ fn bound(lines: &mut Vec<Shown>) -> usize {
 /// How many of `older` (oldest first) fit before `lines` within the bounds: the newest of them.
 fn room(lines: &[Shown], older: &[Shown]) -> usize {
     let mut bytes: usize = lines.iter().map(|l| l.message.len()).sum();
-    let mut count = lines.len();
     let mut fit = 0;
     for line in older.iter().rev() {
-        if count + 1 > MAX_LINES || bytes + line.message.len() > MAX_BYTES {
+        if lines.len() + fit + 1 > MAX_LINES || bytes + line.message.len() > MAX_BYTES {
             break;
         }
-        count += 1;
         bytes += line.message.len();
         fit += 1;
     }

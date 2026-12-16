@@ -81,6 +81,8 @@ tracing-subscriber = { version = "=0.3.24", default-features = false, features =
 ttf-parser = "=0.25.1"
 uuid = { version = "=1.29.3", features = ["v4"] }
 zbus-secret-service-keyring-store = { version = "=1.0.1", features = ["crypto-rust"] }
+# Wipes the bridge token the app holds once it goes (M3-bridges, decision E).
+zeroize = { version = "=1.9.2", default-features = false }
 
 [workspace.lints.rust]
 # The few places that need `unsafe` (peer credentials, process groups and

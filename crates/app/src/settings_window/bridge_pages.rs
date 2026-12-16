@@ -3,7 +3,8 @@
 
 use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::bridges::{
-    RemoveBridge, RestartBridge, ScanNow, SetBridgeEnabled, TestBridge,
+    RegenerateToken, RemoveBridge, RestartBridge, RevealToken, ScanNow, SetBridgeEnabled,
+    TestBridge,
 };
 use std::time::Duration;
 
@@ -18,14 +19,16 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use jiff::tz::TimeZone;
 
-use super::{NOTE_SHOWN, Page, SettingsWindow};
+use super::{COPIED_SHOWN, Confirming, NOTE_SHOWN, Page, SettingsWindow};
 use crate::api::client::CallError;
 use crate::api::store::{self, Store};
 use crate::api::words::call_error;
 use crate::assets::MONO;
 use crate::bridges::timeline::{self, Kind, Status};
+use crate::bridges::token::Token;
 use crate::bridges::words::{self, Action, At, Glyph, Line};
 use crate::clock::{Clock, when};
+use crate::dialogs::{self, Confirm};
 use crate::theme::States;
 use crate::ui::{
     self, ButtonHeight, ButtonKind, ButtonState, Choice, StyledExt as _, dot, glyph_box, icon, text,
@@ -301,11 +304,13 @@ impl SettingsWindow {
             .debug_selector(move || format!("{selector}-{ix}"))
             .child(ui::switch(
                 SharedString::from(format!("{selector}-{}", bridge.id.as_str())),
-                on,
-                choice,
-                &focus,
+                ui::ChoiceAt {
+                    on,
+                    choice,
+                    focus: &focus,
+                    surface,
+                },
                 toggle,
-                surface,
                 window,
                 cx,
             ))
@@ -379,7 +384,9 @@ impl SettingsWindow {
         let scale = window.scale_factor();
         let coverage = report.and_then(|r| coverage(bridge, &r, at, scale, cx));
         let has_coverage = coverage.is_some();
-        let connection = connection(bridge, at, cx).into_any_element();
+        let token = self.token_row(bridge, window, cx);
+        let note = token.is_some().then(|| self.token_note(bridge, cx));
+        let connection = connection(bridge, at, token, cx).into_any_element();
         let actions = self.actions(bridge, cx);
         let remove = self.remove(bridge, cx);
         column()
@@ -387,6 +394,7 @@ impl SettingsWindow {
             .children(coverage)
             .child(group_label("Connection", !has_coverage))
             .child(connection)
+            .children(note)
             .child(actions)
             .child(remove)
     }
@@ -464,10 +472,17 @@ impl SettingsWindow {
     /// `bridge-overview`'s row; Show log comes with M3-forms).
     fn actions(&mut self, bridge: &Bridge, cx: &mut Context<Self>) -> AnyElement {
         let mut buttons = Vec::new();
-        if words::action(bridge) == Some(Action::Regenerate) {
+        // A URL bridge's Regenerate… is under its token row; a command bridge's token is out
+        // of sight, and Regenerate… shows only once it is gone.
+        if words::action(bridge) == Some(Action::Regenerate)
+            && matches!(bridge.mode, Mode::Command(_))
+        {
             buttons.push((
                 "token-regenerate",
-                self.button(bridge, "token-regenerate", "Regenerate…", cx),
+                self.button(bridge, "token-regenerate", "Regenerate…", cx)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.confirm(Confirming::Regenerate, window, cx)
+                    })),
             ));
         }
         buttons.push((
@@ -556,24 +571,275 @@ impl SettingsWindow {
             .mt(px(32.))
             .ml(px(-12.))
             .child(
-                ui::button(
-                    "bridge-remove",
-                    "Remove bridge…",
-                    ButtonKind::PlainDanger,
-                    ButtonHeight::Regular,
-                    state,
+                div().debug_selector(|| "bridge-remove".into()).child(
+                    ui::button(
+                        "bridge-remove",
+                        "Remove bridge…",
+                        ButtonKind::PlainDanger,
+                        ButtonHeight::Regular,
+                        state,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if finish {
+                            this.act(
+                                id.clone(),
+                                "bridge-remove",
+                                RemoveBridge { id: id.clone() },
+                                cx,
+                            );
+                        } else {
+                            this.confirm(Confirming::Remove, window, cx);
+                        }
+                    })),
+                ),
+            )
+            .into_any_element()
+    }
+
+    /// Asks to confirm removing the page's bridge, or regenerating its token (frame `dialogs`);
+    /// confirmed, it acts.
+    pub fn confirm(&mut self, what: Confirming, window: &mut Window, cx: &mut Context<Self>) {
+        let Page::Bridge(id) = self.page.clone() else {
+            return;
+        };
+        let Some(bridge) = self.bridges.iter().find(|b| b.id == id) else {
+            return;
+        };
+        let ((title, body), action, button) = match what {
+            Confirming::Remove => (words::remove_confirm(bridge), "Remove", "bridge-remove"),
+            Confirming::Regenerate => (
+                words::regenerate_confirm(bridge),
+                "Regenerate",
+                "token-regenerate",
+            ),
+        };
+        let this = cx.weak_entity();
+        let confirm = Confirm {
+            title,
+            body,
+            action,
+            state: store::acting(button, cx),
+            on_confirm: std::rc::Rc::new(move |_, cx| {
+                let id = id.clone();
+                this.update(cx, |this, cx| match what {
+                    Confirming::Remove => {
+                        this.act(id.clone(), "bridge-remove", RemoveBridge { id }, cx)
+                    }
+                    Confirming::Regenerate => this.regenerate(id, cx),
+                })
+                .ok();
+            }),
+        };
+        dialogs::confirm(confirm, window, cx);
+    }
+
+    /// Regenerates the bridge's token. A URL bridge's row that showed the old one shows the new
+    /// one; one that didn't stays masked, with nothing fetched.
+    fn regenerate(&mut self, id: BridgeId, cx: &mut Context<Self>) {
+        let params = RegenerateToken { id: id.clone() };
+        self.call(
+            id,
+            "token-regenerate",
+            params,
+            cx,
+            |this, id, result, cx| match result {
+                Err(e) => this.show_note(id, Line::failed(call_error(&e)), cx),
+                Ok(_) => {
+                    let shown = this.token.as_ref().is_some_and(|(t, _)| *t == id);
+                    this.token = None;
+                    if shown {
+                        this.reveal(id, cx);
+                    }
+                }
+            },
+        );
+    }
+
+    /// Reveal: asks for the token and shows it; pressed again, hides it, and the app forgets it.
+    fn reveal(&mut self, id: BridgeId, cx: &mut Context<Self>) {
+        if self.token.as_ref().is_some_and(|(t, _)| *t == id) {
+            self.token = None;
+            cx.notify();
+            return;
+        }
+        let params = RevealToken { id: id.clone() };
+        self.call(
+            id,
+            "token-reveal",
+            params,
+            cx,
+            |this, id, result, cx| match result {
+                Err(e) => this.show_note(id, Line::failed(call_error(&e)), cx),
+                Ok(answer) => {
+                    let token = Token::from(answer);
+                    if this.page == Page::Bridge(id.clone()) {
+                        this.token = Some((id, token));
+                    }
+                }
+            },
+        );
+    }
+
+    /// Copy: the token to the clipboard, asked for if the row doesn't show it, and forgotten
+    /// again then. Its button shows a check for [`COPIED_SHOWN`].
+    fn copy(&mut self, id: BridgeId, cx: &mut Context<Self>) {
+        if let Some((_, token)) = self.token.as_ref().filter(|(t, _)| *t == id) {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(token.expose().to_owned()));
+            self.show_copied(id, cx);
+            return;
+        }
+        let params = RevealToken { id: id.clone() };
+        self.call(
+            id,
+            "token-copy",
+            params,
+            cx,
+            |this, id, result, cx| match result {
+                Err(e) => this.show_note(id, Line::failed(call_error(&e)), cx),
+                Ok(answer) => {
+                    let token = Token::from(answer);
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                        token.expose().to_owned(),
+                    ));
+                    this.show_copied(id, cx);
+                }
+            },
+        );
+    }
+
+    fn show_copied(&mut self, id: BridgeId, cx: &mut Context<Self>) {
+        self.copied = Some(id);
+        self._copied_ends = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(COPIED_SHOWN).await;
+            this.update(cx, |this, cx| {
+                this.copied = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// A URL bridge's Access token row (decision D): masked or shown, Reveal and Copy. A
+    /// command bridge's token is in its environment, and has none.
+    fn token_row(
+        &self,
+        bridge: &Bridge,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if !matches!(bridge.mode, Mode::Url { .. }) {
+            return None;
+        }
+        let theme = cx.theme();
+        let (fg, muted) = (theme.foreground, theme.muted_foreground);
+        let surface = States::current(cx).surface.0;
+        let shown = self
+            .token
+            .as_ref()
+            .filter(|(id, _)| *id == bridge.id)
+            .map(|(_, t)| t.expose().to_owned());
+        // The mock's `.tokv .v`: 0.08 em apart, which GPUI's text can't space, so the mask's
+        // dots are laid out one by one at JetBrains Mono's 0.6 em advance plus that.
+        const DOT: f32 = 12. * (0.6 + 0.08);
+        let value = match &shown {
+            Some(token) => text(12., 400, fg, token.clone())
+                .font_family(MONO)
+                .min_w_0()
+                .truncate(),
+            // Each at its own place, so the rounding to whole pixels doesn't add up.
+            None => h_flex()
+                .flex_none()
+                .relative()
+                .w(px(16. * DOT))
+                .h(px(16.))
+                .children((0..16).map(|i| {
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left(px(i as f32 * DOT))
+                        .child(text(12., 400, muted, "•").font_family(MONO))
+                })),
+        }
+        .debug_selector(|| "token-value".into())
+        .mr(px(4.));
+        let copied = self.copied.as_ref() == Some(&bridge.id);
+        let buttons = [
+            (
+                "token-reveal",
+                if shown.is_some() { "eye-off" } else { "eye" },
+                if shown.is_some() { "Hide" } else { "Reveal" },
+            ),
+            ("token-copy", if copied { "check" } else { "copy" }, "Copy"),
+        ];
+        let mut row = h_flex().min_w_0().gap(px(4.)).mr(px(-4.)).child(value);
+        for (ix, (button, icon, tip)) in buttons.into_iter().enumerate() {
+            let ready = store::acting(button, cx) == ButtonState::Ready
+                && !self.busy.contains(&(bridge.id.clone(), button));
+            let body = if ready {
+                let id = bridge.id.clone();
+                ui::icon_button_sized(
+                    button,
+                    icon,
+                    ui::IconSize::Small,
+                    &self.token_focus[ix],
+                    surface,
+                    window,
                     cx,
                 )
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip).build(window, cx)
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if finish {
-                        this.act(
-                            id.clone(),
-                            "bridge-remove",
-                            RemoveBridge { id: id.clone() },
-                            cx,
-                        );
+                    if ix == 0 {
+                        this.reveal(id.clone(), cx);
+                    } else {
+                        this.copy(id.clone(), cx);
                     }
-                })),
+                }))
+                .into_any_element()
+            } else {
+                ui::icon_button_disabled_sized(icon, ui::IconSize::Small, cx).into_any_element()
+            };
+            row = row.child(div().debug_selector(move || button.into()).child(body));
+        }
+        Some(row.into_any_element())
+    }
+
+    /// Under a URL bridge's Connection: where the token goes, and Regenerate….
+    fn token_note(&self, bridge: &Bridge, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let state = if self.busy.contains(&(bridge.id.clone(), "token-regenerate")) {
+            ButtonState::Busy
+        } else {
+            store::acting("token-regenerate", cx)
+        };
+        h_flex()
+            .mt(px(8.))
+            .mx(px(16.))
+            .child(text(
+                12.,
+                400,
+                muted,
+                "Paste it into the bridge's settings.\u{a0}",
+            ))
+            .child(
+                div()
+                    .debug_selector(|| "token-regenerate-link".into())
+                    .child(
+                        ui::button(
+                            "token-regenerate",
+                            "Regenerate…",
+                            ButtonKind::Link,
+                            ButtonHeight::Small,
+                            state,
+                            cx,
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.confirm(Confirming::Regenerate, window, cx)
+                        })),
+                    ),
             )
             .into_any_element()
     }
@@ -984,8 +1250,9 @@ fn legend(kinds: &[Kind], scale: f32, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-/// Connection: how the bridge runs, its version, and when it was last heard from or started.
-fn connection(bridge: &Bridge, at: At, cx: &App) -> impl IntoElement {
+/// Connection: how the bridge runs, its version, when it was last heard from or started, and a
+/// URL bridge's token row.
+fn connection(bridge: &Bridge, at: At, token: Option<AnyElement>, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
     let (fg, muted) = (theme.foreground, theme.muted_foreground);
     let mut rows: Vec<(&'static str, String, bool)> = Vec::new();
@@ -1025,19 +1292,26 @@ fn connection(bridge: &Bridge, at: At, cx: &App) -> impl IntoElement {
             }
         }
     }
-    group(cx).children(
-        rows.into_iter()
-            .enumerate()
-            .map(|(ix, (label, value, mono))| {
-                let value = text(if mono { 12. } else { 13. }, 400, muted, value)
-                    .min_w_0()
-                    .truncate()
-                    .when(mono, |s| s.font_family(MONO));
-                group_row(ix == 0, cx)
-                    .child(text(13., 400, fg, label).flex_1().min_w_0())
-                    .child(value)
-            }),
-    )
+    let token = token.map(|token| {
+        group_row(false, cx)
+            .child(text(13., 400, fg, "Access token").flex_none())
+            .child(h_flex().flex_1().min_w_0().justify_end().child(token))
+    });
+    group(cx)
+        .children(
+            rows.into_iter()
+                .enumerate()
+                .map(|(ix, (label, value, mono))| {
+                    let value = text(if mono { 12. } else { 13. }, 400, muted, value)
+                        .min_w_0()
+                        .truncate()
+                        .when(mono, |s| s.font_family(MONO));
+                    group_row(ix == 0, cx)
+                        .child(text(13., 400, fg, label).flex_1().min_w_0())
+                        .child(value)
+                }),
+        )
+        .children(token)
 }
 
 /// Whether the process is running now: a state it is in while it runs.

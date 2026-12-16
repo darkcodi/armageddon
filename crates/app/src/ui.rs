@@ -408,17 +408,50 @@ pub fn icon_button(
     window: &gpui::Window,
     cx: &App,
 ) -> gpui::Stateful<gpui::Div> {
+    icon_button_sized(id, name, IconSize::Regular, focus, surface, window, cx)
+}
+
+/// An icon button's size: the mock's `.btn.icon` and `.btn.icon.sm`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconSize {
+    /// 28 square, rounded 8, a 16 px icon.
+    Regular,
+    /// 24 square, rounded 6, a 14 px icon.
+    Small,
+}
+
+impl IconSize {
+    /// Its side, its corners' radius and its icon's size.
+    fn metrics(self) -> (f32, f32, u32) {
+        match self {
+            IconSize::Regular => (28., 8., 16),
+            IconSize::Small => (24., 6., 14),
+        }
+    }
+}
+
+/// [`icon_button`] at `size`.
+pub fn icon_button_sized(
+    id: impl Into<gpui::ElementId>,
+    name: &str,
+    size: IconSize,
+    focus: &gpui::FocusHandle,
+    surface: Hsla,
+    window: &gpui::Window,
+    cx: &App,
+) -> gpui::Stateful<gpui::Div> {
     use gpui::prelude::FluentBuilder as _;
     use gpui::{InteractiveElement as _, StatefulInteractiveElement as _};
     let theme = cx.theme();
     let (hover, pressed) = (theme.accent, theme.secondary_active);
-    icon_button_body(name, cx)
+    let radius = size.metrics().1;
+    icon_button_body(name, size, cx)
         .id(id)
         .track_focus(focus)
         .hover(move |s| s.bg(hover))
         .active(move |s| s.bg(pressed))
         .when(ring_shown(focus, window), |s| {
-            s.child(focus_ring_over(8., surface, cx))
+            s.child(focus_ring_over(radius, surface, cx))
         })
 }
 
@@ -521,19 +554,25 @@ impl gpui::Element for OverNeighbours {
 /// id, so it can take neither a click handler nor the focus, and nothing under the pointer
 /// changes it.
 pub fn icon_button_disabled(name: &str, cx: &App) -> gpui::Div {
-    icon_button_body(name, cx).opacity(DISABLED_OPACITY)
+    icon_button_disabled_sized(name, IconSize::Regular, cx)
 }
 
-/// The icon button's shape and glyph: 28 square, rounded 8, the 16 px icon muted.
-fn icon_button_body(name: &str, cx: &App) -> gpui::Div {
+/// [`icon_button_disabled`] at `size`.
+pub fn icon_button_disabled_sized(name: &str, size: IconSize, cx: &App) -> gpui::Div {
+    icon_button_body(name, size, cx).opacity(DISABLED_OPACITY)
+}
+
+/// The icon button's shape and glyph, the icon muted.
+fn icon_button_body(name: &str, size: IconSize, cx: &App) -> gpui::Div {
+    let (side, radius, glyph) = size.metrics();
     div()
-        .size(px(28.))
+        .size(px(side))
         .flex_none()
-        .rounded(px(8.))
+        .rounded(px(radius))
         .flex()
         .items_center()
         .justify_center()
-        .child(icon(name, 16, cx.theme().muted_foreground))
+        .child(icon(name, glyph, cx.theme().muted_foreground))
 }
 
 /// Whether a choice (switch, checkbox, radio) takes input now.
@@ -554,6 +593,16 @@ fn faded(color: Hsla, surface: Hsla, choice: Choice) -> Hsla {
     }
 }
 
+/// A choice as it is drawn: on or off, whether it takes input, its focus, and what it sits on
+/// (for the focus ring, and the disabled fade).
+#[derive(Clone, Copy)]
+pub struct ChoiceAt<'a> {
+    pub on: bool,
+    pub choice: Choice,
+    pub focus: &'a gpui::FocusHandle,
+    pub surface: Hsla,
+}
+
 /// What a choice does when clicked, or when Space or Enter is pressed with its focus.
 pub type OnChoice = Box<dyn Fn(&mut gpui::Window, &mut App)>;
 
@@ -564,14 +613,18 @@ fn choice_body(
     id: impl Into<gpui::ElementId>,
     body: gpui::Div,
     radius: f32,
-    choice: Choice,
-    focus: &gpui::FocusHandle,
+    at: ChoiceAt,
     on_click: OnChoice,
-    surface: Hsla,
     window: &gpui::Window,
     cx: &App,
 ) -> gpui::AnyElement {
     use gpui::prelude::FluentBuilder as _;
+    let ChoiceAt {
+        choice,
+        focus,
+        surface,
+        ..
+    } = at;
     use gpui::{InteractiveElement as _, StatefulInteractiveElement as _};
     let body = body.relative().flex_none();
     match choice {
@@ -594,14 +647,17 @@ fn choice_body(
 /// white 16 px thumb with its shadow.
 pub fn switch(
     id: impl Into<gpui::ElementId>,
-    on: bool,
-    choice: Choice,
-    focus: &gpui::FocusHandle,
+    at: ChoiceAt,
     on_click: OnChoice,
-    surface: Hsla,
     window: &gpui::Window,
     cx: &App,
 ) -> gpui::AnyElement {
+    let ChoiceAt {
+        on,
+        choice,
+        surface,
+        ..
+    } = at;
     let theme = cx.theme();
     let track = if on {
         theme.primary
@@ -622,21 +678,24 @@ pub fn switch(
         .rounded(px(10.))
         .bg(faded(track, surface, choice))
         .child(thumb);
-    choice_body(id, body, 10., choice, focus, on_click, surface, window, cx)
+    choice_body(id, body, 10., at, on_click, window, cx)
 }
 
 /// The mock's `.check`: 16 square, rounded 4, the field's fill in a 1 px line off, the primary
 /// fill with a white tick on.
 pub fn checkbox(
     id: impl Into<gpui::ElementId>,
-    on: bool,
-    choice: Choice,
-    focus: &gpui::FocusHandle,
+    at: ChoiceAt,
     on_click: OnChoice,
-    surface: Hsla,
     window: &gpui::Window,
     cx: &App,
 ) -> gpui::AnyElement {
+    let ChoiceAt {
+        on,
+        choice,
+        surface,
+        ..
+    } = at;
     let theme = cx.theme();
     let input = States::current(cx).input_background.0;
     let body = div()
@@ -656,21 +715,24 @@ pub fn checkbox(
             .border_1()
             .border_color(faded(theme.input, surface, choice))
     };
-    choice_body(id, body, 4., choice, focus, on_click, surface, window, cx)
+    choice_body(id, body, 4., at, on_click, window, cx)
 }
 
 /// The mock's `.radio`: a 16 px circle, the field's fill in a 1 px line off, a 5 px ring of the
 /// primary around white on.
 pub fn radio(
     id: impl Into<gpui::ElementId>,
-    on: bool,
-    choice: Choice,
-    focus: &gpui::FocusHandle,
+    at: ChoiceAt,
     on_click: OnChoice,
-    surface: Hsla,
     window: &gpui::Window,
     cx: &App,
 ) -> gpui::AnyElement {
+    let ChoiceAt {
+        on,
+        choice,
+        surface,
+        ..
+    } = at;
     let theme = cx.theme();
     let input = States::current(cx).input_background.0;
     let body = div()
@@ -691,7 +753,7 @@ pub fn radio(
             .border_1()
             .border_color(faded(theme.input, surface, choice))
     };
-    choice_body(id, body, 8., choice, focus, on_click, surface, window, cx)
+    choice_body(id, body, 8., at, on_click, window, cx)
 }
 
 /// The mock's `.seg`: its options in a 2 px inset of the secondary fill, rounded 8; each 24 tall
@@ -1134,16 +1196,13 @@ mod tests {
                 };
                 let on = self.on.clone();
                 let on_click: OnChoice = Box::new(move |_, _| on.borrow_mut().push(id));
-                let control = draw(
-                    id,
-                    true,
+                let at = ChoiceAt {
+                    on: true,
                     choice,
-                    &self.focus[ix],
-                    on_click,
+                    focus: &self.focus[ix],
                     surface,
-                    window,
-                    cx,
-                );
+                };
+                let control = draw(id, at, on_click, window, cx);
                 row = row.child(
                     div()
                         .flex()
@@ -1169,11 +1228,14 @@ mod tests {
         }
     }
 
+    /// The choices clicked, in order.
+    type Clicked = Rc<RefCell<Vec<&'static str>>>;
+
     fn choices(
         cx: &mut gpui::TestAppContext,
     ) -> (
         Entity<Choices>,
-        Rc<RefCell<Vec<&'static str>>>,
+        Clicked,
         Rc<RefCell<usize>>,
         &mut gpui::VisualTestContext,
     ) {

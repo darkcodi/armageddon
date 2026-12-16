@@ -11,7 +11,7 @@ use crate::api::store::{self, Store, StoreHandle};
 use crate::clock::Clock;
 use crate::keys::{OpenBridges, OpenSettings};
 use crate::model::Snapshot;
-use crate::settings_window::{Page, SettingsWindow};
+use crate::settings_window::{Confirming, Page, SettingsWindow};
 use crate::shell::Shell;
 use crate::{assets, chrome, fixture, keys, theme};
 
@@ -23,6 +23,8 @@ pub struct Args {
     /// `--settings [PAGE]`: open the Settings window too, at `bridges` (the default) or
     /// `bridge:ID`.
     pub settings: Option<Page>,
+    /// `--dialog remove|regenerate`: over a bridge's page, ask that, for its picture.
+    pub dialog: Option<Confirming>,
 }
 
 impl Args {
@@ -48,13 +50,20 @@ impl Args {
                         },
                     });
                 }
+                "--dialog" => {
+                    parsed.dialog = Some(match args.next().as_deref() {
+                        Some("remove") => Confirming::Remove,
+                        Some("regenerate") => Confirming::Regenerate,
+                        other => bail!("--dialog takes remove or regenerate, not {other:?}"),
+                    });
+                }
                 "--version" => {
                     println!("armageddon {}", env!("CARGO_PKG_VERSION"));
                     std::process::exit(0);
                 }
                 other => {
                     bail!(
-                        "unknown argument {other:?} (armageddon [--fixture PATH] [--settings [bridges|bridge:ID]])"
+                        "unknown argument {other:?} (armageddon [--fixture PATH] [--settings [bridges|bridge:ID]] [--dialog remove|regenerate])"
                     )
                 }
             }
@@ -69,6 +78,7 @@ impl Args {
 pub struct Launch {
     fixture: Option<fixture::Fixture>,
     settings: Option<Page>,
+    dialog: Option<Confirming>,
 }
 
 impl Launch {
@@ -76,6 +86,7 @@ impl Launch {
         Ok(Self {
             fixture: args.fixture.as_deref().map(fixture::load).transpose()?,
             settings: args.settings,
+            dialog: args.dialog,
         })
     }
 }
@@ -140,7 +151,7 @@ pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
     });
     report(opened, "the main window", true, cx);
     if let Some(page) = launch.settings {
-        open_settings(Some(page), cx);
+        open_settings_asking(Some(page), launch.dialog, cx);
     }
     cx.activate(true);
     Ok(())
@@ -148,6 +159,11 @@ pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
 
 /// Brings the Settings window forward, opening it if it isn't open, at `page` if given.
 pub fn open_settings(page: Option<Page>, cx: &mut App) {
+    open_settings_asking(page, None, cx);
+}
+
+/// [`open_settings`], then, when it opens, asks `dialog` over its page.
+fn open_settings_asking(page: Option<Page>, dialog: Option<Confirming>, cx: &mut App) {
     let settings = cx.global::<Windows>().settings.clone();
     if let Some((handle, view)) = settings {
         let shown = handle.update(cx, |_, window, cx| {
@@ -166,6 +182,13 @@ pub fn open_settings(page: Option<Page>, cx: &mut App) {
         let page = page.unwrap_or(Page::Bridges);
         let view = cx.new(|cx| SettingsWindow::new(page, window, cx));
         window.focus(&view.focus_handle(cx), cx);
+        if let Some(dialog) = dialog {
+            // Once the Root, whose layer the dialog is drawn on, is there.
+            let asking = view.clone();
+            window.defer(cx, move |window, cx| {
+                asking.update(cx, |view, cx| view.confirm(dialog, window, cx));
+            });
+        }
         if let Some(handle) = window.window_handle().downcast::<Root>() {
             cx.global_mut::<Windows>().settings = Some((handle, view.clone()));
         }
@@ -227,5 +250,11 @@ mod tests {
         assert!(parse(&["--settings", "autonomy"]).is_err());
         assert!(parse(&["--fixture"]).is_err());
         assert!(parse(&["--frobnicate"]).is_err());
+        let args = parse(&["--settings", "bridge:gitlab", "--dialog", "remove"]).unwrap();
+        assert_eq!(args.dialog, Some(Confirming::Remove));
+        let args = parse(&["--dialog", "regenerate"]).unwrap();
+        assert_eq!(args.dialog, Some(Confirming::Regenerate));
+        assert!(parse(&["--dialog"]).is_err());
+        assert!(parse(&["--dialog", "delete"]).is_err());
     }
 }

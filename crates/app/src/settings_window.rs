@@ -19,6 +19,7 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use crate::api::store::Store;
+use crate::bridges::token::Token;
 use crate::bridges::words::Line;
 use crate::keys::{self, Choose, NextRow, PreviousRow};
 use crate::model::BridgeHealth;
@@ -106,8 +107,26 @@ pub struct SettingsWindow {
     fetched_at: Option<std::time::Instant>,
     /// The next fetch: in [`bridge_pages::COVERAGE_EVERY`], or sooner after a change.
     _coverage_due: Option<Task<()>>,
+    /// A URL bridge's token, while its row shows it: it goes, wiped, when the row hides it or
+    /// the page shows another (see [`crate::bridges::token`]).
+    token: Option<(BridgeId, Token)>,
+    /// The bridge whose token was just copied: its Copy shows a check for [`COPIED_SHOWN`].
+    copied: Option<BridgeId>,
+    _copied_ends: Option<Task<()>>,
+    /// The token row's Reveal and Copy.
+    token_focus: [FocusHandle; 2],
     _ticking: Task<()>,
 }
+
+/// What a bridge's page asks to confirm (frame `dialogs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Confirming {
+    Remove,
+    Regenerate,
+}
+
+/// How long Copy shows its check.
+pub const COPIED_SHOWN: Duration = Duration::from_secs(2);
 
 impl SettingsWindow {
     pub fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -148,6 +167,10 @@ impl SettingsWindow {
             coverage_seen: Vec::new(),
             fetched_at: None,
             _coverage_due: None,
+            token: None,
+            copied: None,
+            _copied_ends: None,
+            token_focus: [cx.focus_handle(), cx.focus_handle()],
             _ticking: ticking,
         };
         this.row_focus = this.pages().iter().map(|_| cx.focus_handle()).collect();
@@ -195,6 +218,7 @@ impl SettingsWindow {
         if !pages.contains(&self.page) {
             self.page = Page::Bridges;
         }
+        self.keep_token_on_its_page();
         let ids: HashSet<&BridgeId> = self.bridges.iter().map(|b| &b.id).collect();
         self.switch_focus.retain(|(id, _), _| ids.contains(id));
         cx.notify();
@@ -208,8 +232,18 @@ impl SettingsWindow {
             self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
         self.page = page;
+        self.keep_token_on_its_page();
         self.want_coverage(cx);
         cx.notify();
+    }
+
+    /// Drops (and so wipes) a token that isn't the page's bridge's.
+    fn keep_token_on_its_page(&mut self) {
+        if let Some((id, _)) = &self.token
+            && self.page != Page::Bridge(id.clone())
+        {
+            self.token = None;
+        }
     }
 
     /// The nav's pages, top to bottom.
@@ -712,6 +746,24 @@ mod tests {
         assert_eq!(focused(cx), Some(0));
     }
 
+    /// Settings at `page` in a window of its own under a `Root`, as the app opens it: the
+    /// dialogs' layer is the Root's.
+    fn rooted(
+        page: Page,
+        cx: &mut TestAppContext,
+    ) -> (Entity<SettingsWindow>, &mut VisualTestContext) {
+        let made = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let keep = made.clone();
+        let (_, cx) = cx.add_window_view(move |window, cx| {
+            let view = cx.new(|cx| SettingsWindow::new(page, window, cx));
+            *keep.borrow_mut() = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        let view = made.borrow_mut().take().expect("the window was made");
+        cx.run_until_parked();
+        (view, cx)
+    }
+
     /// The app in fixture mode with `file`'s bridges, Settings open at `page`.
     fn states<'a>(
         file: &str,
@@ -728,8 +780,7 @@ mod tests {
             let store = cx.new(|_| Store::fixture(fixture.api, fixture.now));
             cx.set_global(crate::api::store::StoreHandle(store));
         });
-        let (view, cx) =
-            cx.add_window_view(move |window, cx| SettingsWindow::new(page, window, cx));
+        let (view, cx) = rooted(page, cx);
         cx.simulate_resize(gpui::size(px(1440.), px(2400.)));
         cx.run_until_parked();
         (view, cx)
@@ -875,6 +926,169 @@ mod tests {
         cx.executor().advance_clock(bridge_pages::COVERAGE_EVERY);
         cx.run_until_parked();
         assert_eq!(fetched(cx).1, Some(again));
+    }
+
+    fn has_dialog(cx: &mut VisualTestContext) -> bool {
+        use gpui_component::WindowExt as _;
+        cx.update(|window, cx| window.has_active_dialog(cx))
+    }
+
+    fn click(cx: &mut VisualTestContext, selector: &'static str) {
+        let at = cx.debug_bounds(selector).expect(selector).center();
+        cx.simulate_click(at, gpui::Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    /// Remove bridge… asks first (frame `dialogs`); Escape leaves the bridge be, and Remove
+    /// removes it.
+    #[gpui::test]
+    fn remove_asks_first(cx: &mut TestAppContext) {
+        let (view, cx) = states("inbox.json", Page::Bridge(id("gitlab")), cx);
+        click(cx, "bridge-remove");
+        assert!(has_dialog(cx));
+        assert!(cx.debug_bounds("dialog-body").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!has_dialog(cx));
+        assert!(
+            cx.update(|_, cx| view.read(cx).note.is_none()),
+            "nothing was asked"
+        );
+        click(cx, "bridge-remove");
+        click(cx, "dialog-action");
+        assert!(!has_dialog(cx));
+        // A fixture has no daemon: the call fails, and says so.
+        let note = cx.update(|_, cx| view.read(cx).note.clone()).unwrap();
+        assert_eq!(
+            (note.0, note.1.words.as_str()),
+            (id("gitlab"), "Armageddon isn't running")
+        );
+    }
+
+    /// A removal that didn't finish was confirmed once: Remove finishes it with no dialog.
+    #[gpui::test]
+    fn a_removal_that_didnt_finish_is_finished_with_no_dialog(cx: &mut TestAppContext) {
+        let (view, cx) = states("bridge-states.json", Page::Bridge(id("removing")), cx);
+        click(cx, "bridge-remove");
+        assert!(!has_dialog(cx));
+        assert!(cx.update(|_, cx| view.read(cx).note.is_some()));
+    }
+
+    /// A URL bridge has its token row and Regenerate… under it, which asks first; a command
+    /// bridge has neither, and Regenerate… only once its token is gone.
+    #[gpui::test]
+    fn the_token_row_is_a_url_bridges_and_regenerate_asks_first(cx: &mut TestAppContext) {
+        let (view, cx) = states("inbox.json", Page::Bridge(id("splunk")), cx);
+        assert!(cx.debug_bounds("token-reveal").is_some());
+        assert!(cx.debug_bounds("token-copy").is_some());
+        click(cx, "token-regenerate-link");
+        assert!(has_dialog(cx));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.show(Page::Bridge(id("slack")), window, cx))
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("token-reveal").is_none());
+        assert!(cx.debug_bounds("token-regenerate-link").is_none());
+        assert!(cx.debug_bounds("token-regenerate").is_none());
+    }
+
+    #[gpui::test]
+    fn a_command_bridge_whose_token_is_gone_offers_regenerate(cx: &mut TestAppContext) {
+        let (_, cx) = states("bridge-states.json", Page::Bridge(id("token-missing")), cx);
+        assert!(cx.debug_bounds("token-reveal").is_none());
+        click(cx, "token-regenerate");
+        assert!(has_dialog(cx));
+    }
+
+    /// Waits, parked, until `done` holds of `entity`: what wakes it comes from the connection's
+    /// threads. The test's own timeout ends a wait that never ends.
+    async fn until<T: 'static>(
+        entity: &Entity<T>,
+        cx: &mut TestAppContext,
+        done: impl Fn(&T) -> bool,
+    ) {
+        let (tx, rx) = flume::unbounded();
+        let _changes = cx.update(|cx| {
+            cx.observe(entity, move |_, _| {
+                let _ = tx.send(());
+            })
+        });
+        loop {
+            cx.run_until_parked();
+            if entity.read_with(cx, |entity, _| done(entity)) {
+                return;
+            }
+            let _ = rx.recv_async().await;
+        }
+    }
+
+    /// The fake daemon's token for its URL bridge, Splunk (`bridges.token.json`).
+    const SECRET: &str = "armb_TESTONLYnotarealtoken0000000000000000000";
+
+    /// Reveal asks for the token and shows it; again, hides it, and the window forgets it.
+    /// Copy puts it on the clipboard and keeps nothing. Another page forgets it too. And
+    /// nothing of it reaches the cache.
+    #[gpui::test]
+    async fn the_token_is_asked_for_on_reveal_and_copy_and_kept_nowhere(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let _daemon = crate::api::fake::FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        let cache = dir.path().join("cache").join(crate::api::cache::FILE);
+        cx.executor().allow_parking();
+        let store = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx).unwrap();
+            keys::bind(cx);
+            cx.set_global(crate::clock::Clock::Fixed(
+                "2026-12-15T11:24:00Z".parse().unwrap(),
+            ));
+            let config = crate::api::store::Config {
+                socket: Ok(dir.path().join("api.sock")),
+                cache: Some(cache.clone()),
+                backoff: vec![Duration::from_millis(250)],
+                start_patience: crate::api::store::START_PATIENCE,
+                starter: std::sync::Arc::new(|| Err(std::io::Error::other("no daemon here"))),
+                binary: None,
+            };
+            let store = cx.new(|cx| Store::live(config, cx));
+            cx.set_global(crate::api::store::StoreHandle(store.clone()));
+            store
+        });
+        until(&store, cx, |s| s.client().live() && !s.bridges().is_empty()).await;
+        let (view, cx) = rooted(Page::Bridge(id("splunk")), cx);
+        let held = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                view.read(cx)
+                    .token
+                    .as_ref()
+                    .map(|(_, t)| t.expose().to_owned())
+            })
+        };
+
+        click(cx, "token-reveal");
+        until(&view, cx, |v| v.token.is_some()).await;
+        assert_eq!(held(cx).as_deref(), Some(SECRET));
+        click(cx, "token-reveal");
+        assert_eq!(held(cx), None);
+
+        click(cx, "token-copy");
+        until(&view, cx, |v| v.copied.is_some()).await;
+        let copied = cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.as_deref(), Some(SECRET));
+        assert_eq!(held(cx), None, "Copy keeps nothing");
+
+        click(cx, "token-reveal");
+        until(&view, cx, |v| v.token.is_some()).await;
+        cx.update(|window, cx| view.update(cx, |v, cx| v.show(Page::Bridges, window, cx)));
+        assert_eq!(held(cx), None, "another page forgets it");
+
+        // The store writes its cache at most every CACHE_EVERY: its last write is the bridges.
+        cx.executor().advance_clock(crate::api::store::CACHE_EVERY);
+        cx.run_until_parked();
+        let cached = std::fs::read_to_string(&cache).unwrap();
+        assert!(cached.contains("\"splunk\""), "{cached}");
+        assert!(!cached.contains("TESTONLY"));
     }
 
     #[test]

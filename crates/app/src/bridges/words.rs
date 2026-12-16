@@ -407,7 +407,7 @@ pub fn count(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(c);
@@ -462,6 +462,55 @@ pub fn piece_tip(piece: &Piece, at: At) -> Option<String> {
         when(piece.to),
         duration(piece.to.duration_since(piece.from))
     ))
+}
+
+/// Up to three of `items`, then how many more: "a", "a and b", "a, b and c", "a, b, c and 2
+/// more".
+fn listed(items: &[String]) -> String {
+    match items {
+        [] => String::new(),
+        [one] => one.clone(),
+        [first @ .., last] if items.len() <= 3 => format!("{} and {last}", first.join(", ")),
+        _ => format!(
+            "{} and {} more",
+            items.iter().take(3).cloned().collect::<Vec<_>>().join(", "),
+            items.len() - 3
+        ),
+    }
+}
+
+/// Remove's dialog (frame `dialogs`): its title and sentence.
+pub fn remove_confirm(bridge: &Bridge) -> (String, String) {
+    let name = &bridge.name;
+    let scopes: Vec<String> = bridge
+        .hello
+        .iter()
+        .flat_map(|h| h.scopes.iter().map(|s| s.label.clone()))
+        .collect();
+    let body = if scopes.is_empty() {
+        format!("Armageddon stops {name} and deletes its settings and token.")
+    } else {
+        format!(
+            "Armageddon stops watching {} and deletes the bridge's settings and token.",
+            listed(&scopes)
+        )
+    };
+    (format!("Remove {name}?"), body)
+}
+
+/// Regenerate's dialog (frame `dialogs`): a URL bridge disconnects until the person pastes the
+/// new token in; a command bridge restarts with it.
+pub fn regenerate_confirm(bridge: &Bridge) -> (String, String) {
+    let name = &bridge.name;
+    let body = match bridge.mode {
+        Mode::Url { .. } => format!(
+            "The current token stops working at once, so {name} disconnects until you paste the new one into it."
+        ),
+        Mode::Command(_) => format!(
+            "The current token stops working at once, and {name} restarts with the new one."
+        ),
+    };
+    (format!("Regenerate the {name} token?"), body)
 }
 
 /// The bridge's mode and version for its row: "Command · 1.4.2", or the mode alone before a
@@ -926,6 +975,59 @@ mod tests {
             Some("Partial 02:10–02:50 · 40 min")
         );
         assert_eq!(piece_tip(&piece(PieceKind::Complete), at), None);
+    }
+
+    #[test]
+    fn the_dialogs_say_what_goes_as_the_frame_does() {
+        let fixture = crate::fixture::parse(
+            include_str!("../../../../fixtures/app/inbox.json"),
+            std::path::Path::new("inbox.json"),
+        )
+        .unwrap();
+        let bridge = |id: &str| {
+            fixture
+                .api
+                .bridges
+                .iter()
+                .find(|b| b.id.as_str() == id)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(
+            remove_confirm(&bridge("gitlab")),
+            (
+                "Remove GitLab?".into(),
+                "Armageddon stops watching pay/api and pay/web and deletes the bridge's settings and token.".into()
+            )
+        );
+        assert_eq!(
+            regenerate_confirm(&bridge("splunk")),
+            (
+                "Regenerate the Splunk token?".into(),
+                "The current token stops working at once, so Splunk disconnects until you paste the new one into it.".into()
+            )
+        );
+        assert_eq!(
+            regenerate_confirm(&bridge("slack")).1,
+            "The current token stops working at once, and Slack restarts with the new one."
+        );
+        assert_eq!(
+            remove_confirm(&bridge("slack")).1,
+            "Armageddon stops watching #team-payments, #checkout-oncall, Direct messages and 1 more and deletes the bridge's settings and token."
+        );
+        let mut none = bridge("confluence");
+        if let Some(hello) = none.hello.as_mut() {
+            hello.scopes.clear();
+        }
+        assert_eq!(
+            remove_confirm(&none).1,
+            "Armageddon stops Confluence and deletes its settings and token."
+        );
+        let names = |n: usize| (0..n).map(|i| format!("s{i}")).collect::<Vec<_>>();
+        assert_eq!(listed(&names(1)), "s0");
+        assert_eq!(listed(&names(2)), "s0 and s1");
+        assert_eq!(listed(&names(3)), "s0, s1 and s2");
+        assert_eq!(listed(&names(5)), "s0, s1, s2 and 2 more");
     }
 
     #[test]

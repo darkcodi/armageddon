@@ -137,12 +137,13 @@ fn read_loop(stream: UnixStream, incoming: flume::Sender<Event>) {
             Err(LineError::TooLong) => break Why::TooLong,
             Err(LineError::Io(e)) => break Why::Io(e.kind()),
         }
-        let line = match ServerLine::parse(&buf) {
+        let (parsed, len) = parse_and_wipe(&mut buf);
+        let line = match parsed {
             Ok(line) => line,
             Err(e) => {
                 let at = e.field.map(|f| format!(" at {f}")).unwrap_or_default();
                 break Why::BadLine {
-                    len: buf.len(),
+                    len,
                     what: format!("{}{at}", e.code),
                 };
             }
@@ -158,6 +159,14 @@ fn read_loop(stream: UnixStream, incoming: flume::Sender<Event>) {
     };
     let _ = stream.shutdown(Shutdown::Both);
     let _ = incoming.send(Event::Closed(why));
+}
+
+/// Parses a line, then wipes it: a line can carry a bridge's token (`bridges.token`'s answer),
+/// and the buffer outlives it. Returns the line's length too, for a line that doesn't parse.
+fn parse_and_wipe(buf: &mut [u8]) -> (Result<Incoming, armageddon_proto::ItemError>, usize) {
+    let parsed = ServerLine::parse(buf);
+    zeroize::Zeroize::zeroize(buf);
+    (parsed, buf.len())
 }
 
 fn write_loop(mut stream: UnixStream, lines: flume::Receiver<Vec<u8>>) {
@@ -201,6 +210,26 @@ mod tests {
         assert!(matches!(next(&events), Event::Line(Incoming::Push(p)) if p.seq == 413));
         drop(daemon);
         assert!(matches!(next(&events), Event::Closed(Why::Eof)));
+    }
+
+    /// A line is wiped as soon as it is parsed: the token in `bridges.token`'s answer
+    /// doesn't stay in the buffer, nor does a line that doesn't parse.
+    #[test]
+    fn each_line_is_wiped_once_parsed() {
+        let answer =
+            br#"{"id":10,"result":{"token":"armb_TESTONLYnotarealtoken0000000000000000000"}}"#;
+        for line in [&answer[..], b"{not json"] {
+            let mut buf = line.to_vec();
+            let (_, len) = parse_and_wipe(&mut buf);
+            assert_eq!(len, line.len());
+            assert!(
+                buf.iter().all(|&b| b == 0),
+                "{:?}",
+                String::from_utf8_lossy(&buf)
+            );
+        }
+        let mut buf = answer.to_vec();
+        assert!(parse_and_wipe(&mut buf).0.is_ok());
     }
 
     #[test]

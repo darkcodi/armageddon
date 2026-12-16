@@ -6,6 +6,7 @@ pub mod assets;
 pub mod bridges;
 pub mod chrome;
 pub mod clock;
+pub mod dialogs;
 pub mod emoji;
 pub mod fixture;
 pub mod identity;

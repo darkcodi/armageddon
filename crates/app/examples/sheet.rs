@@ -251,30 +251,21 @@ impl Sheet {
         };
         let column = |cells: Vec<AnyElement>| v_flex().gap(px(16.)).children(cells);
         let quiet: Vec<FocusHandle> = (0..9).map(|_| cx.focus_handle().tab_stop(false)).collect();
-        type Draw = fn(
-            &'static str,
-            bool,
-            Choice,
-            &FocusHandle,
-            ui::OnChoice,
-            Hsla,
-            &Window,
-            &App,
-        ) -> AnyElement;
+        type Draw = fn(&'static str, ui::ChoiceAt, ui::OnChoice, &Window, &App) -> AnyElement;
         let kinds: [(&str, Draw, &FocusHandle); 3] = [
             (
                 "Switch",
-                |id, on, c, f, o, s, w, cx| ui::switch(id, on, c, f, o, s, w, cx),
+                |id, at, o, w, cx| ui::switch(id, at, o, w, cx),
                 &self.switch,
             ),
             (
                 "Checkbox",
-                |id, on, c, f, o, s, w, cx| ui::checkbox(id, on, c, f, o, s, w, cx),
+                |id, at, o, w, cx| ui::checkbox(id, at, o, w, cx),
                 &self.check,
             ),
             (
                 "Radio",
-                |id, on, c, f, o, s, w, cx| ui::radio(id, on, c, f, o, s, w, cx),
+                |id, at, o, w, cx| ui::radio(id, at, o, w, cx),
                 &self.radio,
             ),
         ];
@@ -305,16 +296,13 @@ impl Sheet {
                     2 => (true, Choice::Ready, *focus),
                     _ => (true, Choice::Disabled, &quiet[k * 3 + 2]),
                 };
-                let control = draw(
-                    IDS[k][col],
+                let at = ui::ChoiceAt {
                     on,
                     choice,
                     focus,
-                    Box::new(|_, _| {}),
                     surface,
-                    window,
-                    cx,
-                );
+                };
+                let control = draw(IDS[k][col], at, Box::new(|_, _| {}), window, cx);
                 cells.push(cell(k + 1, control));
             }
             columns.push(column(cells).into_any_element());

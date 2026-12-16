@@ -106,6 +106,45 @@ pub fn find(lines: &[Shown], query: &str) -> Vec<(usize, Range<usize>)> {
     found
 }
 
+/// The most lines the view holds, and the most text: the daemon's ring for a bridge's log
+/// (`crates/core/src/bridge_run/log.rs`, `MAX_LINES` and `MAX_BYTES`), so a view left open on
+/// a busy bridge holds no more than the daemon could give it. Text counts each message's bytes.
+const MAX_LINES: usize = 10_000;
+const MAX_BYTES: usize = 5 * 1024 * 1024;
+
+/// Drops the oldest lines until `lines` is within the bounds; how many went.
+fn bound(lines: &mut Vec<Shown>) -> usize {
+    let mut bytes: usize = lines.iter().map(|l| l.message.len()).sum();
+    let mut drop = lines.len().saturating_sub(MAX_LINES);
+    bytes -= lines
+        .iter()
+        .take(drop)
+        .map(|l| l.message.len())
+        .sum::<usize>();
+    while bytes > MAX_BYTES && drop < lines.len() {
+        bytes -= lines[drop].message.len();
+        drop += 1;
+    }
+    lines.drain(..drop);
+    drop
+}
+
+/// How many of `older` (oldest first) fit before `lines` within the bounds: the newest of them.
+fn room(lines: &[Shown], older: &[Shown]) -> usize {
+    let mut bytes: usize = lines.iter().map(|l| l.message.len()).sum();
+    let mut count = lines.len();
+    let mut fit = 0;
+    for line in older.iter().rev() {
+        if count + 1 > MAX_LINES || bytes + line.message.len() > MAX_BYTES {
+            break;
+        }
+        count += 1;
+        bytes += line.message.len();
+        fit += 1;
+    }
+    fit
+}
+
 pub struct LogView {
     id: BridgeId,
     name: String,
@@ -233,14 +272,35 @@ impl LogView {
             }
             self.stick |= self.at_bottom();
             self.lines.extend(new);
+            // Past the bounds the oldest go, to be asked for again; what is shown stays put.
+            let dropped = bound(&mut self.lines);
+            if dropped > 0 {
+                self.more = true;
+                if !self.stick {
+                    let offset = self.scroll.offset();
+                    let gone = px(LINE * dropped as f32);
+                    self.scroll
+                        .set_offset(point(offset.x, (offset.y + gone).min(px(0.))));
+                }
+            }
         }
         self.refind();
         cx.notify();
     }
 
-    /// Asks for the lines before the first shown, once, while there are more.
+    /// Asks for the lines before the first shown, once, while there are more and the view
+    /// has room for them: at its bounds it stops going back.
     fn older(&mut self, cx: &mut Context<Self>) {
         if self.loading || !self.more {
+            return;
+        }
+        let probe = Shown {
+            seq: 0,
+            time: String::new(),
+            level: "",
+            message: String::new(),
+        };
+        if room(&self.lines, std::slice::from_ref(&probe)) == 0 {
             return;
         }
         let (Some(store), Some(first)) = (Store::global(cx), self.lines.first().map(|l| l.seq))
@@ -254,6 +314,7 @@ impl LogView {
         };
         let answer = store.update(cx, |store, _| store.call(&params));
         self.loading = true;
+        let asked = first;
         self._older = Some(cx.spawn(async move |this, cx| {
             let answer = answer.await;
             this.update(cx, |this, cx| {
@@ -263,14 +324,22 @@ impl LogView {
                 };
                 let (now, tz) = (Clock::current(cx), TimeZone::system());
                 let at = At { now, tz: &tz };
+                // Lines dropped from the top meanwhile: this page no longer joins it.
                 let first = this.lines.first().map_or(u64::MAX, |l| l.seq);
-                let older: Vec<Shown> = page
+                if first != asked {
+                    return;
+                }
+                let mut older: Vec<Shown> = page
                     .lines
                     .iter()
                     .filter(|l| l.seq() < first)
                     .map(|l| Shown::new(l, at))
                     .collect();
-                this.more = page.more && !older.is_empty();
+                let fit = room(&this.lines, &older);
+                let cut = fit < older.len();
+                older.drain(..older.len() - fit);
+                // Cut at the bounds, there are more, though the view goes back no further.
+                this.more = cut || (page.more && !older.is_empty());
                 // What was shown stays where it was.
                 let offset = this.scroll.offset();
                 let added = px(LINE * older.len() as f32);
@@ -742,6 +811,87 @@ mod tests {
 
     /// Live lines are followed while the view is at its bottom, and not once it is scrolled
     /// up. A lagged push subscribes again, and the new snapshot replaces what is shown.
+    /// Live lines past the daemon's ring's size drop the oldest, which can be asked for again.
+    #[gpui::test]
+    async fn live_lines_are_bounded(cx: &mut TestAppContext) {
+        let (open, cx) = slack_log(cx).await;
+        until(&open.log, cx, |l| {
+            l.lines.len() == 6 && !l.loading && !l.more
+        })
+        .await;
+        for start in (9121..21121u64).step_by(400) {
+            push(&open.daemon, start..start + 400);
+            let last = start + 399;
+            until(&open.log, cx, move |l| {
+                l.lines.last().map(|x| x.seq) == Some(last)
+            })
+            .await;
+        }
+        let (n, first, more) = open
+            .log
+            .read_with(cx, |l, _| (l.lines.len(), l.lines[0].seq, l.more));
+        assert!(n <= MAX_LINES, "the view holds {n} lines");
+        assert_eq!((n, first), (MAX_LINES, 21120 - MAX_LINES as u64 + 1));
+        assert!(more, "the dropped lines can be asked for again");
+    }
+
+    /// An older page at the bounds adds only what fits, its newest lines, and the view goes
+    /// back no further.
+    #[gpui::test]
+    async fn an_older_page_keeps_the_view_within_its_bounds(cx: &mut TestAppContext) {
+        let (open, cx) = slack_log(cx).await;
+        until(&open.log, cx, |l| {
+            l.lines.len() == 6 && !l.loading && !l.more
+        })
+        .await;
+        let asked = sent(&open.daemon, "bridges.log").len();
+        // Two short of full, the first after what bridges.log answers (9115 to 9117).
+        open.log.update(cx, |l, _| {
+            l.lines = (9118..9118 + MAX_LINES as u64 - 2)
+                .map(|seq| Shown {
+                    seq,
+                    time: String::new(),
+                    level: "info",
+                    message: format!("line {seq}"),
+                })
+                .collect();
+            l.more = true;
+        });
+        open.log.update(cx, |l, cx| l.older(cx));
+        until(&open.log, cx, |l| !l.loading).await;
+        let (n, first) = open
+            .log
+            .read_with(cx, |l, _| (l.lines.len(), l.lines[0].seq));
+        assert_eq!((n, first), (MAX_LINES, 9116));
+        assert_eq!(sent(&open.daemon, "bridges.log").len(), asked + 1);
+
+        open.log.update(cx, |l, cx| l.older(cx));
+        cx.run_until_parked();
+        assert_eq!(
+            sent(&open.daemon, "bridges.log").len(),
+            asked + 1,
+            "full: none asked"
+        );
+        assert_eq!(open.log.read_with(cx, |l, _| l.lines.len()), MAX_LINES);
+    }
+
+    /// Text counts too: past 5 MiB of messages, the oldest go.
+    #[test]
+    fn the_bounds_count_text_as_well_as_lines() {
+        let line = |seq: u64| Shown {
+            seq,
+            time: String::new(),
+            level: "",
+            message: "x".repeat(1024 * 1024),
+        };
+        let mut lines: Vec<Shown> = (0..7).map(line).collect();
+        assert_eq!(bound(&mut lines), 2);
+        assert_eq!(lines[0].seq, 2);
+        assert_eq!(room(&lines, &[line(9)]), 0);
+        lines.pop();
+        assert_eq!(room(&lines, &[line(8), line(9)]), 1);
+    }
+
     #[gpui::test]
     async fn live_lines_follow_only_at_the_bottom_and_lagged_replaces(cx: &mut TestAppContext) {
         let (open, cx) = slack_log(cx).await;

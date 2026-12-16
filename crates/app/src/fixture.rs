@@ -7,17 +7,20 @@ use jiff::Timestamp;
 
 use crate::model::Snapshot;
 
+/// Why a fixture can't be drawn, in one line that says each thing once: the OS's error is in
+/// the words, not a source after them, and a place is given only when there is one.
 #[derive(Debug, thiserror::Error)]
 pub enum FixtureError {
-    #[error("{path}: {source}")]
+    #[error("{path}: {error}")]
     Read {
         path: PathBuf,
-        source: std::io::Error,
+        error: std::io::Error,
     },
-    #[error("{path}: at {at}: {message}")]
+    #[error("{path}: {}{message}", at_prefix(.at.as_deref()))]
     Parse {
         path: PathBuf,
-        at: String,
+        /// The field at fault, when the JSON was read far enough to have one.
+        at: Option<String>,
         message: String,
     },
     #[error("{path}: a fixture needs its \"now\"")]
@@ -32,25 +35,32 @@ pub struct Fixture {
 }
 
 pub fn load(path: &Path) -> Result<Fixture, FixtureError> {
-    let text = std::fs::read_to_string(path).map_err(|source| FixtureError::Read {
+    let text = std::fs::read_to_string(path).map_err(|error| FixtureError::Read {
         path: path.to_owned(),
-        source,
+        error,
     })?;
     parse(&text, path)
 }
 
 pub fn parse(text: &str, path: &Path) -> Result<Fixture, FixtureError> {
     let de = &mut serde_json::Deserializer::from_str(text);
-    let snapshot: Snapshot =
-        serde_path_to_error::deserialize(de).map_err(|e| FixtureError::Parse {
+    let snapshot: Snapshot = serde_path_to_error::deserialize(de).map_err(|e| {
+        // The root reads as "." and a place serde couldn't follow as "?".
+        let at = e.path().to_string();
+        FixtureError::Parse {
             path: path.to_owned(),
-            at: e.path().to_string(),
+            at: (!matches!(at.as_str(), "." | "?")).then_some(at),
             message: e.inner().to_string(),
-        })?;
+        }
+    })?;
     let now = snapshot.now.ok_or_else(|| FixtureError::NoNow {
         path: path.to_owned(),
     })?;
     Ok(Fixture { snapshot, now })
+}
+
+fn at_prefix(at: Option<&str>) -> String {
+    at.map(|at| format!("at {at}: ")).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -119,19 +129,23 @@ mod tests {
     }
 
     #[test]
-    fn errors_say_where() {
+    fn errors_say_each_thing_once_and_a_place_only_when_there_is_one() {
         let path = Path::new("x.json");
-        let bad = r#"{"now": "2026-12-15T11:24:00Z", "workstreams": [{"id": "a", "title": "A", "state": "sleeping"}]}"#;
-        let message = parse(bad, path).unwrap_err().to_string();
-        assert!(
-            message.starts_with("x.json: at workstreams[0].state: unknown variant `sleeping`"),
-            "{message}"
+        let say = |text: &str| parse(text, path).unwrap_err().to_string();
+        assert_eq!(
+            say(r#"{"workstreams": [{"id": "a", "title": "A", "state": "sleeping"}]}"#),
+            "x.json: at workstreams[0].state: unknown variant `sleeping`, expected one of \
+             `needs_you`, `working`, `waiting`, `next`, `done` at line 1 column 62"
         );
-        let message = parse("{}", path).unwrap_err().to_string();
-        assert_eq!(message, "x.json: a fixture needs its \"now\"");
-        let message = load(Path::new("/nonexistent/x.json"))
-            .unwrap_err()
-            .to_string();
-        assert!(message.starts_with("/nonexistent/x.json: "), "{message}");
+        assert_eq!(
+            say("{not json"),
+            "x.json: key must be a string at line 1 column 2"
+        );
+        assert_eq!(say("{}"), "x.json: a fixture needs its \"now\"");
+        let missing = load(Path::new("/nonexistent/x.json")).unwrap_err();
+        assert_eq!(
+            format!("{:#}", anyhow::Error::from(missing)),
+            "/nonexistent/x.json: No such file or directory (os error 2)"
+        );
     }
 }

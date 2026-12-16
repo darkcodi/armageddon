@@ -47,6 +47,23 @@ impl Args {
     }
 }
 
+/// What the app starts with, read and checked before GPUI starts, as the arguments are: a
+/// fixture that can't be used is a bad argument, and ends the app before anything opens.
+#[derive(Debug)]
+pub struct Launch {
+    fixture: Option<fixture::Fixture>,
+    settings: bool,
+}
+
+impl Launch {
+    pub fn new(args: Args) -> Result<Self, fixture::FixtureError> {
+        Ok(Self {
+            fixture: args.fixture.as_deref().map(fixture::load).transpose()?,
+            settings: args.settings,
+        })
+    }
+}
+
 /// The app's windows and what they show.
 struct Windows {
     snapshot: Snapshot,
@@ -76,12 +93,9 @@ fn reduce_motion_pinned() -> bool {
     cfg!(debug_assertions) && std::env::var("ARMAGEDDON_DEV_REDUCE_MOTION").as_deref() == Ok("1")
 }
 
-pub fn start(args: Args, cx: &mut App) -> Result<()> {
-    let (snapshot, clock) = match &args.fixture {
-        Some(path) => {
-            let f = fixture::load(path)?;
-            (f.snapshot, Clock::Fixed(f.now))
-        }
+pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
+    let (snapshot, clock) = match launch.fixture {
+        Some(f) => (f.snapshot, Clock::Fixed(f.now)),
         // M3-client connects to the daemon; until then, an empty app.
         None => (Snapshot::default(), Clock::System),
     };
@@ -99,7 +113,7 @@ pub fn start(args: Args, cx: &mut App) -> Result<()> {
         cx.new(|cx| Root::new(shell, window, cx))
     });
     report(opened, "the main window", true, cx);
-    if args.settings {
+    if launch.settings {
         open_settings(None, cx);
     }
     cx.activate(true);
@@ -136,22 +150,33 @@ pub fn open_settings(page: Option<Page>, cx: &mut App) {
     report(opened, "Settings", false, cx);
 }
 
-/// Says why a window didn't open, and quits if the app can't go on without it.
+/// Says why a window didn't open, and ends the app if it can't go on without it.
 fn report(
     opened: Task<Result<WindowHandle<Root>>>,
     what: &'static str,
     needed: bool,
     cx: &mut App,
 ) {
-    cx.spawn(async move |cx| {
+    cx.spawn(async move |_| {
         if let Err(e) = opened.await {
             eprintln!("armageddon: couldn't open {what}: {e:#}");
             if needed {
-                cx.update(|cx| cx.quit());
+                fail();
             }
         }
     })
     .detach();
+}
+
+/// Ends the app after GPUI has started and before it could open what it needs. A quit before
+/// any window exists doesn't end the process on every platform (Linux keeps running), so the
+/// process exits itself.
+#[allow(
+    clippy::exit,
+    reason = "the one way to end the process on every platform here"
+)]
+pub fn fail() -> ! {
+    std::process::exit(1)
 }
 
 #[cfg(test)]

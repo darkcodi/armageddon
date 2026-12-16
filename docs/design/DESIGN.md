@@ -251,7 +251,7 @@ The frames `bridges`, `bridge-overview`, `bridge-coverage` and `bridge-add-3*` w
 states; this table words every one. The daemon sends states and facts; every word here is the
 app's, except `{msg}`, the bridge's own message, shown as it came.
 
-- **Glyphs.** ✓ good (circle-check), ◌ degraded (circle-dashed, amber), ● needs (the needs
+- **Glyphs.** ✓ good (circle-check), ◌ degraded (circle-dashed, violet), ● needs (the needs
   dot), ✕ failed (circle-x), ⟳ working (spinner), – none.
 - **Which row.** The status first. A bridge whose status is ok or starting takes its line from
   its scopes: failing, then stale, then fresh. A disabled bridge is `stopped`.

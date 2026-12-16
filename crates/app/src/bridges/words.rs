@@ -19,7 +19,7 @@ use crate::clock::when;
 pub enum Glyph {
     /// ✓ circle-check, green. The list draws none: only what is wrong stands out there.
     Good,
-    /// ◌ circle-dashed, amber.
+    /// ◌ circle-dashed, in the degraded violet.
     Degraded,
     /// ● the needs dot.
     Needs,

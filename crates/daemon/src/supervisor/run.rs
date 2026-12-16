@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use armageddon_core::bridge_run::backoff::Backoff;
-use armageddon_core::bridge_run::log::{DaemonEvent, Stream};
+use armageddon_core::bridge_run::log::{DaemonEvent, Masked, Stream};
+use armageddon_core::secrets::SecretValue;
 use armageddon_proto::local_api::bridges::{Exit, SpawnFailure, StopReason};
 use jiff::SignedDuration;
 use tokio::process::{Child, Command};
@@ -81,13 +82,16 @@ impl Run {
     }
 
     fn readers(&self, child: &mut Child) -> Vec<JoinHandle<()>> {
-        let token = self.launch.token.expose().to_owned();
+        let masked = Masked::new(
+            Some(self.launch.token.expose()),
+            self.launch.secrets.iter().map(SecretValue::expose),
+        );
         let mut out = Vec::new();
         if let Some(s) = child.stdout.take() {
             out.push(tokio::spawn(read::lines(
                 s,
                 Stream::Stdout,
-                token.clone(),
+                masked.clone(),
                 self.log.clone(),
                 self.cfg.clock.clone(),
             )));
@@ -96,7 +100,7 @@ impl Run {
             out.push(tokio::spawn(read::lines(
                 s,
                 Stream::Stderr,
-                token,
+                masked,
                 self.log.clone(),
                 self.cfg.clock.clone(),
             )));

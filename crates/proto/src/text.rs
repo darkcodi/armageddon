@@ -171,6 +171,18 @@ pub fn cleaned_line<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error>
     Ok(cleaned(&String::deserialize(d)?, MAX_MESSAGE_CHARS))
 }
 
+/// At most [`MAX_NAMED`] names, each [`cleaned`] to [`MAX_LABEL_CHARS`], as they are read.
+pub fn cleaned_names<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(Vec::<String>::deserialize(d)?
+        .iter()
+        .take(MAX_NAMED)
+        .map(|name| cleaned(name, MAX_LABEL_CHARS))
+        .collect())
+}
+
+/// The most names a daemon line lists; the rest are counted.
+pub const MAX_NAMED: usize = 3;
+
 /// A health answer's `version`, [`cleaned`] to [`MAX_LABEL_CHARS`] as it is read.
 pub fn cleaned_version<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     Ok(Option::<String>::deserialize(d)?.map(|v| cleaned(&v, MAX_LABEL_CHARS)))

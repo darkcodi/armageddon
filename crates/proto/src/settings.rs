@@ -224,11 +224,22 @@ impl SettingsSchema {
         }
     }
 
-    /// The dotted paths of the secret fields: `api_token`, or `auth.token` in a group.
+    /// The dotted paths of the secret fields: `api_token`, or `auth.token` in a group. A name
+    /// may hold a dot itself (`smtp.password`), so a path is for words only: to find a secret
+    /// in values, [`secret_places`](Self::secret_places).
     pub fn secret_paths(&self) -> Vec<String> {
-        let mut paths = Vec::new();
-        self.root.collect_secrets("", &mut paths);
-        paths
+        self.secret_places()
+            .iter()
+            .map(|place| place.join("."))
+            .collect()
+    }
+
+    /// Where each secret field is, as its names from the top: `["auth", "token"]` in a group,
+    /// `["smtp.password"]` for a top-level name with a dot.
+    pub fn secret_places(&self) -> Vec<Vec<String>> {
+        let mut places = Vec::new();
+        self.root.collect_secrets(&mut Vec::new(), &mut places);
+        places
     }
 
     /// Whether any part of the form is outside the subset.
@@ -340,22 +351,19 @@ impl SettingNode {
         }
     }
 
-    fn collect_secrets(&self, prefix: &str, paths: &mut Vec<String>) {
+    fn collect_secrets(&self, place: &mut Vec<String>, places: &mut Vec<Vec<String>>) {
         match &self.kind {
             SettingKind::Object { properties } => {
                 for property in properties {
-                    let path = if prefix.is_empty() {
-                        property.name.clone()
-                    } else {
-                        format!("{prefix}.{}", property.name)
-                    };
-                    property.node.collect_secrets(&path, paths);
+                    place.push(property.name.clone());
+                    property.node.collect_secrets(place, places);
+                    place.pop();
                 }
             }
             SettingKind::String(StringSetting {
                 format: StringFormat::Secret,
                 ..
-            }) => paths.push(prefix.to_owned()),
+            }) => places.push(place.clone()),
             _ => {}
         }
     }
@@ -656,6 +664,19 @@ mod tests {
         };
         assert_eq!(picks.choices.len(), 2);
         assert_eq!(form.secret_paths(), ["token", "auth.key"]);
+        assert_eq!(form.secret_places(), [vec!["token"], vec!["auth", "key"]]);
+    }
+
+    #[test]
+    fn a_secret_whose_name_holds_a_dot_is_one_name() {
+        let form = SettingsSchema::read(&json!({"type": "object", "properties": {
+            "smtp.password": {"type": "string", "format": "secret"},
+            "smtp": {"type": "object", "properties": {
+                "password": {"type": "string", "format": "secret"}}}
+        }}));
+        let mut places = form.secret_places();
+        places.sort();
+        assert_eq!(places, [vec!["smtp", "password"], vec!["smtp.password"]]);
     }
 
     #[test]

@@ -1012,11 +1012,15 @@ impl Registry {
             return Err(RegistryError::Unknown(id.clone()));
         };
         let mut env = Vec::with_capacity(spec.env.len());
+        let mut secrets = Vec::new();
         for var in spec.env {
             let value = match var.value {
                 EnvValue::Plain(value) => value,
                 EnvValue::Secret => match item.env.get(&var.name) {
-                    Some(value) => value.expose().to_owned(),
+                    Some(value) => {
+                        secrets.push(value.clone());
+                        value.expose().to_owned()
+                    }
                     None => {
                         self.set_error(id, Some(BridgeError::SecretMissing(var.name.clone())));
                         return Err(RegistryError::SecretMissing(var.name));
@@ -1044,6 +1048,7 @@ impl Registry {
                 cwd,
             },
             token: item.token.clone(),
+            secrets,
         })
     }
 

@@ -60,11 +60,14 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// One line per request: method, path, status, bridge and duration, and the body's size after
 /// decompression. Never a header, a query or a body.
 ///
-/// The path is logged as it came: the log's writer masks any token in it (`crate::log`).
+/// The path is logged percent-decoded and without control characters ([`shown_path`]), so
+/// the log's writer sees a token in it whole and masks it (`crate::log`): as it came, a `%2D`
+/// or a `%E2%80%8B` inside the token would end the mask there, and so would the `\0` or `\n`
+/// a decoded `%00` or `%0A` becomes in a field, and let the rest through.
 pub async fn log_request(request: Request, next: Next) -> Response {
     let arrived = Instant::now();
     let method = request.method().clone();
-    let path = request.uri().path().to_owned();
+    let path = shown_path(request.uri().path());
     let response = next.run(request).await;
     let bridge = response
         .extensions()
@@ -83,6 +86,43 @@ pub async fn log_request(request: Request, next: Next) -> Response {
         "request"
     );
     response
+}
+
+/// A request's path percent-decoded, invalid UTF-8 as U+FFFD. A `%` not followed by two hex
+/// digits stays as it is.
+pub fn decoded_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while let Some(&b) = bytes.get(at) {
+        let hex = |i: usize| bytes.get(i).and_then(|&h| (h as char).to_digit(16));
+        match (b, hex(at + 1), hex(at + 2)) {
+            (b'%', Some(high), Some(low)) => {
+                out.push(u8::try_from(high * 16 + low).unwrap_or(b'?'));
+                at += 3;
+            }
+            _ => {
+                out.push(b);
+                at += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// A path as the daemon shows it: [`decoded_path`], without every character a status message's
+/// cleaning escapes, line breaks and tabs too. A path has no business holding one.
+pub fn shown_path(path: &str) -> String {
+    decoded_path(path)
+        .chars()
+        .filter(|&c| !armageddon_proto::text::is_escaped(c))
+        .collect()
+}
+
+/// What a `not_found` says back of a path: [`shown_path`], every token masked. Only its sender
+/// reads it, but it costs nothing.
+pub fn echoed_path(path: &str) -> String {
+    armageddon_core::token::mask_all(&shown_path(path)).into_owned()
 }
 
 fn duration_ms(d: Duration) -> u64 {

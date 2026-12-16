@@ -17,6 +17,7 @@ use armageddon_core::bridge_run::log::{
     BridgeLine, DaemonEvent, Event, LogLine, MAX_BYTES, MAX_LINE, MAX_LINES,
 };
 use armageddon_core::clock::SystemClock;
+use armageddon_core::secrets::SecretValue;
 use armageddon_core::token::{REDACTED, Token};
 use armageddon_proto::local_api::LogLevel;
 use armageddon_proto::local_api::bridges::{Exit, SpawnFailure, StopReason};
@@ -93,6 +94,7 @@ fn sh(bridge: &str, script: &str) -> Launch {
             cwd: None,
         },
         token: Token::new(TOKEN),
+        secrets: Vec::new(),
     }
 }
 
@@ -1040,6 +1042,7 @@ fn a_launch_prints_its_variables_names_and_never_their_values() {
             cwd: None,
         },
         token: Token::generate().unwrap(),
+        secrets: vec![SecretValue::new("hunter2-confluence-api-key")],
     };
     let printed = format!("{launch:?} {launch:#?}");
     assert!(printed.contains("CONFLUENCE_TOKEN") && printed.contains("CONFLUENCE_USER"));

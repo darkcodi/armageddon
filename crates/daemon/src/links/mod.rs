@@ -41,7 +41,9 @@ use armageddon_core::token::Token;
 use armageddon_proto::local_api::bridges::{BlockedReason, HelloFacts, HelloRefused};
 use armageddon_proto::local_api::{ApiError, ApiErrorCode, BridgeStatus, KeyringFailure};
 use armageddon_proto::vocab::RequestKind;
-use armageddon_proto::{BridgeId, BridgeState, Hello, LoopbackUrl, Revision, ScopeId};
+use armageddon_proto::{
+    BridgeId, BridgeState, Hello, LoopbackUrl, Revision, ScopeId, SettingsSchema,
+};
 use jiff::Timestamp;
 use serde_json::Value;
 use tokio::runtime::Handle;
@@ -96,6 +98,11 @@ pub struct Known {
     pub request_kinds: HashSet<RequestKind>,
     pub scopes: Vec<ScopeId>,
     pub settings_schema: Option<Value>,
+    /// Where the settings schema's secrets are, as names from the top (`["server", "token"]`):
+    /// never in what `bridges.settings_get` answers, whatever the bridge's `values` hold.
+    pub secret_places: Vec<Vec<String>>,
+    /// The bridge's log has been told, since this hello, that its settings held a secret.
+    pub told_secret_in_settings: AtomicBool,
     pub schemas: Schemas,
     /// What the local API shows of it.
     pub facts: HelloFacts,
@@ -112,6 +119,12 @@ impl Known {
             request_kinds: hello.request_kinds.iter().map(|r| r.kind.clone()).collect(),
             scopes: hello.scopes.iter().map(|s| s.id.clone()).collect(),
             settings_schema: hello.settings_schema.clone(),
+            secret_places: hello
+                .settings_schema
+                .as_ref()
+                .map(|schema| SettingsSchema::read(schema).secret_places())
+                .unwrap_or_default(),
+            told_secret_in_settings: AtomicBool::new(false),
             schemas,
             facts: HelloFacts::from_hello(hello, at.into()),
         }

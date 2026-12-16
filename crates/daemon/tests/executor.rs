@@ -736,7 +736,7 @@ async fn an_anomaly_reaches_the_bridge_s_log_at_error_level() {
     s.d.close().await;
 }
 
-/// The daemon's log at error level, captured through its own subscriber (`log::init`, its
+/// The daemon's log at debug level, captured through its own subscriber (`log::init`, its
 /// token-masking writer included): this binary's one, installed by the first test that reads
 /// it, and kept for every test after.
 fn daemon_log() -> &'static Capture {
@@ -744,7 +744,7 @@ fn daemon_log() -> &'static Capture {
     LOG.get_or_init(|| {
         let capture = Capture::default();
         let writer = capture.clone();
-        armageddond::log::init(tracing::Level::ERROR, move || writer.clone()).unwrap();
+        armageddond::log::init(tracing::Level::DEBUG, move || writer.clone()).unwrap();
         capture
     })
 }
@@ -874,6 +874,12 @@ async fn a_token_split_by_a_character_the_cleaning_drops_is_masked_whole() {
         .unwrap_or_else(|| panic!("no anomaly line in {log}"));
     assert!(!log.contains(tail), "{line}");
     assert!(line.contains("held under armb_[redacted]"), "{line}");
+    // And the call's own line, whose `?reply` is the bridge's error as it came (M2-mask-env).
+    let call = log
+        .lines()
+        .find(|line| line.contains("an action call") && line.contains("held under"))
+        .unwrap_or_else(|| panic!("no call line in {log}"));
+    assert!(call.contains("held under armb_[redacted]"), "{call}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

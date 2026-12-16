@@ -149,8 +149,11 @@ pub async fn error_bodies(request: Request, next: Next) -> Response {
     let (code, status) = match status {
         StatusCode::UNAUTHORIZED => (ErrorCode::Unauthorized, status),
         StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
-            return ApiError::not_found(format!("no such endpoint: {method} {}", mask_all(&path)))
-                .into_response();
+            return ApiError::not_found(format!(
+                "no such endpoint: {method} {}",
+                super::auth::echoed_path(&path)
+            ))
+            .into_response();
         }
         StatusCode::PAYLOAD_TOO_LARGE => (ErrorCode::TooLarge, status),
         StatusCode::SERVICE_UNAVAILABLE => (ErrorCode::Unavailable, status),

@@ -29,6 +29,7 @@ use armageddon_core::bridge_run::backoff::Backoff;
 use armageddon_core::bridge_run::env::is_reserved;
 use armageddon_core::bridge_run::log::LogLine;
 use armageddon_core::clock::Clock;
+use armageddon_core::secrets::SecretValue;
 use armageddon_core::token::{Token, mask_all};
 use armageddon_proto::local_api::bridges::{DaemonEvent, Exit, StopReason};
 use jiff::Timestamp;
@@ -72,6 +73,8 @@ pub struct Launch {
     pub id: BridgeId,
     pub command: BridgeCommand,
     pub token: Token,
+    /// The values of `command`'s secret variables: masked in its log as its token is.
+    pub secrets: Vec<SecretValue>,
 }
 
 /// Grace periods and the restart schedule: SPEC §7.2's by default, shorter in tests.
@@ -218,6 +221,21 @@ impl Supervisor {
                 key,
                 what: crate::log::masked_line(&what),
             },
+            DaemonEvent::SettingsSecretDropped { fields, more } => {
+                let named = |field: &String| {
+                    use armageddon_proto::limits::MAX_LABEL_CHARS;
+                    use armageddon_proto::text::cleaned;
+                    cleaned(&mask_all(&cleaned(field, MAX_LABEL_CHARS)), MAX_LABEL_CHARS)
+                };
+                DaemonEvent::SettingsSecretDropped {
+                    fields: fields
+                        .iter()
+                        .take(armageddon_proto::text::MAX_NAMED)
+                        .map(named)
+                        .collect(),
+                    more,
+                }
+            }
             DaemonEvent::SpawnFailed { failure, os_error } => DaemonEvent::SpawnFailed {
                 failure,
                 os_error: mask_all(&os_error).into_owned(),

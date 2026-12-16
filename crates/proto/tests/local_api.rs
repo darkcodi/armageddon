@@ -547,6 +547,36 @@ fn an_anomaly_is_an_error_whose_words_are_cleaned_and_cut() {
     assert_eq!(read, made);
 }
 
+#[test]
+fn a_secret_left_out_of_settings_names_three_cleaned_and_counts_the_rest() {
+    use armageddon_proto::local_api::bridges::LogLevel;
+    let places: Vec<String> = [
+        "server.token",
+        "auth\u{200B}.key",
+        &"x".repeat(150),
+        "db.password",
+        "smtp.pass",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let made = DaemonEvent::settings_secret_dropped(&places);
+    let DaemonEvent::SettingsSecretDropped { fields, more } = &made else {
+        panic!("not settings_secret_dropped")
+    };
+    assert_eq!(fields.len(), 3);
+    assert_eq!(fields[0], "server.token");
+    assert_eq!(fields[1], "auth.key");
+    assert_eq!(fields[2].chars().count(), 100);
+    assert_eq!(*more, 2);
+    assert_eq!(made.level(), LogLevel::Warn);
+    // Read from the wire: at most three, each cleaned and cut.
+    let read: DaemonEvent = serde_json::from_value(json!({
+        "kind": "settings_secret_dropped", "fields": places, "more": 2
+    }))
+    .unwrap();
+    assert_eq!(read, made);
+}
+
 /// Adds `"x_unknown": 1` to every object, but not inside the maps whose keys are data.
 /// Adds a key no type knows to every object, except inside the maps whose keys are data: a
 /// settings' values, a schema, fields, raw, a payload or its gist, preconditions, and a

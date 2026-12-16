@@ -4,25 +4,44 @@
 //! the put is borrowed for the one call, serialised by the client, and nothing here keeps,
 //! logs or returns it.
 
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+
 use armageddon_bridge::CallError;
-use armageddon_proto::local_api::bridges::Settings;
+use armageddon_proto::local_api::bridges::{DaemonEvent, Settings};
 use armageddon_proto::local_api::{ApiError, ApiErrorCode, CallFailure, ErrorDetails};
-use armageddon_proto::{BridgeId, SettingsPut, SettingsPutReply};
+use armageddon_proto::{BridgeId, Name, SettingsPut, SettingsPutReply};
+use serde_json::Value;
 use tokio::sync::OwnedSemaphorePermit;
 
 use super::{Callable, Links, lock};
 
 impl Links {
     /// `bridges.settings_get`: the bridge's values, and its hello's settings schema.
+    ///
+    /// A secret's value is never in it (SPEC §9.2): one a bridge put in `values` anyway, at a
+    /// place its schema marks `format: secret`, is left out, and the bridge's log says so once
+    /// a hello. Every `read` client may call this, not only the app.
     pub async fn settings(&self, id: &BridgeId) -> Result<Settings, ApiError> {
         let callable = self.callable(id)?;
         let permit = self.permit(&callable).await?;
-        let settings = callable.client.settings().await.map_err(unavailable)?;
+        let mut settings = callable.client.settings().await.map_err(unavailable)?;
         drop(permit);
+        let known = &callable.known;
+        let dropped = drop_secrets(&mut settings.values, &known.secret_places);
+        if !dropped.is_empty() && !known.told_secret_in_settings.swap(true, Ordering::SeqCst) {
+            tracing::warn!(
+                bridge = id.as_str(),
+                fields = dropped.join(", "),
+                "a bridge's settings held a secret's value; it was left out"
+            );
+            self.supervisor
+                .log_event(id, DaemonEvent::settings_secret_dropped(&dropped));
+        }
         self.saw_revision(id, settings.revision.clone());
         Ok(Settings {
             settings,
-            schema: callable.known.settings_schema.clone(),
+            schema: known.settings_schema.clone(),
         })
     }
 
@@ -140,4 +159,34 @@ fn unavailable(error: CallError) -> ApiError {
             ..ErrorDetails::default()
         },
     )
+}
+
+/// Removes from `values` what is at each of `places`, each a secret's names from the top
+/// (`["server", "token"]`: `values.server.token`), and gives the places that held something,
+/// dotted for words (`server.token`). A name may hold a dot itself: it is never split.
+fn drop_secrets(values: &mut BTreeMap<Name, Value>, places: &[Vec<String>]) -> Vec<String> {
+    let mut dropped = Vec::new();
+    for place in places {
+        let Some((first, inner)) = place.split_first() else {
+            continue;
+        };
+        let Some(key) = values.keys().find(|name| name.as_str() == first).cloned() else {
+            continue;
+        };
+        let removed = match inner.split_last() {
+            None => values.remove(&key).is_some(),
+            Some((last, groups)) => {
+                let mut at = values.get_mut(&key);
+                for group in groups {
+                    at = at.and_then(|v| v.get_mut(group.as_str()));
+                }
+                at.and_then(Value::as_object_mut)
+                    .is_some_and(|group| group.remove(last.as_str()).is_some())
+            }
+        };
+        if removed {
+            dropped.push(place.join("."));
+        }
+    }
+    dropped
 }

@@ -57,6 +57,7 @@ fn sh(script: &str) -> Launch {
             cwd: None,
         },
         token: Token::new("armb_q8Hk2vXyZ0123456789abcdefghijklmnopqrstuv"),
+        secrets: Vec::new(),
     }
 }
 

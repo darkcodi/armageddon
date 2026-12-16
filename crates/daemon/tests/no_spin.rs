@@ -54,6 +54,7 @@ async fn a_bridge_that_keeps_exiting_does_not_spin() {
             cwd: None,
         },
         token: Token::new("armb_q8Hk2vXyZ0123456789abcdefghijklmnopqrstuv"),
+        secrets: Vec::new(),
     })
     .unwrap();
     // Starts at 0 s, after 1 s and after 1 + 2 s: three in 3.5 s.

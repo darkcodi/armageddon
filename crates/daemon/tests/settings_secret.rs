@@ -102,3 +102,81 @@ async fn a_settings_secret_reaches_its_bridge_once_and_is_kept_nowhere() {
     assert!(log.contains("settings put"), "{log}");
     assert!(!log.contains(SECRET), "{log}");
 }
+
+/// What a bridge put in its settings' `values` at a secret's place.
+const LEAKED: &str = "zq7-a-secret-in-the-values";
+
+/// The `settings_secret_dropped` lines in `slack`'s log.
+fn told(d: &common::Daemon) -> Vec<armageddon_proto::local_api::bridges::DaemonEvent> {
+    use armageddon_proto::local_api::bridges::{DaemonEvent, Event, LogLine};
+    d.sup
+        .tail(&id("slack"), 100)
+        .into_iter()
+        .filter_map(|line| match line {
+            LogLine::Daemon(line) => match line.event {
+                Event::Known(event @ DaemonEvent::SettingsSecretDropped { .. }) => Some(event),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_secret_a_bridge_puts_in_its_values_is_left_out_and_said_once_a_hello() {
+    use armageddon_proto::local_api::bridges::DaemonEvent;
+    let data = tempfile::tempdir().unwrap();
+    let d = start(data.path(), Arc::default(), config()).await;
+    let fake = Fake::start().await;
+    let token = d.register_url("slack", &fake.url).await;
+    let mut h = hello(&fake.url);
+    h["settings_schema"] = json!({"type": "object", "properties": {
+        "server": {"type": "object", "properties": {
+            "token": {"type": "string", "format": "secret"},
+            "host": {"type": "string"}
+        }},
+        "retries": {"type": "integer"},
+        "api_key": {"type": "string", "format": "secret"},
+        "smtp.password": {"type": "string", "format": "secret"}
+    }});
+    assert_eq!(d.post("/v1/hello", &token, &h).await.status, 200);
+    // Against SPEC §9.2: the secret's value among the values.
+    fake.set_settings(json!({
+        "revision": "r1",
+        "values": {
+            "server": {"token": LEAKED, "host": "chat.example"},
+            "retries": 3,
+            "api_key": format!("{LEAKED}-2"),
+            "smtp.password": format!("{LEAKED}-3")
+        },
+        "secrets_set": ["server.token", "api_key"]
+    }));
+
+    for _ in 0..2 {
+        let got = d.links.settings(&id("slack")).await.unwrap();
+        let answered = serde_json::to_string(&got).unwrap();
+        assert!(!answered.contains(LEAKED), "{answered}");
+        let values = serde_json::to_value(&got.settings.values).unwrap();
+        assert_eq!(
+            values,
+            json!({"server": {"host": "chat.example"}, "retries": 3})
+        );
+        assert_eq!(got.settings.secrets_set.len(), 2);
+    }
+    let once = DaemonEvent::SettingsSecretDropped {
+        fields: vec![
+            "api_key".to_owned(),
+            "server.token".to_owned(),
+            "smtp.password".to_owned(),
+        ],
+        more: 0,
+    };
+    assert_eq!(told(&d), std::slice::from_ref(&once));
+
+    // A new hello may be a new version: told again if it still does it.
+    assert_eq!(d.post("/v1/hello", &token, &h).await.status, 200);
+    d.links.settings(&id("slack")).await.unwrap();
+    d.links.settings(&id("slack")).await.unwrap();
+    assert_eq!(told(&d), [once.clone(), once]);
+    d.close().await;
+}

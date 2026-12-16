@@ -573,11 +573,22 @@ pub enum DaemonEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         holder: Option<u32>,
     },
+    /// The bridge's settings held a secret's value in `values`, against SPEC §9.2, and the
+    /// daemon left it out of what it answered. Told once a hello. `fields` names the first
+    /// [`MAX_NAMED`](crate::text::MAX_NAMED) by their dotted places (`server.token`), names the
+    /// bridge's schema chose, so each is cleaned and cut to a label's length when made and when
+    /// read; `more` counts the rest.
+    SettingsSecretDropped {
+        #[serde(deserialize_with = "crate::text::cleaned_names")]
+        fields: Vec<String>,
+        #[serde(default)]
+        more: u32,
+    },
 }
 
 impl DaemonEvent {
     /// Every known `kind`.
-    pub const KINDS: [&'static str; 9] = [
+    pub const KINDS: [&'static str; 10] = [
         "started",
         "stopping",
         "killed",
@@ -587,6 +598,7 @@ impl DaemonEvent {
         "anomaly",
         "leftover_ended",
         "state_dir_held",
+        "settings_secret_dropped",
     ];
 
     /// An anomaly, its `what` cleaned and cut to 300 characters.
@@ -597,10 +609,26 @@ impl DaemonEvent {
         }
     }
 
-    /// How much it matters: an anomaly is an error, and every other event is news.
+    /// The secrets' places left out of a bridge's settings: the first
+    /// [`MAX_NAMED`](crate::text::MAX_NAMED) named, cleaned and cut, the rest counted.
+    pub fn settings_secret_dropped(places: &[String]) -> Self {
+        use crate::text::{MAX_NAMED, cleaned};
+        Self::SettingsSecretDropped {
+            fields: places
+                .iter()
+                .take(MAX_NAMED)
+                .map(|place| cleaned(place, crate::limits::MAX_LABEL_CHARS))
+                .collect(),
+            more: u32::try_from(places.len().saturating_sub(MAX_NAMED)).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// How much it matters: an anomaly is an error, a secret left out of a bridge's settings a
+    /// warning, and every other event is news.
     pub fn level(&self) -> LogLevel {
         match self {
             Self::Anomaly { .. } => LogLevel::Error,
+            Self::SettingsSecretDropped { .. } => LogLevel::Warn,
             Self::Started
             | Self::Stopping { .. }
             | Self::Killed { .. }

@@ -668,6 +668,20 @@ pub fn daemon_line(event: &armageddon_proto::local_api::bridges::Event, at: At) 
             format!("Another copy holds its folder (pid {pid})")
         }
         E::StateDirHeld { holder: None } => "Another copy holds its folder".to_owned(),
+        E::SettingsSecretDropped { fields, more } => match (fields.as_slice(), *more) {
+            ([], _) => "Its settings held a secret's value. It was left out.".to_owned(),
+            ([one], 0) => {
+                format!("Its settings held the value of {one}, a secret. It was left out.")
+            }
+            (fields, more) => {
+                let named = if more == 0 {
+                    listed(fields)
+                } else {
+                    format!("{} and {more} more", fields.join(", "))
+                };
+                format!("Its settings held the values of {named}, secrets. They were left out.")
+            }
+        },
     }
 }
 
@@ -1829,5 +1843,23 @@ mod tests {
             "Couldn't start: No such file or directory"
         );
         assert_eq!(say(serde_json::json!({"kind": "paused"})), "paused");
+        let dropped = |fields: &[&str], more: u32| {
+            say(
+                serde_json::json!({"kind": "settings_secret_dropped", "fields": fields, "more": more}),
+            )
+        };
+        assert_eq!(
+            dropped(&["server.token"], 0),
+            "Its settings held the value of server.token, a secret. It was left out."
+        );
+        assert_eq!(
+            dropped(&["server.token", "auth.key"], 0),
+            "Its settings held the values of server.token and auth.key, secrets. They were left out."
+        );
+        assert_eq!(
+            dropped(&["server.token", "auth.key", "db.password"], 2),
+            "Its settings held the values of server.token, auth.key, db.password and 2 more, \
+             secrets. They were left out."
+        );
     }
 }

@@ -13,7 +13,10 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
+use std::borrow::Cow;
+
 use armageddon_core::token::mask_all;
+use armageddon_proto::text::is_escaped;
 use tracing::Level;
 use tracing::subscriber::SetGlobalDefaultError;
 use tracing_subscriber::fmt::MakeWriter;
@@ -54,6 +57,18 @@ where
 
 /// A [`MakeWriter`] that masks tokens: each event is gathered whole, masked, and written in one
 /// call, so a token split across the formatter's writes is still found.
+///
+/// Before the mask, every character a status message's cleaning drops (proto's `ESCAPED`) goes,
+/// written as itself or as the `\u{…}` a `&str` field's or a `?` value's Debug makes of it, so a
+/// token split by one is whole when masked. Line breaks and tabs stay, as the bridge's log keeps
+/// them: a token split by one isn't whole there either. The cost: a log line never shows such a
+/// character, nor a `\u{…}` of one written as text. The subscriber writes no ANSI colours
+/// (tracing-subscriber's `ansi` feature is off), whose escape character would go too.
+///
+/// It covers every field, whichever place writes it. Those that carry a bridge's, a socket
+/// client's or the keyring's text: the executor's `?reply` and its store errors, ingest's
+/// request path (decoded first, [`crate::ingest`]), a scan id, a hello's address in a client's
+/// error, a schema locator's error, an API client's version and method, the keyring's words.
 pub struct Redacting<W>(pub W);
 
 impl<'a, W: MakeWriter<'a>> MakeWriter<'a> for Redacting<W> {
@@ -92,10 +107,53 @@ impl<W: Write> Drop for RedactingWriter<W> {
             return;
         }
         let text = String::from_utf8_lossy(&self.buffer);
+        let text = without_escaped(&text);
         // A log that can't be written has nowhere to say so.
         let _ = self.inner.write_all(mask_all(&text).as_bytes());
         let _ = self.inner.flush();
     }
+}
+
+/// Whether a status message's cleaning drops `c` (proto's `ESCAPED`), but for line breaks and
+/// tabs, which it makes a space of.
+fn dropped(c: char) -> bool {
+    is_escaped(c)
+        && !matches!(
+            c,
+            '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}'
+        )
+}
+
+/// `text` without the characters [`dropped`] says go, nor the `\u{…}` or `\0` Debug writes
+/// for them. The `\n`, `\t` and `\r` it writes for a line break or a tab stay.
+pub(crate) fn without_escaped(text: &str) -> Cow<'_, str> {
+    if !text.contains("\\u{") && !text.contains("\\0") && !text.chars().any(dropped) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        // NUL's Debug form: never text worth keeping, and `\0` would end a token's mask.
+        if let Some(after) = rest.strip_prefix("\\0") {
+            rest = after;
+            continue;
+        }
+        if c == '\\'
+            && let Some(after) = rest.strip_prefix("\\u{")
+            && let Some(end) = after.find('}').filter(|&end| end <= 6)
+            && let Some(code) = after.get(..end)
+            && let Some(escaped) = u32::from_str_radix(code, 16).ok().and_then(char::from_u32)
+            && dropped(escaped)
+        {
+            rest = after.get(end + 1..).unwrap_or_default();
+            continue;
+        }
+        if !dropped(c) {
+            out.push(c);
+        }
+        rest = rest.get(c.len_utf8()..).unwrap_or_default();
+    }
+    Cow::Owned(out)
 }
 
 /// How large a log file may grow, and what is kept when it passes that.
@@ -306,6 +364,93 @@ mod tests {
         assert!(written.contains("armb_[redacted]"), "{written}");
         assert!(!written.contains(t.get(5..).unwrap()), "{written}");
         assert_eq!(written.lines().count(), 2, "{written}");
+    }
+
+    /// What the subscriber writes of `log`, which logs a token split by U+200B after its
+    /// `armb_` and three more characters; and the token's tail past the split.
+    fn split_token_logged(log: impl FnOnce(&str)) -> (String, String) {
+        let capture = Capture::default();
+        let sink = capture.clone();
+        let token = armageddon_core::token::Token::generate().unwrap();
+        let (head, tail) = token.expose().split_at(8);
+        let split = format!("{head}\u{200B}{tail}");
+        tracing::subscriber::with_default(subscriber(Level::INFO, move || sink.clone()), || {
+            log(&split);
+        });
+        let written = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        (written, tail.to_owned())
+    }
+
+    fn assert_masked_whole((written, tail): (String, String)) {
+        assert!(!written.contains(&tail), "{written}");
+        assert!(written.contains("armb_[redacted]"), "{written}");
+        assert_eq!(written.lines().count(), 1, "{written}");
+    }
+
+    #[test]
+    fn a_token_split_in_the_message_is_masked_whole() {
+        assert_masked_whole(split_token_logged(|t| tracing::info!("got {t}")));
+    }
+
+    #[test]
+    fn a_token_split_in_a_str_field_is_masked_whole() {
+        // Written with Debug: the U+200B arrives as `\u{200b}`.
+        assert_masked_whole(split_token_logged(|t| tracing::info!(what = t, "got")));
+    }
+
+    #[test]
+    fn a_token_split_in_a_display_field_is_masked_whole() {
+        assert_masked_whole(split_token_logged(|t| tracing::info!(what = %t, "got")));
+    }
+
+    #[test]
+    fn a_token_split_in_a_debug_value_is_masked_whole() {
+        #[derive(Debug)]
+        #[allow(dead_code)]
+        struct Reply {
+            message: String,
+        }
+        assert_masked_whole(split_token_logged(|t| {
+            let reply = Reply {
+                message: format!("held under {t}"),
+            };
+            tracing::info!(?reply, "got");
+        }));
+    }
+
+    #[test]
+    fn a_token_split_in_a_span_s_field_is_masked_whole() {
+        assert_masked_whole(split_token_logged(|t| {
+            let span = tracing::info_span!("push", header = t);
+            let _entered = span.enter();
+            tracing::info!("got");
+        }));
+    }
+
+    #[test]
+    fn a_token_split_by_a_nul_in_a_str_field_is_masked_whole() {
+        let capture = Capture::default();
+        let sink = capture.clone();
+        let token = armageddon_core::token::Token::generate().unwrap();
+        let (head, tail) = token.expose().split_at(8);
+        let split = format!("{head}\0{tail}");
+        tracing::subscriber::with_default(subscriber(Level::INFO, move || sink.clone()), || {
+            tracing::info!(path = split.as_str(), "got");
+        });
+        let written = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert_masked_whole((written, tail.to_owned()));
+    }
+
+    #[test]
+    fn line_breaks_and_tabs_stay_and_other_escapes_go() {
+        assert_eq!(without_escaped("a\tb\nc"), "a\tb\nc");
+        assert_eq!(without_escaped("a\u{200B}b\u{7}c"), "abc");
+        assert_eq!(
+            without_escaped("x \\u{200b} \\u{9} \\u{41} \\u{zz}"),
+            "x  \\u{9} \\u{41} \\u{zz}"
+        );
+        assert_eq!(without_escaped("a\\0b \\n \\t \\r"), "ab \\n \\t \\r");
+        assert!(matches!(without_escaped("plain"), Cow::Borrowed(_)));
     }
 
     const SMALL: Cap = Cap {

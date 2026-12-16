@@ -69,6 +69,25 @@ async fn no_token_reaches_the_log_and_each_request_has_its_line() {
         &[],
     )
     .await;
+    // Percent-encoded inside the token: an invisible character, a `-` as `%2D`, a NUL, a line
+    // break and a tab. Decoded and without control characters before it is logged, the token
+    // is whole when masked; and so in the 404's echo.
+    let (head, tail) = secret.split_at(8);
+    for inside in ["%E2%80%8B", "%2D", "%00", "%0A", "%09"] {
+        let answer = d
+            .send(
+                "GET",
+                &format!("/v1/{head}{inside}{tail}"),
+                Some(secret),
+                None,
+                &[],
+            )
+            .await;
+        assert_eq!(answer.status, 404);
+        let echoed = String::from_utf8_lossy(&answer.bytes).into_owned();
+        assert!(!echoed.contains(tail), "{echoed}");
+        assert!(echoed.contains("armb_[redacted]"), "{echoed}");
+    }
     d.send(
         "POST",
         "/v1/events",
@@ -109,13 +128,18 @@ async fn no_token_reaches_the_log_and_each_request_has_its_line() {
     assert!(log.contains("armb_[redacted]"), "{log}");
 
     let lines: Vec<&str> = log.lines().filter(|l| l.contains(" request ")).collect();
-    assert_eq!(lines.len(), 9, "{log}");
+    assert_eq!(lines.len(), 14, "{log}");
     for (line, expected) in lines.iter().zip([
         "method=POST path=\"/v1/hello\" status=200 bridge=\"slack\"",
         "method=POST path=\"/v1/hello\" status=422 bridge=\"slack\"",
         "method=POST path=\"/v1/events\" status=200 bridge=\"slack\"",
         "method=POST path=\"/v1/events\" status=401 bridge=\"-\"",
         "method=POST path=\"/v1/status\" status=400 bridge=\"jira\"",
+        "method=GET path=\"/v1/armb_[redacted]\" status=404 bridge=\"slack\"",
+        "method=GET path=\"/v1/armb_[redacted]\" status=404 bridge=\"slack\"",
+        "method=GET path=\"/v1/armb_[redacted]\" status=404 bridge=\"slack\"",
+        "method=GET path=\"/v1/armb_[redacted]\" status=404 bridge=\"slack\"",
+        "method=GET path=\"/v1/armb_[redacted]\" status=404 bridge=\"slack\"",
         "method=GET path=\"/v1/armb_[redacted]\" status=404 bridge=\"slack\"",
         "method=POST path=\"/v1/events\" status=400 bridge=\"slack\"",
         "method=POST path=\"/v1/events\" status=400 bridge=\"slack\"",
@@ -124,7 +148,7 @@ async fn no_token_reaches_the_log_and_each_request_has_its_line() {
         assert!(line.contains(expected), "{line}\n  wanted {expected}");
         assert!(line.contains(" ms="), "{line}");
     }
-    let inflated: usize = lines[8]
+    let inflated: usize = lines[13]
         .split_whitespace()
         .find_map(|f| f.strip_prefix("body_bytes="))
         .unwrap()

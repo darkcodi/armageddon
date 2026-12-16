@@ -207,7 +207,7 @@ async fn not_found(request: axum::extract::Request) -> axum::response::Response 
     error::ApiError::not_found(format!(
         "no such endpoint: {} {}",
         request.method(),
-        armageddon_core::token::mask_all(request.uri().path())
+        auth::echoed_path(request.uri().path())
     ))
     .into_response()
 }

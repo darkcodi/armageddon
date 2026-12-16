@@ -1066,8 +1066,13 @@ impl AddDialog {
                 .id(("env-lock", ix))
                 .debug_selector(move || format!("add-env-lock-{ix}"))
                 .track_focus(&inputs.lock)
+                .relative()
+                .rounded(px(4.))
                 .cursor_pointer()
                 .child(icon(lock_icon, 14, lock_colour))
+                .when(ui::ring_shown(&inputs.lock, window), |s| {
+                    s.child(ui::focus_ring_over(4., field_fill(cx), cx))
+                })
                 .on_click(
                     cx.listener(move |this, _, window, cx| this.toggle_secret(ix, window, cx)),
                 )
@@ -1121,17 +1126,28 @@ impl AddDialog {
                 }
             }
         }
+        // Its own width, not the column's, so its ring holds the words; 4 px each side, the
+        // words where the frame has them.
         rows.child(
-            h_flex()
-                .id("add-variable")
-                .debug_selector(|| "add-variable".into())
-                .track_focus(&self.add_var_focus)
-                .h(px(24.))
-                .gap(px(6.))
-                .cursor_pointer()
-                .child(icon("plus", 14, link))
-                .child(text(13., 400, link, "Add variable"))
-                .on_click(cx.listener(|this, _, window, cx| this.add_variable(window, cx))),
+            h_flex().child(
+                h_flex()
+                    .id("add-variable")
+                    .debug_selector(|| "add-variable".into())
+                    .track_focus(&self.add_var_focus)
+                    .relative()
+                    .rounded(px(6.))
+                    .when(ui::ring_shown(&self.add_var_focus, window), |s| {
+                        s.child(ui::focus_ring_over(6., popover, cx))
+                    })
+                    .h(px(24.))
+                    .px(px(4.))
+                    .ml(px(-4.))
+                    .gap(px(6.))
+                    .cursor_pointer()
+                    .child(icon("plus", 14, link))
+                    .child(text(13., 400, link, "Add variable"))
+                    .on_click(cx.listener(|this, _, window, cx| this.add_variable(window, cx))),
+            ),
         )
     }
 
@@ -2148,6 +2164,57 @@ mod tests {
         cx.run_until_parked();
         assert!(has_dialog(cx));
         assert_eq!(a.daemon.received().len(), before, "Enter sent nothing");
+    }
+
+    /// QA 8f779cc/03: the Mode switch, Arguments' `+`, Add variable and a variable's lock each
+    /// show the focus ring when the keyboard focuses them, painted over the dialog, not under
+    /// it.
+    #[gpui::test]
+    async fn every_tab_stop_of_the_form_shows_its_ring(cx: &mut TestAppContext) {
+        use crate::ui::tests::{bounds, key_focus, outline};
+        let (a, cx) = adding(Kind::Command, cx).await;
+        click(cx, "add-variable");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        let (ring, popover) = cx.update(|_, cx| (cx.theme().ring, cx.theme().popover));
+        let stops = cx.update(|_, cx| {
+            let d = a.dialog.read(cx);
+            [
+                ("add-mode", d.mode_focus.clone()),
+                ("add-arg", d.add_arg_focus.clone()),
+                ("add-variable", d.add_var_focus.clone()),
+                ("add-env-lock-0", d.env[0].lock.clone()),
+            ]
+        });
+        for (selector, focus) in stops {
+            key_focus(cx, focus);
+            let (colour, widths, order) =
+                outline(cx, selector, 4.).unwrap_or_else(|| panic!("{selector}: no ring"));
+            assert_eq!((colour, widths), (ring, [2.; 4]), "{selector}");
+            // The dialog's surface: the popover fill under the control.
+            let at = bounds(cx, selector);
+            let surface = cx.update(|window, _| {
+                let scale = window.scale_factor();
+                let at = at.scale(scale);
+                window
+                    .painted_quads()
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, q)| {
+                        q.background.as_solid() == Some(popover)
+                            && q.corner_radii.top_left.0 == 14. * scale
+                            && q.bounds.contains(&at.origin)
+                    })
+                    .map(|(ix, q)| (q.order, ix))
+                    .max()
+            });
+            let surface = surface.unwrap_or_else(|| panic!("{selector}: no dialog under it"));
+            assert!(
+                order > surface,
+                "{selector}: ring {order:?} under the dialog {surface:?}"
+            );
+        }
     }
 
     /// Cancel, once registered: the dialog closes at once, and the bridge is removed.

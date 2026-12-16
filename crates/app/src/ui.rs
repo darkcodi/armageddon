@@ -499,6 +499,10 @@ pub fn focus_ring_over(radius: f32, surface: Hsla, cx: &App) -> impl IntoElement
     )
 }
 
+/// The ring's priority while a dialog is open: over gpui-component's dialogs, which it defers at
+/// 10 and one more for each dialog over another.
+const OVER_DIALOGS: usize = 10 + 16;
+
 /// GPUI's `deferred`, painted after everything else, but kept inside the clip it is laid out in
 /// (widened by [`RING_OUTSET`]), where `deferred` drops every clip.
 struct OverNeighbours(gpui::AnyElement);
@@ -532,14 +536,23 @@ impl gpui::Element for OverNeighbours {
         _: gpui::Bounds<gpui::Pixels>,
         _: &mut (),
         window: &mut gpui::Window,
-        _: &mut App,
+        cx: &mut App,
     ) {
+        use gpui_component::WindowExt as _;
         let child = std::mem::replace(&mut self.0, gpui::Empty.into_any_element());
         let clip = gpui::ContentMask {
             bounds: window.content_mask().bounds.dilate(px(RING_OUTSET)),
         };
         let offset = window.element_offset();
-        window.defer_draw(child, offset, 0, Some(clip));
+        // A dialog is itself deferred, above the window, so a ring at 0 would paint under it
+        // (QA 8f779cc/03). With a dialog open the focus is in it, so the ring goes over them all.
+        let in_root = matches!(window.root::<gpui_component::Root>(), Some(Some(_)));
+        let priority = if in_root && window.has_active_dialog(cx) {
+            OVER_DIALOGS
+        } else {
+            0
+        };
+        window.defer_draw(child, offset, priority, Some(clip));
     }
 
     fn paint(
@@ -863,7 +876,7 @@ impl ThumbShadow for gpui::Div {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -963,7 +976,10 @@ mod tests {
         (clicks, cx)
     }
 
-    fn bounds(cx: &mut gpui::VisualTestContext, selector: &'static str) -> gpui::Bounds<Pixels> {
+    pub(crate) fn bounds(
+        cx: &mut gpui::VisualTestContext,
+        selector: &'static str,
+    ) -> gpui::Bounds<Pixels> {
         cx.debug_bounds(selector).unwrap()
     }
 
@@ -1469,7 +1485,7 @@ mod tests {
     }
 
     /// Focuses a row as the keyboard does.
-    fn key_focus(cx: &mut gpui::VisualTestContext, focus: gpui::FocusHandle) {
+    pub(crate) fn key_focus(cx: &mut gpui::VisualTestContext, focus: gpui::FocusHandle) {
         cx.update(|window, cx| window.focus(&focus, cx));
         cx.simulate_keystrokes("x");
         cx.run_until_parked();
@@ -1478,7 +1494,7 @@ mod tests {
     /// The hollow quad painted `by` pixels outside `selector`'s bounds: its border colour,
     /// border widths, and its place in the drawing. Quads are drawn by draw order, and those
     /// sharing one in the order of the scene's list, which is the order compared here.
-    fn outline(
+    pub(crate) fn outline(
         cx: &mut gpui::VisualTestContext,
         selector: &'static str,
         by: f32,

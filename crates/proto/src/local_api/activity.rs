@@ -42,6 +42,7 @@ pub enum Happened {
     /// proposal's state says which.
     Disposition { proposal: ProposalBrief },
     /// An event worth a line: "Checkout p95 alert fired", "pay/api!120 pipeline failed".
+    /// Without `raw`.
     Event { event: FoundEvent },
     /// A source fell behind, and whether it recovered: "GitLab was rate-limited · 35 min ·
     /// Recovered".

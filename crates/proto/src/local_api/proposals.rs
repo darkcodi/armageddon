@@ -4,10 +4,12 @@
 //! the daemon runs itself and that sends nothing ("Start a workstream for PAY-57?").
 //!
 //! - Rows carry a [`ProposalBrief`]: the facts a row and a card's title are worded from. Its
-//!   payload is a [`gist`], cut to fit a row. A brief never approves anything.
+//!   payload is a [`gist`](super::bounds::gist), cut to fit a row. A brief never approves
+//!   anything.
 //! - [`proposals.get`](GetProposal) answers the whole [`Proposal`]: the payload exactly as it
 //!   would be sent, its preconditions and [`PayloadHash`], the [`Packet`], the preview's
-//!   [`Context`] and the revisions.
+//!   [`Context`] and the revisions. [`Proposal::fit`](super::bounds) brings it within
+//!   [`MAX_PROPOSAL_BYTES`](super::bounds::MAX_PROPOSAL_BYTES).
 //!
 //! **Approving binds what is on screen.** Each revision carries its preconditions, fixed when the
 //! revision is made from what it was based on, and only those the bridge declares for the kind:
@@ -19,32 +21,38 @@
 //! payload's target fails closed at the bridge (`precondition_failed`, then
 //! [`ProposalState::NotSent`]), never against the wrong object.
 //!
+//! **Nothing approves a suggestion into a send.** `approve`, `edit_and_approve` and
+//! `approve_group` on a suggestion are `invalid_params` at `id` (`items[i].id` in a group), and
+//! so is `suggestions.accept` on an action.
+//!
 //! **Retries.** No method sends a key twice: trying again after `failed`, `expired` or a `No` to
 //! *Did it post?* is a new approval with a new key (I2).
 
+use std::collections::HashSet;
+
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Number, Value};
+use serde_json::{Number, Value};
 
 use crate::actions::{Preconditions, Receipt};
 use crate::error::{ErrorDetail, Problem};
 use crate::events::{Actor, Location};
 use crate::ids::{BridgeId, IdempotencyKey, Link, Name, OpaqueId, Ref};
 use crate::jcs::{JcsError, PayloadHash};
+use crate::limits::MAX_CALL_BODY_BYTES;
 use crate::requests::{ChangeDiffResult, ObjectResult};
 use crate::serde_util::{is_default, or_default};
 use crate::time::Timestamp;
 use crate::vocab::{ActionKind, EventKind, PreconditionName};
 
+use super::bounds::{MAX_LABEL_CHARS, json_len, too_long};
 use super::events::FoundEvent;
 use super::ids::{Cursor, ProposalId, RuleId, WatchId, WorkstreamId};
 use super::workstreams::{WorkstreamState, WorkstreamTitle};
 
-/// A packet's `why_now`, in characters: the agents' own bound for it.
+/// A packet's `why_now`, in characters: the agents' own bound for it. At least one.
 pub const MAX_WHY_NOW_CHARS: usize = 200;
 /// A packet's `summary`, `risk`, each alternative and each claim, in characters.
 pub const MAX_PACKET_TEXT_CHARS: usize = 2_000;
-/// A source's `label` and `note`, a chart's title and a mark's label, in characters.
-pub const MAX_LABEL_CHARS: usize = 200;
 pub const MAX_SOURCES: usize = 20;
 pub const MAX_CLAIMS: usize = 20;
 pub const MAX_ALTERNATIVES: usize = 5;
@@ -55,17 +63,18 @@ pub const MAX_CONTEXT_OBJECTS: usize = 5;
 pub const MAX_CHARTS: usize = 4;
 pub const MAX_CHART_POINTS: usize = 2_000;
 pub const MAX_CHART_MARKS: usize = 20;
-/// A whole [`Proposal`] as JSON: the daemon drops the oldest context events first to keep it
-/// within this, and sets [`Context::cut`].
-pub const MAX_PROPOSAL_BYTES: usize = 12 * 1024 * 1024;
 /// The newest revisions a proposal carries; older ones are counted in `revisions_more`.
 pub const MAX_REVISIONS_SHOWN: usize = 20;
-/// A gist's strings, in characters, before "…".
-pub const GIST_STRING_CHARS: usize = 200;
-/// A gist's lists and objects, in entries.
-pub const GIST_ENTRIES: usize = 20;
-/// A gist's depth: a list or object deeper than this is empty.
-pub const GIST_DEPTH: usize = 4;
+/// A proposal's payload as compact JSON: it must fit the body the daemon sends the bridge.
+pub const MAX_PAYLOAD_BYTES: usize = MAX_CALL_BODY_BYTES - 64 * 1024;
+/// A reject's reason, in characters: the person's.
+pub const MAX_REASON_CHARS: usize = 500;
+/// Feedback, in characters: the person's.
+pub const MAX_FEEDBACK_CHARS: usize = 2_000;
+/// The proposals one `approve_group` approves.
+pub const MAX_GROUP: usize = 50;
+/// The event kinds one watch waits for.
+pub const MAX_WATCH_KINDS: usize = 20;
 /// A page unless asked for another number, and the most a page gives.
 pub const PAGE: u32 = 50;
 pub const MAX_PAGE: u32 = 200;
@@ -81,6 +90,9 @@ pub fn page_limit(limit: Option<u32>) -> u32 {
 /// #checkout-oncall" is `place`; "Move PAY-42 to In Review" is `place` and the gist's
 /// `to_status`; "Comment on src/client.rs:118" is the gist's `position`; an unknown kind is the
 /// bridge's own action label from its hello.
+///
+/// [`ProposalBrief::fit`](super::bounds) cuts its texts to their bounds, so a brief is at most
+/// [`MAX_BRIEF_BYTES`](super::bounds::MAX_BRIEF_BYTES).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ProposalBrief {
     pub id: ProposalId,
@@ -125,7 +137,7 @@ pub struct ActionBrief {
     pub kind: ActionKind,
     /// The current revision: 1, then one more for each edit.
     pub revision: u32,
-    /// The payload, cut to fit a row ([`gist`]).
+    /// The payload, cut to fit a row ([`gist`](super::bounds::gist)).
     pub gist: Value,
     /// Something of the payload was cut.
     #[serde(default, skip_serializing_if = "is_default")]
@@ -210,7 +222,7 @@ impl Proposal {
 /// The current revision of an action, and what it rests on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionDetail {
-    /// Exactly what would be sent.
+    /// Exactly what would be sent: at most [`MAX_PAYLOAD_BYTES`].
     pub payload: Value,
     /// Fixed with the revision; see the module doc.
     #[serde(default)]
@@ -222,7 +234,8 @@ pub struct ActionDetail {
     pub draft: Option<Draft>,
     pub packet: Packet,
     pub context: Context,
-    /// Newest first, the current one included; at most [`MAX_REVISIONS_SHOWN`].
+    /// Newest first, the current one first of all; at most [`MAX_REVISIONS_SHOWN`], fewer when
+    /// the proposal was cut to fit.
     pub revisions: Vec<RevisionEntry>,
     /// Older revisions not listed.
     #[serde(default, skip_serializing_if = "is_default")]
@@ -281,7 +294,7 @@ pub enum AgentRole {
 /// Every text is agent or playbook text, which the app shows as such and never as its own words.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Packet {
-    /// At most [`MAX_WHY_NOW_CHARS`].
+    /// 1 to [`MAX_WHY_NOW_CHARS`] characters.
     pub why_now: String,
     /// Shown only when the preview doesn't already say it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -324,6 +337,7 @@ pub struct Source {
     pub note: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<Timestamp>,
+    /// At most [`MAX_LINK_BYTES`](super::bounds::MAX_LINK_BYTES).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<Link>,
 }
@@ -352,66 +366,75 @@ impl Packet {
     /// daemon's `dev.propose` and the agents' `propose_action` both refuse, in the same words.
     pub fn check(&self) -> Result<(), Vec<Problem>> {
         let mut problems = Vec::new();
-        let mut text = |path: String, value: &str, most: usize| {
-            if value.chars().count() > most {
-                problems.push(Problem::new(path, format!("at most {most} characters")));
-            }
-        };
-        text("packet.why_now".into(), &self.why_now, MAX_WHY_NOW_CHARS);
+        if self.why_now.is_empty() {
+            problems.push(Problem::new("packet.why_now", "at least 1 character"));
+        }
+        too_long(
+            &mut problems,
+            "packet.why_now",
+            &self.why_now,
+            MAX_WHY_NOW_CHARS,
+        );
         if let Some(summary) = &self.summary {
-            text("packet.summary".into(), summary, MAX_PACKET_TEXT_CHARS);
+            too_long(
+                &mut problems,
+                "packet.summary",
+                summary,
+                MAX_PACKET_TEXT_CHARS,
+            );
         }
         if let Some(risk) = &self.risk {
-            text("packet.risk".into(), risk, MAX_PACKET_TEXT_CHARS);
+            too_long(&mut problems, "packet.risk", risk, MAX_PACKET_TEXT_CHARS);
         }
         for (i, source) in self.sources.iter().enumerate() {
-            text(
-                format!("packet.sources[{i}].label"),
+            let at = format!("packet.sources[{i}]");
+            too_long(
+                &mut problems,
+                &format!("{at}.label"),
                 &source.label,
                 MAX_LABEL_CHARS,
             );
             if let Some(note) = &source.note {
-                text(format!("packet.sources[{i}].note"), note, MAX_LABEL_CHARS);
+                too_long(&mut problems, &format!("{at}.note"), note, MAX_LABEL_CHARS);
+            }
+            if let Some(url) = &source.url {
+                link_too_long(&mut problems, &format!("{at}.url"), url);
             }
         }
         for (i, claim) in self.checked.iter().enumerate() {
-            text(
-                format!("packet.checked[{i}].text"),
-                &claim.text,
-                MAX_PACKET_TEXT_CHARS,
-            );
+            let at = format!("packet.checked[{i}].text");
+            too_long(&mut problems, &at, &claim.text, MAX_PACKET_TEXT_CHARS);
         }
         for (i, alternative) in self.alternatives.iter().enumerate() {
-            text(
-                format!("packet.alternatives[{i}]"),
-                alternative,
-                MAX_PACKET_TEXT_CHARS,
-            );
+            let at = format!("packet.alternatives[{i}]");
+            too_long(&mut problems, &at, alternative, MAX_PACKET_TEXT_CHARS);
         }
-        let mut count = |path: &str, n: usize, most: usize| {
-            if n > most {
-                problems.push(Problem::new(path, format!("at most {most} items")));
-            }
-        };
-        count("packet.sources", self.sources.len(), MAX_SOURCES);
-        count("packet.checked", self.checked.len(), MAX_CLAIMS);
-        count(
+        too_many(
+            &mut problems,
+            "packet.sources",
+            self.sources.len(),
+            MAX_SOURCES,
+        );
+        too_many(
+            &mut problems,
+            "packet.checked",
+            self.checked.len(),
+            MAX_CLAIMS,
+        );
+        too_many(
+            &mut problems,
             "packet.alternatives",
             self.alternatives.len(),
             MAX_ALTERNATIVES,
         );
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(problems)
-        }
+        done(problems)
     }
 }
 
 /// The material of a card's preview, embedded so the app needs nothing else to draw it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Context {
-    /// The thread answered, the message reacted to: oldest first.
+    /// The thread answered, the message reacted to: oldest first, without `raw`.
     #[serde(
         default,
         deserialize_with = "or_default",
@@ -436,7 +459,8 @@ pub struct Context {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub charts: Vec<Chart>,
-    /// Older events were left out to keep the proposal within [`MAX_PROPOSAL_BYTES`].
+    /// Something was left out to keep the proposal within
+    /// [`MAX_PROPOSAL_BYTES`](super::bounds::MAX_PROPOSAL_BYTES).
     #[serde(default, skip_serializing_if = "is_default")]
     pub cut: bool,
 }
@@ -463,7 +487,7 @@ pub struct Chart {
     pub title: String,
     pub from: Timestamp,
     pub to: Timestamp,
-    /// "ms".
+    /// "ms": the source's, cut to [`MAX_UNIT_CHARS`](super::bounds::MAX_UNIT_CHARS).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
     pub points: Vec<Point>,
@@ -491,59 +515,90 @@ pub struct Mark {
 }
 
 impl Context {
-    /// Each list within its bound, as problems at `context.…`, as [`Packet::check`].
+    /// Each list and agent text within its bound, as problems at `context.…`, as
+    /// [`Packet::check`].
     pub fn check(&self) -> Result<(), Vec<Problem>> {
         let mut problems = Vec::new();
-        let mut count = |path: String, n: usize, most: usize| {
-            if n > most {
-                problems.push(Problem::new(path, format!("at most {most} items")));
-            }
-        };
-        count(
-            "context.events".into(),
+        check_context(
+            &mut problems,
             self.events.len(),
-            MAX_CONTEXT_EVENTS,
+            &self.objects,
+            &self.charts,
         );
-        count(
-            "context.objects".into(),
-            self.objects.len(),
-            MAX_CONTEXT_OBJECTS,
+        done(problems)
+    }
+}
+
+/// [`Context::check`]'s rules, shared with `dev.propose`'s context, which names its events by id.
+pub(crate) fn check_context(
+    problems: &mut Vec<Problem>,
+    events: usize,
+    objects: &[ContextObject],
+    charts: &[Chart],
+) {
+    too_many(problems, "context.events", events, MAX_CONTEXT_EVENTS);
+    too_many(
+        problems,
+        "context.objects",
+        objects.len(),
+        MAX_CONTEXT_OBJECTS,
+    );
+    too_many(problems, "context.charts", charts.len(), MAX_CHARTS);
+    for (i, chart) in charts.iter().enumerate() {
+        let at = format!("context.charts[{i}]");
+        too_long(
+            problems,
+            &format!("{at}.title"),
+            &chart.title,
+            MAX_LABEL_CHARS,
         );
-        count("context.charts".into(), self.charts.len(), MAX_CHARTS);
-        for (i, chart) in self.charts.iter().enumerate() {
-            count(
-                format!("context.charts[{i}].points"),
-                chart.points.len(),
-                MAX_CHART_POINTS,
-            );
-            count(
-                format!("context.charts[{i}].marks"),
-                chart.marks.len(),
-                MAX_CHART_MARKS,
-            );
+        too_many(
+            problems,
+            &format!("{at}.points"),
+            chart.points.len(),
+            MAX_CHART_POINTS,
+        );
+        too_many(
+            problems,
+            &format!("{at}.marks"),
+            chart.marks.len(),
+            MAX_CHART_MARKS,
+        );
+        for (j, mark) in chart.marks.iter().enumerate() {
+            let at = format!("{at}.marks[{j}].label");
+            too_long(problems, &at, &mark.label, MAX_LABEL_CHARS);
         }
-        for (i, chart) in self.charts.iter().enumerate() {
-            let long = |text: &str| text.chars().count() > MAX_LABEL_CHARS;
-            if long(&chart.title) {
-                problems.push(Problem::new(
-                    format!("context.charts[{i}].title"),
-                    format!("at most {MAX_LABEL_CHARS} characters"),
-                ));
-            }
-            for (j, mark) in chart.marks.iter().enumerate() {
-                if long(&mark.label) {
-                    problems.push(Problem::new(
-                        format!("context.charts[{i}].marks[{j}].label"),
-                        format!("at most {MAX_LABEL_CHARS} characters"),
-                    ));
-                }
-            }
-        }
-        if problems.is_empty() {
-            Ok(())
-        } else {
-            Err(problems)
-        }
+    }
+}
+
+pub(crate) fn too_many(problems: &mut Vec<Problem>, path: &str, n: usize, most: usize) {
+    if n > most {
+        problems.push(Problem::new(path, format!("at most {most} items")));
+    }
+}
+
+fn link_too_long(problems: &mut Vec<Problem>, path: &str, url: &Link) {
+    let most = super::bounds::MAX_LINK_BYTES;
+    if url.as_ref().len() > most {
+        problems.push(Problem::new(path, format!("at most {most} bytes")));
+    }
+}
+
+/// A payload within [`MAX_PAYLOAD_BYTES`], or the problem at `path`.
+pub(crate) fn payload_too_large(problems: &mut Vec<Problem>, path: &str, payload: &Value) {
+    if json_len(payload) > MAX_PAYLOAD_BYTES {
+        problems.push(Problem::new(
+            path,
+            format!("at most {MAX_PAYLOAD_BYTES} bytes as compact JSON"),
+        ));
+    }
+}
+
+pub(crate) fn done(problems: Vec<Problem>) -> Result<(), Vec<Problem>> {
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(problems)
     }
 }
 
@@ -556,7 +611,9 @@ impl Context {
 pub enum ProposalState {
     /// Waiting for you. A draft, if any, sits on the proposal.
     Pending,
-    /// A policy approval, sending at `sends_at` unless you cancel.
+    /// Sending at `sends_at` unless you cancel: a kind at *Countdown*, approved by you or by
+    /// policy. Its approval's `deadline` is `sends_at` plus 15 minutes, so a countdown of any
+    /// length can begin before it.
     CountingDown {
         approval: Approval,
         sends_at: Timestamp,
@@ -578,7 +635,8 @@ pub enum ProposalState {
     Failed {
         approval: Approval,
         at: Timestamp,
-        /// The bridge's; `None` when you answered.
+        /// The bridge's, cut as [`ProposalBrief::fit`](super::bounds) says; `None` when you
+        /// answered.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<ErrorDetail>,
         confirmed: ConfirmedBy,
@@ -588,7 +646,8 @@ pub enum ProposalState {
         approval: Approval,
         at: Timestamp,
         precondition: PreconditionName,
-        /// What was found instead, as the bridge or the daemon saw it: a status, a head.
+        /// What was found instead, as the bridge or the daemon saw it: a status, a head. The
+        /// source's words, cut to [`MAX_LABEL_CHARS`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         found: Option<String>,
         by: CheckedBy,
@@ -621,7 +680,7 @@ pub enum ProposalState {
     /// You said no.
     Rejected {
         at: Timestamp,
-        /// Your words, if any.
+        /// Your words, at most [`MAX_REASON_CHARS`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
@@ -635,6 +694,26 @@ pub enum ProposalState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         workstream: Option<WorkstreamId>,
     },
+}
+
+/// A state's name on the wire, as `conflict` gives it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StateName {
+    Pending,
+    CountingDown,
+    Sending,
+    Sent,
+    Failed,
+    NotSent,
+    Unknown,
+    Expired,
+    Stale,
+    Deferred,
+    Hidden,
+    Rejected,
+    Dismissed,
+    Accepted,
 }
 
 impl ProposalState {
@@ -659,23 +738,22 @@ impl ProposalState {
         }
     }
 
-    /// Its name on the wire, as `conflict` gives it.
-    pub fn name(&self) -> &'static str {
+    pub fn name(&self) -> StateName {
         match self {
-            Self::Pending => "pending",
-            Self::CountingDown { .. } => "counting_down",
-            Self::Sending { .. } => "sending",
-            Self::Sent { .. } => "sent",
-            Self::Failed { .. } => "failed",
-            Self::NotSent { .. } => "not_sent",
-            Self::Unknown { .. } => "unknown",
-            Self::Expired { .. } => "expired",
-            Self::Stale { .. } => "stale",
-            Self::Deferred { .. } => "deferred",
-            Self::Hidden { .. } => "hidden",
-            Self::Rejected { .. } => "rejected",
-            Self::Dismissed { .. } => "dismissed",
-            Self::Accepted { .. } => "accepted",
+            Self::Pending => StateName::Pending,
+            Self::CountingDown { .. } => StateName::CountingDown,
+            Self::Sending { .. } => StateName::Sending,
+            Self::Sent { .. } => StateName::Sent,
+            Self::Failed { .. } => StateName::Failed,
+            Self::NotSent { .. } => StateName::NotSent,
+            Self::Unknown { .. } => StateName::Unknown,
+            Self::Expired { .. } => StateName::Expired,
+            Self::Stale { .. } => StateName::Stale,
+            Self::Deferred { .. } => StateName::Deferred,
+            Self::Hidden { .. } => StateName::Hidden,
+            Self::Rejected { .. } => StateName::Rejected,
+            Self::Dismissed { .. } => StateName::Dismissed,
+            Self::Accepted { .. } => StateName::Accepted,
         }
     }
 }
@@ -687,7 +765,8 @@ pub struct Approval {
     pub at: Timestamp,
     pub revision: u32,
     pub idempotency_key: IdempotencyKey,
-    /// The latest moment it may begin: approval plus 15 minutes.
+    /// The latest moment it may begin: 15 minutes after `at`, or for a countdown 15 minutes
+    /// after its `sends_at`.
     pub deadline: Timestamp,
 }
 
@@ -737,8 +816,9 @@ pub enum Defer {
     Watch(WatchFor),
 }
 
-/// The next event on `subject`, of one of `kinds` (any when empty), by `by` (anyone when
-/// `None`): a reply in a thread, a pipeline's result, an approval.
+/// The next event on `subject`, of one of `kinds` (any when empty, at most
+/// [`MAX_WATCH_KINDS`]), by `by` (anyone when `None`): a reply in a thread, a pipeline's
+/// result, an approval.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WatchFor {
     pub subject: Ref,
@@ -752,6 +832,40 @@ pub struct WatchFor {
     pub by: Option<Actor>,
 }
 
+impl WatchFor {
+    /// Its kinds within [`MAX_WATCH_KINDS`], and its actor's names within
+    /// [`MAX_LABEL_CHARS`], as problems under `path`.
+    pub(crate) fn check_at(&self, problems: &mut Vec<Problem>, path: &str) {
+        too_many(
+            problems,
+            &format!("{path}.kinds"),
+            self.kinds.len(),
+            MAX_WATCH_KINDS,
+        );
+        if let Some(by) = &self.by {
+            check_actor(problems, &format!("{path}.by"), by);
+        }
+    }
+}
+
+/// An actor the app passes back: its names within [`MAX_LABEL_CHARS`].
+pub(crate) fn check_actor(problems: &mut Vec<Problem>, path: &str, actor: &Actor) {
+    too_long(
+        problems,
+        &format!("{path}.name"),
+        &actor.name,
+        MAX_LABEL_CHARS,
+    );
+    if let Some(display) = &actor.display_name {
+        too_long(
+            problems,
+            &format!("{path}.display_name"),
+            display,
+            MAX_LABEL_CHARS,
+        );
+    }
+}
+
 /// A watch that stands.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Watch {
@@ -760,59 +874,11 @@ pub struct Watch {
     pub created_at: Timestamp,
 }
 
-/// A rule, by name: your words.
+/// A rule, by name: your words, or a suggested rule's once you accepted it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RuleTitle {
     pub id: RuleId,
     pub name: String,
-}
-
-/// The payload cut to fit a row: strings after [`GIST_STRING_CHARS`] characters (ending in "…"),
-/// lists and objects after [`GIST_ENTRIES`] entries, and lists and objects deeper than
-/// [`GIST_DEPTH`] left empty. Every value keeps its type, so a reader of a list never meets a
-/// stray marker. Answers the gist and whether anything was cut.
-pub fn gist(payload: &Value) -> (Value, bool) {
-    fn cut(value: &Value, depth: usize, was_cut: &mut bool) -> Value {
-        match value {
-            Value::String(text) if text.chars().nth(GIST_STRING_CHARS).is_some() => {
-                *was_cut = true;
-                let head: String = text.chars().take(GIST_STRING_CHARS).collect();
-                Value::String(format!("{head}…"))
-            }
-            Value::Array(items) => {
-                if depth >= GIST_DEPTH {
-                    *was_cut |= !items.is_empty();
-                    return Value::Array(Vec::new());
-                }
-                *was_cut |= items.len() > GIST_ENTRIES;
-                Value::Array(
-                    items
-                        .iter()
-                        .take(GIST_ENTRIES)
-                        .map(|item| cut(item, depth + 1, was_cut))
-                        .collect(),
-                )
-            }
-            Value::Object(fields) => {
-                if depth >= GIST_DEPTH {
-                    *was_cut |= !fields.is_empty();
-                    return Value::Object(Map::new());
-                }
-                *was_cut |= fields.len() > GIST_ENTRIES;
-                Value::Object(
-                    fields
-                        .iter()
-                        .take(GIST_ENTRIES)
-                        .map(|(key, item)| (key.clone(), cut(item, depth + 1, was_cut)))
-                        .collect(),
-                )
-            }
-            _ => value.clone(),
-        }
-    }
-    let mut was_cut = false;
-    let gist = cut(payload, 0, &mut was_cut);
-    (gist, was_cut)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -858,13 +924,17 @@ pub struct ProposalPage {
 /// `proposals.approve`: approve the current revision, exactly as shown.
 ///
 /// - `revision` and `payload_hash` must be the current revision's, or it is `conflict`, naming
-///   the current revision and state. The daemon makes the key and the deadline (now plus
-///   15 minutes) and sends it, or hands it to a countdown it is already in.
-/// - In `counting_down` it sends at once, and the approval becomes yours (`by: you`), so
+///   the current revision and state. The daemon makes the key and the deadline.
+/// - **From `pending`**, as DESIGN's *Approve* does: for a kind at *Countdown* in its scope, it
+///   starts a countdown, `by: you`, that sends at `sends_at` unless cancelled; at any other
+///   level it sends at once. (A kind at *Never* has no proposals.)
+/// - **In `counting_down`** it sends at once, and the approval becomes yours (`by: you`), so
 ///   Activity says "approved by you". The daemon may keep the key made when the countdown began,
 ///   since nothing has gone out.
-/// - From `failed`, `expired`, or a `No` to *Did it post?*, it is a new approval with a new key.
-/// - In any other state it is `conflict` with the current state.
+/// - **From `failed` or `expired`**, or after a `No` to *Did it post?* (which is `failed`), it
+///   is a new approval with a new key, as from `pending`.
+/// - In any other state it is `conflict` with the current state. On a suggestion it is
+///   `invalid_params` at `id`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approve {
     pub id: ProposalId,
@@ -873,10 +943,15 @@ pub struct Approve {
 }
 
 /// `proposals.edit_and_approve`: make revision n+1 from your edit and approve it, in one step.
-/// `payload_hash` is [`PayloadHash::of`] the kind, `payload` and `base_revision`'s
-/// preconditions, which the new revision keeps. A payload that breaks SPEC §15.2 or the
-/// bridge's schema is `invalid_params` at `payload.…`; a `base_revision` that isn't the current
-/// one is `conflict`.
+///
+/// - `payload_hash` is [`PayloadHash::of`] the kind, `payload` and `base_revision`'s
+///   preconditions, which the new revision keeps.
+/// - It takes `pending`, `counting_down` (the countdown stops), `failed` and `expired`, and
+///   approves the new revision as [`Approve`] does from `pending`. Any other state, or a
+///   `base_revision` that isn't the current one, is `conflict`.
+/// - A payload that breaks SPEC §15.2 or the bridge's schema is `invalid_params` at
+///   `payload.…`; over [`MAX_PAYLOAD_BYTES`], at `payload` ([`EditAndApprove::check`]). On a
+///   suggestion it is `invalid_params` at `id`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditAndApprove {
     pub id: ProposalId,
@@ -885,11 +960,36 @@ pub struct EditAndApprove {
     pub payload_hash: PayloadHash,
 }
 
+impl EditAndApprove {
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        payload_too_large(&mut problems, "payload", &self.payload);
+        done(problems)
+    }
+}
+
 /// `proposals.approve_group`: approve each, as [`Approve`], all or nothing. If any differs,
-/// none is approved, and `conflict` lists each that did.
+/// none is approved, and `conflict` lists each that did. `items` holds 1 to [`MAX_GROUP`]
+/// distinct proposals ([`ApproveGroup::check`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApproveGroup {
     pub items: Vec<Approve>,
+}
+
+impl ApproveGroup {
+    /// `invalid_params` at `items`: empty, over [`MAX_GROUP`], or naming a proposal twice.
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        if self.items.is_empty() {
+            problems.push(Problem::new("items", "at least 1 item"));
+        }
+        too_many(&mut problems, "items", self.items.len(), MAX_GROUP);
+        let mut seen = HashSet::new();
+        if !self.items.iter().all(|item| seen.insert(item.id.as_ref())) {
+            problems.push(Problem::new("items", "each proposal at most once"));
+        }
+        done(problems)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -913,12 +1013,32 @@ pub struct DeferProposal {
     pub until: Defer,
 }
 
-/// `proposals.reject`: you said no; `reason` is yours.
+impl DeferProposal {
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        if let Defer::Watch(watch) = &self.until {
+            watch.check_at(&mut problems, "until.watch");
+        }
+        done(problems)
+    }
+}
+
+/// `proposals.reject`: you said no; `reason` is yours, at most [`MAX_REASON_CHARS`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RejectProposal {
     pub id: ProposalId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+impl RejectProposal {
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        if let Some(reason) = &self.reason {
+            too_long(&mut problems, "reason", reason, MAX_REASON_CHARS);
+        }
+        done(problems)
+    }
 }
 
 /// `proposals.dismiss`: an action you won't act on, or a suggestion's *Not now*.
@@ -934,8 +1054,8 @@ pub struct RestoreProposal {
     pub id: ProposalId,
 }
 
-/// `proposals.feedback`: *Don't bring me things like this*, and *Feedback…* in your words.
-/// M9 turns it into rules.
+/// `proposals.feedback`: *Don't bring me things like this*, and *Feedback…* in your words, at
+/// most [`MAX_FEEDBACK_CHARS`]. M9 turns it into rules.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendFeedback {
     pub id: ProposalId,
@@ -943,6 +1063,16 @@ pub struct SendFeedback {
     pub not_like_this: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+}
+
+impl SendFeedback {
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        if let Some(text) = &self.text {
+            too_long(&mut problems, "text", text, MAX_FEEDBACK_CHARS);
+        }
+        done(problems)
+    }
 }
 
 /// `proposals.cancel_countdown`: back to pending. A countdown that ran out first is `conflict`
@@ -961,6 +1091,16 @@ pub struct SaveDraft {
     pub payload: Option<Value>,
 }
 
+impl SaveDraft {
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        if let Some(payload) = &self.payload {
+            payload_too_large(&mut problems, "payload", payload);
+        }
+        done(problems)
+    }
+}
+
 /// `proposals.recheck`: a stale proposal is looked at again. If what it rests on moved, the
 /// answer is a new revision on the new basis, pending, for you to approve.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -969,7 +1109,8 @@ pub struct Recheck {
 }
 
 /// `suggestions.accept`: run a suggestion. Starting a workstream answers with the workstream in
-/// `accepted`; a rule is recorded and applies from M9; a bridge's setup is accepted as seen.
+/// `accepted`; a rule is recorded and applies from M9; a bridge's setup is accepted as seen. On
+/// an action it is `invalid_params` at `id`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptSuggestion {
     pub id: ProposalId,
@@ -1013,55 +1154,6 @@ mod tests {
         assert_eq!(again::<ProposalState>(pending.clone()), pending);
     }
 
-    #[test]
-    fn a_gist_keeps_each_value_its_type_and_says_what_was_cut() {
-        let small = json!({"in": "slack:msg:C0123:1", "text": "On it", "broadcast": false});
-        assert_eq!(gist(&small), (small.clone(), false));
-
-        let long = "x".repeat(GIST_STRING_CHARS + 1);
-        let (cut, was) = gist(&json!({"text": long}));
-        assert!(was);
-        let text = cut["text"].as_str().unwrap();
-        assert_eq!(text.chars().count(), GIST_STRING_CHARS + 1);
-        assert!(text.ends_with('…'));
-        let exact = "é".repeat(GIST_STRING_CHARS);
-        assert_eq!(
-            gist(&json!(exact)),
-            (json!(exact), false),
-            "200 characters, not bytes"
-        );
-
-        let many: Vec<u32> = (0..30).collect();
-        let (cut, was) = gist(&json!({"ids": many}));
-        assert!(was);
-        assert_eq!(
-            cut["ids"],
-            json!((0..20).collect::<Vec<u32>>()),
-            "no marker element"
-        );
-
-        let deep = json!({"a": {"b": {"c": {"d": {"e": 1}, "list": [1]}}}});
-        let (cut, was) = gist(&deep);
-        assert!(was);
-        assert_eq!(cut, json!({"a": {"b": {"c": {"d": {}, "list": []}}}}));
-    }
-
-    /// A gist is bounded whatever the payload: a 1 MB payload gives a few kilobytes.
-    #[test]
-    fn a_gist_is_small_whatever_the_payload() {
-        let wide: Map<String, Value> = (0..500)
-            .map(|i| {
-                (
-                    format!("k{i:03}"),
-                    Value::Array(vec![json!("x".repeat(2_000)); 500]),
-                )
-            })
-            .collect();
-        let (cut, was) = gist(&Value::Object(wide));
-        assert!(was);
-        assert!(serde_json::to_vec(&cut).unwrap().len() < 100_000);
-    }
-
     fn packet() -> Packet {
         serde_json::from_value(json!({
             "why_now": "Dana asked 2 h ago, and the release is Thursday",
@@ -1069,6 +1161,10 @@ mod tests {
             "prepared_at": "2026-12-15T11:18:00Z"
         }))
         .unwrap()
+    }
+
+    fn paths(problems: &[Problem]) -> Vec<&str> {
+        problems.iter().map(|p| p.path.as_str()).collect()
     }
 
     /// Agent text over its bound is a problem at its path, in the words both sides use.
@@ -1087,17 +1183,28 @@ mod tests {
                 url: None,
             })
             .collect();
+        over.sources[3].url =
+            Some(Link::try_from(format!("https://x/{}", "a".repeat(5000))).unwrap());
         over.alternatives = vec!["y".repeat(MAX_PACKET_TEXT_CHARS + 1)];
         let problems = over.check().unwrap_err();
-        let paths: Vec<&str> = problems.iter().map(|p| p.path.as_str()).collect();
         assert_eq!(
-            paths,
-            ["packet.why_now", "packet.alternatives[0]", "packet.sources"]
+            paths(&problems),
+            [
+                "packet.why_now",
+                "packet.sources[3].url",
+                "packet.alternatives[0]",
+                "packet.sources"
+            ]
         );
         assert_eq!(problems[0].message, "at most 200 characters");
         let mut exact = packet();
         exact.why_now = "é".repeat(MAX_WHY_NOW_CHARS);
         assert_eq!(exact.check(), Ok(()), "characters, not bytes");
+        let mut empty = packet();
+        empty.why_now.clear();
+        let problems = empty.check().unwrap_err();
+        assert_eq!(paths(&problems), ["packet.why_now"]);
+        assert_eq!(problems[0].message, "at least 1 character");
     }
 
     #[test]
@@ -1124,8 +1231,107 @@ mod tests {
         context.charts[1].points.push(point);
         context.charts.push(chart);
         let problems = context.check().unwrap_err();
-        let paths: Vec<&str> = problems.iter().map(|p| p.path.as_str()).collect();
-        assert_eq!(paths, ["context.charts", "context.charts[1].points"]);
+        assert_eq!(
+            paths(&problems),
+            ["context.charts", "context.charts[1].points"]
+        );
+    }
+
+    fn approve(id: &str) -> Approve {
+        Approve {
+            id: ProposalId::try_from(id).unwrap(),
+            revision: 1,
+            payload_hash: serde_json::from_value(json!("00".repeat(32))).unwrap(),
+        }
+    }
+
+    #[test]
+    fn a_group_is_one_to_fifty_distinct_proposals() {
+        let a = "prop_01JFAX3K6Q0W8M9V2B7N4C5D1E";
+        let b = "prop_01JFAX3K6Q0W8M9V2B7N4C5D1F";
+        let group = |items: Vec<Approve>| ApproveGroup { items }.check();
+        assert_eq!(group(vec![approve(a), approve(b)]), Ok(()));
+        let empty = group(Vec::new()).unwrap_err();
+        assert_eq!(paths(&empty), ["items"]);
+        let twice = group(vec![approve(a), approve(b), approve(a)]).unwrap_err();
+        assert_eq!(twice[0].message, "each proposal at most once");
+        let ids: Vec<Approve> = (0..=MAX_GROUP)
+            .map(|i| approve(&format!("prop_01JFAX3K6Q0W8M9V2B7N4C{i:04}")))
+            .collect();
+        assert_eq!(group(ids[..MAX_GROUP].to_vec()), Ok(()));
+        let over = group(ids).unwrap_err();
+        assert_eq!(over[0].message, "at most 50 items");
+    }
+
+    /// The person's texts are refused over their bounds, at their paths.
+    #[test]
+    fn the_persons_texts_are_refused_over_their_bounds() {
+        let id = ProposalId::try_from("prop_01JFAX3K6Q0W8M9V2B7N4C5D1E").unwrap();
+        let reject = |reason: String| {
+            RejectProposal {
+                id: id.clone(),
+                reason: Some(reason),
+            }
+            .check()
+        };
+        assert_eq!(reject("é".repeat(MAX_REASON_CHARS)), Ok(()));
+        assert_eq!(
+            paths(&reject("x".repeat(MAX_REASON_CHARS + 1)).unwrap_err()),
+            ["reason"]
+        );
+        let feedback = |text: String| {
+            SendFeedback {
+                id: id.clone(),
+                not_like_this: false,
+                text: Some(text),
+            }
+            .check()
+        };
+        assert_eq!(feedback("x".repeat(MAX_FEEDBACK_CHARS)), Ok(()));
+        assert_eq!(
+            paths(&feedback("x".repeat(MAX_FEEDBACK_CHARS + 1)).unwrap_err()),
+            ["text"]
+        );
+        let defer = DeferProposal {
+            id: id.clone(),
+            until: Defer::Watch(WatchFor {
+                subject: Ref::try_from("slack:msg:C0123:1734259200.000100").unwrap(),
+                kinds: vec![
+                    EventKind::try_from("message.thread_reply").unwrap();
+                    MAX_WATCH_KINDS + 1
+                ],
+                by: None,
+            }),
+        };
+        assert_eq!(paths(&defer.check().unwrap_err()), ["until.watch.kinds"]);
+    }
+
+    /// A payload the bridge's call body couldn't carry is refused at `payload`.
+    #[test]
+    fn a_payload_over_the_call_body_is_refused() {
+        let id = ProposalId::try_from("prop_01JFAX3K6Q0W8M9V2B7N4C5D1E").unwrap();
+        let draft = |payload: Value| {
+            SaveDraft {
+                id: id.clone(),
+                base_revision: 1,
+                payload: Some(payload),
+            }
+            .check()
+        };
+        // `{"text":"…"}` is 11 bytes around the text.
+        assert_eq!(
+            draft(json!({"text": "x".repeat(MAX_PAYLOAD_BYTES - 11)})),
+            Ok(())
+        );
+        let over = draft(json!({"text": "x".repeat(MAX_PAYLOAD_BYTES - 10)})).unwrap_err();
+        assert_eq!(paths(&over), ["payload"]);
+        let edit = EditAndApprove {
+            id,
+            base_revision: 1,
+            payload: json!({"text": "x".repeat(MAX_PAYLOAD_BYTES)}),
+            payload_hash: approve("prop_01JFAX3K6Q0W8M9V2B7N4C5D1E").payload_hash,
+        };
+        assert_eq!(paths(&edit.check().unwrap_err()), ["payload"]);
     }
 
     /// The states that need you are those that wait for your decision or answer (I6).
@@ -1182,7 +1388,7 @@ mod tests {
         for (value, needs_you) in cases {
             let state: ProposalState = serde_json::from_value(value.clone()).unwrap();
             assert_eq!(state.needs_you(), needs_you, "{value}");
-            assert_eq!(state.name(), value["state"], "{value}");
+            assert_eq!(json!(state.name()), value["state"], "{value}");
             assert_eq!(serde_json::to_value(&state).unwrap(), value);
         }
     }

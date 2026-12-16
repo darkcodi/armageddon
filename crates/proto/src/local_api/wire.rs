@@ -23,6 +23,7 @@ use crate::serde_util::or_default;
 
 use super::ids::ProposalId;
 use super::method::{Call, Capability, Method};
+use super::proposals::StateName;
 use super::topics::Topic;
 
 /// The longest line either side accepts, not counting its `\n`. A longer one closes the
@@ -266,6 +267,7 @@ pub struct ErrorDetails {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<Revision>,
     /// `invalid_settings`: the bridge's problems (SPEC §16.1), as the bridge gave them.
+    /// `invalid_params` from a params type's `check()`: each problem at its path in `params`.
     #[serde(
         default,
         deserialize_with = "or_default",
@@ -295,9 +297,9 @@ pub struct ProposalConflict {
     /// The current revision; `None` for a suggestion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<u32>,
-    /// [`ProposalState::name`](super::proposals::ProposalState::name): `sending` when a cancel
-    /// lost the race with its countdown, `sent` when the daemon learned an unknown's outcome.
-    pub state: String,
+    /// `sending` when a cancel lost the race with its countdown, `sent` or `failed` when the
+    /// daemon learned an unknown's outcome before your answer.
+    pub state: StateName,
 }
 
 impl ApiError {

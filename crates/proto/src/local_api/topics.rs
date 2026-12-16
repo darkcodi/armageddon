@@ -7,11 +7,12 @@
 //! | `coverage` | every scope's [`ScopeSummary`] | [`CoverageChange`]: a scope's summary changed (stale by time alone included), or a bridge was removed |
 //! | `bridge_log:<id>` | the newest [`LOG_PAGE`](super::bridges::LOG_PAGE) lines, as a [`LogPage`] | each new [`LogLine`] |
 //! | `inbox` | the [`Inbox`]: rows, the needs-you count, counts, what is behind, what is watched | [`InboxChange`]: a row came or changed, a row left in its final state, or the summary changed |
-//! | `workstreams` | every [`WorkstreamHead`] not done or archived | [`WorkstreamsChange`]: a workstream changed (its decisions, state or title), or left the list |
+//! | `workstreams` | every [`WorkstreamHead`] not done or archived, as a [`WorkstreamList`] | [`WorkstreamsChange`]: a workstream changed (its decisions, state or title), or left the list |
 //! | `activity` | the newest [`PAGE`](super::proposals::PAGE) items, as an [`ActivityPage`] | an [`ActivityItem`], new or whose state changed: replace the one with its id, or add it |
 //! | `notifications` | `[]`: notices are moments | a [`Notice`] per toast or system banner |
 //!
-//! A workstream's page asks `workstreams.get` again when a push for it comes on `workstreams`, as
+//! Every snapshot and push is brought within its bounds by its type's `fit` first
+//! ([`bounds`](super::bounds)). A workstream's page asks `workstreams.get` again when a push for it comes on `workstreams`, as
 //! a card asks `proposals.get` again when its row is pushed and it needs more than the row.
 //!
 //! Timelines aren't pushed: a page that shows one asks `coverage` again for its range when a
@@ -34,7 +35,7 @@ use super::coverage::ScopeSummary;
 use super::ids::WorkstreamId;
 use super::inbox::{Inbox, InboxChange, Notice};
 use super::wire::{LAGGED, Push};
-use super::workstreams::WorkstreamHead;
+use super::workstreams::{WorkstreamHead, WorkstreamList};
 
 /// What a client can subscribe to.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -172,7 +173,7 @@ pub enum Snapshot {
     Coverage(Vec<ScopeSummary>),
     BridgeLog(BridgeId, LogPage),
     Inbox(Box<Inbox>),
-    Workstreams(Vec<WorkstreamHead>),
+    Workstreams(WorkstreamList),
     Activity(ActivityPage),
     /// Always empty: see the module doc.
     Notifications(Vec<Notice>),

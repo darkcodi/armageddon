@@ -22,14 +22,15 @@ pub const MAX_INBOX_ROWS: usize = 1_000;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Inbox {
     /// Pending, stale, unknown, failed, not sent and expired proposals, pending suggestions, and
-    /// those counting down or sending, newest first, at most [`MAX_INBOX_ROWS`].
+    /// those counting down or sending, newest first, at most [`MAX_INBOX_ROWS`] and within
+    /// [`MAX_INBOX_BYTES`](super::bounds::MAX_INBOX_BYTES) ([`Inbox::fit`]).
     #[serde(
         default,
         deserialize_with = "or_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub rows: Vec<ProposalBrief>,
-    /// Rows left out past [`MAX_INBOX_ROWS`].
+    /// The oldest rows, left out to keep within those bounds.
     #[serde(default, skip_serializing_if = "is_default")]
     pub more: u32,
     #[serde(flatten)]
@@ -43,6 +44,7 @@ pub struct Summary {
     pub needs_you: u32,
     pub counts: Counts,
     /// Each source that is behind, and why: "GitLab is rate-limited and Splunk is 25 min stale".
+    /// At most [`MAX_BEHIND`](super::bounds::MAX_BEHIND).
     #[serde(
         default,
         deserialize_with = "or_default",

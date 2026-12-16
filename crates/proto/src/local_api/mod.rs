@@ -35,6 +35,7 @@
 
 pub mod activity;
 pub mod autonomy;
+pub mod bounds;
 pub mod bridges;
 pub mod coverage;
 pub mod dev;
@@ -53,6 +54,7 @@ pub mod workstreams;
 
 pub use activity::{ActivityItem, Happened, Lag};
 pub use autonomy::{Autonomy, Level};
+pub use bounds::gist;
 pub use bridges::{
     ActionKindFacts, Bridge, BridgeLine, BridgeStatus, BridgeToken, DaemonEvent, DaemonLine, Event,
     HelloFacts, LogLevel, LogLine, Mode, NewMode, RequestKindFacts,
@@ -66,7 +68,7 @@ pub use inbox::{Behind, Inbox, InboxChange, Notice, NoticeKind, Summary};
 pub use method::{Call, Capability, Empty, Method, Params};
 pub use proposals::{
     ActionBrief, ActionDetail, AgentRole, Approval, Approver, Cause, Context, Packet, Proposal,
-    ProposalBrief, ProposalState, Provenance, Suggestion, What, gist,
+    ProposalBrief, ProposalState, Provenance, StateName, Suggestion, What,
 };
 pub use recent::RecentItem;
 pub use topics::{
@@ -77,7 +79,7 @@ pub use wire::{
     MAX_LINE, ProposalConflict, Push, Request, Response, ServerLine, encode_line, read_line,
     read_line_capped,
 };
-pub use workstreams::{Workstream, WorkstreamHead, WorkstreamState};
+pub use workstreams::{Workstream, WorkstreamHead, WorkstreamList, WorkstreamState};
 
 /// The version of this API. The app and the daemon ship together, so `hello` refuses any other.
 pub const API_VERSION: u32 = 1;

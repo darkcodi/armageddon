@@ -4,18 +4,23 @@
 //! A workstream's column is yours ([`WorkstreamState`]); whether it needs you is the daemon's
 //! ([`WorkstreamHead::needs_you`], I6). The board's *Needs you* column is every workstream with
 //! `needs_you > 0`, whatever its column.
+//!
+//! [`Workstream::fit`](super::bounds) brings a workstream's page within
+//! [`MAX_WORKSTREAM_BYTES`](super::bounds::MAX_WORKSTREAM_BYTES).
 
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
+use crate::error::Problem;
 use crate::events::{Actor, Fields};
 use crate::ids::{BridgeId, Link, Ref};
 use crate::serde_util::{is_default, or_default};
 use crate::time::Timestamp;
 
+use super::bounds::{MAX_LABEL_CHARS, too_long};
 use super::events::FoundEvent;
 use super::ids::{CommitmentId, Cursor, NoteId, WorkstreamId};
-use super::proposals::{Author, ProposalBrief, Watch, WatchFor};
+use super::proposals::{Author, ProposalBrief, Watch, WatchFor, check_actor, done};
 
 /// A workstream's links shown at the top of its page.
 pub const MAX_LINKS: usize = 20;
@@ -25,6 +30,18 @@ pub const MAX_SINCE_LOOKED: usize = 20;
 pub const MAX_NOTES: usize = 50;
 /// The newest timeline items a workstream carries; the rest are pages of `workstreams.timeline`.
 pub const MAX_TIMELINE_SHOWN: usize = 10;
+/// The decisions a workstream carries, oldest first; the rest are counted.
+pub const MAX_DECISIONS: usize = 100;
+/// The watches a workstream carries; the rest are counted.
+pub const MAX_WAITING_ON: usize = 50;
+/// The commitments a workstream carries; the rest are counted.
+pub const MAX_COMMITMENTS: usize = 50;
+/// The workstreams `workstreams.list` and the `workstreams` topic carry; the rest are counted.
+pub const MAX_WORKSTREAMS: usize = 1_000;
+/// A note's text, in characters: the person's, or an agent's.
+pub const MAX_NOTE_CHARS: usize = 4_000;
+/// A commitment's text, in characters: the person's.
+pub const MAX_COMMITMENT_CHARS: usize = 500;
 
 /// The column you put it in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -49,7 +66,8 @@ pub enum Priority {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkstreamTitle {
     pub id: WorkstreamId,
-    /// Yours, or the source's words: "PAY-42 Refund rounding".
+    /// Yours, or the source's words: "PAY-42 Refund rounding". At most [`MAX_LABEL_CHARS`]:
+    /// a source's is cut to it.
     pub title: String,
 }
 
@@ -57,6 +75,7 @@ pub struct WorkstreamTitle {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkstreamHead {
     pub id: WorkstreamId,
+    /// As [`WorkstreamTitle::title`].
     pub title: String,
     pub state: WorkstreamState,
     /// Its decisions that need you; above 0, it shows amber.
@@ -71,24 +90,27 @@ pub struct WorkstreamHead {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Workstream {
     pub head: WorkstreamHead,
-    /// What it is about: "PAY-42 In Progress", "pay/api!123 passed · 1 of 2 approvals".
+    /// What it is about: "PAY-42 In Progress", "pay/api!123 passed · 1 of 2 approvals". At most
+    /// [`MAX_LINKS`].
     #[serde(
         default,
         deserialize_with = "or_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub links: Vec<Linked>,
-    /// Its proposals that aren't decided, oldest first.
+    /// Its proposals that aren't decided, oldest first, at most [`MAX_DECISIONS`].
     #[serde(
         default,
         deserialize_with = "or_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub decisions: Vec<ProposalBrief>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub decisions_more: u32,
     /// When you last looked; `None`: never.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub looked_at: Option<Timestamp>,
-    /// Events since then, newest first, at most [`MAX_SINCE_LOOKED`].
+    /// Events since then, newest first, at most [`MAX_SINCE_LOOKED`], without `raw`.
     #[serde(
         default,
         deserialize_with = "or_default",
@@ -97,20 +119,25 @@ pub struct Workstream {
     pub since_looked: Vec<FoundEvent>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub since_looked_more: u32,
-    /// What it waits on: "Sam's second approval · you'll hear when it lands".
+    /// What it waits on: "Sam's second approval · you'll hear when it lands". At most
+    /// [`MAX_WAITING_ON`].
     #[serde(
         default,
         deserialize_with = "or_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub waiting_on: Vec<Watch>,
-    /// What you promised: "Dana: !123 merged by Wed 16 Dec".
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub waiting_on_more: u32,
+    /// What you promised: "Dana: !123 merged by Wed 16 Dec". At most [`MAX_COMMITMENTS`].
     #[serde(
         default,
         deserialize_with = "or_default",
         skip_serializing_if = "Vec::is_empty"
     )]
     pub commitments: Vec<Commitment>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub commitments_more: u32,
     /// Newest first, at most [`MAX_NOTES`].
     #[serde(
         default,
@@ -120,7 +147,8 @@ pub struct Workstream {
     pub notes: Vec<Note>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub notes_more: u32,
-    /// Newest first, at most [`MAX_TIMELINE_SHOWN`]; *Show all* pages `workstreams.timeline`.
+    /// Newest first, at most [`MAX_TIMELINE_SHOWN`], events without `raw`; *Show all* pages
+    /// `workstreams.timeline`.
     #[serde(
         default,
         deserialize_with = "or_default",
@@ -131,17 +159,20 @@ pub struct Workstream {
     pub timeline_more: bool,
 }
 
-/// A thing a workstream is about, as last seen: its §15.1 standard fields give a ticket's
-/// status, a change's approvals and pipeline.
+/// A thing a workstream is about, as last seen.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Linked {
     #[serde(rename = "ref")]
     pub r#ref: Ref,
     pub bridge: BridgeId,
-    /// The source's words: "PAY-42", "pay/api!123", "#team-payments thread".
+    /// The source's words: "PAY-42", "pay/api!123", "#team-payments thread". Cut to
+    /// [`MAX_LABEL_CHARS`].
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<Link>,
+    /// Only the §15.1 standard keys whose values aren't lists
+    /// ([`LINK_FIELDS`](super::bounds::LINK_FIELDS)): a ticket's status, a change's approvals,
+    /// a pipeline's status.
     #[serde(
         default,
         deserialize_with = "or_default",
@@ -157,6 +188,7 @@ pub struct Commitment {
     /// To whom.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<Actor>,
+    /// At most [`MAX_COMMITMENT_CHARS`].
     pub text: String,
     /// A day: "by Wed 16 Dec". The daemon and the app share the machine's calendar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,6 +200,7 @@ pub struct Commitment {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Note {
     pub id: NoteId,
+    /// At most [`MAX_NOTE_CHARS`].
     pub text: String,
     pub by: Author,
     pub at: Timestamp,
@@ -177,7 +210,7 @@ pub struct Note {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "item", rename_all = "snake_case")]
 pub enum TimelineItem {
-    /// Something that happened outside: "Dana in #team-payments".
+    /// Something that happened outside: "Dana in #team-payments". Without `raw`.
     Event { event: FoundEvent },
     /// A proposal decided or sent: "You moved PAY-42 to In Progress · as you".
     Action { proposal: ProposalBrief },
@@ -192,9 +225,14 @@ pub struct ListWorkstreams {
     pub include_done: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// `workstreams.list`'s answer and the `workstreams` topic's snapshot: the most recently
+/// updated first, at most [`MAX_WORKSTREAMS`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkstreamList {
     pub workstreams: Vec<WorkstreamHead>,
+    /// Workstreams left out past [`MAX_WORKSTREAMS`].
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub more: u32,
 }
 
 /// `workstreams.get`. `not_found` for an unknown id.
@@ -235,11 +273,20 @@ pub struct TimelinePage {
     pub next: Option<Cursor>,
 }
 
-/// `workstreams.note`: a note in your words.
+/// `workstreams.note`: a note in your words, 1 to [`MAX_NOTE_CHARS`] characters.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddNote {
     pub id: WorkstreamId,
     pub text: String,
+}
+
+impl AddNote {
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        not_empty(&mut problems, "text", &self.text);
+        too_long(&mut problems, "text", &self.text, MAX_NOTE_CHARS);
+        done(problems)
+    }
 }
 
 /// `workstreams.watch`: wait for something; it shows under *Waiting on* until it happens.
@@ -247,6 +294,14 @@ pub struct AddNote {
 pub struct AddWatch {
     pub id: WorkstreamId,
     pub watch: WatchFor,
+}
+
+impl AddWatch {
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        self.watch.check_at(&mut problems, "watch");
+        done(problems)
+    }
 }
 
 /// `workstreams.mark_looked`: *Since you last looked* starts again from now.
@@ -262,7 +317,8 @@ pub struct SetWorkstreamState {
     pub state: WorkstreamState,
 }
 
-/// `commitments.add`: something you promised, entered by hand.
+/// `commitments.add`: something you promised, entered by hand: 1 to [`MAX_COMMITMENT_CHARS`]
+/// characters.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AddCommitment {
     pub workstream: WorkstreamId,
@@ -271,4 +327,75 @@ pub struct AddCommitment {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<Date>,
+}
+
+impl AddCommitment {
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        if let Some(to) = &self.to {
+            check_actor(&mut problems, "to", to);
+        }
+        not_empty(&mut problems, "text", &self.text);
+        too_long(&mut problems, "text", &self.text, MAX_COMMITMENT_CHARS);
+        done(problems)
+    }
+}
+
+pub(crate) fn not_empty(problems: &mut Vec<Problem>, path: &str, text: &str) {
+    if text.trim().is_empty() {
+        problems.push(Problem::new(path, "at least 1 character"));
+    }
+}
+
+/// A workstream's title, as `dev.propose` makes one: 1 to [`MAX_LABEL_CHARS`] characters.
+pub(crate) fn check_title(problems: &mut Vec<Problem>, path: &str, title: &str) {
+    not_empty(problems, path, title);
+    too_long(problems, path, title, MAX_LABEL_CHARS);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id() -> WorkstreamId {
+        WorkstreamId::try_from("ws_01JFAX3K6Q0W8M9V2B7N4C5D1E").unwrap()
+    }
+
+    fn paths(result: Result<(), Vec<Problem>>) -> Vec<String> {
+        result.unwrap_err().into_iter().map(|p| p.path).collect()
+    }
+
+    #[test]
+    fn the_persons_notes_and_commitments_are_refused_over_their_bounds() {
+        let note = |text: String| AddNote { id: id(), text }.check();
+        assert_eq!(note("é".repeat(MAX_NOTE_CHARS)), Ok(()));
+        assert_eq!(paths(note("x".repeat(MAX_NOTE_CHARS + 1))), ["text"]);
+        assert_eq!(paths(note(" ".into())), ["text"]);
+        let commitment = |text: String, name: String| {
+            AddCommitment {
+                workstream: id(),
+                to: Some(Actor {
+                    id: "U0DANA".try_into().unwrap(),
+                    name,
+                    display_name: None,
+                    is_me: false,
+                    is_bot: false,
+                }),
+                text,
+                due: None,
+            }
+            .check()
+        };
+        assert_eq!(
+            commitment("x".repeat(MAX_COMMITMENT_CHARS), "dana".into()),
+            Ok(())
+        );
+        assert_eq!(
+            paths(commitment(
+                "x".repeat(MAX_COMMITMENT_CHARS + 1),
+                "d".repeat(MAX_LABEL_CHARS + 1)
+            )),
+            ["to.name", "text"]
+        );
+    }
 }

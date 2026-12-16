@@ -10,7 +10,7 @@ use armageddon_bridge::sdk::{
     Acted, Answered, Bridge, Configured, Ctx, Describe, Level, Options, Scanned, Settings,
 };
 use armageddon_proto::actions::{ActionRequest, Receipt};
-use armageddon_proto::error::Problem;
+use armageddon_proto::error::{ErrorDetail, Problem};
 use armageddon_proto::hello::Scope;
 use armageddon_proto::requests::{ChangeDiffResult, ObjectResult, RequestCall};
 use armageddon_proto::{ErrorCode, Event, ScanReport, ScanStatus, Timestamp, Window};
@@ -141,19 +141,30 @@ impl Mock {
             .map_or(Outcome::Succeeded, |a| a.outcome.clone())
     }
 
-    /// `Err` with the rejection when a precondition doesn't hold in the world.
+    /// `Err` with the rejection when a precondition doesn't hold in the world. One the mock
+    /// can't read, in its value or in the payload's target, is refused too: a precondition a
+    /// bridge declared is never passed unchecked (SPEC §12.4).
     fn check_preconditions(&self, action: &ActionRequest, world: &World) -> Result<(), Acted> {
         let story = &self.story;
         let target = |field: &str| action.payload.get(field).and_then(Value::as_str);
+        let unread = |name: &str, what: String| {
+            Acted::Rejected(
+                ErrorDetail::new(
+                    ErrorCode::PreconditionFailed,
+                    format!("{name}: the mock can't read {what}, so it can't hold"),
+                )
+                .with_field(format!("preconditions.{name}")),
+            )
+        };
+        let no_target = |name: &str, field: &str| unread(name, format!("the payload's {field}"));
         for (name, expected) in action.preconditions.as_map() {
             match name.as_str() {
                 "not_replied_since" => {
-                    let (Some(since), Some(target)) = (
-                        expected.as_str().and_then(|t| Timestamp::parse(t).ok()),
-                        target("in"),
-                    ) else {
-                        continue;
-                    };
+                    let since = expected
+                        .as_str()
+                        .and_then(|t| Timestamp::parse(t).ok())
+                        .ok_or_else(|| unread(name, format!("{expected} as a time")))?;
+                    let target = target("in").ok_or_else(|| no_target(name, "in"))?;
                     let root = world.item(story, target).map_or(target, Item::subject);
                     let me = story.account.as_ref().map(|a| a.id.as_str());
                     let replied = world
@@ -167,13 +178,17 @@ impl Mock {
                     }
                 }
                 "ticket_status" | "change_head_sha" => {
-                    let (field, target) = if name == "ticket_status" {
-                        ("status", target("ticket"))
+                    let (field, holder) = if name == "ticket_status" {
+                        ("status", "ticket")
                     } else {
-                        ("head_sha", target("change"))
+                        ("head_sha", "change")
                     };
-                    let found = target
-                        .and_then(|t| world.object(story, t))
+                    if !expected.is_string() {
+                        return Err(unread(name, format!("{expected} as a {field}")));
+                    }
+                    let target = target(holder).ok_or_else(|| no_target(name, holder))?;
+                    let found = world
+                        .object(story, target)
                         .and_then(|o| o.body.get("fields")?.get(field).cloned());
                     if found.as_ref() != Some(expected) {
                         let found = found.map_or("nothing".to_owned(), |f| match f {
@@ -184,17 +199,21 @@ impl Mock {
                     }
                 }
                 "exists" => {
-                    let target = ["in", "on", "ticket", "change", "to"]
+                    if expected != &Value::Bool(true) {
+                        return Err(unread(name, format!("{expected}: it takes true")));
+                    }
+                    let fields = ["in", "on", "ticket", "change", "to", "project"];
+                    let target = fields
                         .iter()
-                        .find_map(|f| target(f));
-                    let exists = target.is_some_and(|t| {
-                        world.item(story, t).is_some() || world.object(story, t).is_some()
-                    });
-                    if !exists {
+                        .find_map(|f| target(f))
+                        .ok_or_else(|| no_target(name, "target"))?;
+                    if world.item(story, target).is_none() && world.object(story, target).is_none()
+                    {
                         return Err(Acted::precondition_failed(name, "nothing"));
                     }
                 }
-                _ => {}
+                // The loader lets no other name into hello, so the SDK sends none.
+                other => return Err(unread(other, "this precondition".to_owned())),
             }
         }
         Ok(())

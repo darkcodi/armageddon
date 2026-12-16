@@ -425,3 +425,47 @@ async fn a_reply_to_a_page_comment_shows_where_the_comment_was() {
     assert_eq!(comments[0]["subject_title"], "Refunds: rounding rules");
     assert!(scan(&mock, &played, "mentions", from, to).await.is_empty());
 }
+
+/// A precondition whose value or target the mock can't read is refused, never passed, and
+/// the world doesn't change (SPEC §12.4).
+#[tokio::test]
+async fn a_precondition_the_mock_cant_read_is_refused() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (played, _clock) = slack(
+        Mock::new(Scenario::named("slack").unwrap()),
+        &daemon,
+        dir.path(),
+    )
+    .await;
+    let soon = json!({"not_replied_since": "soon"});
+    act(&played, 1, "message.reply", reply("now"), soon).await;
+    let refused = outcome(&daemon, 1).await;
+    assert_eq!(refused["status"], "rejected", "{refused}");
+    assert_eq!(refused["error"]["code"], "precondition_failed");
+    assert_eq!(refused["error"]["field"], "preconditions.not_replied_since");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("\"soon\""),
+        "{refused}"
+    );
+    // A number isn't a time either. (A standard payload without its target never gets here:
+    // the SDK refuses it as invalid_payload.)
+    act(
+        &played,
+        2,
+        "message.reply",
+        reply("now"),
+        json!({"not_replied_since": 5}),
+    )
+    .await;
+    let refused = outcome(&daemon, 2).await;
+    assert_eq!(refused["status"], "rejected", "{refused}");
+    assert_eq!(
+        thread(&played, &daemon, DANA).await.len(),
+        2,
+        "nothing happened"
+    );
+}

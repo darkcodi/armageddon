@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use armageddon_proto::hello::{Account, Scope};
 use armageddon_proto::requests::ChangeDiffResult;
-use armageddon_proto::vocab::{ActionKind, EventKind, RequestKind};
+use armageddon_proto::vocab::{ActionKind, EventKind, Precondition, RequestKind};
 use armageddon_proto::{ErrorCode, ErrorDetail, Event, Ref, ScanStatus, ScopeId, Timestamp};
 use jiff::SignedDuration;
 use serde::{Deserialize, Serialize};
@@ -93,13 +93,18 @@ impl Scenario {
         self.0.now
     }
 
-    /// The bridge's own name, as hello gives it.
     /// `text` as a time of the story: `HH:MM[:SS]` on its day, `-Nd HH:MM` days before, or
     /// RFC 3339.
     pub fn time(&self, text: &str) -> Result<Timestamp, String> {
         time(text, self.0.now)
     }
 
+    /// The action kinds it declares, `test.echo` among them.
+    pub fn action_kinds(&self) -> impl Iterator<Item = &str> {
+        self.0.actions.iter().map(|a| a.kind.as_str())
+    }
+
+    /// The bridge's own name, as hello gives it.
     pub fn bridge_name(&self) -> &str {
         &self.0.name
     }
@@ -400,8 +405,48 @@ impl Story {
         let mut actions = Vec::new();
         for (i, action) in raw.action.iter().enumerate() {
             let path = format!("action[{i}]");
-            ActionKind::try_from(action.kind.as_str())
+            let kind = ActionKind::try_from(action.kind.as_str())
                 .map_err(|e| invalid(format!("{path}.kind"), e.to_string()))?;
+            // Only what the mock checks; for a standard kind, only what SPEC §15.2 lists for
+            // it, as the daemon checks at hello.
+            for (j, name) in action.preconditions.iter().enumerate() {
+                let at = || format!("{path}.preconditions[{j}]");
+                let known = Precondition::ALL
+                    .into_iter()
+                    .find(|p| p.as_str() == name)
+                    .ok_or_else(|| {
+                        let names: Vec<&str> =
+                            Precondition::ALL.iter().map(|p| p.as_str()).collect();
+                        invalid(
+                            at(),
+                            format!(
+                                "{name} isn't a precondition the mock checks: it checks {}",
+                                names.join(", ")
+                            ),
+                        )
+                    })?;
+                if let Some(standard) = kind.standard()
+                    && !standard.preconditions().contains(&known)
+                {
+                    let allowed: Vec<&str> = standard
+                        .preconditions()
+                        .iter()
+                        .map(|p| p.as_str())
+                        .collect();
+                    let allowed = if allowed.is_empty() {
+                        "none".to_owned()
+                    } else {
+                        allowed.join(", ")
+                    };
+                    return Err(invalid(
+                        at(),
+                        format!(
+                            "SPEC §15.2 doesn't list {name} for {}: it lists {allowed}",
+                            action.kind
+                        ),
+                    ));
+                }
+            }
             let outcome = match &action.outcome {
                 Some(text) => text
                     .parse()
@@ -762,13 +807,14 @@ pub(crate) fn duration(text: &str) -> Result<SignedDuration, String> {
         .and_then(|n| n.parse().ok())
         .filter(|n| *n >= 0)
         .ok_or_else(bad)?;
-    let seconds = match unit {
-        's' => number,
-        'm' => number * 60,
-        'h' => number * 3600,
-        'd' => number * 86_400,
+    let per = match unit {
+        's' => 1,
+        'm' => 60,
+        'h' => 3600,
+        'd' => 86_400,
         _ => return Err(bad()),
     };
+    let seconds = number.checked_mul(per).ok_or_else(bad)?;
     Ok(SignedDuration::from_secs(seconds))
 }
 
@@ -839,7 +885,15 @@ mod tests {
             (secs("90s"), secs("5m"), secs("2h"), secs("1d")),
             (90, 300, 7200, 86_400)
         );
-        for bad in ["", "5", "m", "-5m", "5w"] {
+        for bad in [
+            "",
+            "5",
+            "m",
+            "-5m",
+            "5w",
+            "9999999999999999d",
+            "9223372036854775807m",
+        ] {
             assert!(duration(bad).is_err(), "{bad}");
         }
     }
@@ -912,5 +966,36 @@ text = "hello"
         );
         assert!(refused("every = \"1m\"", "every = \"soon\"").starts_with("scope[0].every: "));
         assert!(refused("text = \"hello\"", "txt = \"hello\"").contains("unknown field"));
+    }
+
+    /// The mock declares only preconditions it checks, and for a standard kind only those
+    /// SPEC §15.2 lists for it (SPEC §12.4).
+    #[test]
+    fn a_precondition_the_mock_doesnt_check_is_refused_at_its_path() {
+        let with = |kind: &str, preconditions: &str| {
+            small(|t| {
+                format!(
+                    "{t}\n[[action]]\nkind = \"test.echo\"\nlabel = \"Echo\"\n\n\
+                     [[action]]\nkind = \"{kind}\"\nlabel = \"Do\"\npreconditions = {preconditions}\n"
+                )
+            })
+        };
+        with("message.reply", r#"["exists", "not_replied_since"]"#).unwrap();
+        with("x.slack.pin", r#"["exists"]"#).unwrap();
+        let refused = with("message.reply", r#"["exists", "thread_open"]"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.starts_with("action[1].preconditions[1]: thread_open isn't a precondition"),
+            "{refused}"
+        );
+        let refused = with("message.send", r#"["not_replied_since"]"#)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            refused,
+            "action[1].preconditions[0]: SPEC §15.2 doesn't list not_replied_since for \
+             message.send: it lists exists"
+        );
     }
 }

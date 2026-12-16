@@ -91,7 +91,9 @@ diff = { head_sha = "…", base_sha = "…", files = [] }
 ```
 
 Unknown fields are refused, and so is a reference to a person, location, scope or kind that
-isn't there, each at its path.
+isn't there, each at its path. An action declares only preconditions the mock checks
+(`exists`, `not_replied_since`, `ticket_status`, `change_head_sha`), and for a standard kind
+only those SPEC §15.2 lists for it.
 
 ## Scans
 
@@ -102,11 +104,11 @@ ends as `live` says while it holds.
 
 ## Actions
 
-An action is checked against the world first (`not_replied_since`, `ticket_status`,
-`change_head_sha`, `exists`), then ends as, in order:
+An action's preconditions are checked against the world first; one whose value or target the
+mock can't read is `precondition_failed`, never passed. Then it ends as, in order:
 
 1. one queued for its next call: `armctl bridge mock-next --state-dir DIR KIND SPEC`;
-2. one set for every call: `--outcome KIND=SPEC`;
+2. one set for every call: `--outcome KIND=SPEC`, for a kind the scenario declares;
 3. the scenario's `outcome`, or `succeeded`.
 
 SPEC is `succeeded`, `failed:<code>[:<words>]`, `unknown[:<words>]` or

@@ -15,6 +15,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use armageddon_proto::ErrorCode;
+use armageddon_proto::vocab::ActionKind;
 
 use crate::files;
 use crate::scenario::error_code;
@@ -104,15 +105,10 @@ fn next_dir(state_dir: &Path, kind: &str) -> PathBuf {
 /// `state_dir`, after those already queued. Safe while the mock runs, and from several
 /// processes at once.
 pub fn queue(state_dir: &Path, kind: &str, outcome: &Outcome) -> io::Result<()> {
-    if kind.is_empty()
-        || !kind
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{kind} isn't an action kind"),
-        ));
+    // An action kind's grammar, as the loader checks it: no `.`, `..` or `/`, so the
+    // file stays under `next/`.
+    if let Err(e) = ActionKind::try_from(kind) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, e.to_string()));
     }
     if kind == "test.echo" {
         // The SDK performs it: it never reaches the mock.
@@ -298,6 +294,28 @@ mod tests {
             .collect();
         assert_eq!(taken, expected);
         assert!(take(&state, "message.reply").unwrap().is_none());
+    }
+
+    /// A kind that isn't an action kind is refused, and nothing is written outside `next/`.
+    #[test]
+    fn a_kind_that_isnt_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        for kind in ["..", ".", "", "a/b", "../x", "Message.reply"] {
+            let refused = queue(dir.path(), kind, &Outcome::Succeeded).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput, "{kind}");
+        }
+        let mut written = Vec::new();
+        let mut folders = vec![dir.path().to_owned()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap().flatten() {
+                if entry.path().is_dir() {
+                    folders.push(entry.path());
+                } else {
+                    written.push(entry.path());
+                }
+            }
+        }
+        assert!(written.is_empty(), "{written:?}");
     }
 
     /// Outcomes queued before the mock takes any are taken in the order they were queued.

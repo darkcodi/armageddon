@@ -32,7 +32,9 @@ enum Command {
         #[arg(long, value_name = "KIND=SPEC", value_parser = outcome_for_kind)]
         outcome: Vec<(String, Outcome)>,
     },
-    /// Queue how the mock's next call of action KIND ends, as `--outcome`'s SPEC.
+    /// Queue how the mock's next call of action KIND ends, as `--outcome`'s SPEC. KIND must be
+    /// one the mock's scenario declares: one it doesn't is never called, and its outcome waits
+    /// unused.
     MockNext {
         /// The mock's state folder: its `ARMAGEDDON_STATE_DIR`.
         #[arg(long, value_name = "DIR")]
@@ -112,6 +114,20 @@ fn mock(scenario: &str, now: Option<&str>, outcomes: Vec<(String, Outcome)>) -> 
             Some(at)
         }
     };
+    // An outcome for a kind nobody calls would never be used, and a check would pass for the
+    // wrong reason.
+    let declared: Vec<&str> = scenario
+        .action_kinds()
+        .filter(|k| *k != "test.echo")
+        .collect();
+    for (kind, _) in &outcomes {
+        if !declared.contains(&kind.as_str()) {
+            return refuse(format!(
+                "--outcome {kind}: the scenario declares no such action; it has {}",
+                declared.join(", ")
+            ));
+        }
+    }
     let mut mock = Mock::new(scenario);
     for (kind, outcome) in outcomes {
         mock = mock.outcome(kind, outcome);

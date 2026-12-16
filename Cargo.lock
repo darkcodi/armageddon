@@ -26,6 +26,9 @@ version = "0.1.0"
 [[package]]
 name = "armageddon-core"
 version = "0.1.0"
+dependencies = [
+ "jiff",
+]
 
 [[package]]
 name = "armageddon-proto"

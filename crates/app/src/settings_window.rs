@@ -1024,6 +1024,41 @@ mod tests {
         }
     }
 
+    /// A bridge's version is its own text: a long one ends with an ellipsis within 30 % of its
+    /// row, so the name keeps its room, and the mode before it stays whole.
+    #[gpui::test]
+    fn a_long_version_ends_before_it_takes_the_names_room(cx: &mut TestAppContext) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
+        let mut fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("inbox.json")).unwrap()).unwrap();
+        let slack = &mut fixture["bridges"][0];
+        assert_eq!(slack["id"], "slack");
+        slack["hello"]["version"] =
+            "1.4.2-nightly.20261215+git.8f3c2a1e9b7d6c5f4e3a2b1c0d9e8f7a6b5c4d3e".into();
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("long.json");
+        std::fs::write(&file, serde_json::to_vec(&fixture).unwrap()).unwrap();
+        let (_, cx) = states_from(&file, Page::Bridges, cx);
+        for width in [1440., 1024.] {
+            cx.simulate_resize(gpui::size(px(width), px(2400.)));
+            cx.run_until_parked();
+            let row = cx.debug_bounds("bridge-row-0").unwrap();
+            let version = cx.debug_bounds("bridge-version-0").unwrap();
+            let mode = cx.debug_bounds("bridge-mode-0").unwrap();
+            let switch = cx.debug_bounds("list-switch-slack").unwrap();
+            assert!(
+                version.size.width <= row.size.width * 0.3,
+                "at {width}: {version:?}"
+            );
+            assert!(version.right() <= switch.left(), "at {width}");
+            assert_eq!(mode.left(), version.left(), "at {width}");
+            assert!(
+                mode.right() < version.right(),
+                "at {width}: the version shows after it"
+            );
+        }
+    }
+
     /// A page draws a row and a bar for each of its bridge's scopes, in the hello's order, the
     /// axis under them, and the legend only when a bar shows more than complete.
     #[gpui::test]

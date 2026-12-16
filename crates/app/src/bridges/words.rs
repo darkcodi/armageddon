@@ -513,17 +513,14 @@ pub fn regenerate_confirm(bridge: &Bridge) -> (String, String) {
     (format!("Regenerate the {name} token?"), body)
 }
 
-/// The bridge's mode and version for its row: "Command · 1.4.2", or the mode alone before a
-/// hello.
-pub fn mode_and_version(bridge: &Bridge) -> String {
+/// The bridge's mode for its row, "Command" or "URL", and its version once it has said hello:
+/// drawn "Command · 1.4.2". The version is the bridge's own text, of any length.
+pub fn mode_and_version(bridge: &Bridge) -> (&'static str, Option<&str>) {
     let mode = match bridge.mode {
         Mode::Command(_) => "Command",
         Mode::Url { .. } => "URL",
     };
-    match &bridge.hello {
-        Some(hello) => format!("{mode} · {}", hello.version),
-        None => mode.into(),
-    }
+    (mode, bridge.hello.as_ref().map(|h| h.version.as_str()))
 }
 
 /// The sidebar's health line, for the bridges behind, by name: one is named, more are counted,

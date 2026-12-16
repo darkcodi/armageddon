@@ -14,7 +14,7 @@ use armageddon_proto::scans::ScanStatus;
 use gpui::{
     AnyElement, App, Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    prelude::FluentBuilder as _, px, relative,
 };
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use jiff::tz::TimeZone;
@@ -243,6 +243,7 @@ impl SettingsWindow {
                     .min_w_0()
                     .child(
                         text(13., 500, fg, bridge.name.clone())
+                            .debug_selector(move || format!("bridge-name-{ix}"))
                             .truncate()
                             .opacity(dim),
                     )
@@ -259,11 +260,29 @@ impl SettingsWindow {
                             ),
                     ),
             )
-            .child(
-                text(12., 400, subtle, words::mode_and_version(bridge))
-                    .whitespace_nowrap()
-                    .tabular(),
-            )
+            .child({
+                // The mode stays whole; the version, the bridge's own text, ends with an
+                // ellipsis before it takes more than 30 % of the row from the name.
+                let (mode, version) = words::mode_and_version(bridge);
+                h_flex()
+                    .debug_selector(move || format!("bridge-version-{ix}"))
+                    .min_w_0()
+                    .max_w(relative(0.3))
+                    .child(
+                        text(12., 400, subtle, mode)
+                            .debug_selector(move || format!("bridge-mode-{ix}"))
+                            .whitespace_nowrap()
+                            .flex_none(),
+                    )
+                    .when_some(version, |s, version| {
+                        s.child(
+                            text(12., 400, subtle, format!(" · {version}"))
+                                .min_w_0()
+                                .truncate()
+                                .tabular(),
+                        )
+                    })
+            })
             .child(switch)
             .into_any_element()
     }

@@ -379,10 +379,18 @@ mod tests {
                 (a, a + jiff::SignedDuration::from_mins(1), status)
             })
             .collect();
-        let started = std::time::Instant::now();
-        let pieces = track(from, at(TO), at("2026-12-01T00:00:00Z"), Some(60), &reports);
-        let took = started.elapsed();
-        eprintln!("1,440 segments: {took:?}");
+        let draw = || track(from, at(TO), at("2026-12-01T00:00:00Z"), Some(60), &reports);
+        // The fastest of 5: a busy host can put a thread aside for longer than one draw takes.
+        let took = (0..5)
+            .map(|_| {
+                let started = std::time::Instant::now();
+                std::hint::black_box(draw());
+                started.elapsed()
+            })
+            .min()
+            .unwrap();
+        eprintln!("1,440 segments: {took:?}, the fastest of 5");
+        let pieces = draw();
         assert_eq!(pieces.len(), 1440);
         assert!(
             pieces

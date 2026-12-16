@@ -1,0 +1,556 @@
+//! The one place the daemon compiles a bridge's JSON Schema: hello's checks (SPEC §8.1), and
+//! the vendor request kinds' params and results it checks (§13.4); action payloads later.
+//!
+//! A bridge's schema is data, and checking a value against it must not be able to stall the
+//! daemon or exhaust its memory (SPEC §8.1). So a schema is accepted only when:
+//! - it is self-contained: a `$ref` outside it is refused, and nothing is ever fetched;
+//! - it is draft 2020-12;
+//! - its patterns run on the linear-time `regex` engine, each compiled to at most
+//!   [`PATTERN_SIZE_LIMIT`]: a lookaround or backreference doesn't compile;
+//! - [`graph::check`] passes: no `$ref` cycle on one value, and at most
+//!   [`graph::MAX_APPLICATIONS`] subschema applications per value, each counted once per way it
+//!   is reached.
+//!
+//! **The bound.** Checking a value (at most `limits::MAX_RESULT_BYTES`, so at most about two
+//! million JSON values) applies at most 64 subschemas to each of its values, each subschema
+//! weighed by what its own keywords compare ([`graph::weight`]). The count is of every path, so
+//! it holds whatever the validator memoizes: an update of `jsonschema` can't undo it. Each
+//! keyword costs at most the value's size: `enum` of strings or integers is looked up by hash,
+//! other members and `const` are weighed, `required` stops at the first name missing, patterns
+//! run in linear time, and `format` and `content*` are annotations only in 2020-12 (a test holds
+//! that). Measured in release, the widest schemas accepted take about 2 s on a 4 MiB result, with
+//! the validator's own memo adding nothing measurable to the value's memory (see
+//! `tests/schema_cost.rs`).
+//!
+//! **Problems.** [`first_problem`] asks the validator only whether a value holds. When it
+//! doesn't, it asks [`locate`]'s locator where, which never builds the error lists `anyOf` and
+//! `oneOf` carry: one per branch, per item, per path, which cost hundreds of megabytes on a big
+//! value. A problem is at most [`MAX_PROBLEM_BYTES`].
+
+pub mod graph;
+mod locate;
+
+use jsonschema::error::ValidationErrorKind;
+use jsonschema::{PatternOptions, ValidationError, Validator};
+use serde_json::Value;
+
+/// The draft every bridge schema is (SPEC §8.1, §14). A schema without `$schema` is taken as it.
+pub const DRAFT_2020_12: &str = "https://json-schema.org/draft/2020-12/schema";
+
+/// The most a pattern may compile to (SPEC §8.1).
+pub const PATTERN_SIZE_LIMIT: usize = 1024 * 1024;
+
+/// The longest problem [`first_problem`] gives: it is stored with a result, and a type error
+/// prints the value.
+pub const MAX_PROBLEM_BYTES: usize = 512;
+
+/// A bridge schema, accepted and compiled: the validator that says whether a value holds, and the
+/// locator that says where it doesn't.
+pub struct Compiled {
+    check: Validator,
+    locate: Option<Validator>,
+}
+
+impl std::fmt::Debug for Compiled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Compiled")
+    }
+}
+
+/// Why a schema was refused: where in it, as a path below the schema (`properties.a.pattern`,
+/// empty for the whole), and what.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SchemaError {
+    pub at: String,
+    pub message: String,
+}
+
+impl SchemaError {
+    fn whole(message: impl Into<String>) -> Self {
+        Self {
+            at: String::new(),
+            message: message.into(),
+        }
+    }
+
+    /// The path below `path`, the schema's own place: `settings_schema.properties.a.pattern`.
+    pub fn path_below(&self, path: &str) -> String {
+        if self.at.is_empty() {
+            path.to_owned()
+        } else if self.at.starts_with('[') {
+            format!("{path}{}", self.at)
+        } else {
+            format!("{path}.{}", self.at)
+        }
+    }
+}
+
+/// A bridge schema, checked and compiled; nothing else in the daemon builds a validator.
+pub fn compile(schema: &Value) -> Result<Compiled, SchemaError> {
+    if let Some(error) = outside_reference(schema) {
+        return Err(error);
+    }
+    if let Some(draft) = schema.get("$schema") {
+        let named = draft.as_str().map(|d| d.trim_end_matches('#'));
+        if named != Some(DRAFT_2020_12) {
+            return Err(SchemaError {
+                at: "$schema".to_owned(),
+                message: format!("schemas are draft 2020-12 ({DRAFT_2020_12})"),
+            });
+        }
+    }
+    if let Err(e) = jsonschema::draft202012::meta::validate(schema) {
+        return Err(SchemaError {
+            at: dotted(e.instance_path().as_str()),
+            message: format!("not a JSON Schema: {e}"),
+        });
+    }
+    let graph = graph::Graph::build(schema)
+        .and_then(|g| g.check().map(|()| g))
+        .map_err(|r| SchemaError {
+            at: dotted(&r.at),
+            message: r.message,
+        })?;
+    let check = build(schema).map_err(|e| {
+        let at = dotted(e.instance_path().as_str());
+        let message = if at.ends_with("pattern") || at.contains("patternProperties") {
+            format!(
+                "a pattern must run in linear time: no lookaround or backreference, and at \
+                     most {} KiB compiled ({e})",
+                PATTERN_SIZE_LIMIT / 1024
+            )
+        } else {
+            format!("not a usable JSON Schema: {e}")
+        };
+        SchemaError { at, message }
+    })?;
+    // The locator is the daemon's own rewrite of an accepted schema, so it compiles; were it not
+    // to, problems would lose their place, not their truth.
+    let locate = match build(&locate::locator(&graph, schema)) {
+        Ok(locate) => Some(locate),
+        Err(e) => {
+            tracing::error!(error = %e, "a schema's locator didn't compile");
+            None
+        }
+    };
+    Ok(Compiled { check, locate })
+}
+
+fn build(schema: &Value) -> Result<Validator, ValidationError<'static>> {
+    jsonschema::draft202012::options()
+        .with_pattern_options(PatternOptions::regex().size_limit(PATTERN_SIZE_LIMIT))
+        .with_retriever(Refuse)
+        .build(schema)
+}
+
+/// Where `value` first breaks `schema`, as `path: message`; `None` if it holds. At most
+/// [`MAX_PROBLEM_BYTES`].
+pub fn first_problem(schema: &Compiled, value: &Value) -> Option<String> {
+    if schema.check.is_valid(value) {
+        return None;
+    }
+    let error = match &schema.locate {
+        Some(locate) => locate.validate(value).err(),
+        None => schema.check.validate(value).err(),
+    };
+    let Some(error) = error else {
+        // The locator holds what the schema doesn't: two `oneOf` branches both hold.
+        return Some("doesn't match its schema (more than one of a oneOf's branches)".to_owned());
+    };
+    let at = dotted(error.instance_path().as_str());
+    let message = match error.kind() {
+        ValidationErrorKind::Not { schema } => match schema
+            .get("$comment")
+            .and_then(Value::as_str)
+            .and_then(|c| c.strip_prefix(locate::MARK))
+        {
+            Some(keyword) => format!("matches none of its {keyword}"),
+            // The bridge's own `not`, whose subschema the locator refers to rather than copies.
+            None => "matches what its not forbids".to_owned(),
+        },
+        _ => error.to_string(),
+    };
+    let problem = if at.is_empty() {
+        message
+    } else {
+        format!("{at}: {message}")
+    };
+    Some(cut(problem, MAX_PROBLEM_BYTES))
+}
+
+/// `text`, at most `max` bytes, ending on a character's boundary, with `…` where it was cut.
+fn cut(mut text: String, max: usize) -> String {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max.saturating_sub('…'.len_utf8());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.truncate(end);
+    text.push('…');
+    text
+}
+
+/// A JSON pointer (`/properties/a/pattern`, `/items/0`) as SPEC's paths write it
+/// (`properties.a.pattern`, `items[0]`).
+fn dotted(pointer: &str) -> String {
+    let mut out = String::new();
+    for part in pointer.split('/').skip(1) {
+        let part = part.replace("~1", "/").replace("~0", "~");
+        if !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+            out.push_str(&format!("[{part}]"));
+        } else {
+            if !out.is_empty() {
+                out.push('.');
+            }
+            out.push_str(&part);
+        }
+    }
+    out
+}
+
+/// The first `$ref` or `$dynamicRef` that points outside the schema: anything but a fragment.
+fn outside_reference(schema: &Value) -> Option<SchemaError> {
+    let mut stack = vec![schema];
+    while let Some(value) = stack.pop() {
+        match value {
+            Value::Object(map) => {
+                for key in ["$ref", "$dynamicRef"] {
+                    if let Some(Value::String(target)) = map.get(key)
+                        && !target.starts_with('#')
+                    {
+                        return Some(SchemaError::whole(format!(
+                            "refers outside itself ({key} {target}); a schema must be \
+                             self-contained"
+                        )));
+                    }
+                }
+                stack.extend(map.values());
+            }
+            Value::Array(items) => stack.extend(items),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// A retriever that fetches nothing: the daemon never follows a bridge's schema anywhere.
+struct Refuse;
+
+impl jsonschema::Retrieve for Refuse {
+    fn retrieve(
+        &self,
+        uri: &jsonschema::Uri<String>,
+    ) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+        Err(format!(
+            "{} is outside the schema, and is never fetched",
+            uri.as_str()
+        )
+        .into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn schemas_are_checked_without_fetching() {
+        let ok = [
+            json!({}),
+            json!(true),
+            json!({"type": "object", "properties": {"a": {"$ref": "#/$defs/a"}},
+                   "$defs": {"a": {"type": "string"}}}),
+            json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "string"}),
+            // A property named $ref is not a reference.
+            json!({"properties": {"$ref": {"type": "string"}}}),
+            // Linear patterns are fine.
+            json!({"pattern": "^[a-z]+(-[a-z]+)*$"}),
+            json!({"patternProperties": {"^x-[a-z]+$": {}}}),
+        ];
+        for schema in ok {
+            assert_eq!(compile(&schema).err(), None, "{schema}");
+        }
+        let bad = [
+            (json!(5), "", "not a JSON Schema"),
+            (json!({"type": "nothing"}), "type", "not a JSON Schema"),
+            (json!({"pattern": "("}), "pattern", "linear time"),
+            (
+                json!({"$ref": "https://example.com/s.json"}),
+                "",
+                "refers outside itself",
+            ),
+            (
+                json!({"items": {"$ref": "other.json#/a"}}),
+                "",
+                "refers outside itself",
+            ),
+            (
+                json!({"$dynamicRef": "file:///etc/passwd"}),
+                "",
+                "refers outside itself",
+            ),
+            (
+                json!({"$ref": "#/$defs/missing"}),
+                "$ref",
+                "points at nothing",
+            ),
+            (
+                json!({"$schema": "http://json-schema.org/draft-07/schema#"}),
+                "$schema",
+                "draft 2020-12",
+            ),
+        ];
+        for (schema, at, want) in bad {
+            let error = compile(&schema).unwrap_err();
+            assert_eq!(error.at, at, "{schema}: {error:?}");
+            assert!(error.message.contains(want), "{schema}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_that_needs_backtracking_never_compiles() {
+        for (schema, at) in [
+            (json!({"pattern": "^(?=a)a$"}), "pattern"),
+            (json!({"pattern": "^(?=.*\\d)(?=.*[a-z]).{8,}$"}), "pattern"),
+            (json!({"pattern": "a(?!b)"}), "pattern"),
+            (json!({"pattern": "(?<=a)b"}), "pattern"),
+            (json!({"pattern": "(?<!a)b"}), "pattern"),
+            (json!({"pattern": "(a)\\1"}), "pattern"),
+            (
+                json!({"properties": {"name": {"pattern": "(\\w+) \\1"}}}),
+                "properties.name.pattern",
+            ),
+            (
+                json!({"prefixItems": [{"pattern": "(?=x)"}]}),
+                "prefixItems[0].pattern",
+            ),
+            (
+                json!({"patternProperties": {"(?=x)y": {}}}),
+                "patternProperties.(?=x)y",
+            ),
+            (
+                json!({"patternProperties": {"(a)\\1": {}}}),
+                "patternProperties.(a)\\1",
+            ),
+        ] {
+            let error = compile(&schema).unwrap_err();
+            assert_eq!(error.at, at, "{schema}: {error:?}");
+            assert!(error.message.contains("linear time"), "{schema}: {error:?}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_over_the_size_limit_never_compiles() {
+        // A counted repetition of a class: about 2 MiB compiled.
+        let schema = json!({"pattern": "^(\\w{100}){1000}$"});
+        let error = compile(&schema).unwrap_err();
+        assert_eq!(error.at, "pattern", "{error:?}");
+        assert!(compile(&json!({"pattern": "^(\\w{10}){10}$"})).is_ok());
+    }
+
+    #[test]
+    fn problems_name_their_place() {
+        let validator = compile(&json!({"type": "object", "properties": {
+            "a": {"type": "array", "items": {"type": "string"}}}}))
+        .unwrap();
+        assert_eq!(first_problem(&validator, &json!({"a": ["x"]})), None);
+        let problem = first_problem(&validator, &json!({"a": ["x", 3]})).unwrap();
+        assert!(problem.starts_with("a[1]: "), "{problem}");
+        assert_eq!(dotted("/a~1b/0/c~0d"), "a/b[0].c~d");
+    }
+
+    #[test]
+    fn a_failing_any_of_is_named_at_its_value() {
+        let schema = compile(&json!({"type": "array", "items": {"anyOf": [
+            {"type": "string"},
+            {"type": "object", "properties": {"n": {"anyOf": [{"type": "integer"}, {"type": "null"}]}}}
+        ]}}))
+        .unwrap();
+        assert_eq!(first_problem(&schema, &json!(["a", {"n": 1}])), None);
+        assert_eq!(
+            first_problem(&schema, &json!(["a", {"n": 1}, 3])).as_deref(),
+            Some("[2]: matches none of its anyOf")
+        );
+        // A one-of whose branches both hold has no single place.
+        let one = compile(&json!({"oneOf": [{"type": "number"}, {"type": "integer"}]})).unwrap();
+        assert!(
+            first_problem(&one, &json!(5))
+                .unwrap()
+                .contains("more than one")
+        );
+        assert_eq!(
+            first_problem(&one, &json!("x")).as_deref(),
+            Some("matches none of its oneOf")
+        );
+        let not = compile(&json!({"items": {"not": {"type": "null"}}})).unwrap();
+        assert_eq!(
+            first_problem(&not, &json!([1, null])).as_deref(),
+            Some("[1]: matches what its not forbids")
+        );
+    }
+
+    #[test]
+    fn a_problem_is_cut_on_a_character() {
+        // A type error prints the value: 1 MiB of a three-byte character.
+        let schema = compile(&json!({"items": {"type": "number"}})).unwrap();
+        let value = json!(["€".repeat(350_000)]);
+        let problem = first_problem(&schema, &value).unwrap();
+        assert!(problem.len() <= MAX_PROBLEM_BYTES, "{}", problem.len());
+        assert!(problem.starts_with("[0]: \"€€"), "{problem}");
+        assert!(problem.ends_with('…'), "{problem}");
+        for max in 0..12 {
+            let text = cut("a€b€".repeat(4), max);
+            assert!(text.len() <= max.max('…'.len_utf8()), "{max}: {text}");
+        }
+        assert_eq!(cut("short".to_owned(), 5), "short");
+    }
+
+    #[test]
+    fn formats_and_contents_are_annotations() {
+        // What the bound leans on: these check nothing in 2020-12, so decoding or parsing a
+        // string never happens.
+        for (schema, value) in [
+            (json!({"format": "email"}), json!("x")),
+            (json!({"format": "regex"}), json!("(")),
+            (json!({"contentEncoding": "base64"}), json!("!!!")),
+            (json!({"contentMediaType": "application/json"}), json!("{")),
+            (
+                json!({"contentMediaType": "application/json", "contentSchema": {"type": "null"}}),
+                json!("1"),
+            ),
+        ] {
+            assert_eq!(
+                first_problem(&compile(&schema).unwrap(), &value),
+                None,
+                "{schema}"
+            );
+        }
+    }
+
+    /// Schemas with every kind of keyword the locator meets, and values that break each.
+    fn corpus() -> (Vec<Value>, Vec<Value>) {
+        let schemas = vec![
+            json!({"type": "string"}),
+            json!({"type": ["integer", "null"]}),
+            json!({"enum": ["a", "b"]}),
+            json!({"enum": [1, "a", [1], {"k": 1}]}),
+            json!({"const": {"a": [1, 2]}}),
+            json!({"multipleOf": 2}),
+            json!({"maximum": 3, "exclusiveMinimum": 0}),
+            json!({"exclusiveMaximum": 3, "minimum": 0}),
+            json!({"minLength": 2, "maxLength": 3, "pattern": "^[a-z]+$"}),
+            json!({"minItems": 1, "maxItems": 2, "uniqueItems": true}),
+            json!({"contains": {"type": "string"}, "minContains": 2, "maxContains": 3}),
+            json!({"minProperties": 1, "maxProperties": 2, "required": ["a"]}),
+            json!({"dependentRequired": {"a": ["b"]}}),
+            json!({"properties": {"a": {"type": "integer"}, "b": {"items": {"type": "string"}}}}),
+            json!({"patternProperties": {"^x": {"type": "null"}}, "additionalProperties": false}),
+            json!({"prefixItems": [{"type": "integer"}, {"type": "string"}], "items": false}),
+            json!({"items": {"properties": {"n": {"minimum": 0}}}}),
+            json!({"propertyNames": {"maxLength": 1}}),
+            json!({"dependentSchemas": {"a": {"required": ["c"]}}}),
+            json!({"allOf": [{"type": "object"}, {"required": ["a"]}]}),
+            json!({"anyOf": [{"type": "string"}, {"items": {"type": "integer"}}]}),
+            json!({"oneOf": [{"type": "integer"}, {"type": "string"}]}),
+            json!({"not": {"type": "array"}}),
+            json!({"if": {"type": "integer"}, "then": {"minimum": 5}, "else": {"type": "string"}}),
+            json!({"$defs": {"p": {"$anchor": "p", "type": "integer", "minimum": 1}},
+                   "properties": {"a": {"$ref": "#p"}, "b": {"$ref": "#/$defs/p"}}}),
+            json!({"properties": {"a/b": {"type": "string"}, "c d": {"$ref": "#/properties/a~1b"}}}),
+            json!({"type": ["object", "integer"], "properties": {"next": {"$ref": "#"}}}),
+            json!({"$defs": {"node": {"type": "object", "required": ["v"],
+                       "properties": {"v": {"type": "integer"}, "kids": {"items": {"$ref": "#/$defs/node"}}},
+                       "anyOf": [{"properties": {"v": {"minimum": 0}}}, {"required": ["neg"]}]}},
+                   "$ref": "#/$defs/node"}),
+            json!({"items": {"oneOf": [{"type": "integer"}, {"anyOf": [{"type": "string"}, {"type": "null"}]}]},
+                   "maxItems": 4}),
+            json!({"properties": {
+                "50%": {"anyOf": [{"type": "integer"}, {"type": "string"}]},
+                "a b#c\u{e9}": {"not": {"type": "null"}}}}),
+            json!(false),
+            json!(true),
+        ];
+        let values = vec![
+            json!(null),
+            json!(true),
+            json!(0),
+            json!(4),
+            json!(7),
+            json!(1.5),
+            json!(-3),
+            json!(""),
+            json!("abc"),
+            json!("A b"),
+            json!([]),
+            json!([1, 2, 2]),
+            json!([1, "a"]),
+            json!(["a", "b", "c", "d"]),
+            json!([{"n": -1}]),
+            json!({}),
+            json!({"a": 1}),
+            json!({"a": "x", "b": [1]}),
+            json!({"a": 1, "b": ["x"], "c": 3}),
+            json!({"x1": null, "y": 1}),
+            json!({"a": [1, 2]}),
+            json!({"a/b": "x", "c d": 3}),
+            json!({"next": {"next": "no"}}),
+            json!({"v": 1, "kids": [{"v": -1, "kids": [{"v": "x"}]}]}),
+            json!({"v": 1, "kids": [{"v": 2}, {"v": -1, "neg": true}]}),
+            json!({"50%": [], "a b#c\u{e9}": 1}),
+            json!({"50%": 5, "a b#c\u{e9}": null}),
+        ];
+        (schemas, values)
+    }
+
+    #[test]
+    fn the_locator_holds_what_the_schema_holds_and_names_true_places() {
+        let (schemas, values) = corpus();
+        let mut errors = 0;
+        for schema in &schemas {
+            let compiled = compile(schema).unwrap();
+            let Some(locate) = &compiled.locate else {
+                panic!("no locator for {schema}");
+            };
+            for value in &values {
+                let holds = compiled.check.is_valid(value);
+                let found = locate.validate(value).err();
+                // It accepts at least what the schema does.
+                if holds {
+                    assert!(found.is_none(), "{schema} {value}: {found:?}");
+                    continue;
+                }
+                let Some(found) = found else {
+                    // Only a one-of with two branches holding.
+                    assert!(schema.to_string().contains("oneOf"), "{schema} {value}");
+                    continue;
+                };
+                errors += 1;
+                // Its place is one the schema's own errors name.
+                let theirs: Vec<String> = compiled
+                    .check
+                    .iter_errors(value)
+                    .map(|e| e.instance_path().as_str().to_owned())
+                    .collect();
+                let place = found.instance_path().as_str().to_owned();
+                assert!(
+                    theirs.contains(&place),
+                    "{schema} {value}: {place} not in {theirs:?}"
+                );
+                // With one error, not under an anyOf or oneOf, it is that error's.
+                let first = compiled.check.validate(value).unwrap_err();
+                let under = first.schema_path().as_str();
+                if theirs.len() == 1 && !under.contains("anyOf") && !under.contains("oneOf") {
+                    assert_eq!(place, theirs[0], "{schema} {value}");
+                    if !under.ends_with("/not") {
+                        assert_eq!(found.to_string(), first.to_string(), "{schema} {value}");
+                    }
+                }
+            }
+        }
+        assert!(errors > 300, "{errors}");
+    }
+}

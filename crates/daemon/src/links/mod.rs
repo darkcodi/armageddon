@@ -43,7 +43,7 @@ use armageddon_proto::{BridgeId, BridgeState, Hello, LoopbackUrl, ScopeId};
 use jiff::Timestamp;
 use serde_json::Value;
 use tokio::runtime::Handle;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 pub use requests::check_result;
@@ -121,6 +121,9 @@ struct Link {
     /// counter it holds survives a hello that changes neither.
     client: Option<Arc<BridgeClient>>,
     permits: Arc<Semaphore>,
+    /// One permit: the bridge's schema checks (its params and its results) run one at a time,
+    /// so a bridge that sends many outcomes at once holds one blocking thread, not one per push.
+    checks: Arc<Semaphore>,
     health: Health,
     /// Command mode: the start of the process that answered `restart_required` (SPEC §9.3).
     restart_required: Option<Timestamp>,
@@ -138,6 +141,7 @@ impl Link {
             known: None,
             client: None,
             permits: Arc::new(Semaphore::new(1)),
+            checks: Arc::new(Semaphore::new(1)),
             health: Health::default(),
             restart_required: None,
             health_task: None,
@@ -281,6 +285,14 @@ impl Links {
     }
 
     /// A bridge the registry has: registered, or loaded at start.
+    /// The bridge's turn to check a value against its schemas (see `Link::checks`), once the
+    /// checks before it have ended; `None` for a bridge Links doesn't know. The caller bounds the
+    /// wait: one check takes at most a few seconds (`crate::schema`'s bound).
+    pub async fn check_turn(&self, id: &BridgeId) -> Option<OwnedSemaphorePermit> {
+        let checks = lock(&self.bridges).get(id)?.checks.clone();
+        checks.acquire_owned().await.ok()
+    }
+
     pub fn add(&self, id: &BridgeId, url_mode: bool, enabled: bool, since: Timestamp) {
         let mut bridges = lock(&self.bridges);
         bridges

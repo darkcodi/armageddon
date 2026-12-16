@@ -391,7 +391,14 @@ Errors: `422 invalid_hello`, with `error.problems: [{ "path": "scopes[1].id", "m
 - for a URL-mode bridge, a `base_url` other than the one registered for it (§7.1);
 - a `pattern` or a `patternProperties` key that needs backtracking (a lookahead, a lookbehind,
   a backreference), or that compiles to more than 1 MiB: the daemon matches bridges' patterns
-  in linear time.
+  in linear time;
+- a schema that has a `$ref` cycle that stays on one value, applies more than 64 subschemas to
+  one value (counted once per way each is reached; an `enum` other than of strings or of
+  integers, a `const` array or object, and `dependentRequired` count once more for each value
+  they hold), or uses `$id` below its root, `$dynamicRef`,
+  `$dynamicAnchor`, `unevaluatedProperties`, `unevaluatedItems`, `dependencies` or
+  `additionalItems`: the daemon bounds what checking a value against a bridge's schema costs.
+  The problem names the schema's path and, for the count, an example place in the value.
 
 ### 8.2 `POST /v1/events`
 

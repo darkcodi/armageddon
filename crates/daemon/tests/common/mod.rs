@@ -5,6 +5,7 @@
 #![allow(dead_code)]
 
 pub mod fake;
+pub mod shapes;
 
 use std::path::Path;
 use std::sync::Arc;

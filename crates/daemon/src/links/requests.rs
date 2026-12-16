@@ -4,7 +4,7 @@
 //! past its deadline `expired`, after a restart too. An outcome, on time or late, decides the
 //! final state (§13.2: late results are still stored).
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use armageddon_bridge::{BridgeClient, CallError, PreparedRequest, RequestDelivery, TokioPacer};
@@ -61,7 +61,27 @@ impl Links {
             params,
             deadline: deadline.into(),
         };
-        check_params(&call, &callable.known.schemas)?;
+        // On a blocking thread, in the bridge's turn: a vendor kind's params are checked
+        // against its schema, which can take a few seconds on a large value.
+        let turn = tokio::time::timeout(self.config.timeouts.call, self.check_turn(id))
+            .await
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                ApiError::new(
+                    ApiErrorCode::Unavailable,
+                    "the bridge's checks are busy; try again",
+                )
+            })?;
+        let schemas = callable.known.schemas.clone();
+        let (call, checked) = tokio::task::spawn_blocking(move || {
+            let checked = check_params(&call, &schemas);
+            drop(turn);
+            (call, checked)
+        })
+        .await
+        .map_err(|e| ApiError::new(ApiErrorCode::Internal, format!("params unchecked: {e}")))?;
+        checked?;
         let prepared = PreparedRequest::new(&call)
             .map_err(|e| ApiError::invalid_params(Some("params".into()), e.to_string()))?;
 
@@ -102,6 +122,7 @@ impl Links {
             deadline,
             timer: self.timer.clone(),
             store: self.store.clone(),
+            links: self.me.clone(),
             _counted: Counted::new(&self.tasks),
         };
         if let Some(link) = lock(&self.bridges).get_mut(id)
@@ -162,14 +183,28 @@ fn check_params(call: &RequestCall, schemas: &Schemas) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// `check`'s answer, or, if it panics, the result marked as not checked: the outcome still
+/// decides its request, and a result the daemon couldn't check is never given out.
+fn guarded(check: impl FnOnce() -> ResultCheck) -> ResultCheck {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(check)).unwrap_or_else(|_| {
+        tracing::error!("a result's check failed; it is kept, marked as not checked");
+        ResultCheck::Invalid("the daemon could not check this result".to_owned())
+    })
+}
+
 /// Whether an outcome's result is what its kind gives: a standard kind's by proto's types, a
 /// vendor kind's by its hello's `result_schema`. A result that isn't is stored, marked, with
-/// the first problem. CPU work on up to 4 MiB: run it on a blocking thread.
+/// the first problem. CPU work on up to 4 MiB: run it on a blocking thread, in the bridge's
+/// turn (`Links::check_turn`). A check that fails marks the result as not checked.
 pub fn check_result(
     kind: &RequestKind,
     outcome: &RequestOutcome,
     schemas: &Schemas,
 ) -> ResultCheck {
+    guarded(|| check(kind, outcome, schemas))
+}
+
+fn check(kind: &RequestKind, outcome: &RequestOutcome, schemas: &Schemas) -> ResultCheck {
     let Some(result) = &outcome.result else {
         return ResultCheck::None;
     };
@@ -214,6 +249,8 @@ struct Send {
     deadline: jiff::Timestamp,
     timer: Arc<dyn Timer>,
     store: StoreHandle,
+    /// For the bridge's turn to check a final answer.
+    links: Weak<Links>,
     _counted: Counted,
 }
 
@@ -244,12 +281,22 @@ impl Send {
             RequestDelivery::Final(outcome) => {
                 let kind = self.kind.clone();
                 let known = self.known.clone();
+                let turn = self.links.upgrade();
+                let turn = match &turn {
+                    Some(links) => links.check_turn(&self.bridge).await,
+                    None => None,
+                };
                 let checked = tokio::task::spawn_blocking(move || {
                     let check = check_result(&kind, &outcome, &known.schemas);
+                    drop(turn);
                     (outcome, check)
                 })
                 .await;
                 let Ok((outcome, check)) = checked else {
+                    tracing::error!(
+                        bridge = %self.bridge,
+                        "a final outcome's check was cancelled; the request will expire"
+                    );
                     return;
                 };
                 self.store
@@ -310,5 +357,20 @@ pub(super) async fn sweeper(timer: Arc<dyn Timer>, store: StoreHandle, sweep: Ar
             () = timer.sleep_until(wake) => {}
             () = sweep.notified() => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_check_that_fails_keeps_the_result_marked_unchecked() {
+        assert_eq!(guarded(|| ResultCheck::Valid), ResultCheck::Valid);
+        let failed = guarded(|| panic!("a dependency's bug"));
+        assert_eq!(
+            failed,
+            ResultCheck::Invalid("the daemon could not check this result".to_owned())
+        );
     }
 }

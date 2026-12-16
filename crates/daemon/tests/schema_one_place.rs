@@ -1,4 +1,4 @@
-//! A bridge's schema is compiled in one place only, `schema.rs`, with the linear-time pattern
+//! A bridge's schema is compiled in one place only, `schema/mod.rs`, with the linear-time pattern
 //! engine (SPEC §8.1): no other file of the daemon builds a validator.
 
 #![allow(clippy::unwrap_used, clippy::panic)]
@@ -17,13 +17,13 @@ fn sources(dir: &Path, out: &mut Vec<std::path::PathBuf>) {
 }
 
 #[test]
-fn only_schema_rs_builds_a_validator() {
+fn only_schema_mod_rs_builds_a_validator() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     sources(&src, &mut files);
     assert!(files.len() > 5, "{files:?}");
     for file in files {
-        if file.ends_with("schema.rs") {
+        if file.ends_with("schema/mod.rs") {
             continue;
         }
         let text = std::fs::read_to_string(&file).unwrap();

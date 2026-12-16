@@ -9,16 +9,15 @@ use armageddon_core::store::Mode;
 use armageddon_proto::hello::{Warning, WarningCode};
 use armageddon_proto::vocab::RequestKind;
 use armageddon_proto::{Hello, Problem};
-use jsonschema::Validator;
 use serde_json::Value;
 
-use crate::schema;
+use crate::schema::{self, Compiled};
 
 /// A hello's vendor request kinds' schemas, compiled once when it is accepted (SPEC §13.4).
 #[derive(Clone, Default)]
 pub struct Schemas {
-    pub params: HashMap<RequestKind, Arc<Validator>>,
-    pub results: HashMap<RequestKind, Arc<Validator>>,
+    pub params: HashMap<RequestKind, Arc<Compiled>>,
+    pub results: HashMap<RequestKind, Arc<Compiled>>,
 }
 
 impl std::fmt::Debug for Schemas {
@@ -50,8 +49,8 @@ pub fn check(hello: &Hello, registered: &Mode) -> Result<Schemas, Vec<Problem>> 
     let mut compiled = HashMap::new();
     for (path, schema) in schemas(hello) {
         match schema::compile(schema) {
-            Ok(validator) => {
-                compiled.insert(path, Arc::new(validator));
+            Ok(schema) => {
+                compiled.insert(path, Arc::new(schema));
             }
             Err(e) => problems.push(Problem::new(e.path_below(&path), e.message)),
         }

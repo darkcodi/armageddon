@@ -13,7 +13,9 @@ use armageddon_core::clock::SystemClock;
 use armageddon_core::token::Token;
 use armageddon_proto::BridgeState;
 use armageddond::ingest::{BindError, IngestServer};
-use common::{Answer, Daemon, SECOND, config, event, events, gzip, hello, id, start, stored};
+use common::{
+    Answer, Daemon, SECOND, config, event, events, gzip, hello, id, shapes, start, stored,
+};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -417,6 +419,66 @@ async fn each_thing_section_8_1_lists_is_a_problem_of_its_own() {
         let found = problems(&d, &token, change).await;
         assert!(found.iter().any(|(p, _)| p == path), "{path}: {found:?}");
     }
+
+    // What checking a value against a schema would cost (SPEC §8.1), at the schema's own path,
+    // with an example place in the value.
+    let costly: Vec<(&str, Value, &str)> = vec![
+        (
+            "settings_schema",
+            shapes::chain(30),
+            "the value itself meets",
+        ),
+        (
+            "settings_schema",
+            shapes::crossing(30),
+            "the value itself meets",
+        ),
+        (
+            "settings_schema",
+            shapes::ladder(6, 16),
+            "a value at [0+] meets",
+        ),
+        ("settings_schema", shapes::following(), "a value at c.c"),
+        (
+            "settings_schema",
+            shapes::comments_inside(),
+            "a value at replies[0+]",
+        ),
+        (
+            "settings_schema.$defs.a.$ref",
+            json!({"$defs": {"a": {"$ref": "#/$defs/b"}, "b": {"allOf": [{"$ref": "#/$defs/a"}]}},
+                   "$ref": "#/$defs/a"}),
+            "never moves to a child",
+        ),
+        (
+            "settings_schema.properties.a.$id",
+            json!({"properties": {"a": {"$id": "urn:x"}}}),
+            "$id only at its root",
+        ),
+        (
+            "settings_schema.$dynamicRef",
+            json!({"$dynamicRef": "#meta"}),
+            "",
+        ),
+        (
+            "settings_schema.unevaluatedProperties",
+            json!({"unevaluatedProperties": false}),
+            "",
+        ),
+        (
+            "settings_schema.items.unevaluatedItems",
+            json!({"items": {"unevaluatedItems": false}}),
+            "",
+        ),
+    ];
+    for (path, schema, words) in costly {
+        let found = problems(&d, &token, |h| h["settings_schema"] = schema).await;
+        assert!(
+            found.iter().any(|(p, m)| p == path && m.contains(words)),
+            "{path}: {found:?}"
+        );
+    }
+
     let found = problems(&d, &token, |h| {
         h["base_url"] = json!("http://127.0.0.1:47901")
     })
@@ -438,6 +500,39 @@ async fn each_thing_section_8_1_lists_is_a_problem_of_its_own() {
     // Nothing was kept from any of them.
     let bridge = id("slack");
     assert!(!d.store.call(move |s| s.has_hello(&bridge)).await.unwrap());
+    d.close().await;
+}
+
+#[tokio::test]
+async fn a_schema_meeting_64_subschemas_at_a_value_is_accepted() {
+    let (_data, d, token) = ready(config()).await;
+    // The boundary: 64 applications at an item, accepted; 65, refused.
+    let at = |extra: usize| json!({"items": {"allOf": vec![json!(true); extra]}});
+    let answer = d
+        .post("/v1/hello", &token, &{
+            let mut h = hello(URL);
+            h["settings_schema"] = at(63);
+            h
+        })
+        .await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    let found = problems(&d, &token, |h| h["settings_schema"] = at(64)).await;
+    assert_eq!(found[0].0, "settings_schema", "{found:?}");
+    assert!(
+        found[0]
+            .1
+            .contains("a value at [0+] meets 65 subschema applications"),
+        "{found:?}"
+    );
+    // The comment tree with its shared part beside the anyOf, accepted.
+    let answer = d
+        .post("/v1/hello", &token, &{
+            let mut h = hello(URL);
+            h["settings_schema"] = shapes::comments_beside();
+            h
+        })
+        .await;
+    assert_eq!(answer.status, 200, "{answer:?}");
     d.close().await;
 }
 

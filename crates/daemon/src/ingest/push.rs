@@ -165,9 +165,20 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
 
     // The schemas are compiled on a blocking thread: CPU work, and a dependency that could
     // panic on odd input must not take a worker down.
+    // In the bridge's turn (`Links::check_turn`), which the blocking task holds until it ends.
     let checked = Arc::new(parsed);
     let checking = checked.clone();
-    let checks = tokio::task::spawn_blocking(move || hello::check(&checking, &mode));
+    let links = ingest.links.clone();
+    let caller = push.caller.clone();
+    let checks = async move {
+        let turn = links.check_turn(&caller).await;
+        tokio::task::spawn_blocking(move || {
+            let checked = hello::check(&checking, &mode);
+            drop(turn);
+            checked
+        })
+        .await
+    };
     let schemas = match tokio::time::timeout_at(push.deadline, checks).await {
         Err(_) => {
             return Err(stop(ApiError::unavailable(
@@ -334,17 +345,27 @@ pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Respons
                 .known(&id)
                 .map(|k| k.schemas.clone())
                 .unwrap_or_default();
-            let checking = tokio::task::spawn_blocking(move || {
-                requests
-                    .into_iter()
-                    .map(|(index, outcome)| {
-                        let check = kinds
-                            .get(&outcome.request_id)
-                            .map(|kind| check_result(kind, &outcome, &schemas));
-                        (index, outcome, check)
-                    })
-                    .collect::<Vec<_>>()
-            });
+            // In the bridge's turn, held by the blocking task until its checks end: a push past
+            // its deadline still frees the turn only when its work is done.
+            let links = ingest.links.clone();
+            let bridge = id.clone();
+            let checking = async move {
+                let turn = links.check_turn(&bridge).await;
+                tokio::task::spawn_blocking(move || {
+                    let checked = requests
+                        .into_iter()
+                        .map(|(index, outcome)| {
+                            let check = kinds
+                                .get(&outcome.request_id)
+                                .map(|kind| check_result(kind, &outcome, &schemas));
+                            (index, outcome, check)
+                        })
+                        .collect::<Vec<_>>();
+                    drop(turn);
+                    checked
+                })
+                .await
+            };
             let checked = match tokio::time::timeout_at(push.deadline, checking).await {
                 Ok(Ok(checked)) => checked,
                 Ok(Err(_)) => {

@@ -874,3 +874,238 @@ async fn scan_now_asks_for_a_scan_of_its_scopes_due_in_five_minutes() {
     assert_eq!(unknown.details.path.as_deref(), Some("scopes[1]"));
     s.d.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridge_s_checks_take_turns() {
+    let s = setup().await;
+    let token = url_bridge(&s, |_| {}).await;
+    let slack = id("slack");
+    let mut rids = Vec::new();
+    for q in ["a", "b", "c", "d"] {
+        let rid =
+            s.d.links
+                .request(
+                    &slack,
+                    kind("x.slack.lookup"),
+                    params(json!({"q": q})),
+                    in_(&s.timer, MINUTE),
+                )
+                .await
+                .unwrap();
+        until_state(&s.d, &rid, RequestState::Sent).await;
+        rids.push(rid);
+    }
+
+    // One turn: while it is held, no other is given.
+    let turn = s.d.links.check_turn(&slack).await.unwrap();
+    let another = tokio::time::timeout(Duration::from_millis(50), s.d.links.check_turn(&slack));
+    assert!(another.await.is_err());
+
+    // Four outcomes pushed at once, a request's params and a hello all wait for it.
+    let post = |path: &str, body: Value| {
+        let request = reqwest::Client::new()
+            .post(format!("{}{path}", s.d.base))
+            .header("authorization", format!("Bearer {}", token.expose()))
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&body).unwrap());
+        async move { request.send().await.unwrap().status().as_u16() }
+    };
+    let mut waiting = tokio::task::JoinSet::new();
+    for rid in &rids {
+        let body = outcome(
+            rid,
+            "completed",
+            "2026-12-15T10:00:00Z",
+            json!({"found": 1}),
+        );
+        waiting.spawn(post("/v1/outcomes", body));
+    }
+    let (links, deadline) = (s.d.links.clone(), in_(&s.timer, MINUTE));
+    waiting.spawn(async move {
+        let asked = links
+            .request(
+                &id("slack"),
+                kind("x.slack.lookup"),
+                params(json!({"q": "e"})),
+                deadline,
+            )
+            .await;
+        if asked.is_ok() { 200 } else { 500 }
+    });
+    waiting.spawn(post("/v1/hello", full_hello(&s.fake.url, |_| {})));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(waiting.len(), 6);
+    assert!(waiting.try_join_next().is_none());
+    for rid in &rids {
+        assert_eq!(request(&s.d, rid).await.state, RequestState::Sent);
+    }
+
+    drop(turn);
+    while let Some(status) = waiting.join_next().await {
+        assert_eq!(status.unwrap(), 200);
+    }
+    for rid in &rids {
+        assert_eq!(request(&s.d, rid).await.state, RequestState::Completed);
+    }
+
+    // A final answer the bridge gives as it is sent waits for the turn too.
+    s.fake.hold(true);
+    *s.fake.state.final_outcome.lock().unwrap() = Some(json!({
+        "status": "completed", "at": "2026-12-15T10:00:00Z", "result": {"found": 1}
+    }));
+    let sent = s.fake.requests().len();
+    let rid =
+        s.d.links
+            .request(
+                &slack,
+                kind("x.slack.lookup"),
+                params(json!({"q": "f"})),
+                in_(&s.timer, MINUTE),
+            )
+            .await
+            .unwrap();
+    until("the request at the bridge", || {
+        s.fake.requests().len() > sent
+    })
+    .await;
+    let turn = s.d.links.check_turn(&slack).await.unwrap();
+    s.fake.hold(false);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(request(&s.d, &rid).await.state, RequestState::Created);
+    drop(turn);
+    until_state(&s.d, &rid, RequestState::Completed).await;
+    s.d.close().await;
+}
+
+/// A vendor kind whose params take a few hundred milliseconds to check: 63 subschemas over each
+/// of two million numbers.
+fn slow_params(h: &mut Value) {
+    h["request_kinds"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"kind": "x.slack.bulk",
+                     "params_schema": {"properties": {"n": numbers_63()}}}));
+}
+
+fn numbers_63() -> Value {
+    let all: Vec<Value> = (0..63)
+        .map(|i| json!({"type": "number", "minimum": -i - 1}))
+        .collect();
+    json!({"items": {"allOf": all}})
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn params_are_checked_off_the_runtime() {
+    let s = setup().await;
+    url_bridge(&s, slow_params).await;
+    let n = Value::Array(vec![json!(1); 2_000_000]);
+    // What the check takes, here, alone.
+    let schema = armageddond::schema::compile(&numbers_63()).unwrap();
+    let t = std::time::Instant::now();
+    assert_eq!(armageddond::schema::first_problem(&schema, &n), None);
+    let check = t.elapsed();
+    assert!(check > Duration::from_millis(100), "{check:?}");
+
+    // On this one thread, a task that ticks: the longest it waits between ticks while the
+    // request is asked is what the runtime was kept from.
+    let gap = Arc::new(std::sync::Mutex::new(Duration::ZERO));
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ticker = {
+        let (gap, stop) = (gap.clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut last = std::time::Instant::now();
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                let now = std::time::Instant::now();
+                let mut gap = gap.lock().unwrap();
+                *gap = (*gap).max(now - last);
+                last = now;
+            }
+        })
+    };
+    tokio::task::yield_now().await;
+    let asked =
+        s.d.links
+            .request(
+                &id("slack"),
+                kind("x.slack.bulk"),
+                params(json!({"n": n})),
+                in_(&s.timer, MINUTE),
+            )
+            .await;
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    ticker.await.unwrap();
+    // Checked, whatever came of it after.
+    if let Err(e) = &asked {
+        assert_ne!(e.details.path.as_deref(), Some("params.n"), "{e:?}");
+    }
+    let gap = *gap.lock().unwrap();
+    assert!(
+        gap < check / 2,
+        "the runtime waited {gap:?}; the check takes {check:?}"
+    );
+    s.d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stored_hello_whose_schema_is_now_refused_is_not_restored() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets: Arc<armageddon_core::secrets::MemorySecrets> = Arc::default();
+    let timer = Arc::new(ManualTimer::new(jiff::Timestamp::now()));
+    let fake = Fake::start().await;
+    let open = || {
+        start_with(
+            data.path(),
+            secrets.clone(),
+            config(),
+            timer.clone(),
+            LinksConfig::default(),
+        )
+    };
+    let d = open().await;
+    let token = d.register_url("slack", &fake.url).await;
+    d.hello(&token, &fake.url).await;
+    // A hello kept before the daemon bounded what a check costs: its settings' schema applies
+    // itself to one value without end.
+    let mut kept = hello(&fake.url);
+    kept["settings_schema"] =
+        json!({"$defs": {"a": {"allOf": [{"$ref": "#/$defs/a"}]}}, "$ref": "#/$defs/a"});
+    let kept: armageddon_proto::Hello = serde_json::from_value(kept).unwrap();
+    let now = timer.now();
+    d.store
+        .call(move |s| s.set_hello(&id("slack"), &kept, now))
+        .await
+        .unwrap();
+    d.close().await;
+
+    let d = open().await;
+    let e = d
+        .links
+        .request(
+            &id("slack"),
+            kind("test.ping"),
+            Map::new(),
+            in_(&timer, MINUTE),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ApiErrorCode::Unavailable, "{e:?}");
+    assert!(e.message.contains("hello"), "{e:?}");
+    let status = d.registry.status(&id("slack")).unwrap().status;
+    assert!(
+        matches!(status, BridgeStatus::Starting { .. }),
+        "{status:?}"
+    );
+    // Its next hello, with a schema the daemon accepts, makes it callable again.
+    d.hello(&token, &fake.url).await;
+    d.links
+        .request(
+            &id("slack"),
+            kind("test.ping"),
+            Map::new(),
+            in_(&timer, MINUTE),
+        )
+        .await
+        .unwrap();
+    d.close().await;
+}

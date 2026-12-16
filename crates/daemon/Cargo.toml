@@ -14,6 +14,8 @@ keyring-core.workspace = true
 libc.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 # The keyring's store for each OS, linked directly (the S4 answer).
 [target.'cfg(target_os = "macos")'.dependencies]

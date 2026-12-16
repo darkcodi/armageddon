@@ -2,6 +2,7 @@
 //! integration tests.
 
 pub mod keyring;
+pub mod log;
 pub mod registry;
 pub mod store;
 pub mod supervisor;

@@ -122,3 +122,50 @@ async fn no_hello_fails_check_one_at_the_deadline_and_the_run_ends() {
     assert!(report.failed());
     assert!(report.kept.is_none(), "a URL-mode run keeps no folder");
 }
+
+#[tokio::test]
+async fn a_label_that_hides_or_reorders_text_fails_check_one_at_its_path() {
+    let mut hello = hello();
+    hello["scopes"][0]["label"] = json!("DMs \u{202e}gnp.exe");
+    let why = only_check_one_failed(&checked(hello).await);
+    assert!(why.contains("scopes[0].label: holds U+202E"), "{why}");
+}
+
+#[tokio::test]
+async fn schemas_over_256_kib_fail_check_one_at_their_path() {
+    let mut hello = hello();
+    let properties: serde_json::Map<String, Value> = (0..10_000)
+        .map(|i| (format!("p{i:05}"), json!({"type": "string"})))
+        .collect();
+    hello["settings_schema"] = json!({"type": "object", "properties": properties});
+    let why = only_check_one_failed(&checked(hello).await);
+    assert!(
+        why.contains("settings_schema: the hello's schemas hold"),
+        "{why}"
+    );
+}
+
+/// SPEC §8.1: patterns run in linear time. `^(a+)+$` takes a backtracking engine exponential
+/// time on `aaa…a!`; check 1's daemon accepts it and matches in one pass.
+#[test]
+fn a_catastrophic_pattern_is_accepted_and_matches_in_linear_time() {
+    let mut hello = hello();
+    hello["settings_schema"] = json!({"type": "object", "properties": {
+        "handle": {"type": "string", "pattern": "^(a+)+$"}}});
+    let hello: armageddon_proto::Hello = serde_json::from_value(hello).unwrap();
+    let mode = armageddon_core::store::Mode::Url(BASE_URL.try_into().unwrap());
+    assert!(armageddond::ingest::hello::check(&hello, &mode).is_ok());
+
+    let schema =
+        armageddond::schema::compile(&json!({"type": "string", "pattern": "^(a+)+$"})).unwrap();
+    let text = json!(format!("{}!", "a".repeat(1024 * 1024)));
+    let started = Instant::now();
+    let problem = armageddond::schema::first_problem(&schema, &text).unwrap();
+    // ~30 ms in debug; a backtracking engine wouldn't end.
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(problem.ends_with("does not match \"^(a+)+$\""), "{problem}");
+}

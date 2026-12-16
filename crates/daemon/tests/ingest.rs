@@ -893,6 +893,38 @@ async fn status_is_kept_and_replaced() {
     d.close().await;
 }
 
+/// A status message is an outside system's report: cut to 300 characters and cleaned of what
+/// hides or reorders text, never refused (SPEC §8.5).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_message_is_kept_cut_and_cleaned() {
+    let (_data, d, token) = ready(config()).await;
+    d.hello(&token, URL).await;
+    let raw = format!("Source: \u{202e}fdp.exe\u{2029}{}", "y".repeat(400));
+    let answer = d
+        .post(
+            "/v1/status",
+            &token,
+            &json!({"state": "error", "message": raw}),
+        )
+        .await;
+    assert_eq!(answer.status, 204);
+    let message = d.status.get(&id("slack")).unwrap().message.unwrap();
+    assert_eq!(message.chars().count(), 300);
+    assert!(message.starts_with("Source: fdp.exeyyy"), "{message}");
+    assert!(message.ends_with("y…"), "{message}");
+
+    let at_300 = "m".repeat(300);
+    d.post(
+        "/v1/status",
+        &token,
+        &json!({"state": "degraded", "message": at_300}),
+    )
+    .await;
+    let kept = d.status.get(&id("slack")).unwrap().message.unwrap();
+    assert_eq!(kept, "m".repeat(300));
+    d.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn coverage_answers_from_the_store() {
     let (_data, d, token) = ready(config()).await;

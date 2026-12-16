@@ -1217,6 +1217,30 @@ async fn proxy_child_calls_a_bridge() {
 // ---------------------------------------------------------------------------------------------
 // Health (SPEC §9.1).
 
+/// Health's message and version are the bridge's report: cut and cleaned, never refused, so a
+/// working bridge with a long or odd message still answers (SPEC §9.1).
+#[tokio::test]
+async fn a_health_message_is_kept_cut_and_cleaned() {
+    let fake = Fake::start(|_, _, _| {
+        Reply::Json(
+            200,
+            json!({
+                "state": "degraded",
+                "message": format!("Upstream \u{202e}vsc.exe\u{2028}{}", "q".repeat(400)),
+                "version": format!("2.{}", "0".repeat(200))
+            }),
+        )
+    })
+    .await;
+    let health = fake.client().health().await.result.unwrap();
+    assert_eq!(health.state, BridgeState::Degraded);
+    let message = health.message.unwrap();
+    assert_eq!(message.chars().count(), 300);
+    assert!(message.starts_with("Upstream vsc.exeqqq"), "{message}");
+    assert!(message.ends_with("q…"), "{message}");
+    assert_eq!(health.version.unwrap().chars().count(), 100);
+}
+
 #[tokio::test]
 async fn three_failed_health_checks_in_a_row_are_unreachable() {
     let fake = Fake::start(|index, _, _| match index {

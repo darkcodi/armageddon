@@ -3,7 +3,7 @@
 //! a change is a new step at the end.
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3];
+pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4];
 
 /// Times are integer nanoseconds since 1970, UTC ([`super::time`]).
 const V1: &str = r#"
@@ -154,4 +154,154 @@ CREATE TABLE requests (
 
 CREATE INDEX requests_by_bridge ON requests (bridge_id, created_at);
 CREATE INDEX requests_open ON requests (deadline) WHERE state IN ('created', 'sent');
+"#;
+
+/// Proposals and what the person does with them (plan §3.4, M4): workstreams as a stub, the
+/// proposals with their revisions and drafts, the approvals, the actions reserved for them, and
+/// Activity.
+///
+/// - A revision, an approval's terms and a reserved action's body are written once: triggers
+///   refuse to change or remove them. Only an approval's `withdrawn_at` is set, once.
+/// - An action names its approval by key, proposal and revision together, so the database itself
+///   refuses an action without the approval of that same revision (I1); an approval names a
+///   revision that exists.
+/// - A proposal's current revision must exist when its transaction commits.
+/// - `body` is the JCS bytes of the whole `POST /v1/actions` body, made once at reservation:
+///   the executor sends exactly those bytes on every attempt.
+/// - `actions.state` has no CHECK: M4-core-executor designs its states and guards the column.
+/// - `events_by_id` and `events_by_location` find what a proposal names: an event by id on any
+///   bridge, and the latest event in a channel.
+const V4: &str = r#"
+CREATE TABLE workstreams (
+  id         TEXT PRIMARY KEY,
+  title      TEXT NOT NULL,
+  state      TEXT NOT NULL CHECK (state IN ('next', 'doing', 'waiting', 'done', 'archived')),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE proposals (
+  seq           INTEGER PRIMARY KEY,
+  id            TEXT NOT NULL UNIQUE,
+  workstream_id TEXT REFERENCES workstreams (id),
+  created_at    INTEGER NOT NULL,
+  about         TEXT,
+  place         TEXT,
+  cause         TEXT,
+  why_now       TEXT,
+  bridge_id     TEXT,
+  kind          TEXT,
+  suggestion    TEXT,
+  revision      INTEGER,
+  state         TEXT NOT NULL,
+  state_name    TEXT NOT NULL CHECK (state_name IN ('pending', 'counting_down', 'sending', 'sent',
+                  'failed', 'not_sent', 'unknown', 'expired', 'stale', 'deferred', 'hidden',
+                  'rejected', 'dismissed', 'accepted')),
+  state_at      INTEGER NOT NULL,
+  needs_you     INTEGER NOT NULL CHECK (needs_you IN (0, 1)),
+  dev_key       TEXT UNIQUE,
+  CHECK (bridge_id IS NOT NULL AND kind IS NOT NULL AND revision IS NOT NULL AND suggestion IS NULL
+      OR bridge_id IS NULL AND kind IS NULL AND revision IS NULL AND suggestion IS NOT NULL),
+  FOREIGN KEY (id, revision) REFERENCES revisions (proposal_id, n) DEFERRABLE INITIALLY DEFERRED
+) STRICT;
+CREATE INDEX proposals_by_state      ON proposals (state_name, seq);
+CREATE INDEX proposals_needing_you   ON proposals (seq) WHERE needs_you = 1;
+CREATE INDEX proposals_by_workstream ON proposals (workstream_id, seq);
+
+CREATE TABLE revisions (
+  proposal_id   TEXT NOT NULL REFERENCES proposals (id),
+  n             INTEGER NOT NULL CHECK (n >= 1),
+  payload       TEXT NOT NULL,
+  preconditions TEXT NOT NULL,
+  payload_hash  TEXT NOT NULL,
+  packet        TEXT,
+  context       TEXT,
+  author        TEXT NOT NULL,
+  created_at    INTEGER NOT NULL,
+  PRIMARY KEY (proposal_id, n),
+  CHECK ((packet IS NULL) = (context IS NULL)),
+  CHECK (n > 1 OR packet IS NOT NULL)
+) STRICT;
+CREATE TRIGGER revisions_never_change BEFORE UPDATE ON revisions
+BEGIN SELECT RAISE(ABORT, 'a revision is never changed'); END;
+CREATE TRIGGER revisions_stay BEFORE DELETE ON revisions
+BEGIN SELECT RAISE(ABORT, 'a revision is never removed'); END;
+
+CREATE TABLE drafts (
+  proposal_id   TEXT PRIMARY KEY REFERENCES proposals (id),
+  base_revision INTEGER NOT NULL,
+  payload       TEXT NOT NULL,
+  saved_at      INTEGER NOT NULL,
+  FOREIGN KEY (proposal_id, base_revision) REFERENCES revisions (proposal_id, n)
+) STRICT;
+
+CREATE TABLE approvals (
+  idempotency_key TEXT PRIMARY KEY,
+  proposal_id     TEXT NOT NULL,
+  revision        INTEGER NOT NULL,
+  by              TEXT NOT NULL CHECK (by IN ('you', 'countdown', 'auto')),
+  at              INTEGER NOT NULL,
+  deadline        INTEGER NOT NULL,
+  withdrawn_at    INTEGER,
+  FOREIGN KEY (proposal_id, revision) REFERENCES revisions (proposal_id, n),
+  UNIQUE (idempotency_key, proposal_id, revision)
+) STRICT;
+CREATE INDEX approvals_by_proposal ON approvals (proposal_id);
+CREATE TRIGGER approvals_never_change
+BEFORE UPDATE OF idempotency_key, proposal_id, revision, by, at, deadline ON approvals
+BEGIN SELECT RAISE(ABORT, 'an approval is never changed'); END;
+CREATE TRIGGER approvals_withdrawn_once BEFORE UPDATE OF withdrawn_at ON approvals
+WHEN OLD.withdrawn_at IS NOT NULL OR NEW.withdrawn_at IS NULL
+BEGIN SELECT RAISE(ABORT, 'an approval is withdrawn once'); END;
+CREATE TRIGGER approvals_stay BEFORE DELETE ON approvals
+BEGIN SELECT RAISE(ABORT, 'an approval is never removed'); END;
+
+CREATE TABLE actions (
+  idempotency_key TEXT PRIMARY KEY,
+  proposal_id     TEXT NOT NULL,
+  revision        INTEGER NOT NULL,
+  bridge_id       TEXT NOT NULL,
+  body            BLOB NOT NULL,
+  state           TEXT NOT NULL,
+  reserved_at     INTEGER NOT NULL,
+  FOREIGN KEY (idempotency_key, proposal_id, revision)
+    REFERENCES approvals (idempotency_key, proposal_id, revision)
+) STRICT;
+CREATE INDEX actions_by_proposal ON actions (proposal_id);
+CREATE TRIGGER actions_body_never_changes
+BEFORE UPDATE OF idempotency_key, proposal_id, revision, bridge_id, body, reserved_at ON actions
+BEGIN SELECT RAISE(ABORT, 'a reserved action is never changed'); END;
+CREATE TRIGGER actions_stay BEFORE DELETE ON actions
+BEGIN SELECT RAISE(ABORT, 'a reserved action is never removed'); END;
+
+CREATE TABLE activity (
+  seq             INTEGER PRIMARY KEY,
+  id              TEXT NOT NULL UNIQUE,
+  at              INTEGER NOT NULL,
+  type            TEXT NOT NULL CHECK (type IN ('action', 'disposition', 'event', 'source')),
+  proposal_id     TEXT REFERENCES proposals (id),
+  workstream_id   TEXT REFERENCES workstreams (id),
+  idempotency_key TEXT REFERENCES approvals (idempotency_key),
+  CHECK (type NOT IN ('action', 'disposition') OR proposal_id IS NOT NULL),
+  CHECK ((type = 'action') = (idempotency_key IS NOT NULL))
+) STRICT;
+CREATE INDEX activity_by_proposal ON activity (proposal_id) WHERE proposal_id IS NOT NULL;
+CREATE TRIGGER activity_never_changes
+BEFORE UPDATE OF seq, id, at, type, proposal_id, workstream_id, idempotency_key ON activity
+BEGIN SELECT RAISE(ABORT, 'Activity is appended to, never changed'); END;
+CREATE TRIGGER activity_stays BEFORE DELETE ON activity
+BEGIN SELECT RAISE(ABORT, 'Activity is appended to, never changed'); END;
+
+CREATE TABLE feedback (
+  seq           INTEGER PRIMARY KEY,
+  proposal_id   TEXT NOT NULL REFERENCES proposals (id),
+  at            INTEGER NOT NULL,
+  not_like_this INTEGER NOT NULL CHECK (not_like_this IN (0, 1)),
+  text          TEXT
+) STRICT;
+CREATE INDEX feedback_by_proposal ON feedback (proposal_id);
+
+CREATE INDEX events_by_id       ON events (id);
+CREATE INDEX events_by_location ON events (bridge_id, json_extract(event, '$.location.ref'))
+  WHERE deleted = 0;
 "#;

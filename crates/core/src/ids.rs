@@ -1,6 +1,11 @@
-//! The ids the daemon makes (SPEC §6.3): `req_` and a ULID for a request.
+//! The ids the daemon makes (SPEC §6.3 and the local API's): a prefix and a ULID. `req_` for a
+//! request, `act_` for an action's idempotency key, `prop_`, `ws_` and `actv_` for a proposal, a
+//! workstream and an item of Activity.
 
-use armageddon_proto::RequestId;
+use std::fmt::Display;
+
+use armageddon_proto::local_api::{ActivityId, ProposalId, WorkstreamId};
+use armageddon_proto::{IdempotencyKey, RequestId};
 use jiff::Timestamp;
 
 use crate::token::RandomError;
@@ -11,10 +16,35 @@ const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 /// A new request id at `now`: `req_`, then 48 bits of milliseconds since 1970 and 80 random
 /// bits, in 26 characters. Ids made later sort after earlier ones, to the millisecond.
 pub fn request_id(now: Timestamp) -> Result<RequestId, RandomError> {
+    prefixed("req_", now)
+}
+
+/// A new idempotency key at `now`: `act_` and a ULID. Each approval has its own (I2).
+pub fn idempotency_key(now: Timestamp) -> Result<IdempotencyKey, RandomError> {
+    prefixed("act_", now)
+}
+
+pub fn proposal_id(now: Timestamp) -> Result<ProposalId, RandomError> {
+    prefixed("prop_", now)
+}
+
+pub fn workstream_id(now: Timestamp) -> Result<WorkstreamId, RandomError> {
+    prefixed("ws_", now)
+}
+
+pub fn activity_id(now: Timestamp) -> Result<ActivityId, RandomError> {
+    prefixed("actv_", now)
+}
+
+fn prefixed<T>(prefix: &str, now: Timestamp) -> Result<T, RandomError>
+where
+    T: for<'a> TryFrom<&'a str>,
+    for<'a> <T as TryFrom<&'a str>>::Error: Display,
+{
     let mut random = [0u8; 10];
     getrandom::fill(&mut random).map_err(|e| RandomError(e.to_string()))?;
-    let text = format!("req_{}", ulid(now, random));
-    RequestId::try_from(text.as_str()).map_err(|e| RandomError(e.to_string()))
+    let text = format!("{prefix}{}", ulid(now, random));
+    T::try_from(text.as_str()).map_err(|e| RandomError(e.to_string()))
 }
 
 fn ulid(now: Timestamp, random: [u8; 10]) -> String {
@@ -43,6 +73,17 @@ mod tests {
         assert_eq!(id.as_str().len(), 30);
         assert!(id.as_str().starts_with("req_"));
         assert_ne!(request_id(now).unwrap(), id);
+    }
+
+    /// Each id the local API checks accepts the one made for it.
+    #[test]
+    fn the_local_apis_ids_are_ulids_that_proto_accepts() {
+        let now: Timestamp = "2026-12-15T10:00:00Z".parse().unwrap();
+        assert!(idempotency_key(now).unwrap().as_str().starts_with("act_"));
+        assert!(proposal_id(now).unwrap().as_str().starts_with("prop_"));
+        assert!(workstream_id(now).unwrap().as_str().starts_with("ws_"));
+        assert!(activity_id(now).unwrap().as_str().starts_with("actv_"));
+        assert_ne!(idempotency_key(now).unwrap(), idempotency_key(now).unwrap());
     }
 
     #[test]

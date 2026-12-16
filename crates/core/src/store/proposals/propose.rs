@@ -1,0 +1,373 @@
+//! `dev.propose`'s core half, and later the agents' `propose_action`'s: a pending proposal at
+//! revision 1, its preconditions fixed from what it rests on.
+
+use armageddon_proto::local_api::dev::{DevPropose, Proposed, Target};
+use armageddon_proto::local_api::events::FoundEvent;
+use armageddon_proto::local_api::proposals::Author;
+use armageddon_proto::local_api::{Context, ProposalState, WorkstreamId};
+use armageddon_proto::{
+    ActionKind, Actor, BridgeId, Event, Hello, Location, PayloadHash, Ref, Timestamp, jcs,
+};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde_json::Value;
+
+use super::{CallError, PayloadCheck, checked, invalid, invalid_all, not_found, ns, state_str};
+use crate::basis;
+use crate::store::events::{EVENT_COLUMNS, read_event};
+use crate::store::{Store, StoreError, StoredEvent};
+
+impl Store {
+    /// Makes a pending proposal from `params`, by `author`, at revision 1.
+    ///
+    /// - `params.key` makes it safe to repeat: a key seen before answers the proposal made
+    ///   then, `created: false`, and nothing else is read.
+    /// - The bridge must be registered (`not_found`) and its stored hello must declare the
+    ///   kind (`invalid_params` at `kind`).
+    /// - The workstream: an existing one (`not_found` otherwise), a new stub, or none. A new
+    ///   one's links come with M4-core-workstreams: `invalid_params` at `workstream.links`.
+    /// - Each event named in the context is embedded from the store, without `raw`.
+    /// - The payload goes through `check`, then the packet and the context through theirs.
+    /// - The preconditions are fixed from the context ([`basis::preconditions`]); "about whom"
+    ///   and "where" are derived from what the store holds, never taken from the proposer.
+    pub fn propose(
+        &mut self,
+        params: &DevPropose,
+        author: &Author,
+        check: &dyn PayloadCheck,
+        now: jiff::Timestamp,
+    ) -> Result<Proposed, CallError> {
+        params.check().map_err(invalid_all)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let seen: Option<String> = tx
+            .prepare_cached("SELECT id FROM proposals WHERE dev_key = ?1")?
+            .query_row([params.key.as_str()], |row| row.get(0))
+            .optional()?;
+        if let Some(id) = seen {
+            return Ok(Proposed {
+                proposal: checked("proposal id", id)?,
+                created: false,
+            });
+        }
+
+        let registered = tx
+            .prepare_cached("SELECT 1 FROM bridges WHERE bridge_id = ?1")?
+            .exists([params.bridge.as_str()])?;
+        if !registered {
+            return Err(not_found(format!("no bridge {}", params.bridge)));
+        }
+        let declared = declared(&tx, &params.bridge, &params.kind)?.ok_or_else(|| {
+            invalid(
+                "kind",
+                format!(
+                    "{} doesn't declare {} in its hello",
+                    params.bridge, params.kind
+                ),
+            )
+        })?;
+
+        let workstream = match &params.workstream {
+            Target::Existing { id } => {
+                let exists = tx
+                    .prepare_cached("SELECT 1 FROM workstreams WHERE id = ?1")?
+                    .exists([id.as_str()])?;
+                if !exists {
+                    return Err(not_found(format!("no workstream {id}")));
+                }
+                Some(Workstream::Existing(id.clone()))
+            }
+            Target::New { title, links } => {
+                if !links.is_empty() {
+                    return Err(invalid(
+                        "workstream.links",
+                        "a new workstream's links come with workstream links",
+                    ));
+                }
+                Some(Workstream::New(title.clone()))
+            }
+            Target::None => None,
+        };
+
+        let mut events = Vec::with_capacity(params.context.events.len());
+        for (i, id) in params.context.events.iter().enumerate() {
+            events.push(context_event(&tx, &params.bridge, id.as_str(), i)?);
+        }
+        check
+            .check(&params.bridge, &params.kind, &params.payload)
+            .map_err(invalid_all)?;
+        let context = Context {
+            events,
+            objects: params.context.objects.clone(),
+            diff: params.context.diff.as_deref().cloned(),
+            charts: params.context.charts.clone(),
+            cut: false,
+        };
+        context.check().map_err(invalid_all)?;
+        let preconditions =
+            basis::preconditions(&params.kind, &params.payload, &declared, &context)
+                .map_err(invalid_all)?;
+        let hash = PayloadHash::of(
+            params.kind.as_str(),
+            &params.payload,
+            preconditions.as_map(),
+        )
+        .map_err(|e| invalid("payload", e.to_string()))?;
+        let payload =
+            jcs::to_string(&params.payload).map_err(|e| invalid("payload", e.to_string()))?;
+        let preconditions = jcs::to_string(&Value::Object(preconditions.as_map().clone()))
+            .map_err(|e| invalid("context", e.to_string()))?;
+        let (about, place) = party(&tx, &params.bridge, &params.kind, &params.payload, &context)?;
+
+        let at = ns(Timestamp::from(now))?;
+        let workstream = match workstream {
+            Some(Workstream::Existing(id)) => Some(id),
+            Some(Workstream::New(title)) => {
+                let id = crate::ids::workstream_id(now)?;
+                tx.prepare_cached(
+                    "INSERT INTO workstreams (id, title, state, created_at, updated_at)
+                     VALUES (?1, ?2, 'next', ?3, ?3)",
+                )?
+                .execute(params![id.as_str(), title, at])?;
+                Some(id)
+            }
+            None => None,
+        };
+        let id = crate::ids::proposal_id(now)?;
+        let pending = ProposalState::Pending;
+        tx.prepare_cached(
+            "INSERT INTO proposals
+               (id, workstream_id, created_at, about, place, cause, why_now, bridge_id, kind,
+                revision, state, state_name, state_at, needs_you, dev_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?11, ?3, ?12, ?13)",
+        )?
+        .execute(params![
+            id.as_str(),
+            workstream.as_ref().map(WorkstreamId::as_str),
+            at,
+            json(about.as_ref())?,
+            json(place.as_ref())?,
+            json(params.cause.as_deref())?,
+            params.packet.why_now,
+            params.bridge.as_str(),
+            params.kind.as_str(),
+            json(Some(&pending))?,
+            state_str(pending.name()),
+            pending.needs_you(),
+            params.key.as_str()
+        ])?;
+        tx.prepare_cached(
+            "INSERT INTO revisions
+               (proposal_id, n, payload, preconditions, payload_hash, packet, context, author,
+                created_at)
+             VALUES (?1, 1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?
+        .execute(params![
+            id.as_str(),
+            payload,
+            preconditions,
+            hash.to_string(),
+            json(Some(&*params.packet))?,
+            json(Some(&context))?,
+            json(Some(author))?,
+            at
+        ])?;
+        tx.commit()?;
+        Ok(Proposed {
+            proposal: id,
+            created: true,
+        })
+    }
+}
+
+enum Workstream {
+    Existing(WorkstreamId),
+    New(String),
+}
+
+fn json<T: serde::Serialize + ?Sized>(value: Option<&T>) -> Result<Option<String>, StoreError> {
+    value
+        .map(|v| serde_json::to_string(v).map_err(|e| StoreError::decode("proposal", e)))
+        .transpose()
+}
+
+/// The preconditions `bridge`'s stored hello declares for `kind`; `None` when it doesn't
+/// declare the kind, or has no hello.
+fn declared(
+    conn: &Connection,
+    bridge: &BridgeId,
+    kind: &ActionKind,
+) -> Result<Option<Vec<armageddon_proto::PreconditionName>>, StoreError> {
+    let hello: Option<String> = conn
+        .prepare_cached("SELECT hello FROM hellos WHERE bridge_id = ?1")?
+        .query_row([bridge.as_str()], |row| row.get(0))
+        .optional()?;
+    let Some(hello) = hello else { return Ok(None) };
+    let hello: Hello = serde_json::from_str(&hello).map_err(|e| StoreError::decode("hello", e))?;
+    Ok(hello
+        .action_kinds
+        .into_iter()
+        .find(|d| d.kind.as_str() == kind.as_str())
+        .map(|d| d.preconditions))
+}
+
+/// Every stored event with this id, on any bridge (ids are unique per bridge, SPEC §6.2).
+fn events_with_id(conn: &Connection, id: &str) -> Result<Vec<StoredEvent>, StoreError> {
+    let mut stmt = conn.prepare_cached(&format!(
+        "SELECT {EVENT_COLUMNS} FROM events e WHERE e.id = ?1 ORDER BY e.bridge_id"
+    ))?;
+    let mut rows = stmt.query([id])?;
+    let mut out = Vec::new();
+    while let Some(row) = rows.next()? {
+        out.push(read_event(row)?);
+    }
+    Ok(out)
+}
+
+/// The event `id` named at `context.events[i]`, embedded without `raw`. Held by one bridge, it
+/// is that one's; by several, the proposal's bridge's, or else it is ambiguous.
+fn context_event(
+    conn: &Connection,
+    bridge: &BridgeId,
+    id: &str,
+    i: usize,
+) -> Result<FoundEvent, CallError> {
+    let found = events_with_id(conn, id)?;
+    let held = found.len();
+    let stored = if held == 1 {
+        found.into_iter().next()
+    } else {
+        found.into_iter().find(|e| e.bridge == *bridge)
+    };
+    let Some(stored) = stored else {
+        let message = if held == 0 {
+            format!("no stored event {id}")
+        } else {
+            format!("{id} is held by more than one bridge, none of them {bridge}")
+        };
+        return Err(invalid(&format!("context.events[{i}]"), message));
+    };
+    let mut event = stored.event;
+    event.raw = None;
+    Ok(FoundEvent {
+        bridge: stored.bridge,
+        event,
+        observed_at: stored.observed_at,
+        received_at: stored.received_at,
+        revised_at: stored.revised_at,
+        revision: stored.revision,
+        late: stored.late,
+    })
+}
+
+/// One stored, undeleted event of `bridge`, by a query over `events` taking `?1` the bridge and
+/// `?2` a ref.
+fn one_event(
+    conn: &Connection,
+    query: &str,
+    bridge: &BridgeId,
+    r#ref: &Ref,
+) -> Result<Option<Event>, StoreError> {
+    let text: Option<String> = conn
+        .prepare_cached(query)?
+        .query_row(params![bridge.as_str(), r#ref.as_str()], |row| row.get(0))
+        .optional()?;
+    text.map(|t| serde_json::from_str(&t).map_err(|e| StoreError::decode("event", e)))
+        .transpose()
+}
+
+/// "About whom" and "where", from what the store holds about the action's target:
+/// - the target as an event, in the context or stored: its actor and its location (a reply's,
+///   a reaction's);
+/// - else, for the place, an event at the target (the context's, or the latest stored): a
+///   channel posted in;
+/// - else the target itself, labelled with its key and linked as the context's object is;
+/// - for whom, else the change's author, as an event on the change names them.
+///
+/// Neither for a kind with no target.
+fn party(
+    conn: &Connection,
+    bridge: &BridgeId,
+    kind: &ActionKind,
+    payload: &Value,
+    context: &Context,
+) -> Result<(Option<Actor>, Option<Location>), StoreError> {
+    let Some(target) = basis::target(kind, payload) else {
+        return Ok((None, None));
+    };
+    let as_event = match context
+        .events
+        .iter()
+        .find(|e| e.event.id.as_str() == target.as_str())
+    {
+        Some(found) => Some(found.event.clone()),
+        None => one_event(
+            conn,
+            "SELECT event FROM events WHERE bridge_id = ?1 AND id = ?2 AND deleted = 0",
+            bridge,
+            &target,
+        )?,
+    };
+    let mut about = as_event.as_ref().and_then(|e| e.actor.clone());
+    let mut place = as_event.and_then(|e| e.location);
+    if place.is_none() {
+        place = match context.events.iter().find(|e| {
+            e.event
+                .location
+                .as_ref()
+                .and_then(|l| l.r#ref.as_ref())
+                .is_some_and(|r| r.as_str() == target.as_str())
+        }) {
+            Some(found) => found.event.location.clone(),
+            None => one_event(
+                conn,
+                "SELECT event FROM events
+                 WHERE bridge_id = ?1 AND json_extract(event, '$.location.ref') = ?2
+                   AND deleted = 0
+                 ORDER BY occurred_at DESC LIMIT 1",
+                bridge,
+                &target,
+            )?
+            .and_then(|e| e.location),
+        };
+    }
+    let place = place.unwrap_or_else(|| basis::target_place(&target, context));
+    if about.is_none() {
+        about = author_of(conn, bridge, &target, context)?;
+    }
+    Ok((about, Some(place)))
+}
+
+/// The change's author, as an event on the change names them: the context's, or the latest
+/// stored.
+fn author_of(
+    conn: &Connection,
+    bridge: &BridgeId,
+    target: &Ref,
+    context: &Context,
+) -> Result<Option<Actor>, StoreError> {
+    let Some(name) = basis::author(target, context) else {
+        return Ok(None);
+    };
+    if let Some(found) = context.events.iter().find(|e| {
+        e.event.subject.as_str() == target.as_str()
+            && e.event.actor.as_ref().is_some_and(|a| a.name == name)
+    }) {
+        return Ok(found.event.actor.clone());
+    }
+    let text: Option<String> = conn
+        .prepare_cached(
+            "SELECT event FROM events
+             WHERE bridge_id = ?1 AND subject = ?2 AND deleted = 0
+               AND json_extract(event, '$.actor.name') = ?3
+             ORDER BY occurred_at DESC LIMIT 1",
+        )?
+        .query_row(params![bridge.as_str(), target.as_str(), name], |row| {
+            row.get(0)
+        })
+        .optional()?;
+    Ok(text
+        .map(|t| serde_json::from_str::<Event>(&t).map_err(|e| StoreError::decode("event", e)))
+        .transpose()?
+        .and_then(|e| e.actor))
+}

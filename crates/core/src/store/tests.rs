@@ -326,7 +326,7 @@ mod bridges {
                 .unwrap();
         }
         let mut store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(store.schema_version().unwrap(), Store::known_version());
         assert_eq!(count(&store, "events"), 1);
         store.insert_bridge(&command("confluence")).unwrap();
     }
@@ -343,7 +343,7 @@ mod bridges {
             conn.pragma_update(None, "user_version", 2).unwrap();
         }
         let store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(store.schema_version().unwrap(), Store::known_version());
         assert_eq!(count(&store, "requests"), 0);
         assert_eq!(store.next_deadline().unwrap(), None);
     }

@@ -1,0 +1,880 @@
+//! What the app knows from the daemon, and the rules that keep it true: the client's state, with
+//! no GPUI and no socket of its own. The store ([`super::store`]) drives it from the
+//! connection's events; the tests drive it from a fake daemon.
+//!
+//! - **Hello first.** A connection says hello before anything else, and the capabilities hello
+//!   grants are the one switch every acting button reads ([`Client::can`]).
+//! - **Snapshots by seq.** A topic's `subscribe` reply is a snapshot and the seq it reflects. A
+//!   push at the next seq applies; one at or below it is already in the snapshot; one beyond
+//!   it, or a `lagged`, throws the topic's seq away and subscribes again. Nothing is patched
+//!   over a gap: until the fresh snapshot comes, the old one stays and takes no pushes.
+//! - **Offline keeps what it knew.** When the connection ends, the data stays as it was then,
+//!   with that time, and every call fails until hello again.
+
+use std::collections::HashMap;
+
+use armageddon_proto::BridgeId;
+use armageddon_proto::local_api::bridges::{LOG_PAGE, LogPage};
+use armageddon_proto::local_api::topics::{Subscribe, Unsubscribe};
+use armageddon_proto::local_api::wire::{
+    ApiError, ApiErrorCode, EncodeError, Incoming, Lagged, Push, Request, Response, encode_line,
+};
+use armageddon_proto::local_api::{
+    Bridge, BridgesChange, Call, Capability, ClientHello, ClientKind, CoverageChange,
+    DecideRefused, HelloResult, PushData, ScopeSummary, Snapshot, Subscribed, Topic,
+};
+use futures::channel::oneshot;
+use jiff::Timestamp;
+
+use super::conn::{Conn, Event, SendError, Why};
+
+/// What the daemon last said, as the app shows it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Data {
+    pub bridges: Vec<Bridge>,
+    pub coverage: Vec<ScopeSummary>,
+    /// Each watched bridge's log, its lines as they came (M3-bridges words them).
+    pub logs: HashMap<BridgeId, LogPage>,
+}
+
+/// Why the app and the daemon don't fit: one of them was updated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Updated {
+    /// The app's binary was replaced since it started (`decide_refused: binary_changed`): it
+    /// reads and operates live, and decides again once it restarts.
+    BinaryChanged,
+    /// Hello said `unsupported_version`. `daemon_api` is the version the daemon speaks, when it
+    /// said.
+    Unsupported { daemon_api: Option<u32> },
+}
+
+/// How a call failed. Each is worded by the app ([`super::words`]).
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+pub enum CallError {
+    /// The daemon answered with an error.
+    #[error("{}", .0.code)]
+    Api(ApiError),
+    /// No connection, or no hello yet.
+    #[error("offline")]
+    Offline,
+    /// The connection doesn't have the method's capability.
+    #[error("not allowed")]
+    NotAllowed,
+    /// The daemon isn't reading its requests.
+    #[error("busy")]
+    Busy,
+    /// The connection ended before the answer.
+    #[error("disconnected")]
+    Disconnected,
+    /// The request would be over the line limit.
+    #[error("too large")]
+    TooLarge,
+}
+
+/// Whether the connection is still open after an event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flow {
+    Open,
+    Closed,
+}
+
+/// One answer on its way: the daemon's reply to one call.
+pub type Answer = oneshot::Receiver<Response>;
+
+enum Pending {
+    Hello,
+    Subscribe(Topic),
+    /// An unsubscribe's answer, which nothing waits for.
+    Quiet,
+    Call(oneshot::Sender<Response>),
+}
+
+struct Watch {
+    /// How many pages show it.
+    count: usize,
+    /// The seq the topic's data reflects; `None` until its snapshot comes.
+    seq: Option<u64>,
+}
+
+pub struct Client {
+    version: String,
+    conn: Option<Conn>,
+    next_id: u64,
+    pending: HashMap<u64, Pending>,
+    hello: Option<HelloResult>,
+    /// Kept from one hello to the next, so a connection that comes and goes while the daemon
+    /// still refuses doesn't flicker.
+    updated: Option<Updated>,
+    /// A connection was tried, and failed or ended.
+    tried: bool,
+    watched: HashMap<Topic, Watch>,
+    data: Data,
+    /// When the data was last true: `None` while live, or when nothing is known.
+    known_at: Option<Timestamp>,
+    /// Whether any data is known at all, live or cached.
+    known: bool,
+    /// Bumped on every change the views show.
+    generation: u64,
+}
+
+impl Client {
+    /// A client that knows nothing yet, saying hello as `version`.
+    pub fn new(version: impl Into<String>) -> Self {
+        // Always watched: the bridges, for the sidebar's health line and Settings' nav, and
+        // every scope's coverage; both are what the cache keeps.
+        let watched = [Topic::Bridges, Topic::Coverage]
+            .into_iter()
+            .map(|topic| {
+                (
+                    topic,
+                    Watch {
+                        count: 1,
+                        seq: None,
+                    },
+                )
+            })
+            .collect();
+        Self {
+            version: version.into(),
+            conn: None,
+            next_id: 1,
+            pending: HashMap::new(),
+            hello: None,
+            updated: None,
+            tried: false,
+            watched,
+            data: Data::default(),
+            known_at: None,
+            known: false,
+            generation: 0,
+        }
+    }
+
+    /// Starts from a cache: what was known at `known_at`.
+    pub fn restore(&mut self, data: Data, known_at: Timestamp) {
+        self.data = data;
+        self.known_at = Some(known_at);
+        self.known = true;
+        self.generation += 1;
+    }
+
+    pub fn data(&self) -> &Data {
+        &self.data
+    }
+
+    /// Whether anything is known, live or cached.
+    pub fn known(&self) -> bool {
+        self.known
+    }
+
+    /// When what is shown was last true; `None` while live.
+    pub fn known_at(&self) -> Option<Timestamp> {
+        self.known_at
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Whether a connection is open, hello answered or not.
+    pub fn connected(&self) -> bool {
+        self.conn.is_some()
+    }
+
+    /// Whether hello has answered on an open connection.
+    pub fn live(&self) -> bool {
+        self.conn.is_some() && self.hello.is_some()
+    }
+
+    /// The daemon isn't answering: a connection was tried and none is live.
+    pub fn offline(&self) -> bool {
+        self.tried && !self.live() && self.updated.is_none()
+    }
+
+    pub fn updated(&self) -> Option<Updated> {
+        self.updated
+    }
+
+    /// The one switch for everything that acts: live, and granted `capability`.
+    pub fn can(&self, capability: Capability) -> bool {
+        self.live() && self.hello.as_ref().is_some_and(|h| h.grants(capability))
+    }
+
+    /// A connection opened: say hello on it.
+    pub fn attach(&mut self, conn: Conn) {
+        self.close_quietly();
+        self.conn = Some(conn);
+        let hello = ClientHello::new(ClientKind::App, self.version.clone());
+        if self.send(&hello, Pending::Hello).is_err() {
+            self.close_quietly();
+        }
+    }
+
+    /// A connection couldn't be made.
+    pub fn unreachable(&mut self) {
+        if !self.tried {
+            self.tried = true;
+            self.generation += 1;
+        }
+    }
+
+    /// Applies one event from the connection, at `now`.
+    pub fn handle(&mut self, event: Event, now: Timestamp) -> Flow {
+        if self.conn.is_none() {
+            return Flow::Closed;
+        }
+        match event {
+            Event::Line(Incoming::Reply(response)) => self.reply(response, now),
+            Event::Line(Incoming::Push(push)) => {
+                self.push(push);
+                Flow::Open
+            }
+            Event::Line(Incoming::Lagged(Lagged { topic, .. })) => {
+                self.resubscribe(&topic);
+                Flow::Open
+            }
+            Event::Closed(why) => {
+                if !matches!(why, Why::Eof) {
+                    super::log(format_args!("the connection to the daemon ended: {why}"));
+                }
+                self.close(now);
+                Flow::Closed
+            }
+        }
+    }
+
+    /// Ends the connection, keeping what was known, as of `now` if it was live.
+    pub fn close(&mut self, now: Timestamp) {
+        if self.live() {
+            self.known_at = Some(now);
+        }
+        self.close_quietly();
+        self.tried = true;
+        self.generation += 1;
+    }
+
+    fn close_quietly(&mut self) {
+        self.conn = None;
+        self.hello = None;
+        // Every waiting caller gets `Disconnected` as its sender goes.
+        self.pending.clear();
+        for watch in self.watched.values_mut() {
+            watch.seq = None;
+        }
+    }
+
+    /// A page shows `topic`: subscribe, if it's the first.
+    pub fn watch(&mut self, topic: Topic) {
+        let watch = self.watched.entry(topic.clone()).or_insert(Watch {
+            count: 0,
+            seq: None,
+        });
+        watch.count += 1;
+        if watch.count == 1 && self.live() {
+            self.subscribe(topic);
+        }
+    }
+
+    /// A page stopped showing `topic`: unsubscribe after the last.
+    pub fn unwatch(&mut self, topic: &Topic) {
+        let Some(watch) = self.watched.get_mut(topic) else {
+            return;
+        };
+        watch.count = watch.count.saturating_sub(1);
+        if watch.count > 0 {
+            return;
+        }
+        self.watched.remove(topic);
+        if let Topic::BridgeLog(id) = topic {
+            self.data.logs.remove(id);
+            self.generation += 1;
+        }
+        if self.live() {
+            let _ = self.send(
+                &Unsubscribe {
+                    topic: topic.clone(),
+                },
+                Pending::Quiet,
+            );
+        }
+    }
+
+    /// Calls a method. The answer comes on the receiver; see [`answer`].
+    pub fn call<C: Call>(&mut self, params: &C) -> Result<Answer, CallError> {
+        if !self.live() {
+            return Err(CallError::Offline);
+        }
+        if !self.can(C::METHOD.capability()) {
+            return Err(CallError::NotAllowed);
+        }
+        let (tx, rx) = oneshot::channel();
+        self.send(params, Pending::Call(tx))?;
+        Ok(rx)
+    }
+
+    fn send<C: Call>(&mut self, params: &C, pending: Pending) -> Result<(), CallError> {
+        let Some(conn) = &self.conn else {
+            return Err(CallError::Offline);
+        };
+        let id = self.next_id;
+        self.next_id += 1;
+        let request = Request::new(id, params).map_err(|_| CallError::TooLarge)?;
+        let line = encode_line(&request).map_err(|e| match e {
+            EncodeError::TooLong { .. } | EncodeError::Json(_) => CallError::TooLarge,
+        })?;
+        conn.send(line).map_err(|e| match e {
+            SendError::Full => CallError::Busy,
+            SendError::Closed => CallError::Offline,
+        })?;
+        self.pending.insert(id, pending);
+        Ok(())
+    }
+
+    fn subscribe(&mut self, topic: Topic) {
+        if let Some(watch) = self.watched.get_mut(&topic) {
+            watch.seq = None;
+        }
+        if let Err(e) = self.send(
+            &Subscribe {
+                topic: topic.clone(),
+            },
+            Pending::Subscribe(topic),
+        ) {
+            super::log(format_args!("couldn't subscribe: {e}"));
+        }
+    }
+
+    /// The topic's seq is lost: throw it away and take a fresh snapshot.
+    fn resubscribe(&mut self, topic: &Topic) {
+        if self.watched.contains_key(topic) && self.live() {
+            self.subscribe(topic.clone());
+        }
+    }
+
+    fn reply(&mut self, response: Response, now: Timestamp) -> Flow {
+        let Some(pending) = self.pending.remove(&response.id) else {
+            return Flow::Open;
+        };
+        match pending {
+            Pending::Hello => self.hello(response, now),
+            Pending::Subscribe(topic) => {
+                self.subscribed(topic, response);
+                Flow::Open
+            }
+            Pending::Quiet => Flow::Open,
+            Pending::Call(tx) => {
+                let _ = tx.send(response);
+                Flow::Open
+            }
+        }
+    }
+
+    fn hello(&mut self, response: Response, now: Timestamp) -> Flow {
+        match response.result::<ClientHello>() {
+            Ok(hello) => {
+                self.updated = (hello.decide_refused == Some(DecideRefused::BinaryChanged))
+                    .then_some(Updated::BinaryChanged);
+                self.hello = Some(hello);
+                self.known_at = None;
+                self.known = true;
+                self.generation += 1;
+                let topics: Vec<Topic> = self.watched.keys().cloned().collect();
+                for topic in topics {
+                    self.subscribe(topic);
+                }
+                Flow::Open
+            }
+            Err(e) => {
+                if e.code == ApiErrorCode::UnsupportedVersion {
+                    // TODO(M2-service): when the daemon is the older side, restarting the app
+                    // won't mend it; the service will restart the daemon.
+                    self.updated = Some(Updated::Unsupported {
+                        daemon_api: e.details.api_version,
+                    });
+                } else {
+                    super::log(format_args!("hello failed: {}", e.code));
+                }
+                self.close(now);
+                Flow::Closed
+            }
+        }
+    }
+
+    fn subscribed(&mut self, topic: Topic, response: Response) {
+        if !self.watched.contains_key(&topic) {
+            return;
+        }
+        let subscribed: Subscribed = match response.result::<Subscribe>() {
+            Ok(subscribed) => subscribed,
+            Err(e) => {
+                super::log(format_args!("couldn't subscribe to {topic}: {}", e.code));
+                return;
+            }
+        };
+        let snapshot = match subscribed.snapshot() {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                super::log(format_args!("{topic}'s snapshot doesn't read: {}", e.code));
+                return;
+            }
+        };
+        match snapshot {
+            Snapshot::Bridges(bridges) => self.data.bridges = bridges,
+            Snapshot::Coverage(scopes) => self.data.coverage = scopes,
+            Snapshot::BridgeLog(id, page) => {
+                self.data.logs.insert(id, page);
+            }
+        }
+        if let Some(watch) = self.watched.get_mut(&topic) {
+            watch.seq = Some(subscribed.seq);
+        }
+        self.generation += 1;
+    }
+
+    fn push(&mut self, push: Push) {
+        let Some(watch) = self.watched.get_mut(&push.topic) else {
+            return;
+        };
+        let Some(seq) = watch.seq else {
+            // Before its snapshot: the snapshot will hold it.
+            return;
+        };
+        if push.seq <= seq {
+            return;
+        }
+        if push.seq > seq + 1 {
+            super::log(format_args!(
+                "{}: seq {} after {seq}; taking a fresh snapshot",
+                push.topic, push.seq
+            ));
+            return self.resubscribe(&push.topic);
+        }
+        let Ok(data) = push.decode() else {
+            super::log(format_args!(
+                "{}: a push that doesn't read; taking a fresh snapshot",
+                push.topic
+            ));
+            return self.resubscribe(&push.topic);
+        };
+        watch.seq = Some(push.seq);
+        apply(&mut self.data, data);
+        self.generation += 1;
+    }
+}
+
+/// One change, applied to what is known.
+fn apply(data: &mut Data, change: PushData) {
+    match change {
+        PushData::Bridges(BridgesChange::Changed { bridge }) => {
+            match data.bridges.iter_mut().find(|b| b.id == bridge.id) {
+                Some(known) => *known = *bridge,
+                None => data.bridges.push(*bridge),
+            }
+        }
+        PushData::Bridges(BridgesChange::Removed { id }) => {
+            data.bridges.retain(|b| b.id != id);
+            data.logs.remove(&id);
+        }
+        PushData::Coverage(CoverageChange::Changed { scope }) => {
+            match data
+                .coverage
+                .iter_mut()
+                .find(|s| s.bridge == scope.bridge && s.scope == scope.scope)
+            {
+                Some(known) => *known = scope,
+                None => data.coverage.push(scope),
+            }
+        }
+        PushData::Coverage(CoverageChange::BridgeRemoved { bridge }) => {
+            data.coverage.retain(|s| s.bridge != bridge);
+        }
+        PushData::BridgeLog(id, line) => {
+            if let Some(page) = data.logs.get_mut(&id) {
+                page.lines.push(line);
+                // A page as long as the snapshot's, and no longer: older lines are a call away.
+                let over = page.lines.len().saturating_sub(LOG_PAGE as usize);
+                if over > 0 {
+                    page.lines.drain(..over);
+                    page.more = true;
+                }
+            }
+        }
+    }
+}
+
+/// The answer to a call, as its method's type.
+pub async fn answer<C: Call>(answer: Answer) -> Result<C::Result, CallError> {
+    let response = answer.await.map_err(|_| CallError::Disconnected)?;
+    response.result::<C>().map_err(CallError::Api)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use armageddon_proto::local_api::wire::{ApiError, ApiErrorCode, MAX_LINE};
+    use armageddon_proto::local_api::{Method, Params};
+    use serde_json::{Value, json};
+
+    use super::super::conn::Conn;
+    use super::super::fake::{FakeDaemon, Goldens};
+    use super::*;
+
+    fn now() -> Timestamp {
+        "2026-12-15T11:23:00Z".parse().unwrap()
+    }
+
+    fn read(path: &Path) -> Value {
+        serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    }
+
+    /// A client connected to a fake daemon in a folder of its own.
+    struct Rig {
+        client: Client,
+        events: flume::Receiver<Event>,
+        fake: FakeDaemon,
+        // Last: the fake goes while its socket is still there.
+        _dir: tempfile::TempDir,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            Self::with(|_| {})
+        }
+
+        /// With `setup` run on the fake before the client connects.
+        fn with(setup: impl FnOnce(&FakeDaemon)) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+            setup(&fake);
+            let (conn, events) = Conn::connect(fake.path()).unwrap();
+            let mut client = Client::new("0.1.0");
+            client.attach(conn);
+            let mut rig = Self {
+                _dir: dir,
+                fake,
+                client,
+                events,
+            };
+            rig.pump_until(|c| c.live() || !c.connected());
+            rig
+        }
+
+        /// Applies what the connection brings until `done`; false after ten seconds.
+        fn pump_until(&mut self, done: impl Fn(&Client) -> bool) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !done(&self.client) {
+                let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                    return false;
+                };
+                match self.events.recv_timeout(left) {
+                    Ok(event) => {
+                        self.client.handle(event, now());
+                    }
+                    Err(_) => return false,
+                }
+            }
+            true
+        }
+
+        /// Calls `params`, and gives the answer's result back as JSON.
+        fn round<C: Call>(&mut self, params: &C) -> Value {
+            let mut answer = self.client.call(params).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Ok(Some(response)) = answer.try_recv() {
+                    let result = response.result::<C>().unwrap();
+                    return serde_json::to_value(result).unwrap();
+                }
+                let left = deadline.checked_duration_since(Instant::now()).unwrap();
+                let event = self.events.recv_timeout(left).unwrap();
+                self.client.handle(event, now());
+            }
+        }
+
+        /// Waits until the client has every watched topic's snapshot.
+        fn settled(&mut self) -> bool {
+            self.pump_until(|c| c.watched.values().all(|w| w.seq.is_some()))
+        }
+
+        fn seq(&self, topic: &Topic) -> Option<u64> {
+            self.client.watched.get(topic).and_then(|w| w.seq)
+        }
+    }
+
+    #[test]
+    fn hello_then_every_method_round_trips_as_its_types() {
+        let mut rig = Rig::new();
+        assert!(rig.client.live());
+        assert!(rig.client.can(Capability::Decide));
+        let hello = &rig.fake.received()[0];
+        assert_eq!(hello.method, "hello");
+        assert_eq!(hello.params["client"], "app");
+        assert_eq!(hello.params["api_version"], 1);
+
+        let dir = Goldens::dir().join("methods");
+        let mut files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), Method::ALL.len(), "one example per method");
+        for file in files {
+            let golden = read(&file);
+            let request: Request = serde_json::from_value(golden["request"].clone()).unwrap();
+            let params = Params::parse(&request).unwrap();
+            macro_rules! round {
+                ($($variant:ident),*) => {
+                    match &params {
+                        $(Params::$variant(p) => rig.round(p),)*
+                    }
+                };
+            }
+            let result = round!(
+                Hello,
+                Status,
+                BridgesList,
+                BridgesGet,
+                BridgesRegister,
+                BridgesUpdate,
+                BridgesSetEnabled,
+                BridgesRegenerateToken,
+                BridgesRemove,
+                BridgesToken,
+                BridgesTest,
+                BridgesScanNow,
+                BridgesRestart,
+                BridgesLog,
+                BridgesSettingsGet,
+                BridgesSettingsPut,
+                Coverage,
+                EventsSearch,
+                Subscribe,
+                Unsubscribe
+            );
+            let name = file.display();
+            assert_eq!(result, golden["response"]["result"], "{name}: the result");
+            // What went out is what the example sends.
+            let sent = rig.fake.received().pop().unwrap();
+            assert_eq!(sent.method, request.method, "{name}");
+            // An empty params may go as `{}` or be left out: compared as their types.
+            assert_eq!(Params::parse(&sent).unwrap(), params, "{name}: the params");
+        }
+    }
+
+    #[test]
+    fn the_snapshot_then_its_pushes_apply_in_order() {
+        let mut rig = Rig::new();
+        assert!(rig.settled());
+        assert_eq!(rig.seq(&Topic::Bridges), Some(412));
+        let ids = |c: &Client| -> Vec<String> {
+            c.data().bridges.iter().map(|b| b.id.to_string()).collect()
+        };
+        assert_eq!(
+            ids(&rig.client),
+            ["slack", "jira", "gitlab", "splunk", "confluence"]
+        );
+        let gitlab_before = rig.client.data().bridges[2].status.clone();
+        // 413 changes gitlab, 414 removes confluence.
+        for line in rig.fake.goldens().pushes("bridges") {
+            rig.fake.send(&line).unwrap();
+        }
+        assert!(rig.pump_until(|c| c.watched[&Topic::Bridges].seq == Some(414)));
+        assert_eq!(ids(&rig.client), ["slack", "jira", "gitlab", "splunk"]);
+        assert_ne!(rig.client.data().bridges[2].status, gitlab_before);
+    }
+
+    #[test]
+    fn a_push_already_in_the_snapshot_is_dropped() {
+        let mut rig = Rig::new();
+        assert!(rig.settled());
+        let pushes = rig.fake.goldens().pushes("bridges");
+        rig.fake.send(&pushes[0]).unwrap();
+        assert!(rig.pump_until(|c| c.watched[&Topic::Bridges].seq == Some(413)));
+        let generation = rig.client.generation();
+        // 413 again: no change.
+        rig.fake.send(&pushes[0]).unwrap();
+        rig.fake.send(&pushes[1]).unwrap();
+        assert!(rig.pump_until(|c| c.watched[&Topic::Bridges].seq == Some(414)));
+        assert_eq!(
+            rig.client.generation(),
+            generation + 1,
+            "only 414 changed it"
+        );
+    }
+
+    fn subscribes(fake: &FakeDaemon, topic: &str) -> usize {
+        fake.received()
+            .iter()
+            .filter(|r| r.method == "subscribe" && r.params["topic"] == topic)
+            .count()
+    }
+
+    #[test]
+    fn a_seq_gap_takes_a_fresh_snapshot() {
+        let mut rig = Rig::new();
+        assert!(rig.settled());
+        assert_eq!(subscribes(&rig.fake, "bridges"), 1);
+        // 414 without 413.
+        let pushes = rig.fake.goldens().pushes("bridges");
+        rig.fake.send(&pushes[1]).unwrap();
+        assert!(rig.pump_until(|c| c.watched[&Topic::Bridges].seq.is_none()));
+        assert!(rig.settled());
+        assert_eq!(subscribes(&rig.fake, "bridges"), 2);
+        assert_eq!(rig.seq(&Topic::Bridges), Some(412));
+        assert_eq!(
+            rig.client.data().bridges.len(),
+            5,
+            "414's removal wasn't applied"
+        );
+    }
+
+    #[test]
+    fn lagged_takes_a_fresh_snapshot() {
+        let mut rig = Rig::new();
+        assert!(rig.settled());
+        let lagged = read(&Goldens::dir().join("topics/lagged.json"));
+        rig.fake
+            .send(&encode_line(&lagged["line"]).unwrap())
+            .unwrap();
+        assert!(rig.pump_until(|c| c.watched[&Topic::Bridges].seq.is_none()));
+        assert!(rig.settled());
+        assert_eq!(subscribes(&rig.fake, "bridges"), 2);
+    }
+
+    #[test]
+    fn a_watched_log_subscribes_and_its_lines_follow() {
+        let mut rig = Rig::new();
+        assert!(rig.settled());
+        let slack = Topic::BridgeLog("slack".parse().unwrap());
+        rig.client.watch(slack.clone());
+        assert!(rig.settled());
+        assert_eq!(rig.seq(&slack), Some(9120));
+        let id: BridgeId = "slack".parse().unwrap();
+        let before = rig.client.data().logs[&id].lines.len();
+        for line in rig.fake.goldens().pushes("bridge_log:slack") {
+            rig.fake.send(&line).unwrap();
+        }
+        assert!(rig.pump_until(|c| c.watched[&slack].seq == Some(9121)));
+        assert_eq!(rig.client.data().logs[&id].lines.len(), before + 1);
+        // Unwatched: the lines go, and the daemon is told.
+        rig.client.unwatch(&slack);
+        assert!(rig.client.data().logs.is_empty());
+        assert!(rig.fake.wait_for("unsubscribe", 1));
+    }
+
+    #[test]
+    fn a_reply_over_16_mib_closes_it_and_the_app_is_offline() {
+        let mut rig = Rig::new();
+        assert!(rig.settled());
+        // MAX_LINE + 1 bytes with no newline: the line is too long before it ends.
+        let mut line = vec![b' '; MAX_LINE + 1];
+        line.push(b'\n');
+        let _ = rig.fake.send(&line);
+        assert!(rig.pump_until(|c| !c.connected()));
+        assert!(rig.client.offline());
+        assert!(!rig.client.can(Capability::Read));
+        assert_eq!(rig.client.known_at(), Some(now()));
+        assert_eq!(rig.client.data().bridges.len(), 5, "what was known is kept");
+    }
+
+    #[test]
+    fn a_line_that_doesnt_parse_closes_it() {
+        let mut rig = Rig::new();
+        assert!(rig.settled());
+        rig.fake.send(b"{\"id\":\"secret words\"}\n").unwrap();
+        assert!(rig.pump_until(|c| !c.connected()));
+        assert!(rig.client.offline());
+    }
+
+    #[test]
+    fn binary_changed_grants_no_decide_and_says_updated() {
+        let mut rig = Rig::with(|fake| {
+            let hello = json!({
+                "daemon_version": "0.1.0",
+                "api_version": 1,
+                "capabilities": ["read", "operate"],
+                "decide_refused": "binary_changed",
+            });
+            fake.set_hello(Response {
+                id: 0,
+                outcome: Ok(hello),
+            });
+        });
+        assert!(rig.client.live());
+        assert!(rig.client.can(Capability::Operate));
+        assert!(!rig.client.can(Capability::Decide));
+        assert_eq!(rig.client.updated(), Some(Updated::BinaryChanged));
+        assert!(!rig.client.offline());
+        let remove = armageddon_proto::local_api::bridges::RemoveBridge {
+            id: "slack".parse().unwrap(),
+        };
+        assert!(matches!(
+            rig.client.call(&remove),
+            Err(CallError::NotAllowed)
+        ));
+        assert!(rig.settled(), "it still reads");
+    }
+
+    #[test]
+    fn another_api_version_says_updated_and_closes() {
+        let rig = Rig::with(|fake| {
+            let mut error = ApiError::new(ApiErrorCode::UnsupportedVersion, "speaks 2");
+            error.details.api_version = Some(2);
+            fake.set_hello(Response::error(0, error));
+        });
+        assert!(!rig.client.connected());
+        assert_eq!(
+            rig.client.updated(),
+            Some(Updated::Unsupported {
+                daemon_api: Some(2)
+            })
+        );
+        assert!(!rig.client.offline(), "the pill says updated, not offline");
+    }
+
+    #[test]
+    fn closing_fails_every_waiting_call_and_offline_calls_fail_at_once() {
+        let mut rig = Rig::new();
+        assert!(rig.settled());
+        rig.fake.silence("status");
+        let answer = rig
+            .client
+            .call(&armageddon_proto::local_api::status::GetStatus::default())
+            .unwrap();
+        assert!(rig.fake.wait_for("status", 1));
+        rig.fake.hang_up();
+        assert!(rig.pump_until(|c| !c.connected()));
+        let mut answer = answer;
+        assert!(
+            answer.try_recv().is_err(),
+            "its sender is gone: Disconnected"
+        );
+        assert!(matches!(
+            rig.client
+                .call(&armageddon_proto::local_api::status::GetStatus::default()),
+            Err(CallError::Offline)
+        ));
+    }
+
+    #[test]
+    fn a_cache_shows_until_the_daemon_answers_then_live_data() {
+        let mut client = Client::new("0.1.0");
+        let at: Timestamp = "2026-12-15T10:58:00Z".parse().unwrap();
+        client.restore(Data::default(), at);
+        assert!(client.known());
+        assert_eq!(client.known_at(), Some(at));
+        assert!(
+            !client.offline(),
+            "not offline before a connection was tried"
+        );
+        client.unreachable();
+        assert!(client.offline());
+        assert_eq!(
+            client.known_at(),
+            Some(at),
+            "an unreachable daemon changes nothing known"
+        );
+    }
+}

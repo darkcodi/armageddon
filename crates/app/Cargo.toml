@@ -13,10 +13,14 @@ x11 = ["gpui_platform/x11"]
 
 [dependencies]
 anyhow.workspace = true
+armageddon-proto.workspace = true
+flume.workspace = true
+futures.workspace = true
 gpui.workspace = true
 gpui-component.workspace = true
 gpui-kit-assets.workspace = true
-jiff.workspace = true
+# The local time zone, for the times the app shows (the offline pill's "showing 10:58").
+jiff = { workspace = true, features = ["tz-system", "tzdb-zoneinfo"] }
 serde.workspace = true
 serde_json.workspace = true
 serde_path_to_error.workspace = true

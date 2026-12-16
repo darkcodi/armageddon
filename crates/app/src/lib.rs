@@ -1,5 +1,6 @@
 //! The Armageddon app: a thin client of the daemon, drawn with GPUI (plan §3.6).
 
+pub mod api;
 pub mod app;
 pub mod assets;
 pub mod chrome;
@@ -9,6 +10,7 @@ pub mod fixture;
 pub mod identity;
 pub mod keys;
 pub mod model;
+pub mod offline;
 pub mod settings_window;
 pub mod shell;
 pub mod theme;

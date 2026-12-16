@@ -10,11 +10,12 @@ use gpui::{
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
-use crate::chrome;
+use crate::api::store::Store;
 use crate::keys::{self, *};
 use crate::model::Snapshot;
 use crate::theme::States;
 use crate::ui::{self, StyledExt as _, icon, state_glyph, text};
+use crate::{chrome, offline};
 
 pub const SIDEBAR_WIDTH: f32 = 240.;
 /// The bar at the top of the sidebar and of each pane: the traffic lights and toggle sit in it.
@@ -44,6 +45,9 @@ pub enum Row {
 }
 
 pub struct Shell {
+    /// What the shell was opened with: a fixture's, or empty. The daemon's state, once the
+    /// app's store has any, is laid over it.
+    base: Snapshot,
     snapshot: Snapshot,
     place: Place,
     /// At full width: whether the sidebar shows. It does until hidden.
@@ -62,8 +66,21 @@ pub struct Shell {
 
 impl Shell {
     pub fn new(snapshot: Snapshot, cx: &mut Context<Self>) -> Self {
+        let store = Store::global(cx);
+        if let Some(store) = &store {
+            cx.observe(store, |this, store, cx| {
+                let snapshot = store.read(cx).snapshot(&this.base);
+                this.set_snapshot(snapshot, cx);
+            })
+            .detach();
+        }
+        let shown = match &store {
+            Some(store) => store.read(cx).snapshot(&snapshot),
+            None => snapshot.clone(),
+        };
         let mut shell = Self {
-            snapshot,
+            base: snapshot,
+            snapshot: shown,
             place: Place::Inbox,
             sidebar_shown: true,
             overlay_open: false,
@@ -453,7 +470,8 @@ impl Render for Shell {
                     .right_0()
                     .h(px(BAR_HEIGHT))
                     .child(chrome::drag_area("content-bar", window, cx)),
-            );
+            )
+            .children(offline::pill(cx));
         let tools = self.tools(window, cx);
 
         let root = keys::tab_order(h_flex().id("shell"))

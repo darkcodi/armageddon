@@ -1,0 +1,732 @@
+//! The store: the app's one [`Client`] as a GPUI entity, read by every window, and the task that
+//! keeps it connected.
+//!
+//! The task connects (on the background executor), lets the client say hello and subscribe,
+//! then pumps: it awaits the connection's channel, drains whatever else is queued, and applies
+//! the batch in one update and one notify. When the connection ends, or none can be made, it
+//! waits (0.25, 0.5, 1, 2, then 5 s at most) and tries again, for as long as the app runs.
+//! Start, or a hello answered, starts the waits over.
+//!
+//! Everything that acts reads one switch, [`acting`], against the list of acting buttons,
+//! [`ACTING`]: Ready only when the daemon is live and granted the button's capability.
+
+use std::future::Future;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use armageddon_proto::local_api::paths::{self, PathError};
+use armageddon_proto::local_api::{Call, Capability, Topic};
+use futures::future::Either;
+use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Global, Task, WeakEntity};
+use jiff::Timestamp;
+
+use super::client::{self, CallError, Client, Flow, Updated};
+use super::conn::{Conn, Event};
+use super::{cache, dev, start};
+use crate::clock::Clock;
+use crate::model;
+use crate::ui::ButtonState;
+
+/// Every button that acts, on the pages that exist, with the capability it needs. A button
+/// reads its state through [`acting`], by its id here; one not listed is never Ready.
+pub const ACTING: &[(&str, Capability)] = &[
+    // Settings › Bridges, with none yet (frame `bridges-empty`).
+    ("add-bridge", Capability::Decide),
+];
+
+/// The waits between tries to connect: each failure waits the next, the last again and again.
+pub const BACKOFF: [Duration; 5] = [
+    Duration::from_millis(250),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+];
+
+/// How long Start waits for the daemon to answer before it says it couldn't.
+pub const START_PATIENCE: Duration = Duration::from_secs(10);
+
+/// The most often the cache is written while live.
+pub const CACHE_EVERY: Duration = Duration::from_secs(1);
+
+/// Starts the daemon; its pid.
+pub type Starter = Arc<dyn Fn() -> io::Result<u32> + Send + Sync>;
+
+/// Where and how the store runs.
+pub struct Config {
+    /// The daemon's socket, or why there is none.
+    pub socket: Result<PathBuf, PathError>,
+    /// The cache file; `None` keeps no cache.
+    pub cache: Option<PathBuf>,
+    pub backoff: Vec<Duration>,
+    pub start_patience: Duration,
+    pub starter: Starter,
+}
+
+impl Config {
+    /// This host's: the platform's socket and cache, or a debug build's own
+    /// ([`dev::SOCKET`], [`dev::CACHE`]).
+    pub fn host() -> Self {
+        Self {
+            socket: match dev::var(dev::SOCKET) {
+                Some(socket) => Ok(socket.into()),
+                None => paths::host_socket(),
+            },
+            cache: cache::host_file(),
+            backoff: BACKOFF.to_vec(),
+            start_patience: START_PATIENCE,
+            starter: Arc::new(start::start_daemon),
+        }
+    }
+}
+
+/// Where Start is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Starting {
+    Idle,
+    /// Started; waiting for the daemon to answer.
+    Starting,
+    /// It didn't start, or didn't answer in time.
+    Failed,
+}
+
+/// What the pill says, when it shows (DESIGN §Behaviour, Offline).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pill {
+    /// The daemon isn't answering: the window shows what was true at `known_at` (`None` when
+    /// nothing is known), and Start starts it.
+    Offline {
+        known_at: Option<Timestamp>,
+        start: Starting,
+    },
+    /// The app or the daemon was updated: Restart.
+    Updated,
+}
+
+enum Mode {
+    Live,
+    /// Fixture mode: no daemon, nothing acts, nothing is offline.
+    Fixture,
+}
+
+pub struct Store {
+    client: Client,
+    mode: Mode,
+    starter: Option<Starter>,
+    start: Starting,
+    start_patience: Duration,
+    /// Wakes the connecting task before its wait is out.
+    wake: Option<flume::Sender<()>>,
+    cache: Option<PathBuf>,
+    caching: Option<Task<()>>,
+    /// The client's generation last drawn.
+    seen: u64,
+    was_live: bool,
+    _supervisor: Option<Task<()>>,
+    _starting: Option<Task<()>>,
+}
+
+/// The app's one store.
+pub struct StoreHandle(pub Entity<Store>);
+
+impl Global for StoreHandle {}
+
+impl Store {
+    /// The live store: starts from the cache, and connects.
+    pub fn live(config: Config, cx: &mut Context<Self>) -> Self {
+        let mut client = Client::new(env!("CARGO_PKG_VERSION"));
+        if let Some(cached) = config.cache.as_deref().and_then(cache::read) {
+            client.restore(cached.data, cached.known_at);
+        }
+        let (wake, woken) = flume::bounded(1);
+        let supervisor =
+            match config.socket {
+                Ok(socket) => {
+                    let backoff = config.backoff;
+                    Some(cx.spawn(async move |this, cx| {
+                        supervise(this, socket, woken, backoff, cx).await
+                    }))
+                }
+                Err(e) => {
+                    super::log(format_args!("no daemon to connect to: {e}"));
+                    client.unreachable();
+                    None
+                }
+            };
+        Self {
+            seen: client.generation(),
+            client,
+            mode: Mode::Live,
+            starter: Some(config.starter),
+            start: Starting::Idle,
+            start_patience: config.start_patience,
+            wake: Some(wake),
+            cache: config.cache,
+            caching: None,
+            was_live: false,
+            _supervisor: supervisor,
+            _starting: None,
+        }
+    }
+
+    /// Fixture mode's store: what the fixture shows, with no daemon.
+    pub fn fixture() -> Self {
+        Self {
+            client: Client::new(env!("CARGO_PKG_VERSION")),
+            mode: Mode::Fixture,
+            starter: None,
+            start: Starting::Idle,
+            start_patience: START_PATIENCE,
+            wake: None,
+            cache: None,
+            caching: None,
+            seen: 0,
+            was_live: false,
+            _supervisor: None,
+            _starting: None,
+        }
+    }
+
+    /// The app's store, when it has one.
+    pub fn global(cx: &App) -> Option<Entity<Store>> {
+        cx.try_global::<StoreHandle>().map(|h| h.0.clone())
+    }
+
+    pub fn client(&self) -> &Client {
+        &self.client
+    }
+
+    /// The one switch: whether something needing `capability` can act now.
+    pub fn can(&self, capability: Capability) -> bool {
+        match self.mode {
+            Mode::Fixture => true,
+            Mode::Live => self.client.can(capability),
+        }
+    }
+
+    /// What the pill says, or `None` when it doesn't show.
+    pub fn pill(&self) -> Option<Pill> {
+        if matches!(self.mode, Mode::Fixture) {
+            return None;
+        }
+        if self.client.updated().is_some() {
+            return Some(Pill::Updated);
+        }
+        self.client.offline().then(|| Pill::Offline {
+            known_at: self
+                .client
+                .known()
+                .then(|| self.client.known_at())
+                .flatten(),
+            start: self.start,
+        })
+    }
+
+    pub fn updated(&self) -> Option<Updated> {
+        self.client.updated()
+    }
+
+    /// The shell's snapshot: `base` (a fixture's, or empty) with the bridges the daemon last
+    /// described, once any are known.
+    pub fn snapshot(&self, base: &model::Snapshot) -> model::Snapshot {
+        if matches!(self.mode, Mode::Fixture) || !self.client.known() {
+            return base.clone();
+        }
+        let data = self.client.data();
+        model::Snapshot {
+            bridges: data.bridges.iter().map(model::Bridge::from_api).collect(),
+            ..base.clone()
+        }
+    }
+
+    /// Whether the bridges are known, live or cached: an empty list then means none.
+    pub fn knows_bridges(&self) -> bool {
+        matches!(self.mode, Mode::Fixture) || self.client.known()
+    }
+
+    /// A page shows `topic`.
+    pub fn watch(&mut self, topic: Topic, cx: &mut Context<Self>) {
+        self.client.watch(topic);
+        self.changed(cx);
+    }
+
+    /// A page stopped showing `topic`.
+    pub fn unwatch(&mut self, topic: &Topic, cx: &mut Context<Self>) {
+        self.client.unwatch(topic);
+        self.changed(cx);
+    }
+
+    /// Calls a method; the future gives its answer.
+    pub fn call<C: Call>(
+        &mut self,
+        params: &C,
+    ) -> impl Future<Output = Result<C::Result, CallError>> + 'static {
+        let answer = self.client.call(params);
+        async move { client::answer::<C>(answer?).await }
+    }
+
+    /// The pill's Start: starts the daemon, and tries to connect at once.
+    pub fn start_daemon(&mut self, cx: &mut Context<Self>) {
+        if self.start == Starting::Starting {
+            return;
+        }
+        let Some(starter) = self.starter.clone() else {
+            return;
+        };
+        match starter() {
+            Err(e) => {
+                super::log(format_args!("couldn't start the daemon: {e}"));
+                self.start = Starting::Failed;
+            }
+            Ok(_) => {
+                self.start = Starting::Starting;
+                if let Some(wake) = &self.wake {
+                    let _ = wake.try_send(());
+                }
+                let patience = self.start_patience;
+                self._starting = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(patience).await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.start == Starting::Starting && !this.client.live() {
+                            super::log(format_args!(
+                                "the daemon didn't answer within {} s",
+                                patience.as_secs()
+                            ));
+                            this.start = Starting::Failed;
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+        }
+        cx.notify();
+    }
+
+    /// After the client changed: draw, note a start that worked, and keep the cache.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        let generation = self.client.generation();
+        if generation == self.seen {
+            return;
+        }
+        self.seen = generation;
+        let live = self.client.live();
+        if live && self.start != Starting::Idle {
+            self.start = Starting::Idle;
+            self._starting = None;
+        }
+        // What changed while live, and the moment it stopped being live.
+        if live || self.was_live {
+            self.keep(cx);
+        }
+        self.was_live = live;
+        cx.notify();
+    }
+
+    /// Writes the cache, at most once every [`CACHE_EVERY`], always with the latest state.
+    fn keep(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.cache.clone() else {
+            return;
+        };
+        if self.caching.is_some() {
+            return;
+        }
+        self.caching = Some(cx.spawn(async move |this, cx| {
+            loop {
+                let Ok((bytes, generation)) = this.update(cx, |this, cx| {
+                    let known_at = this.client.known_at().unwrap_or_else(|| Clock::current(cx));
+                    let bytes = cache::encode(this.client.data(), known_at);
+                    (bytes, this.client.generation())
+                }) else {
+                    return;
+                };
+                match bytes {
+                    Ok(bytes) => {
+                        let path = path.clone();
+                        let written = cx
+                            .background_spawn(async move { cache::write(&path, &bytes) })
+                            .await;
+                        if let Err(e) = written {
+                            super::log(format_args!("couldn't keep the cache: {e}"));
+                        }
+                    }
+                    Err(e) => super::log(format_args!("couldn't keep the cache: {e}")),
+                }
+                cx.background_executor().timer(CACHE_EVERY).await;
+                let again = this
+                    .update(cx, |this, _| {
+                        let again = this.client.generation() != generation;
+                        if !again {
+                            this.caching = None;
+                        }
+                        again
+                    })
+                    .unwrap_or(false);
+                if !again {
+                    return;
+                }
+            }
+        }));
+    }
+}
+
+/// An acting button's state, from the one switch: Ready only when its capability can act now.
+/// A button not in [`ACTING`], or a window with no store, is Disabled.
+pub fn acting(id: &str, cx: &App) -> ButtonState {
+    let capability = ACTING.iter().find(|(i, _)| *i == id).map(|(_, c)| *c);
+    match (capability, Store::global(cx)) {
+        (Some(capability), Some(store)) if store.read(cx).can(capability) => ButtonState::Ready,
+        _ => ButtonState::Disabled,
+    }
+}
+
+/// Connects, pumps, and connects again, until the store is gone.
+async fn supervise(
+    this: WeakEntity<Store>,
+    socket: PathBuf,
+    woken: flume::Receiver<()>,
+    backoff: Vec<Duration>,
+    cx: &mut AsyncApp,
+) {
+    let mut tries = 0usize;
+    loop {
+        let path = socket.clone();
+        let connected = cx
+            .background_spawn(async move { Conn::connect(&path) })
+            .await;
+        match connected {
+            Ok((conn, events)) => {
+                if this
+                    .update(cx, |this, cx| {
+                        this.client.attach(conn);
+                        this.changed(cx);
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                let mut was_live = false;
+                while let Ok(first) = events.recv_async().await {
+                    let batch: Vec<Event> =
+                        std::iter::once(first).chain(events.try_iter()).collect();
+                    let Ok(flow) = this.update(cx, |this, cx| {
+                        let now = Clock::current(cx);
+                        let mut flow = Flow::Open;
+                        for event in batch {
+                            flow = this.client.handle(event, now);
+                            if flow == Flow::Closed {
+                                break;
+                            }
+                        }
+                        was_live |= this.client.live();
+                        this.changed(cx);
+                        flow
+                    }) else {
+                        return;
+                    };
+                    if flow == Flow::Closed {
+                        break;
+                    }
+                }
+                // The reader always ends on `Closed`; should it not, the client closes here.
+                if this
+                    .update(cx, |this, cx| {
+                        if this.client.connected() {
+                            let now = Clock::current(cx);
+                            this.client.close(now);
+                            this.changed(cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                if was_live {
+                    tries = 0;
+                }
+            }
+            Err(_) => {
+                if this
+                    .update(cx, |this, cx| {
+                        this.client.unreachable();
+                        this.changed(cx);
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+        }
+        let wait = backoff
+            .get(tries.min(backoff.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(Duration::from_secs(5));
+        tries += 1;
+        let timer = cx.background_executor().timer(wait);
+        let wake = woken.recv_async();
+        futures::pin_mut!(timer, wake);
+        if let Either::Right((Ok(()), _)) = futures::future::select(timer, wake).await {
+            tries = 0;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    use gpui::TestAppContext;
+    use serde_json::json;
+
+    use armageddon_proto::local_api::wire::Response;
+
+    use super::super::fake::FakeDaemon;
+    use super::*;
+
+    fn now() -> Timestamp {
+        "2026-12-15T11:23:00Z".parse().unwrap()
+    }
+
+    fn never() -> Starter {
+        Arc::new(|| Err(io::Error::other("no daemon here")))
+    }
+
+    fn config(dir: &Path, starter: Starter) -> Config {
+        Config {
+            socket: Ok(dir.join("api.sock")),
+            cache: Some(dir.join("cache").join(cache::FILE)),
+            backoff: vec![Duration::from_millis(250), Duration::from_millis(500)],
+            start_patience: START_PATIENCE,
+            starter,
+        }
+    }
+
+    /// The app's store, live, on `config`, with real threads let wake its tasks.
+    fn open(config: Config, cx: &mut TestAppContext) -> Entity<Store> {
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            cx.set_global(Clock::Fixed(now()));
+            let store = cx.new(|cx| Store::live(config, cx));
+            cx.set_global(StoreHandle(store.clone()));
+            store
+        })
+    }
+
+    /// Waits, parked, until `done` holds of the store: what wakes it comes from the
+    /// connection's threads. The test's own timeout ends a wait that never ends.
+    async fn until(store: &Entity<Store>, cx: &mut TestAppContext, done: impl Fn(&Store) -> bool) {
+        let (tx, rx) = flume::unbounded();
+        let _changes = cx.update(|cx| {
+            cx.observe(store, move |_, _| {
+                let _ = tx.send(());
+            })
+        });
+        loop {
+            cx.run_until_parked();
+            if store.read_with(cx, |store, _| done(store)) {
+                return;
+            }
+            let _ = rx.recv_async().await;
+        }
+    }
+
+    fn live(store: &Store) -> bool {
+        let data = store.client().data();
+        store.client().live() && data.bridges.len() == 5 && data.coverage.len() == 8
+    }
+
+    #[gpui::test]
+    async fn the_daemon_goes_away_and_comes_back_with_no_restart(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        let store = open(config(dir.path(), never()), cx);
+        until(&store, cx, live).await;
+        assert_eq!(store.read_with(cx, |s, _| s.pill()), None);
+
+        drop(fake);
+        until(&store, cx, |s| s.client().offline()).await;
+        assert_eq!(
+            store.read_with(cx, |s, _| s.pill()),
+            Some(Pill::Offline {
+                known_at: Some(now()),
+                start: Starting::Idle
+            })
+        );
+        // Tried again while it's gone: still offline, what was known still shown.
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        assert!(store.read_with(cx, |s, _| s.client().offline()));
+        assert_eq!(
+            store.read_with(cx, |s, _| s.client().data().bridges.len()),
+            5
+        );
+
+        let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        cx.executor().advance_clock(Duration::from_millis(500));
+        until(&store, cx, live).await;
+        assert_eq!(store.read_with(cx, |s, _| s.pill()), None);
+        assert_eq!(fake.connections(), 1);
+    }
+
+    #[gpui::test]
+    async fn going_offline_keeps_the_state_on_disk_and_the_next_start_shows_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        let store = open(config(dir.path(), never()), cx);
+        until(&store, cx, live).await;
+        drop(fake);
+        until(&store, cx, |s| s.client().offline()).await;
+        cx.executor().advance_clock(CACHE_EVERY);
+        cx.run_until_parked();
+        let cached = cache::read(&dir.path().join("cache").join(cache::FILE)).unwrap();
+        assert_eq!(cached.known_at, now());
+        assert_eq!(cached.data.bridges.len(), 5);
+        assert_eq!(
+            cached.data.coverage.len(),
+            8,
+            "every scope's coverage, always watched"
+        );
+
+        // The next app, with no daemon: offline, showing what was known.
+        let next = cx.update(|cx| cx.new(|cx| Store::live(config(dir.path(), never()), cx)));
+        until(&next, cx, |s| s.client().offline()).await;
+        next.read_with(cx, |s, _| {
+            assert_eq!(s.client().data().bridges.len(), 5);
+            assert!(s.knows_bridges());
+            assert_eq!(
+                s.pill(),
+                Some(Pill::Offline {
+                    known_at: Some(now()),
+                    start: Starting::Idle
+                })
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn start_runs_the_daemon_and_connects_without_waiting(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let started: Arc<Mutex<Option<FakeDaemon>>> = Arc::default();
+        let socket = dir.path().join("api.sock");
+        let starter: Starter = {
+            let started = started.clone();
+            Arc::new(move || {
+                let fake = FakeDaemon::serve(&socket)?;
+                *started.lock().unwrap() = Some(fake);
+                Ok(1)
+            })
+        };
+        let store = open(config(dir.path(), starter), cx);
+        until(&store, cx, |s| s.client().offline()).await;
+        // Its waits grown long: Start doesn't wait them out.
+        cx.executor().advance_clock(Duration::from_millis(250));
+        cx.run_until_parked();
+        store.update(cx, |s, cx| s.start_daemon(cx));
+        assert_eq!(
+            store.read_with(cx, |s, _| s.pill()),
+            Some(Pill::Offline {
+                known_at: None,
+                start: Starting::Starting
+            })
+        );
+        until(&store, cx, live).await;
+        assert_eq!(
+            store.read_with(cx, |s, _| (s.pill(), s.start)),
+            (None, Starting::Idle)
+        );
+        assert!(started.lock().unwrap().is_some());
+    }
+
+    #[gpui::test]
+    async fn a_start_that_fails_or_doesnt_answer_says_it_couldnt(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(config(dir.path(), never()), cx);
+        until(&store, cx, |s| s.client().offline()).await;
+        store.update(cx, |s, cx| s.start_daemon(cx));
+        assert_eq!(store.read_with(cx, |s, _| s.start), Starting::Failed);
+
+        // Started, and nothing answers within its patience.
+        let silent = tempfile::tempdir().unwrap();
+        let store = open(config(silent.path(), Arc::new(|| Ok(1))), cx);
+        until(&store, cx, |s| s.client().offline()).await;
+        store.update(cx, |s, cx| s.start_daemon(cx));
+        cx.run_until_parked();
+        assert_eq!(store.read_with(cx, |s, _| s.start), Starting::Starting);
+        cx.executor().advance_clock(START_PATIENCE);
+        cx.run_until_parked();
+        assert_eq!(store.read_with(cx, |s, _| s.start), Starting::Failed);
+    }
+
+    #[gpui::test]
+    async fn every_acting_button_reads_the_one_switch(cx: &mut TestAppContext) {
+        assert!(!ACTING.is_empty());
+        let states = |cx: &mut TestAppContext| -> Vec<(Capability, ButtonState)> {
+            cx.update(|cx| ACTING.iter().map(|(id, c)| (*c, acting(id, cx))).collect())
+        };
+        // No store at all: nothing acts.
+        assert!(states(cx).iter().all(|(_, s)| *s == ButtonState::Disabled));
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(config(dir.path(), never()), cx);
+        until(&store, cx, |s| s.client().offline()).await;
+        assert!(
+            states(cx).iter().all(|(_, s)| *s == ButtonState::Disabled),
+            "offline"
+        );
+
+        let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        cx.executor().advance_clock(Duration::from_millis(250));
+        until(&store, cx, live).await;
+        assert!(
+            states(cx).iter().all(|(_, s)| *s == ButtonState::Ready),
+            "live"
+        );
+
+        // The daemon refuses Decide: the app's binary changed under it.
+        fake.set_hello(Response {
+            id: 0,
+            outcome: Ok(json!({
+                "daemon_version": "0.1.0",
+                "api_version": 1,
+                "capabilities": ["read", "operate"],
+                "decide_refused": "binary_changed",
+            })),
+        });
+        fake.hang_up();
+        until(&store, cx, |s| !s.client().live()).await;
+        cx.executor().advance_clock(Duration::from_millis(250));
+        until(&store, cx, |s| s.updated().is_some()).await;
+        for (capability, state) in states(cx) {
+            let expected = if capability == Capability::Decide {
+                ButtonState::Disabled
+            } else {
+                ButtonState::Ready
+            };
+            assert_eq!(state, expected, "{capability:?}");
+        }
+        assert_eq!(
+            cx.update(|cx| acting("add-bridge", cx)),
+            ButtonState::Disabled
+        );
+        assert_eq!(store.read_with(cx, |s, _| s.pill()), Some(Pill::Updated));
+    }
+
+    #[gpui::test]
+    fn a_fixture_draws_with_everything_ready_and_no_pill(cx: &mut TestAppContext) {
+        let store = cx.update(|cx| {
+            let store = cx.new(|_| Store::fixture());
+            cx.set_global(StoreHandle(store.clone()));
+            store
+        });
+        assert_eq!(store.read_with(cx, |s, _| s.pill()), None);
+        cx.update(|cx| {
+            for (id, _) in ACTING {
+                assert_eq!(acting(id, cx), ButtonState::Ready, "{id}");
+            }
+        });
+    }
+}

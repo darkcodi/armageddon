@@ -30,6 +30,7 @@ icon_assets!(
         Circle,
         CircleCheck,
         CircleDashed,
+        CirclePause,
         CircleX,
         Clock,
         Ellipsis,
@@ -220,6 +221,37 @@ mod tests {
     fn component_icons_still_resolve() {
         load("icons/chevron-down.svg");
         load("icons/check.svg");
+    }
+
+    /// Every name the app's code draws with `icon("…"` is in the set: a missing one draws
+    /// nothing, with no error.
+    #[test]
+    fn every_icon_the_app_names_is_there() {
+        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let mut files = vec![std::path::PathBuf::from(src)];
+        let mut names = Vec::new();
+        while let Some(path) = files.pop() {
+            if path.is_dir() {
+                files.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for rest in text.split("icon(\"").skip(1) {
+                let name = rest.split('"').next().unwrap_or_default();
+                if !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+                {
+                    names.push(name.to_owned());
+                }
+            }
+        }
+        assert!(names.iter().any(|n| n == "circle-pause"), "{names:?}");
+        for name in names {
+            let path = format!("icons/16/{name}.svg");
+            assert!(Assets.load(&path).unwrap().is_some(), "{path}");
+        }
     }
 
     #[test]

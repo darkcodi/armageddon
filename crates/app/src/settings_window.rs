@@ -10,12 +10,13 @@ use gpui::{
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
-use crate::chrome;
+use crate::api::store::{self, Store};
 use crate::keys::{self, Choose, NextRow, PreviousRow};
 use crate::model::{BridgeHealth, Snapshot};
 use crate::shell::{BAR_HEIGHT, SIDEBAR_WIDTH};
 use crate::theme::States;
 use crate::ui::{self, StyledExt as _, dot, glyph_box, icon, text};
+use crate::{chrome, offline};
 
 /// A page of Settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +63,9 @@ impl Page {
 }
 
 pub struct SettingsWindow {
+    /// What the window was opened with; the daemon's state, once the store has any, is laid
+    /// over it.
+    base: Snapshot,
     snapshot: Snapshot,
     page: Page,
     focus: FocusHandle,
@@ -74,9 +78,27 @@ pub struct SettingsWindow {
 }
 
 impl SettingsWindow {
-    pub fn new(snapshot: Snapshot, page: Page, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        snapshot: Snapshot,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let store = Store::global(cx);
+        if let Some(store) = &store {
+            cx.observe_in(store, window, |this, store, window, cx| {
+                let snapshot = store.read(cx).snapshot(&this.base);
+                this.set_snapshot(snapshot, window, cx);
+            })
+            .detach();
+        }
+        let shown = match &store {
+            Some(store) => store.read(cx).snapshot(&snapshot),
+            None => snapshot.clone(),
+        };
         let mut this = Self {
-            snapshot,
+            base: snapshot,
+            snapshot: shown,
             page,
             focus: cx.focus_handle(),
             row_focus: Vec::new(),
@@ -89,6 +111,38 @@ impl SettingsWindow {
 
     pub fn page(&self) -> Page {
         self.page
+    }
+
+    /// Shows `snapshot`'s bridges. The nav's rows follow, each keeping its focus handle; a
+    /// bridge's page that is gone shows Bridges, and the focus on a row that is gone moves to
+    /// Bridges' row.
+    pub fn set_snapshot(
+        &mut self,
+        snapshot: Snapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (before, after) = (self.snapshot.bridges.len(), snapshot.bridges.len());
+        self.snapshot = snapshot;
+        if before != after {
+            let focused = self.row_focus.iter().position(|f| f.is_focused(window));
+            let rest = self.row_focus.split_off(1 + before);
+            if after < before {
+                self.row_focus.truncate(1 + after);
+            } else {
+                self.row_focus.resize_with(1 + after, || cx.focus_handle());
+            }
+            self.row_focus.extend(rest);
+            if focused.is_some_and(|ix| ix > after && ix <= before) {
+                self.row_focus[0].focus(window, cx);
+            }
+        }
+        if let Page::Bridge(ix) = self.page
+            && ix >= after
+        {
+            self.page = Page::Bridges;
+        }
+        cx.notify();
     }
 
     pub fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -257,13 +311,18 @@ impl SettingsWindow {
         let left = column_left(window);
         let theme = cx.theme();
         let body = match self.page {
-            Page::Bridges if self.snapshot.bridges.is_empty() => {
+            // An empty list means none only once the bridges are known.
+            Page::Bridges
+                if self.snapshot.bridges.is_empty()
+                    && Store::global(cx).is_none_or(|store| store.read(cx).knows_bridges()) =>
+            {
                 Some(no_bridges(cx).into_any_element())
             }
             _ => None,
         };
         v_flex()
             .id("settings-content")
+            .relative()
             .tab_group()
             .tab_index(1)
             .tab_stop(false)
@@ -297,6 +356,7 @@ impl SettingsWindow {
                     .pb(px(BAR_HEIGHT))
                     .children(body),
             )
+            .children(offline::pill(cx))
     }
 }
 
@@ -338,7 +398,7 @@ fn no_bridges(cx: &App) -> impl IntoElement {
                     "Add bridge",
                     ui::ButtonKind::Primary,
                     ui::ButtonHeight::Main,
-                    ui::ButtonState::Ready,
+                    store::acting("add-bridge", cx),
                     cx,
                 ),
             ),
@@ -377,7 +437,7 @@ impl Render for SettingsWindow {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{Entity, TestAppContext, VisualTestContext};
+    use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
 
     use super::*;
     use crate::model::Bridge;
@@ -390,6 +450,9 @@ mod tests {
             gpui_component::init(cx);
             crate::theme::init(cx).unwrap();
             keys::bind(cx);
+            // As the app draws a fixture: everything acts, no daemon.
+            let store = cx.new(|_| Store::fixture());
+            cx.set_global(crate::api::store::StoreHandle(store));
         });
         let snapshot = Snapshot {
             bridges: bridges
@@ -401,8 +464,8 @@ mod tests {
                 .collect(),
             ..Snapshot::default()
         };
-        let (view, cx) =
-            cx.add_window_view(|_, cx| SettingsWindow::new(snapshot, Page::Bridges, cx));
+        let (view, cx) = cx
+            .add_window_view(|window, cx| SettingsWindow::new(snapshot, Page::Bridges, window, cx));
         cx.update(|window, cx| view.read(cx).focus.clone().focus(window, cx));
         cx.run_until_parked();
         (view, cx)
@@ -524,6 +587,41 @@ mod tests {
         assert_eq!(focused(cx), Some(4));
         cx.simulate_keystrokes("up space");
         assert_eq!(cx.update(|_, cx| view.read(cx).page()), Page::Attention);
+    }
+
+    #[gpui::test]
+    fn a_bridge_that_goes_takes_its_row_and_leaves_the_focus_on_bridges(cx: &mut TestAppContext) {
+        let (view, cx) = open(
+            &[("slack", BridgeHealth::Ok), ("jira", BridgeHealth::Behind)],
+            cx,
+        );
+        cx.update(|window, cx| view.update(cx, |v, cx| v.show(Page::Bridge(1), window, cx)));
+        let autonomy = cx.update(|_, cx| view.read(cx).row_focus[3].clone());
+        let slack_only = Snapshot {
+            bridges: vec![Bridge {
+                name: "slack".into(),
+                health: BridgeHealth::Ok,
+            }],
+            ..Snapshot::default()
+        };
+        cx.update(|window, cx| view.update(cx, |v, cx| v.set_snapshot(slack_only, window, cx)));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert_eq!(view.page(), Page::Bridges);
+            assert_eq!(view.row_focus.len(), view.pages().len());
+            assert!(
+                view.row_focus[0].is_focused(window),
+                "Bridges' row has the focus"
+            );
+            assert_eq!(
+                view.row_focus[2], autonomy,
+                "the rows after keep their handles"
+            );
+        });
+        // The keys still work: down goes to slack's row.
+        cx.simulate_keystrokes("down");
+        cx.update(|window, cx| assert!(view.read(cx).row_focus[1].is_focused(window)));
     }
 
     #[gpui::test]

@@ -7,6 +7,7 @@ use anyhow::{Context as _, Result, bail};
 use gpui::{App, AppContext as _, Entity, Focusable as _, Global, Task, WindowHandle};
 use gpui_component::Root;
 
+use crate::api::store::{self, Store, StoreHandle};
 use crate::clock::Clock;
 use crate::keys::{OpenBridges, OpenSettings};
 use crate::model::Snapshot;
@@ -94,12 +95,20 @@ fn reduce_motion_pinned() -> bool {
 }
 
 pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
+    let fixture = launch.fixture.is_some();
     let (snapshot, clock) = match launch.fixture {
         Some(f) => (f.snapshot, Clock::Fixed(f.now)),
-        // M3-client connects to the daemon; until then, an empty app.
+        // What the daemon says comes through the store.
         None => (Snapshot::default(), Clock::System),
     };
     init(clock, cx)?;
+    // One store for the app, which every window reads: a fixture's draws with no daemon.
+    let store = if fixture {
+        cx.new(|_| Store::fixture())
+    } else {
+        cx.new(|cx| Store::live(store::Config::host(), cx))
+    };
+    cx.set_global(StoreHandle(store));
     cx.set_global(Windows {
         snapshot: snapshot.clone(),
         settings: None,
@@ -140,7 +149,8 @@ pub fn open_settings(page: Option<Page>, cx: &mut App) {
     let options = chrome::options("Settings", 1440., 900., (1024., 680.), cx);
     let opened = cx.open_window(options, move |window, cx| {
         theme::follow_system(window, cx);
-        let view = cx.new(|cx| SettingsWindow::new(snapshot, page.unwrap_or(Page::Bridges), cx));
+        let page = page.unwrap_or(Page::Bridges);
+        let view = cx.new(|cx| SettingsWindow::new(snapshot, page, window, cx));
         window.focus(&view.focus_handle(cx), cx);
         if let Some(handle) = window.window_handle().downcast::<Root>() {
             cx.global_mut::<Windows>().settings = Some((handle, view.clone()));

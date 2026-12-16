@@ -70,6 +70,29 @@ pub enum BridgeHealth {
 }
 
 impl Bridge {
+    /// A bridge as the daemon describes it (plan §3.3), as the shell draws it: behind when it is
+    /// degraded or any of its scopes is stale or broken; failed when nothing it watches arrives.
+    pub fn from_api(bridge: &armageddon_proto::local_api::Bridge) -> Self {
+        use armageddon_proto::local_api::BridgeStatus as S;
+        let behind = bridge.coverage.stale + bridge.coverage.broken > 0;
+        let health = match bridge.status {
+            S::NeedsSettings { .. } => BridgeHealth::NeedsSettings,
+            S::Error { .. }
+            | S::Unreachable { .. }
+            | S::Exited { .. }
+            | S::Blocked { .. }
+            | S::Removing { .. } => BridgeHealth::Failed,
+            S::Degraded { .. } => BridgeHealth::Behind,
+            S::Ok { .. } | S::Starting { .. } if behind => BridgeHealth::Behind,
+            // A stopped bridge is one you turned off: nothing is expected of it.
+            S::Ok { .. } | S::Starting { .. } | S::Stopped { .. } => BridgeHealth::Ok,
+        };
+        Self {
+            name: bridge.name.clone(),
+            health,
+        }
+    }
+
     pub fn display_name(&self) -> String {
         identity::source_display_name(&self.name)
     }
@@ -96,6 +119,53 @@ impl Snapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_daemons_bridges_take_the_health_the_sidebar_shows() {
+        use armageddon_proto::local_api::BridgeStatus;
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/local_api");
+        let read = |name: &str| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap()
+        };
+        let list = read("methods/bridges.list.json");
+        let bridges: Vec<armageddon_proto::local_api::Bridge> =
+            serde_json::from_value(list["response"]["result"]["bridges"].clone()).unwrap();
+        let healths: Vec<(String, BridgeHealth)> = bridges
+            .iter()
+            .map(Bridge::from_api)
+            .map(|b| (b.name, b.health))
+            .collect();
+        let expected = [
+            ("Slack", BridgeHealth::Ok),
+            ("Jira", BridgeHealth::Ok),
+            // Degraded.
+            ("GitLab", BridgeHealth::Behind),
+            // Ok, with two stale scopes.
+            ("Splunk", BridgeHealth::Behind),
+            ("Confluence", BridgeHealth::NeedsSettings),
+        ];
+        let expected: Vec<(String, BridgeHealth)> =
+            expected.iter().map(|(n, h)| (n.to_string(), *h)).collect();
+        assert_eq!(healths, expected);
+
+        // Every state the daemon has, on a bridge with nothing stale.
+        let mut slack = bridges[0].clone();
+        assert_eq!(slack.coverage.stale + slack.coverage.broken, 0);
+        let states: Vec<BridgeStatus> =
+            serde_json::from_value(read("objects/bridge-states.json")).unwrap();
+        for status in states {
+            slack.status = status.clone();
+            let expected = match status {
+                BridgeStatus::NeedsSettings { .. } => BridgeHealth::NeedsSettings,
+                BridgeStatus::Degraded { .. } => BridgeHealth::Behind,
+                BridgeStatus::Ok { .. }
+                | BridgeStatus::Starting { .. }
+                | BridgeStatus::Stopped { .. } => BridgeHealth::Ok,
+                _ => BridgeHealth::Failed,
+            };
+            assert_eq!(Bridge::from_api(&slack).health, expected, "{status:?}");
+        }
+    }
 
     fn with(bridges: &[(&str, BridgeHealth)]) -> Snapshot {
         Snapshot {

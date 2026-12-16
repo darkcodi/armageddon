@@ -217,7 +217,12 @@ rest is held behind one line with a count.
 "all clear". When everything is fresh, nothing is shown.
 
 **Offline.** If the background service stops, the window stays readable at its last known
-state, buttons that act are disabled, and one banner offers *Start*.
+state, buttons that act are disabled, and one pill at the top of the content offers *Start*:
+"Armageddon isn't running · showing 10:58" (on another day, "· showing 14 Dec, 10:58"). A
+Start that fails, or that doesn't connect within 10 s, reads "Armageddon couldn't start ·
+showing 10:58" with *Start again*. When the app or the service was updated under the other,
+the pill reads "Armageddon was updated". Settings shows the same pill over its
+column.
 
 **Agents.** A permission request or question appears at the end of the transcript, in place of
 the message field, and as a card in the Inbox. *Open live* hands you the terminal; the agent

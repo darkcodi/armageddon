@@ -399,8 +399,8 @@ there are many (`system/thinking_tokens`, `rate_limit_event`, and others).
   - timeline items, tool-call rows, and the permission and question bars;
   - pin blocks;
   - the form generator for SPEC §14.
-- **State**: one store per window, fed by the API thread. Outward actions are never optimistic:
-  Approve shows *Sending…* until the daemon reports.
+- **State**: one store for the app, fed by the API thread, that every window reads. Outward
+  actions are never optimistic: Approve shows *Sending…* until the daemon reports.
 - **Clock**: injected, in the app and in the daemon, so tests and fixtures run at a fixed time.
   "Now" in the frames is Tue 15 Dec 2026, 11:24.
 - **Fixture mode**: `armageddon --fixture fixtures/app/<name>.json` renders a saved API snapshot

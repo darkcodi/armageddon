@@ -300,6 +300,9 @@ name = "armageddon"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "armageddon-proto",
+ "flume",
+ "futures",
  "gpui",
  "gpui-component",
  "gpui-kit-assets",

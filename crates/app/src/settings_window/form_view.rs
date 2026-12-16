@@ -94,10 +94,15 @@ pub struct FormView {
     elsewhere: bool,
     /// A form state to set once the form is built (`--form`).
     frame: Option<FormFrame>,
+    /// Focus the first empty field that needs a value once the form is built.
+    first_empty: bool,
     /// Edit as JSON's text, while it is open, and what follows its changes.
     json: Option<(Entity<TextareaState>, Subscription)>,
     _inputs: Vec<Subscription>,
     _task: Option<Task<()>>,
+    /// Whether the connection was live when the store last changed.
+    live: bool,
+    _store: Option<Subscription>,
 }
 
 impl FormView {
@@ -124,10 +129,26 @@ impl FormView {
             restart_seen_required: false,
             elsewhere: false,
             frame,
+            first_empty: false,
             json: None,
             _inputs: Vec::new(),
             _task: None,
+            live: false,
+            _store: None,
         };
+        // Known from the cache before the daemon answers: the settings are asked for again
+        // once it does, while there is no form.
+        if let Some(store) = Store::global(cx) {
+            this.live = store.read(cx).client().live();
+            this._store = Some(cx.observe_in(&store, window, |this, store, window, cx| {
+                let live = store.read(cx).client().live();
+                let came = live && !this.live;
+                this.live = live;
+                if came && this.form.is_none() {
+                    this.reload(window, cx);
+                }
+            }));
+        }
         this.reload(window, cx);
         this
     }
@@ -135,6 +156,11 @@ impl FormView {
     /// The form, once it is built.
     pub fn form(&self) -> Option<&SettingsForm> {
         self.form.as_ref()
+    }
+
+    /// The input of field `ix`, if it takes text on one line.
+    pub fn text_of(&self, ix: usize) -> Option<&Entity<InputState>> {
+        self.texts.get(&ix)
     }
 
     /// Whether the bridge has settings to show: its hello says so.
@@ -194,6 +220,60 @@ impl FormView {
         if let Some(frame) = self.frame.take() {
             self.set_frame(frame, window, cx);
         }
+        if std::mem::take(&mut self.first_empty) {
+            self.focus_first_empty(window, cx);
+        }
+    }
+
+    /// Focuses the first field that needs a value and has none: its input, a list's Add, or a
+    /// secret's field to type it into. Once the form is built, if it isn't yet.
+    pub fn focus_first_empty(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &self.form else {
+            self.first_empty = true;
+            return;
+        };
+        let empty = form.fields().iter().position(|f| {
+            f.required
+                && match &f.draft {
+                    Draft::Text(t) => t.is_empty(),
+                    Draft::List(items) => items.is_empty(),
+                    Draft::Chosen(chosen) => chosen.is_empty(),
+                    Draft::Secret { set, edit } => {
+                        *edit == SecretEdit::Clear || (!*set && *edit == SecretEdit::Keep)
+                    }
+                    Draft::Bool(_) => false,
+                }
+        });
+        let Some(ix) = empty else {
+            return;
+        };
+        let draft = form.fields()[ix].draft.clone();
+        match draft {
+            Draft::Secret { .. } => {
+                if let Some(form) = &mut self.form {
+                    form.secret(ix, SecretEdit::Replace);
+                }
+                let input = self.text_input("", Some("New value"), true, false, window, cx);
+                input.update(cx, |input, cx| input.focus(window, cx));
+                self.secrets.insert(ix, input);
+            }
+            Draft::List(_) => self.add_item(ix, window, cx),
+            Draft::Chosen(_) => {
+                let focus = self.focus_of(format!("check-{ix}-0"), cx);
+                focus.focus(window, cx);
+            }
+            _ => {
+                if let Some(input) = self.texts.get(&ix) {
+                    input.update(cx, |input, cx| input.focus(window, cx));
+                } else if let Some(area) = self.areas.get(&ix) {
+                    area.update(cx, |area, cx| area.focus(window, cx));
+                } else {
+                    let focus = self.focus_of(format!("select-{ix}"), cx);
+                    focus.focus(window, cx);
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Sets `frame` now if the form is built, else once it is.
@@ -920,12 +1000,14 @@ impl FormView {
             },
         };
         let control = if auto {
-            h_flex()
+            // A switch or a secret's buttons at the row's end, its problems under them.
+            v_flex()
                 .flex_none()
                 .pt(px(2.))
-                .justify_end()
+                .gap(px(8.))
+                .items_end()
                 .child(control)
-                .when(!field_problems.is_empty(), |s| s)
+                .children(field_problems)
                 .into_any_element()
         } else {
             v_flex()
@@ -1938,6 +2020,49 @@ mod tests {
             None,
             "the masked secret isn't sent"
         );
+    }
+
+    /// A secret that needs a value and has none says so under its buttons when Save checks
+    /// (Confluence's token, not set).
+    #[gpui::test]
+    async fn a_secrets_problem_shows_under_it(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        let confluence = crate::settings_window::add_dialog::tests::confluence_settings();
+        open.daemon.answer_with("bridges.settings_get", confluence);
+        open.form
+            .update_in(cx, |f, window, cx| f.reload(window, cx));
+        until(&open.form, cx, |f| {
+            f.form.as_ref().is_some_and(|f| f.find("token").is_some())
+        })
+        .await;
+        cx.run_until_parked();
+        let url = ix(&open.form, "base_url", cx);
+        let url = open.form.read_with(cx, |f, _| f.texts[&url].clone());
+        type_into(&url, "https://acme.atlassian.net/wiki", cx);
+        click(cx, "settings-save");
+        assert!(sent(&open.daemon, "bridges.settings_put").is_empty());
+        let field = cx.debug_bounds("settings-field-token").expect("the row");
+        let problem = cx.debug_bounds("field-problem").expect("its problem");
+        assert!(field.contains(&problem.center()), "{field:?} {problem:?}");
+    }
+
+    /// A page known from the cache before the daemon answers asks for its settings again once
+    /// the daemon does.
+    #[gpui::test]
+    async fn the_settings_are_asked_for_again_once_the_daemon_answers(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::api::store::tests::cached(dir.path(), "2026-12-15T09:00:00Z".parse().unwrap());
+        let store = live(dir.path(), cx);
+        until(&store, cx, |s| s.knows_bridges() && !s.client().live()).await;
+        let (view, cx) = rooted(Page::Bridge(id("slack")), cx);
+        let form = view.read_with(cx, |v, _| v.forms.get(&id("slack")).cloned());
+        let form = form.expect("Slack's page made its form");
+        until(&form, cx, |f| matches!(f.load, Load::Unreadable(_))).await;
+
+        let daemon = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        until(&store, cx, |s| s.client().live()).await;
+        until(&form, cx, |f| f.form.is_some()).await;
+        assert_eq!(sent(&daemon, "bridges.settings_get").len(), 1);
     }
 
     /// Edits are the window's: they outlive leaving the page while it is open.

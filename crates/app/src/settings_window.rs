@@ -297,6 +297,16 @@ impl SettingsWindow {
         form
     }
 
+    /// The bridge's Settings, with its first empty field that needs a value focused (Add
+    /// bridge's Open settings).
+    pub fn fill_in(&mut self, id: &BridgeId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bridge) = self.bridges.iter().find(|b| b.id == *id).cloned() else {
+            return;
+        };
+        let form = self.form_of(&bridge, window, cx);
+        form.update(cx, |form, cx| form.focus_first_empty(window, cx));
+    }
+
     /// The command line's form state (`--form`) on the shown bridge's Settings, for a frame's
     /// picture; `restart-problem` shows the page scrolled to them, as frame `bridge-settings`.
     pub fn show_form_frame(

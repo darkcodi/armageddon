@@ -1006,7 +1006,7 @@ pub fn select_box(
 /// `circle-alert`.
 pub fn field_problem(message: impl Into<SharedString>, cx: &App) -> gpui::Div {
     let red = States::current(cx).failed.foreground.0;
-    h_flex()
+    gpui::InteractiveElement::debug_selector(h_flex(), || "field-problem".to_owned())
         .items_start()
         .gap(px(6.))
         .child(icon("circle-alert", 14, red).flex_none().mt(px(1.)))

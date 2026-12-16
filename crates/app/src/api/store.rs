@@ -765,7 +765,7 @@ async fn supervise(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
     use std::sync::Mutex;
 
@@ -831,7 +831,7 @@ mod tests {
     }
 
     /// The API examples' bridges and coverage in the cache at `dir`, true at `at`.
-    fn cached(dir: &Path, at: Timestamp) {
+    pub(crate) fn cached(dir: &Path, at: Timestamp) {
         let goldens = super::super::fake::Goldens::repo().unwrap();
         let snapshot = |topic| goldens.snapshot(topic).unwrap().snapshot.clone();
         let data = super::super::client::Data {

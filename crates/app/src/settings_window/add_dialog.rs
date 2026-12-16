@@ -7,7 +7,7 @@ use std::time::Duration;
 use armageddon_proto::local_api::bridges::{
     BridgeLine, LogLevel, LogLine, RegenerateToken, RevealToken,
 };
-use armageddon_proto::local_api::{Bridge, Call};
+use armageddon_proto::local_api::{Bridge, BridgeStatus, Call};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable as _, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
@@ -362,8 +362,23 @@ impl AddDialog {
         self.buttons.iter().any(|b| b.is_focused(window))
     }
 
-    /// The main button: Continue, Done or Try again.
+    /// The main button: Continue, Done, Open settings or Try again.
     fn main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Open settings: Done, then the bridge's first empty field that needs a value.
+        let open_settings = self
+            .needs_settings(cx)
+            .then(|| self.add.registered().cloned())
+            .flatten();
+        if let Some(id) = open_settings {
+            self.read_fields(cx);
+            let (known, _) = self.known(cx);
+            let effect = self.add.next(&known);
+            self.run(effect.into_iter().collect(), window, cx);
+            self.settings
+                .update(cx, |settings, cx| settings.fill_in(&id, window, cx))
+                .ok();
+            return;
+        }
         match (self.add.step, self.outcome(cx)) {
             (Step::Connect, Outcome::Failed) => {
                 if store::acting(self.try_again_id(), cx) != ButtonState::Ready {
@@ -459,6 +474,19 @@ impl AddDialog {
     fn outcome(&self, cx: &App) -> Outcome {
         let (known, _) = self.known(cx);
         self.add.outcome(&known)
+    }
+
+    /// The last step's bridge connected and says it needs its settings: Open settings is the
+    /// main button.
+    fn needs_settings(&self, cx: &App) -> bool {
+        if self.add.step != Step::Connect || self.outcome(cx) != Outcome::Connected {
+            return false;
+        }
+        let (known, _) = self.known(cx);
+        self.add.bridge(&known).is_some_and(|b| {
+            matches!(b.status, BridgeStatus::NeedsSettings { .. })
+                && super::form_view::FormView::has_settings(b)
+        })
     }
 
     fn try_again_id(&self) -> &'static str {
@@ -1348,6 +1376,9 @@ impl AddDialog {
         type Before = Option<(&'static str, &'static str, Act)>;
         type Main = (&'static str, &'static str, ButtonState, Act);
         let (first, second): (Before, Main) = match (self.add.step, outcome) {
+            (Step::Connect, Outcome::Connected) if self.needs_settings(cx) => {
+                (None, ("add-open-settings", "Open settings", ready, main))
+            }
             (Step::Connect, Outcome::Connected) => (None, ("add-done", "Done", ready, main)),
             (Step::Connect, Outcome::Waiting) => (
                 Some(("add-back", "Back", back)),
@@ -1744,7 +1775,7 @@ impl SettingsWindow {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use armageddon_proto::local_api::wire::Response;
     use gpui::{Entity, TestAppContext, VisualTestContext};
     use serde_json::{Value, json};
@@ -1958,6 +1989,62 @@ mod tests {
         assert!(!has_dialog(cx));
         let page = cx.update(|_, cx| a.view.read(cx).page.clone());
         assert_eq!(page, Page::Bridge(id("confluence-2")));
+    }
+
+    /// Confluence's settings (`fixtures/app/settings/confluence.json`), as `bridges.settings_get`
+    /// answers them.
+    pub(crate) fn confluence_settings() -> Response {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/app/settings/confluence.json"
+        );
+        let settings: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        serde_json::from_value(json!({"id": 0, "result": settings})).unwrap()
+    }
+
+    /// A bridge that connects needing its settings ends the flow with Open settings: the
+    /// dialog closes on its page, with its first empty field that needs a value focused.
+    #[gpui::test]
+    async fn a_bridge_that_needs_settings_ends_with_open_settings(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        a.daemon
+            .answer_with("bridges.settings_get", confluence_settings());
+        fill(&a.dialog, cx, command);
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| d.add.registered().is_some()).await;
+        let needs = json!({"state": "needs_settings", "since": "2026-12-15T11:24:01Z",
+            "message": "Needs a base URL and a token"});
+        let mut bridge = confluence_2(command_mode(), needs, true);
+        bridge["hello"]["has_settings"] = json!(true);
+        push(&a.daemon, 413, bridge);
+        until(&a.store, cx, |s| {
+            s.bridges()
+                .iter()
+                .any(|b| b.hello.is_some() && b.id == id("confluence-2"))
+        })
+        .await;
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("add-done").is_none());
+
+        click(cx, "add-open-settings");
+        assert!(!has_dialog(cx));
+        let page = cx.update(|_, cx| a.view.read(cx).page.clone());
+        assert_eq!(page, Page::Bridge(id("confluence-2")));
+        let form = cx.update(|_, cx| a.view.read(cx).forms.get(&id("confluence-2")).cloned());
+        let form = form.expect("its form");
+        until(&form, cx, |f| f.form().is_some()).await;
+        cx.run_until_parked();
+        let focused = cx.update(|window, cx| {
+            let form = form.read(cx);
+            let ix = form.form().and_then(|f| f.find("base_url"));
+            ix.and_then(|ix| form.text_of(ix))
+                .is_some_and(|input| input.focus_handle(cx).is_focused(window))
+        });
+        assert!(focused, "Base URL takes the focus");
+        assert_eq!(
+            sent(&a.daemon, "bridges.settings_get")[0]["id"],
+            "confluence-2"
+        );
     }
 
     /// A URL bridge: its name and address, then its token ("2 of 3"), then the last step. The

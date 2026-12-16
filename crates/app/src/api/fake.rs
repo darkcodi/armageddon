@@ -140,7 +140,13 @@ struct State {
     silent: Vec<String>,
     /// Answers a test sets in place of the examples, by method.
     answers: HashMap<String, Response>,
+    /// Answers worked out from each request, by method, before the rest.
+    handlers: HashMap<String, Handler>,
 }
+
+/// Works out the answer to a request, and lines to push after it; `None` leaves the request to
+/// the other answers.
+pub type Handler = Arc<dyn Fn(&Request) -> Option<(Response, Vec<Vec<u8>>)> + Send + Sync>;
 
 struct Shared {
     goldens: Goldens,
@@ -249,6 +255,20 @@ impl FakeDaemon {
         state.answers.insert(method.to_owned(), answer);
     }
 
+    /// Answers requests of `method` with what `handler` works out from each, and pushes the
+    /// lines it gives after the answer; one it gives `None` for is answered as before.
+    pub fn handle(
+        &self,
+        method: &str,
+        handler: impl Fn(&Request) -> Option<(Response, Vec<Vec<u8>>)> + Send + Sync + 'static,
+    ) {
+        let handler: Handler = Arc::new(handler);
+        self.shared
+            .state()
+            .handlers
+            .insert(method.to_owned(), handler);
+    }
+
     /// Leaves requests of `method` unanswered from now on.
     pub fn silence(&self, method: &str) {
         self.shared.state().silent.push(method.to_owned());
@@ -334,7 +354,18 @@ fn serve(stream: UnixStream, shared: Arc<Shared>) {
         let Ok(request) = serde_json::from_slice::<Request>(&buf) else {
             return;
         };
-        let answer = {
+        let handler = shared.state().handlers.get(&request.method).cloned();
+        let handled = handler.and_then(|handle| handle(&request));
+        let (handled, pushes) = match handled {
+            Some((mut answer, pushes)) => {
+                answer.id = request.id;
+                (Some(answer), pushes)
+            }
+            None => (None, Vec::new()),
+        };
+        let answer = if handled.is_some() {
+            handled
+        } else {
             let state = shared.state();
             if state.silent.contains(&request.method) {
                 None
@@ -358,6 +389,11 @@ fn serve(stream: UnixStream, shared: Arc<Shared>) {
             let _whole = shared.writing.lock().unwrap_or_else(|e| e.into_inner());
             if writer.write_all(&line).is_err() {
                 return;
+            }
+            for push in &pushes {
+                if writer.write_all(push).is_err() {
+                    return;
+                }
             }
         }
         // Seen once answered: a test that waits for a request then pushes, pushes after it.

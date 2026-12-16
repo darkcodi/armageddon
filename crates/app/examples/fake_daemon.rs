@@ -12,6 +12,10 @@
 //! `--pushes` sends each topic's example pushes, a second apart, once the app has subscribed.
 //! `--binary-changed` answers hello as a daemon that refuses Decide because the app's binary
 //! changed: the app's pill then offers Restart.
+//! `--confluence` keeps Confluence's settings (`fixtures/app/settings/confluence.json`) as they
+//! are saved: a base URL that isn't https:// is refused under its field, a stale revision is a
+//! conflict, and once it has a base URL and a token it connects, and goes back to needing its
+//! settings when either goes.
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::exit)]
 
@@ -33,6 +37,7 @@ fn main() {
     let mut known_at = Time::constant(10, 58, 0, 0);
     let mut pushes = false;
     let mut binary_changed = false;
+    let mut confluence = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -46,10 +51,11 @@ fn main() {
             }
             "--pushes" => pushes = true,
             "--binary-changed" => binary_changed = true,
+            "--confluence" => confluence = true,
             other => {
                 eprintln!(
                     "fake_daemon: unknown argument {other:?} \
-                     (--socket PATH [--pushes] [--binary-changed] \
+                     (--socket PATH [--pushes] [--binary-changed] [--confluence] \
                      | --write-cache DIR [--known-at HH:MM])"
                 );
                 std::process::exit(2);
@@ -87,6 +93,9 @@ fn main() {
             })),
         });
     }
+    if confluence {
+        confluence::serve(&fake, &goldens);
+    }
     println!("serving {}", socket.display());
     if pushes {
         for topic in ["bridges", "coverage"] {
@@ -114,5 +123,140 @@ fn data(goldens: &Goldens) -> Data {
         bridges: serde_json::from_value(bridges.snapshot).unwrap(),
         coverage: serde_json::from_value(coverage.snapshot).unwrap(),
         logs: Default::default(),
+    }
+}
+
+/// Confluence's settings, kept as they are saved (`--confluence`).
+mod confluence {
+    use std::collections::BTreeSet;
+    use std::sync::{Arc, Mutex};
+
+    use armageddon::api::fake::{FakeDaemon, Goldens};
+    use armageddon_proto::local_api::wire::{Response, encode_line};
+    use serde_json::{Map, Value, json};
+
+    struct Kept {
+        revision: u64,
+        values: Map<String, Value>,
+        secrets: BTreeSet<String>,
+        /// The bridges topic's last seq: its example snapshot is at 412.
+        seq: u64,
+        /// Confluence as the bridges topic last showed it.
+        bridge: Value,
+        schema: Value,
+    }
+
+    pub fn serve(fake: &FakeDaemon, goldens: &Goldens) {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../fixtures/app/settings/confluence.json"
+        );
+        let file: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        let snapshot = &goldens.snapshot("bridges").unwrap().snapshot;
+        let bridge = snapshot
+            .as_array()
+            .and_then(|b| b.iter().find(|b| b["id"] == "confluence"))
+            .cloned()
+            .unwrap();
+        let kept = Arc::new(Mutex::new(Kept {
+            revision: bridge["settings_revision"]
+                .as_str()
+                .and_then(|r| r.parse().ok())
+                .unwrap_or(1),
+            values: file["settings"]["values"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
+            secrets: BTreeSet::new(),
+            seq: 412,
+            bridge,
+            schema: file["schema"].clone(),
+        }));
+        let get = kept.clone();
+        fake.handle("bridges.settings_get", move |request| {
+            if request.params["id"] != "confluence" {
+                return None;
+            }
+            let kept = get.lock().unwrap();
+            let result = json!({
+                "settings": {"revision": kept.revision.to_string(), "values": kept.values,
+                    "secrets_set": kept.secrets},
+                "schema": kept.schema,
+            });
+            Some((answer(json!({"result": result})), Vec::new()))
+        });
+        fake.handle("bridges.settings_put", move |request| {
+            if request.params["id"] != "confluence" {
+                return None;
+            }
+            let mut kept = kept.lock().unwrap();
+            let put = &request.params["put"];
+            if put["base_revision"] != kept.revision.to_string() {
+                let error = json!({"code": "conflict",
+                    "message": format!("the settings changed since {}", put["base_revision"]),
+                    "revision": kept.revision.to_string()});
+                return Some((answer(json!({"error": error})), Vec::new()));
+            }
+            let values = put["values"].as_object().cloned().unwrap_or_default();
+            let url = values
+                .get("base_url")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            if !url.is_empty() && !url.starts_with("https://") {
+                let error = json!({"code": "invalid_settings",
+                    "message": "the bridge refused the settings",
+                    "problems": [{"path": "base_url",
+                        "message": "Confluence answers on https:// only"}]});
+                return Some((answer(json!({"error": error})), Vec::new()));
+            }
+            kept.revision += 1;
+            kept.values = values;
+            if let Some(secrets) = put["secrets"].as_object() {
+                for (name, value) in secrets {
+                    if value.is_string() {
+                        kept.secrets.insert(name.clone());
+                    } else {
+                        kept.secrets.remove(name);
+                    }
+                }
+            }
+            let push = kept.changed(!url.is_empty());
+            let result = json!({"revision": kept.revision.to_string(), "restart_required": false});
+            Some((answer(json!({"result": result})), vec![push]))
+        });
+    }
+
+    impl Kept {
+        /// The bridges topic's push for Confluence now: connected with a base URL and a token,
+        /// else needing its settings.
+        fn changed(&mut self, has_url: bool) -> Vec<u8> {
+            let now = jiff::Timestamp::now().to_string();
+            let token = self.secrets.contains("token");
+            self.bridge["settings_revision"] = json!(self.revision.to_string());
+            self.bridge["status"] = match (has_url, token) {
+                (true, true) => json!({"state": "ok", "since": now}),
+                (false, true) => json!({"state": "needs_settings", "since": now,
+                    "message": "Needs a base URL"}),
+                (true, false) => json!({"state": "needs_settings", "since": now,
+                    "message": "Needs a token"}),
+                (false, false) => json!({"state": "needs_settings", "since": now,
+                    "message": "Needs a base URL and a token"}),
+            };
+            if has_url && token {
+                self.bridge["hello"]["account"] =
+                    json!({"id": "557058:zed", "name": "zzz", "display_name": "Zed"});
+            }
+            self.seq += 1;
+            let push = json!({"topic": "bridges", "seq": self.seq,
+                "data": {"change": "changed", "bridge": self.bridge}});
+            encode_line(&push).unwrap()
+        }
+    }
+
+    fn answer(outcome: Value) -> Response {
+        let mut line = outcome;
+        line["id"] = json!(0);
+        serde_json::from_value(line).unwrap()
     }
 }

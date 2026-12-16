@@ -1,0 +1,50 @@
+{
+  "settings": {
+    "revision": "1",
+    "values": {
+      "spaces": []
+    },
+    "secrets_set": []
+  },
+  "schema": {
+    "type": "object",
+    "required": [
+      "base_url",
+      "token"
+    ],
+    "properties": {
+      "base_url": {
+        "type": "string",
+        "format": "uri",
+        "title": "Base URL",
+        "x-order": 1,
+        "examples": [
+          "https://acme.atlassian.net/wiki"
+        ]
+      },
+      "token": {
+        "type": "string",
+        "format": "secret",
+        "title": "API token",
+        "x-order": 2,
+        "description": "From your Atlassian account's security page"
+      },
+      "spaces": {
+        "type": "array",
+        "title": "Spaces",
+        "x-order": 3,
+        "uniqueItems": true,
+        "items": {
+          "type": "string"
+        }
+      },
+      "proxy_password": {
+        "type": "string",
+        "format": "secret",
+        "title": "Proxy password",
+        "x-order": 4,
+        "description": "Only if your network's proxy asks for one"
+      }
+    }
+  }
+}

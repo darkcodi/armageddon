@@ -669,16 +669,16 @@ impl FormView {
             match draft {
                 Draft::Text(value) => {
                     let input = self.texts.get(&ix).cloned();
-                    if let Some(input) = input {
-                        if input.read(cx).value() != value.as_str() {
-                            input.update(cx, |i, cx| i.set_value(value.clone(), window, cx));
-                        }
+                    if let Some(input) = input
+                        && input.read(cx).value() != value.as_str()
+                    {
+                        input.update(cx, |i, cx| i.set_value(value.clone(), window, cx));
                     }
                     let area = self.areas.get(&ix).cloned();
-                    if let Some(area) = area {
-                        if area.read(cx).value() != value.as_str() {
-                            area.update(cx, |a, cx| a.set_value(value.clone(), window, cx));
-                        }
+                    if let Some(area) = area
+                        && area.read(cx).value() != value.as_str()
+                    {
+                        area.update(cx, |a, cx| a.set_value(value.clone(), window, cx));
                     }
                 }
                 Draft::List(items) => {
@@ -1515,7 +1515,7 @@ fn json_tokens(text: &str) -> Vec<(std::ops::Range<usize>, Token)> {
                 while at < bytes.len() && bytes[at].is_ascii_alphabetic() {
                     at += 1;
                 }
-                if matches!(&text[start..at], "true" | "false" | "null") {
+                if matches!(text.get(start..at), Some("true" | "false" | "null")) {
                     out.push((start..at, Token::Number));
                 }
             }
@@ -1913,7 +1913,7 @@ mod tests {
         let text = "{\n  \"a\\\"b\": [\"x\", -1.5e3, true, null],\n  \"c\" : nope\n}";
         let shown: Vec<(&str, Token)> = json_tokens(text)
             .into_iter()
-            .map(|(r, t)| (&text[r], t))
+            .map(|(r, t)| (text.get(r).unwrap(), t))
             .collect();
         use Token::*;
         assert_eq!(

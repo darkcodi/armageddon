@@ -191,7 +191,8 @@ mod confluence {
             }
             let mut kept = kept.lock().unwrap();
             let put = &request.params["put"];
-            if put["base_revision"] != kept.revision.to_string() {
+            let now = kept.revision.to_string();
+            if put["base_revision"].as_str() != Some(now.as_str()) {
                 let error = json!({"code": "conflict",
                     "message": format!("the settings changed since {}", put["base_revision"]),
                     "revision": kept.revision.to_string()});

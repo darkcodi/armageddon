@@ -11,12 +11,14 @@
 mod macros;
 mod serde_util;
 
+pub mod error;
 pub mod ids;
 pub mod jcs;
 pub mod limits;
 pub mod text;
 pub mod time;
 
+pub use error::{ErrorBody, ErrorCode, ErrorDetail, ItemError, Problem, RetryDefault};
 pub use ids::{
     BranchName, BridgeId, CommitSha, EventId, IdempotencyKey, Link, LoopbackUrl, Name, OpaqueId,
     ProtocolVersion, Ref, RefType, RepoPath, RequestId, Revision, ScanId, ScopeId, System,

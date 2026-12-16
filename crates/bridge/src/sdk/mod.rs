@@ -37,7 +37,9 @@
 //! # Its own state
 //!
 //! In `ARMAGEDDON_STATE_DIR`: `settings.json`, `secrets.json`, `outbox/`, `actions/`,
-//! `requests/` and `scans.json`, all owner-only.
+//! `requests/` and `scans.json`, all owner-only. The folder is one copy's alone (SPEC §7.2):
+//! the SDK holds `lock` there for the bridge's life, taken before anything else in the folder
+//! is opened, and a copy that finds it held exits `75` having touched nothing.
 //!
 //! # Its log
 //!
@@ -56,6 +58,7 @@ mod guard;
 mod hello;
 mod journal;
 mod keys;
+mod lock;
 mod log;
 mod outbox;
 mod points;
@@ -79,7 +82,8 @@ pub use actions::Acted;
 pub use bridge::{Bridge, Configured, Ctx, Describe, Options};
 pub use clock::{Clock, SystemClock};
 pub use env::{
-    EX_CONFIG, Env, EnvError, Token, VAR_BRIDGE_ID, VAR_PROTOCOL, VAR_STATE_DIR, VAR_TOKEN, VAR_URL,
+    EX_CONFIG, EX_TEMPFAIL, Env, EnvError, Token, VAR_BRIDGE_ID, VAR_PROTOCOL, VAR_STATE_DIR,
+    VAR_TOKEN, VAR_URL,
 };
 #[cfg(feature = "faults")]
 pub use faults::Faults;
@@ -115,6 +119,15 @@ pub enum StartError {
     Describe(Vec<Problem>),
     #[error("the state folder can't be used: {0}")]
     StateDir(std::io::Error),
+    /// Another copy of the bridge holds its state folder.
+    #[error("another copy holds the state folder {}{}", .dir.display(), match .holder {
+        Some(pid) => format!(" (pid {pid})"),
+        None => " (its pid isn't known)".to_owned(),
+    })]
+    StateHeld {
+        dir: std::path::PathBuf,
+        holder: Option<u32>,
+    },
     #[error("the settings can't be read: {0}")]
     Settings(std::io::Error),
     /// The bridge's starting settings don't pass its own checks.
@@ -142,9 +155,11 @@ fn problems(problems: &[Problem]) -> String {
 
 impl StartError {
     /// `78` for what this environment or this bridge's own description makes impossible, which
-    /// a restart can't mend (SPEC §7.2); `1` otherwise.
+    /// a restart can't mend (SPEC §7.2); `75` for a state folder another copy holds; `1`
+    /// otherwise.
     pub fn exit_code(&self) -> u8 {
         match self {
+            Self::StateHeld { .. } => EX_TEMPFAIL,
             Self::Env(_)
             | Self::Describe(_)
             | Self::StateDir(_)
@@ -273,6 +288,15 @@ impl<B: Bridge> Sdk<B> {
             .map_err(StartError::Describe)?;
         described.faults = faults;
         fsutil::ensure_dir(&env.state_dir).map_err(StartError::StateDir)?;
+        // Before anything else in the folder is opened: a copy that finds it held touches
+        // nothing.
+        let state_lock = lock::StateLock::take(&env.state_dir).map_err(|e| match e {
+            lock::LockError::Held { holder } => StartError::StateHeld {
+                dir: env.state_dir.clone(),
+                holder,
+            },
+            lock::LockError::Io(e) => StartError::StateDir(e),
+        })?;
         let secrets = bridge
             .secrets()
             .unwrap_or_else(|| Box::new(FileSecrets::new(&env.state_dir)));
@@ -397,6 +421,7 @@ impl<B: Bridge> Sdk<B> {
             stop_serving: Some(stop_serving),
             draining,
             tasks,
+            _state_lock: state_lock,
         })
     }
 }
@@ -410,6 +435,8 @@ pub struct Running {
     /// The actions' executor, the requests' runner and the scan scheduler.
     draining: Vec<JoinHandle<()>>,
     tasks: Vec<JoinHandle<()>>,
+    /// The state folder, held until the bridge has stopped: dropped last, with `self`.
+    _state_lock: lock::StateLock,
 }
 
 impl std::fmt::Debug for Running {

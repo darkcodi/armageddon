@@ -564,11 +564,20 @@ pub enum DaemonEvent {
         #[serde(deserialize_with = "crate::text::cleaned_line")]
         what: String,
     },
+    /// The copy an earlier run of the daemon left running, process `pid`, was ended before this
+    /// one started (SPEC §7.2).
+    LeftoverEnded { pid: u32 },
+    /// It exited 75: another copy holds its state folder, process `holder` when the folder's
+    /// lock names it (SPEC §7.2).
+    StateDirHeld {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        holder: Option<u32>,
+    },
 }
 
 impl DaemonEvent {
     /// Every known `kind`.
-    pub const KINDS: [&'static str; 7] = [
+    pub const KINDS: [&'static str; 9] = [
         "started",
         "stopping",
         "killed",
@@ -576,6 +585,8 @@ impl DaemonEvent {
         "restart_scheduled",
         "spawn_failed",
         "anomaly",
+        "leftover_ended",
+        "state_dir_held",
     ];
 
     /// An anomaly, its `what` cleaned and cut to 300 characters.
@@ -595,7 +606,9 @@ impl DaemonEvent {
             | Self::Killed { .. }
             | Self::Exited { .. }
             | Self::RestartScheduled { .. }
-            | Self::SpawnFailed { .. } => LogLevel::Info,
+            | Self::SpawnFailed { .. }
+            | Self::LeftoverEnded { .. }
+            | Self::StateDirHeld { .. } => LogLevel::Info,
         }
     }
 }

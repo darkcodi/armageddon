@@ -75,6 +75,10 @@ required-features = ["sdk"]
 name = "sdk_ask"
 required-features = ["sdk"]
 
+[[test]]
+name = "sdk_lock"
+required-features = ["sdk"]
+
 [[example]]
 name = "echoes"
 required-features = ["sdk"]

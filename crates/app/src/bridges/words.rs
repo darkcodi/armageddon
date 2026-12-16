@@ -663,6 +663,11 @@ pub fn daemon_line(event: &armageddon_proto::local_api::bridges::Event, at: At) 
         E::SpawnFailed { os_error, .. } => format!("Couldn't start: {os_error}"),
         // The daemon's words, as it gave them; the app lane words it.
         E::Anomaly { what, .. } => what.clone(),
+        E::LeftoverEnded { pid } => format!("Ended the copy the last run left (pid {pid})"),
+        E::StateDirHeld { holder: Some(pid) } => {
+            format!("Another copy holds its folder (pid {pid})")
+        }
+        E::StateDirHeld { holder: None } => "Another copy holds its folder".to_owned(),
     }
 }
 
@@ -1787,6 +1792,18 @@ mod tests {
             daemon_line(&serde_json::from_value::<Event>(event).unwrap(), at)
         };
         assert_eq!(say(serde_json::json!({"kind": "started"})), "Started");
+        assert_eq!(
+            say(serde_json::json!({"kind": "leftover_ended", "pid": 4242})),
+            "Ended the copy the last run left (pid 4242)"
+        );
+        assert_eq!(
+            say(serde_json::json!({"kind": "state_dir_held", "holder": 4242})),
+            "Another copy holds its folder (pid 4242)"
+        );
+        assert_eq!(
+            say(serde_json::json!({"kind": "state_dir_held"})),
+            "Another copy holds its folder"
+        );
         assert_eq!(
             say(serde_json::json!({"kind": "stopping", "reason": "restart"})),
             "Stopping (restart)"

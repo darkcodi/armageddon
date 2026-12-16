@@ -11,6 +11,10 @@ use armageddon_proto::{BridgeId, LoopbackUrl};
 /// bridge that exits with it.
 pub const EX_CONFIG: u8 = 78;
 
+/// `EX_TEMPFAIL`: another copy holds the state folder (SPEC §7.2). The daemon restarts the
+/// bridge after its backoff, as after any exit.
+pub const EX_TEMPFAIL: u8 = 75;
+
 /// The variables of SPEC §7.2.
 pub const VAR_URL: &str = "ARMAGEDDON_URL";
 pub const VAR_BRIDGE_ID: &str = "ARMAGEDDON_BRIDGE_ID";

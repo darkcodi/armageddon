@@ -138,5 +138,31 @@
       "key": "act_01JFAX3K6Q0W8M9V2B7N4C5D1E",
       "what": "the bridge answered 404 for a key it had taken: it lost the action"
     }
+  },
+  {
+    "stream": "daemon",
+    "seq": 9215,
+    "at": "2026-12-15T11:50:00Z",
+    "event": {
+      "kind": "leftover_ended",
+      "pid": 48211
+    }
+  },
+  {
+    "stream": "daemon",
+    "seq": 9216,
+    "at": "2026-12-15T11:50:01Z",
+    "event": {
+      "kind": "state_dir_held",
+      "holder": 48211
+    }
+  },
+  {
+    "stream": "daemon",
+    "seq": 9217,
+    "at": "2026-12-15T11:50:02Z",
+    "event": {
+      "kind": "state_dir_held"
+    }
   }
 ]

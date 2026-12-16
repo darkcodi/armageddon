@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 
 use armageddon_proto::ids::Revision;
-use armageddon_proto::local_api::bridges::{RestartBridge, Settings};
+use armageddon_proto::local_api::bridges::{BridgeStatus, RestartBridge, Settings};
 use armageddon_proto::local_api::{ApiErrorCode, Bridge, Mode};
 use armageddon_proto::settings::{Secret, SettingsSchema};
 use gpui::{
@@ -52,6 +52,22 @@ impl FormFrame {
             "changed" => Some(Self::Changed),
             _ => None,
         }
+    }
+}
+
+/// Whether a bridge in `status` answers calls, so its settings can be read.
+fn answers(status: &BridgeStatus) -> bool {
+    match status {
+        BridgeStatus::Ok { .. }
+        | BridgeStatus::Degraded { .. }
+        | BridgeStatus::NeedsSettings { .. }
+        | BridgeStatus::Error { .. } => true,
+        BridgeStatus::Starting { .. }
+        | BridgeStatus::Stopped { .. }
+        | BridgeStatus::Unreachable { .. }
+        | BridgeStatus::Exited { .. }
+        | BridgeStatus::Blocked { .. }
+        | BridgeStatus::Removing { .. } => false,
     }
 }
 
@@ -148,6 +164,9 @@ pub struct FormView {
     tops: Tops,
     _inputs: Vec<Subscription>,
     _task: Option<Task<()>>,
+    /// A read of the settings is in flight. It always ends: the daemon bounds its call to the
+    /// bridge (10 s, SPEC §17.3), and the client ends every pending call on a disconnect.
+    asking: bool,
     /// Whether the connection was live when the store last changed.
     live: bool,
     _store: Option<Subscription>,
@@ -182,6 +201,7 @@ impl FormView {
             tops: Tops::default(),
             _inputs: Vec::new(),
             _task: None,
+            asking: false,
             live: false,
             _store: None,
         };
@@ -230,13 +250,16 @@ impl FormView {
             return;
         };
         let answer = store.update(cx, |store, _| store.get_settings(&self.bridge.id));
-        if self.form.is_none() {
+        // Asked again, a form that couldn't be read keeps its line until the answer comes.
+        if self.form.is_none() && !matches!(self.load, Load::Unreadable(_)) {
             self.load = Load::Waiting;
         }
         let seen = self.bridge.settings_revision.clone();
+        self.asking = true;
         self._task = Some(cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             this.update_in(cx, |this, window, cx| {
+                this.asking = false;
                 match answer {
                     Ok(settings) => this.build(settings, seen, window, cx),
                     Err(e) => {
@@ -252,6 +275,15 @@ impl FormView {
             .ok();
         }));
         cx.notify();
+    }
+
+    /// A form that couldn't be read asks again: once, while no read is in flight, and keeping
+    /// its line meanwhile, so one that fails again shows no flicker. A form read is left alone,
+    /// its values and edits with it (QA 1b10f83/02).
+    pub fn ask_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.load, Load::Unreadable(_)) && !self.asking {
+            self.reload(window, cx);
+        }
     }
 
     fn build(
@@ -553,10 +585,11 @@ impl FormView {
 
     /// The bridges topic changed the bridge: a newer settings revision reloads a form with no
     /// edits, and shows "Changed elsewhere" over one with edits. A form that couldn't be read
-    /// is asked for again once the bridge has said hello.
+    /// is asked for again once the bridge has said hello, or turns to a state that answers.
     pub fn bridge_changed(&mut self, bridge: &Bridge, window: &mut Window, cx: &mut Context<Self>) {
         let hello_came =
             bridge.hello.as_ref().map(|h| h.at) != self.bridge.hello.as_ref().map(|h| h.at);
+        let came_back = answers(&bridge.status) && !answers(&self.bridge.status);
         self.bridge = bridge.clone();
         if self.restart.is_some()
             && matches!(bridge.mode, Mode::Command(_))
@@ -572,7 +605,7 @@ impl FormView {
             self.restart_seen_required = true;
         }
         match self.load {
-            Load::Unreadable(_) if hello_came => return self.reload(window, cx),
+            Load::Unreadable(_) if hello_came || came_back => return self.ask_again(window, cx),
             Load::Ready => {}
             _ => return,
         }
@@ -1568,7 +1601,10 @@ impl FormView {
             (false, ButtonState::Ready, true) => ButtonState::Ready,
             _ => ButtonState::Disabled,
         };
-        let revert_state = if changed && !self.saving {
+        // A broken Edit as JSON is taken back too: its text is apart from the values (QA
+        // e545fec's note). Text that reads is in the values, so `changed` says the rest.
+        let apart = changed || form.json_error().is_some();
+        let revert_state = if apart && !self.saving {
             acting
         } else {
             ButtonState::Disabled
@@ -2801,5 +2837,168 @@ mod tests {
         );
         assert!(saved(&open, cx));
         assert_eq!(sent(&open.daemon, "bridges.settings_get").len(), 1);
+    }
+
+    /// The daemon's answer to `bridges.settings_get` in the example.
+    fn the_settings() -> Response {
+        let golden = serde_json::from_slice::<Value>(
+            &std::fs::read(
+                crate::api::fake::Goldens::dir().join("methods/bridges.settings_get.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        serde_json::from_value(golden["response"].clone()).unwrap()
+    }
+
+    /// What the daemon answers while the bridge can't be reached.
+    fn unavailable() -> Response {
+        Response::error(
+            0,
+            armageddon_proto::local_api::ApiError::new(
+                ApiErrorCode::Unavailable,
+                "slack isn't answering".to_owned(),
+            ),
+        )
+    }
+
+    /// Slack's page with its settings unread: the bridge didn't answer.
+    async fn unread_slack(cx: &mut TestAppContext) -> (Open, &mut VisualTestContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        daemon.answer_with("bridges.settings_get", unavailable());
+        let store = live(dir.path(), cx);
+        until(&store, cx, |s| s.client().live() && !s.bridges().is_empty()).await;
+        let (view, cx) = rooted(Page::Bridge(id("slack")), cx);
+        let form = view.read_with(cx, |v, _| v.forms.get(&id("slack")).cloned());
+        let form = form.expect("Slack's page made its form");
+        until(&form, cx, |f| matches!(f.load, Load::Unreadable(_))).await;
+        cx.run_until_parked();
+        let open = Open {
+            dir,
+            daemon,
+            store,
+            view,
+            form,
+        };
+        (open, cx)
+    }
+
+    /// The bridges topic brings Slack in `status` (its hello as it was).
+    fn with_status(open: &Open, status: Value, cx: &mut VisualTestContext) {
+        let mut bridge = open.form.read_with(cx, |f, _| f.bridge.clone());
+        bridge.status = serde_json::from_value(status).unwrap();
+        open.form
+            .update_in(cx, |f, window, cx| f.bridge_changed(&bridge, window, cx));
+        cx.run_until_parked();
+    }
+
+    fn unreachable() -> Value {
+        json!({"state": "unreachable", "since": "2026-12-15T11:00:00Z", "failures": 3})
+    }
+
+    fn degraded() -> Value {
+        json!({"state": "degraded", "since": "2026-12-15T11:01:00Z", "message": "Rate-limited"})
+    }
+
+    fn reads(open: &Open) -> usize {
+        sent(&open.daemon, "bridges.settings_get").len()
+    }
+
+    fn unread(open: &Open, cx: &mut VisualTestContext) -> bool {
+        open.form
+            .read_with(cx, |f, _| matches!(f.load, Load::Unreadable(_)))
+    }
+
+    /// QA 1b10f83/02: a bridge unreachable, then answering again with no new hello: its form
+    /// is read.
+    #[gpui::test]
+    async fn an_unread_form_reads_once_its_bridge_answers(cx: &mut TestAppContext) {
+        let (open, cx) = unread_slack(cx).await;
+        with_status(&open, unreachable(), cx);
+        assert_eq!(reads(&open), 1, "unreachable: not asked");
+        open.daemon
+            .answer_with("bridges.settings_get", the_settings());
+        with_status(&open, degraded(), cx);
+        until(&open.form, cx, |f| f.form.is_some()).await;
+        assert_eq!(reads(&open), 2);
+    }
+
+    /// QA 1b10f83/02: going to another page and back asks again for a form not read.
+    #[gpui::test]
+    async fn opening_an_unread_page_asks_again(cx: &mut TestAppContext) {
+        let (open, cx) = unread_slack(cx).await;
+        for page in [Page::Bridges, Page::Bridge(id("slack"))] {
+            cx.update(|window, cx| open.view.update(cx, |v, cx| v.show(page, window, cx)));
+            cx.run_until_parked();
+        }
+        assert_eq!(reads(&open), 2, "asked again as it opened");
+        assert!(unread(&open, cx), "still unanswered, the same line");
+    }
+
+    /// One read at a time: the state flipping and the page opening while one is in flight send
+    /// no other, and the line stays meanwhile.
+    #[gpui::test]
+    async fn a_read_in_flight_isnt_sent_twice(cx: &mut TestAppContext) {
+        let (open, cx) = unread_slack(cx).await;
+        open.daemon.silence("bridges.settings_get");
+        for status in [unreachable(), degraded(), unreachable(), degraded()] {
+            with_status(&open, status, cx);
+            assert!(unread(&open, cx), "the line stays while it asks");
+        }
+        cx.update(|window, cx| {
+            open.view
+                .update(cx, |v, cx| v.show(Page::Bridge(id("slack")), window, cx))
+        });
+        cx.run_until_parked();
+        assert!(open.daemon.wait_for("bridges.settings_get", 2));
+        assert_eq!(reads(&open), 2, "one more read, in flight");
+        assert!(unread(&open, cx));
+    }
+
+    /// A form read keeps its values and edits through the bridge's states and its page opening
+    /// again: nothing is read again.
+    #[gpui::test]
+    async fn a_form_with_edits_isnt_read_again(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        type_into(&handle_input(&open, cx), "-2", cx);
+        with_status(&open, unreachable(), cx);
+        with_status(&open, degraded(), cx);
+        cx.update(|window, cx| {
+            open.view
+                .update(cx, |v, cx| v.show(Page::Bridge(id("slack")), window, cx))
+        });
+        cx.run_until_parked();
+        assert_eq!(reads(&open), 1);
+        assert_eq!(
+            handle_input(&open, cx).read_with(cx, |i, _| i.value().to_string()),
+            "zzz-2"
+        );
+    }
+
+    /// QA e545fec's note: Edit as JSON broken, with no value changed: Revert takes it back to
+    /// the saved text.
+    #[gpui::test]
+    async fn revert_undoes_a_broken_json(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        click(cx, "settings-json");
+        let shown = json_area(&open, cx).read_with(cx, |a, _| a.value().to_string());
+        retype_json(&open, &format!("{shown}{{"), cx);
+        let (changed, broken) = open.form.read_with(cx, |f, _| {
+            let form = f.form.as_ref().unwrap();
+            (form.is_changed(), form.json_error().is_some())
+        });
+        assert!(!changed && broken, "{changed} {broken}");
+        assert!(cx.debug_bounds("settings-json-problem").is_some());
+        click(cx, "settings-revert");
+        assert_eq!(
+            json_area(&open, cx).read_with(cx, |a, _| a.value().to_string()),
+            shown
+        );
+        assert!(cx.debug_bounds("settings-json-problem").is_none());
+        let can_save = open
+            .form
+            .read_with(cx, |f, _| f.form.as_ref().unwrap().can_save());
+        assert!(!can_save, "Save as it was: nothing to save");
     }
 }

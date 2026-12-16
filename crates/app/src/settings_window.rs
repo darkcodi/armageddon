@@ -460,6 +460,12 @@ impl SettingsWindow {
         if page != self.page {
             self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
+        // A form that couldn't be read asks again as its page opens (QA 1b10f83/02).
+        if let Page::Bridge(id) = &page
+            && let Some(form) = self.forms.get(id).cloned()
+        {
+            form.update(cx, |form, cx| form.ask_again(window, cx));
+        }
         self.page = page;
         self.keep_token_on_its_page();
         self.want_coverage(cx);

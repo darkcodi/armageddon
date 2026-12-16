@@ -1,0 +1,1170 @@
+//! The Inbox (DESIGN §Layout, Inbox list; frames `inbox`, `inbox-quiet`, `inbox-empty-degraded`,
+//! `inbox-loading`): the list of what waits for you, grouped by workstream with suggestions
+//! last, and the selected row's card beside it. Or, with nothing in it, what that means: all
+//! quiet, sources behind, the Inbox unreadable, or not known yet.
+
+use std::time::Duration;
+
+use armageddon_proto::local_api::proposals::{Proposal, ProposalBrief, ProposalState, What};
+use armageddon_proto::local_api::{Bridge, ProposalId};
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, Window, div, px, relative,
+};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
+use jiff::tz::TimeZone;
+
+use crate::api::inbox::InboxState;
+use crate::api::store::Store;
+use crate::clock::Clock;
+use crate::inbox::card::{Card, Size as CardSize};
+use crate::inbox::look::{cut, preview_box};
+use crate::inbox::state_line;
+use crate::inbox::title::title;
+use crate::inbox::words;
+use crate::keys::{self, Dismiss, NextCard, OpenBridges, OpenCard, PreviousCard};
+use crate::shell::BAR_HEIGHT;
+use crate::theme::States;
+use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, icon, text};
+
+/// The list's width beside the card; narrower in the narrow layout.
+pub const LIST_WIDTH: f32 = 360.;
+pub const NARROW_LIST_WIDTH: f32 = 320.;
+/// How often a countdown row redraws while it shows.
+pub const TICK: Duration = Duration::from_secs(1);
+
+/// What the Inbox's content shows.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Shows {
+    /// Before the first snapshot: the skeleton.
+    Loading,
+    /// Nothing known, and the daemon isn't answering.
+    Offline,
+    /// The daemon refused the topic: its words.
+    Unreadable(String),
+    /// Nothing waits, and every source is fresh.
+    Quiet,
+    /// Nothing waits, but sources are behind: something may be missing.
+    Behind,
+    /// The rows.
+    List,
+}
+
+/// What the Inbox shows, from what the store knows. A refusal is never read as an empty Inbox,
+/// and an empty Inbox with a source behind is never quiet.
+pub fn shows(store: &Store) -> Shows {
+    if let Some(refused) = store.inbox_refused() {
+        return Shows::Unreadable(words::capital(&refused.message));
+    }
+    match store.inbox() {
+        // An agent's ask isn't drawn until M6, but the Inbox is never quiet while one waits.
+        Some(inbox) if !inbox.rows.is_empty() || !inbox.asks.is_empty() => Shows::List,
+        Some(inbox) if !inbox.summary.behind.is_empty() => Shows::Behind,
+        Some(_) => Shows::Quiet,
+        None if store.client().offline() || store.updated().is_some() => Shows::Offline,
+        None => Shows::Loading,
+    }
+}
+
+/// A line of the list, in the order it draws them.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Entry {
+    /// A group's head: its workstream's title, or "Suggestions".
+    Group(String),
+    Row(ProposalId),
+    /// "34 older": the rows the snapshot left out.
+    More(u32),
+}
+
+/// The list's order: actions in no workstream first, with no head; then a group per workstream,
+/// in the order of its newest row; then the suggestions. Newest first in each.
+pub fn entries(inbox: &InboxState) -> Vec<Entry> {
+    let mut loose = Vec::new();
+    let mut groups: Vec<(&str, &str, Vec<Entry>)> = Vec::new();
+    let mut suggestions = Vec::new();
+    for row in &inbox.rows {
+        let entry = Entry::Row(row.id.clone());
+        match (&row.what, &row.workstream) {
+            (What::Suggestion(_), _) => suggestions.push(entry),
+            (What::Action(_), None) => loose.push(entry),
+            (What::Action(_), Some(ws)) => {
+                match groups.iter_mut().find(|(id, _, _)| *id == ws.id.as_str()) {
+                    Some((_, _, rows)) => rows.push(entry),
+                    None => groups.push((ws.id.as_str(), ws.title.as_str(), vec![entry])),
+                }
+            }
+        }
+    }
+    let mut out = loose;
+    for (_, title, rows) in groups {
+        out.push(Entry::Group(title.to_owned()));
+        out.extend(rows);
+    }
+    if !suggestions.is_empty() {
+        out.push(Entry::Group("Suggestions".to_owned()));
+        out.extend(suggestions);
+    }
+    if inbox.more > 0 {
+        out.push(Entry::More(inbox.more));
+    }
+    out
+}
+
+/// The rows' ids, top to bottom: what J and K go through.
+fn order(inbox: &InboxState) -> Vec<ProposalId> {
+    entries(inbox)
+        .into_iter()
+        .filter_map(|e| match e {
+            Entry::Row(id) => Some(id),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A row's title: the card's own (DESIGN §Behaviour, Titles), from its brief.
+fn row_title(brief: &ProposalBrief, bridges: &[Bridge]) -> String {
+    let hello = match &brief.what {
+        What::Action(a) => bridges
+            .iter()
+            .find(|b| b.id == a.bridge)
+            .and_then(|b| b.hello.as_ref()),
+        What::Suggestion(_) => None,
+    };
+    let proposal = Proposal {
+        brief: brief.clone(),
+        action: None,
+    };
+    title(&proposal, hello)
+}
+
+pub struct InboxView {
+    /// The list's: J, K and Enter go to it.
+    focus: FocusHandle,
+    selected: Option<ProposalId>,
+    /// Where the selection is among the rows: J and K go on from there once its row has gone.
+    at: usize,
+    card: Option<(ProposalId, Entity<Card>)>,
+    fetching: Option<(ProposalId, Task<()>)>,
+    /// The daemon's words when the selected card couldn't be read.
+    failed: Option<(ProposalId, String)>,
+    /// Whether the Inbox is the window's place: its countdowns tick only then.
+    shown: bool,
+    ticking: bool,
+    ticker: Option<Task<()>>,
+    scroll: ScrollHandle,
+    _store: Option<Subscription>,
+}
+
+impl InboxView {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        let observed = Store::global(cx).map(|store| {
+            cx.observe(&store, |this, _, cx| {
+                this.follow(cx);
+                cx.notify();
+            })
+        });
+        let mut view = Self {
+            focus: cx.focus_handle(),
+            selected: None,
+            at: 0,
+            card: None,
+            fetching: None,
+            failed: None,
+            shown: true,
+            ticking: false,
+            ticker: None,
+            scroll: ScrollHandle::new(),
+            _store: observed,
+        };
+        view.follow(cx);
+        view
+    }
+
+    /// The list's focus: the window's first.
+    pub fn list_focus(&self) -> FocusHandle {
+        self.focus.clone()
+    }
+
+    pub fn selected(&self) -> Option<&ProposalId> {
+        self.selected.as_ref()
+    }
+
+    pub fn card(&self) -> Option<&Entity<Card>> {
+        self.card.as_ref().map(|(_, card)| card)
+    }
+
+    /// The Inbox is the window's place, or not: a countdown ticks only while it shows.
+    pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        self.shown = shown;
+        if !shown {
+            self.ticker = None;
+            self.ticking = false;
+        }
+        cx.notify();
+    }
+
+    /// Shows `card` as `id`'s, selected (`--card N`).
+    pub fn show(&mut self, id: ProposalId, card: Entity<Card>, cx: &mut Context<Self>) {
+        self.fetching = None;
+        self.failed = None;
+        self.card = Some((id.clone(), card));
+        self.selected = Some(id);
+        self.follow(cx);
+        cx.notify();
+    }
+
+    /// Keeps the selection on what the store now holds: the first row until one is chosen; a
+    /// row gone with its final brief stays selected, its card kept; one gone with nothing to
+    /// keep gives the selection to the row now in its place.
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        let Some(store) = Store::global(cx) else {
+            return;
+        };
+        let (order, kept) = {
+            let store = store.read(cx);
+            let Some(inbox) = store.inbox() else {
+                return;
+            };
+            let kept = self
+                .selected
+                .as_ref()
+                .is_some_and(|id| inbox.find(id).is_some());
+            (order(inbox), kept)
+        };
+        match &self.selected {
+            Some(id) => {
+                if let Some(ix) = order.iter().position(|r| r == id) {
+                    self.at = ix;
+                } else if !kept && self.card.as_ref().is_none_or(|(c, _)| c == id) {
+                    self.card = None;
+                    self.selected = None;
+                    if let Some(next) = order.get(self.at.min(order.len().saturating_sub(1))) {
+                        self.select(next.clone(), cx);
+                    }
+                }
+            }
+            None => {
+                if let Some(first) = order.first() {
+                    self.select(first.clone(), cx);
+                }
+            }
+        }
+    }
+
+    /// Selects `id`'s row, and fetches its card.
+    pub fn select(&mut self, id: ProposalId, cx: &mut Context<Self>) {
+        self.selected = Some(id.clone());
+        if let Some(store) = Store::global(cx)
+            && let Some(inbox) = store.read(cx).inbox()
+            && let Some(ix) = order(inbox).iter().position(|r| r == &id)
+        {
+            self.at = ix;
+            self.scroll.scroll_to_item(self.item_of(inbox, ix));
+        }
+        cx.notify();
+        if self.card.as_ref().is_some_and(|(c, _)| c == &id)
+            || self.fetching.as_ref().is_some_and(|(f, _)| f == &id)
+        {
+            return;
+        }
+        self.failed = None;
+        let Some(store) = Store::global(cx) else {
+            return;
+        };
+        let got = store.update(cx, |store, _| store.get_proposal(&id));
+        let fetched = id.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let got = got.await;
+            this.update(cx, |this, cx| {
+                if this.selected.as_ref() != Some(&fetched) {
+                    return;
+                }
+                this.fetching = None;
+                match got {
+                    Ok(proposal) => {
+                        let bridges = Store::global(cx)
+                            .map(|s| s.read(cx).bridges().to_vec())
+                            .unwrap_or_default();
+                        let card = cx.new(|cx| Card::new(proposal, &bridges, CardSize::Full, cx));
+                        this.card = Some((fetched, card));
+                    }
+                    Err(e) => {
+                        this.card = None;
+                        this.failed = Some((fetched, words::capital(&e.to_string())));
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        });
+        self.fetching = Some((id, task));
+    }
+
+    /// The list's child index of the `ix`th row: rows, group heads and all.
+    fn item_of(&self, inbox: &InboxState, ix: usize) -> usize {
+        let mut rows = 0;
+        for (i, e) in entries(inbox).iter().enumerate() {
+            if let Entry::Row(_) = e {
+                if rows == ix {
+                    return i;
+                }
+                rows += 1;
+            }
+        }
+        0
+    }
+
+    /// J or K: the row `by` from the selection's place, stopping at the ends. From a row that
+    /// has gone, J takes the row now in its place.
+    fn step(&mut self, by: isize, cx: &mut Context<Self>) {
+        let Some(store) = Store::global(cx) else {
+            return;
+        };
+        let order = match store.read(cx).inbox() {
+            Some(inbox) => order(inbox),
+            None => return,
+        };
+        if order.is_empty() {
+            return;
+        }
+        let present = self.selected.as_ref().is_some_and(|id| order.contains(id));
+        let from = self.at.min(order.len() - 1);
+        let to = match (present, by) {
+            (false, 1..) => from,
+            _ => from.saturating_add_signed(by).min(order.len() - 1),
+        };
+        self.select(order[to].clone(), cx);
+    }
+
+    /// Enter or a click: the card takes the keys.
+    fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, card)) = &self.card {
+            window.focus(&card.focus_handle(cx), cx);
+        }
+    }
+
+    /// Esc from the card gives the keys back to the list.
+    fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus.is_focused(window) {
+            cx.propagate();
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    /// While a countdown row shows, the list redraws once a second; not while the Inbox is
+    /// away or no row counts down.
+    fn tick(&mut self, counting: bool, cx: &mut Context<Self>) {
+        if !self.shown || !counting || self.ticking {
+            return;
+        }
+        self.ticking = true;
+        self.ticker = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(TICK).await;
+                let go = this
+                    .update(cx, |this, cx| {
+                        let go = this.shown && counting_down(cx);
+                        if go {
+                            cx.notify();
+                        } else {
+                            this.ticking = false;
+                        }
+                        go
+                    })
+                    .unwrap_or(false);
+                if !go {
+                    break;
+                }
+            }
+        }));
+    }
+
+    #[cfg(test)]
+    pub fn ticking(&self) -> bool {
+        self.ticking
+    }
+
+    // ---- Drawing ------------------------------------------------------------------------------
+
+    fn bar(&self, cx: &App) -> gpui::Div {
+        h_flex()
+            .flex_none()
+            .h(px(BAR_HEIGHT))
+            .pl(px(20.))
+            .pr(px(12.))
+            .items_center()
+            .child(text(15., 600, cx.theme().foreground, "Inbox"))
+    }
+
+    fn row(
+        &self,
+        brief: &ProposalBrief,
+        bridges: &[Bridge],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = cx.theme().clone();
+        let states = States::current(cx);
+        let subtle = states.foreground_subtle.0;
+        let now = Clock::current(cx);
+        let tz = TimeZone::system();
+        let title = row_title(brief, bridges);
+        let line = words::quiet_line(brief, &title, bridges, now, &tz);
+        let selected = self.selected.as_ref() == Some(&brief.id);
+        let id = brief.id.clone();
+        let countdown = match &brief.state {
+            ProposalState::CountingDown { approval, sends_at } => Some(state_line::countdown(
+                approval.at.as_jiff(),
+                sends_at.as_jiff(),
+                now,
+            )),
+            _ => None,
+        };
+        let right = match countdown {
+            Some((left, gone)) => h_flex()
+                .flex_none()
+                .gap(px(6.))
+                .items_center()
+                .child(state_line::ring(
+                    gone,
+                    states.working.solid.0,
+                    states.border_strong.0,
+                ))
+                .child(text(
+                    12.,
+                    400,
+                    states.working.foreground.0,
+                    format!("{}:{:02}", left / 60, left % 60),
+                ))
+                .into_any_element(),
+            None => text(12., 400, subtle, words::age(brief, now))
+                .flex_none()
+                .into_any_element(),
+        };
+        let cancel = countdown.map(|_| {
+            ui::button(
+                SharedString::from(format!("{}-row-cancel", brief.id.as_str())),
+                "Cancel",
+                ButtonKind::Secondary,
+                ButtonHeight::Small,
+                ButtonState::Ready,
+                cx,
+            )
+        });
+        let hover = theme.list_hover;
+        // The theme's list_active is capped at 0.2 alpha as gpui-component loads it: the
+        // selected row takes the opaque value as written, as the sidebar does.
+        let selected_bg = States::current(cx).selected_row.0;
+        let focused = selected && ui::ring_shown(&self.focus, window);
+        div()
+            .id(SharedString::from(format!("row-{}", brief.id.as_str())))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .min_h(px(52.))
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(8.))
+            .relative()
+            .when(selected, |s| {
+                s.bg(selected_bg)
+                    .debug_selector(|| "inbox-selected-row".to_owned())
+            })
+            .when(!selected, |s| s.hover(move |s| s.bg(hover)))
+            .when(focused, |s| {
+                s.child(ui::focus_ring_over(8., selected_bg, cx))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select(id.clone(), cx);
+                this.focus.focus(window, cx);
+                this.open(window, cx);
+            }))
+            .child(
+                h_flex()
+                    .gap(px(12.))
+                    .items_center()
+                    .child(cut(13., 500, theme.foreground, title).flex_1())
+                    .child(right),
+            )
+            .child(
+                h_flex()
+                    .mt(px(2.))
+                    .gap(px(12.))
+                    .items_center()
+                    .child(
+                        cut(12., 400, theme.muted_foreground, line)
+                            .flex_1()
+                            .line_height(px(16.)),
+                    )
+                    .children(cancel),
+            )
+            .into_any_element()
+    }
+
+    fn list(&mut self, narrow: bool, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(store) = Store::global(cx) else {
+            return div().into_any_element();
+        };
+        let (rows, entries, bridges) = {
+            let store = store.read(cx);
+            let Some(inbox) = store.inbox() else {
+                return div().into_any_element();
+            };
+            (inbox.rows.clone(), entries(inbox), store.bridges().to_vec())
+        };
+        let theme = cx.theme().clone();
+        let subtle = States::current(cx).foreground_subtle.0;
+        let counting = rows
+            .iter()
+            .any(|r| matches!(r.state, ProposalState::CountingDown { .. }));
+        self.tick(counting, cx);
+        let items: Vec<AnyElement> = entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::Group(title) => cut(12., 500, theme.muted_foreground, title.clone())
+                    .flex_none()
+                    .line_height(px(16.))
+                    .px(px(12.))
+                    .pt(px(16.))
+                    .pb(px(4.))
+                    .into_any_element(),
+                Entry::Row(id) => match rows.iter().find(|r| &r.id == id) {
+                    Some(brief) => self.row(brief, &bridges, window, cx),
+                    None => div().into_any_element(),
+                },
+                Entry::More(n) => text(12., 400, subtle, words::more(*n))
+                    .flex_none()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .into_any_element(),
+            })
+            .collect();
+        v_flex()
+            .w(px(if narrow {
+                NARROW_LIST_WIDTH
+            } else {
+                LIST_WIDTH
+            }))
+            .flex_none()
+            .h_full()
+            .child(self.bar(cx))
+            .child(
+                v_flex()
+                    .id("inbox-rows")
+                    .debug_selector(|| "inbox-rows".into())
+                    .track_focus(&self.focus)
+                    .key_context(keys::INBOX_LIST)
+                    .on_action(cx.listener(|this, _: &NextCard, _, cx| this.step(1, cx)))
+                    .on_action(cx.listener(|this, _: &PreviousCard, _, cx| this.step(-1, cx)))
+                    .on_action(cx.listener(|this, _: &OpenCard, window, cx| this.open(window, cx)))
+                    .track_scroll(&self.scroll)
+                    .overflow_y_scroll()
+                    .flex_1()
+                    .min_h_0()
+                    .px(px(8.))
+                    .pb(px(16.))
+                    .children(items),
+            )
+            .into_any_element()
+    }
+
+    /// The loading list (`inbox-loading`): skeleton rows the shape of the real ones.
+    fn skeleton_list(&self, narrow: bool, cx: &App) -> AnyElement {
+        let bone = cx.theme().skeleton;
+        let skel = move |w: gpui::DefiniteLength, h: f32| {
+            div().w(w).h(px(h)).rounded(px(h / 2.)).bg(bone).flex_none()
+        };
+        let row = move |a: f32, b: f32| {
+            v_flex()
+                .min_h(px(52.))
+                .justify_center()
+                .gap(px(8.))
+                .px(px(12.))
+                .py(px(8.))
+                .child(skel(relative(a), 12.))
+                .child(skel(relative(b), 10.))
+        };
+        let group = move |w: f32| {
+            div()
+                .px(px(12.))
+                .pt(px(20.))
+                .pb(px(8.))
+                .child(skel(px(w).into(), 8.))
+        };
+        v_flex()
+            .w(px(if narrow {
+                NARROW_LIST_WIDTH
+            } else {
+                LIST_WIDTH
+            }))
+            .flex_none()
+            .h_full()
+            .child(self.bar(cx))
+            .child(
+                v_flex()
+                    .debug_selector(|| "inbox-loading".into())
+                    .px(px(8.))
+                    .child(row(0.72, 0.40))
+                    .child(group(150.))
+                    .child(row(0.55, 0.62))
+                    .child(row(0.64, 0.38))
+                    .child(group(120.))
+                    .child(row(0.42, 0.58))
+                    .child(row(0.68, 0.44))
+                    .child(group(170.))
+                    .child(row(0.60, 0.50)),
+            )
+            .into_any_element()
+    }
+
+    /// The loading card: its title, its meta and two messages' shapes.
+    fn skeleton_card(&self, cx: &App) -> AnyElement {
+        let bone = cx.theme().skeleton;
+        let skel = move |w: gpui::DefiniteLength, h: f32, r: f32| {
+            div().w(w).h(px(h)).rounded(px(r)).bg(bone).flex_none()
+        };
+        let message = move |lines: &[f32], first: f32| {
+            h_flex()
+                .items_start()
+                .gap(px(12.))
+                .child(skel(px(32.).into(), 32., 8.))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .pt(px(4.))
+                        .gap(px(8.))
+                        .child(skel(px(first).into(), 10., 5.))
+                        .children(lines.iter().map(|w| skel(relative(*w), 10., 5.))),
+                )
+        };
+        h_flex()
+            .w_full()
+            .justify_center()
+            .px(px(40.))
+            .pt(px(28.))
+            .child(
+                v_flex()
+                    .w_full()
+                    .max_w(px(680.))
+                    .child(skel(px(220.).into(), 22., 6.).mb(px(12.)))
+                    .child(skel(px(260.).into(), 10., 5.))
+                    .child(
+                        preview_box(false, cx)
+                            .mt(px(24.))
+                            .gap(px(12.))
+                            .child(message(&[0.70], 120.))
+                            .child(message(&[0.84, 0.52], 96.)),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn card_pane(&self, loading: bool, cx: &App) -> AnyElement {
+        let border = States::current(cx).border_subtle.0;
+        let body = if loading {
+            Some(self.skeleton_card(cx))
+        } else if let Some((_, words)) = self
+            .failed
+            .as_ref()
+            .filter(|(id, _)| self.selected.as_ref() == Some(id))
+        {
+            Some(
+                h_flex()
+                    .w_full()
+                    .justify_center()
+                    .pt(px(28.))
+                    .child(text(13., 400, cx.theme().muted_foreground, words.clone()))
+                    .into_any_element(),
+            )
+        } else {
+            self.card
+                .as_ref()
+                .map(|(_, card)| card.clone().into_any_element())
+        };
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .border_l_1()
+            .border_color(border)
+            .when_some(body, |s, body| {
+                s.child(
+                    div()
+                        .id("card-scroll")
+                        .absolute()
+                        .top(px(BAR_HEIGHT))
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .overflow_y_scroll()
+                        .child(body),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// An empty Inbox: the bar, and in the content's optical centre what it means.
+    fn empty(&self, shows: &Shows, cx: &App) -> AnyElement {
+        let theme = cx.theme().clone();
+        let states = States::current(cx);
+        let now = Clock::current(cx);
+        let tz = TimeZone::system();
+        let store = Store::global(cx);
+        let (summary, bridges) = store
+            .as_ref()
+            .map(|s| {
+                let s = s.read(cx);
+                (
+                    s.inbox().map(|i| i.summary.clone()).unwrap_or_default(),
+                    s.bridges().to_vec(),
+                )
+            })
+            .unwrap_or_default();
+        let paragraph = |words: String| {
+            text(13., 400, theme.muted_foreground, words)
+                .max_w(px(360.))
+                .text_center()
+        };
+        let block = v_flex().items_center().gap(px(4.)).mt(px(-96.));
+        let block = match shows {
+            Shows::Quiet => block
+                .child(icon("circle-check", 28, states.good.foreground.0).mb(px(12.)))
+                .child(text(15., 600, theme.foreground, "Nothing needs you"))
+                .child(paragraph(words::watching(&summary, now, &tz))),
+            Shows::Behind => block
+                .child(icon("circle-dashed", 28, states.degraded.foreground.0).mb(px(12.)))
+                .child(text(
+                    15.,
+                    600,
+                    theme.foreground,
+                    words::behind_title(&summary.behind, &bridges),
+                ))
+                .child(paragraph(words::behind_line(
+                    &summary.behind,
+                    &bridges,
+                    now,
+                )))
+                .child(
+                    div().mt(px(16.)).child(
+                        ui::button(
+                            "view-bridges",
+                            "View bridges",
+                            ButtonKind::Secondary,
+                            ButtonHeight::Main,
+                            ButtonState::Ready,
+                            cx,
+                        )
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(Box::new(OpenBridges), cx);
+                        }),
+                    ),
+                ),
+            Shows::Unreadable(words) => block
+                .child(icon("circle-x", 28, states.failed.foreground.0).mb(px(12.)))
+                .child(text(15., 600, theme.foreground, words.clone())),
+            Shows::Offline => block.child(paragraph(
+                "The Inbox shows once Armageddon is running".to_owned(),
+            )),
+            Shows::Loading | Shows::List => block,
+        };
+        v_flex()
+            .size_full()
+            .debug_selector(|| "inbox-empty".into())
+            .child(self.bar(cx))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_center()
+                    .justify_center()
+                    .px(px(40.))
+                    .child(block),
+            )
+            .into_any_element()
+    }
+}
+
+/// Whether a row of the Inbox counts down now.
+fn counting_down(cx: &App) -> bool {
+    Store::global(cx)
+        .and_then(|s| {
+            s.read(cx).inbox().map(|i| {
+                i.rows
+                    .iter()
+                    .any(|r| matches!(r.state, ProposalState::CountingDown { .. }))
+            })
+        })
+        .unwrap_or(false)
+}
+
+impl Focusable for InboxView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for InboxView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let shows = Store::global(cx)
+            .map(|s| shows(s.read(cx)))
+            .unwrap_or(Shows::Loading);
+        let narrow = crate::shell::Shell::is_narrow(window);
+        let content = match &shows {
+            Shows::List => h_flex()
+                .size_full()
+                .child(self.list(narrow, window, cx))
+                .child(self.card_pane(false, cx))
+                .into_any_element(),
+            Shows::Loading => h_flex()
+                .size_full()
+                .child(self.skeleton_list(narrow, cx))
+                .child(self.card_pane(true, cx))
+                .into_any_element(),
+            other => self.empty(other, cx),
+        };
+        // With no rows, the content itself takes the list's focus, so the window's keys still
+        // reach the shell.
+        div()
+            .id("inbox")
+            .size_full()
+            .when(shows != Shows::List, |s| s.track_focus(&self.focus))
+            .on_action(cx.listener(Self::dismiss))
+            .child(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::path::Path;
+    use std::rc::Rc;
+
+    use gpui::{TestAppContext, VisualTestContext, size};
+
+    use super::*;
+    use crate::api::store::StoreHandle;
+    use crate::keys::{GoAgents, GoInbox};
+    use crate::shell::{Place, Row, Shell};
+
+    fn fixture(name: &str) -> crate::fixture::Fixture {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
+        crate::fixture::load(&dir.join(name)).unwrap()
+    }
+
+    /// The main window on fixture `name`'s store, as the app opens it.
+    fn opened<'a>(
+        name: &str,
+        change: impl FnOnce(&mut crate::fixture::Api),
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Shell>, &'a mut VisualTestContext) {
+        let mut f = fixture(name);
+        change(&mut f.api);
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx).unwrap();
+            keys::bind(cx);
+            cx.set_global(Clock::Fixed(f.now));
+            let store = cx.new(|_| Store::fixture(f.api, f.now));
+            cx.set_global(StoreHandle(store));
+        });
+        let snapshot = f.snapshot;
+        let mut shell = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let s = crate::app::main_shell(snapshot, window, cx);
+            shell = Some(s.clone());
+            gpui_component::Root::new(s, window, cx)
+        });
+        cx.simulate_resize(size(px(1440.), px(900.)));
+        cx.run_until_parked();
+        (shell.unwrap(), cx)
+    }
+
+    fn inbox(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Entity<InboxView> {
+        cx.update(|_, cx| shell.read(cx).inbox().clone())
+    }
+
+    fn selected(shell: &Entity<Shell>, cx: &mut VisualTestContext) -> Option<String> {
+        let inbox = inbox(shell, cx);
+        cx.update(|_, cx| inbox.read(cx).selected().map(|id| id.to_string()))
+    }
+
+    fn id(n: u8) -> String {
+        format!("prop_01JFP00000000000000000000{n}")
+    }
+
+    /// Frame `inbox`'s order from the local API's rows: the countdown in no workstream first,
+    /// with no head; the workstreams by their newest row (PAY-42's 11:18 before Checkout's 11:15:
+    /// the agent's 11:21 question that put Checkout first in the frame is M6's); suggestions last.
+    #[test]
+    fn loose_first_then_groups_by_newest_then_suggestions() {
+        let f = fixture("cards.json");
+        let inbox = InboxState::snapshot(f.api.inbox.unwrap(), None);
+        let row = |n| Entry::Row(id(n).parse().unwrap());
+        let group = |s: &str| Entry::Group(s.to_owned());
+        assert_eq!(
+            entries(&inbox),
+            [
+                row(5),
+                group("PAY-42 Refund rounding"),
+                row(1),
+                row(2),
+                group("Checkout latency after v2.31.0"),
+                row(4),
+                group("Review: pay/api!118 retry budget"),
+                row(3),
+                group("Suggestions"),
+                row(6),
+                row(7),
+                row(8),
+            ]
+        );
+        let mut more = inbox.clone();
+        more.more = 34;
+        assert_eq!(entries(&more).last(), Some(&Entry::More(34)));
+        assert_eq!(words::more(34), "34 older");
+    }
+
+    /// The list has the window's first focus: J and Down go to the next card at once, K and Up
+    /// back, with no click or Tab first.
+    #[gpui::test]
+    fn the_list_has_the_first_focus_and_j_and_k_move(cx: &mut TestAppContext) {
+        let (shell, cx) = opened("cards.json", |_| {}, cx);
+        assert_eq!(selected(&shell, cx), Some(id(5)), "the first row, at once");
+        cx.simulate_keystrokes("j");
+        assert_eq!(selected(&shell, cx), Some(id(1)));
+        cx.simulate_keystrokes("down j");
+        assert_eq!(selected(&shell, cx), Some(id(4)));
+        cx.simulate_keystrokes("k up");
+        assert_eq!(selected(&shell, cx), Some(id(1)));
+        cx.simulate_keystrokes("k k");
+        assert_eq!(selected(&shell, cx), Some(id(5)), "stops at the top");
+        cx.run_until_parked();
+        let inbox = inbox(&shell, cx);
+        let card = cx.update(|_, cx| {
+            inbox
+                .read(cx)
+                .card()
+                .map(|c| c.read(cx).proposal().brief.id.to_string())
+        });
+        assert_eq!(card, Some(id(5)), "the card follows the selection");
+    }
+
+    /// The selected row is painted with the selected colour as written, opaque, not the theme's
+    /// list_active (capped at 0.2 alpha): the frames' (233,233,237) light and (44,44,47) dark.
+    /// Its focus ring's gap is that colour too.
+    #[gpui::test]
+    fn the_selected_row_is_painted_opaque_as_the_frame(cx: &mut TestAppContext) {
+        let (_, cx) = opened("cards.json", |_| {}, cx);
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        let selected = cx.update(|_, cx| States::current(cx).selected_row.0);
+        assert!((selected.a - 1.).abs() < 1e-6);
+        assert_eq!(
+            crate::ui::tests::fill(cx, "inbox-selected-row"),
+            Some(selected)
+        );
+        let (gap, _, _) = crate::ui::tests::outline(cx, "inbox-selected-row", 2.).expect("the gap");
+        assert_eq!(gap, selected);
+    }
+
+    /// A click on the sidebar's Inbox row gives the list the keys: J moves on at once.
+    #[gpui::test]
+    fn a_click_on_the_sidebars_inbox_gives_the_list_the_keys(cx: &mut TestAppContext) {
+        let (shell, cx) = opened("cards.json", |_| {}, cx);
+        assert_eq!(selected(&shell, cx), Some(id(5)));
+        let at = cx.debug_bounds("sidebar-row-0").unwrap().center();
+        cx.simulate_click(at, gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("j");
+        assert_eq!(selected(&shell, cx), Some(id(1)));
+    }
+
+    /// The keys on a workstream's row in the wide sidebar stay there when the window goes to the
+    /// back and comes forward again, as a window keeps its focus.
+    #[gpui::test]
+    fn a_sidebar_row_keeps_its_keys_across_activation(cx: &mut TestAppContext) {
+        let (shell, cx) = opened("cards.json", |_| {}, cx);
+        let workstream = cx.update(|_, cx| {
+            let shell = shell.read(cx);
+            let ix = shell
+                .rows()
+                .iter()
+                .position(|r| matches!(r, Row::Place(Place::Workstream(_))))
+                .unwrap();
+            shell.row_focus(ix)
+        });
+        cx.update(|window, cx| workstream.focus(window, cx));
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| workstream.is_focused(window)));
+        cx.simulate_keystrokes("j");
+        assert_eq!(selected(&shell, cx), Some(id(5)));
+    }
+
+    /// The narrow overlay holds the keys, and still holds them when the window comes back.
+    #[gpui::test]
+    fn the_overlay_keeps_its_keys_across_activation(cx: &mut TestAppContext) {
+        let (shell, cx) = opened("cards.json", |_| {}, cx);
+        cx.simulate_resize(gpui::size(gpui::px(1024.), gpui::px(680.)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-alt-s"
+        } else {
+            "ctrl-alt-s"
+        });
+        cx.run_until_parked();
+        let before = selected(&shell, cx);
+        cx.simulate_keystrokes("j");
+        assert_eq!(selected(&shell, cx), before, "the overlay holds the keys");
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        assert_eq!(selected(&shell, cx), before);
+    }
+
+    /// The gear, and the health row (Settings → Bridges), leave the keys with the Inbox's list
+    /// as they open Settings: when Settings closes and this window comes back, J moves.
+    #[gpui::test]
+    fn settings_opened_from_the_sidebar_leaves_the_keys_with_the_list(cx: &mut TestAppContext) {
+        let (shell, cx) = opened("cards.json", |_| {}, cx);
+        for (row, want) in [(Row::Settings, id(1)), (Row::Health, id(2))] {
+            let ix = cx.update(|_, cx| shell.read(cx).rows().iter().position(|r| *r == row));
+            let ix = ix.expect("the row");
+            let at = cx
+                .debug_bounds(format!("sidebar-row-{ix}").leak())
+                .unwrap()
+                .center();
+            cx.simulate_click(at, gpui::Modifiers::none());
+            cx.run_until_parked();
+            cx.deactivate_window();
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            cx.simulate_keystrokes("j");
+            assert_eq!(selected(&shell, cx), Some(want), "{row:?}");
+        }
+    }
+
+    /// Enter gives the card the keys; Esc gives them back to the list.
+    #[gpui::test]
+    fn enter_opens_the_card_and_esc_comes_back(cx: &mut TestAppContext) {
+        let (shell, cx) = opened("cards.json", |_| {}, cx);
+        let inbox = inbox(&shell, cx);
+        cx.simulate_keystrokes("j");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        let in_card = cx.update(|window, cx| {
+            let card = inbox.read(cx).card().unwrap().clone();
+            card.focus_handle(cx).is_focused(window)
+        });
+        assert!(in_card);
+        cx.simulate_keystrokes("j");
+        assert_eq!(selected(&shell, cx), Some(id(1)), "J is the list's");
+        cx.simulate_keystrokes("escape");
+        let in_list = cx.update(|window, cx| inbox.read(cx).list_focus().is_focused(window));
+        assert!(in_list);
+        cx.simulate_keystrokes("j");
+        assert_eq!(selected(&shell, cx), Some(id(2)));
+    }
+
+    /// The countdown row redraws once a second while the Inbox shows, and not while you are
+    /// elsewhere.
+    #[gpui::test]
+    fn a_countdown_ticks_only_while_the_inbox_shows(cx: &mut TestAppContext) {
+        let (shell, cx) = opened("cards.json", |_| {}, cx);
+        let inbox = inbox(&shell, cx);
+        let ticks = Rc::new(Cell::new(0));
+        let counted = ticks.clone();
+        let _counting =
+            cx.update(|_, cx| cx.observe(&inbox, move |_, _| counted.set(counted.get() + 1)));
+        let three = |cx: &mut VisualTestContext| {
+            ticks.set(0);
+            for _ in 0..3 {
+                cx.executor().advance_clock(TICK);
+                cx.run_until_parked();
+            }
+            ticks.get()
+        };
+        assert_eq!(three(cx), 3);
+        cx.dispatch_action(GoAgents);
+        cx.run_until_parked();
+        assert_eq!(three(cx), 0, "away");
+        cx.dispatch_action(GoInbox);
+        cx.run_until_parked();
+        assert_eq!(three(cx), 3, "back");
+    }
+
+    /// With no row counting down, nothing ticks.
+    #[gpui::test]
+    fn no_countdown_no_ticks(cx: &mut TestAppContext) {
+        let (shell, cx) = opened(
+            "cards.json",
+            |api| {
+                if let Some(inbox) = &mut api.inbox {
+                    inbox
+                        .rows
+                        .retain(|r| !matches!(r.state, ProposalState::CountingDown { .. }));
+                }
+            },
+            cx,
+        );
+        let inbox = inbox(&shell, cx);
+        cx.executor().advance_clock(TICK * 3);
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| inbox.read(cx).ticking()));
+    }
+
+    fn shows_in(name: &str, cx: &mut TestAppContext) -> Shows {
+        let (_, cx) = opened(name, |_| {}, cx);
+        cx.update(|_, cx| shows(Store::global(cx).unwrap().read(cx)))
+    }
+
+    #[gpui::test]
+    fn nothing_waiting_and_every_source_fresh_is_quiet(cx: &mut TestAppContext) {
+        assert_eq!(shows_in("inbox-quiet.json", cx), Shows::Quiet);
+    }
+
+    #[gpui::test]
+    fn nothing_waiting_with_a_source_behind_is_never_quiet(cx: &mut TestAppContext) {
+        assert_eq!(shows_in("inbox-behind.json", cx), Shows::Behind);
+    }
+
+    #[gpui::test]
+    fn an_agents_ask_alone_is_never_quiet(cx: &mut TestAppContext) {
+        let golden = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/local_api/topics/inbox.json");
+        let golden: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(golden).unwrap()).unwrap();
+        let asks = golden["response"]["result"]["snapshot"]["asks"].clone();
+        let (_, cx) = opened(
+            "inbox-quiet.json",
+            |api| {
+                let inbox = api.inbox.as_mut().unwrap();
+                inbox.asks = serde_json::from_value(asks).unwrap();
+                inbox.summary.needs_you = 1;
+            },
+            cx,
+        );
+        assert_eq!(
+            cx.update(|_, cx| shows(Store::global(cx).unwrap().read(cx))),
+            Shows::List
+        );
+    }
+
+    #[gpui::test]
+    fn no_snapshot_yet_is_loading(cx: &mut TestAppContext) {
+        assert_eq!(shows_in("inbox-loading.json", cx), Shows::Loading);
+    }
+
+    #[gpui::test]
+    fn rows_are_the_list(cx: &mut TestAppContext) {
+        assert_eq!(shows_in("cards.json", cx), Shows::List);
+    }
+}

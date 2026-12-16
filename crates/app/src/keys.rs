@@ -22,6 +22,11 @@ actions!(
         PreviousRow,
         /// Choose the focused row.
         Choose,
+        /// The Inbox's next and previous card (J and K, Down and Up), and the card itself
+        /// (Enter).
+        NextCard,
+        PreviousCard,
+        OpenCard,
         /// Close what is over the window: the narrow layout's sidebar.
         Dismiss,
         /// The next and previous control in the window's tab order.
@@ -52,6 +57,8 @@ actions!(
 pub const SHELL: &str = "Shell";
 /// The key context of a list of rows that Up and Down move through.
 pub const ROWS: &str = "Rows";
+/// The key context of the Inbox's list.
+pub const INBOX_LIST: &str = "InboxList";
 /// The key context of a bridge's log, whose lines ⌘⇧C copies.
 pub const LOG: &str = "BridgeLog";
 
@@ -83,6 +90,11 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("enter", Choose, Some(ROWS)),
         KeyBinding::new("space", Choose, Some(ROWS)),
         KeyBinding::new("escape", Dismiss, Some(SHELL)),
+        KeyBinding::new("j", NextCard, Some(INBOX_LIST)),
+        KeyBinding::new("down", NextCard, Some(INBOX_LIST)),
+        KeyBinding::new("k", PreviousCard, Some(INBOX_LIST)),
+        KeyBinding::new("up", PreviousCard, Some(INBOX_LIST)),
+        KeyBinding::new("enter", OpenCard, Some(INBOX_LIST)),
         // The Settings window's, wherever its focus is (settings_window::actions).
         KeyBinding::new(secondary!("s"), Save, None),
         KeyBinding::new(secondary!("shift-c"), CopyAll, Some(LOG)),

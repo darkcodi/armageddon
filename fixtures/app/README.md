@@ -40,7 +40,7 @@ bridges are `inbox.json`'s, with PagerDuty added and #infra-deploys in Slack's s
 | ↗ after src/client.rs:113–121 and tests/retry.rs in Sources (inbox-mr-full) | No ↗ | The local API's sources have no `url`: nothing to open |
 | Zed's avatar blue-grey on Jira's comment, move and assignment (sheet-previews), as "@zzz" | Brown | An avatar's colour comes from the account's name. Jira's account is `zed`, from the local API's fixtures, where Slack's is `zzz` |
 | "Fix in pay/api!123" (sheet-previews) | With its period | The fixtures keep it (`fixtures/local_api/README.md`) |
-| "Stop showing naming-only findings?" in the Inbox's list (inbox and the frames with its list) | The card titled "Hide findings like these?" | A title is never a model's words; the rule's name is. The list is its own item |
+| "Stop showing naming-only findings?" in the Inbox's list (inbox and the frames with its list) | "Hide findings like these?", the card's title | A title is never a model's words; the rule's name is |
 
 ## Where the Inbox's fixtures differ from the frames
 
@@ -53,6 +53,10 @@ proposal with its id.
 | *Allow a Splunk search* in the Inbox's list | No such row, though the fixtures hold the ask and the count of 8 has it | An agent's ask is M6's to draw |
 | PAY-42, Review, Checkout at the sidebar's top | Checkout, PAY-42, Review | Checkout needs you twice with the Splunk ask, as PAY-42 does, and the tie goes to the one changed longest ago: Checkout at 11:15, PAY-42 at 11:18 |
 | *PAY-57 Refund webhook retries* in the sidebar's workstreams | No such workstream | It isn't one yet: the Inbox suggests starting it (*Start a workstream for PAY-57?*) |
+| Checkout's group above PAY-42's in the list (inbox and the frames with its list) | PAY-42's first | Groups go by their newest row: Checkout's was the agent's question at 11:21; with no asks drawn, PAY-42's 11:18 is newer than Checkout's 11:15 |
+| "Jira · release is Thursday" | "Jira · Release is Thursday" | It is the agent's `why_now`, drawn as it came |
+| The filter icon in the list's bar | No icon | Its menu is `inbox-filter`'s, an item of its own |
+| inbox-quiet's sidebar: Checkout, Billing, PAY-42, Review, OPS-7, PAY-57 | Checkout, Billing, OPS-7, Review, PAY-42 | `inbox-quiet.json` is `inbox.json`'s workstreams with nothing needing you, in the sidebar's order: working, then waiting, longest waiting first |
 
 ## Where `cards.json` differs from the local API's
 

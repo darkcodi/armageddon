@@ -299,26 +299,34 @@ fn open_main(snapshot: Snapshot, cx: &mut App) {
     let options = chrome::options("Armageddon", 1440., 900., (1024., 680.), cx);
     let opened = cx.open_window(options, move |window, cx| {
         theme::follow_system(window, cx);
-        let shell = cx.new(|cx| Shell::new(snapshot, cx));
-        window.focus(&shell.focus_handle(cx), cx);
-        if let Some(shown) = cx.global::<Windows>().card.clone() {
-            let card = cx.new(|cx| {
-                let mut card = Card::new(shown.proposal, &shown.bridges, CardSize::Full, cx);
-                card.set_view(shown.args.raw, shown.args.unfold, false, cx);
-                card.show_details(shown.args.details, cx);
-                card
-            });
-            if shown.args.edit {
-                card.update(cx, |card, cx| card.edit(window, cx));
-            }
-            shell.update(cx, |shell, cx| shell.show_card(card, cx));
-        }
+        let shell = main_shell(snapshot, window, cx);
         if let Some(handle) = window.window_handle().downcast::<Root>() {
             cx.global_mut::<Windows>().main = Some(handle);
         }
         cx.new(|cx| Root::new(shell, window, cx))
     });
     report(opened, "the main window", true, cx);
+}
+
+/// The main window's shell, its first focus given (the Inbox's list, so J and K work at once),
+/// and `--card N`'s card shown.
+pub(crate) fn main_shell(snapshot: Snapshot, window: &mut Window, cx: &mut App) -> Entity<Shell> {
+    let shell = cx.new(|cx| Shell::new(snapshot, cx));
+    window.focus(&shell.read(cx).first_focus(cx), cx);
+    if let Some(shown) = cx.try_global::<Windows>().and_then(|w| w.card.clone()) {
+        let card = cx.new(|cx| {
+            let mut card = Card::new(shown.proposal, &shown.bridges, CardSize::Full, cx);
+            card.set_view(shown.args.raw, shown.args.unfold, false, cx);
+            card.show_details(shown.args.details, cx);
+            card
+        });
+        if shown.args.edit {
+            card.update(cx, |card, cx| card.edit(window, cx));
+        }
+        let id = card.read(cx).proposal().brief.id.clone();
+        shell.update(cx, |shell, cx| shell.show_card(id, card, cx));
+    }
+    shell
 }
 
 /// macOS's Dock: the main window brought forward, made again if it was closed (the store holds

@@ -1520,7 +1520,7 @@ pub(crate) mod tests {
     }
 
     /// The solid background painted exactly over `selector`'s bounds.
-    fn fill(cx: &mut gpui::VisualTestContext, selector: &'static str) -> Option<Hsla> {
+    pub(crate) fn fill(cx: &mut gpui::VisualTestContext, selector: &'static str) -> Option<Hsla> {
         let at = bounds(cx, selector);
         cx.update(|window, _| {
             let at = at.scale(window.scale_factor());

@@ -21,8 +21,9 @@ use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::bridges::{GetSettings, LogPage, PutSettings, Settings};
 use armageddon_proto::local_api::coverage::{CoverageReport, GetCoverage};
 use armageddon_proto::local_api::paths::{self, PathError};
+use armageddon_proto::local_api::proposals::{GetProposal, Proposal};
 use armageddon_proto::local_api::{
-    ApiError, ApiErrorCode, Call, Capability, Method, ProposalBrief, Topic,
+    ApiError, ApiErrorCode, Call, Capability, Method, ProposalBrief, ProposalId, Topic,
 };
 use armageddon_proto::settings::{SettingsPut, SettingsPutReply};
 use futures::future::Either;
@@ -173,6 +174,8 @@ pub struct Store {
     /// Fixture mode's daemon: each bridge's settings, and its log.
     fixture_settings: HashMap<BridgeId, Settings>,
     fixture_logs: HashMap<BridgeId, LogPage>,
+    /// Fixture mode's daemon: each proposal as `proposals.get` answers it.
+    fixture_proposals: Vec<Proposal>,
     _supervisor: Option<Task<()>>,
     _starting: Option<Task<()>>,
 }
@@ -226,6 +229,7 @@ impl Store {
             reports: HashMap::new(),
             fixture_settings: HashMap::new(),
             fixture_logs: HashMap::new(),
+            fixture_proposals: Vec::new(),
             _supervisor: supervisor,
             _starting: None,
         }
@@ -282,6 +286,7 @@ impl Store {
             reports,
             fixture_settings: api.settings,
             fixture_logs: api.logs,
+            fixture_proposals: api.proposals,
             _supervisor: None,
             _starting: None,
         }
@@ -425,6 +430,25 @@ impl Store {
     /// bridges topic's snapshot has come since the connection.
     pub fn has_bridges_snapshot(&self) -> bool {
         matches!(self.mode, Mode::Fixture) || self.client.has_snapshot(&Topic::Bridges)
+    }
+
+    /// A proposal whole: `proposals.get`, or the fixture's.
+    pub fn get_proposal(
+        &mut self,
+        id: &ProposalId,
+    ) -> impl Future<Output = Result<Proposal, CallError>> + 'static + use<> {
+        if matches!(self.mode, Mode::Fixture) {
+            let got = self
+                .fixture_proposals
+                .iter()
+                .find(|p| &p.brief.id == id)
+                .cloned()
+                .ok_or_else(|| {
+                    CallError::Api(ApiError::new(ApiErrorCode::NotFound, "not in the fixture"))
+                });
+            return Either::Left(std::future::ready(got));
+        }
+        Either::Right(self.call(&GetProposal { id: id.clone() }))
     }
 
     /// A bridge's settings and their schema: `bridges.settings_get`, or the fixture's.
@@ -1297,6 +1321,72 @@ pub(crate) mod tests {
             store.read_with(cx, |s, _| s.pill()),
             Some(Pill::Updated { restart: true })
         );
+    }
+
+    /// The daemon can't read its store: the Inbox says so in the daemon's words, never quiet and
+    /// with no rows, and asks again on the backoff; the next snapshot fills the list.
+    #[gpui::test]
+    async fn a_refused_inbox_shows_its_words_then_the_list_once_it_answers(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::inbox::list::{Shows, shows};
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let once = refused.clone();
+        fake.handle("subscribe", move |request| {
+            (request.params["topic"] == "inbox"
+                && !once.swap(true, std::sync::atomic::Ordering::SeqCst))
+            .then(|| {
+                let words = ApiError::new(ApiErrorCode::Internal, "the Inbox couldn't be read");
+                (Response::error(request.id, words), Vec::new())
+            })
+        });
+        let store = open(config(dir.path(), never()), cx);
+        until(&store, cx, |s| s.inbox_refused().is_some()).await;
+        store.read_with(cx, |s, _| {
+            assert_eq!(
+                shows(s),
+                Shows::Unreadable("The Inbox couldn't be read".to_owned())
+            );
+            assert!(s.inbox().is_none());
+        });
+        cx.executor().advance_clock(Duration::from_millis(250));
+        until(&store, cx, |s| s.inbox().is_some()).await;
+        store.read_with(cx, |s, _| {
+            assert_eq!(shows(s), Shows::List);
+            assert_eq!(s.inbox().unwrap().rows.len(), 8);
+            assert!(s.inbox_refused().is_none());
+        });
+    }
+
+    /// A cold start with no daemon: the Inbox isn't known, and says so; it is not an empty
+    /// Inbox (I3), however warm the cache of bridges.
+    #[gpui::test]
+    async fn no_daemon_and_no_inbox_says_the_inbox_shows_once_running(cx: &mut TestAppContext) {
+        use crate::inbox::list::{Shows, shows};
+        let dir = tempfile::tempdir().unwrap();
+        cached(dir.path(), now());
+        let store = open(config(dir.path(), never()), cx);
+        until(&store, cx, |s| s.client().offline()).await;
+        store.read_with(cx, |s, _| {
+            assert_eq!(s.client().data().bridges.len(), 5, "the cache shows");
+            assert_eq!(shows(s), Shows::Offline);
+        });
+    }
+
+    /// The sidebar's amber count is the summary's, rows left out included, not the rows'.
+    #[gpui::test]
+    fn the_needs_you_count_is_the_summarys(cx: &mut TestAppContext) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
+        let mut f = crate::fixture::load(&dir.join("cards.json")).unwrap();
+        if let Some(inbox) = &mut f.api.inbox {
+            inbox.summary.needs_you = 41;
+        }
+        let store = cx.new(|_| Store::fixture(f.api, f.now));
+        let shown = store.read_with(cx, |s, _| s.snapshot(&f.snapshot));
+        assert_eq!(shown.inbox.needs_you, 41);
+        assert_eq!(store.read_with(cx, |s, _| s.inbox().unwrap().rows.len()), 8);
     }
 
     #[gpui::test]

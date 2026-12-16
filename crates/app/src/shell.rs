@@ -1,17 +1,18 @@
 //! The main window's shell (frames `inbox`, `inbox-linux`, `narrow-inbox`): the sidebar with its
-//! places, workstreams and health line; the sidebar toggle; the tools at the top right; and an
-//! empty content pane, which later items fill.
+//! places, workstreams and health line; the sidebar toggle; the tools at the top right; and the
+//! content: the Inbox, or an empty pane that later items fill.
 
 use gpui::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use crate::api::store::Store;
 use crate::inbox::card::Card;
+use crate::inbox::list::InboxView;
 use crate::keys::{self, *};
 use crate::model::Snapshot;
 use crate::theme::States;
@@ -63,8 +64,8 @@ pub struct Shell {
     scroll: ScrollHandle,
     /// The row last scrolled into view because it took the focus.
     revealed: Option<usize>,
-    /// The Inbox's card, in the content.
-    card: Option<Entity<Card>>,
+    /// The Inbox: its list and its card, in the content.
+    inbox: Entity<InboxView>,
 }
 
 impl Shell {
@@ -92,16 +93,39 @@ impl Shell {
             row_focus: Vec::new(),
             scroll: ScrollHandle::new(),
             revealed: None,
-            card: None,
+            inbox: cx.new(InboxView::new),
         };
         shell.row_focus = shell.rows().iter().map(|_| cx.focus_handle()).collect();
         shell
     }
 
-    /// Shows `card` in the content, as the Inbox's.
-    pub fn show_card(&mut self, card: Entity<Card>, cx: &mut Context<Self>) {
-        self.card = Some(card);
-        cx.notify();
+    /// Shows `card` in the Inbox, as `id`'s, its row selected.
+    pub fn show_card(
+        &mut self,
+        id: armageddon_proto::local_api::ProposalId,
+        card: Entity<Card>,
+        cx: &mut Context<Self>,
+    ) {
+        self.inbox.update(cx, |inbox, cx| inbox.show(id, card, cx));
+    }
+
+    pub fn inbox(&self) -> &Entity<InboxView> {
+        &self.inbox
+    }
+
+    /// The sidebar's row `ix`'s focus.
+    #[cfg(test)]
+    pub(crate) fn row_focus(&self, ix: usize) -> FocusHandle {
+        self.row_focus[ix].clone()
+    }
+
+    /// Where the window's focus goes first: the Inbox's list, so J and K work at once.
+    pub fn first_focus(&self, cx: &App) -> FocusHandle {
+        if self.place == Place::Inbox {
+            self.inbox.read(cx).list_focus()
+        } else {
+            self.focus.clone()
+        }
     }
 
     pub fn place(&self) -> Place {
@@ -155,8 +179,13 @@ impl Shell {
 
     fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         self.place = place;
+        self.inbox
+            .update(cx, |inbox, cx| inbox.set_shown(place == Place::Inbox, cx));
         self.overlay_open = false;
-        if let Some(ix) = self.rows().iter().position(|r| *r == Row::Place(place))
+        if place == Place::Inbox {
+            // The Inbox's keys work at once: J and K, A, E…
+            window.focus(&self.first_focus(cx), cx);
+        } else if let Some(ix) = self.rows().iter().position(|r| *r == Row::Place(place))
             && self.sidebar_visible(window)
         {
             self.row_focus[ix].focus(window, cx);
@@ -169,9 +198,24 @@ impl Shell {
     fn choose(&mut self, row: Row, window: &mut Window, cx: &mut Context<Self>) {
         match row {
             Row::Place(place) => self.go(place, window, cx),
-            Row::Health => window.dispatch_action(Box::new(OpenBridges), cx),
-            Row::Settings => window.dispatch_action(Box::new(OpenSettings), cx),
+            Row::Health => {
+                self.leave_the_keys_with_the_content(window, cx);
+                window.dispatch_action(Box::new(OpenBridges), cx);
+            }
+            Row::Settings => {
+                self.leave_the_keys_with_the_content(window, cx);
+                window.dispatch_action(Box::new(OpenSettings), cx);
+            }
         }
+    }
+
+    /// Before a row opens another window: the keys go to what this one shows (the Inbox's list,
+    /// with the Inbox showing), so they are there when this window comes back, as a window keeps
+    /// its focus. The narrow overlay closes with them.
+    fn leave_the_keys_with_the_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay_open = false;
+        window.focus(&self.first_focus(cx), cx);
+        cx.notify();
     }
 
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
@@ -472,6 +516,7 @@ impl Render for Shell {
             .min_w_0()
             .h_full()
             .bg(cx.theme().background)
+            .when(self.place == Place::Inbox, |s| s.child(self.inbox.clone()))
             .child(
                 div()
                     .absolute()
@@ -480,22 +525,6 @@ impl Render for Shell {
                     .right_0()
                     .h(px(BAR_HEIGHT))
                     .child(chrome::drag_area("content-bar", window, cx)),
-            )
-            .when_some(
-                self.card.clone().filter(|_| self.place == Place::Inbox),
-                |s, card| {
-                    s.child(
-                        div()
-                            .id("card-scroll")
-                            .absolute()
-                            .top(px(BAR_HEIGHT))
-                            .left_0()
-                            .right_0()
-                            .bottom_0()
-                            .overflow_y_scroll()
-                            .child(card),
-                    )
-                },
             )
             .children(offline::pill(cx));
         let tools = self.tools(window, cx);

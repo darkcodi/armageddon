@@ -87,16 +87,7 @@ pub fn line(f: &Facts) -> Option<Line> {
     Some(match &brief.state {
         ProposalState::Pending => return None,
         ProposalState::CountingDown { approval, sends_at } => {
-            let (start, end) = (
-                approval.at.as_jiff().as_second(),
-                sends_at.as_jiff().as_second(),
-            );
-            let left = (end - f.now.as_second()).max(0);
-            let gone = if end > start {
-                ((f.now.as_second() - start) as f32 / (end - start) as f32).clamp(0., 1.)
-            } else {
-                1.
-            };
+            let (left, gone) = countdown(approval.at.as_jiff(), sends_at.as_jiff(), f.now);
             Line::new(
                 Mark::Ring { gone },
                 format!("Sends in {}:{:02}", left / 60, left % 60),
@@ -339,9 +330,21 @@ pub fn draw(line: &Line, id: &str, compact: bool, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
+/// A countdown from `start` to `end`, at `now`: the seconds left, and how much of it has gone.
+pub fn countdown(start: jiff::Timestamp, end: jiff::Timestamp, now: jiff::Timestamp) -> (i64, f32) {
+    let (start, end) = (start.as_second(), end.as_second());
+    let left = (end - now.as_second()).max(0);
+    let gone = if end > start {
+        ((now.as_second() - start) as f32 / (end - start) as f32).clamp(0., 1.)
+    } else {
+        1.
+    };
+    (left, gone)
+}
+
 /// The countdown's ring, 16 across: what has gone in the working colour from the top, clockwise,
 /// the rest in the strong border's.
-fn ring(gone: f32, done: Hsla, rest: Hsla) -> AnyElement {
+pub fn ring(gone: f32, done: Hsla, rest: Hsla) -> AnyElement {
     div()
         .size(px(16.))
         .flex_none()

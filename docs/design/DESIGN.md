@@ -249,7 +249,9 @@ another year, "· showing 3 Nov 2025, 10:58"). A
 Start that fails, or that doesn't connect within 10 s, reads "Armageddon couldn't start ·
 showing 10:58" with *Start again*. When the app or the service was updated under the other,
 the pill reads "Armageddon was updated", with *Restart* once the new version is in place.
-Settings shows the same pill over its column.
+Settings shows the same pill over its column. What was never known isn't shown as empty: an
+Inbox not yet read says "The Inbox shows once Armageddon is running", as Settings says "Settings
+show once Armageddon is running".
 
 **Agents.** A permission request or question appears at the end of the transcript, in place of
 the message field, and as a card in the Inbox. *Open live* hands you the terminal; the agent

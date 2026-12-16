@@ -52,6 +52,8 @@ pub struct Card {
     details_focus: FocusHandle,
     risk_focus: FocusHandle,
     more_focus: FocusHandle,
+    /// The card's own: Enter on its row gives it the keys.
+    focus: FocusHandle,
 }
 
 impl Card {
@@ -80,6 +82,7 @@ impl Card {
             details_focus: cx.focus_handle(),
             risk_focus: cx.focus_handle(),
             more_focus: cx.focus_handle(),
+            focus: cx.focus_handle(),
         }
     }
 
@@ -539,6 +542,12 @@ impl Card {
     }
 }
 
+impl gpui::Focusable for Card {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
 impl Render for Card {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let tz = TimeZone::system();
@@ -628,9 +637,10 @@ impl Render for Card {
                 .children(details)
         };
         if compact {
-            column.into_any_element()
+            column.track_focus(&self.focus).into_any_element()
         } else {
             h_flex()
+                .track_focus(&self.focus)
                 .w_full()
                 .justify_center()
                 .px(px(40.))

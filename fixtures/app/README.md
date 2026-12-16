@@ -42,7 +42,6 @@ bridges are `inbox.json`'s, with PagerDuty added and #infra-deploys in Slack's s
 | "Fix in pay/api!123" (sheet-previews) | With its period | The fixtures keep it (`fixtures/local_api/README.md`) |
 | Re-check on a stale card's line (sheet-card-states) | No button: ⋯ with Defer, Reject and Dismiss | A stale card offers only those; `proposals.recheck` is M6's, and the daemon doesn't serve it yet |
 | Try again and Prepare again on a failed and an expired card's line (sheet-card-states) | No button: X dismisses either | The local API has no method for either yet |
-| "Stop showing naming-only findings?" in the Inbox's list (inbox and the frames with its list) | "Hide findings like these?", the card's title | A title is never a model's words; the rule's name is |
 
 ## Where the Inbox's fixtures differ from the frames
 

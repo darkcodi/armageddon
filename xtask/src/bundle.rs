@@ -89,7 +89,7 @@ pub fn info_plist(version: &str) -> String {
         ("LSMinimumSystemVersion", Text(MINIMUM_MACOS)),
         (
             "LSApplicationCategoryType",
-            Text("public.app-category.productivity"),
+            Text("public.app-category.developer-tools"),
         ),
         ("LSUIElement", Bool(false)),
         ("NSHighResolutionCapable", Bool(true)),
@@ -170,6 +170,11 @@ mod tests {
         );
         assert_eq!(text("CFBundleVersion"), env!("CARGO_PKG_VERSION"));
         assert_eq!(text("LSMinimumSystemVersion"), MINIMUM_MACOS);
+        // The same kind of app as the .desktop file's Categories=Development.
+        assert_eq!(
+            text("LSApplicationCategoryType"),
+            "public.app-category.developer-tools"
+        );
         assert_eq!(
             dict.get("LSUIElement").and_then(|v| v.as_boolean()),
             Some(false)

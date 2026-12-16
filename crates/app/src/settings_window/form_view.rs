@@ -1858,6 +1858,7 @@ mod tests {
         assert!(open.form.read_with(cx, |f, _| f.saving));
         click(cx, "settings-restart");
         cx.run_until_parked();
+        assert!(open.daemon.wait_for("bridges.restart", 1));
         assert_eq!(sent(&open.daemon, "bridges.restart").len(), 1);
         assert!(
             open.form.read_with(cx, |f, _| f.saving),

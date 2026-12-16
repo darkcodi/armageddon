@@ -1543,6 +1543,10 @@ mod tests {
 
     /// Answers the bridges topic's held `subscribe` with its example snapshot.
     fn send_bridges(daemon: &crate::api::fake::FakeDaemon) {
+        let bridges = |r: &armageddon_proto::local_api::wire::Request| {
+            r.method == "subscribe" && r.params["topic"] == "bridges"
+        };
+        assert!(daemon.wait(|received| received.iter().any(bridges)));
         let request = daemon
             .received()
             .into_iter()

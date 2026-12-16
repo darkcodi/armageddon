@@ -131,6 +131,12 @@ fn internal(message: String) -> Response {
 #[derive(Default)]
 struct State {
     received: Vec<Request>,
+    /// Requests read and not yet in `received`: being answered.
+    answering: usize,
+    /// How long each request waits between its answer and `received`, to show that a test
+    /// reading `received` doesn't race the fake.
+    #[cfg(test)]
+    record_late: Duration,
     /// The open connection's writing half.
     conn: Option<UnixStream>,
     connections: usize,
@@ -207,9 +213,24 @@ impl FakeDaemon {
         &self.shared.goldens
     }
 
-    /// Everything received, in order.
+    /// Everything received, in order. A request is kept once answered (see `serve`), so this
+    /// first waits, for up to [`PATIENCE`], until no request is still being answered: a test
+    /// that has an answer finds its request here.
     pub fn received(&self) -> Vec<Request> {
-        self.shared.state().received.clone()
+        let deadline = Instant::now() + PATIENCE;
+        let mut state = self.shared.state();
+        while state.answering > 0 {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            state = self
+                .shared
+                .changed
+                .wait_timeout(state, left)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        state.received.clone()
     }
 
     /// How many connections it has accepted.
@@ -354,6 +375,7 @@ fn serve(stream: UnixStream, shared: Arc<Shared>) {
         let Ok(request) = serde_json::from_slice::<Request>(&buf) else {
             return;
         };
+        let _answering = Answering::new(&shared);
         let handler = shared.state().handlers.get(&request.method).cloned();
         let handled = handler.and_then(|handle| handle(&request));
         let (handled, pushes) = match handled {
@@ -396,8 +418,55 @@ fn serve(stream: UnixStream, shared: Arc<Shared>) {
                 }
             }
         }
+        #[cfg(test)]
+        {
+            let late = shared.state().record_late;
+            thread::sleep(late);
+        }
         // Seen once answered: a test that waits for a request then pushes, pushes after it.
         shared.state().received.push(request);
         shared.changed.notify_all();
+    }
+}
+
+/// Counts a request as being answered until it is dropped, on every way out of `serve`.
+struct Answering<'a>(&'a Shared);
+
+impl<'a> Answering<'a> {
+    fn new(shared: &'a Shared) -> Self {
+        shared.state().answering += 1;
+        Self(shared)
+    }
+}
+
+impl Drop for Answering<'_> {
+    fn drop(&mut self) {
+        self.0.state().answering -= 1;
+        self.0.changed.notify_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::BufRead as _;
+
+    use super::*;
+
+    /// The fake keeps a request once its answer is written; a test reading `received` as soon
+    /// as it has the answer finds the request all the same (it raced, 2 runs in CI on 63bb2d8).
+    #[test]
+    fn a_request_is_received_by_the_time_its_answer_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        fake.shared.state().record_late = Duration::from_millis(300);
+        let mut conn = UnixStream::connect(fake.path()).unwrap();
+        conn.write_all(b"{\"id\":7,\"method\":\"status\"}\n")
+            .unwrap();
+        let mut answer = String::new();
+        BufReader::new(&conn).read_line(&mut answer).unwrap();
+        assert!(answer.contains("\"id\":7"), "{answer}");
+        let received = fake.received();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].method, "status");
     }
 }

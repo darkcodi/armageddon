@@ -64,6 +64,12 @@ enum Load {
     Ready,
 }
 
+/// Something new went to the top of the form: Save's or Restart's error, or a problem the form
+/// can't place. The page shows it if it is scrolled past (QA 86b5b95/04).
+pub struct ToTop;
+
+impl gpui::EventEmitter<ToTop> for FormView {}
+
 pub struct FormView {
     bridge: Bridge,
     load: Load,
@@ -626,6 +632,15 @@ impl FormView {
             Err(CallError::Api(e)) if e.code == ApiErrorCode::Conflict => self.elsewhere = true,
             Err(e) => self.failure = Some(words::save_error(&e, &self.bridge.name)),
         }
+        let topped = self.failure.is_some()
+            || self.elsewhere
+            || self
+                .form
+                .as_ref()
+                .is_some_and(|f| !f.top_problems().is_empty());
+        if topped {
+            cx.emit(ToTop);
+        }
         // A secret being replaced is typed again: what was typed is gone.
         self.forget_secrets(window, cx);
     }
@@ -653,7 +668,10 @@ impl FormView {
             this.update(cx, |this, cx| {
                 match answer {
                     Ok(_) => this.restart = None,
-                    Err(e) => this.failure = Some(crate::api::words::call_error(&e).to_owned()),
+                    Err(e) => {
+                        this.failure = Some(crate::api::words::call_error(&e).to_owned());
+                        cx.emit(ToTop);
+                    }
                 }
                 cx.notify();
             })
@@ -828,7 +846,14 @@ impl FormView {
         let Some(form) = &self.form else {
             return div().into_any_element();
         };
-        let top: Vec<String> = form.top_problems().to_vec();
+        // Save's and Restart's errors, then the problems the form can't place: at the top, where
+        // the person looks after ⌘S (DESIGN, Save's other errors).
+        let top: Vec<String> = self
+            .failure
+            .iter()
+            .cloned()
+            .chain(form.top_problems().iter().cloned())
+            .collect();
         let sections: Vec<(Option<String>, Vec<usize>)> = form
             .sections()
             .iter()
@@ -1463,14 +1488,10 @@ impl FormView {
         } else {
             ButtonState::Disabled
         };
-        let failure = self
-            .failure
-            .clone()
-            .map(|f| ui::field_problem(f, cx).flex_1());
         h_flex()
             .mt(px(16.))
             .gap(px(8.))
-            .child(div().flex_1().min_w_0().children(failure))
+            .child(div().flex_1().min_w_0())
             .child(
                 div().debug_selector(|| "settings-revert".into()).child(
                     ui::button(
@@ -2049,6 +2070,58 @@ mod tests {
         let group = cx.debug_bounds("settings-group-1").expect("Notify's card");
         let after = cx.debug_bounds("settings-group-2").expect("Region's card");
         assert_eq!(after.top() - group.bottom(), px(24.));
+    }
+
+    /// QA 86b5b95/04: Save's other errors go at the top of the form, where the 422's
+    /// unplaced problem goes, not beside Save; Save pressed with the top scrolled past brings
+    /// the page back to it.
+    #[gpui::test]
+    async fn saves_errors_show_at_the_top_and_in_view(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        open.daemon.answer_with(
+            "bridges.settings_put",
+            error(json!({"code": "unavailable", "message": "", "failure": {"kind": "timeout"}})),
+        );
+        // A short window: the form runs past it, and Save is at its bottom.
+        cx.simulate_resize(gpui::size(px(1024.), px(680.)));
+        type_into(&handle_input(&open, cx), "-2", cx);
+        open.view.update(cx, |v, cx| {
+            v.page_scroll.set_offset(gpui::point(px(0.), px(-1e6)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("settings-group-0").is_none_or(|g| {
+            g.top() < open.view.read_with(cx, |v, _| v.page_scroll.bounds().top())
+        }));
+        // ⌘S, as QA pressed it, from the field at the top.
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-s"
+        } else {
+            "ctrl-s"
+        });
+        assert!(open.daemon.wait_for("bridges.settings_put", 1));
+        until(&open.form, cx, |f| !f.saving && f.failure.is_some()).await;
+        cx.run_until_parked();
+        let words = "Slack didn't answer in time. Its settings may have changed";
+        assert_eq!(
+            open.form.read_with(cx, |f, _| f.failure.clone()).as_deref(),
+            Some(words)
+        );
+        let problem = cx.debug_bounds("field-problem").expect("the error, once");
+        let first = cx
+            .debug_bounds("settings-group-0")
+            .expect("the first section");
+        assert!(
+            problem.bottom() <= first.top(),
+            "{problem:?} above {first:?}"
+        );
+        let save = cx.debug_bounds("settings-save").expect("Save");
+        assert!(problem.bottom() < save.top(), "not beside Save");
+        let view = open.view.read_with(cx, |v, _| v.page_scroll.bounds());
+        assert!(
+            view.top() <= problem.top() && problem.bottom() <= view.bottom(),
+            "in view: {problem:?} in {view:?}"
+        );
     }
 
     /// A 409 shows "Changed elsewhere" and keeps the edits; Reload asks again and drops them.

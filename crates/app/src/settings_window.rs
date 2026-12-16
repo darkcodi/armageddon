@@ -344,6 +344,18 @@ impl SettingsWindow {
         let frame = self.form_frame.take();
         let form = cx.new(|cx| form_view::FormView::new(bridge.clone(), frame, window, cx));
         cx.observe(&form, |_, _, cx| cx.notify()).detach();
+        // Something new at the form's top, scrolled past: the page goes back to it.
+        cx.subscribe(&form, |this, _, _: &form_view::ToTop, cx| {
+            let hidden = this
+                .settings_top
+                .get()
+                .is_some_and(|top| top < this.page_scroll.bounds().top());
+            if hidden {
+                this.scroll_to_settings = true;
+                cx.notify();
+            }
+        })
+        .detach();
         self.forms.insert(bridge.id.clone(), form.clone());
         form
     }

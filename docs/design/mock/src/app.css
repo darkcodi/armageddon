@@ -168,6 +168,10 @@ body {
   margin: 0; background: var(--background); color: var(--foreground);
   font: 400 13px/20px "Inter", system-ui, sans-serif, "Noto Color Emoji";
   font-feature-settings: "calt"; overflow: hidden;
+  /* Inter's optical size is pinned as the app draws it: GPUI can't set a font's axes, so the app
+     uses the static faces, Inter (opsz 14) for text and Inter Display (opsz 32) from 20 px.
+     Left to itself, the browser takes opsz from device pixels at 2x and narrows the text. */
+  font-optical-sizing: none; font-variation-settings: "opsz" 14;
 }
 h1, h2, h3, h4, p, ul, ol, dl, dd, figure, blockquote, pre { margin: 0; padding: 0; font: inherit; }
 ul, ol { list-style: none; }
@@ -191,11 +195,11 @@ code, .mono, pre { font-family: "JetBrains Mono", ui-monospace, monospace; font-
 .frame { position: relative; overflow: hidden; }
 
 /* Text roles */
-.title { font-size: 22px; line-height: 28px; font-weight: 600; letter-spacing: -0.01em; }
+.title { font-size: 22px; line-height: 28px; font-weight: 600; letter-spacing: -0.01em; font-variation-settings: "opsz" 32; }
 .h2 { font-size: 15px; line-height: 22px; font-weight: 600; }
 .label { font-size: 12px; line-height: 16px; font-weight: 500; color: var(--muted-foreground); }
 .meta { color: var(--muted-foreground); }
-.figure { font-size: 28px; line-height: 32px; font-weight: 600; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; }
+.figure { font-size: 28px; line-height: 32px; font-weight: 600; letter-spacing: -0.01em; font-variant-numeric: tabular-nums; font-variation-settings: "opsz" 32; }
 
 /* State text colours (always next to an icon or a word, never colour alone) */
 .t-needs { color: var(--needs-fg); } .t-work { color: var(--work-fg); } .t-good { color: var(--good-fg); }
@@ -588,7 +592,7 @@ code, .mono, pre { font-family: "JetBrains Mono", ui-monospace, monospace; font-
    ------------------------------------------------------------------------------------------ */
 .gallery { overflow: auto; background: var(--chrome); padding: 32px 40px 80px; }
 .gallery header { margin-bottom: 24px; }
-.gallery h1 { font-size: 22px; line-height: 28px; font-weight: 600; }
+.gallery h1 { font-size: 22px; line-height: 28px; font-weight: 600; font-variation-settings: "opsz" 32; }
 .gallery header p { color: var(--muted-foreground); margin-top: 4px; }
 .gallery h2 { font-size: 13px; font-weight: 600; margin: 32px 0 12px; color: var(--muted-foreground); }
 .gallery-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 20px; }
@@ -602,7 +606,7 @@ code, .mono, pre { font-family: "JetBrains Mono", ui-monospace, monospace; font-
 
 /* Sheets (component and pattern boards): a plain canvas with labelled specimens */
 .sheet { padding: 48px 56px; background: var(--background); min-height: 100%; }
-.sheet > h1 { font-size: 22px; line-height: 28px; font-weight: 600; }
+.sheet > h1 { font-size: 22px; line-height: 28px; font-weight: 600; font-variation-settings: "opsz" 32; }
 .sheet > .lead { color: var(--muted-foreground); margin-top: 4px; max-width: 720px; }
 .sheet h2 { font-size: 15px; line-height: 22px; font-weight: 600; margin: 40px 0 16px; }
 .sheet .spec-label { font-size: 12px; line-height: 16px; color: var(--subtle-foreground); margin-bottom: 8px; }

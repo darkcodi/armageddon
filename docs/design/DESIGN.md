@@ -66,7 +66,8 @@ Contents: [Principles](#principles) · [Answers to §13](#answers-to-13) · [Lay
 | Settings window | same shell | Its own sidebar: Bridges (each bridge as a sub-row with its state glyph), Autonomy, Rules and memory, Attention, Agents, Appearance, General |
 
 Narrow (1024 × 680): the sidebar hides (the toggle brings it back as an overlay), the list
-stays, side columns fold away. Wide (1920 × 1080): Details sit beside the card as an inspector
+stays, side columns fold away. Below a window width of 1360 (the sidebar, the list and the card's
+column side by side), the layout goes narrow. Wide (1920 × 1080): Details sit beside the card as an inspector
 column instead of under it.
 
 ## Colour
@@ -107,7 +108,10 @@ decoration, never a fill behind text, and never a stripe: a dot, a count, or a w
 
 ## Type
 
-Inter (variable, optical sizes on) for everything; JetBrains Mono for code, paths and IDs.
+Inter for text (static Regular, Medium and SemiBold, up to 15 px) and Inter Display SemiBold from
+20 px; JetBrains Mono for code, paths and IDs. Static faces, not the variable font: GPUI can't set
+a variable font's axes, so its weights would all draw as 400. The mock pins the same optical
+sizes, so its frames set text as the app does.
 
 | Size / line | Weight | Used for |
 | --- | --- | --- |

@@ -680,7 +680,7 @@ mod tokens {
         ("skeleton.background", "skeleton-background"), ("progress.bar.background", "work-solid"),
         ("link", "link"), ("link.hover", "link"), ("link.active", "link"),
         ("overlay", "overlay"), ("window.border", "border-strong"),
-        ("switch.background", "primary-background"), ("switch.thumb.background", "primary-foreground"),
+        ("switch.background", "secondary-active-background"), ("switch.thumb.background", "primary-foreground"),
         ("slider.background", "primary-background"), ("slider.thumb.background", "primary-foreground"),
         ("accordion.background", "background"), ("accordion.hover.background", "list-hover-background"),
         ("group_box.background", "surface"), ("group_box.foreground", "foreground"), ("group_box.title.foreground", "muted-foreground"),

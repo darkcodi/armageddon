@@ -34,7 +34,7 @@ use super::fsutil::write_durably;
 pub struct Settings {
     revision: Revision,
     values: Map<String, Value>,
-    secrets: BTreeMap<String, Secret>,
+    pub(crate) secrets: BTreeMap<String, Secret>,
 }
 
 impl Settings {

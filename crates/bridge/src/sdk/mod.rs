@@ -50,6 +50,7 @@ mod bridge;
 mod clock;
 mod daemon;
 mod env;
+mod faults;
 mod fsutil;
 mod guard;
 mod hello;
@@ -80,6 +81,8 @@ pub use clock::{Clock, SystemClock};
 pub use env::{
     EX_CONFIG, Env, EnvError, Token, VAR_BRIDGE_ID, VAR_PROTOCOL, VAR_STATE_DIR, VAR_TOKEN, VAR_URL,
 };
+#[cfg(feature = "faults")]
+pub use faults::Faults;
 pub use keys::SettleError;
 pub use log::{Level, Log};
 pub use outbox::{DEFAULT_CAP, MAX_ITEM_BYTES, PushError};
@@ -191,6 +194,7 @@ pub struct Sdk<B> {
     clock: SharedClock,
     log: Log,
     points: Points,
+    faults: faults::Faults,
 }
 
 impl<B: Bridge> Sdk<B> {
@@ -201,7 +205,15 @@ impl<B: Bridge> Sdk<B> {
             clock: SharedClock::new(SystemClock::new()),
             log: Log::stderr(),
             points: Points::from_env(),
+            faults: faults::Faults::default(),
         }
+    }
+
+    /// The rules this bridge is to break, for checking the checker (plan M1).
+    #[cfg(feature = "faults")]
+    pub fn faults(mut self, faults: Faults) -> Self {
+        self.faults = faults;
+        self
     }
 
     /// Runs `hook` at each [`CrashPoint`] the bridge passes, in the SDK's own thread: a test
@@ -252,12 +264,14 @@ impl<B: Bridge> Sdk<B> {
             clock,
             log,
             points,
+            faults,
         } = self;
         let options = bridge.options();
-        let described = bridge
+        let mut described = bridge
             .describe()
             .check(&options)
             .map_err(StartError::Describe)?;
+        described.faults = faults;
         fsutil::ensure_dir(&env.state_dir).map_err(StartError::StateDir)?;
         let secrets = bridge
             .secrets()

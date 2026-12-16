@@ -39,6 +39,9 @@ pub struct Mock {
     /// Set once a health `until` has passed and configure was asked to run again.
     recovered: Arc<AtomicBool>,
     options: Options,
+    /// The unstable-ids fault: each scan's ids end with its number, so the same happening comes
+    /// with another id each time. `None` without it.
+    unstable_ids: Option<Arc<std::sync::atomic::AtomicU64>>,
 }
 
 impl Mock {
@@ -50,6 +53,7 @@ impl Mock {
             counting: Arc::default(),
             recovered: Arc::default(),
             options: Options::default(),
+            unstable_ids: None,
         }
     }
 
@@ -61,6 +65,13 @@ impl Mock {
 
     /// Every call of action `kind` ends as `outcome`, unless one is queued
     /// ([`queue`](crate::queue)): what `--outcome KIND=SPEC` sets.
+    /// The unstable-ids fault (plan M1): each scan gives its events ids of its own, which
+    /// `armctl bridge check`'s check 13 must catch.
+    pub fn unstable_ids(mut self) -> Self {
+        self.unstable_ids = Some(Arc::default());
+        self
+    }
+
     pub fn outcome(mut self, kind: impl Into<String>, outcome: Outcome) -> Self {
         Arc::make_mut(&mut self.sticky).insert(kind.into(), outcome);
         self
@@ -773,12 +784,20 @@ impl Bridge for Mock {
                 .filter(|i| i.scopes.iter().any(|s| s == id) && i.at >= from && i.at < to);
             (Self::events(w, items, Some(id), now), w.story(now))
         });
-        let (events, story_now) = match found {
+        let (mut events, story_now) = match found {
             Ok(found) => found,
             Err(e) => {
                 return Scanned::failed(ErrorCode::Internal, format!("the mock's state: {e}"));
             }
         };
+        if let Some(scans) = &self.unstable_ids {
+            let n = scans.fetch_add(1, Ordering::SeqCst) + 1;
+            for event in &mut events {
+                if let Ok(id) = armageddon_proto::Ref::try_from(format!("{}:s{n}", event.id)) {
+                    event.id = id;
+                }
+            }
+        }
         let health_ended = story
             .health
             .as_ref()

@@ -40,6 +40,8 @@ pub(crate) struct Described {
     pub(crate) system: System,
     pub(crate) settings_schema: Option<Value>,
     pub(crate) starting: Option<super::bridge::Starting>,
+    /// The rules it is to break: none but in the mock (`super::faults`).
+    pub(crate) faults: super::faults::Faults,
     pub(crate) event_kinds: Vec<EventKind>,
     pub(crate) action_kinds: Vec<ActionKindDecl>,
     pub(crate) request_kinds: Vec<RequestKindDecl>,

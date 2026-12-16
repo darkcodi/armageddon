@@ -35,6 +35,7 @@
 //! [`queue`]).
 
 mod clock;
+mod fault;
 mod files;
 mod mock;
 mod outcome;
@@ -42,6 +43,7 @@ mod scenario;
 mod world;
 
 pub use clock::StoryClock;
+pub use fault::Fault;
 pub use mock::Mock;
 pub use outcome::{Outcome, executions, queue};
 pub use scenario::{NAMES, Scenario, ScenarioError};

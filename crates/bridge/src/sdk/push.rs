@@ -96,6 +96,14 @@ pub(crate) async fn pusher(shared: Arc<Shared>) {
                 shared.log.info("the daemon asks for hello first");
                 shared.request_hello();
             }
+            Answer::Retry { why, .. } if shared.described.faults.no_retry => {
+                shared.log.warn(format!(
+                    "pushing {} {}: {why}; dropped, not tried again (the no-retry fault)",
+                    batch.entries.len(),
+                    batch.kind.field()
+                ));
+                finish(&shared, batch, Vec::new(), &mut backoff).await;
+            }
             Answer::Retry { why, after } => {
                 let wait = after.unwrap_or_else(|| backoff.next());
                 shared.log.warn(format!(

@@ -4,7 +4,7 @@
 use std::process::ExitCode;
 
 use armageddon_bridge::sdk::{Env, Log, Sdk};
-use armageddon_mock::{Mock, Outcome, Scenario, StoryClock, another_story, queue, story_in};
+use armageddon_mock::{Fault, Mock, Outcome, Scenario, StoryClock, another_story, queue, story_in};
 use clap::Subcommand;
 
 /// The exit code for what a restart can't mend (SPEC §7.2).
@@ -41,6 +41,11 @@ enum Command {
         /// than on one the system picks.
         #[arg(long, value_name = "PORT")]
         port: Option<u16>,
+        /// Break one rule of SPEC §20.1 on purpose, for `armctl bridge check` to catch:
+        /// unstable-ids, report-before-events, double-execute, ignore-precondition, no-retry or
+        /// leak-secret. Repeat it for more than one.
+        #[arg(long, value_name = "NAME")]
+        fault: Vec<Fault>,
     },
     /// Queue how a running mock's next call of an action ends.
     MockNext {
@@ -81,7 +86,8 @@ pub fn run(args: Args) -> ExitCode {
             now,
             outcome,
             port,
-        } => mock(&scenario, now.as_deref(), outcome, port),
+            fault,
+        } => mock(&scenario, now.as_deref(), outcome, port, &fault),
         Command::MockNext {
             state_dir,
             kind,
@@ -123,6 +129,7 @@ fn mock(
     now: Option<&str>,
     outcomes: Vec<(String, Outcome)>,
     port: Option<u16>,
+    faults: &[Fault],
 ) -> ExitCode {
     let log = Log::stderr();
     // A parser's mistake comes on several lines: each is a line of the log.
@@ -186,6 +193,15 @@ fn mock(
     for (kind, outcome) in outcomes {
         mock = mock.outcome(kind, outcome);
     }
+    if faults.contains(&Fault::UnstableIds) {
+        mock = mock.unstable_ids();
+    }
+    for fault in faults {
+        log.warn(format!(
+            "playing the fault {fault}: it breaks SPEC §20.1 on purpose, for check {}",
+            fault.check()
+        ));
+    }
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -197,7 +213,7 @@ fn mock(
         }
     };
     runtime.block_on(async move {
-        let sdk = Sdk::new(mock, env).log(log);
+        let sdk = Sdk::new(mock, env).log(log).faults(Fault::sdk(faults));
         match clock {
             Some(at) => sdk.clock(StoryClock::starting_at(at)).run().await,
             None => sdk.run().await,

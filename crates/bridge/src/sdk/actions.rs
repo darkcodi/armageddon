@@ -90,7 +90,9 @@ pub(crate) fn check(
         .unsupported(&declared.preconditions)
         .map(|name| name.as_str().to_owned())
         .collect();
-    if let Some(first) = unsupported.first() {
+    if let Some(first) = unsupported.first()
+        && !shared.described.faults.ignore_precondition
+    {
         return refused(
             ErrorDetail::new(
                 ErrorCode::UnsupportedPrecondition,

@@ -59,6 +59,8 @@ struct App {
     shared: Arc<Shared>,
     hooks: Arc<dyn Hooks>,
     token: TokenCheck,
+    /// The double-execute fault's runs of each `test.echo` key.
+    echoes: std::sync::Mutex<std::collections::HashMap<armageddon_proto::IdempotencyKey, u32>>,
 }
 
 pub(crate) fn router(shared: Arc<Shared>, hooks: Arc<dyn Hooks>, token: TokenCheck) -> Router {
@@ -66,6 +68,7 @@ pub(crate) fn router(shared: Arc<Shared>, hooks: Arc<dyn Hooks>, token: TokenChe
         shared,
         hooks,
         token,
+        echoes: std::sync::Mutex::default(),
     });
     Router::new()
         .route("/v1/health", get(health))
@@ -146,7 +149,19 @@ async fn health(State(app): State<Arc<App>>) -> Response {
 
 async fn settings_get(State(app): State<Arc<App>>) -> Response {
     let shared = app.shared.clone();
-    match tokio::task::spawn_blocking(move || shared.settings.get()).await {
+    let read = move || {
+        let mut got = shared.settings.get()?;
+        if shared.described.faults.leak_secret {
+            for (name, secret) in &shared.settings.current()?.secrets {
+                if let Ok(name) = armageddon_proto::ids::Name::try_from(name.as_str()) {
+                    got.values
+                        .insert(name, serde_json::Value::from(secret.expose()));
+                }
+            }
+        }
+        Ok::<_, std::io::Error>(got)
+    };
+    match tokio::task::spawn_blocking(read).await {
         Ok(Ok(settings)) => json(StatusCode::OK, &settings),
         Ok(Err(e)) => {
             app.shared
@@ -305,10 +320,22 @@ async fn action_post(
         );
     };
     let keys = app.shared.keys.clone();
+    let echo = (action.kind == armageddon_proto::vocab::StandardActionKind::TestEcho)
+        .then(|| action.idempotency_key.clone());
     let accepted =
         tokio::task::spawn_blocking(move || keys.accept(action, hash, refusal, now)).await;
     match accepted {
         Ok(Ok(Accept::Taken)) => json(StatusCode::ACCEPTED, &ActionReply::Accepted),
+        Ok(Ok(Accept::Seen(_))) if app.shared.described.faults.double_execute && echo.is_some() => {
+            match echo {
+                Some(key) => echo_again(&app, key).await,
+                None => error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    ErrorCode::Internal,
+                    "no key",
+                ),
+            }
+        }
         Ok(Ok(Accept::Seen(reply))) => json(StatusCode::OK, &reply),
         Ok(Ok(Accept::Refused(outcome))) => detail(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -337,6 +364,46 @@ async fn action_post(
             "the action can't be recorded",
         ),
     }
+}
+
+/// The double-execute fault: a `test.echo` whose key came again runs again, `echo-<n>` for its
+/// n-th run, and is answered as a new action.
+async fn echo_again(app: &App, key: armageddon_proto::IdempotencyKey) -> Response {
+    let runs = {
+        let mut runs = app
+            .echoes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = runs.entry(key.clone()).or_insert(1);
+        *n += 1;
+        *n
+    };
+    let mut outcome = super::keys::outcome(
+        &key,
+        armageddon_proto::ActionStatus::Succeeded,
+        app.shared.clock.now(),
+        None,
+    );
+    outcome.receipt = armageddon_proto::OpaqueId::try_from(format!("echo-{runs}"))
+        .ok()
+        .map(|id| armageddon_proto::Receipt {
+            external_id: Some(id),
+            ..armageddon_proto::Receipt::default()
+        });
+    let body = serde_json::to_vec(&armageddon_proto::Outcome::Action(outcome));
+    if let Ok(body) = body {
+        let item = super::outbox::NewItem {
+            kind: super::outbox::Kind::Outcome,
+            scan: None,
+            body,
+        };
+        if let Err(e) = app.shared.push(vec![item]).await {
+            app.shared
+                .log
+                .warn(format!("actions: an echo's outcome: {e}"));
+        }
+    }
+    json(StatusCode::ACCEPTED, &ActionReply::Accepted)
 }
 
 /// `GET /v1/actions/{idempotency_key}` (SPEC §9.5).

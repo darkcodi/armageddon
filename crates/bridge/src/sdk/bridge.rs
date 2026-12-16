@@ -422,6 +422,7 @@ impl Describe {
             system,
             settings_schema: self.settings_schema,
             starting: self.starting,
+            faults: super::faults::Faults::default(),
             event_kinds,
             action_kinds,
             request_kinds,
@@ -594,11 +595,16 @@ impl Ctx {
             )));
         }
         let mut items = Shared::event_items(&events, Some(&report))?;
-        items.push(NewItem {
+        let report_item = NewItem {
             kind: Kind::Scan,
             scan: Some(report.scan_id.clone()),
             body: serde_json::to_vec(&report).map_err(|e| PushError::Encode(e.to_string()))?,
-        });
+        };
+        if self.0.described.faults.report_before_events {
+            items.insert(0, report_item);
+        } else {
+            items.push(report_item);
+        }
         self.0.push(items).await?;
         if report.status == ScanStatus::Complete {
             self.0.scans.queued(&report.scope, report.window.to());

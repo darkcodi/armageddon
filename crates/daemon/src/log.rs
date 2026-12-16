@@ -18,6 +18,19 @@ use tracing::Level;
 use tracing::subscriber::SetGlobalDefaultError;
 use tracing_subscriber::fmt::MakeWriter;
 
+/// A bridge's free text as the daemon writes it anywhere, its own log and a bridge's: cleaned
+/// as a status message (SPEC §8.5), every token in it then masked, so one split by a character
+/// the cleaning drops is whole when masked, and cut again, since the marker can be longer than
+/// a token the first cut left part of. A cut marker hides nothing.
+pub fn masked_line(text: &str) -> String {
+    use armageddon_proto::limits::MAX_MESSAGE_CHARS;
+    use armageddon_proto::text::cleaned;
+    cleaned(
+        &mask_all(&cleaned(text, MAX_MESSAGE_CHARS)),
+        MAX_MESSAGE_CHARS,
+    )
+}
+
 /// The subscriber the daemon logs through: one line per event, at `level` and above, written to
 /// `writer` with every token masked.
 pub fn subscriber<W>(level: Level, writer: W) -> impl tracing::Subscriber + Send + Sync + 'static

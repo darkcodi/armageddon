@@ -9,12 +9,14 @@
 //!
 //! **Start order:** the locks; the socket, bound; the store; the ingest port, bound, which gives
 //! the bridges' `ARMAGEDDON_URL`; the supervisor, the status board, Links and the registry,
-//! whose load starts the bridges; ingest, serving; the topics task; the API, serving. A failure
-//! stops what had started.
+//! whose load starts the bridges; the executor, which takes up the actions the last run left
+//! open (`resume`); ingest, serving; the topics task; the API, serving. A failure stops what
+//! had started.
 //!
 //! **Stop is the reverse:** the API stops accepting and reading, and its calls in flight get
-//! 5 s; ingest stops; the topics task ends; the bridges get SIGTERM, then SIGKILL after their
-//! grace (10 s); Links ends its tasks; the store closes last, and the locks go with the process.
+//! 5 s; ingest stops; the topics task ends; the executor cuts its calls and records their
+//! answers (2 s); the bridges get SIGTERM, then SIGKILL after their grace (10 s); Links ends
+//! its tasks; the store closes last, and the locks go with the process.
 
 use std::fs::File;
 use std::io;
@@ -34,6 +36,7 @@ use tokio::task::JoinHandle;
 
 use crate::api::{self, ApiConfig, ApiServer, ApiSocket, Ctx, Info, Limits, SocketError, Topics};
 use crate::changes::Changes;
+use crate::executor::{Executor, ExecutorConfig};
 use crate::ingest::{BindError, IngestConfig, IngestListener, IngestServer, StatusBoard};
 use crate::links::{Links, LinksConfig};
 use crate::registry::{
@@ -249,6 +252,7 @@ impl Daemon {
                     topics_stop: a.topics_stop,
                     topics_task: a.topics_task,
                     registry: a.registry,
+                    executor: a.executor,
                     parts,
                     addr: a.addr,
                     socket,
@@ -288,6 +292,7 @@ struct Assembled {
     topics_stop: watch::Sender<bool>,
     topics_task: JoinHandle<()>,
     registry: Arc<Registry>,
+    executor: Arc<Executor>,
     addr: SocketAddr,
 }
 
@@ -319,6 +324,7 @@ async fn assemble(
         store_thread,
         supervisor: None,
         links: None,
+        executor: None,
     });
 
     let addr = listener.local_addr();
@@ -371,7 +377,28 @@ async fn assemble(
         Err(e) => return Err(StartError::Other(format!("the bridges: {e}"))),
     };
 
-    let ingest = listener.serve(registry.clone(), store.clone(), board.clone(), clock);
+    // The executor's answerer and waker start first; then what the last run left open is
+    // taken up, before any bridge can push.
+    let executor = Executor::start(
+        store.clone(),
+        links.clone(),
+        supervisor.clone(),
+        timer.clone(),
+        ExecutorConfig::default(),
+    );
+    if let Some(parts) = parts.as_mut() {
+        parts.executor = Some(executor.clone());
+    }
+    if let Err(e) = executor.resume().await {
+        return Err(StartError::Other(format!("the actions left open: {e}")));
+    }
+    let ingest = listener.serve(
+        registry.clone(),
+        store.clone(),
+        board.clone(),
+        clock,
+        executor.clone(),
+    );
     let (topics_stop, topics_stopped) = watch::channel(false);
     let (topics, topics_task) = Topics::start(
         registry.clone(),
@@ -417,6 +444,7 @@ async fn assemble(
         topics_stop,
         topics_task,
         registry,
+        executor,
         addr,
     })
 }
@@ -469,16 +497,22 @@ fn socket_error(e: SocketError) -> StartError {
     }
 }
 
-/// What is stopped last, in this order: the bridges, Links' tasks, then the store.
+/// What is stopped last, in this order: the executor's calls, the bridges, Links' tasks, then
+/// the store.
 struct Parts {
     store: StoreHandle,
     store_thread: StoreThread,
     supervisor: Option<Arc<Supervisor>>,
     links: Option<Arc<Links>>,
+    executor: Option<Arc<Executor>>,
 }
 
 impl Parts {
     async fn close(self) {
+        if let Some(executor) = &self.executor {
+            executor.shutdown().await;
+        }
+        drop(self.executor);
         if let Some(supervisor) = &self.supervisor {
             supervisor.shutdown().await;
         }
@@ -503,6 +537,7 @@ pub struct Running {
     topics_stop: watch::Sender<bool>,
     topics_task: JoinHandle<()>,
     registry: Arc<Registry>,
+    executor: Arc<Executor>,
     parts: Parts,
     addr: SocketAddr,
     socket: PathBuf,
@@ -528,6 +563,11 @@ impl Running {
         &self.parts.store
     }
 
+    /// What carries out core's decisions: approvals and the rest go through it.
+    pub fn executor(&self) -> &Arc<Executor> {
+        &self.executor
+    }
+
     /// A command bridge's process id while it runs: a diagnostic, off the wire.
     pub fn bridge_pid(&self, id: &armageddon_proto::BridgeId) -> Option<u32> {
         self.registry.bridge_pid(id)
@@ -540,6 +580,7 @@ impl Running {
             topics_stop,
             topics_task,
             registry,
+            executor,
             parts,
             _locks,
             ..
@@ -549,6 +590,7 @@ impl Running {
         topics_stop.send_replace(true);
         let _ = topics_task.await;
         drop(registry);
+        drop(executor);
         parts.close().await;
         tracing::info!("the daemon has stopped");
         drop(_locks);

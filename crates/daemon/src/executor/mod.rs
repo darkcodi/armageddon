@@ -1,0 +1,814 @@
+//! The executor's async half (plan §3.4, SPEC §9.4, §12.6, §21.4): core decides, this carries
+//! it out. Every core call that returns an [`Executed`] runs in a store job of its own, and
+//! hands what it returned to [`Executor::carry`] **inside that same job**, so an effect core
+//! has recorded is always carried, whoever was waiting for the job and whenever they stopped.
+//! Carrying never awaits: it spawns calls, pokes the waker, logs, and sends on a channel.
+//!
+//! - **Post and Get:** one call task each, one call each (`post_action`, `get_action`), never
+//!   retried here: a retry is a new effect from core. A Post sends exactly the stored bytes.
+//!   The task takes one of the bridge's permits (SPEC §8.1 `limits.max_in_flight`, 4 unless its
+//!   hello says), waiting at most a call's time (SPEC §17.3, 10 s); the client's own limits
+//!   are SPEC §17.3's 2 s to connect and 10 s to answer, and §18's 1 MiB answer.
+//! - **Exactly one answer per call.** Each task holds an [`Answer`] guard. Its answer goes on
+//!   a queue, synchronously, so no cancellation can cut it halfway; a guard dropped unanswered
+//!   (a panic, an abort, the daemon stopping) queues `NoAnswer` once its call began, and
+//!   `NotDelivered` for a Post whose call never began. One answerer task records the queue in
+//!   order through `post_answered` and `get_answered`, and carries what they return.
+//! - **WakeAt:** one timer for every action. The waker reads `next_wake()`, sleeps on the
+//!   daemon's [`Timer`] until then or until any carry pokes it, and runs `wake(now)`, at once
+//!   for a time already past.
+//! - **Anomaly:** an error in the daemon's log and in the bridge's (`bridges.log`).
+//! - **Changed:** on a broadcast channel ([`Executor::changes`]); a receiver that lags skips,
+//!   and reads the store again.
+//!
+//! **Stop** ([`Executor::shutdown`], before Links' and the store's): no call starts any more;
+//! every call in flight is cut, and its guard answers; the answerer records the queue within
+//! [`ExecutorConfig::drain`]. A Post or a Get core returns after that is left with its call
+//! open, which the next start's `resume` takes up: that is core's own rule for a call never
+//! answered, and it spends none of the action's rounds on a call that was never made.
+
+mod wire;
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::Duration;
+
+use armageddon_bridge::PreparedAction;
+use armageddon_core::effects::{Changed, Effect, Executed, GetAnswer, PostAnswer, Pushed};
+use armageddon_core::store::{CallError, PayloadCheck, Store, StoreError};
+use armageddon_proto::local_api::ProposalBrief;
+use armageddon_proto::local_api::bridges::DaemonEvent;
+use armageddon_proto::local_api::proposals::{
+    AnswerUnknown, Approve, ApproveGroup, EditAndApprove, GroupApproved,
+};
+use armageddon_proto::local_api::recent::CheckAction;
+use armageddon_proto::{ActionOutcome, BridgeId, IdempotencyKey};
+use tokio::runtime::Handle;
+use tokio::sync::{Notify, broadcast, mpsc, watch};
+use tokio::task::{JoinHandle, JoinSet};
+
+pub use wire::{get_answer, post_answer};
+
+use crate::links::Links;
+use crate::pause::{self, PausePoint};
+use crate::store::{StoreCallError, StoreHandle};
+use crate::supervisor::Supervisor;
+use crate::timer::{RECHECK, Timer};
+
+/// The executor's limits.
+#[derive(Clone, Copy, Debug)]
+pub struct ExecutorConfig {
+    /// How long a call waits for one of its bridge's permits: a call's time (SPEC §17.3).
+    pub permit_wait: Duration,
+    /// How long a stop gives the answerer to record the answers queued.
+    pub drain: Duration,
+    /// How many [`Changed`] a receiver may fall behind before it skips.
+    pub changes: usize,
+}
+
+impl Default for ExecutorConfig {
+    fn default() -> Self {
+        Self {
+            permit_wait: Duration::from_secs(10),
+            drain: Duration::from_secs(2),
+            changes: 256,
+        }
+    }
+}
+
+/// Why an executor call didn't do what it asked.
+#[derive(Debug, thiserror::Error)]
+pub enum ExecutorError {
+    /// Core's answer: refused, or its database failed.
+    #[error(transparent)]
+    Call(#[from] CallError),
+    #[error(transparent)]
+    Store(#[from] StoreCallError),
+}
+
+/// The driver. Made with [`Executor::start`], inside the runtime; stopped with
+/// [`Executor::shutdown`].
+pub struct Executor {
+    store: StoreHandle,
+    links: Arc<Links>,
+    supervisor: Arc<Supervisor>,
+    timer: Arc<dyn Timer>,
+    config: ExecutorConfig,
+    runtime: Handle,
+    changed: broadcast::Sender<Changed>,
+    answers: Answers,
+    /// The call tasks. Locked only to spawn, to close and to take them; never across an await.
+    calls: Mutex<JoinSet<()>>,
+    closed: AtomicBool,
+    poke: Arc<Notify>,
+    /// How many times the waker has been poked.
+    pokes: AtomicU64,
+    /// What the one timer is set to, and how many pokes it had read when it was set.
+    armed: watch::Sender<(u64, Option<jiff::Timestamp>)>,
+    waker: Mutex<Option<JoinHandle<()>>>,
+    answerer: Mutex<Option<JoinHandle<()>>>,
+    me: Weak<Executor>,
+}
+
+impl Executor {
+    /// Starts the answerer and the waker, so the first answers have somewhere to go. Call
+    /// [`resume`](Self::resume) next, before the bridges' API serves.
+    pub fn start(
+        store: StoreHandle,
+        links: Arc<Links>,
+        supervisor: Arc<Supervisor>,
+        timer: Arc<dyn Timer>,
+        config: ExecutorConfig,
+    ) -> Arc<Self> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let (open, _) = watch::channel(0);
+        let executor = Arc::new_cyclic(|me| Self {
+            store,
+            links,
+            supervisor,
+            timer,
+            config,
+            runtime: Handle::current(),
+            changed: broadcast::channel(config.changes.max(1)).0,
+            answers: Answers {
+                tx,
+                open: Arc::new(open),
+            },
+            calls: Mutex::new(JoinSet::new()),
+            closed: AtomicBool::new(false),
+            poke: Arc::new(Notify::new()),
+            pokes: AtomicU64::new(0),
+            armed: watch::channel((0, None)).0,
+            waker: Mutex::new(None),
+            answerer: Mutex::new(None),
+            me: me.clone(),
+        });
+        *lock(&executor.answerer) = Some(tokio::spawn(answerer(executor.me.clone(), rx)));
+        *lock(&executor.waker) = Some(tokio::spawn(waker(executor.me.clone())));
+        executor
+    }
+
+    /// What changed, for M4-api's topics. A receiver that falls behind skips.
+    pub fn changes(&self) -> broadcast::Receiver<Changed> {
+        self.changed.subscribe()
+    }
+
+    /// At start: every action left open is taken up again (core's `resume`).
+    pub async fn resume(&self) -> Result<(), StoreCallError> {
+        self.run(|s, now| Ok(((), s.resume(now)?))).await
+    }
+
+    /// A bridge's hello was accepted: what waited for it goes now. The ingest calls
+    /// [`Executor::carry`] itself, inside the hello's own store job; this is for the rest.
+    pub async fn bridge_hello(&self, bridge: BridgeId) -> Result<(), StoreCallError> {
+        self.run(move |s, now| Ok(((), s.bridge_hello(&bridge, now)?)))
+            .await
+    }
+
+    /// A bridge's pushed action outcome (SPEC §8.4, §12.5): how to answer it for that item.
+    pub async fn outcome_pushed(
+        &self,
+        bridge: BridgeId,
+        outcome: ActionOutcome,
+    ) -> Result<Pushed, StoreCallError> {
+        self.run(move |s, now| s.outcome_pushed(&bridge, outcome, now))
+            .await
+    }
+
+    /// The timer's run, now.
+    pub async fn wake(&self) -> Result<(), ExecutorError> {
+        self.refusable(|s, now| Ok(((), s.wake(now)?))).await
+    }
+
+    /// `proposals.approve`.
+    pub async fn approve(&self, params: Approve) -> Result<ProposalBrief, ExecutorError> {
+        self.approving(move |s, now| s.approve(&params, now)).await
+    }
+
+    /// `proposals.edit_and_approve`, its payload checked by `check`.
+    pub async fn edit_and_approve(
+        &self,
+        params: EditAndApprove,
+        check: Arc<dyn PayloadCheck + Send + Sync>,
+    ) -> Result<ProposalBrief, ExecutorError> {
+        self.approving(move |s, now| s.edit_and_approve(&params, check.as_ref(), now))
+            .await
+    }
+
+    /// `proposals.approve_group`.
+    pub async fn approve_group(
+        &self,
+        params: ApproveGroup,
+    ) -> Result<GroupApproved, ExecutorError> {
+        self.approving(move |s, now| s.approve_group(&params, now))
+            .await
+    }
+
+    /// `proposals.answer_unknown`.
+    pub async fn answer_unknown(
+        &self,
+        params: AnswerUnknown,
+    ) -> Result<ProposalBrief, ExecutorError> {
+        self.refusable(move |s, now| s.answer_unknown(&params, now))
+            .await
+    }
+
+    /// `bridges.check_action`.
+    pub async fn check_action(&self, params: CheckAction) -> Result<(), ExecutorError> {
+        self.refusable(move |s, now| s.check_action(&params, now).map(|e| ((), e)))
+            .await
+    }
+
+    /// Carries out what core returned. Call it inside the store job that made `executed`, as
+    /// every method here does, so that what core recorded is carried even if nobody waits for
+    /// the job any more. Never awaits.
+    pub fn carry(&self, executed: Executed) {
+        let Executed {
+            effects,
+            changed,
+            // M4-api pushes these on their topics (workstreams, the Inbox).
+            workstreams: _,
+            watches: _,
+            returned: _,
+        } = executed;
+        for effect in effects {
+            match effect {
+                Effect::Post {
+                    bridge,
+                    key,
+                    body,
+                    call,
+                } => self.call(bridge, key, call, Call::Post(body)),
+                Effect::Get { bridge, key, call } => self.call(bridge, key, call, Call::Get),
+                // Nothing to arm here: the poke below has the waker read `next_wake()` again,
+                // which `at` (an action's or a countdown's) is among.
+                Effect::WakeAt { at } => {
+                    tracing::debug!(%at, "a wake is due");
+                }
+                // `what` can quote the bridge: cleaned and masked once, before any log has it.
+                // A field's Debug would escape a character the cleaning drops, splitting a token
+                // where the log writer's mask can't see it whole.
+                Effect::Anomaly { bridge, key, what } => {
+                    let what = crate::log::masked_line(&what);
+                    tracing::error!(
+                        bridge = bridge.as_str(),
+                        key = key.as_str(),
+                        what = what.as_str(),
+                        "an action's anomaly"
+                    );
+                    self.supervisor
+                        .log_event(&bridge, DaemonEvent::anomaly(key, &what));
+                }
+            }
+        }
+        for change in changed {
+            // No receiver yet is no error.
+            let _ = self.changed.send(change);
+        }
+        self.pokes.fetch_add(1, Ordering::SeqCst);
+        self.poke.notify_one();
+    }
+
+    /// Stops: no call starts any more, the calls in flight are cut and answered, and the
+    /// answers queued are recorded within [`ExecutorConfig::drain`].
+    pub async fn shutdown(&self) {
+        let mut calls = {
+            let mut calls = lock(&self.calls);
+            self.closed.store(true, Ordering::SeqCst);
+            std::mem::take(&mut *calls)
+        };
+        let waker = lock(&self.waker).take();
+        if let Some(waker) = waker {
+            waker.abort();
+        }
+        calls.abort_all();
+        while calls.join_next().await.is_some() {}
+        if tokio::time::timeout(self.config.drain, self.idle())
+            .await
+            .is_err()
+        {
+            tracing::error!(
+                left = *self.answers.open.borrow(),
+                "answers not recorded at stop: their actions are taken up at the next start"
+            );
+        }
+        // Taken first: the lock is never held across the await.
+        let answerer = lock(&self.answerer).take();
+        if let Some(answerer) = answerer {
+            answerer.abort();
+            let _ = answerer.await;
+        }
+    }
+
+    /// What the one timer is set to (`None`: no action waits for a time), once the waker has
+    /// read every change carried so far and its time is one `wanted` takes.
+    pub async fn armed_when(
+        &self,
+        wanted: impl Fn(Option<jiff::Timestamp>) -> bool,
+    ) -> Option<jiff::Timestamp> {
+        let mut armed = self.armed.subscribe();
+        armed
+            .wait_for(|(read, at)| *read >= self.pokes.load(Ordering::SeqCst) && wanted(*at))
+            .await
+            .map_or(None, |armed| armed.1)
+    }
+
+    /// Returns once every call started has been answered and its answer recorded, with
+    /// whatever calls those answers started in turn.
+    pub async fn idle(&self) {
+        let mut open = self.answers.open.subscribe();
+        let _ = open.wait_for(|n| *n == 0).await;
+    }
+
+    fn closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Runs `job` in the store with the time, and carries what it returned in the same job.
+    async fn run<T, F>(&self, job: F) -> Result<T, StoreCallError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Store, jiff::Timestamp) -> Result<(T, Executed), StoreError>
+            + Send
+            + 'static,
+    {
+        let me = self.me.clone();
+        let timer = self.timer.clone();
+        self.store
+            .call(move |s| {
+                let (answer, executed) = job(s, timer.now())?;
+                if let Some(me) = me.upgrade() {
+                    me.carry(executed);
+                }
+                Ok(answer)
+            })
+            .await
+    }
+
+    /// As [`run`](Self::run), for a call core may refuse.
+    async fn refusable<T, F>(&self, job: F) -> Result<T, ExecutorError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Store, jiff::Timestamp) -> Result<(T, Executed), CallError> + Send + 'static,
+    {
+        let me = self.me.clone();
+        let timer = self.timer.clone();
+        let answer = self
+            .store
+            .call(move |s| {
+                Ok(job(s, timer.now()).map(|(answer, executed)| {
+                    if let Some(me) = me.upgrade() {
+                        me.carry(executed);
+                    }
+                    answer
+                }))
+            })
+            .await?;
+        Ok(answer?)
+    }
+
+    /// As [`refusable`](Self::refusable), for an approval: its first Posts, and the pause
+    /// point after its commit.
+    async fn approving<T, F>(&self, job: F) -> Result<T, ExecutorError>
+    where
+        T: Send + 'static,
+        F: FnOnce(
+                &mut Store,
+                jiff::Timestamp,
+            ) -> Result<armageddon_core::store::Approved<T>, CallError>
+            + Send
+            + 'static,
+    {
+        self.refusable(move |s, now| {
+            let approved = job(s, now)?;
+            if approved
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::Post { .. }))
+            {
+                pause::at(PausePoint::Approved);
+            }
+            Ok((
+                approved.answer,
+                Executed {
+                    effects: approved.effects,
+                    changed: Vec::new(),
+                    workstreams: Vec::new(),
+                    watches: Vec::new(),
+                    returned: Vec::new(),
+                },
+            ))
+        })
+        .await
+    }
+
+    /// Starts one call. Once stopped, none starts: core's call stays open for `resume`.
+    fn call(&self, bridge: BridgeId, key: IdempotencyKey, call: u32, what: Call) {
+        let mut calls = lock(&self.calls);
+        if self.closed() {
+            tracing::info!(
+                bridge = bridge.as_str(),
+                key = key.as_str(),
+                "the daemon is stopping: this call is left to the next start"
+            );
+            return;
+        }
+        let guard = Answer::new(key, call, matches!(what, Call::Post(_)), &self.answers);
+        let task = CallTask {
+            bridge,
+            what,
+            guard,
+            links: self.links.clone(),
+            permit_wait: self.config.permit_wait,
+        };
+        while calls.try_join_next().is_some() {}
+        calls.spawn_on(task.run(), &self.runtime);
+    }
+}
+
+impl Drop for Executor {
+    fn drop(&mut self) {
+        for task in [&self.waker, &self.answerer] {
+            if let Some(task) = lock(task).take() {
+                task.abort();
+            }
+        }
+    }
+}
+
+/// What a call does.
+enum Call {
+    /// `POST /v1/actions` with these bytes.
+    Post(Vec<u8>),
+    /// `GET /v1/actions/{key}`.
+    Get,
+}
+
+/// One call, carried out once.
+struct CallTask {
+    bridge: BridgeId,
+    what: Call,
+    guard: Answer,
+    links: Arc<Links>,
+    permit_wait: Duration,
+}
+
+impl CallTask {
+    async fn run(self) {
+        let Self {
+            bridge,
+            what,
+            mut guard,
+            links,
+            permit_wait,
+        } = self;
+        let key = guard.key.clone();
+        let caller = match links.action_caller(&bridge) {
+            Ok(caller) => caller,
+            Err(why) => return guard.unreached(why),
+        };
+        let prepared = match &what {
+            Call::Post(body) => match PreparedAction::stored(key.clone(), body.clone()) {
+                Ok(prepared) => Some(prepared),
+                Err(e) => return guard.answer(Reply::Post(post_answer(Err(e)))),
+            },
+            Call::Get => None,
+        };
+        let permit =
+            match tokio::time::timeout(permit_wait, caller.permits.clone().acquire_owned()).await {
+                Ok(Ok(permit)) => permit,
+                _ => {
+                    return guard.unreached(format!(
+                        "all of {bridge}'s calls stayed in use for {} s",
+                        permit_wait.as_secs()
+                    ));
+                }
+            };
+        let reply = match prepared {
+            Some(prepared) => {
+                let posting = caller.client.post_action(&prepared);
+                guard.began = true;
+                let answer = post_answer(posting.await);
+                pause::at(PausePoint::PostAnswered);
+                Reply::Post(answer)
+            }
+            None => {
+                let asking = caller.client.get_action(&key);
+                guard.began = true;
+                Reply::Get(get_answer(asking.await))
+            }
+        };
+        drop(permit);
+        tracing::debug!(
+            bridge = bridge.as_str(),
+            key = key.as_str(),
+            ?reply,
+            "an action call"
+        );
+        guard.answer(reply);
+    }
+}
+
+/// A call's answer, for core.
+#[derive(Debug)]
+enum Reply {
+    Post(PostAnswer),
+    Get(GetAnswer),
+}
+
+struct Answered {
+    key: IdempotencyKey,
+    call: u32,
+    reply: Reply,
+}
+
+/// The answer queue: the guards' end, and how many calls are open: started, and their answer
+/// not yet recorded.
+struct Answers {
+    tx: mpsc::UnboundedSender<Answered>,
+    open: Arc<watch::Sender<usize>>,
+}
+
+impl Answers {
+    fn push(&self, answered: Answered) {
+        if self.tx.send(answered).is_err() {
+            // The answerer has ended: the store is closing, and `resume` takes it up.
+            self.open.send_modify(|n| *n = n.saturating_sub(1));
+        }
+    }
+}
+
+/// The guard that answers a call exactly once: by [`Answer::answer`], or, dropped unanswered,
+/// with `NoAnswer` once the call began and `NotDelivered` for a Post that never began.
+struct Answer {
+    key: IdempotencyKey,
+    call: u32,
+    post: bool,
+    /// Set just before the call's future is first polled: from then on, the bridge may have
+    /// had it.
+    began: bool,
+    to: Option<(mpsc::UnboundedSender<Answered>, Arc<watch::Sender<usize>>)>,
+}
+
+impl Answer {
+    /// Counts the call open until the answerer has recorded its answer.
+    fn new(key: IdempotencyKey, call: u32, post: bool, answers: &Answers) -> Self {
+        answers.open.send_modify(|n| *n += 1);
+        Self {
+            key,
+            call,
+            post,
+            began: false,
+            to: Some((answers.tx.clone(), answers.open.clone())),
+        }
+    }
+
+    fn answer(mut self, reply: Reply) {
+        self.give(reply);
+    }
+
+    /// No call was made: nothing reached the bridge.
+    fn unreached(self, why: String) {
+        let reply = if self.post {
+            Reply::Post(PostAnswer::NotDelivered(why))
+        } else {
+            Reply::Get(GetAnswer::NoAnswer(why))
+        };
+        self.answer(reply);
+    }
+
+    fn give(&mut self, reply: Reply) {
+        if let Some((tx, open)) = self.to.take() {
+            Answers { tx, open }.push(Answered {
+                key: self.key.clone(),
+                call: self.call,
+                reply,
+            });
+        }
+    }
+}
+
+impl Drop for Answer {
+    fn drop(&mut self) {
+        let reply = match (self.post, self.began) {
+            (true, false) => Reply::Post(PostAnswer::NotDelivered(
+                "the call was cut before it began".into(),
+            )),
+            (true, true) => Reply::Post(PostAnswer::NoAnswer(
+                "the call was cut before its answer".into(),
+            )),
+            (false, _) => Reply::Get(GetAnswer::NoAnswer(
+                "the call was cut before its answer".into(),
+            )),
+        };
+        self.give(reply);
+    }
+}
+
+/// Records each answer, in order, and carries what core returns. An answer the store fails to
+/// record leaves its action's call open until the next start's `resume`, since core gives no
+/// wake to an action with a call open: a gap in liveness for this run, never in safety.
+async fn answerer(me: Weak<Executor>, mut rx: mpsc::UnboundedReceiver<Answered>) {
+    while let Some(first) = rx.recv().await {
+        let mut batch = vec![first];
+        while let Ok(more) = rx.try_recv() {
+            batch.push(more);
+        }
+        let Some(this) = me.upgrade() else { return };
+        let count = batch.len();
+        let open = this.answers.open.clone();
+        let carrier = this.me.clone();
+        let timer = this.timer.clone();
+        let store = this.store.clone();
+        drop(this);
+        let recorded = store
+            .call(move |s| {
+                for Answered { key, call, reply } in batch {
+                    let now = timer.now();
+                    let replied = matches!(reply, Reply::Post(PostAnswer::Reply(_)));
+                    let executed = match reply {
+                        Reply::Post(answer) => s.post_answered(&key, call, answer, now),
+                        Reply::Get(answer) => s.get_answered(&key, call, answer, now),
+                    };
+                    match executed {
+                        Ok(executed) => {
+                            if replied {
+                                pause::at(PausePoint::AnswerRecorded);
+                            }
+                            if let Some(me) = carrier.upgrade() {
+                                me.carry(executed);
+                            }
+                        }
+                        Err(e) => tracing::error!(
+                            key = key.as_str(),
+                            call,
+                            error = %e,
+                            "an action's answer wasn't recorded: it is taken up at the next start"
+                        ),
+                    }
+                }
+                Ok(())
+            })
+            .await;
+        // After the job, so the calls its answers started are counted before these end.
+        open.send_modify(|n| *n = n.saturating_sub(count));
+        match recorded {
+            Ok(()) => {}
+            Err(StoreCallError::Closed) => return,
+            Err(e) => tracing::error!(error = %e, "action answers weren't recorded"),
+        }
+    }
+}
+
+/// The one timer: sleeps until `next_wake()` or a poke, then runs `wake(now)`.
+///
+/// After a wake that fails, nothing runs again before [`RECHECK`] has passed on the timer,
+/// unless a poke brings new work, which may succeed: one row core can't read fails every wake,
+/// and the timer would otherwise spin on a time already past.
+async fn waker(me: Weak<Executor>) {
+    let mut held_until: Option<jiff::Timestamp> = None;
+    loop {
+        let Some(this) = me.upgrade() else { return };
+        let poke = this.poke.clone();
+        let timer = this.timer.clone();
+        let read = this.pokes.load(Ordering::SeqCst);
+        let at = match this.store.call(|s| s.next_wake()).await {
+            Ok(next) => next.map(|next| {
+                let next = next.as_jiff();
+                held_until.map_or(next, |held| next.max(held))
+            }),
+            Err(StoreCallError::Closed) => return,
+            Err(e) => {
+                tracing::error!(error = %e, "the next wake couldn't be read");
+                Some(after_recheck(timer.now()))
+            }
+        };
+        // Made before it is told: the wait is the timer's from here.
+        let sleep = at.map(|at| timer.sleep_until(at));
+        this.armed.send_replace((read, at));
+        drop(this);
+        let due = async {
+            match sleep {
+                Some(sleep) => sleep.await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            () = poke.notified() => {
+                held_until = None;
+                continue;
+            }
+            () = due => {}
+        }
+        let Some(this) = me.upgrade() else { return };
+        match this.wake().await {
+            Ok(()) => held_until = None,
+            Err(ExecutorError::Store(StoreCallError::Closed)) => return,
+            Err(e) => {
+                tracing::error!(error = %e, "the executor's wake failed; tried again in 60 s");
+                held_until = Some(after_recheck(this.timer.now()));
+            }
+        }
+    }
+}
+
+/// `now` plus [`RECHECK`].
+fn after_recheck(now: jiff::Timestamp) -> jiff::Timestamp {
+    jiff::SignedDuration::try_from(RECHECK)
+        .ok()
+        .and_then(|d| now.checked_add(d).ok())
+        .unwrap_or(jiff::Timestamp::MAX)
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key() -> IdempotencyKey {
+        IdempotencyKey::try_from("act_01JFAX3K6Q0W8M9V2B7N4C5D1E").unwrap()
+    }
+
+    fn answers() -> (Answers, mpsc::UnboundedReceiver<Answered>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        (
+            Answers {
+                tx,
+                open: Arc::new(watch::channel(0).0),
+            },
+            rx,
+        )
+    }
+
+    fn drained(rx: &mut mpsc::UnboundedReceiver<Answered>) -> Vec<Answered> {
+        let mut all = Vec::new();
+        while let Ok(a) = rx.try_recv() {
+            all.push(a);
+        }
+        all
+    }
+
+    #[tokio::test]
+    async fn a_call_task_that_panics_answers_no_answer_once() {
+        let (answers, mut rx) = answers();
+        let mut guard = Answer::new(key(), 7, true, &answers);
+        let task = tokio::spawn(async move {
+            guard.began = true;
+            let _guard = guard;
+            panic!("the call's own code failed");
+        });
+        assert!(task.await.unwrap_err().is_panic());
+        let all = drained(&mut rx);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].call, 7);
+        assert!(matches!(all[0].reply, Reply::Post(PostAnswer::NoAnswer(_))));
+        assert_eq!(*answers.open.borrow(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_call_cut_before_it_began_was_not_delivered_and_one_cut_during_had_no_answer() {
+        let (answers, mut rx) = answers();
+        let waiting = Answer::new(key(), 1, true, &answers);
+        let task = tokio::spawn(async move {
+            let _guard = waiting;
+            std::future::pending::<()>().await;
+        });
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let mut calling = Answer::new(key(), 2, true, &answers);
+        let (began, has_begun) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(async move {
+            calling.began = true;
+            let _guard = calling;
+            let _ = began.send(());
+            std::future::pending::<()>().await;
+        });
+        has_begun.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let asking = Answer::new(key(), 3, false, &answers);
+        drop(asking);
+        let all = drained(&mut rx);
+        assert_eq!(all.len(), 3);
+        assert!(matches!(
+            all[0].reply,
+            Reply::Post(PostAnswer::NotDelivered(_))
+        ));
+        assert!(matches!(all[1].reply, Reply::Post(PostAnswer::NoAnswer(_))));
+        assert!(matches!(all[2].reply, Reply::Get(GetAnswer::NoAnswer(_))));
+    }
+
+    #[test]
+    fn an_answered_call_is_never_answered_again() {
+        let (answers, mut rx) = answers();
+        let guard = Answer::new(key(), 4, false, &answers);
+        guard.answer(Reply::Get(GetAnswer::NotFound));
+        let all = drained(&mut rx);
+        assert_eq!(all.len(), 1);
+        assert!(matches!(all[0].reply, Reply::Get(GetAnswer::NotFound)));
+        assert_eq!(*answers.open.borrow(), 1);
+    }
+}

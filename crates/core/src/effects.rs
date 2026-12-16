@@ -11,8 +11,8 @@
 //! | `POST`: connected, then reset, timed out, or any `5xx` | [`PostAnswer::NoAnswer`] |
 //! | `POST`: `202`, or `200` with a body | [`PostAnswer::Reply`] |
 //! | `POST`: `409` | [`PostAnswer::Conflict`] with the error body's detail |
-//! | `POST`: `422` | [`PostAnswer::Refused`] with the error body's detail |
-//! | `POST`: any other status, or a body that isn't an [`ActionReply`] | [`PostAnswer::NoAnswer`] |
+//! | `POST`: `422`, `401`, and any other `4xx` but `408` and `429` (SPEC §16: not retryable) | [`PostAnswer::Refused`] with the error body's detail, or one made from the status |
+//! | `POST`: `408`, `429`, any other status, or a body that isn't an [`ActionReply`] | [`PostAnswer::NoAnswer`] |
 //! | `GET /v1/actions/{key}`: `200` with a body | [`GetAnswer::Reply`] |
 //! | `GET`: `404` | [`GetAnswer::NotFound`] |
 //! | `GET`: anything else, connected or not | [`GetAnswer::NoAnswer`] |

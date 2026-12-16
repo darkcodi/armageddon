@@ -26,8 +26,8 @@ use armageddon_core::bridge_run::backoff::Backoff;
 use armageddon_core::bridge_run::env::is_reserved;
 use armageddon_core::bridge_run::log::LogLine;
 use armageddon_core::clock::Clock;
-use armageddon_core::token::Token;
-use armageddon_proto::local_api::bridges::{Exit, StopReason};
+use armageddon_core::token::{Token, mask_all};
+use armageddon_proto::local_api::bridges::{DaemonEvent, Exit, StopReason};
 use jiff::Timestamp;
 use tokio::sync::watch;
 
@@ -194,6 +194,32 @@ impl Supervisor {
     /// The bridge's log, made if it has none yet.
     fn log_of(&self, id: &BridgeId) -> Arc<Mutex<Log>> {
         lock(&self.logs).entry(id.clone()).or_default().clone()
+    }
+
+    /// Writes the daemon's own line into a bridge's log, a URL bridge's too: what `bridges.log`
+    /// and the `bridge_log:<id>` topic read.
+    ///
+    /// Every daemon line written here is masked, as the ring's doc promises: its free text,
+    /// which can quote a bridge, goes through [`masked_line`](crate::log::masked_line), so it
+    /// is cleaned, masked and kept within its 300 characters whoever made the event.
+    pub fn log_event(&self, id: &BridgeId, event: DaemonEvent) {
+        let event = match event {
+            DaemonEvent::Anomaly { key, what } => DaemonEvent::Anomaly {
+                key,
+                what: crate::log::masked_line(&what),
+            },
+            DaemonEvent::SpawnFailed { failure, os_error } => DaemonEvent::SpawnFailed {
+                failure,
+                os_error: mask_all(&os_error).into_owned(),
+            },
+            event @ (DaemonEvent::Started
+            | DaemonEvent::Stopping { .. }
+            | DaemonEvent::Killed { .. }
+            | DaemonEvent::Exited { .. }
+            | DaemonEvent::RestartScheduled { .. }) => event,
+        };
+        let at = self.cfg.clock.now();
+        lock(&self.log_of(id)).push_event(at, event);
     }
 
     /// Starts a bridge that isn't running. Its log carries on from any earlier run.

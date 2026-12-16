@@ -5,6 +5,7 @@
 
 use std::sync::Arc;
 
+use armageddon_core::effects::Pushed;
 use armageddon_core::store::{Recorded, Store, StoreError};
 use armageddon_core::token::mask_all;
 use armageddon_proto::error::from_slice;
@@ -27,6 +28,7 @@ use super::error::ApiError;
 use super::hello;
 use super::status::BridgeStatus;
 use crate::links::check_result;
+use crate::pause::{self, PausePoint};
 use crate::store::StoreCallError;
 
 /// A push stopped before its work, with what the log line needs.
@@ -238,6 +240,7 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
     let board = ingest.status.clone();
     let clock = ingest.clock.clone();
     let links = ingest.links.clone();
+    let executor = ingest.executor.clone();
     ingest
         .store(push.deadline, move |s| {
             let now = clock.now();
@@ -252,6 +255,16 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
                 },
             );
             links.hello_accepted(&id, &checked, schemas, now);
+            // What waited for this hello goes now, carried in this job. A failure here doesn't
+            // refuse the hello, which is stored: the next hello, or the next start, tries again.
+            match s.bridge_hello(&id, now) {
+                Ok(executed) => executor.carry(executed),
+                Err(e) => tracing::error!(
+                    bridge = id.as_str(),
+                    error = %e,
+                    "the executor's hello failed"
+                ),
+            }
             Ok(())
         })
         .await
@@ -280,15 +293,16 @@ pub async fn events(State(ingest): State<Ingest>, request: Request) -> Response 
                 from_slice(&push.bytes).map_err(|e| sized(ApiError::body(&e), size))?;
             let id = push.caller;
             let clock = ingest.clock.clone();
+            let executor = ingest.executor.clone();
             let result = ingest
                 .store(push.deadline, move |s| {
                     if !s.has_hello(&id)? {
                         return Ok(Err(HelloRequired));
                     }
-                    // What changed for workstreams and deferrals: M4-executor carries it to the
-                    // topics, as it does outcomes'.
-                    let (response, _executed) =
-                        s.ingest_events(&id, &parsed.events, clock.now())?;
+                    // What changed for workstreams and deferrals, carried in this job as the
+                    // hello's and the outcomes' are: a watch that fires here returns a deferral.
+                    let (response, executed) = s.ingest_events(&id, &parsed.events, clock.now())?;
+                    executor.carry(executed);
                     Ok(Ok(response))
                 })
                 .await;
@@ -342,8 +356,11 @@ pub async fn scans(State(ingest): State<Ingest>, request: Request) -> Response {
 
 /// `POST /v1/outcomes` (SPEC §8.4). A request's outcome is checked against its kind's result
 /// type or schema, on a blocking thread, then recorded in one store job: the first is stored,
-/// the same one again is a duplicate, a different one is `conflict` (§13.3). No action can be
-/// waiting yet (M4), so an action's outcome is for an unknown key.
+/// the same one again is a duplicate, a different one is `conflict` (§13.3). An action's goes
+/// to the executor's `outcome_pushed` in the same job, and its `Pushed` is that item's answer
+/// (§8.4, and §12.5 for a second outcome): `Recorded` and `Duplicate` are accepted, `Conflict`
+/// is rejected with `conflict`, `NotFound` with `not_found`, and `Invalid` with
+/// `invalid_field` at its path.
 pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Response {
     answer(
         async {
@@ -354,11 +371,12 @@ pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Respons
                 from_slice(&push.bytes).map_err(|e| sized(ApiError::body(&e), size))?;
             let id = push.caller;
 
-            // Each valid request outcome, by its index in the batch.
+            // Each valid request outcome, and each action outcome, by its index in the batch.
             let mut requests = Vec::new();
+            let mut actions = Vec::new();
             let mut rejected = Vec::new();
-            for (index, item) in (0u32..).zip(parsed.outcomes.iter()) {
-                if let Some(rejection) = Rejection::of(index, item) {
+            for (index, item) in (0u32..).zip(parsed.outcomes) {
+                if let Some(rejection) = Rejection::of(index, &item) {
                     rejected.push(rejection);
                     continue;
                 }
@@ -372,7 +390,9 @@ pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Respons
                         }),
                         None => requests.push((index, outcome.clone())),
                     },
-                    _ => rejected.push(not_found(index, "no action is waiting for this outcome")),
+                    Some(Outcome::Action(outcome)) => actions.push((index, outcome.clone())),
+                    // `Rejection::of` has refused it.
+                    None => {}
                 }
             }
 
@@ -431,9 +451,13 @@ pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Respons
                 }
             };
 
+            if !actions.is_empty() {
+                pause::at(PausePoint::OutcomeReceived);
+            }
             let clock = ingest.clock.clone();
             let bridge = id.clone();
-            let recorded = ingest
+            let executor = ingest.executor.clone();
+            let (recorded, pushed) = ingest
                 .store(push.deadline, move |s| {
                     let now = clock.now();
                     let mut out = Vec::with_capacity(checked.len());
@@ -444,7 +468,15 @@ pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Respons
                         };
                         out.push((index, recorded));
                     }
-                    Ok(out)
+                    // Each carried in this job: what core recorded is carried even if this
+                    // push's deadline passes before the job ends.
+                    let mut pushed = Vec::with_capacity(actions.len());
+                    for (index, outcome) in actions {
+                        let (answer, executed) = s.outcome_pushed(&bridge, outcome, now)?;
+                        executor.carry(executed);
+                        pushed.push((index, answer));
+                    }
+                    Ok((out, pushed))
                 })
                 .await
                 .map_err(|e| sized(e, size))?;
@@ -465,6 +497,28 @@ pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Respons
                     Recorded::Unknown => {
                         rejected.push(not_found(index, "no request is waiting for this outcome"));
                     }
+                }
+            }
+            for (index, pushed) in pushed {
+                match pushed {
+                    Pushed::Recorded | Pushed::Duplicate => accepted += 1,
+                    Pushed::Conflict => rejected.push(Rejection {
+                        index,
+                        id: None,
+                        error: ErrorDetail::new(
+                            ErrorCode::Conflict,
+                            "a different outcome for this action is already recorded; only \
+                             unknown may be followed, once, by succeeded or failed (SPEC §12.5)",
+                        ),
+                    }),
+                    Pushed::NotFound => {
+                        rejected.push(not_found(index, "no action of this bridge has this key"));
+                    }
+                    Pushed::Invalid { path, message } => rejected.push(Rejection {
+                        index,
+                        id: None,
+                        error: ErrorDetail::new(ErrorCode::InvalidField, message).with_field(path),
+                    }),
                 }
             }
             rejected.sort_by_key(|r| r.index);

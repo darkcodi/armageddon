@@ -175,6 +175,12 @@ struct Callable {
     process_since: Option<Timestamp>,
 }
 
+/// A bridge's client and permits, for one action call.
+pub struct ActionCaller {
+    pub client: Arc<BridgeClient>,
+    pub permits: Arc<Semaphore>,
+}
+
 /// What the registry knows of a bridge, for its state.
 #[derive(Clone, Debug)]
 pub struct Registered {
@@ -642,6 +648,18 @@ impl Links {
             permits: link.permits.clone(),
             known,
             process_since,
+        })
+    }
+
+    /// What the executor calls a bridge's actions through: its client, at its hello's address
+    /// with its own token, and its permits (SPEC §8.1's `limits.max_in_flight`). Refused, with
+    /// the reason, when the bridge can't be called: removed, stopped, not running, or no hello
+    /// since its process started. Nothing reached the bridge then.
+    pub fn action_caller(&self, id: &BridgeId) -> Result<ActionCaller, String> {
+        let callable = self.callable(id).map_err(|e| e.message)?;
+        Ok(ActionCaller {
+            client: callable.client,
+            permits: callable.permits,
         })
     }
 

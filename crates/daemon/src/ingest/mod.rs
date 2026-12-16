@@ -32,6 +32,7 @@ use tower_http::catch_panic::CatchPanicLayer;
 pub use error::DISABLED_RETRY_AFTER;
 pub use status::{BridgeStatus, StatusBoard};
 
+use crate::executor::Executor;
 use crate::links::Links;
 use crate::registry::Registry;
 use crate::store::StoreHandle;
@@ -79,6 +80,7 @@ pub enum BindError {
 struct Ingest {
     registry: Arc<Registry>,
     links: Arc<Links>,
+    executor: Arc<Executor>,
     store: StoreHandle,
     status: Arc<StatusBoard>,
     clock: Arc<dyn Clock>,
@@ -133,6 +135,7 @@ impl IngestListener {
         store: StoreHandle,
         status: Arc<StatusBoard>,
         clock: Arc<dyn Clock>,
+        executor: Arc<Executor>,
     ) -> IngestServer {
         let Self {
             listener,
@@ -141,6 +144,7 @@ impl IngestListener {
         } = self;
         let ingest = Ingest {
             links: registry.links().clone(),
+            executor,
             registry,
             store,
             status,
@@ -162,10 +166,11 @@ impl IngestServer {
         store: StoreHandle,
         status: Arc<StatusBoard>,
         clock: Arc<dyn Clock>,
+        executor: Arc<Executor>,
     ) -> Result<Self, BindError> {
         Ok(IngestListener::bind(config)
             .await?
-            .serve(registry, store, status, clock))
+            .serve(registry, store, status, clock, executor))
     }
 
     /// Where it listens: the daemon's URL for bridges is `http://` and this.

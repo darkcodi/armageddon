@@ -3,17 +3,33 @@
 
 #![allow(dead_code)]
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde_json::{Value, json};
 use tokio::sync::watch;
+
+/// How `POST /v1/actions` or `GET /v1/actions/{key}` answers. An outcome in a body whose
+/// `idempotency_key` is `$key` is given the call's key.
+#[derive(Clone, Debug)]
+pub enum ActionAnswer {
+    /// This status, with this JSON body.
+    Json(u16, Value),
+    /// This status, with no body.
+    Bare(u16),
+    /// No answer: the connection is closed once the request is read (the handler's task ends
+    /// by a panic, which ends its connection).
+    Reset,
+    /// Waits until `release_actions`, then answers as the inner answer says.
+    Held(Box<ActionAnswer>),
+}
 
 /// How `PUT /v1/settings` answers when its `base_revision` is current.
 #[derive(Clone, Copy, Debug)]
@@ -48,6 +64,18 @@ pub struct Inner {
     pub refuse_requests: AtomicBool,
     /// The `Authorization` headers it was sent.
     pub tokens: Mutex<Vec<String>>,
+    /// Every action call, in order: `POST <key>` or `GET <key>`.
+    pub action_calls: Mutex<Vec<String>>,
+    /// Every `POST /v1/actions` body, as it came.
+    pub action_bodies: Mutex<Vec<Vec<u8>>>,
+    /// The next POSTs' answers, in order; then `202 accepted`.
+    pub post_answers: Mutex<VecDeque<ActionAnswer>>,
+    /// The next GETs' answers, in order; then `404 not_found`.
+    pub get_answers: Mutex<VecDeque<ActionAnswer>>,
+    /// Calls held by `ActionAnswer::Held` wait while this is false.
+    released: watch::Sender<bool>,
+    /// How many action calls have come.
+    action_count: watch::Sender<usize>,
     /// While true, settings reads and requests wait.
     hold: watch::Sender<bool>,
 }
@@ -72,12 +100,20 @@ impl Fake {
             final_outcome: Mutex::new(None),
             refuse_requests: AtomicBool::new(false),
             tokens: Mutex::new(Vec::new()),
+            action_calls: Mutex::new(Vec::new()),
+            action_bodies: Mutex::new(Vec::new()),
+            post_answers: Mutex::new(VecDeque::new()),
+            get_answers: Mutex::new(VecDeque::new()),
+            released: watch::channel(false).0,
+            action_count: watch::channel(0).0,
             hold: watch::channel(false).0,
         });
         let app = Router::new()
             .route("/v1/health", get(health))
             .route("/v1/settings", get(settings).put(put_settings))
             .route("/v1/requests", post(requests))
+            .route("/v1/actions", post(post_action))
+            .route("/v1/actions/{key}", get(get_action))
             .with_state(state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -117,6 +153,41 @@ impl Fake {
 
     pub fn puts(&self) -> Vec<Vec<u8>> {
         self.state.puts.lock().unwrap().clone()
+    }
+
+    /// The next POST answers so.
+    pub fn answer_post(&self, answer: ActionAnswer) {
+        self.state.post_answers.lock().unwrap().push_back(answer);
+    }
+
+    /// The next GET answers so.
+    pub fn answer_get(&self, answer: ActionAnswer) {
+        self.state.get_answers.lock().unwrap().push_back(answer);
+    }
+
+    /// Lets every held action call answer.
+    pub fn release_actions(&self) {
+        self.state.released.send_replace(true);
+    }
+
+    /// Returns once `n` action calls have come; fails the test after 20 s.
+    pub async fn action_calls_reach(&self, n: usize) {
+        let mut count = self.state.action_count.subscribe();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(20),
+            count.wait_for(|c| *c >= n),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{n} action calls: {:?}", self.action_calls()))
+        .unwrap();
+    }
+
+    pub fn action_calls(&self) -> Vec<String> {
+        self.state.action_calls.lock().unwrap().clone()
+    }
+
+    pub fn action_bodies(&self) -> Vec<Vec<u8>> {
+        self.state.action_bodies.lock().unwrap().clone()
     }
 
     pub fn answer_puts(&self, answer: PutAnswer) {
@@ -250,4 +321,64 @@ async fn requests(State(s): State<Arc<Inner>>, headers: HeaderMap, body: Bytes) 
         );
     }
     reply(StatusCode::ACCEPTED, &json!({"status": "accepted"}))
+}
+
+async fn post_action(State(s): State<Arc<Inner>>, headers: HeaderMap, body: Bytes) -> Response {
+    s.saw(&headers);
+    let call: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let key = call["idempotency_key"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    s.action_calls.lock().unwrap().push(format!("POST {key}"));
+    s.action_bodies.lock().unwrap().push(body.to_vec());
+    s.action_count.send_modify(|n| *n += 1);
+    let answer = s.post_answers.lock().unwrap().pop_front();
+    let answer = answer.unwrap_or_else(|| ActionAnswer::Json(202, json!({"status": "accepted"})));
+    s.action(answer, &key).await
+}
+
+async fn get_action(
+    State(s): State<Arc<Inner>>,
+    headers: HeaderMap,
+    Path(key): Path<String>,
+) -> Response {
+    s.saw(&headers);
+    s.action_calls.lock().unwrap().push(format!("GET {key}"));
+    s.action_count.send_modify(|n| *n += 1);
+    let answer = s.get_answers.lock().unwrap().pop_front();
+    let answer = answer.unwrap_or_else(|| {
+        ActionAnswer::Json(
+            404,
+            json!({"error": {"code": "not_found", "message": "never received"}}),
+        )
+    });
+    s.action(answer, &key).await
+}
+
+impl Inner {
+    /// Answers so; an outcome whose `idempotency_key` is `$key` gets the call's key.
+    async fn action(&self, mut answer: ActionAnswer, key: &str) -> Response {
+        loop {
+            match answer {
+                ActionAnswer::Json(status, mut body) => {
+                    if let Some(k) = body.pointer_mut("/outcome/idempotency_key")
+                        && k == "$key"
+                    {
+                        *k = json!(key);
+                    }
+                    return reply(StatusCode::from_u16(status).unwrap(), &body);
+                }
+                ActionAnswer::Bare(status) => {
+                    return StatusCode::from_u16(status).unwrap().into_response();
+                }
+                ActionAnswer::Reset => panic!("the played bridge drops this connection"),
+                ActionAnswer::Held(then) => {
+                    let mut released = self.released.subscribe();
+                    let _ = released.wait_for(|r| *r).await;
+                    answer = *then;
+                }
+            }
+        }
+    }
 }

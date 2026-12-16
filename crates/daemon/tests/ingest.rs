@@ -1133,6 +1133,7 @@ async fn only_loopback_is_listened_on() {
             d.store.clone(),
             d.status.clone(),
             Arc::new(SystemClock),
+            d.executor.clone(),
         )
         .await;
         assert!(matches!(bound, Err(BindError::NotLoopback(_))), "{listen}");

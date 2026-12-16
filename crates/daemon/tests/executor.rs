@@ -1,0 +1,934 @@
+//! The executor, carried out against a URL bridge the test plays: every row of the wire table
+//! end to end, the guard's answer at stop, the one timer, resume at start, the answers to
+//! pushed outcomes, and an anomaly in the bridge's log.
+
+#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+
+mod common;
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use armageddon_bridge::Timeouts;
+use armageddon_core::clock::Clock;
+use armageddon_core::secrets::MemorySecrets;
+use armageddon_core::store::PayloadCheck;
+use armageddon_core::token::Token;
+use armageddon_proto::local_api::ProposalId;
+use armageddon_proto::local_api::bridges::{DaemonEvent, Event, LogLevel, LogLine, SpawnFailure};
+use armageddon_proto::local_api::dev::DevPropose;
+use armageddon_proto::local_api::proposals::{Approve, Author, GetProposal, StateName, What};
+use armageddon_proto::vocab::ActionKind;
+use armageddon_proto::{BridgeId, IdempotencyKey, Problem};
+use armageddond::executor::ExecutorConfig;
+use armageddond::links::LinksConfig;
+use armageddond::timer::ManualTimer;
+use common::fake::{ActionAnswer, Fake};
+use common::{Daemon, config, hello, id, start_executing};
+use serde_json::{Value, json};
+
+const WAIT: Duration = Duration::from_secs(20);
+/// A bridge's time to answer, short so that the timeout row is quick.
+const CALL: Duration = Duration::from_millis(800);
+/// SPEC §17.3's.
+const SPEC_CALL: Duration = Duration::from_secs(10);
+const HOUR: Duration = Duration::from_secs(3600);
+
+struct Accept;
+
+impl PayloadCheck for Accept {
+    fn check(&self, _: &BridgeId, _: &ActionKind, _: &Value) -> Result<(), Vec<Problem>> {
+        Ok(())
+    }
+}
+
+struct Setup {
+    data: tempfile::TempDir,
+    secrets: Arc<MemorySecrets>,
+    d: Daemon,
+    /// The executor's own clock: its waits are the only ones on it.
+    clock: Arc<ManualTimer>,
+    fake: Fake,
+    token: Token,
+}
+
+/// The client's limits, with a bridge's time to answer of `call`.
+fn links(call: Duration) -> LinksConfig {
+    LinksConfig {
+        timeouts: Timeouts {
+            call,
+            ..Timeouts::default()
+        },
+        ..LinksConfig::default()
+    }
+}
+
+async fn daemon(
+    data: &Path,
+    secrets: Arc<MemorySecrets>,
+    clock: Arc<ManualTimer>,
+    executing: ExecutorConfig,
+    call: Duration,
+) -> Daemon {
+    let timer = Arc::new(ManualTimer::new(clock.now()));
+    start_executing(
+        data,
+        secrets,
+        config(),
+        timer,
+        links(call),
+        executing,
+        clock,
+    )
+    .await
+}
+
+async fn setup() -> Setup {
+    setup_with(ExecutorConfig::default(), SPEC_CALL, |_| {}).await
+}
+
+/// A daemon with the URL bridge `b1`, played by the test, its hello changed by `edit`.
+async fn setup_with(
+    executing: ExecutorConfig,
+    call: Duration,
+    edit: impl FnOnce(&mut Value),
+) -> Setup {
+    let data = tempfile::tempdir().unwrap();
+    let secrets: Arc<MemorySecrets> = Arc::default();
+    let clock = Arc::new(ManualTimer::new(jiff::Timestamp::now()));
+    let d = daemon(data.path(), secrets.clone(), clock.clone(), executing, call).await;
+    let fake = Fake::start().await;
+    let token = d.register_url("b1", &fake.url).await;
+    let mut h = hello(&fake.url);
+    edit(&mut h);
+    let answer = d.post("/v1/hello", &token, &h).await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    Setup {
+        data,
+        secrets,
+        d,
+        clock,
+        fake,
+        token,
+    }
+}
+
+/// A URL bridge `name` that nobody listens on: a port bound, then let go.
+async fn unheard(d: &Daemon, name: &str) {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("http://127.0.0.1:{port}");
+    let token = d.register_url(name, &url).await;
+    d.hello(&token, &url).await;
+}
+
+/// A test.echo proposed on `bridge`, key `n`.
+async fn propose(d: &Daemon, clock: &ManualTimer, bridge: &str, n: u32) -> ProposalId {
+    let params: DevPropose = serde_json::from_value(json!({
+        "key": format!("k{n}"),
+        "workstream": {"target": "none"},
+        "bridge": bridge,
+        "kind": "test.echo",
+        "payload": {"text": format!("echo {n}")},
+        "packet": {"why_now": "a test", "provenance": {"by": "dev"},
+            "prepared_at": armageddon_proto::Timestamp::from(clock.now())}
+    }))
+    .unwrap();
+    let now = clock.now();
+    let executor = d.executor.clone();
+    d.store
+        .call(move |s| {
+            Ok(s.propose(&params, &Author::Dev, &Accept, now)
+                .map(|(proposed, executed)| {
+                    executor.carry(executed);
+                    proposed
+                }))
+        })
+        .await
+        .unwrap()
+        .unwrap()
+        .proposal
+}
+
+/// A test.echo proposed on `bridge` and approved through the executor: its key.
+async fn approved(
+    d: &Daemon,
+    clock: &ManualTimer,
+    data: &Path,
+    bridge: &str,
+    n: u32,
+) -> IdempotencyKey {
+    let id = propose(d, clock, bridge, n).await;
+    let get = GetProposal { id: id.clone() };
+    let proposal = d
+        .store
+        .call(move |s| Ok(s.proposal(&get)))
+        .await
+        .unwrap()
+        .unwrap();
+    let What::Action(brief) = &proposal.brief.what else {
+        panic!("a suggestion")
+    };
+    let params = Approve {
+        id: id.clone(),
+        revision: brief.revision,
+        payload_hash: proposal.payload_hash().unwrap().unwrap(),
+    };
+    d.executor.approve(params).await.unwrap();
+    key_of(data, &id)
+}
+
+fn db(data: &Path) -> rusqlite::Connection {
+    rusqlite::Connection::open_with_flags(
+        data.join("armageddon.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+}
+
+fn key_of(data: &Path, proposal: &ProposalId) -> IdempotencyKey {
+    let key: String = db(data)
+        .query_row(
+            "SELECT idempotency_key FROM actions WHERE proposal_id = ?1",
+            [proposal.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    IdempotencyKey::try_from(key.as_str()).unwrap()
+}
+
+/// The action's state, as core keeps it.
+fn state(data: &Path, key: &IdempotencyKey) -> String {
+    db(data)
+        .query_row(
+            "SELECT state FROM actions WHERE idempotency_key = ?1",
+            [key.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+/// Each call of the action, in order: `post` or `get`, and its answer.
+fn calls(data: &Path, key: &IdempotencyKey) -> Vec<(String, Option<String>)> {
+    let conn = db(data);
+    let mut statement = conn
+        .prepare("SELECT call, answer FROM action_calls WHERE idempotency_key = ?1 ORDER BY n")
+        .unwrap();
+    statement
+        .query_map([key.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn body(data: &Path, key: &IdempotencyKey) -> Vec<u8> {
+    db(data)
+        .query_row(
+            "SELECT body FROM actions WHERE idempotency_key = ?1",
+            [key.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+async fn idle(d: &Daemon) {
+    tokio::time::timeout(WAIT, d.executor.idle())
+        .await
+        .expect("the executor's calls didn't end");
+}
+
+fn error(code: &str) -> Value {
+    json!({"error": {"code": code, "message": "the bridge's words"}})
+}
+
+fn pending() -> ActionAnswer {
+    ActionAnswer::Json(200, json!({"status": "pending"}))
+}
+
+fn succeeded() -> ActionAnswer {
+    ActionAnswer::Json(
+        200,
+        json!({"status": "final", "outcome": {
+            "type": "action", "idempotency_key": "$key", "status": "succeeded",
+            "at": "2026-12-15T10:05:14Z", "receipt": null, "error": null
+        }}),
+    )
+}
+
+fn calls_of(answers: &[&str]) -> Vec<(String, Option<String>)> {
+    answers
+        .iter()
+        .map(|a| {
+            let (call, answer) = a.split_once(' ').unwrap();
+            (call.to_owned(), Some(answer.to_owned()))
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_row_of_the_wire_table_leaves_the_action_as_core_says() {
+    let s = setup_with(ExecutorConfig::default(), CALL, |_| {}).await;
+    let data = s.data.path();
+    type Row = (
+        &'static str,
+        Vec<ActionAnswer>,
+        Vec<ActionAnswer>,
+        &'static [&'static str],
+        &'static str,
+    );
+    let bare = ActionAnswer::Bare;
+    let rows: Vec<Row> = vec![
+        (
+            "202",
+            vec![ActionAnswer::Json(202, json!({"status": "accepted"}))],
+            vec![],
+            &["post accepted"],
+            "accepted",
+        ),
+        (
+            "200 pending",
+            vec![pending()],
+            vec![],
+            &["post accepted"],
+            "accepted",
+        ),
+        (
+            "200 final",
+            vec![succeeded()],
+            vec![],
+            &["post final"],
+            "succeeded",
+        ),
+        (
+            "409",
+            vec![ActionAnswer::Json(409, error("conflict"))],
+            vec![],
+            &["post conflict"],
+            "unknown",
+        ),
+        (
+            "409, no body",
+            vec![bare(409)],
+            vec![],
+            &["post conflict"],
+            "unknown",
+        ),
+        (
+            "422",
+            vec![ActionAnswer::Json(422, error("invalid_payload"))],
+            vec![],
+            &["post refused"],
+            "rejected",
+        ),
+        (
+            "422, no body",
+            vec![bare(422)],
+            vec![],
+            &["post refused"],
+            "rejected",
+        ),
+        (
+            "418",
+            vec![bare(418)],
+            vec![],
+            &["post refused"],
+            "rejected",
+        ),
+        (
+            "401",
+            vec![bare(401)],
+            vec![],
+            &["post refused"],
+            "rejected",
+        ),
+        // Connected, then no answer to go by: a Get follows at once.
+        (
+            "500",
+            vec![bare(500)],
+            vec![pending()],
+            &["post no_answer", "get pending"],
+            "accepted",
+        ),
+        (
+            "503",
+            vec![ActionAnswer::Json(503, error("unavailable"))],
+            vec![pending()],
+            &["post no_answer", "get pending"],
+            "accepted",
+        ),
+        (
+            "408",
+            vec![bare(408)],
+            vec![pending()],
+            &["post no_answer", "get pending"],
+            "accepted",
+        ),
+        (
+            "429",
+            vec![bare(429)],
+            vec![pending()],
+            &["post no_answer", "get pending"],
+            "accepted",
+        ),
+        (
+            "302",
+            vec![bare(302)],
+            vec![pending()],
+            &["post no_answer", "get pending"],
+            "accepted",
+        ),
+        (
+            "not an answer",
+            vec![ActionAnswer::Json(200, json!({"status": "maybe"}))],
+            vec![pending()],
+            &["post no_answer", "get pending"],
+            "accepted",
+        ),
+        (
+            "reset",
+            vec![ActionAnswer::Reset],
+            vec![pending()],
+            &["post no_answer", "get pending"],
+            "accepted",
+        ),
+        (
+            "timeout",
+            vec![ActionAnswer::Held(Box::new(pending()))],
+            vec![pending()],
+            &["post no_answer", "get pending"],
+            "accepted",
+        ),
+        // Get's rows.
+        (
+            "get final",
+            vec![bare(500)],
+            vec![succeeded()],
+            &["post no_answer", "get final"],
+            "succeeded",
+        ),
+        (
+            "get 404",
+            vec![bare(500)],
+            vec![],
+            &["post no_answer", "get not_found", "post accepted"],
+            "accepted",
+        ),
+        (
+            "get 500",
+            vec![bare(500)],
+            vec![bare(500)],
+            &["post no_answer", "get no_answer"],
+            "sent",
+        ),
+        (
+            "get 401",
+            vec![bare(500)],
+            vec![bare(401)],
+            &["post no_answer", "get no_answer"],
+            "sent",
+        ),
+        (
+            "get reset",
+            vec![bare(500)],
+            vec![ActionAnswer::Reset],
+            &["post no_answer", "get no_answer"],
+            "sent",
+        ),
+    ];
+    for (n, (name, posts, gets, answers, end)) in (1..).zip(rows) {
+        for post in posts {
+            s.fake.answer_post(post);
+        }
+        for get in gets {
+            s.fake.answer_get(get);
+        }
+        let key = approved(&s.d, &s.clock, data, "b1", n).await;
+        idle(&s.d).await;
+        assert_eq!(calls(data, &key), calls_of(answers), "{name}");
+        assert_eq!(state(data, &key), end, "{name}");
+    }
+    // Every POST sent exactly the bytes stored, with the bridge's own token.
+    let stored: Vec<Vec<u8>> = {
+        let conn = db(data);
+        let mut statement = conn
+            .prepare(
+                "SELECT a.body FROM action_calls c JOIN actions a USING (idempotency_key)
+                 WHERE c.call = 'post' ORDER BY c.at, c.idempotency_key, c.n",
+            )
+            .unwrap();
+        statement
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    };
+    let mut sent = s.fake.action_bodies();
+    let mut stored = stored;
+    sent.sort();
+    stored.sort();
+    assert_eq!(sent, stored);
+    let tokens = s.fake.state.tokens.lock().unwrap().clone();
+    assert!(!tokens.is_empty());
+    assert!(
+        tokens
+            .iter()
+            .all(|t| *t == format!("Bearer {}", s.token.expose())),
+        "{} calls with another token",
+        tokens.len()
+    );
+    s.fake.release_actions();
+    s.d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_post_to_a_bridge_nobody_listens_on_was_not_delivered() {
+    let s = setup().await;
+    let data = s.data.path();
+    unheard(&s.d, "b2").await;
+    let key = approved(&s.d, &s.clock, data, "b2", 1).await;
+    idle(&s.d).await;
+    assert_eq!(calls(data, &key), calls_of(&["post not_delivered"]));
+    // Core's: still open, to be sent again at its next wake.
+    assert_eq!(state(data, &key), "sent");
+    assert!(s.d.store.call(|s| s.next_wake()).await.unwrap().is_some());
+    s.d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_stop_a_call_cut_has_no_answer_and_one_waiting_for_a_permit_was_not_delivered() {
+    let s = setup_with(ExecutorConfig::default(), SPEC_CALL, |h| {
+        h["limits"] = json!({"max_in_flight": 1});
+    })
+    .await;
+    let data = s.data.path().to_owned();
+    s.fake.answer_post(ActionAnswer::Held(Box::new(pending())));
+    let cut = approved(&s.d, &s.clock, &data, "b1", 1).await;
+    s.fake.action_calls_reach(1).await;
+    // Its only permit is held by the first call.
+    let waiting = approved(&s.d, &s.clock, &data, "b1", 2).await;
+    s.d.close().await;
+    assert_eq!(s.fake.action_calls(), [format!("POST {cut}")]);
+    // The Get core asked for after the cut call is left open, for the next start's resume.
+    assert_eq!(
+        calls(&data, &cut),
+        [
+            ("post".into(), Some("no_answer".into())),
+            ("get".into(), None)
+        ]
+    );
+    assert_eq!(calls(&data, &waiting), calls_of(&["post not_delivered"]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_timer_follows_the_next_wake_across_calls() {
+    let s = setup().await;
+    let data = s.data.path();
+    unheard(&s.d, "b2").await;
+    assert_eq!(armed(&s.d, |_| true).await, None);
+    assert_eq!(s.clock.sleepers(), 0);
+
+    let first = approved(&s.d, &s.clock, data, "b2", 1).await;
+    idle(&s.d).await;
+    let next = s.d.store.call(|s| s.next_wake()).await.unwrap().unwrap();
+    assert_eq!(armed(&s.d, |_| true).await, Some(next.as_jiff()));
+    assert_eq!(s.clock.sleepers(), 1);
+
+    // A second action waits too, from a later time: still one timer, at the earlier wake.
+    s.clock.advance(Duration::from_millis(100));
+    let second = approved(&s.d, &s.clock, data, "b2", 2).await;
+    idle(&s.d).await;
+    assert_eq!(armed(&s.d, |_| true).await, Some(next.as_jiff()));
+    assert_eq!(s.clock.sleepers(), 1);
+
+    // Half a second past the first wake, so past the second's, 100 ms later, and well within
+    // their deadline: each is sent again, and the one timer moves on to their next wakes.
+    s.clock.set(
+        next.as_jiff()
+            .checked_add(jiff::SignedDuration::from_millis(500))
+            .unwrap(),
+    );
+    let now = s.clock.now();
+    let later = armed(&s.d, |at| at.is_some_and(|at| at > now)).await;
+    idle(&s.d).await;
+    for key in [&first, &second] {
+        assert_eq!(
+            calls(data, key),
+            calls_of(&["post not_delivered", "post not_delivered"])
+        );
+    }
+    let next = s.d.store.call(|s| s.next_wake()).await.unwrap().unwrap();
+    assert_eq!(later, Some(next.as_jiff()));
+    assert_eq!(s.clock.sleepers(), 1);
+    s.d.close().await;
+}
+
+/// What the executor's one timer is set to, once it is one `wanted` takes.
+async fn armed(
+    d: &Daemon,
+    wanted: impl Fn(Option<jiff::Timestamp>) -> bool,
+) -> Option<jiff::Timestamp> {
+    tokio::time::timeout(WAIT, d.executor.armed_when(wanted))
+        .await
+        .expect("the timer wasn't set as expected")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_already_past_runs_at_once() {
+    let s = setup_with(
+        ExecutorConfig {
+            permit_wait: Duration::from_millis(300),
+            ..ExecutorConfig::default()
+        },
+        SPEC_CALL,
+        |h| h["limits"] = json!({"max_in_flight": 1}),
+    )
+    .await;
+    let data = s.data.path();
+    let mut changes = s.d.executor.changes();
+    s.fake.answer_post(ActionAnswer::Held(Box::new(pending())));
+    approved(&s.d, &s.clock, data, "b1", 1).await;
+    s.fake.action_calls_reach(1).await;
+    let late = approved(&s.d, &s.clock, data, "b1", 2).await;
+    // Past its deadline while it waits for a permit: once it gives up, its next send is due at
+    // its deadline, already past, and the timer runs it at once.
+    s.clock.advance(HOUR);
+    let changed = tokio::time::timeout(WAIT, async {
+        loop {
+            let change = changes.recv().await.unwrap();
+            if change.key == late && change.to != StateName::Sending {
+                break change;
+            }
+        }
+    })
+    .await
+    .expect("the late action's wake didn't run");
+    assert_eq!(changed.to, StateName::Expired);
+    assert_eq!(state(data, &late), "expired");
+    s.fake.release_actions();
+    s.d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_start_an_action_left_sent_is_asked_first_and_a_404_posts_the_same_bytes() {
+    let s = setup().await;
+    let data = s.data.path().to_owned();
+    s.fake.answer_post(ActionAnswer::Held(Box::new(pending())));
+    let key = approved(&s.d, &s.clock, &data, "b1", 1).await;
+    s.fake.action_calls_reach(1).await;
+    s.d.close().await;
+    assert_eq!(state(&data, &key), "sent");
+
+    // The bridge never got it (the played one answers 404 by default).
+    let d = daemon(
+        &data,
+        s.secrets.clone(),
+        s.clock.clone(),
+        ExecutorConfig::default(),
+        SPEC_CALL,
+    )
+    .await;
+    s.fake.action_calls_reach(3).await;
+    idle(&d).await;
+    assert_eq!(
+        s.fake.action_calls(),
+        [
+            format!("POST {key}"),
+            format!("GET {key}"),
+            format!("POST {key}")
+        ]
+    );
+    let bodies = s.fake.action_bodies();
+    assert_eq!(bodies[0], bodies[1]);
+    assert_eq!(bodies[1], body(&data, &key));
+    assert_eq!(state(&data, &key), "accepted");
+    d.close().await;
+}
+
+/// `POST /v1/outcomes` with one action outcome: `(accepted, the rejection's code and field)`.
+async fn push(s: &Setup, outcome: Value) -> (u64, Option<(String, Option<String>)>) {
+    let answer =
+        s.d.post("/v1/outcomes", &s.token, &json!({"outcomes": [outcome]}))
+            .await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    let body = &answer.json;
+    let rejected = body["rejected"].as_array().unwrap();
+    (
+        body["accepted"].as_u64().unwrap(),
+        rejected.first().map(|r| {
+            (
+                r["error"]["code"].as_str().unwrap().to_owned(),
+                r["error"]["field"].as_str().map(str::to_owned),
+            )
+        }),
+    )
+}
+
+fn outcome(key: &str, status: &str) -> Value {
+    let mut o = json!({"type": "action", "idempotency_key": key, "status": status,
+        "at": "2026-12-15T10:05:14Z"});
+    if status == "failed" {
+        o["error"] = json!({"code": "upstream_error", "message": "no"});
+    }
+    o
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_pushed_outcome_gets_its_answer() {
+    let s = setup().await;
+    let data = s.data.path();
+    let key = approved(&s.d, &s.clock, data, "b1", 1).await;
+    idle(&s.d).await;
+    assert_eq!(state(data, &key), "accepted");
+    let key = key.as_str();
+
+    // Recorded.
+    assert_eq!(push(&s, outcome(key, "succeeded")).await, (1, None));
+    assert_eq!(
+        state(data, &IdempotencyKey::try_from(key).unwrap()),
+        "succeeded"
+    );
+    // Duplicate: accepted, and nothing changes.
+    assert_eq!(push(&s, outcome(key, "succeeded")).await, (1, None));
+    // Conflict: an outcome is final.
+    assert_eq!(
+        push(&s, outcome(key, "failed")).await,
+        (0, Some(("conflict".into(), None)))
+    );
+    assert_eq!(
+        state(data, &IdempotencyKey::try_from(key).unwrap()),
+        "succeeded"
+    );
+    // NotFound: no action of this bridge has the key.
+    assert_eq!(
+        push(&s, outcome("act_01JFAX3K6Q0W8M9V2B7N4C5D1E", "succeeded")).await,
+        (0, Some(("not_found".into(), None)))
+    );
+    // Invalid: a failed outcome that doesn't say why.
+    let mut failed = outcome(key, "failed");
+    failed["error"] = Value::Null;
+    let (accepted, rejection) = push(&s, failed).await;
+    assert_eq!(accepted, 0);
+    let (code, field) = rejection.unwrap();
+    assert_eq!(field.as_deref(), Some("error"), "{code}");
+    s.d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_anomaly_reaches_the_bridge_s_log_at_error_level() {
+    let s = setup().await;
+    let data = s.data.path();
+    s.fake
+        .answer_post(ActionAnswer::Json(409, error("conflict")));
+    let key = approved(&s.d, &s.clock, data, "b1", 1).await;
+    idle(&s.d).await;
+    let anomalies = anomalies(&s.d);
+    assert_eq!(anomalies.len(), 1, "{anomalies:?}");
+    let DaemonEvent::Anomaly { key: logged, what } = &anomalies[0] else {
+        panic!("not an anomaly")
+    };
+    assert_eq!(logged, &key);
+    assert!(what.contains("another body"), "{what}");
+    assert_eq!(anomalies[0].level(), LogLevel::Error);
+    s.d.close().await;
+}
+
+/// The daemon's log at error level, captured through its own subscriber (`log::init`, its
+/// token-masking writer included): this binary's one, installed by the first test that reads
+/// it, and kept for every test after.
+fn daemon_log() -> &'static Capture {
+    static LOG: std::sync::OnceLock<Capture> = std::sync::OnceLock::new();
+    LOG.get_or_init(|| {
+        let capture = Capture::default();
+        let writer = capture.clone();
+        armageddond::log::init(tracing::Level::ERROR, move || writer.clone()).unwrap();
+        capture
+    })
+}
+
+#[derive(Clone, Default)]
+struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Capture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Capture {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+    fn count(&self, text: &str) -> usize {
+        self.text().matches(text).count()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wake_that_fails_every_time_is_tried_once_per_recheck() {
+    const FAILED: &str = "the executor's wake failed";
+    let capture = daemon_log();
+    let s = setup().await;
+    let data = s.data.path();
+    unheard(&s.d, "b2").await;
+    let key = approved(&s.d, &s.clock, data, "b2", 1).await;
+    idle(&s.d).await;
+    let next = s.d.store.call(|s| s.next_wake()).await.unwrap().unwrap();
+    assert_eq!(armed(&s.d, |_| true).await, Some(next.as_jiff()));
+
+    // A row core can't read: every wake fails from now on, and its time stays past.
+    rusqlite::Connection::open(data.join("armageddon.db"))
+        .unwrap()
+        .execute(
+            "UPDATE actions SET finding = 'not json' WHERE idempotency_key = ?1",
+            [key.as_str()],
+        )
+        .unwrap();
+    s.clock.set(
+        next.as_jiff()
+            .checked_add(jiff::SignedDuration::from_secs(1))
+            .unwrap(),
+    );
+    let recheck = jiff::SignedDuration::from_secs(60);
+    for tries in 1..=5 {
+        if tries > 1 {
+            s.clock.advance(Duration::from_secs(60));
+        }
+        let held = s.clock.now().checked_add(recheck).unwrap();
+        assert_eq!(armed(&s.d, |at| at == Some(held)).await, Some(held));
+        assert_eq!(capture.count(FAILED), tries, "over {} minutes", tries - 1);
+        assert_eq!(s.clock.sleepers(), 1);
+    }
+    // New work may succeed: a poke tries again at once, within the hold, and holds again after.
+    let held = s.clock.now().checked_add(recheck).unwrap();
+    s.d.executor.bridge_hello(id("b1")).await.unwrap();
+    assert_eq!(armed(&s.d, |at| at == Some(held)).await, Some(held));
+    assert_eq!(capture.count(FAILED), 6);
+    s.d.close().await;
+}
+
+/// The anomalies in bridge `b1`'s log.
+fn anomalies(d: &Daemon) -> Vec<DaemonEvent> {
+    d.sup
+        .tail(&id("b1"), 100)
+        .into_iter()
+        .filter_map(|line| match line {
+            LogLine::Daemon(line) => match line.event {
+                Event::Known(event @ DaemonEvent::Anomaly { .. }) => Some(event),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// An anomaly quoting a 409 whose message holds the bridge's own token, as `quote` writes it:
+/// what the bridge's log keeps.
+async fn anomaly_quoting(quote: impl Fn(&str) -> String) -> (String, String) {
+    daemon_log();
+    let s = setup().await;
+    let token = s.token.expose().to_owned();
+    s.fake.answer_post(ActionAnswer::Json(
+        409,
+        json!({"error": {"code": "conflict", "message": format!("held under {}", quote(&token))}}),
+    ));
+    approved(&s.d, &s.clock, s.data.path(), "b1", 1).await;
+    idle(&s.d).await;
+    let anomalies = anomalies(&s.d);
+    s.d.close().await;
+    let [DaemonEvent::Anomaly { what, .. }] = anomalies.as_slice() else {
+        panic!("not one anomaly: {anomalies:?}")
+    };
+    (token, what.clone())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_anomaly_quoting_the_bridge_s_token_keeps_it_masked() {
+    let (token, what) = anomaly_quoting(str::to_owned).await;
+    assert!(!what.contains(&token), "{what}");
+    assert!(what.contains("held under armb_[redacted]"), "{what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_split_by_a_character_the_cleaning_drops_is_masked_whole() {
+    let (token, what) = anomaly_quoting(|token| {
+        let (prefix, rest) = token.split_at("armb_".len() + 3);
+        format!("{prefix}\u{200B}{rest}")
+    })
+    .await;
+    let tail = token.strip_prefix("armb_").unwrap().get(3..).unwrap();
+    assert!(!what.contains(tail), "{what}");
+    assert!(what.contains("held under armb_[redacted]"), "{what}");
+    // The daemon's own line too, whose field is written escaped (`\u{200b}`).
+    let log = daemon_log().text();
+    let line = log
+        .lines()
+        .find(|line| line.contains("an action's anomaly") && line.contains("held under"))
+        .unwrap_or_else(|| panic!("no anomaly line in {log}"));
+    assert!(!log.contains(tail), "{line}");
+    assert!(line.contains("held under armb_[redacted]"), "{line}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_cut_at_the_line_s_end_is_masked_within_its_length() {
+    let s = setup().await;
+    let token = s.token.expose().to_owned();
+    // The first cut keeps `armb_` and three characters of it: masked, the line would be longer.
+    let what = format!("{} {token}", "x".repeat(290));
+    let key = IdempotencyKey::try_from("act_01JFAX3K6Q0W8M9V2B7N4C5D1E").unwrap();
+    s.d.sup
+        .log_event(&id("b1"), DaemonEvent::Anomaly { key, what });
+    let anomalies = anomalies(&s.d);
+    s.d.close().await;
+    let [DaemonEvent::Anomaly { what, .. }] = anomalies.as_slice() else {
+        panic!("not one anomaly: {anomalies:?}")
+    };
+    assert!(!what.contains(token.get(..8).unwrap()), "{what}");
+    assert_eq!(what.chars().count(), 300, "{what}");
+    assert!(what.ends_with('…'), "{what}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn log_event_masks_every_line_it_is_given_uncleaned_too() {
+    let s = setup().await;
+    let token = s.token.expose().to_owned();
+    let (prefix, rest) = token.split_at("armb_".len() + 3);
+    let key = IdempotencyKey::try_from("act_01JFAX3K6Q0W8M9V2B7N4C5D1E").unwrap();
+    let what = format!("held under {prefix}\u{200B}{rest}");
+    s.d.sup
+        .log_event(&id("b1"), DaemonEvent::Anomaly { key, what });
+    s.d.sup.log_event(
+        &id("b1"),
+        DaemonEvent::SpawnFailed {
+            failure: SpawnFailure::Other,
+            os_error: format!("no such file: /run/{token}"),
+        },
+    );
+    let anomalies = anomalies(&s.d);
+    let os_errors: Vec<String> =
+        s.d.sup
+            .tail(&id("b1"), 100)
+            .into_iter()
+            .filter_map(|line| match line {
+                LogLine::Daemon(line) => match line.event {
+                    Event::Known(DaemonEvent::SpawnFailed { os_error, .. }) => Some(os_error),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+    assert_eq!(os_errors, ["no such file: /run/armb_[redacted]"]);
+    s.d.close().await;
+    let [DaemonEvent::Anomaly { what, .. }] = anomalies.as_slice() else {
+        panic!("not one anomaly: {anomalies:?}")
+    };
+    assert!(!what.contains(rest), "{what}");
+    assert_eq!(what, "held under armb_[redacted]");
+}

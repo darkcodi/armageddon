@@ -6,6 +6,7 @@
 
 mod backoff;
 mod backstop;
+mod crashed;
 mod first_start;
 mod harness;
 mod heard;

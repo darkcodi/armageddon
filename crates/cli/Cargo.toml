@@ -27,10 +27,14 @@ shlex.workspace = true
 # The MCP relay's tests serve a fake host on a real endpoint.
 armageddon-agents = { workspace = true, features = ["fake"] }
 armageddon-core.workspace = true
-# armctl's commands against a daemon in-process.
-armageddond = { path = "../daemon" }
+# armctl's commands against a daemon in-process; `pause-points` lets the crash tests stop a
+# daemon process at a step of its executor. A dev-dependency's feature: no build that ships has
+# it.
+armageddond = { path = "../daemon", features = ["pause-points"] }
 armageddon-bridge = { workspace = true, features = ["sdk", "testing"] }
 reqwest.workspace = true
+# The crash tests read the calls a daemon made from its database.
+rusqlite.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 # The end-to-end tests read the daemon's log.

@@ -19,6 +19,7 @@ use armageddon_core::secrets::{BridgeSecrets, MemorySecrets, Secrets};
 use armageddon_core::store::Store;
 use armageddon_core::token::Token;
 use armageddon_proto::{BridgeId, ErrorBody};
+use armageddond::executor::{Executor, ExecutorConfig};
 use armageddond::ingest::{IngestConfig, IngestServer, StatusBoard};
 use armageddond::links::{Links, LinksConfig};
 use armageddond::registry::{Lookup, NewBridge, NewMode, Paths, Registry, RegistryConfig};
@@ -45,6 +46,7 @@ pub fn config() -> IngestConfig {
 pub struct Daemon {
     pub registry: Arc<Registry>,
     pub links: Arc<Links>,
+    pub executor: Arc<Executor>,
     pub sup: Arc<Supervisor>,
     pub store: StoreHandle,
     thread: StoreThread,
@@ -104,6 +106,30 @@ pub async fn start_with(
     timer: Arc<dyn Timer>,
     links: LinksConfig,
 ) -> Daemon {
+    let executor_timer = timer.clone();
+    start_executing(
+        data,
+        secrets,
+        config,
+        timer,
+        links,
+        ExecutorConfig::default(),
+        executor_timer,
+    )
+    .await
+}
+
+/// As [`start_with`], with the executor's limits and a timer of its own, so that a test can
+/// count the executor's waits alone.
+pub async fn start_executing(
+    data: &Path,
+    secrets: Arc<MemorySecrets>,
+    config: IngestConfig,
+    timer: Arc<dyn Timer>,
+    links: LinksConfig,
+    executing: ExecutorConfig,
+    executor_timer: Arc<dyn Timer>,
+) -> Daemon {
     let paths = Paths {
         data_dir: data.to_owned(),
         daemon_url: "http://127.0.0.1:47998".into(),
@@ -126,7 +152,13 @@ pub async fn start_with(
         changes: Arc::new(armageddond::changes::Changes::new()),
     }));
     let status = Arc::new(StatusBoard::new());
-    let links = Links::new(links, timer, handle.clone(), status.clone(), sup.clone());
+    let links = Links::new(
+        links,
+        timer.clone(),
+        handle.clone(),
+        status.clone(),
+        sup.clone(),
+    );
     let registry = Registry::load(
         RegistryConfig {
             paths,
@@ -143,12 +175,21 @@ pub async fn start_with(
     )
     .await
     .unwrap();
+    let executor = Executor::start(
+        handle.clone(),
+        links.clone(),
+        sup.clone(),
+        executor_timer,
+        executing,
+    );
+    executor.resume().await.unwrap();
     let server = IngestServer::bind(
         config,
         registry.clone(),
         handle.clone(),
         status.clone(),
         Arc::new(SystemClock),
+        executor.clone(),
     )
     .await
     .unwrap();
@@ -157,6 +198,7 @@ pub async fn start_with(
     Daemon {
         registry,
         links,
+        executor,
         sup,
         store: handle,
         thread,
@@ -267,6 +309,8 @@ impl Daemon {
     /// Stops the server and every bridge, and closes the store.
     pub async fn close(self) {
         self.server.shutdown().await;
+        self.executor.shutdown().await;
+        drop(self.executor);
         self.sup.shutdown().await;
         self.links.shutdown().await;
         drop(self.registry);

@@ -27,12 +27,19 @@ const PORT: &str = "ARMAGEDDON_E2E_PORT";
 const READY: &str = "e2e daemon ready";
 
 /// Secrets in a JSON file, 0600: what a daemon in another process keeps across a kill.
-struct FileSecrets {
+pub struct FileSecrets {
     path: PathBuf,
     lock: Mutex<()>,
 }
 
 impl FileSecrets {
+    pub fn at(path: PathBuf) -> Self {
+        Self {
+            path,
+            lock: Mutex::new(()),
+        }
+    }
+
     fn read(&self) -> Result<BTreeMap<String, String>, SecretsError> {
         match std::fs::read(&self.path) {
             Ok(bytes) => {

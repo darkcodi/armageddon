@@ -5,10 +5,13 @@
 use armageddon_proto::Timestamp as Wire;
 use armageddon_proto::local_api::bridges::TestResult;
 use armageddon_proto::local_api::bridges::{BlockedReason, Exit, SpawnFailure};
-use armageddon_proto::local_api::{Bridge, BridgeStatus, CallFailure, Mode};
+use armageddon_proto::local_api::{
+    Bridge, BridgeStatus, CallFailure, Mode, ScopeCoverage, ScopeHealth,
+};
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 
+use crate::bridges::timeline::{Kind as PieceKind, Piece};
 use crate::clock::when;
 
 /// A line's glyph, which also colours its words (DESIGN, Bridge states: Glyphs).
@@ -354,6 +357,111 @@ pub fn command_line(program: &str, args: &[String]) -> String {
         .chain(quoted)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// How often a scope is scanned: "every 1 min", "every 30 s", "every 2 h", "every 1 h 30 min";
+/// "on events" when it isn't.
+pub fn interval(seconds: Option<u32>) -> String {
+    let Some(s) = seconds else {
+        return "on events".into();
+    };
+    let every = match s {
+        _ if s < 60 => format!("{s} s"),
+        _ if s < 3600 => format!("{} min", s / 60),
+        _ => match (s / 3600, s % 3600 / 60) {
+            (h, 0) => format!("{h} h"),
+            (h, m) => format!("{h} h {m} min"),
+        },
+    };
+    format!("every {every}")
+}
+
+/// A scope's kind, as the bridge named it, written as a word: "Channel", "Saved search",
+/// "DMs".
+pub fn scope_kind(kind: &str) -> String {
+    match kind {
+        "dms" | "dm" => kind.to_uppercase().replace("MS", "Ms"),
+        _ => {
+            let kind = kind.replace('_', " ");
+            let mut chars = kind.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => String::new(),
+            }
+        }
+    }
+}
+
+/// A scope's health as its row says it.
+pub fn scope_state(health: &ScopeHealth) -> Line {
+    match health {
+        ScopeHealth::Fresh => Line::new(Glyph::Good, "Fresh"),
+        ScopeHealth::Stale { .. } => Line::new(Glyph::Degraded, "Stale"),
+        ScopeHealth::Broken => Line::new(Glyph::Failed, "Failing"),
+        ScopeHealth::Archived => Line::new(Glyph::None, "Archived"),
+    }
+}
+
+/// A count with its thousands set apart: "1,204".
+pub fn count(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn plural(n: u64, one: &str, more: &str) -> String {
+    format!("{} {}", count(n), if n == 1 { one } else { more })
+}
+
+/// What a scope's row says under its bar, part by part; a part that is `true` stands out
+/// ("3 late", "1 failed scan"). Fresh, it says its last scan; otherwise its last complete one.
+pub fn scope_facts(scope: &ScopeCoverage, at: At) -> Vec<(String, bool)> {
+    let last = match scope.health {
+        ScopeHealth::Fresh => scope
+            .last_report
+            .as_ref()
+            .map(|r| format!("Last scan {}", at.when(r.received_at))),
+        _ => Some(match scope.complete_until {
+            Some(until) => format!("Last complete {}", at.when(until)),
+            None => "No complete scan yet".into(),
+        }),
+    };
+    let mut facts: Vec<(String, bool)> = last.into_iter().map(|l| (l, false)).collect();
+    facts.push((plural(scope.events, "event", "events"), false));
+    if scope.late > 0 {
+        facts.push((format!("{} late", count(scope.late)), true));
+    }
+    if scope.failed_scans > 0 {
+        facts.push((
+            plural(scope.failed_scans, "failed scan", "failed scans"),
+            true,
+        ));
+    }
+    facts
+}
+
+/// What a stretch of the bar is, under the pointer: "No data 02:10–02:50 · 40 min". A complete
+/// one, or the track before the bridge was registered, says nothing.
+pub fn piece_tip(piece: &Piece, at: At) -> Option<String> {
+    let what = match piece.kind {
+        PieceKind::NoData => "No data",
+        PieceKind::Partial => "Partial",
+        PieceKind::Failed => "Failed",
+        PieceKind::Complete | PieceKind::Before => return None,
+    };
+    let when = |t: jiff::Timestamp| crate::clock::when(t, at.now, at.tz);
+    Some(format!(
+        "{what} {}–{} · {}",
+        when(piece.from),
+        when(piece.to),
+        duration(piece.to.duration_since(piece.from))
+    ))
 }
 
 /// The bridge's mode and version for its row: "Command · 1.4.2", or the mode alone before a
@@ -743,6 +851,81 @@ mod tests {
             assert_eq!(line(&failed(failure)), format!("Failed Test failed: {why}"));
         }
         assert_eq!(line(&Err(())), "Failed Can't test it now");
+    }
+
+    #[test]
+    fn a_scopes_kind_and_interval_as_words() {
+        assert_eq!(scope_kind("channel"), "Channel");
+        assert_eq!(scope_kind("saved search"), "Saved search");
+        assert_eq!(scope_kind("saved_search"), "Saved search");
+        assert_eq!(scope_kind("dms"), "DMs");
+        assert_eq!(scope_kind(""), "");
+        assert_eq!(interval(Some(60)), "every 1 min");
+        assert_eq!(interval(Some(300)), "every 5 min");
+        assert_eq!(interval(Some(30)), "every 30 s");
+        assert_eq!(interval(Some(7200)), "every 2 h");
+        assert_eq!(interval(Some(5400)), "every 1 h 30 min");
+        assert_eq!(interval(None), "on events");
+        assert_eq!(count(0), "0");
+        assert_eq!(count(999), "999");
+        assert_eq!(count(1204), "1,204");
+        assert_eq!(count(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn a_scopes_facts_as_the_frames_say_them() {
+        let fixture = crate::fixture::parse(
+            include_str!("../../../../fixtures/app/inbox.json"),
+            std::path::Path::new("inbox.json"),
+        )
+        .unwrap();
+        let (now, tz) = at("2026-12-15T11:24:00Z");
+        let at = At { now, tz: &tz };
+        let facts = |scope: &str| {
+            let report = fixture.api.coverage.as_ref().unwrap();
+            let scope = report
+                .scopes
+                .iter()
+                .find(|s| s.scope.as_str() == scope)
+                .unwrap();
+            scope_facts(scope, at)
+                .into_iter()
+                .map(|(f, bold)| if bold { format!("*{f}*") } else { f })
+                .collect::<Vec<_>>()
+                .join(" · ")
+        };
+        assert_eq!(facts("channel:C0123"), "Last scan 11:23 · 214 events");
+        assert_eq!(facts("mentions"), "Last scan 11:22 · 9 events");
+        assert_eq!(
+            facts("saved:checkout-p95"),
+            "Last complete 10:59 · 1,204 events · *3 late*"
+        );
+        assert_eq!(
+            facts("saved:payments-5xx"),
+            "Last complete 10:59 · 87 events · *1 failed scan*"
+        );
+    }
+
+    #[test]
+    fn a_stretch_under_the_pointer_says_what_and_when() {
+        let (now, tz) = at("2026-12-15T11:24:00Z");
+        let at = At { now, tz: &tz };
+        let piece = |kind| Piece {
+            kind,
+            from: "2026-12-15T02:10:00Z".parse().unwrap(),
+            to: "2026-12-15T02:50:00Z".parse().unwrap(),
+            x0: 0.,
+            x1: 0.,
+        };
+        assert_eq!(
+            piece_tip(&piece(PieceKind::NoData), at).as_deref(),
+            Some("No data 02:10–02:50 · 40 min")
+        );
+        assert_eq!(
+            piece_tip(&piece(PieceKind::Partial), at).as_deref(),
+            Some("Partial 02:10–02:50 · 40 min")
+        );
+        assert_eq!(piece_tip(&piece(PieceKind::Complete), at), None);
     }
 
     #[test]

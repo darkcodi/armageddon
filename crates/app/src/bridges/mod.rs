@@ -2,6 +2,7 @@
 //! and the bridge dialogs): the list, a bridge's page, its coverage, and every word they say
 //! (DESIGN, Bridge states).
 
+pub mod timeline;
 pub mod words;
 
 /// A bridge for tests, as the daemon would send it, whose health the shell reads as `health`.

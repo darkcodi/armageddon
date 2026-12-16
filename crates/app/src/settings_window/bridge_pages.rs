@@ -5,7 +5,11 @@ use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::bridges::{
     RemoveBridge, RestartBridge, ScanNow, SetBridgeEnabled, TestBridge,
 };
-use armageddon_proto::local_api::{Bridge, BridgeStatus, Call, Mode};
+use std::time::Duration;
+
+use armageddon_proto::local_api::coverage::CoverageReport;
+use armageddon_proto::local_api::{Bridge, BridgeStatus, Call, Mode, ScopeCoverage};
+use armageddon_proto::scans::ScanStatus;
 use gpui::{
     AnyElement, App, Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, StatefulInteractiveElement as _, Styled as _, Window, div,
@@ -19,12 +23,43 @@ use crate::api::client::CallError;
 use crate::api::store::{self, Store};
 use crate::api::words::call_error;
 use crate::assets::MONO;
+use crate::bridges::timeline::{self, Kind, Status};
 use crate::bridges::words::{self, Action, At, Glyph, Line};
 use crate::clock::{Clock, when};
 use crate::theme::States;
 use crate::ui::{
     self, ButtonHeight, ButtonKind, ButtonState, Choice, StyledExt as _, dot, glyph_box, icon, text,
 };
+
+/// How often a bridge's page fetches its coverage again, with no change to prompt it.
+pub const COVERAGE_EVERY: Duration = Duration::from_secs(5 * 60);
+/// The least time between two fetches that a change prompts.
+pub const COVERAGE_AT_MOST: Duration = Duration::from_secs(10);
+
+/// When to fetch a page's coverage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Due {
+    Now,
+    After(Duration),
+    /// Not until the next look.
+    Later,
+}
+
+/// When to fetch: at once for a page just shown or after [`COVERAGE_EVERY`]; after a change, at
+/// once unless the last fetch was within [`COVERAGE_AT_MOST`], then when that is up.
+pub fn coverage_due(new_page: bool, changed: bool, since: Option<Duration>) -> Due {
+    match since {
+        _ if new_page => Due::Now,
+        None => Due::Now,
+        Some(since) if since >= COVERAGE_EVERY => Due::Now,
+        Some(since) if changed && since >= COVERAGE_AT_MOST => Due::Now,
+        Some(since) if changed => Due::After(COVERAGE_AT_MOST - since),
+        Some(_) => Due::Later,
+    }
+}
+
+/// The bar's width on the page: the 680 column less a row's 16 a side.
+pub(super) const BAR_WIDTH: f32 = super::COLUMN_WIDTH - 32.;
 
 /// The settings column: 680 wide, centred, 40 a side, as the mock's `.set`.
 fn column() -> gpui::Div {
@@ -277,6 +312,59 @@ impl SettingsWindow {
             .into_any_element()
     }
 
+    /// Fetches the page's coverage when it is due (see [`coverage_due`]).
+    pub(super) fn want_coverage(&mut self, cx: &mut Context<Self>) {
+        let Page::Bridge(id) = self.page.clone() else {
+            self.coverage_for = None;
+            self._coverage_due = None;
+            return;
+        };
+        let Some(store) = Store::global(cx) else {
+            return;
+        };
+        let seen: Vec<_> = store
+            .read(cx)
+            .client()
+            .data()
+            .coverage
+            .iter()
+            .filter(|s| s.bridge == id)
+            .cloned()
+            .collect();
+        let new_page = self.coverage_for.as_ref() != Some(&id);
+        let changed = seen != self.coverage_seen;
+        self.coverage_seen = seen;
+        let now = cx.background_executor().now();
+        let since = self.fetched_at.map(|at| now.saturating_duration_since(at));
+        match coverage_due(new_page, changed, since) {
+            Due::Now => self.fetch_coverage(id, cx),
+            Due::After(wait) => self.fetch_after(wait, cx),
+            Due::Later => {}
+        }
+    }
+
+    fn fetch_coverage(&mut self, id: BridgeId, cx: &mut Context<Self>) {
+        if let Some(store) = Store::global(cx) {
+            store.update(cx, |store, cx| store.fetch_coverage(id.clone(), cx));
+        }
+        self.coverage_for = Some(id);
+        self.fetched_at = Some(cx.background_executor().now());
+        self.fetch_after(COVERAGE_EVERY, cx);
+    }
+
+    /// Fetches the page's coverage after `wait`, in place of any fetch already waiting.
+    fn fetch_after(&mut self, wait: Duration, cx: &mut Context<Self>) {
+        self._coverage_due = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            this.update(cx, |this, cx| {
+                if let Page::Bridge(id) = this.page.clone() {
+                    this.fetch_coverage(id, cx);
+                }
+            })
+            .ok();
+        }));
+    }
+
     /// A bridge's page (frames `bridge-overview`, `bridge-coverage`).
     pub(super) fn bridge_page(
         &mut self,
@@ -287,12 +375,17 @@ impl SettingsWindow {
         let (now, tz) = now(cx);
         let at = At { now, tz: &tz };
         let head = self.head(bridge, at, window, cx);
+        let report = Store::global(cx).and_then(|s| s.read(cx).coverage(&bridge.id).cloned());
+        let scale = window.scale_factor();
+        let coverage = report.and_then(|r| coverage(bridge, &r, at, scale, cx));
+        let has_coverage = coverage.is_some();
         let connection = connection(bridge, at, cx).into_any_element();
         let actions = self.actions(bridge, cx);
         let remove = self.remove(bridge, cx);
         column()
             .child(head)
-            .child(group_label("Connection", true))
+            .children(coverage)
+            .child(group_label("Connection", !has_coverage))
             .child(connection)
             .child(actions)
             .child(remove)
@@ -569,15 +662,326 @@ impl SettingsWindow {
     }
 }
 
-/// A group's label: 13 semibold, 8 below, and 24 above unless it follows the head (whose 32
+/// A group's label: 13/20 semibold, 8 below, and 24 above unless it follows the head (whose 32
 /// the mock's margins collapse into), as the mock's `.group-label`.
 fn group_label(label: &'static str, after_head: bool) -> impl IntoElement {
     div()
         .when(!after_head, |s| s.mt(px(24.)))
         .text_size(px(13.))
+        .line_height(px(20.))
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .mb(px(8.))
         .child(label)
+}
+
+/// Coverage (frames `bridge-overview`, `bridge-coverage`): a row per scope, in the order its
+/// hello gave them, each with its bar over the report's range; the axis; and the legend when
+/// a bar shows more than complete. `None` when the report has none of the bridge's scopes.
+fn coverage(
+    bridge: &Bridge,
+    report: &CoverageReport,
+    at: At,
+    scale: f32,
+    cx: &App,
+) -> Option<AnyElement> {
+    let mut scopes: Vec<&ScopeCoverage> = report
+        .scopes
+        .iter()
+        .filter(|s| s.bridge == bridge.id)
+        .collect();
+    if scopes.is_empty() {
+        return None;
+    }
+    let declared = bridge
+        .hello
+        .as_ref()
+        .map(|h| h.scopes.as_slice())
+        .unwrap_or(&[]);
+    let place = |s: &ScopeCoverage| {
+        declared
+            .iter()
+            .position(|d| d.id == s.scope)
+            .unwrap_or(usize::MAX)
+    };
+    scopes.sort_by_key(|s| place(s));
+    let (from, to) = (report.from.as_jiff(), report.to.as_jiff());
+    let registered = bridge.registered_at.as_jiff();
+    let mut kinds_seen = Vec::new();
+    let mut rows: Vec<AnyElement> = Vec::new();
+    for (ix, scope) in scopes.iter().enumerate() {
+        let reports: Vec<_> = scope
+            .timeline
+            .iter()
+            .map(|seg| {
+                let status = match seg.status {
+                    ScanStatus::Complete => Status::Complete,
+                    ScanStatus::Partial => Status::Partial,
+                    ScanStatus::Failed => Status::Failed,
+                };
+                (seg.from.as_jiff(), seg.to.as_jiff(), status)
+            })
+            .collect();
+        let pieces = timeline::track(from, to, registered, scope.interval_seconds, &reports);
+        for p in &pieces {
+            if !kinds_seen.contains(&p.kind) {
+                kinds_seen.push(p.kind);
+            }
+        }
+        let declared = declared.iter().find(|d| d.id == scope.scope);
+        rows.push(scope_row(ix, scope, declared, &pieces, at, scale, cx));
+    }
+    rows.push(axis(from, to, at, cx));
+    let legend = kinds_seen
+        .iter()
+        .any(|k| matches!(k, Kind::Partial | Kind::Failed | Kind::NoData))
+        .then(|| legend(&kinds_seen, scale, cx));
+    Some(
+        v_flex()
+            .child(group_label("Coverage", true))
+            .child(group(cx).children(rows))
+            .children(legend)
+            .into_any_element(),
+    )
+}
+
+/// A scope's row: its label, kind and interval, its state; its bar; its facts.
+fn scope_row(
+    ix: usize,
+    scope: &ScopeCoverage,
+    declared: Option<&armageddon_proto::hello::Scope>,
+    pieces: &[timeline::Piece],
+    at: At,
+    scale: f32,
+    cx: &App,
+) -> AnyElement {
+    let theme = cx.theme();
+    let states = States::current(cx);
+    let (fg, muted, subtle) = (
+        theme.foreground,
+        theme.muted_foreground,
+        states.foreground_subtle.0,
+    );
+    let label = declared
+        .map(|d| d.label.clone())
+        .unwrap_or_else(|| scope.scope.as_str().to_owned());
+    let kind = match declared {
+        Some(d) => format!(
+            "{} · {}",
+            words::scope_kind(&d.kind),
+            words::interval(scope.interval_seconds)
+        ),
+        None => words::interval(scope.interval_seconds),
+    };
+    let state = words::scope_state(&scope.health);
+    let state_colour = match state.glyph {
+        Glyph::Good => states.good.foreground.0,
+        g => words_colour(g, cx),
+    };
+    let mark = glyph(state.glyph, format!("scope-glyph-{ix}").into(), 8., cx);
+    let facts = words::scope_facts(scope, at);
+    let mut facts_line = h_flex().mt(px(6.)).whitespace_nowrap().tabular();
+    for (i, (fact, stands_out)) in facts.into_iter().enumerate() {
+        if i > 0 {
+            facts_line = facts_line.child(text(12., 400, subtle, " · "));
+        }
+        facts_line = facts_line.child(if stands_out {
+            text(12., 500, muted, fact)
+        } else {
+            text(12., 400, subtle, fact)
+        });
+    }
+    let border = theme.border;
+    v_flex()
+        .relative()
+        .px(px(16.))
+        .pt(px(10.))
+        .pb(px(12.))
+        .when(ix > 0, |s| {
+            s.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left(px(16.))
+                    .right_0()
+                    .h(px(1.))
+                    .bg(border),
+            )
+        })
+        .child(
+            h_flex()
+                .mb(px(8.))
+                .gap(px(8.))
+                .min_w_0()
+                .child(text(13., 500, fg, label).whitespace_nowrap().flex_none())
+                .child(text(12., 400, subtle, kind).min_w_0().truncate())
+                .child(
+                    h_flex()
+                        .ml_auto()
+                        .flex_none()
+                        .gap(px(6.))
+                        .children(mark)
+                        .child(text(12., 400, state_colour, state.words)),
+                ),
+        )
+        .child(bar(ix, pieces, at, scale, cx))
+        .child(facts_line)
+        .into_any_element()
+}
+
+/// The good fill: the dark theme's is darker than its state colour, as the mock's `.tl`.
+fn complete_colour(cx: &App) -> Hsla {
+    if cx.theme().mode.is_dark() {
+        gpui::rgb(0x2a9d4a).into()
+    } else {
+        States::current(cx).good.solid.0
+    }
+}
+
+/// A scope's bar, 10 high: each stretch in its own fill, its ends rounded 4, and what isn't
+/// complete saying what it is under the pointer.
+/// The violet hatch over what lies under it, as the mock's `.p`: its translucent fill, a 1.5 px
+/// stripe every `every` px at 135°, and its inset outline, each layer rounded by `round`.
+/// GPUI draws the stripe in device pixels, 0.707 of its width, every 0.707 of width and gap.
+fn hatched(
+    base: gpui::Div,
+    every: f32,
+    scale: f32,
+    round: impl Fn(gpui::Div) -> gpui::Div,
+    cx: &App,
+) -> gpui::Div {
+    let states = States::current(cx);
+    let width = 1.5 / std::f32::consts::FRAC_1_SQRT_2 * scale;
+    let gap = every / std::f32::consts::FRAC_1_SQRT_2 * scale - width;
+    let layer = || round(div().absolute().inset_0());
+    base.child(layer().bg(states.degraded.background.0))
+        .child(layer().bg(gpui::pattern_slash(states.degraded.solid.0, width, gap)))
+        .child(layer().border_1().border_color(states.degraded.border.0))
+}
+
+fn bar(row: usize, pieces: &[timeline::Piece], at: At, scale: f32, cx: &App) -> AnyElement {
+    let states = States::current(cx);
+    let surface = states.surface.0;
+    let subtle = states.foreground_subtle.0;
+    let last = pieces.len().saturating_sub(1);
+    let stretches = pieces.iter().enumerate().map(|(i, piece)| {
+        let round = move |s: gpui::Div| {
+            s.when(i == 0, |s| s.rounded_l(px(4.)))
+                .when(i == last, |s| s.rounded_r(px(4.)))
+        };
+        let base = round(
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(gpui::relative(piece.x0))
+                .w(gpui::relative(piece.x1 - piece.x0)),
+        );
+        let drawn = match piece.kind {
+            Kind::Before => base,
+            Kind::Complete => base.bg(complete_colour(cx)),
+            Kind::Failed => base.bg(states.failed.solid.0),
+            // Over the green, as the mock's bar is green beneath.
+            Kind::Partial => hatched(base.bg(complete_colour(cx)), 5., scale, round, cx),
+            Kind::NoData => base
+                .top(px(-1.))
+                .bottom(px(-1.))
+                .rounded(px(3.))
+                .bg(surface)
+                .border(px(1.5))
+                .border_dashed()
+                .border_color(subtle),
+        };
+        match words::piece_tip(piece, at) {
+            Some(tip) => drawn
+                .id(("piece", row * 1000 + i))
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .into_any_element(),
+            None => drawn.into_any_element(),
+        }
+    });
+    div()
+        .debug_selector(move || format!("scope-bar-{row}"))
+        .relative()
+        .h(px(10.))
+        .children(stretches)
+        .into_any_element()
+}
+
+/// The axis under the bars: local 18:00, 00:00 and 06:00 and so on, and "Now" at the end.
+fn axis(from: jiff::Timestamp, to: jiff::Timestamp, at: At, cx: &App) -> AnyElement {
+    let subtle = States::current(cx).foreground_subtle.0;
+    const MARK: f32 = 48.;
+    let marks = timeline::marks(from, to, at.tz, BAR_WIDTH)
+        .into_iter()
+        .map(|m| {
+            div()
+                .absolute()
+                .top_0()
+                .left(px(m.x - MARK / 2.))
+                .w(px(MARK))
+                .flex()
+                .justify_center()
+                .child(text(12., 400, subtle, m.words).tabular())
+        });
+    div()
+        .px(px(16.))
+        .pb(px(10.))
+        .child(
+            div()
+                .debug_selector(|| "coverage-axis".into())
+                .relative()
+                .h(px(16.))
+                .children(marks)
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .child(text(12., 400, subtle, "Now")),
+                ),
+        )
+        .into_any_element()
+}
+
+/// The legend: complete, then each other fill a bar shows, as the mock's `.legend`.
+fn legend(kinds: &[Kind], scale: f32, cx: &App) -> AnyElement {
+    let states = States::current(cx);
+    let muted = cx.theme().muted_foreground;
+    let swatch = |kind: Kind| {
+        let base = div().w(px(16.)).h(px(8.)).rounded(px(2.)).flex_none();
+        match kind {
+            Kind::Complete => base.bg(complete_colour(cx)),
+            Kind::Partial => hatched(base.relative(), 4., scale, |s| s.rounded(px(2.)), cx),
+            Kind::Failed => base.bg(states.failed.solid.0),
+            Kind::NoData | Kind::Before => base
+                .border(px(1.5))
+                .border_dashed()
+                .border_color(states.foreground_subtle.0),
+        }
+    };
+    let entries = [
+        (Kind::Complete, "Complete"),
+        (Kind::Partial, "Partial"),
+        (Kind::Failed, "Failed"),
+        (Kind::NoData, "No data"),
+    ]
+    .into_iter()
+    .filter(|(k, _)| *k == Kind::Complete || kinds.contains(k))
+    .map(|(k, words)| {
+        h_flex()
+            .gap(px(6.))
+            .child(swatch(k))
+            .child(text(12., 400, muted, words))
+    });
+    h_flex()
+        .debug_selector(|| "coverage-legend".into())
+        .mt(px(10.))
+        .mx(px(16.))
+        .gap(px(16.))
+        .children(entries)
+        .into_any_element()
 }
 
 /// Connection: how the bridge runs, its version, and when it was last heard from or started.
@@ -655,6 +1059,37 @@ impl Line {
             glyph: Glyph::Failed,
             words: words.into(),
             after: String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const S: fn(u64) -> Option<Duration> = |s| Some(Duration::from_secs(s));
+
+    #[test]
+    fn coverage_is_fetched_on_open_after_a_change_at_most_every_ten_seconds_and_every_five_minutes()
+    {
+        // Each row: a page just shown, a change, time since the last fetch; when to fetch.
+        let table = [
+            (true, false, S(1), Due::Now),
+            (false, false, None, Due::Now),
+            (false, false, S(1), Due::Later),
+            (false, false, S(299), Due::Later),
+            (false, false, S(300), Due::Now),
+            (false, true, S(10), Due::Now),
+            (false, true, S(60), Due::Now),
+            (false, true, S(3), Due::After(Duration::from_secs(7))),
+            (false, true, S(0), Due::After(Duration::from_secs(10))),
+        ];
+        for (new_page, changed, since, due) in table {
+            assert_eq!(
+                coverage_due(new_page, changed, since),
+                due,
+                "{new_page} {changed} {since:?}"
+            );
         }
     }
 }

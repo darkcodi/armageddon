@@ -10,12 +10,15 @@
 //! Everything that acts reads one switch, [`acting`], against the list of acting buttons,
 //! [`ACTING`]: Ready only when the daemon is live and granted the capability its method needs.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use armageddon_proto::BridgeId;
+use armageddon_proto::local_api::coverage::{CoverageReport, GetCoverage};
 use armageddon_proto::local_api::paths::{self, PathError};
 use armageddon_proto::local_api::{Call, Capability, Method, Topic};
 use futures::future::Either;
@@ -146,6 +149,9 @@ pub struct Store {
     restart: bool,
     /// Looks at the binary while the pill says updated.
     looking: Option<Task<()>>,
+    /// Each bridge's coverage over the last 24 hours, as last fetched (or as the fixture has
+    /// it): what its page draws.
+    reports: HashMap<BridgeId, CoverageReport>,
     _supervisor: Option<Task<()>>,
     _starting: Option<Task<()>>,
 }
@@ -194,6 +200,7 @@ impl Store {
             binary: config.binary,
             restart: false,
             looking: None,
+            reports: HashMap::new(),
             _supervisor: supervisor,
             _starting: None,
         }
@@ -203,6 +210,20 @@ impl Store {
     /// daemon. The pages read it as they read a live store.
     pub fn fixture(api: fixture::Api, now: Timestamp) -> Self {
         let mut client = Client::new(env!("CARGO_PKG_VERSION"));
+        let mut reports: HashMap<BridgeId, CoverageReport> = HashMap::new();
+        if let Some(report) = &api.coverage {
+            for scope in &report.scopes {
+                reports
+                    .entry(scope.bridge.clone())
+                    .or_insert_with(|| CoverageReport {
+                        from: report.from,
+                        to: report.to,
+                        scopes: Vec::new(),
+                    })
+                    .scopes
+                    .push(scope.clone());
+            }
+        }
         let coverage = api
             .coverage
             .as_ref()
@@ -231,6 +252,7 @@ impl Store {
             binary: None,
             restart: false,
             looking: None,
+            reports,
             _supervisor: None,
             _starting: None,
         }
@@ -293,6 +315,39 @@ impl Store {
             offline,
             ..base.clone()
         }
+    }
+
+    /// A bridge's coverage over the last 24 hours, as last fetched.
+    pub fn coverage(&self, bridge: &BridgeId) -> Option<&CoverageReport> {
+        self.reports.get(bridge)
+    }
+
+    /// Asks the daemon for a bridge's coverage over the last 24 hours, kept once it answers. A
+    /// fixture has its own, and no daemon.
+    pub fn fetch_coverage(&mut self, bridge: BridgeId, cx: &mut Context<Self>) {
+        if matches!(self.mode, Mode::Fixture) {
+            return;
+        }
+        let ask = GetCoverage {
+            bridge: Some(bridge.clone()),
+            ..GetCoverage::default()
+        };
+        let answer = self.call(&ask);
+        cx.spawn(async move |this, cx| match answer.await {
+            Ok(report) => {
+                this.update(cx, |this, cx| {
+                    this.reports.insert(bridge, report);
+                    cx.notify();
+                })
+                .ok();
+            }
+            Err(e) => super::log(format_args!(
+                "couldn't fetch {}'s coverage: {}",
+                bridge.as_str(),
+                super::words::call_error(&e)
+            )),
+        })
+        .detach();
     }
 
     /// The bridges as the daemon last described them, live or cached; none while unknown.

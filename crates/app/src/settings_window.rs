@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use armageddon_proto::BridgeId;
-use armageddon_proto::local_api::Bridge;
+use armageddon_proto::local_api::{Bridge, ScopeSummary};
 use gpui::{
     AnyElement, App, Context, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, ScrollHandle, SharedString, StatefulInteractiveElement as _,
@@ -100,6 +100,12 @@ pub struct SettingsWindow {
     /// Test's result, or why an action failed, on that bridge's head line for [`NOTE_SHOWN`].
     note: Option<(BridgeId, Line)>,
     _note_ends: Option<Task<()>>,
+    /// The bridge whose coverage was last fetched, the summaries it had then, and when.
+    coverage_for: Option<BridgeId>,
+    coverage_seen: Vec<ScopeSummary>,
+    fetched_at: Option<std::time::Instant>,
+    /// The next fetch: in [`bridge_pages::COVERAGE_EVERY`], or sooner after a change.
+    _coverage_due: Option<Task<()>>,
     _ticking: Task<()>,
 }
 
@@ -110,6 +116,7 @@ impl SettingsWindow {
             cx.observe_in(store, window, |this, store, window, cx| {
                 let bridges = store.read(cx).bridges().to_vec();
                 this.set_bridges(bridges, window, cx);
+                this.want_coverage(cx);
             })
             .detach();
         }
@@ -137,6 +144,10 @@ impl SettingsWindow {
             enabling: HashMap::new(),
             note: None,
             _note_ends: None,
+            coverage_for: None,
+            coverage_seen: Vec::new(),
+            fetched_at: None,
+            _coverage_due: None,
             _ticking: ticking,
         };
         this.row_focus = this.pages().iter().map(|_| cx.focus_handle()).collect();
@@ -145,6 +156,7 @@ impl SettingsWindow {
         {
             this.page = Page::Bridges;
         }
+        this.want_coverage(cx);
         this
     }
 
@@ -196,6 +208,7 @@ impl SettingsWindow {
             self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
         self.page = page;
+        self.want_coverage(cx);
         cx.notify();
     }
 
@@ -796,6 +809,72 @@ mod tests {
         let after = cx.debug_bounds("head-after").unwrap();
         assert_eq!(after.left(), words.right());
         assert_eq!(after.top(), words.top());
+    }
+
+    /// A page draws a row and a bar for each of its bridge's scopes, in the hello's order, the
+    /// axis under them, and the legend only when a bar shows more than complete.
+    #[gpui::test]
+    fn coverage_has_a_bar_per_scope_and_a_legend_only_when_needed(cx: &mut TestAppContext) {
+        let (view, cx) = states("inbox.json", Page::Bridge(id("slack")), cx);
+        let bars = |cx: &mut VisualTestContext| {
+            (0..10)
+                .filter(|ix| cx.debug_bounds(format!("scope-bar-{ix}").leak()).is_some())
+                .count()
+        };
+        assert_eq!(bars(cx), 4);
+        assert!(cx.debug_bounds("coverage-axis").is_some());
+        assert!(cx.debug_bounds("coverage-legend").is_none());
+        // Each bar runs the column's width less a row's 16 a side.
+        let bar = cx.debug_bounds("scope-bar-0").unwrap();
+        assert_eq!(bar.size.width, px(bridge_pages::BAR_WIDTH));
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.show(Page::Bridge(id("splunk")), window, cx))
+        });
+        cx.run_until_parked();
+        assert_eq!(bars(cx), 2);
+        assert!(cx.debug_bounds("coverage-legend").is_some());
+        // A bridge the report has nothing for has no Coverage group.
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.show(Page::Bridge(id("confluence")), window, cx)
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(bars(cx), 0);
+        assert!(cx.debug_bounds("coverage-axis").is_none());
+    }
+
+    /// A bridge's page fetches its coverage as it opens and every 5 min while it stays; the
+    /// list fetches none.
+    #[gpui::test]
+    fn a_bridges_page_fetches_its_coverage_on_open_and_every_five_minutes(cx: &mut TestAppContext) {
+        let (view, cx) = states("inbox.json", Page::Bridges, cx);
+        let fetched = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let v = view.read(cx);
+                (v.coverage_for.clone(), v.fetched_at)
+            })
+        };
+        assert_eq!(fetched(cx), (None, None));
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| v.show(Page::Bridge(id("slack")), window, cx))
+        });
+        let (bridge, first) = fetched(cx);
+        assert_eq!(bridge, Some(id("slack")));
+        let first = first.unwrap();
+        cx.executor()
+            .advance_clock(bridge_pages::COVERAGE_EVERY - Duration::from_millis(1));
+        cx.run_until_parked();
+        assert_eq!(fetched(cx).1, Some(first));
+        cx.executor().advance_clock(Duration::from_millis(1));
+        cx.run_until_parked();
+        let again = fetched(cx).1.unwrap();
+        assert_eq!(again - first, bridge_pages::COVERAGE_EVERY);
+        cx.update(|window, cx| view.update(cx, |v, cx| v.show(Page::Bridges, window, cx)));
+        assert_eq!(fetched(cx).0, None);
+        cx.executor().advance_clock(bridge_pages::COVERAGE_EVERY);
+        cx.run_until_parked();
+        assert_eq!(fetched(cx).1, Some(again));
     }
 
     #[test]

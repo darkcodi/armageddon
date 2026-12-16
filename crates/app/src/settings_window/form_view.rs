@@ -253,9 +253,8 @@ impl FormView {
                 if let Some(form) = &mut self.form {
                     form.secret(ix, SecretEdit::Replace);
                 }
-                let input = self.text_input("", Some("New value"), true, false, window, cx);
+                let input = self.secret_input(ix, window, cx);
                 input.update(cx, |input, cx| input.focus(window, cx));
-                self.secrets.insert(ix, input);
             }
             Draft::List(_) => self.add_item(ix, window, cx),
             Draft::Chosen(_) => {
@@ -415,6 +414,42 @@ impl FormView {
         })
     }
 
+    /// Secret `ix`'s field for Replace…, masked: the form learns whether it has text as it
+    /// changes, never the text.
+    fn secret_input(
+        &mut self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let input = self.text_input("", Some("New value"), true, false, window, cx);
+        let sub = cx.subscribe_in(&input, window, move |this, input, e: &InputEvent, _, cx| {
+            if matches!(e, InputEvent::Change) {
+                let typed = !input.read(cx).value().is_empty();
+                if let Some(form) = &mut this.form {
+                    form.secret_typed(ix, typed);
+                }
+                cx.notify();
+            }
+        });
+        self._inputs.push(sub);
+        self.secrets.insert(ix, input.clone());
+        if let Some(form) = &mut self.form {
+            form.secret_typed(ix, false);
+        }
+        input
+    }
+
+    /// Empties every secret's field: what was typed is gone, and the form knows.
+    fn forget_secrets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (ix, input) in &self.secrets {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+            if let Some(form) = &mut self.form {
+                form.secret_typed(*ix, false);
+            }
+        }
+    }
+
     /// A list's item `item`: its edits set that item.
     fn item_input(
         &mut self,
@@ -532,9 +567,7 @@ impl FormView {
         }
         let changed = form.changed_titles();
         let answer = store.update(cx, |store, _| store.put_settings(&self.bridge.id, put));
-        for input in self.secrets.values() {
-            input.update(cx, |input, cx| input.set_value("", window, cx));
-        }
+        self.forget_secrets(window, cx);
         self.saving = true;
         self.failure = None;
         self._task = Some(cx.spawn_in(window, async move |this, cx| {
@@ -584,9 +617,7 @@ impl FormView {
             Err(e) => self.failure = Some(words::save_error(&e, &self.bridge.name)),
         }
         // A secret being replaced is typed again: what was typed is gone.
-        for input in self.secrets.values() {
-            input.update(cx, |input, cx| input.set_value("", window, cx));
-        }
+        self.forget_secrets(window, cx);
     }
 
     pub fn revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -607,7 +638,6 @@ impl FormView {
                 id: self.bridge.id.clone(),
             })
         });
-        self.saving = false;
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
             this.update(cx, |this, cx| {
@@ -1305,11 +1335,7 @@ impl FormView {
         if edit == SecretEdit::Replace {
             let input = match self.secrets.get(&ix) {
                 Some(input) => input.clone(),
-                None => {
-                    let input = self.text_input("", Some("New value"), true, false, window, cx);
-                    self.secrets.insert(ix, input.clone());
-                    input
-                }
+                None => self.secret_input(ix, window, cx),
             };
             let focus = self.focus_of(format!("secret-cancel-{ix}"), cx);
             let cancel = ui::icon_button_sized(
@@ -1376,9 +1402,8 @@ impl FormView {
                 if let Some(form) = &mut this.form {
                     form.secret(ix, SecretEdit::Replace);
                 }
-                let input = this.text_input("", Some("New value"), true, false, window, cx);
+                let input = this.secret_input(ix, window, cx);
                 input.update(cx, |input, cx| input.focus(window, cx));
-                this.secrets.insert(ix, input);
                 cx.notify();
             },
         ));
@@ -1755,6 +1780,83 @@ mod tests {
         let cached = std::fs::read_to_string(cache).unwrap_or_default();
         assert!(!cached.contains("TESTONLY"));
         drop(open.store);
+    }
+
+    /// Replace… with nothing typed doesn't save: "Needs a value" shows under it, and no PUT
+    /// goes. So too after a 422 for another field, which empties what was typed.
+    #[gpui::test]
+    async fn an_empty_replace_stops_save_and_says_why(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        let token = ix(&open.form, "api_token", cx);
+        let handle = handle_input(&open, cx);
+        type_into(&handle, "-2", cx);
+        let replace: &'static str = Box::leak(format!("settings-replace-{token}").into_boxed_str());
+        click(cx, replace);
+        assert!(
+            cx.debug_bounds("field-problem").is_none(),
+            "not as Replace… opens"
+        );
+        click(cx, "settings-save");
+        cx.run_until_parked();
+        assert!(sent(&open.daemon, "bridges.settings_put").is_empty());
+        let row = cx
+            .debug_bounds("settings-field-api_token")
+            .expect("the row");
+        let problem = cx.debug_bounds("field-problem").expect("Needs a value");
+        assert!(row.contains(&problem.center()));
+
+        // Typed, Save goes; the bridge refuses the handle, and the token is typed again.
+        let refused: Response = serde_json::from_value(json!({"id": 0, "error": {
+            "code": "invalid_settings", "message": "refused",
+            "problems": [{"path": "my_handle", "message": "Unknown handle"}]}}))
+        .unwrap();
+        open.daemon.answer_with("bridges.settings_put", refused);
+        let secret = open.form.read_with(cx, |f, _| f.secrets[&token].clone());
+        type_into(&secret, TYPED, cx);
+        click(cx, "settings-save");
+        until(&open.form, cx, |f| !f.saving).await;
+        assert_eq!(sent(&open.daemon, "bridges.settings_put").len(), 1);
+        type_into(&handle, "z", cx);
+        click(cx, "settings-save");
+        cx.run_until_parked();
+        assert_eq!(
+            sent(&open.daemon, "bridges.settings_put").len(),
+            1,
+            "the token would go unreplaced"
+        );
+        let messages = open.form.read_with(cx, |f, _| {
+            f.form
+                .as_ref()
+                .map(|f| f.problems(token))
+                .unwrap_or_default()
+        });
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].message, "Needs a value");
+    }
+
+    /// Restart, pressed while a Save is out, leaves that Save as it is: still busy, its answer
+    /// still taken.
+    #[gpui::test]
+    async fn restart_during_a_save_leaves_the_save_alone(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        let handle = handle_input(&open, cx);
+        type_into(&handle, "-2", cx);
+        click(cx, "settings-save");
+        until(&open.form, cx, |f| !f.saving && f.restart.is_some()).await;
+
+        open.daemon.silence("bridges.settings_put");
+        let handle = handle_input(&open, cx);
+        type_into(&handle, "3", cx);
+        click(cx, "settings-save");
+        cx.run_until_parked();
+        assert!(open.form.read_with(cx, |f, _| f.saving));
+        click(cx, "settings-restart");
+        cx.run_until_parked();
+        assert_eq!(sent(&open.daemon, "bridges.restart").len(), 1);
+        assert!(
+            open.form.read_with(cx, |f, _| f.saving),
+            "the Save is still out"
+        );
     }
 
     /// Clear sends the secret as null, and Set becomes Not set once saved.

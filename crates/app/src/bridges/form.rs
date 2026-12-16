@@ -161,11 +161,25 @@ pub struct Field {
     bridge: Vec<Problem>,
     /// Edited since the form was built, or a Save was tried: its checks show.
     touched: bool,
+    /// A secret in Replace has text typed (the view says so as it changes; the form never
+    /// sees the text).
+    typed: bool,
 }
 
 impl Field {
     pub fn is_changed(&self) -> bool {
         self.draft != self.original
+    }
+
+    /// A secret in Replace with nothing typed: Save can't replace it with anything.
+    fn empty_replace(&self) -> bool {
+        matches!(
+            self.draft,
+            Draft::Secret {
+                edit: SecretEdit::Replace,
+                ..
+            }
+        ) && !self.typed
     }
 
     /// The dotted path, as SPEC names a secret: `auth.token`.
@@ -428,6 +442,18 @@ impl SettingsForm {
             form.sections.push(root);
         }
         form.sections.extend(nested);
+        // A secret is never a value (SPEC §9.2), whatever a bridge puts there: not shown in
+        // Edit as JSON, not sent back. Whether it is set comes from `secrets_set` alone.
+        let secrets: Vec<Vec<String>> = form
+            .fields
+            .iter()
+            .filter(|f| matches!(f.kind, FieldKind::Secret))
+            .map(|f| f.path.clone())
+            .collect();
+        for path in &secrets {
+            remove(&mut form.doc, path);
+            remove(&mut form.original_doc, path);
+        }
         form
     }
 
@@ -554,6 +580,7 @@ impl SettingsForm {
             bounds,
             bridge: Vec::new(),
             touched: false,
+            typed: false,
         });
         self.fields.len() - 1
     }
@@ -585,8 +612,17 @@ impl SettingsForm {
         }
         field.draft = draft;
         field.touched = true;
+        field.typed = false;
         field.bridge.clear();
         self.json = None;
+    }
+
+    /// Whether the secret at `ix`, in Replace, has text typed: the view says so as it
+    /// changes, and when it empties the field.
+    pub fn secret_typed(&mut self, ix: usize, typed: bool) {
+        if let Some(field) = self.fields.get_mut(ix) {
+            field.typed = typed;
+        }
     }
 
     /// A list's `+ Add …`: an empty item at its end.
@@ -672,6 +708,13 @@ impl SettingsForm {
         if field.touched || self.tried {
             problems.extend(field.checks());
         }
+        // Said once Save is tried, not as Replace… opens.
+        if self.tried && field.empty_replace() {
+            problems.push(Problem {
+                message: "Needs a value".into(),
+                item: None,
+            });
+        }
         problems
     }
 
@@ -682,7 +725,11 @@ impl SettingsForm {
 
     /// Whether every check passes, the JSON view included.
     pub fn passes(&self) -> bool {
-        self.json_error().is_none() && self.fields.iter().all(|f| f.checks().is_empty())
+        self.json_error().is_none()
+            && self
+                .fields
+                .iter()
+                .all(|f| f.checks().is_empty() && !f.empty_replace())
     }
 
     /// Save is enabled: something changed and none of the app's checks fails where it shows.
@@ -1168,6 +1215,68 @@ mod tests {
         SettingsForm::new(&SettingsSchema::read(&schema), &got)
     }
 
+    #[test]
+    fn a_secret_a_bridge_puts_in_values_stays_out_of_json_and_put() {
+        let mut values = gitlab_values();
+        values["server"]["token"] = json!("glpat-LEAKED-by-the-bridge");
+        let form = form_of(gitlab_schema(), values, &[]);
+        let text = form.json_text();
+        assert!(
+            !text.contains("glpat-LEAKED"),
+            "Edit as JSON shows it:\n{text}"
+        );
+        let put =
+            serde_json::to_string(&serde_json::to_value(&form.put(no_secret).values).unwrap())
+                .unwrap();
+        assert!(
+            !put.contains("glpat-LEAKED"),
+            "Save sends it back in values: {put}"
+        );
+        // Set or not is secrets_set's to say, not values'.
+        let token = ix(&form, "server.token");
+        assert!(matches!(
+            form.fields()[token].draft,
+            Draft::Secret { set: false, .. }
+        ));
+        assert!(!form.is_changed());
+    }
+
+    #[test]
+    fn an_empty_replace_is_not_saved_silently() {
+        let mut form = gitlab();
+        let token = ix(&form, "server.token");
+        form.secret(token, SecretEdit::Replace);
+        assert!(
+            messages(&form, "server.token").is_empty(),
+            "not as Replace… opens"
+        );
+        assert!(
+            !form.try_save(),
+            "Save goes ahead with nothing to replace the token with"
+        );
+        assert!(
+            !messages(&form, "server.token").is_empty(),
+            "nothing says why"
+        );
+    }
+
+    /// Typing lifts it; emptying the field brings it back; Cancel puts the secret back as it
+    /// was.
+    #[test]
+    fn a_replace_needs_its_text_until_cancelled() {
+        let mut form = gitlab();
+        let token = ix(&form, "server.token");
+        form.secret(token, SecretEdit::Replace);
+        form.secret_typed(token, true);
+        assert!(form.try_save());
+        form.secret_typed(token, false);
+        assert!(!form.try_save());
+        assert_eq!(messages(&form, "server.token"), vec!["Needs a value"]);
+        form.secret(token, SecretEdit::Keep);
+        assert!(form.try_save());
+        assert!(messages(&form, "server.token").is_empty());
+    }
+
     fn gitlab() -> SettingsForm {
         form_of(gitlab_schema(), gitlab_values(), &["server.token"])
     }
@@ -1452,6 +1561,7 @@ mod tests {
         assert!(!form.try_save());
         assert_eq!(messages(&form, "key"), ["Needs a value"]);
         form.secret(ix(&form, "key"), SecretEdit::Replace);
+        form.secret_typed(ix(&form, "key"), true);
         assert!(form.try_save());
     }
 

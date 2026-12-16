@@ -225,3 +225,47 @@ async fn a_bridge_that_exits_after_a_refused_hello_keeps_it_beside_its_exit() {
     }
     h.stop_now().await;
 }
+
+/// QA e545fec/01: a hello whose `state` is a token with an invisible character inside it is
+/// refused quoting it, and the cleaning that drops the character used to join the token after
+/// the mask had looked. Nothing of its body reaches the bridge's status, in any reader.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_token_split_by_an_invisible_character_is_masked_in_a_refusal() {
+    let body = "QAFAKESECRETq8HkvXyZwPpLmNbVcXzQwErTyUiOpAs";
+    for split in [
+        format!("armb_\u{200B}{body}"),
+        format!("arm\u{200B}b_{body}"),
+        format!("a\u{2060}rmb_\u{FEFF}{body}"),
+    ] {
+        let h = Harness::start(Options::default()).await;
+        let mut app = h.app().await;
+        let fake = Fake::start().await;
+        app.ok("bridges.register", url("wiki", "Wiki", &fake.url))
+            .await;
+        app.ok("subscribe", json!({"topic": "bridges"})).await;
+
+        let mut hello = common::hello(&fake.url);
+        hello["state"] = json!(split);
+        let (status, answer) = h.push("wiki", "/v1/hello", &hello).await;
+        assert_eq!(status, 422, "{answer}");
+        for status in statuses(&mut app, "wiki", refused).await {
+            let problems = status["hello_refused"]["problems"].as_array().unwrap();
+            assert!(!problems.is_empty(), "{status}");
+            let shown = armageddon_proto::text::without_escaped(&status.to_string());
+            let chars: Vec<char> = body.chars().collect();
+            for window in chars.windows(8) {
+                let window: String = window.iter().collect();
+                assert!(
+                    !shown.contains(&window),
+                    "{split:?} left {window}: {status}"
+                );
+            }
+            assert!(
+                problems
+                    .iter()
+                    .any(|p| p["message"].as_str().unwrap().contains("armb_[redacted]")),
+                "{status}"
+            );
+        }
+    }
+}

@@ -5,6 +5,7 @@ pub mod chrome;
 pub mod identity;
 pub mod keys;
 pub mod model;
+pub mod settings_window;
 pub mod shell;
 pub mod theme;
 pub mod ui;

@@ -379,9 +379,9 @@ Response `200`:
 }
 ```
 
-Errors: `422 invalid_hello`, with `problems: [{ "path": "scopes[1].id", "message": "…" }]`, for
-duplicate scope ids, an invalid schema, a non-loopback `base_url`, or a missing `test.echo` or
-`test.ping`.
+Errors: `422 invalid_hello`, with `error.problems: [{ "path": "scopes[1].id", "message": "…" }]`
+(§16.1), for duplicate scope ids, an invalid schema, a non-loopback `base_url`, or a missing
+`test.echo` or `test.ping`.
 
 ### 8.2 `POST /v1/events`
 
@@ -495,7 +495,7 @@ Request:
   not named is left as it is.
 - If `base_revision` isn't the current revision: `409 conflict`, and nothing changes.
 - On invalid values: `422 invalid_settings` with
-  `problems: [{ "path": "channels[0]", "message": "…" }]`, and nothing changes.
+  `error.problems: [{ "path": "channels[0]", "message": "…" }]` (§16.1), and nothing changes.
 
 Response `200`: `{ "revision": "r18", "restart_required": false }`
 
@@ -753,8 +753,10 @@ A bridge whose way of working cannot guarantee this for some kind MUST NOT decla
 - Each action has an `idempotency_key`. A bridge MUST perform the action **at most once per
   key**, however many times it is received, including across its own restarts.
 - A key seen again with an identical body returns the first answer (§9.4) and does nothing.
-  The body is compared on `kind`, `payload` and `preconditions`, after canonical JSON
-  serialisation (keys sorted, no insignificant whitespace).
+  The body is compared on `kind`, `payload` and `preconditions`, as the JSON Canonicalization
+  Scheme (JCS, RFC 8785) of the object `{ "kind", "payload", "preconditions" }`, with
+  `preconditions` as `{}` when it is omitted. A bridge that keeps the SHA-256 of that form needs
+  only the hash.
 - A key seen again with a different body: `409 conflict`, and nothing is done.
 - Retrying a **failed** action is a new attempt with a **new** key, which the daemon makes only
   within the user's approval.
@@ -896,8 +898,8 @@ form from it. Only this subset is rendered:
 | --- | --- |
 | `type: object` with `properties`, `required` | A form or group; nesting is rendered as sections |
 | `type: string` | A text field. `enum` (with optional `x-enum-labels`) gives a dropdown, `format: "multiline"` a text area, `format: "uri"` a URL field, `format: "secret"` a write-only password field (§9.2, §9.3). `minLength`, `maxLength` and `pattern` are checked in the form |
-| `type: integer` / `number` | A number field; `minimum`, `maximum` |
-| `type: boolean` | A checkbox |
+| `type: integer` / `number` | A number field; `minimum`, `maximum`. `x-unit` (a short string such as `"per minute"`) is shown after the field |
+| `type: boolean` | A switch |
 | `type: array` with `items: { type: string }` | An editable list. With `items.enum`, a multi-select. `uniqueItems`, `minItems`, `maxItems` |
 | Annotations | `title` (label), `description` (help text), `default`, `examples` (placeholder), `x-order` (integer, field order), `readOnly` (shown, not editable) |
 
@@ -917,7 +919,7 @@ Example:
       "type": "array", "items": { "type": "string" }, "uniqueItems": true,
       "title": "Channels to watch", "description": "Channel ids, e.g. C0123", "x-order": 3
     },
-    "interval_minutes": { "type": "integer", "minimum": 1, "maximum": 120, "default": 5, "title": "Scan every (minutes)", "x-order": 4 }
+    "interval_minutes": { "type": "integer", "minimum": 1, "maximum": 120, "default": 5, "title": "Scan every", "x-unit": "minutes", "x-order": 4 }
   }
 }
 ```
@@ -925,6 +927,15 @@ Example:
 ---
 
 ## 15. Vocabulary
+
+Every kind, of an event, an action or a request, has this form, at most 128 bytes:
+
+```
+kind = [a-z][a-z0-9_]* *( "." [a-z0-9_-]+ )   ; e.g. scan, message.dm, x.slack.huddle_started
+```
+
+Vendor kinds (§15.4) are `x.<system>.<name>`, with `system` as in §6.1. An event whose kind
+breaks this form is rejected alone with `invalid_field` (§8.2).
 
 ### 15.1 Event kinds
 
@@ -997,10 +1008,15 @@ Standard payloads. The daemon validates proposals against these before the user 
 | `ticket.assign` | `{ "ticket": <issue ref>, "assignee": <user ref> or "me" }` | `ticket_status` |
 | `change.comment` | `{ "change": <MR ref>, "text": "…", "in_reply_to": <note ref> or null, "position": null or { "path": "src/x.rs", "line": 118, "side": "new"\|"old" } }` | `change_head_sha`, `exists` |
 | `change.approve` | `{ "change": <MR ref> }` | `change_head_sha` |
+| `change.open` | `{ "project": <project ref>, "source_branch": "fix/retries", "target_branch": "main", "title": "…", "description": "…" or null, "draft": false }`: opens an MR or PR from a branch that is already pushed. `receipt.ref` is the new MR or PR | `exists` |
 | `test.echo` | `{ "text": "…" }`: does nothing outside. Its receipt is `{ "external_id": "echo-<n>" }`, where `n` is how many times this key was **executed** (always 1 in a conforming bridge). MUST be supported | none |
 
 `text` is at most 40,000 characters. A bridge whose system allows less rejects the action with
 `invalid_payload` and says the limit.
+
+`git.push` is not a bridge action kind. Publishing a branch is a local `git push`, which the
+daemon's executor runs itself, as an action of its own with its own approval; a bridge never
+declares it.
 
 ### 15.3 Request kinds
 
@@ -1035,7 +1051,17 @@ Every `4xx` and `5xx` response, in both directions, has this body:
 ```
 
 `code` and `message` are required. `field` points at the problem where there is one, and
-`retryable` defaults by code (below). A `422` may also carry `problems: [{ path, message }]`.
+`retryable` defaults by code (below). A `422` may also carry `problems: [{ path, message }]`
+inside `error`, one for each thing found wrong:
+
+```json
+{ "error": { "code": "invalid_hello", "message": "2 problems", "problems": [
+  { "path": "scopes[1].id", "message": "channel:C0123 is declared twice" },
+  { "path": "action_kinds", "message": "test.echo must be declared" } ] } }
+```
+
+The same `error` object, with or without `problems`, is what a batch response puts in each
+`rejected` item (§8.2), and what scan reports and outcomes carry.
 
 ### 16.2 Codes
 

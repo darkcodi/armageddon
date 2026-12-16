@@ -472,3 +472,146 @@ fn the_deadline_gets_pending_acknowledges_the_key() {
     lost_store(&out);
     assert_eq!(state(&store, &key), ActionState::Unknown);
 }
+
+/// The bridge's own `rejected` acknowledges the key, however it comes first: a 404 after it
+/// is the bridge's lost store, and a changed final answer is a conflict.
+fn own_rejected_then(store: &mut Store, key: &IdempotencyKey) {
+    assert_eq!(state(store, key), ActionState::Rejected);
+    assert!(acked_at(store, key).is_some(), "acknowledged");
+    let get = check(store, key, t("12:30"));
+    let out = store
+        .get_answered(key, get, GetAnswer::NotFound, t("12:30"))
+        .unwrap();
+    assert!(
+        out.effects.iter().any(
+            |e| matches!(e, Effect::Anomaly { what, .. } if what.contains("then answered 404"))
+        ),
+        "the 404 is flagged: {out:?}"
+    );
+    let changed = outcome(key, armageddon_proto::ActionStatus::Failed, at("12:31", 0));
+    let (pushed, _) = store
+        .outcome_pushed(&bridge("slack"), changed, t("12:31"))
+        .unwrap();
+    assert_eq!(pushed, crate::effects::Pushed::Conflict);
+}
+
+/// The lead's reproduction: a Post's 200 with the bridge's `rejected`.
+#[test]
+fn a_bridges_own_rejected_in_a_posts_answer_is_acknowledged() {
+    let (mut store, _, key, call) = one();
+    let o = outcome(
+        &key,
+        armageddon_proto::ActionStatus::Rejected,
+        at("11:24", 1),
+    );
+    store
+        .post_answered(
+            &key,
+            call,
+            PostAnswer::Reply(final_reply(o)),
+            at("11:24", 1),
+        )
+        .unwrap();
+    own_rejected_then(&mut store, &key);
+}
+
+#[test]
+fn a_bridges_own_rejected_in_a_gets_answer_is_acknowledged() {
+    let (mut store, _, key, call) = one();
+    let reset = PostAnswer::NoAnswer("reset".into());
+    let out = store
+        .post_answered(&key, call, reset, at("11:24", 1))
+        .unwrap();
+    let o = outcome(
+        &key,
+        armageddon_proto::ActionStatus::Rejected,
+        at("11:24", 2),
+    );
+    store
+        .get_answered(
+            &key,
+            get_call(&out),
+            GetAnswer::Reply(final_reply(o)),
+            at("11:24", 2),
+        )
+        .unwrap();
+    own_rejected_then(&mut store, &key);
+}
+
+#[test]
+fn a_bridges_own_rejected_pushed_is_acknowledged() {
+    let (mut store, _, key, call) = one();
+    let reset = PostAnswer::NoAnswer("reset".into());
+    let out = store
+        .post_answered(&key, call, reset, at("11:24", 1))
+        .unwrap();
+    let o = outcome(
+        &key,
+        armageddon_proto::ActionStatus::Rejected,
+        at("11:24", 2),
+    );
+    store
+        .outcome_pushed(&bridge("slack"), o, at("11:24", 2))
+        .unwrap();
+    // The loop's Get, in flight, ends unanswered.
+    let timeout = GetAnswer::NoAnswer("timeout".into());
+    store
+        .get_answered(&key, get_call(&out), timeout, at("11:24", 3))
+        .unwrap();
+    own_rejected_then(&mut store, &key);
+}
+
+/// A 422, then the bridge's own final `rejected` (the slow Post's): a duplicate, and the key
+/// stays refused, never acknowledged.
+#[test]
+fn refused_then_a_final_rejected_stays_refused() {
+    use super::table::Setup;
+    let (store, key, out) = checked_after(
+        Setup::Rejected,
+        finished(armageddon_proto::ActionStatus::Rejected),
+    );
+    assert_eq!(state(&store, &key), ActionState::Rejected);
+    assert_eq!(acked_at(&store, &key), None);
+    assert_eq!(anomalies(&out), 0, "{out:?}");
+}
+
+/// A 422, then a final `succeeded` from the bridge: a conflict with an anomaly, and the key
+/// stays refused (a conflict acknowledges nothing).
+#[test]
+fn refused_then_a_final_succeeded_stays_refused() {
+    use super::table::Setup;
+    let (store, key, out) = checked_after(
+        Setup::Rejected,
+        finished(armageddon_proto::ActionStatus::Succeeded),
+    );
+    assert_eq!(state(&store, &key), ActionState::Rejected);
+    assert_eq!(acked_at(&store, &key), None);
+    assert_eq!(anomalies(&out), 1, "{out:?}");
+}
+
+/// A final answer that isn't the key's own still says the bridge answered for the key: it goes
+/// through what `pending` would do. Expired after a Post: unknown, two anomalies. Never
+/// reached, or refused: two anomalies, nothing changes.
+#[test]
+fn an_invalid_final_is_taken_as_held() {
+    use super::table::Setup;
+    let other: IdempotencyKey = "act_01JFK000000000000000000099".try_into().unwrap();
+    let invalid = |_: &IdempotencyKey, now| {
+        GetAnswer::Reply(final_reply(outcome(
+            &other,
+            armageddon_proto::ActionStatus::Succeeded,
+            now,
+        )))
+    };
+    for (setup, after, acked) in [
+        (Setup::ExpiredAfter, ActionState::Unknown, true),
+        (Setup::ExpiredNever, ActionState::Expired, false),
+        (Setup::NotSent, ActionState::NotSent, false),
+        (Setup::Rejected, ActionState::Rejected, false),
+    ] {
+        let (store, key, out) = checked_after(setup, invalid);
+        assert_eq!(state(&store, &key), after, "{setup:?}");
+        assert_eq!(acked_at(&store, &key).is_some(), acked, "{setup:?}");
+        assert_eq!(anomalies(&out), 2, "{setup:?}: {out:?}");
+    }
+}

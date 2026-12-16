@@ -30,8 +30,10 @@ pub(super) enum Setup {
     SettledInFlight,
     Succeeded,
     Failed,
-    /// A `422`.
+    /// A `422`: the executor's own `rejected`, never acknowledged.
     Rejected,
+    /// The bridge's own `rejected`, in a Post's `200`.
+    RejectedByBridge,
     UnknownBridge,
     /// A `409`: the executor's own unknown.
     UnknownDaemon,
@@ -45,7 +47,7 @@ pub(super) enum Setup {
     NotSent,
 }
 
-const SETUPS: [Setup; 16] = [
+const SETUPS: [Setup; 17] = [
     Setup::SentPost,
     Setup::SentGet,
     Setup::WaitSend,
@@ -56,6 +58,7 @@ const SETUPS: [Setup; 16] = [
     Setup::Succeeded,
     Setup::Failed,
     Setup::Rejected,
+    Setup::RejectedByBridge,
     Setup::UnknownBridge,
     Setup::UnknownDaemon,
     Setup::UnknownCheck,
@@ -93,10 +96,12 @@ enum Input {
     CheckPending,
     /// *Check*, and its Get answered with a `failed` outcome.
     CheckFinal,
+    /// *Check*, and its Get answered `404`.
+    CheckNotFound,
     AnswerYes,
 }
 
-const INPUTS: [Input; 23] = [
+const INPUTS: [Input; 24] = [
     Input::PostAccepted,
     Input::PostFinal,
     Input::PostRefused,
@@ -119,6 +124,7 @@ const INPUTS: [Input; 23] = [
     Input::Check,
     Input::CheckPending,
     Input::CheckFinal,
+    Input::CheckNotFound,
     Input::AnswerYes,
 ];
 
@@ -257,6 +263,11 @@ pub(super) fn set_up(setup: Setup) -> (Store, ProposalId, IdempotencyKey, jiff::
             let error = ErrorDetail::new(ErrorCode::InvalidPayload, "too long");
             answer(&mut store, PostAnswer::Refused(error), now);
         }
+        Setup::RejectedByBridge => {
+            now = at("11:24", 1);
+            let o = outcome(&key, ActionStatus::Rejected, now);
+            answer(&mut store, PostAnswer::Reply(final_reply(o)), now);
+        }
         Setup::UnknownDaemon | Setup::UnknownCheck => {
             now = at("11:24", 1);
             let error = ErrorDetail::new(ErrorCode::Conflict, "another body");
@@ -297,7 +308,7 @@ fn starts(setup: Setup) -> ActionState {
         Setup::Accepted | Setup::DeadlineGet => A::Accepted,
         Setup::SettledInFlight | Setup::Succeeded => A::Succeeded,
         Setup::Failed => A::Failed,
-        Setup::Rejected => A::Rejected,
+        Setup::Rejected | Setup::RejectedByBridge => A::Rejected,
         Setup::UnknownBridge | Setup::UnknownDaemon | Setup::UnknownCheck => A::Unknown,
         Setup::ExpiredNever | Setup::ExpiredAfter => A::Expired,
         Setup::NotSent => A::NotSent,
@@ -399,7 +410,12 @@ fn expect(setup: Setup, input: Input) -> (ActionState, Out) {
                 (starts(setup), Get)
             }
         }
-        I::CheckPending | I::CheckFinal if in_flight => same,
+        I::CheckPending | I::CheckFinal | I::CheckNotFound if in_flight => same,
+        // A Check never sends; a 404 for a key the bridge took is its lost store.
+        I::CheckNotFound => match setup {
+            S::Accepted => (A::Unknown, Get),
+            _ => (starts(setup), Get),
+        },
         I::CheckPending => match setup {
             S::WaitSend | S::WaitGet | S::Accepted => (A::Accepted, Get),
             // The bridge holds what it answered 404 for: it may still happen.
@@ -442,6 +458,16 @@ fn anomalies(setup: Setup, input: Input) -> usize {
             | (S::ExpiredAfter, I::CheckPending)
             // The bridge refused it (`422`), then says it holds it or did it.
             | (S::Rejected, I::CheckPending | I::PushSucceeded | I::PushUnknown)
+            // A 404 for a key the bridge acknowledged.
+            | (
+                S::Accepted
+                    | S::Succeeded
+                    | S::Failed
+                    | S::RejectedByBridge
+                    | S::UnknownBridge
+                    | S::UnknownDaemon,
+                I::CheckNotFound
+            )
     ))
 }
 
@@ -510,7 +536,7 @@ fn apply(
                 soon,
             )
             .unwrap(),
-        Input::CheckPending | Input::CheckFinal => {
+        Input::CheckPending | Input::CheckFinal | Input::CheckNotFound => {
             let check = CheckAction {
                 bridge: slack.clone(),
                 idempotency_key: key.clone(),
@@ -521,10 +547,10 @@ fn apply(
                 _ => None,
             });
             if let Some(call) = asked {
-                let answer = if input == Input::CheckPending {
-                    GetAnswer::Reply(ActionReply::Pending)
-                } else {
-                    GetAnswer::Reply(final_reply(outcome(key, ActionStatus::Failed, soon)))
+                let answer = match input {
+                    Input::CheckPending => GetAnswer::Reply(ActionReply::Pending),
+                    Input::CheckNotFound => GetAnswer::NotFound,
+                    _ => GetAnswer::Reply(final_reply(outcome(key, ActionStatus::Failed, soon))),
                 };
                 let more = store.get_answered(key, call, answer, soon).unwrap();
                 out.effects.extend(more.effects);
@@ -619,7 +645,7 @@ fn every_state_against_every_input() {
 #[test]
 fn each_push_is_answered() {
     use Pushed::{Conflict, Duplicate, Recorded};
-    let rows: [(Setup, ActionStatus, Pushed); 12] = [
+    let rows: [(Setup, ActionStatus, Pushed); 14] = [
         (Setup::Accepted, ActionStatus::Succeeded, Recorded),
         (Setup::Succeeded, ActionStatus::Failed, Conflict),
         (Setup::UnknownBridge, ActionStatus::Succeeded, Recorded),
@@ -633,6 +659,9 @@ fn each_push_is_answered() {
         (Setup::Rejected, ActionStatus::Rejected, Duplicate),
         (Setup::Rejected, ActionStatus::Failed, Duplicate),
         (Setup::Rejected, ActionStatus::Succeeded, Conflict),
+        // The bridge's own rejected: another final answer is a conflict.
+        (Setup::RejectedByBridge, ActionStatus::Failed, Conflict),
+        (Setup::RejectedByBridge, ActionStatus::Rejected, Conflict),
     ];
     for (setup, status, answer) in rows {
         let (mut store, _, key, now) = set_up(setup);

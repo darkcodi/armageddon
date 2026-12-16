@@ -11,7 +11,7 @@ use super::{
     Action, ActionState, Calling, UnknownBy, WakeFor, Why, acked, anomaly, ask, backoff, finish,
     holds, later, load, log_answer, never_began, posts, unknown_daemon, wait_deadline,
 };
-use crate::effects::{Executed, GetAnswer, PostAnswer};
+use crate::effects::{Executed, GetAnswer, PostAnswer, Pushed};
 use crate::store::{Store, StoreError};
 
 impl Store {
@@ -59,16 +59,16 @@ impl Store {
             PostAnswer::Reply(ActionReply::Final { outcome }) => {
                 log_answer(&tx, key, call, "final", now)?;
                 if valid(&a, &outcome) {
-                    record(&tx, &mut a, *outcome, now, &mut out)?;
-                    acked(&mut a, now);
+                    final_answered(&tx, &mut a, *outcome, now, &mut out)?;
                 } else {
-                    acked(&mut a, now);
                     anomaly(
                         &a,
                         format!("a final answer for {key} that isn't its own"),
                         &mut out,
                     );
-                    if open {
+                    // The bridge answered for the key, so it may hold it.
+                    holds(&tx, &mut a, now, &mut out)?;
+                    if a.state.open() {
                         ask(&tx, &mut a, Calling::Get, Why::Retry, now, &mut out)?;
                     }
                 }
@@ -132,15 +132,14 @@ impl Store {
             GetAnswer::Reply(ActionReply::Final { outcome }) => {
                 logged(&tx, &a, kind, call, "final", now)?;
                 if valid(&a, &outcome) {
-                    record(&tx, &mut a, *outcome, now, &mut out)?;
-                    acked(&mut a, now);
+                    final_answered(&tx, &mut a, *outcome, now, &mut out)?;
                 } else {
-                    acked(&mut a, now);
                     anomaly(
                         &a,
                         format!("a final answer for {key} that isn't its own"),
                         &mut out,
                     );
+                    holds(&tx, &mut a, now, &mut out)?;
                     missed(&tx, &mut a, kind, now, &mut out)?;
                 }
             }
@@ -181,6 +180,21 @@ fn logged(
 ) -> Result<(), StoreError> {
     if kind.logged() {
         log_answer(conn, &a.key, call, answer, now)?;
+    }
+    Ok(())
+}
+
+/// A final answer that is the key's own: [`record`]'s rules decide, and only an outcome recorded
+/// acknowledges the key. A duplicate or a conflict acknowledges nothing new.
+fn final_answered(
+    conn: &Connection,
+    a: &mut Action,
+    outcome: ActionOutcome,
+    now: Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    if record(conn, a, outcome, now, out)? == Pushed::Recorded {
+        acked(a, now);
     }
     Ok(())
 }

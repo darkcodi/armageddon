@@ -615,10 +615,11 @@ fn refused(a: &Action) -> bool {
 }
 
 /// The bridge has acknowledged the key: it holds it for 7 days (SPEC §9.5). Called once the
-/// action's state is known: one still `expired` or `not_sent` takes no acknowledgement (what
-/// moves it out is [`holds`], or an outcome recorded).
+/// action's state is known, from [`holds`] (`202`, `pending`, `409`) and when an outcome is
+/// recorded: one still `expired` or `not_sent` takes no acknowledgement. A `422` never calls it,
+/// so its `rejected` is the only one without (see [`refused`]).
 fn acked(a: &mut Action, now: Timestamp) {
-    if unsent(a) || refused(a) {
+    if unsent(a) {
         return;
     }
     a.heard_at.get_or_insert(now);

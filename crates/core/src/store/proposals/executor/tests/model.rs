@@ -16,7 +16,8 @@
 //! - a call in flight is one the daemon holds;
 //! - an outcome changes only from unknown, once;
 //! - a proposal's card is its current action's;
-//! - an honest bridge causes no anomaly.
+//! - an honest bridge causes no anomaly;
+//! - a `rejected` never acknowledged is a `422`'s.
 //!
 //! A Post may be slow at the bridge: it arrived in time, the daemon's call ended with no answer,
 //! and the bridge takes it later, maybe after it answered a Get with 404. Then it may hold a key
@@ -679,6 +680,22 @@ impl World {
                     |r| r.get(0),
                 )
                 .unwrap();
+            if state == ActionState::Rejected && acked.is_none() {
+                let refused: bool = self
+                    .store
+                    .connection()
+                    .query_row(
+                        "SELECT EXISTS (SELECT 1 FROM action_calls WHERE idempotency_key = ?1
+                           AND call = 'post' AND answer = 'refused')",
+                        [key.as_str()],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert!(
+                    refused,
+                    "{key}: rejected and never acknowledged, but no 422 refused it"
+                );
+            }
             if acked.is_some() {
                 assert!(
                     !matches!(state, ActionState::Expired | ActionState::NotSent),

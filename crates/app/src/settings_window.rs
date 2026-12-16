@@ -52,6 +52,32 @@ impl Page {
         (Page::General, "settings", "General"),
     ];
 
+    /// The page in the words `--settings` takes and Restart's file keeps: `bridges`,
+    /// `bridge:ID`, `autonomy`, `rules`, `attention`, `agents`, `appearance`, `general`.
+    pub fn words(&self) -> String {
+        match self {
+            Page::Bridges => "bridges".into(),
+            Page::Bridge(id) => format!("bridge:{id}"),
+            Page::Autonomy => "autonomy".into(),
+            Page::Rules => "rules".into(),
+            Page::Attention => "attention".into(),
+            Page::Agents => "agents".into(),
+            Page::Appearance => "appearance".into(),
+            Page::General => "general".into(),
+        }
+    }
+
+    /// The page [`Page::words`] names, if any.
+    pub fn from_words(words: &str) -> Option<Page> {
+        if let Some(id) = words.strip_prefix("bridge:") {
+            return BridgeId::try_from(id).ok().map(Page::Bridge);
+        }
+        [Page::Bridges]
+            .into_iter()
+            .chain(Page::REST.map(|(p, ..)| p))
+            .find(|p| p.words() == words)
+    }
+
     pub fn title(&self, bridges: &[Bridge]) -> SharedString {
         match self {
             Page::Bridges => "Bridges".into(),
@@ -529,6 +555,23 @@ mod tests {
 
     use super::*;
     use crate::bridges::words::{self, At, Glyph};
+
+    #[test]
+    fn a_page_reads_back_from_its_words() {
+        let pages = [Page::Bridges, Page::Bridge(id("slack"))]
+            .into_iter()
+            .chain(Page::REST.map(|(p, ..)| p));
+        for page in pages {
+            assert_eq!(
+                Page::from_words(&page.words()),
+                Some(page.clone()),
+                "{page:?}"
+            );
+        }
+        for bad in ["", "bridge:", "bridge:Not An Id", "Bridges", "settings"] {
+            assert_eq!(Page::from_words(bad), None, "{bad:?}");
+        }
+    }
     use crate::model::BridgeHealth;
 
     fn id(s: &str) -> BridgeId {

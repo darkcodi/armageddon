@@ -13,6 +13,7 @@ pub mod identity;
 pub mod keys;
 pub mod model;
 pub mod offline;
+pub mod reopen;
 pub mod settings_window;
 pub mod shell;
 pub mod theme;

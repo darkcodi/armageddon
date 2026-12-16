@@ -136,8 +136,9 @@ pub fn pill(cx: &App) -> Option<AnyElement> {
             cx,
         )
         .on_click(move |_, _, cx| match action {
-            // The binary's path is GPUI's to run (set at start, `app::start`).
-            Action::Restart => cx.restart(),
+            // The binary's path is GPUI's to run (set at start, `app::start`); what is open
+            // comes back with it (`reopen`).
+            Action::Restart => crate::app::restart(cx),
             Action::Start(_) | Action::StartAgain => {
                 store.update(cx, |store, cx| store.start_daemon(cx));
             }

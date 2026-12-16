@@ -7,21 +7,22 @@ use anyhow::{Context as _, Result, bail};
 use gpui::{App, AppContext as _, Entity, Focusable as _, Global, Task, WindowHandle};
 use gpui_component::Root;
 
+use crate::api::cache;
 use crate::api::store::{self, Store, StoreHandle};
 use crate::clock::Clock;
 use crate::keys::{OpenBridges, OpenSettings};
 use crate::model::Snapshot;
 use crate::settings_window::{Confirming, Page, SettingsWindow};
 use crate::shell::Shell;
-use crate::{assets, chrome, fixture, keys, theme};
+use crate::{assets, chrome, fixture, keys, reopen, theme};
 
 /// What the command line asks for.
 #[derive(Debug, Default, PartialEq)]
 pub struct Args {
     /// `--fixture PATH`: draw this snapshot, at its "now", with no daemon.
     pub fixture: Option<PathBuf>,
-    /// `--settings [PAGE]`: open the Settings window too, at `bridges` (the default) or
-    /// `bridge:ID`.
+    /// `--settings [PAGE]`: open the Settings window too, at `bridges` (the default) or the
+    /// page [`Page::words`] names.
     pub settings: Option<Page>,
     /// `--dialog remove|regenerate`: over a bridge's page, ask that, for its picture.
     pub dialog: Option<Confirming>,
@@ -40,14 +41,13 @@ impl Args {
                 "--settings" => {
                     let page = args.next_if(|a| !a.starts_with("--"));
                     parsed.settings = Some(match page.as_deref() {
-                        None | Some("bridges") => Page::Bridges,
-                        Some(page) => match page.strip_prefix("bridge:") {
-                            Some(id) => Page::Bridge(
-                                armageddon_proto::BridgeId::try_from(id)
-                                    .map_err(|e| anyhow::anyhow!("--settings {page}: {e}"))?,
-                            ),
-                            None => bail!("--settings takes bridges or bridge:ID, not {page:?}"),
-                        },
+                        None => Page::Bridges,
+                        Some(words) => Page::from_words(words).with_context(|| {
+                            format!(
+                                "--settings takes bridges, bridge:ID, autonomy, rules, attention, \
+                                 agents, appearance or general, not {words:?}"
+                            )
+                        })?,
                     });
                 }
                 "--dialog" => {
@@ -63,7 +63,7 @@ impl Args {
                 }
                 other => {
                     bail!(
-                        "unknown argument {other:?} (armageddon [--fixture PATH] [--settings [bridges|bridge:ID]] [--dialog remove|regenerate])"
+                        "unknown argument {other:?} (armageddon [--fixture PATH] [--settings [PAGE]] [--dialog remove|regenerate])"
                     )
                 }
             }
@@ -91,9 +91,11 @@ impl Launch {
     }
 }
 
-/// The app's windows and what they show.
+/// The app's windows and what they show, and where Restart notes them.
 struct Windows {
+    main: Option<WindowHandle<Root>>,
     settings: Option<(WindowHandle<Root>, Entity<SettingsWindow>)>,
+    reopen: Option<PathBuf>,
 }
 
 impl Global for Windows {}
@@ -120,6 +122,7 @@ fn reduce_motion_pinned() -> bool {
 }
 
 pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
+    let fixture_run = launch.fixture.is_some();
     let (snapshot, clock, api) = match launch.fixture {
         Some(f) => (f.snapshot, Clock::Fixed(f.now), Some((f.api, f.now))),
         // What the daemon says comes through the store.
@@ -140,21 +143,75 @@ pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
         cx.new(|cx| Store::live(config, cx))
     };
     cx.set_global(StoreHandle(store));
-    cx.set_global(Windows { settings: None });
+    // A fixture's run has no cache, so nothing to reopen and nothing of the person's to delete.
+    let reopen = if fixture_run {
+        None
+    } else {
+        cache::host_file().map(|file| reopen::beside(&file))
+    };
+    let noted = reopen
+        .as_deref()
+        .and_then(|path| reopen::take(path, jiff::Timestamp::now()));
+    let opening = reopen::opening(launch.settings, noted);
+    cx.set_global(Windows {
+        main: None,
+        settings: None,
+        reopen,
+    });
 
+    if opening.main {
+        open_main(snapshot, cx);
+    }
+    if let Some(page) = opening.settings {
+        open_settings_asking(Some(page), launch.dialog, cx);
+    }
+    cx.activate(true);
+    Ok(())
+}
+
+fn open_main(snapshot: Snapshot, cx: &mut App) {
     let options = chrome::options("Armageddon", 1440., 900., (1024., 680.), cx);
     let opened = cx.open_window(options, move |window, cx| {
         theme::follow_system(window, cx);
         let shell = cx.new(|cx| Shell::new(snapshot, cx));
         window.focus(&shell.focus_handle(cx), cx);
+        if let Some(handle) = window.window_handle().downcast::<Root>() {
+            cx.global_mut::<Windows>().main = Some(handle);
+        }
         cx.new(|cx| Root::new(shell, window, cx))
     });
     report(opened, "the main window", true, cx);
-    if let Some(page) = launch.settings {
-        open_settings_asking(Some(page), launch.dialog, cx);
+}
+
+/// What is open now: the main window, and Settings at its page.
+fn open_now(cx: &App) -> reopen::Reopen {
+    let open: Vec<_> = cx.windows().iter().map(|w| w.window_id()).collect();
+    let windows = cx.global::<Windows>();
+    let is_open = |handle: &WindowHandle<Root>| open.contains(&handle.window_id());
+    reopen::Reopen {
+        main: windows.main.as_ref().is_some_and(is_open),
+        settings: windows
+            .settings
+            .as_ref()
+            .filter(|(handle, _)| is_open(handle))
+            .map(|(_, view)| view.read(cx).page().clone()),
     }
-    cx.activate(true);
-    Ok(())
+}
+
+/// Notes what is open for the next start (see [`reopen`]).
+fn note_open(cx: &App) {
+    let Some(path) = cx.try_global::<Windows>().and_then(|w| w.reopen.clone()) else {
+        return;
+    };
+    if let Err(e) = reopen::write(&path, &open_now(cx), jiff::Timestamp::now()) {
+        eprintln!("armageddon: couldn't note the open windows for the restart: {e}");
+    }
+}
+
+/// Restarts the app, which comes back with the windows that are open now.
+pub fn restart(cx: &mut App) {
+    note_open(cx);
+    cx.restart();
 }
 
 /// Brings the Settings window forward, opening it if it isn't open, at `page` if given.
@@ -230,6 +287,55 @@ pub fn fail() -> ! {
 mod tests {
     use super::*;
 
+    /// Restart notes the windows open then, Settings at its page; one that was closed isn't.
+    #[gpui::test]
+    fn restart_notes_the_open_windows(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(reopen::FILE);
+        let now: jiff::Timestamp = "2026-12-16T09:00:00Z".parse().unwrap();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            theme::init(cx).unwrap();
+            keys::bind(cx);
+            cx.set_global(Clock::Fixed(now));
+            let store = cx.new(|_| Store::fixture(Default::default(), now));
+            cx.set_global(StoreHandle(store));
+            cx.set_global(Windows {
+                main: None,
+                settings: None,
+                reopen: Some(path.clone()),
+            });
+            open_main(Snapshot::default(), cx);
+            open_settings(Some(Page::Autonomy), cx);
+        });
+        cx.run_until_parked();
+        let noted = |cx: &mut gpui::TestAppContext| {
+            cx.update(|cx| note_open(cx));
+            reopen::take(&path, jiff::Timestamp::now())
+        };
+        assert_eq!(
+            noted(cx),
+            Some(reopen::Reopen {
+                main: true,
+                settings: Some(Page::Autonomy)
+            })
+        );
+        // Main closed: Settings alone comes back.
+        cx.update(|cx| {
+            let main = cx.global::<Windows>().main.unwrap();
+            main.update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            noted(cx),
+            Some(reopen::Reopen {
+                main: false,
+                settings: Some(Page::Autonomy)
+            })
+        );
+    }
+
     fn parse(args: &[&str]) -> Result<Args> {
         Args::parse(args.iter().map(|s| s.to_string()))
     }
@@ -247,7 +353,11 @@ mod tests {
         );
         assert_eq!(args.fixture, Some(PathBuf::from("f.json")));
         assert!(parse(&["--settings", "bridge:Not An Id"]).is_err());
-        assert!(parse(&["--settings", "autonomy"]).is_err());
+        assert_eq!(
+            parse(&["--settings", "autonomy"]).unwrap().settings,
+            Some(Page::Autonomy)
+        );
+        assert!(parse(&["--settings", "nowhere"]).is_err());
         assert!(parse(&["--fixture"]).is_err());
         assert!(parse(&["--frobnicate"]).is_err());
         let args = parse(&["--settings", "bridge:gitlab", "--dialog", "remove"]).unwrap();

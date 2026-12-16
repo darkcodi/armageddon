@@ -55,6 +55,9 @@ impl FormFrame {
     }
 }
 
+/// How long a form the bridge didn't answer for waits before it asks again.
+const RETRY: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// Whether a bridge in `status` answers calls, so its settings can be read.
 fn answers(status: &BridgeStatus) -> bool {
     match status {
@@ -167,6 +170,11 @@ pub struct FormView {
     /// A read of the settings is in flight. It always ends: the daemon bounds its call to the
     /// bridge (10 s, SPEC §17.3), and the client ends every pending call on a disconnect.
     asking: bool,
+    /// The next read of a form the bridge didn't answer for, [`RETRY`] after it: set only after
+    /// a failed answer, so there is one tick at a time and never two reads (QA 34da21f/02). It
+    /// asks through `ask_again`, which does nothing once the form is read or while a read is in
+    /// flight; leaving the answering states drops it, and so does the view, dropped.
+    retry: Option<Task<()>>,
     /// Whether the connection was live when the store last changed.
     live: bool,
     _store: Option<Subscription>,
@@ -202,6 +210,7 @@ impl FormView {
             _inputs: Vec::new(),
             _task: None,
             asking: false,
+            retry: None,
             live: false,
             _store: None,
         };
@@ -268,6 +277,16 @@ impl FormView {
                             &this.bridge.name,
                             running,
                         ));
+                        // The bridge didn't answer, though its state says it does: asked again
+                        // in a while, as a short outage keeps its state (the daemon's reconnect
+                        // covers an offline one).
+                        if running && answers(&this.bridge.status) {
+                            this.retry = Some(cx.spawn_in(window, async move |this, cx| {
+                                cx.background_executor().timer(RETRY).await;
+                                this.update_in(cx, |this, window, cx| this.ask_again(window, cx))
+                                    .ok();
+                            }));
+                        }
                     }
                 }
                 cx.notify();
@@ -590,6 +609,9 @@ impl FormView {
         let hello_came =
             bridge.hello.as_ref().map(|h| h.at) != self.bridge.hello.as_ref().map(|h| h.at);
         let came_back = answers(&bridge.status) && !answers(&self.bridge.status);
+        if !answers(&bridge.status) {
+            self.retry = None;
+        }
         self.bridge = bridge.clone();
         if self.restart.is_some()
             && matches!(bridge.mode, Mode::Command(_))
@@ -3000,5 +3022,110 @@ mod tests {
             .form
             .read_with(cx, |f, _| f.form.as_ref().unwrap().can_save());
         assert!(!can_save, "Save as it was: nothing to save");
+    }
+
+    fn wait(cx: &mut VisualTestContext, secs: u64) {
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(secs));
+        cx.run_until_parked();
+    }
+
+    /// QA 34da21f/02: a bridge degraded throughout, whose first read wasn't answered, is asked
+    /// again 30 s later, and its form is built.
+    #[gpui::test]
+    async fn an_unread_form_is_asked_again_every_30_s(cx: &mut TestAppContext) {
+        let (open, cx) = unread_slack(cx).await;
+        with_status(&open, degraded(), cx);
+        wait(cx, 29);
+        assert_eq!(reads(&open), 1, "not before 30 s");
+        open.daemon
+            .answer_with("bridges.settings_get", the_settings());
+        wait(cx, 1);
+        until(&open.form, cx, |f| f.form.is_some()).await;
+        assert_eq!(reads(&open), 2);
+    }
+
+    /// Unreachable, the tick set before goes, and a read failing meanwhile sets none.
+    #[gpui::test]
+    async fn no_tick_while_unreachable(cx: &mut TestAppContext) {
+        let (open, cx) = unread_slack(cx).await;
+        with_status(&open, unreachable(), cx);
+        cx.update(|window, cx| {
+            open.view
+                .update(cx, |v, cx| v.show(Page::Bridge(id("slack")), window, cx))
+        });
+        cx.run_until_parked();
+        assert_eq!(reads(&open), 2, "opening the page asks again");
+        wait(cx, 90);
+        assert_eq!(reads(&open), 2);
+    }
+
+    #[gpui::test]
+    async fn no_tick_once_read(cx: &mut TestAppContext) {
+        let (open, cx) = unread_slack(cx).await;
+        open.daemon
+            .answer_with("bridges.settings_get", the_settings());
+        cx.update(|window, cx| {
+            open.view
+                .update(cx, |v, cx| v.show(Page::Bridge(id("slack")), window, cx))
+        });
+        until(&open.form, cx, |f| f.form.is_some()).await;
+        wait(cx, 90);
+        assert_eq!(reads(&open), 2, "the read on opening, and no tick after it");
+    }
+
+    /// A read reopening the page sent 15 s in is still waiting (the client waits 20 s) when the
+    /// tick comes at 30 s: the tick sends nothing.
+    #[gpui::test]
+    async fn no_tick_over_a_read_in_flight(cx: &mut TestAppContext) {
+        let (open, cx) = unread_slack(cx).await;
+        wait(cx, 15);
+        open.daemon.silence("bridges.settings_get");
+        cx.update(|window, cx| {
+            open.view
+                .update(cx, |v, cx| v.show(Page::Bridge(id("slack")), window, cx))
+        });
+        cx.run_until_parked();
+        assert!(open.daemon.wait_for("bridges.settings_get", 2));
+        wait(cx, 19);
+        assert_eq!(reads(&open), 2, "the tick finds a read in flight");
+    }
+
+    /// Offline is the reconnect's to cover: no tick is set.
+    #[gpui::test]
+    async fn no_tick_when_offline(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::api::store::tests::cached(dir.path(), "2026-12-15T09:00:00Z".parse().unwrap());
+        let store = live(dir.path(), cx);
+        until(&store, cx, |s| s.knows_bridges() && !s.client().live()).await;
+        let (view, cx) = rooted(Page::Bridge(id("slack")), cx);
+        let form = view.read_with(cx, |v, _| v.forms.get(&id("slack")).cloned());
+        let form = form.expect("Slack's page made its form");
+        until(&form, cx, |f| matches!(f.load, Load::Unreadable(_))).await;
+        assert!(
+            form.read_with(cx, |f, _| f.retry.is_none()),
+            "offline: no tick"
+        );
+    }
+
+    /// The tick is the view's: once the window and its views are gone, nothing is read.
+    #[gpui::test]
+    async fn the_tick_goes_with_the_view(cx: &mut TestAppContext) {
+        let (open, cx) = unread_slack(cx).await;
+        let Open {
+            dir,
+            daemon,
+            store,
+            view,
+            form,
+        } = open;
+        drop((view, form));
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(60));
+        cx.run_until_parked();
+        assert_eq!(sent(&daemon, "bridges.settings_get").len(), 1);
+        drop((dir, store));
     }
 }

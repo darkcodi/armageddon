@@ -94,6 +94,8 @@ pub struct FormView {
     elsewhere: bool,
     /// A form state to set once the form is built (`--form`).
     frame: Option<FormFrame>,
+    /// Edit as JSON's text, while it is open, and what follows its changes.
+    json: Option<(Entity<TextareaState>, Subscription)>,
     _inputs: Vec<Subscription>,
     _task: Option<Task<()>>,
 }
@@ -122,6 +124,7 @@ impl FormView {
             restart_seen_required: false,
             elsewhere: false,
             frame,
+            json: None,
             _inputs: Vec::new(),
             _task: None,
         };
@@ -221,7 +224,12 @@ impl FormView {
         }
         match frame {
             FormFrame::RestartProblem => self.restart = Some(vec!["Base URL".into()]),
-            FormFrame::Changed => self.elsewhere = true,
+            FormFrame::Changed => {
+                self.elsewhere = true;
+                if self.json.is_none() {
+                    self.toggle_json(window, cx);
+                }
+            }
         }
     }
 
@@ -532,6 +540,147 @@ impl FormView {
             .ok();
         })
         .detach();
+    }
+
+    /// Opens or shuts Edit as JSON: open, it shows the form as JSON, secrets masked.
+    fn toggle_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.json.take().is_some() {
+            cx.notify();
+            return;
+        }
+        let Some(form) = &self.form else {
+            return;
+        };
+        let text = form.json_text();
+        let area = cx.new(|cx| {
+            let mut state = TextareaState::new(window, cx).auto_grow(1, 400);
+            state.set_value(text.clone(), window, cx);
+            state
+        });
+        let sub = cx.subscribe_in(&area, window, |this, area, e: &InputEvent, window, cx| {
+            if !matches!(e, InputEvent::Change) {
+                return;
+            }
+            let text = area.read(cx).value().to_string();
+            if let Some(form) = &mut this.form {
+                form.edit_json(&text);
+                this.failure = None;
+                this.sync_inputs(window, cx);
+                cx.notify();
+            }
+        });
+        self.json = Some((area, sub));
+        cx.notify();
+    }
+
+    /// Each field's input shows its draft, after Edit as JSON changed them.
+    fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &self.form else {
+            return;
+        };
+        let drafts: Vec<(usize, Draft)> = form
+            .fields()
+            .iter()
+            .enumerate()
+            .map(|(ix, f)| (ix, f.draft.clone()))
+            .collect();
+        let mut remake = false;
+        for (ix, draft) in drafts {
+            match draft {
+                Draft::Text(value) => {
+                    let input = self.texts.get(&ix).cloned();
+                    if let Some(input) = input {
+                        if input.read(cx).value() != value.as_str() {
+                            input.update(cx, |i, cx| i.set_value(value.clone(), window, cx));
+                        }
+                    }
+                    let area = self.areas.get(&ix).cloned();
+                    if let Some(area) = area {
+                        if area.read(cx).value() != value.as_str() {
+                            area.update(cx, |a, cx| a.set_value(value.clone(), window, cx));
+                        }
+                    }
+                }
+                Draft::List(items) => {
+                    let shown: Vec<String> = self
+                        .items
+                        .get(&ix)
+                        .map(|inputs| {
+                            inputs
+                                .iter()
+                                .map(|i| i.read(cx).value().to_string())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    remake |= shown != items;
+                }
+                _ => {}
+            }
+        }
+        if remake {
+            // A list's items changed: the inputs are made again.
+            self.make_inputs(window, cx);
+        }
+    }
+
+    /// Edit as JSON, 32 below what is above it: shut, its disclosure; open, the form as JSON,
+    /// coloured, and why it doesn't read if it doesn't.
+    pub fn json_part(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let form = self.form.as_ref()?;
+        let (text, error) = (form.json_text(), form.json_error().map(str::to_owned));
+        let focus = self.focus_of("json".into(), cx);
+        let entity = cx.entity();
+        let disclosure = ui::disclosure(
+            "settings-json",
+            "Edit as JSON",
+            self.json.is_some(),
+            &focus,
+            move |window, cx| entity.update(cx, |this, cx| this.toggle_json(window, cx)),
+            window,
+            cx,
+        );
+        let mut part = v_flex().mt(px(32.)).gap(px(8.)).child(
+            div()
+                .debug_selector(|| "settings-json".into())
+                .child(disclosure),
+        );
+        if let Some(area) = self.json.as_ref().map(|(area, _)| area.clone()) {
+            use gpui::Focusable as _;
+            // What the form changed shows here unless the JSON is being typed into.
+            if !area.focus_handle(cx).is_focused(window)
+                && error.is_none()
+                && area.read(cx).value() != text.as_str()
+            {
+                area.update(cx, |a, cx| a.set_value(text.clone(), window, cx));
+            }
+            let shown = area.read(cx).value().to_string();
+            let colours = json_colours(&shown, cx);
+            area.update(cx, |a, cx| a.set_decorations(colours, cx));
+            let code = States::current(cx).code_background.0;
+            let element = Textarea::new(&area)
+                .appearance(false)
+                .px_0()
+                .py_0()
+                .text_size(px(12.))
+                .line_height(px(20.))
+                .font_family(MONO);
+            part = part
+                .child(
+                    div()
+                        .debug_selector(|| "settings-json-text".into())
+                        .rounded(px(8.))
+                        .bg(code)
+                        // The mock's 12 by 16 padding, less what the textarea keeps of its
+                        // own: 8 above, 8 below and 10 at its left.
+                        .pl(px(6.))
+                        .pr(px(16.))
+                        .pt(px(4.))
+                        .pb(px(4.))
+                        .child(element),
+                )
+                .children(error.map(|e| ui::field_problem(e, cx)));
+        }
+        Some(part.into_any_element())
     }
 
     fn focus_of(&mut self, name: String, cx: &mut Context<Self>) -> FocusHandle {
@@ -1232,6 +1381,92 @@ impl FormView {
     }
 }
 
+/// What colours a piece of JSON: the mock's `.json` classes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Token {
+    /// An object's key (`.k`, the syntax's type colour).
+    Key,
+    /// A string value (`.s`).
+    String,
+    /// A number, true, false or null (`.n`).
+    Number,
+    /// `{}[],:` (`.p`).
+    Punct,
+}
+
+/// `text`'s JSON tokens, as byte ranges: what doesn't read as JSON is left out, so it shows in
+/// the text's own colour.
+fn json_tokens(text: &str) -> Vec<(std::ops::Range<usize>, Token)> {
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let start = at;
+        match bytes[at] {
+            b'"' => {
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+                at = (at + 1).min(bytes.len());
+                let next = bytes[at..].iter().find(|b| !b.is_ascii_whitespace());
+                let token = if next == Some(&b':') {
+                    Token::Key
+                } else {
+                    Token::String
+                };
+                out.push((start..at, token));
+            }
+            b'{' | b'}' | b'[' | b']' | b',' | b':' => {
+                at += 1;
+                out.push((start..at, Token::Punct));
+            }
+            b'-' | b'0'..=b'9' => {
+                while at < bytes.len()
+                    && matches!(bytes[at], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
+                    at += 1;
+                }
+                out.push((start..at, Token::Number));
+            }
+            b if b.is_ascii_alphabetic() => {
+                while at < bytes.len() && bytes[at].is_ascii_alphabetic() {
+                    at += 1;
+                }
+                if matches!(&text[start..at], "true" | "false" | "null") {
+                    out.push((start..at, Token::Number));
+                }
+            }
+            _ => at += 1,
+        }
+    }
+    out
+}
+
+/// `text`'s colours from the theme's syntax: keys in its type colour, as the mock's `.json`.
+fn json_colours(text: &str, cx: &App) -> Vec<gpui_component::input::TextDecoration> {
+    let syntax = &cx.theme().highlight_theme;
+    let style = |name: &str| syntax.style(name).unwrap_or_default();
+    let (key, string, number, punct) = (
+        style("type"),
+        style("string"),
+        style("number"),
+        style("punctuation"),
+    );
+    json_tokens(text)
+        .into_iter()
+        .map(|(range, token)| {
+            let style = match token {
+                Token::Key => key,
+                Token::String => string,
+                Token::Number => number,
+                Token::Punct => punct,
+            };
+            gpui_component::input::TextDecoration::new(range, style)
+        })
+        .collect()
+}
+
 /// A multi-line field: the mock's `.input.textarea`, 12/20 mono, at least 64 tall.
 fn area_field(
     area: &Entity<TextareaState>,
@@ -1587,6 +1822,122 @@ mod tests {
         let puts = sent(&open.daemon, "bridges.settings_put");
         assert_eq!(puts.len(), 1);
         assert_eq!(puts[0]["put"]["values"]["my_handle"], "zzz-2");
+    }
+
+    /// Keys, strings, numbers and words, and punctuation, each by its bytes; what isn't JSON
+    /// is left in the text's colour.
+    #[test]
+    fn json_is_coloured_by_its_tokens() {
+        let text = "{\n  \"a\\\"b\": [\"x\", -1.5e3, true, null],\n  \"c\" : nope\n}";
+        let shown: Vec<(&str, Token)> = json_tokens(text)
+            .into_iter()
+            .map(|(r, t)| (&text[r], t))
+            .collect();
+        use Token::*;
+        assert_eq!(
+            shown,
+            vec![
+                ("{", Punct),
+                ("\"a\\\"b\"", Key),
+                (":", Punct),
+                ("[", Punct),
+                ("\"x\"", String),
+                (",", Punct),
+                ("-1.5e3", Number),
+                (",", Punct),
+                ("true", Number),
+                (",", Punct),
+                ("null", Number),
+                ("]", Punct),
+                (",", Punct),
+                ("\"c\"", Key),
+                (":", Punct),
+                ("}", Punct),
+            ]
+        );
+        // An unclosed string ends with the text.
+        assert_eq!(json_tokens("\"ab"), vec![(0..3, String)]);
+    }
+
+    fn json_area(open: &Open, cx: &mut VisualTestContext) -> Entity<TextareaState> {
+        open.form
+            .read_with(cx, |f, _| f.json.as_ref().map(|(a, _)| a.clone()))
+            .expect("Edit as JSON is open")
+    }
+
+    /// Replaces the JSON's text, as a person selecting it all and typing.
+    fn retype_json(open: &Open, text: &str, cx: &mut VisualTestContext) {
+        let area = json_area(open, cx);
+        cx.update(|window, cx| area.update(cx, |a, cx| a.focus(window, cx)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        });
+        cx.simulate_input(text);
+        cx.run_until_parked();
+    }
+
+    /// Edit as JSON shows the form's values with the set secret masked; what is typed there
+    /// sets the fields, and a secret changed there, or text that isn't JSON, says why and
+    /// holds Save back.
+    #[gpui::test]
+    async fn edit_as_json_shows_and_sets_the_values(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        click(cx, "settings-json");
+        let shown = json_area(&open, cx).read_with(cx, |a, _| a.value().to_string());
+        assert_eq!(
+            shown,
+            "{\n  \"api_token\": \"••••••••\",\n  \"channels\": [\"C0123\", \"C0456\"],\n  \"interval_minutes\": 5,\n  \"my_handle\": \"zzz\"\n}"
+        );
+        let colours = json_area(&open, cx).read_with(cx, |a, _| a.decorations().len());
+        assert_eq!(colours, json_tokens(&shown).len());
+
+        let edited = shown.replace("\"zzz\"", "\"zed\"").replace(": 5,", ": 7,");
+        retype_json(&open, &edited, cx);
+        assert_eq!(
+            handle_input(&open, cx).read_with(cx, |i, _| i.value().to_string()),
+            "zed"
+        );
+        let can_save = open
+            .form
+            .read_with(cx, |f, _| f.form.as_ref().unwrap().can_save());
+        assert!(can_save);
+
+        retype_json(&open, &edited.replace("••••••••", "xoxb-1"), cx);
+        let error = open.form.read_with(cx, |f, _| {
+            f.form.as_ref().unwrap().json_error().map(str::to_owned)
+        });
+        assert_eq!(
+            error.as_deref(),
+            Some("api_token: a secret is set with Replace…, not here")
+        );
+        assert!(
+            !open
+                .form
+                .read_with(cx, |f, _| f.form.as_ref().unwrap().can_save())
+        );
+
+        retype_json(&open, "{", cx);
+        let error = open.form.read_with(cx, |f, _| {
+            f.form.as_ref().unwrap().json_error().map(str::to_owned)
+        });
+        assert!(error.is_some_and(|e| e.starts_with("Not JSON")));
+
+        retype_json(&open, &edited, cx);
+        click(cx, "settings-save");
+        until(&open.form, cx, |f| !f.saving).await;
+        let puts = sent(&open.daemon, "bridges.settings_put");
+        assert_eq!(
+            puts[0]["put"]["values"],
+            json!({"channels": ["C0123", "C0456"], "interval_minutes": 7, "my_handle": "zed"})
+        );
+        assert_eq!(
+            puts[0]["put"].get("secrets"),
+            None,
+            "the masked secret isn't sent"
+        );
     }
 
     /// Edits are the window's: they outlive leaving the page while it is open.

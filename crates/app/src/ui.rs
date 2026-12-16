@@ -1092,6 +1092,51 @@ pub fn add_link(
         .into_any_element()
 }
 
+/// A disclosure (the mock's `.disc`): a muted 13/500 label after a chevron, right when shut
+/// and down when open, 28 tall.
+pub fn disclosure(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<SharedString>,
+    open: bool,
+    focus: &gpui::FocusHandle,
+    on_click: impl Fn(&mut gpui::Window, &mut App) + 'static,
+    window: &gpui::Window,
+    cx: &App,
+) -> gpui::AnyElement {
+    use gpui::prelude::FluentBuilder as _;
+    use gpui::{InteractiveElement as _, StatefulInteractiveElement as _};
+    let theme = cx.theme();
+    let (muted, hover) = (theme.muted_foreground, theme.accent);
+    let ring = ring_shown(focus, window);
+    h_flex()
+        .id(id)
+        .relative()
+        .h(px(28.))
+        .gap(px(6.))
+        .pl(px(4.))
+        .pr(px(8.))
+        .ml(px(-4.))
+        .rounded(px(6.))
+        .track_focus(focus)
+        .cursor_pointer()
+        .hover(move |s| s.bg(hover))
+        .child(icon(
+            if open {
+                "chevron-down"
+            } else {
+                "chevron-right"
+            },
+            14,
+            muted,
+        ))
+        .child(text(13., 500, muted, label))
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .when(ring, |s| {
+            s.child(focus_ring_over(6., States::current(cx).surface.0, cx))
+        })
+        .into_any_element()
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::cell::RefCell;

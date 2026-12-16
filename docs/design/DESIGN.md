@@ -357,7 +357,7 @@ Each frame is `mock/png/<frame>.dark.png` and `mock/png/<frame>.light.png`, at 2
 | [`bridge-log`](mock/png/bridge-log.dark.png) | 1440×900 | Bridge · Slack log (command mode) |
 | [`bridge-overview`](mock/png/bridge-overview.dark.png) | 1440×900 | Bridge · Slack (command mode, all fresh) |
 | [`bridge-settings`](mock/png/bridge-settings.dark.png) | 1440×900 | Bridge · GitLab settings (a generated form) |
-| [`bridge-settings-full`](mock/png/bridge-settings-full.dark.png) | 1440×2400 | Bridge · GitLab, the whole page (changed elsewhere) |
+| [`bridge-settings-full`](mock/png/bridge-settings-full.dark.png) | 1440×2560 | Bridge · GitLab, the whole page (changed elsewhere) |
 | [`bridges`](mock/png/bridges.dark.png) | 1440×900 | Bridges · list |
 | [`bridges-empty`](mock/png/bridges-empty.dark.png) | 1440×900 | Bridges · none yet (first run) |
 

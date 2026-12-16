@@ -480,6 +480,11 @@ impl SettingsWindow {
                 .child(group_label_at("What it can do", 40.))
                 .child(capabilities(&facts, cx))
         });
+        let json = self
+            .forms
+            .get(&bridge.id)
+            .cloned()
+            .and_then(|form| form.update(cx, |form, cx| form.json_part(window, cx)));
         let above = has_settings || can_do.is_some();
         let form = self.forms.get(&bridge.id).cloned();
         column()
@@ -493,6 +498,7 @@ impl SettingsWindow {
             .children(coverage)
             .children(settings)
             .children(can_do)
+            .children(json)
             .child(if above {
                 group_label_at("Connection", 40.).into_any_element()
             } else {

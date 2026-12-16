@@ -37,29 +37,6 @@ pub const WIDTH: f32 = 560.;
 /// The form's label column (the mock's `.mform`).
 const LABELS: f32 = 104.;
 
-/// The measure a long argument's hover wraps at.
-const ARG_TIP_MEASURE: f32 = 480.;
-
-/// How many characters of mono 12 fit the bubble's measure.
-fn arg_tip_line(window: &Window) -> usize {
-    let text = window.text_system();
-    let advance = text
-        .em_advance(text.resolve_font(&ui::mono_font()), px(12.))
-        .unwrap_or(px(7.2));
-    (ARG_TIP_MEASURE / f32::from(advance)).floor().max(1.) as usize
-}
-
-/// `whole` in lines of `per_line` characters. gpui's wrap breaks where words do, after `--` or
-/// `-`, which leaves a short first line and reads as a hyphen added; an argument fills each.
-/// A line that runs over (wide characters) still wraps.
-fn filled_lines(whole: &str, per_line: usize) -> Vec<SharedString> {
-    let chars: Vec<char> = whole.chars().collect();
-    chars
-        .chunks(per_line.max(1))
-        .map(|line| line.iter().collect::<String>().into())
-        .collect()
-}
-
 /// An environment row's fields and buttons.
 struct EnvInputs {
     name: Entity<InputState>,
@@ -996,26 +973,8 @@ impl AddDialog {
                 .rounded(px(6.))
                 .bg(theme.secondary)
                 .when(wrong, |s| s.border_1().border_color(failed))
-                .tooltip(move |window, cx| {
-                    let whole = whole.clone();
-                    // As it will be passed: mono, as the chip, each line filled to the measure,
-                    // so gpui's placement keeps it in the window.
-                    gpui_component::tooltip::Tooltip::element(move |window, _| {
-                        let lines = filled_lines(&whole, arg_tip_line(window));
-                        div()
-                            .debug_selector(move || format!("add-arg-tip-{ix}"))
-                            .max_w(px(ARG_TIP_MEASURE))
-                            .mono()
-                            .text_size(px(12.))
-                            .line_height(px(16.))
-                            .children(lines.into_iter().enumerate().map(move |(n, line)| {
-                                div()
-                                    .debug_selector(move || format!("add-arg-tip-{ix}-{n}"))
-                                    .child(line)
-                            }))
-                    })
-                    .build(window, cx)
-                })
+                // As it will be passed: mono, as the chip, whole.
+                .tooltip(ui::whole_text_tip(format!("add-arg-tip-{ix}"), whole))
                 .child(
                     text(12., 400, theme.foreground, arg.clone())
                         .mono()
@@ -2665,20 +2624,6 @@ pub(crate) mod tests {
         cleared(cx, "URL in Mode");
     }
 
-    /// A long argument fills each line of its bubble, its characters all there in order.
-    #[test]
-    fn a_long_argument_fills_each_line() {
-        let whole = format!("--cql={}", "x".repeat(194));
-        let lines = filled_lines(&whole, 66);
-        assert_eq!(
-            lines.iter().map(|l| l.chars().count()).collect::<Vec<_>>(),
-            [66, 66, 66, 2]
-        );
-        assert_eq!(lines.concat(), whole);
-        assert_eq!(filled_lines("--site", 66), ["--site"]);
-        assert_eq!(filled_lines("ab", 0), ["a", "b"]);
-    }
-
     /// Hovers chip `ix` until its bubble shows: the bubble's text's bounds.
     fn hover_chip(cx: &mut VisualTestContext, ix: usize) -> gpui::Bounds<gpui::Pixels> {
         let selector: &'static str = format!("add-arg-{ix}").leak();
@@ -2719,7 +2664,7 @@ pub(crate) mod tests {
         cx.run_until_parked();
         let window = cx.update(|window, _| window.viewport_size());
         let tip = hover_chip(cx, 1);
-        assert!(tip.size.width <= px(ARG_TIP_MEASURE), "{tip:?}");
+        assert!(tip.size.width <= px(ui::TIP_MEASURE), "{tip:?}");
         assert!(
             tip.left() >= px(0.) && tip.right() <= window.width,
             "{tip:?} in {window:?}"
@@ -2728,7 +2673,7 @@ pub(crate) mod tests {
             tip.top() >= px(0.) && tip.bottom() <= window.height,
             "{tip:?} in {window:?}"
         );
-        let per_line = cx.update(|window, _| arg_tip_line(window));
+        let per_line = cx.update(|window, _| ui::tip_line(window));
         let lines = long.chars().count().div_ceil(per_line);
         assert!(lines > 1, "{per_line}");
         assert_eq!(tip.size.height, px(16.) * lines as f32, "filled: {tip:?}");

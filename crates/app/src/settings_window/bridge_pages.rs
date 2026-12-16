@@ -1684,12 +1684,18 @@ fn connection(bridge: &Bridge, at: At, token: Option<AnyElement>, cx: &App) -> i
                 .map(|(ix, (label, value, mono))| {
                     // The label keeps its width on one line; the value takes the rest, cut
                     // with "…" (QA c8e71eb/03: a long program left the label none).
+                    // A mono value (Program, Address) cut is readable whole on hover.
+                    let whole = value.clone();
                     let value = text(if mono { 12. } else { 13. }, 400, muted, value)
                         .flex_1()
                         .min_w_0()
                         .text_right()
                         .truncate()
-                        .when(mono, |s| s.mono());
+                        .when(mono, |s| s.mono())
+                        .id(("connection-value", ix))
+                        .when(mono, |s| {
+                            s.tooltip(ui::whole_text_tip(format!("connection-tip-{ix}"), whole))
+                        });
                     group_row(ix == 0, cx)
                         .child(
                             text(13., 400, fg, label)
@@ -1770,6 +1776,77 @@ mod tests {
         assert!(label.size.width > px(45.), "its text's width: {label:?}");
         assert!(value.left() >= label.right(), "{label:?} {value:?}");
         assert!(value.size.height <= px(20.), "cut, not wrapped: {value:?}");
+    }
+
+    /// QA 34fbb34's note: Connection's program, cut, is readable whole on hover: mono, each
+    /// line filled to the measure, inside the window at Settings' least size.
+    #[gpui::test]
+    fn a_cut_program_is_whole_in_its_bubble(cx: &mut TestAppContext) {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app");
+        let mut fixture: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("inbox.json")).unwrap()).unwrap();
+        let program = format!("/home/someone/src/{}/target/debug/armctl", "a-b".repeat(60));
+        fixture["bridges"][0]["mode"]["program"] = program.clone().into();
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join("long-program.json");
+        std::fs::write(&file, serde_json::to_vec(&fixture).unwrap()).unwrap();
+        let (view, cx) =
+            crate::settings_window::tests::states_from(&file, Page::Bridge(id("slack")), cx);
+        cx.simulate_resize(gpui::size(px(1024.), px(760.)));
+        cx.run_until_parked();
+        view.update(cx, |v, cx| {
+            v.page_scroll.set_offset(gpui::point(px(0.), px(-1e6)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let value = cx.debug_bounds("connection-value-1").expect("Program");
+        cx.simulate_mouse_move(value.center(), None, gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_mouse_move(
+            value.center() + gpui::point(px(1.), px(0.)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let tip = cx
+            .debug_bounds("connection-tip-1")
+            .expect("the whole program");
+        let window = cx.update(|window, _| window.viewport_size());
+        assert!(tip.size.width <= px(ui::TIP_MEASURE), "{tip:?}");
+        assert!(
+            tip.left() >= px(0.) && tip.right() <= window.width,
+            "{tip:?}"
+        );
+        assert!(
+            tip.top() >= px(0.) && tip.bottom() <= window.height,
+            "{tip:?}"
+        );
+        let whole = cx.update(|_, cx| {
+            let bridge = &crate::api::store::Store::global(cx)
+                .unwrap()
+                .read(cx)
+                .bridges()[0];
+            match &bridge.mode {
+                armageddon_proto::local_api::Mode::Command(c) => {
+                    crate::bridges::words::command_line(&c.program, &c.args)
+                }
+                _ => String::new(),
+            }
+        });
+        assert!(whole.starts_with(&program), "{whole}");
+        let per_line = cx.update(|window, _| ui::tip_line(window));
+        let lines = whole.chars().count().div_ceil(per_line);
+        assert!(lines > 1);
+        assert_eq!(tip.size.height, px(16.) * lines as f32, "filled: {tip:?}");
+        for n in 0..lines - 1 {
+            let selector: &'static str = format!("connection-tip-1-{n}").leak();
+            let line = cx.debug_bounds(selector).expect("a line of its own");
+            let full = px(7.2) * per_line as f32;
+            assert!((line.size.width - full).abs() <= px(1.), "{n}: {line:?}");
+        }
     }
 
     const S: fn(u64) -> Option<Duration> = |s| Some(Duration::from_secs(s));

@@ -359,6 +359,29 @@ impl SettingsWindow {
             }
         })
         .detach();
+        // A refusal ⌘S found, or Save as a Save starts, out of view: the page goes to it.
+        cx.subscribe(&form, |this, _, reveal: &form_view::Reveal, cx| {
+            let page = this.page_scroll.bounds();
+            match reveal {
+                // A row's least height: its top this far up the page's bottom is out of view.
+                form_view::Reveal::Problem(top)
+                    if *top < page.top() || *top > page.bottom() - px(44.) =>
+                {
+                    this.put_under_the_bar(*top)
+                }
+                form_view::Reveal::Save(save) if save.top() < page.top() => {
+                    this.put_under_the_bar(save.top())
+                }
+                form_view::Reveal::Save(save) if save.bottom() > page.bottom() => {
+                    let offset = this.page_scroll.offset();
+                    let want = offset.y - (save.bottom() - (page.bottom() - px(16.)));
+                    this.page_scroll.set_offset(gpui::point(offset.x, want));
+                }
+                _ => return,
+            }
+            cx.notify();
+        })
+        .detach();
         self.forms.insert(bridge.id.clone(), form.clone());
         form
     }
@@ -412,16 +435,21 @@ impl SettingsWindow {
             cx.notify();
             return;
         };
-        let page_top = self.page_scroll.bounds().top();
-        if page_top == px(0.) {
+        if self.page_scroll.bounds().top() == px(0.) {
             cx.notify();
             return;
         }
+        self.put_under_the_bar(top);
+        self.scroll_to_settings = false;
+        cx.notify();
+    }
+
+    /// Scrolls the page so what is drawn at `top` (in the window) sits 16 under the bar.
+    fn put_under_the_bar(&mut self, top: gpui::Pixels) {
+        let page_top = self.page_scroll.bounds().top();
         let offset = self.page_scroll.offset();
         let want = offset.y - (top - (page_top + px(16.)));
         self.page_scroll.set_offset(gpui::point(offset.x, want));
-        self.scroll_to_settings = false;
-        cx.notify();
     }
 
     pub fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {

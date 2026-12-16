@@ -779,6 +779,32 @@ impl SettingsForm {
         problems
     }
 
+    /// The first of the app's own refusals that shows, in the form's order: its field and
+    /// "name: message", for Edit as JSON to name and ⌘S to bring into view. The bridge's
+    /// problems aren't among them: they don't hold Save back.
+    pub fn first_problem(&self) -> Option<(usize, String)> {
+        self.sections
+            .iter()
+            .flat_map(|s| s.fields.iter().copied())
+            .find_map(|ix| {
+                let field = self.fields.get(ix)?;
+                let check = (field.touched || self.tried)
+                    .then(|| field.checks().into_iter().next())
+                    .flatten()
+                    .or_else(|| {
+                        (self.tried && field.empty_replace()).then(|| Problem {
+                            message: "Needs a value".into(),
+                            item: None,
+                        })
+                    })?;
+                let name = match check.item {
+                    Some(item) => format!("{}.{item}", field.name()),
+                    None => field.name(),
+                };
+                Some((ix, format!("{name}: {}", check.message)))
+            })
+    }
+
     /// The bridge's problems no field holds, as "path: message", for the top of the form.
     pub fn top_problems(&self) -> &[String] {
         &self.top
@@ -959,6 +985,14 @@ impl SettingsForm {
     }
 
     /// Why Edit as JSON's text doesn't read, if it doesn't.
+    /// Edit as JSON folded shut: text that didn't read goes with it, and no longer holds Save
+    /// back unseen. Open again, it shows the form's values.
+    pub fn close_json(&mut self) {
+        if self.json_error().is_some() {
+            self.json = None;
+        }
+    }
+
     pub fn json_error(&self) -> Option<&str> {
         self.json.as_ref().and_then(|(_, e)| e.as_deref())
     }
@@ -1278,18 +1312,24 @@ fn set_value(map: &mut Map<String, Value>, path: &[String], value: Value) {
 }
 
 fn remove(map: &mut Map<String, Value>, path: &[String]) {
-    let Some((last, parents)) = path.split_last() else {
+    let Some((first, rest)) = path.split_first() else {
         map.clear();
         return;
     };
-    let mut map = map;
-    for key in parents {
-        let Some(Value::Object(inner)) = map.get_mut(key) else {
-            return;
-        };
-        map = inner;
+    if rest.is_empty() {
+        map.remove(first);
+        return;
     }
-    map.remove(last);
+    let Some(Value::Object(inner)) = map.get_mut(first) else {
+        return;
+    };
+    let had = inner.len();
+    remove(inner, rest);
+    // A group this left with none of its keys is left out, as a key is (QA 34fbb34 r8 saved
+    // `"alpha_group": {}`); one the bridge gave empty stays as it came.
+    if had > 0 && inner.is_empty() {
+        map.remove(first);
+    }
 }
 
 #[cfg(test)]
@@ -1534,6 +1574,109 @@ mod tests {
         assert!(put.secrets.is_empty());
         assert!(form.can_save());
         assert_eq!(form.changed_titles(), ["Request budget"]);
+    }
+
+    /// QA 34fbb34/03: a value the form refuses is named for Edit as JSON as an unknown key is,
+    /// the first in the form's order; a field not yet edited only once Save is tried.
+    #[test]
+    fn the_first_refusal_is_named_by_its_key() {
+        let mut form = form_of(
+            json!({"type": "object", "required": ["region"], "properties": {
+                "interval_minutes": {"type": "integer", "title": "Scan every", "minimum": 1,
+                                     "maximum": 60, "x-unit": "min", "x-order": 1},
+                "region": {"type": "string", "title": "Region", "x-order": 2},
+                "retries": {"type": "integer", "title": "Retries", "maximum": 3, "x-order": 3}}}),
+            json!({"interval_minutes": 5}),
+            &[],
+        );
+        assert_eq!(form.first_problem(), None);
+        form.edit_json("{\"interval_minutes\": 99, \"retries\": 9}");
+        assert_eq!(form.json_error(), None);
+        let interval = ix(&form, "interval_minutes");
+        assert_eq!(
+            form.first_problem(),
+            Some((interval, "interval_minutes: At most 60 min".into()))
+        );
+        form.edit_json("{\"interval_minutes\": 7, \"retries\": 9}");
+        assert_eq!(
+            form.first_problem().map(|(_, words)| words),
+            Some("retries: At most 3".into())
+        );
+        form.edit_json("{\"interval_minutes\": 7}");
+        assert_eq!(form.first_problem(), None, "Region isn't edited yet");
+        assert!(!form.try_save());
+        assert_eq!(
+            form.first_problem(),
+            Some((ix(&form, "region"), "region: Needs a value".into()))
+        );
+    }
+
+    /// A group, two plain keys and a map the bridge gave empty.
+    fn grouped(values: Value) -> SettingsForm {
+        form_of(
+            json!({"type": "object", "properties": {
+                "alpha_group": {"type": "object", "title": "Alpha", "properties": {
+                    "a": {"type": "string", "title": "A"},
+                    "b": {"type": "string", "title": "B"}}},
+                "top": {"type": "string", "title": "Top"},
+                "labels": {"type": "object", "title": "Labels",
+                    "additionalProperties": {"type": "string"}}}}),
+            values,
+            &[],
+        )
+    }
+
+    /// QA 34fbb34 (r8): a group the JSON leaves with none of its keys is sent as no key, as a
+    /// key left out is, not as `{}`.
+    #[test]
+    fn a_group_left_empty_in_the_json_is_left_out() {
+        let mut form = grouped(json!({"alpha_group": {"a": "x"}, "top": "t", "labels": {}}));
+        let mut doc: Value = serde_json::from_str(&form.json_text()).unwrap();
+        doc.as_object_mut().unwrap().remove("alpha_group");
+        form.edit_json(&serde_json::to_string(&doc).unwrap());
+        assert_eq!(form.json_error(), None);
+        assert_eq!(
+            values(&form.put(no_secret)),
+            json!({"top": "t", "labels": {}})
+        );
+    }
+
+    /// The same reached in the form: the group's only key emptied.
+    #[test]
+    fn a_group_left_empty_in_the_form_is_left_out() {
+        let mut form = grouped(json!({"alpha_group": {"a": "x"}, "top": "t"}));
+        form.edit(ix(&form, "alpha_group.a"), Draft::Text(String::new()));
+        assert_eq!(values(&form.put(no_secret)), json!({"top": "t"}));
+    }
+
+    /// A group the bridge gave as `{}` comes back as it came through an edit in the JSON.
+    #[test]
+    fn a_group_the_bridge_gave_empty_stays() {
+        let mut form = grouped(json!({"alpha_group": {}, "top": "t"}));
+        form.edit_json(&form.json_text().replace("\"t\"", "\"u\""));
+        assert_eq!(form.json_error(), None);
+        assert_eq!(
+            values(&form.put(no_secret)),
+            json!({"alpha_group": {}, "top": "u"})
+        );
+    }
+
+    /// A group with a key left keeps that key; the bridge's own `{}` comes back as it came.
+    #[test]
+    fn a_group_with_a_key_left_and_the_bridges_empty_map_stay() {
+        let mut form =
+            grouped(json!({"alpha_group": {"a": "x", "b": "y"}, "top": "t", "labels": {}}));
+        form.edit(ix(&form, "alpha_group.a"), Draft::Text(String::new()));
+        assert_eq!(
+            values(&form.put(no_secret)),
+            json!({"alpha_group": {"b": "y"}, "top": "t", "labels": {}})
+        );
+        let mut form = grouped(json!({"top": "t", "labels": {}}));
+        form.edit(ix(&form, "top"), Draft::Text("u".into()));
+        assert_eq!(
+            values(&form.put(no_secret)),
+            json!({"top": "u", "labels": {}})
+        );
     }
 
     #[test]
@@ -1994,11 +2137,12 @@ mod tests {
     fn a_field_left_out_shows_its_default_and_isnt_sent() {
         for (given, kept) in [
             (json!({"my_handle": "zzz"}), json!({"my_handle": "zed"})),
-            // `notify` is the bridge's own object: it goes back, without its null.
+            // `notify` with its one key null is a group with none of its keys set: left out,
+            // as a key is (M3-forms-json), not sent back as `{}`.
             (
                 json!({"my_handle": "zzz", "interval_minutes": null, "region": null,
                        "channels": null, "notify": {"enabled": null}}),
-                json!({"my_handle": "zed", "notify": {}}),
+                json!({"my_handle": "zed"}),
             ),
         ] {
             let mut form = form_of(defaults_schema(), given, &[]);

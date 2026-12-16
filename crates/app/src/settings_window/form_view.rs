@@ -70,6 +70,46 @@ pub struct ToTop;
 
 impl gpui::EventEmitter<ToTop> for FormView {}
 
+/// Something the page brings into view if it is out of it, by where it was last drawn (in the
+/// window).
+pub enum Reveal {
+    /// ⌘S found a reason Save can't save, out of the JSON: the place that says it goes 16
+    /// under the bar (QA 34fbb34/03).
+    Problem(gpui::Pixels),
+    /// A Save started with Save out of view: Save comes in, 16 under the bar from above or
+    /// 16 over the window's bottom from below, where its spinner and then its answer show.
+    Save(gpui::Bounds<gpui::Pixels>),
+}
+
+impl gpui::EventEmitter<Reveal> for FormView {}
+
+/// A place the page can be brought to: a field's row, the line under Edit as JSON, or Save.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Mark {
+    Field(usize),
+    Json,
+    Save,
+}
+
+/// Where each mark was last drawn, in the window.
+type Tops = std::rc::Rc<std::cell::RefCell<HashMap<Mark, gpui::Bounds<gpui::Pixels>>>>;
+
+/// A marker over its parent that keeps the parent's bounds as `mark`'s, each frame it is
+/// drawn. It paints nothing and takes no events.
+fn marker(tops: &Tops, mark: Mark) -> impl IntoElement {
+    let tops = tops.clone();
+    gpui::canvas(
+        move |bounds, _, _| {
+            tops.borrow_mut().insert(mark, bounds);
+        },
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
 pub struct FormView {
     bridge: Bridge,
     load: Load,
@@ -104,6 +144,8 @@ pub struct FormView {
     first_empty: bool,
     /// Edit as JSON's text, while it is open, and what follows its changes.
     json: Option<(Entity<TextareaState>, Subscription)>,
+    /// Where the rows and the JSON's line were last drawn.
+    tops: Tops,
     _inputs: Vec<Subscription>,
     _task: Option<Task<()>>,
     /// Whether the connection was live when the store last changed.
@@ -137,6 +179,7 @@ impl FormView {
             frame,
             first_empty: false,
             json: None,
+            tops: Tops::default(),
             _inputs: Vec::new(),
             _task: None,
             live: false,
@@ -564,6 +607,20 @@ impl FormView {
             return;
         }
         if !form.try_save() {
+            // The reason into view: a refused field's row, else the JSON's line. From the JSON,
+            // its line under the cursor is the reason in view, and nothing moves.
+            let in_json = self.json.as_ref().is_some_and(|(area, _)| {
+                use gpui::Focusable as _;
+                area.focus_handle(cx).is_focused(window)
+            });
+            let mark = match form.first_problem() {
+                Some((ix, _)) => Some(Mark::Field(ix)),
+                None => form.json_error().map(|_| Mark::Json),
+            };
+            let top = mark.and_then(|mark| self.tops.borrow().get(&mark).map(|b| b.top()));
+            if let (false, Some(top)) = (in_json, top) {
+                cx.emit(Reveal::Problem(top));
+            }
             cx.notify();
             return;
         }
@@ -586,6 +643,10 @@ impl FormView {
         self.forget_secrets(window, cx);
         self.saving = true;
         self.failure = None;
+        let save = self.tops.borrow().get(&Mark::Save).copied();
+        if let Some(save) = save {
+            cx.emit(Reveal::Save(save));
+        }
         self._task = Some(cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
             this.update_in(cx, |this, window, cx| {
@@ -646,12 +707,20 @@ impl FormView {
     }
 
     pub fn revert(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(form) = &mut self.form {
-            form.revert();
-            self.failure = None;
-            self.make_inputs(window, cx);
-            cx.notify();
+        let Some(form) = &mut self.form else {
+            return;
+        };
+        form.revert();
+        let text = form.json_text();
+        self.failure = None;
+        self.make_inputs(window, cx);
+        // Edit as JSON goes back too, as folding it shut and open does: left as typed, its next
+        // keystroke would make the edit taken back the draft again (QA 34fbb34/02).
+        if let Some((area, _)) = &self.json {
+            area.clone()
+                .update(cx, |a, cx| a.set_value(text, window, cx));
         }
+        cx.notify();
     }
 
     fn restart_bridge(&mut self, cx: &mut Context<Self>) {
@@ -683,6 +752,9 @@ impl FormView {
     /// Opens or shuts Edit as JSON: open, it shows the form as JSON, secrets masked.
     fn toggle_json(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.json.take().is_some() {
+            if let Some(form) = &mut self.form {
+                form.close_json();
+            }
             cx.notify();
             return;
         }
@@ -766,6 +838,11 @@ impl FormView {
     pub fn json_part(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let form = self.form.as_ref()?;
         let (text, error) = (form.json_text(), form.json_error().map(str::to_owned));
+        // Under the JSON: why it doesn't read, else the first value the form refuses, named by
+        // its key as an unknown key is (QA 34fbb34/03).
+        let line = error
+            .clone()
+            .or_else(|| form.first_problem().map(|(_, words)| words));
         let focus = self.focus_of("json".into(), cx);
         let entity = cx.entity();
         let disclosure = ui::disclosure(
@@ -816,7 +893,13 @@ impl FormView {
                         .pb(px(4.))
                         .child(element),
                 )
-                .children(error.map(|e| ui::field_problem(e, cx)));
+                .children(line.map(|words| {
+                    div()
+                        .relative()
+                        .debug_selector(|| "settings-json-problem".into())
+                        .child(marker(&self.tops, Mark::Json))
+                        .child(ui::field_problem(words, cx))
+                }));
         }
         Some(part.into_any_element())
     }
@@ -1095,6 +1178,7 @@ impl FormView {
         group_row(first, cx)
             .items_start()
             .debug_selector(move || format!("settings-field-{name}"))
+            .child(marker(&self.tops, Mark::Field(ix)))
             .child(label)
             .child(control)
             .into_any_element()
@@ -1490,8 +1574,10 @@ impl FormView {
             ButtonState::Disabled
         };
         h_flex()
+            .relative()
             .mt(px(16.))
             .gap(px(8.))
+            .child(marker(&self.tops, Mark::Save))
             .child(div().flex_1().min_w_0())
             .child(
                 div().debug_selector(|| "settings-revert".into()).child(
@@ -2401,8 +2487,230 @@ mod tests {
         );
     }
 
-    /// A secret that needs a value and has none says so under its buttons when Save checks
-    /// (Confluence's token, not set).
+    /// The page scrolled to `y` (0 its top; a large negative its bottom).
+    fn scroll_page(open: &Open, y: f32, cx: &mut VisualTestContext) {
+        open.view.update(cx, |v, cx| {
+            v.page_scroll.set_offset(gpui::point(px(0.), px(y)));
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    /// Whether what `selector` draws has its top inside the page's visible part.
+    fn in_view(open: &Open, selector: &'static str, cx: &mut VisualTestContext) -> bool {
+        let page = open.view.read_with(cx, |v, _| v.page_scroll.bounds());
+        cx.debug_bounds(selector)
+            .is_some_and(|b| b.top() >= page.top() && b.top() <= page.bottom() - px(44.))
+    }
+
+    fn press_save(cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-s"
+        } else {
+            "ctrl-s"
+        });
+        cx.run_until_parked();
+    }
+
+    /// QA 34fbb34/03: a value the form refuses, typed in Edit as JSON, is named under the JSON
+    /// by its key. ⌘S from the JSON moves nothing (the reason is in view); from anywhere else it
+    /// brings the field into view. Nothing is sent.
+    #[gpui::test]
+    async fn a_refused_value_is_named_at_the_json_and_brought_into_view(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        // Short, so the page scrolls.
+        cx.simulate_resize(gpui::size(px(1024.), px(420.)));
+        cx.run_until_parked();
+        click(cx, "settings-json");
+        let shown = json_area(&open, cx).read_with(cx, |a, _| a.value().to_string());
+        assert!(cx.debug_bounds("settings-json-problem").is_none());
+        retype_json(&open, &shown.replace(": 5,", ": 0,"), cx);
+        let named = open.form.read_with(cx, |f, _| {
+            let form = f.form.as_ref().unwrap();
+            (form.json_error().is_none(), form.first_problem())
+        });
+        let interval = ix(&open.form, "interval_minutes", cx);
+        assert_eq!(
+            named,
+            (
+                true,
+                Some((interval, "interval_minutes: At least 1 min".into()))
+            )
+        );
+        assert!(cx.debug_bounds("settings-json-problem").is_some());
+
+        let before = open.view.read_with(cx, |v, _| v.page_scroll.offset());
+        press_save(cx);
+        let after = open.view.read_with(cx, |v, _| v.page_scroll.offset());
+        assert_eq!(before, after, "from the JSON, nothing moves");
+
+        scroll_page(&open, -1e6, cx);
+        let field = "settings-field-interval_minutes";
+        assert!(!in_view(&open, field, cx), "scrolled past");
+        cx.update(|window, cx| window.blur(cx));
+        press_save(cx);
+        assert!(in_view(&open, field, cx), "⌘S brought it into view");
+        assert!(sent(&open.daemon, "bridges.settings_put").is_empty());
+    }
+
+    /// ⌘S lands on the reason: JSON that doesn't read alone brings its line under the JSON into
+    /// view; with a refused field as well, the field.
+    #[gpui::test]
+    async fn the_save_key_brings_the_jsons_own_error_or_the_field(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        // Short, so the page scrolls.
+        cx.simulate_resize(gpui::size(px(1024.), px(420.)));
+        cx.run_until_parked();
+        type_into(&handle_input(&open, cx), "!", cx);
+        click(cx, "settings-json");
+        let shown = json_area(&open, cx).read_with(cx, |a, _| a.value().to_string());
+        retype_json(&open, "{", cx);
+        let error = open.form.read_with(cx, |f, _| {
+            f.form.as_ref().unwrap().json_error().map(str::to_owned)
+        });
+        assert!(error.is_some_and(|e| e.starts_with("Not JSON")));
+        scroll_page(&open, 0., cx);
+        assert!(!in_view(&open, "settings-json-problem", cx), "below");
+        cx.update(|window, cx| window.blur(cx));
+        press_save(cx);
+        assert!(
+            in_view(&open, "settings-json-problem", cx),
+            "the JSON's line"
+        );
+
+        // A refused field as well (0 typed in the JSON, then the JSON broken): the field.
+        retype_json(&open, &shown.replace(": 5,", ": 0,"), cx);
+        retype_json(&open, "{", cx);
+        let interval = ix(&open.form, "interval_minutes", cx);
+        let both = open.form.read_with(cx, |f, _| {
+            let form = f.form.as_ref().unwrap();
+            (
+                form.json_error().is_some(),
+                form.first_problem().map(|(ix, _)| ix),
+            )
+        });
+        assert_eq!(both, (true, Some(interval)));
+        scroll_page(&open, -1e6, cx);
+        let field = "settings-field-interval_minutes";
+        assert!(!in_view(&open, field, cx), "scrolled past");
+        cx.update(|window, cx| window.blur(cx));
+        press_save(cx);
+        assert!(in_view(&open, field, cx), "the field, not the JSON");
+        assert!(sent(&open.daemon, "bridges.settings_put").is_empty());
+    }
+
+    /// A Save started with Save below the window brings it up, 16 over the window's bottom.
+    #[gpui::test]
+    async fn a_save_started_above_save_brings_it_up(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        cx.simulate_resize(gpui::size(px(1024.), px(420.)));
+        cx.run_until_parked();
+        open.daemon.silence("bridges.settings_put");
+        scroll_page(&open, 0., cx);
+        type_into(&handle_input(&open, cx), "!", cx);
+        let page = open.view.read_with(cx, |v, _| v.page_scroll.bounds());
+        let save = cx.debug_bounds("settings-save").expect("Save");
+        assert!(save.bottom() > page.bottom(), "below: {save:?} {page:?}");
+        press_save(cx);
+        assert!(open.daemon.wait_for("bridges.settings_put", 1));
+        cx.run_until_parked();
+        let save = cx.debug_bounds("settings-save").expect("Save");
+        assert!(
+            (save.bottom() - (page.bottom() - px(16.))).abs() <= px(1.),
+            "16 over the bottom: {save:?} {page:?}"
+        );
+    }
+
+    /// Edit as JSON folded shut with text that doesn't read: the text goes, and Save is the
+    /// form's again; nothing holds it back unseen.
+    #[gpui::test]
+    async fn folding_unread_json_lets_save_go(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        type_into(&handle_input(&open, cx), "!", cx);
+        click(cx, "settings-json");
+        retype_json(&open, "{", cx);
+        let can_save = |cx: &mut VisualTestContext| {
+            open.form
+                .read_with(cx, |f, _| f.form.as_ref().unwrap().can_save())
+        };
+        assert!(!can_save(cx));
+        click(cx, "settings-json");
+        assert!(can_save(cx), "folded: the form's own state");
+        click(cx, "settings-json");
+        let shown = json_area(&open, cx).read_with(cx, |a, _| a.value().to_string());
+        assert!(shown.contains("\"zzz!\""), "{shown}");
+    }
+
+    /// QA 34fbb34/02: Revert puts Edit as JSON back to the saved values, whatever was typed
+    /// there (a value the form takes, or one it refuses), so the next keystroke brings nothing
+    /// back.
+    #[gpui::test]
+    async fn revert_puts_the_json_back(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        click(cx, "settings-json");
+        let shown = json_area(&open, cx).read_with(cx, |a, _| a.value().to_string());
+        let interval = ix(&open.form, "interval_minutes", cx);
+        for edit in [": 9,", ": 5.0,"] {
+            retype_json(&open, &shown.replace(": 5,", edit), cx);
+            let changed = open
+                .form
+                .read_with(cx, |f, _| f.form.as_ref().unwrap().is_changed());
+            assert!(changed, "{edit}");
+            click(cx, "settings-revert");
+            let area = json_area(&open, cx);
+            assert_eq!(
+                area.read_with(cx, |a, _| a.value().to_string()),
+                shown,
+                "{edit}"
+            );
+            let input = open.form.read_with(cx, |f, _| f.texts[&interval].clone());
+            assert_eq!(input.read_with(cx, |i, _| i.value().to_string()), "5");
+            // One keystroke more in the JSON: still nothing to save.
+            cx.update(|window, cx| area.update(cx, |a, cx| a.focus(window, cx)));
+            cx.simulate_input(" ");
+            cx.run_until_parked();
+            let changed = open
+                .form
+                .read_with(cx, |f, _| f.form.as_ref().unwrap().is_changed());
+            assert!(!changed, "{edit}: the edit taken back came back");
+        }
+    }
+
+    /// QA 34fbb34's note: a Save started from the bottom of the page, at 1024 wide, brings Save
+    /// into view; waiting on the bridge, Save shows it (busy, its spinner before its label),
+    /// and it isn't sent twice, by a click or the key.
+    #[gpui::test]
+    async fn a_save_under_way_shows_it_and_isnt_sent_twice(cx: &mut TestAppContext) {
+        let (open, cx) = slack(cx).await;
+        cx.simulate_resize(gpui::size(px(1024.), px(420.)));
+        cx.run_until_parked();
+        open.daemon.silence("bridges.settings_put");
+        type_into(&handle_input(&open, cx), "!", cx);
+        let ready = cx.debug_bounds("settings-save").expect("Save");
+        scroll_page(&open, -1e6, cx);
+        let whole = |cx: &mut VisualTestContext| {
+            let page = open.view.read_with(cx, |v, _| v.page_scroll.bounds());
+            let save = cx.debug_bounds("settings-save").expect("Save");
+            save.top() >= page.top() && save.bottom() <= page.bottom()
+        };
+        assert!(!whole(cx), "Save scrolled out of view");
+        cx.update(|window, cx| window.blur(cx));
+        press_save(cx);
+        assert!(open.daemon.wait_for("bridges.settings_put", 1));
+        cx.run_until_parked();
+        assert!(!saved(&open, cx), "waiting");
+        assert!(whole(cx), "Save in view");
+        let busy = cx.debug_bounds("settings-save").expect("Save");
+        assert_eq!(
+            busy.size.width - ready.size.width,
+            px(20.),
+            "the spinner and its gap: {ready:?} then {busy:?}"
+        );
+        click(cx, "settings-save");
+        press_save(cx);
+        assert_eq!(sent(&open.daemon, "bridges.settings_put").len(), 1);
+    }
+
     #[gpui::test]
     async fn a_secrets_problem_shows_under_it(cx: &mut TestAppContext) {
         let (open, cx) = slack(cx).await;

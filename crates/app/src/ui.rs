@@ -50,6 +50,63 @@ pub fn icon(name: &str, size: u32, color: Hsla) -> gpui::Svg {
         .text_color(color)
 }
 
+/// The measure a cut mono value's bubble fills its lines to.
+pub const TIP_MEASURE: f32 = 480.;
+
+/// How many characters of mono 12 fit [`TIP_MEASURE`].
+pub fn tip_line(window: &gpui::Window) -> usize {
+    let text = window.text_system();
+    let advance = text
+        .em_advance(text.resolve_font(&mono_font()), px(12.))
+        .unwrap_or(px(7.2));
+    (TIP_MEASURE / f32::from(advance)).floor().max(1.) as usize
+}
+
+/// `whole` in lines of `per_line` characters. gpui's wrap breaks where words do, after `--` or
+/// `-`, which leaves a short first line and reads as a hyphen added; a value fills each. A line
+/// that runs over (wide characters) still wraps.
+pub fn filled_lines(whole: &str, per_line: usize) -> Vec<SharedString> {
+    let chars: Vec<char> = whole.chars().collect();
+    chars
+        .chunks(per_line.max(1))
+        .map(|line| line.iter().collect::<String>().into())
+        .collect()
+}
+
+/// The hover bubble of a mono value cut with "…" (an argument's chip, Connection's program):
+/// the whole of it, mono 12 on 16, each line filled to the measure, so gpui's placement keeps
+/// it in the window. `selector` names the bubble for tests, and `{selector}-{n}` its lines.
+pub fn whole_text_tip(
+    selector: String,
+    whole: impl Into<SharedString>,
+) -> impl Fn(&mut gpui::Window, &mut App) -> gpui::AnyView + 'static {
+    let whole: SharedString = whole.into();
+    move |window, cx| {
+        let (selector, whole) = (selector.clone(), whole.clone());
+        gpui_component::tooltip::Tooltip::element(move |window, _| {
+            use gpui::{InteractiveElement as _, ParentElement as _};
+            let lines = filled_lines(&whole, tip_line(window));
+            let each = selector.clone();
+            div()
+                .debug_selector({
+                    let selector = selector.clone();
+                    move || selector
+                })
+                .max_w(px(TIP_MEASURE))
+                .mono()
+                .text_size(px(12.))
+                .line_height(px(16.))
+                .children(lines.into_iter().enumerate().map(move |(n, line)| {
+                    let each = each.clone();
+                    div()
+                        .debug_selector(move || format!("{each}-{n}"))
+                        .child(line)
+                }))
+        })
+        .build(window, cx)
+    }
+}
+
 /// `StyledExt::mono`'s font, for text shaped by hand.
 pub fn mono_font() -> gpui::Font {
     gpui::Font {
@@ -1161,6 +1218,20 @@ pub(crate) mod tests {
     use gpui_component::{Theme, ThemeMode};
 
     use super::*;
+
+    /// A long value fills each line of its bubble, its characters all there in order.
+    #[test]
+    fn a_long_value_fills_each_line() {
+        let whole = format!("--cql={}", "x".repeat(194));
+        let lines = filled_lines(&whole, 66);
+        assert_eq!(
+            lines.iter().map(|l| l.chars().count()).collect::<Vec<_>>(),
+            [66, 66, 66, 2]
+        );
+        assert_eq!(lines.concat(), whole);
+        assert_eq!(filled_lines("--site", 66), ["--site"]);
+        assert_eq!(filled_lines("ab", 0), ["a", "b"]);
+    }
 
     /// QA 453b516: mono shows what it holds. The helper sets the face with its ligatures off,
     /// so `>=` stays two characters.

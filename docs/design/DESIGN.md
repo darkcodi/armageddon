@@ -348,6 +348,10 @@ connected".
 - **Save's other errors,** at the top: "{name} can't be reached, so nothing was saved", "{name}
   didn't answer in time. Its settings may have changed", "This app can't change settings",
   else "Couldn't save: {code}".
+- **⌘S** when Save can't save brings the reason into view, 16 px under the bar: the first field
+  with a problem, else the JSON's problem line. From inside the JSON, that line is already in
+  view and nothing moves. A Save started while Save is out of view brings Save into view, where
+  its spinner and then its answer show.
 - **Bars** over the form, as `.banner`: rotate-cw "**Restart required** · the new base URL is
   used after a restart" (one field, by its title; with more, "the new settings are used after
   a restart"), with *Restart* for a command bridge; a URL bridge's says "…is used once {name}
@@ -357,7 +361,10 @@ connected".
 - **Edit as JSON** shows the values in the form's order, coloured as code; a secret is
   "••••••••". Its problems: "Not JSON: {why}", "Not an object", "{key}: a secret is changed
   with Replace… or Clear, not here", "{key}: can't be changed", "{key}: not a value this field
-  takes", "{key}: not a setting of {name}". A key left out goes back to its default.
+  takes", "{key}: not a setting of {name}", and a value its field refuses, in the field's own
+  words ("{key}: At most 60 min"). A key left out goes back to its default, and a group left
+  with none of its keys is left out too. Folded shut, text that doesn't parse is dropped: the
+  form keeps what was read before it.
 - **Offline, or without the capability,** Save, Revert, Replace…, Clear, Restart and Reload
   are disabled; the form stays readable. Edits are the window's until Save: they outlive
   leaving the page, and go with the window.

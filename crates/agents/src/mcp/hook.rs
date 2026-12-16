@@ -414,6 +414,13 @@ fn system(s: &str) -> bool {
     DEV_FILES.contains(&s) || SYSTEM_TREES.iter().any(|t| p.starts_with(t))
 }
 
+/// The deny for a `cd` with no folder.
+pub const CD_HOME: &str = "Bash may touch only the worktree: cd with no folder goes to the \
+                           home folder, outside the worktree.";
+/// The deny for `cd -`.
+pub const CD_BACK: &str = "Bash may touch only the worktree: cd - goes back to the folder \
+                           before, which may be outside the worktree.";
+
 fn bash(cmd: &str, worktree: &Path) -> Verdict {
     let deny = |w: &str| {
         Verdict::Deny(format!(
@@ -445,8 +452,8 @@ fn bash(cmd: &str, worktree: &Path) -> Verdict {
             }
         }
         match ts.get(j).cloned().flatten().as_deref() {
-            None => return deny("cd"),
-            Some("-") => return deny("cd -"),
+            None => return Verdict::Deny(CD_HOME.to_owned()),
+            Some("-") => return Verdict::Deny(CD_BACK.to_owned()),
             Some(_) => {}
         }
     }

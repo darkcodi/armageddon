@@ -225,11 +225,22 @@ async fn without_its_secret_or_its_socket_it_exits_with_a_line() {
     let (code, stderr) = relay(&socket, None).exit().await;
     assert_eq!(code, 1);
     assert!(stderr.contains(SECRET_ENV), "{stderr}");
-    let (code, stderr) = relay(&d.path().join("missing.sock"), Some("x"))
-        .exit()
-        .await;
+    // An empty secret is no secret.
+    let (code, stderr) = relay(&socket, Some("")).exit().await;
     assert_eq!(code, 1);
-    assert!(stderr.starts_with("armctl mcp: "), "{stderr}");
+    assert_eq!(
+        stderr.trim_end(),
+        format!("armctl mcp: no {SECRET_ENV} in the environment")
+    );
+    // The line names the socket it couldn't reach.
+    let missing = d.path().join("missing.sock");
+    let (code, stderr) = relay(&missing, Some("x")).exit().await;
+    assert_eq!(code, 1);
+    let want = format!(
+        "armctl mcp: couldn't reach the run's endpoint at {}: ",
+        missing.display()
+    );
+    assert!(stderr.starts_with(&want), "{stderr}");
     drop(e);
 }
 

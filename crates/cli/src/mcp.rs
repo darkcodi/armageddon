@@ -15,7 +15,10 @@ pub struct Args {
 }
 
 pub fn run(args: Args) -> ExitCode {
-    let Ok(secret) = std::env::var(endpoint::SECRET_ENV) else {
+    let Some(secret) = std::env::var(endpoint::SECRET_ENV)
+        .ok()
+        .filter(|s| !s.is_empty())
+    else {
         eprintln!("armctl mcp: no {} in the environment", endpoint::SECRET_ENV);
         return ExitCode::FAILURE;
     };

@@ -78,6 +78,50 @@ async fn bind_makes_a_private_socket_with_a_random_name_in_a_private_folder() {
     assert!(!path.exists(), "dropping an endpoint removes its socket");
 }
 
+/// A folder in `base` whose socket path is `len` bytes long.
+fn folder_for(base: &Path, len: usize) -> std::path::PathBuf {
+    // `<base>/<name>/<16 hex>.sock`.
+    let used = base.as_os_str().len() + 1 + 1 + 21;
+    assert!(
+        used < len,
+        "the test's temporary folder is too long: {}",
+        base.display()
+    );
+    base.join("d".repeat(len - used))
+}
+
+#[tokio::test]
+async fn a_socket_path_one_byte_too_long_is_refused_naming_it() {
+    let d = dir();
+    let max = endpoint::MAX_SOCKET_PATH;
+    let over = folder_for(d.path(), max + 1);
+    let e = Endpoint::bind(&over).err().unwrap();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        e.to_string(),
+        format!(
+            "the endpoint's socket path is {} bytes, more than the {max} a Unix socket allows \
+             here: {}/<16 hex>.sock",
+            max + 1,
+            over.display()
+        )
+    );
+    assert!(endpoint::check_dir(&over).is_err());
+    assert!(!over.exists(), "nothing is made for a path that can't bind");
+    // At the limit, it binds.
+    let fits = folder_for(d.path(), max);
+    endpoint::check_dir(&fits).unwrap();
+    let ep = Endpoint::bind(&fits).unwrap();
+    assert_eq!(ep.path().as_os_str().len(), max);
+    assert!(ep.path().exists());
+}
+
+#[test]
+fn the_limit_is_each_systems_sun_path_less_its_nul() {
+    let want = if cfg!(target_os = "macos") { 103 } else { 107 };
+    assert_eq!(endpoint::MAX_SOCKET_PATH, want);
+}
+
 #[tokio::test]
 async fn an_accept_stopped_before_anyone_connects_leaves_no_socket() {
     let d = dir();

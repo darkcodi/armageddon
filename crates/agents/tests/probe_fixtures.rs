@@ -539,6 +539,33 @@ fn endpoint_fails_when_the_secret_is_in_a_file() {
 }
 
 #[test]
+fn endpoint_fails_when_it_bound_in_the_data_folder_or_left_its_folder() {
+    // Evidence from before these facts were kept still reads as it did.
+    assert_eq!(
+        verdict("endpoint", &recorded("endpoint").evidence).status,
+        Status::Pass
+    );
+    for (fact, words) in [
+        (
+            "endpoint_in_data_folder",
+            "the endpoint bound under the data folder",
+        ),
+        (
+            "endpoint_folder_left",
+            "the endpoint's folder was left behind",
+        ),
+    ] {
+        let mut ev = recorded("endpoint").evidence;
+        endpoint_run(&mut ev)
+            .facts
+            .insert(fact.into(), json!(false));
+        assert_eq!(verdict("endpoint", &ev).status, Status::Pass, "{fact}");
+        endpoint_run(&mut ev).facts.insert(fact.into(), json!(true));
+        fails("endpoint", &ev, words);
+    }
+}
+
+#[test]
 fn endpoint_is_untested_when_the_transcript_wasnt_searched() {
     let mut ev = recorded("endpoint").evidence;
     endpoint_run(&mut ev)

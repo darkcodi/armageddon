@@ -8,9 +8,11 @@
 //! Every run asks for a [`Permit`] with its most (its `--max-budget-usd`), when it has a
 //! budget. It starts when its role and the total both have a slot and, where a daily cap
 //! is set, today's spending, plus what is reserved, plus its most, fits the day. Under a
-//! cap a run must have a budget ([`Refused::NoBudget`]), so the cap stays exact. Otherwise
-//! it waits, first in first out in its role; one role's queue never holds up another's. A
-//! day that can't fit it makes it wait for the next local midnight.
+//! cap a run must have a budget ([`Refused::NoBudget`]), so the cap holds, with two limits:
+//! runs already going when a cap is set finish without one, so that day can pass it; and
+//! `--max-budget-usd` can overshoot by one call. Otherwise it waits, first in first out in
+//! its role; one role's queue never holds up another's. A day that can't fit it makes it
+//! wait for the next local midnight.
 //!
 //! A run is reserved in the [`Ledger`] before it starts, and charged what it cost when it
 //! ends, even past its most (`--max-budget-usd` can overshoot by one call), cap or no cap:
@@ -453,6 +455,7 @@ impl Governor {
     pub fn set_limits(&self, limits: Limits) {
         let mut s = self.shared.today();
         s.limits = limits;
+        s.refuse_never();
         s.dispatch();
     }
 }

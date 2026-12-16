@@ -60,6 +60,9 @@ pub struct ProbeConfig {
     pub deadline: Duration,
     /// The probe stops starting checks once it has spent this much.
     pub budget_usd: f64,
+    /// Where the endpoint check makes the short private folder it binds its socket in: the
+    /// system's temporary folder, so the socket's path fits whatever the data folder's is.
+    pub socket_root: PathBuf,
 }
 
 impl ProbeConfig {
@@ -79,6 +82,7 @@ impl ProbeConfig {
             only: Vec::new(),
             deadline: Duration::from_secs(240),
             budget_usd: 1.0,
+            socket_root: std::env::temp_dir(),
         }
     }
 

@@ -81,7 +81,15 @@ pub fn connect(
     input: impl BufRead + Send + 'static,
     output: impl Write + Send + 'static,
 ) -> io::Result<()> {
-    let mut stream = UnixStream::connect(socket)?;
+    let mut stream = UnixStream::connect(socket).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "couldn't reach the run's endpoint at {}: {e}",
+                socket.display()
+            ),
+        )
+    })?;
     stream.write_all(secret.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.flush()?;

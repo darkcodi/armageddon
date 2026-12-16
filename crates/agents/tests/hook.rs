@@ -7,6 +7,7 @@
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 
+use armageddon_agents::mcp::hook;
 use armageddon_agents::mcp::hook::{
     Class, Fence, MAX_INPUT, Verdict, builtin_class, class, judge, resolve, words,
 };
@@ -467,6 +468,18 @@ fn the_worktrees_git_folder_is_denied() {
         "cd src && cargo test",
     ] {
         assert_eq!(bash(&t, cmd), Verdict::Pass, "{cmd}");
+    }
+}
+
+#[test]
+fn a_cd_with_no_folder_says_where_it_would_go() {
+    let t = tree();
+    for cmd in ["cd", "cd -L", "cd `echo /`", "cd && rm -rf x", "cd -- "] {
+        assert_eq!(denied(&bash(&t, cmd)), hook::CD_HOME, "{cmd}");
+    }
+    assert!(hook::CD_HOME.contains("goes to the home folder"));
+    for cmd in ["cd -", "cd -P - && touch x", "cd -- -"] {
+        assert_eq!(denied(&bash(&t, cmd)), hook::CD_BACK, "{cmd}");
     }
 }
 

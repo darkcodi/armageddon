@@ -25,6 +25,20 @@
 //!   still live as failed, since no run goes on without its tools.
 //!
 //! The secret is kept in memory, and in no file.
+//!
+//! # Where it binds
+//!
+//! A Unix socket's path is short: at most [`MAX_SOCKET_PATH`] bytes, 107 on Linux and 103 on
+//! macOS. The socket is `<folder>/<16 hex>.sock`, 22 bytes past the folder, so the folder's
+//! path must leave room for that: 81 bytes at most on macOS, the tighter of the two.
+//! [`check_dir`] says whether a folder does, naming the path and its length when it
+//! doesn't, and [`Endpoint::bind`] checks it before making anything.
+//!
+//! - **The daemon's endpoint folder** (chosen when the daemon first starts runs) is a short
+//!   private folder of its own that passes [`check_dir`] on both systems, checked when the
+//!   daemon starts: never one under the data folder, whose path is the person's to choose.
+//! - **The probe** binds in a fresh 0700 folder of its own in the system's temporary folder,
+//!   removed when its check ends.
 
 use std::fs;
 use std::io;
@@ -51,6 +65,33 @@ pub const DEADLINE: Duration = Duration::from_secs(10);
 pub const ATTEMPT_TIME: Duration = Duration::from_secs(5);
 /// The longest secret line read.
 pub const SECRET_LINE_MAX: usize = 128;
+/// The longest path a Unix socket can bind here, in bytes: `sun_path` less its NUL.
+#[cfg(target_os = "macos")]
+pub const MAX_SOCKET_PATH: usize = 103;
+/// The longest path a Unix socket can bind here, in bytes: `sun_path` less its NUL.
+#[cfg(not(target_os = "macos"))]
+pub const MAX_SOCKET_PATH: usize = 107;
+
+/// The socket's name in its folder, with a stand-in for its random part.
+const NAME_SHOWN: &str = "<16 hex>.sock";
+
+/// Whether a socket of the endpoint's in `dir` fits [`MAX_SOCKET_PATH`]. When it doesn't, the
+/// words name the path and its length.
+pub fn check_dir(dir: &Path) -> io::Result<()> {
+    // As long as any name `bind` makes: 16 hex digits and `.sock`.
+    let len = dir.join("0123456789abcdef.sock").as_os_str().len();
+    if len <= MAX_SOCKET_PATH {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "the endpoint's socket path is {len} bytes, more than the {MAX_SOCKET_PATH} a Unix \
+             socket allows here: {}",
+            dir.join(NAME_SHOWN).display()
+        ),
+    ))
+}
 
 /// How an endpoint ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,6 +166,7 @@ impl Endpoint {
     /// Binds a socket with a random name in `dir`, which the caller chooses: the daemon's
     /// runtime folder, or a test's own.
     pub fn bind(dir: &Path) -> io::Result<Self> {
+        check_dir(dir)?;
         private_dir(dir)?;
         let path = dir.join(format!("{}.sock", random_hex(8)?));
         let listener = UnixListener::bind(&path)?;

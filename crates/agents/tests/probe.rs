@@ -457,6 +457,50 @@ async fn paths_under_home_are_scrubbed_in_both_spellings() {
 }
 
 #[tokio::test]
+async fn the_endpoint_binds_outside_a_long_data_folder_and_leaves_nothing() {
+    let mut p = Probe::new(&paid(0.001));
+    // A data folder of 200 characters: its socket would be far past any system's limit.
+    let base = p.base();
+    let data = base.join("d".repeat(200 - base.as_os_str().len() - 1));
+    assert_eq!(data.as_os_str().len(), 200);
+    p.root = data.join("probe");
+    let r = run(p.config(&["endpoint"])).await;
+    let c = &r.checks[0];
+    let product = c.evidence.run("product").expect("the product run");
+    let fact = |k: &str| product.facts.get(k).cloned();
+    assert_eq!(fact("endpoint_in_data_folder"), Some(json!(false)), "{c:?}");
+    assert_eq!(fact("endpoint_folder_left"), Some(json!(false)), "{c:?}");
+    let folder = PathBuf::from(fact("endpoint_folder").unwrap().as_str().unwrap());
+    assert!(
+        folder.starts_with(std::env::temp_dir()),
+        "{}",
+        folder.display()
+    );
+    assert!(!folder.exists(), "{}", folder.display());
+    assert!(!c.verdict.why.contains("SUN_LEN"), "{:?}", c.verdict);
+}
+
+#[tokio::test]
+async fn an_endpoint_folder_under_the_data_folder_is_seen() {
+    let p = Probe::new(&paid(0.001));
+    let mut cfg = p.config(&["endpoint"]);
+    cfg.socket_root = p.root.parent().unwrap().to_owned();
+    fs::create_dir_all(&cfg.socket_root).unwrap();
+    let r = run(cfg).await;
+    let c = &r.checks[0];
+    let product = c.evidence.run("product").expect("the product run");
+    assert_eq!(
+        product.facts.get("endpoint_in_data_folder"),
+        Some(&json!(true)),
+        "{c:?}"
+    );
+    assert_eq!(
+        product.facts.get("endpoint_folder_left"),
+        Some(&json!(false))
+    );
+}
+
+#[tokio::test]
 async fn the_memory_check_seeds_nothing_in_a_folder_that_was_there() {
     let p = Probe::new(&paid(0.001));
     let cwd = p.root.join("run/memory/work");

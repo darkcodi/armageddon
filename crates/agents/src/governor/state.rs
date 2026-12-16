@@ -177,6 +177,31 @@ impl State {
         q.len() != before
     }
 
+    /// Refuses every waiter, wherever it is in its queue, that can now never start: new
+    /// limits can turn its role off, or set a cap it has no budget for or is more than.
+    pub fn refuse_never(&mut self) {
+        let refused: Vec<(Role, u64, Refused)> = self
+            .queues
+            .iter()
+            .flat_map(|(r, q)| q.iter().map(move |w| (*r, w)))
+            .filter_map(|(r, w)| self.never(r, w.most).map(|why| (r, w.key, why)))
+            .collect();
+        for (role, key, why) in refused {
+            let Some(q) = self.queues.get_mut(&role) else {
+                continue;
+            };
+            let Some(i) = q.iter().position(|w| w.key == key) else {
+                continue;
+            };
+            if let Some(mut w) = q.remove(i)
+                && let Some(tx) = w.tx.take()
+            {
+                // A waiter gone already is undone by its own guard.
+                let _ = tx.send(Err(why));
+            }
+        }
+    }
+
     /// Admits every queue's head that fits, in the order they asked, until none does. Only a
     /// role's head is considered: one role's queue never holds up another's, and within a
     /// role it is first in, first out.

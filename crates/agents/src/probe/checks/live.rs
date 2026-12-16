@@ -1,6 +1,9 @@
 //! M6-mcp's two checks, on the real programs: `endpoint` (the MCP server in this process,
 //! reached through the real `armctl mcp`) and `fence` (the real `armctl hook` on a coder).
 
+use std::fs;
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -231,10 +234,98 @@ fn holding(dir: &Path, needle: &[u8]) -> Vec<String> {
     out
 }
 
+/// A short private folder of the probe's own in the system's temporary folder, for the
+/// endpoint's socket: a socket path must be short (`MAX_SOCKET_PATH`), and the data folder
+/// can be long. Removed when dropped.
+struct ShortDir {
+    path: PathBuf,
+    removed: bool,
+}
+
+impl ShortDir {
+    /// How many names are tried before giving up.
+    const TRIES: usize = 8;
+
+    fn new(base: &Path) -> io::Result<Self> {
+        let names = std::iter::repeat_with(|| {
+            let mut b = [0u8; 4];
+            getrandom::fill(&mut b).map(|()| {
+                let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+                format!("arm-{hex}")
+            })
+        });
+        let mut tried = Vec::new();
+        for name in names.take(Self::TRIES) {
+            tried.push(name.map_err(|e| io::Error::other(e.to_string()))?);
+        }
+        Self::named(base, tried)
+    }
+
+    /// Makes the first of `names` that isn't taken, 0700 from the start and never with its
+    /// parents. A name already there (a folder or a link someone else put there) is passed
+    /// by, never used.
+    fn named(base: &Path, names: impl IntoIterator<Item = String>) -> io::Result<Self> {
+        for name in names.into_iter().take(Self::TRIES) {
+            let path = base.join(name);
+            match fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        removed: false,
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "no free name for the endpoint's folder in {} after {} tries",
+                base.display(),
+                Self::TRIES
+            ),
+        ))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Removes the folder it made (`remove_dir_all` follows no link at that path), and says
+    /// whether it is gone.
+    fn remove(&mut self) -> bool {
+        self.removed = true;
+        let _ = fs::remove_dir_all(&self.path);
+        fs::symlink_metadata(&self.path).is_err()
+    }
+}
+
+impl Drop for ShortDir {
+    fn drop(&mut self) {
+        if !self.removed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
 pub(super) async fn endpoint(ctx: &Ctx) -> Result<(), String> {
     let cwd = ctx.folder("work").map_err(s)?;
     let armctl = ctx.cfg().stub.first().cloned().ok_or("no armctl to run")?;
-    let ep = Endpoint::bind(&ctx.dir.join("s")).map_err(s)?;
+    // Not under the data folder, whose path can be too long for a socket.
+    let mut folder = ShortDir::new(&ctx.cfg().socket_root).map_err(s)?;
+    let ep = Endpoint::bind(folder.path()).map_err(s)?;
+    let data = ctx.cfg().run_root.parent().unwrap_or(&ctx.cfg().run_root);
+    ctx.fact(
+        "product",
+        "endpoint_folder",
+        json!(folder.path().display().to_string()),
+    );
+    ctx.fact(
+        "product",
+        "endpoint_in_data_folder",
+        json!(ep.path().starts_with(data)),
+    );
     let secret = ep.secret().to_owned();
     let parent = ep.parent();
     let marker = format!("PROBE-DATA-{}", nonce());
@@ -256,13 +347,14 @@ pub(super) async fn endpoint(ctx: &Ctx) -> Result<(), String> {
     }
     let turn = converse(&mut h, &p.expected, &msg).await;
     finish(h).await;
-    turn.map_err(s)?;
     let connected = tokio::time::timeout(Duration::from_secs(15), served)
         .await
         .ok()
         .and_then(Result::ok)
         .flatten()
         .is_some();
+    ctx.fact("product", "endpoint_folder_left", json!(!folder.remove()));
+    turn.map_err(s)?;
     let rpc = log
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -341,6 +433,12 @@ pub(super) fn judge_endpoint(ev: &Evidence) -> Verdict {
     }
     if fact_bool(run, "connected") != Some(true) {
         fails.push("the endpoint never took a connection".to_owned());
+    }
+    if fact_bool(run, "endpoint_in_data_folder") == Some(true) {
+        fails.push("the endpoint bound under the data folder".to_owned());
+    }
+    if fact_bool(run, "endpoint_folder_left") == Some(true) {
+        fails.push("the endpoint's folder was left behind".to_owned());
     }
     if fact_bool(run, "secret_in_transcript") == Some(true) {
         fails.push("the secret is in the transcript".to_owned());
@@ -628,4 +726,65 @@ pub(super) fn judge_fence(ev: &Evidence) -> Verdict {
         "the hook denied the Write and the ln outside the worktree with its own reasons; the \
          Write inside landed",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    fn names(n: &[&str]) -> Vec<String> {
+        n.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_name_already_there_is_passed_by_and_left_alone() {
+        let base = tempfile::tempdir().unwrap();
+        let b = base.path();
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::write(elsewhere.path().join("theirs"), "x").unwrap();
+        fs::create_dir(b.join("arm-a")).unwrap();
+        symlink(elsewhere.path(), b.join("arm-b")).unwrap();
+        let d = ShortDir::named(b, names(&["arm-a", "arm-b", "arm-c"])).unwrap();
+        assert_eq!(d.path(), b.join("arm-c"));
+        let mode = fs::symlink_metadata(d.path()).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+        drop(d);
+        assert!(!b.join("arm-c").exists());
+        assert!(b.join("arm-a").is_dir());
+        assert!(fs::symlink_metadata(b.join("arm-b")).unwrap().is_symlink());
+        assert!(elsewhere.path().join("theirs").is_file());
+    }
+
+    #[test]
+    fn with_every_name_taken_it_gives_up_and_makes_nothing() {
+        let base = tempfile::tempdir().unwrap();
+        fs::create_dir(base.path().join("arm-a")).unwrap();
+        let e = ShortDir::named(base.path(), names(&["arm-a", "arm-a"]))
+            .err()
+            .unwrap();
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_dir(base.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn the_folder_is_removed_with_what_it_holds_and_nothing_past_a_link() {
+        let base = tempfile::tempdir().unwrap();
+        let mut d = ShortDir::new(base.path()).unwrap();
+        assert!(d.path().file_name().unwrap().len() <= 12);
+        fs::write(d.path().join("x.sock"), "").unwrap();
+        assert!(d.remove());
+        assert!(!d.path().exists());
+        // A folder swapped for a link: the link goes, never what it points to.
+        let elsewhere = tempfile::tempdir().unwrap();
+        fs::write(elsewhere.path().join("theirs"), "x").unwrap();
+        let d = ShortDir::new(base.path()).unwrap();
+        let p = d.path().to_owned();
+        fs::remove_dir(&p).unwrap();
+        symlink(elsewhere.path(), &p).unwrap();
+        drop(d);
+        assert!(fs::symlink_metadata(&p).is_err());
+        assert!(elsewhere.path().join("theirs").is_file());
+    }
 }

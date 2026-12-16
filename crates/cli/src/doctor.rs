@@ -22,8 +22,8 @@ pub struct Args {
     /// Print the whole report, evidence included, as JSON.
     #[arg(long, requires = "probe")]
     json: bool,
-    /// Run only these checks.
-    #[arg(long, value_name = "CHECK", requires = "probe")]
+    /// Run only these checks: `--only a,b`, or `--only a --only b`.
+    #[arg(long, value_name = "CHECK", requires = "probe", value_delimiter = ',')]
     only: Vec<String>,
     /// Armageddon's data folder; the probe works in its `probe/` folder.
     #[arg(long, value_name = "DIR")]
@@ -369,6 +369,10 @@ mod tests {
         let a = parse(&["--probe", "--json", "--only", "tools", "--only", "mcp"]).unwrap();
         assert!(a.probe && a.json);
         assert_eq!(a.only, ["tools", "mcp"]);
+        let a = parse(&["--probe", "--only", "endpoint,fence"]).unwrap();
+        assert_eq!(a.only, ["endpoint", "fence"]);
+        let a = parse(&["--probe", "--only", "endpoint,fence", "--only", "tools"]).unwrap();
+        assert_eq!(a.only, ["endpoint", "fence", "tools"]);
         assert_eq!(a.model, "haiku");
         assert!(parse(&["--json"]).is_err(), "--json needs --probe");
         let a = parse(&["probe-stub", "hook", "--list", "l", "--log", "g"]).unwrap();

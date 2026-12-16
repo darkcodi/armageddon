@@ -494,6 +494,48 @@ async fn a_cap_set_later_refuses_a_waiting_run_with_no_budget() {
 }
 
 #[tokio::test]
+async fn new_limits_refuse_every_waiter_that_can_never_start_not_only_the_head() {
+    let x = world(Limits::proposed()).await;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        held.push(w(x.gov.permit(Role::Drafter, None)).await.unwrap());
+    }
+    let a = x.ask(Role::Drafter, 0.5);
+    waiting(&a).await;
+    let b = ask_unbudgeted(&x, Role::Drafter);
+    waiting(&b).await;
+    x.gov
+        .set_limits(Limits::proposed().with_total(Limit::new(6).per_day(25.0)));
+    // B, behind A, is refused at once; A still waits for a slot.
+    assert_eq!(w(b).await.unwrap().unwrap_err(), Refused::NoBudget);
+    waiting(&a).await;
+    let q = x.status().queue;
+    assert_eq!(q.len(), 1);
+    assert_eq!((q[0].most_usd, q[0].waiting), (Some(0.5), Waiting::Slots));
+    drop(held.pop());
+    w(a).await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_lower_cap_refuses_a_waiter_over_it_behind_the_head() {
+    let capped = |usd| Limits::proposed().with(Role::Drafter, Limit::new(3).per_day(usd));
+    let x = world(capped(10.0)).await;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        held.push(x.permit(Role::Drafter, 0.1).await);
+    }
+    let a = x.ask(Role::Drafter, 0.5);
+    waiting(&a).await;
+    let c = x.ask(Role::Drafter, 5.0);
+    waiting(&c).await;
+    x.gov.set_limits(capped(2.0));
+    assert_eq!(w(c).await.unwrap().unwrap_err(), Refused::MoreThanADay);
+    waiting(&a).await;
+    assert_eq!(x.status().queue.len(), 1);
+    drop(held);
+}
+
+#[tokio::test]
 async fn a_restart_charges_a_run_with_no_budget_left_open_0_estimated() {
     let ledger = MemoryLedger::default();
     ledger.insert(Entry {

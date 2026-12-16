@@ -1,0 +1,44 @@
+{
+  "request": {
+    "id": 151,
+    "method": "proposals.approve_group",
+    "params": {
+      "items": [
+        {
+          "id": "prop_01JFP000000000000000000001",
+          "revision": 1,
+          "payload_hash": "431e8239070c30999cd3ac4bdd50a589796d7b86ee279513fa12a6ea46268453"
+        },
+        {
+          "id": "prop_01JFP000000000000000000002",
+          "revision": 1,
+          "payload_hash": "5ecf30d7475c2d384d25f666589f72701f27b2e7c0f1a567688d02b97ef7a6ac"
+        },
+        {
+          "id": "prop_01JFP000000000000000000009",
+          "revision": 1,
+          "payload_hash": "d726c03366a3319c308cbfe6b4817c292af1c715a183b5b7a94298e6cf52c3ed"
+        }
+      ]
+    }
+  },
+  "response": {
+    "id": 151,
+    "error": {
+      "code": "conflict",
+      "message": "2 of 3 proposals changed; none was approved",
+      "conflicts": [
+        {
+          "id": "prop_01JFP000000000000000000002",
+          "revision": 1,
+          "state": "stale"
+        },
+        {
+          "id": "prop_01JFP000000000000000000009",
+          "revision": 1,
+          "state": "sending"
+        }
+      ]
+    }
+  }
+}

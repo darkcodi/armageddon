@@ -1,0 +1,21 @@
+{
+  "request": {
+    "id": 117,
+    "method": "workstreams.note",
+    "params": {
+      "id": "ws_01JFW0000000000000000PAY42",
+      "text": "Sam is out Thursday: ask Marco for the second approval."
+    }
+  },
+  "response": {
+    "id": 117,
+    "result": {
+      "id": "note_01JFN000000000000000000003",
+      "text": "Sam is out Thursday: ask Marco for the second approval.",
+      "by": {
+        "by": "you"
+      },
+      "at": "2026-12-15T11:24:00Z"
+    }
+  }
+}

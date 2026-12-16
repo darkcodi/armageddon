@@ -1,0 +1,83 @@
+{
+  "request": {
+    "id": 103,
+    "method": "workstreams.timeline",
+    "params": {
+      "id": "ws_01JFW0000000000000000PAY42",
+      "filter": "messages",
+      "before": "tl-PAY42-0008",
+      "limit": 20
+    }
+  },
+  "response": {
+    "id": 103,
+    "result": {
+      "items": [
+        {
+          "item": "event",
+          "event": {
+            "bridge": "slack",
+            "event": {
+              "id": "slack:msg:C0123:1734207600.000400",
+              "kind": "message.mention",
+              "occurred_at": "2026-12-14T18:20:00Z",
+              "scope": "mentions",
+              "subject": "slack:msg:C0123:1734207600.000400",
+              "text": "@zzz is PAY-42 on track for Thursday?",
+              "text_format": "plain",
+              "actor": {
+                "id": "U0DANA",
+                "name": "dana",
+                "display_name": "Dana K."
+              },
+              "mentions_me": true,
+              "location": {
+                "label": "#team-payments",
+                "ref": "slack:channel:C0123",
+                "url": "https://acme.slack.com/archives/C0123"
+              },
+              "url": "https://acme.slack.com/archives/C0123/p1734207600000400",
+              "refs": [
+                "jira:issue:PAY-42"
+              ]
+            },
+            "observed_at": "2026-12-14T18:20:00Z",
+            "received_at": "2026-12-14T18:20:00Z",
+            "revised_at": "2026-12-14T18:20:00Z",
+            "revision": 1
+          }
+        },
+        {
+          "item": "event",
+          "event": {
+            "bridge": "slack",
+            "event": {
+              "id": "slack:msg:C0123:1734199920.000300",
+              "kind": "message.channel",
+              "occurred_at": "2026-12-14T16:12:00Z",
+              "scope": "channel:C0123",
+              "subject": "slack:msg:C0123:1734199920.000300",
+              "text": "Rounding should be half-up, that's what finance uses",
+              "text_format": "plain",
+              "actor": {
+                "id": "U0DANA",
+                "name": "dana",
+                "display_name": "Dana K."
+              },
+              "location": {
+                "label": "#team-payments",
+                "ref": "slack:channel:C0123",
+                "url": "https://acme.slack.com/archives/C0123"
+              },
+              "url": "https://acme.slack.com/archives/C0123/p1734199920000300"
+            },
+            "observed_at": "2026-12-14T16:12:00Z",
+            "received_at": "2026-12-14T16:12:00Z",
+            "revised_at": "2026-12-14T16:12:00Z",
+            "revision": 1
+          }
+        }
+      ]
+    }
+  }
+}

@@ -399,7 +399,7 @@ impl ProposalBrief {
             } => cut_error(error),
             ProposalState::NotSent { found, .. } => cut_opt(found, MAX_LABEL_CHARS),
             ProposalState::Deferred {
-                until: Defer::Watch(watch),
+                until: Defer::Event(watch),
             } => cut_watch(watch),
             ProposalState::Hidden { rule } => {
                 cut_text(&mut rule.name, MAX_LABEL_CHARS);
@@ -767,8 +767,8 @@ mod tests {
             json!({"state": "unknown", "approval": approval(), "since": T}),
             json!({"state": "expired", "approval": approval(), "at": T}),
             json!({"state": "stale", "since": T, "changed": long_ref(1)}),
-            json!({"state": "deferred", "until": {"watch": {"subject": long_ref(2),
-                "kinds": vec![kind; 40], "by": actor()}}}),
+            json!({"state": "deferred", "until": {"on": "event", "subject": long_ref(2),
+                "kinds": vec![kind; 40], "by": actor()}}),
             json!({"state": "hidden", "rule": {"id": format!("rule_{ULID}"), "name": worst(5_000)}}),
             json!({"state": "rejected", "at": T, "reason": worst(50_000)}),
             json!({"state": "dismissed", "at": T}),

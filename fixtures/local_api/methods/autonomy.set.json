@@ -1,0 +1,64 @@
+{
+  "request": {
+    "id": 129,
+    "method": "autonomy.set",
+    "params": {
+      "bridge": "jira",
+      "kind": "ticket.transition",
+      "level": "auto",
+      "confirmed": true
+    }
+  },
+  "response": {
+    "id": 129,
+    "result": {
+      "kinds": [
+        {
+          "bridge": "slack",
+          "kind": "message.reply",
+          "level": "ask"
+        },
+        {
+          "bridge": "slack",
+          "kind": "message.send",
+          "level": "ask"
+        },
+        {
+          "bridge": "slack",
+          "kind": "message.react",
+          "level": "countdown",
+          "seconds": 30
+        },
+        {
+          "bridge": "gitlab",
+          "kind": "change.comment",
+          "level": "ask"
+        },
+        {
+          "bridge": "gitlab",
+          "kind": "change.approve",
+          "level": "never"
+        },
+        {
+          "bridge": "jira",
+          "kind": "ticket.transition",
+          "level": "auto"
+        },
+        {
+          "bridge": "jira",
+          "kind": "ticket.comment",
+          "level": "ask"
+        }
+      ],
+      "overrides": [
+        {
+          "bridge": "slack",
+          "kind": "message.reply",
+          "scope": "channel:C0123",
+          "level": "countdown",
+          "seconds": 30
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "request": {
+    "id": 113,
+    "method": "proposals.feedback",
+    "params": {
+      "id": "prop_01JFP000000000000000000010",
+      "not_like_this": true,
+      "text": "Naming nitpicks aren't worth a comment."
+    }
+  },
+  "response": {
+    "id": 113,
+    "result": {}
+  }
+}

@@ -73,13 +73,8 @@ impl DevPropose {
     pub fn check(&self) -> Result<(), Vec<Problem>> {
         let mut problems = Vec::new();
         if let Target::New { title, links } = &self.workstream {
-            check_title(&mut problems, "workstream.new.title", title);
-            too_many(
-                &mut problems,
-                "workstream.new.links",
-                links.len(),
-                MAX_LINKS,
-            );
+            check_title(&mut problems, "workstream.title", title);
+            too_many(&mut problems, "workstream.links", links.len(), MAX_LINKS);
         }
         payload_too_large(&mut problems, "payload", &self.payload);
         if let Err(packet) = self.packet.check() {
@@ -96,12 +91,15 @@ impl DevPropose {
     }
 }
 
-/// Which workstream: one that exists, a new one, or none. `{"existing": "ws_…"}`,
-/// `{"new": {"title": …, "links": […]}}` or `"none"`.
+/// Which workstream: one that exists, a new one, or none. `{"target": "existing", "id": "ws_…"}`,
+/// `{"target": "new", "title": …, "links": […]}` or `{"target": "none"}`: tagged inside, so a
+/// key it doesn't know is ignored (SPEC §1.3).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "target", rename_all = "snake_case")]
 pub enum Target {
-    Existing(WorkstreamId),
+    Existing {
+        id: WorkstreamId,
+    },
     New {
         title: String,
         #[serde(
@@ -147,7 +145,8 @@ mod tests {
     fn it_refuses_as_propose_action_will() {
         let mut propose: DevPropose = serde_json::from_value(json!({
             "key": "k1",
-            "workstream": {"new": {"title": "PAY-42 Refund rounding"}},
+            "workstream": {"target": "new", "title": "PAY-42 Refund rounding",
+                "x_unknown": 1},
             "bridge": "slack",
             "kind": "message.reply",
             "payload": {"in": "slack:msg:C0123:1734259200.000100", "text": "On it"},
@@ -167,7 +166,7 @@ mod tests {
         let paths: Vec<&str> = problems.iter().map(|p| p.path.as_str()).collect();
         assert_eq!(
             paths,
-            ["workstream.new.title", "packet.why_now", "context.events"]
+            ["workstream.title", "packet.why_now", "context.events"]
         );
     }
 }

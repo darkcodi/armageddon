@@ -14,19 +14,23 @@ countdown on Priya's deploy message; `inbox-many`'s 54 decisions; and each propo
 | Folder | Each file |
 | --- | --- |
 | `methods/` | One per method, named after it: `{"request": <line>, "response": <line>}` |
-| `errors/` | One per error code: `{"request": <line>, "response": <line>}` |
+| `errors/` | One per error code, named after it, and more of a code as `code.case.json` (a proposal's `conflict`, a group's, a packet's `invalid_params`): `{"request": <line>, "response": <line>}` |
 | `topics/` | One per topic: the `subscribe` request and response, then `"pushes"` in order; `lagged.json` holds a lagged line |
 | `objects/bridge-states.json` | Every `BridgeStatus`, each exit kind and each blocked reason |
 | `objects/log-lines.json` | Both bridge streams, and every daemon event and stop reason |
 | `objects/payload-hashes.json` | The hash the app sends with an approval, for each card's action and JCS's escapes: kind, payload, preconditions, the canonical body and its SHA-256 |
 | `objects/proposal-states.json` | Every `ProposalState`, each with whether it needs you |
+| `objects/previews.json` | The Inbox's cards as `proposals.get` answers them: each action with its packet, context, revisions and hash, and the three suggestions |
+| `objects/inbox-many.json` | `inbox-many`'s Inbox: 54 decisions in eleven workstreams |
 
 Every file is in canonical form: read as its type and written back, it gives the same JSON. The
 tests in `crates/proto/tests/local_api.rs` check that, and that unknown fields added anywhere
 are ignored. Times are written without trailing zeros in a fraction of a second.
 
-Every proposal's `payload_hash` is the hash of its kind, payload and preconditions, and every
-row's `gist` is the payload cut as `gist()` cuts it; the tests check both.
+Every proposal's `payload_hash` is the hash of its kind, payload and preconditions, every
+row's `gist` is the payload cut as `gist()` cuts it, every payload is its kind's, every row
+needs you exactly when its state does, and every answer is within its bounds (`fit` changes
+nothing); the tests check each.
 
 ## Whose words
 

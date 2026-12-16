@@ -1,0 +1,50 @@
+{
+  "request": {
+    "id": 101,
+    "method": "workstreams.list",
+    "params": {}
+  },
+  "response": {
+    "id": 101,
+    "result": {
+      "workstreams": [
+        {
+          "id": "ws_01JFW000000000000000CHK231",
+          "title": "Checkout latency after v2.31.0",
+          "state": "doing",
+          "needs_you": 1,
+          "priority": "high",
+          "updated_at": "2026-12-15T11:15:00Z"
+        },
+        {
+          "id": "ws_01JFW0000000000000000PAY42",
+          "title": "PAY-42 Refund rounding",
+          "state": "waiting",
+          "needs_you": 2,
+          "priority": "high",
+          "updated_at": "2026-12-15T11:18:00Z"
+        },
+        {
+          "id": "ws_01JFW0000000000000000RV118",
+          "title": "Review: pay/api!118 retry budget",
+          "state": "waiting",
+          "needs_you": 1,
+          "updated_at": "2026-12-15T10:46:00Z"
+        },
+        {
+          "id": "ws_01JFW000000000000000000BMN",
+          "title": "Billing: move to minor units",
+          "state": "doing",
+          "updated_at": "2026-12-15T11:18:00Z"
+        },
+        {
+          "id": "ws_01JFW000000000000000000PS7",
+          "title": "OPS-7 Rotate staging certificates",
+          "state": "waiting",
+          "priority": "low",
+          "updated_at": "2026-12-14T17:32:00Z"
+        }
+      ]
+    }
+  }
+}

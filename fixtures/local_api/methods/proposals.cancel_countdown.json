@@ -1,0 +1,41 @@
+{
+  "request": {
+    "id": 114,
+    "method": "proposals.cancel_countdown",
+    "params": {
+      "id": "prop_01JFP000000000000000000005"
+    }
+  },
+  "response": {
+    "id": 114,
+    "result": {
+      "id": "prop_01JFP000000000000000000005",
+      "created_at": "2026-12-15T11:23:48Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.react",
+        "revision": 1,
+        "gist": {
+          "on": "slack:msg:C0456:1734260280.000700",
+          "emoji": "eyes"
+        }
+      },
+      "about": {
+        "id": "U0PRIYA",
+        "name": "priya",
+        "display_name": "Priya N."
+      },
+      "place": {
+        "label": "#checkout-oncall",
+        "ref": "slack:channel:C0456",
+        "url": "https://acme.slack.com/archives/C0456"
+      },
+      "why_now": "Priya's deploy message: a 👀 says you're watching",
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    }
+  }
+}

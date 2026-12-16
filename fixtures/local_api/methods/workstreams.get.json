@@ -1,0 +1,486 @@
+{
+  "request": {
+    "id": 102,
+    "method": "workstreams.get",
+    "params": {
+      "id": "ws_01JFW0000000000000000PAY42"
+    }
+  },
+  "response": {
+    "id": 102,
+    "result": {
+      "head": {
+        "id": "ws_01JFW0000000000000000PAY42",
+        "title": "PAY-42 Refund rounding",
+        "state": "waiting",
+        "needs_you": 2,
+        "priority": "high",
+        "updated_at": "2026-12-15T11:18:00Z"
+      },
+      "links": [
+        {
+          "ref": "jira:issue:PAY-42",
+          "bridge": "jira",
+          "label": "PAY-42",
+          "url": "https://acme.atlassian.net/browse/PAY-42",
+          "fields": {
+            "status": "In Progress",
+            "priority": "High"
+          }
+        },
+        {
+          "ref": "gitlab:mr:pay/api!123",
+          "bridge": "gitlab",
+          "label": "pay/api!123",
+          "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/123",
+          "fields": {
+            "state": "opened",
+            "approvals": 1,
+            "approvals_required": 2
+          }
+        },
+        {
+          "ref": "slack:msg:C0123:1734259000.000050",
+          "bridge": "slack",
+          "label": "#team-payments thread",
+          "url": "https://acme.slack.com/archives/C0123/p1734259000000050"
+        }
+      ],
+      "decisions": [
+        {
+          "id": "prop_01JFP000000000000000000001",
+          "workstream": {
+            "id": "ws_01JFW0000000000000000PAY42",
+            "title": "PAY-42 Refund rounding"
+          },
+          "created_at": "2026-12-15T11:18:00Z",
+          "what": {
+            "type": "action",
+            "bridge": "slack",
+            "kind": "message.reply",
+            "revision": 1,
+            "gist": {
+              "in": "slack:msg:C0123:1734259200.000100",
+              "text": "Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it reviewed by Wednesday end of day."
+            }
+          },
+          "about": {
+            "id": "U0DANA",
+            "name": "dana",
+            "display_name": "Dana K."
+          },
+          "place": {
+            "label": "#team-payments",
+            "ref": "slack:channel:C0123",
+            "url": "https://acme.slack.com/archives/C0123"
+          },
+          "cause": {
+            "cause": "asked",
+            "by": {
+              "id": "U0DANA",
+              "name": "dana",
+              "display_name": "Dana K."
+            },
+            "at": "2026-12-15T10:00:00Z"
+          },
+          "why_now": "Dana asked 2 h ago, and the release is Thursday",
+          "state": {
+            "state": "pending"
+          },
+          "needs_you": true
+        },
+        {
+          "id": "prop_01JFP000000000000000000002",
+          "workstream": {
+            "id": "ws_01JFW0000000000000000PAY42",
+            "title": "PAY-42 Refund rounding"
+          },
+          "created_at": "2026-12-15T11:18:00Z",
+          "what": {
+            "type": "action",
+            "bridge": "jira",
+            "kind": "ticket.transition",
+            "revision": 1,
+            "gist": {
+              "ticket": "jira:issue:PAY-42",
+              "to_status": "In Review",
+              "comment": "Fix in pay/api!123."
+            }
+          },
+          "place": {
+            "label": "PAY-42",
+            "ref": "jira:issue:PAY-42",
+            "url": "https://acme.atlassian.net/browse/PAY-42"
+          },
+          "why_now": "Release is Thursday",
+          "state": {
+            "state": "pending"
+          },
+          "needs_you": true
+        }
+      ],
+      "looked_at": "2026-12-15T08:30:00Z",
+      "since_looked": [
+        {
+          "bridge": "slack",
+          "event": {
+            "id": "slack:msg:C0123:1734259200.000100",
+            "kind": "message.mention",
+            "occurred_at": "2026-12-15T10:00:00Z",
+            "observed_at": "2026-12-15T10:03:12Z",
+            "scope": "mentions",
+            "subject": "slack:msg:C0123:1734259000.000050",
+            "subject_title": "#team-payments: release planning",
+            "text": "@zzz can you look at PAY-42 before the release?",
+            "text_format": "plain",
+            "actor": {
+              "id": "U0DANA",
+              "name": "dana",
+              "display_name": "Dana K."
+            },
+            "mentions_me": true,
+            "location": {
+              "label": "#team-payments",
+              "ref": "slack:channel:C0123",
+              "url": "https://acme.slack.com/archives/C0123"
+            },
+            "url": "https://acme.slack.com/archives/C0123/p1734259200000100",
+            "refs": [
+              "jira:issue:PAY-42"
+            ],
+            "scan_id": "s-8813"
+          },
+          "observed_at": "2026-12-15T10:03:12Z",
+          "received_at": "2026-12-15T10:03:14Z",
+          "revised_at": "2026-12-15T10:03:14Z",
+          "revision": 1
+        },
+        {
+          "bridge": "gitlab",
+          "event": {
+            "id": "gitlab:pipeline:pay/api#5531",
+            "kind": "pipeline.succeeded",
+            "occurred_at": "2026-12-15T08:58:00Z",
+            "scope": "project:pay/api",
+            "subject": "gitlab:pipeline:pay/api#5531",
+            "subject_title": "!123 Fix refund rounding",
+            "title": "Pipeline #5531 passed",
+            "url": "https://gitlab.acme.dev/pay/api/-/pipelines/5531",
+            "refs": [
+              "gitlab:mr:pay/api!123"
+            ],
+            "fields": {
+              "status": "passed",
+              "ref": "fix-refund-rounding",
+              "sha": "f04d7b2c9e1a38f5b6c0d2e7a9f13b4c8d5e6a71"
+            }
+          },
+          "observed_at": "2026-12-15T08:58:00Z",
+          "received_at": "2026-12-15T08:58:00Z",
+          "revised_at": "2026-12-15T08:58:00Z",
+          "revision": 1
+        },
+        {
+          "bridge": "gitlab",
+          "event": {
+            "id": "gitlab:note:pay/api!123:88160",
+            "kind": "change.approved",
+            "occurred_at": "2026-12-15T08:40:00Z",
+            "scope": "project:pay/api",
+            "subject": "gitlab:mr:pay/api!123",
+            "subject_title": "!123 Fix refund rounding",
+            "actor": {
+              "id": "1012",
+              "name": "sam",
+              "display_name": "Sam Patel"
+            },
+            "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/123#note_88160",
+            "fields": {
+              "approvals": 1,
+              "approvals_required": 2
+            }
+          },
+          "observed_at": "2026-12-15T08:40:00Z",
+          "received_at": "2026-12-15T08:40:00Z",
+          "revised_at": "2026-12-15T08:40:00Z",
+          "revision": 1
+        }
+      ],
+      "waiting_on": [
+        {
+          "id": "watch_01JFT000000000000000000001",
+          "watch": {
+            "subject": "gitlab:mr:pay/api!123",
+            "kinds": [
+              "change.approved"
+            ]
+          },
+          "created_at": "2026-12-15T08:41:00Z"
+        }
+      ],
+      "commitments": [
+        {
+          "id": "cmt_01JFC000000000000000000001",
+          "to": {
+            "id": "U0DANA",
+            "name": "dana",
+            "display_name": "Dana K."
+          },
+          "text": "!123 merged",
+          "due": "2026-12-16",
+          "created_at": "2026-12-14T16:20:00Z"
+        }
+      ],
+      "notes": [
+        {
+          "id": "note_01JFN000000000000000000002",
+          "text": "Refunds above 10,000 minor units take a separate path. test_refund_large covers it.",
+          "by": {
+            "by": "agent",
+            "role": "coder"
+          },
+          "at": "2026-12-14T17:06:00Z"
+        },
+        {
+          "id": "note_01JFN000000000000000000001",
+          "text": "Finance wants half-up rounding, not banker's rounding. Dana confirmed it on Monday.",
+          "by": {
+            "by": "you"
+          },
+          "at": "2026-12-14T16:30:00Z"
+        }
+      ],
+      "timeline": [
+        {
+          "item": "event",
+          "event": {
+            "bridge": "slack",
+            "event": {
+              "id": "slack:msg:C0123:1734259200.000100",
+              "kind": "message.mention",
+              "occurred_at": "2026-12-15T10:00:00Z",
+              "observed_at": "2026-12-15T10:03:12Z",
+              "scope": "mentions",
+              "subject": "slack:msg:C0123:1734259000.000050",
+              "subject_title": "#team-payments: release planning",
+              "text": "@zzz can you look at PAY-42 before the release?",
+              "text_format": "plain",
+              "actor": {
+                "id": "U0DANA",
+                "name": "dana",
+                "display_name": "Dana K."
+              },
+              "mentions_me": true,
+              "location": {
+                "label": "#team-payments",
+                "ref": "slack:channel:C0123",
+                "url": "https://acme.slack.com/archives/C0123"
+              },
+              "url": "https://acme.slack.com/archives/C0123/p1734259200000100",
+              "refs": [
+                "jira:issue:PAY-42"
+              ],
+              "scan_id": "s-8813"
+            },
+            "observed_at": "2026-12-15T10:03:12Z",
+            "received_at": "2026-12-15T10:03:14Z",
+            "revised_at": "2026-12-15T10:03:14Z",
+            "revision": 1
+          }
+        },
+        {
+          "item": "event",
+          "event": {
+            "bridge": "gitlab",
+            "event": {
+              "id": "gitlab:pipeline:pay/api#5531",
+              "kind": "pipeline.succeeded",
+              "occurred_at": "2026-12-15T08:58:00Z",
+              "scope": "project:pay/api",
+              "subject": "gitlab:pipeline:pay/api#5531",
+              "subject_title": "!123 Fix refund rounding",
+              "title": "Pipeline #5531 passed",
+              "url": "https://gitlab.acme.dev/pay/api/-/pipelines/5531",
+              "refs": [
+                "gitlab:mr:pay/api!123"
+              ],
+              "fields": {
+                "status": "passed",
+                "ref": "fix-refund-rounding",
+                "sha": "f04d7b2c9e1a38f5b6c0d2e7a9f13b4c8d5e6a71"
+              }
+            },
+            "observed_at": "2026-12-15T08:58:00Z",
+            "received_at": "2026-12-15T08:58:00Z",
+            "revised_at": "2026-12-15T08:58:00Z",
+            "revision": 1
+          }
+        },
+        {
+          "item": "event",
+          "event": {
+            "bridge": "gitlab",
+            "event": {
+              "id": "gitlab:note:pay/api!123:88160",
+              "kind": "change.approved",
+              "occurred_at": "2026-12-15T08:40:00Z",
+              "scope": "project:pay/api",
+              "subject": "gitlab:mr:pay/api!123",
+              "subject_title": "!123 Fix refund rounding",
+              "actor": {
+                "id": "1012",
+                "name": "sam",
+                "display_name": "Sam Patel"
+              },
+              "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/123#note_88160",
+              "fields": {
+                "approvals": 1,
+                "approvals_required": 2
+              }
+            },
+            "observed_at": "2026-12-15T08:40:00Z",
+            "received_at": "2026-12-15T08:40:00Z",
+            "revised_at": "2026-12-15T08:40:00Z",
+            "revision": 1
+          }
+        },
+        {
+          "item": "hidden",
+          "count": 4,
+          "at": "2026-12-15T08:30:00Z"
+        },
+        {
+          "item": "action",
+          "proposal": {
+            "id": "prop_01JFP000000000000000000020",
+            "workstream": {
+              "id": "ws_01JFW0000000000000000PAY42",
+              "title": "PAY-42 Refund rounding"
+            },
+            "created_at": "2026-12-14T17:58:00Z",
+            "what": {
+              "type": "action",
+              "bridge": "jira",
+              "kind": "ticket.transition",
+              "revision": 1,
+              "gist": {
+                "ticket": "jira:issue:PAY-42",
+                "to_status": "In Progress"
+              }
+            },
+            "place": {
+              "label": "PAY-42",
+              "ref": "jira:issue:PAY-42",
+              "url": "https://acme.atlassian.net/browse/PAY-42"
+            },
+            "state": {
+              "state": "sent",
+              "approval": {
+                "by": "you",
+                "at": "2026-12-14T18:02:00Z",
+                "revision": 1,
+                "idempotency_key": "act_01JFK000000000000000000020",
+                "deadline": "2026-12-14T18:17:00Z"
+              },
+              "at": "2026-12-14T18:02:01Z",
+              "receipt": {
+                "ref": "jira:issue:PAY-42",
+                "url": "https://acme.atlassian.net/browse/PAY-42"
+              },
+              "confirmed": "bridge"
+            }
+          }
+        },
+        {
+          "item": "event",
+          "event": {
+            "bridge": "gitlab",
+            "event": {
+              "id": "gitlab:mr:pay/api!123",
+              "kind": "change.opened",
+              "occurred_at": "2026-12-14T17:40:00Z",
+              "scope": "project:pay/api",
+              "subject": "gitlab:mr:pay/api!123",
+              "title": "!123 Fix refund rounding",
+              "text": "Refunds round half to even in minor units, per currency. Closes PAY-42.",
+              "text_format": "plain",
+              "actor": {
+                "id": "zzz",
+                "name": "zzz",
+                "is_me": true
+              },
+              "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/123",
+              "refs": [
+                "jira:issue:PAY-42"
+              ]
+            },
+            "observed_at": "2026-12-14T17:40:00Z",
+            "received_at": "2026-12-14T17:40:00Z",
+            "revised_at": "2026-12-14T17:40:00Z",
+            "revision": 1
+          }
+        },
+        {
+          "item": "event",
+          "event": {
+            "bridge": "slack",
+            "event": {
+              "id": "slack:msg:C0123:1734199920.000300",
+              "kind": "message.channel",
+              "occurred_at": "2026-12-14T16:12:00Z",
+              "scope": "channel:C0123",
+              "subject": "slack:msg:C0123:1734199920.000300",
+              "text": "Rounding should be half-up, that's what finance uses",
+              "text_format": "plain",
+              "actor": {
+                "id": "U0DANA",
+                "name": "dana",
+                "display_name": "Dana K."
+              },
+              "location": {
+                "label": "#team-payments",
+                "ref": "slack:channel:C0123",
+                "url": "https://acme.slack.com/archives/C0123"
+              },
+              "url": "https://acme.slack.com/archives/C0123/p1734199920000300"
+            },
+            "observed_at": "2026-12-14T16:12:00Z",
+            "received_at": "2026-12-14T16:12:00Z",
+            "revised_at": "2026-12-14T16:12:00Z",
+            "revision": 1
+          }
+        },
+        {
+          "item": "event",
+          "event": {
+            "bridge": "jira",
+            "event": {
+              "id": "jira:changelog:PAY-42:40210",
+              "kind": "ticket.assigned",
+              "occurred_at": "2026-12-14T15:30:00Z",
+              "scope": "project:PAY",
+              "subject": "jira:issue:PAY-42",
+              "subject_title": "PAY-42 Refund rounding",
+              "text": "Assigned to zed",
+              "text_format": "plain",
+              "actor": {
+                "id": "557058:dana",
+                "name": "dana",
+                "display_name": "Dana Kim"
+              },
+              "url": "https://acme.atlassian.net/browse/PAY-42",
+              "fields": {
+                "assignee": "zed"
+              }
+            },
+            "observed_at": "2026-12-14T15:30:00Z",
+            "received_at": "2026-12-14T15:30:00Z",
+            "revised_at": "2026-12-14T15:30:00Z",
+            "revision": 1
+          }
+        }
+      ],
+      "timeline_more": true
+    }
+  }
+}

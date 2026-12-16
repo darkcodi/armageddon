@@ -1,0 +1,167 @@
+{
+  "request": {
+    "id": 126,
+    "method": "proposals.approve_group",
+    "params": {
+      "items": [
+        {
+          "id": "prop_01JFP000000000000000000001",
+          "revision": 1,
+          "payload_hash": "431e8239070c30999cd3ac4bdd50a589796d7b86ee279513fa12a6ea46268453"
+        },
+        {
+          "id": "prop_01JFP000000000000000000002",
+          "revision": 1,
+          "payload_hash": "5ecf30d7475c2d384d25f666589f72701f27b2e7c0f1a567688d02b97ef7a6ac"
+        },
+        {
+          "id": "prop_01JFP000000000000000000009",
+          "revision": 1,
+          "payload_hash": "d726c03366a3319c308cbfe6b4817c292af1c715a183b5b7a94298e6cf52c3ed"
+        }
+      ]
+    }
+  },
+  "response": {
+    "id": 126,
+    "result": {
+      "rows": [
+        {
+          "id": "prop_01JFP000000000000000000001",
+          "workstream": {
+            "id": "ws_01JFW0000000000000000PAY42",
+            "title": "PAY-42 Refund rounding"
+          },
+          "created_at": "2026-12-15T11:18:00Z",
+          "what": {
+            "type": "action",
+            "bridge": "slack",
+            "kind": "message.reply",
+            "revision": 1,
+            "gist": {
+              "in": "slack:msg:C0123:1734259200.000100",
+              "text": "Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it reviewed by Wednesday end of day."
+            }
+          },
+          "about": {
+            "id": "U0DANA",
+            "name": "dana",
+            "display_name": "Dana K."
+          },
+          "place": {
+            "label": "#team-payments",
+            "ref": "slack:channel:C0123",
+            "url": "https://acme.slack.com/archives/C0123"
+          },
+          "cause": {
+            "cause": "asked",
+            "by": {
+              "id": "U0DANA",
+              "name": "dana",
+              "display_name": "Dana K."
+            },
+            "at": "2026-12-15T10:00:00Z"
+          },
+          "why_now": "Dana asked 2 h ago, and the release is Thursday",
+          "state": {
+            "state": "sending",
+            "approval": {
+              "by": "you",
+              "at": "2026-12-15T11:24:00Z",
+              "revision": 1,
+              "idempotency_key": "act_01JFK000000000000000000001",
+              "deadline": "2026-12-15T11:39:00Z"
+            },
+            "step": "reserved"
+          }
+        },
+        {
+          "id": "prop_01JFP000000000000000000002",
+          "workstream": {
+            "id": "ws_01JFW0000000000000000PAY42",
+            "title": "PAY-42 Refund rounding"
+          },
+          "created_at": "2026-12-15T11:18:00Z",
+          "what": {
+            "type": "action",
+            "bridge": "jira",
+            "kind": "ticket.transition",
+            "revision": 1,
+            "gist": {
+              "ticket": "jira:issue:PAY-42",
+              "to_status": "In Review",
+              "comment": "Fix in pay/api!123."
+            }
+          },
+          "place": {
+            "label": "PAY-42",
+            "ref": "jira:issue:PAY-42",
+            "url": "https://acme.atlassian.net/browse/PAY-42"
+          },
+          "why_now": "Release is Thursday",
+          "state": {
+            "state": "sending",
+            "approval": {
+              "by": "you",
+              "at": "2026-12-15T11:24:00Z",
+              "revision": 1,
+              "idempotency_key": "act_01JFK000000000000000000002",
+              "deadline": "2026-12-15T11:39:00Z"
+            },
+            "step": "reserved"
+          }
+        },
+        {
+          "id": "prop_01JFP000000000000000000009",
+          "workstream": {
+            "id": "ws_01JFW0000000000000000PAY42",
+            "title": "PAY-42 Refund rounding"
+          },
+          "created_at": "2026-12-15T11:12:00Z",
+          "what": {
+            "type": "action",
+            "bridge": "gitlab",
+            "kind": "change.comment",
+            "revision": 1,
+            "gist": {
+              "change": "gitlab:mr:pay/api!123",
+              "text": "Yes, half-even matches the ledger. I added a test for it in 4f2a9c1.",
+              "in_reply_to": "gitlab:note:pay/api!123:88175"
+            }
+          },
+          "about": {
+            "id": "1012",
+            "name": "sam",
+            "display_name": "Sam Patel"
+          },
+          "place": {
+            "label": "pay/api!123",
+            "ref": "gitlab:mr:pay/api!123",
+            "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/123"
+          },
+          "cause": {
+            "cause": "asked",
+            "by": {
+              "id": "1012",
+              "name": "sam",
+              "display_name": "Sam Patel"
+            },
+            "at": "2026-12-15T09:40:00Z"
+          },
+          "why_now": "Sam asked about the rounding mode",
+          "state": {
+            "state": "sending",
+            "approval": {
+              "by": "you",
+              "at": "2026-12-15T11:24:00Z",
+              "revision": 1,
+              "idempotency_key": "act_01JFK000000000000000000009",
+              "deadline": "2026-12-15T11:39:00Z"
+            },
+            "step": "reserved"
+          }
+        }
+      ]
+    }
+  }
+}

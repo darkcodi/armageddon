@@ -1,0 +1,25 @@
+{
+  "request": {
+    "id": 150,
+    "method": "proposals.approve",
+    "params": {
+      "id": "prop_01JFP000000000000000000001",
+      "revision": 1,
+      "payload_hash": "431e8239070c30999cd3ac4bdd50a589796d7b86ee279513fa12a6ea46268453"
+    }
+  },
+  "response": {
+    "id": 150,
+    "error": {
+      "code": "conflict",
+      "message": "prop_01JFP000000000000000000001 is at revision 2",
+      "conflicts": [
+        {
+          "id": "prop_01JFP000000000000000000001",
+          "revision": 2,
+          "state": "pending"
+        }
+      ]
+    }
+  }
+}

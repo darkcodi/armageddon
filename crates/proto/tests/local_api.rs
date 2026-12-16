@@ -15,9 +15,9 @@ use armageddon_proto::local_api::bridges::{
 use armageddon_proto::local_api::method::Call;
 use armageddon_proto::local_api::wire::{LineError, encode_line_capped};
 use armageddon_proto::local_api::{
-    API_VERSION, ApiError, ApiErrorCode, BridgeToken, Capability, ClientHello, ClientKind,
-    Incoming, LineSplitter, MAX_LINE, Method, Params, Push, Request, Response, ServerLine,
-    Subscribed, encode_line, read_line, read_line_capped,
+    API_VERSION, ApiError, ApiErrorCode, BridgeToken, Capability, ClientHello, ClientKind, Inbox,
+    Incoming, LineSplitter, MAX_LINE, Method, Params, Proposal, ProposalBrief, Push, Request,
+    Response, ServerLine, Subscribed, encode_line, read_line, read_line_capped,
 };
 use armageddon_proto::settings::{Secret, SettingsPut};
 use serde::Serialize;
@@ -175,22 +175,30 @@ fn every_method_has_a_fixture_that_round_trips() {
     }
 }
 
+/// One fixture per code, named after it, and more of a code as `code.case`: a proposal's
+/// `conflict`, a group's.
 #[test]
 fn every_error_code_has_a_fixture_that_round_trips() {
     let found = files("errors");
-    let names: BTreeSet<_> = found.iter().map(|(name, _)| name.clone()).collect();
+    let code_of = |name: &str| name.split('.').next().unwrap().to_owned();
+    let names: BTreeSet<_> = found.iter().map(|(name, _)| code_of(name)).collect();
     let codes: BTreeSet<_> = ApiErrorCode::KNOWN
         .iter()
         .map(|c| c.as_str().to_owned())
         .collect();
-    assert_eq!(names, codes, "one fixture per code, named after it");
+    assert_eq!(names, codes, "a fixture per code, named after it");
+    assert!(found.iter().any(|(name, _)| name == "conflict"));
 
     for (name, fixture) in &found {
         same::<Response>(&fixture["response"], name);
         let response: Response = serde_json::from_value(fixture["response"].clone()).unwrap();
         let error = response.outcome.unwrap_err();
-        assert_eq!(error.code.as_str(), name);
-        assert_ne!(error.code, ApiErrorCode::Other(name.clone()));
+        assert_eq!(error.code.as_str(), code_of(name));
+        assert_ne!(error.code, ApiErrorCode::Other(code_of(name)));
+        assert_eq!(
+            response.id, fixture["request"]["id"],
+            "{name}: the answer's id"
+        );
     }
 }
 
@@ -449,12 +457,26 @@ fn a_daemon_line_is_an_event_and_never_text() {
 }
 
 /// Adds `"x_unknown": 1` to every object, but not inside the maps whose keys are data.
+/// Adds a key no type knows to every object, except inside the maps whose keys are data: a
+/// settings' values, a schema, fields, raw, a payload or its gist, preconditions, and a
+/// request's params in a bridge's Recent.
 fn with_unknown(value: &mut Value) {
-    const DATA_MAPS: [&str; 5] = ["values", "secrets", "schema", "fields", "raw"];
+    const DATA_MAPS: [&str; 8] = [
+        "values",
+        "secrets",
+        "schema",
+        "fields",
+        "raw",
+        "payload",
+        "gist",
+        "preconditions",
+    ];
     match value {
         Value::Object(object) => {
+            let recent_request = object.get("type") == Some(&json!("request"));
             for (key, inner) in object.iter_mut() {
-                if !DATA_MAPS.contains(&key.as_str()) {
+                let data = DATA_MAPS.contains(&key.as_str()) || (recent_request && key == "params");
+                if !data {
                     with_unknown(inner);
                 }
             }
@@ -537,6 +559,22 @@ fn unknown_fields_are_ignored_everywhere() {
     {
         assert_eq!(&again::<LogLine>(with), plain);
     }
+    fn each_with_unknown<T: Serialize + DeserializeOwned>(file: &str) {
+        let plain = read(&fixtures().join(file));
+        let mut with = plain.clone();
+        with_unknown(&mut with);
+        match (&with, &plain) {
+            (Value::Array(with), Value::Array(plain)) => {
+                for (with, plain) in with.iter().zip(plain) {
+                    assert_eq!(&again::<T>(with), plain, "{file}");
+                }
+            }
+            _ => assert_eq!(again::<T>(&with), plain, "{file}"),
+        }
+    }
+    each_with_unknown::<Proposal>("objects/previews.json");
+    each_with_unknown::<ProposalBrief>("objects/proposal-states.json");
+    each_with_unknown::<Inbox>("objects/inbox-many.json");
 }
 
 /// Plan §3.3's table: read for what you can see; operate for scan now, test, restart and
@@ -913,4 +951,455 @@ fn the_payload_hash_vectors_are_protos_hashes() {
         let typed: PayloadHash = serde_json::from_value(vector["payload_hash"].clone()).unwrap();
         assert_eq!(typed, hash);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// M4: proposals, workstreams, the Inbox.
+
+fn every_fixture() -> Vec<(String, Value)> {
+    let mut found = Vec::new();
+    for dir in ["methods", "errors", "topics", "objects"] {
+        for (name, value) in files(dir) {
+            found.push((format!("{dir}/{name}"), value));
+        }
+    }
+    found
+}
+
+/// Every proposal brief inside `value`: an object with an `id` of `prop_…`, `what` and `state`.
+fn briefs_in(value: &Value, out: &mut Vec<Value>) {
+    match value {
+        Value::Object(object) => {
+            let is_brief = object.contains_key("what")
+                && object.contains_key("state")
+                && object
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| id.starts_with("prop_"));
+            if is_brief {
+                out.push(value.clone());
+            } else {
+                object.values().for_each(|inner| briefs_in(inner, out));
+            }
+        }
+        Value::Array(items) => items.iter().for_each(|inner| briefs_in(inner, out)),
+        _ => {}
+    }
+}
+
+fn result_of(method: &str) -> Value {
+    read(&fixtures().join(format!("methods/{method}.json")))["response"]["result"].clone()
+}
+
+fn params_in(method: &str) -> Value {
+    read(&fixtures().join(format!("methods/{method}.json")))["request"]["params"].clone()
+}
+
+fn of<T: DeserializeOwned>(value: Value) -> T {
+    serde_json::from_value(value).unwrap()
+}
+
+fn previews() -> Vec<Proposal> {
+    of(read(&fixtures().join("objects/previews.json")))
+}
+
+/// Every row anywhere says it needs you exactly when its state does (I6); its payload is a
+/// gist; and `fit` leaves it as it is.
+#[test]
+fn every_row_in_the_fixtures_is_consistent() {
+    use armageddon_proto::local_api::{What, gist};
+    let mut rows = 0;
+    for (name, fixture) in every_fixture() {
+        let mut briefs = Vec::new();
+        briefs_in(&fixture, &mut briefs);
+        for value in briefs {
+            rows += 1;
+            let brief: ProposalBrief =
+                serde_json::from_value(value).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let id = &brief.id;
+            assert_eq!(brief.needs_you, brief.state.needs_you(), "{name}: {id}");
+            if let What::Action(action) = &brief.what {
+                assert_eq!(
+                    gist(&action.gist),
+                    (action.gist.clone(), false),
+                    "{name}: {id}'s gist"
+                );
+            }
+            let mut fitted = brief.clone();
+            fitted.fit();
+            assert_eq!(fitted, brief, "{name}: {id} is within its bounds");
+        }
+    }
+    assert!(rows > 100, "{rows} rows");
+}
+
+/// Each proposal's hash is its kind's, payload's and preconditions', as the app computes it
+/// before approving (I1). Its payload is its kind's; its preconditions are ones the kind may
+/// carry; its row's gist is its payload's; and the hash vectors are these same cards'.
+#[test]
+fn every_proposal_hashes_what_it_shows() {
+    use armageddon_proto::StandardActionKind;
+    use armageddon_proto::jcs::PayloadHash;
+    use armageddon_proto::local_api::{What, gist};
+    use armageddon_proto::payloads::StandardPayload;
+
+    let vectors = read(&fixtures().join("objects/payload-hashes.json"));
+    let vectors = vectors.as_array().unwrap();
+    let mut all = previews();
+    all.push(of(result_of("proposals.get")));
+    let mut actions = 0;
+    let mut matched = 0;
+    for proposal in &all {
+        let id = &proposal.brief.id;
+        let (What::Action(brief), Some(detail)) = (&proposal.brief.what, &proposal.action) else {
+            assert!(matches!(proposal.brief.what, What::Suggestion(_)), "{id}");
+            assert!(
+                proposal.action.is_none(),
+                "{id}: a suggestion has nothing to send"
+            );
+            continue;
+        };
+        actions += 1;
+        assert_eq!(
+            proposal.payload_hash().unwrap().unwrap(),
+            detail.payload_hash,
+            "{id}"
+        );
+        let kind = StandardActionKind::parse(brief.kind.as_str()).unwrap();
+        StandardPayload::parse(kind, &detail.payload).unwrap_or_else(|e| panic!("{id}: {e:?}"));
+        let declared: Vec<&str> = kind.preconditions().iter().map(|p| p.as_str()).collect();
+        for name in detail.preconditions.as_map().keys() {
+            assert!(declared.contains(&name.as_str()), "{id}: {name}");
+        }
+        assert_eq!(
+            gist(&detail.payload),
+            (brief.gist.clone(), brief.gist_cut),
+            "{id}"
+        );
+        assert_eq!(detail.revisions[0].revision, brief.revision, "{id}");
+        assert_eq!(
+            detail.revisions[0].payload_hash, detail.payload_hash,
+            "{id}"
+        );
+        for revision in &detail.revisions {
+            let hash = PayloadHash::of(
+                brief.kind.as_str(),
+                &revision.payload,
+                revision.preconditions.as_map(),
+            );
+            assert_eq!(hash.unwrap(), revision.payload_hash, "{id}");
+        }
+        if let Some(draft) = &detail.draft {
+            StandardPayload::parse(kind, &draft.payload).unwrap();
+        }
+        assert_eq!(detail.packet.check(), Ok(()), "{id}");
+        assert_eq!(detail.context.check(), Ok(()), "{id}");
+        let mut fitted = proposal.clone();
+        assert!(fitted.fit());
+        assert_eq!(&fitted, proposal, "{id} is within its bounds");
+
+        let vector = vectors.iter().find(|v| {
+            v["kind"] == brief.kind.as_str()
+                && v["payload"] == detail.payload
+                && v["preconditions"] == Value::Object(detail.preconditions.as_map().clone())
+        });
+        if let Some(vector) = vector {
+            matched += 1;
+            assert_eq!(
+                vector["payload_hash"],
+                detail.payload_hash.to_string(),
+                "{id}"
+            );
+        }
+    }
+    assert_eq!(actions, 6);
+    assert_eq!(matched, 6, "the vectors are the cards' own");
+}
+
+/// What the approvals send is what the proposals show: anything else is `conflict`.
+#[test]
+fn the_approvals_send_the_hashes_shown() {
+    use armageddon_proto::jcs::PayloadHash;
+    use armageddon_proto::local_api::proposals::{Approve, ApproveGroup, EditAndApprove};
+
+    let previews = previews();
+    let hash_of = |id: &str| {
+        previews
+            .iter()
+            .find(|p| p.brief.id == *id)
+            .and_then(|p| p.action.as_ref())
+            .map(|a| a.payload_hash)
+    };
+    let approve: Approve = of(params_in("proposals.approve"));
+    assert_eq!(hash_of(approve.id.as_ref()), Some(approve.payload_hash));
+
+    let group: ApproveGroup = of(params_in("proposals.approve_group"));
+    assert_eq!(group.check(), Ok(()));
+    let known: Vec<_> = group
+        .items
+        .iter()
+        .filter_map(|item| hash_of(item.id.as_ref()).map(|hash| (hash, item.payload_hash)))
+        .collect();
+    assert_eq!(known.len(), 2);
+    assert!(known.iter().all(|(shown, sent)| shown == sent));
+
+    let edit: EditAndApprove = of(params_in("proposals.edit_and_approve"));
+    let base = previews.iter().find(|p| p.brief.id == edit.id).unwrap();
+    let expected = PayloadHash::of(
+        "message.reply",
+        &edit.payload,
+        base.action.as_ref().unwrap().preconditions.as_map(),
+    );
+    assert_eq!(
+        expected.unwrap(),
+        edit.payload_hash,
+        "the base revision's preconditions"
+    );
+}
+
+/// What the person or an agent writes in the fixtures passes the daemon's checks, and the
+/// packet's error is the problem `DevPropose::check` gives, at its path.
+#[test]
+fn the_params_pass_their_checks() {
+    use armageddon_proto::local_api::autonomy::SetAutonomy;
+    use armageddon_proto::local_api::dev::DevPropose;
+    use armageddon_proto::local_api::proposals::{
+        DeferProposal, EditAndApprove, RejectProposal, SaveDraft, SendFeedback,
+    };
+    use armageddon_proto::local_api::workstreams::{AddCommitment, AddNote, AddWatch};
+
+    assert_eq!(of::<DevPropose>(params_in("dev.propose")).check(), Ok(()));
+    assert_eq!(of::<AddNote>(params_in("workstreams.note")).check(), Ok(()));
+    assert_eq!(
+        of::<AddWatch>(params_in("workstreams.watch")).check(),
+        Ok(())
+    );
+    assert_eq!(
+        of::<AddCommitment>(params_in("commitments.add")).check(),
+        Ok(())
+    );
+    assert_eq!(
+        of::<DeferProposal>(params_in("proposals.defer")).check(),
+        Ok(())
+    );
+    assert_eq!(
+        of::<RejectProposal>(params_in("proposals.reject")).check(),
+        Ok(())
+    );
+    assert_eq!(
+        of::<SendFeedback>(params_in("proposals.feedback")).check(),
+        Ok(())
+    );
+    assert_eq!(
+        of::<SaveDraft>(params_in("proposals.save_draft")).check(),
+        Ok(())
+    );
+    assert_eq!(
+        of::<EditAndApprove>(params_in("proposals.edit_and_approve")).check(),
+        Ok(())
+    );
+    assert_eq!(of::<SetAutonomy>(params_in("autonomy.set")).check(), Ok(()));
+
+    let fixture = read(&fixtures().join("errors/invalid_params.packet.json"));
+    let problems = of::<DevPropose>(fixture["request"]["params"].clone())
+        .check()
+        .unwrap_err();
+    let error: ApiError = of(fixture["response"]["error"].clone());
+    assert_eq!(error.details.problems, problems);
+    assert_eq!(
+        error.details.path.as_deref(),
+        Some(problems[0].path.as_str())
+    );
+    assert_eq!(
+        error.message,
+        format!("{}: {}", problems[0].path, problems[0].message)
+    );
+}
+
+/// Each state once, in the card-states sheet's order.
+#[test]
+fn every_proposal_state_has_a_fixture() {
+    use armageddon_proto::local_api::StateName::*;
+    let states: Vec<ProposalBrief> = of(read(&fixtures().join("objects/proposal-states.json")));
+    let names: Vec<_> = states.iter().map(|b| b.state.name()).collect();
+    assert_eq!(
+        names,
+        [
+            Pending,
+            CountingDown,
+            Sending,
+            Sent,
+            Failed,
+            NotSent,
+            Unknown,
+            Expired,
+            Stale,
+            Deferred,
+            Hidden,
+            Rejected,
+            Dismissed,
+            Accepted
+        ]
+    );
+}
+
+/// Every answer in the fixtures is within its bounds: `fit` changes nothing.
+#[test]
+fn every_answer_in_the_fixtures_is_within_its_bounds() {
+    use armageddon_proto::local_api::activity::ActivityPage;
+    use armageddon_proto::local_api::proposals::ProposalPage;
+    use armageddon_proto::local_api::recent::RecentPage;
+    use armageddon_proto::local_api::workstreams::{TimelinePage, Workstream, WorkstreamList};
+
+    let mut workstream: Workstream = of(result_of("workstreams.get"));
+    let before = workstream.clone();
+    assert!(workstream.fit());
+    assert_eq!(workstream, before);
+    let mut list: WorkstreamList = of(result_of("workstreams.list"));
+    let before = list.clone();
+    list.fit();
+    assert_eq!(list, before);
+
+    fn page_fits<T: DeserializeOwned + PartialEq + std::fmt::Debug + Clone>(
+        value: Value,
+        fit: fn(&mut T) -> u32,
+    ) {
+        let mut page: T = of(value);
+        let before = page.clone();
+        assert_eq!(fit(&mut page), 0);
+        assert_eq!(page, before);
+    }
+    page_fits(result_of("workstreams.timeline"), TimelinePage::fit);
+    page_fits(result_of("activity.list"), ActivityPage::fit);
+    page_fits(result_of("proposals.list"), ProposalPage::fit);
+    page_fits(result_of("bridges.recent"), RecentPage::fit);
+    let topic = read(&fixtures().join("topics/activity.json"));
+    page_fits(
+        topic["response"]["result"]["snapshot"].clone(),
+        ActivityPage::fit,
+    );
+
+    let topic = read(&fixtures().join("topics/inbox.json"));
+    for value in [
+        topic["response"]["result"]["snapshot"].clone(),
+        read(&fixtures().join("objects/inbox-many.json")),
+    ] {
+        let mut inbox: Inbox = of(value);
+        let before = inbox.clone();
+        inbox.fit();
+        assert_eq!(inbox, before);
+    }
+}
+
+#[test]
+fn the_m4_fixtures_tell_the_frames_story() {
+    let topic = read(&fixtures().join("topics/inbox.json"));
+    let inbox = &topic["response"]["result"]["snapshot"];
+    let rows = inbox["rows"].as_array().unwrap();
+    // inbox-filter: "Deferred 2 · Hidden by rules 3 · Decided 14".
+    assert_eq!(
+        inbox["counts"],
+        json!({"deferred": 2, "hidden": 3, "decided_today": 14})
+    );
+    // The sidebar's amber count is every row that needs you.
+    let needing = rows.iter().filter(|r| r["needs_you"] == true).count();
+    assert_eq!(inbox["needs_you"], json!(needing));
+    // inbox-quiet: "Watching 5 sources · checked 2 min ago".
+    assert_eq!(
+        inbox["watching"],
+        json!({"bridges": 5, "checked_at": "2026-12-15T11:22:00Z"})
+    );
+    // inbox-empty-degraded: "GitLab is rate-limited and Splunk is 25 min stale", as
+    // bridges.list's coverage has them.
+    let list = result_of("bridges.list");
+    let bridge = |id: &str| {
+        list["bridges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    let behind = inbox["behind"].as_array().unwrap();
+    assert_eq!(behind[0]["bridge"], "gitlab");
+    assert_eq!(behind[0]["lag"], "degraded");
+    assert_eq!(
+        behind[0]["since"],
+        bridge("gitlab")["coverage"]["behind_since"]
+    );
+    assert_eq!(behind[1]["bridge"], "splunk");
+    assert_eq!(behind[1]["lag"], "stale");
+    assert_eq!(
+        behind[1]["complete_until"],
+        bridge("splunk")["coverage"]["behind_since"]
+    );
+    // inboxlist: "React 👀 to Priya's deploy message · 0:18": it sends 18 s after 11:24, and may
+    // begin until 15 min after that.
+    let countdown = &rows[0]["state"];
+    assert_eq!(countdown["state"], "counting_down");
+    assert_eq!(countdown["sends_at"], "2026-12-15T11:24:18Z");
+    assert_eq!(countdown["approval"]["deadline"], "2026-12-15T11:39:18Z");
+
+    // inbox-post: the chart's threshold at 800 ms, the deploy marked at 10:58, 910 ms at 11:02.
+    let previews = read(&fixtures().join("objects/previews.json"));
+    let post = previews
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["brief"]["what"]["kind"] == "message.send")
+        .unwrap();
+    let chart = &post["action"]["context"]["charts"][0];
+    assert_eq!(chart["threshold"], 800);
+    assert_eq!(
+        chart["marks"],
+        json!([{"at": "2026-12-15T10:58:00Z", "label": "v2.31.0"}])
+    );
+    assert!(
+        chart["points"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"at": "2026-12-15T11:02:00Z", "value": 910}))
+    );
+    assert!(
+        post["action"]["payload"].get("chart").is_none(),
+        "evidence isn't sent"
+    );
+
+    // inbox-many: 54 decisions, each once, each needing you.
+    let many = read(&fixtures().join("objects/inbox-many.json"));
+    let many_rows = many["rows"].as_array().unwrap();
+    assert_eq!(many_rows.len(), 54);
+    assert_eq!(many["needs_you"], 54);
+    let ids: BTreeSet<_> = many_rows
+        .iter()
+        .map(|r| r["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 54);
+    assert!(many_rows.iter().all(|r| r["needs_you"] == true));
+
+    // workstream: PAY-42 "2 decisions"; board: "Needs you 3".
+    let workstream = result_of("workstreams.get");
+    assert_eq!(workstream["head"]["needs_you"], 2);
+    assert_eq!(workstream["decisions"].as_array().unwrap().len(), 2);
+    let heads = result_of("workstreams.list");
+    let needing = heads["workstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|h| h.get("needs_you").is_some())
+        .count();
+    assert_eq!(needing, 3);
+
+    // settings-autonomy: "Add a reaction · Countdown 30 s", and "Reply in #team-payments ·
+    // Countdown 30 s" as an override.
+    let autonomy = result_of("autonomy.get");
+    assert!(autonomy["kinds"].as_array().unwrap().contains(&json!(
+        {"bridge": "slack", "kind": "message.react", "level": "countdown", "seconds": 30}
+    )));
+    assert_eq!(
+        autonomy["overrides"],
+        json!([{"bridge": "slack", "kind": "message.reply", "scope": "channel:C0123",
+            "level": "countdown", "seconds": 30}])
+    );
 }

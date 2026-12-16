@@ -1,0 +1,94 @@
+{
+  "request": {
+    "id": 141,
+    "method": "subscribe",
+    "params": {
+      "topic": "workstreams"
+    }
+  },
+  "response": {
+    "id": 141,
+    "result": {
+      "topic": "workstreams",
+      "seq": 880,
+      "snapshot": {
+        "workstreams": [
+          {
+            "id": "ws_01JFW000000000000000CHK231",
+            "title": "Checkout latency after v2.31.0",
+            "state": "doing",
+            "needs_you": 1,
+            "priority": "high",
+            "updated_at": "2026-12-15T11:15:00Z"
+          },
+          {
+            "id": "ws_01JFW0000000000000000PAY42",
+            "title": "PAY-42 Refund rounding",
+            "state": "waiting",
+            "needs_you": 2,
+            "priority": "high",
+            "updated_at": "2026-12-15T11:18:00Z"
+          },
+          {
+            "id": "ws_01JFW0000000000000000RV118",
+            "title": "Review: pay/api!118 retry budget",
+            "state": "waiting",
+            "needs_you": 1,
+            "updated_at": "2026-12-15T10:46:00Z"
+          },
+          {
+            "id": "ws_01JFW000000000000000000BMN",
+            "title": "Billing: move to minor units",
+            "state": "doing",
+            "updated_at": "2026-12-15T11:18:00Z"
+          },
+          {
+            "id": "ws_01JFW000000000000000000PS7",
+            "title": "OPS-7 Rotate staging certificates",
+            "state": "waiting",
+            "priority": "low",
+            "updated_at": "2026-12-14T17:32:00Z"
+          }
+        ]
+      }
+    }
+  },
+  "pushes": [
+    {
+      "topic": "workstreams",
+      "seq": 881,
+      "data": {
+        "change": "changed",
+        "workstream": {
+          "id": "ws_01JFW0000000000000000PAY57",
+          "title": "PAY-57 Refund webhook retries",
+          "state": "next",
+          "updated_at": "2026-12-15T11:24:00Z"
+        }
+      }
+    },
+    {
+      "topic": "workstreams",
+      "seq": 882,
+      "data": {
+        "change": "changed",
+        "workstream": {
+          "id": "ws_01JFW0000000000000000PAY42",
+          "title": "PAY-42 Refund rounding",
+          "state": "waiting",
+          "needs_you": 1,
+          "priority": "high",
+          "updated_at": "2026-12-15T11:24:00Z"
+        }
+      }
+    },
+    {
+      "topic": "workstreams",
+      "seq": 883,
+      "data": {
+        "change": "removed",
+        "id": "ws_01JFW000000000000000000PS7"
+      }
+    }
+  ]
+}

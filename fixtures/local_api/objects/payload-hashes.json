@@ -26,11 +26,11 @@
       }
     },
     "preconditions": {
-      "change_head_sha": "7c2e9f4a1b8d3e6c0f5a2d9b4e7c1a8f3d6b0e29",
+      "change_head_sha": "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e",
       "exists": true
     },
-    "canonical": "{\"kind\":\"change.comment\",\"payload\":{\"change\":\"gitlab:mr:pay/api!118\",\"position\":{\"line\":118,\"path\":\"src/client.rs\",\"side\":\"new\"},\"text\":\"The retry loop in `PaymentClient::charge` has no upper bound when the budget is refilled concurrently. Could we cap attempts at `max_retries` regardless of the budget?\"},\"preconditions\":{\"change_head_sha\":\"7c2e9f4a1b8d3e6c0f5a2d9b4e7c1a8f3d6b0e29\",\"exists\":true}}",
-    "payload_hash": "b1524c5699b4267329381525208a95de9f58189ffd584febff581fa3f9cec17e"
+    "canonical": "{\"kind\":\"change.comment\",\"payload\":{\"change\":\"gitlab:mr:pay/api!118\",\"position\":{\"line\":118,\"path\":\"src/client.rs\",\"side\":\"new\"},\"text\":\"The retry loop in `PaymentClient::charge` has no upper bound when the budget is refilled concurrently. Could we cap attempts at `max_retries` regardless of the budget?\"},\"preconditions\":{\"change_head_sha\":\"a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e\",\"exists\":true}}",
+    "payload_hash": "c51ef4e1b393989427f1b241517b0ffcf4104619018b2e2c93026ae6a6f7dc45"
   },
   {
     "note": "Card 3, move PAY-42 to In Review: fixed on the status seen",
@@ -58,17 +58,17 @@
     "payload_hash": "502d2807a3f9b067226ddec0ee686481d8be504d96b0b8acdd78189c0696da1f"
   },
   {
-    "note": "Card 7, the countdown's reaction on Priya's deploy message",
+    "note": "Card 7, the countdown's 👀 on Priya's deploy message",
     "kind": "message.react",
     "payload": {
-      "on": "slack:msg:C0456:1734263400.000300",
+      "on": "slack:msg:C0456:1734260280.000700",
       "emoji": "eyes"
     },
     "preconditions": {
       "exists": true
     },
-    "canonical": "{\"kind\":\"message.react\",\"payload\":{\"emoji\":\"eyes\",\"on\":\"slack:msg:C0456:1734263400.000300\"},\"preconditions\":{\"exists\":true}}",
-    "payload_hash": "92dc490d60a21b638ee2c4de65ae423fed073a722eb414ae89e6dbc559fba433"
+    "canonical": "{\"kind\":\"message.react\",\"payload\":{\"emoji\":\"eyes\",\"on\":\"slack:msg:C0456:1734260280.000700\"},\"preconditions\":{\"exists\":true}}",
+    "payload_hash": "da5111a867b4bb7f9e74c63ab4bfa17fad8e3c97e5bf3cb62d2c887de17a29b0"
   },
   {
     "note": "The vector jcs.rs and actions.rs check too",

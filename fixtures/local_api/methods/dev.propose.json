@@ -1,0 +1,68 @@
+{
+  "request": {
+    "id": 123,
+    "method": "dev.propose",
+    "params": {
+      "key": "dev-reply-dana-1",
+      "workstream": {
+        "target": "existing",
+        "id": "ws_01JFW0000000000000000PAY42"
+      },
+      "bridge": "slack",
+      "kind": "message.reply",
+      "payload": {
+        "in": "slack:msg:C0123:1734259200.000100",
+        "text": "Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it reviewed by Wednesday end of day."
+      },
+      "packet": {
+        "why_now": "Dana asked 2 h ago, and the release is Thursday",
+        "provenance": {
+          "by": "dev"
+        },
+        "prepared_at": "2026-12-15T11:18:00Z"
+      },
+      "context": {
+        "events": [
+          "slack:msg:C0123:1734259000.000050",
+          "slack:msg:C0123:1734259200.000100"
+        ],
+        "objects": [
+          {
+            "bridge": "jira",
+            "fetched_at": "2026-12-15T11:17:00Z",
+            "object": {
+              "ref": "jira:issue:PAY-42",
+              "title": "PAY-42 Refund rounding",
+              "url": "https://acme.atlassian.net/browse/PAY-42",
+              "text": "Partial refunds round half up, so a refund can come to a cent more than was paid. Round half to even in minor units, per currency.",
+              "text_format": "plain",
+              "fields": {
+                "status": "In Progress",
+                "priority": "High",
+                "assignee": "zed",
+                "project": "PAY",
+                "summary": "Refund rounding"
+              }
+            }
+          }
+        ]
+      },
+      "cause": {
+        "cause": "asked",
+        "by": {
+          "id": "U0DANA",
+          "name": "dana",
+          "display_name": "Dana K."
+        },
+        "at": "2026-12-15T10:00:00Z"
+      }
+    }
+  },
+  "response": {
+    "id": 123,
+    "result": {
+      "proposal": "prop_01JFP000000000000000000012",
+      "created": true
+    }
+  }
+}

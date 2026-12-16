@@ -1,0 +1,1351 @@
+{
+  "rows": [
+    {
+      "id": "prop_01JFP000000000000000000100",
+      "workstream": {
+        "id": "ws_01JFW000000000000000CHK231",
+        "title": "Checkout latency after v2.31.0"
+      },
+      "created_at": "2026-12-15T11:59:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.reply",
+        "revision": 1,
+        "gist": {
+          "in": "slack:msg:C0123:1734200000.000100",
+          "text": "Thanks, I'll take a look at item 0 today."
+        }
+      },
+      "place": {
+        "label": "#team-payments",
+        "ref": "slack:channel:C0123",
+        "url": "https://acme.slack.com/archives/C0123"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000101",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000PAY42",
+        "title": "PAY-42 Refund rounding"
+      },
+      "created_at": "2026-12-15T11:58:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "jira",
+        "kind": "ticket.transition",
+        "revision": 1,
+        "gist": {
+          "ticket": "jira:issue:PAY-101",
+          "to_status": "In Review"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000102",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000RV118",
+        "title": "Review: pay/api!118 retry budget"
+      },
+      "created_at": "2026-12-15T11:57:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "gitlab",
+        "kind": "change.comment",
+        "revision": 1,
+        "gist": {
+          "change": "gitlab:mr:pay/api!202",
+          "text": "Could this check cover case 2 too?"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000103",
+      "workstream": {
+        "id": "ws_01JFW000000000000000000BMN",
+        "title": "Billing: move to minor units"
+      },
+      "created_at": "2026-12-15T11:56:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.send",
+        "revision": 1,
+        "gist": {
+          "to": "slack:channel:C0456",
+          "text": "Status update 3: still investigating."
+        }
+      },
+      "place": {
+        "label": "#checkout-oncall",
+        "ref": "slack:channel:C0456",
+        "url": "https://acme.slack.com/archives/C0456"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000104",
+      "workstream": {
+        "id": "ws_01JFW000000000000000REL232",
+        "title": "Release v2.32.0"
+      },
+      "created_at": "2026-12-15T11:55:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.reply",
+        "revision": 1,
+        "gist": {
+          "in": "slack:msg:C0123:1734200004.000100",
+          "text": "Thanks, I'll take a look at item 4 today."
+        }
+      },
+      "place": {
+        "label": "#team-payments",
+        "ref": "slack:channel:C0123",
+        "url": "https://acme.slack.com/archives/C0123"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000105",
+      "workstream": {
+        "id": "ws_01JFW000000000000000CHK311",
+        "title": "CHK-311 3DS challenge times out under load"
+      },
+      "created_at": "2026-12-15T11:54:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "jira",
+        "kind": "ticket.transition",
+        "revision": 1,
+        "gist": {
+          "ticket": "jira:issue:PAY-105",
+          "to_status": "In Review"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000106",
+      "workstream": {
+        "id": "ws_01JFW000000000000000000PS7",
+        "title": "OPS-7 Rotate staging certificates"
+      },
+      "created_at": "2026-12-15T11:53:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "gitlab",
+        "kind": "change.comment",
+        "revision": 1,
+        "gist": {
+          "change": "gitlab:mr:pay/api!206",
+          "text": "Could this check cover case 6 too?"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000107",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000WEB77",
+        "title": "Review: pay/web!77 refund amounts"
+      },
+      "created_at": "2026-12-15T11:52:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.send",
+        "revision": 1,
+        "gist": {
+          "to": "slack:channel:C0456",
+          "text": "Status update 7: still investigating."
+        }
+      },
+      "place": {
+        "label": "#checkout-oncall",
+        "ref": "slack:channel:C0456",
+        "url": "https://acme.slack.com/archives/C0456"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000108",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000PAY57",
+        "title": "PAY-57 Refund webhook retries"
+      },
+      "created_at": "2026-12-15T11:51:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.reply",
+        "revision": 1,
+        "gist": {
+          "in": "slack:msg:C0123:1734200008.000100",
+          "text": "Thanks, I'll take a look at item 8 today."
+        }
+      },
+      "place": {
+        "label": "#team-payments",
+        "ref": "slack:channel:C0123",
+        "url": "https://acme.slack.com/archives/C0123"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000109",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000NCALL",
+        "title": "On-call handover"
+      },
+      "created_at": "2026-12-15T11:50:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "jira",
+        "kind": "ticket.transition",
+        "revision": 1,
+        "gist": {
+          "ticket": "jira:issue:PAY-109",
+          "to_status": "In Review"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000110",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000DATA9",
+        "title": "Ledger export for finance"
+      },
+      "created_at": "2026-12-15T11:49:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "gitlab",
+        "kind": "change.comment",
+        "revision": 1,
+        "gist": {
+          "change": "gitlab:mr:pay/api!210",
+          "text": "Could this check cover case 10 too?"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000111",
+      "workstream": {
+        "id": "ws_01JFW000000000000000CHK231",
+        "title": "Checkout latency after v2.31.0"
+      },
+      "created_at": "2026-12-15T11:48:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.send",
+        "revision": 1,
+        "gist": {
+          "to": "slack:channel:C0456",
+          "text": "Status update 11: still investigating."
+        }
+      },
+      "place": {
+        "label": "#checkout-oncall",
+        "ref": "slack:channel:C0456",
+        "url": "https://acme.slack.com/archives/C0456"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000112",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000PAY42",
+        "title": "PAY-42 Refund rounding"
+      },
+      "created_at": "2026-12-15T10:47:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.reply",
+        "revision": 1,
+        "gist": {
+          "in": "slack:msg:C0123:1734200012.000100",
+          "text": "Thanks, I'll take a look at item 12 today."
+        }
+      },
+      "place": {
+        "label": "#team-payments",
+        "ref": "slack:channel:C0123",
+        "url": "https://acme.slack.com/archives/C0123"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000113",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000RV118",
+        "title": "Review: pay/api!118 retry budget"
+      },
+      "created_at": "2026-12-15T10:46:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "jira",
+        "kind": "ticket.transition",
+        "revision": 1,
+        "gist": {
+          "ticket": "jira:issue:PAY-113",
+          "to_status": "In Review"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000114",
+      "workstream": {
+        "id": "ws_01JFW000000000000000000BMN",
+        "title": "Billing: move to minor units"
+      },
+      "created_at": "2026-12-15T10:45:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "gitlab",
+        "kind": "change.comment",
+        "revision": 1,
+        "gist": {
+          "change": "gitlab:mr:pay/api!214",
+          "text": "Could this check cover case 14 too?"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000115",
+      "workstream": {
+        "id": "ws_01JFW000000000000000REL232",
+        "title": "Release v2.32.0"
+      },
+      "created_at": "2026-12-15T10:44:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.send",
+        "revision": 1,
+        "gist": {
+          "to": "slack:channel:C0456",
+          "text": "Status update 15: still investigating."
+        }
+      },
+      "place": {
+        "label": "#checkout-oncall",
+        "ref": "slack:channel:C0456",
+        "url": "https://acme.slack.com/archives/C0456"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000116",
+      "workstream": {
+        "id": "ws_01JFW000000000000000CHK311",
+        "title": "CHK-311 3DS challenge times out under load"
+      },
+      "created_at": "2026-12-15T10:43:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.reply",
+        "revision": 1,
+        "gist": {
+          "in": "slack:msg:C0123:1734200016.000100",
+          "text": "Thanks, I'll take a look at item 16 today."
+        }
+      },
+      "place": {
+        "label": "#team-payments",
+        "ref": "slack:channel:C0123",
+        "url": "https://acme.slack.com/archives/C0123"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000117",
+      "workstream": {
+        "id": "ws_01JFW000000000000000000PS7",
+        "title": "OPS-7 Rotate staging certificates"
+      },
+      "created_at": "2026-12-15T10:42:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "jira",
+        "kind": "ticket.transition",
+        "revision": 1,
+        "gist": {
+          "ticket": "jira:issue:PAY-117",
+          "to_status": "In Review"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000118",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000WEB77",
+        "title": "Review: pay/web!77 refund amounts"
+      },
+      "created_at": "2026-12-15T10:41:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "gitlab",
+        "kind": "change.comment",
+        "revision": 1,
+        "gist": {
+          "change": "gitlab:mr:pay/api!218",
+          "text": "Could this check cover case 18 too?"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000119",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000PAY57",
+        "title": "PAY-57 Refund webhook retries"
+      },
+      "created_at": "2026-12-15T10:40:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.send",
+        "revision": 1,
+        "gist": {
+          "to": "slack:channel:C0456",
+          "text": "Status update 19: still investigating."
+        }
+      },
+      "place": {
+        "label": "#checkout-oncall",
+        "ref": "slack:channel:C0456",
+        "url": "https://acme.slack.com/archives/C0456"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000120",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000NCALL",
+        "title": "On-call handover"
+      },
+      "created_at": "2026-12-15T10:39:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.reply",
+        "revision": 1,
+        "gist": {
+          "in": "slack:msg:C0123:1734200020.000100",
+          "text": "Thanks, I'll take a look at item 20 today."
+        }
+      },
+      "place": {
+        "label": "#team-payments",
+        "ref": "slack:channel:C0123",
+        "url": "https://acme.slack.com/archives/C0123"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000121",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000DATA9",
+        "title": "Ledger export for finance"
+      },
+      "created_at": "2026-12-15T10:38:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "jira",
+        "kind": "ticket.transition",
+        "revision": 1,
+        "gist": {
+          "ticket": "jira:issue:PAY-121",
+          "to_status": "In Review"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000122",
+      "workstream": {
+        "id": "ws_01JFW000000000000000CHK231",
+        "title": "Checkout latency after v2.31.0"
+      },
+      "created_at": "2026-12-15T10:37:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "gitlab",
+        "kind": "change.comment",
+        "revision": 1,
+        "gist": {
+          "change": "gitlab:mr:pay/api!222",
+          "text": "Could this check cover case 22 too?"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000123",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000PAY42",
+        "title": "PAY-42 Refund rounding"
+      },
+      "created_at": "2026-12-15T10:36:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.send",
+        "revision": 1,
+        "gist": {
+          "to": "slack:channel:C0456",
+          "text": "Status update 23: still investigating."
+        }
+      },
+      "place": {
+        "label": "#checkout-oncall",
+        "ref": "slack:channel:C0456",
+        "url": "https://acme.slack.com/archives/C0456"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000124",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000RV118",
+        "title": "Review: pay/api!118 retry budget"
+      },
+      "created_at": "2026-12-15T09:35:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.reply",
+        "revision": 1,
+        "gist": {
+          "in": "slack:msg:C0123:1734200024.000100",
+          "text": "Thanks, I'll take a look at item 24 today."
+        }
+      },
+      "place": {
+        "label": "#team-payments",
+        "ref": "slack:channel:C0123",
+        "url": "https://acme.slack.com/archives/C0123"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000125",
+      "workstream": {
+        "id": "ws_01JFW000000000000000000BMN",
+        "title": "Billing: move to minor units"
+      },
+      "created_at": "2026-12-15T09:34:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "jira",
+        "kind": "ticket.transition",
+        "revision": 1,
+        "gist": {
+          "ticket": "jira:issue:PAY-125",
+          "to_status": "In Review"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000126",
+      "workstream": {
+        "id": "ws_01JFW000000000000000REL232",
+        "title": "Release v2.32.0"
+      },
+      "created_at": "2026-12-15T09:33:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "gitlab",
+        "kind": "change.comment",
+        "revision": 1,
+        "gist": {
+          "change": "gitlab:mr:pay/api!226",
+          "text": "Could this check cover case 26 too?"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000127",
+      "workstream": {
+        "id": "ws_01JFW000000000000000CHK311",
+        "title": "CHK-311 3DS challenge times out under load"
+      },
+      "created_at": "2026-12-15T09:32:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.send",
+        "revision": 1,
+        "gist": {
+          "to": "slack:channel:C0456",
+          "text": "Status update 27: still investigating."
+        }
+      },
+      "place": {
+        "label": "#checkout-oncall",
+        "ref": "slack:channel:C0456",
+        "url": "https://acme.slack.com/archives/C0456"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000128",
+      "workstream": {
+        "id": "ws_01JFW000000000000000000PS7",
+        "title": "OPS-7 Rotate staging certificates"
+      },
+      "created_at": "2026-12-15T09:31:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.reply",
+        "revision": 1,
+        "gist": {
+          "in": "slack:msg:C0123:1734200028.000100",
+          "text": "Thanks, I'll take a look at item 28 today."
+        }
+      },
+      "place": {
+        "label": "#team-payments",
+        "ref": "slack:channel:C0123",
+        "url": "https://acme.slack.com/archives/C0123"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000129",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000WEB77",
+        "title": "Review: pay/web!77 refund amounts"
+      },
+      "created_at": "2026-12-15T09:30:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "jira",
+        "kind": "ticket.transition",
+        "revision": 1,
+        "gist": {
+          "ticket": "jira:issue:PAY-129",
+          "to_status": "In Review"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000130",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000PAY57",
+        "title": "PAY-57 Refund webhook retries"
+      },
+      "created_at": "2026-12-15T09:29:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "gitlab",
+        "kind": "change.comment",
+        "revision": 1,
+        "gist": {
+          "change": "gitlab:mr:pay/api!230",
+          "text": "Could this check cover case 30 too?"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000131",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000NCALL",
+        "title": "On-call handover"
+      },
+      "created_at": "2026-12-15T09:28:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.send",
+        "revision": 1,
+        "gist": {
+          "to": "slack:channel:C0456",
+          "text": "Status update 31: still investigating."
+        }
+      },
+      "place": {
+        "label": "#checkout-oncall",
+        "ref": "slack:channel:C0456",
+        "url": "https://acme.slack.com/archives/C0456"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000132",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000DATA9",
+        "title": "Ledger export for finance"
+      },
+      "created_at": "2026-12-15T09:27:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.reply",
+        "revision": 1,
+        "gist": {
+          "in": "slack:msg:C0123:1734200032.000100",
+          "text": "Thanks, I'll take a look at item 32 today."
+        }
+      },
+      "place": {
+        "label": "#team-payments",
+        "ref": "slack:channel:C0123",
+        "url": "https://acme.slack.com/archives/C0123"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000133",
+      "workstream": {
+        "id": "ws_01JFW000000000000000CHK231",
+        "title": "Checkout latency after v2.31.0"
+      },
+      "created_at": "2026-12-15T09:26:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "jira",
+        "kind": "ticket.transition",
+        "revision": 1,
+        "gist": {
+          "ticket": "jira:issue:PAY-133",
+          "to_status": "In Review"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000134",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000PAY42",
+        "title": "PAY-42 Refund rounding"
+      },
+      "created_at": "2026-12-15T09:25:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "gitlab",
+        "kind": "change.comment",
+        "revision": 1,
+        "gist": {
+          "change": "gitlab:mr:pay/api!234",
+          "text": "Could this check cover case 34 too?"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000135",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000RV118",
+        "title": "Review: pay/api!118 retry budget"
+      },
+      "created_at": "2026-12-15T09:24:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.send",
+        "revision": 1,
+        "gist": {
+          "to": "slack:channel:C0456",
+          "text": "Status update 35: still investigating."
+        }
+      },
+      "place": {
+        "label": "#checkout-oncall",
+        "ref": "slack:channel:C0456",
+        "url": "https://acme.slack.com/archives/C0456"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000136",
+      "workstream": {
+        "id": "ws_01JFW000000000000000000BMN",
+        "title": "Billing: move to minor units"
+      },
+      "created_at": "2026-12-15T08:23:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.reply",
+        "revision": 1,
+        "gist": {
+          "in": "slack:msg:C0123:1734200036.000100",
+          "text": "Thanks, I'll take a look at item 36 today."
+        }
+      },
+      "place": {
+        "label": "#team-payments",
+        "ref": "slack:channel:C0123",
+        "url": "https://acme.slack.com/archives/C0123"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000137",
+      "workstream": {
+        "id": "ws_01JFW000000000000000REL232",
+        "title": "Release v2.32.0"
+      },
+      "created_at": "2026-12-15T08:22:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "jira",
+        "kind": "ticket.transition",
+        "revision": 1,
+        "gist": {
+          "ticket": "jira:issue:PAY-137",
+          "to_status": "In Review"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000138",
+      "workstream": {
+        "id": "ws_01JFW000000000000000CHK311",
+        "title": "CHK-311 3DS challenge times out under load"
+      },
+      "created_at": "2026-12-15T08:21:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "gitlab",
+        "kind": "change.comment",
+        "revision": 1,
+        "gist": {
+          "change": "gitlab:mr:pay/api!238",
+          "text": "Could this check cover case 38 too?"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000139",
+      "workstream": {
+        "id": "ws_01JFW000000000000000000PS7",
+        "title": "OPS-7 Rotate staging certificates"
+      },
+      "created_at": "2026-12-15T08:20:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.send",
+        "revision": 1,
+        "gist": {
+          "to": "slack:channel:C0456",
+          "text": "Status update 39: still investigating."
+        }
+      },
+      "place": {
+        "label": "#checkout-oncall",
+        "ref": "slack:channel:C0456",
+        "url": "https://acme.slack.com/archives/C0456"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000140",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000WEB77",
+        "title": "Review: pay/web!77 refund amounts"
+      },
+      "created_at": "2026-12-15T08:19:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.reply",
+        "revision": 1,
+        "gist": {
+          "in": "slack:msg:C0123:1734200040.000100",
+          "text": "Thanks, I'll take a look at item 40 today."
+        }
+      },
+      "place": {
+        "label": "#team-payments",
+        "ref": "slack:channel:C0123",
+        "url": "https://acme.slack.com/archives/C0123"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000141",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000PAY57",
+        "title": "PAY-57 Refund webhook retries"
+      },
+      "created_at": "2026-12-15T08:18:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "jira",
+        "kind": "ticket.transition",
+        "revision": 1,
+        "gist": {
+          "ticket": "jira:issue:PAY-141",
+          "to_status": "In Review"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000142",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000NCALL",
+        "title": "On-call handover"
+      },
+      "created_at": "2026-12-15T08:17:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "gitlab",
+        "kind": "change.comment",
+        "revision": 1,
+        "gist": {
+          "change": "gitlab:mr:pay/api!242",
+          "text": "Could this check cover case 42 too?"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000143",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000DATA9",
+        "title": "Ledger export for finance"
+      },
+      "created_at": "2026-12-15T08:16:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.send",
+        "revision": 1,
+        "gist": {
+          "to": "slack:channel:C0456",
+          "text": "Status update 43: still investigating."
+        }
+      },
+      "place": {
+        "label": "#checkout-oncall",
+        "ref": "slack:channel:C0456",
+        "url": "https://acme.slack.com/archives/C0456"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000144",
+      "workstream": {
+        "id": "ws_01JFW000000000000000CHK231",
+        "title": "Checkout latency after v2.31.0"
+      },
+      "created_at": "2026-12-15T08:15:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.reply",
+        "revision": 1,
+        "gist": {
+          "in": "slack:msg:C0123:1734200044.000100",
+          "text": "Thanks, I'll take a look at item 44 today."
+        }
+      },
+      "place": {
+        "label": "#team-payments",
+        "ref": "slack:channel:C0123",
+        "url": "https://acme.slack.com/archives/C0123"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000145",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000PAY42",
+        "title": "PAY-42 Refund rounding"
+      },
+      "created_at": "2026-12-15T08:14:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "jira",
+        "kind": "ticket.transition",
+        "revision": 1,
+        "gist": {
+          "ticket": "jira:issue:PAY-145",
+          "to_status": "In Review"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000146",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000RV118",
+        "title": "Review: pay/api!118 retry budget"
+      },
+      "created_at": "2026-12-15T08:13:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "gitlab",
+        "kind": "change.comment",
+        "revision": 1,
+        "gist": {
+          "change": "gitlab:mr:pay/api!246",
+          "text": "Could this check cover case 46 too?"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000147",
+      "workstream": {
+        "id": "ws_01JFW000000000000000000BMN",
+        "title": "Billing: move to minor units"
+      },
+      "created_at": "2026-12-15T08:12:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.send",
+        "revision": 1,
+        "gist": {
+          "to": "slack:channel:C0456",
+          "text": "Status update 47: still investigating."
+        }
+      },
+      "place": {
+        "label": "#checkout-oncall",
+        "ref": "slack:channel:C0456",
+        "url": "https://acme.slack.com/archives/C0456"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000148",
+      "workstream": {
+        "id": "ws_01JFW000000000000000REL232",
+        "title": "Release v2.32.0"
+      },
+      "created_at": "2026-12-15T07:11:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.reply",
+        "revision": 1,
+        "gist": {
+          "in": "slack:msg:C0123:1734200048.000100",
+          "text": "Thanks, I'll take a look at item 48 today."
+        }
+      },
+      "place": {
+        "label": "#team-payments",
+        "ref": "slack:channel:C0123",
+        "url": "https://acme.slack.com/archives/C0123"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000149",
+      "workstream": {
+        "id": "ws_01JFW000000000000000CHK311",
+        "title": "CHK-311 3DS challenge times out under load"
+      },
+      "created_at": "2026-12-15T07:10:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "jira",
+        "kind": "ticket.transition",
+        "revision": 1,
+        "gist": {
+          "ticket": "jira:issue:PAY-149",
+          "to_status": "In Review"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000150",
+      "workstream": {
+        "id": "ws_01JFW000000000000000000PS7",
+        "title": "OPS-7 Rotate staging certificates"
+      },
+      "created_at": "2026-12-15T07:09:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "gitlab",
+        "kind": "change.comment",
+        "revision": 1,
+        "gist": {
+          "change": "gitlab:mr:pay/api!250",
+          "text": "Could this check cover case 50 too?"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000151",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000WEB77",
+        "title": "Review: pay/web!77 refund amounts"
+      },
+      "created_at": "2026-12-15T07:08:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.send",
+        "revision": 1,
+        "gist": {
+          "to": "slack:channel:C0456",
+          "text": "Status update 51: still investigating."
+        }
+      },
+      "place": {
+        "label": "#checkout-oncall",
+        "ref": "slack:channel:C0456",
+        "url": "https://acme.slack.com/archives/C0456"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000152",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000PAY57",
+        "title": "PAY-57 Refund webhook retries"
+      },
+      "created_at": "2026-12-15T07:07:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "slack",
+        "kind": "message.reply",
+        "revision": 1,
+        "gist": {
+          "in": "slack:msg:C0123:1734200052.000100",
+          "text": "Thanks, I'll take a look at item 52 today."
+        }
+      },
+      "place": {
+        "label": "#team-payments",
+        "ref": "slack:channel:C0123",
+        "url": "https://acme.slack.com/archives/C0123"
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    },
+    {
+      "id": "prop_01JFP000000000000000000153",
+      "workstream": {
+        "id": "ws_01JFW0000000000000000NCALL",
+        "title": "On-call handover"
+      },
+      "created_at": "2026-12-15T07:06:00Z",
+      "what": {
+        "type": "action",
+        "bridge": "jira",
+        "kind": "ticket.transition",
+        "revision": 1,
+        "gist": {
+          "ticket": "jira:issue:PAY-153",
+          "to_status": "In Review"
+        }
+      },
+      "state": {
+        "state": "pending"
+      },
+      "needs_you": true
+    }
+  ],
+  "needs_you": 54,
+  "counts": {
+    "deferred": 2,
+    "hidden": 3,
+    "decided_today": 14
+  },
+  "behind": [
+    {
+      "bridge": "gitlab",
+      "lag": "degraded",
+      "since": "2026-12-15T10:35:00Z"
+    },
+    {
+      "bridge": "splunk",
+      "lag": "stale",
+      "scope": "saved:checkout-p95",
+      "complete_until": "2026-12-15T10:59:00Z",
+      "since": "2026-12-15T10:59:00Z"
+    }
+  ],
+  "watching": {
+    "bridges": 5,
+    "checked_at": "2026-12-15T11:22:00Z"
+  }
+}

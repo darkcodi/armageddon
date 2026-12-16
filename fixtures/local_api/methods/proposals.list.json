@@ -1,0 +1,120 @@
+{
+  "request": {
+    "id": 105,
+    "method": "proposals.list",
+    "params": {
+      "filter": "deferred"
+    }
+  },
+  "response": {
+    "id": 105,
+    "result": {
+      "rows": [
+        {
+          "id": "prop_01JFP000000000000000000003",
+          "workstream": {
+            "id": "ws_01JFW0000000000000000RV118",
+            "title": "Review: pay/api!118 retry budget"
+          },
+          "created_at": "2026-12-15T10:46:00Z",
+          "what": {
+            "type": "action",
+            "bridge": "gitlab",
+            "kind": "change.comment",
+            "revision": 1,
+            "gist": {
+              "change": "gitlab:mr:pay/api!118",
+              "text": "The retry loop in `PaymentClient::charge` has no upper bound when the budget is refilled concurrently. Could we cap attempts at `max_retries` regardless of the budget?",
+              "position": {
+                "path": "src/client.rs",
+                "line": 118,
+                "side": "new"
+              }
+            }
+          },
+          "about": {
+            "id": "1012",
+            "name": "sam",
+            "display_name": "Sam Patel"
+          },
+          "place": {
+            "label": "pay/api!118",
+            "ref": "gitlab:mr:pay/api!118",
+            "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/118"
+          },
+          "cause": {
+            "cause": "review_requested",
+            "by": {
+              "id": "1012",
+              "name": "sam",
+              "display_name": "Sam Patel"
+            },
+            "at": "2026-12-14T09:24:00Z"
+          },
+          "why_now": "Sam asked for your review 26 h ago",
+          "state": {
+            "state": "deferred",
+            "until": {
+              "on": "time",
+              "at": "2026-12-16T09:00:00Z"
+            }
+          }
+        },
+        {
+          "id": "prop_01JFP000000000000000000009",
+          "workstream": {
+            "id": "ws_01JFW0000000000000000PAY42",
+            "title": "PAY-42 Refund rounding"
+          },
+          "created_at": "2026-12-15T11:12:00Z",
+          "what": {
+            "type": "action",
+            "bridge": "gitlab",
+            "kind": "change.comment",
+            "revision": 1,
+            "gist": {
+              "change": "gitlab:mr:pay/api!123",
+              "text": "Yes, half-even matches the ledger. I added a test for it in 4f2a9c1.",
+              "in_reply_to": "gitlab:note:pay/api!123:88175"
+            }
+          },
+          "about": {
+            "id": "1012",
+            "name": "sam",
+            "display_name": "Sam Patel"
+          },
+          "place": {
+            "label": "pay/api!123",
+            "ref": "gitlab:mr:pay/api!123",
+            "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/123"
+          },
+          "cause": {
+            "cause": "asked",
+            "by": {
+              "id": "1012",
+              "name": "sam",
+              "display_name": "Sam Patel"
+            },
+            "at": "2026-12-15T09:40:00Z"
+          },
+          "why_now": "Sam asked about the rounding mode",
+          "state": {
+            "state": "deferred",
+            "until": {
+              "on": "event",
+              "subject": "slack:msg:C0123:1734259000.000050",
+              "kinds": [
+                "message.thread_reply"
+              ],
+              "by": {
+                "id": "U0DANA",
+                "name": "dana",
+                "display_name": "Dana K."
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

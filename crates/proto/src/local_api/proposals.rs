@@ -808,12 +808,14 @@ pub enum CheckedBy {
     Daemon,
 }
 
-/// Until when a proposal waits: `{"at": "…"}` or `{"watch": {...}}` ("Until Dana replies").
+/// Until when a proposal waits: `{"on": "time", "at": "…"}`, or the next event a [`WatchFor`]
+/// matches, `{"on": "event", "subject": …, "kinds": […], "by": …}` ("Until Dana replies").
+/// Tagged inside, so a key it doesn't know is ignored (SPEC §1.3).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(tag = "on", rename_all = "snake_case")]
 pub enum Defer {
-    At(Timestamp),
-    Watch(WatchFor),
+    Time { at: Timestamp },
+    Event(WatchFor),
 }
 
 /// The next event on `subject`, of one of `kinds` (any when empty, at most
@@ -1016,8 +1018,8 @@ pub struct DeferProposal {
 impl DeferProposal {
     pub fn check(&self) -> Result<(), Vec<Problem>> {
         let mut problems = Vec::new();
-        if let Defer::Watch(watch) = &self.until {
-            watch.check_at(&mut problems, "until.watch");
+        if let Defer::Event(watch) = &self.until {
+            watch.check_at(&mut problems, "until");
         }
         done(problems)
     }
@@ -1138,11 +1140,18 @@ mod tests {
             "revision": 2, "gist": {"text": "hi"}});
         assert_eq!(again::<What>(action.clone()), action);
         for until in [
-            json!({"at": "2026-12-16T09:00:00Z"}),
-            json!({"watch": {"subject": "slack:msg:C0123:1734259200.000100",
-                "kinds": ["message.thread_reply"]}}),
+            json!({"on": "time", "at": "2026-12-16T09:00:00Z"}),
+            json!({"on": "event", "subject": "slack:msg:C0123:1734259200.000100",
+                "kinds": ["message.thread_reply"]}),
         ] {
             assert_eq!(again::<Defer>(until.clone()), until);
+            let mut unknown = until.clone();
+            unknown["x_unknown"] = json!(1);
+            assert_eq!(
+                again::<Defer>(unknown),
+                until,
+                "a key it doesn't know is ignored"
+            );
         }
         let set = json!({"bridge": "slack", "kind": "message.react", "level": "countdown",
             "seconds": 30});
@@ -1294,7 +1303,7 @@ mod tests {
         );
         let defer = DeferProposal {
             id: id.clone(),
-            until: Defer::Watch(WatchFor {
+            until: Defer::Event(WatchFor {
                 subject: Ref::try_from("slack:msg:C0123:1734259200.000100").unwrap(),
                 kinds: vec![
                     EventKind::try_from("message.thread_reply").unwrap();
@@ -1303,7 +1312,7 @@ mod tests {
                 by: None,
             }),
         };
-        assert_eq!(paths(&defer.check().unwrap_err()), ["until.watch.kinds"]);
+        assert_eq!(paths(&defer.check().unwrap_err()), ["until.kinds"]);
     }
 
     /// A payload the bridge's call body couldn't carry is refused at `payload`.
@@ -1375,7 +1384,10 @@ mod tests {
                 json!({"state": "sent", "approval": approval, "at": at, "confirmed": "bridge"}),
                 false,
             ),
-            (json!({"state": "deferred", "until": {"at": at}}), false),
+            (
+                json!({"state": "deferred", "until": {"on": "time", "at": at}}),
+                false,
+            ),
             (
                 json!({"state": "hidden", "rule": {"id": "rule_01JFAX3K6Q0W8M9V2B7N4C5D1E",
                 "name": "Naming-only review findings"}}),

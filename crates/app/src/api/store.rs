@@ -369,6 +369,12 @@ impl Store {
         matches!(self.mode, Mode::Fixture) || self.client.known()
     }
 
+    /// Whether the bridges come from the daemon now, not from the cache or nothing yet: the
+    /// bridges topic's snapshot has come since the connection.
+    pub fn has_bridges_snapshot(&self) -> bool {
+        matches!(self.mode, Mode::Fixture) || self.client.has_snapshot(&Topic::Bridges)
+    }
+
     /// A page shows `topic`.
     pub fn watch(&mut self, topic: Topic, cx: &mut Context<Self>) {
         self.client.watch(topic);

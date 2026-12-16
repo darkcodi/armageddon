@@ -209,6 +209,11 @@ impl Client {
         &self.data
     }
 
+    /// Whether `topic`'s snapshot has come on this connection.
+    pub fn has_snapshot(&self, topic: &Topic) -> bool {
+        self.live() && self.watched.get(topic).is_some_and(|w| w.seq.is_some())
+    }
+
     /// Whether anything is known, live or cached.
     pub fn known(&self) -> bool {
         self.known

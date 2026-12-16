@@ -109,6 +109,9 @@ pub struct SettingsWindow {
     /// The daemon's bridges, as the store last had them.
     bridges: Vec<Bridge>,
     page: Page,
+    /// A bridge's page asked for before the daemon's bridges came: shown once they come, unless
+    /// the person has moved since.
+    wanted: Option<Page>,
     focus: FocusHandle,
     /// One per nav row, in `pages()` order.
     row_focus: Vec<FocusHandle>,
@@ -160,7 +163,9 @@ impl SettingsWindow {
         if let Some(store) = &store {
             cx.observe_in(store, window, |this, store, window, cx| {
                 let bridges = store.read(cx).bridges().to_vec();
+                let settled = store.read(cx).has_bridges_snapshot();
                 this.set_bridges(bridges, window, cx);
+                this.show_wanted(settled, cx);
                 this.want_coverage(cx);
             })
             .detach();
@@ -179,6 +184,7 @@ impl SettingsWindow {
         let mut this = Self {
             bridges,
             page,
+            wanted: None,
             focus: cx.focus_handle(),
             row_focus: Vec::new(),
             scroll: ScrollHandle::new(),
@@ -203,7 +209,9 @@ impl SettingsWindow {
         if let Page::Bridge(id) = &this.page
             && !this.bridges.iter().any(|b| b.id == *id)
         {
-            this.page = Page::Bridges;
+            let settled = Store::global(cx).is_some_and(|s| s.read(cx).has_bridges_snapshot());
+            let page = std::mem::replace(&mut this.page, Page::Bridges);
+            this.wanted = (!settled).then_some(page);
         }
         this.want_coverage(cx);
         this
@@ -251,6 +259,7 @@ impl SettingsWindow {
     }
 
     pub fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.wanted = None;
         if let Some(ix) = self.pages().iter().position(|p| *p == page) {
             self.row_focus[ix].focus(window, cx);
         }
@@ -261,6 +270,22 @@ impl SettingsWindow {
         self.keep_token_on_its_page();
         self.want_coverage(cx);
         cx.notify();
+    }
+
+    /// The page asked for before the bridges came, once its bridge is here; given up once the
+    /// daemon's bridges have come without it.
+    fn show_wanted(&mut self, settled: bool, cx: &mut Context<Self>) {
+        let Some(Page::Bridge(id)) = &self.wanted else {
+            return;
+        };
+        if self.bridges.iter().any(|b| b.id == *id) {
+            if let Some(page) = self.wanted.take() {
+                self.page = page;
+                cx.notify();
+            }
+        } else if settled {
+            self.wanted = None;
+        }
     }
 
     /// Drops (and so wipes) a token that isn't the page's bridge's.
@@ -1312,6 +1337,69 @@ mod tests {
         assert!(cx.debug_bounds("token-reveal").is_none());
         click(cx, "token-regenerate");
         assert!(has_dialog(cx));
+    }
+    /// Opens Settings at `page` live, with the daemon's `subscribe` answers held back: the
+    /// window comes before the bridges do. Gives the daemon, the store and the window.
+    async fn before_the_bridges(
+        page: Page,
+        cx: &mut TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        crate::api::fake::FakeDaemon,
+        Entity<Store>,
+        Entity<SettingsWindow>,
+        &mut VisualTestContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = crate::api::fake::FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        daemon.silence("subscribe");
+        let store = live(dir.path(), cx);
+        until(&store, cx, |s| s.client().live()).await;
+        assert!(store.read_with(cx, |s, _| s.bridges().is_empty()));
+        let (view, cx) = rooted(page, cx);
+        (dir, daemon, store, view, cx)
+    }
+
+    /// Answers the bridges topic's held `subscribe` with its example snapshot.
+    fn send_bridges(daemon: &crate::api::fake::FakeDaemon) {
+        let request = daemon
+            .received()
+            .into_iter()
+            .find(|r| r.method == "subscribe" && r.params["topic"] == "bridges")
+            .expect("the bridges subscribe");
+        let snapshot = daemon.goldens().snapshot("bridges").unwrap().clone();
+        let mut line =
+            serde_json::to_vec(&serde_json::json!({"id": request.id, "result": snapshot})).unwrap();
+        line.push(b'\n');
+        daemon.send(&line).unwrap();
+    }
+
+    /// QA 660ae8e/notes: `--settings bridge:gitlab` before the bridges have come shows the
+    /// list, then GitLab's page once they come.
+    #[gpui::test]
+    async fn a_bridges_page_asked_for_early_shows_once_the_bridges_come(cx: &mut TestAppContext) {
+        let (_dir, daemon, store, view, cx) =
+            before_the_bridges(Page::Bridge(id("gitlab")), cx).await;
+        assert_eq!(view.read_with(cx, |v, _| v.page.clone()), Page::Bridges);
+        send_bridges(&daemon);
+        until(&store, cx, |s| !s.bridges().is_empty()).await;
+        cx.run_until_parked();
+        assert_eq!(
+            view.read_with(cx, |v, _| v.page.clone()),
+            Page::Bridge(id("gitlab"))
+        );
+    }
+
+    /// The person moving first wins: the bridges coming later leave the page they chose.
+    #[gpui::test]
+    async fn moving_before_the_bridges_come_keeps_where_the_person_went(cx: &mut TestAppContext) {
+        let (_dir, daemon, store, view, cx) =
+            before_the_bridges(Page::Bridge(id("gitlab")), cx).await;
+        cx.update(|window, cx| view.update(cx, |v, cx| v.show(Page::Bridges, window, cx)));
+        send_bridges(&daemon);
+        until(&store, cx, |s| !s.bridges().is_empty()).await;
+        cx.run_until_parked();
+        assert_eq!(view.read_with(cx, |v, _| v.page.clone()), Page::Bridges);
     }
 
     /// Waits, parked, until `done` holds of `entity`: what wakes it comes from the connection's

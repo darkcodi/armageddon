@@ -533,6 +533,101 @@ async fn a_symlink_planted_as_the_state_folder_is_unlinked_not_followed() {
     d.close().await;
 }
 
+fn set_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_folder_its_bridge_made_read_only_is_removed_all_the_same() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(MemorySecrets::new());
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    d.registry.register(command("confluence")).await.unwrap();
+    until_running(&d.sup, "confluence").await;
+    // As Go's module cache leaves them: read-only, deep down, with files in them.
+    let state = data.path().join("bridges/confluence");
+    let cache = state.join("cache");
+    let deeper = cache.join("mod/pkg");
+    std::fs::create_dir_all(&deeper).unwrap();
+    std::fs::write(cache.join("file"), "x").unwrap();
+    std::fs::write(deeper.join("file"), "x").unwrap();
+    for folder in [&deeper, &cache.join("mod"), &cache] {
+        set_mode(folder, 0o500);
+    }
+    // Write-only: not even listable.
+    std::fs::create_dir(state.join("drop")).unwrap();
+    std::fs::write(state.join("drop/file"), "x").unwrap();
+    set_mode(&state.join("drop"), 0o300);
+    // A link to a read-only folder elsewhere: unlinked, and its target left as it was.
+    let elsewhere = tempfile::tempdir().unwrap();
+    let inner = elsewhere.path().join("inner");
+    std::fs::create_dir(&inner).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), state.join("link")).unwrap();
+    set_mode(&inner, 0o500);
+    set_mode(elsewhere.path(), 0o500);
+
+    d.registry.remove(&id("confluence")).await.unwrap();
+    let modes = [elsewhere.path(), inner.as_path()].map(|p| {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    });
+    set_mode(elsewhere.path(), 0o700);
+    set_mode(&inner, 0o700);
+    assert_eq!(modes, [0o500, 0o500], "the link was followed");
+    assert!(!state.exists());
+    assert!(d.registry.get(&id("confluence")).is_none());
+    assert!(d.store.call(|s| s.bridges()).await.unwrap().is_empty());
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_state_folder_that_wont_go_keeps_the_row_until_it_does() {
+    let data = tempfile::tempdir().unwrap();
+    let memory = Arc::new(MemorySecrets::new());
+    let d = open(data.path(), memory.clone(), SECOND).await;
+    let token = d
+        .registry
+        .register(command("confluence"))
+        .await
+        .map(|_| item(&memory, "confluence").unwrap().token)
+        .unwrap();
+    until_running(&d.sup, "confluence").await;
+    let root = data.path().join("bridges");
+    let state = root.join("confluence");
+    std::fs::write(state.join("from-the-bridge"), "x").unwrap();
+    // Even its parent is read-only: nothing in the folder can help.
+    set_mode(&root, 0o500);
+
+    let got = d.registry.remove(&id("confluence")).await;
+    let stuck = d.registry.get(&id("confluence"));
+    let rows = d.store.call(|s| s.bridges()).await.unwrap();
+    let folder_stays = state.exists();
+    set_mode(&root, 0o700);
+
+    assert!(matches!(got, Err(RegistryError::StateDir(_))), "{got:?}");
+    let stuck = stuck.unwrap();
+    assert!(stuck.registration.removing);
+    assert_eq!(stuck.error.unwrap().code(), "removal_unfinished");
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].removing);
+    assert!(folder_stays);
+    assert_eq!(memory.users(), Vec::<String>::new());
+    assert_eq!(d.registry.resolve(token.expose()), None);
+    assert_eq!(d.sup.status(&id("confluence")), None);
+    d.close().await;
+
+    // The next start finishes it: nothing of the bridge is left to be found again.
+    let d = open(data.path(), memory.clone(), SECOND).await;
+    assert!(!state.exists());
+    assert!(d.registry.get(&id("confluence")).is_none());
+    assert!(d.store.call(|s| s.bridges()).await.unwrap().is_empty());
+    d.registry.register(command("confluence")).await.unwrap();
+    until_running(&d.sup, "confluence").await;
+    assert!(!state.join("from-the-bridge").exists());
+    d.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bridge_registered_again_starts_with_no_hello() {
     let data = tempfile::tempdir().unwrap();

@@ -416,9 +416,10 @@ impl Registry {
         }
     }
 
-    /// Removes a bridge: stops it, deletes its keyring item, its registration, hello and scopes,
-    /// and its state folder. Its events and scan reports stay. The row is marked `removing`
-    /// first, so a removal cut short is finished at the next start, never undone.
+    /// Removes a bridge: stops it, deletes its keyring item, its state folder, and its
+    /// registration, hello and scopes. Its events and scan reports stay. The row is marked
+    /// `removing` first and forgotten last, so a removal cut short anywhere is finished by the
+    /// next start or the next `remove`, never undone.
     pub async fn remove(&self, id: &BridgeId) -> Result<(), RegistryError> {
         let lock = self.lock_for(id);
         let _guard = lock.lock().await;
@@ -533,15 +534,17 @@ impl Registry {
         Ok((registration, secrets))
     }
 
-    /// Steps 2 to 4 of a removal, once the row is marked and the bridge stopped: the keyring
-    /// item, the registration, the state folder.
+    /// The rest of a removal, once the row is marked and the bridge stopped: the keyring item,
+    /// the state folder, then the registration.
     async fn finish_removal(&self, id: &BridgeId) -> Result<(), RegistryError> {
         let user = secrets::user(id);
         self.keyring(move |s| s.delete(&user)).await?;
+        remove_state_dir(&self.paths.state_root(), id).map_err(RegistryError::StateDir)?;
+        // Last: until every step has succeeded, the marked row is what finishes the removal.
         let row = id.clone();
         self.store.call(move |s| s.forget_bridge(&row)).await?;
         self.forget(id);
-        remove_state_dir(&self.paths.state_root(), id).map_err(RegistryError::StateDir)
+        Ok(())
     }
 
     /// What a read at start found, applied under the bridge's mutex: only to a bridge still
@@ -868,7 +871,37 @@ fn remove_state_dir(root: &Path, id: &BridgeId) -> io::Result<()> {
     match std::fs::symlink_metadata(&dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
-        Ok(meta) if meta.is_dir() => std::fs::remove_dir_all(&dir),
+        Ok(meta) if meta.is_dir() => {
+            make_writable(&dir);
+            std::fs::remove_dir_all(&dir)
+        }
         Ok(_) => std::fs::remove_file(&dir),
+    }
+}
+
+/// Gives `top` and every real folder under it u+rwx, so a folder its bridge made read-only
+/// (Go's module cache leaves them) can't hold the removal open. Links aren't followed: a
+/// folder is known by its entry's own type. The bridge is stopped by then. What fails here is
+/// left for the delete to report.
+fn make_writable(top: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut folders = vec![top.to_owned()];
+    while let Some(dir) = folders.pop() {
+        if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+            let mode = meta.permissions().mode();
+            if mode & 0o700 != 0o700 {
+                let _ =
+                    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode | 0o700));
+            }
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                folders.push(entry.path());
+            }
+        }
     }
 }

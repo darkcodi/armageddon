@@ -1,0 +1,612 @@
+//! Bridges: the [`Bridge`] object, and every `bridges.*` method's params and answer.
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::hello::{Account, Health, Hello, Scope};
+use crate::ids::{BridgeId, LoopbackUrl, ProtocolVersion, RequestId, Revision, ScopeId, System};
+use crate::serde_util::{is_default, or_default};
+use crate::settings::{Secret, SettingsGet, SettingsPut};
+use crate::time::Timestamp;
+use crate::vocab::{ActionKind, EventKind, PreconditionName, RequestKind};
+
+use super::wire::CallFailure;
+
+/// A registered bridge, as `bridges.list`, `bridges.get` and the `bridges` topic give it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bridge {
+    pub id: BridgeId,
+    /// The name the person gave it.
+    pub name: String,
+    pub mode: Mode,
+    pub enabled: bool,
+    pub registered_at: Timestamp,
+    pub status: BridgeStatus,
+    /// What its latest accepted hello said; `None` before the first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hello: Option<HelloFacts>,
+    pub coverage: BridgeCoverage,
+    /// The newest settings revision the daemon has seen. A form edited from an older one shows
+    /// "changed elsewhere".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_revision: Option<Revision>,
+    /// A command-mode bridge only: true after `bridges.settings_put` answered
+    /// `restart_required`, until its process next starts (Restart, a restart after an exit,
+    /// disable and enable, the daemon's own restart). Always false for a URL-mode bridge: the
+    /// daemon can't see one restart, so settings_put's own answer is what tells the app.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub restart_required: bool,
+    /// A command-mode bridge's process start: "Running since 08:02".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_started_at: Option<Timestamp>,
+    /// When the bridge was last heard from: a hello, a push or a health answer. URL mode's "Last
+    /// heard from".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_seen_at: Option<Timestamp>,
+}
+
+/// How a bridge runs (SPEC §7.1), as registered.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum Mode {
+    /// The daemon starts and stops it (SPEC §7.2).
+    Command(Command),
+    /// It runs on its own (SPEC §7.3), serving at the address the person gave; the daemon
+    /// refuses a hello from any other.
+    Url { base_url: LoopbackUrl },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Command {
+    pub program: String,
+    #[serde(default, deserialize_with = "or_default")]
+    pub args: Vec<String>,
+    #[serde(default, deserialize_with = "or_default")]
+    pub env: Vec<EnvVar>,
+    /// The working folder; the bridge's state folder when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+/// An extra environment variable. A secret one's value stays in the keyring, and comes back as
+/// `None`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvVar {
+    pub name: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub secret: bool,
+}
+
+/// How a bridge is to run, as `bridges.register` and `bridges.update` take it. It is read
+/// through a plain struct, so that a bad field is reported at its own path (`mode.args[1]`)
+/// rather than at `mode`, as serde's tagged enums would.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case", try_from = "NewModeWire")]
+pub enum NewMode {
+    Command(NewCommand),
+    Url { base_url: LoopbackUrl },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ModeName {
+    Command,
+    Url,
+}
+
+#[derive(Deserialize)]
+struct NewModeWire {
+    mode: ModeName,
+    #[serde(default)]
+    program: Option<String>,
+    #[serde(default, deserialize_with = "or_default")]
+    args: Vec<String>,
+    #[serde(default, deserialize_with = "or_default")]
+    env: Vec<NewEnvVar>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    base_url: Option<LoopbackUrl>,
+}
+
+impl TryFrom<NewModeWire> for NewMode {
+    type Error = &'static str;
+
+    fn try_from(wire: NewModeWire) -> Result<Self, &'static str> {
+        match wire.mode {
+            ModeName::Command => Ok(Self::Command(NewCommand {
+                program: wire
+                    .program
+                    .ok_or("a command-mode bridge needs `program`")?,
+                args: wire.args,
+                env: wire.env,
+                cwd: wire.cwd,
+            })),
+            ModeName::Url => Ok(Self::Url {
+                base_url: wire.base_url.ok_or("a URL-mode bridge needs `base_url`")?,
+            }),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewCommand {
+    pub program: String,
+    #[serde(default, deserialize_with = "or_default")]
+    pub args: Vec<String>,
+    #[serde(default, deserialize_with = "or_default")]
+    pub env: Vec<NewEnvVar>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+/// A variable as the person entered it. Every value prints as `Secret(***)`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewEnvVar {
+    pub name: String,
+    /// `None` only in `bridges.update`, for a secret variable that keeps its current value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Secret>,
+    /// Kept in the keyring, never shown again (frame bridge-add-1's lock).
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub secret: bool,
+}
+
+/// Where a bridge stands: the daemon's own states (SPEC §7.4: starting, stopped, unreachable,
+/// exited; and blocked, removing) or, once it has said hello, the bridge's (ok, degraded,
+/// needs_settings, error). `message` is the bridge's own text, passed on as it came.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum BridgeStatus {
+    /// Started, or a URL bridge enabled, with no hello yet.
+    Starting { since: Timestamp },
+    Ok {
+        since: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<Timestamp>,
+    },
+    /// Working partly: "Rate-limited until 11:40".
+    Degraded {
+        since: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<Timestamp>,
+    },
+    NeedsSettings {
+        since: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<Timestamp>,
+    },
+    Error {
+        since: Timestamp,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        until: Option<Timestamp>,
+    },
+    /// Disabled.
+    Stopped { since: Timestamp },
+    /// Its health calls failed `failures` times in a row, 3 or more (SPEC §9.1).
+    Unreachable { since: Timestamp, failures: u32 },
+    /// A command-mode bridge's process ended unasked (`since` is when).
+    Exited {
+        since: Timestamp,
+        exit: Exit,
+        /// When the process that ended had started: with `since`, "after 0.4 s".
+        started_at: Timestamp,
+        /// When it starts again; `None` after exit 78 or a failed spawn, which wait for the
+        /// person.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        restart_at: Option<Timestamp>,
+        /// Whether that process said hello. `false` is frame bridge-add-3-error's "stopped
+        /// before it said hello".
+        said_hello: bool,
+        /// The end of its log, oldest first.
+        #[serde(default, deserialize_with = "or_default")]
+        last_lines: Vec<LogLine>,
+    },
+    /// Not started, or its token not accepted, because its keyring item is gone or the keyring
+    /// didn't answer.
+    Blocked {
+        since: Timestamp,
+        reason: BlockedReason,
+    },
+    /// A removal that couldn't finish (the keyring delete failed). It is stopped and its token
+    /// refused; `bridges.remove` again finishes it.
+    Removing { since: Timestamp },
+}
+
+impl BridgeStatus {
+    /// The state's name on the wire.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Starting { .. } => "starting",
+            Self::Ok { .. } => "ok",
+            Self::Degraded { .. } => "degraded",
+            Self::NeedsSettings { .. } => "needs_settings",
+            Self::Error { .. } => "error",
+            Self::Stopped { .. } => "stopped",
+            Self::Unreachable { .. } => "unreachable",
+            Self::Exited { .. } => "exited",
+            Self::Blocked { .. } => "blocked",
+            Self::Removing { .. } => "removing",
+        }
+    }
+
+    /// Since when it has been in this state.
+    pub fn since(&self) -> Timestamp {
+        match self {
+            Self::Starting { since }
+            | Self::Ok { since, .. }
+            | Self::Degraded { since, .. }
+            | Self::NeedsSettings { since, .. }
+            | Self::Error { since, .. }
+            | Self::Stopped { since }
+            | Self::Unreachable { since, .. }
+            | Self::Exited { since, .. }
+            | Self::Blocked { since, .. }
+            | Self::Removing { since } => *since,
+        }
+    }
+}
+
+/// How a process ended: `{"kind": "code", "code": 2}`, `{"kind": "signal", "signal": 9}` or
+/// `{"kind": "spawn_failed", "failure": "not_found"}`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Exit {
+    Code {
+        code: i32,
+    },
+    Signal {
+        signal: i32,
+    },
+    /// It never started. The OS's own error is in the log, as a `daemon` line.
+    SpawnFailed {
+        failure: SpawnFailure,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpawnFailure {
+    /// No such program.
+    NotFound,
+    PermissionDenied,
+    Other,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BlockedReason {
+    /// Its token's keyring item is gone: Regenerate.
+    TokenMissing,
+    /// The keyring didn't answer, e.g. still locked: it goes on when the keyring does.
+    KeyringUnavailable,
+}
+
+/// What the bridge's latest accepted hello said (SPEC §8.1), without its schemas: the settings
+/// schema comes with `bridges.settings_get`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HelloFacts {
+    /// When the daemon accepted it.
+    pub at: Timestamp,
+    pub protocol: ProtocolVersion,
+    /// The bridge's own name and version.
+    pub name: String,
+    pub version: String,
+    pub system: System,
+    /// Who actions are performed as: "acts as @zzz".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<Account>,
+    pub scopes: Vec<Scope>,
+    pub event_kinds: Vec<EventKind>,
+    pub action_kinds: Vec<ActionKindFacts>,
+    pub request_kinds: Vec<RequestKind>,
+    /// Whether it declared a settings schema: whether there is a form.
+    pub has_settings: bool,
+}
+
+impl HelloFacts {
+    /// The facts of `hello`, accepted `at`.
+    pub fn from_hello(hello: &Hello, at: Timestamp) -> Self {
+        Self {
+            at,
+            protocol: hello.protocol,
+            name: hello.bridge.name.clone(),
+            version: hello.bridge.version.clone(),
+            system: hello.system.clone(),
+            account: hello.account.clone(),
+            scopes: hello.scopes.to_vec(),
+            event_kinds: hello.event_kinds.clone(),
+            action_kinds: hello
+                .action_kinds
+                .iter()
+                .map(|decl| ActionKindFacts {
+                    kind: decl.kind.clone(),
+                    label: decl.label.clone(),
+                    preconditions: decl.preconditions.clone(),
+                })
+                .collect(),
+            request_kinds: hello.request_kinds.iter().map(|d| d.kind.clone()).collect(),
+            has_settings: hello.settings_schema.is_some(),
+        }
+    }
+}
+
+/// An action kind a bridge performs, without its payload schema.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionKindFacts {
+    pub kind: ActionKind,
+    pub label: String,
+    #[serde(default, deserialize_with = "or_default")]
+    pub preconditions: Vec<PreconditionName>,
+}
+
+/// A bridge's scopes by health, for its row in the list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeCoverage {
+    pub fresh: u32,
+    pub stale: u32,
+    pub broken: u32,
+    pub archived: u32,
+    /// The earliest `complete_until` among its stale and broken scopes (or, for one with no
+    /// complete report, when it was declared): "No complete scan for 25 min" is now minus this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behind_since: Option<Timestamp>,
+}
+
+/// A bridge's secret, as `bridges.token` reveals it. It never prints: `Debug` and `Display`
+/// show `armb_[redacted]`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BridgeToken(String);
+
+impl BridgeToken {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// The token itself, for the clipboard and the reveal.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for BridgeToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("armb_[redacted]")
+    }
+}
+
+impl fmt::Display for BridgeToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("armb_[redacted]")
+    }
+}
+
+/// One line of a command-mode bridge's log (SPEC §7.2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogLine {
+    /// Rises by one per line of this bridge, across restarts of the bridge.
+    pub seq: u64,
+    /// When the daemon captured it.
+    pub at: Timestamp,
+    pub stream: LogStream,
+    /// Read off the text: an optional leading RFC 3339 time, then a level word in any case
+    /// (`WARNING` is warn), or `level=<word>`. `None` when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<LogLevel>,
+    pub text: String,
+    /// The line was longer than the daemon keeps; the rest is gone.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub cut: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogStream {
+    Stdout,
+    Stderr,
+    /// The daemon's own lines about the bridge: started, exited, stopped.
+    Daemon,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogLevel {
+    Trace,
+    Debug,
+    Info,
+    Warn,
+    Error,
+}
+
+/// `bridges.list`'s params: none.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListBridges {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BridgeList {
+    pub bridges: Vec<Bridge>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetBridge {
+    pub id: BridgeId,
+}
+
+/// `bridges.register`: the daemon makes its token (SPEC §4) and, when enabled, starts it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegisterBridge {
+    /// When `None`, the daemon makes one from `name` in SPEC §6.3's grammar, unique among the
+    /// bridges: `confluence`, then `confluence-2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<BridgeId>,
+    pub name: String,
+    pub mode: NewMode,
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
+/// `bridges.update`: a new name and a new way to run, keeping the id and the token. A running
+/// command-mode bridge restarts with them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateBridge {
+    pub id: BridgeId,
+    pub name: String,
+    pub mode: NewMode,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SetBridgeEnabled {
+    pub id: BridgeId,
+    pub enabled: bool,
+}
+
+/// `bridges.regenerate_token`: the old token stops working at once. A command-mode bridge
+/// restarts with the new one; a URL-mode bridge waits for the person to paste it in.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegenerateToken {
+    pub id: BridgeId,
+}
+
+/// `bridges.remove`: stops it, and deletes its token, settings and state folder.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveBridge {
+    pub id: BridgeId,
+}
+
+/// `bridges.token`: a URL-mode bridge's token. A command-mode bridge's token goes to its own
+/// process and nowhere else: asked for one, the daemon answers `invalid_params` at `id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevealToken {
+    pub id: BridgeId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenReveal {
+    pub token: BridgeToken,
+}
+
+/// `bridges.test`: SPEC §9.1's health call, made now. A bridge that can't be called (no hello,
+/// stopped) is `unavailable`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestBridge {
+    pub id: BridgeId,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "result", rename_all = "snake_case")]
+pub enum TestResult {
+    Answered {
+        at: Timestamp,
+        took_ms: u64,
+        health: Health,
+    },
+    Failed {
+        at: Timestamp,
+        failure: CallFailure,
+    },
+}
+
+/// `bridges.scan_now`: SPEC §13.4's `scan` request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanNow {
+    pub id: BridgeId,
+    /// The scopes to scan; all of them when empty.
+    #[serde(
+        default,
+        deserialize_with = "or_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub scopes: Vec<ScopeId>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScanStarted {
+    pub request_id: RequestId,
+}
+
+/// `bridges.restart`: a command-mode bridge only; asked for a URL-mode one, the daemon answers
+/// `invalid_params` at `id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartBridge {
+    pub id: BridgeId,
+}
+
+/// How many lines `bridges.log` gives unless asked for another number, and the
+/// `bridge_log:<id>` snapshot always.
+pub const LOG_PAGE: u32 = 500;
+/// The most `bridges.log` gives.
+pub const MAX_LOG_PAGE: u32 = 1000;
+
+/// `bridges.log`: the newest `limit` lines before `before`, oldest first. Newer lines come on
+/// the `bridge_log:<id>` topic.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetBridgeLog {
+    pub id: BridgeId,
+    /// A line's `seq`: only lines before it. `None`: the newest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<u64>,
+    /// At most [`MAX_LOG_PAGE`]; [`LOG_PAGE`] when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+impl GetBridgeLog {
+    /// The number of lines to give: `limit` within 1 to [`MAX_LOG_PAGE`].
+    pub fn limit(&self) -> u32 {
+        self.limit.unwrap_or(LOG_PAGE).clamp(1, MAX_LOG_PAGE)
+    }
+}
+
+/// Log lines, oldest first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogPage {
+    pub lines: Vec<LogLine>,
+    /// Older lines exist: the limit, or the 16 MiB line, stopped this page.
+    pub more: bool,
+}
+
+/// `bridges.settings_get`: SPEC §9.2 through the daemon. A bridge that can't be called is
+/// `unavailable`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetSettings {
+    pub id: BridgeId,
+}
+
+/// The values and the schema of the same moment: what the form is built from.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settings {
+    pub settings: SettingsGet,
+    /// The latest hello's settings schema (SPEC §14); `None` when it declared none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema: Option<Value>,
+}
+
+/// `bridges.settings_put`: SPEC §9.3 through the daemon. Answers SPEC's
+/// `{revision, restart_required}`. The bridge's `409` is `conflict`, with the current revision
+/// when the daemon could read it; its `422` is `invalid_settings` with its problems.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PutSettings {
+    pub id: BridgeId,
+    pub put: SettingsPut,
+}

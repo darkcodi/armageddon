@@ -1,0 +1,206 @@
+//! Subscriptions (plan §3.3): `subscribe` answers a snapshot and the `seq` it reflects; then
+//! the daemon pushes each change, `seq` rising by one per push on the topic.
+//!
+//! | Topic | Snapshot | Push |
+//! | --- | --- | --- |
+//! | `bridges` | every [`Bridge`] | [`BridgesChange`]: a bridge changed, or was removed |
+//! | `coverage` | every scope's [`ScopeSummary`] | [`CoverageChange`]: a scope's summary changed (stale by time alone included), or a bridge was removed |
+//! | `bridge_log:<id>` | the newest [`LOG_PAGE`](super::bridges::LOG_PAGE) lines, as a [`LogPage`] | each new [`LogLine`] |
+//!
+//! Timelines aren't pushed: a page that shows one asks `coverage` again for its range when a
+//! push for that bridge comes. A removed bridge's log topic simply stops; its removal comes on
+//! `bridges`.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::Value;
+
+use crate::error::{ItemError, from_value};
+use crate::ids::BridgeId;
+use crate::limits::InvalidValue;
+
+use super::bridges::{Bridge, LogLine, LogPage};
+use super::coverage::ScopeSummary;
+use super::wire::{LAGGED, Push};
+
+/// What a client can subscribe to.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Topic {
+    Bridges,
+    Coverage,
+    /// `bridge_log:<id>`: one command-mode bridge's log.
+    BridgeLog(BridgeId),
+}
+
+const BRIDGE_LOG: &str = "bridge_log:";
+
+impl fmt::Display for Topic {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Bridges => f.write_str("bridges"),
+            Self::Coverage => f.write_str("coverage"),
+            Self::BridgeLog(id) => write!(f, "{BRIDGE_LOG}{id}"),
+        }
+    }
+}
+
+impl FromStr for Topic {
+    type Err = InvalidValue;
+
+    fn from_str(text: &str) -> Result<Self, InvalidValue> {
+        match text {
+            "bridges" => Ok(Self::Bridges),
+            "coverage" => Ok(Self::Coverage),
+            _ => match text.strip_prefix(BRIDGE_LOG) {
+                Some(id) => id.parse().map(Self::BridgeLog),
+                None if text == LAGGED => Err(InvalidValue::invalid(
+                    "topic",
+                    format_args!("`{LAGGED}` is no topic to subscribe to"),
+                )),
+                None => Err(InvalidValue::invalid(
+                    "topic",
+                    format_args!("no topic `{text}`"),
+                )),
+            },
+        }
+    }
+}
+
+impl Serialize for Topic {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Topic {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(serde::de::Error::custom)
+    }
+}
+
+/// `subscribe`'s params. Subscribing again to a topic replaces the subscription, with a fresh
+/// snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subscribe {
+    pub topic: Topic,
+}
+
+/// `unsubscribe`'s params; it answers `{}`, also for a topic not subscribed to.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unsubscribe {
+    pub topic: Topic,
+}
+
+/// `subscribe`'s answer: the snapshot reflects `seq`, so the next push is `seq + 1`. A topic
+/// that has never pushed is at 0.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Subscribed {
+    pub topic: Topic,
+    pub seq: u64,
+    /// Read it with [`Subscribed::snapshot`].
+    pub snapshot: Value,
+}
+
+impl Subscribed {
+    pub fn new(seq: u64, snapshot: &Snapshot) -> Result<Self, serde_json::Error> {
+        let (topic, value) = match snapshot {
+            Snapshot::Bridges(bridges) => (Topic::Bridges, serde_json::to_value(bridges)?),
+            Snapshot::Coverage(scopes) => (Topic::Coverage, serde_json::to_value(scopes)?),
+            Snapshot::BridgeLog(id, page) => {
+                (Topic::BridgeLog(id.clone()), serde_json::to_value(page)?)
+            }
+        };
+        Ok(Self {
+            topic,
+            seq,
+            snapshot: value,
+        })
+    }
+
+    /// The snapshot, as the topic's type.
+    pub fn snapshot(&self) -> Result<Snapshot, ItemError> {
+        let value = self.snapshot.clone();
+        Ok(match &self.topic {
+            Topic::Bridges => Snapshot::Bridges(from_value(value)?),
+            Topic::Coverage => Snapshot::Coverage(from_value(value)?),
+            Topic::BridgeLog(id) => Snapshot::BridgeLog(id.clone(), from_value(value)?),
+        })
+    }
+}
+
+/// A topic's snapshot.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Snapshot {
+    Bridges(Vec<Bridge>),
+    Coverage(Vec<ScopeSummary>),
+    BridgeLog(BridgeId, LogPage),
+}
+
+/// A push's `data` on `bridges`: `{"change": "changed", "bridge": {...}}` or
+/// `{"change": "removed", "id": "gitlab"}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum BridgesChange {
+    /// Anything of it changed: state, hello, enabled, coverage counts, revision,
+    /// restart_required. The whole bridge, to replace the one held.
+    Changed {
+        bridge: Box<Bridge>,
+    },
+    Removed {
+        id: BridgeId,
+    },
+}
+
+/// A push's `data` on `coverage`: `{"change": "changed", "scope": {...}}` or
+/// `{"change": "bridge_removed", "bridge": "gitlab"}`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "change", rename_all = "snake_case")]
+pub enum CoverageChange {
+    Changed {
+        scope: ScopeSummary,
+    },
+    /// Every scope of that bridge is gone.
+    BridgeRemoved {
+        bridge: BridgeId,
+    },
+}
+
+/// A push's `data`, as its topic's type.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PushData {
+    Bridges(BridgesChange),
+    Coverage(CoverageChange),
+    BridgeLog(BridgeId, LogLine),
+}
+
+impl Push {
+    /// The push of `data` as number `seq` on its topic.
+    pub fn new(seq: u64, data: &PushData) -> Result<Self, serde_json::Error> {
+        let (topic, value) = match data {
+            PushData::Bridges(change) => (Topic::Bridges, serde_json::to_value(change)?),
+            PushData::Coverage(change) => (Topic::Coverage, serde_json::to_value(change)?),
+            PushData::BridgeLog(id, line) => {
+                (Topic::BridgeLog(id.clone()), serde_json::to_value(line)?)
+            }
+        };
+        Ok(Self {
+            topic,
+            seq,
+            data: value,
+        })
+    }
+
+    /// The data, as the topic's type.
+    pub fn decode(&self) -> Result<PushData, ItemError> {
+        let value = self.data.clone();
+        Ok(match &self.topic {
+            Topic::Bridges => PushData::Bridges(from_value(value)?),
+            Topic::Coverage => PushData::Coverage(from_value(value)?),
+            Topic::BridgeLog(id) => PushData::BridgeLog(id.clone(), from_value(value)?),
+        })
+    }
+}

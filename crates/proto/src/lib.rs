@@ -27,6 +27,7 @@
 //! | §18 limits | [`limits`], [`text`] |
 //! | §12.2 canonical JSON | [`jcs`] |
 //! | `protocol/v1/schemas/` | [`schemas`] |
+//! | plan §3.3, the local API (private) | [`local_api`] |
 
 mod macros;
 mod serde_util;
@@ -39,6 +40,7 @@ pub mod hello;
 pub mod ids;
 pub mod jcs;
 pub mod limits;
+pub mod local_api;
 pub mod outcomes;
 pub mod payloads;
 pub mod requests;

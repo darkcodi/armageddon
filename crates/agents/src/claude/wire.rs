@@ -220,6 +220,7 @@ fn control_request(v: &Value) -> Option<Inbound> {
         input: r.get("input").cloned().unwrap_or(Value::Null),
         blocked_path: string_or_json(r.get("blocked_path")),
         reason: string_or_json(r.get("decision_reason")),
+        reason_type: str_of(r, "decision_reason_type"),
     }))
 }
 
@@ -420,6 +421,7 @@ mod tests {
             "request": {"subtype": "can_use_tool", "tool_name": "Bash",
             "input": {"command": "cat /etc/x"}, "tool_use_id": "t",
             "blocked_path": "/etc/x", "decision_reason": {"type": "x"},
+            "decision_reason_type": "subcommandResults",
             "permission_suggestions": [{"type": "addRules"}]}}));
         assert_eq!(
             got,
@@ -431,6 +433,7 @@ mod tests {
                 input: json!({"command": "cat /etc/x"}),
                 blocked_path: Some("/etc/x".into()),
                 reason: Some(r#"{"type":"x"}"#.into()),
+                reason_type: Some("subcommandResults".into()),
             })]
         );
     }

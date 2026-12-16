@@ -10,6 +10,7 @@ pub mod fake;
 pub mod governor;
 pub mod mcp;
 pub mod model;
+pub mod permissions;
 pub mod probe;
 pub mod prompt;
 pub mod roles;

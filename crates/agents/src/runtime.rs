@@ -88,6 +88,10 @@ pub enum RuntimeError {
     /// Not a request that is waiting: answered already, withdrawn, or never asked.
     #[error("no permission request {0} is waiting")]
     NotPending(RequestId),
+    /// A session wrapped by [`Permissions`](crate::permissions::Permissions) is answered
+    /// only by it: the person's answer goes through `Permissions::decide`.
+    #[error("permission requests here are answered through Permissions::decide")]
+    AnsweredByPermissions,
     #[error("{0}")]
     Other(String),
     /// The governor won't let it start.

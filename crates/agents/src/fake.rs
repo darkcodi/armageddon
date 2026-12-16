@@ -31,10 +31,46 @@ pub enum Step {
     /// Asks the host for a tool call and waits for the answer, which is recorded. The
     /// steps after it run whatever the answer.
     Ask { tool_name: String, input: Value },
+    /// [`Step::Ask`] with every field of the request, and what happens when nobody answers.
+    Request(Asked),
     /// Waits until the host interrupts or stops the session.
     Hang,
     /// The process exits with this code, ending the session.
     Exit(i32),
+}
+
+/// A permission request as the fake sends it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Asked {
+    pub tool_name: String,
+    pub input: Value,
+    pub display_name: Option<String>,
+    pub blocked_path: Option<String>,
+    pub reason: Option<String>,
+    pub reason_type: Option<String>,
+    /// Withdrawn (`PermissionCancelled`) when no answer has come in this long, as Claude Code
+    /// does when a turn ends; the steps after it run.
+    pub cancel_after: Option<std::time::Duration>,
+    /// Sent without waiting: the steps after it run at once, and its answer is recorded
+    /// whenever it comes.
+    pub no_wait: bool,
+}
+
+impl Asked {
+    pub fn new(tool_name: impl Into<String>, input: Value) -> Self {
+        Self {
+            tool_name: tool_name.into(),
+            input,
+            ..Self::default()
+        }
+    }
+}
+
+/// How a step leaves the turn.
+enum After {
+    Next,
+    /// The turn ended by an interrupt, or the session ended (`Some`).
+    Stop(Option<End>),
 }
 
 /// One session: what it does on its own at start, then one list of steps per message.
@@ -252,29 +288,13 @@ impl Player {
                     self.emit(e).await;
                 }
                 Step::Ask { tool_name, input } => {
-                    self.next_request += 1;
-                    let request_id = RequestId(format!("fake-{}", self.next_request));
-                    self.pending.insert(request_id.clone());
-                    self.emit(AgentEvent::PermissionRequest(PermissionRequest {
-                        request_id: request_id.clone(),
-                        tool_use_id: Some(format!("toolu-{}", self.next_request)),
-                        tool_name,
-                        display_name: None,
-                        input,
-                        blocked_path: None,
-                        reason: None,
-                    }))
-                    .await;
-                    loop {
-                        match self.wait(true).await {
-                            Woke::Answer => break,
-                            Woke::Message => continue,
-                            Woke::Interrupted => {
-                                self.interrupted().await;
-                                return None;
-                            }
-                            Woke::Ended(end) => return Some(end),
-                        }
+                    if let After::Stop(end) = self.ask(Asked::new(tool_name, input)).await {
+                        return end;
+                    }
+                }
+                Step::Request(asked) => {
+                    if let After::Stop(end) = self.ask(asked).await {
+                        return end;
                     }
                 }
                 Step::Hang => loop {
@@ -299,6 +319,53 @@ impl Player {
             .await;
         }
         None
+    }
+
+    async fn ask(&mut self, a: Asked) -> After {
+        self.next_request += 1;
+        let request_id = RequestId(format!("fake-{}", self.next_request));
+        self.pending.insert(request_id.clone());
+        self.emit(AgentEvent::PermissionRequest(PermissionRequest {
+            request_id: request_id.clone(),
+            tool_use_id: Some(format!("toolu-{}", self.next_request)),
+            tool_name: a.tool_name,
+            display_name: a.display_name,
+            input: a.input,
+            blocked_path: a.blocked_path,
+            reason: a.reason,
+            reason_type: a.reason_type,
+        }))
+        .await;
+        if a.no_wait {
+            return After::Next;
+        }
+        let waited = async {
+            loop {
+                match self.wait(true).await {
+                    // Another request's answer: this one still waits.
+                    Woke::Answer if self.pending.contains(&request_id) => continue,
+                    Woke::Answer => return After::Next,
+                    Woke::Message => continue,
+                    Woke::Interrupted => {
+                        self.interrupted().await;
+                        return After::Stop(None);
+                    }
+                    Woke::Ended(end) => return After::Stop(Some(end)),
+                }
+            }
+        };
+        let after = match a.cancel_after {
+            None => waited.await,
+            Some(d) => match tokio::time::timeout(d, waited).await {
+                Ok(after) => after,
+                Err(_) => After::Next,
+            },
+        };
+        if matches!(after, After::Next) && self.pending.remove(&request_id) {
+            self.emit(AgentEvent::PermissionCancelled { request_id })
+                .await;
+        }
+        after
     }
 
     async fn interrupted(&mut self) {

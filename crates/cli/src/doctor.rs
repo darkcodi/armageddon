@@ -218,7 +218,7 @@ fn plan() -> String {
          and removes its folders and transcripts afterwards. The checks:\n",
     );
     for (name, proves) in probe::check_names().iter().zip(probe::check_proves()) {
-        let _ = writeln!(out, "  {name:<13}{proves}");
+        let _ = writeln!(out, "  {name:<18}{proves}");
     }
     out
 }
@@ -240,17 +240,17 @@ pub fn lines(r: &Report) -> String {
         };
         let _ = writeln!(
             out,
-            "{status:<9}{:<13}{}  ${:.4}  {:.0}s",
+            "{status:<9}{:<18}{}  ${:.4}  {:.0}s",
             c.name, c.verdict.why, c.cost_usd, c.seconds
         );
         for n in &c.verdict.notes {
-            let _ = writeln!(out, "{:<22}{n}", "");
+            let _ = writeln!(out, "{:<27}{n}", "");
         }
     }
     if let Some(why) = &r.stopped {
         let _ = writeln!(
             out,
-            "{:<22}by {why}; the checks after it didn't run",
+            "{:<27}by {why}; the checks after it didn't run",
             "stopped"
         );
     }
@@ -262,7 +262,7 @@ pub fn lines(r: &Report) -> String {
     } else {
         format!("FAIL {}", r.cleanup.problems.join("; "))
     };
-    let _ = writeln!(out, "{:<22}{cleanup}", "cleanup");
+    let _ = writeln!(out, "{:<27}{cleanup}", "cleanup");
     let passed = r
         .checks
         .iter()
@@ -270,7 +270,7 @@ pub fn lines(r: &Report) -> String {
         .count();
     let _ = writeln!(
         out,
-        "{:<22}{passed} of {} passed  ${:.4}  {:.0}s",
+        "{:<27}{passed} of {} passed  ${:.4}  {:.0}s",
         "total",
         r.checks.len(),
         r.cost_usd,
@@ -418,16 +418,16 @@ mod tests {
         assert_eq!(
             text,
             "2.1.348 (Claude Code) · haiku\n\
-             pass     c0           why 0  $0.0100  2s\n\
-             FAIL     c1           why 1  $0.0100  2s\n\
-             \x20                     a note\n\
-             cleanup               ok, 0 transcript(s) and 0 file(s) removed\n\
-             total                 1 of 2 passed  $0.0200  9s\n"
+             pass     c0                why 0  $0.0100  2s\n\
+             FAIL     c1                why 1  $0.0100  2s\n\
+             \x20                          a note\n\
+             cleanup                    ok, 0 transcript(s) and 0 file(s) removed\n\
+             total                      1 of 2 passed  $0.0200  9s\n"
         );
         r.stopped = Some("SIGINT".into());
         assert!(
             lines(&r).contains(
-                "stopped               by SIGINT; the checks after it didn't run\n\
+                "stopped                    by SIGINT; the checks after it didn't run\n\
                  cleanup"
             ),
             "{}",

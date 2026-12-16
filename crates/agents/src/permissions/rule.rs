@@ -1,0 +1,465 @@
+//! The person's rules ("Always allow in this workstream") and what each one covers.
+//!
+//! - A rule is made only from the person's choice ([`Rule::for_request`]), or read back
+//!   from the daemon's storage, which checks it again. Never from a model, a tool's result
+//!   or an event's text (I4).
+//! - Its [`Matcher`] names its tool, so a rule for any other tool can't be written, and a
+//!   rule for a tool outside its role is refused.
+//! - It applies to runs of one workstream, of one role.
+//! - It only ever allows. The hook still judges every call it allows.
+
+use std::path::Path;
+
+use armageddon_proto::Timestamp;
+use armageddon_proto::ids::BridgeId;
+use armageddon_proto::local_api::ids::WorkstreamId;
+use armageddon_proto::vocab::RequestKind;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::RunFacts;
+use crate::mcp::catalogue::BridgeRequest;
+use crate::mcp::hook;
+use crate::model::{BuiltinTool, McpTool, PermissionAnswer, PermissionRequest, Role};
+use crate::roles::RoleSpec;
+
+/// Commands that run another command or code given in their arguments (or, for the shell's
+/// own words, evaluate a name or arithmetic, as `printf -v 'a[$(id)]' x` does): a prefix
+/// starting with one would cover any command, so none is made or read. Compared without
+/// case (macOS runs `BASH` as bash), and without a version (`python3.12`).
+#[rustfmt::skip]
+const RUNNERS: &[&str] = &[
+    // Shells and interpreters.
+    "ash", "awk", "bash", "bun", "busybox", "csh", "dash", "deno", "ed", "emacs", "ex",
+    "expect", "fish", "gawk", "gsed", "julia", "ksh", "lua", "luajit", "mawk", "mksh", "nawk",
+    "node", "nvim", "osascript", "perl", "php", "pwsh", "python", "rscript", "ruby", "sed",
+    "sh", "tclsh", "tcsh", "vi", "vim", "wish", "yash", "zsh",
+    // Commands that run the command in their arguments.
+    "arch", "at", "batch", "bwrap", "caffeinate", "catchsegv", "chpst", "chroot", "chrt",
+    "cpulimit", "dbus-run-session", "distrobox", "doas", "docker", "entr", "env", "fakeroot",
+    "faketime", "find", "firejail", "flatpak", "flatpak-spawn", "flock", "gdb", "hyperfine",
+    "ionice", "lldb", "ltrace", "nice", "nix-shell", "nohup", "npx", "nsenter", "numactl",
+    "parallel", "perf", "pipx", "pkexec", "podman", "prlimit", "proxychains", "rr", "rsync",
+    "run0", "runcon", "runuser", "sandbox-exec", "scp", "screen", "script", "setarch",
+    "setpriv", "setsid", "sg", "socat", "ssh", "ssh-agent", "stdbuf", "strace", "su", "sudo",
+    "systemd-run", "tar", "taskset", "time", "timeout", "tmux", "toolbox", "torsocks",
+    "unbuffer", "unshare", "uvx", "valgrind", "watch", "xargs", "xcrun", "xvfb-run", "zip",
+    // The shell's own words that run code, or evaluate a name or arithmetic.
+    ".", "alias", "autoload", "bind", "builtin", "caller", "command", "compgen", "complete",
+    "coproc", "declare", "emulate", "enable", "eval", "exec", "export", "fc", "float",
+    "function", "functions", "getopts", "hash", "integer", "let", "local", "mapfile", "noglob",
+    "printf", "read", "readarray", "readonly", "sched", "select", "source", "test", "trap",
+    "typeset", "unset", "vared", "wait", "zle", "zmodload", "zpty",
+];
+
+/// git's subcommands that run a command given to them, or write the configuration that
+/// names one (an alias starting with `!`, a hook path): no rule names them.
+const GIT_RUNNERS: &[&str] = &[
+    "bisect",
+    "clone",
+    "config",
+    "daemon",
+    "difftool",
+    "filter-branch",
+    // `-O<command>` (`--open-files-in-pager`) runs it.
+    "grep",
+    "hook",
+    "instaweb",
+    // `-u <command>` is its `--upload-pack`.
+    "ls-remote",
+    "mergetool",
+    "rebase",
+    "send-email",
+    "submodule",
+];
+
+/// Options that name a command or configuration to run (`cargo --config`, git's
+/// `--config-env`, `--exec`, `--upload-pack`): a call with one, anywhere, isn't covered.
+/// Matched as git reads a long option ([`runs_a_command`]).
+const RUNNING_OPTIONS: &[&str] = &["--config", "--exec", "--receive-pack", "--upload-pack"];
+
+/// The command's name for [`RUNNERS`]: its file name, without case.
+fn command_name(word: &str) -> String {
+    Path::new(word)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(word)
+        .to_lowercase()
+}
+
+/// Whether a command's name is one of the [`RUNNERS`], as written or without a version
+/// (`python3.12`, `perl5`), or the dynamic loader (`ld-linux-x86-64.so.2`).
+fn runs_others(name: &str) -> bool {
+    let bare = name.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    RUNNERS.contains(&name)
+        || RUNNERS.contains(&bare)
+        || ["ld-linux", "ld.so", "ld-musl"]
+            .iter()
+            .any(|l| name.starts_with(l))
+}
+
+/// The leading words of a Bash command, as `Bash(cargo test *)` has them: at least one,
+/// each plain (no quote, `$`, glob or operator), the first naming a command of its own.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<String>", into = "Vec<String>")]
+pub struct Prefix(Vec<String>);
+
+fn plain(word: &str) -> bool {
+    !word.is_empty()
+        && word
+            .chars()
+            .all(|c| c.is_alphanumeric() || "-_./:+@,%=^".contains(c))
+}
+
+/// A word that reads as a subcommand: `test` in `cargo test`, never an option or a path.
+fn subcommand(word: &str) -> bool {
+    let mut cs = word.chars();
+    cs.next().is_some_and(|c| c.is_ascii_lowercase())
+        && cs.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+/// What bash rewrites a word with: an expansion (`$`, so `$(`, `${`, `$'…'` and `$"…"`
+/// too), a glob, a brace, a backtick. A word with one isn't the word that runs.
+const REWRITES: &[char] = &['$', '`', '*', '?', '[', '{'];
+
+/// The command's words, when it is one simple command whose words are the ones that run: no
+/// operator (`; | & ( ) < >`, backticks, newlines), and none of [`REWRITES`] anywhere in its
+/// text, even quoted. `None` for anything else.
+fn simple_words(cmd: &str) -> Option<Vec<String>> {
+    if cmd.contains(REWRITES) {
+        return None;
+    }
+    hook::tokens(cmd).into_iter().collect()
+}
+
+/// Whether a word is one of the [`RUNNING_OPTIONS`] as git reads a long option: written out
+/// or with more after it (`--config-env`, `--exec=x`), or a beginning of one up to any `=`
+/// (`--upload`, `--rec=x`), which git takes when it is unique.
+fn runs_a_command(word: &str) -> bool {
+    let name = word.split('=').next().unwrap_or(word);
+    RUNNING_OPTIONS
+        .iter()
+        .any(|o| word.starts_with(o) || (name.len() > 2 && o.starts_with(name)))
+}
+
+impl Prefix {
+    pub fn new(words: Vec<String>) -> Result<Self, NoRule> {
+        let Some(first) = words.first() else {
+            return Err(NoRule::BadPrefix(String::new()));
+        };
+        if let Some(w) = words.iter().find(|w| !plain(w)) {
+            return Err(NoRule::BadPrefix(w.clone()));
+        }
+        let name = command_name(first);
+        if first.contains('=') || runs_others(&name) {
+            return Err(NoRule::BadPrefix(first.clone()));
+        }
+        // git, only with its subcommand: an option before it (`-c alias.x=!id`) can make
+        // any command.
+        if name == "git" {
+            match words.get(1) {
+                Some(sub) if subcommand(sub) && !GIT_RUNNERS.contains(&sub.as_str()) => {}
+                other => {
+                    return Err(NoRule::BadPrefix(
+                        other.cloned().unwrap_or_else(|| first.clone()),
+                    ));
+                }
+            }
+        }
+        Ok(Self(words))
+    }
+
+    /// What "Always allow" offers for a command: its first word, and the second when it is a
+    /// subcommand. `None` when no prefix rule could ever cover it.
+    pub fn propose(cmd: &str) -> Option<Self> {
+        let words = simple_words(cmd)?;
+        let mut v: Vec<String> = words.first().cloned().into_iter().collect();
+        if let Some(s) = words.get(1).filter(|s| subcommand(s)) {
+            v.push(s.clone());
+        }
+        Self::new(v).ok()
+    }
+
+    pub fn words(&self) -> &[String] {
+        &self.0
+    }
+
+    /// Whether `cmd` is one simple command that starts with these words, with none of the
+    /// [`RUNNING_OPTIONS`].
+    pub fn covers(&self, cmd: &str) -> bool {
+        simple_words(cmd).is_some_and(|words| {
+            words.len() >= self.0.len()
+                && words.iter().zip(&self.0).all(|(w, p)| w == p)
+                && !words.iter().any(|w| runs_a_command(w))
+        })
+    }
+}
+
+impl TryFrom<Vec<String>> for Prefix {
+    type Error = NoRule;
+    fn try_from(words: Vec<String>) -> Result<Self, NoRule> {
+        Self::new(words)
+    }
+}
+
+impl From<Prefix> for Vec<String> {
+    fn from(p: Prefix) -> Self {
+        p.0
+    }
+}
+
+/// What a rule covers. Each names its tool: there is no matcher for any other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "tool", deny_unknown_fields)]
+pub enum Matcher {
+    /// The coder's Bash: one simple command starting with these words, whose `blocked_path`,
+    /// if Claude Code names one, is inside the worktree.
+    #[serde(rename = "Bash")]
+    BashPrefix { prefix: Prefix },
+    /// The coder's Edit of any file inside the run's worktree, outside its `.git`. (Braced,
+    /// so a stored rule with any other field is refused.)
+    Edit {},
+    /// The coder's Write, as Edit.
+    Write {},
+    /// The investigator's request of this kind to this bridge, whatever its params.
+    #[serde(rename = "bridge_request")]
+    BridgeRequest { bridge: BridgeId, kind: RequestKind },
+}
+
+/// `bridge_request`'s input, when it reads as the tool's arguments.
+pub fn bridge_request(input: &Value) -> Option<BridgeRequest> {
+    serde_json::from_value(input.clone()).ok()
+}
+
+/// Whether `path` is inside the run's worktree and not in its `.git`, with `..` and symlinks
+/// followed.
+fn inside(run: &RunFacts, path: &str) -> bool {
+    let Some(w) = &run.worktree else {
+        return false;
+    };
+    let p = Path::new(path);
+    p.is_absolute()
+        && hook::resolve(p).is_some_and(|r| r.starts_with(w) && !hook::in_git_dir(&r, w))
+}
+
+/// Whether the call's `file_path` is [`inside`] the worktree.
+fn file_inside(run: &RunFacts, input: &Value) -> bool {
+    input
+        .get("file_path")
+        .and_then(Value::as_str)
+        .is_some_and(|p| inside(run, p))
+}
+
+/// A Bash call's `blocked_path` is none, or [`inside`] the worktree. Claude Code names the
+/// file a command writes, the cwd's own included (measured on 2.1.348: `touch made.txt`
+/// came with `<cwd>/made.txt`), and a path it reads outside (`/etc/hostname`).
+fn blocked_inside(run: &RunFacts, req: &PermissionRequest) -> bool {
+    req.blocked_path.as_deref().is_none_or(|p| inside(run, p))
+}
+
+impl Matcher {
+    /// The tool's name on the wire.
+    pub fn tool(&self) -> String {
+        match self {
+            Self::BashPrefix { .. } => BuiltinTool::Bash.name().into(),
+            Self::Edit {} => BuiltinTool::Edit.name().into(),
+            Self::Write {} => BuiltinTool::Write.name().into(),
+            Self::BridgeRequest { .. } => McpTool::BridgeRequest.rule(),
+        }
+    }
+
+    /// Whether `role` asks for this tool at all: only then can a rule for it exist.
+    pub fn in_role(&self, role: Role) -> bool {
+        let spec = RoleSpec::of(role);
+        let builtin = |b: BuiltinTool| spec.tools.contains(&b);
+        match self {
+            Self::BashPrefix { .. } => builtin(BuiltinTool::Bash),
+            Self::Edit {} => builtin(BuiltinTool::Edit),
+            Self::Write {} => builtin(BuiltinTool::Write),
+            Self::BridgeRequest { .. } => spec.mcp_asks.contains(&McpTool::BridgeRequest),
+        }
+    }
+
+    pub fn covers(&self, run: &RunFacts, req: &PermissionRequest) -> bool {
+        if req.tool_name != self.tool() {
+            return false;
+        }
+        match self {
+            Self::BashPrefix { prefix } => {
+                blocked_inside(run, req)
+                    && req
+                        .input
+                        .get("command")
+                        .and_then(Value::as_str)
+                        .is_some_and(|c| prefix.covers(c))
+            }
+            Self::Edit {} | Self::Write {} => file_inside(run, &req.input),
+            Self::BridgeRequest { bridge, kind } => {
+                bridge_request(&req.input).is_some_and(|b| &b.bridge == bridge && &b.kind == kind)
+            }
+        }
+    }
+}
+
+/// Why no rule was made, or read.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum NoRule {
+    #[error("no rule can be made for {0}")]
+    NoMatcher(String),
+    #[error("the {role} role has no {tool}", role = .role.as_str())]
+    NotInRole { role: Role, tool: String },
+    #[error("no rule could cover this call")]
+    Uncoverable,
+    #[error("a prefix is plain words, the first naming a command of its own: {0:?}")]
+    BadPrefix(String),
+}
+
+/// "Always allow in this workstream": the person's, for one workstream's runs of one role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RuleRecord", into = "RuleRecord")]
+pub struct Rule {
+    workstream: WorkstreamId,
+    role: Role,
+    matcher: Matcher,
+    made_at: Timestamp,
+}
+
+/// A rule as the daemon stores it; read back through [`Rule`]'s checks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleRecord {
+    workstream: WorkstreamId,
+    role: Role,
+    matcher: Matcher,
+    made_at: Timestamp,
+}
+
+impl TryFrom<RuleRecord> for Rule {
+    type Error = NoRule;
+    fn try_from(r: RuleRecord) -> Result<Self, NoRule> {
+        Rule::new(r.workstream, r.role, r.matcher, r.made_at)
+    }
+}
+
+impl From<Rule> for RuleRecord {
+    fn from(r: Rule) -> Self {
+        Self {
+            workstream: r.workstream,
+            role: r.role,
+            matcher: r.matcher,
+            made_at: r.made_at,
+        }
+    }
+}
+
+impl Rule {
+    fn new(
+        workstream: WorkstreamId,
+        role: Role,
+        matcher: Matcher,
+        made_at: Timestamp,
+    ) -> Result<Self, NoRule> {
+        if !matcher.in_role(role) {
+            return Err(NoRule::NotInRole {
+                role,
+                tool: matcher.tool(),
+            });
+        }
+        Ok(Self {
+            workstream,
+            role,
+            matcher,
+            made_at,
+        })
+    }
+
+    /// The rule "Always allow" makes for this request, in this run: the only way a new rule
+    /// comes to be. It covers the request it was made for, or it isn't made.
+    pub fn for_request(
+        run: &RunFacts,
+        req: &PermissionRequest,
+        made_at: Timestamp,
+    ) -> Result<Self, NoRule> {
+        let tool = req.tool_name.as_str();
+        let matcher = if tool == BuiltinTool::Bash.name() {
+            let prefix = req
+                .input
+                .get("command")
+                .and_then(Value::as_str)
+                .filter(|_| blocked_inside(run, req))
+                .and_then(Prefix::propose)
+                .ok_or(NoRule::Uncoverable)?;
+            Matcher::BashPrefix { prefix }
+        } else if tool == BuiltinTool::Edit.name() {
+            Matcher::Edit {}
+        } else if tool == BuiltinTool::Write.name() {
+            Matcher::Write {}
+        } else if tool == McpTool::BridgeRequest.rule() {
+            let b = bridge_request(&req.input).ok_or(NoRule::Uncoverable)?;
+            Matcher::BridgeRequest {
+                bridge: b.bridge,
+                kind: b.kind,
+            }
+        } else {
+            return Err(NoRule::NoMatcher(tool.to_owned()));
+        };
+        let rule = Self::new(run.workstream.clone(), run.role, matcher, made_at)?;
+        if !rule.covers(run, req) {
+            return Err(NoRule::Uncoverable);
+        }
+        Ok(rule)
+    }
+
+    pub fn workstream(&self) -> &WorkstreamId {
+        &self.workstream
+    }
+
+    pub fn role(&self) -> Role {
+        self.role
+    }
+
+    pub fn matcher(&self) -> &Matcher {
+        &self.matcher
+    }
+
+    pub fn made_at(&self) -> Timestamp {
+        self.made_at
+    }
+
+    /// Whether this rule answers `req` in `run`: the same workstream, the same role, and a
+    /// matcher that covers it.
+    pub fn covers(&self, run: &RunFacts, req: &PermissionRequest) -> bool {
+        self.workstream == run.workstream && self.role == run.role && self.matcher.covers(run, req)
+    }
+}
+
+/// The rules a run sees.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Rules(Vec<Rule>);
+
+impl Rules {
+    pub fn new(rules: Vec<Rule>) -> Self {
+        Self(rules)
+    }
+
+    pub fn push(&mut self, rule: Rule) {
+        self.0.push(rule);
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Allow once when a rule covers the request in this run; `None` otherwise. It never
+    /// denies.
+    pub fn answer(&self, run: &RunFacts, req: &PermissionRequest) -> Option<PermissionAnswer> {
+        self.0
+            .iter()
+            .any(|r| r.covers(run, req))
+            .then_some(PermissionAnswer::AllowOnce)
+    }
+}

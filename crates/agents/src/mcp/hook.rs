@@ -155,7 +155,7 @@ fn shown(s: &str) -> String {
     }
 }
 
-fn in_role(role: Role, tool: &str, class: Class) -> bool {
+pub(crate) fn in_role(role: Role, tool: &str, class: Class) -> bool {
     let spec = RoleSpec::of(role);
     match class {
         Class::Mcp(t) => spec.mcp_tools().any(|m| m == t),
@@ -289,24 +289,93 @@ pub fn resolve(p: &Path) -> Option<PathBuf> {
 }
 
 /// The words of a shell command, with quotes removed. Operators (`; | & ( ) < >`,
-/// backticks and newlines) split words.
+/// backticks and newlines) split words, and so do `$(` and backticks inside double quotes,
+/// where the shell runs them too.
 pub fn words(cmd: &str) -> Vec<String> {
     tokens(cmd).into_iter().flatten().collect()
 }
 
+/// Where the tokenizer is, innermost last: inside double quotes, or inside a command
+/// substitution opened within them (`$(…)`, with its open parentheses, or backticks).
+enum Nest {
+    Quoted,
+    Dollar(usize),
+    Tick,
+}
+
 /// The words, with `None` where an operator separates them.
-fn tokens(cmd: &str) -> Vec<Option<String>> {
+pub(crate) fn tokens(cmd: &str) -> Vec<Option<String>> {
+    toks(cmd)
+        .into_iter()
+        .map(|t| match t {
+            Tok::Word(w) => Some(w),
+            Tok::Op | Tok::Open => None,
+        })
+        .collect()
+}
+
+/// A shell token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok {
+    Word(String),
+    /// An operator, or the end of a command substitution.
+    Op,
+    /// The start of a command substitution in a word: `$(` inside double quotes, or a
+    /// backtick, quoted or not. (Unquoted, `$(` reads as the word `$` and an operator.)
+    Open,
+}
+
+/// The tokens of a command, with quotes removed.
+///
+/// Inside double quotes, `$(` and a backtick open a command the shell runs: they split as
+/// [`Tok::Open`], the command's own words are read as words (so the hook judges them), and
+/// its end splits again before the quoted text goes on. `\$(` and `` \` `` stay text.
+fn toks(cmd: &str) -> Vec<Tok> {
     let mut out = Vec::new();
     let mut cur = String::new();
     let mut any = false;
-    let mut chars = cmd.chars();
-    let push = |cur: &mut String, any: &mut bool, out: &mut Vec<Option<String>>| {
+    let mut nest: Vec<Nest> = Vec::new();
+    let mut chars = cmd.chars().peekable();
+    let push = |cur: &mut String, any: &mut bool, out: &mut Vec<Tok>| {
         if *any {
-            out.push(Some(std::mem::take(cur)));
+            out.push(Tok::Word(std::mem::take(cur)));
             *any = false;
         }
     };
+    let split = |cur: &mut String, any: &mut bool, out: &mut Vec<Tok>, t: Tok| {
+        push(cur, any, out);
+        out.push(t);
+    };
     while let Some(c) = chars.next() {
+        if matches!(nest.last(), Some(Nest::Quoted)) {
+            match c {
+                '"' => {
+                    nest.pop();
+                }
+                '\\' => {
+                    any = true;
+                    if let Some(n) = chars.next() {
+                        cur.push(n);
+                    }
+                }
+                '$' if chars.peek() == Some(&'(') => {
+                    chars.next();
+                    any &= !cur.is_empty();
+                    split(&mut cur, &mut any, &mut out, Tok::Open);
+                    nest.push(Nest::Dollar(0));
+                }
+                '`' => {
+                    any &= !cur.is_empty();
+                    split(&mut cur, &mut any, &mut out, Tok::Open);
+                    nest.push(Nest::Tick);
+                }
+                _ => {
+                    any = true;
+                    cur.push(c);
+                }
+            }
+            continue;
+        }
         match c {
             '\'' => {
                 any = true;
@@ -319,17 +388,7 @@ fn tokens(cmd: &str) -> Vec<Option<String>> {
             }
             '"' => {
                 any = true;
-                while let Some(q) = chars.next() {
-                    match q {
-                        '"' => break,
-                        '\\' => {
-                            if let Some(n) = chars.next() {
-                                cur.push(n);
-                            }
-                        }
-                        _ => cur.push(q),
-                    }
-                }
+                nest.push(Nest::Quoted);
             }
             '\\' => {
                 any = true;
@@ -337,10 +396,32 @@ fn tokens(cmd: &str) -> Vec<Option<String>> {
                     cur.push(n);
                 }
             }
-            ';' | '|' | '&' | '(' | ')' | '<' | '>' | '`' | '\n' => {
-                push(&mut cur, &mut any, &mut out);
-                out.push(None);
+            '(' => {
+                if let Some(Nest::Dollar(open)) = nest.last_mut() {
+                    *open += 1;
+                }
+                split(&mut cur, &mut any, &mut out, Tok::Op);
             }
+            ')' => {
+                match nest.last_mut() {
+                    Some(Nest::Dollar(0)) => {
+                        nest.pop();
+                    }
+                    Some(Nest::Dollar(open)) => *open -= 1,
+                    _ => {}
+                }
+                split(&mut cur, &mut any, &mut out, Tok::Op);
+            }
+            '`' => {
+                if matches!(nest.last(), Some(Nest::Tick)) {
+                    nest.pop();
+                    split(&mut cur, &mut any, &mut out, Tok::Op);
+                } else {
+                    nest.push(Nest::Tick);
+                    split(&mut cur, &mut any, &mut out, Tok::Open);
+                }
+            }
+            ';' | '|' | '&' | '<' | '>' | '\n' => split(&mut cur, &mut any, &mut out, Tok::Op),
             c if c.is_whitespace() => push(&mut cur, &mut any, &mut out),
             c => {
                 any = true;
@@ -364,7 +445,7 @@ fn is_git_name(name: &std::ffi::OsStr) -> bool {
 ///
 /// The first component under the worktree is compared by name, ignoring case, and by file
 /// identity with `<worktree>/.git`, which also catches a hard link to it.
-fn in_git_dir(p: &Path, worktree: &Path) -> bool {
+pub(crate) fn in_git_dir(p: &Path, worktree: &Path) -> bool {
     let Some(Component::Normal(first)) = p
         .strip_prefix(worktree)
         .ok()
@@ -433,16 +514,21 @@ fn bash(cmd: &str, worktree: &Path) -> Verdict {
             return deny(&format!("${var}"));
         }
     }
-    let ts = tokens(cmd);
-    for (i, t) in ts.iter().enumerate() {
-        if t.as_deref() != Some("cd") {
+    let all = toks(cmd);
+    let word = |j: usize| match all.get(j) {
+        Some(Tok::Word(w)) => Some(w.as_str()),
+        _ => None,
+    };
+    for i in 0..all.len() {
+        if word(i) != Some("cd") {
             continue;
         }
         // `cd` reads its options and `--` first. Then nothing goes home, and `-` goes back
-        // where the shell was.
+        // where the shell was. A folder a command gives (`cd "$(…)"`) is a folder: the
+        // command's own words are judged below.
         let mut j = i + 1;
         loop {
-            match ts.get(j).cloned().flatten().as_deref() {
+            match word(j) {
                 Some("--") => {
                     j += 1;
                     break;
@@ -451,12 +537,14 @@ fn bash(cmd: &str, worktree: &Path) -> Verdict {
                 _ => break,
             }
         }
-        match ts.get(j).cloned().flatten().as_deref() {
-            None => return Verdict::Deny(CD_HOME.to_owned()),
-            Some("-") => return Verdict::Deny(CD_BACK.to_owned()),
-            Some(_) => {}
+        match (all.get(j), word(j)) {
+            (Some(Tok::Open), _) => {}
+            (_, None) => return Verdict::Deny(CD_HOME.to_owned()),
+            (_, Some("-")) => return Verdict::Deny(CD_BACK.to_owned()),
+            (_, Some(_)) => {}
         }
     }
+    let ts = tokens(cmd);
     let ws: Vec<&String> = ts.iter().flatten().collect();
     for w in ws {
         let after_eq = w.split('=').skip(1);

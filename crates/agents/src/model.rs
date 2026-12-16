@@ -226,9 +226,14 @@ pub struct PermissionRequest {
     pub tool_name: String,
     pub display_name: Option<String>,
     pub input: Value,
-    /// For Bash and the file tools: the path outside the working folders, if any.
+    /// The path Claude Code asks about, if any: for Bash, a file the command writes (inside
+    /// the cwd too) or reads outside it (measured on 2.1.348).
     pub blocked_path: Option<String>,
     pub reason: Option<String>,
+    /// What kind of reason Claude Code gives (`decision_reason_type`): `subcommandResults`
+    /// for a compound command, `other`, … (measured on 2.1.348).
+    #[serde(default)]
+    pub reason_type: Option<String>,
 }
 
 /// The host's answer to a [`PermissionRequest`]. It allows or refuses one tool call; it

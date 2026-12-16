@@ -116,7 +116,7 @@ fn stopped_by(sig: libc::c_int, name: &str) {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(status.unwrap().code(), Some(128 + sig), "{stdout}");
     assert!(stdout.contains(&format!("by {name}")), "{stdout}");
-    assert!(stdout.contains("cleanup               ok"), "{stdout}");
+    assert!(stdout.contains("cleanup                    ok"), "{stdout}");
     assert!(!alive(fake), "the fake claude is still running");
     // Gone, so its number may be anyone's now too.
     reap.0.clear();
@@ -179,7 +179,7 @@ fn a_signal_while_claude_reports_its_version_exits_130() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(status.unwrap().code(), Some(130), "{stdout}");
     assert!(
-        stdout.contains("stopped               by SIGINT"),
+        stdout.contains("stopped                    by SIGINT"),
         "{stdout}"
     );
     wait_for(Duration::from_secs(5), "the version step's end", || {

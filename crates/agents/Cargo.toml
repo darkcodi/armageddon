@@ -34,7 +34,7 @@ regex.workspace = true
 # so the tests must pass with serde_json keeping insertion order.
 serde_json = { workspace = true, features = ["preserve_order"] }
 tempfile.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "rt-multi-thread", "sync", "test-util", "time"] }
 
 # A stand-in for `claude` that speaks stream-json from a script, for the integration tests
 # (found through CARGO_BIN_EXE_fake-claude). It never ships: xtask's bundle and install name

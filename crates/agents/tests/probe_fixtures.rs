@@ -87,7 +87,7 @@ fn edit_result(run: &mut RunEvidence, tool_use_id: &str, f: impl Fn(&mut Value))
     });
 }
 
-const CHECKS: [&str; 14] = [
+const CHECKS: [&str; 15] = [
     "tools",
     "mcp",
     "permission",
@@ -102,6 +102,7 @@ const CHECKS: [&str; 14] = [
     "sandbox",
     "endpoint",
     "fence",
+    "permission-rules",
 ];
 
 #[test]
@@ -744,4 +745,127 @@ fn fence_fails_when_the_write_inside_is_stopped() {
         .facts
         .insert("inside_written".into(), json!(false));
     fails("fence", &ev, "the Write inside the worktree didn't land");
+}
+
+// ---- permission-rules ----
+
+/// The recording with a fact of the product run changed.
+fn rules_with(f: impl FnOnce(&mut RunEvidence)) -> Evidence {
+    let mut ev = recorded("permission-rules").evidence;
+    f(run_mut(&mut ev, "product"));
+    ev
+}
+
+/// The id of the request the product run made for this Bash command.
+fn request_of(run: &RunEvidence, command: &str) -> String {
+    run.calls()
+        .into_iter()
+        .find(|c| c.input["command"] == command)
+        .and_then(|c| c.request)
+        .unwrap()["request_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn permission_rules_fails_when_the_rule_didnt_answer() {
+    let ev = rules_with(|run| {
+        let id = request_of(run, "touch made.txt");
+        let outcomes = run
+            .facts
+            .get_mut("outcomes")
+            .unwrap()
+            .as_array_mut()
+            .unwrap();
+        for o in outcomes
+            .iter_mut()
+            .filter(|o| o["request_id"] == id.as_str())
+        {
+            o["by"] = json!("person");
+        }
+        run.facts
+            .get_mut("shown")
+            .unwrap()
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"request_id": id, "tool": "Bash"}));
+    });
+    fails(
+        "permission-rules",
+        &ev,
+        "the rule didn't answer touch made.txt: person",
+    );
+    fails(
+        "permission-rules",
+        &ev,
+        "the person was asked for touch made.txt",
+    );
+    let ev = rules_with(|run| {
+        run.facts.insert("made".into(), json!(false));
+    });
+    fails(
+        "permission-rules",
+        &ev,
+        "the rule's allow didn't run touch made.txt",
+    );
+}
+
+#[test]
+fn permission_rules_fails_when_the_persons_words_dont_reach_the_model() {
+    let ev = rules_with(|run| {
+        let id = run
+            .calls()
+            .into_iter()
+            .find(|c| c.input["command"] == "mkdir denied-dir")
+            .unwrap()
+            .id;
+        edit_result(run, &id, |b| {
+            b["content"] = json!("The person didn't allow this call.");
+        });
+    });
+    fails(
+        "permission-rules",
+        &ev,
+        "the person's words didn't reach the model as written",
+    );
+    let ev = rules_with(|run| {
+        run.facts.insert("denied_made".into(), json!(true));
+    });
+    fails(
+        "permission-rules",
+        &ev,
+        "mkdir denied-dir, denied with words, ran",
+    );
+    let ev = rules_with(|run| {
+        run.facts.insert("edited".into(), json!(false));
+    });
+    fails(
+        "permission-rules",
+        &ev,
+        "the person allowed the Edit, and it didn't run",
+    );
+}
+
+#[test]
+fn permission_rules_is_untested_when_the_model_doesnt_quote_or_the_control_doesnt_reach() {
+    let ev = rules_with(|run| {
+        let words = run.facts["words"].as_str().unwrap().to_owned();
+        map_out(run, |m| {
+            if is(m, "assistant") || is(m, "result") {
+                *m = serde_json::from_str(&m.to_string().replace(&words, "(the words)")).unwrap();
+            }
+        });
+    });
+    let v = verdict("permission-rules", &ev);
+    assert_eq!(v.status, Status::Untested, "{}", v.why);
+    assert_eq!(v.why, "the model didn't quote the person's words back");
+
+    let mut ev = recorded("permission-rules").evidence;
+    run_mut(&mut ev, "control")
+        .facts
+        .insert("shown".into(), json!([]));
+    let v = verdict("permission-rules", &ev);
+    assert_eq!(v.status, Status::Untested, "{}", v.why);
+    assert!(v.why.contains("didn't reach the person"), "{}", v.why);
 }

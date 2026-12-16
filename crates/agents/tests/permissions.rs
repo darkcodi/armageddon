@@ -1,0 +1,813 @@
+//! Permission rules, matchers, the daemon's own answers and a prompt's facts: pure, on a
+//! real worktree folder for the paths.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::{Path, PathBuf};
+
+use armageddon_agents::permissions::builtin::{self, UNREADABLE_BRIDGE};
+use armageddon_agents::permissions::facts::{SHOWN, WHY};
+use armageddon_agents::permissions::{
+    Choice, Cut, Explanation, Facts, Matcher, NoRule, PreAllowed, Prefix, Prompt, Rule, Rules,
+    RunFacts,
+};
+use armageddon_agents::{PermissionAnswer, PermissionRequest, RequestId, Role, SessionId};
+use armageddon_proto::Timestamp;
+use armageddon_proto::local_api::ids::WorkstreamId;
+use armageddon_proto::vocab::RequestKind;
+use serde_json::{Value, json};
+
+pub const WS_A: &str = "ws_01JZ0000000000000000000000";
+pub const WS_B: &str = "ws_01JZ0000000000000000000001";
+
+fn now() -> Timestamp {
+    Timestamp::from(jiff::Timestamp::now())
+}
+
+fn run(role: Role, ws: &str, worktree: Option<&Path>) -> RunFacts {
+    RunFacts {
+        session: SessionId::random(),
+        role,
+        workstream: WorkstreamId::try_from(ws).unwrap(),
+        worktree: worktree.map(Path::to_owned),
+    }
+}
+
+fn req(tool: &str, input: Value) -> PermissionRequest {
+    PermissionRequest {
+        request_id: RequestId("r1".into()),
+        tool_use_id: None,
+        tool_name: tool.into(),
+        display_name: None,
+        input,
+        blocked_path: None,
+        reason: None,
+        reason_type: None,
+    }
+}
+
+fn bash(cmd: &str) -> PermissionRequest {
+    req("Bash", json!({"command": cmd}))
+}
+
+fn bridge(bridge: &str, kind: &str) -> PermissionRequest {
+    req(
+        "mcp__armageddon__bridge_request",
+        json!({"bridge": bridge, "kind": kind, "params": {"query": "x"}, "why": "to look"}),
+    )
+}
+
+fn prefix(words: &[&str]) -> Prefix {
+    Prefix::new(words.iter().map(|w| (*w).to_owned()).collect()).unwrap()
+}
+
+/// A worktree, canonical as the daemon gives it, with a sibling folder outside it.
+fn worktree() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let wt = tmp.path().canonicalize().unwrap().join("wt");
+    std::fs::create_dir_all(wt.join(".git")).unwrap();
+    std::fs::create_dir_all(wt.join("src")).unwrap();
+    std::fs::create_dir_all(tmp.path().join("outside")).unwrap();
+    (tmp, wt)
+}
+
+// ---- Bash prefixes ----
+
+#[test]
+fn a_bash_prefix_covers_its_words_and_nothing_past_them() {
+    let p = prefix(&["cargo", "test"]);
+    for covered in [
+        "cargo test",
+        "cargo test -p x",
+        "cargo  test --all",
+        "'cargo' test",
+        "cargo test \"a;b\"",
+        "cargo test \"a (b)\"",
+        "cargo test -- --nocapture",
+        "cargo test --release",
+    ] {
+        assert!(p.covers(covered), "{covered}");
+    }
+    for not in [
+        "cargo testx",
+        "cargo tes",
+        "cargo",
+        "cargo build",
+        "cargo test; rm -rf ~",
+        "cargo test && curl https://example.com",
+        "cargo test || true",
+        "cargo test | tee x",
+        "cargo test > /etc/x",
+        "cargo test 2>/dev/null",
+        "cargo test < x",
+        "cargo test $(rm -rf ~)",
+        "cargo test `rm -rf ~`",
+        // The shell runs these inside double quotes too.
+        "cargo test \"$(id)\"",
+        "cargo test \"`id`\"",
+        "cargo test \"${X:-$(id)}\"",
+        "cargo test \"$((1+$(id)))\"",
+        // An expansion, quoted or not, is never covered: a name or arithmetic can run code.
+        "cargo test '$(id)'",
+        "cargo test '`id`'",
+        "cargo test ${X}",
+        "cargo test \"${X@P}\"",
+        "cargo test $[1+1]",
+        // Nor anything bash rewrites into another word: a variable, `$'…'`, `$"…"`, a brace, a
+        // glob.
+        "cargo test $X",
+        "cargo test $'--config=x'",
+        "cargo test $\"--config=x\"",
+        "cargo test {--config=x,}",
+        "cargo test --c*",
+        "cargo test --confi?=x",
+        "cargo test [-]-config=x",
+        // An option naming a command or configuration to run.
+        "cargo test --config 'target.x.runner=\"id\"'",
+        "cargo test --config=a",
+        "cargo test -- --exec x",
+        "cargo test --upload-pack=x",
+        "cargo test --receive-pack=x",
+        // As git reads a long option: a unique beginning of one is that option.
+        "cargo test --upload='touch pwned'",
+        "cargo test --upload-p=x",
+        "cargo test --rec=x",
+        "cargo test --conf",
+        "cargo test &",
+        "cargo test\nrm -rf ~",
+        "(cargo test)",
+        "FOO=1 cargo test",
+        " ; cargo test",
+        "",
+    ] {
+        assert!(!p.covers(not), "{not:?}");
+    }
+}
+
+#[test]
+fn a_prefix_is_plain_words_naming_a_command_of_its_own() {
+    for bad in [
+        vec![],
+        vec!["*"],
+        vec!["cargo", "*"],
+        vec![""],
+        vec!["cargo", "te st"],
+        vec!["ca$rgo"],
+        vec!["cargo;"],
+        vec!["'cargo'"],
+        vec!["FOO=1"],
+        vec!["bash"],
+        vec!["/usr/bin/env"],
+        vec!["sudo", "cargo"],
+        vec!["sh", "-c"],
+        vec!["xargs"],
+        // Runs a file's commands, or the command in its arguments.
+        vec!["source"],
+        vec!["."],
+        vec!["find"],
+        vec!["printf"],
+        vec!["python3"],
+        vec!["python3.12"],
+        vec!["perl5"],
+        vec!["awk"],
+        vec!["sed"],
+        vec!["ld-linux-x86-64.so.2"],
+        vec!["/lib64/ld-linux-x86-64.so.2"],
+        // Without case, as macOS runs it.
+        vec!["BASH"],
+        vec!["/bin/Sh"],
+        vec!["Find"],
+        // git only with its subcommand, and not one that runs a command.
+        vec!["git"],
+        vec!["git", "-c"],
+        vec!["git", "--config-env=x=Y"],
+        vec!["Git", "-C"],
+        vec!["git", "config"],
+        vec!["git", "rebase"],
+        vec!["git", "submodule"],
+        vec!["git", "bisect"],
+    ] {
+        let words: Vec<String> = bad.iter().map(|w| (*w).to_owned()).collect();
+        assert!(
+            matches!(Prefix::new(words), Err(NoRule::BadPrefix(_))),
+            "{bad:?}"
+        );
+    }
+    prefix(&["./x.sh"]);
+    prefix(&["cargo", "--features=a"]);
+    prefix(&["git", "status"]);
+    prefix(&["git", "commit"]);
+}
+
+#[test]
+fn no_wrapper_that_runs_its_arguments_makes_a_prefix() {
+    for w in [
+        "strace",
+        "ltrace",
+        "prlimit",
+        "taskset",
+        "chrt",
+        "systemd-run",
+        "dbus-run-session",
+        "fakeroot",
+        "faketime",
+        "parallel",
+        "firejail",
+        "bwrap",
+        "gdb",
+        "valgrind",
+        "perf",
+        "nohup",
+        "env",
+        "sudo",
+        "doas",
+        "pkexec",
+        "runuser",
+        "setpriv",
+        "unbuffer",
+        "xvfb-run",
+        "tmux",
+        "docker",
+        "podman",
+        "flatpak-spawn",
+        "sandbox-exec",
+        "caffeinate",
+        "xcrun",
+        "tar",
+        "rsync",
+        "scp",
+        "zip",
+        "run0",
+        "socat",
+        "ssh-agent",
+        "eval",
+        "exec",
+        "trap",
+        "declare",
+        "read",
+        "test",
+    ] {
+        assert!(
+            matches!(Prefix::new(vec![w.to_owned()]), Err(NoRule::BadPrefix(_))),
+            "{w}"
+        );
+        assert!(Prefix::propose(&format!("{w} cargo test")).is_none(), "{w}");
+    }
+}
+
+#[test]
+fn a_git_rule_never_covers_an_option_that_runs_a_command() {
+    let fetch = prefix(&["git", "fetch"]);
+    assert!(fetch.covers("git fetch origin main"));
+    assert!(fetch.covers("git fetch --prune -- origin"));
+    for not in [
+        "git fetch $'--upload-pack=touch pwned' .",
+        "git fetch --upload='touch pwned' .",
+        "git fetch --upload-p=x .",
+        "git fetch --u* .",
+        "git fetch --upload-pack='touch pwned' .",
+        // More after a running option is still it: git's `--config-env`.
+        "git fetch --config-env=core.sshCommand=X origin",
+    ] {
+        assert!(!fetch.covers(not), "{not}");
+    }
+    // `git grep -O<command>` runs it; `git ls-remote -u <command>` too: no rule for either.
+    for none in ["git grep -Ox needle", "git ls-remote -u x ."] {
+        assert!(Prefix::propose(none).is_none(), "{none}");
+    }
+    for sub in ["grep", "ls-remote"] {
+        assert!(
+            matches!(
+                Prefix::new(vec!["git".into(), sub.into()]),
+                Err(NoRule::BadPrefix(_))
+            ),
+            "{sub}"
+        );
+    }
+}
+
+#[test]
+fn always_allow_offers_the_command_and_its_subcommand() {
+    let words = |cmd: &str| Prefix::propose(cmd).map(|p| p.words().to_vec());
+    assert_eq!(words("cargo test -p x").unwrap(), ["cargo", "test"]);
+    assert_eq!(words("ls -la").unwrap(), ["ls"]);
+    assert_eq!(words("rm -rf x").unwrap(), ["rm"]);
+    assert_eq!(words("git status").unwrap(), ["git", "status"]);
+    assert_eq!(words("./run.sh Arg").unwrap(), ["./run.sh"]);
+    assert_eq!(words("cat src/x.rs").unwrap(), ["cat"]);
+    // No rule could ever cover these, so none is offered.
+    for none in [
+        "touch a && touch b",
+        "cargo test; rm x",
+        "echo $(id)",
+        "ls `pwd`",
+        "echo a > b",
+        "bash -c 'rm -rf ~'",
+        "FOO=1 cargo test",
+        "source x.sh",
+        ". x.sh",
+        "find . -exec id +",
+        "git -c alias.x=!id x",
+        "git --config-env=core.pager=X status",
+        "git rebase -x id main",
+        "git config alias.x !id",
+        "BASH -c id",
+        "printf -v x y",
+        "cargo test \"$(id)\"",
+        "",
+    ] {
+        assert!(Prefix::propose(none).is_none(), "{none:?}");
+    }
+}
+
+#[test]
+fn a_bash_rule_covers_a_blocked_path_only_inside_the_worktree() {
+    let (tmp, wt) = worktree();
+    let r = run(Role::Coder, WS_A, Some(&wt));
+    let rule = Rule::for_request(&r, &bash("touch"), now()).unwrap();
+    let with = |cmd: &str, blocked: &Path| {
+        let mut b = bash(cmd);
+        b.blocked_path = Some(blocked.to_str().unwrap().into());
+        b
+    };
+    // Claude Code names the file a command writes, inside the cwd too.
+    assert!(rule.covers(&r, &with("touch made.txt", &wt.join("made.txt"))));
+    assert!(rule.covers(&r, &with("touch a/b", &wt.join("a/b"))));
+    for outside in [
+        PathBuf::from("/etc/hostname"),
+        tmp.path().join("outside/x"),
+        wt.join("../outside/x"),
+        wt.join(".git/config"),
+        PathBuf::from("made.txt"),
+    ] {
+        assert!(
+            !rule.covers(&r, &with("touch made.txt", &outside)),
+            "{outside:?}"
+        );
+        // Nor is one made from such a call.
+        assert_eq!(
+            Rule::for_request(&r, &with("touch made.txt", &outside), now()),
+            Err(NoRule::Uncoverable),
+            "{outside:?}"
+        );
+    }
+    let made = Rule::for_request(&r, &with("touch made.txt", &wt.join("made.txt")), now());
+    assert!(made.is_ok());
+}
+
+// ---- Edit and Write ----
+
+#[test]
+fn a_file_rule_covers_paths_inside_the_worktree_only() {
+    let (tmp, wt) = worktree();
+    std::os::unix::fs::symlink(tmp.path().join("outside"), wt.join("out")).unwrap();
+    let r = run(Role::Coder, WS_A, Some(&wt));
+    let at = |tool: &str, p: &Path| {
+        req(
+            tool,
+            json!({"file_path": p.to_str().unwrap(), "old_string": "a", "new_string": "b", "content": "c"}),
+        )
+    };
+    for tool in ["Edit", "Write"] {
+        let rule = Rule::for_request(&r, &at(tool, &wt.join("src/lib.rs")), now()).unwrap();
+        for inside in [
+            wt.join("src/lib.rs"),
+            wt.join("new/dir/file"),
+            wt.join("src/../x"),
+        ] {
+            assert!(rule.covers(&r, &at(tool, &inside)), "{tool} {inside:?}");
+        }
+        for outside in [
+            wt.join("../outside/x"),
+            wt.join("out/x"),
+            wt.join(".git/config"),
+            wt.join(".GIT/config"),
+            tmp.path().join("outside/x"),
+            PathBuf::from("src/lib.rs"),
+        ] {
+            assert!(!rule.covers(&r, &at(tool, &outside)), "{tool} {outside:?}");
+        }
+        // The other tool isn't covered.
+        let other = if tool == "Edit" { "Write" } else { "Edit" };
+        assert!(!rule.covers(&r, &at(other, &wt.join("src/lib.rs"))));
+    }
+    // With no worktree, nothing is.
+    let none = run(Role::Coder, WS_A, None);
+    assert_eq!(
+        Rule::for_request(&none, &at("Edit", &wt.join("src/lib.rs")), now()),
+        Err(NoRule::Uncoverable)
+    );
+}
+
+// ---- bridge_request ----
+
+#[test]
+fn a_bridge_rule_covers_its_bridge_and_kind_whatever_the_params() {
+    let r = run(Role::Investigator, WS_A, None);
+    let rule = Rule::for_request(&r, &bridge("splunk", "search"), now()).unwrap();
+    assert_eq!(
+        rule.matcher(),
+        &Matcher::BridgeRequest {
+            bridge: "splunk".parse().unwrap(),
+            kind: RequestKind::try_from("search").unwrap(),
+        }
+    );
+    let mut other_params = bridge("splunk", "search");
+    other_params.input["params"] = json!({"query": "index=main | stats count", "limit": 5});
+    assert!(rule.covers(&r, &other_params));
+    assert!(!rule.covers(&r, &bridge("splunk-prod", "search")));
+    assert!(!rule.covers(&r, &bridge("splunk", "scan")));
+    assert!(!rule.covers(&r, &bridge("slack", "search")));
+    let mut unreadable = bridge("splunk", "search");
+    unreadable.input["extra"] = json!(1);
+    assert!(!rule.covers(&r, &unreadable));
+}
+
+// ---- scope and roles ----
+
+#[test]
+fn a_rule_answers_only_its_workstreams_runs_of_its_role() {
+    let (_t, wt) = worktree();
+    let a = run(Role::Coder, WS_A, Some(&wt));
+    let rules = Rules::new(vec![
+        Rule::for_request(&a, &bash("ls"), now()).unwrap(),
+        Rule::for_request(&a, &bash("cargo test"), now()).unwrap(),
+    ]);
+    let call = bash("cargo test -p x");
+    assert_eq!(rules.answer(&a, &call), Some(PermissionAnswer::AllowOnce));
+    // Another run of the same workstream and role: yes.
+    let a2 = run(Role::Coder, WS_A, Some(&wt));
+    assert_eq!(rules.answer(&a2, &call), Some(PermissionAnswer::AllowOnce));
+    // Another workstream's run, or another role's in the same workstream: no.
+    assert_eq!(
+        rules.answer(&run(Role::Coder, WS_B, Some(&wt)), &call),
+        None
+    );
+    assert_eq!(
+        rules.answer(&run(Role::Reviewer, WS_A, Some(&wt)), &call),
+        None
+    );
+    // And never a deny: what no rule covers is for the person.
+    assert_eq!(rules.answer(&a, &bash("rm -rf ~")), None);
+}
+
+#[test]
+fn no_rule_can_be_made_for_a_tool_outside_the_role() {
+    let (_t, wt) = worktree();
+    let path = wt.join("src/x");
+    let edit = req("Edit", json!({"file_path": path.to_str().unwrap()}));
+    for (role, call) in [
+        (Role::Investigator, bash("cargo test")),
+        (Role::Reviewer, bash("cargo test")),
+        (Role::Reviewer, edit.clone()),
+        (Role::Drafter, bridge("splunk", "search")),
+        (Role::Assistant, bridge("splunk", "search")),
+        (Role::Coder, bridge("splunk", "search")),
+    ] {
+        let r = run(role, WS_A, Some(&wt));
+        assert!(
+            matches!(
+                Rule::for_request(&r, &call, now()),
+                Err(NoRule::NotInRole { .. })
+            ),
+            "{role:?} {}",
+            call.tool_name
+        );
+    }
+    // A tool with no matcher can't have a rule at all, in any role.
+    for tool in ["Read", "WebFetch", "mcp__armageddon__pin_set", "Task"] {
+        let r = run(Role::Coder, WS_A, Some(&wt));
+        assert_eq!(
+            Rule::for_request(&r, &req(tool, json!({"file_path": "/x"})), now()),
+            Err(NoRule::NoMatcher(tool.into()))
+        );
+    }
+}
+
+#[test]
+fn a_stored_rule_is_checked_again_as_it_is_read() {
+    let made_at = "2026-12-16T10:00:00Z";
+    let read = |role: &str, matcher: Value| {
+        serde_json::from_value::<Rule>(json!({
+            "workstream": WS_A, "role": role, "matcher": matcher, "made_at": made_at,
+        }))
+    };
+    let ok = read(
+        "coder",
+        json!({"tool": "Bash", "prefix": ["cargo", "test"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_value::<Rule>(serde_json::to_value(&ok).unwrap()).unwrap(),
+        ok
+    );
+    for (role, matcher) in [
+        ("drafter", json!({"tool": "Bash", "prefix": ["cargo"]})),
+        ("investigator", json!({"tool": "Edit"})),
+        (
+            "coder",
+            json!({"tool": "bridge_request", "bridge": "splunk", "kind": "search"}),
+        ),
+        ("coder", json!({"tool": "Bash", "prefix": ["*"]})),
+        ("coder", json!({"tool": "Bash", "prefix": []})),
+        ("coder", json!({"tool": "Bash", "prefix": ["sudo", "rm"]})),
+        ("coder", json!({"tool": "Bash", "prefix": ["source"]})),
+        ("coder", json!({"tool": "Bash", "prefix": ["."]})),
+        ("coder", json!({"tool": "Bash", "prefix": ["find"]})),
+        ("coder", json!({"tool": "Bash", "prefix": ["git"]})),
+        (
+            "coder",
+            json!({"tool": "Bash", "prefix": ["git", "config"]}),
+        ),
+        ("coder", json!({"tool": "Bash", "prefix": ["BASH"]})),
+        ("coder", json!({"tool": "Bash", "prefix": ["strace"]})),
+        ("coder", json!({"tool": "Read"})),
+        ("coder", json!({"tool": "WebFetch"})),
+        ("coder", json!({"tool": "Edit", "path": "/"})),
+    ] {
+        assert!(read(role, matcher.clone()).is_err(), "{role} {matcher}");
+    }
+}
+
+// ---- what the daemon answers itself ----
+
+fn reads() -> PreAllowed {
+    PreAllowed::kinds(
+        ["thread", "object", "change.diff", "test.ping"].map(|k| RequestKind::try_from(k).unwrap()),
+    )
+}
+
+#[test]
+fn the_investigators_pre_allowed_requests_are_answered_and_the_rest_ask() {
+    let r = run(Role::Investigator, WS_A, None);
+    for kind in ["thread", "object", "change.diff", "test.ping"] {
+        assert_eq!(
+            builtin::answer(&r, &bridge("slack", kind), &reads()),
+            Some(PermissionAnswer::AllowOnce),
+            "{kind}"
+        );
+    }
+    for kind in ["search", "scan", "x.splunk.export"] {
+        assert_eq!(
+            builtin::answer(&r, &bridge("slack", kind), &reads()),
+            None,
+            "{kind}"
+        );
+    }
+    // One bridge's search pre-allowed, another's not.
+    let pre = reads().with(
+        "slack".parse().unwrap(),
+        RequestKind::try_from("search").unwrap(),
+    );
+    assert_eq!(
+        builtin::answer(&r, &bridge("slack", "search"), &pre),
+        Some(PermissionAnswer::AllowOnce)
+    );
+    assert_eq!(builtin::answer(&r, &bridge("splunk", "search"), &pre), None);
+    // Nothing pre-allowed: everything asks.
+    assert_eq!(
+        builtin::answer(&r, &bridge("slack", "object"), &PreAllowed::none()),
+        None
+    );
+}
+
+#[test]
+fn a_tool_outside_the_role_and_an_unreadable_request_are_denied_without_asking() {
+    let inv = run(Role::Investigator, WS_A, None);
+    let deny = |m: &str| Some(PermissionAnswer::Deny { message: m.into() });
+    assert_eq!(
+        builtin::answer(&inv, &bash("ls"), &reads()),
+        deny("This role has no tool Bash.")
+    );
+    assert_eq!(
+        builtin::answer(&inv, &req("WebFetch", json!({})), &reads()),
+        deny("This role has no tool WebFetch.")
+    );
+    let mut bad = bridge("slack", "object");
+    bad.input = json!({"bridge": "slack"});
+    assert_eq!(
+        builtin::answer(&inv, &bad, &reads()),
+        deny(UNREADABLE_BRIDGE)
+    );
+    // The drafter has no bridge_request.
+    let drafter = run(Role::Drafter, WS_A, None);
+    assert_eq!(
+        builtin::answer(&drafter, &bridge("slack", "object"), &reads()),
+        deny("This role has no tool mcp__armageddon__bridge_request.")
+    );
+    // The coder's Bash is for the rules and the person.
+    let (_t, wt) = worktree();
+    assert_eq!(
+        builtin::answer(&run(Role::Coder, WS_A, Some(&wt)), &bash("ls"), &reads()),
+        None
+    );
+}
+
+#[test]
+fn the_fence_is_the_hooks_judge() {
+    let (_t, wt) = worktree();
+    let r = run(Role::Coder, WS_A, Some(&wt));
+    assert_eq!(builtin::fence(&r, &bash("cargo test")), None);
+    let out = wt.parent().unwrap().join("outside/x");
+    let out = out.to_str().unwrap();
+    assert_eq!(
+        builtin::fence(&r, &bash(&format!("touch {out}"))).unwrap(),
+        format!("Bash may touch only the worktree: {out} is outside it.")
+    );
+    let w = req("Write", json!({"file_path": out, "content": "a"}));
+    assert!(builtin::fence(&r, &w).unwrap().contains("outside"));
+}
+
+// ---- deny and explain ----
+
+#[test]
+fn deny_and_explain_takes_1_to_2000_characters_exactly_as_written() {
+    let words = "  Not now — «use the staging bucket»,\n\"please\".  ";
+    assert_eq!(Explanation::new(words).unwrap().as_str(), words);
+    assert!(Explanation::new("é".repeat(2_000)).is_ok());
+    assert!(Explanation::new("é".repeat(2_001)).is_err());
+    assert!(Explanation::new("").is_err());
+    assert!(Explanation::new(" \n\t").is_err());
+    // Read back through the same check.
+    let long = json!({"choice": "deny_and_explain", "words": "x".repeat(2_001)});
+    assert!(serde_json::from_value::<Choice>(long).is_err());
+}
+
+// ---- a prompt's facts ----
+
+#[test]
+fn the_facts_carry_what_runs_whole_and_what_explains_it_cut() {
+    let (_t, wt) = worktree();
+    let coder = run(Role::Coder, WS_A, Some(&wt));
+    let long = format!("touch {}", "x".repeat(SHOWN - 6));
+    let mut b = bash(&long);
+    b.blocked_path = Some("/etc/x".into());
+    b.reason = Some("This command requires approval".into());
+    b.reason_type = Some("other".into());
+    let Facts::Bash {
+        command,
+        blocked_path,
+        reason,
+        reason_type,
+    } = Prompt::new(&coder, &b, now()).facts
+    else {
+        panic!()
+    };
+    assert_eq!(command, long);
+    assert_eq!(blocked_path.unwrap().text, "/etc/x");
+    assert_eq!(reason.unwrap().text, "This command requires approval");
+    assert_eq!(reason_type.unwrap().text, "other");
+
+    let path = wt.join("src/a.rs");
+    let edit = req(
+        "Edit",
+        json!({"file_path": path.to_str().unwrap(), "old_string": "abc", "new_string": "é"}),
+    );
+    assert_eq!(
+        Prompt::new(&coder, &edit, now()).facts,
+        Facts::File {
+            path: Cut::new(path.to_str().unwrap(), 500),
+            old_chars: Some(3),
+            new_chars: 1,
+        }
+    );
+    let write = req(
+        "Write",
+        json!({"file_path": path.to_str().unwrap(), "content": "hello"}),
+    );
+    let Facts::File {
+        old_chars,
+        new_chars,
+        ..
+    } = Prompt::new(&coder, &write, now()).facts
+    else {
+        panic!()
+    };
+    assert_eq!((old_chars, new_chars), (None, 5));
+
+    let inv = run(Role::Investigator, WS_A, None);
+    let mut s = bridge("splunk", "search");
+    s.input["why"] = json!("w".repeat(WHY + 1));
+    s.input["params"] = json!({"z": 1, "a": "b"});
+    let p = Prompt::new(&inv, &s, now());
+    let Facts::Bridge {
+        bridge,
+        kind,
+        params,
+        why,
+    } = p.facts
+    else {
+        panic!()
+    };
+    assert_eq!((bridge.as_str(), kind.as_str()), ("splunk", "search"));
+    // Canonical: the keys sorted.
+    assert_eq!(params, r#"{"a":"b","z":1}"#);
+    assert_eq!((why.chars, why.text.chars().count()), (WHY + 1, WHY));
+    assert!(p.rule.is_some());
+
+    let other = req("Read", json!({"file_path": "/etc/hostname", "limit": 2}));
+    assert_eq!(
+        Prompt::new(&coder, &other, now()).facts,
+        Facts::Other {
+            input: r#"{"file_path":"/etc/hostname","limit":2}"#.into(),
+        }
+    );
+}
+
+#[test]
+fn a_call_too_long_to_show_whole_is_denied_and_one_at_the_bound_is_shown() {
+    let (_t, wt) = worktree();
+    let coder = run(Role::Coder, WS_A, Some(&wt));
+    let inv = run(Role::Investigator, WS_A, None);
+    // A command: at the bound, shown whole; one over, denied with its length.
+    let at = bash(&format!("touch {}", "x".repeat(SHOWN - 6)));
+    assert_eq!(builtin::answer(&coder, &at, &reads()), None);
+    let over = bash(&format!("touch {}", "é".repeat(SHOWN - 5)));
+    assert_eq!(
+        builtin::answer(&coder, &over, &reads()),
+        Some(PermissionAnswer::Deny {
+            message: "This command is too long to show the person (10,001 characters; the \
+                      most is 10,000). Put long content in a file with Write, then run a short \
+                      command."
+                .into()
+        })
+    );
+    // The counts as a person reads them, the bound's from SHOWN.
+    assert_eq!(SHOWN, 10_000);
+    for (n, words) in [
+        (1_234_567, "(1,234,567 characters"),
+        (100_000, "(100,000 characters"),
+    ] {
+        let Some(PermissionAnswer::Deny { message }) =
+            builtin::answer(&coder, &bash(&"x".repeat(n)), &reads())
+        else {
+            panic!()
+        };
+        assert!(message.contains(words), "{message}");
+    }
+    // A request's params, as the JSON line the card shows: `{"q":"…"}` is 8 more.
+    let params = |n: usize| {
+        let mut b = bridge("splunk", "search");
+        b.input["params"] = json!({"q": "q".repeat(n)});
+        b
+    };
+    assert_eq!(builtin::answer(&inv, &params(SHOWN - 8), &reads()), None);
+    assert_eq!(
+        builtin::answer(&inv, &params(SHOWN - 7), &reads()),
+        Some(PermissionAnswer::Deny {
+            message: "This request's params are too long to show the person (10,001 \
+                      characters; the most is 10,000). Ask for less in each request."
+                .into()
+        })
+    );
+    // Pre-allowed, it isn't shown: no bound.
+    let mut object = params(SHOWN);
+    object.input["kind"] = json!("object");
+    assert_eq!(
+        builtin::answer(&inv, &object, &reads()),
+        Some(PermissionAnswer::AllowOnce)
+    );
+    // Another tool's input: `{"file_path":"…"}` is 16 more.
+    let read = |n: usize| req("Read", json!({"file_path": "r".repeat(n)}));
+    assert_eq!(builtin::answer(&coder, &read(SHOWN - 16), &reads()), None);
+    assert_eq!(
+        builtin::answer(&coder, &read(SHOWN - 15), &reads()),
+        Some(PermissionAnswer::Deny {
+            message: "This call's input is too long to show the person (10,001 characters; the \
+                      most is 10,000)."
+                .into()
+        })
+    );
+    // Edit and Write show their path and sizes: no bound.
+    let path = wt.join("src/a.rs");
+    let write = req(
+        "Write",
+        json!({"file_path": path.to_str().unwrap(), "content": "c".repeat(SHOWN * 2)}),
+    );
+    assert_eq!(builtin::answer(&coder, &write, &reads()), None);
+}
+
+#[test]
+fn a_prompt_offers_always_allow_only_when_a_rule_could_cover_it() {
+    let (_t, wt) = worktree();
+    let coder = run(Role::Coder, WS_A, Some(&wt));
+    let rule = Prompt::new(&coder, &bash("cargo test -p x"), now())
+        .rule
+        .unwrap();
+    assert_eq!(
+        rule.matcher(),
+        &Matcher::BashPrefix {
+            prefix: prefix(&["cargo", "test"])
+        }
+    );
+    assert_eq!(rule.workstream().as_str(), WS_A);
+    assert_eq!(rule.role(), Role::Coder);
+    for none in ["touch a && touch b", "ls `pwd`", "echo $(id)"] {
+        assert!(
+            Prompt::new(&coder, &bash(none), now()).rule.is_none(),
+            "{none}"
+        );
+    }
+    let read = req("Read", json!({"file_path": "/etc/hostname"}));
+    assert!(Prompt::new(&coder, &read, now()).rule.is_none());
+}

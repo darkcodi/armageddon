@@ -339,6 +339,36 @@ fn shell_words_are_split_as_the_shell_would() {
 }
 
 #[test]
+fn a_command_substitution_inside_double_quotes_is_read_as_the_shell_runs_it() {
+    // The command inside is read as words of its own.
+    assert_eq!(words("cargo test \"$(id)\""), ["cargo", "test", "id"]);
+    assert_eq!(words("cargo test \"`id`\""), ["cargo", "test", "id"]);
+    assert_eq!(
+        words("echo \"a $(cat /x) b\""),
+        ["echo", "a ", "cat", "/x", " b"]
+    );
+    assert_eq!(
+        words("echo \"$(echo \"a b\")c\""),
+        ["echo", "echo", "a b", "c"]
+    );
+    assert_eq!(
+        words("echo \"${X:-$(cat /x)}\""),
+        ["echo", "${X:-", "cat", "/x", "}"]
+    );
+    assert_eq!(words("echo \"$((1+$(id)))\""), ["echo", "1+$", "id"]);
+    // Text after it, even only an escaped character, is a word again.
+    assert_eq!(words("echo \"$(id)\\\"\""), ["echo", "id", "\""]);
+    // Escaped, it is text.
+    assert_eq!(words("echo \"\\$(id)\""), ["echo", "$(id)"]);
+    assert_eq!(words("echo \"\\`id\\`\""), ["echo", "`id`"]);
+    // Parentheses alone stay text in quotes.
+    assert_eq!(
+        words("git commit -m \"fix (x)\""),
+        ["git", "commit", "-m", "fix (x)"]
+    );
+}
+
+#[test]
 fn bash_inside_the_worktree_passes() {
     let t = tree();
     let w = t.w.display();
@@ -401,6 +431,15 @@ fn bash_naming_a_path_outside_is_denied() {
         "cat /dev/sda".to_owned(),
         format!("cat {w}/../elsewhere/x"),
         format!("echo $(cat {o}/secret)"),
+        // Inside double quotes, the shell runs these too.
+        "cat \"$(cat ~/.ssh/id_ed25519)\"".to_owned(),
+        "echo \"$(rm -rf /)\"".to_owned(),
+        "echo \"x$(cat /root/x)y\"".to_owned(),
+        format!("echo \"$(cat {o}/secret)\""),
+        format!("echo \"`cat {o}/secret`\""),
+        format!("echo \"${{X:-$(cat {o}/secret)}}\""),
+        "cat \"$HOME/.bashrc\"".to_owned(),
+        "cat \"${HOME}/.bashrc\"".to_owned(),
     ] {
         let v = bash(&t, &cmd);
         assert!(
@@ -474,8 +513,39 @@ fn the_worktrees_git_folder_is_denied() {
 #[test]
 fn a_cd_with_no_folder_says_where_it_would_go() {
     let t = tree();
-    for cmd in ["cd", "cd -L", "cd `echo /`", "cd && rm -rf x", "cd -- "] {
+    for cmd in [
+        "cd",
+        "cd -L",
+        "cd && rm -rf x",
+        "cd && ls",
+        "cd; ls",
+        "cd -- ",
+        // The backtick after it closes the command: nothing is given to cd.
+        "`cd`",
+        "echo `cd` x",
+    ] {
         assert_eq!(denied(&bash(&t, cmd)), hook::CD_HOME, "{cmd}");
+    }
+    // A folder a command gives is a folder, not none: the command's words are judged.
+    for cmd in [
+        "cd \"$(git rev-parse --show-toplevel)\" && cargo test",
+        "cd \"`git rev-parse --show-toplevel`\" && cargo test",
+        "cd `git rev-parse --show-toplevel` && cargo test",
+        "cd -P \"$(git rev-parse --show-toplevel)\"",
+        "cd $(git rev-parse --show-toplevel)",
+    ] {
+        assert_eq!(bash(&t, cmd), Verdict::Pass, "{cmd}");
+    }
+    for (cmd, outside) in [
+        ("cd \"$(echo ~)\"", "~"),
+        ("cd `echo /`", "/"),
+        ("cd \"$(echo /)\"", "/"),
+    ] {
+        assert_eq!(
+            denied(&bash(&t, cmd)),
+            format!("Bash may touch only the worktree: {outside} is outside it."),
+            "{cmd}"
+        );
     }
     assert!(hook::CD_HOME.contains("goes to the home folder"));
     for cmd in ["cd -", "cd -P - && touch x", "cd -- -"] {

@@ -812,10 +812,15 @@ impl WaylandClientStatePtr {
         {
             state.mouse_focused_window = Some(window);
         }
-        if let Some(window) = state.keyboard_focused_window.take()
-            && !window.ptr_eq(&closed_window)
-        {
-            state.keyboard_focused_window = Some(window);
+        if let Some(window) = state.keyboard_focused_window.take() {
+            if window.ptr_eq(&closed_window) {
+                // A destroyed surface gets no Leave, so stop the key repeat here as Leave does:
+                // otherwise it goes on in the window the compositor focuses next.
+                state.repeat.current_id += 1;
+                state.repeat.current_keycode = None;
+            } else {
+                state.keyboard_focused_window = Some(window);
+            }
         }
         if let Some(window) = state.cursor_hidden_window.take()
             && !window.ptr_eq(&closed_window)
@@ -2161,6 +2166,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
 
                 let focused_window = state.keyboard_focused_window.clone();
                 let Some(focused_window) = focused_window else {
+                    // A release with no window focused still ends that key's repeat.
+                    if key_state == wl_keyboard::KeyState::Released
+                        && state.repeat.current_keycode == Some(Keycode::from(key + MIN_KEYCODE))
+                    {
+                        state.repeat.current_keycode = None;
+                    }
                     return;
                 };
 

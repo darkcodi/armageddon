@@ -355,7 +355,11 @@ async fn a_command_mode_is_given_back_as_entered_and_runs_in_the_folder_it_resol
         assert_eq!(&list["bridges"][0]["mode"], shown);
     };
     check(&mut app, &shown).await;
-    until("it ran", async || std::fs::read_to_string(&out).is_ok()).await;
+    // The file exists before the shell has written into it: wait for the whole line.
+    until("it ran", async || {
+        std::fs::read_to_string(&out).is_ok_and(|text| text.ends_with('\n'))
+    })
+    .await;
     let ran_in = std::fs::read_to_string(&out).unwrap();
     assert_eq!(
         ran_in.trim(),
@@ -651,4 +655,55 @@ fn open_at_end(gated: Arc<Gated>) -> impl Drop {
         }
     }
     OpenAtEnd(gated)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn last_heard_from_never_goes_back_and_is_the_daemon_s_own_time() {
+    let h = Harness::start(Options::default()).await;
+    let mut app = h.app().await;
+    let fake = Fake::start().await;
+    app.ok("bridges.register", url("splunk", "Splunk", &fake.url))
+        .await;
+    let (status, _) = h
+        .push("splunk", "/v1/hello", &common::hello(&fake.url))
+        .await;
+    assert_eq!(status, 200);
+    let seen = async |app: &mut common::api::Client| -> jiff::Timestamp {
+        let got = app.ok("bridges.get", json!({"id": "splunk"})).await;
+        got["last_seen_at"].as_str().unwrap().parse().unwrap()
+    };
+    let hello_at = seen(&mut app).await;
+    // Health answers, after the hello; then no more.
+    let mut answered = hello_at;
+    until("a health answer after the hello", async || {
+        answered = seen(&mut app).await;
+        answered > hello_at
+    })
+    .await;
+    fake.set_healthy(false);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let heard = seen(&mut app).await;
+    assert!(heard >= answered);
+
+    // A regenerate resets what the health answered: what was heard stays.
+    app.ok("bridges.regenerate_token", json!({"id": "splunk"}))
+        .await;
+    assert_eq!(seen(&mut app).await, heard);
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(seen(&mut app).await, heard);
+
+    // A status that dates itself an hour ahead moves it to when the daemon heard it, no further.
+    let ahead = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
+    let (status, body) = h
+        .push(
+            "splunk",
+            "/v1/status",
+            &json!({"state": "degraded", "message": "slow", "until": ahead.to_string()}),
+        )
+        .await;
+    assert!(status == 200 || status == 204, "{status} {body}");
+    let pushed = seen(&mut app).await;
+    assert!(pushed > heard, "{pushed} {heard}");
+    assert!(pushed <= jiff::Timestamp::now(), "{pushed}");
+    h.stop_now().await;
 }

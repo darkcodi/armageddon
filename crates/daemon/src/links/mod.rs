@@ -12,9 +12,10 @@
 //!
 //! # Locks and waits
 //!
-//! - `bridges` and `previous` are std mutexes. No guard of either is held across an `.await`,
-//!   nor while calling the supervisor, the store or the status board, so their holders never
-//!   wait on anything but each other, and only `previous` is taken while `bridges` is held.
+//! - `bridges`, `previous` and `seen` are std mutexes. No guard of them is held across an
+//!   `.await`, nor while calling the supervisor, the store or the status board, so their holders
+//!   never wait on anything but each other, and only `previous` and `seen` are taken while
+//!   `bridges` is held.
 //! - The registry calls Links under its own per-bridge lock; Links never calls the registry.
 //!   The supervisor is read before `bridges` is taken.
 //! - [`Links::hello_accepted`] runs on the store's writer thread. It takes `bridges` briefly
@@ -200,6 +201,13 @@ pub struct Links {
     bridges: Mutex<HashMap<BridgeId, Link>>,
     /// The state each bridge was last given, for its `since`.
     previous: Mutex<HashMap<BridgeId, BridgeStatus>>,
+    /// The latest time each bridge was heard from, as last given: "last heard from" never goes
+    /// back, though what it is the latest of can be forgotten (a regenerate resets the health,
+    /// an update the hello and the pushes). Each of those times is the daemon's own clock when it
+    /// heard, so a bridge's clock can't push it ahead. Kept until the bridge is removed, in
+    /// memory only: after the daemon restarts it starts again from what the store holds, and the
+    /// first health answer brings it to the present.
+    seen: Mutex<HashMap<BridgeId, Timestamp>>,
     /// Wakes the sweeper: a request with an earlier deadline than it sleeps for.
     sweep: Arc<Notify>,
     sweeper: Mutex<Option<JoinHandle<()>>>,
@@ -249,6 +257,7 @@ impl Links {
             runtime,
             bridges: Mutex::new(HashMap::new()),
             previous: Mutex::new(HashMap::new()),
+            seen: Mutex::new(HashMap::new()),
             sweep: Arc::new(Notify::new()),
             sweeper: Mutex::new(None),
             tasks: Arc::new(AtomicUsize::new(0)),
@@ -413,6 +422,7 @@ impl Links {
     /// all of it has.
     pub async fn forget(&self, id: &BridgeId) {
         self.end(id).await;
+        lock(&self.seen).remove(id);
         self.config.changes.removed(id);
     }
 
@@ -642,7 +652,7 @@ impl Links {
             hello: hello.clone(),
             health: link.map(|l| l.health.clone()).unwrap_or_default(),
         };
-        let last_seen_at = [
+        let heard = [
             hello.map(|h| h.at),
             pushed.map(|p| p.at),
             link.and_then(|l| l.health.last.as_ref().map(|h| h.at)),
@@ -650,6 +660,14 @@ impl Links {
         .into_iter()
         .flatten()
         .max();
+        let last_seen_at = {
+            let mut seen = lock(&self.seen);
+            let latest = heard.max(seen.get(id).copied());
+            if let Some(at) = latest {
+                seen.insert(id.clone(), at);
+            }
+            latest
+        };
         let mut previous = lock(&self.previous);
         let status = bridge_state::status(&facts, previous.get(id));
         previous.insert(id.clone(), status.clone());

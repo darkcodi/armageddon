@@ -645,10 +645,16 @@ pub fn piece_tip(piece: &Piece, at: At) -> Option<String> {
         PieceKind::Complete | PieceKind::Before => return None,
     };
     let when = |t: jiff::Timestamp| crate::clock::when(t, at.now, at.tz);
+    // The end on the start's day is its time alone: "14 Dec, 15:30–16:10".
+    let day = |t: jiff::Timestamp| t.to_zoned_datetime(at.tz.clone()).date();
+    let to = if day(piece.to) == day(piece.from) {
+        crate::clock::when(piece.to, piece.to, at.tz)
+    } else {
+        when(piece.to)
+    };
     Some(format!(
-        "{what} {}–{} · {}",
+        "{what} {}–{to} · {}",
         when(piece.from),
-        when(piece.to),
         duration(piece.to.duration_since(piece.from))
     ))
 }
@@ -1161,6 +1167,29 @@ mod tests {
             Some("Partial 02:10–02:50 · 40 min")
         );
         assert_eq!(piece_tip(&piece(PieceKind::Complete), at), None);
+    }
+
+    /// QA 660ae8e: a stretch on another day says its date once.
+    #[test]
+    fn a_stretch_on_another_day_says_its_date_once() {
+        let (now, tz) = at("2026-12-15T11:24:00Z");
+        let at = At { now, tz: &tz };
+        let piece = |from: &str, to: &str| Piece {
+            kind: PieceKind::Partial,
+            from: from.parse().unwrap(),
+            to: to.parse().unwrap(),
+            x0: 0.,
+            x1: 0.,
+        };
+        assert_eq!(
+            piece_tip(&piece("2026-12-14T15:30:00Z", "2026-12-14T16:10:00Z"), at).as_deref(),
+            Some("Partial 14 Dec, 15:30–16:10 · 40 min")
+        );
+        // Across midnight, the end keeps its own day.
+        assert_eq!(
+            piece_tip(&piece("2026-12-14T23:30:00Z", "2026-12-15T00:10:00Z"), at).as_deref(),
+            Some("Partial 14 Dec, 23:30–00:10 · 40 min")
+        );
     }
 
     #[test]

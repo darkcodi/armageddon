@@ -20,14 +20,14 @@ pub enum CallError {
     #[error("the connection to the bridge broke: {0}")]
     Network(String),
     /// `401`: the bridge refused the token (SPEC §4).
-    #[error("the bridge refused the token (401){}", detail(.0.as_ref()))]
-    Unauthorized(Option<ErrorDetail>),
+    #[error("the bridge refused the token (401){}", detail(.0.as_deref()))]
+    Unauthorized(Option<Box<ErrorDetail>>),
     /// Any other status the call doesn't expect, a redirect among them. `error` is the body's
     /// error (SPEC §16.1) when it had one.
-    #[error("the bridge answered {status}{}", detail(.error.as_ref()))]
+    #[error("the bridge answered {status}{}", detail(.error.as_deref()))]
     Status {
         status: u16,
-        error: Option<ErrorDetail>,
+        error: Option<Box<ErrorDetail>>,
         /// From a `Retry-After` header in seconds, when there was one.
         retry_after: Option<Duration>,
     },
@@ -130,9 +130,9 @@ mod tests {
             }
             .is_retryable()
         );
-        let status = |status, error| CallError::Status {
+        let status = |status, error: Option<ErrorDetail>| CallError::Status {
             status,
-            error,
+            error: error.map(Box::new),
             retry_after: None,
         };
         assert!(status(503, None).is_retryable());
@@ -164,7 +164,7 @@ mod tests {
     fn display_names_the_status_and_the_error() {
         let e = CallError::Status {
             status: 503,
-            error: Some(ErrorDetail::new(ErrorCode::Unavailable, "down")),
+            error: Some(Box::new(ErrorDetail::new(ErrorCode::Unavailable, "down"))),
             retry_after: None,
         };
         assert_eq!(e.to_string(), "the bridge answered 503: unavailable: down");

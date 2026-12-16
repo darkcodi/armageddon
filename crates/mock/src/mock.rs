@@ -170,8 +170,9 @@ impl Mock {
 
     /// `Err` with the rejection when a precondition doesn't hold in the world. One the mock
     /// can't read, in its value or in the payload's target, is refused too: a precondition a
-    /// bridge declared is never passed unchecked (SPEC §12.4).
-    fn check_preconditions(&self, action: &ActionRequest, world: &World) -> Result<(), Acted> {
+    /// bridge declared is never passed unchecked (SPEC §12.4). Boxed: a rejection is rare, and
+    /// large.
+    fn check_preconditions(&self, action: &ActionRequest, world: &World) -> Result<(), Box<Acted>> {
         let story = &self.story;
         let target = |field: &str| action.payload.get(field).and_then(Value::as_str);
         let unread = |name: &str, what: String| {
@@ -201,7 +202,7 @@ impl Mock {
                         .filter(|at| *at > since)
                         .max();
                     if let Some(at) = replied {
-                        return Err(Acted::precondition_failed(name, format!("a reply at {at}")));
+                        return Err(Acted::precondition_failed(name, at).into());
                     }
                 }
                 "ticket_status" | "change_head_sha" => {
@@ -211,23 +212,25 @@ impl Mock {
                         ("head_sha", "change")
                     };
                     if !expected.is_string() {
-                        return Err(unread(name, format!("{expected} as a {field}")));
+                        return Err(unread(name, format!("{expected} as a {field}")).into());
                     }
                     let target = target(holder).ok_or_else(|| no_target(name, holder))?;
                     let found = world
                         .object(story, target)
                         .and_then(|o| o.body.get("fields")?.get(field).cloned());
                     if found.as_ref() != Some(expected) {
-                        let found = found.map_or("nothing".to_owned(), |f| match f {
-                            Value::String(s) => s,
-                            other => other.to_string(),
-                        });
-                        return Err(Acted::precondition_failed(name, found));
+                        return Err(Box::new(match found {
+                            None | Some(Value::Null) => {
+                                Acted::precondition_failed_finding_nothing(name)
+                            }
+                            Some(Value::String(s)) => Acted::precondition_failed(name, s),
+                            Some(other) => Acted::precondition_failed(name, other),
+                        }));
                     }
                 }
                 "exists" => {
                     if expected != &Value::Bool(true) {
-                        return Err(unread(name, format!("{expected}: it takes true")));
+                        return Err(unread(name, format!("{expected}: it takes true")).into());
                     }
                     let fields = ["in", "on", "ticket", "change", "to", "project"];
                     let target = fields
@@ -236,11 +239,11 @@ impl Mock {
                         .ok_or_else(|| no_target(name, "target"))?;
                     if world.item(story, target).is_none() && world.object(story, target).is_none()
                     {
-                        return Err(Acted::precondition_failed(name, "nothing"));
+                        return Err(Acted::precondition_failed_finding_nothing(name).into());
                     }
                 }
                 // The loader lets no other name into hello, so the SDK sends none.
-                other => return Err(unread(other, "this precondition".to_owned())),
+                other => return Err(unread(other, "this precondition".to_owned()).into()),
             }
         }
         Ok(())
@@ -850,7 +853,7 @@ impl Bridge for Mock {
         }
         match self.with_world(ctx, |w| self.check_preconditions(action, w)) {
             Ok(Ok(())) => {}
-            Ok(Err(rejected)) => return rejected,
+            Ok(Err(rejected)) => return *rejected,
             Err(e) => {
                 return Acted::failed(ErrorCode::Internal, format!("the mock's state: {e}"));
             }

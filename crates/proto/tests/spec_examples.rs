@@ -190,7 +190,7 @@ fn reader(section: &str, index: usize) -> Option<Reader> {
         },
         ("10.1", 0) => |v| round_trip::<Event>(v, Event::check),
         ("11.1", 0) => |v| round_trip::<ScanReport>(v, ScanReport::check),
-        ("12.5", 0) | ("13.3", 0) => |v| round_trip::<Outcome>(v, Outcome::check),
+        ("12.4", 0) | ("12.5", 0) | ("13.3", 0) => |v| round_trip::<Outcome>(v, Outcome::check),
         ("14", 0) => |v| {
             let form = SettingsSchema::read(v);
             if form.has_raw() {
@@ -222,6 +222,7 @@ fn every_json_example_reads_as_its_type() {
         ("9.6", 0),
         ("10.1", 0),
         ("11.1", 0),
+        ("12.4", 0),
         ("12.5", 0),
         ("13.3", 0),
         ("14", 0),
@@ -416,7 +417,7 @@ fn schema_of(section: &str, index: usize) -> Option<&'static str> {
         ("9.6", 0) => "request.json",
         ("10.1", 0) => "event.json",
         ("11.1", 0) => "scan-report.json",
-        ("12.5", 0) | ("13.3", 0) => "outcome.json",
+        ("12.4", 0) | ("12.5", 0) | ("13.3", 0) => "outcome.json",
         ("16.1", 0 | 1) => "error.json",
         _ => return None,
     })
@@ -447,7 +448,7 @@ fn every_json_example_passes_its_schema() {
                 &json!({ "events": [value.clone(), value.clone()] }),
             ),
             "11.1" => check("scans-push.json", &json!({ "scans": [value.clone()] })),
-            "12.5" | "13.3" => check(
+            "12.4" | "12.5" | "13.3" => check(
                 "outcomes-push.json",
                 &json!({ "outcomes": [value.clone()] }),
             ),
@@ -455,7 +456,7 @@ fn every_json_example_passes_its_schema() {
         }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
-    assert_eq!(checked, 20);
+    assert_eq!(checked, 22);
 }
 
 /// A break the parser refuses, the schema refuses too: each is a SPEC example with one thing
@@ -713,6 +714,30 @@ fn removing_any_field_is_judged_alike_by_parser_and_schema() {
     }
     assert!(tried > 150, "only {tried} removals");
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// §12.4's `found` is the remote's text, bounded as a label: the schema takes 100 characters
+/// and refuses 101; the reader, taking what a bridge sends anyway, cuts it to 100.
+#[test]
+fn a_refusals_found_is_bounded_as_a_label() {
+    let (_, _, text) = json_blocks()
+        .into_iter()
+        .find(|(s, i, _)| s == "12.4" && *i == 0)
+        .unwrap();
+    let example: Value = serde_json::from_str(&text).unwrap();
+    let with = |found: String| {
+        let mut v = example.clone();
+        v["error"]["found"] = json!(found);
+        v
+    };
+    passes("outcome.json", &with("s".repeat(100))).unwrap();
+    let over = with("s".repeat(101));
+    assert!(passes("outcome.json", &over).is_err());
+    let read: Outcome = from_value(over).unwrap();
+    let Outcome::Action(outcome) = read else {
+        panic!("{read:?}")
+    };
+    assert_eq!(outcome.error.unwrap().found.unwrap().chars().count(), 100);
 }
 
 #[test]

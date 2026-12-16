@@ -341,9 +341,34 @@ async fn jira_comments_on_an_issue_in_the_status_it_expects() {
     .await;
     let refused = outcome(&daemon, 1).await;
     assert_eq!(refused["status"], "rejected", "{refused}");
+    // What was found goes as data, apart from the words (SPEC §12.4). The daemon's executor
+    // test answers with this same error: keep the two alike.
     assert_eq!(
-        refused["error"]["message"],
-        "ticket_status: found In Progress"
+        refused["error"],
+        json!({
+            "code": "precondition_failed",
+            "message": "ticket_status: found In Progress",
+            "field": "preconditions.ticket_status",
+            "found": "In Progress"
+        })
+    );
+    // An issue that isn't there has no status to find: nothing is said found.
+    act(
+        &played,
+        3,
+        "ticket.comment",
+        json!({"ticket": "jira:issue:PAY-999", "text": "Gone?", "text_format": "plain"}),
+        json!({"ticket_status": "In Progress"}),
+    )
+    .await;
+    let gone = outcome(&daemon, 3).await;
+    assert_eq!(
+        gone["error"],
+        json!({
+            "code": "precondition_failed",
+            "message": "ticket_status: found nothing",
+            "field": "preconditions.ticket_status"
+        })
     );
 
     act(

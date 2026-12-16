@@ -105,6 +105,14 @@
             "null"
           ]
         },
+        "found": {
+          "description": "What a failed precondition found, as data (SPEC §12.4): a status, a head SHA, a reply's time. The remote's text: cleaned and cut to 100 characters as it is read, and absent when nothing is left. Only `precondition_failed` gives it a meaning.",
+          "maxLength": 100,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "message": {
           "type": "string"
         },

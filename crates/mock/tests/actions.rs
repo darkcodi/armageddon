@@ -176,6 +176,11 @@ async fn not_replied_since_is_checked_against_the_world() {
     assert_eq!(refused["status"], "rejected", "{refused}");
     assert_eq!(refused["error"]["code"], "precondition_failed");
     assert_eq!(refused["error"]["field"], "preconditions.not_replied_since");
+    // When the account replied, in RFC 3339: the reply sent first, at the story's now.
+    assert_eq!(
+        refused["error"]["found"], "2026-12-15T11:24:00Z",
+        "{refused}"
+    );
 
     act(
         &played,

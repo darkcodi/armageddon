@@ -49,12 +49,28 @@ impl Acted {
         Self::Failed(ErrorDetail::new(code, message))
     }
 
-    /// The precondition `name` no longer holds: `found` says what was there instead.
+    /// The precondition `name` no longer holds: `found` is what was there instead, as data (SPEC
+    /// §12.4): the status, the head SHA, or for `not_replied_since` the reply's time in RFC 3339.
+    /// It is the remote's text, so it goes cleaned and cut to 100 characters.
     pub fn precondition_failed(name: &str, found: impl std::fmt::Display) -> Self {
+        let found = found.to_string();
         Self::Rejected(
             ErrorDetail::new(
                 ErrorCode::PreconditionFailed,
                 format!("{name}: found {found}"),
+            )
+            .with_field(format!("preconditions.{name}"))
+            .with_found(&found),
+        )
+    }
+
+    /// The precondition `name` no longer holds, and nothing of it was found: the target, or
+    /// its value, is gone. No `found` goes with it.
+    pub fn precondition_failed_finding_nothing(name: &str) -> Self {
+        Self::Rejected(
+            ErrorDetail::new(
+                ErrorCode::PreconditionFailed,
+                format!("{name}: found nothing"),
             )
             .with_field(format!("preconditions.{name}")),
         )

@@ -131,7 +131,7 @@ async fn unheard(d: &Daemon, name: &str) {
 
 /// A test.echo proposed on `bridge`, key `n`.
 async fn propose(d: &Daemon, clock: &ManualTimer, bridge: &str, n: u32) -> ProposalId {
-    let params: DevPropose = serde_json::from_value(json!({
+    let params = json!({
         "key": format!("k{n}"),
         "workstream": {"target": "none"},
         "bridge": bridge,
@@ -139,8 +139,13 @@ async fn propose(d: &Daemon, clock: &ManualTimer, bridge: &str, n: u32) -> Propo
         "payload": {"text": format!("echo {n}")},
         "packet": {"why_now": "a test", "provenance": {"by": "dev"},
             "prepared_at": armageddon_proto::Timestamp::from(clock.now())}
-    }))
-    .unwrap();
+    });
+    proposed(d, clock, params).await
+}
+
+/// The proposal `params` (`dev.propose`'s) make.
+async fn proposed(d: &Daemon, clock: &ManualTimer, params: Value) -> ProposalId {
+    let params: DevPropose = serde_json::from_value(params).unwrap();
     let now = clock.now();
     let executor = d.executor.clone();
     d.store
@@ -166,6 +171,11 @@ async fn approved(
     n: u32,
 ) -> IdempotencyKey {
     let id = propose(d, clock, bridge, n).await;
+    approve(d, data, &id).await
+}
+
+/// `id` approved through the executor: its key.
+async fn approve(d: &Daemon, data: &Path, id: &ProposalId) -> IdempotencyKey {
     let get = GetProposal { id: id.clone() };
     let proposal = d
         .store
@@ -182,7 +192,7 @@ async fn approved(
         payload_hash: proposal.payload_hash().unwrap().unwrap(),
     };
     d.executor.approve(params).await.unwrap();
-    key_of(data, &id)
+    key_of(data, id)
 }
 
 fn db(data: &Path) -> rusqlite::Connection {
@@ -1044,4 +1054,72 @@ async fn a_check_waiting_ends_when_the_daemon_stops() {
         .await
         .expect("the check still waits after the daemon stopped")
         .unwrap();
+}
+
+/// QA 02a7a2a/02: a comment refused because its ticket moved on read "the ticket is
+/// ticket_status: found In Progress now". The bridge answers with the error the mock's Jira
+/// sends (crates/mock/tests/sources.rs pins it), and the card has what was found: the status
+/// alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bridges_refusal_puts_what_it_found_on_the_card() {
+    let s = setup_with(ExecutorConfig::default(), SPEC_CALL, |h| {
+        h["system"] = json!("jira");
+        h["action_kinds"].as_array_mut().unwrap().push(json!({
+            "kind": "ticket.comment", "label": "Comment",
+            "preconditions": ["ticket_status", "exists"]
+        }));
+    })
+    .await;
+    let refused = json!({
+        "code": "precondition_failed",
+        "message": "ticket_status: found In Progress",
+        "field": "preconditions.ticket_status",
+        "found": "In Progress"
+    });
+    s.fake.answer_post(ActionAnswer::Json(
+        200,
+        json!({"status": "final", "outcome": {
+            "type": "action", "idempotency_key": "$key", "status": "rejected",
+            "at": "2026-12-15T10:05:14Z", "receipt": null, "error": refused
+        }}),
+    ));
+    let prepared = armageddon_proto::Timestamp::from(s.clock.now());
+    let id = proposed(
+        &s.d,
+        &s.clock,
+        json!({
+            "key": "comment",
+            "workstream": {"target": "none"},
+            "bridge": "b1",
+            "kind": "ticket.comment",
+            "payload": {"ticket": "jira:issue:PAY-42", "text": "Fix in pay/api!123.",
+                "text_format": "plain"},
+            "packet": {"why_now": "a test", "provenance": {"by": "dev"}, "prepared_at": prepared},
+            "context": {"objects": [{"bridge": "b1", "fetched_at": prepared, "object": {
+                "ref": "jira:issue:PAY-42", "title": "PAY-42 Refund rounding",
+                "fields": {"status": "In Review"}
+            }}]}
+        }),
+    )
+    .await;
+    let key = approve(&s.d, s.data.path(), &id).await;
+    idle(&s.d).await;
+    assert_eq!(state(s.data.path(), &key), "rejected");
+    let sent: Value = serde_json::from_slice(&s.fake.action_bodies()[0]).unwrap();
+    assert_eq!(
+        sent["preconditions"]["ticket_status"], "In Review",
+        "{sent}"
+    );
+    let get = GetProposal { id };
+    let proposal =
+        s.d.store
+            .call(move |st| Ok(st.proposal(&get)))
+            .await
+            .unwrap()
+            .unwrap();
+    let state = serde_json::to_value(&proposal.brief.state).unwrap();
+    assert_eq!(state["state"], "not_sent", "{state}");
+    assert_eq!(state["precondition"], "ticket_status", "{state}");
+    assert_eq!(state["found"], "In Progress", "{state}");
+    assert_eq!(state["by"], "bridge", "{state}");
 }

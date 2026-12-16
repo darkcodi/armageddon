@@ -207,7 +207,7 @@ fn detail(answer: Answer, code: ErrorCode) -> ErrorDetail {
     match answer.into_error() {
         CallError::Status {
             error: Some(error), ..
-        } => error,
+        } => *error,
         _ => ErrorDetail::new(
             code,
             format!("the bridge answered {status} without an error body"),

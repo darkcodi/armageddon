@@ -33,18 +33,20 @@ pub fn post_answer(result: Result<ActionReply, CallError>) -> PostAnswer {
         | CallError::Network(_)
         | CallError::TooLarge { .. }
         | CallError::Malformed { .. } => PostAnswer::NoAnswer(text),
-        CallError::Unauthorized(detail) => PostAnswer::Refused(detail.unwrap_or_else(|| {
-            ErrorDetail::new(
-                ErrorCode::Unauthorized,
-                "the bridge refused the daemon's token",
-            )
-        })),
+        CallError::Unauthorized(detail) => {
+            PostAnswer::Refused(detail.map(|d| *d).unwrap_or_else(|| {
+                ErrorDetail::new(
+                    ErrorCode::Unauthorized,
+                    "the bridge refused the daemon's token",
+                )
+            }))
+        }
         CallError::Status { status, error, .. } => match status {
-            409 => PostAnswer::Conflict(error.unwrap_or_else(|| {
+            409 => PostAnswer::Conflict(error.map(|e| *e).unwrap_or_else(|| {
                 ErrorDetail::new(ErrorCode::Conflict, "the bridge answered 409 with no error")
             })),
             408 | 429 => PostAnswer::NoAnswer(text),
-            400..=499 => PostAnswer::Refused(error.unwrap_or_else(|| {
+            400..=499 => PostAnswer::Refused(error.map(|e| *e).unwrap_or_else(|| {
                 let code = if status == 422 {
                     ErrorCode::InvalidPayload
                 } else {
@@ -87,7 +89,7 @@ mod tests {
     fn status(status: u16, error: Option<ErrorDetail>) -> CallError {
         CallError::Status {
             status,
-            error,
+            error: error.map(Box::new),
             retry_after: None,
         }
     }
@@ -192,9 +194,9 @@ mod tests {
         assert_eq!(token.code, ErrorCode::Unauthorized);
         assert_eq!(token.message, "the bridge refused the daemon's token");
         assert_eq!(
-            post_answer(Err(CallError::Unauthorized(Some(detail(
+            post_answer(Err(CallError::Unauthorized(Some(Box::new(detail(
                 ErrorCode::Unauthorized
-            ))))),
+            )))))),
             PostAnswer::Refused(detail(ErrorCode::Unauthorized))
         );
     }

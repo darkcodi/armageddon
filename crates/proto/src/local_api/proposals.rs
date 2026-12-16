@@ -672,8 +672,9 @@ pub enum ProposalState {
         approval: Approval,
         at: Timestamp,
         precondition: PreconditionName,
-        /// What was found instead, as the bridge or the daemon saw it: a status, a head. The
-        /// source's words, cut to [`MAX_LABEL_CHARS`].
+        /// What the precondition found: the bridge's `found` (SPEC §12.4), or what the daemon
+        /// read itself. A status, a head, a reply's time or who replied; never the bridge's
+        /// message. Cut to [`MAX_LABEL_CHARS`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         found: Option<String>,
         by: CheckedBy,

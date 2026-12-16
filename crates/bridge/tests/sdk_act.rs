@@ -98,7 +98,7 @@ impl Bridge for Actor {
             ),
             "unknown" => Acted::unknown("the source timed out"),
             "panic" => panic!("the author's own words: secret-ish"),
-            "precondition" => Acted::precondition_failed("exists", "nothing"),
+            "precondition" => Acted::precondition_failed_finding_nothing("exists"),
             _ => Acted::succeeded(Receipt {
                 r#ref: Some(Ref::try_from("echo:msg:ops:9").unwrap()),
                 ..Receipt::default()
@@ -409,6 +409,8 @@ async fn what_act_answers_is_the_outcome() {
     assert_eq!(rejected["status"], "rejected");
     assert_eq!(rejected["error"]["code"], "precondition_failed");
     assert_eq!(rejected["error"]["field"], "preconditions.exists");
+    assert_eq!(rejected["error"]["message"], "exists: found nothing");
+    assert!(rejected["error"].get("found").is_none(), "{rejected}");
     // In the order they were taken, one at a time.
     let order: Vec<String> = daemon
         .outcomes()
@@ -417,6 +419,36 @@ async fn what_act_answers_is_the_outcome() {
         .collect();
     assert_eq!(order, [key(1), key(2), key(3), key(4)]);
     assert!(!actor.late.load(Ordering::SeqCst));
+}
+
+/// SPEC §12.4: a refused precondition says what it found as data, apart from its words, and
+/// cleaned and cut as the remote's text; one that found nothing says none.
+#[test]
+fn a_precondition_failed_carries_what_it_found_as_data() {
+    let detail = |acted: Acted| match acted {
+        Acted::Rejected(detail) => detail,
+        other => panic!("{other:?}"),
+    };
+    let found = detail(Acted::precondition_failed("ticket_status", "In Progress"));
+    assert_eq!(found.code, ErrorCode::PreconditionFailed);
+    assert_eq!(found.message, "ticket_status: found In Progress");
+    assert_eq!(found.field.as_deref(), Some("preconditions.ticket_status"));
+    assert_eq!(found.found.as_deref(), Some("In Progress"));
+
+    let remote = format!("In \u{202e}Progress{}", "s".repeat(120));
+    let cut = detail(Acted::precondition_failed("ticket_status", &remote))
+        .found
+        .unwrap();
+    assert_eq!(cut.chars().count(), 100);
+    assert!(
+        cut.starts_with("In Progresss") && cut.ends_with("s…"),
+        "{cut}"
+    );
+
+    let nothing = detail(Acted::precondition_failed_finding_nothing("exists"));
+    assert_eq!(nothing.message, "exists: found nothing");
+    assert_eq!(nothing.field.as_deref(), Some("preconditions.exists"));
+    assert_eq!(nothing.found, None);
 }
 
 /// SPEC §12.5: a bridge that finds out settles an `unknown` once, as succeeded or failed. The
@@ -444,7 +476,7 @@ async fn an_unknown_is_settled_once_and_get_answers_what_was_pushed() {
 
     for not_an_outcome in [
         Acted::unknown("still no idea"),
-        Acted::precondition_failed("exists", "nothing"),
+        Acted::precondition_failed_finding_nothing("exists"),
     ] {
         assert!(matches!(
             ctx.settle(&id(1), not_an_outcome).await,

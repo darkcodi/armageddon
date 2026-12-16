@@ -5,6 +5,7 @@ mod acked;
 mod calls;
 mod check;
 mod db;
+mod found;
 mod model;
 mod table;
 mod walkthroughs;

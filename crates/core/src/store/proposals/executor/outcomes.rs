@@ -138,7 +138,9 @@ fn status_str(status: ActionStatus) -> &'static str {
 
 /// The precondition a bridge's `precondition_failed` names: its `field`
 /// (`preconditions.<name>` or `<name>`) when the revision carries it; else the revision's one
-/// precondition other than `exists`; else `exists`. What was found is the bridge's message.
+/// precondition other than `exists`; else `exists`. What was found is the error's `found`
+/// (SPEC §12.4), never its message, which is words for people: without one, the card says only
+/// what changed. For `not_replied_since`, a `found` that is a time is when you replied.
 fn named(conn: &Connection, a: &Action, o: &ActionOutcome) -> Result<Finding, StoreError> {
     let carried: Vec<PreconditionName> = super::super::revision(conn, &a.proposal, a.revision)?
         .preconditions
@@ -159,10 +161,18 @@ fn named(conn: &Connection, a: &Action, o: &ActionOutcome) -> Result<Finding, St
             _ => Precondition::Exists.into(),
         },
     };
+    let found = error
+        .and_then(|e| e.found.as_deref())
+        .map(cut)
+        .filter(|f| !f.is_empty());
+    let changed_at = found
+        .as_deref()
+        .filter(|_| precondition.known() == Some(Precondition::NotRepliedSince))
+        .and_then(|f| Timestamp::parse(f).ok());
     Ok(Finding {
         precondition,
-        found: error.map(|e| cut(&e.message)),
-        changed_at: None,
+        found,
+        changed_at,
     })
 }
 

@@ -844,8 +844,27 @@ moment of acting. If any fails, nothing is done.
 - A bridge lists in hello which preconditions it checks for each action kind.
 - A precondition a bridge doesn't check MUST NOT be ignored: `422 unsupported_precondition`.
   The daemon only sends preconditions the bridge declared.
-- A failed precondition gives a `rejected` outcome with code `precondition_failed` and a
-  message saying which one and what was found.
+- A failed precondition gives a `rejected` outcome with code `precondition_failed`, its
+  `field` the precondition (`preconditions.ticket_status`), and a message saying which one and
+  what was found. Its `found` MAY carry what was found, as data: the status, the head SHA, or
+  for `not_replied_since` the reply's time (RFC 3339). It is the remote's text, cleaned and cut
+  as a label is (§8.1). The message is words for people, and is never read for it.
+
+```json
+{
+  "type": "action",
+  "idempotency_key": "act_01JFAX3K6Q0W8M9V2B7N4C5D1E",
+  "status": "rejected",
+  "at": "2026-12-15T10:05:14Z",
+  "receipt": null,
+  "error": {
+    "code": "precondition_failed",
+    "message": "ticket_status: found In Progress",
+    "field": "preconditions.ticket_status",
+    "found": "In Progress"
+  }
+}
+```
 
 ### 12.5 The outcome
 
@@ -1123,7 +1142,8 @@ Every `4xx` and `5xx` response, in both directions, has this body:
 ```
 
 `code` and `message` are required. `field` points at the problem where there is one, and
-`retryable` defaults by code (below). A `422` may also carry `problems: [{ path, message }]`
+`retryable` defaults by code (below). `found` is what a failed precondition found (§12.4),
+ignored with any other code. A `422` may also carry `problems: [{ path, message }]`
 inside `error`, one for each thing found wrong:
 
 ```json

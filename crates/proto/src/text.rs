@@ -188,6 +188,19 @@ pub fn cleaned_version<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>
     Ok(Option::<String>::deserialize(d)?.map(|v| cleaned(&v, MAX_LABEL_CHARS)))
 }
 
+/// A remote's short text, [`cleaned`] to [`MAX_LABEL_CHARS`] as it is read; `None` when nothing
+/// is left of it.
+pub fn cleaned_label<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .map(|v| cleaned(&v, MAX_LABEL_CHARS))
+        .filter(|v| !v.is_empty()))
+}
+
+/// [`cleaned_label`], boxed: for a field that must stay small.
+pub fn cleaned_label_boxed<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Box<str>>, D::Error> {
+    Ok(cleaned_label(d)?.map(String::into_boxed_str))
+}
+
 fn bytes_at_most(value: &str, what: &str, limit: usize) -> Result<(), InvalidValue> {
     if value.len() > limit {
         return Err(InvalidValue::too_large(what, value.len(), limit, "bytes"));

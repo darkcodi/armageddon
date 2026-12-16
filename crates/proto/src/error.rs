@@ -206,6 +206,17 @@ pub struct ErrorDetail {
     /// Whether trying again might work. Absent, the code's default holds (SPEC §16.2).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retryable: Option<bool>,
+    /// What a failed precondition found, as data (SPEC §12.4): a status, a head SHA, a reply's
+    /// time. The remote's text: cleaned and cut to 100 characters as it is read, and absent when
+    /// nothing is left. Only `precondition_failed` gives it a meaning.
+    // A `Box<str>`, so an error stays within the 128 bytes `Result`s carry it in.
+    #[serde(
+        default,
+        deserialize_with = "crate::text::cleaned_label_boxed",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(length(max = 100))]
+    pub found: Option<Box<str>>,
     /// Every problem a `422` found.
     #[serde(
         default,
@@ -223,6 +234,7 @@ impl ErrorDetail {
             message: message.into(),
             field: None,
             retryable: None,
+            found: None,
             problems: Vec::new(),
         }
     }
@@ -234,6 +246,13 @@ impl ErrorDetail {
 
     pub fn with_retryable(mut self, retryable: bool) -> Self {
         self.retryable = Some(retryable);
+        self
+    }
+
+    /// What a failed precondition found (SPEC §12.4), cleaned and cut as it would be read.
+    pub fn with_found(mut self, found: &str) -> Self {
+        let found = crate::text::cleaned(found, crate::limits::MAX_LABEL_CHARS);
+        self.found = (!found.is_empty()).then(|| found.into_boxed_str());
         self
     }
 
@@ -301,6 +320,7 @@ impl ItemError {
             message: self.message.clone(),
             field: self.field.clone(),
             retryable: None,
+            found: None,
             problems: Vec::new(),
         }
     }
@@ -501,5 +521,40 @@ mod tests {
             (not_json.code, not_json.field),
             (ErrorCode::InvalidJson, None)
         );
+    }
+
+    /// What a failed precondition found is the remote's text: cleaned and cut as a label as it
+    /// is read, absent when nothing is left, and written only when there is one (SPEC §12.4).
+    #[test]
+    fn what_a_precondition_found_is_cleaned_and_cut_as_it_is_read() {
+        let read = |found: Value| {
+            from_value::<ErrorDetail>(json!({
+                "code": "precondition_failed", "message": "m",
+                "field": "preconditions.ticket_status", "found": found
+            }))
+            .unwrap()
+            .found
+        };
+        assert_eq!(read(json!("In Progress")).as_deref(), Some("In Progress"));
+        let long = format!("In \u{202e}Progress {}", "x".repeat(140));
+        let cut = read(json!(long)).unwrap();
+        assert_eq!(cut.chars().count(), 100);
+        assert!(
+            cut.starts_with("In Progress xx") && cut.ends_with("x…"),
+            "{cut}"
+        );
+        assert_eq!(read(json!("\u{202e}\u{200b}\n")), None);
+        assert_eq!(read(Value::Null), None);
+
+        let made = ErrorDetail::new(ErrorCode::PreconditionFailed, "m").with_found(&long);
+        assert_eq!(made.found.as_deref(), Some(&*cut));
+        assert_eq!(
+            ErrorDetail::new(ErrorCode::PreconditionFailed, "m")
+                .with_found("\u{202e}")
+                .found,
+            None
+        );
+        let plain = serde_json::to_value(ErrorDetail::new(ErrorCode::Internal, "m")).unwrap();
+        assert_eq!(plain, json!({"code": "internal", "message": "m"}));
     }
 }

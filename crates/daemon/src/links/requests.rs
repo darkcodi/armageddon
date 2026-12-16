@@ -323,7 +323,7 @@ fn detail(error: &CallError) -> ErrorDetail {
             error: Some(detail),
             ..
         }
-        | CallError::Unauthorized(Some(detail)) => detail.clone(),
+        | CallError::Unauthorized(Some(detail)) => (**detail).clone(),
         CallError::Expired => ErrorDetail::new(ErrorCode::Expired, error.to_string()),
         other => ErrorDetail::new(ErrorCode::Unavailable, other.to_string()),
     }

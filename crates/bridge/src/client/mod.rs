@@ -221,7 +221,7 @@ impl Answer {
     fn into_error(self) -> CallError {
         let error = from_slice::<ErrorBody>(&self.body)
             .ok()
-            .map(|body| body.error);
+            .map(|body| Box::new(body.error));
         if self.status == StatusCode::UNAUTHORIZED {
             return CallError::Unauthorized(error);
         }

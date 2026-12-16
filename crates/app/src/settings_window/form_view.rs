@@ -2973,8 +2973,13 @@ mod tests {
         json!({"state": "degraded", "since": "2026-12-15T11:01:00Z", "message": "Rate-limited"})
     }
 
-    fn reads(open: &Open) -> usize {
-        sent(&open.daemon, "bridges.settings_get").len()
+    /// The reads the app has sent, counted on its side: exact once the test's executor has
+    /// parked, where the fake's count waits on its socket in real time.
+    fn reads(open: &Open, cx: &mut VisualTestContext) -> usize {
+        open.store.read_with(cx, |s, _| {
+            s.client()
+                .sent(armageddon_proto::local_api::Method::BridgesSettingsGet)
+        })
     }
 
     fn unread(open: &Open, cx: &mut VisualTestContext) -> bool {
@@ -2988,12 +2993,12 @@ mod tests {
     async fn an_unread_form_reads_once_its_bridge_answers(cx: &mut TestAppContext) {
         let (open, cx) = unread_slack(cx).await;
         with_status(&open, unreachable(), cx);
-        assert_eq!(reads(&open), 1, "unreachable: not asked");
+        assert_eq!(reads(&open, cx), 1, "unreachable: not asked");
         open.daemon
             .answer_with("bridges.settings_get", the_settings());
         with_status(&open, degraded(), cx);
         until(&open.form, cx, |f| f.form.is_some()).await;
-        assert_eq!(reads(&open), 2);
+        assert_eq!(reads(&open, cx), 2);
     }
 
     /// QA 1b10f83/02: going to another page and back asks again for a form not read.
@@ -3004,7 +3009,7 @@ mod tests {
             cx.update(|window, cx| open.view.update(cx, |v, cx| v.show(page, window, cx)));
             cx.run_until_parked();
         }
-        assert_eq!(reads(&open), 2, "asked again as it opened");
+        assert_eq!(reads(&open, cx), 2, "asked again as it opened");
         assert!(unread(&open, cx), "still unanswered, the same line");
     }
 
@@ -3024,7 +3029,7 @@ mod tests {
         });
         cx.run_until_parked();
         assert!(open.daemon.wait_for("bridges.settings_get", 2));
-        assert_eq!(reads(&open), 2, "one more read, in flight");
+        assert_eq!(reads(&open, cx), 2, "one more read, in flight");
         assert!(unread(&open, cx));
     }
 
@@ -3041,7 +3046,7 @@ mod tests {
                 .update(cx, |v, cx| v.show(Page::Bridge(id("slack")), window, cx))
         });
         cx.run_until_parked();
-        assert_eq!(reads(&open), 1);
+        assert_eq!(reads(&open, cx), 1);
         assert_eq!(
             handle_input(&open, cx).read_with(cx, |i, _| i.value().to_string()),
             "zzz-2"
@@ -3087,12 +3092,12 @@ mod tests {
         let (open, cx) = unread_slack(cx).await;
         with_status(&open, degraded(), cx);
         wait(cx, 29);
-        assert_eq!(reads(&open), 1, "not before 30 s");
+        assert_eq!(reads(&open, cx), 1, "not before 30 s");
         open.daemon
             .answer_with("bridges.settings_get", the_settings());
         wait(cx, 1);
         until(&open.form, cx, |f| f.form.is_some()).await;
-        assert_eq!(reads(&open), 2);
+        assert_eq!(reads(&open, cx), 2);
     }
 
     /// What a hung daemon (SIGSTOP) leaves unanswered: everything.
@@ -3105,9 +3110,11 @@ mod tests {
     }
 
     /// The daemon answers again, the settings with them, and the client is live. A resumed
-    /// daemon answers the hello its connection waits on; the fake ends that connection, and
-    /// answers the next at once. Only the reconnect's backoff (250 ms here) is on the clock:
-    /// the answers come in real time, so the clock stands still while they do.
+    /// daemon answers the hello its connection waits on. The fake can't answer a hello it has
+    /// left unanswered, so it ends the connection it has, and the client's reconnect (250 ms
+    /// on the test clock) is answered. A connection it hadn't taken yet when it hung up is
+    /// answered as it comes: then the client is live with no reconnect. The answers come in
+    /// real time, with the clock standing still.
     async fn resume(open: &Open, cx: &mut VisualTestContext) {
         for method in HUNG {
             open.daemon.speak(method);
@@ -3115,15 +3122,15 @@ mod tests {
         open.daemon
             .answer_with("bridges.settings_get", the_settings());
         open.daemon.hang_up();
-        until(&open.store, cx, |s| !s.client().connected()).await;
-        cx.executor()
-            .advance_clock(std::time::Duration::from_millis(250));
-        until(&open.store, cx, |s| s.client().live()).await;
-    }
-
-    /// No `n`th read comes, though the fake is given its whole patience to see one.
-    fn no_read(open: &Open, n: usize) -> bool {
-        !open.daemon.wait_for("bridges.settings_get", n)
+        until(&open.store, cx, |s| {
+            !s.client().connected() || s.client().live()
+        })
+        .await;
+        if !open.store.read_with(cx, |s, _| s.client().live()) {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(250));
+            until(&open.store, cx, |s| s.client().live()).await;
+        }
     }
 
     /// QA e420403/01: a hung daemon gets one read, however long it hangs. Once it answers
@@ -3143,15 +3150,15 @@ mod tests {
         for _ in 0..70 {
             wait(cx, 1);
         }
-        assert_eq!(reads(&open), 2, "one read into the hang");
+        assert_eq!(reads(&open, cx), 2, "one read into the hang");
         assert!(open.form.read_with(cx, |f, _| f.timed_out));
         resume(&open, cx).await;
         wait(cx, 29);
-        assert!(no_read(&open, 3), "nothing at once, nothing before 30 s");
+        assert_eq!(reads(&open, cx), 2, "nothing at once, nothing before 30 s");
         wait(cx, 1);
         assert!(open.daemon.wait_for("bridges.settings_get", 3));
         until(&open.form, cx, |f| f.form.is_some()).await;
-        assert_eq!(reads(&open), 3);
+        assert_eq!(reads(&open, cx), 3);
     }
 
     /// The bridge coming back after a read that timed out waits for the tick too.
@@ -3167,7 +3174,7 @@ mod tests {
         with_status(&open, unreachable(), cx);
         with_status(&open, degraded(), cx);
         wait(cx, 29);
-        assert!(no_read(&open, 3), "not at once as it comes back");
+        assert_eq!(reads(&open, cx), 2, "not at once as it comes back");
         wait(cx, 1);
         assert!(open.daemon.wait_for("bridges.settings_get", 3));
         until(&open.form, cx, |f| f.form.is_some()).await;
@@ -3193,11 +3200,11 @@ mod tests {
         assert!(open.form.read_with(cx, |f, _| f.timed_out));
         resume(&open, cx).await;
         wait(cx, 9);
-        assert!(no_read(&open, 3), "the tick due at 30 s is gone");
+        assert_eq!(reads(&open, cx), 2, "the tick due at 30 s is gone");
         wait(cx, 21);
         assert!(open.daemon.wait_for("bridges.settings_get", 3));
         until(&open.form, cx, |f| f.form.is_some()).await;
-        assert_eq!(reads(&open), 3);
+        assert_eq!(reads(&open, cx), 3);
     }
 
     /// Unreachable, the tick set before goes, and a read failing meanwhile sets none.
@@ -3210,9 +3217,9 @@ mod tests {
                 .update(cx, |v, cx| v.show(Page::Bridge(id("slack")), window, cx))
         });
         cx.run_until_parked();
-        assert_eq!(reads(&open), 2, "opening the page asks again");
+        assert_eq!(reads(&open, cx), 2, "opening the page asks again");
         wait(cx, 90);
-        assert_eq!(reads(&open), 2);
+        assert_eq!(reads(&open, cx), 2);
     }
 
     #[gpui::test]
@@ -3226,7 +3233,11 @@ mod tests {
         });
         until(&open.form, cx, |f| f.form.is_some()).await;
         wait(cx, 90);
-        assert_eq!(reads(&open), 2, "the read on opening, and no tick after it");
+        assert_eq!(
+            reads(&open, cx),
+            2,
+            "the read on opening, and no tick after it"
+        );
     }
 
     /// A read reopening the page sent 15 s in is still waiting (the client waits 20 s) when the
@@ -3243,7 +3254,7 @@ mod tests {
         cx.run_until_parked();
         assert!(open.daemon.wait_for("bridges.settings_get", 2));
         wait(cx, 19);
-        assert_eq!(reads(&open), 2, "the tick finds a read in flight");
+        assert_eq!(reads(&open, cx), 2, "the tick finds a read in flight");
     }
 
     /// Offline is the reconnect's to cover: no tick is set.

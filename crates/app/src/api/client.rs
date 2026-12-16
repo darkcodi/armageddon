@@ -138,6 +138,9 @@ pub struct Client {
     clock: Monotonic,
     /// Each request still waiting: by id, its method and when it runs out of time.
     asked: HashMap<u64, (Method, Instant)>,
+    /// Every call sent, in order: what the tests count on their own clock.
+    #[cfg(test)]
+    sent: Vec<Method>,
     conn: Option<Conn>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
@@ -186,6 +189,8 @@ impl Client {
             version: version.into(),
             clock,
             asked: HashMap::new(),
+            #[cfg(test)]
+            sent: Vec::new(),
             conn: None,
             next_id: 1,
             pending: HashMap::new(),
@@ -404,6 +409,13 @@ impl Client {
         }
     }
 
+    /// How many calls of `method` it has handed its connection: sent, as far as the app goes,
+    /// whether or not the daemon has read them yet.
+    #[cfg(test)]
+    pub fn sent(&self, method: Method) -> usize {
+        self.sent.iter().filter(|m| **m == method).count()
+    }
+
     /// Calls a method. The answer comes on the receiver; see [`answer`].
     pub fn call<C: Call>(&mut self, params: &C) -> Result<Answer, CallError> {
         if !self.live() {
@@ -433,6 +445,8 @@ impl Client {
         })?;
         self.asked
             .insert(id, (C::METHOD, (self.clock)() + deadline(C::METHOD)));
+        #[cfg(test)]
+        self.sent.push(C::METHOD);
         self.pending.insert(id, pending);
         Ok(())
     }

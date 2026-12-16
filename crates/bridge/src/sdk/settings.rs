@@ -1,0 +1,489 @@
+//! Settings and secrets (SPEC §9.2, §9.3, §14), kept by the bridge.
+//!
+//! On disk, in the state folder, each file owner-only (`0600`):
+//! - `settings.json`: `{"revision": N, "values": {…}}`, replaced whole and synced, so a revision
+//!   survives a restart and is never half-written;
+//! - `secrets.json` ([`FileSecrets`]): `{name: value}`, the secrets the daemon forwarded once and
+//!   forgot (§9.3). A bridge can keep them elsewhere, such as the OS keyring, with a
+//!   [`SecretStore`] of its own.
+//!
+//! A `PUT` writes the secrets first, then the settings with the next revision. A crash between
+//! the two leaves the new secrets under the old revision, which the daemon's next `PUT` mends.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+use armageddon_proto::error::Problem;
+use armageddon_proto::ids::{Name, Revision};
+use armageddon_proto::settings::{SettingKind, SettingNode, SettingsSchema};
+use armageddon_proto::{Secret, SettingsGet, SettingsPut};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use super::fsutil::write_durably;
+
+/// The settings a bridge works with: the values the person set, with the schema's defaults for
+/// the rest, and the secrets.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    revision: Revision,
+    values: Map<String, Value>,
+    secrets: BTreeMap<String, Secret>,
+}
+
+impl Settings {
+    pub fn revision(&self) -> &Revision {
+        &self.revision
+    }
+
+    /// Every value, defaults included.
+    pub fn values(&self) -> &Map<String, Value> {
+        &self.values
+    }
+
+    /// The value of `name` as `T`: `None` when it is unset with no default, or isn't a `T`.
+    pub fn value<T: DeserializeOwned>(&self, name: &str) -> Option<T> {
+        self.values
+            .get(name)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+    }
+
+    /// The secret `name`, if it has a value.
+    pub fn secret(&self, name: &str) -> Option<&Secret> {
+        self.secrets.get(name)
+    }
+}
+
+/// Where a bridge keeps its secrets. Each call is one step: after `apply` returns, the change
+/// is durable.
+pub trait SecretStore: Send + Sync + 'static {
+    /// Every secret that has a value.
+    fn all(&self) -> io::Result<BTreeMap<String, Secret>>;
+    /// Sets (`Some`) or clears (`None`) each named secret, together.
+    fn apply(&self, changes: &BTreeMap<String, Option<Secret>>) -> io::Result<()>;
+}
+
+/// Secrets in `secrets.json` in the state folder, owner-only.
+#[derive(Debug)]
+pub struct FileSecrets {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl FileSecrets {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            path: state_dir.join("secrets.json"),
+            lock: Mutex::new(()),
+        }
+    }
+
+    fn read(&self) -> io::Result<BTreeMap<String, String>> {
+        match std::fs::read(&self.path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                // serde_json's error names a position, never the text.
+                io::Error::new(io::ErrorKind::InvalidData, format!("secrets.json: {e}"))
+            }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(BTreeMap::new()),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+impl SecretStore for FileSecrets {
+    fn all(&self) -> io::Result<BTreeMap<String, Secret>> {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(self
+            .read()?
+            .into_iter()
+            .map(|(name, value)| (name, Secret::new(value)))
+            .collect())
+    }
+
+    fn apply(&self, changes: &BTreeMap<String, Option<Secret>>) -> io::Result<()> {
+        let _guard = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut secrets = self.read()?;
+        for (name, value) in changes {
+            match value {
+                Some(value) => secrets.insert(name.clone(), value.expose().to_owned()),
+                None => secrets.remove(name),
+            };
+        }
+        let bytes = serde_json::to_vec(&secrets).map_err(io::Error::other)?;
+        write_durably(&self.path, &bytes)
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Stored {
+    revision: u64,
+    #[serde(default)]
+    values: Map<String, Value>,
+}
+
+/// Why a `PUT` changed nothing.
+#[derive(Debug)]
+pub(crate) enum PutError {
+    /// `base_revision` isn't the current one: `409`.
+    Conflict {
+        current: Revision,
+    },
+    /// `422 invalid_settings`.
+    Invalid(Vec<Problem>),
+    Io(io::Error),
+}
+
+pub(crate) struct SettingsStore {
+    path: PathBuf,
+    schema: Option<SettingsSchema>,
+    secret_names: BTreeSet<String>,
+    secrets: Box<dyn SecretStore>,
+    stored: Mutex<Stored>,
+}
+
+impl std::fmt::Debug for SettingsStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SettingsStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SettingsStore {
+    /// Reads `settings.json` from `state_dir`; a missing file is revision `r0` with no values.
+    pub(crate) fn open(
+        state_dir: &Path,
+        schema: Option<&Value>,
+        secrets: Box<dyn SecretStore>,
+    ) -> io::Result<Self> {
+        let path = state_dir.join("settings.json");
+        let stored = match std::fs::read(&path) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("settings.json: {e}"))
+            })?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Stored::default(),
+            Err(e) => return Err(e),
+        };
+        let schema = schema.map(SettingsSchema::read);
+        let secret_names = schema
+            .as_ref()
+            .map(|s| s.secret_paths().into_iter().collect())
+            .unwrap_or_default();
+        Ok(Self {
+            path,
+            schema,
+            secret_names,
+            secrets,
+            stored: Mutex::new(stored),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Stored> {
+        self.stored.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// `GET /v1/settings`: the values as set, and the names of the secrets that have a value.
+    /// Never a secret's value.
+    pub(crate) fn get(&self) -> io::Result<SettingsGet> {
+        let stored = self.lock();
+        let values = stored
+            .values
+            .iter()
+            .filter(|(name, _)| !self.secret_names.contains(*name))
+            .filter_map(|(name, value)| Some((Name::try_from(name.as_str()).ok()?, value.clone())))
+            .collect();
+        let secrets_set = self
+            .secrets
+            .all()?
+            .into_keys()
+            .filter_map(|name| Name::try_from(name).ok())
+            .collect();
+        Ok(SettingsGet {
+            revision: revision(stored.revision),
+            values,
+            secrets_set,
+        })
+    }
+
+    /// The settings as they stand, for the bridge's hooks.
+    pub(crate) fn current(&self) -> io::Result<Settings> {
+        let stored = self.lock();
+        Ok(self.settings(stored.revision, &stored.values, self.secrets.all()?))
+    }
+
+    fn settings(
+        &self,
+        number: u64,
+        values: &Map<String, Value>,
+        secrets: BTreeMap<String, Secret>,
+    ) -> Settings {
+        let mut values = values.clone();
+        if let Some(schema) = &self.schema {
+            fill_defaults(&schema.root, &mut values);
+        }
+        Settings {
+            revision: revision(number),
+            values,
+            secrets,
+        }
+    }
+
+    /// `PUT /v1/settings`: checks the revision and the values, then stores both. Returns the
+    /// settings before and after. Blocks on the disk.
+    pub(crate) fn put(
+        &self,
+        put: SettingsPut,
+        validate: impl FnOnce(&Settings) -> Vec<Problem>,
+    ) -> Result<(Settings, Settings), PutError> {
+        let mut stored = self.lock();
+        let current = revision(stored.revision);
+        if put.base_revision != current {
+            return Err(PutError::Conflict { current });
+        }
+
+        let mut problems = Vec::new();
+        let values: Map<String, Value> = put
+            .values
+            .into_iter()
+            .map(|(name, value)| (String::from(name), value))
+            .collect();
+        for name in values.keys().filter(|n| self.secret_names.contains(*n)) {
+            problems.push(Problem::new(
+                name.clone(),
+                "a secret is set through secrets, never values",
+            ));
+        }
+        let changes: BTreeMap<String, Option<Secret>> = put
+            .secrets
+            .into_iter()
+            .map(|(name, value)| (String::from(name), value))
+            .collect();
+        for name in changes.keys().filter(|n| !self.secret_names.contains(*n)) {
+            problems.push(Problem::new(
+                format!("secrets.{name}"),
+                "this bridge has no secret setting by that name",
+            ));
+        }
+        if !problems.is_empty() {
+            return Err(PutError::Invalid(problems));
+        }
+
+        let old_secrets = self.secrets.all().map_err(PutError::Io)?;
+        let mut new_secrets = old_secrets.clone();
+        for (name, value) in &changes {
+            match value {
+                Some(value) => new_secrets.insert(name.clone(), value.clone()),
+                None => new_secrets.remove(name),
+            };
+        }
+        let old = self.settings(stored.revision, &stored.values, old_secrets);
+        let next = stored.revision + 1;
+        let new = self.settings(next, &values, new_secrets);
+        let problems = validate(&new);
+        if !problems.is_empty() {
+            return Err(PutError::Invalid(problems));
+        }
+
+        if !changes.is_empty() {
+            self.secrets.apply(&changes).map_err(PutError::Io)?;
+        }
+        let next_stored = Stored {
+            revision: next,
+            values,
+        };
+        let bytes =
+            serde_json::to_vec(&next_stored).map_err(|e| PutError::Io(io::Error::other(e)))?;
+        write_durably(&self.path, &bytes).map_err(PutError::Io)?;
+        *stored = next_stored;
+        Ok((old, new))
+    }
+}
+
+fn revision(number: u64) -> Revision {
+    #[allow(clippy::expect_used)] // `r` and digits is always a valid revision.
+    Revision::try_from(format!("r{number}")).expect("r<digits> is a revision")
+}
+
+/// Fills each property the person left out with the schema's `default`, nested objects too.
+fn fill_defaults(node: &SettingNode, values: &mut Map<String, Value>) {
+    let SettingKind::Object { properties } = &node.kind else {
+        return;
+    };
+    for property in properties {
+        match values.get_mut(&property.name) {
+            Some(Value::Object(inner)) => fill_defaults(&property.node, inner),
+            Some(_) => {}
+            None => {
+                if let Some(default) = &property.node.default {
+                    values.insert(property.name.clone(), default.clone());
+                } else if matches!(property.node.kind, SettingKind::Object { .. }) {
+                    let mut inner = Map::new();
+                    fill_defaults(&property.node, &mut inner);
+                    if !inner.is_empty() {
+                        values.insert(property.name.clone(), Value::Object(inner));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use serde_json::json;
+
+    use super::*;
+
+    fn schema() -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "api_token": {"type": "string", "format": "secret"},
+                "room": {"type": "string"},
+                "interval_minutes": {"type": "integer", "default": 5}
+            }
+        })
+    }
+
+    fn store(dir: &Path) -> SettingsStore {
+        SettingsStore::open(dir, Some(&schema()), Box::new(FileSecrets::new(dir))).unwrap()
+    }
+
+    fn put(base: &str, values: Value, secrets: Value) -> SettingsPut {
+        serde_json::from_value(json!({"base_revision": base, "values": values, "secrets": secrets}))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_put_survives_a_restart_and_a_get_never_returns_a_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let store = store(dir.path());
+            assert_eq!(store.get().unwrap().revision, "r0");
+            let (old, new) = store
+                .put(
+                    put(
+                        "r0",
+                        json!({"room": "ops"}),
+                        json!({"api_token": "xoxp-secret"}),
+                    ),
+                    |_| vec![],
+                )
+                .unwrap();
+            assert_eq!(old.revision(), "r0");
+            assert_eq!(new.revision(), "r1");
+            assert_eq!(new.secret("api_token").unwrap().expose(), "xoxp-secret");
+            assert_eq!(new.value::<u32>("interval_minutes"), Some(5));
+        }
+        let store = store(dir.path());
+        let get = store.get().unwrap();
+        assert_eq!(get.revision, "r1");
+        let shown = serde_json::to_string(&get).unwrap();
+        assert!(!shown.contains("xoxp-secret"), "{shown}");
+        assert_eq!(get.secrets_set, ["api_token"]);
+        assert_eq!(get.values.len(), 1);
+        let current = store.current().unwrap();
+        assert_eq!(current.value::<String>("room").as_deref(), Some("ops"));
+        assert!(!format!("{current:?}").contains("xoxp-secret"));
+        for file in ["settings.json", "secrets.json"] {
+            let mode = std::fs::metadata(dir.path().join(file))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{file}");
+        }
+    }
+
+    #[test]
+    fn values_are_the_complete_set_and_secrets_change_only_where_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store
+            .put(
+                put(
+                    "r0",
+                    json!({"room": "ops", "interval_minutes": 9}),
+                    json!({"api_token": "t1"}),
+                ),
+                |_| vec![],
+            )
+            .unwrap();
+        let (_, new) = store
+            .put(put("r1", json!({}), json!({})), |_| vec![])
+            .unwrap();
+        assert_eq!(new.value::<String>("room"), None, "a value left out goes");
+        assert_eq!(
+            new.value::<u32>("interval_minutes"),
+            Some(5),
+            "back to its default"
+        );
+        assert_eq!(
+            new.secret("api_token").unwrap().expose(),
+            "t1",
+            "a secret not named stays"
+        );
+        let (_, new) = store
+            .put(put("r2", json!({}), json!({"api_token": null})), |_| vec![])
+            .unwrap();
+        assert!(new.secret("api_token").is_none(), "null clears it");
+        assert!(store.get().unwrap().secrets_set.is_empty());
+    }
+
+    #[test]
+    fn a_stale_revision_or_invalid_values_change_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store
+            .put(put("r0", json!({"room": "ops"}), json!({})), |_| vec![])
+            .unwrap();
+        assert!(matches!(
+            store.put(
+                put("r0", json!({"room": "x"}), json!({"api_token": "t"})),
+                |_| vec![]
+            ),
+            Err(PutError::Conflict { .. })
+        ));
+        let refused = store.put(
+            put("r1", json!({"room": ""}), json!({"api_token": "t"})),
+            |s| {
+                if s.value::<String>("room").is_some_and(|r| r.is_empty()) {
+                    vec![Problem::new("room", "Set a room")]
+                } else {
+                    vec![]
+                }
+            },
+        );
+        let Err(PutError::Invalid(problems)) = refused else {
+            panic!("{refused:?}")
+        };
+        assert_eq!(problems[0].path, "room");
+        let get = store.get().unwrap();
+        assert_eq!(get.revision, "r1");
+        assert!(get.secrets_set.is_empty(), "a refused PUT sets no secret");
+    }
+
+    #[test]
+    fn a_secret_in_values_or_an_unknown_secret_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let refused = store.put(
+            put(
+                "r0",
+                json!({"api_token": "in the open"}),
+                json!({"room": "x"}),
+            ),
+            |_| vec![],
+        );
+        let Err(PutError::Invalid(problems)) = refused else {
+            panic!("{refused:?}")
+        };
+        let paths: Vec<&str> = problems.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(paths, ["api_token", "secrets.room"]);
+        assert!(!dir.path().join("settings.json").exists());
+    }
+}

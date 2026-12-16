@@ -1,4 +1,4 @@
-//! The time the retries of SPEC §17.2 run on, injected so tests run in virtual time.
+//! The time retries and expiries run on (SPEC §17), injected so tests run in virtual time.
 
 use std::future::Future;
 use std::time::Duration;

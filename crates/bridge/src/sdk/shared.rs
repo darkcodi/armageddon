@@ -1,0 +1,325 @@
+//! What the SDK's server and tasks share: the stores, the daemon, and the bridge's own state.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use armageddon_proto::hello::{ActionKindDecl, BridgeInfo, HelloLimits, RequestKindDecl};
+use armageddon_proto::limits::MAX_SCOPES;
+use armageddon_proto::text::Bounded;
+use armageddon_proto::{
+    BridgeState, Event, EventKind, Hello, LoopbackUrl, ProtocolVersion, ScanReport, StatusPush,
+    System,
+};
+use serde_json::Value;
+use tokio::sync::{Notify, watch};
+
+use super::bridge::Configured;
+use super::clock::SharedClock;
+use super::daemon::Daemon;
+use super::log::Log;
+use super::outbox::{Kind, NewItem, Outbox, PushError};
+use super::settings::SettingsStore;
+
+/// What the announcer has been asked to do: configure again (then hello), or hello alone.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Trigger {
+    pub(crate) configure: u64,
+    pub(crate) hello: u64,
+}
+
+/// The bridge as described, checked.
+#[derive(Clone, Debug)]
+pub(crate) struct Described {
+    pub(crate) info: BridgeInfo,
+    pub(crate) system: System,
+    pub(crate) settings_schema: Option<Value>,
+    pub(crate) event_kinds: Vec<EventKind>,
+    pub(crate) action_kinds: Vec<ActionKindDecl>,
+    pub(crate) request_kinds: Vec<RequestKindDecl>,
+    pub(crate) max_in_flight: u32,
+}
+
+/// The bridge's own state, as health, hello and status show it.
+#[derive(Debug)]
+struct Own {
+    /// What the last configure said; `None` until the first one finishes.
+    configured: Option<Configured>,
+    /// The bridge's latest `Ctx::set_status`, until the next configure.
+    status: Option<StatusPush>,
+    /// The daemon refused the token (SPEC §17.1).
+    auth_failed: bool,
+    /// The daemon refused hello, with its first problem.
+    hello_refused: Option<String>,
+    /// Events were refused at the outbox's cap.
+    outbox_full: bool,
+    /// What the daemon last heard: hello's state, or the last status push.
+    told: Option<StatusPush>,
+}
+
+pub(crate) struct Shared {
+    pub(crate) clock: SharedClock,
+    pub(crate) log: Log,
+    pub(crate) state_dir: PathBuf,
+    pub(crate) outbox: Arc<Outbox>,
+    pub(crate) daemon: Daemon,
+    pub(crate) settings: SettingsStore,
+    pub(crate) described: Described,
+    pub(crate) base_url: LoopbackUrl,
+    own: Mutex<Own>,
+    /// Bumped whenever the state health shows may have changed.
+    pub(crate) status_changed: watch::Sender<u64>,
+    /// `true` while an accepted hello stands: nothing is pushed otherwise (SPEC §7.4).
+    pub(crate) gate: watch::Sender<bool>,
+    pub(crate) trigger: watch::Sender<Trigger>,
+    /// Something was pushed to the outbox.
+    pub(crate) wake: Notify,
+}
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared")
+            .field("base_url", &self.base_url)
+            .finish_non_exhaustive()
+    }
+}
+
+fn status(state: BridgeState, message: impl Into<String>) -> StatusPush {
+    StatusPush {
+        state,
+        message: Some(message.into()),
+        until: None,
+    }
+}
+
+impl Shared {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        clock: SharedClock,
+        log: Log,
+        state_dir: PathBuf,
+        outbox: Arc<Outbox>,
+        daemon: Daemon,
+        settings: SettingsStore,
+        described: Described,
+        base_url: LoopbackUrl,
+    ) -> Self {
+        Self {
+            clock,
+            log,
+            state_dir,
+            outbox,
+            daemon,
+            settings,
+            described,
+            base_url,
+            own: Mutex::new(Own {
+                configured: None,
+                status: None,
+                auth_failed: false,
+                hello_refused: None,
+                outbox_full: false,
+                told: None,
+            }),
+            status_changed: watch::Sender::new(0),
+            gate: watch::Sender::new(false),
+            trigger: watch::Sender::new(Trigger::default()),
+            wake: Notify::new(),
+        }
+    }
+
+    fn own(&self) -> MutexGuard<'_, Own> {
+        self.own.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn changed(&self) {
+        self.status_changed.send_modify(|n| *n += 1);
+    }
+
+    /// The bridge's state as the bridge itself sees it: what configure or the bridge's last
+    /// status said, `degraded` while the outbox is full.
+    fn own_status(own: &Own) -> StatusPush {
+        let mut current = own.status.clone().unwrap_or_else(|| match &own.configured {
+            Some(configured) => StatusPush {
+                state: configured.state,
+                message: configured.message.clone(),
+                until: None,
+            },
+            None => status(BridgeState::Degraded, "Starting"),
+        });
+        if own.outbox_full && current.state == BridgeState::Ok {
+            current = status(
+                BridgeState::Degraded,
+                "Events are waiting to be sent: the outbox is full",
+            );
+        }
+        current
+    }
+
+    /// The state health answers: `error` while the daemon refuses the token or hello, else the
+    /// bridge's own.
+    pub(crate) fn effective_status(&self) -> StatusPush {
+        let own = self.own();
+        if own.auth_failed {
+            return status(BridgeState::Error, "The daemon refused this bridge's token");
+        }
+        if let Some(why) = &own.hello_refused {
+            return status(
+                BridgeState::Error,
+                format!("The daemon refused this bridge's hello: {why}"),
+            );
+        }
+        Self::own_status(&own)
+    }
+
+    /// What the status push should say next, if the daemon hasn't heard it: the bridge's own
+    /// state (the daemon knows about the token and hello itself).
+    pub(crate) fn status_to_tell(&self) -> Option<StatusPush> {
+        let own = self.own();
+        if own.auth_failed || own.hello_refused.is_some() {
+            return None;
+        }
+        let current = Self::own_status(&own);
+        (own.told.as_ref() != Some(&current)).then_some(current)
+    }
+
+    pub(crate) fn told(&self, status: StatusPush) {
+        self.own().told = Some(status);
+    }
+
+    pub(crate) fn set_configured(&self, configured: Configured) {
+        {
+            let mut own = self.own();
+            own.configured = Some(configured);
+            own.status = None;
+        }
+        self.changed();
+    }
+
+    pub(crate) fn set_status(&self, status: StatusPush) {
+        self.own().status = Some(status);
+        self.changed();
+    }
+
+    pub(crate) fn set_auth_failed(&self, failed: bool) {
+        let was = std::mem::replace(&mut self.own().auth_failed, failed);
+        if was != failed {
+            if failed {
+                self.log.error(
+                    "the daemon refused this bridge's token: pushing stops, and is tried again \
+                     every 60 s",
+                );
+            } else {
+                self.log
+                    .info("the daemon accepts this bridge's token again");
+            }
+            self.changed();
+        }
+    }
+
+    pub(crate) fn set_hello_refused(&self, why: Option<String>) {
+        self.own().hello_refused = why;
+        self.changed();
+    }
+
+    pub(crate) fn set_outbox_full(&self, full: bool) {
+        let was = std::mem::replace(&mut self.own().outbox_full, full);
+        if was != full {
+            if full {
+                self.log
+                    .warn("the outbox is full: events are refused until it drains");
+            } else {
+                self.log
+                    .info("the outbox has drained: events are taken again");
+            }
+            self.changed();
+        }
+    }
+
+    pub(crate) fn outbox_full(&self) -> bool {
+        self.own().outbox_full
+    }
+
+    /// Run configure again, then hello.
+    pub(crate) fn request_configure(&self) {
+        self.trigger.send_modify(|t| t.configure += 1);
+    }
+
+    /// The daemon wants hello first (`409 hello_required`): stop pushing until it is accepted.
+    pub(crate) fn request_hello(&self) {
+        self.gate.send_replace(false);
+        self.trigger.send_modify(|t| t.hello += 1);
+    }
+
+    /// The hello to send now, or the problems that keep it from being valid.
+    pub(crate) fn hello(&self) -> Result<Hello, Vec<armageddon_proto::Problem>> {
+        let (configured, state) = {
+            let own = self.own();
+            (own.configured.clone(), Self::own_status(&own))
+        };
+        let configured = configured.unwrap_or_else(Configured::ok);
+        let mut scopes = Bounded::new();
+        for scope in configured.scopes {
+            if scopes.try_push(scope).is_err() {
+                return Err(vec![armageddon_proto::Problem::new(
+                    "scopes",
+                    format!("a bridge declares at most {MAX_SCOPES} scopes"),
+                )]);
+            }
+        }
+        let d = &self.described;
+        let hello = Hello {
+            protocol: ProtocolVersion::CURRENT,
+            bridge: d.info.clone(),
+            base_url: self.base_url.clone(),
+            system: d.system.clone(),
+            state: state.state,
+            message: state.message,
+            account: configured.account,
+            scopes,
+            event_kinds: d.event_kinds.clone(),
+            action_kinds: d.action_kinds.clone(),
+            request_kinds: d.request_kinds.clone(),
+            settings_schema: d.settings_schema.clone(),
+            limits: Some(HelloLimits {
+                max_in_flight: Some(d.max_in_flight),
+            }),
+        };
+        let problems = hello.check();
+        if problems.is_empty() {
+            Ok(hello)
+        } else {
+            Err(problems)
+        }
+    }
+
+    /// Puts `items` in the outbox, durably, and wakes the pusher.
+    pub(crate) async fn push(&self, items: Vec<NewItem>) -> Result<(), PushError> {
+        let outbox = self.outbox.clone();
+        let pushed = tokio::task::spawn_blocking(move || outbox.push(items))
+            .await
+            .map_err(|e| PushError::Io(std::io::Error::other(e)))?;
+        match &pushed {
+            Ok(()) => self.wake.notify_one(),
+            Err(PushError::Full) => self.set_outbox_full(true),
+            Err(_) => {}
+        }
+        pushed
+    }
+
+    pub(crate) fn event_items(
+        events: &[Event],
+        scan: Option<&ScanReport>,
+    ) -> Result<Vec<NewItem>, PushError> {
+        events
+            .iter()
+            .map(|event| {
+                Ok(NewItem {
+                    kind: Kind::Event,
+                    scan: scan.map(|s| s.scan_id.clone()),
+                    body: serde_json::to_vec(event)
+                        .map_err(|e| PushError::Encode(e.to_string()))?,
+                })
+            })
+            .collect()
+    }
+}

@@ -10,7 +10,6 @@
 mod action;
 mod body;
 mod error;
-mod pacer;
 mod request;
 
 use std::fmt;
@@ -28,15 +27,14 @@ use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+pub use crate::pacer::{Pacer, TokioPacer};
 pub use action::{
     ActionDelivery, ActionSent, Attempt, AttemptResult, Call, ROUND_STARTS, ROUNDS_WITHIN,
 };
 pub use error::CallError;
-pub use pacer::{Pacer, TokioPacer};
 pub use request::{REQUEST_RETRY_WAITS, RequestDelivery, RequestSent, RequestStep};
 
-/// The header that carries the protocol version on every call (SPEC §5).
-pub const PROTOCOL_HEADER: &str = "armageddon-protocol";
+pub use crate::PROTOCOL_HEADER;
 
 /// What a token is replaced with wherever the client would show it.
 const REDACTED: &str = "armb_[redacted]";

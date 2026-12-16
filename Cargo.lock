@@ -337,9 +337,12 @@ dependencies = [
  "armageddon-proto",
  "axum",
  "futures-core",
+ "jiff 1.1.1",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]

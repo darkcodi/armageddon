@@ -1,0 +1,246 @@
+//! The bridge's server (SPEC §9): loopback only, every call checked against the token before
+//! anything else, bodies within 1 MiB (§18), and every error a §16 body.
+
+use std::sync::Arc;
+
+use armageddon_proto::error::from_slice;
+use armageddon_proto::limits::MAX_CALL_BODY_BYTES;
+use armageddon_proto::{ErrorBody, ErrorCode, ErrorDetail, Health, SettingsPut, SettingsPutReply};
+use axum::Router;
+use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
+use axum::extract::{DefaultBodyLimit, Request, State};
+use axum::http::StatusCode;
+use axum::http::header::AUTHORIZATION;
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use serde::Serialize;
+
+use super::auth::TokenCheck;
+use super::settings::{PutError, Settings};
+use super::shared::Shared;
+
+/// The bridge's hooks the server calls, without its type.
+pub(crate) trait Hooks: Send + Sync + 'static {
+    fn validate(&self, settings: &Settings) -> Vec<armageddon_proto::Problem>;
+    fn restart_required(&self, old: &Settings, new: &Settings) -> bool;
+}
+
+impl<B: super::Bridge> Hooks for B {
+    fn validate(&self, settings: &Settings) -> Vec<armageddon_proto::Problem> {
+        super::Bridge::validate(self, settings)
+    }
+
+    fn restart_required(&self, old: &Settings, new: &Settings) -> bool {
+        super::Bridge::restart_required(self, old, new)
+    }
+}
+
+struct App {
+    shared: Arc<Shared>,
+    hooks: Arc<dyn Hooks>,
+    token: TokenCheck,
+}
+
+pub(crate) fn router(shared: Arc<Shared>, hooks: Arc<dyn Hooks>, token: TokenCheck) -> Router {
+    let app = Arc::new(App {
+        shared,
+        hooks,
+        token,
+    });
+    Router::new()
+        .route("/v1/health", get(health))
+        .route("/v1/settings", get(settings_get).put(settings_put))
+        .route("/v1/actions", post(not_yet))
+        .route("/v1/actions/{key}", get(not_yet))
+        .route("/v1/requests", post(not_yet))
+        .fallback(not_found)
+        .method_not_allowed_fallback(method_not_allowed)
+        .layer(DefaultBodyLimit::max(MAX_CALL_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(app.clone(), authorize))
+        .with_state(app)
+}
+
+pub(crate) fn error(status: StatusCode, code: ErrorCode, message: impl Into<String>) -> Response {
+    detail(status, ErrorDetail::new(code, message))
+}
+
+fn detail(status: StatusCode, detail: ErrorDetail) -> Response {
+    json(status, &ErrorBody::from(detail))
+}
+
+fn json(status: StatusCode, body: &impl Serialize) -> Response {
+    match serde_json::to_vec(body) {
+        Ok(bytes) => (
+            status,
+            [(axum::http::header::CONTENT_TYPE, "application/json")],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+/// Every call, before anything else: the token, or `401`.
+async fn authorize(State(app): State<Arc<App>>, request: Request, next: Next) -> Response {
+    let header = request.headers().get(AUTHORIZATION).map(|v| v.as_bytes());
+    if !app.token.accepts_header(header) {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            ErrorCode::Unauthorized,
+            "a call needs this bridge's token",
+        );
+    }
+    next.run(request).await
+}
+
+/// The body, or the answer to a body that can't be read: `413` over 1 MiB.
+fn body(body: Result<Bytes, BytesRejection>) -> Result<Bytes, Response> {
+    body.map_err(|rejection| {
+        if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            error(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                ErrorCode::TooLarge,
+                format!("a body is at most {MAX_CALL_BODY_BYTES} bytes"),
+            )
+        } else {
+            error(
+                StatusCode::BAD_REQUEST,
+                ErrorCode::InvalidJson,
+                "the body can't be read",
+            )
+        }
+    })
+}
+
+async fn health(State(app): State<Arc<App>>) -> Response {
+    let status = app.shared.effective_status();
+    json(
+        StatusCode::OK,
+        &Health {
+            state: status.state,
+            message: status.message,
+            version: Some(app.shared.described.info.version.clone()),
+        },
+    )
+}
+
+async fn settings_get(State(app): State<Arc<App>>) -> Response {
+    let shared = app.shared.clone();
+    match tokio::task::spawn_blocking(move || shared.settings.get()).await {
+        Ok(Ok(settings)) => json(StatusCode::OK, &settings),
+        Ok(Err(e)) => {
+            app.shared
+                .log
+                .error(format!("the settings can't be read: {e}"));
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                "the settings can't be read",
+            )
+        }
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "the settings can't be read",
+        ),
+    }
+}
+
+async fn settings_put(
+    State(app): State<Arc<App>>,
+    bytes: Result<Bytes, BytesRejection>,
+) -> Response {
+    let bytes = match body(bytes) {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    // The error names the field at fault, never its value's text beyond what serde quotes: it
+    // goes back to the daemon, which sent it, and is never logged.
+    let put: SettingsPut = match from_slice(&bytes) {
+        Ok(put) => put,
+        Err(e) => return detail(StatusCode::BAD_REQUEST, e.to_detail()),
+    };
+    let shared = app.shared.clone();
+    let hooks = app.hooks.clone();
+    let stored = tokio::task::spawn_blocking(move || {
+        shared
+            .settings
+            .put(put, |settings| hooks.validate(settings))
+            .map(|(old, new)| {
+                let restart_required = hooks.restart_required(&old, &new);
+                (new.revision().clone(), restart_required)
+            })
+    })
+    .await;
+    match stored {
+        Ok(Ok((revision, restart_required))) => {
+            app.shared.request_configure();
+            json(
+                StatusCode::OK,
+                &SettingsPutReply {
+                    revision,
+                    restart_required,
+                },
+            )
+        }
+        Ok(Err(PutError::Conflict { current })) => error(
+            StatusCode::CONFLICT,
+            ErrorCode::Conflict,
+            format!("the settings are at revision {current}"),
+        ),
+        Ok(Err(PutError::Invalid(problems))) => detail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            ErrorDetail::new(
+                ErrorCode::InvalidSettings,
+                format!(
+                    "{} problem{}",
+                    problems.len(),
+                    if problems.len() == 1 { "" } else { "s" }
+                ),
+            )
+            .with_problems(problems),
+        ),
+        Ok(Err(PutError::Io(e))) => {
+            app.shared
+                .log
+                .error(format!("the settings can't be saved: {e}"));
+            error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                ErrorCode::Internal,
+                "the settings can't be saved",
+            )
+        }
+        Err(_) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ErrorCode::Internal,
+            "the settings can't be saved",
+        ),
+    }
+}
+
+/// Actions and requests arrive with the SDK's second half (M1-sdk-work).
+async fn not_yet(_body: Result<Bytes, BytesRejection>) -> Response {
+    error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        ErrorCode::Unavailable,
+        "this bridge doesn't take actions or requests yet",
+    )
+}
+
+async fn not_found() -> Response {
+    error(
+        StatusCode::NOT_FOUND,
+        ErrorCode::NotFound,
+        "no such endpoint",
+    )
+}
+
+async fn method_not_allowed() -> Response {
+    error(
+        StatusCode::METHOD_NOT_ALLOWED,
+        ErrorCode::NotFound,
+        "this endpoint doesn't take that method",
+    )
+}

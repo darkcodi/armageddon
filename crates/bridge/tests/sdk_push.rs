@@ -1,0 +1,603 @@
+//! The SDK's pushes (SPEC §8.2–§8.5, §17.1) against a fake daemon with scripted answers:
+//! retries, backoff, `Retry-After`, `401`, `409 hello_required`, refused hellos, rejections and
+//! order. §20.2 check 14.
+
+// Tests state what they expect with `unwrap`, as clippy.toml allows inside `#[test]`; this
+// covers their helpers too.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+mod support;
+
+use std::time::Duration;
+
+use armageddon_bridge::sdk::{Level, Options, PushError};
+use armageddon_proto::BridgeState;
+use serde_json::{Value, json};
+use support::*;
+
+const WITHIN: Duration = Duration::from_secs(20);
+
+fn secs(waits: &[Duration]) -> Vec<f64> {
+    waits.iter().map(Duration::as_secs_f64).collect()
+}
+
+fn within_a_fifth(wait: Duration, of: u64) -> bool {
+    let of = Duration::from_secs(of);
+    wait >= of * 80 / 100 && wait <= of * 120 / 100
+}
+
+async fn health(started: &Started) -> Value {
+    read(
+        http()
+            .get(started.url("/v1/health"))
+            .bearer_auth(TOKEN)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await
+    .1
+}
+
+/// §20.2 check 14: `503` and `429` are retried with backoff, `Retry-After` wins, and nothing
+/// is lost or reordered.
+#[tokio::test]
+async fn failed_pushes_back_off_honour_retry_after_and_lose_nothing() {
+    let daemon = FakeDaemon::start(|seen, n| match (seen.path.as_str(), n) {
+        ("/v1/events", 0 | 1) => Reply::Error(503, "unavailable", None),
+        ("/v1/events", 2) => Reply::Error(429, "rate_limited", Some(7)),
+        ("/v1/events", 3) => Reply::Error(503, "unavailable", None),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    started
+        .ctx()
+        .push_events((1..=4).map(event).collect())
+        .await
+        .unwrap();
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter().filter(|s| s.path == "/v1/events").count() == 5
+        })
+        .await;
+
+    let pushes = daemon.of("/v1/events");
+    for push in &pushes {
+        assert_eq!(push.body, pushes[0].body, "the same batch, unchanged");
+    }
+    assert_eq!(
+        daemon.event_ids(),
+        [
+            "echo:msg:ops:1",
+            "echo:msg:ops:2",
+            "echo:msg:ops:3",
+            "echo:msg:ops:4"
+        ]
+        .repeat(5)
+    );
+    let waits = started.clock.sleeps();
+    assert_eq!(waits.len(), 4, "{:?}", secs(&waits));
+    assert!(within_a_fifth(waits[0], 1), "{:?}", secs(&waits));
+    assert!(within_a_fifth(waits[1], 2), "{:?}", secs(&waits));
+    assert_eq!(waits[2], Duration::from_secs(7), "Retry-After wins");
+    assert!(within_a_fifth(waits[3], 4), "{:?}", secs(&waits));
+}
+
+/// A `4xx` without the daemon's error body (a wrong ARMAGEDDON_URL reaching some other server)
+/// is retried, never taken as a refusal: nothing is dropped.
+#[tokio::test]
+async fn a_4xx_without_a_spec_body_is_retried_and_nothing_is_lost() {
+    let daemon = FakeDaemon::start(|seen, n| match (seen.path.as_str(), n) {
+        ("/v1/events", 0) => Reply::Raw(404, "<html><body>Not Found</body></html>"),
+        ("/v1/events", 1) => Reply::Raw(400, ""),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    started.ctx().push_events(vec![event(1)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter().filter(|s| s.path == "/v1/events").count() == 3
+        })
+        .await;
+    assert_eq!(daemon.event_ids(), ["echo:msg:ops:1"; 3]);
+    assert!(
+        started.lines.at(Level::Error).is_empty(),
+        "{}",
+        started.lines.text()
+    );
+}
+
+/// `401`: pushing stops, the bridge's own state is `error`, and the same batch is tried again
+/// every 60 s until the token is taken.
+#[tokio::test]
+async fn on_401_the_state_is_error_and_the_batch_is_tried_every_minute() {
+    let daemon = FakeDaemon::start(|seen, n| match (seen.path.as_str(), n) {
+        ("/v1/events", 0..=2) => Reply::Error(401, "unauthorized", None),
+        ("/v1/events", 3) => Reply::Hang,
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    started.ctx().push_events(vec![event(1)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter().filter(|s| s.path == "/v1/events").count() == 4
+        })
+        .await;
+    let waits = started.clock.sleeps();
+    assert_eq!(waits, [Duration::from_secs(60); 3]);
+    assert!(
+        started
+            .lines
+            .at(Level::Error)
+            .iter()
+            .any(|l| l.contains("refused this bridge's token")),
+        "{}",
+        started.lines.text()
+    );
+    // The fourth try is in the daemon's hands; until it answers, the state stays `error`.
+    assert_eq!(health(&started).await["state"], "error");
+}
+
+#[tokio::test]
+async fn once_the_token_is_taken_again_the_state_recovers() {
+    let daemon = FakeDaemon::start(|seen, n| match (seen.path.as_str(), n) {
+        ("/v1/events", 0) => Reply::Error(401, "unauthorized", None),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    started.ctx().push_events(vec![event(1)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter().filter(|s| s.path == "/v1/events").count() == 2
+        })
+        .await;
+    for _ in 0..200 {
+        if health(&started).await["state"] != "error" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(health(&started).await["state"], "needs_settings");
+}
+
+/// `409 hello_required`: hello again, then the same batch again.
+#[tokio::test]
+async fn hello_required_brings_hello_then_the_same_batch() {
+    let daemon = FakeDaemon::start(|seen, n| match (seen.path.as_str(), n) {
+        ("/v1/events", 0) => Reply::Error(409, "hello_required", None),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    started.ctx().push_events(vec![event(1)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter().filter(|s| s.path == "/v1/events").count() == 2
+        })
+        .await;
+    let calls: Vec<String> = daemon
+        .calls()
+        .into_iter()
+        .filter(|c| c != "POST /v1/status")
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            "POST /v1/hello",
+            "POST /v1/events",
+            "POST /v1/hello",
+            "POST /v1/events"
+        ]
+    );
+    let pushes = daemon.of("/v1/events");
+    assert_eq!(pushes[0].body, pushes[1].body);
+}
+
+/// A refused hello: each problem logged, the state `error`, hello again every 60 s, and nothing
+/// pushed until one is accepted (SPEC §7.4).
+#[tokio::test]
+async fn after_a_refused_hello_nothing_is_pushed_until_one_is_accepted() {
+    let refusal = json!({"error": {"code": "invalid_hello", "message": "2 problems", "problems": [
+        {"path": "base_url", "message": "isn't the registered address"},
+        {"path": "scopes[0].id", "message": "declared twice"}
+    ]}});
+    let daemon = FakeDaemon::start(move |seen, n| match (seen.path.as_str(), n) {
+        ("/v1/hello", 0 | 1) => Reply::Json(422, refusal.clone()),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    started.ctx().push_events(vec![event(1)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/events"))
+        .await;
+    let calls = daemon.calls();
+    let first_push = calls.iter().position(|c| c == "POST /v1/events").unwrap();
+    assert_eq!(
+        &calls[..first_push],
+        ["POST /v1/hello", "POST /v1/hello", "POST /v1/hello"],
+        "no push before the third hello was accepted"
+    );
+    assert_eq!(
+        started.clock.sleeps()[..2],
+        [Duration::from_secs(60), Duration::from_secs(60)]
+    );
+    let errors = started.lines.at(Level::Error);
+    for problem in [
+        "base_url: isn't the registered address",
+        "scopes[0].id: declared twice",
+    ] {
+        assert!(
+            errors.iter().filter(|l| l.contains(problem)).count() >= 2,
+            "{problem}: {}",
+            started.lines.text()
+        );
+    }
+}
+
+#[tokio::test]
+async fn while_hello_is_refused_health_says_error() {
+    let daemon = FakeDaemon::start(|seen, _| match seen.path.as_str() {
+        "/v1/hello" => Reply::Json(
+            422,
+            json!({"error": {"code": "invalid_hello", "message": "1 problem",
+                "problems": [{"path": "base_url", "message": "isn't the registered address"}]}}),
+        ),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/hello"))
+        .await;
+    for _ in 0..200 {
+        if health(&started).await["state"] == "error" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let health = health(&started).await;
+    assert_eq!(health["state"], "error");
+    assert!(
+        health["message"]
+            .as_str()
+            .unwrap()
+            .contains("base_url: isn't the registered address")
+    );
+}
+
+/// A rejected event is logged and never sent again; the report of its scan goes `partial`,
+/// since a rejected event isn't delivered (SPEC §8.2, §11.2).
+#[tokio::test]
+async fn a_rejected_event_is_logged_never_resent_and_its_report_goes_partial() {
+    let daemon = FakeDaemon::start(|seen, _| match seen.path.as_str() {
+        "/v1/events" => Reply::Json(
+            200,
+            json!({"accepted": 1, "duplicates": 0, "updated": 0, "rejected": [
+                {"index": 1, "id": "echo:msg:ops:2",
+                 "error": {"code": "invalid_field", "field": "occurred_at", "message": "not RFC 3339"}}
+            ]}),
+        ),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    started
+        .ctx()
+        .push_scan(vec![event(1), event(2)], report("s-1", 2))
+        .await
+        .unwrap();
+    started
+        .ctx()
+        .push_scan(vec![event(3)], report("s-2", 1))
+        .await
+        .unwrap();
+    let seen = daemon
+        .wait_for(WITHIN, |s| {
+            s.iter().filter(|s| s.path == "/v1/scans").count() == 2
+        })
+        .await;
+    let order: Vec<String> = seen
+        .iter()
+        .filter(|s| s.path == "/v1/events" || s.path == "/v1/scans")
+        .map(Seen::call)
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "POST /v1/events",
+            "POST /v1/scans",
+            "POST /v1/events",
+            "POST /v1/scans"
+        ]
+    );
+    let scans = daemon.of("/v1/scans");
+    assert_eq!(scans[0].body["scans"][0]["status"], "partial");
+    assert_eq!(scans[0].body["scans"][0]["error"]["code"], "invalid_field");
+    assert_eq!(scans[1].body["scans"][0]["status"], "complete");
+    assert_eq!(
+        daemon.event_ids(),
+        ["echo:msg:ops:1", "echo:msg:ops:2", "echo:msg:ops:3"]
+    );
+    let errors = started.lines.at(Level::Error);
+    assert!(
+        errors
+            .iter()
+            .any(|l| l.contains("echo:msg:ops:2") && l.contains("not RFC 3339")),
+        "{}",
+        started.lines.text()
+    );
+}
+
+/// A batch the daemon refuses outright (a non-retryable `4xx` with its error body) is dropped
+/// and logged, and the scans it held events of go `partial`. Pushing goes on.
+#[tokio::test]
+async fn a_refused_batch_is_dropped_logged_and_taints_its_scan() {
+    let daemon = FakeDaemon::start(|seen, n| match (seen.path.as_str(), n) {
+        ("/v1/events", 0) => Reply::Error(413, "too_large", None),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    started
+        .ctx()
+        .push_scan(vec![event(1)], report("s-1", 1))
+        .await
+        .unwrap();
+    started.ctx().push_events(vec![event(2)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter().filter(|s| s.path == "/v1/events").count() == 2
+        })
+        .await;
+    assert_eq!(daemon.event_ids(), ["echo:msg:ops:1", "echo:msg:ops:2"]);
+    let scans = daemon.of("/v1/scans");
+    assert_eq!(scans[0].body["scans"][0]["status"], "partial");
+    assert!(
+        started
+            .lines
+            .at(Level::Error)
+            .iter()
+            .any(|l| l.contains("refused 1 events (413)")),
+        "{}",
+        started.lines.text()
+    );
+}
+
+/// Events go before their report, whatever the batches: 600 events are two batches, then the
+/// report, then what came after.
+#[tokio::test]
+async fn a_report_goes_only_after_all_its_events_are_delivered() {
+    let daemon = FakeDaemon::start(|seen, n| match (seen.path.as_str(), n) {
+        ("/v1/events", 1) => Reply::Error(503, "unavailable", None),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    started
+        .ctx()
+        .push_scan((1..=600).map(event).collect(), report("s-1", 600))
+        .await
+        .unwrap();
+    started.ctx().push_events(vec![event(601)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter().filter(|s| s.path == "/v1/events").count() == 4
+        })
+        .await;
+    let order: Vec<(String, usize)> = daemon
+        .seen()
+        .iter()
+        .filter(|s| s.path == "/v1/events" || s.path == "/v1/scans")
+        .map(|s| {
+            let n = s.body["events"]
+                .as_array()
+                .or(s.body["scans"].as_array())
+                .map_or(0, Vec::len);
+            (s.path.clone(), n)
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            ("/v1/events".to_owned(), 500),
+            ("/v1/events".to_owned(), 100),
+            ("/v1/events".to_owned(), 100),
+            ("/v1/scans".to_owned(), 1),
+            ("/v1/events".to_owned(), 1),
+        ]
+    );
+}
+
+/// A status is latest-wins and goes at once, not behind a backlog of events (SPEC §8.5).
+#[tokio::test]
+async fn a_status_goes_at_once_and_the_latest_wins() {
+    let daemon = FakeDaemon::start(|seen, _| match seen.path.as_str() {
+        "/v1/events" => Reply::Hang,
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    started.ctx().push_events(vec![event(1)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/events"))
+        .await;
+    started.ctx().set_status(
+        BridgeState::Degraded,
+        Some("Rate-limited by the source".to_owned()),
+        None,
+    );
+    started.ctx().set_status(
+        BridgeState::Degraded,
+        Some("Behind by 2 hours".to_owned()),
+        None,
+    );
+    let seen = daemon
+        .wait_for(WITHIN, |s| {
+            s.iter()
+                .any(|s| s.path == "/v1/status" && s.body["message"] == "Behind by 2 hours")
+        })
+        .await;
+    let last = seen.iter().rfind(|s| s.path == "/v1/status").unwrap();
+    assert_eq!(last.body["state"], "degraded");
+    assert_eq!(health(&started).await["message"], "Behind by 2 hours");
+}
+
+/// At the cap, events are refused whole, and the bridge says it is degraded; reports are still
+/// taken.
+#[tokio::test]
+async fn at_the_outbox_cap_events_are_refused_and_the_bridge_is_degraded() {
+    let daemon = FakeDaemon::start(|seen, _| match seen.path.as_str() {
+        "/v1/events" => Reply::Hang,
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let bridge = Room {
+        options: Some(Options {
+            outbox_cap: 2048,
+            ..Options::default()
+        }),
+    };
+    let started = start(bridge, &daemon, dir.path()).await;
+    let (status, _) = put_settings(
+        started.running.base_url().as_ref(),
+        &json!({"base_revision": "r0", "values": {"room": "ops"}}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter()
+                .any(|s| s.path == "/v1/hello" && s.body["state"] == "ok")
+        })
+        .await;
+    assert_eq!(health(&started).await["state"], "ok");
+    started
+        .ctx()
+        .push_events((1..=5).map(event).collect())
+        .await
+        .unwrap();
+    let refused = started
+        .ctx()
+        .push_scan((6..=15).map(event).collect(), report("s-1", 10))
+        .await;
+    assert!(matches!(refused, Err(PushError::Full)), "{refused:?}");
+    assert!(started.ctx().outbox_full());
+    let mut failed = report("s-1", 10);
+    failed.status = armageddon_proto::ScanStatus::Failed;
+    failed.error = Some(armageddon_proto::ErrorDetail::new(
+        armageddon_proto::ErrorCode::Unavailable,
+        "outbox full",
+    ));
+    started.ctx().push_scan(vec![], failed).await.unwrap();
+    let health = health(&started).await;
+    assert_eq!(health["state"], "degraded", "{health}");
+}
+
+/// No line of the SDK's log holds the token or a secret, through settings, refusals and
+/// retries.
+#[tokio::test]
+async fn the_log_never_holds_the_token_or_a_secret() {
+    let daemon = FakeDaemon::start(|seen, n| match (seen.path.as_str(), n) {
+        ("/v1/events", 0) => Reply::Error(401, "unauthorized", None),
+        ("/v1/events", 1) => Reply::Error(503, "unavailable", None),
+        ("/v1/hello", 0) => Reply::Error(422, "invalid_hello", None),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    let base = started.running.base_url().to_string();
+    put_settings(
+        &base,
+        &json!({"base_revision": "r0", "values": {"room": "ops"}, "secrets": {"api_token": SECRET}}),
+    )
+    .await;
+    put_settings(
+        &base,
+        &json!({"base_revision": "r0", "values": {}, "secrets": {"api_token": SECRET}}),
+    )
+    .await;
+    put_settings(
+        &base,
+        &json!({"base_revision": "r1", "values": {"api_token": SECRET}}),
+    )
+    .await;
+    started.ctx().push_events(vec![event(1)]).await.unwrap();
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter().filter(|s| s.path == "/v1/events").count() == 3
+        })
+        .await;
+    let text = started.lines.text();
+    assert!(text.contains("refused this bridge's token"), "{text}");
+    assert!(!text.contains(TOKEN), "{text}");
+    assert!(!text.contains(TOKEN.trim_start_matches("armb_")), "{text}");
+    assert!(!text.contains(SECRET), "{text}");
+}
+
+/// A hello refused after one was taken stops pushing too, until one is taken again.
+#[tokio::test]
+async fn a_hello_refused_after_one_was_taken_stops_pushing() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let take_again = Arc::new(AtomicBool::new(false));
+    let switch = take_again.clone();
+    let daemon = FakeDaemon::start(move |seen, n| match (seen.path.as_str(), n) {
+        ("/v1/hello", 1..) if !switch.load(Ordering::SeqCst) => Reply::Json(
+            422,
+            json!({"error": {"code": "invalid_hello", "message": "1 problem",
+                "problems": [{"path": "scopes[0].label", "message": "too long"}]}}),
+        ),
+        _ => Reply::Default,
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let started = start(Room::default(), &daemon, dir.path()).await;
+    daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/hello"))
+        .await;
+    put_settings(
+        started.running.base_url().as_ref(),
+        &json!({"base_revision": "r0", "values": {"room": "ops"}}),
+    )
+    .await;
+    daemon
+        .wait_for(WITHIN, |s| {
+            s.iter().filter(|s| s.path == "/v1/hello").count() >= 2
+        })
+        .await;
+    for _ in 0..500 {
+        if health(&started).await["state"] == "error" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(health(&started).await["state"], "error");
+
+    started.ctx().push_events(vec![event(1)]).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(daemon.of("/v1/events").is_empty(), "{:?}", daemon.calls());
+
+    take_again.store(true, Ordering::SeqCst);
+    daemon
+        .wait_for(WITHIN, |s| s.iter().any(|s| s.path == "/v1/events"))
+        .await;
+    assert_eq!(health(&started).await["state"], "ok");
+}

@@ -1,0 +1,444 @@
+//! What a bridge's author writes: a [`Bridge`], which describes the bridge and configures it,
+//! and what the SDK hands back to it, [`Ctx`].
+
+use std::future::Future;
+use std::path::Path;
+use std::sync::Arc;
+
+use armageddon_proto::error::Problem;
+use armageddon_proto::hello::{Account, ActionKindDecl, BridgeInfo, RequestKindDecl, Scope};
+use armageddon_proto::limits::DEFAULT_MAX_IN_FLIGHT;
+use armageddon_proto::vocab::{StandardActionKind, StandardRequestKind};
+use armageddon_proto::{
+    ActionKind, BridgeState, Event, EventKind, PreconditionName, RequestKind, ScanReport,
+    StatusPush, System, Timestamp,
+};
+use serde_json::Value;
+
+use super::log::Level;
+use super::outbox::{DEFAULT_CAP, Kind, NewItem, PushError};
+use super::settings::{SecretStore, Settings};
+use super::shared::{Described, Shared};
+
+/// A bridge, as its author writes it. The SDK does the protocol: it serves SPEC §9, checks the
+/// token, says hello, keeps the settings and secrets, and pushes through a durable outbox.
+pub trait Bridge: Send + Sync + 'static {
+    /// Who the bridge is and what it can do, fixed for the process.
+    fn describe(&self) -> Describe;
+
+    /// `PUT /v1/settings`: what is wrong with `settings`, each problem at its path. Any problem
+    /// answers `422 invalid_settings`, and nothing changes.
+    fn validate(&self, _settings: &Settings) -> Vec<Problem> {
+        Vec::new()
+    }
+
+    /// Whether going from `old` to `new` takes a restart to take effect (SPEC §9.3).
+    fn restart_required(&self, _old: &Settings, _new: &Settings) -> bool {
+        false
+    }
+
+    /// At start, and after each accepted `PUT` or [`Ctx::reconfigure`]: the state, account and
+    /// scopes hello announces. An unconfigured bridge answers [`Configured::needs_settings`].
+    fn configure(&self, settings: &Settings, ctx: &Ctx) -> impl Future<Output = Configured> + Send;
+
+    /// How the SDK runs this bridge.
+    fn options(&self) -> Options {
+        Options::default()
+    }
+
+    /// Where secrets are kept: `secrets.json` in the state folder unless the bridge brings its
+    /// own store, such as the OS keyring.
+    fn secrets(&self) -> Option<Box<dyn SecretStore>> {
+        None
+    }
+}
+
+/// How the SDK runs a bridge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    /// How many daemon calls it accepts at once, declared in hello (SPEC §8.1).
+    pub max_in_flight: u32,
+    /// How many bytes may wait in the outbox before events are refused.
+    pub outbox_cap: u64,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            max_in_flight: DEFAULT_MAX_IN_FLIGHT,
+            outbox_cap: DEFAULT_CAP,
+        }
+    }
+}
+
+/// Who a bridge is and what it can do (SPEC §8.1). `test.echo` and `test.ping` are added by the
+/// SDK, which answers them.
+#[derive(Clone, Debug)]
+pub struct Describe {
+    name: String,
+    version: String,
+    system: String,
+    settings_schema: Option<Value>,
+    event_kinds: Vec<String>,
+    actions: Vec<(String, String, Option<Value>, Vec<String>)>,
+    requests: Vec<String>,
+}
+
+impl Describe {
+    /// `name` and `version` are shown to the person; `system` is the ref system the bridge
+    /// speaks for (SPEC §6.1), such as `slack`.
+    pub fn new(
+        name: impl Into<String>,
+        version: impl Into<String>,
+        system: impl Into<String>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            version: version.into(),
+            system: system.into(),
+            settings_schema: None,
+            event_kinds: Vec::new(),
+            actions: Vec::new(),
+            requests: Vec::new(),
+        }
+    }
+
+    /// The settings form (SPEC §14). Fields with `"format": "secret"` are kept as secrets.
+    pub fn settings_schema(mut self, schema: Value) -> Self {
+        self.settings_schema = Some(schema);
+        self
+    }
+
+    /// The kinds of events it may push (SPEC §15.1).
+    pub fn event_kinds<S: Into<String>>(mut self, kinds: impl IntoIterator<Item = S>) -> Self {
+        self.event_kinds.extend(kinds.into_iter().map(Into::into));
+        self
+    }
+
+    /// A standard action kind it performs, with the preconditions it checks (SPEC §12.4).
+    pub fn action<S: Into<String>>(
+        mut self,
+        kind: impl Into<String>,
+        label: impl Into<String>,
+        preconditions: impl IntoIterator<Item = S>,
+    ) -> Self {
+        self.actions.push((
+            kind.into(),
+            label.into(),
+            None,
+            preconditions.into_iter().map(Into::into).collect(),
+        ));
+        self
+    }
+
+    /// A vendor action kind (`x.<system>.<name>`), with its payload's schema (SPEC §15.4).
+    pub fn vendor_action<S: Into<String>>(
+        mut self,
+        kind: impl Into<String>,
+        label: impl Into<String>,
+        payload_schema: Value,
+        preconditions: impl IntoIterator<Item = S>,
+    ) -> Self {
+        self.actions.push((
+            kind.into(),
+            label.into(),
+            Some(payload_schema),
+            preconditions.into_iter().map(Into::into).collect(),
+        ));
+        self
+    }
+
+    /// A request kind it answers (SPEC §13).
+    pub fn request(mut self, kind: impl Into<String>) -> Self {
+        self.requests.push(kind.into());
+        self
+    }
+
+    /// Checks every name, adds `test.echo` and `test.ping`, and checks the whole as hello
+    /// would be checked (SPEC §8.1).
+    pub(crate) fn check(self, options: &Options) -> Result<Described, Vec<Problem>> {
+        let mut problems = Vec::new();
+        let system = System::try_from(self.system.as_str());
+        if let Err(e) = &system {
+            problems.push(Problem::new("system", e.to_string()));
+        }
+        let mut event_kinds = Vec::new();
+        for (i, kind) in self.event_kinds.iter().enumerate() {
+            match EventKind::try_from(kind.as_str()) {
+                Ok(kind) => event_kinds.push(kind),
+                Err(e) => problems.push(Problem::new(format!("event_kinds[{i}]"), e.to_string())),
+            }
+        }
+        let mut action_kinds = Vec::new();
+        for (i, (kind, label, payload_schema, preconditions)) in
+            self.actions.into_iter().enumerate()
+        {
+            let kind = match ActionKind::try_from(kind.as_str()) {
+                Ok(kind) => kind,
+                Err(e) => {
+                    problems.push(Problem::new(
+                        format!("action_kinds[{i}].kind"),
+                        e.to_string(),
+                    ));
+                    continue;
+                }
+            };
+            let mut names = Vec::new();
+            for (j, name) in preconditions.iter().enumerate() {
+                match PreconditionName::try_from(name.as_str()) {
+                    Ok(name) => names.push(name),
+                    Err(e) => problems.push(Problem::new(
+                        format!("action_kinds[{i}].preconditions[{j}]"),
+                        e.to_string(),
+                    )),
+                }
+            }
+            action_kinds.push(ActionKindDecl {
+                kind,
+                label,
+                payload_schema,
+                preconditions: names,
+            });
+        }
+        if !action_kinds
+            .iter()
+            .any(|a| a.kind == StandardActionKind::TestEcho)
+        {
+            action_kinds.push(ActionKindDecl {
+                kind: StandardActionKind::TestEcho.into(),
+                label: "Test".to_owned(),
+                payload_schema: None,
+                preconditions: Vec::new(),
+            });
+        }
+        let mut request_kinds = Vec::new();
+        for (i, kind) in self.requests.iter().enumerate() {
+            match RequestKind::try_from(kind.as_str()) {
+                Ok(kind) => request_kinds.push(RequestKindDecl {
+                    kind,
+                    params_schema: None,
+                    result_schema: None,
+                }),
+                Err(e) => problems.push(Problem::new(format!("request_kinds[{i}]"), e.to_string())),
+            }
+        }
+        if !request_kinds
+            .iter()
+            .any(|r| r.kind == StandardRequestKind::TestPing)
+        {
+            request_kinds.push(RequestKindDecl {
+                kind: StandardRequestKind::TestPing.into(),
+                params_schema: None,
+                result_schema: None,
+            });
+        }
+        if options.max_in_flight == 0 {
+            problems.push(Problem::new("limits.max_in_flight", "at least 1"));
+        }
+        let Ok(system) = system else {
+            return Err(problems);
+        };
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+        Ok(Described {
+            info: BridgeInfo {
+                name: self.name,
+                version: self.version,
+            },
+            system,
+            settings_schema: self.settings_schema,
+            event_kinds,
+            action_kinds,
+            request_kinds,
+            max_in_flight: options.max_in_flight,
+        })
+    }
+}
+
+/// What configure found: the state hello announces, who actions are performed as, and the
+/// scopes watched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Configured {
+    pub(crate) state: BridgeState,
+    pub(crate) message: Option<String>,
+    pub(crate) account: Option<Account>,
+    pub(crate) scopes: Vec<Scope>,
+}
+
+impl Configured {
+    fn with(state: BridgeState, message: Option<String>) -> Self {
+        Self {
+            state,
+            message,
+            account: None,
+            scopes: Vec::new(),
+        }
+    }
+
+    /// Working.
+    pub fn ok() -> Self {
+        Self::with(BridgeState::Ok, None)
+    }
+
+    /// Working partly; `message` says what (SPEC §7.4).
+    pub fn degraded(message: impl Into<String>) -> Self {
+        Self::with(BridgeState::Degraded, Some(message.into()))
+    }
+
+    /// Can't work until the person sets something; `message` says what. Nothing is scanned.
+    pub fn needs_settings(message: impl Into<String>) -> Self {
+        Self::with(BridgeState::NeedsSettings, Some(message.into()))
+    }
+
+    /// Can't work; `message` says why.
+    pub fn error(message: impl Into<String>) -> Self {
+        Self::with(BridgeState::Error, Some(message.into()))
+    }
+
+    /// Who actions are performed as (SPEC §8.1).
+    pub fn account(mut self, account: Account) -> Self {
+        self.account = Some(account);
+        self
+    }
+
+    /// A scope it watches.
+    pub fn scope(mut self, scope: Scope) -> Self {
+        self.scopes.push(scope);
+        self
+    }
+
+    pub fn state(&self) -> BridgeState {
+        self.state
+    }
+
+    pub fn scopes(&self) -> &[Scope] {
+        &self.scopes
+    }
+}
+
+/// The SDK, as a bridge's own code sees it.
+#[derive(Clone, Debug)]
+pub struct Ctx(pub(crate) Arc<Shared>);
+
+impl Ctx {
+    /// The wall clock the SDK runs on.
+    pub fn now(&self) -> Timestamp {
+        self.0.clock.now()
+    }
+
+    /// The bridge's own folder (SPEC §7.2).
+    pub fn state_dir(&self) -> &Path {
+        &self.0.state_dir
+    }
+
+    /// One line in the bridge's log. Never put a secret in one (SPEC §19).
+    pub fn log(&self, level: Level, text: impl AsRef<str>) {
+        self.0.log.line(level, text);
+    }
+
+    /// The bridge's state, as health shows it and the daemon is told (SPEC §8.5). The latest
+    /// wins; the next configure replaces it.
+    pub fn set_status(
+        &self,
+        state: BridgeState,
+        message: Option<String>,
+        until: Option<Timestamp>,
+    ) {
+        self.0.set_status(StatusPush {
+            state,
+            message,
+            until,
+        });
+    }
+
+    /// Something hello announces has changed (scopes, the account): configure runs again, and
+    /// hello follows (SPEC §7.5).
+    pub fn reconfigure(&self) {
+        self.0.request_configure();
+    }
+
+    /// Pushes events that belong to no scan, such as a webhook's. When it returns `Ok`, they
+    /// are on disk and will be delivered at least once.
+    pub async fn push_events(&self, events: Vec<Event>) -> Result<(), PushError> {
+        self.0.push(Shared::event_items(&events, None)?).await
+    }
+
+    /// Pushes a scan's events and its report together: the events are delivered first, and
+    /// the report is sent only after all of them are (SPEC §8.2, §11.2). If the daemon rejects
+    /// one of the events, the report goes as `partial`.
+    ///
+    /// At the outbox's cap the call is refused whole ([`PushError::Full`]) and nothing of it is
+    /// kept: report the scan `failed` instead (a call with no events is always taken), and
+    /// scan the window again later.
+    pub async fn push_scan(&self, events: Vec<Event>, report: ScanReport) -> Result<(), PushError> {
+        let problems = report.check();
+        if let Some(problem) = problems.first() {
+            return Err(PushError::Encode(format!(
+                "{}: {}",
+                problem.path, problem.message
+            )));
+        }
+        let mut items = Shared::event_items(&events, Some(&report))?;
+        items.push(NewItem {
+            kind: Kind::Scan,
+            scan: Some(report.scan_id.clone()),
+            body: serde_json::to_vec(&report).map_err(|e| PushError::Encode(e.to_string()))?,
+        });
+        self.0.push(items).await
+    }
+
+    /// Whether events are being refused at the outbox's cap.
+    pub fn outbox_full(&self) -> bool {
+        self.0.outbox_full()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_echo_and_test_ping_are_always_declared() {
+        let described = Describe::new("Echoes", "0.1.0", "echo")
+            .event_kinds(["message.channel"])
+            .check(&Options::default())
+            .unwrap();
+        assert!(
+            described
+                .action_kinds
+                .iter()
+                .any(|a| a.kind == StandardActionKind::TestEcho)
+        );
+        assert!(
+            described
+                .request_kinds
+                .iter()
+                .any(|r| r.kind == StandardRequestKind::TestPing)
+        );
+    }
+
+    #[test]
+    fn every_bad_name_is_a_problem_at_its_path() {
+        let problems = Describe::new("Bad", "0", "Not A System")
+            .event_kinds(["message.dm", "Bad Kind"])
+            .action("message.reply", "Reply", ["bad\nname"])
+            .request("Bad Request")
+            .check(&Options {
+                max_in_flight: 0,
+                ..Options::default()
+            })
+            .unwrap_err();
+        let paths: Vec<&str> = problems.iter().map(|p| p.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "system",
+                "event_kinds[1]",
+                "action_kinds[0].preconditions[0]",
+                "request_kinds[0]",
+                "limits.max_in_flight"
+            ]
+        );
+    }
+}

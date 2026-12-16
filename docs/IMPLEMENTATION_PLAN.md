@@ -96,7 +96,7 @@ protocol/v1/schemas/   generated from proto, committed, checked in CI
 | Types | `serde`, `serde_json`, `schemars` 1.x; `jsonschema` to validate payloads and settings | serde_json's key order isn't fixed: gpui turns on `preserve_order`, and a build that includes the app turns it on in every crate. Where the bytes matter (a hash, a golden file, a command line), JSON is written with proto's JCS. Tests compare JSON as values, never as text |
 | Time, ids | `jiff` (gpui-component already uses it), `ulid` | One time crate everywhere |
 | Secrets | `keyring` | Secret Service on Linux, Keychain on macOS |
-| Terminal | `alacritty_terminal` 0.26 under our own GPUI element | S2 decides |
+| Terminal | `alacritty_terminal` =0.26.0, default features off, under our own GPUI element | S2: its parser, grid, scrollback, selection and PTY; keys, mouse, paste and drawing are ours |
 | Logs | `tracing` with a redacting layer | SPEC §19: no secrets in logs |
 
 ### 3.2 Processes and files
@@ -425,7 +425,7 @@ there are many (`system/thinking_tokens`, `rate_limit_event`, and others).
 
 | # | Milestone | Ends with | Status |
 | --- | --- | --- | --- |
-| M0 | Groundwork and spikes | A workspace with CI on both OSes; the four riskiest unknowns answered | In progress: the workspace, F1, F2, F4, F7, S1, S3, S4 and M0-mac-check have landed; S2 comes after M3. GitHub CI is off, the person's choice on 16 Dec: it runs only when started by hand. Linux runs `cargo xtask ci` here before every landing. For macOS, `cargo xtask ci` runs clippy for aarch64-apple-darwin on every crate but the app, with zig compiling SQLite's C (M0-mac-check). GPUI's macOS build script runs only on a Mac, so the app's macOS code (chrome, keys and shell: nine lines) is checked only on a Mac |
+| M0 | Groundwork and spikes | A workspace with CI on both OSes; the four riskiest unknowns answered | Done: the workspace, F1, F2, F4, F7, S1, S2, S3, S4 and M0-mac-check have landed. GitHub CI is off, the person's choice on 16 Dec: it runs only when started by hand. Linux runs `cargo xtask ci` here before every landing. For macOS, `cargo xtask ci` runs clippy for aarch64-apple-darwin on every crate but the app, with zig compiling SQLite's C (M0-mac-check). GPUI's macOS build script runs only on a Mac, so the app's macOS code (chrome, keys and shell: nine lines) is checked only on a Mac |
 | M1 | Protocol v1 in code | `armctl bridge check` passes against `armctl bridge mock`; bridges can be built elsewhere | In progress: M1-proto (the wire types, JCS, F3, F5, F6), M1-schemas, M1-client, M1-sdk-push (the bridge SDK's push half: hello, settings, health, and events and scans through an outbox on disk), M1-sdk-act (actions at most once per key, through a journal synced at each step), M1-sdk-ask (requests and scans, each ended by its deadline or a bound), M1-label (a request kind's label, which the app shows), M1-mock-a (the mock bridge's engine, `armctl bridge mock`, and the Slack and Confluence scenarios), M1-mock-b (the Jira, GitLab and Splunk scenarios), M1-check (`armctl bridge check`: SPEC §20.2's fourteen checks, passing against the mock, each of the mock's six faults failing exactly its check, and a secret the settings form can't reach refused in hello) and M1-hello-bounds (a hello's names, labels and messages bounded and free of characters that hide or reorder text, its kinds at most 100 of each, its schemas at most 256 KiB together and refused before any is compiled; status and health messages cleaned and cut, never refused; a failing value located without copying it; the mock's `retryable:` outcome) have landed |
 | M2 | Daemon core | Bridges connect; events, coverage and requests are stored and live over the API | In progress: M2-supervisor (command-mode bridges, SPEC §7.2), M2-store (events, scans, coverage and search in SQLite), M2-api-types (the local API's contract and its fixtures), M2-registry (bridges, their tokens in the keyring, the store's writer thread), M2-ingest (the HTTP server for bridges, SPEC §8), M2-bridges (the daemon calls its bridges: health, settings, requests and their deadlines), M2-schema-cost (what checking a value against a bridge's schema costs, bounded: its patterns, enums and uniqueItems), M2-api (`armageddond` assembled: the local API on its socket, with the peer check, topics and pushes, a stop that ends within its graces whatever a client does, and `armctl` status, bridges, events search, coverage and scan), M2-cost-cpu (schema_cost's bounds are on the measuring thread's CPU time, so a busy machine can't fail them), M2-port-taken (a start that fails leaves nothing behind at once, a taken port before the socket file and the store exist; the database and its -wal and -shm 0600; "last heard from" never goes back; the bridges in the order they were added; armctl's times to the second), M2-service (config.toml with data_dir and port; `armctl service install`, `uninstall` and `status` for a systemd user unit with Type=notify and a launchd agent; the launchd log kept within 8 MiB), M2-heard (when the daemon last heard from each bridge, kept in the store, so it never goes back across a restart: store version 6) and M2-e2e (M2's done-when end to end: the BRIEF §10 story through armctl, SPEC §21.1, §21.2, §21.5 and §21.6, the backoff after kills, a restart and a SIGKILL that lose nothing, and last heard from kept across restarts) have landed |
 | M3 | App shell and bridges | The app runs, and its Settings window manages real bridges | In progress: M3-shell (the main window's shell, the Settings window, the theme, fonts and icons, fixture mode and the component sheet), M3-client (the local API client, the cache of what was last known, the offline pill with Start and Restart), M3-bridges (the Bridges list, a bridge's page with its coverage, the Remove and Regenerate dialogs, the token row), M3-bridges-add (Add bridge in two or three steps, Restart that keeps the open windows), M3-add-fixes (QA's three: Enter after Back never removes the bridge, the lock where the frame has it, a focus ring on every stop of the form), M3-forms (a bridge's settings as a form from its schema, secrets sent once and never shown, Edit as JSON, the bridge's log with search, What it can do), M3-keyring's first part (an `unavailable` says what the keyring did, for the app's words), M3-package (`cargo xtask install` on Linux and `cargo xtask bundle` on macOS, the icon at every size, the menus, reopen from the Dock, reduce motion followed live, ⌘W and ⌘Q; gpui_platform_linux 0.3.0 carried in `third_party/` with its Wayland key repeat fixed, until upstream ships it), M3-forms-qa (a key left out shows its default and isn't sent; Edit as JSON names unknown keys and takes a map's new ones; ⌘S and ⌘L wherever the focus is; a save's errors at the top; the log's long lines wrapped; history from before registration drawn), M3-keyring-app (Add bridge says what the keyring did at the top of its first step, an argument still being typed goes with Continue, a long argument's chip stays in the dialog, and a coverage stretch's words sit in a bubble above its bar), M3-coverage-end (a bar's end is the scan under way while its scope is fresh, or while a stale or broken one is late by no more than 3 × its interval, so the legend no longer comes and goes) and M3-add-qa (every change to Add bridge's form clears the keyring's line and the form's error, a long argument's whole text in a bubble that stays in the window, and mono text with its ligatures off) have landed |
@@ -728,6 +728,43 @@ every frame. Release build, 30 s a run, figures in ms:
   for the next frame. The maximum, about 65 ms, is the first pushes, before the window's first
   frame.
 - Not measured: a real 60 or 120 Hz display, and macOS.
+
+#### S2 answer: the terminal
+
+The code is in [`spikes/s2-term/`](../spikes/s2-term/). Run on 2026-12-16 on the Fedora host, on
+an Agent Screen at 1×, with Claude Code 2.1.348.
+
+**Yes: `alacritty_terminal` =0.26.0 under our own GPUI element.** `claude --resume <id>` runs in
+it in full: the trust prompt, the transcript, streaming, its own mouse selection, the mode cycle,
+paste and `/exit`. Colours (256 and true colour), the cursor's shapes, resize with SIGWINCH,
+scrollback, selection and copy, bracketed paste, the mouse where the program asks, the alternate
+screen and the keyboard (modifiers, function keys, kitty's flags) all work. The other candidates
+are out: `gpui-libghostty` draws into an EGL surface of its own and has no macOS,
+`boltz-terminal` is on gpui 0.2, and `bezel-terminal` brings a second copy of GPUI.
+
+- **Cost:** under 1 ms of main-thread work a frame. Drawing only on change, Claude Code idle
+  costs 0.1% of a core and streaming 0.2%. A 50 MB `cat` runs at 40–80 MB/s, a frame at most
+  one behind.
+- **Ours:** a frame painted from `renderable_content()`; the bytes for keys, mouse reports,
+  paste and focus as pure, table-tested functions; queries (device attributes, colours, the
+  text area's size) answered on the reader's thread, so they never wait for a frame.
+- **What Open live must do** (M6):
+  - **The environment:** alacritty's PTY passes the app's whole environment and adds to it. The
+    program runs through `env -i` with a short list kept (PATH, HOME, USER, LANG, LC_*, TMPDIR,
+    CLAUDE_CONFIG_DIR, the display's variables) and TERM and COLORTERM set, so nothing of the
+    app's run (`CLAUDE*`, `ARMAGEDDON_*`, `ANTHROPIC_*`) reaches the session.
+  - **Text that comes as text:** an `EntityInputHandler`, or GPUI drops what an IME, compose or
+    a dead key commits.
+  - **Box-drawing and block characters drawn as shapes** (U+2500–U+259F), since the font's
+    glyphs leave a gap between 20 px rows.
+  - **JetBrains Mono Bold, Italic and Bold Italic bundled**, and ligatures off.
+  - **Focus from the window's activation:** a focus handle stays focused when its window goes
+    inactive, so the hollow cursor and the focus reports follow `observe_window_activation`.
+  - **The primary selection is Linux's alone** (`cfg`), and OSC 52 reads are refused, so a
+    program can't read the clipboard. Typed text is never logged.
+- **Not yet:** emoji draw blank (§7), X11 isn't run (the host lacks `libxkbcommon-x11-devel`),
+  and macOS is checked but not run. The palette is proposed from the tokens (the spike's
+  README); DESIGN decides it with M6's `agent-live` frame.
 
 **Done when** CI is green on both OSes and S1–S4 have written answers: the UI crates, the
 terminal approach, the API framing, and the Claude flags per role.
@@ -1062,8 +1099,9 @@ comment you approve.
 | Risk | Answer |
 | --- | --- |
 | GPUI is pre-1.0, and gpui-component pins `gpui =0.3.0` | Exact pins and a committed lockfile. Upgrades are deliberate, one change at a time, and re-checked against the frames |
-| GPUI's Linux text system can't set font axes or draw COLRv1 emoji | Static Inter (S1). Emoji need a font we bundle, checked on a Fedora desktop in M3 |
-| Embedding a terminal costs more than expected | S2 decides early. Open live is P1; the fallback opens `claude --resume <id>` in your own terminal |
+| GPUI's Linux text system can't set font axes or draw COLRv1 emoji | Static Inter (S1). Emoji need a font we bundle, checked on a Fedora desktop in M3, and in the terminal too, where they draw blank (S2) |
+| Embedding a terminal costs more than expected | S2: under 1 ms of work a frame, 0.2% of a core while Claude Code streams. Open live is P1; the fallback opens `claude --resume <id>` in your own terminal |
+| A resumed session inherits the app's environment | Open live starts the program with only a short list of variables kept (S2), so no `CLAUDE*`, `ARMAGEDDON_*` or `ANTHROPIC_*` reaches it |
 | Claude Code's stream-json or permission protocol changes | The driver sits behind `AgentRuntime`, and `doctor --probe` runs after each update. The tested version is recorded |
 | The keyring is locked or missing | It's detected and shown as a bridge error. There's never a silent plaintext fallback |
 | An agent with a shell reaches the API socket | `decide` is for the app only. Only the coder has a shell; other roles have no built-in tools. The coder runs in Claude Code's sandbox with `failIfUnavailable`, so it doesn't start without one (S3: on Linux that needs bubblewrap and socat, and without `failIfUnavailable` it runs unsandboxed). Every Bash call also asks the daemon, and `armctl hook` checks it: a line naming the socket or its folder, or `$XDG_RUNTIME_DIR`, is denied in its own words. The sandbox allows no Unix socket, and `armctl doctor --probe`'s fence check shows both live |

@@ -144,7 +144,7 @@ Proposed from the tokens. DESIGN decides.
 - Light: background #f7f7f9, foreground #1d1d1f.
 - Selection: the accent at the selection token's alpha, over the background.
 - 16–255: xterm's cube and greys.
-- Dim: the colour two-thirds of the way to the background.
+- Dim: the colour a third of the way to the background (two-thirds the colour).
 - A program's OSC 4/10/11 colours win.
 
 Contrast is against the background (`s2-term --palette` prints this table).

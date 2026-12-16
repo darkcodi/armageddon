@@ -91,10 +91,7 @@ async fn a_killed_command_bridge_comes_back_after_1_2_then_4_seconds() {
         }
     }
     // A line's `at` is when it was written, a few microseconds after the exit it tells.
-    let delays: Vec<i128> = scheduled
-        .iter()
-        .map(|s| s.1.as_millis().div_euclid(50) * 50)
-        .collect();
+    let delays: Vec<i128> = scheduled.iter().map(|s| to_50_ms(s.1)).collect();
     assert_eq!(delays, [1000, 2000, 4000], "{daemon:?}");
     let starts = daemon
         .iter()
@@ -103,4 +100,19 @@ async fn a_killed_command_bridge_comes_back_after_1_2_then_4_seconds() {
     assert_eq!(starts, 4, "{daemon:?}");
     assert_eq!(scheduled.len(), exits.len());
     e2e.stop().await;
+}
+
+/// `d` in milliseconds, to the nearest 50: a few microseconds either side of a whole second
+/// read as that second.
+fn to_50_ms(d: SignedDuration) -> i128 {
+    (d.as_millis() + 25).div_euclid(50) * 50
+}
+
+#[test]
+fn a_delay_reads_to_the_nearest_50_ms() {
+    let micros = SignedDuration::from_micros;
+    assert_eq!(to_50_ms(micros(999_999)), 1000);
+    assert_eq!(to_50_ms(micros(1_000_012)), 1000);
+    assert_eq!(to_50_ms(micros(2_024_000)), 2000);
+    assert_eq!(to_50_ms(micros(3_976_000)), 4000);
 }

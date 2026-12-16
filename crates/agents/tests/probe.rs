@@ -337,14 +337,20 @@ async fn a_claude_that_ignores_term_is_killed_before_cleanup() {
     assert!(!p.root.join("run").exists());
 }
 
+/// Whether `path` holds a whole pid yet.
+fn holds_pid(path: &std::path::Path) -> bool {
+    fs::read_to_string(path).is_ok_and(|text| text.trim().parse::<i32>().is_ok())
+}
+
 #[tokio::test]
 async fn a_stop_ends_the_check_under_way_and_cleans_up() {
     let p = Probe::new(&flushes_on_term(false));
     let cfg = p.config(&["mcp", "permission"]);
     let log = p.log.clone();
-    // Stops once the session is up (its pid is written), as a Ctrl-C would.
+    // Stops once the session is up (its pid is written), as a Ctrl-C would. The fake creates
+    // the file, then writes it: wait for a pid in it, not for the file.
     let stop = async move {
-        while !log.join("pid").exists() {
+        while !holds_pid(&log.join("pid")) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -706,7 +712,7 @@ async fn a_stop_while_claude_reports_its_version_is_a_stop() {
         .push(("FAKE_CLAUDE_VERSION_MS".into(), "20000".into()));
     let log = p.log.clone();
     let stop = async move {
-        while !log.join("version.pid").exists() {
+        while !holds_pid(&log.join("version.pid")) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         "SIGINT".to_owned()

@@ -385,7 +385,7 @@ async fn a_command_mode_is_given_back_as_entered_and_runs_in_the_folder_it_resol
     .await;
     check(&mut app, &changed).await;
     until("it ran again", async || {
-        std::fs::read_to_string(&out).is_ok()
+        std::fs::read_to_string(&out).is_ok_and(|text| text.ends_with('\n'))
     })
     .await;
     let ran_in = std::fs::read_to_string(&out).unwrap();

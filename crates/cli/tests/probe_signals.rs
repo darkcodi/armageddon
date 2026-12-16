@@ -159,14 +159,15 @@ fn a_signal_while_claude_reports_its_version_exits_130() {
         .spawn()
         .unwrap();
     let mut reap = Reap(vec![armctl.id()]);
+    // The fake creates the file, then writes it: wait for a pid in it, not for the file.
+    let mut version = None;
     wait_for(Duration::from_secs(20), "the version step", || {
-        log.join("version.pid").exists()
+        version = fs::read_to_string(log.join("version.pid"))
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok());
+        version.is_some()
     });
-    let version: u32 = fs::read_to_string(log.join("version.pid"))
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
+    let version = version.unwrap();
     reap.0.push(version);
     assert!(signal(armctl.id(), libc::SIGINT));
     let mut status = None;

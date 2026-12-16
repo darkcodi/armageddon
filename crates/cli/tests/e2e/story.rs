@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use armageddon_proto::BridgeId;
 use serde_json::{Value, json};
 
-use crate::harness::{Api, E2e, armctl_out, history_played, masked_line};
+use crate::harness::{Api, E2e, armctl_out, history_played, masked_line, time};
 
 /// slack, jira, gitlab and confluence as command bridges; splunk as a URL bridge the test runs.
 pub async fn story(e2e: &mut E2e, api: &mut Api) {
@@ -278,20 +278,9 @@ async fn a_restarted_daemon_has_lost_nothing() {
     }
     for (key, was) in &before.coverage {
         let now = &after.coverage[key];
-        let until = |s: &Value| s["complete_until"].as_str().map(str::to_owned);
-        assert!(until(now) >= until(was), "{key}: complete until went back");
+        assert!(never_back(was, now), "{key}: complete until went back");
         // The gaps the history left are the same: those before what was complete.
-        let history = |s: &Value| -> Vec<Value> {
-            let until = until(was).unwrap_or_default();
-            s["gaps"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .filter(|g| g["to"].as_str().is_some_and(|to| to < until.as_str()))
-                .cloned()
-                .collect()
-        };
-        assert_eq!(history(now), history(was), "{key}: the gaps");
+        assert_eq!(history(now, was), history(was, was), "{key}: the gaps");
     }
     // splunk's token, given before the restart, is still accepted: no new registration.
     let (status, body) = e2e
@@ -303,4 +292,46 @@ async fn a_restarted_daemon_has_lost_nothing() {
         .await;
     assert!((200..300).contains(&status), "{status}: {body}");
     e2e.stop().await;
+}
+
+/// Whether a scope's `complete_until` is at or after what it `was`, as times: none is before
+/// any. As strings, "…:00.5Z" would sort before "…:00Z".
+fn never_back(was: &Value, now: &Value) -> bool {
+    time(&now["complete_until"]) >= time(&was["complete_until"])
+}
+
+/// `scope`'s gaps that end before what `was` complete: the history's.
+fn history(scope: &Value, was: &Value) -> Vec<Value> {
+    let Some(until) = time(&was["complete_until"]) else {
+        return Vec::new();
+    };
+    scope["gaps"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|g| time(&g["to"]).is_some_and(|to| to < until))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn coverage_times_compare_as_times_not_as_text() {
+    let at = |t: &str| json!({"complete_until": t});
+    // Half a second later, though "." sorts before "Z".
+    assert!(never_back(
+        &at("2026-12-15T10:00:00Z"),
+        &at("2026-12-15T10:00:00.5Z")
+    ));
+    assert!(!never_back(
+        &at("2026-12-15T10:00:00.5Z"),
+        &at("2026-12-15T10:00:00Z")
+    ));
+    assert!(never_back(&json!({}), &at("2026-12-15T10:00:00Z")));
+    let scope = json!({"gaps": [
+        {"from": "2026-12-15T09:00:00Z", "to": "2026-12-15T09:59:59.5Z"},
+        {"from": "2026-12-15T10:00:00.25Z", "to": "2026-12-15T10:00:00.75Z"},
+    ]});
+    // Before 10:00:00.5: the first gap, not the one ending at .75.
+    let was = at("2026-12-15T10:00:00.5Z");
+    assert_eq!(history(&scope, &was), [scope["gaps"][0].clone()]);
 }

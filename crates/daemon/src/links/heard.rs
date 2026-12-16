@@ -1,7 +1,7 @@
 //! "Last heard from", kept in the store (`bridges.last_heard_at`) by one task for every bridge,
 //! so no caller waits on the store for it: a push keeps its own deadline even while the store
-//! stalls. What waits is one time per bridge, the latest; a write that fails is logged and the
-//! next one carries a later time.
+//! stalls. What waits is one time per bridge, the latest; a write that fails is logged, and is
+//! made good only when that bridge is heard from again.
 
 use std::collections::HashMap;
 use std::mem;

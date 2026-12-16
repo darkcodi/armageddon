@@ -32,6 +32,32 @@ row's `gist` is the payload cut as `gist()` cuts it, every payload is its kind's
 needs you exactly when its state does, and every answer is within its bounds (`fit` changes
 nothing); the tests check each.
 
+Where DESIGN's frames and the scenarios (`fixtures/scenarios/`) disagree, these M4 fixtures
+follow the frames: Sam Patel at 09:12, Dana Kim at 09:21, Priya Nair's 11:20 message in
+#infra-deploys. The scenarios move to the same facts in M4-mock, with `events.search`, the one
+fixture a test ties to a scenario's event.
+
+## The differences that stay
+
+| The frame shows | The fixtures have | Why |
+| --- | --- | --- |
+| "Allow a Splunk search" and "Answer Coder" rows; Needs you 8 (inbox-filter); Checkout latency's 2 decisions (board); inbox-many's 54 | `needs_you` 7, Checkout latency 1, inbox-many 52 | Agents' asks are M6's sessions, not proposals |
+| Drafter idle (workstream), "Coder finished the rounding fix" (workstream-full), "Reviewer finished pay/api!118" (activity) | Nothing | Agents' sessions are M6's |
+| "pay/api!123 passed · 1 of 2 approvals" on the MR link | `state` and the approvals | The head pipeline's status, `pipeline_status`, comes in M4-mock |
+| Titles "Rename amt to amount", "Post the release notes in #payments", "Priya's deploy message" | No title | A proposal has none: the app names a card from its kind, who and where |
+| "Drafter prepared a reply to Dana · 09:15", before she asked at 09:21 (workstream-full) | 11:18, as inbox-full's "6 min ago" | The frames disagree |
+| "Mon 14 Dec" below "Yesterday" (workstream-full) | Dana assigned PAY-42 at 15:30 on Mon 14 Dec, yesterday | The frames disagree |
+| "Fix in pay/api!123" (inbox-move, sheet-previews) and "Fix in pay/api!123." (inbox-many, notifications) | With the period | The frames disagree |
+| Move a ticket at Auto (settings-autonomy), while Move PAY-42 waits for you | Auto | At Auto it would have gone: the settings frame is a later moment |
+| The naming rule hides findings (activity, sheet-card-states) while the Inbox suggests it | Both | The frames disagree |
+| PAY-57 on the board and in the sidebar, while the Inbox suggests starting it | The list without it; `suggestions.accept` pushes it | The board is a later moment |
+| Dana Kim at 09:21 | `events.search`'s Dana (M2) at 10:00 as "Dana K." | The mock's story test ties it to the slack scenario's event, and the scenario's 10:00 is in the mock's and armctl's tests: they move together in M4-mock |
+| The reviewer's card 38 min old, its packet "4 min ago", "Rename amt to amount" dismissed at 09:40 | Created 10:46, prepared 11:20, the nit made at 09:36 | Each as its own frame tells it |
+
+Slack ids carry their message's time. Those new in M4 (Priya's, Marco's in #billing-dev) follow
+2026-12-15. Older ones, such as Dana's `1734259200.000100`, are the scenarios' and the M1–M3
+tests', and keep their ids with the frames' times.
+
 ## Whose words
 
 No sentence here is the daemon's or the app's. The free text is someone else's, and the app

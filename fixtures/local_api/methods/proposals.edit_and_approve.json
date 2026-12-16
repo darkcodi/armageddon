@@ -9,7 +9,7 @@
         "in": "slack:msg:C0123:1734259200.000100",
         "text": "Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it merged by Wednesday end of day."
       },
-      "payload_hash": "de7bbcdb275640a50aedcffad5d024c9373e0d9155152d1de8a134410e14f973"
+      "payload_hash": "7b39258160f4ce7d8538c3ac76c6a39f711a2f40996cf98235ea7a2bdb06a54e"
     }
   },
   "response": {
@@ -34,7 +34,7 @@
       "about": {
         "id": "U0DANA",
         "name": "dana",
-        "display_name": "Dana K."
+        "display_name": "Dana Kim"
       },
       "place": {
         "label": "#team-payments",
@@ -46,9 +46,9 @@
         "by": {
           "id": "U0DANA",
           "name": "dana",
-          "display_name": "Dana K."
+          "display_name": "Dana Kim"
         },
-        "at": "2026-12-15T10:00:00Z"
+        "at": "2026-12-15T09:21:00Z"
       },
       "why_now": "Dana asked 2 h ago, and the release is Thursday",
       "state": {

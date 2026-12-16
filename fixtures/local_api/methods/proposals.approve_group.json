@@ -7,7 +7,7 @@
         {
           "id": "prop_01JFP000000000000000000001",
           "revision": 1,
-          "payload_hash": "431e8239070c30999cd3ac4bdd50a589796d7b86ee279513fa12a6ea46268453"
+          "payload_hash": "dca754b6293fadaa22ae4ed28e16e009f5abc5ea55cfa64e28ef08064caed94f"
         },
         {
           "id": "prop_01JFP000000000000000000002",
@@ -17,7 +17,7 @@
         {
           "id": "prop_01JFP000000000000000000009",
           "revision": 1,
-          "payload_hash": "d726c03366a3319c308cbfe6b4817c292af1c715a183b5b7a94298e6cf52c3ed"
+          "payload_hash": "129e1bbdc19cd20578e111222251ebe61aa701e91b4b4396e9279ed22e63647c"
         }
       ]
     }
@@ -46,7 +46,7 @@
           "about": {
             "id": "U0DANA",
             "name": "dana",
-            "display_name": "Dana K."
+            "display_name": "Dana Kim"
           },
           "place": {
             "label": "#team-payments",
@@ -58,9 +58,9 @@
             "by": {
               "id": "U0DANA",
               "name": "dana",
-              "display_name": "Dana K."
+              "display_name": "Dana Kim"
             },
-            "at": "2026-12-15T10:00:00Z"
+            "at": "2026-12-15T09:21:00Z"
           },
           "why_now": "Dana asked 2 h ago, and the release is Thursday",
           "state": {

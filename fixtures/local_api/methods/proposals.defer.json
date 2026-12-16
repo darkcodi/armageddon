@@ -13,7 +13,7 @@
         "by": {
           "id": "U0DANA",
           "name": "dana",
-          "display_name": "Dana K."
+          "display_name": "Dana Kim"
         }
       }
     }
@@ -40,7 +40,7 @@
       "about": {
         "id": "U0DANA",
         "name": "dana",
-        "display_name": "Dana K."
+        "display_name": "Dana Kim"
       },
       "place": {
         "label": "#team-payments",
@@ -52,9 +52,9 @@
         "by": {
           "id": "U0DANA",
           "name": "dana",
-          "display_name": "Dana K."
+          "display_name": "Dana Kim"
         },
-        "at": "2026-12-15T10:00:00Z"
+        "at": "2026-12-15T09:21:00Z"
       },
       "why_now": "Dana asked 2 h ago, and the release is Thursday",
       "state": {
@@ -68,7 +68,7 @@
           "by": {
             "id": "U0DANA",
             "name": "dana",
-            "display_name": "Dana K."
+            "display_name": "Dana Kim"
           }
         }
       }

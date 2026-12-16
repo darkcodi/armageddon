@@ -5,7 +5,7 @@
     "params": {
       "id": "prop_01JFP000000000000000000001",
       "revision": 1,
-      "payload_hash": "431e8239070c30999cd3ac4bdd50a589796d7b86ee279513fa12a6ea46268453"
+      "payload_hash": "dca754b6293fadaa22ae4ed28e16e009f5abc5ea55cfa64e28ef08064caed94f"
     }
   },
   "response": {
@@ -30,7 +30,7 @@
       "about": {
         "id": "U0DANA",
         "name": "dana",
-        "display_name": "Dana K."
+        "display_name": "Dana Kim"
       },
       "place": {
         "label": "#team-payments",
@@ -42,9 +42,9 @@
         "by": {
           "id": "U0DANA",
           "name": "dana",
-          "display_name": "Dana K."
+          "display_name": "Dana Kim"
         },
-        "at": "2026-12-15T10:00:00Z"
+        "at": "2026-12-15T09:21:00Z"
       },
       "why_now": "Dana asked 2 h ago, and the release is Thursday",
       "state": {

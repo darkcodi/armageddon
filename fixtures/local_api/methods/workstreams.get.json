@@ -67,7 +67,7 @@
           "about": {
             "id": "U0DANA",
             "name": "dana",
-            "display_name": "Dana K."
+            "display_name": "Dana Kim"
           },
           "place": {
             "label": "#team-payments",
@@ -79,9 +79,9 @@
             "by": {
               "id": "U0DANA",
               "name": "dana",
-              "display_name": "Dana K."
+              "display_name": "Dana Kim"
             },
-            "at": "2026-12-15T10:00:00Z"
+            "at": "2026-12-15T09:21:00Z"
           },
           "why_now": "Dana asked 2 h ago, and the release is Thursday",
           "state": {
@@ -126,8 +126,8 @@
           "event": {
             "id": "slack:msg:C0123:1734259200.000100",
             "kind": "message.mention",
-            "occurred_at": "2026-12-15T10:00:00Z",
-            "observed_at": "2026-12-15T10:03:12Z",
+            "occurred_at": "2026-12-15T09:21:00Z",
+            "observed_at": "2026-12-15T09:21:40Z",
             "scope": "mentions",
             "subject": "slack:msg:C0123:1734259000.000050",
             "subject_title": "#team-payments: release planning",
@@ -136,7 +136,7 @@
             "actor": {
               "id": "U0DANA",
               "name": "dana",
-              "display_name": "Dana K."
+              "display_name": "Dana Kim"
             },
             "mentions_me": true,
             "location": {
@@ -150,9 +150,9 @@
             ],
             "scan_id": "s-8813"
           },
-          "observed_at": "2026-12-15T10:03:12Z",
-          "received_at": "2026-12-15T10:03:14Z",
-          "revised_at": "2026-12-15T10:03:14Z",
+          "observed_at": "2026-12-15T09:21:40Z",
+          "received_at": "2026-12-15T09:21:42Z",
+          "revised_at": "2026-12-15T09:21:42Z",
           "revision": 1
         },
         {
@@ -170,9 +170,9 @@
               "gitlab:mr:pay/api!123"
             ],
             "fields": {
-              "status": "passed",
-              "ref": "fix-refund-rounding",
-              "sha": "f04d7b2c9e1a38f5b6c0d2e7a9f13b4c8d5e6a71"
+              "status": "success",
+              "ref": "fix/refund-rounding",
+              "sha": "9f2e1b7c4d8a0e3f6b1c5d9a2e7f4b0c8d3a6e15"
             }
           },
           "observed_at": "2026-12-15T08:58:00Z",
@@ -213,7 +213,12 @@
             "subject": "gitlab:mr:pay/api!123",
             "kinds": [
               "change.approved"
-            ]
+            ],
+            "by": {
+              "id": "1012",
+              "name": "sam",
+              "display_name": "Sam Patel"
+            }
           },
           "created_at": "2026-12-15T08:41:00Z"
         }
@@ -224,7 +229,7 @@
           "to": {
             "id": "U0DANA",
             "name": "dana",
-            "display_name": "Dana K."
+            "display_name": "Dana Kim"
           },
           "text": "!123 merged",
           "due": "2026-12-16",
@@ -252,14 +257,59 @@
       ],
       "timeline": [
         {
+          "item": "action",
+          "proposal": {
+            "id": "prop_01JFP000000000000000000001",
+            "workstream": {
+              "id": "ws_01JFW0000000000000000PAY42",
+              "title": "PAY-42 Refund rounding"
+            },
+            "created_at": "2026-12-15T11:18:00Z",
+            "what": {
+              "type": "action",
+              "bridge": "slack",
+              "kind": "message.reply",
+              "revision": 1,
+              "gist": {
+                "in": "slack:msg:C0123:1734259200.000100",
+                "text": "Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it reviewed by Wednesday end of day."
+              }
+            },
+            "about": {
+              "id": "U0DANA",
+              "name": "dana",
+              "display_name": "Dana Kim"
+            },
+            "place": {
+              "label": "#team-payments",
+              "ref": "slack:channel:C0123",
+              "url": "https://acme.slack.com/archives/C0123"
+            },
+            "cause": {
+              "cause": "asked",
+              "by": {
+                "id": "U0DANA",
+                "name": "dana",
+                "display_name": "Dana Kim"
+              },
+              "at": "2026-12-15T09:21:00Z"
+            },
+            "why_now": "Dana asked 2 h ago, and the release is Thursday",
+            "state": {
+              "state": "pending"
+            },
+            "needs_you": true
+          }
+        },
+        {
           "item": "event",
           "event": {
             "bridge": "slack",
             "event": {
               "id": "slack:msg:C0123:1734259200.000100",
               "kind": "message.mention",
-              "occurred_at": "2026-12-15T10:00:00Z",
-              "observed_at": "2026-12-15T10:03:12Z",
+              "occurred_at": "2026-12-15T09:21:00Z",
+              "observed_at": "2026-12-15T09:21:40Z",
               "scope": "mentions",
               "subject": "slack:msg:C0123:1734259000.000050",
               "subject_title": "#team-payments: release planning",
@@ -268,7 +318,7 @@
               "actor": {
                 "id": "U0DANA",
                 "name": "dana",
-                "display_name": "Dana K."
+                "display_name": "Dana Kim"
               },
               "mentions_me": true,
               "location": {
@@ -282,9 +332,9 @@
               ],
               "scan_id": "s-8813"
             },
-            "observed_at": "2026-12-15T10:03:12Z",
-            "received_at": "2026-12-15T10:03:14Z",
-            "revised_at": "2026-12-15T10:03:14Z",
+            "observed_at": "2026-12-15T09:21:40Z",
+            "received_at": "2026-12-15T09:21:42Z",
+            "revised_at": "2026-12-15T09:21:42Z",
             "revision": 1
           }
         },
@@ -305,9 +355,9 @@
                 "gitlab:mr:pay/api!123"
               ],
               "fields": {
-                "status": "passed",
-                "ref": "fix-refund-rounding",
-                "sha": "f04d7b2c9e1a38f5b6c0d2e7a9f13b4c8d5e6a71"
+                "status": "success",
+                "ref": "fix/refund-rounding",
+                "sha": "9f2e1b7c4d8a0e3f6b1c5d9a2e7f4b0c8d3a6e15"
               }
             },
             "observed_at": "2026-12-15T08:58:00Z",
@@ -407,6 +457,7 @@
               "actor": {
                 "id": "zzz",
                 "name": "zzz",
+                "display_name": "Zed Ward",
                 "is_me": true
               },
               "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/123",
@@ -435,7 +486,7 @@
               "actor": {
                 "id": "U0DANA",
                 "name": "dana",
-                "display_name": "Dana K."
+                "display_name": "Dana Kim"
               },
               "location": {
                 "label": "#team-payments",

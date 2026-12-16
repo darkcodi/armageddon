@@ -30,19 +30,19 @@
             "kind": "message.react",
             "revision": 1,
             "gist": {
-              "on": "slack:msg:C0456:1734260280.000700",
+              "on": "slack:msg:C0789:1797333600.000300",
               "emoji": "eyes"
             }
           },
           "about": {
             "id": "U0PRIYA",
             "name": "priya",
-            "display_name": "Priya N."
+            "display_name": "Priya Nair"
           },
           "place": {
-            "label": "#checkout-oncall",
-            "ref": "slack:channel:C0456",
-            "url": "https://acme.slack.com/archives/C0456"
+            "label": "#infra-deploys",
+            "ref": "slack:channel:C0789",
+            "url": "https://acme.slack.com/archives/C0789"
           },
           "why_now": "Priya's deploy message: a 👀 says you're watching",
           "state": {
@@ -74,19 +74,19 @@
             "kind": "message.react",
             "revision": 1,
             "gist": {
-              "on": "slack:msg:C0456:1734260280.000700",
+              "on": "slack:msg:C0789:1797333600.000300",
               "emoji": "eyes"
             }
           },
           "about": {
             "id": "U0PRIYA",
             "name": "priya",
-            "display_name": "Priya N."
+            "display_name": "Priya Nair"
           },
           "place": {
-            "label": "#checkout-oncall",
-            "ref": "slack:channel:C0456",
-            "url": "https://acme.slack.com/archives/C0456"
+            "label": "#infra-deploys",
+            "ref": "slack:channel:C0789",
+            "url": "https://acme.slack.com/archives/C0789"
           },
           "why_now": "Priya's deploy message: a 👀 says you're watching",
           "state": {
@@ -100,7 +100,7 @@
             },
             "at": "2026-12-15T11:24:19Z",
             "receipt": {
-              "ref": "slack:msg:C0456:1734260280.000700"
+              "ref": "slack:msg:C0789:1797333600.000300"
             },
             "confirmed": "bridge"
           }
@@ -133,7 +133,7 @@
           "about": {
             "id": "U0DANA",
             "name": "dana",
-            "display_name": "Dana K."
+            "display_name": "Dana Kim"
           },
           "place": {
             "label": "#team-payments",
@@ -145,9 +145,9 @@
             "by": {
               "id": "U0DANA",
               "name": "dana",
-              "display_name": "Dana K."
+              "display_name": "Dana Kim"
             },
-            "at": "2026-12-15T10:00:00Z"
+            "at": "2026-12-15T09:21:00Z"
           },
           "why_now": "Dana asked 2 h ago, and the release is Thursday",
           "state": {

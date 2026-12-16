@@ -43,11 +43,6 @@
           "bridge": "jira",
           "kind": "ticket.transition",
           "level": "auto"
-        },
-        {
-          "bridge": "jira",
-          "kind": "ticket.comment",
-          "level": "ask"
         }
       ],
       "overrides": [

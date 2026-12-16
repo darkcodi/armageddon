@@ -119,7 +119,7 @@
                 "about": {
                   "id": "U0MARCO",
                   "name": "marco",
-                  "display_name": "Marco R."
+                  "display_name": "Marco Rossi"
                 },
                 "place": {
                   "label": "#team-payments",
@@ -148,9 +148,101 @@
                 "by": {
                   "id": "U0MARCO",
                   "name": "marco",
-                  "display_name": "Marco R."
+                  "display_name": "Marco Rossi"
                 },
                 "at": "2026-12-15T10:52:00Z"
+              }
+            }
+          },
+          {
+            "id": "actv_01JFA000000000000000000012",
+            "at": "2026-12-15T10:12:00Z",
+            "workstream": {
+              "id": "ws_01JFW0000000000000000RV118",
+              "title": "Review: pay/api!118 retry budget"
+            },
+            "item": {
+              "type": "disposition",
+              "proposal": {
+                "id": "prop_01JFP000000000000000000025",
+                "workstream": {
+                  "id": "ws_01JFW0000000000000000RV118",
+                  "title": "Review: pay/api!118 retry budget"
+                },
+                "created_at": "2026-12-15T10:12:00Z",
+                "what": {
+                  "type": "action",
+                  "bridge": "gitlab",
+                  "kind": "change.comment",
+                  "revision": 1,
+                  "gist": {
+                    "change": "gitlab:mr:pay/api!118",
+                    "text": "Nit: `cfg` reads better as `config`.",
+                    "position": {
+                      "path": "src/client.rs",
+                      "line": 96,
+                      "side": "new"
+                    }
+                  }
+                },
+                "place": {
+                  "label": "pay/api!118",
+                  "ref": "gitlab:mr:pay/api!118",
+                  "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/118"
+                },
+                "state": {
+                  "state": "hidden",
+                  "rule": {
+                    "id": "rule_01JFR000000000000000000001",
+                    "name": "Naming-only review findings"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "id": "actv_01JFA000000000000000000011",
+            "at": "2026-12-15T10:12:00Z",
+            "workstream": {
+              "id": "ws_01JFW0000000000000000RV118",
+              "title": "Review: pay/api!118 retry budget"
+            },
+            "item": {
+              "type": "disposition",
+              "proposal": {
+                "id": "prop_01JFP000000000000000000026",
+                "workstream": {
+                  "id": "ws_01JFW0000000000000000RV118",
+                  "title": "Review: pay/api!118 retry budget"
+                },
+                "created_at": "2026-12-15T10:12:00Z",
+                "what": {
+                  "type": "action",
+                  "bridge": "gitlab",
+                  "kind": "change.comment",
+                  "revision": 1,
+                  "gist": {
+                    "change": "gitlab:mr:pay/api!118",
+                    "text": "Nit: `n` reads better as `attempts`.",
+                    "position": {
+                      "path": "src/client.rs",
+                      "line": 131,
+                      "side": "new"
+                    }
+                  }
+                },
+                "place": {
+                  "label": "pay/api!118",
+                  "ref": "gitlab:mr:pay/api!118",
+                  "url": "https://gitlab.acme.dev/pay/api/-/merge_requests/118"
+                },
+                "state": {
+                  "state": "hidden",
+                  "rule": {
+                    "id": "rule_01JFR000000000000000000001",
+                    "name": "Naming-only review findings"
+                  }
+                }
               }
             }
           },
@@ -169,7 +261,7 @@
                   "id": "ws_01JFW0000000000000000RV118",
                   "title": "Review: pay/api!118 retry budget"
                 },
-                "created_at": "2026-12-15T09:58:00Z",
+                "created_at": "2026-12-15T09:36:00Z",
                 "what": {
                   "type": "action",
                   "bridge": "gitlab",
@@ -177,7 +269,7 @@
                   "revision": 1,
                   "gist": {
                     "change": "gitlab:mr:pay/api!118",
-                    "text": "Rename `amt` to `amount`.",
+                    "text": "Nit: `amt` reads better as `amount`.",
                     "position": {
                       "path": "src/client.rs",
                       "line": 102,
@@ -220,7 +312,7 @@
                   "actor": {
                     "id": "U0DANA",
                     "name": "dana",
-                    "display_name": "Dana K."
+                    "display_name": "Dana Kim"
                   },
                   "mentions_me": true,
                   "location": {
@@ -323,19 +415,19 @@
               "kind": "message.react",
               "revision": 1,
               "gist": {
-                "on": "slack:msg:C0456:1734260280.000700",
+                "on": "slack:msg:C0789:1797333600.000300",
                 "emoji": "eyes"
               }
             },
             "about": {
               "id": "U0PRIYA",
               "name": "priya",
-              "display_name": "Priya N."
+              "display_name": "Priya Nair"
             },
             "place": {
-              "label": "#checkout-oncall",
-              "ref": "slack:channel:C0456",
-              "url": "https://acme.slack.com/archives/C0456"
+              "label": "#infra-deploys",
+              "ref": "slack:channel:C0789",
+              "url": "https://acme.slack.com/archives/C0789"
             },
             "why_now": "Priya's deploy message: a 👀 says you're watching",
             "state": {
@@ -349,7 +441,7 @@
               },
               "at": "2026-12-15T11:24:19Z",
               "receipt": {
-                "ref": "slack:msg:C0456:1734260280.000700"
+                "ref": "slack:msg:C0789:1797333600.000300"
               },
               "confirmed": "bridge"
             }

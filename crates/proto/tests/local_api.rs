@@ -1291,6 +1291,13 @@ fn every_answer_in_the_fixtures_is_within_its_bounds() {
     }
 }
 
+/// Minutes from `at` to 11:24, the frames' now.
+fn age(at: &Value) -> i64 {
+    let at: jiff::Timestamp = at.as_str().unwrap().parse().unwrap();
+    let now: jiff::Timestamp = "2026-12-15T11:24:00Z".parse().unwrap();
+    (now.as_second() - at.as_second()) / 60
+}
+
 #[test]
 fn the_m4_fixtures_tell_the_frames_story() {
     let topic = read(&fixtures().join("topics/inbox.json"));
@@ -1366,17 +1373,79 @@ fn the_m4_fixtures_tell_the_frames_story() {
         "evidence isn't sent"
     );
 
-    // inbox-many: 54 decisions, each once, each needing you.
+    // inbox-many: 54 decisions less its two agents' asks (M6's), each once, each needing you,
+    // the frame's in its order.
     let many = read(&fixtures().join("objects/inbox-many.json"));
     let many_rows = many["rows"].as_array().unwrap();
-    assert_eq!(many_rows.len(), 54);
-    assert_eq!(many["needs_you"], 54);
+    assert_eq!(many_rows.len(), 52);
+    assert_eq!(many["needs_you"], 52);
     let ids: BTreeSet<_> = many_rows
         .iter()
         .map(|r| r["id"].as_str().unwrap())
         .collect();
-    assert_eq!(ids.len(), 54);
+    assert_eq!(ids.len(), 52);
     assert!(many_rows.iter().all(|r| r["needs_you"] == true));
+    let seen: Vec<_> = many_rows[..10]
+        .iter()
+        .map(|r| (r["what"]["kind"].as_str().unwrap(), age(&r["created_at"])))
+        .collect();
+    assert_eq!(
+        seen,
+        [
+            ("message.send", 9),
+            ("message.reply", 6),
+            ("ticket.transition", 6),
+            ("change.comment", 12),
+            ("change.comment", 38),
+            ("change.comment", 40),
+            ("ticket.transition", 40),
+            ("message.reply", 60),
+            ("change.approve", 120),
+            ("message.send", 120)
+        ]
+    );
+
+    // The people as the frames name them.
+    let previews = crate::previews();
+    let reply = previews
+        .iter()
+        .find(|p| p.brief.id == *"prop_01JFP000000000000000000001");
+    let reply = serde_json::to_value(reply.unwrap()).unwrap();
+    let thread = &reply["action"]["context"]["events"];
+    // inbox: Sam Patel at 09:12, then Dana Kim at 09:21; her row reads "Dana waiting 2 h".
+    assert_eq!(thread[0]["event"]["actor"]["display_name"], "Sam Patel");
+    assert_eq!(thread[0]["event"]["occurred_at"], "2026-12-15T09:12:00Z");
+    let dana = &thread[1]["event"];
+    assert_eq!(dana["actor"]["display_name"], "Dana Kim");
+    assert_eq!(dana["occurred_at"], "2026-12-15T09:21:00Z");
+    assert_eq!(reply["brief"]["cause"]["at"], dana["occurred_at"]);
+    assert_eq!(age(&dana["occurred_at"]) / 60, 2, "Dana waiting 2 h");
+    assert_eq!(
+        reply["action"]["preconditions"]["not_replied_since"],
+        dana["occurred_at"]
+    );
+    // inbox-full: "Dana in #team-payments 09:21".
+    assert_eq!(
+        reply["action"]["packet"]["sources"][0]["at"],
+        dana["occurred_at"]
+    );
+
+    // inbox-countdown: Priya Nair's 11:20 message in #infra-deploys, with 🚀 3 and 👀 1.
+    let react = previews
+        .iter()
+        .find(|p| p.brief.id == *"prop_01JFP000000000000000000005");
+    let react = serde_json::to_value(react.unwrap()).unwrap();
+    let priya = &react["action"]["context"]["events"][0]["event"];
+    assert_eq!(priya["actor"]["display_name"], "Priya Nair");
+    assert_eq!(priya["occurred_at"], "2026-12-15T11:20:00Z");
+    assert_eq!(priya["location"]["label"], "#infra-deploys");
+    assert_eq!(react["brief"]["place"]["label"], "#infra-deploys");
+    assert_eq!(
+        priya["text"],
+        "v2.31.1 is rolling out to prod. Watch #checkout-oncall for the next 15 min"
+    );
+    assert_eq!(priya["fields"]["reactions"], json!(["rocket:3", "eyes:1"]));
+    assert_eq!(react["action"]["payload"]["on"], priya["id"]);
 
     // workstream: PAY-42 "2 decisions"; board: "Needs you 3".
     let workstream = result_of("workstreams.get");

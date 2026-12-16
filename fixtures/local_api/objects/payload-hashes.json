@@ -8,10 +8,10 @@
     },
     "preconditions": {
       "exists": true,
-      "not_replied_since": "2026-12-15T10:00:00Z"
+      "not_replied_since": "2026-12-15T09:21:00Z"
     },
-    "canonical": "{\"kind\":\"message.reply\",\"payload\":{\"in\":\"slack:msg:C0123:1734259200.000100\",\"text\":\"Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it reviewed by Wednesday end of day.\"},\"preconditions\":{\"exists\":true,\"not_replied_since\":\"2026-12-15T10:00:00Z\"}}",
-    "payload_hash": "431e8239070c30999cd3ac4bdd50a589796d7b86ee279513fa12a6ea46268453"
+    "canonical": "{\"kind\":\"message.reply\",\"payload\":{\"in\":\"slack:msg:C0123:1734259200.000100\",\"text\":\"Yes, I'm on PAY-42 now. The rounding fix is in pay/api!123 and I'll have it reviewed by Wednesday end of day.\"},\"preconditions\":{\"exists\":true,\"not_replied_since\":\"2026-12-15T09:21:00Z\"}}",
+    "payload_hash": "dca754b6293fadaa22ae4ed28e16e009f5abc5ea55cfa64e28ef08064caed94f"
   },
   {
     "note": "Card 2, comment on pay/api!118 at src/client.rs:118: fixed on the head seen",
@@ -61,14 +61,14 @@
     "note": "Card 7, the countdown's 👀 on Priya's deploy message",
     "kind": "message.react",
     "payload": {
-      "on": "slack:msg:C0456:1734260280.000700",
+      "on": "slack:msg:C0789:1797333600.000300",
       "emoji": "eyes"
     },
     "preconditions": {
       "exists": true
     },
-    "canonical": "{\"kind\":\"message.react\",\"payload\":{\"emoji\":\"eyes\",\"on\":\"slack:msg:C0456:1734260280.000700\"},\"preconditions\":{\"exists\":true}}",
-    "payload_hash": "da5111a867b4bb7f9e74c63ab4bfa17fad8e3c97e5bf3cb62d2c887de17a29b0"
+    "canonical": "{\"kind\":\"message.react\",\"payload\":{\"emoji\":\"eyes\",\"on\":\"slack:msg:C0789:1797333600.000300\"},\"preconditions\":{\"exists\":true}}",
+    "payload_hash": "aa7631ba615bb5fafc056e82825a6dd1fa972b378b30c256b951c85989399123"
   },
   {
     "note": "The vector jcs.rs and actions.rs check too",

@@ -21,13 +21,12 @@ use jiff::tz::TimeZone;
 
 use super::SettingsWindow;
 use crate::api::store::Store;
-use crate::assets::MONO;
 use crate::bridges::words::{self, At};
 use crate::clock::Clock;
 use crate::dialogs;
 use crate::keys;
 use crate::theme::States;
-use crate::ui::{self, FieldLook, icon, text};
+use crate::ui::{self, FieldLook, StyledExt as _, icon, text};
 
 /// The dialog's size, as the mock's `.dialog.log`.
 const WIDTH: f32 = 880.;
@@ -119,7 +118,7 @@ fn tall(lines: &[Shown]) -> gpui::Pixels {
 
 /// `message` shaped as the log draws it: 12 mono, wrapped at the message column.
 fn shaped(message: &str, window: &Window) -> Option<Vec<gpui::WrappedLine>> {
-    let font = gpui::font(MONO);
+    let font = ui::mono_font();
     let run = gpui::TextRun {
         len: message.len(),
         font,
@@ -660,7 +659,7 @@ impl Render for LogView {
             .bg(code)
             .border_t_1()
             .border_color(border)
-            .font_family(MONO)
+            .mono()
             .text_size(px(12.))
             .line_height(px(LINE))
             .children(lines);

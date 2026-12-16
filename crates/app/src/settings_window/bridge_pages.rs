@@ -24,7 +24,6 @@ use super::{COPIED_SHOWN, Confirming, NOTE_SHOWN, Page, SettingsWindow};
 use crate::api::client::CallError;
 use crate::api::store::{self, Store};
 use crate::api::words::call_error;
-use crate::assets::MONO;
 use crate::bridges::timeline::{self, Kind, Status};
 use crate::bridges::token::Token;
 use crate::bridges::words::{self, Action, At, Glyph, Line};
@@ -906,7 +905,7 @@ impl SettingsWindow {
         const DOT: f32 = 12. * (0.6 + 0.08);
         let value = match &shown {
             Some(token) => text(12., 400, fg, token.clone())
-                .font_family(MONO)
+                .mono()
                 .min_w_0()
                 .truncate(),
             // Each at its own place, so the rounding to whole pixels doesn't add up.
@@ -920,7 +919,7 @@ impl SettingsWindow {
                         .absolute()
                         .top_0()
                         .left(px(i as f32 * DOT))
-                        .child(text(12., 400, muted, "•").font_family(MONO))
+                        .child(text(12., 400, muted, "•").mono())
                 })),
         }
         .debug_selector(|| "token-value".into())
@@ -1690,7 +1689,7 @@ fn connection(bridge: &Bridge, at: At, token: Option<AnyElement>, cx: &App) -> i
                         .min_w_0()
                         .text_right()
                         .truncate()
-                        .when(mono, |s| s.font_family(MONO));
+                        .when(mono, |s| s.mono());
                     group_row(ix == 0, cx)
                         .child(
                             text(13., 400, fg, label)

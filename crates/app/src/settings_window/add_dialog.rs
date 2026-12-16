@@ -20,8 +20,9 @@ use gpui_component::{ActiveTheme as _, WindowExt as _, h_flex, v_flex};
 
 use super::{COPIED_SHOWN, Page, SettingsWindow};
 use crate::api::store::{self, Store};
-use crate::assets::MONO;
-use crate::bridges::add::{Add, Answer, Called, Effect, EnvRow, Field, Kind, Outcome, Step};
+use zeroize::Zeroizing;
+
+use crate::bridges::add::{Add, Answer, Called, Effect, EnvRow, Field, Kind, Outcome, Step, Typed};
 use crate::bridges::token::Token;
 use crate::bridges::words::{self, Glyph, Last};
 use crate::clock::Clock;
@@ -35,6 +36,29 @@ use crate::ui::{
 pub const WIDTH: f32 = 560.;
 /// The form's label column (the mock's `.mform`).
 const LABELS: f32 = 104.;
+
+/// The measure a long argument's hover wraps at.
+const ARG_TIP_MEASURE: f32 = 480.;
+
+/// How many characters of mono 12 fit the bubble's measure.
+fn arg_tip_line(window: &Window) -> usize {
+    let text = window.text_system();
+    let advance = text
+        .em_advance(text.resolve_font(&ui::mono_font()), px(12.))
+        .unwrap_or(px(7.2));
+    (ARG_TIP_MEASURE / f32::from(advance)).floor().max(1.) as usize
+}
+
+/// `whole` in lines of `per_line` characters. gpui's wrap breaks where words do, after `--` or
+/// `-`, which leaves a short first line and reads as a hyphen added; an argument fills each.
+/// A line that runs over (wide characters) still wraps.
+fn filled_lines(whole: &str, per_line: usize) -> Vec<SharedString> {
+    let chars: Vec<char> = whole.chars().collect();
+    chars
+        .chunks(per_line.max(1))
+        .map(|line| line.iter().collect::<String>().into())
+        .collect()
+}
 
 /// An environment row's fields and buttons.
 struct EnvInputs {
@@ -115,7 +139,6 @@ impl AddDialog {
                     if matches!(event, InputEvent::Change) {
                         this.read_fields(cx);
                         this.last_edited = Some(which);
-                        this.add.edited(which);
                         cx.notify();
                     }
                 },
@@ -180,7 +203,7 @@ impl AddDialog {
 
     /// Fills the inputs from the flow's fields (the `--add` pictures set the fields first).
     pub fn show_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let f = self.add.fields.clone();
+        let f = self.add.fields().clone();
         for (input, value) in [
             (&self.name, f.name.as_str()),
             (&self.program, f.program.as_str()),
@@ -197,18 +220,20 @@ impl AddDialog {
         cx.notify();
     }
 
-    /// The form's fields, read from its inputs.
+    /// The form's fields, read from its inputs: what differs is a change.
     fn read_fields(&mut self, cx: &App) {
         let value = |input: &Entity<InputState>| input.read(cx).value().to_string();
-        let fields = &mut self.add.fields;
-        fields.name = value(&self.name);
-        fields.program = value(&self.program);
-        fields.folder = value(&self.folder);
-        fields.address = value(&self.address);
-        for (row, inputs) in fields.env.iter_mut().zip(&self.env) {
-            row.name = value(&inputs.name);
-            *row.value = inputs.value.read(cx).value().to_string();
-        }
+        self.add.typed(Typed {
+            name: value(&self.name),
+            program: value(&self.program),
+            folder: value(&self.folder),
+            address: value(&self.address),
+            env: self
+                .env
+                .iter()
+                .map(|inputs| (value(&inputs.name), Zeroizing::new(value(&inputs.value))))
+                .collect(),
+        });
     }
 
     fn push_env_inputs(&mut self, row: &EnvRow, window: &mut Window, cx: &mut Context<Self>) {
@@ -229,7 +254,6 @@ impl AddDialog {
                     if matches!(event, InputEvent::Change) {
                         this.read_fields(cx);
                         this.last_edited = Some(field);
-                        this.add.edited(field);
                         cx.notify();
                     }
                 },
@@ -247,7 +271,7 @@ impl AddDialog {
     fn add_variable(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let row = EnvRow::default();
         self.push_env_inputs(&row, window, cx);
-        self.add.fields.env.push(row);
+        self.add.push_env(row);
         if let Some(inputs) = self.env.last() {
             inputs.name.focus_handle(cx).focus(window, cx);
         }
@@ -257,10 +281,7 @@ impl AddDialog {
     fn remove_variable(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix < self.env.len() {
             self.env.remove(ix);
-            self.add.fields.env.remove(ix);
-            self.add
-                .problems
-                .retain(|p| !matches!(p, Field::EnvName(i) | Field::EnvValue(i) if *i >= ix));
+            self.add.remove_env(ix);
             cx.notify();
         }
     }
@@ -268,15 +289,13 @@ impl AddDialog {
     /// The lock: a secret is masked and kept in the keyring; one already kept, opened, is to be
     /// typed again.
     fn toggle_secret(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let (Some(row), Some(inputs)) = (self.add.fields.env.get_mut(ix), self.env.get(ix)) else {
+        let Some(value) = self.env.get(ix).map(|inputs| inputs.value.clone()) else {
             return;
         };
-        row.secret = !row.secret;
-        row.kept = false;
-        let secret = row.secret;
-        inputs
-            .value
-            .update(cx, |input, cx| input.set_masked(secret, window, cx));
+        let Some(secret) = self.add.toggle_secret(ix) else {
+            return;
+        };
+        value.update(cx, |input, cx| input.set_masked(secret, window, cx));
         cx.notify();
     }
 
@@ -317,27 +336,22 @@ impl AddDialog {
         if word.is_empty() {
             self.arg = None;
         } else {
-            self.add.fields.args.push(word);
-            self.add.edited(Field::Arg(self.add.fields.args.len() - 1));
+            self.add.push_arg(word);
             input.update(cx, |input, cx| input.set_value("", window, cx));
         }
         cx.notify();
     }
 
     fn remove_arg(&mut self, ix: usize, cx: &mut Context<Self>) {
-        if ix < self.add.fields.args.len() {
-            self.add.fields.args.remove(ix);
-            self.add
-                .problems
-                .retain(|p| !matches!(p, Field::Arg(i) if *i >= ix));
+        if ix < self.add.fields().args.len() {
+            self.add.remove_arg(ix);
             cx.notify();
         }
     }
 
     fn set_kind(&mut self, kind: Kind, cx: &mut Context<Self>) {
-        if self.add.fields.kind != kind {
-            self.add.fields.kind = kind;
-            self.add.problems.clear();
+        if self.add.fields().kind != kind {
+            self.add.set_kind(kind);
             cx.notify();
         }
     }
@@ -449,7 +463,7 @@ impl AddDialog {
 
     /// The input a field is typed in, when the form shows it now.
     fn input_of(&self, field: Field) -> Option<&Entity<InputState>> {
-        let command = self.add.fields.kind == Kind::Command;
+        let command = self.add.fields().kind == Kind::Command;
         match field {
             Field::Name => Some(&self.name),
             Field::Program if command => Some(&self.program),
@@ -495,7 +509,7 @@ impl AddDialog {
     }
 
     fn try_again_id(&self) -> &'static str {
-        match self.add.fields.kind {
+        match self.add.fields().kind {
             Kind::Command => "add-restart",
             Kind::Url => "add-test",
         }
@@ -642,7 +656,7 @@ impl AddDialog {
 
     /// A secret the daemon now keeps: its field is emptied, and says so.
     fn show_kept(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        for (row, inputs) in self.add.fields.env.iter().zip(&self.env) {
+        for (row, inputs) in self.add.fields().env.iter().zip(&self.env) {
             if row.kept && row.value.is_empty() && !inputs.value.read(cx).value().is_empty() {
                 inputs.value.update(cx, |input, cx| {
                     input.set_value("", window, cx);
@@ -720,7 +734,7 @@ impl AddDialog {
         let Some(id) = self.add.registered().cloned() else {
             return;
         };
-        let name = self.add.fields.name.trim().to_owned();
+        let name = self.add.fields().name.trim().to_owned();
         let this = cx.weak_entity();
         dialogs::confirm(
             dialogs::Confirm {
@@ -828,7 +842,7 @@ impl AddDialog {
     }
 
     fn form(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
-        let kind = self.add.fields.kind;
+        let kind = self.add.fields().kind;
         let this = cx.weak_entity();
         let mode = ui::segmented(
             "add-mode",
@@ -965,7 +979,7 @@ impl AddDialog {
         let states = States::current(cx);
         let subtle = states.foreground_subtle.0;
         let failed = states.failed.solid.0;
-        let chips = self.add.fields.args.iter().enumerate().map(|(ix, arg)| {
+        let chips = self.add.fields().args.iter().enumerate().map(|(ix, arg)| {
             let wrong = self.add.problems.contains(&Field::Arg(ix));
             let whole = SharedString::from(arg.clone());
             // A chip never leaves the dialog: a long argument is cut with "…", its × (its icon's
@@ -984,16 +998,27 @@ impl AddDialog {
                 .when(wrong, |s| s.border_1().border_color(failed))
                 .tooltip(move |window, cx| {
                     let whole = whole.clone();
-                    gpui_component::tooltip::Tooltip::element(move |_, _| {
+                    // As it will be passed: mono, as the chip, each line filled to the measure,
+                    // so gpui's placement keeps it in the window.
+                    gpui_component::tooltip::Tooltip::element(move |window, _| {
+                        let lines = filled_lines(&whole, arg_tip_line(window));
                         div()
                             .debug_selector(move || format!("add-arg-tip-{ix}"))
-                            .child(whole.clone())
+                            .max_w(px(ARG_TIP_MEASURE))
+                            .mono()
+                            .text_size(px(12.))
+                            .line_height(px(16.))
+                            .children(lines.into_iter().enumerate().map(move |(n, line)| {
+                                div()
+                                    .debug_selector(move || format!("add-arg-tip-{ix}-{n}"))
+                                    .child(line)
+                            }))
                     })
                     .build(window, cx)
                 })
                 .child(
                     text(12., 400, theme.foreground, arg.clone())
-                        .font_family(MONO)
+                        .mono()
                         .min_w_0()
                         .truncate()
                         .debug_selector(move || format!("add-arg-text-{ix}")),
@@ -1024,7 +1049,7 @@ impl AddDialog {
                         .as_ref()
                         .is_some_and(|input| input.read(cx).value().is_empty());
                     if event.keystroke.key == "backspace" && empty {
-                        let last = this.add.fields.args.len().saturating_sub(1);
+                        let last = this.add.fields().args.len().saturating_sub(1);
                         this.remove_arg(last, cx);
                     }
                 }))
@@ -1063,7 +1088,7 @@ impl AddDialog {
         let popover = cx.theme().popover;
         let mut rows = v_flex().gap(px(6.));
         for (ix, inputs) in self.env.iter().enumerate() {
-            let Some(row) = self.add.fields.env.get(ix) else {
+            let Some(row) = self.add.fields().env.get(ix) else {
                 continue;
             };
             let lock_icon = if row.secret { "lock" } else { "lock-open" };
@@ -1120,6 +1145,7 @@ impl AddDialog {
                             window,
                             cx,
                         )
+                        .debug_selector(move || format!("add-env-remove-{ix}"))
                         .on_click(cx.listener(move |this, _, _, cx| this.remove_variable(ix, cx))),
                     ),
             );
@@ -1168,7 +1194,7 @@ impl AddDialog {
         const DOTS: usize = 31;
         let value: AnyElement = match &self.token {
             Some(token) => text(12., 400, theme.foreground, token.expose().to_owned())
-                .font_family(MONO)
+                .mono()
                 .min_w_0()
                 .truncate()
                 .into_any_element(),
@@ -1180,7 +1206,7 @@ impl AddDialog {
                     div()
                         .absolute()
                         .left(px(i as f32 * DOT))
-                        .child(text(12., 400, theme.foreground, "•").font_family(MONO))
+                        .child(text(12., 400, theme.foreground, "•").mono())
                 }))
                 .into_any_element(),
         };
@@ -1297,8 +1323,8 @@ impl AddDialog {
             (None, Some(bridge)) => words::last_step(bridge),
             (None, None) => Last {
                 glyph: Glyph::Working,
-                title: format!("Waiting for {} to connect…", self.add.fields.name.trim()),
-                line: match self.add.fields.kind {
+                title: format!("Waiting for {} to connect…", self.add.fields().name.trim()),
+                line: match self.add.fields().kind {
                     Kind::Command => "This usually takes a few seconds".into(),
                     Kind::Url => "It connects once it has the token".into(),
                 },
@@ -1546,9 +1572,7 @@ fn log_box(held: &Held, cx: &App) -> AnyElement {
 
 /// The mock's `.errbox` text: JetBrains Mono 12 on 20 px lines.
 fn code(words: impl Into<SharedString>, colour: Hsla) -> gpui::Div {
-    text(12., 400, colour, words)
-        .font_family(MONO)
-        .line_height(px(20.))
+    text(12., 400, colour, words).mono().line_height(px(20.))
 }
 
 /// A line's leading level word, "error:" or "WARNING", apart from the rest (which keeps its
@@ -1706,9 +1730,11 @@ impl AddFrame {
                     vec![
                         "--site".into(),
                         "acme.atlassian.net".into(),
-                        "--cql=space in (OPS, PLATFORM, PAYMENTS) and type = page and \
-                         lastmodified > now(\"-30d\") and label not in (archived, draft) \
-                         order by lastmodified desc"
+                        // As typed, no ligature: QA 453b516's chips-ligature.
+                        "a>=b->c!=d".into(),
+                        // 200 characters, no space: its bubble wraps (QA 453b516/03).
+                        "--cql=space=OPS,PLATFORM,PAYMENTS;type=page;lastmodified>now(-30d);label!=archived,draft;order=lastm\
+                         odified-desc;limit=500;expand=body.storage,version,ancestors,space,history.lastUpdated;cursor=r4Nd0m"
                             .into(),
                     ]
                 } else {
@@ -1889,7 +1915,7 @@ pub(crate) mod tests {
     ) {
         cx.update(|window, cx| {
             dialog.update(cx, |d, cx| {
-                fill(&mut d.add.fields);
+                fill(d.add.fields_mut());
                 d.show_fields(window, cx);
             })
         });
@@ -1977,7 +2003,7 @@ pub(crate) mod tests {
         cx.simulate_input("Confluence");
         cx.run_until_parked();
         assert_eq!(
-            flow(&a.dialog, cx, |d, _| d.add.fields.name.clone()),
+            flow(&a.dialog, cx, |d, _| d.add.fields().name.clone()),
             "Confluence"
         );
         fill(&a.dialog, cx, |f| {
@@ -1993,7 +2019,7 @@ pub(crate) mod tests {
         cx.simulate_input("extra ");
         cx.run_until_parked();
         let args =
-            |cx: &mut VisualTestContext| flow(&a.dialog, cx, |d, _| d.add.fields.args.clone());
+            |cx: &mut VisualTestContext| flow(&a.dialog, cx, |d, _| d.add.fields().args.clone());
         assert_eq!(args(cx), ["--site", "Acme Wiki", "extra"]);
         cx.simulate_keystrokes("backspace");
         assert_eq!(args(cx), ["--site", "Acme Wiki"]);
@@ -2516,7 +2542,7 @@ pub(crate) mod tests {
             [Field::Arg(1)]
         );
         assert_eq!(
-            flow(&a.dialog, cx, |d, _| d.add.fields.args.clone()),
+            flow(&a.dialog, cx, |d, _| d.add.fields().args.clone()),
             ["--scenario", "splunk"]
         );
         assert!(cx.debug_bounds("add-arg-1").is_some(), "a chip of its own");
@@ -2574,6 +2600,194 @@ pub(crate) mod tests {
             .debug_bounds("add-arg-tip-1")
             .expect("the whole argument on hover");
         assert!(tip.size.width > chip.size.width, "the whole of it: {tip:?}");
+    }
+
+    /// QA 453b516/02, its steps: with the keyring's line and the form's problem standing, each
+    /// change through the dialog takes both away, not typing alone.
+    #[gpui::test]
+    async fn every_change_in_the_dialog_clears_the_keyrings_line(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, |f| {
+            command(f);
+            f.env = ["CONFLUENCE_USER", "CONFLUENCE_TOKEN", "CONFLUENCE_SPACE"]
+                .map(|name| EnvRow {
+                    name: name.into(),
+                    ..EnvRow::default()
+                })
+                .into();
+        });
+        let refused = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                a.dialog.update(cx, |d, cx| {
+                    d.add.keyring = Some(KeyringFailure::Refused);
+                    d.add.problems = vec![Field::Form];
+                    cx.notify();
+                })
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("add-keyring").is_some());
+        };
+        let cleared = |cx: &mut VisualTestContext, what: &str| {
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("add-keyring").is_none(), "{what}");
+            let problems = flow(&a.dialog, cx, |d, _| d.add.problems.clone());
+            assert!(!problems.contains(&Field::Form), "{what}: {problems:?}");
+        };
+        refused(cx);
+        cx.update(|window, cx| {
+            let program = a.dialog.read(cx).program.clone();
+            program.update(cx, |p, cx| p.focus(window, cx));
+        });
+        cx.simulate_input("x");
+        cleared(cx, "typing in Program");
+        refused(cx);
+        click(cx, "add-arg");
+        cx.simulate_input("--verbose ");
+        cleared(cx, "a chip added");
+        refused(cx);
+        click(cx, "add-arg-remove-0");
+        cleared(cx, "× on a chip");
+        refused(cx);
+        click(cx, "add-env-lock-1");
+        cleared(cx, "the lock");
+        refused(cx);
+        click(cx, "add-variable");
+        cleared(cx, "Add variable");
+        refused(cx);
+        click(cx, "add-env-remove-0");
+        cleared(cx, "an env row's −");
+        refused(cx);
+        // Mode's second half is URL.
+        let mode = cx.debug_bounds("add-mode").expect("Mode");
+        let url = gpui::point(mode.right() - mode.size.width / 4., mode.center().y);
+        cx.simulate_click(url, gpui::Modifiers::none());
+        assert_eq!(flow(&a.dialog, cx, |d, _| d.add.fields().kind), Kind::Url);
+        cleared(cx, "URL in Mode");
+    }
+
+    /// A long argument fills each line of its bubble, its characters all there in order.
+    #[test]
+    fn a_long_argument_fills_each_line() {
+        let whole = format!("--cql={}", "x".repeat(194));
+        let lines = filled_lines(&whole, 66);
+        assert_eq!(
+            lines.iter().map(|l| l.chars().count()).collect::<Vec<_>>(),
+            [66, 66, 66, 2]
+        );
+        assert_eq!(lines.concat(), whole);
+        assert_eq!(filled_lines("--site", 66), ["--site"]);
+        assert_eq!(filled_lines("ab", 0), ["a", "b"]);
+    }
+
+    /// Hovers chip `ix` until its bubble shows: the bubble's text's bounds.
+    fn hover_chip(cx: &mut VisualTestContext, ix: usize) -> gpui::Bounds<gpui::Pixels> {
+        let selector: &'static str = format!("add-arg-{ix}").leak();
+        let chip = cx.debug_bounds(selector).expect("the chip");
+        cx.simulate_mouse_move(chip.center(), None, gpui::Modifiers::none());
+        cx.run_until_parked();
+        cx.simulate_mouse_move(
+            chip.center() + gpui::point(px(1.), px(0.)),
+            None,
+            gpui::Modifiers::none(),
+        );
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let tip: &'static str = format!("add-arg-tip-{ix}").leak();
+        cx.debug_bounds(tip).expect("the argument's bubble")
+    }
+
+    /// QA 453b516/03: at Settings' least size, a 200-character argument's bubble wraps at its
+    /// measure and stays in the window, its end drawn; a short one is one line.
+    #[gpui::test]
+    async fn a_long_arguments_bubble_wraps_inside_the_window(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        cx.simulate_resize(gpui::size(px(1024.), px(760.)));
+        // Hyphens, where gpui's own wrap would break and leave lines short.
+        let long: String = format!("--cql={}", "order=lastmodified-desc;".repeat(9))
+            .chars()
+            .take(200)
+            .collect();
+        fill(&a.dialog, cx, |f| {
+            command(f);
+            f.args = vec!["--site".into(), long.clone()];
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        let window = cx.update(|window, _| window.viewport_size());
+        let tip = hover_chip(cx, 1);
+        assert!(tip.size.width <= px(ARG_TIP_MEASURE), "{tip:?}");
+        assert!(
+            tip.left() >= px(0.) && tip.right() <= window.width,
+            "{tip:?} in {window:?}"
+        );
+        assert!(
+            tip.top() >= px(0.) && tip.bottom() <= window.height,
+            "{tip:?} in {window:?}"
+        );
+        let per_line = cx.update(|window, _| arg_tip_line(window));
+        let lines = long.chars().count().div_ceil(per_line);
+        assert!(lines > 1, "{per_line}");
+        assert_eq!(tip.size.height, px(16.) * lines as f32, "filled: {tip:?}");
+        // Each line but the last is full: gpui's wrap would break after a hyphen.
+        for n in 0..lines - 1 {
+            let selector: &'static str = format!("add-arg-tip-1-{n}").leak();
+            let line = cx.debug_bounds(selector).expect("a line of its own");
+            let full = px(7.2) * per_line as f32;
+            assert!((line.size.width - full).abs() <= px(1.), "{n}: {line:?}");
+        }
+
+        // A short one: one line.
+        cx.simulate_mouse_move(gpui::point(px(5.), px(5.)), None, gpui::Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        let tip = hover_chip(cx, 0);
+        assert_eq!(tip.size.height, px(16.), "one line: {tip:?}");
+    }
+
+    /// QA's stray bubble (453b516, seen once): a chip's bubble showing, × on that chip, the
+    /// pointer still: the removed argument's bubble doesn't stay. A guard: it doesn't reproduce
+    /// here, before or after this item.
+    #[gpui::test]
+    async fn a_removed_chips_bubble_goes_with_it(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, |f| {
+            command(f);
+            f.args = vec!["--".into(), "--site".into(), "acme.atlassian.net".into()];
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        hover_chip(cx, 0);
+        let remove = cx.debug_bounds("add-arg-remove-0").expect("its ×");
+        cx.simulate_mouse_move(remove.center(), None, gpui::Modifiers::none());
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("add-arg-tip-0").is_some(),
+            "the bubble shows over its ×"
+        );
+        cx.simulate_click(remove.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+        assert_eq!(
+            flow(&a.dialog, cx, |d, _| d.add.fields().args.clone()),
+            ["--site", "acme.atlassian.net"]
+        );
+        for _ in 0..3 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(300));
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            assert!(
+                cx.debug_bounds("add-arg-tip-0").is_none(),
+                "no bubble stays"
+            );
+        }
     }
 
     /// The daemon goes while the form is open: Continue is disabled and nothing is sent.
@@ -2680,7 +2894,7 @@ pub(crate) mod tests {
 
         let row = flow(&a.dialog, cx, |d, cx| {
             (
-                d.add.fields.env[0].clone(),
+                d.add.fields().env[0].clone(),
                 d.env[0].value.read(cx).value().to_string(),
             )
         });

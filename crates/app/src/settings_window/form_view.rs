@@ -22,12 +22,12 @@ use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use super::bridge_pages::{group, group_row};
 use crate::api::client::CallError;
 use crate::api::store::{self, Store};
-use crate::assets::MONO;
 use crate::bridges::form::{Draft, FieldKind, SecretEdit, SettingsForm};
 use crate::bridges::words;
 use crate::theme::States;
 use crate::ui::{
-    self, ButtonHeight, ButtonKind, ButtonState, Choice, ChoiceAt, FieldLook, icon, text,
+    self, ButtonHeight, ButtonKind, ButtonState, Choice, ChoiceAt, FieldLook, StyledExt as _, icon,
+    text,
 };
 
 /// The width of a field's control column, as the mock's `.fc`.
@@ -801,7 +801,7 @@ impl FormView {
                 .py_0()
                 .text_size(px(12.))
                 .line_height(px(20.))
-                .font_family(MONO);
+                .mono();
             part = part
                 .child(
                     div()
@@ -1630,7 +1630,7 @@ fn area_field(
         .py_0()
         .text_size(px(12.))
         .line_height(px(20.))
-        .font_family(MONO);
+        .mono();
     ui::field_box(
         FieldLook {
             focused: focused || look.focused,

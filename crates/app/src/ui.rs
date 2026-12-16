@@ -50,6 +50,14 @@ pub fn icon(name: &str, size: u32, color: Hsla) -> gpui::Svg {
         .text_color(color)
 }
 
+/// `StyledExt::mono`'s font, for text shaped by hand.
+pub fn mono_font() -> gpui::Font {
+    gpui::Font {
+        features: FontFeatures::disable_ligatures(),
+        ..gpui::font(crate::assets::MONO)
+    }
+}
+
 pub trait StyledExt: Styled + Sized {
     /// A window's text: Inter 13, the theme's foreground, and the emoji font behind it.
     fn window_text(mut self, cx: &App) -> Self {
@@ -57,6 +65,13 @@ pub trait StyledExt: Styled + Sized {
         self.font_family(SANS)
             .text_size(px(13.))
             .text_color(cx.theme().foreground)
+    }
+
+    /// Mono that shows what it holds: JetBrains Mono with its ligatures off, so `>=`, `->` and
+    /// `!=` read as typed, not as one glyph. Every mono text goes through it (or `mono_font`).
+    fn mono(self) -> Self {
+        self.font_family(crate::assets::MONO)
+            .font_features(FontFeatures::disable_ligatures())
     }
 
     /// Tabular figures, for numbers that line up.
@@ -957,7 +972,7 @@ pub fn text_field(
         .px_0()
         .py_0()
         .text_size(px(size))
-        .when(mono, |s| s.font_family(crate::assets::MONO));
+        .when(mono, |s| s.mono());
     field_box(
         FieldLook {
             focused: focused || look.focused,
@@ -1146,6 +1161,63 @@ pub(crate) mod tests {
     use gpui_component::{Theme, ThemeMode};
 
     use super::*;
+
+    /// QA 453b516: mono shows what it holds. The helper sets the face with its ligatures off,
+    /// so `>=` stays two characters.
+    #[test]
+    fn mono_is_the_mono_face_with_its_ligatures_off() {
+        let mut styled = gpui::div().mono();
+        let text = &styled.style().text;
+        assert_eq!(
+            text.font_family.as_ref().map(|f| f.as_ref()),
+            Some(crate::assets::MONO)
+        );
+        let features = text.font_features.clone().unwrap_or_default();
+        assert_eq!(features.is_calt_enabled(), Some(false));
+        let font = mono_font();
+        assert_eq!(font.family.as_ref(), crate::assets::MONO);
+        assert_eq!(font.features.is_calt_enabled(), Some(false));
+    }
+
+    /// Every mono text goes through `StyledExt::mono` or `mono_font`: no other line of the app's
+    /// source sets a font to the mono face.
+    #[test]
+    fn the_mono_face_is_set_only_through_the_helper() {
+        // Built, so this test's own text doesn't match.
+        let name = ["MO", "NO"].concat();
+        let sets = [["font_", "family("].concat(), ["font", "("].concat()];
+        let helpers = [
+            ["..gpui::font(crate::assets::", &name, ")"].concat(),
+            ["self.font_family(crate::assets::", &name, ")"].concat(),
+        ];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = vec![src];
+        let mut found = Vec::new();
+        while let Some(path) = files.pop() {
+            if path.is_dir() {
+                files.extend(std::fs::read_dir(&path).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            if path.extension().is_none_or(|e| e != "rs") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                if line.contains(&name) && sets.iter().any(|s| line.contains(s.as_str())) {
+                    found.push((path.clone(), n + 1, line.trim().to_owned()));
+                }
+            }
+        }
+        let elsewhere: Vec<_> = found
+            .iter()
+            .filter(|(path, _, line)| !(path.ends_with("ui.rs") && helpers.contains(line)))
+            .collect();
+        assert!(
+            elsewhere.is_empty(),
+            "set mono with .mono() or mono_font(): {elsewhere:#?}"
+        );
+        assert_eq!(found.len(), 2, "the two helpers: {found:#?}");
+    }
 
     /// Primary buttons in each height and state, each beside the label set as DESIGN sets a
     /// button's text, and each counting its clicks.

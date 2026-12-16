@@ -92,6 +92,16 @@ pub struct Fields {
     pub address: String,
 }
 
+/// What the form's text inputs hold: each field's, and each variable's name and value, in order.
+#[derive(Default)]
+pub struct Typed {
+    pub name: String,
+    pub program: String,
+    pub folder: String,
+    pub address: String,
+    pub env: Vec<(String, Zeroizing<String>)>,
+}
+
 /// Where a problem is shown: under its field, or under the form.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Field {
@@ -312,7 +322,9 @@ pub enum Outcome {
 #[derive(Debug)]
 pub struct Add {
     pub step: Step,
-    pub fields: Fields,
+    /// The form. Every change goes through a method (`typed`, `push_arg`, …), each behind
+    /// `edited_at` or `cleared`, so none can leave the keyring's line or the form's problem.
+    fields: Fields,
     /// The id the flow registers under; set at the first Continue.
     id: Option<BridgeId>,
     /// Ids found taken by other bridges: never tried again.
@@ -489,10 +501,128 @@ impl Add {
                 .any(|r| r.secret && !r.value.is_empty())
     }
 
-    /// The person edited a field: its problem goes.
-    pub fn edited(&mut self, field: Field) {
-        self.problems.retain(|p| *p != field && *p != Field::Form);
+    /// The form as the person has it.
+    pub fn fields(&self) -> &Fields {
+        &self.fields
+    }
+
+    #[cfg(test)]
+    pub fn fields_mut(&mut self) -> &mut Fields {
+        &mut self.fields
+    }
+
+    /// Any change to the form: the daemon's last answer about it no longer holds, so the
+    /// keyring's line and the form's own problem go.
+    fn cleared(&mut self) {
+        self.problems.retain(|p| *p != Field::Form);
         self.keyring = None;
+    }
+
+    /// The person changed `field`: its own problem goes too.
+    fn edited_at(&mut self, field: Field) {
+        self.problems.retain(|p| *p != field);
+        self.cleared();
+    }
+
+    /// What the form's inputs hold now. Only what differs from the flow's is a change, so
+    /// reading them before Continue clears nothing.
+    pub fn typed(&mut self, typed: Typed) {
+        let f = &mut self.fields;
+        let mut changed = Vec::new();
+        for (held, now, field) in [
+            (&mut f.name, typed.name, Field::Name),
+            (&mut f.program, typed.program, Field::Program),
+            (&mut f.folder, typed.folder, Field::Folder),
+            (&mut f.address, typed.address, Field::Address),
+        ] {
+            if *held != now {
+                *held = now;
+                changed.push(field);
+            }
+        }
+        for (ix, (row, (name, value))) in f.env.iter_mut().zip(typed.env).enumerate() {
+            if row.name != name {
+                row.name = name;
+                changed.push(Field::EnvName(ix));
+            }
+            if *row.value != *value {
+                row.value = value;
+                changed.push(Field::EnvValue(ix));
+            }
+        }
+        for field in changed {
+            self.edited_at(field);
+        }
+    }
+
+    /// An argument added at the end.
+    pub fn push_arg(&mut self, word: String) {
+        self.fields.args.push(word);
+        self.edited_at(Field::Arg(self.fields.args.len() - 1));
+    }
+
+    /// The argument at `ix` taken out: its problem goes, and those after it move up with
+    /// their arguments.
+    pub fn remove_arg(&mut self, ix: usize) {
+        if ix >= self.fields.args.len() {
+            return;
+        }
+        self.fields.args.remove(ix);
+        self.problems = self
+            .problems
+            .iter()
+            .filter_map(|p| match *p {
+                Field::Arg(i) if i == ix => None,
+                Field::Arg(i) if i > ix => Some(Field::Arg(i - 1)),
+                p => Some(p),
+            })
+            .collect();
+        self.cleared();
+    }
+
+    /// Mode: the form's fields change with it, so every problem goes.
+    pub fn set_kind(&mut self, kind: Kind) {
+        if self.fields.kind != kind {
+            self.fields.kind = kind;
+            self.problems.clear();
+            self.cleared();
+        }
+    }
+
+    /// The lock on variable `ix`: a secret, kept in the keyring, or not. One already kept,
+    /// opened, is to be typed again. Its new state, if there is such a variable.
+    pub fn toggle_secret(&mut self, ix: usize) -> Option<bool> {
+        let row = self.fields.env.get_mut(ix)?;
+        row.secret = !row.secret;
+        row.kept = false;
+        let secret = row.secret;
+        self.edited_at(Field::EnvValue(ix));
+        Some(secret)
+    }
+
+    /// A variable added at the end.
+    pub fn push_env(&mut self, row: EnvRow) {
+        self.fields.env.push(row);
+        self.cleared();
+    }
+
+    /// Variable `ix` taken out: its problems go, and those after it move up with their rows.
+    pub fn remove_env(&mut self, ix: usize) {
+        if ix >= self.fields.env.len() {
+            return;
+        }
+        self.fields.env.remove(ix);
+        let up = |i: usize| (i != ix).then(|| if i > ix { i - 1 } else { i });
+        self.problems = self
+            .problems
+            .iter()
+            .filter_map(|p| match *p {
+                Field::EnvName(i) => up(i).map(Field::EnvName),
+                Field::EnvValue(i) => up(i).map(Field::EnvValue),
+                p => Some(p),
+            })
+            .collect();
+        self.cleared();
     }
 
     /// Continue, or Done on the last step.
@@ -887,6 +1017,22 @@ mod tests {
 
     const SECRET: &str = "s3cr3t-confluence-token";
 
+    /// What the inputs would hold for `add`'s form as it is.
+    fn typed_as(add: &Add) -> Typed {
+        let f = add.fields();
+        Typed {
+            name: f.name.clone(),
+            program: f.program.clone(),
+            folder: f.folder.clone(),
+            address: f.address.clone(),
+            env: f
+                .env
+                .iter()
+                .map(|r| (r.name.clone(), r.value.clone()))
+                .collect(),
+        }
+    }
+
     fn now() -> Timestamp {
         "2026-12-16T09:00:00Z".parse().unwrap()
     }
@@ -1006,7 +1152,9 @@ mod tests {
         assert_eq!(add.step, Step::Form);
         assert!(add.problems.is_empty());
         assert!(!add.busy(), "Continue tries again");
-        add.edited(Field::Name);
+        let mut typed = typed_as(&add);
+        typed.name.push('!');
+        add.typed(typed);
         assert_eq!(add.keyring, None);
         add.answered(
             Called::Register,
@@ -1016,6 +1164,62 @@ mod tests {
         );
         assert!(registered(add.next(&[])).id.is_some(), "registers again");
         assert_eq!(add.keyring, None, "gone with Continue");
+    }
+
+    /// QA 453b516/02: every change to the form clears the keyring's line and the form's own
+    /// problem, not typing alone.
+    #[test]
+    fn every_change_to_the_form_clears_the_keyrings_line_and_the_forms_problem() {
+        type Change = fn(&mut Add);
+        let changes: [(&str, Change); 7] = [
+            ("typing", |add| {
+                let mut typed = typed_as(add);
+                typed.program.push('x');
+                add.typed(typed);
+            }),
+            ("a chip added", |add| add.push_arg("--verbose".into())),
+            ("a chip removed", |add| add.remove_arg(0)),
+            ("Mode switched", |add| add.set_kind(Kind::Url)),
+            ("a lock toggled", |add| {
+                add.toggle_secret(0);
+            }),
+            ("a variable added", |add| add.push_env(EnvRow::default())),
+            ("a variable removed", |add| add.remove_env(1)),
+        ];
+        for (what, change) in changes {
+            let mut add = command();
+            add.keyring = Some(KeyringFailure::Refused);
+            add.problems = vec![Field::Form];
+            change(&mut add);
+            assert_eq!(add.keyring, None, "{what}");
+            assert!(!add.problems.contains(&Field::Form), "{what}");
+        }
+        // Mode changes the form's fields: every problem goes.
+        let mut add = command();
+        add.problems = vec![Field::Program, Field::Arg(0), Field::EnvName(0)];
+        add.set_kind(Kind::Url);
+        assert_eq!(add.problems, []);
+        // Reading the inputs as they are (before Continue) changes nothing, so clears nothing.
+        let mut add = command();
+        add.keyring = Some(KeyringFailure::Refused);
+        add.problems = vec![Field::Form, Field::Program];
+        add.typed(typed_as(&add));
+        assert_eq!(add.keyring, Some(KeyringFailure::Refused));
+        assert_eq!(add.problems, [Field::Form, Field::Program]);
+    }
+
+    /// A removed row's problem goes; those after it move up with their rows.
+    #[test]
+    fn a_removal_moves_the_problems_after_it_up() {
+        let mut add = command();
+        add.push_arg("third".into());
+        add.problems = vec![Field::Arg(0), Field::Arg(2), Field::Name];
+        add.remove_arg(0);
+        assert_eq!(add.problems, [Field::Arg(1), Field::Name]);
+        add.push_env(EnvRow::default());
+        add.problems = vec![Field::EnvValue(1), Field::EnvName(2), Field::EnvName(0)];
+        add.remove_env(0);
+        assert_eq!(add.problems, [Field::EnvValue(0), Field::EnvName(1)]);
     }
 
     #[test]
@@ -1095,7 +1299,9 @@ mod tests {
         add.fields.address = "https://wiki.acme.dev".into();
         assert_eq!(add.next(&[]), None);
         assert_eq!(add.problems, [Field::Address]);
-        add.edited(Field::Address);
+        let mut typed = typed_as(&add);
+        typed.address = "http://127.0.0.1:1".into();
+        add.typed(typed);
         assert!(add.problems.is_empty());
     }
 

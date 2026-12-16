@@ -203,6 +203,9 @@ pub struct RunResult {
     /// Why the session couldn't start (`sandbox_required_unavailable` for a coder on a
     /// host without the sandbox).
     pub startup_failure_reason: Option<String>,
+    /// The models it used, as `modelUsage` names them (`claude-haiku-5-5`).
+    #[serde(default)]
+    pub models: Vec<String>,
 }
 
 /// A tool call waiting for the host's answer (`can_use_tool`).

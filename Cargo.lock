@@ -322,6 +322,7 @@ version = "0.1.0"
 dependencies = [
  "armageddon-agents",
  "armageddon-proto",
+ "getrandom 0.4.4",
  "libc",
  "proptest",
  "regex",

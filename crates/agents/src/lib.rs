@@ -9,9 +9,11 @@ pub mod claude;
 pub mod fake;
 pub mod model;
 pub mod probe;
+pub mod prompt;
 pub mod roles;
 pub mod runtime;
 pub mod spec;
+pub mod triage;
 
 pub use model::{
     AgentEvent, BuiltinTool, McpTool, PermissionAnswer, PermissionRequest, RequestId, Role,

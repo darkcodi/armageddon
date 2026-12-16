@@ -107,6 +107,33 @@ async fn structured_output_becomes_the_type() {
 }
 
 #[tokio::test]
+async fn the_model_and_the_version_are_read_for_every_call() {
+    let d = Dirs::new(&json!({ "inference": [result(json!({
+        "structured_output": {"kind": "fyi", "needs_reply": false},
+        "modelUsage": {"claude-haiku-5-5": {"inputTokens": 3}}
+    }))] }));
+    let inf = ClaudeInference::new(fake_claude(), d.parent_env());
+    for n in 1..=2 {
+        let g = within(
+            MINUTE,
+            "the call",
+            generate::<Triage>(&inf, request(&d, MINUTE)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(g.model.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(g.version.as_deref(), Some("9.9.9 (Fake Claude)"));
+        let log = std::fs::read_to_string(d.log.join("version.log")).unwrap();
+        // Once for each call, in the call's folder.
+        assert_eq!(log.lines().count(), n, "{log}");
+        assert!(
+            log.lines().all(|l| std::path::Path::new(l) == d.work),
+            "{log}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn output_of_another_shape_is_a_mismatch() {
     let (_d, r) = call(
         json!([result(

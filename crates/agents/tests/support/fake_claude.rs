@@ -151,6 +151,15 @@ fn run() -> Res<u8> {
             }
             std::thread::sleep(Duration::from_millis(ms));
         }
+        // Each `--version` adds a line to `version.log`, so a test can count them.
+        if let Some(log) = std::env::var_os("FAKE_CLAUDE_LOG") {
+            fs::create_dir_all(&log)?;
+            let mut f = fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(Path::new(&log).join("version.log"))?;
+            writeln!(f, "{}", std::env::current_dir()?.display())?;
+        }
         println!("9.9.9 (Fake Claude)");
         return Ok(0);
     }

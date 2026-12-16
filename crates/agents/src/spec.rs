@@ -20,6 +20,15 @@ impl Budget {
         }
     }
 
+    /// A budget written in the code. Used in a `const`, it is checked when compiled.
+    pub const fn fixed(usd: f64) -> Self {
+        assert!(
+            usd.is_finite() && usd > 0.0,
+            "a budget is dollars, more than 0"
+        );
+        Self(usd)
+    }
+
     pub fn as_usd(self) -> f64 {
         self.0
     }

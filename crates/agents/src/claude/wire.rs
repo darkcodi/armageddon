@@ -194,6 +194,11 @@ fn result(v: &Value) -> RunResult {
             .cloned()
             .unwrap_or_default(),
         startup_failure_reason: str_of(v, "startup_failure_reason"),
+        models: v
+            .get("modelUsage")
+            .and_then(Value::as_object)
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default(),
     }
 }
 

@@ -33,12 +33,16 @@ pub trait Inference: Send + Sync {
     ) -> BoxFuture<'_, Result<Generated<Value>, InferenceError>>;
 }
 
-/// A call's answer, with what it cost.
+/// A call's answer, with what it cost and what answered it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Generated<T> {
     pub value: T,
     pub cost_usd: Option<f64>,
     pub usage: Usage,
+    /// The model that answered, as the runtime names it (`claude-haiku-5-5`).
+    pub model: Option<String>,
+    /// The runtime's version at the time of the call (`2.1.348 (Claude Code)`).
+    pub version: Option<String>,
 }
 
 /// The JSON Schema `T` is asked for in.
@@ -64,6 +68,8 @@ where
         value,
         cost_usd: g.cost_usd,
         usage: g.usage,
+        model: g.model,
+        version: g.version,
     })
 }
 

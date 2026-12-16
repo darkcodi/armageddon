@@ -32,10 +32,11 @@ fn decode<T: std::fmt::Display>(what: &'static str) -> impl Fn(T) -> StoreError 
     move |e| StoreError::decode(what, e)
 }
 
-/// The bridges that are registered and not being removed, by id.
+/// The bridges that are registered and not being removed, in the order they were added.
 fn registered(conn: &Connection) -> Result<Vec<BridgeId>, StoreError> {
-    let mut stmt =
-        conn.prepare_cached("SELECT bridge_id FROM bridges WHERE removing = 0 ORDER BY bridge_id")?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT bridge_id FROM bridges WHERE removing = 0 ORDER BY created_at, bridge_id",
+    )?;
     let ids = stmt
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<Result<Vec<_>, _>>()?;

@@ -255,10 +255,7 @@ impl Task {
                 let (hub, snapshot) = if coverage {
                     (&self.coverage_hub, Snapshot::Coverage(self.all_scopes()))
                 } else {
-                    (
-                        &self.bridges_hub,
-                        Snapshot::Bridges(self.bridges.values().cloned().collect()),
-                    )
+                    (&self.bridges_hub, Snapshot::Bridges(self.listed()))
                 };
                 let subscribed = Subscribed::new(hub.seq(), &snapshot)
                     .map(|subscribed| Subscription {
@@ -270,7 +267,7 @@ impl Task {
                 let _ = reply.send(subscribed);
             }
             Ask::Bridges(reply) => {
-                let _ = reply.send(self.bridges.values().cloned().collect());
+                let _ = reply.send(self.listed());
             }
             Ask::Bridge(id, reply) => {
                 let _ = reply.send(self.bridges.get(&id).cloned());
@@ -279,6 +276,14 @@ impl Task {
                 let _ = reply.send(self.all_scopes());
             }
         }
+    }
+
+    /// Every bridge, in the order they were added, the oldest first (the app's order, which a
+    /// relaunch keeps); bridges added at the same time by id.
+    fn listed(&self) -> Vec<Bridge> {
+        let mut bridges: Vec<Bridge> = self.bridges.values().cloned().collect();
+        bridges.sort_by(|a, b| (a.registered_at, &a.id).cmp(&(b.registered_at, &b.id)));
+        bridges
     }
 
     fn all_scopes(&self) -> Vec<ScopeSummary> {

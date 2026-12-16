@@ -707,3 +707,53 @@ async fn last_heard_from_never_goes_back_and_is_the_daemon_s_own_time() {
     assert!(pushed <= jiff::Timestamp::now(), "{pushed}");
     h.stop_now().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_bridges_keep_the_order_they_were_added_in_across_a_restart() {
+    let mut h = Harness::start(Options::default()).await;
+    let mut app = h.app().await;
+    let fakes = [Fake::start().await, Fake::start().await];
+    // Ids that sort the other way.
+    for (id, fake) in ["zeta", "alpha"].into_iter().zip(&fakes) {
+        app.ok("bridges.register", url(id, id, &fake.url)).await;
+        let (status, _) = h.push(id, "/v1/hello", &common::hello(&fake.url)).await;
+        assert_eq!(status, 200);
+    }
+    let ids = |list: &Value| -> Vec<String> {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|b| b["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let bridges_of = |scopes: &Value| -> Vec<String> {
+        let mut seen: Vec<String> = Vec::new();
+        for s in scopes.as_array().unwrap() {
+            let b = s["bridge"].as_str().unwrap().to_owned();
+            if seen.last() != Some(&b) {
+                seen.push(b);
+            }
+        }
+        seen
+    };
+    for round in ["before a restart", "after"] {
+        let list = app.ok("bridges.list", json!({})).await;
+        assert_eq!(ids(&list["bridges"]), ["zeta", "alpha"], "{round}: {list}");
+        let subscribed = app.ok("subscribe", json!({"topic": "bridges"})).await;
+        assert_eq!(
+            ids(&subscribed["snapshot"]),
+            ["zeta", "alpha"],
+            "{round}: {subscribed}"
+        );
+        app.ok("unsubscribe", json!({"topic": "bridges"})).await;
+        let coverage = app.ok("coverage", json!({})).await;
+        assert_eq!(
+            bridges_of(&coverage["scopes"]),
+            ["zeta", "alpha"],
+            "{round}: {coverage}"
+        );
+        h.restart().await;
+        app = h.app().await;
+    }
+    h.stop_now().await;
+}

@@ -569,7 +569,8 @@ pub enum LogLevel {
     Error,
 }
 
-/// `bridges.list`'s params: none.
+/// `bridges.list`'s params: none. It answers every bridge in the order they were added, the
+/// oldest first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListBridges {}
 

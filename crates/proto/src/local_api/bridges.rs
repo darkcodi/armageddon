@@ -68,7 +68,8 @@ pub struct Command {
     pub args: Vec<String>,
     #[serde(default, deserialize_with = "or_default")]
     pub env: Vec<EnvVar>,
-    /// The working folder; the bridge's state folder when `None`.
+    /// The working folder as the person entered it (`~/bridges/x`), shown as is. The daemon
+    /// runs the bridge in the absolute folder it resolves; in its state folder when `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
 }

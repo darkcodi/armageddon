@@ -175,7 +175,22 @@ pub fn status(facts: &Facts, previous: Option<&BridgeStatus>) -> BridgeStatus {
             };
         }
     };
-    own_state(own, |name| keep(name, own.at))
+    // Back from another state (unreachable, say), it starts with the fact that ended that one:
+    // the newest of its own report, the other's start and the last health answer. A status is
+    // recomputed on every fact, so ok → unreachable → ok has a fresh `since` each time.
+    let from = match previous {
+        Some(p) => [
+            Some(own.at),
+            Some(p.since().as_jiff()),
+            facts.health.last.as_ref().map(|h| h.at),
+        ]
+        .into_iter()
+        .flatten()
+        .max()
+        .unwrap_or(own.at),
+        None => own.at,
+    };
+    own_state(own, |name| keep(name, from))
 }
 
 fn own_state(r: &Reported, since: impl Fn(&str) -> armageddon_proto::Timestamp) -> BridgeStatus {
@@ -614,8 +629,14 @@ mod tests {
             ..base()
         };
         assert_eq!(status(&degraded, Some(&first)).since(), pt(20));
-        // Unreachable, then reachable again: since is the fact's, not the old state's.
+        // Unreachable at 10:25, then a health answer at 10:27: ok again, since 10:27, not the
+        // hello's 10:02.
         let lost = status(&unreachable(base()), Some(&first));
-        assert_eq!(status(&base(), Some(&lost)), ok(2));
+        assert_eq!(lost.since(), pt(25));
+        let mut back = base();
+        back.health.last = Some(said(27, BridgeState::Ok, None, None));
+        assert_eq!(status(&back, Some(&lost)), ok(27));
+        // With no answer to go by, no earlier than the state it ends.
+        assert_eq!(status(&base(), Some(&lost)), ok(25));
     }
 }

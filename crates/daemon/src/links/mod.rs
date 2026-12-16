@@ -36,7 +36,7 @@ use armageddon_bridge::{BridgeClient, Timeouts};
 use armageddon_core::bridge_state::{self, Facts, Health, Process, Reported};
 use armageddon_core::store::StoredHello;
 use armageddon_core::token::Token;
-use armageddon_proto::local_api::bridges::BlockedReason;
+use armageddon_proto::local_api::bridges::{BlockedReason, HelloFacts};
 use armageddon_proto::local_api::{ApiError, ApiErrorCode, BridgeStatus};
 use armageddon_proto::vocab::RequestKind;
 use armageddon_proto::{BridgeId, BridgeState, Hello, LoopbackUrl, Revision, ScopeId};
@@ -95,6 +95,8 @@ pub struct Known {
     pub scopes: Vec<ScopeId>,
     pub settings_schema: Option<Value>,
     pub schemas: Schemas,
+    /// What the local API shows of it.
+    pub facts: HelloFacts,
 }
 
 impl Known {
@@ -109,6 +111,7 @@ impl Known {
             scopes: hello.scopes.iter().map(|s| s.id.clone()).collect(),
             settings_schema: hello.settings_schema.clone(),
             schemas,
+            facts: HelloFacts::from_hello(hello, at.into()),
         }
     }
 }
@@ -607,7 +610,8 @@ impl Links {
                         restart_at,
                         last_lines: self.supervisor.tail(id, LAST_LINES),
                     }),
-                    None,
+                    // Its last process's, as `bridges.get`'s golden shows an exited one.
+                    Some(started_at),
                 ),
                 Some(RunState::Stopping | RunState::Stopped) | None => (Some(Process::Idle), None),
             }

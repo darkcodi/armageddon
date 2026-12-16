@@ -38,7 +38,8 @@ pub struct CommandSpec {
     /// shell's.
     pub path: String,
     pub args: Vec<String>,
-    /// The working folder; the bridge's state folder when `None`.
+    /// The working folder as the person entered it (`/srv/x`, `~/wiki`), resolved at each
+    /// start; the bridge's state folder when `None`.
     pub cwd: Option<String>,
     /// Its own variables, in order.
     pub env: Vec<EnvVar>,

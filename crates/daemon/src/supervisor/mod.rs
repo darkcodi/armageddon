@@ -337,6 +337,12 @@ impl Supervisor {
             .unwrap_or_default()
     }
 
+    /// The `seq` of the bridge's newest log line, kept or not; 0 before its first.
+    pub fn log_seq(&self, id: &BridgeId) -> u64 {
+        let log = lock(&self.logs).get(id).cloned();
+        log.map_or(0, |l| lock(&l).ring().last_seq())
+    }
+
     /// The newest `n` lines of the bridge's log and every line after them, for its
     /// `bridge_log:<id>` topic. A bridge that hasn't run yet has an empty log, which its first
     /// run writes to.

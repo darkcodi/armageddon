@@ -4,7 +4,9 @@
 // Each test file uses its own part of this.
 #![allow(dead_code)]
 
+pub mod api;
 pub mod fake;
+pub mod golden;
 pub mod shapes;
 
 use std::path::Path;

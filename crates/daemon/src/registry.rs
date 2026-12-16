@@ -840,13 +840,17 @@ impl Registry {
                         "an argument can't hold NUL",
                     ));
                 }
-                let cwd = match cwd.map(|c| c.trim().to_owned()).filter(|c| !c.is_empty()) {
-                    Some(cwd) => Some(
-                        absolute_folder(&cwd, home)
-                            .map_err(|why| RegistryError::invalid("mode.cwd", why))?,
-                    ),
-                    None => None,
-                };
+                // Kept as entered (`~/wiki`), as the program is, so the app finds what it sent;
+                // resolved at each start.
+                let cwd = cwd.map(|c| c.trim().to_owned()).filter(|c| !c.is_empty());
+                if let Some(cwd) = &cwd {
+                    let folder = absolute_folder(cwd, home)
+                        .map_err(|why| RegistryError::invalid("mode.cwd", why))?;
+                    // Checked now, so the add flow says so; a folder gone later fails the start.
+                    if !Path::new(&folder).is_dir() {
+                        return Err(RegistryError::invalid("mode.cwd", "no folder there"));
+                    }
+                }
                 let was_secret = |name: &str| {
                     old.is_some_and(|o| {
                         o.env
@@ -986,13 +990,23 @@ impl Registry {
             };
             env.push((var.name, value));
         }
+        let cwd = match spec.cwd {
+            Some(cwd) => match absolute_folder(&cwd, self.lookup.home.as_deref()) {
+                Ok(cwd) => Some(PathBuf::from(cwd)),
+                Err(why) => {
+                    self.set_error(id, Some(BridgeError::Start(format!("its folder: {why}"))));
+                    return Err(RegistryError::invalid("mode.cwd", why));
+                }
+            },
+            None => None,
+        };
         Ok(Launch {
             id: id.clone(),
             command: BridgeCommand {
                 program: spec.path,
                 args: spec.args,
                 env,
-                cwd: spec.cwd.map(PathBuf::from),
+                cwd,
             },
             token: item.token.clone(),
         })

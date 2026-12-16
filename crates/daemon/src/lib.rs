@@ -1,7 +1,9 @@
 //! `armageddond`'s library: the parts the binary is made of, reachable from the
 //! integration tests.
 
+pub mod api;
 pub mod changes;
+pub mod daemon;
 pub mod ingest;
 pub mod keyring;
 pub mod links;

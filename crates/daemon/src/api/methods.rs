@@ -1,0 +1,387 @@
+//! The methods (plan §3.3), each answered from the registry, Links, the supervisor, the store or
+//! the topics task. `hello`, `subscribe` and `unsubscribe` belong to the connection
+//! (`super::conn`).
+//!
+//! **Refusals and their paths.** `invalid_params` names the field it is about in `path`, a
+//! contract the app builds its forms on:
+//!
+//! | Path | Method | Why |
+//! | --- | --- | --- |
+//! | `id` | `bridges.register` | not in SPEC §6.3's grammar |
+//! | `id` | `bridges.token` | a command-mode bridge: its token is never shown |
+//! | `id` | `bridges.restart` | a URL-mode bridge: whoever runs it restarts it |
+//! | `name` | `register`, `update` | empty |
+//! | `mode.program` | `register`, `update` | empty, relative, not on the daemon's PATH, or NUL |
+//! | `mode.args[i]` | `register`, `update` | holds NUL |
+//! | `mode.cwd` | `register`, `update` | relative, or `~/` with no HOME |
+//! | `mode.env[i].name` | `register`, `update` | empty, `=` or NUL, `ARMAGEDDON_*`, or given twice |
+//! | `mode.env[i].value` | `register`, `update` | NUL; or no value, with none to keep |
+//! | `mode.base_url` | `register`, `update` | not a loopback URL (the params' own check) |
+//! | `scopes[i]` | `bridges.scan_now` | not one of the bridge's scopes |
+//! | `from` | `coverage` | not before `to` |
+//!
+//! A refusal's `message` never holds a value: a secret's least of all.
+
+use std::time::Duration;
+
+use armageddon_core::store::{Mode as StoredMode, SearchQuery};
+use armageddon_proto::local_api::bridges::{
+    BridgeList, BridgeToken, LogPage, RegisterBridge, ScanStarted, TokenReveal, UpdateBridge,
+};
+use armageddon_proto::local_api::coverage::{CoverageReport, DEFAULT_RANGE};
+use armageddon_proto::local_api::events::{FoundEvent, SearchResult};
+use armageddon_proto::local_api::status::Status;
+use armageddon_proto::local_api::{
+    API_VERSION, ApiError, ApiErrorCode, Empty, MAX_LINE, NewMode, Params,
+};
+use armageddon_proto::{BridgeId, Timestamp};
+use serde::Serialize;
+use serde_json::Value;
+
+use super::Ctx;
+use super::view;
+use crate::registry::{Changed, NewBridge, NewMode as RegistryMode, NewVar, RegistryError};
+use crate::store::StoreCallError;
+use crate::supervisor::RunState;
+
+/// How long `bridges.register`, `update` and `set_enabled` wait for a command bridge's process
+/// to start, so their answer has `process_started_at`, as their goldens do.
+const SPAWN_WAIT: Duration = Duration::from_secs(2);
+
+/// What a page of a list may take of a line: the rest is the answer around it.
+const PAGE_BUDGET: usize = MAX_LINE - 64 * 1024;
+
+/// Answers one call.
+pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
+    match params {
+        Params::Hello(_) | Params::Subscribe(_) | Params::Unsubscribe(_) => Err(ApiError::new(
+            ApiErrorCode::Internal,
+            "answered by the connection",
+        )),
+        // M4's methods, until this daemon serves them: as any method it doesn't have. Each is
+        // named, so a method added to proto stops the build here.
+        params @ (Params::WorkstreamsList(_)
+        | Params::WorkstreamsGet(_)
+        | Params::WorkstreamsTimeline(_)
+        | Params::ProposalsGet(_)
+        | Params::ProposalsList(_)
+        | Params::ActivityList(_)
+        | Params::AutonomyGet(_)
+        | Params::BridgesRecent(_)
+        | Params::ProposalsDefer(_)
+        | Params::ProposalsReject(_)
+        | Params::ProposalsDismiss(_)
+        | Params::ProposalsRestore(_)
+        | Params::ProposalsFeedback(_)
+        | Params::ProposalsCancelCountdown(_)
+        | Params::ProposalsSaveDraft(_)
+        | Params::ProposalsRecheck(_)
+        | Params::WorkstreamsNote(_)
+        | Params::WorkstreamsWatch(_)
+        | Params::WorkstreamsMarkLooked(_)
+        | Params::WorkstreamsSetState(_)
+        | Params::CommitmentsAdd(_)
+        | Params::BridgesCheckAction(_)
+        | Params::DevPropose(_)
+        | Params::ProposalsApprove(_)
+        | Params::ProposalsEditAndApprove(_)
+        | Params::ProposalsApproveGroup(_)
+        | Params::ProposalsAnswerUnknown(_)
+        | Params::SuggestionsAccept(_)
+        | Params::AutonomySet(_)
+        | Params::AutonomyRemoveOverride(_)) => {
+            Err(ApiError::unknown_method(params.method().as_str()))
+        }
+        Params::Status(_) => ok(&status(ctx).await?),
+        Params::BridgesList(_) => ok(&BridgeList {
+            bridges: ctx.topics.bridges().await.map_err(stopping)?,
+        }),
+        Params::BridgesGet(p) => ok(&bridge(ctx, &p.id).await?),
+        Params::BridgesRegister(p) => {
+            let id = register(ctx, p).await?;
+            ok(&bridge(ctx, &id).await?)
+        }
+        Params::BridgesUpdate(p) => {
+            let id = p.id.clone();
+            ctx.registry
+                .update(changed(p))
+                .await
+                .map_err(registry_error)?;
+            spawned(ctx, &id).await;
+            ok(&bridge(ctx, &id).await?)
+        }
+        Params::BridgesSetEnabled(p) => {
+            ctx.registry
+                .set_enabled(&p.id, p.enabled)
+                .await
+                .map_err(registry_error)?;
+            spawned(ctx, &p.id).await;
+            ok(&bridge(ctx, &p.id).await?)
+        }
+        Params::BridgesRegenerateToken(p) => {
+            ctx.registry
+                .regenerate(&p.id)
+                .await
+                .map_err(registry_error)?;
+            ok(&Empty {})
+        }
+        Params::BridgesRemove(p) => {
+            ctx.registry.remove(&p.id).await.map_err(registry_error)?;
+            ctx.status_board.forget(&p.id);
+            ok(&Empty {})
+        }
+        Params::BridgesToken(p) => {
+            let token = ctx.registry.token(&p.id).await.map_err(registry_error)?;
+            ok(&TokenReveal {
+                token: BridgeToken::new(token.expose()),
+            })
+        }
+        Params::BridgesTest(p) => {
+            known(ctx, &p.id)?;
+            ok(&ctx.registry.links().test(&p.id).await?)
+        }
+        Params::BridgesScanNow(p) => {
+            known(ctx, &p.id)?;
+            let request_id = ctx.registry.links().scan_now(&p.id, p.scopes).await?;
+            ok(&ScanStarted { request_id })
+        }
+        Params::BridgesRestart(p) => {
+            ctx.registry.restart(&p.id).await.map_err(registry_error)?;
+            ok(&Empty {})
+        }
+        Params::BridgesLog(p) => {
+            known(ctx, &p.id)?;
+            let limit = usize::try_from(p.limit()).unwrap_or(usize::MAX);
+            let (mut lines, mut more) = ctx.supervisor.log_before(&p.id, p.before, limit);
+            // The newest lines are kept: a page is read back from the end.
+            let fits = fitting(lines.iter().rev());
+            if fits < lines.len() {
+                lines.drain(..lines.len() - fits);
+                more = true;
+            }
+            ok(&LogPage { lines, more })
+        }
+        Params::BridgesSettingsGet(p) => {
+            known(ctx, &p.id)?;
+            ok(&ctx.registry.links().settings(&p.id).await?)
+        }
+        Params::BridgesSettingsPut(p) => {
+            known(ctx, &p.id)?;
+            ok(&ctx.registry.links().put_settings(&p.id, &p.put).await?)
+        }
+        Params::Coverage(p) => {
+            if let Some(id) = &p.bridge {
+                known(ctx, id)?;
+            }
+            let now = ctx.timer.now();
+            let to = p.to.unwrap_or_else(|| now.into());
+            let range = jiff::SignedDuration::try_from(DEFAULT_RANGE).unwrap_or_default();
+            let from = p
+                .from
+                .unwrap_or_else(|| to.as_jiff().checked_sub(range).map_or(to, Timestamp::from));
+            if from >= to {
+                return Err(ApiError::invalid_params(
+                    Some("from".into()),
+                    "`from` must be before `to`",
+                ));
+            }
+            let (bridge, scope) = (p.bridge, p.scope);
+            let scopes = ctx
+                .store
+                .call(move |s| s.coverage_report(bridge.as_ref(), scope.as_ref(), from, to, now))
+                .await
+                .map_err(store_error)?;
+            ok(&CoverageReport { from, to, scopes })
+        }
+        Params::EventsSearch(p) => {
+            let limit = usize::try_from(p.limit()).unwrap_or(usize::MAX);
+            let query = SearchQuery {
+                text: p.text,
+                bridge: p.bridge,
+                scope: p.scope,
+                kind: p.kind,
+                from: p.from,
+                to: p.to,
+                include_deleted: p.include_deleted,
+                limit,
+            };
+            let (found, more) = ctx
+                .store
+                .call(move |s| s.search_page(&query))
+                .await
+                .map_err(store_error)?;
+            let mut events: Vec<FoundEvent> = found
+                .into_iter()
+                .map(|e| FoundEvent {
+                    bridge: e.bridge,
+                    event: e.event,
+                    observed_at: e.observed_at,
+                    received_at: e.received_at,
+                    revised_at: e.revised_at,
+                    revision: e.revision,
+                    late: e.late,
+                })
+                .collect();
+            let fits = fitting(events.iter());
+            let more = more || fits < events.len();
+            events.truncate(fits);
+            ok(&SearchResult { events, more })
+        }
+    }
+}
+
+fn ok<T: Serialize>(value: &T) -> Result<Value, ApiError> {
+    serde_json::to_value(value).map_err(|e| ApiError::new(ApiErrorCode::Internal, e.to_string()))
+}
+
+/// How many of `items`, in order, fit in a page's share of a line.
+fn fitting<'a, T: Serialize + 'a>(items: impl Iterator<Item = &'a T>) -> usize {
+    let mut used = 0usize;
+    let mut n = 0;
+    for item in items {
+        let len = serde_json::to_vec(item).map_or(usize::MAX, |v| v.len().saturating_add(1));
+        used = used.saturating_add(len);
+        if used > PAGE_BUDGET {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
+async fn status(ctx: &Ctx) -> Result<Status, ApiError> {
+    let bridges = ctx.topics.bridges().await.map_err(stopping)?;
+    let scopes = ctx.topics.scopes().await.map_err(stopping)?;
+    let events = ctx
+        .store
+        .call(|s| s.event_count())
+        .await
+        .map_err(store_error)?;
+    Ok(Status {
+        daemon_version: env!("CARGO_PKG_VERSION").to_owned(),
+        api_version: API_VERSION,
+        started_at: ctx.info.started_at,
+        data_dir: ctx.info.data_dir.display().to_string(),
+        socket: ctx.info.socket.display().to_string(),
+        port: ctx.info.port,
+        bridges: view::bridge_counts(&bridges),
+        scopes: view::scope_counts(&scopes),
+        events,
+    })
+}
+
+/// The bridge as the topics task has it now.
+async fn bridge(ctx: &Ctx, id: &BridgeId) -> Result<armageddon_proto::local_api::Bridge, ApiError> {
+    ctx.topics
+        .bridge(id)
+        .await
+        .map_err(stopping)?
+        .ok_or_else(|| not_found(id))
+}
+
+/// `not_found` unless the registry has the bridge.
+fn known(ctx: &Ctx, id: &BridgeId) -> Result<(), ApiError> {
+    ctx.registry
+        .get(id)
+        .map(|_| ())
+        .ok_or_else(|| not_found(id))
+}
+
+fn not_found(id: &BridgeId) -> ApiError {
+    ApiError::new(ApiErrorCode::NotFound, format!("no bridge {id}"))
+}
+
+async fn register(ctx: &Ctx, p: RegisterBridge) -> Result<BridgeId, ApiError> {
+    let new = NewBridge {
+        id: p.id.map(|id| id.as_str().to_owned()),
+        name: p.name,
+        mode: new_mode(p.mode),
+        enabled: p.enabled,
+    };
+    let bridge = ctx.registry.register(new).await.map_err(registry_error)?;
+    let id = bridge.registration.id;
+    spawned(ctx, &id).await;
+    Ok(id)
+}
+
+/// Waits, up to [`SPAWN_WAIT`], for a command bridge that should run to have its process (or
+/// to have ended it already).
+async fn spawned(ctx: &Ctx, id: &BridgeId) {
+    let runs = ctx.registry.get(id).is_some_and(|b| {
+        b.registration.enabled && matches!(b.registration.mode, StoredMode::Command(_))
+    });
+    let Some(mut state) = ctx.supervisor.watch(id).filter(|_| runs) else {
+        return;
+    };
+    let _ = tokio::time::timeout(
+        SPAWN_WAIT,
+        state.wait_for(|s| matches!(s, RunState::Running { .. } | RunState::Exited { .. })),
+    )
+    .await;
+}
+
+fn changed(p: UpdateBridge) -> Changed {
+    Changed {
+        id: p.id,
+        name: p.name,
+        mode: new_mode(p.mode),
+    }
+}
+
+fn new_mode(mode: NewMode) -> RegistryMode {
+    match mode {
+        NewMode::Url { base_url } => RegistryMode::Url {
+            url: base_url.as_str().to_owned(),
+        },
+        NewMode::Command(c) => RegistryMode::Command {
+            program: c.program,
+            args: c.args,
+            cwd: c.cwd,
+            env: c
+                .env
+                .into_iter()
+                .map(|v| NewVar {
+                    name: v.name,
+                    value: v.value.map(|s| s.expose().to_owned()),
+                    secret: v.secret,
+                })
+                .collect(),
+        },
+    }
+}
+
+/// A registry error on the wire: its code, and for a refusal the field's path. The message is
+/// for logs and armctl, and never holds a value.
+pub fn registry_error(e: RegistryError) -> ApiError {
+    use ApiErrorCode as C;
+    let message = e.to_string();
+    let code = match e {
+        RegistryError::Invalid { path, .. } => {
+            return ApiError::invalid_params(Some(path), message);
+        }
+        RegistryError::NotRevealed(_) | RegistryError::NotCommand(_) => {
+            return ApiError::invalid_params(Some("id".into()), message);
+        }
+        RegistryError::Exists(_) | RegistryError::Removing(_) => C::Conflict,
+        RegistryError::Unknown(_) => C::NotFound,
+        RegistryError::Disabled(_)
+        | RegistryError::TokenMissing(_)
+        | RegistryError::SecretMissing(_)
+        | RegistryError::Keyring(_)
+        | RegistryError::KeyringTimeout
+        | RegistryError::BadItem(_) => C::Unavailable,
+        RegistryError::Random(_)
+        | RegistryError::Store(_)
+        | RegistryError::Supervisor(_)
+        | RegistryError::StateDir(_) => C::Internal,
+    };
+    ApiError::new(code, message)
+}
+
+fn store_error(e: StoreCallError) -> ApiError {
+    ApiError::new(ApiErrorCode::Internal, e.to_string())
+}
+
+fn stopping(e: super::topics::Stopping) -> ApiError {
+    ApiError::new(ApiErrorCode::Unavailable, e.to_string())
+}

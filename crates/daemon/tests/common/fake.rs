@@ -31,6 +31,10 @@ pub struct Fake {
 pub struct Inner {
     pub health_calls: AtomicUsize,
     pub healthy: AtomicBool,
+    /// What `GET /v1/health` answers while healthy.
+    pub health_body: Mutex<Value>,
+    /// What `GET /v1/settings` answers, its revision replaced by the current one.
+    pub settings_body: Mutex<Value>,
     pub settings_calls: AtomicUsize,
     pub revision: Mutex<String>,
     pub puts: Mutex<Vec<Vec<u8>>>,
@@ -53,6 +57,10 @@ impl Fake {
         let state = Arc::new(Inner {
             health_calls: AtomicUsize::new(0),
             healthy: AtomicBool::new(true),
+            health_body: Mutex::new(json!({"state": "ok", "message": null, "version": "0.1.0"})),
+            settings_body: Mutex::new(
+                json!({"values": {"channel": "C0123"}, "secrets_set": ["api_token"]}),
+            ),
             settings_calls: AtomicUsize::new(0),
             revision: Mutex::new("r1".into()),
             puts: Mutex::new(Vec::new()),
@@ -89,6 +97,14 @@ impl Fake {
 
     pub fn set_healthy(&self, healthy: bool) {
         self.state.healthy.store(healthy, Ordering::SeqCst);
+    }
+
+    pub fn set_health(&self, body: Value) {
+        *self.state.health_body.lock().unwrap() = body;
+    }
+
+    pub fn set_settings(&self, body: Value) {
+        *self.state.settings_body.lock().unwrap() = body;
     }
 
     pub fn hold(&self, held: bool) {
@@ -148,10 +164,8 @@ async fn health(State(s): State<Arc<Inner>>, headers: HeaderMap) -> Response {
     s.saw(&headers);
     s.health_calls.fetch_add(1, Ordering::SeqCst);
     if s.healthy.load(Ordering::SeqCst) {
-        reply(
-            StatusCode::OK,
-            &json!({"state": "ok", "message": null, "version": "0.1.0"}),
-        )
+        let body = s.health_body.lock().unwrap().clone();
+        reply(StatusCode::OK, &body)
     } else {
         error(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -167,10 +181,9 @@ async fn settings(State(s): State<Arc<Inner>>, headers: HeaderMap) -> Response {
     s.settings_calls.fetch_add(1, Ordering::SeqCst);
     s.wait_while_held().await;
     let revision = s.revision.lock().unwrap().clone();
-    reply(
-        StatusCode::OK,
-        &json!({"revision": revision, "values": {"channel": "C0123"}, "secrets_set": ["api_token"]}),
-    )
+    let mut body = s.settings_body.lock().unwrap().clone();
+    body["revision"] = json!(revision);
+    reply(StatusCode::OK, &body)
 }
 
 async fn put_settings(State(s): State<Arc<Inner>>, headers: HeaderMap, body: Bytes) -> Response {

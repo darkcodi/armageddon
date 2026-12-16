@@ -11,6 +11,7 @@ armageddon-bridge = { workspace = true, features = ["client"] }
 armageddon-core.workspace = true
 armageddon-proto.workspace = true
 axum.workspace = true
+clap.workspace = true
 flate2.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
@@ -26,7 +27,7 @@ libc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

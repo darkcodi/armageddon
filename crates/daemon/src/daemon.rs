@@ -1,0 +1,451 @@
+//! The daemon assembled: the store, the supervisor, Links, the registry, ingest, the topics task
+//! and the local API, started as one by [`Daemon::start`] and stopped as one by
+//! [`Running::stop`].
+//!
+//! **One daemon per data folder and per socket.** Before anything else, the daemon takes an
+//! exclusive `flock` on `<data_dir>/daemon.lock` and on `<socket>.lock`, held for its life: a
+//! second daemon on either is [`StartError::AlreadyRunning`] before it opens the store or
+//! touches the socket. Only the lock's holder probes the socket and replaces a stale one.
+//!
+//! **Start order:** the locks; the socket, bound; the store; the ingest port, bound, which gives
+//! the bridges' `ARMAGEDDON_URL`; the supervisor, the status board, Links and the registry,
+//! whose load starts the bridges; ingest, serving; the topics task; the API, serving. A failure
+//! stops what had started.
+//!
+//! **Stop is the reverse:** the API stops accepting and reading, and its calls in flight get
+//! 5 s; ingest stops; the topics task ends; the bridges get SIGTERM, then SIGKILL after their
+//! grace (10 s); Links ends its tasks; the store closes last, and the locks go with the process.
+
+use std::fs::File;
+use std::io;
+use std::net::SocketAddr;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use armageddon_core::bridge_run::env::inherited;
+use armageddon_core::clock::Clock;
+use armageddon_core::secrets::Secrets;
+use armageddon_core::store::Store;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::api::{self, ApiConfig, ApiServer, ApiSocket, Ctx, Info, Limits, SocketError, Topics};
+use crate::changes::Changes;
+use crate::ingest::{BindError, IngestConfig, IngestListener, IngestServer, StatusBoard};
+use crate::links::{Links, LinksConfig};
+use crate::registry::{
+    DEFAULT_INTERACTIVE_TIMEOUT, DEFAULT_KEYRING_RETRY, DEFAULT_KEYRING_TIMEOUT, Lookup, Paths,
+    Registry, RegistryConfig,
+};
+use crate::store::{DEFAULT_CAPACITY, StoreHandle, StoreThread};
+use crate::supervisor::{Supervisor, SupervisorConfig, Timing};
+use crate::timer::Timer;
+
+/// The port bridges reach the daemon on (plan §3.2).
+pub use armageddon_proto::limits::DEFAULT_DAEMON_PORT;
+
+/// How long the store gets to close at stop once every part is gone.
+const STORE_CLOSE: Duration = Duration::from_secs(10);
+
+pub struct Config {
+    pub data_dir: PathBuf,
+    pub socket: PathBuf,
+    /// Where bridges push: loopback only; port 0 takes a free one (tests).
+    pub listen: SocketAddr,
+    pub secrets: Arc<dyn Secrets>,
+    pub timer: Arc<dyn Timer>,
+    /// Tests only: the app that may `decide`. `None`: the `armageddon` beside the daemon.
+    pub app_path: Option<PathBuf>,
+    pub tuning: Tuning,
+}
+
+/// Every wait and limit, SPEC's and the plan's by default; shorter in tests.
+pub struct Tuning {
+    pub timing: Timing,
+    /// Its `changes` is the daemon's own; whatever is here is replaced.
+    pub links: LinksConfig,
+    /// Its `listen` is [`Config::listen`].
+    pub ingest: IngestConfig,
+    pub keyring_timeout: Duration,
+    pub interactive_timeout: Duration,
+    pub keyring_retry: Duration,
+    pub limits: Limits,
+    pub call_grace: Duration,
+    pub lookup: Lookup,
+    /// What bridges inherit of the daemon's environment.
+    pub inherited_env: Vec<(String, String)>,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            timing: Timing::default(),
+            links: LinksConfig::default(),
+            ingest: IngestConfig::default(),
+            keyring_timeout: DEFAULT_KEYRING_TIMEOUT,
+            interactive_timeout: DEFAULT_INTERACTIVE_TIMEOUT,
+            keyring_retry: DEFAULT_KEYRING_RETRY,
+            limits: Limits::default(),
+            call_grace: Duration::from_secs(5),
+            lookup: Lookup::from_env(),
+            inherited_env: inherited(std::env::vars()),
+        }
+    }
+}
+
+/// Why the daemon didn't start, with the exit code `armageddond` gives for it.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    /// Another daemon holds the lock, or answers on the socket: 69.
+    #[error("another daemon is running: {0}")]
+    AlreadyRunning(String),
+    /// The port is taken: 69.
+    #[error("{0}")]
+    PortTaken(String),
+    /// A folder, a socket path or an address it can't use: 78.
+    #[error("{0}")]
+    Config(String),
+    /// Anything else: 70.
+    #[error("{0}")]
+    Other(String),
+}
+
+impl StartError {
+    /// `sysexits.h`'s: `EX_UNAVAILABLE`, `EX_CONFIG`, `EX_SOFTWARE`.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::AlreadyRunning(_) | Self::PortTaken(_) => 69,
+            Self::Config(_) => 78,
+            Self::Other(_) => 70,
+        }
+    }
+}
+
+/// An exclusive `flock` on a file, held until dropped.
+struct Lock(#[allow(dead_code)] File);
+
+impl Lock {
+    #[allow(unsafe_code)]
+    fn take(path: &Path) -> Result<Self, StartError> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(|e| StartError::Config(format!("{}: {e}", path.display())))?;
+        // SAFETY: the descriptor is the open file's, alive for the call.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc != 0 {
+            let e = io::Error::last_os_error();
+            return Err(if e.kind() == io::ErrorKind::WouldBlock {
+                StartError::AlreadyRunning(format!("{} is held", path.display()))
+            } else {
+                StartError::Other(format!("{}: {e}", path.display()))
+            });
+        }
+        Ok(Self(file))
+    }
+}
+
+/// Makes the data folder, mode 0700.
+fn data_folder(dir: &Path) -> Result<(), StartError> {
+    let config = |e: io::Error| StartError::Config(format!("{}: {e}", dir.display()));
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(config)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(config)
+}
+
+/// The data folder when no flag names one: `~/Library/Application Support/Armageddon` on macOS;
+/// `$XDG_DATA_HOME/armageddon`, else `~/.local/share/armageddon`, elsewhere. `None` without a
+/// HOME (or an absolute XDG_DATA_HOME).
+pub fn default_data_dir(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let absolute = |name: &str| var(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    if cfg!(target_os = "macos") {
+        return absolute("HOME").map(|h| h.join("Library/Application Support/Armageddon"));
+    }
+    absolute("XDG_DATA_HOME")
+        .map(|d| d.join("armageddon"))
+        .or_else(|| absolute("HOME").map(|h| h.join(".local/share/armageddon")))
+}
+
+/// How long the process waits, after the daemon has stopped, for its runtime's threads.
+pub const RUNTIME_END: Duration = Duration::from_secs(2);
+
+/// Runs `main` on `runtime`, then ends the runtime within `bound`. A blocking thread still
+/// held (a keyring call waiting on an unlock dialog nobody answers) is left to the process's
+/// exit, not waited for: a runtime's drop would wait on it without limit, and the stopped
+/// daemon's process would outlive its stop.
+pub fn run_on<T>(
+    runtime: tokio::runtime::Runtime,
+    main: impl Future<Output = T>,
+    bound: Duration,
+) -> T {
+    let out = runtime.block_on(main);
+    runtime.shutdown_timeout(bound);
+    out
+}
+
+pub struct Daemon;
+
+impl Daemon {
+    pub async fn start(config: Config) -> Result<Running, StartError> {
+        let Config {
+            data_dir,
+            socket,
+            listen,
+            secrets,
+            timer,
+            app_path,
+            tuning,
+        } = config;
+        let started_at = timer.now();
+
+        data_folder(&data_dir)?;
+        let data_lock = Lock::take(&data_dir.join("daemon.lock"))?;
+        api::socket_folder(&socket).map_err(socket_error)?;
+        let socket_lock = Lock::take(&lock_path(&socket))?;
+        let api_socket = ApiSocket::bind(&socket).await.map_err(socket_error)?;
+
+        let store = Store::open(&data_dir.join("armageddon.db"))
+            .map_err(|e| StartError::Other(format!("the database: {e}")))?;
+        let (store_thread, store) = StoreThread::spawn(store, DEFAULT_CAPACITY)
+            .map_err(|e| StartError::Other(format!("the store's thread: {e}")))?;
+        let parts = Parts {
+            store: store.clone(),
+            store_thread,
+            supervisor: None,
+            links: None,
+        };
+
+        let ingest_config = IngestConfig {
+            listen,
+            ..tuning.ingest
+        };
+        let listener = match IngestListener::bind(ingest_config).await {
+            Ok(listener) => listener,
+            Err(e) => {
+                parts.close().await;
+                return Err(match e {
+                    BindError::NotLoopback(_) => StartError::Config(e.to_string()),
+                    BindError::Io(_, ref io) if io.kind() == io::ErrorKind::AddrInUse => {
+                        StartError::PortTaken(e.to_string())
+                    }
+                    BindError::Io(..) => StartError::Other(e.to_string()),
+                });
+            }
+        };
+        let addr = listener.local_addr();
+        let daemon_url = format!("http://{addr}");
+
+        let changes = Arc::new(Changes::new());
+        let clock: Arc<dyn Clock> = timer.clone();
+        let supervisor = Arc::new(Supervisor::new(SupervisorConfig {
+            daemon_url: daemon_url.clone(),
+            state_root: data_dir.join("bridges"),
+            inherited_env: tuning.inherited_env,
+            timing: tuning.timing,
+            clock: clock.clone(),
+            changes: changes.clone(),
+        }));
+        let board = Arc::new(StatusBoard::with_changes(changes.clone()));
+        let links = Links::new(
+            LinksConfig {
+                changes: changes.clone(),
+                ..tuning.links
+            },
+            timer.clone(),
+            store.clone(),
+            board.clone(),
+            supervisor.clone(),
+        );
+        let parts = Parts {
+            supervisor: Some(supervisor.clone()),
+            links: Some(links.clone()),
+            ..parts
+        };
+        let registry = match Registry::load(
+            RegistryConfig {
+                paths: Paths {
+                    data_dir: data_dir.clone(),
+                    daemon_url,
+                },
+                keyring_timeout: tuning.keyring_timeout,
+                interactive_timeout: tuning.interactive_timeout,
+                keyring_retry: tuning.keyring_retry,
+                clock: clock.clone(),
+                lookup: tuning.lookup,
+            },
+            store.clone(),
+            secrets,
+            supervisor.clone(),
+            links.clone(),
+        )
+        .await
+        {
+            Ok(registry) => registry,
+            Err(e) => {
+                drop(links);
+                drop(supervisor);
+                parts.close().await;
+                return Err(StartError::Other(format!("the bridges: {e}")));
+            }
+        };
+
+        let ingest = listener.serve(registry.clone(), store.clone(), board.clone(), clock);
+        let (topics_stop, topics_stopped) = watch::channel(false);
+        let (topics, topics_task) = Topics::start(
+            registry.clone(),
+            store.clone(),
+            timer.clone(),
+            changes,
+            tuning.limits.topic_capacity,
+            topics_stopped,
+        );
+        let app = match app_path {
+            Some(path) => std::fs::canonicalize(&path).unwrap_or(path),
+            None => api::peer::app_beside_daemon().unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "no app beside the daemon: no client may decide");
+                PathBuf::new()
+            }),
+        };
+        let ctx = Arc::new(Ctx {
+            registry: registry.clone(),
+            supervisor: supervisor.clone(),
+            store: store.clone(),
+            status_board: board,
+            topics,
+            timer,
+            info: Info {
+                started_at: started_at.into(),
+                data_dir,
+                socket: socket.clone(),
+                port: addr.port(),
+            },
+        });
+        let api = ApiServer::serve(
+            api_socket,
+            ctx,
+            ApiConfig {
+                app,
+                limits: tuning.limits,
+                call_grace: tuning.call_grace,
+            },
+        );
+        tracing::info!(socket = %socket.display(), %addr, "the daemon is running");
+        Ok(Running {
+            api,
+            ingest,
+            topics_stop,
+            topics_task,
+            registry,
+            parts,
+            addr,
+            socket,
+            _locks: [socket_lock, data_lock],
+        })
+    }
+}
+
+fn lock_path(socket: &Path) -> PathBuf {
+    let mut name = socket.as_os_str().to_owned();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+fn socket_error(e: SocketError) -> StartError {
+    match e {
+        SocketError::AlreadyRunning(_) => StartError::AlreadyRunning(e.to_string()),
+        SocketError::Folder { .. } | SocketError::NotASocket(_) => {
+            StartError::Config(e.to_string())
+        }
+        SocketError::Io(..) => StartError::Other(e.to_string()),
+    }
+}
+
+/// What is stopped last, in this order: the bridges, Links' tasks, then the store.
+struct Parts {
+    store: StoreHandle,
+    store_thread: StoreThread,
+    supervisor: Option<Arc<Supervisor>>,
+    links: Option<Arc<Links>>,
+}
+
+impl Parts {
+    async fn close(self) {
+        if let Some(supervisor) = &self.supervisor {
+            supervisor.shutdown().await;
+        }
+        if let Some(links) = &self.links {
+            links.shutdown().await;
+        }
+        drop(self.links);
+        drop(self.supervisor);
+        drop(self.store);
+        let thread = self.store_thread;
+        let join = tokio::task::spawn_blocking(move || thread.join());
+        if tokio::time::timeout(STORE_CLOSE, join).await.is_err() {
+            tracing::error!("the store didn't close in time: a part still holds it");
+        }
+    }
+}
+
+/// The daemon, running.
+pub struct Running {
+    api: ApiServer,
+    ingest: IngestServer,
+    topics_stop: watch::Sender<bool>,
+    topics_task: JoinHandle<()>,
+    registry: Arc<Registry>,
+    parts: Parts,
+    addr: SocketAddr,
+    socket: PathBuf,
+    /// Released when the process, or this, ends.
+    _locks: [Lock; 2],
+}
+
+impl Running {
+    /// Where bridges push.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+
+    pub fn registry(&self) -> &Arc<Registry> {
+        &self.registry
+    }
+
+    pub fn store(&self) -> &StoreHandle {
+        &self.parts.store
+    }
+
+    pub async fn stop(self) {
+        let Self {
+            api,
+            ingest,
+            topics_stop,
+            topics_task,
+            registry,
+            parts,
+            _locks,
+            ..
+        } = self;
+        api.shutdown().await;
+        ingest.shutdown().await;
+        topics_stop.send_replace(true);
+        let _ = topics_task.await;
+        drop(registry);
+        parts.close().await;
+        tracing::info!("the daemon has stopped");
+        drop(_locks);
+    }
+}

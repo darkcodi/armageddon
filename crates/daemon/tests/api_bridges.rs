@@ -1,0 +1,654 @@
+//! The bridges through the local API: what survives a restart, a register raced at the
+//! keyring or cut by a stop, a status recomputed on every fact, the refusals and their paths,
+//! the mode given back as entered, and secrets that stay out of answers, pushes, logs and files.
+
+#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use armageddon_core::secrets::Secrets;
+use common::api::{Gated, Harness, Options, command, files, log, until, url};
+use common::fake::Fake;
+use serde_json::{Value, json};
+
+fn now_minus(seconds: i64) -> String {
+    (jiff::Timestamp::now() - jiff::SignedDuration::from_secs(seconds)).to_string()
+}
+
+/// A program that waits to be stopped.
+const SLEEPS: &str = "exec sleep 600";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_bridge_and_what_it_pushed_survive_a_restart() {
+    let mut h = Harness::start(Options::default()).await;
+    let mut app = h.app().await;
+    let fake = Fake::start().await;
+    h.script("slack-bridge", SLEEPS);
+    let params = command(
+        "slack",
+        "Slack",
+        "slack-bridge",
+        &["--workspace", "acme"],
+        json!([{"name": "SLACK_USER", "value": "zed"},
+               {"name": "SLACK_TOKEN", "value": "test-secret-value", "secret": true}]),
+    );
+    let registered = app.ok("bridges.register", params).await;
+    let token = h.token("slack");
+    let (status, _) = h
+        .push("slack", "/v1/hello", &common::hello(&fake.url))
+        .await;
+    assert_eq!(status, 200);
+    let mut event = common::event(1);
+    event["text"] = json!("restart marker PAY-77");
+    let (status, body) = h
+        .push("slack", "/v1/events", &json!({"events": [event]}))
+        .await;
+    assert_eq!(
+        (status, body["accepted"].as_u64()),
+        (200, Some(1)),
+        "{body}"
+    );
+    let report = json!({"scan_id": "s-1", "scope": "dms",
+                        "window": {"from": now_minus(60), "to": now_minus(0)},
+                        "status": "complete", "events": 1,
+                        "started_at": now_minus(0), "finished_at": now_minus(0)});
+    let (status, _) = h
+        .push("slack", "/v1/scans", &json!({"scans": [report]}))
+        .await;
+    assert_eq!(status, 200);
+    drop(app);
+
+    h.restart().await;
+    let mut app = h.app().await;
+    let got = app.ok("bridges.get", json!({"id": "slack"})).await;
+    for key in ["id", "name", "mode", "enabled", "registered_at"] {
+        assert_eq!(got[key], registered[key], "{key}");
+    }
+    assert_eq!(h.token("slack").expose(), token.expose());
+    until("slack running again", async || {
+        let got = app.ok("bridges.get", json!({"id": "slack"})).await;
+        got.get("process_started_at").is_some()
+    })
+    .await;
+    let found = app
+        .ok(
+            "events.search",
+            json!({"text": "PAY-77", "bridge": "slack"}),
+        )
+        .await;
+    assert_eq!(found["events"].as_array().unwrap().len(), 1, "{found}");
+    let coverage = app.ok("coverage", json!({"bridge": "slack"})).await;
+    let dms = coverage["scopes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["scope"] == "dms")
+        .unwrap()
+        .clone();
+    assert_eq!(dms["last_report"]["scan_id"], "s-1", "{dms}");
+    // Its old token still pushes: the bridge says hello again after its restart.
+    let (status, _) = h
+        .push("slack", "/v1/hello", &common::hello(&fake.url))
+        .await;
+    assert_eq!(status, 200);
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_register_of_an_id_held_at_the_keyring_answers_conflict_at_once() {
+    let mut h = Harness::prepare(Options::default());
+    let gated = Arc::new(Gated::new(h.secrets.clone()));
+    h.set_secrets(gated.clone());
+    h.restart().await;
+    let mut first = h.app().await;
+    let mut second = h.app().await;
+    let params = url("splunk", "Splunk", "http://127.0.0.1:47831");
+    let id = first.send("bridges.register", params.clone()).await;
+    until("the first held at the keyring", async || {
+        gated.waiting() == 1
+    })
+    .await;
+
+    let started = std::time::Instant::now();
+    let refused = second.err("bridges.register", params).await;
+    assert_eq!(refused["code"], "conflict", "{refused}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+
+    gated.open();
+    let answer = first.reply(id).await;
+    assert_eq!(answer["result"]["id"], "splunk", "{answer}");
+    assert_eq!(
+        gated.waiting(),
+        1,
+        "the refused ones never reached the keyring"
+    );
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_register_cut_by_stop_leaves_no_half_bridge_and_no_orphan_token_that_works() {
+    let mut h = Harness::prepare(Options {
+        call_grace: Duration::from_millis(300),
+        ..Options::default()
+    });
+    let memory = h.secrets.clone();
+
+    // Twice: the held write lands while the daemon is stopped, or after it started again.
+    for lands_while_stopped in [true, false] {
+        let gated = Arc::new(Gated::new(memory.clone()));
+        h.set_secrets(gated.clone());
+        h.restart().await;
+        let id = if lands_while_stopped {
+            "cut-a"
+        } else {
+            "cut-b"
+        };
+        let mut app = h.app().await;
+        app.send("bridges.register", url(id, id, "http://127.0.0.1:47831"))
+            .await;
+        until("the register held at the keyring", async || {
+            gated.waiting() == 1
+        })
+        .await;
+        h.stop().await;
+        // The call was given its grace, then ended: the connection is gone with no answer.
+        assert_eq!(app.line().await, None);
+
+        h.set_secrets(memory.clone());
+        if lands_while_stopped {
+            gated.open();
+            until("the held write to land", async || {
+                memory.get(&format!("bridge/{id}")).unwrap().is_some()
+            })
+            .await;
+        }
+        h.restart().await;
+        let mut app = h.app().await;
+        assert_eq!(
+            app.err("bridges.get", json!({"id": id})).await["code"],
+            "not_found"
+        );
+        let list = app.ok("bridges.list", json!({})).await;
+        assert!(
+            list["bridges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|b| b["id"] != id),
+            "{list}"
+        );
+        if lands_while_stopped {
+            // The next start finished it as a removal: the item is gone.
+            assert_eq!(memory.get(&format!("bridge/{id}")).unwrap(), None);
+        } else {
+            gated.open();
+            until("the held write to land", async || {
+                memory.get(&format!("bridge/{id}")).unwrap().is_some()
+            })
+            .await;
+            // An orphan: its token is no bridge's, so ingest refuses it.
+            let (status, _) = h
+                .push(id, "/v1/hello", &common::hello("http://127.0.0.1:47831"))
+                .await;
+            assert_eq!(status, 401);
+            // And registering the id again replaces it.
+            app.ok("bridges.register", url(id, id, "http://127.0.0.1:47831"))
+                .await;
+            let (status, _) = h
+                .push(id, "/v1/hello", &common::hello("http://127.0.0.1:47831"))
+                .await;
+            assert_eq!(status, 200);
+        }
+        h.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_status_is_recomputed_on_every_fact_ok_unreachable_ok() {
+    let h = Harness::start(Options::default()).await;
+    let mut app = h.app().await;
+    let fake = Fake::start().await;
+    app.ok("bridges.register", url("splunk", "Splunk", &fake.url))
+        .await;
+    app.ok("subscribe", json!({"topic": "bridges"})).await;
+    let (status, _) = h
+        .push("splunk", "/v1/hello", &common::hello(&fake.url))
+        .await;
+    assert_eq!(status, 200);
+    let state =
+        |want: &'static str| move |p: &Value| p["data"]["bridge"]["status"]["state"] == want;
+    let since = |p: &Value| {
+        p["data"]["bridge"]["status"]["since"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let ok1 = app.push_where("ok", state("ok")).await;
+    fake.set_healthy(false);
+    let down = app.push_where("unreachable", state("unreachable")).await;
+    fake.set_healthy(true);
+    let ok2 = app.push_where("ok again", state("ok")).await;
+    assert!(since(&ok1) < since(&down), "{ok1} {down}");
+    assert!(since(&down) < since(&ok2), "{down} {ok2}");
+    let got = app.ok("bridges.get", json!({"id": "splunk"})).await;
+    assert_eq!(got["status"]["since"].as_str().unwrap(), since(&ok2));
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_refusal_names_its_path_and_never_a_value() {
+    let _ = log();
+    let h = Harness::start(Options::default()).await;
+    let mut app = h.app().await;
+    h.script("fine-bridge", SLEEPS);
+    let secret = "test-secret-value-\u{0}-held";
+    let fine = "test-secret-value-fine";
+    let var = |value: &str| json!([{"name": "TOKEN", "value": value, "secret": true}]);
+    let cases: Vec<(Value, &str)> = vec![
+        (
+            json!({"name": " ", "mode": {"mode": "url", "base_url": "http://127.0.0.1:1"}}),
+            "name",
+        ),
+        (
+            json!({"id": "Bad Id", "name": "x", "mode": {"mode": "url", "base_url": "http://127.0.0.1:1"}}),
+            "id",
+        ),
+        (
+            json!({"name": "x", "mode": {"mode": "url", "base_url": "http://example.com:80"}}),
+            "mode.base_url",
+        ),
+        (
+            command("a", "a", "no-such-bridge-anywhere", &[], var(fine)),
+            "mode.program",
+        ),
+        (command("a", "a", "", &[], json!([])), "mode.program"),
+        (
+            command("a", "a", "fine-bridge", &["ok", "a\u{0}b"], json!([])),
+            "mode.args[1]",
+        ),
+        (
+            command(
+                "a",
+                "a",
+                "fine-bridge",
+                &[],
+                json!([{"name": "A", "value": "1"}, {"name": "B=C", "value": "2"}]),
+            ),
+            "mode.env[1].name",
+        ),
+        (
+            command("a", "a", "fine-bridge", &[], var(secret)),
+            "mode.env[0].value",
+        ),
+    ];
+    let mut with_cwd = command("a", "a", "fine-bridge", &[], var(fine));
+    with_cwd["mode"]["cwd"] = json!("~/no/such/folder");
+    let mut cases = cases;
+    cases.push((with_cwd, "mode.cwd"));
+
+    for (params, path) in &cases {
+        let answer = app.call("bridges.register", params.clone()).await;
+        let error = &answer["error"];
+        assert_eq!(error["code"], "invalid_params", "{params}: {answer}");
+        assert_eq!(error["path"], *path, "{params}: {answer}");
+        let text = answer.to_string();
+        assert!(!text.contains("test-secret-value"), "{text}");
+    }
+    // The same refusals from an update.
+    app.ok(
+        "bridges.register",
+        command("b", "b", "fine-bridge", &[], json!([])),
+    )
+    .await;
+    for (params, path) in cases.iter().filter(|(_, p)| p.starts_with("mode.")) {
+        let mut params = params.clone();
+        params["id"] = json!("b");
+        params["name"] = json!("b");
+        let answer = app.call("bridges.update", params.clone()).await;
+        assert_eq!(answer["error"]["path"], *path, "{params}: {answer}");
+        assert!(
+            !answer.to_string().contains("test-secret-value"),
+            "{answer}"
+        );
+    }
+    let logged = log();
+    assert!(!logged.contains("test-secret-value"), "a secret in the log");
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_mode_is_given_back_as_entered_and_runs_in_the_folder_it_resolves() {
+    let h = Harness::start(Options::default()).await;
+    let mut app = h.app().await;
+    std::fs::create_dir_all(h.home.join("wiki")).unwrap();
+    std::fs::create_dir_all(h.home.join("notes")).unwrap();
+    let out = h.root.path().join("pwd");
+    h.script(
+        "~/bin/x",
+        &format!("pwd > '{}'\nexec sleep 600", out.display()),
+    );
+    let mode = json!({
+        "mode": "command", "program": "~/bin/x", "args": ["--site", "acme"],
+        "env": [{"name": "PLAIN", "value": "shown"},
+                {"name": "TOKEN", "value": "test-secret-value", "secret": true}],
+        "cwd": "~/wiki",
+    });
+    let mut shown = mode.clone();
+    shown["env"][1]["value"] = Value::Null;
+    app.ok(
+        "bridges.register",
+        json!({"id": "wiki", "name": "Wiki", "mode": mode}),
+    )
+    .await;
+    let check = async |app: &mut common::api::Client, shown: &Value| {
+        let got = app.ok("bridges.get", json!({"id": "wiki"})).await;
+        assert_eq!(&got["mode"], shown);
+        let list = app.ok("bridges.list", json!({})).await;
+        assert_eq!(&list["bridges"][0]["mode"], shown);
+    };
+    check(&mut app, &shown).await;
+    until("it ran", async || std::fs::read_to_string(&out).is_ok()).await;
+    let ran_in = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(
+        ran_in.trim(),
+        h.home
+            .join("wiki")
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+
+    // An update: another folder, the secret kept with no value given.
+    std::fs::remove_file(&out).unwrap();
+    let mut changed = shown.clone();
+    changed["cwd"] = json!("~/notes");
+    changed["args"] = json!(["--site", "other"]);
+    let mut sent = changed.clone();
+    sent["env"][1].as_object_mut().unwrap().remove("value");
+    app.ok(
+        "bridges.update",
+        json!({"id": "wiki", "name": "Wiki", "mode": sent}),
+    )
+    .await;
+    check(&mut app, &changed).await;
+    until("it ran again", async || {
+        std::fs::read_to_string(&out).is_ok()
+    })
+    .await;
+    let ran_in = std::fs::read_to_string(&out).unwrap();
+    assert_eq!(
+        ran_in.trim(),
+        h.home
+            .join("notes")
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settings_secret_is_in_no_answer_push_log_or_file() {
+    let secret = "test-secret-value-settings-7Q";
+    let env_secret = "test-secret-value-env-3K";
+    let _ = log();
+    let mut h = Harness::start(Options::default()).await;
+    let mut app = h.app().await;
+    let fake = Fake::start().await;
+    h.script("slack-bridge", SLEEPS);
+    let params = command(
+        "slack",
+        "Slack",
+        "slack-bridge",
+        &[],
+        json!([{"name": "SLACK_TOKEN", "value": env_secret, "secret": true}]),
+    );
+    let mut lines = vec![app.ok("bridges.register", params).await];
+    for topic in ["bridges", "coverage", "bridge_log:slack"] {
+        lines.push(app.ok("subscribe", json!({"topic": topic})).await);
+    }
+    let mut hello = common::hello(&fake.url);
+    hello["settings_schema"] = json!({"type": "object", "properties": {
+        "api_token": {"type": "string", "format": "secret"}}});
+    let (status, _) = h.push("slack", "/v1/hello", &hello).await;
+    assert_eq!(status, 200);
+    lines.push(app.ok("bridges.settings_get", json!({"id": "slack"})).await);
+    let put = json!({"id": "slack", "put": {"base_revision": "r1", "values": {"channel": "C1"},
+                                            "secrets": {"api_token": secret}}});
+    lines.push(app.ok("bridges.settings_put", put).await);
+    // The bridge got it: that is where it goes.
+    assert!(String::from_utf8_lossy(&fake.puts()[0]).contains(secret));
+    lines.push(app.ok("bridges.get", json!({"id": "slack"})).await);
+    lines.push(app.ok("bridges.list", json!({})).await);
+    lines.push(app.ok("status", json!({})).await);
+    // Whatever was pushed meanwhile.
+    let id = app.send("status", json!({})).await;
+    loop {
+        let line = app.line().await.unwrap();
+        let done = line["id"] == id;
+        lines.push(line);
+        if done {
+            break;
+        }
+    }
+    h.stop().await;
+
+    for line in &lines {
+        let text = line.to_string();
+        assert!(
+            !text.contains(secret) && !text.contains(env_secret),
+            "{text}"
+        );
+    }
+    let logged = log();
+    assert!(logged.contains("settings"), "the log was captured");
+    assert!(
+        !logged.contains(secret) && !logged.contains(env_secret),
+        "a secret in the log"
+    );
+    for (path, bytes) in files(&h.data) {
+        for s in [secret, env_secret] {
+            assert!(
+                !bytes.windows(s.len()).any(|w| w == s.as_bytes()),
+                "{} holds a secret",
+                path.display()
+            );
+        }
+    }
+}
+
+/// A keyring whose every call is refused, as a dismissed unlock dialog does, until it is
+/// unlocked.
+struct Locked {
+    inner: Arc<armageddon_core::secrets::MemorySecrets>,
+    locked: std::sync::atomic::AtomicBool,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl Locked {
+    fn refused<T>(&self) -> Option<Result<T, armageddon_core::secrets::SecretsError>> {
+        use std::sync::atomic::Ordering;
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.locked.load(Ordering::SeqCst).then(|| {
+            Err(armageddon_core::secrets::SecretsError::NoAccess(
+                "dismissed".into(),
+            ))
+        })
+    }
+}
+
+impl Secrets for Locked {
+    fn get(&self, user: &str) -> Result<Option<String>, armageddon_core::secrets::SecretsError> {
+        self.refused().unwrap_or_else(|| self.inner.get(user))
+    }
+    fn set(&self, user: &str, secret: &str) -> Result<(), armageddon_core::secrets::SecretsError> {
+        self.refused()
+            .unwrap_or_else(|| self.inner.set(user, secret))
+    }
+    fn delete(&self, user: &str) -> Result<(), armageddon_core::secrets::SecretsError> {
+        self.refused().unwrap_or_else(|| self.inner.delete(user))
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_register_the_keyring_refuses_calls_it_no_more_and_frees_its_id_at_once() {
+    use std::sync::atomic::Ordering;
+    let mut h = Harness::prepare(Options::default());
+    let locked = Arc::new(Locked {
+        inner: h.secrets.clone(),
+        locked: std::sync::atomic::AtomicBool::new(true),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    h.set_secrets(locked.clone());
+    h.restart().await;
+    let mut app = h.app().await;
+    let refused = app
+        .err(
+            "bridges.register",
+            url("wiki", "Wiki", "http://127.0.0.1:9"),
+        )
+        .await;
+    assert_eq!(refused["code"], "unavailable", "{refused}");
+    let after_register = locked.calls.load(Ordering::SeqCst);
+    assert_eq!(
+        after_register, 1,
+        "the write, and nothing to undo in the keyring"
+    );
+    // The harness's keyring_retry is 1 s.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert_eq!(
+        locked.calls.load(Ordering::SeqCst),
+        after_register,
+        "the daemon went on calling the keyring"
+    );
+
+    // Unlocked: the id was freed at once, and nothing of the first is left.
+    locked.locked.store(false, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let registered = app
+        .ok(
+            "bridges.register",
+            url("wiki", "Wiki", "http://127.0.0.1:9"),
+        )
+        .await;
+    assert_eq!(registered["id"], "wiki", "{registered}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        started.elapsed()
+    );
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_register_whose_write_timed_out_then_landed_is_deleted_once() {
+    use std::sync::atomic::Ordering;
+    let mut h = Harness::prepare(Options {
+        interactive_timeout: Duration::from_millis(500),
+        ..Options::default()
+    });
+    let memory = h.secrets.clone();
+    let gated = Arc::new(Gated::new(memory.clone()));
+    let _open_at_end = open_at_end(gated.clone());
+    h.set_secrets(gated.clone());
+    h.restart().await;
+    let mut app = h.app().await;
+    let params = url("wiki", "Wiki", "http://127.0.0.1:9");
+    let refused = app.err("bridges.register", params.clone()).await;
+    assert_eq!(refused["code"], "unavailable", "{refused}");
+
+    // While its write is held, the id is being removed, not registered.
+    let again = app.err("bridges.register", params.clone()).await;
+    assert_eq!(again["code"], "conflict", "{again}");
+    assert!(
+        again["message"].as_str().unwrap().contains("being removed"),
+        "{again}"
+    );
+    assert_eq!(gated.deletes.load(Ordering::SeqCst), 0);
+
+    gated.open();
+    until("the landed write to be deleted", async || {
+        gated.deletes.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    until("the id to be free", async || {
+        memory.get("bridge/wiki").unwrap().is_none()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(
+        gated.deletes.load(Ordering::SeqCst),
+        1,
+        "deleted once, and no more"
+    );
+    assert_eq!(gated.waiting(), 1, "no write but the first");
+    let registered = app.ok("bridges.register", params).await;
+    assert_eq!(registered["id"], "wiki", "{registered}");
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_landed_write_whose_delete_is_refused_is_left_to_the_next_start() {
+    use std::sync::atomic::Ordering;
+    let mut h = Harness::prepare(Options {
+        interactive_timeout: Duration::from_millis(500),
+        ..Options::default()
+    });
+    let memory = h.secrets.clone();
+    let gated = Arc::new(Gated::new(memory.clone()));
+    gated.refuse_deletes.store(true, Ordering::SeqCst);
+    let _open_at_end = open_at_end(gated.clone());
+    h.set_secrets(gated.clone());
+    h.restart().await;
+    let mut app = h.app().await;
+    let params = url("wiki", "Wiki", "http://127.0.0.1:9");
+    let refused = app.err("bridges.register", params.clone()).await;
+    assert_eq!(refused["code"], "unavailable", "{refused}");
+    gated.open();
+    until("the delete to be tried", async || {
+        gated.deletes.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    // Tried once: the harness's keyring_retry is 1 s.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(gated.deletes.load(Ordering::SeqCst), 1);
+    let again = app.err("bridges.register", params.clone()).await;
+    assert!(
+        again["message"].as_str().unwrap().contains("being removed"),
+        "{again}"
+    );
+    assert!(memory.get("bridge/wiki").unwrap().is_some());
+
+    // The next start's load finishes the removal.
+    h.set_secrets(memory.clone());
+    h.restart().await;
+    let mut app = h.app().await;
+    until("the next start to delete the item", async || {
+        memory.get("bridge/wiki").unwrap().is_none()
+    })
+    .await;
+    let registered = app.ok("bridges.register", params).await;
+    assert_eq!(registered["id"], "wiki", "{registered}");
+    h.stop_now().await;
+}
+
+/// Opens the gate when dropped: a failed assert with it shut would hold the runtime's end.
+fn open_at_end(gated: Arc<Gated>) -> impl Drop {
+    struct OpenAtEnd(Arc<Gated>);
+    impl Drop for OpenAtEnd {
+        fn drop(&mut self) {
+            self.0.open();
+        }
+    }
+    OpenAtEnd(gated)
+}

@@ -416,6 +416,7 @@ dependencies = [
  "armageddon-core",
  "armageddon-proto",
  "axum",
+ "clap",
  "flate2",
  "http-body-util",
  "hyper",

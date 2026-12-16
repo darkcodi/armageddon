@@ -31,14 +31,27 @@ use tokio::sync::watch;
 pub use armageddon_proto::BridgeId;
 
 /// How a bridge is started, as registered (SPEC §7.1).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct BridgeCommand {
     pub program: String,
     pub args: Vec<String>,
-    /// Extra variables. None may be named `ARMAGEDDON_*`.
+    /// Extra variables, secret ones among them. None may be named `ARMAGEDDON_*`.
     pub env: Vec<(String, String)>,
     /// The working folder; the bridge's state folder if `None`.
     pub cwd: Option<PathBuf>,
+}
+
+/// The variables' names only: some values are secrets from the keyring.
+impl std::fmt::Debug for BridgeCommand {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names: Vec<&str> = self.env.iter().map(|(name, _)| name.as_str()).collect();
+        f.debug_struct("BridgeCommand")
+            .field("program", &self.program)
+            .field("args", &self.args)
+            .field("env", &names)
+            .field("cwd", &self.cwd)
+            .finish()
+    }
 }
 
 /// Everything needed to start one bridge.

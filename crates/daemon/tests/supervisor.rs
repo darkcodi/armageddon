@@ -822,3 +822,33 @@ async fn a_symlink_planted_as_the_state_folder_is_refused() {
         & 0o777;
     assert_eq!(mode, 0o755, "the link's target was left alone");
 }
+
+#[test]
+fn a_launch_prints_its_variables_names_and_never_their_values() {
+    let launch = Launch {
+        id: BridgeId::try_from("confluence").unwrap(),
+        command: BridgeCommand {
+            program: "/usr/bin/confluence-bridge".into(),
+            args: vec!["--site".into()],
+            env: vec![
+                (
+                    "CONFLUENCE_TOKEN".into(),
+                    "hunter2-confluence-api-key".into(),
+                ),
+                ("CONFLUENCE_USER".into(), "zed@acme.dev".into()),
+            ],
+            cwd: None,
+        },
+        token: Token::generate().unwrap(),
+    };
+    let printed = format!("{launch:?} {launch:#?}");
+    assert!(printed.contains("CONFLUENCE_TOKEN") && printed.contains("CONFLUENCE_USER"));
+    assert!(printed.contains("/usr/bin/confluence-bridge"));
+    for secret in [
+        "hunter2-confluence-api-key",
+        "zed@acme.dev",
+        launch.token.expose(),
+    ] {
+        assert!(!printed.contains(secret), "{printed}");
+    }
+}

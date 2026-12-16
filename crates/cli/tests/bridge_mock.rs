@@ -354,3 +354,25 @@ async fn a_mock_with_nothing_on_its_way_ends_at_once_on_sigterm() {
         stopping.elapsed()
     );
 }
+
+/// An outcome for an action the scenario doesn't declare would never be used: refused, with
+/// the kinds it has.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_outcome_for_an_undeclared_kind_is_refused() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let args = [
+        "--scenario",
+        "slack",
+        "--outcome",
+        "message.rpely=failed:upstream_error",
+    ];
+    let refused = Running::start(&daemon, dir.path(), &args).ended();
+    assert_eq!(refused.status.code(), Some(78), "{refused:?}");
+    let said = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        said.contains("--outcome message.rpely: the scenario declares no such action; it has message.reply, message.react"),
+        "{said}"
+    );
+    assert!(daemon.seen().is_empty());
+}

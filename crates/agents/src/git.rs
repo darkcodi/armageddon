@@ -1,0 +1,96 @@
+//! Git run by the daemon after a coder has had write access to a linked worktree.
+//! The caller keeps the canonical pair it created, with the repository and its
+//! configuration outside the sandbox. Never discover either path from the coder.
+
+use std::fs::OpenOptions;
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+/// Whether the tracked files differ from HEAD. Untracked files and submodules
+/// are deliberately excluded. Run on a blocking worker after parking the coder.
+pub fn tracked_changes(worktree: &Path, git_dir: &Path) -> io::Result<bool> {
+    let status = command(worktree, git_dir)?
+        .args([
+            "diff-index",
+            "--quiet",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--ignore-submodules=all",
+            "HEAD",
+            "--",
+        ])
+        .status()?;
+    match status.code() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(io::Error::other("git could not check tracked changes")),
+    }
+}
+
+fn command(worktree: &Path, git_dir: &Path) -> io::Result<Command> {
+    check_link(worktree, git_dir)?;
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(std::env::split_paths(&path).filter(|p| p.is_absolute()))
+        .map_err(io::Error::other)?;
+    if path.is_empty() {
+        return Err(io::Error::other("git needs an absolute search path"));
+    }
+    let mut git = Command::new("git");
+    git.env_clear()
+        .env("PATH", path)
+        .current_dir(git_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .args(["--no-pager", "--no-optional-locks", "--git-dir"])
+        .arg(git_dir)
+        .arg("--work-tree")
+        .arg(worktree);
+    for setting in [
+        "core.fsmonitor=false",
+        "core.hooksPath=/dev/null",
+        "submodule.recurse=false",
+        "commit.gpgSign=false",
+        "maintenance.auto=false",
+    ] {
+        git.args(["-c", setting]);
+    }
+    Ok(git)
+}
+
+/// Reject a changed pointer even though Git itself gets both paths explicitly.
+/// A replacement link, pipe or very large file must never delay the check.
+fn check_link(worktree: &Path, git_dir: &Path) -> io::Result<()> {
+    let changed = || io::Error::new(io::ErrorKind::InvalidData, "worktree link changed");
+    if !worktree.is_absolute()
+        || !git_dir.is_absolute()
+        || git_dir.starts_with(worktree)
+        || worktree.canonicalize()? != worktree
+        || git_dir.canonicalize()? != git_dir
+    {
+        return Err(changed());
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(worktree.join(".git"))?;
+    if !file.metadata()?.is_file() {
+        return Err(changed());
+    }
+    let expected = [
+        b"gitdir: ".as_slice(),
+        git_dir.as_os_str().as_bytes(),
+        b"\n",
+    ]
+    .concat();
+    let mut actual = Vec::new();
+    file.take(expected.len() as u64 + 1)
+        .read_to_end(&mut actual)?;
+    if actual != expected {
+        return Err(changed());
+    }
+    Ok(())
+}

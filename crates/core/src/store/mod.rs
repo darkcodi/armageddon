@@ -184,6 +184,8 @@ fn run_steps(conn: &mut Connection, check: bool, known: i64) -> Result<(), Store
             proposals::review_legacy_approvals(&tx)?;
         } else if done == 30 {
             proposals::upgrade_heads(&tx)?;
+        } else if done == 35 {
+            proposals::upgrade_review_posts(&tx)?;
         }
         tx.pragma_update(None, "user_version", done)?;
     }

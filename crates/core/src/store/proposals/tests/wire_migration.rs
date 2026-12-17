@@ -11,11 +11,28 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v35 {
+    () => {
+        "DROP TABLE review_posts;
+         DROP INDEX review_watching;
+         ALTER TABLE watches DROP COLUMN review_bridge;
+         ALTER TABLE watches DROP COLUMN review_key;
+         ALTER TABLE watches DROP COLUMN review_source;
+         ALTER TABLE watches DROP COLUMN review_posted;
+         ALTER TABLE review_completions DROP COLUMN watch_key;
+         PRAGMA user_version = 34;"
+    };
+}
+pub(super) const UNDO_V35: &str = undo_v35!();
+
 macro_rules! undo_v34 {
     () => {
-        "DROP TABLE review_completions;
+        concat!(
+            undo_v35!(),
+            "DROP TABLE review_completions;
          DROP INDEX review_closed;
          PRAGMA user_version = 33;"
+        )
     };
 }
 pub(super) const UNDO_V34: &str = undo_v34!();

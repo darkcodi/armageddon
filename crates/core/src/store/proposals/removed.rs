@@ -100,6 +100,7 @@ fn retire(
     out: &mut Executed,
     mark: &str,
 ) -> Result<(), StoreError> {
+    super::workstreams::review::retire(conn, bridge, now, out)?;
     conn.prepare_cached(
         "UPDATE actions SET orphaned_at = ?2 WHERE bridge_id = ?1 AND orphaned_at IS NULL",
     )?

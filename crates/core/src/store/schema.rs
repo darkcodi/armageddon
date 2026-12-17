@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1853,4 +1853,44 @@ CREATE TABLE review_completions (
 CREATE INDEX review_closed ON events(bridge_id, subject, link_source, occurred_at)
  WHERE deleted=0 AND kind GLOB 'change.*' AND (kind IN ('change.closed','change.merged')
  OR json_extract(event,'$.fields.state') IN ('closed','merged'));
+"#;
+
+/// V35. One wait per automatic review. A POST may race a comment before
+/// the bridge confirms delivery. Keep only the latest candidate's identity
+/// for that call, never an event log. General watches have no review_bridge.
+const V35: &str = r#"
+ALTER TABLE watches ADD COLUMN review_bridge TEXT;
+ALTER TABLE watches ADD COLUMN review_key TEXT REFERENCES actions(idempotency_key);
+ALTER TABLE watches ADD COLUMN review_source BLOB;
+ALTER TABLE watches ADD COLUMN review_posted INTEGER;
+CREATE INDEX review_watching ON watches(review_bridge,subject,review_source)
+ WHERE review_bridge IS NOT NULL AND ended IS NULL;
+
+ALTER TABLE review_completions ADD COLUMN watch_key TEXT REFERENCES actions(idempotency_key);
+-- A review which already posted before upgrade must not rearm on a later card.
+UPDATE review_completions AS c SET watch_key=(
+ SELECT a.idempotency_key FROM json_each(c.proposals) p
+ CROSS JOIN actions a ON a.proposal_id=p.value
+ JOIN revisions r ON r.proposal_id=a.proposal_id AND r.n=a.revision
+ JOIN review_sessions j ON j.generation=c.generation
+ WHERE a.state='succeeded' AND json_type(r.payload,'$.position')='object'
+ AND json_extract(r.payload,'$.in_reply_to') IS NULL
+ AND json_extract(r.payload,'$.change')=json_extract(j.binding,'$.key.change')
+ ORDER BY a.rowid LIMIT 1);
+
+CREATE TABLE review_posts (
+ action_key TEXT PRIMARY KEY,
+ call INTEGER NOT NULL,
+ generation INTEGER NOT NULL REFERENCES review_sessions(generation),
+ bridge_id TEXT NOT NULL,
+ source BLOB NOT NULL,
+ subject TEXT NOT NULL,
+ posted_at INTEGER NOT NULL,
+ through_seq INTEGER NOT NULL,
+ candidate INTEGER REFERENCES events(rowid),
+ candidate_seq INTEGER,
+ FOREIGN KEY (action_key,call) REFERENCES action_calls(idempotency_key,n)
+) STRICT;
+CREATE INDEX review_posts_by_change ON review_posts(bridge_id,subject,source);
+CREATE INDEX review_posts_by_generation ON review_posts(generation);
 "#;

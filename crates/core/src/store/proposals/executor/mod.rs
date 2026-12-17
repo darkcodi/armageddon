@@ -854,6 +854,15 @@ fn finish(
     {
         super::results::settled(conn, &a.bridge, &a.key, receipt.as_str(), out)?;
     }
+    match a.state {
+        ActionState::Succeeded => {
+            super::workstreams::review::succeeded(conn, &a.key, now.as_jiff(), out)?
+        }
+        ActionState::Failed | ActionState::Rejected => {
+            super::workstreams::review::discard(conn, &a.key)?
+        }
+        _ => {}
+    }
     if let Some((at, _)) = a.wake
         && a.wake != a.loaded_wake
     {

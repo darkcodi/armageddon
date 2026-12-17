@@ -40,6 +40,7 @@ impl Store {
         match answer {
             PostAnswer::NotDelivered(_) => {
                 log_answer(&tx, key, call, "not_delivered", now)?;
+                super::super::workstreams::review::discard(&tx, key)?;
                 if open {
                     not_delivered(&mut a, now);
                 }

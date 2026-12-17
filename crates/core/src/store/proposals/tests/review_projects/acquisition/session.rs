@@ -762,9 +762,6 @@ fn bounded_recovery_keeps_staging_ownership_across_restart_and_skips_closed_rows
 // waiting, the acquisition Ready, or a session already queued. Recreate
 // those durable states without depending on today's admission rules.
 fn v33_late_evidence(s: &mut Store, contrary: bool) {
-    s.connection()
-        .execute_batch(wire_migration::UNDO_V34)
-        .unwrap();
     if contrary {
         // Keep the same current SHA and tie the prior head to object.at.
         let changed = s
@@ -792,6 +789,9 @@ fn v33_late_evidence(s: &mut Store, contrary: bool) {
             )
             .unwrap();
     }
+    s.connection()
+        .execute_batch(wire_migration::UNDO_V34)
+        .unwrap();
 }
 
 #[test]

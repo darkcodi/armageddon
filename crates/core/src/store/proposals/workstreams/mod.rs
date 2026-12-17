@@ -21,6 +21,7 @@
 
 pub(super) mod create;
 pub(super) mod read;
+pub(super) mod review;
 pub(super) mod timeline;
 
 use armageddon_proto::local_api::proposals::{Author, Defer, Watch, WatchFor};
@@ -302,7 +303,7 @@ fn read_live(row: &rusqlite::Row<'_>) -> Result<Live, StoreError> {
 /// The live watches on `ref` that haven't expired at `?2`: one step of their partial index.
 pub(super) const WATCHING: &str =
     "SELECT id, workstream_id, proposal_id, watch, created_at, newest_at FROM watches
-                        WHERE subject = ?1 AND ended IS NULL AND expires_at > ?2";
+                        WHERE subject = ?1 AND ended IS NULL AND expires_at > ?2 AND review_bridge IS NULL";
 
 /// Whether the new `event` is what `watch` waits for: of one of its kinds (any when none), by
 /// its actor (anyone when none), and not history. Its subject was matched by the index.
@@ -349,21 +350,36 @@ fn fire(
             }
         }
     }
+    review::arrived(conn, bridge, rowid, event, at, &mut hits)?;
     hits.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
     for live in hits {
-        let ended = conn
-            .prepare_cached(
-                "UPDATE watches SET ended = 'fired', ended_at = ?2, fired_event = ?3
+        fire_one(conn, live, bridge, rowid, &event.id, now, out)?;
+    }
+    Ok(())
+}
+
+fn fire_one(
+    conn: &Connection,
+    live: Live,
+    bridge: &BridgeId,
+    rowid: i64,
+    event: &armageddon_proto::EventId,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    let at = now_ns(now)?;
+    let ended = conn
+        .prepare_cached(
+            "UPDATE watches SET ended = 'fired', ended_at = ?2, fired_event = ?3
                  WHERE id = ?1 AND ended IS NULL",
-            )?
-            .execute(params![live.id.as_str(), at, rowid])?;
-        if ended == 1 {
-            let how = Ended::Fired {
-                bridge: bridge.clone(),
-                event: event.id.clone(),
-            };
-            end(conn, live, how, now, out)?;
-        }
+        )?
+        .execute(params![live.id.as_str(), at, rowid])?;
+    if ended == 1 {
+        let how = Ended::Fired {
+            bridge: bridge.clone(),
+            event: event.clone(),
+        };
+        end(conn, live, how, now, out)?;
     }
     Ok(())
 }
@@ -739,6 +755,13 @@ impl Store {
             ])?;
         if changed == 0 {
             return Err(not_found(format!("no workstream {}", params.id)));
+        }
+        if matches!(
+            params.state,
+            WorkstreamState::Done | WorkstreamState::Archived
+        ) {
+            tx.prepare_cached("UPDATE watches SET ended='withdrawn',ended_at=?2 WHERE workstream_id=?1 AND ended IS NULL AND review_bridge IS NOT NULL")?
+              .execute(params![params.id.as_str(),now_ns(now)?])?;
         }
         let mut head =
             read::head(&tx, &params.id)?.ok_or_else(|| StoreError::decode("workstream", "gone"))?;

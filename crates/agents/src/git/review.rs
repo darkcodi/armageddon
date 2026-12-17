@@ -261,6 +261,11 @@ pub struct CheckoutOwner {
 }
 
 impl CheckoutOwner {
+    /// The session that created this staging directory.
+    pub fn session(&self) -> &SessionId {
+        &self.session
+    }
+
     pub(crate) fn remove(&self, data: &Path, session: &SessionId) -> Result<()> {
         if &self.session != session {
             return Err(Error::Mapping);

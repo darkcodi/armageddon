@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::executor::Executor;
-use crate::links::Links;
+use crate::registry::Registry;
 use crate::store::StoreHandle;
 use armageddon_agents::Inference;
 use armageddon_agents::governor::{Admit, Governor, SystemWall};
@@ -46,6 +46,8 @@ pub enum Config {
     Production,
     /// Tests supply all three pieces. No paths or credentials are discovered.
     Injected(Box<dyn FnOnce(Governor) -> Drivers + Send>),
+    /// Private scripted tests that also exercise automatic review sessions.
+    InjectedReview(Box<dyn FnOnce(Governor) -> Drivers + Send>),
 }
 
 pub struct Drivers {
@@ -76,10 +78,12 @@ impl Agents {
         data: &Path,
         socket: &Path,
         store: StoreHandle,
-        links: Arc<Links>,
+        registry: Arc<Registry>,
         executor: Arc<Executor>,
         clock: Arc<dyn Clock>,
     ) -> Result<Option<Self>, String> {
+        let links = registry.links().clone();
+        let enable_review = matches!(config, Config::InjectedReview(_));
         let make: Box<dyn FnOnce(Governor) -> Drivers + Send> = match config {
             Config::Production => {
                 let Some(program) = launch::discover() else {
@@ -91,7 +95,7 @@ impl Agents {
                 let socket = socket.to_owned();
                 Box::new(move |g| launch::drivers(program, &socket, g))
             }
-            Config::Injected(make) => make,
+            Config::Injected(make) | Config::InjectedReview(make) => make,
         };
         let cwd = data.join("agents");
         std::fs::create_dir_all(&cwd).map_err(|e| format!("agents folder: {e}"))?;
@@ -125,10 +129,16 @@ impl Agents {
         .await
         .map_err(|e| e.to_string())?;
         let drivers = make(governor.clone());
-        let core = Arc::new(CoreStore::with_changes(
-            store.clone(),
-            links.changes().clone(),
-        ));
+        let mut core = CoreStore::with_changes(store.clone(), links.changes().clone());
+        if enable_review {
+            core.enable_review(
+                data.canonicalize()
+                    .map_err(|_| "Review folder unavailable.")?,
+                registry,
+                executor.clone(),
+            );
+        }
+        let core = Arc::new(core);
         // The listener is bound but no bridge push can commit yet. The first
         // start skips an existing archive. Every later start keeps its cursor.
         core.begin_intake().await.map_err(|e| e.to_string())?;
@@ -190,6 +200,11 @@ impl Agents {
         ));
         let _ = links.changes().intake.set(Arc::downgrade(&intake));
         let answers = tokio::spawn(answers::deliver(host.clone(), delivery, rx));
+        let reviews = if enable_review {
+            crate::links::reviews::Worker::start_with_host(links, Some(host.clone()))
+        } else {
+            crate::links::reviews::Worker::start(links)
+        };
         Ok(Some(Self {
             commands: Commands {
                 host,
@@ -200,7 +215,7 @@ impl Agents {
             },
             intake,
             answers,
-            reviews: crate::links::reviews::Worker::start(links),
+            reviews,
         }))
     }
 

@@ -449,7 +449,7 @@ async fn assemble(
             &data_dir,
             &socket,
             store.clone(),
-            links.clone(),
+            registry.clone(),
             executor.clone(),
             clock.clone(),
         )

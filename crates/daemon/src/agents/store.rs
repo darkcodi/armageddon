@@ -7,6 +7,8 @@
 //! while the session needs you. The store's thread runs one job at a time, so nothing comes
 //! between the check and the write.
 
+mod review;
+
 use armageddon_agents::host::store::Current;
 use std::sync::Arc;
 
@@ -42,6 +44,7 @@ use crate::store::StoreHandle;
 /// Core's store, for the host and its intake.
 #[derive(Clone)]
 pub struct CoreStore {
+    reviews: Option<Arc<review::Writer>>,
     store: StoreHandle,
     changes: Arc<Changes>,
 }
@@ -65,13 +68,35 @@ impl From<CoreError> for Refused {
 }
 
 impl CoreStore {
+    pub(super) fn enable_review(
+        &mut self,
+        data: std::path::PathBuf,
+        registry: Arc<crate::registry::Registry>,
+        executor: Arc<crate::executor::Executor>,
+    ) {
+        self.reviews = Some(Arc::new(review::Writer {
+            store: self.store.clone(),
+            config: armageddon_agents::host::review::ReviewConfig {
+                data,
+                git: "/usr/bin/git".into(),
+                mask: armageddon_core::token::mask_all,
+            },
+            registry,
+            executor,
+        }));
+    }
+
     pub fn new(store: StoreHandle) -> Self {
         Self::with_changes(store, Arc::default())
     }
 
     /// Mark commits on the store thread, even if the host drops the waiting future.
     pub fn with_changes(store: StoreHandle, changes: Arc<Changes>) -> Self {
-        Self { store, changes }
+        Self {
+            store,
+            changes,
+            reviews: None,
+        }
     }
 
     /// One read: core's own error, as the host's.
@@ -226,6 +251,12 @@ fn now() -> jiff::Timestamp {
 }
 
 impl HostStore for CoreStore {
+    fn reviews(&self) -> Option<&dyn armageddon_agents::host::review::ReviewStore> {
+        self.reviews
+            .as_deref()
+            .map(|writer| writer as &dyn armageddon_agents::host::review::ReviewStore)
+    }
+
     fn assistant(&self) -> BoxFuture<'_, Result<Option<HostSessionId>, StoreError>> {
         Box::pin(self.read(|s| Ok(s.assistant()?.session)))
     }

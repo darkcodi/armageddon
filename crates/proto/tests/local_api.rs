@@ -186,6 +186,10 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::AgentsAssistant => of::<GetAssistant>(value),
         Method::AgentsAsk => of::<Ask>(value),
         Method::AgentsAskDetails => of::<GetAskDetails>(value),
+        Method::ProposalsPreviewDeferSuggestions => of::<PreviewDeferSuggestions>(value),
+        Method::ProposalsDeferSuggestions => of::<DeferSuggestions>(value),
+        Method::ProposalsUndoDefer => of::<UndoDefer>(value),
+        Method::ProposalsSuggestionDeferral => of::<GetSuggestionDeferral>(value),
         Method::Search => of::<SearchQuery>(value),
         Method::AttentionGet => of::<GetAttention>(value),
         Method::BriefingsGet => of::<GetBriefing>(value),
@@ -263,6 +267,82 @@ fn suggestion_deferral_requires_the_reviewed_set_and_undo_names_one_receipt() {
     assert!(parse(get, receipt).is_ok());
     assert!(parse(get, json!({})).is_ok());
     assert!(parse(get, json!({"id":"def_wrong"})).is_err());
+}
+
+#[test]
+fn a_deferral_receipt_preserves_the_short_reviewed_labels_and_deadline() {
+    use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
+    use armageddon_proto::local_api::proposals::*;
+
+    let mut preview: SuggestionPreview = of(result_of("proposals.preview_defer_suggestions"));
+    let apply: DeferSuggestions = of(params_in("proposals.defer_suggestions"));
+    let active: SuggestionReceipt = of(result_of("proposals.defer_suggestions"));
+    let read: SuggestionDeferral = of(result_of("proposals.suggestion_deferral"));
+    let undo: UndoDefer = of(params_in("proposals.undo_defer"));
+    let restored: SuggestionReceipt = of(result_of("proposals.undo_defer"));
+    preview.check().unwrap();
+    active.check().unwrap();
+    assert_eq!(preview.revision, apply.revision);
+    assert_eq!(preview.until, apply.until);
+    assert_eq!(active.until, apply.until);
+    assert_eq!(active.items, preview.items);
+    assert_eq!(active.id, undo.id);
+    assert_eq!(active.status, DeferralStatus::Active);
+    assert_eq!(read.receipt.as_ref(), Some(&active));
+    assert_eq!(again::<SuggestionDeferral>(&json!({})), json!({}));
+    assert_eq!(
+        restored,
+        SuggestionReceipt {
+            status: DeferralStatus::Undone,
+            ..active.clone()
+        }
+    );
+    for status in [DeferralStatus::Changed, DeferralStatus::Expired] {
+        let value = json!(SuggestionReceipt {
+            status,
+            ..active.clone()
+        });
+        assert_eq!(again::<SuggestionReceipt>(&value), value);
+    }
+
+    let mut bad = active.clone();
+    bad.at = bad.until;
+    assert!(bad.check().is_err());
+    let mut bad = active.clone();
+    bad.items.clear();
+    assert!(bad.check().is_err());
+    preview.too_many = true;
+    assert!(preview.check().is_err());
+    preview.items.clear();
+    preview.check().unwrap();
+    preview.too_many = false;
+    preview.check().unwrap();
+    for n in 0..=MAX_GROUP {
+        let mut item = active.items[0].clone();
+        item.id = format!("prop_{n:026}").try_into().unwrap();
+        preview.items.push(item);
+        assert_eq!(preview.check().is_ok(), n < MAX_GROUP);
+    }
+    preview.items.pop();
+    preview.items[0].id = preview.items[1].id.clone();
+    assert!(preview.check().is_err());
+    let mut bad = active;
+    let Suggestion::WorkstreamStart { goal, .. } = &mut bad.items[0].suggestion else {
+        panic!()
+    };
+    *goal = Some("extra".to_owned());
+    assert!(bad.check().is_err());
+    let Suggestion::WorkstreamStart { title, goal, .. } = &mut bad.items[0].suggestion else {
+        panic!()
+    };
+    *goal = None;
+    *title = "例".repeat(MAX_LABEL_CHARS);
+    bad.check().unwrap();
+    let Suggestion::WorkstreamStart { title, .. } = &mut bad.items[0].suggestion else {
+        panic!()
+    };
+    title.push('!');
+    assert!(bad.check().is_err());
 }
 
 #[test]

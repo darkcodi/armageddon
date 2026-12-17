@@ -36,9 +36,10 @@ use super::events::{FoundEvent, GetEvent, SearchEvents, SearchResult};
 use super::hello::{ClientHello, HelloResult};
 use super::proposals::{
     AcceptSuggestion, AnswerUnknown, Approve, ApproveGroup, ApproveWorkstream, CancelCountdown,
-    DeferProposal, DismissProposal, EditAndApprove, GetProposal, GroupApproved, ListProposals,
-    Proposal, ProposalBrief, ProposalPage, Recheck, RejectProposal, RestoreProposal, SaveDraft,
-    SendFeedback,
+    DeferProposal, DeferSuggestions, DismissProposal, EditAndApprove, GetProposal,
+    GetSuggestionDeferral, GroupApproved, ListProposals, PreviewDeferSuggestions, Proposal,
+    ProposalBrief, ProposalPage, Recheck, RejectProposal, RestoreProposal, SaveDraft, SendFeedback,
+    SuggestionDeferral, SuggestionPreview, SuggestionReceipt, UndoDefer,
 };
 use super::recent::{CheckAction, GetRecent, RecentItem, RecentPage};
 use super::search::{SearchHits, SearchQuery};
@@ -280,6 +281,12 @@ methods! {
     AgentsAssistant = "agents.assistant", Read, GetAssistant => Assistant;
     AgentsAsk = "agents.ask", Decide, Ask => AskReceipt;
     AgentsAskDetails = "agents.ask_details", Read, GetAskDetails => AskDetails;
+
+    // Local commands in Ask. They are independent of the conversation and its model.
+    ProposalsPreviewDeferSuggestions = "proposals.preview_defer_suggestions", Read, PreviewDeferSuggestions => SuggestionPreview;
+    ProposalsDeferSuggestions = "proposals.defer_suggestions", Operate, DeferSuggestions => SuggestionReceipt;
+    ProposalsUndoDefer = "proposals.undo_defer", Operate, UndoDefer => SuggestionReceipt;
+    ProposalsSuggestionDeferral = "proposals.suggestion_deferral", Read, GetSuggestionDeferral => SuggestionDeferral;
 
     // M5: attention.
     /// The palette and its full results view; local, never asking a bridge.

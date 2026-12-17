@@ -30,6 +30,7 @@ mod removal_migration;
 mod removed;
 mod results;
 mod runs_migration;
+mod scope_migration;
 mod sources_migration;
 mod stale;
 mod stale_migration;

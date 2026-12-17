@@ -1079,3 +1079,220 @@ fn a_stored_target_that_isnt_a_ref_is_decided_as_unknown() {
         "sent at once by you, not counted down by the level"
     );
 }
+
+fn replace_slack(store: &mut Store) {
+    let slack = bridge("slack");
+    let original = store
+        .bridges()
+        .unwrap()
+        .into_iter()
+        .find(|b| b.id == slack)
+        .unwrap();
+    store.forget_bridge(&slack, t("11:11")).unwrap();
+    store.insert_bridge(&original).unwrap();
+    declare_scopes(store);
+}
+
+#[test]
+fn scope_reuse_cannot_send_by_an_old_scope_or_bypass_a_restrictive_exception() {
+    for base_auto in [false, true] {
+        let mut store = world();
+        declare_scopes(&mut store);
+        dana_under(&mut store, "channel:C0123");
+        replace_slack(&mut store);
+        if base_auto {
+            set(&mut store, "slack", "message.reply", None, Level::Auto).unwrap();
+            set(
+                &mut store,
+                "slack",
+                "message.reply",
+                Some("dms"),
+                Level::Never,
+            )
+            .unwrap();
+        } else {
+            set(
+                &mut store,
+                "slack",
+                "message.reply",
+                Some("channel:C0123"),
+                Level::Auto,
+            )
+            .unwrap();
+        }
+        let (answer, out) = store
+            .propose(
+                &dev(&previews()[0], "fresh"),
+                &Author::Dev,
+                &Accept,
+                t("11:18"),
+            )
+            .unwrap();
+        assert_eq!(
+            get(&store, &answer.proposal).brief.state,
+            ProposalState::Pending,
+            "base_auto={base_auto}, effects={:?}",
+            out.effects
+        );
+        assert!(out.effects.is_empty());
+        assert_eq!(count(&store, "actions"), 0);
+        assert_eq!(count(&store, "approvals"), 0);
+    }
+}
+
+#[test]
+fn scope_reuse_separates_id_subject_and_place_even_on_a_duplicate() {
+    use super::results::{DANA, THREAD};
+    let mut store = world();
+    declare_scopes(&mut store);
+    dana_under(&mut store, "channel:C0123");
+    let event = || {
+        [
+            (DANA, "id"),
+            (THREAD, "subject"),
+            ("slack:channel:C0123", "place"),
+        ]
+    };
+    let scopes = |s: &Store| event().map(|(name, role)| kept(s, name, role));
+    let old = store
+        .event(&bridge("slack"), &DANA.parse().unwrap())
+        .unwrap()
+        .unwrap();
+    let gitlab = |s: &Store| count(s, "target_scopes WHERE bridge_id='gitlab'");
+    let n = gitlab(&store);
+    assert!(n > 0);
+    replace_slack(&mut store);
+    assert_eq!(gitlab(&store), n);
+    assert_eq!(
+        store
+            .event(&bridge("slack"), &old.event.id)
+            .unwrap()
+            .unwrap(),
+        old
+    );
+    assert!(scopes(&store).iter().all(Vec::is_empty));
+    dana_under(&mut store, "dms");
+    assert_eq!(
+        store
+            .event(&bridge("slack"), &old.event.id)
+            .unwrap()
+            .unwrap()
+            .revision,
+        old.revision
+    );
+    for kept in scopes(&store) {
+        assert_eq!(kept, ["dms"]);
+    }
+    set(
+        &mut store,
+        "slack",
+        "message.reply",
+        Some("dms"),
+        Level::Auto,
+    )
+    .unwrap();
+    set(
+        &mut store,
+        "slack",
+        "message.reply",
+        Some("mentions"),
+        Level::Never,
+    )
+    .unwrap();
+    let decision = |s: &Store| {
+        level_of(
+            s.connection(),
+            &bridge("slack"),
+            &kind("message.reply"),
+            &json!({"in":DANA}),
+        )
+        .unwrap()
+        .level
+    };
+    assert_eq!(decision(&store), Level::Auto);
+    dana_under(&mut store, "mentions");
+    for kept in scopes(&store) {
+        assert_eq!(kept, ["dms", "mentions"]);
+    }
+    assert_eq!(decision(&store), Level::Never);
+}
+
+#[test]
+fn scope_reuse_partial_tombstones_never_supply_a_previous_registrations_place_or_scope() {
+    use super::results::{DANA, THREAD};
+    let mut store = world();
+    replace_slack(&mut store);
+    let mut gone = json!({"id":DANA,"kind":"message.mention","subject":THREAD,
+        "occurred_at":"2026-12-15T09:21:00Z","deleted":true});
+    report(&mut store, "slack", gone.clone());
+    assert!(kept(&store, DANA, "id").is_empty());
+    assert!(kept(&store, THREAD, "subject").is_empty());
+    gone["scope"] = json!("dms");
+    report(&mut store, "slack", gone);
+    assert_eq!(kept(&store, DANA, "id"), ["dms"]);
+    assert_eq!(kept(&store, THREAD, "subject"), ["dms"]);
+    assert!(kept(&store, "slack:channel:C0123", "place").is_empty());
+}
+
+#[test]
+fn scope_reuse_clears_intervening_reports_and_keeps_fresh_ones_across_disable() {
+    use super::results::DANA;
+    let mut store = world();
+    let slack = bridge("slack");
+    let original = store
+        .bridges()
+        .unwrap()
+        .into_iter()
+        .find(|b| b.id == slack)
+        .unwrap();
+    store.forget_bridge(&slack, t("11:11")).unwrap();
+    assert!(kept(&store, DANA, "id").is_empty());
+    dana_under(&mut store, "mentions");
+    store.insert_bridge(&original).unwrap();
+    declare_scopes(&mut store);
+    assert!(kept(&store, DANA, "id").is_empty());
+    let mut fresh = super::stale::dana("new account");
+    fresh["id"] = json!("slack:msg:fresh");
+    fresh["scope"] = json!("dms");
+    report(&mut store, "slack", fresh);
+    for enabled in [false, true] {
+        store
+            .set_bridge_enabled(&slack, enabled, t("11:12"))
+            .unwrap();
+        assert_eq!(kept(&store, "slack:msg:fresh", "id"), ["dms"]);
+        assert!(kept(&store, DANA, "id").is_empty());
+    }
+}
+
+#[test]
+fn scope_reuse_a_duplicate_can_revoke_a_policy_deadline() {
+    let mut store = world();
+    declare_scopes(&mut store);
+    set(
+        &mut store,
+        "slack",
+        "message.reply",
+        Some("mentions"),
+        Level::Countdown { seconds: 60 },
+    )
+    .unwrap();
+    set(
+        &mut store,
+        "slack",
+        "message.reply",
+        Some("dms"),
+        Level::Never,
+    )
+    .unwrap();
+    let id = reply(&mut store, "policy");
+    assert_eq!(count(&store, "countdowns"), 1);
+    dana_under(&mut store, "dms");
+    assert!(store.wake(t("11:20")).unwrap().effects.is_empty());
+    assert_eq!(get(&store, &id).brief.state, ProposalState::Pending);
+    assert_eq!(count(&store, "countdowns"), 0);
+    assert_eq!(count(&store, "actions"), 0);
+    assert_eq!(
+        count(&store, "activity WHERE idempotency_key IS NOT NULL"),
+        0
+    );
+}

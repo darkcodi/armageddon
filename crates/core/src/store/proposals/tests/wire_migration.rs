@@ -4,13 +4,27 @@ use crate::store::NewRequest;
 use crate::store::schema::MIGRATIONS;
 use rusqlite::Connection;
 
-macro_rules! undo_v20 {
+macro_rules! undo_v21 {
     () => {
         "
+    DROP TRIGGER clear_scopes_on_registration;
+    DROP INDEX proven_targets;
+    ALTER TABLE target_scopes DROP COLUMN proven;
+    PRAGMA user_version = 20;"
+    };
+}
+pub(super) const UNDO_V21: &str = undo_v21!();
+
+macro_rules! undo_v20 {
+    () => {
+        concat!(
+            undo_v21!(),
+            "
     DROP TRIGGER target_on_creation;
     DROP TRIGGER target_on_revision;
     DROP TABLE proposal_targets;
     PRAGMA user_version = 19;"
+        )
     };
 }
 pub(super) const UNDO_V20: &str = undo_v20!();

@@ -26,7 +26,6 @@ fn v19_reconciles_a_due_countdown_before_the_first_wake() {
     let ProposalState::CountingDown { approval, .. } = get(&store, &id).brief.state else {
         panic!()
     };
-    store.connection().execute_batch(UNDO_V20).unwrap();
     // Let real ingest write the history while hiding the card from the
     // new lookup, to reproduce the V19 countdown that missed the edit.
     store
@@ -44,6 +43,7 @@ fn v19_reconciles_a_due_countdown_before_the_first_wake() {
             [DANA, id.as_str()],
         )
         .unwrap();
+    store.connection().execute_batch(UNDO_V20).unwrap();
     let old = Connection::open_in_memory().unwrap();
     for sql in &MIGRATIONS[..19] {
         old.execute_batch(sql).unwrap();

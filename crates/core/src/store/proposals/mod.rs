@@ -57,6 +57,7 @@ mod workstreams;
 
 pub use agent::AgentProposed;
 pub(crate) use agent::OPEN;
+pub(super) use countdown::upgrade_countdowns;
 pub(super) use read::IN_INBOX;
 pub use recheck::{RecheckBasis, RecheckReply};
 pub(in crate::store) use removed::{forget as forget_actions, orphans, withdraw_marked};

@@ -353,7 +353,9 @@ fn proposals_of_a_bridge_whose_row_is_gone_are_withdrawn_at_start() {
             .unwrap();
     }
     let now = t("11:40");
+    assert!(count(&store, "target_scopes WHERE bridge_id='slack'") > 0);
     let out = store.withdraw_orphans(now).unwrap();
+    assert_eq!(count(&store, "target_scopes WHERE bridge_id='slack'"), 0);
     let gone = ProposalState::Withdrawn { at: now.into() };
     for id in zoo.withdrawn.iter().chain(&zoo.countdowns) {
         assert_eq!(state(&store, id), gone, "{id}");

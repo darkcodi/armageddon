@@ -355,7 +355,9 @@ fn ingest_one(
         && current.text == known.event.text
         && current.deleted == known.event.deleted;
     // Every report, a duplicate too, adds the scope it came under.
-    target_scopes(tx, bridge, current)?;
+    // A partial tombstone may have inherited a place or scope from a
+    // retained event of an earlier registration. Trust only this report.
+    target_scopes(tx, bridge, event)?;
     // A tombstone always gives occurred_at, so `current` has the incoming one.
     if same {
         refresh(tx, &known, current, occurred_at, observed_at, now, None)?;
@@ -478,8 +480,8 @@ fn insert(
 }
 
 /// Keeps the scope `event` was reported under against each ref it carries: its id, its subject
-/// and its place. A later report under another scope adds to them; none is ever removed, so an
-/// action's target is in every scope its events were seen in (autonomy's overrides).
+/// and its place. Each report, including a duplicate, confirms just its own
+/// memberships for this registration. Forgetting the bridge clears them.
 fn target_scopes(tx: &Transaction<'_>, bridge: &BridgeId, event: &Event) -> Result<(), StoreError> {
     let Some(scope) = &event.scope else {
         return Ok(());
@@ -491,7 +493,8 @@ fn target_scopes(tx: &Transaction<'_>, bridge: &BridgeId, event: &Event) -> Resu
         (place.map(|r| r.as_str()), "place"),
     ];
     let mut stmt = tx.prepare_cached(
-        "INSERT OR IGNORE INTO target_scopes (bridge_id, ref, role, scope) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO target_scopes (bridge_id, ref, role, scope, proven) VALUES (?1, ?2, ?3, ?4, 1)
+         ON CONFLICT (bridge_id, ref, role, scope) DO UPDATE SET proven=1 WHERE proven=0",
     )?;
     for (r#ref, role) in refs {
         if let Some(r#ref) = r#ref {

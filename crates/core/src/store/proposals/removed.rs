@@ -31,8 +31,8 @@ pub(super) const WAITING: &str = "SELECT id FROM proposals WHERE orphaned = 1
     ORDER BY seq";
 
 /// `bridge` is being forgotten: each of its proposals that can't be sent any more, withdrawn
-/// (named in `changed` for a countdown, in `withdrawn` otherwise); its levels and overrides
-/// go. Even a send kept because it may have gone belongs to this registration
+/// (named in `changed` for a countdown, in `withdrawn` otherwise). Its scope evidence, levels
+/// and overrides go. Even a send kept because it may have gone belongs to this registration
 /// alone. Mark it in the same transaction that removes the bridge.
 pub(in crate::store) fn forget(
     conn: &Connection,
@@ -55,7 +55,7 @@ pub(in crate::store) fn forget(
         let id: ProposalId = checked("proposal id", id)?;
         withdraw(conn, &id, now, out)?;
     }
-    for table in ["autonomy_levels", "autonomy_overrides"] {
+    for table in ["autonomy_levels", "autonomy_overrides", "target_scopes"] {
         conn.execute(
             &format!("DELETE FROM {table} WHERE bridge_id = ?1"),
             [bridge.as_str()],

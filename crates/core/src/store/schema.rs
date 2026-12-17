@@ -4,7 +4,7 @@
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20,
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1387,5 +1387,20 @@ WHEN NEW.revision <> OLD.revision AND NEW.target IS NOT NULL
 BEGIN
   INSERT INTO proposal_targets VALUES (NEW.id, NEW.revision, NEW.target,
     coalesce((SELECT revision FROM events WHERE bridge_id = NEW.bridge_id AND id = NEW.target), 1));
+END;
+"#;
+
+/// V21. Scope membership can grant authority only for the registration
+/// that observed it. V20 has no registration identity per membership.
+/// Even a refreshed event cannot attest to every scope, subject or place
+/// in its history. Keep that evidence only for restrictive decisions until
+/// a report confirms the exact tuple. No clock comparison can do that.
+/// A registration also starts clear of reports received while absent.
+const V21: &str = r#"
+ALTER TABLE target_scopes ADD COLUMN proven INTEGER NOT NULL DEFAULT 0 CHECK (proven IN (0,1));
+CREATE INDEX proven_targets ON target_scopes (bridge_id, ref, role) WHERE proven=1;
+CREATE TRIGGER clear_scopes_on_registration AFTER INSERT ON bridges
+BEGIN
+  DELETE FROM target_scopes WHERE bridge_id=NEW.bridge_id;
 END;
 "#;

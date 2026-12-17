@@ -14,6 +14,7 @@
 //! - An approval covers its revision only: a live countdown's approval is always the
 //!   proposal's current revision's.
 
+use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::proposals::{CancelCountdown, check_preview_fields};
 use armageddon_proto::local_api::{
     Approval, Approver, ProposalBrief, ProposalId, ProposalState, StateName,
@@ -156,26 +157,48 @@ pub(super) fn recheck(
         "a.by = 'countdown' AND p.bridge_id = ?1 AND p.kind = ?2",
         params![bridge.as_str(), kind.as_str()],
     )?;
+    recheck_policy(conn, started, Some(now), out)
+}
+
+/// V21 rechecks every approval made by policy before the first wake.
+/// Where authority is missing, treat the approval as withdrawn from its
+/// start. There is no supplied daemon clock during migration.
+pub(in crate::store) fn upgrade_countdowns(conn: &Connection) -> Result<(), StoreError> {
+    let started = live(conn, "a.by = 'countdown'", [])?;
+    recheck_policy(conn, started, None, &mut Executed::default())
+}
+
+fn recheck_policy(
+    conn: &Connection,
+    started: Vec<(IdempotencyKey, ProposalId)>,
+    now: Option<jiff::Timestamp>,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
     for (key, id) in started {
         let row = load(conn, &id)?.ok_or_else(|| StoreError::decode("countdown", "no proposal"))?;
-        let Kind::Action { revision: n, .. } = &row.what else {
-            return Err(StoreError::decode("countdown", "a suggestion"));
+        let (Kind::Action { bridge, kind, .. }, ProposalState::CountingDown { approval, .. }) =
+            (&row.what, &row.state)
+        else {
+            return Err(StoreError::decode("countdown", "missing action approval"));
         };
-        let payload = revision(conn, &id, *n)?.payload;
+        let payload = revision(conn, &id, approval.revision)?.payload;
         let level = level_of(conn, bridge, kind, &payload)?.level;
-        if !matches!(
-            level,
-            armageddon_proto::local_api::autonomy::Level::Countdown { .. }
-        ) {
-            withdraw(conn, &id, &key, &ProposalState::Pending, now, out)?;
+        if !matches!(level, Level::Countdown { .. }) {
+            withdraw(
+                conn,
+                &id,
+                &key,
+                &ProposalState::Pending,
+                now.unwrap_or_else(|| approval.at.into()),
+                out,
+            )?;
         }
     }
     Ok(())
 }
 
-/// End each due countdown, earliest first. Withdraw an approval on a removed registration
-/// or one that covered fields
-/// outside the preview. Otherwise reserve its action and begin it.
+/// End each due countdown, earliest first. Check the registration, preview
+/// and any policy approval again before reserving the action.
 pub(super) fn due(
     conn: &Connection,
     now: jiff::Timestamp,
@@ -202,7 +225,15 @@ pub(super) fn due(
             continue;
         }
         let approved = revision(conn, &id, approval.revision)?;
-        if check_preview_fields(kind, &approved.payload).is_err() {
+        // A later report can reveal an additional restrictive scope
+        // without changing the target revision or the rules themselves.
+        if check_preview_fields(kind, &approved.payload).is_err()
+            || (approval.by == Approver::Countdown
+                && !matches!(
+                    level_of(conn, bridge, kind, &approved.payload)?.level,
+                    Level::Countdown { .. }
+                ))
+        {
             withdraw(conn, &id, &key, &ProposalState::Pending, now, out)?;
             continue;
         }

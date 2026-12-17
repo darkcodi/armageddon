@@ -16,7 +16,10 @@
 //! | `ticket.*` (`ticket`), `change.comment`, `change.approve` (`change`) | a ticket, a change | the events about it, and the event with that id |
 //! | `test.echo`, a vendor kind | none | none: the kind's level alone |
 //!
-//! Deleted events count: the scope was reported. A reply to a thread's root takes only the
+//! Each registration starts with no evidence. V20 and earlier did not associate a membership
+//! with a registration. Until confirmed by a new report, an old match can only restrict a
+//! decision to Ask or Never. A deletion counts for the scope reported on that deletion.
+//! A reply to a thread's root takes only the
 //! root's scopes, never its replies'.
 //!
 //! - **A target its payload must name as a ref** (`in`, `to`, `on`, `ticket`, `change`,
@@ -115,14 +118,12 @@ fn read_level(level: &str, seconds: Option<u32>) -> Result<Level, StoreError> {
     })
 }
 
-/// The overrides of a kind (`?1`, `?2`) whose scope its target `?3` was reported under, in one
-/// of two roles (`?4`, `?5`): one index lookup per override, never a scan.
-pub(super) const OVERRIDES: &str = "SELECT o.scope, o.level, o.seconds FROM autonomy_overrides o
-     WHERE o.bridge_id = ?1 AND o.kind = ?2
-       AND EXISTS (SELECT 1 FROM target_scopes t
-                   WHERE t.bridge_id = ?1 AND t.ref = ?3 AND t.role IN (?4, ?5)
-                     AND t.scope = o.scope)
-     ORDER BY o.scope";
+/// One indexed lookup per override. A target matching either role on this
+/// registration proves that scope. Null means neither role has a match.
+pub(super) const OVERRIDES: &str = "SELECT o.scope, o.level, o.seconds,
+       (SELECT max(t.proven) FROM target_scopes t
+        WHERE t.bridge_id = ?1 AND t.ref = ?3 AND t.role IN (?4, ?5) AND t.scope = o.scope)
+     FROM autonomy_overrides o WHERE o.bridge_id = ?1 AND o.kind = ?2 ORDER BY o.scope";
 
 /// Whether the kind (`?1`, `?2`) has any override.
 pub(super) const ANY_OVERRIDE: &str =
@@ -131,7 +132,7 @@ pub(super) const ANY_OVERRIDE: &str =
 /// Whether any scope has reported the target `?2` of bridge `?1` in one of two roles (`?3`,
 /// `?4`).
 pub(super) const KNOWN: &str = "SELECT 1 FROM target_scopes
-     WHERE bridge_id = ?1 AND ref = ?2 AND role IN (?3, ?4) LIMIT 1";
+     WHERE bridge_id = ?1 AND ref = ?2 AND role IN (?3, ?4) AND proven=1 LIMIT 1";
 
 /// A kind's own level.
 pub(super) const KIND_LEVEL: &str =
@@ -146,54 +147,58 @@ pub(super) fn level_of(
     payload: &Value,
 ) -> Result<Decided, StoreError> {
     let roles = roles(kind);
-    if let (Some(first), Some(last)) = (roles.first(), roles.last()) {
-        let target = basis::target(kind, payload);
-        let most = match &target {
-            Some(target) => most_cautious_override(conn, bridge, kind, target, *first, *last)?,
-            None => None,
-        };
-        if let Some(most) = most {
-            return Ok(most);
-        }
-        // A target no scope has reported yet, or one its payload doesn't name readably (stored
-        // before propose refused it): an exception may be meant for it, and nothing says
-        // whether. With one set for the kind, the person decides.
-        let overridden = conn
-            .prepare_cached(ANY_OVERRIDE)?
-            .exists(params![bridge.as_str(), kind.as_str()])?;
-        if overridden {
-            let known = match &target {
-                Some(target) => conn.prepare_cached(KNOWN)?.exists(params![
-                    bridge.as_str(),
-                    target.as_str(),
-                    first.as_str(),
-                    last.as_str()
-                ])?,
-                None => false,
-            };
-            if !known {
-                return Ok(Decided {
-                    level: most_cautious(kind_level(conn, bridge, kind)?, Level::Ask),
-                    scope: None,
-                });
-            }
-        }
-    }
-    Ok(Decided {
+    let mut decision = Decided {
         level: kind_level(conn, bridge, kind)?,
         scope: None,
-    })
+    };
+    let (Some(first), Some(last)) = (roles.first(), roles.last()) else {
+        return Ok(decision);
+    };
+    let target = basis::target(kind, payload);
+    let (current, uncertain) = match &target {
+        Some(target) => matching_overrides(conn, bridge, kind, target, *first, *last)?,
+        None => (None, None),
+    };
+    if let Some(best) = current {
+        decision = best;
+    } else if conn
+        .prepare_cached(ANY_OVERRIDE)?
+        .exists(params![bridge.as_str(), kind.as_str()])?
+    {
+        // Until a scope has reported this target on this registration,
+        // any exception might apply. Never stays Never.
+        let known = match &target {
+            Some(target) => conn.prepare_cached(KNOWN)?.exists(params![
+                bridge.as_str(),
+                target.as_str(),
+                first.as_str(),
+                last.as_str()
+            ])?,
+            None => false,
+        };
+        if !known {
+            decision.level = most_cautious(decision.level, Level::Ask);
+        }
+    }
+    // Legacy matches never replace a more cautious decision.
+    if let Some(limit) = uncertain
+        && caution(limit.level) > caution(decision.level)
+    {
+        decision = limit;
+    }
+    Ok(decision)
 }
 
-/// The most cautious override of `kind` whose scope `target` was reported under.
-fn most_cautious_override(
+/// Return the most cautious confirmed override and the strongest restriction
+/// from uncertain evidence separately.
+fn matching_overrides(
     conn: &Connection,
     bridge: &BridgeId,
     kind: &ActionKind,
     target: &armageddon_proto::Ref,
     first: Role,
     last: Role,
-) -> Result<Option<Decided>, StoreError> {
+) -> Result<(Option<Decided>, Option<Decided>), StoreError> {
     let mut stmt = conn.prepare_cached(OVERRIDES)?;
     let mut rows = stmt.query(params![
         bridge.as_str(),
@@ -202,21 +207,29 @@ fn most_cautious_override(
         first.as_str(),
         last.as_str()
     ])?;
-    let mut most: Option<Decided> = None;
+    let mut current: Option<Decided> = None;
+    let mut uncertain: Option<Decided> = None;
     while let Some(row) = rows.next()? {
-        let scope: ScopeId = checked("scope", row.get(0)?)?;
+        let Some(proven) = row.get::<_, Option<bool>>(3)? else {
+            continue;
+        };
         let level = read_level(&row.get::<_, String>(1)?, row.get(2)?)?;
-        if most
+        let (best, level) = if proven {
+            (&mut current, level)
+        } else {
+            (&mut uncertain, most_cautious(level, Level::Ask))
+        };
+        if best
             .as_ref()
             .is_none_or(|m| caution(level) > caution(m.level))
         {
-            most = Some(Decided {
+            *best = Some(Decided {
                 level,
-                scope: Some(scope),
+                scope: Some(checked("scope", row.get(0)?)?),
             });
         }
     }
-    Ok(most)
+    Ok((current, uncertain))
 }
 
 /// `invalid_params` at `payload.<field>` when a kind that acts on something names it in a form

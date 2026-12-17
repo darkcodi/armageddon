@@ -166,6 +166,8 @@ fn run_steps(conn: &mut Connection, check: bool) -> Result<(), StoreError> {
         tx.execute_batch(step)?;
         if done == 20 {
             proposals::upgrade_targets(&tx)?;
+        } else if done == 21 {
+            proposals::upgrade_countdowns(&tx)?;
         }
         tx.pragma_update(None, "user_version", done)?;
     }

@@ -30,9 +30,8 @@ pub(super) async fn verify(e: &E2e, session: &str, ask: Option<&str>, finished: 
     if let Some(id) = ask {
         command.env(ASK, id);
     }
-    let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+    let output = tokio::time::timeout(Duration::from_secs(30), output(&mut command))
         .await
-        .unwrap()
         .unwrap();
     assert!(
         output.status.success(),
@@ -40,6 +39,49 @@ pub(super) async fn verify(e: &E2e, session: &str, ask: Option<&str>, finished: 
         String::from_utf8_lossy(&output.stderr)
     );
     assert!(String::from_utf8_lossy(&output.stdout).contains("@@withheld@@"));
+}
+
+/// Runs `command` to completion. A sibling test in this process that forks
+/// while the copy is being written holds its write descriptor until that
+/// child execs, and Linux refuses to exec a file open for writing (ETXTBSY).
+/// Renaming keeps the inode, so wait briefly for the descriptor to close.
+async fn output(command: &mut tokio::process::Command) -> std::process::Output {
+    for _ in 0..BUSY_TRIES {
+        match command.output().await {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            result => return result.unwrap(),
+        }
+    }
+    panic!("the peer executable stayed busy for {BUSY_TRIES} tries")
+}
+
+const BUSY_TRIES: u32 = 100;
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_copy_still_open_for_writing_runs_once_released() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("busy-peer");
+    std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
+    // A writer the child of a concurrent fork would still hold.
+    let writer = std::fs::OpenOptions::new().write(true).open(&copy).unwrap();
+    let mut command = tokio::process::Command::new(&copy);
+    command
+        .args(["--exact", "no::such::test"])
+        .env_clear()
+        .kill_on_drop(true);
+    assert_eq!(
+        command.output().await.unwrap_err().kind(),
+        std::io::ErrorKind::ExecutableFileBusy
+    );
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        drop(writer);
+    });
+    assert!(output(&mut command).await.status.success());
+    release.await.unwrap();
 }
 
 // Prompt parameters are encoded as text. The transcript's bridge

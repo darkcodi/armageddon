@@ -193,6 +193,12 @@ mod tests {
         assert_eq!(Bridge::from_api(&bridge).health, BridgeHealth::Behind);
         bridge.status = blocked("token_missing");
         assert_eq!(Bridge::from_api(&bridge).health, BridgeHealth::Failed);
+        bridge.status = serde_json::from_value(serde_json::json!({
+            "state": "blocked", "since": "2026-12-15T10:00:00Z",
+            "reason": "keyring_unavailable", "keyring": "incomplete"
+        }))
+        .unwrap();
+        assert_eq!(Bridge::from_api(&bridge).health, BridgeHealth::Failed);
     }
 
     #[test]

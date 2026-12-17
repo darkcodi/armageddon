@@ -386,6 +386,61 @@ async fn regenerate_replaces_only_the_token_for_bridges_without_secrets() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_missing_command_secret_blocks_start_until_the_connection_is_repaired() {
+    use armageddond::registry::BridgeError;
+    let fake = Failing::new();
+    let mut h = started(fake.clone()).await;
+    h.script("wiki-bridge", "exec sleep 60");
+    let mut app = h.app().await;
+    let env = json!([
+        {"name":"FIRST","value":"first-value","secret":true},
+        {"name":"SECOND","value":"second-value","secret":true}
+    ]);
+    let params = command("wiki", "Wiki", "wiki-bridge", &[], env);
+    app.ok("bridges.register", params.clone()).await;
+    let wiki = id("wiki");
+    let original = h.token("wiki");
+    Damage::Incomplete.apply(&fake, &h.keyring_user("wiki"));
+    h.restart().await;
+    let mut app = h.app().await;
+    let registry = h.daemon().registry();
+    until("the incomplete command to be noticed", async || {
+        matches!(
+            registry.get(&wiki).and_then(|b| b.error),
+            Some(BridgeError::SecretMissing(_))
+        )
+    })
+    .await;
+    assert!(registry.bridge_pid(&wiki).is_none());
+    let status = app.ok("bridges.get", json!({"id":"wiki"})).await["status"].clone();
+    assert_eq!(status["state"], "blocked");
+    assert_eq!(status["reason"], "keyring_unavailable");
+    assert_eq!(status["keyring"], "incomplete");
+    let snapshot = app.ok("subscribe", json!({"topic":"bridges"})).await;
+    assert_eq!(snapshot["snapshot"][0]["status"], status);
+    let restart = app.call("bridges.restart", json!({"id":"wiki"})).await;
+    for private in ["FIRST", "SECOND", "first-value", "second-value", "armb_"] {
+        assert!(!restart.to_string().contains(private));
+        assert!(!status.to_string().contains(private));
+    }
+    assert_eq!(restart["error"]["code"], "unavailable");
+    assert_eq!(restart["error"]["keyring"], "incomplete");
+    assert!(registry.bridge_pid(&wiki).is_none());
+    let mut repair = params;
+    repair["revision"] = app.ok("autonomy.get", json!({})).await["revision"].clone();
+    app.ok("bridges.edit_connection", repair).await;
+    until("the repaired command to start", async || {
+        registry.bridge_pid(&wiki).is_some()
+    })
+    .await;
+    let status = app.ok("bridges.get", json!({"id":"wiki"})).await["status"].clone();
+    assert_eq!(status["state"], "starting");
+    assert!(status.get("keyring").is_none());
+    assert!(h.token("wiki") == original);
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn regenerate_preserves_every_required_secret_or_changes_nothing() {
     let fake = Failing::new();
     let h = started(fake.clone()).await;

@@ -295,6 +295,10 @@ mod tests {
                 Some(Degraded),
             ),
             (
+                json!({"state": "blocked", "since": SINCE, "reason": "keyring_unavailable", "keyring": "incomplete"}),
+                Some(Failed),
+            ),
+            (
                 json!({"state": "blocked", "since": SINCE, "reason": "token_missing"}),
                 Some(Failed),
             ),

@@ -1,0 +1,17 @@
+{
+  "request": {
+    "id": 236,
+    "method": "bridges.restart",
+    "params": {
+      "id": "gitlab"
+    }
+  },
+  "response": {
+    "id": 236,
+    "error": {
+      "code": "unavailable",
+      "message": "A secret is missing. Edit the connection to replace or remove it.",
+      "keyring": "incomplete"
+    }
+  }
+}

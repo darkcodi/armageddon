@@ -1168,6 +1168,26 @@ mod tests {
     }
 
     #[test]
+    fn an_incomplete_command_needs_edit_instead_of_restart_or_regeneration() {
+        use crate::bridges::add::{Outcome, outcome_of};
+        let b = bridge(
+            serde_json::json!({"state":"blocked","since":"2026-12-15T11:20:00Z",
+                "reason":"keyring_unavailable","keyring":"incomplete"}),
+            serde_json::json!({}),
+        );
+        let (list, head) = lines(&b);
+        assert_eq!(list, "Failed Secret missing");
+        assert_eq!(
+            head,
+            "Failed Secret missing. Edit the connection to replace or remove it."
+        );
+        assert_eq!(last_step(&b).glyph, Glyph::Failed);
+        assert_eq!(outcome_of(&b), Outcome::Failed);
+        assert_eq!(action(&b), None);
+        assert!(!can_restart(&b));
+    }
+
+    #[test]
     fn only_a_keyring_that_may_unlock_keeps_the_last_step_waiting() {
         use crate::bridges::add::{Outcome, outcome_of};
         use serde_json::json;

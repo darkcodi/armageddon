@@ -382,9 +382,29 @@ async fn cancel_while_checking_drops_the_queued_edit_and_its_secret(cx: &mut Tes
 async fn secret_replacement_after_refusal_is_explicit_and_only_for_the_original_variable(
     cx: &mut TestAppContext,
 ) {
-    let (o,cx)=setup(cx,command(),|fake|fake.answer_with(WRITE,serde_json::from_value(json!({
+    let refusal = serde_json::from_value(json!({
         "id":0,"error":{"code":"invalid_params","message":"untrusted","problems":[{"path":"mode.env[1].value","message":"untrusted"}]}
-    })).unwrap())).await;
+    })).unwrap();
+    refused_replacement(cx, refusal).await;
+}
+
+fn missing_value() -> Response {
+    Response::error(
+        0,
+        ApiError::invalid_params(
+            Some("mode.env[1].value".into()),
+            "Check the connection details.",
+        ),
+    )
+}
+
+#[gpui::test]
+async fn edit_error_with_one_path_erases_and_focuses_the_replacement(cx: &mut TestAppContext) {
+    refused_replacement(cx, missing_value()).await;
+}
+
+async fn refused_replacement(cx: &mut TestAppContext, refusal: Response) {
+    let (o, cx) = setup(cx, command(), |fake| fake.answer_with(WRITE, refusal)).await;
     let d = ready(&o, cx);
     rename(&d, cx);
     let input = d.read_with(cx, |d, _| d.env[1].value.clone());
@@ -399,6 +419,7 @@ async fn secret_replacement_after_refusal_is_explicit_and_only_for_the_original_
     assert!(d.read_with(cx, |d, cx| d.add.fields().name == "New"
         && input.exact(cx).is_empty()
         && d.has(Field::EnvValue(1))));
+    assert!(cx.update(|w, cx| input.focus_handle(cx).is_focused(w)));
     paste_tests::no_history(&input, cx);
     click(cx, "edit-save");
     assert_eq!(o.writes().len(), 1);
@@ -415,6 +436,87 @@ async fn secret_replacement_after_refusal_is_explicit_and_only_for_the_original_
         sent.iter()
             .all(|p| p["mode"] == mode && p["revision"] == "before")
     );
+}
+
+#[gpui::test]
+async fn a_missing_kept_value_requires_reentry_even_after_another_rename(cx: &mut TestAppContext) {
+    let (o, cx) = setup(cx, command(), |fake| {
+        fake.answer_with(WRITE, missing_value())
+    })
+    .await;
+    let d = ready(&o, cx);
+    rename(&d, cx);
+    click(cx, "edit-save");
+    until(&d, cx, |d| {
+        d.edit.as_ref().is_some_and(|e| e.error.is_some())
+    })
+    .await;
+    stage(&d, Stage::Ready, cx);
+    assert_eq!(o.writes().len(), 1);
+    assert!(o.writes()[0]["mode"] == command());
+    let input = d.read_with(cx, |d, _| {
+        assert!(d.env[1].kept_name.is_none());
+        assert!(d.env[2].kept_name.is_some());
+        assert!(d.has(Field::EnvValue(1)));
+        d.env[1].value.clone()
+    });
+    assert!(cx.update(|w, cx| input.focus_handle(cx).is_focused(w)));
+    o.fake
+        .answer_with(WRITE, Response::ok(0, &json!({})).unwrap());
+    type_in(&d.read_with(cx, |d, _| d.name.clone()), "Another name", cx);
+    click(cx, "edit-save");
+    stage(&d, Stage::Ready, cx);
+    assert_eq!(o.writes().len(), 1);
+    assert!(cx.update(|w, cx| input.focus_handle(cx).is_focused(w)));
+    let value = paste_tests::sample();
+    paste_tests::paste(&input, &value, cx);
+    click(cx, "edit-save");
+    stage(&d, Stage::Closed, cx);
+    let sent = o.writes();
+    assert_eq!(sent.len(), 2);
+    let mut expected = command();
+    expected["env"][1]["value"] = json!(value);
+    assert!(sent[1]["mode"] == expected && sent[1]["name"] == "Another name");
+}
+
+#[gpui::test]
+async fn only_paths_on_the_open_form_can_mark_or_focus_a_field(cx: &mut TestAppContext) {
+    let refusal = serde_json::from_value(json!({"id":0,"error":{
+    "code":"invalid_params","message":"untrusted","path":"untrusted","problems":[
+        {"path":"mode.args[4]","message":"untrusted"},
+        {"path":"mode.env[3].value","message":"untrusted"},
+        {"path":"mode.base_url","message":"untrusted"},
+        {"path":"mode.args[1]","message":"untrusted"},
+        {"path":"mode.cwd","message":"untrusted"},
+        {"path":"mode.program","message":"untrusted"}
+    ]}}))
+    .unwrap();
+    let (o, cx) = setup(cx, command(), |fake| fake.answer_with(WRITE, refusal)).await;
+    let d = ready(&o, cx);
+    rename(&d, cx);
+    click(cx, "edit-save");
+    until(&d, cx, |d| {
+        d.edit.as_ref().is_some_and(|e| e.error.is_some())
+    })
+    .await;
+    stage(&d, Stage::Ready, cx);
+    cx.update(|w, cx| {
+        let d = d.read(cx);
+        assert_eq!(
+            d.add.problems,
+            [Field::Arg(1), Field::Folder, Field::Program]
+        );
+        assert!(d.folder.focus_handle(cx).is_focused(w));
+        assert!(
+            !d.edit
+                .as_ref()
+                .unwrap()
+                .error
+                .unwrap()
+                .contains("untrusted")
+        );
+    });
+    assert_eq!(o.writes().len(), 1);
 }
 
 #[gpui::test]

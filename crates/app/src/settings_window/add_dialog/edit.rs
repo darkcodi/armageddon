@@ -9,6 +9,7 @@ use armageddon_proto::{
         ApiErrorCode, Capability, Mode,
         autonomy::{AutonomyRevision, GetAutonomy},
         bridges::{EditConnection, GetBridge, NewCommand, NewEnvVar, NewMode},
+        wire::ErrorDetails,
     },
     settings::Secret,
 };
@@ -17,7 +18,8 @@ const OLD: &str = "Read only. Update the daemon to edit connections.";
 const CHANGED: &str = "The connection changed. Close and reopen Edit to review it again.";
 const UNKNOWN: &str =
     "Couldn’t confirm the save. Reopen Edit to check the connection before changing it again.";
-const REENTER: &str = "Enter a new value for each changed secret, or remove the variable.";
+const REENTER: &str =
+    "Enter a new value for each missing or changed secret, or remove the variable.";
 const RELOAD_FAILED: &str =
     "Saved. Couldn’t reload this bridge. Reopen Edit to check its connection.";
 const FAILED: &str = "Couldn’t read this connection. Close and reopen Edit to try again.";
@@ -532,17 +534,7 @@ impl AddDialog {
                     Err(CallError::Api(error))
                         if error.code == ApiErrorCode::InvalidParams && e.live(cx) =>
                     {
-                        d.add.problems = error
-                            .details
-                            .problems
-                            .iter()
-                            .map(|p| Field::of(&p.path))
-                            .filter(|p| *p != Field::Form)
-                            .collect();
-                        e.stage = Stage::Ready;
-                        e.refused = Some(d.add.fields().clone());
-                        e.error = Some("Check the fields and re-enter any replacement secrets.");
-                        d.first_focus(cx).focus(w, cx);
+                        d.refused_edit(&error.details, w, cx);
                     }
                     Err(CallError::Api(error)) if error.code == ApiErrorCode::Conflict => {
                         d.block_edit(CHANGED, w, cx)
@@ -561,6 +553,64 @@ impl AddDialog {
         })
         .detach();
     }
+    fn refused_edit(
+        &mut self,
+        details: &ErrorDetails,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let paths = details
+            .path
+            .iter()
+            .chain(details.problems.iter().map(|p| &p.path));
+        self.add.problems = paths
+            .map(|path| Field::of(path))
+            .filter(|field| match *field {
+                Field::Arg(i) => {
+                    self.add.fields().kind == Kind::Command && i < self.add.fields().args.len()
+                }
+                other => self.input_of(other).is_some(),
+            })
+            .collect();
+
+        // A name-only edit can discover that a keyring value marked Kept is
+        // missing. Invalidate only that row. Replacements were wiped at Save.
+        let mut missing = false;
+        for &field in &self.add.problems {
+            if let Field::EnvValue(i) = field
+                && let Some(input) = self.env.get_mut(i)
+                && input.kept_name.take().is_some()
+            {
+                input
+                    .value
+                    .update(cx, |i, cx| i.set_placeholder("", window, cx));
+                missing = true;
+            }
+        }
+        let Some(e) = &mut self.edit else { return };
+        e.stage = Stage::Ready;
+        e.refused = Some(self.add.fields().clone());
+        e.error = Some(if missing {
+            REENTER
+        } else {
+            "Check the fields and re-enter any replacement secrets."
+        });
+        let focus = self
+            .add
+            .problems
+            .iter()
+            .find_map(|&field| self.input_of(field))
+            .map(|input| input.focus_handle(cx))
+            .unwrap_or_else(|| {
+                if self.add.problems.is_empty() {
+                    self.first_focus(cx)
+                } else {
+                    self.add_arg_focus.clone()
+                }
+            });
+        focus.focus(window, cx);
+    }
+
     pub(super) fn edit_view(
         &mut self,
         w: &mut Window,

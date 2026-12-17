@@ -31,10 +31,15 @@ fn main() {
         Response::ok(0, &json!({"revision":"example","kinds":[],"overrides":[]})).unwrap(),
     );
     fake.answer_with("bridges.get", Response::ok(0, &bridge).unwrap());
-    fake.answer_with(
-        "bridges.edit_connection",
-        Response::error(0, ApiError::new(ApiErrorCode::UnknownMethod, "fixture")),
-    );
+    let refusal = if std::env::args().any(|arg| arg == "--missing") {
+        ApiError::invalid_params(
+            Some("mode.env[1].value".into()),
+            "Check the connection details.",
+        )
+    } else {
+        ApiError::new(ApiErrorCode::UnknownMethod, "fixture")
+    };
+    fake.answer_with("bridges.edit_connection", Response::error(0, refusal));
     fake.handle("subscribe", move |r| {
         if r.params["topic"] != "bridges" {
             return None;

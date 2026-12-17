@@ -584,6 +584,9 @@ impl Registry {
         self.modify(&id, |b| {
             b.registration.name = name;
             b.registration.mode = checked.mode;
+            if moved {
+                self.links.changes().reset_health(&id);
+            }
         });
         if was_command && (!command || !enabled) {
             match self.supervisor.stop(&id, StopReason::Restart).await {
@@ -633,7 +636,12 @@ impl Registry {
                 Ok(())
             })
             .await?;
-        self.modify(id, |b| b.registration.enabled = enabled);
+        self.modify(id, |b| {
+            if b.registration.enabled != enabled {
+                b.registration.enabled = enabled;
+                self.links.changes().reset_health(id);
+            }
+        });
         let command = matches!(bridge.registration.mode, Mode::Command(_));
         if !enabled {
             self.links.disable(id).await;
@@ -759,7 +767,10 @@ impl Registry {
         self.store
             .call(move |s| s.mark_bridge_removing(&row))
             .await?;
-        self.modify(id, |b| b.registration.removing = true);
+        self.modify(id, |b| {
+            b.registration.removing = true;
+            self.links.changes().reset_health(id);
+        });
         self.set_token(id, None);
         self.links.forget(id).await;
         self.supervisor.remove(id).await;

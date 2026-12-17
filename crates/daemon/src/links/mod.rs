@@ -392,7 +392,7 @@ impl Links {
         self.end(id).await;
         self.add(id, url_mode, enabled, since);
         self.set_token(id, token);
-        self.config.changes.coverage(id);
+        self.config.changes.reset_health(id);
     }
 
     /// Where the bridges' changes are told.
@@ -603,6 +603,13 @@ impl Links {
         {
             // Calls holding the old permits finish on them.
             link.permits = Arc::new(Semaphore::new(known.max_in_flight as usize));
+        }
+        if link
+            .known
+            .as_ref()
+            .is_some_and(|old| old.scopes != known.scopes)
+        {
+            self.config.changes.declared(id, &known.scopes);
         }
         link.known = Some(known);
         if moved {

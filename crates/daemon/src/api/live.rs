@@ -60,6 +60,8 @@ pub struct Read {
     pub inbox: Option<Result<(Inbox, Vec<ProposalBrief>), StoreError>>,
     /// `None`: the workstreams weren't marked.
     pub workstreams: Option<Result<WorkstreamList, StoreError>>,
+    /// Also receives health transitions observed by the publisher before this
+    /// read. All notices go through the same policy once, even on suppression.
     pub notices: Vec<Notice>,
     /// The Activity items of the proposals queued and those named, each once as it now stands,
     /// oldest first; those no longer listed left out. An error if any couldn't be read: the

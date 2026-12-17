@@ -10,8 +10,9 @@
 //!
 //! The proposals and the workstreams are marked the same way, by the executor's carry and by
 //! each call's own store job, inside that job: the task reads the store again and pushes what
-//! differs. A notice is a moment, not state, so it isn't marked but queued, one per transition,
-//! in order: at most [`MAX_NOTICES`], the oldest dropped past it with a warning.
+//! differs. A proposal notice is queued once per transition, in order: at most
+//! [`MAX_NOTICES`], the oldest dropped past it with a warning. Health notices
+//! come from the publisher's observations of the marked facts.
 //!
 //! Activity is queued too, as what to read again when the task drains it: the proposals marked
 //! (an item that changes with its proposal is found through it) and the items core names apart
@@ -28,11 +29,11 @@
 
 pub(crate) mod agents;
 
-use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use armageddon_proto::local_api::{ActivityId, NoticeKind, ProposalId};
-use armageddon_proto::{BridgeId, Timestamp};
+use armageddon_proto::{BridgeId, ScopeId, Timestamp};
 use tokio::sync::Notify;
 
 /// What changed, by bridge.
@@ -46,6 +47,11 @@ pub struct Dirty {
     pub coverage: BTreeSet<BridgeId>,
     /// Removed: its scopes and its row go.
     pub removed: BTreeSet<BridgeId>,
+    /// A change of endpoint or enabled state ends the old health watch, even
+    /// when the final view looks exactly as it did before the change.
+    pub(crate) health_reset: BTreeSet<BridgeId>,
+    /// Scopes continuously declared across all hellos in this batch.
+    pub(crate) kept: BTreeMap<BridgeId, BTreeSet<ScopeId>>,
     /// A proposal changed: the Inbox is read again.
     pub proposals: bool,
     /// First run, a schedule or a sheet's seen state changed.
@@ -182,6 +188,35 @@ impl Changes {
         self.wake.notify_one();
     }
 
+    pub(crate) fn reset_health(&self, id: &BridgeId) {
+        let mut dirty = self.dirty();
+        dirty.health_reset.insert(id.clone());
+        dirty.coverage.insert(id.clone());
+        self.wake.notify_one();
+    }
+
+    /// Intersect successive declarations so an archive and immediate return
+    /// can't look like a recovery. Bounded by the first declaration.
+    pub(crate) fn declared(&self, id: &BridgeId, scopes: &[ScopeId]) {
+        let mut dirty = self.dirty();
+        let current: BTreeSet<_> = scopes.iter().cloned().collect();
+        dirty
+            .kept
+            .entry(id.clone())
+            .and_modify(|kept| kept.retain(|s| current.contains(s)))
+            .or_insert(current);
+        dirty.coverage.insert(id.clone());
+        self.wake.notify_one();
+    }
+
+    /// A lifecycle change may have arrived during the publisher's store read.
+    pub(crate) fn still_watching(&self, id: &BridgeId, scope: Option<&ScopeId>) -> bool {
+        let dirty = self.dirty();
+        !dirty.removed.contains(id)
+            && !dirty.health_reset.contains(id)
+            && scope.is_none_or(|s| dirty.kept.get(id).is_none_or(|kept| kept.contains(s)))
+    }
+
     /// The bridge is gone.
     pub fn removed(&self, id: &BridgeId) {
         self.dirty().removed.insert(id.clone());
@@ -274,6 +309,27 @@ mod tests {
 
     fn id(s: &str) -> BridgeId {
         BridgeId::try_from(s).unwrap()
+    }
+
+    #[test]
+    fn a_watch_ending_during_a_read_invalidates_only_its_own_pending_notices() {
+        let changes = Changes::new();
+        let bridge = id("b1");
+        let dms = ScopeId::try_from("dms").unwrap();
+        let other = ScopeId::try_from("other").unwrap();
+        changes.declared(&bridge, std::slice::from_ref(&other));
+        changes.declared(&bridge, &[other.clone(), dms.clone()]);
+        assert!(!changes.still_watching(&bridge, Some(&dms)));
+        assert!(changes.still_watching(&bridge, Some(&other)));
+        assert!(changes.still_watching(&bridge, None));
+        changes.reset_health(&bridge);
+        assert!(!changes.still_watching(&bridge, Some(&other)));
+        assert!(!changes.still_watching(&bridge, None));
+        assert!(changes.still_watching(&id("b2"), None));
+        changes.take();
+        changes.removed(&bridge);
+        changes.bridge(&bridge);
+        assert!(!changes.still_watching(&bridge, None));
     }
 
     #[tokio::test]

@@ -160,7 +160,7 @@ impl Settled {
     }
 
     /// The bridge's status if it is settled.
-    fn settled<'a>(&self, bridge: &'a Bridge) -> Option<&'a BridgeStatus> {
+    pub(super) fn settled<'a>(&self, bridge: &'a Bridge) -> Option<&'a BridgeStatus> {
         // A URL bridge's reported state already comes from this run. Its stored
         // last_seen_at can be ahead of the clock, or a fresh report can predate startup.
         let heard = matches!(bridge.mode, Mode::Url { .. })

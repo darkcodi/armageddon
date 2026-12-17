@@ -24,6 +24,7 @@
 
 mod agents;
 mod briefings;
+mod health;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::pending;
@@ -34,8 +35,8 @@ use armageddon_proto::local_api::activity::ActivityPage;
 use armageddon_proto::local_api::topics::Topic;
 use armageddon_proto::local_api::wire::encode_line;
 use armageddon_proto::local_api::{
-    ApiError, ApiErrorCode, Bridge, BridgesChange, CoverageChange, Push, PushData, ScopeSummary,
-    SessionId, Snapshot, Subscribed,
+    ApiError, ApiErrorCode, Bridge, BridgeStatus, BridgesChange, CoverageChange, Notice, Push,
+    PushData, ScopeSummary, SessionId, Snapshot, Subscribed,
 };
 use armageddon_proto::{BridgeId, ScopeId, Timestamp};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -230,6 +231,7 @@ impl Topics {
             activity_hub: Arc::new(Hub::new(capacity)),
             executor,
             settled: Settled::new(started),
+            health: health::Health::default(),
             page: None,
             bridges: BTreeMap::new(),
             scopes: BTreeMap::new(),
@@ -297,6 +299,7 @@ struct Task {
     /// Tells core each bridge's settled status, through the executor.
     executor: Arc<Executor>,
     settled: Settled,
+    health: health::Health,
     /// Activity's newest page, read for the subscribes `respond` answers now; `Err` holds the
     /// words to refuse them with.
     page: Option<Result<ActivityPage, String>>,
@@ -619,10 +622,13 @@ impl Task {
             || dirty.proposals
             || !dirty.coverage.is_empty()
             || !dirty.removed.is_empty();
+        self.health.reset(&dirty);
+        let mut health = Vec::new();
         let mut touched: BTreeSet<BridgeId> = dirty.bridges;
-        touched.extend(dirty.removed);
+        // A registration may already have replaced the one removed.
+        dirty.coverage.extend(dirty.removed);
         for id in dirty.coverage {
-            self.recount(&id).await;
+            self.recount(&id, &mut health).await;
             touched.insert(id);
         }
         for id in touched {
@@ -632,11 +638,22 @@ impl Task {
             let is = self.bridges.get(&key).map(|b| b.enabled);
             // The registry turns it after the store: the read finds it turned.
             inbox |= was.zip(is).is_some_and(|(was, is)| was != is);
+            match self.bridges.get(&key) {
+                Some(b) if b.enabled && !matches!(b.status, BridgeStatus::Removing { .. }) => {
+                    if let Some(status) = self.settled.settled(b) {
+                        let lag = super::settled::lag(status).map(|(lag, _)| lag.into());
+                        health.extend(self.health.runtime(&key, lag, self.timer.now().into()));
+                    }
+                }
+                _ => self.health.forget(&key),
+            }
         }
         self.runtime_behind();
+        // Even a runtime-only edge needs the current notification policy.
+        inbox |= !health.is_empty();
         let workstreams = dirty.workstreams || requested_workstreams;
         if inbox || workstreams || dirty.activity || page || plan.needed() {
-            self.reread(inbox, workstreams, page, plan).await;
+            self.reread(inbox, workstreams, page, plan, health).await;
         }
         // After the pushes read before it: Activity's set changed, and each subscriber takes a
         // fresh snapshot.
@@ -657,7 +674,14 @@ impl Task {
     /// with the queued notices and Activity items, and Activity's newest page (when `page`, kept
     /// in `self.page` for the subscribes answered next). Read the agents in the same
     /// job. On failure, drop the affected images and reset their subscribers.
-    async fn reread(&mut self, inbox: bool, workstreams: bool, page: bool, plan: agents::Plan) {
+    async fn reread(
+        &mut self,
+        inbox: bool,
+        workstreams: bool,
+        page: bool,
+        plan: agents::Plan,
+        health: Vec<Notice>,
+    ) {
         let shown = self.live.shown();
         let changes = self.changes.clone();
         let timer = self.timer.clone();
@@ -692,6 +716,7 @@ impl Task {
             }
         }
         let page = read.page.take();
+        read.notices.extend(health);
         let mut pushes = self.live.take(read);
         self.page = page.map(|page| match page {
             Ok(page) => {
@@ -710,6 +735,11 @@ impl Task {
             self.workstreams_hub.publish(&PushData::Workstreams(change));
         }
         for notice in pushes.notices {
+            if let Notice::Health { bridge, scope, .. } = &notice
+                && !self.changes.still_watching(bridge, scope.as_ref())
+            {
+                continue;
+            }
             self.notices_hub
                 .publish(&PushData::Notifications(Box::new(notice)));
         }
@@ -770,7 +800,7 @@ impl Task {
     /// Reads the bridge's scopes now, and pushes each that changed. A scope gone (only a removal,
     /// or a declared scope with no report that a new hello leaves out) is said by
     /// `bridge_removed`, then each of the bridge's scopes again.
-    async fn recount(&mut self, id: &BridgeId) {
+    async fn recount(&mut self, id: &BridgeId, health: &mut Vec<Notice>) {
         let now = self.timer.now();
         let bridge = id.clone();
         let scopes = match self.store.call(move |s| s.coverage_now(&bridge, now)).await {
@@ -780,6 +810,13 @@ impl Task {
                 return;
             }
         };
+        if self
+            .registry
+            .get(id)
+            .is_some_and(|b| b.registration.enabled && !b.registration.removing)
+        {
+            self.health.coverage(id, &scopes, now.into(), health);
+        }
         let mut next = BTreeMap::new();
         let mut stale_at: Option<Timestamp> = None;
         for scope in scopes {

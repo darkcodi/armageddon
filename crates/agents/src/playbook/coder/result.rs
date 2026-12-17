@@ -79,6 +79,7 @@ impl Current<'_> {
 /// this with the child guard through Stop, cancellation and process reap.
 /// An uncertain exit requires the writer to retain the outstanding receipt.
 pub struct Editor {
+    authority: [u8; 32],
     prepared: Prepared,
     lease: Lease,
     end: oneshot::Sender<Exited>,
@@ -111,6 +112,7 @@ pub fn bind(
     Ok((
         Run { authority, end },
         Editor {
+            authority,
             prepared,
             lease,
             end: send,
@@ -140,6 +142,16 @@ struct Exited {
 }
 
 impl Editor {
+    pub(super) fn recheck(&self, current: Current<'_>) -> Result<(), Error> {
+        if current.authority()? != self.authority {
+            return Err(Error::Authority);
+        }
+        current
+            .receipt
+            .recheck(current.root, current.source, current.binding, &self.lease)
+            .map_err(|_| Error::Authority)
+    }
+
     pub fn prompt(&self) -> &Built {
         self.prepared.prompt()
     }

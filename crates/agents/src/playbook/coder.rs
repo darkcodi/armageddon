@@ -3,6 +3,7 @@
 //! Agreement at an observed head cannot establish that this is the latest
 //! pipeline, authorize a run or establish authority over a repository.
 
+pub mod driver;
 pub mod plan;
 pub mod result;
 

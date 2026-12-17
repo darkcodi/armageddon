@@ -257,6 +257,24 @@ impl Admitted {
         self.forward_started(started, permit, session, false).await
     }
 
+    /// The Coder driver retains the slot until the last writer is gone,
+    /// even if the leader has already reported its cost and exited.
+    pub(crate) fn start_coder(
+        mut self,
+        id: &RunId,
+        spec: crate::runtime::AdmittedCoder,
+    ) -> Option<(Permit, SessionHandle)> {
+        if self.ticket.role != Role::Coder
+            || self.ticket.resumed
+            || self.ticket != spec.ticket
+            || self.run() != Some(id)
+        {
+            return None;
+        }
+        let handle = self.inner.admitted_coder(spec)?;
+        Some((self.permit.take()?, handle))
+    }
+
     pub(crate) async fn start_review(
         mut self,
         guard: crate::runtime::ReviewGuard,

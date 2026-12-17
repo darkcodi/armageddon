@@ -24,7 +24,7 @@ use super::{Candidate, MAX_JOBS, clean};
 use crate::prompt::{Built, Nonce, Param, PromptBuilder};
 
 const MAX_PROMPT: usize = 16 * 1024;
-const MAX_RESULT: usize = 8 * 1024;
+pub(super) const MAX_RESULT: usize = 8 * 1024;
 const MAX_SUMMARY: usize = 512;
 type Mask = fn(&str) -> Cow<'_, str>;
 

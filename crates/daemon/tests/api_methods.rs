@@ -7,8 +7,10 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use armageddond::timer::ManualTimer;
 use common::api::{Client, Harness, Options, SECOND, command, until, url};
 use common::fake::{Fake, PutAnswer};
 use common::golden::{self, assert_shape};
@@ -117,8 +119,29 @@ async fn say_hello(s: &Harness, fake: &Fake, bridge: &str, hello: &Value) {
     until("a health check", async || fake.health_calls() > 0).await;
 }
 
+/// [`say_hello`] on `clock`, moved a second at a time until the health check comes.
+async fn say_hello_on(clock: &ManualTimer, s: &Harness, fake: &Fake, bridge: &str, hello: &Value) {
+    let (status, body) = s.push(bridge, "/v1/hello", hello).await;
+    assert_eq!(status, 200, "{bridge}'s hello: {body}");
+    until("a health check", async || {
+        clock.advance(Duration::from_secs(1));
+        fake.health_calls() > 0
+    })
+    .await;
+}
+
 async fn scenario() -> Scenario {
-    let h = Harness::start(Options::default()).await;
+    // Registered and declared an hour ago, watched since: GitLab's and Splunk's histories, which
+    // end an hour back, are behind once 3 intervals of watching have passed (SPEC §11.3). A
+    // daemon started now would give each scope those intervals first.
+    let clock = Arc::new(ManualTimer::new(
+        jiff::Timestamp::now() - jiff::SignedDuration::from_secs(HOUR),
+    ));
+    let h = Harness::start(Options {
+        timer: clock.clone(),
+        ..Options::default()
+    })
+    .await;
     let mut app = h.app().await;
     let (slack, jira, gitlab, splunk, confluence) = (
         Fake::start().await,
@@ -183,8 +206,10 @@ async fn scenario() -> Scenario {
         ),
     ] {
         let hello = hello_of(&listed(id)["hello"], &fake.url, state, message);
-        say_hello(&h, fake, id, &hello).await;
+        say_hello_on(&clock, &h, fake, id, &hello).await;
     }
+    // An hour on: a minute ahead of the reports' times, so none ends after the daemon's now.
+    clock.set(jiff::Timestamp::now() + jiff::SignedDuration::from_secs(60));
     let (status, _) = h
         .push(
             "gitlab",
@@ -211,7 +236,13 @@ async fn scenario() -> Scenario {
     for (id, scopes, to) in [
         (
             "slack",
-            vec!["channel:C0123", "channel:C0456", "dms", "mentions"],
+            vec![
+                "channel:C0123",
+                "channel:C0456",
+                "channel:C0789",
+                "dms",
+                "mentions",
+            ],
             0,
         ),
         ("jira", vec!["project:PAY", "project:CHK"], 0),
@@ -349,6 +380,19 @@ async fn every_method_answers_in_its_golden_s_shape() {
         "bridges.set_enabled",
         json!({"id": "wiki", "enabled": false}),
     )
+    .await;
+
+    // Slack's script writes its warnings after a pause: wait for them, so the log holds both
+    // streams whatever the pace of the steps before.
+    let mut reader = s.h.app().await;
+    until("slack's warnings in its log", async || {
+        let log = reader
+            .ok("bridges.log", json!({"id": "slack", "limit": 100}))
+            .await;
+        log["lines"]
+            .as_array()
+            .is_some_and(|lines| lines.iter().any(|l| l["stream"] == "stderr"))
+    })
     .await;
 
     // The log, paged back from a line: before the end of a run like the golden's three (two

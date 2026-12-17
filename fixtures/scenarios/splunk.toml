@@ -1,7 +1,8 @@
 # Splunk, as BRIEF §10 tells it and fixtures/local_api shows it, at 11:24 on 2026-12-15: a
-# URL-mode bridge (`armctl bridge mock --port`), stale since 11:14, with the coverage golden's
-# timelines. Its scans are partial from 10:59 for good: the search head times out. The 11:02
-# alert still comes through, since a partial scan's events are real.
+# URL-mode bridge (`armctl bridge mock --port`), with the coverage golden's timelines. Stale once
+# it has been watched 15 minutes (SPEC §11.3), as an install watching it since before 11:14 is.
+# Its scans are partial from 10:59 for good: the search head times out. The 11:02 alert still
+# comes through, since a partial scan's events are real.
 # Times are the story's: "10:00" is on 2026-12-15, "-1d 15:30" the day before.
 
 now = "2026-12-15T11:24:00Z"

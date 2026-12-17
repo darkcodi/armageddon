@@ -117,6 +117,12 @@ pub struct StoredHello {
     pub received_at: jiff::Timestamp,
 }
 
+/// A declared scope's watch: its interval, its declaration, and its bridge's last turn-on.
+pub(super) const SCOPE_WATCH: &str =
+    "SELECT s.interval_seconds, s.declared_at, coalesce(b.watched_since, s.declared_at)
+     FROM scopes s LEFT JOIN bridges b ON b.bridge_id = s.bridge_id
+     WHERE s.bridge_id = ?1 AND s.scope = ?2";
+
 impl Store {
     /// Keeps `hello` as `bridge`'s current one, with its scopes: a scope keeps the time it was
     /// first declared for as long as each hello declares it. The caller has checked the hello
@@ -278,17 +284,14 @@ impl Store {
         now: jiff::Timestamp,
     ) -> Result<Coverage, StoreError> {
         let now = now_ns(now)?;
-        let declared: Option<(Option<u32>, i64)> = self
+        let declared: Option<(Option<u32>, i64, i64)> = self
             .conn
-            .prepare_cached(
-                "SELECT interval_seconds, declared_at FROM scopes
-                 WHERE bridge_id = ?1 AND scope = ?2",
-            )?
+            .prepare_cached(SCOPE_WATCH)?
             .query_row(params![bridge.as_str(), scope.as_str()], |row| {
-                Ok((row.get(0)?, row.get(1)?))
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
             })
             .optional()?;
-        let (interval_seconds, declared_at) = declared.unwrap_or((None, now));
+        let (interval_seconds, declared_at, watched_since) = declared.unwrap_or((None, now, now));
 
         let merged = complete_coverage(&self.conn, bridge, scope)?;
         let complete_until = complete_until(&self.conn, bridge, scope)?;
@@ -332,10 +335,18 @@ impl Store {
                 .zip(merged.last())
                 .map(|(first, last)| Interval::new(first.from, last.to)),
         };
+        let health = coverage::health(HealthInput {
+            latest: &latest,
+            interval_seconds,
+            complete_until,
+            declared_at,
+            watched_since,
+            now,
+        });
         let (covered, gaps) = match range {
             Some(range) => (
                 coverage::clip(&merged, range),
-                coverage::gaps(&merged, range),
+                coverage::scope_gaps(&merged, range, health == Health::Fresh, complete_until),
             ),
             None => (Vec::new(), Vec::new()),
         };
@@ -343,13 +354,7 @@ impl Store {
         Ok(Coverage {
             scope: scope.clone(),
             interval_seconds,
-            health: coverage::health(HealthInput {
-                latest: &latest,
-                interval_seconds,
-                complete_until,
-                declared_at,
-                now,
-            }),
+            health,
             complete_until: complete_until.map(from_ns),
             last_report,
             covered: covered.into_iter().map(Span::from).collect(),

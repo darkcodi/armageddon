@@ -62,12 +62,11 @@ pub(super) const ANSWERED: &str = "SELECT 1 FROM events
        AND json_extract(event, '$.actor.is_me') = 1
      LIMIT 1";
 
-/// When a scope was first declared, as it stands.
-pub(super) const DECLARED: &str =
-    "SELECT declared_at FROM scopes WHERE bridge_id = ?1 AND scope = ?2";
-
-/// When a bridge was added.
-pub(super) const ADDED: &str = "SELECT created_at FROM bridges WHERE bridge_id = ?1";
+/// Since when an event's source is watched: its bridge's last turn-on, and when its scope was
+/// first declared, if its bridge declares it now.
+pub(super) const WATCHED_FROM: &str = "SELECT b.watched_since, s.declared_at FROM bridges b
+       LEFT JOIN scopes s ON s.bridge_id = b.bridge_id AND s.scope = ?2
+     WHERE b.bridge_id = ?1";
 
 /// The workstream an event is linked to: one not done or archived first, then the one updated
 /// last, then the newest link.
@@ -88,9 +87,10 @@ pub struct IntakeEvent {
     pub workstream: Option<WorkstreamTitle>,
     /// You replied in its subject after it (SPEC §10.1).
     pub answered: bool,
-    /// It occurred before its scope was declared, or, with no scope (or one no longer
-    /// declared), before its bridge was added: history, never triaged. A late event after
-    /// that is not.
+    /// It occurred before its source was watched: before its scope was declared or the person
+    /// last turned its bridge on, whichever is later (the turn-on alone with no scope, or one
+    /// no longer declared). History is never triaged: what came while a bridge was off is
+    /// history, but a late event from while the daemon was down (no turn-off) is not.
     pub history: bool,
 }
 
@@ -156,20 +156,14 @@ pub(super) fn after(
         let answered =
             conn.prepare_cached(ANSWERED)?
                 .exists(params![subject, bridge, occurred_at])?;
-        let declared: Option<i64> = match &scope {
-            Some(scope) => conn
-                .prepare_cached(DECLARED)?
-                .query_row(params![bridge, scope], |r| r.get(0))
-                .optional()?,
-            None => None,
-        };
-        let since = match declared {
-            Some(at) => Some(at),
-            None => conn
-                .prepare_cached(ADDED)?
-                .query_row([bridge], |r| r.get(0))
-                .optional()?,
-        };
+        let since: Option<i64> = conn
+            .prepare_cached(WATCHED_FROM)?
+            .query_row(params![bridge, scope], |r| {
+                let turned_on: i64 = r.get(0)?;
+                let declared: Option<i64> = r.get(1)?;
+                Ok(declared.map_or(turned_on, |at| at.max(turned_on)))
+            })
+            .optional()?;
         let workstream = conn
             .prepare_cached(LINKED)?
             .query_row([rowid], |r| {

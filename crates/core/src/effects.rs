@@ -94,6 +94,9 @@ pub struct Executed {
     /// Activity items whose current state changed past their proposal's: a result matched to
     /// their action, or the first answer after it. The daemon pushes each on `activity`.
     pub activity: Vec<ActivityId>,
+    /// Sources whose lapse couldn't be read, so a turn-on kept no health for them: one line
+    /// each, `lapses: BRIDGE/SCOPE: why`, for the daemon's log. The rest of the call stands.
+    pub unread: Vec<String>,
     /// Suggestions made: new Inbox rows that need you.
     pub suggested: Vec<ProposalId>,
     /// Proposals withdrawn before you decided, gone from the Inbox or from *Deferred*: a

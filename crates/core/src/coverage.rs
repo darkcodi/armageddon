@@ -76,7 +76,8 @@ pub fn clip(merged: &[Interval], range: Interval) -> Vec<Interval> {
         .collect()
 }
 
-/// The parts of `range` that `merged` doesn't cover, in order.
+/// The parts of `range` that `merged` doesn't cover, in order: intervals alone. A scope's gaps
+/// are [`scope_gaps`], which knows what isn't a gap yet.
 pub fn gaps(merged: &[Interval], range: Interval) -> Vec<Interval> {
     let mut gaps = Vec::new();
     let mut cursor = range.from;
@@ -127,7 +128,8 @@ pub fn subtract(merged: &[Interval], taken: &[Interval]) -> Vec<Interval> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Health {
     Fresh,
-    /// No `complete` report reaches within 3 × `interval_seconds` of now, since `since`.
+    /// 3 × `interval_seconds` past the latest of its complete coverage, its declaration and its
+    /// bridge's turn-on, since `since`, that deadline (SPEC §11.3).
     Stale {
         since: Timestamp,
     },
@@ -144,9 +146,43 @@ pub struct HealthInput<'a> {
     pub interval_seconds: Option<u32>,
     /// The largest `window.to` among its `complete` reports.
     pub complete_until: Option<i64>,
-    /// When its bridge first declared it: a scope with no `complete` report counts from here.
+    /// When its bridge first declared it.
     pub declared_at: i64,
+    /// When the person last turned its bridge on (its registration at first). A daemon restart
+    /// is no turn-on.
+    pub watched_since: i64,
     pub now: i64,
+}
+
+/// What a scope's grace counts from: the latest of its last `complete` report's `to`, its
+/// declaration, and its bridge's turn-on (SPEC §11.3). So a scope is never stale before it is
+/// watched: a new bridge whose history ends long ago, or one turned on after days off, has its
+/// 3 × interval from then.
+fn base(input: &HealthInput<'_>) -> i64 {
+    let watched = input.declared_at.max(input.watched_since);
+    input
+        .complete_until
+        .map_or(watched, |until| until.max(watched))
+}
+
+/// A scope's gaps over `range`: what `merged` (its `complete` coverage, or every window) doesn't
+/// cover. While the scope is `fresh` ([`health`]), the stretch after its last `complete` report
+/// is no gap yet: its bridge has 3 × interval to report it (SPEC §11.3). Gaps end at
+/// `complete_until` then, and with no `complete` report there are none. A scope that isn't
+/// fresh (stale, broken, or archived) keeps every gap, the one to the range's end included.
+pub fn scope_gaps(
+    merged: &[Interval],
+    range: Interval,
+    fresh: bool,
+    complete_until: Option<i64>,
+) -> Vec<Interval> {
+    let range = if fresh {
+        let end = complete_until.map_or(range.from, |until| until.min(range.to));
+        Interval::new(range.from, end)
+    } else {
+        range
+    };
+    gaps(merged, range)
 }
 
 /// When a scope that is fresh now goes stale by time alone: `None` when it can't (no interval,
@@ -156,7 +192,7 @@ pub fn stale_at(input: HealthInput<'_>) -> Option<i64> {
         return None;
     }
     let interval = input.interval_seconds?;
-    let base = input.complete_until.unwrap_or(input.declared_at);
+    let base = base(&input);
     // A nanosecond after the deadline, as `health` says.
     Some(
         base.saturating_add(seconds(u64::from(interval).saturating_mul(3)))
@@ -177,7 +213,7 @@ pub fn health(input: HealthInput<'_>) -> Health {
         return Health::Broken;
     }
     if let Some(interval) = input.interval_seconds {
-        let base = input.complete_until.unwrap_or(input.declared_at);
+        let base = base(&input);
         let deadline = base.saturating_add(seconds(u64::from(interval).saturating_mul(3)));
         if input.now > deadline {
             return Health::Stale {
@@ -288,6 +324,7 @@ mod tests {
             interval_seconds: Some(10),
             complete_until: Some(100 * s),
             declared_at: 0,
+            watched_since: 0,
             now,
         };
         let when = stale_at(at(100 * s)).unwrap();
@@ -319,8 +356,96 @@ mod tests {
             interval_seconds: interval,
             complete_until: until,
             declared_at: 0,
+            watched_since: 0,
             now,
         })
+    }
+
+    /// QA 22b0674/01: a scope whose history ends long before it was watched counts its grace
+    /// from the latest of its complete coverage, its declaration and its bridge's turn-on.
+    #[test]
+    fn grace_counts_from_when_the_scope_was_watched() {
+        use ScanStatus::Complete;
+        let at = |until: Option<i64>, declared: i64, on: i64, now: i64| HealthInput {
+            latest: &[Complete],
+            interval_seconds: Some(300),
+            complete_until: until,
+            declared_at: declared,
+            watched_since: on,
+            now,
+        };
+        // History until 22 h before the declaration at 1000 min: fresh until 1015 min.
+        let qa = at(Some(1000 * MIN - 22 * 60 * MIN), 1000 * MIN, 0, 1015 * MIN);
+        assert_eq!(health(qa), Health::Fresh);
+        assert_eq!(stale_at(qa), Some(1015 * MIN + 1));
+        assert_eq!(
+            health(HealthInput {
+                now: 1015 * MIN + 1,
+                ..qa
+            }),
+            Health::Stale {
+                since: from_ns(1015 * MIN)
+            }
+        );
+        // Turned on at 5000 min after days off: fresh until 5015 min.
+        let back = at(Some(1000 * MIN), 900 * MIN, 5000 * MIN, 5015 * MIN);
+        assert_eq!(health(back), Health::Fresh);
+        assert_eq!(stale_at(back), Some(5015 * MIN + 1));
+        // Coverage past both counts from itself.
+        let ahead = at(Some(6000 * MIN), 900 * MIN, 5000 * MIN, 6015 * MIN);
+        assert_eq!(stale_at(ahead), Some(6015 * MIN + 1));
+        // No complete report: the later of the declaration and the turn-on.
+        let none = at(None, 900 * MIN, 5000 * MIN, 5016 * MIN);
+        assert_eq!(
+            health(none),
+            Health::Stale {
+                since: from_ns(5015 * MIN)
+            }
+        );
+        let none = at(None, 6000 * MIN, 5000 * MIN, 6016 * MIN);
+        assert_eq!(
+            health(none),
+            Health::Stale {
+                since: from_ns(6015 * MIN)
+            }
+        );
+    }
+
+    /// M2-url-token (QA 17bf59c): the stretch since the last complete report is a gap only once
+    /// the scope isn't fresh.
+    #[test]
+    fn a_fresh_scope_has_no_gap_at_its_end_and_a_stale_one_has_its_own() {
+        let merged = [Interval::new(10, 20), Interval::new(30, 40)];
+        let range = Interval::new(0, 100);
+        assert_eq!(
+            scope_gaps(&merged, range, true, Some(40)),
+            [Interval::new(0, 10), Interval::new(20, 30)]
+        );
+        assert_eq!(
+            scope_gaps(&merged, range, false, Some(40)),
+            [
+                Interval::new(0, 10),
+                Interval::new(20, 30),
+                Interval::new(40, 100)
+            ]
+        );
+        // The range ends before or begins after the coverage's end.
+        assert_eq!(
+            scope_gaps(&merged, Interval::new(0, 25), true, Some(40)),
+            [Interval::new(0, 10), Interval::new(20, 25)]
+        );
+        assert_eq!(
+            scope_gaps(&merged, Interval::new(50, 60), true, Some(40)),
+            []
+        );
+        // No complete report yet: fresh, nothing is a gap; stale, everything.
+        assert_eq!(scope_gaps(&[], range, true, None), []);
+        assert_eq!(scope_gaps(&[], range, false, None), [range]);
+    }
+
+    #[test]
+    fn a_reversed_range_is_empty_even_while_fresh() {
+        assert!(scope_gaps(&[], Interval::new(10, 5), true, Some(7)).is_empty());
     }
 
     #[test]

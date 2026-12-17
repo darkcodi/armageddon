@@ -307,13 +307,10 @@ fn each_command_s_plain_form_is_a_line_each() {
     let (line, heard) = ran.stdout.trim_end().split_once("  last heard ").unwrap();
     assert!(heard.len() == 20 && heard.ends_with('Z'), "{heard}");
     let words: Vec<&str> = line.split_whitespace().collect();
-    // Its one scope is behind: the last window ended 30 minutes ago, its interval is 5.
-    assert_eq!(
-        words,
-        [
-            "splunk", "ok", "Splunk", "(0", "fresh,", "1", "stale,", "0", "broken)"
-        ]
-    );
+    // Its one scope is fresh, though its last window ended 30 minutes ago: it has just been
+    // added, and a scope is watched 3 intervals before it can be stale (SPEC §11.3). All fresh,
+    // the line counts nothing.
+    assert_eq!(words, ["splunk", "ok", "Splunk"]);
 
     let ran = armctl(&s.socket, &["events", "search", "p95"]);
     assert_eq!(ran.stdout.lines().count(), 1, "{}", ran.stdout);
@@ -332,6 +329,7 @@ fn each_command_s_plain_form_is_a_line_each() {
     let ran = armctl(&s.socket, &["coverage", "splunk"]);
     assert_eq!(ran.stdout.lines().count(), 1, "{}", ran.stdout);
     assert!(ran.stdout.contains("saved:p95"), "{}", ran.stdout);
+    assert!(ran.stdout.contains(" fresh "), "{}", ran.stdout);
 
     let ran = armctl(&s.socket, &["scan", "splunk"]);
     assert_eq!(ran.code, 0, "{}", ran.stderr);

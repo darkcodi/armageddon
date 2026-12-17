@@ -119,8 +119,8 @@ impl Store {
         tx.execute(
             "INSERT INTO bridges
                (bridge_id, name, created_at, enabled, removing, mode, program, path, args, cwd,
-                url)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                url, watched_since)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?3)",
             params![
                 bridge.id.as_str(),
                 bridge.name,
@@ -215,8 +215,11 @@ impl Store {
     }
 
     /// Sets whether the bridge runs; `None` when there is no such bridge. Turned off, it is no
-    /// longer watched: its open lapses end, unwatched. Turned on, each of its scopes' health is
-    /// kept again: one stale or failing by now opens its lapse at once.
+    /// longer watched: its open lapses end, unwatched. Turned on from off, it is watched from
+    /// `now` (`watched_since`): each scope's grace counts from then at the earliest, so none is
+    /// stale at the turn-on for the days it was off. Each of its scopes' health is kept again;
+    /// one whose lapse row can't be read is skipped, named in [`Executed::unread`], and the
+    /// turn-on stands.
     pub fn set_bridge_enabled(
         &mut self,
         id: &BridgeId,
@@ -226,16 +229,19 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Only a turn from off to on is the person's turn-on: watched from now.
         let changed = tx.execute(
-            "UPDATE bridges SET enabled = ?2 WHERE bridge_id = ?1",
-            params![id.as_str(), enabled],
+            "UPDATE bridges SET enabled = ?2,
+               watched_since = CASE WHEN ?2 = 1 AND enabled = 0 THEN ?3 ELSE watched_since END
+             WHERE bridge_id = ?1",
+            params![id.as_str(), enabled, super::now_ns(now)?],
         )?;
         if changed != 1 {
             return Ok(None);
         }
         let mut out = Executed::default();
         if enabled {
-            super::lapses::sync_bridge(&tx, id, now, &mut out)?;
+            super::lapses::turned_on(&tx, id, now, &mut out)?;
         } else {
             super::lapses::close_bridge(&tx, id, now, &mut out)?;
         }

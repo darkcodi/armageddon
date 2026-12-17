@@ -56,7 +56,8 @@ pub struct ScopeSummary {
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum ScopeHealth {
     Fresh,
-    /// No `complete` report reaches within 3 × `interval_seconds` of now, since `since`.
+    /// The deadline `since` has passed. It is three scan intervals after the latest of
+    /// complete coverage, the scope's declaration and the person's last turn-on of its bridge.
     Stale {
         since: Timestamp,
     },

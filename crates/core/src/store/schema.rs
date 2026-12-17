@@ -3,7 +3,9 @@
 //! a change is a new step at the end.
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
-pub const MIGRATIONS: &[&str] = &[V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14];
+pub const MIGRATIONS: &[&str] = &[
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15,
+];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
 /// (<https://sqlite.org/lang_altertable.html#otheralter>): `migrate` runs them with
@@ -1115,4 +1117,16 @@ WHERE NOT EXISTS (SELECT 1 FROM bridges b
 CREATE TRIGGER actions_orphaned_once BEFORE UPDATE OF orphaned_at ON actions
 WHEN OLD.orphaned_at IS NOT NULL AND NEW.orphaned_at IS NOT OLD.orphaned_at
 BEGIN SELECT RAISE(ABORT, 'an action''s orphaning is never undone'); END;
+"#;
+
+/// Version 15 (M4-lapse-watch): `bridges.watched_since`, when the person last turned the bridge
+/// on: its registration, then each turn of `enabled` from 0 to 1, never a daemon restart. A
+/// scope's grace counts from the latest of its last complete report, its declaration and this,
+/// so a source is never stale, nor a lapse begun, before it was watched; events from before it
+/// are history. Existing bridges take their registration time. Keep each stored wake. If V14
+/// counted from coverage ending before declaration, that early wake syncs the scope once
+/// and schedules the rest of its grace.
+const V15: &str = r#"
+ALTER TABLE bridges ADD COLUMN watched_since INTEGER NOT NULL DEFAULT 0;
+UPDATE bridges SET watched_since = created_at;
 "#;

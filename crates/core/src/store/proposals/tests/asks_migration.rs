@@ -104,6 +104,7 @@ fn a_version_12_database_gains_the_asks_tables() {
     let mut kept = Vec::new();
     {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(super::lapse_watch::UNDO_V15).unwrap();
         conn.execute_batch(super::propose_migration::UNDO_V14)
             .unwrap();
         conn.execute_batch(UNDO_V13).unwrap();

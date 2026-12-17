@@ -162,10 +162,12 @@ fn complete_until_is_the_largest_to_even_when_a_backfill_arrives_last() {
         ranged.covered,
         [span("08:30", "09:00"), span("10:00", "10:10")]
     );
-    assert_eq!(
-        ranged.gaps,
-        [span("09:00", "10:00"), span("10:10", "10:30")]
-    );
+    // Fresh until 10:25: the stretch after 10:10 is no gap yet (SPEC §11.3).
+    assert_eq!(ranged.gaps, [span("09:00", "10:00")]);
+    let stale = store
+        .coverage(&b, &scope("a"), Some(span("08:30", "10:30")), now("10:26"))
+        .unwrap();
+    assert_eq!(stale.gaps, [span("09:00", "10:00"), span("10:10", "10:30")]);
 }
 
 #[test]

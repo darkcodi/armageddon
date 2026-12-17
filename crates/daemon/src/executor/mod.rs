@@ -390,6 +390,8 @@ impl Executor {
             activity,
             suggested,
             withdrawn,
+            // Logged by the daemon in M4-readd.
+            unread: _,
         } = executed;
         // Activity: the items of every proposal named, and those core names apart.
         for proposal in changed
@@ -642,6 +644,7 @@ impl Executor {
                     activity: Vec::new(),
                     suggested: Vec::new(),
                     withdrawn: Vec::new(),
+                    unread: Vec::new(),
                 },
             ))
         })

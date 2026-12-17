@@ -445,10 +445,14 @@ async fn a_bridge_turned_off_leaves_the_summary_and_turned_on_comes_back() {
     inbox.check(&h, "turned off").await;
     assert!(b1_behind(&inbox).is_empty(), "{}", inbox.model.rest);
 
-    // On: still stale, so both are back.
+    // On: watched from now, so neither is behind until 3 intervals have passed (SPEC §11.3);
+    // then both are back, though no report came.
     app.ok("bridges.set_enabled", json!({"id": "b1", "enabled": true}))
         .await;
-    until_behind(&mut inbox, &["dms", "mentions"]).await;
     inbox.check(&h, "turned on").await;
+    assert!(b1_behind(&inbox).is_empty(), "{}", inbox.model.rest);
+    clock.advance(Duration::from_secs(15 * 60 + 1));
+    until_behind(&mut inbox, &["dms", "mentions"]).await;
+    inbox.check(&h, "watched 15 minutes").await;
     h.stop_now().await;
 }

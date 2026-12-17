@@ -24,8 +24,17 @@ pub struct ScopeNow {
 /// declared).
 pub(super) struct Place {
     pub(super) scope: ScopeId,
-    /// Its interval and when it was first declared; `None` when archived.
-    pub(super) declared: Option<(Option<u32>, i64)>,
+    /// Its watch; `None` when archived.
+    pub(super) declared: Option<Declared>,
+}
+
+/// A declared scope's watch: its interval, when it was first declared, and when the person last
+/// turned its bridge on.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Declared {
+    pub(super) interval_seconds: Option<u32>,
+    pub(super) declared_at: i64,
+    pub(super) watched_since: i64,
 }
 
 fn decode<T: std::fmt::Display>(what: &'static str) -> impl Fn(T) -> StoreError {
@@ -45,18 +54,25 @@ fn registered(conn: &Connection) -> Result<Vec<BridgeId>, StoreError> {
         .collect()
 }
 
+/// A bridge's declared scopes by id, each with its watch.
+pub(super) const DECLARED_PLACES: &str =
+    "SELECT s.scope, s.interval_seconds, s.declared_at, coalesce(b.watched_since, s.declared_at)
+     FROM scopes s LEFT JOIN bridges b ON b.bridge_id = s.bridge_id
+     WHERE s.bridge_id = ?1 ORDER BY s.scope";
+
 /// `bridge`'s scopes: the declared ones by id, then the archived ones by id.
 fn places(conn: &Connection, bridge: &BridgeId) -> Result<Vec<Place>, StoreError> {
     let mut out = Vec::new();
-    let mut stmt = conn.prepare_cached(
-        "SELECT scope, interval_seconds, declared_at FROM scopes
-         WHERE bridge_id = ?1 ORDER BY scope",
-    )?;
+    let mut stmt = conn.prepare_cached(DECLARED_PLACES)?;
     let mut rows = stmt.query([bridge.as_str()])?;
     while let Some(row) = rows.next()? {
         out.push(Place {
             scope: ScopeId::try_from(row.get::<_, String>(0)?).map_err(decode("scope"))?,
-            declared: Some((row.get(1)?, row.get(2)?)),
+            declared: Some(Declared {
+                interval_seconds: row.get(1)?,
+                declared_at: row.get(2)?,
+                watched_since: row.get(3)?,
+            }),
         });
     }
     let mut stmt = conn.prepare_cached(
@@ -119,12 +135,17 @@ pub(super) fn summary(
     }
     let (interval_seconds, health, stale_at) = match place.declared {
         None => (None, ScopeHealth::Archived, None),
-        Some((interval_seconds, declared_at)) => {
+        Some(Declared {
+            interval_seconds,
+            declared_at,
+            watched_since,
+        }) => {
             let input = HealthInput {
                 latest: &latest,
                 interval_seconds,
                 complete_until: until,
                 declared_at,
+                watched_since,
                 now,
             };
             let health = match coverage::health(input) {
@@ -153,12 +174,15 @@ pub(super) fn summary(
 }
 
 /// The scope's timeline over `range`: each status's windows merged, complete winning over
-/// partial and partial over failed; and what no window covers.
+/// partial and partial over failed; and what no window covers, as [`coverage::scope_gaps`]
+/// has a scope's gaps: none after `complete_until` while it is `fresh`.
 fn timeline(
     conn: &Connection,
     bridge: &BridgeId,
     scope: &ScopeId,
     range: Interval,
+    fresh: bool,
+    complete_until: Option<i64>,
 ) -> Result<(Vec<Segment>, Vec<Window>), StoreError> {
     let mut by_status: [Vec<Interval>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let mut stmt = conn.prepare_cached(
@@ -200,7 +224,7 @@ fn timeline(
     .collect();
     segments.sort_by_key(|s| s.from);
     let everything = coverage::merge(above_failed.into_iter().chain(failed).collect());
-    let gaps = coverage::gaps(&everything, range)
+    let gaps = coverage::scope_gaps(&everything, range, fresh, complete_until)
         .into_iter()
         .filter_map(|g| Window::new(from_ns(g.from), from_ns(g.to)).ok())
         .collect();
@@ -248,7 +272,10 @@ impl Store {
                     continue;
                 }
                 let now = summary(&self.conn, bridge, &place, now)?.summary;
-                let (timeline, gaps) = timeline(&self.conn, bridge, &place.scope, range)?;
+                let fresh = matches!(now.health, ScopeHealth::Fresh);
+                let until = now.complete_until.map(saturating_ns);
+                let (timeline, gaps) =
+                    timeline(&self.conn, bridge, &place.scope, range, fresh, until)?;
                 let (events, late): (i64, Option<i64>) = self
                     .conn
                     .prepare_cached(

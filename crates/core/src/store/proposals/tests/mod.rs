@@ -14,6 +14,7 @@ mod edits;
 mod groups;
 mod inbox;
 mod invariants;
+mod lapse_watch;
 mod lapses;
 mod migration;
 mod propose;

@@ -10,6 +10,11 @@ use serde_json::{Value, json};
 use crate::harness::{Api, E2e, armctl_out, history_played, masked_line, time};
 
 /// slack, jira, gitlab and confluence as command bridges; splunk as a URL bridge the test runs.
+///
+/// BRIEF §10 is an install watched for a long time, at 11:24, where GitLab's and Splunk's
+/// scopes are stale. A daemon that has just added them gives each scope 3 intervals of watching
+/// first (SPEC §11.3), so here every scope is fresh: what a fresh install shows. Splunk's stale
+/// scopes, once watched 15 minutes, are [`crate::watched`]'s.
 pub async fn story(e2e: &mut E2e, api: &mut Api) {
     for id in ["slack", "jira", "gitlab", "confluence"] {
         e2e.command_mock(api, id, id).await;
@@ -33,8 +38,8 @@ pub async fn story(e2e: &mut E2e, api: &mut Api) {
         (fresh(&slack)
             && fresh(&jira)
             && gitlab["status"]["state"] == "degraded"
-            && gitlab["coverage"]["stale"] == 2
-            && splunk["coverage"]["stale"] == 2
+            && fresh(&gitlab)
+            && fresh(&splunk)
             && confluence["status"]["state"] == "needs_settings"
             && gap.is_some())
         .then_some(())
@@ -80,17 +85,13 @@ async fn the_brief_s_story_as_armctl_shows_it() {
         [
             line("slack", "ok", "Slack"),
             line("jira", "ok", "Jira"),
-            line(
-                "gitlab",
-                "degraded",
-                "GitLab: Rate-limited  (0 fresh, 2 stale, 0 broken)"
-            ),
+            line("gitlab", "degraded", "GitLab: Rate-limited"),
             line(
                 "confluence",
                 "needs settings",
                 "Confluence: Needs a base URL and a token"
             ),
-            line("splunk", "ok", "Splunk  (0 fresh, 2 stale, 0 broken)"),
+            line("splunk", "ok", "Splunk"),
         ],
         "{plain}"
     );
@@ -103,15 +104,16 @@ async fn the_brief_s_story_as_armctl_shows_it() {
         .iter()
         .map(|b| (b["id"].as_str().unwrap().to_owned(), b.clone()))
         .collect();
-    for id in ["slack", "jira"] {
-        assert_eq!(by[id]["status"]["state"], "ok", "{id}");
+    for id in ["slack", "jira", "gitlab", "splunk"] {
         assert_eq!(by[id]["coverage"]["stale"], 0, "{id}");
         assert_eq!(by[id]["coverage"]["broken"], 0, "{id}");
     }
+    for id in ["slack", "jira", "splunk"] {
+        assert_eq!(by[id]["status"]["state"], "ok", "{id}");
+    }
     assert_eq!(by["gitlab"]["status"]["state"], "degraded");
     assert_eq!(by["gitlab"]["status"]["message"], "Rate-limited");
-    assert_eq!(by["splunk"]["coverage"]["stale"], 2);
-    assert_eq!(by["splunk"]["coverage"]["fresh"], 0);
+    assert_eq!(by["splunk"]["coverage"]["fresh"], 2);
     assert_eq!(by["confluence"]["status"]["state"], "needs_settings");
     assert_eq!(
         by["confluence"]["status"]["message"],
@@ -119,7 +121,8 @@ async fn the_brief_s_story_as_armctl_shows_it() {
     );
     assert_eq!(by["confluence"]["hello"]["scopes"], json!([]));
 
-    // Coverage: splunk's 40 minutes overnight, plain and --json.
+    // Coverage: splunk's 40 minutes overnight, plain and --json; fresh, so nothing after its
+    // complete-until is a gap yet.
     let coverage: Value =
         serde_json::from_str(&armctl_out(&socket, &["--json", "coverage", "splunk"])).unwrap();
     let (from, to) = overnight_gap(&coverage).unwrap();
@@ -131,13 +134,13 @@ async fn the_brief_s_story_as_armctl_shows_it() {
         .unwrap_or_else(|| panic!("{plain}"));
     assert!(
         masked_line(p95).starts_with(
-            "splunk       saved:checkout-p95       stale   complete until <t>  gaps <t>–<t>"
+            "splunk       saved:checkout-p95       fresh   complete until <t>  gaps <t>–<t>"
         ),
         "{p95}"
     );
     let second = |t: jiff::Timestamp| t.round(jiff::Unit::Second).unwrap().to_string();
     assert!(
-        p95.contains(&format!("gaps {}–{}", second(from), second(to))),
+        p95.ends_with(&format!("gaps {}–{}", second(from), second(to))),
         "{p95}"
     );
     e2e.stop().await;

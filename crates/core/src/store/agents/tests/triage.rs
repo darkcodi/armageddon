@@ -395,7 +395,7 @@ fn a_new_revision_of_an_event_takes_a_new_seq() {
 }
 
 /// History: before its scope was declared, or, with no scope or one no longer declared, before
-/// its bridge was added. A late event after that is not.
+/// its bridge was added (its first turn-on). A late event after that is not.
 #[test]
 fn an_event_from_before_its_scope_or_bridge_is_history() {
     let mut store = Store::open_in_memory().unwrap();
@@ -446,6 +446,71 @@ fn an_event_from_before_its_scope_or_bridge_is_history() {
     .map(|(id, h)| (id.to_owned(), h))
     .collect();
     assert_eq!(history, expected);
+}
+
+/// History by the bridge's turn-on: what came while it was off, backfilled after the person
+/// turned it on a day later, is history; an event after the turn-on is not. A daemon that was
+/// down is no turn-off: its late event is triaged.
+#[test]
+fn what_came_while_a_bridge_was_off_is_history() {
+    let mut store = Store::open_in_memory().unwrap();
+    messages(&mut store, 0, 0);
+    let slack = armageddon_proto::BridgeId::try_from("slack").unwrap();
+    let at = |day: u8, hm: &str| format!("2026-12-{day}T{hm}:00Z");
+    let on_day = |id: &str, day: u8, hm: &str| {
+        let mut event = message(id, "00:00", Some("c"), "hi");
+        event["occurred_at"] = at(day, hm).into();
+        event
+    };
+    let read = |store: &Store, cursor: i64| -> Vec<(String, bool)> {
+        store
+            .events_after(cursor, 100)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.event.event.id.as_str().to_owned(), e.history))
+            .collect()
+    };
+
+    // The daemon was down 08:30 to 08:55: its bridge's event of 08:40 comes late.
+    let cursor = store.begin_intake().unwrap();
+    send(&mut store, on_day("slack:msg:c:down", 15, "08:40"), "08:55");
+    assert_eq!(
+        read(&store, cursor),
+        [("slack:msg:c:down".to_owned(), false)]
+    );
+    let cursor = store.events_after(cursor, 100).unwrap()[0].seq;
+
+    // Off at 09:00 on the 15th, on at 09:00 on the 16th, then the day backfilled.
+    store
+        .set_bridge_enabled(&slack, false, at(15, "09:00").parse().unwrap())
+        .unwrap();
+    store
+        .set_bridge_enabled(&slack, true, at(16, "09:00").parse().unwrap())
+        .unwrap();
+    for (id, day, hm) in [
+        ("slack:msg:c:off1", 15, "09:01"),
+        ("slack:msg:c:off2", 16, "08:59"),
+        ("slack:msg:c:after", 16, "09:00"),
+        ("slack:msg:c:later", 16, "09:05"),
+    ] {
+        send(&mut store, on_day(id, day, hm), "10:00");
+    }
+    let expected: Vec<(String, bool)> = [
+        ("slack:msg:c:off1", true),
+        ("slack:msg:c:off2", true),
+        ("slack:msg:c:after", false),
+        ("slack:msg:c:later", false),
+    ]
+    .into_iter()
+    .map(|(id, h)| (id.to_owned(), h))
+    .collect();
+    assert_eq!(read(&store, cursor), expected);
+
+    // Turned on while on: no turn-on, nothing moves.
+    store
+        .set_bridge_enabled(&slack, true, at(16, "12:00").parse().unwrap())
+        .unwrap();
+    assert_eq!(read(&store, cursor), expected);
 }
 
 /// Answered: one of yours in its subject, on its bridge, after it, and not deleted.

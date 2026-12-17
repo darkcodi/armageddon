@@ -31,3 +31,4 @@ mod scan_run;
 mod slept;
 mod story;
 mod unknown;
+mod watched;

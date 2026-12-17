@@ -9,7 +9,7 @@ fn each_hot_query_searches_an_index() {
     let store = Store::open_in_memory().unwrap();
     let after = triage::AFTER.replace("{EVENT_COLUMNS}", EVENT_COLUMNS);
     let done_drafter = sessions::DONE_DRAFTER.replace("{OPEN}", crate::store::proposals::OPEN);
-    let queries: [(&str, String, Vec<&dyn rusqlite::ToSql>); 30] = [
+    let queries: [(&str, String, Vec<&dyn rusqlite::ToSql>); 29] = [
         ("a session by id", sql(sessions::BY_ID), vec![&"ses_x"]),
         (
             "an earlier page",
@@ -78,14 +78,9 @@ fn each_hot_query_searches_an_index() {
             vec![&"s", &"slack", &0],
         ),
         (
-            "when a scope was declared",
-            triage::DECLARED.into(),
+            "since when an event's source is watched",
+            triage::WATCHED_FROM.into(),
             vec![&"slack", &"c"],
-        ),
-        (
-            "when a bridge was added",
-            triage::ADDED.into(),
-            vec![&"slack"],
         ),
         ("an event's workstream", triage::LINKED.into(), vec![&1]),
         (

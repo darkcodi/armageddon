@@ -771,10 +771,12 @@ daemon's clock is clamped to the daemon's clock, with a warning.
 
 Per scope:
 
-- **coverage**: the union of `complete` windows. Gaps are shown in the app.
+- **coverage**: the union of `complete` windows. Gaps are shown in the app; the stretch since
+  the last `complete` report is a gap only once the scope is stale.
 - **fresh / stale / broken**:
-  - *stale*: there has been no `complete` report whose `to` is within 3 × `interval_seconds` of
-    now. A scope with no `complete` report yet counts from when its bridge first declared it.
+  - *stale*: 3 × `interval_seconds` have passed since the latest of: its last `complete`
+    report's `to`, when its bridge first declared it, and when the person last turned its
+    bridge on. So a scope is never stale before it is watched; a daemon restart is no turn-on.
   - *broken*: the last 3 reports were `failed`.
   - *fresh*: otherwise.
   - Scopes with `interval_seconds: null` are never stale.

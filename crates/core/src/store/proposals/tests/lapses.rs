@@ -11,7 +11,7 @@ use super::*;
 use crate::effects::Executed;
 use crate::store::{BridgeLag, FLAP_NS};
 
-fn ns(n: i64) -> jiff::SignedDuration {
+pub(super) fn ns(n: i64) -> jiff::SignedDuration {
     jiff::SignedDuration::from_nanos(n)
 }
 
@@ -55,7 +55,7 @@ fn scan(store: &mut Store, on: &str, report: PerItem<ScanReport>, at: &str) -> V
     receipt.executed.activity
 }
 
-fn source(
+pub(super) fn source(
     on: &str,
     scope: Option<&str>,
     lag: Lag,
@@ -74,7 +74,7 @@ fn source(
 }
 
 /// Activity's `source` items, newest first, each by its id.
-fn sources(store: &Store) -> Vec<(ActivityId, Happened)> {
+pub(super) fn sources(store: &Store) -> Vec<(ActivityId, Happened)> {
     let page = store
         .activity(&ListActivity {
             filter: ActivityFilter::Bridges,
@@ -86,12 +86,12 @@ fn sources(store: &Store) -> Vec<(ActivityId, Happened)> {
 }
 
 /// The only id named.
-fn one(named: &[ActivityId]) -> ActivityId {
+pub(super) fn one(named: &[ActivityId]) -> ActivityId {
     assert_eq!(named.len(), 1, "{named:?}");
     named[0].clone()
 }
 
-fn wake_at(store: &Store) -> Option<Timestamp> {
+pub(super) fn wake_at(store: &Store) -> Option<Timestamp> {
     store.next_wake().unwrap()
 }
 
@@ -383,13 +383,13 @@ fn a_flap_within_two_minutes_is_one_lapse() {
 }
 
 /// A source no longer watched ends its lapse, unwatched: its bridge turned off (no wake opens
-/// one while it is off), removed, or its scope dropped by a hello. Turned on again within 2
-/// minutes, it is the same lapse, watched; an hour later, a new one from then. A hello that
-/// changes the interval moves the time to go stale.
+/// one while it is off), removed, or its scope dropped by a hello. A turn-on starts a new
+/// watch even within 2 minutes. A hello that changes the interval moves the time to go stale.
 #[test]
 fn a_source_no_longer_watched_ends_unwatched() {
     let slack = bridge("slack");
-    // Off, and on again a minute later: one episode.
+    // Off, and on again a minute later: the lapse stays ended, and a new one opens only past
+    // the turn-on's grace.
     let mut store = slack_every_5_min();
     let id = one(&store.wake(stale_at()).unwrap().activity);
     let out = store
@@ -405,30 +405,33 @@ fn a_source_no_longer_watched_ends_unwatched() {
         Some(t("09:00")),
         true,
     );
-    assert_eq!(sources(&store), vec![(id.clone(), off)]);
+    assert_eq!(sources(&store), vec![(id.clone(), off.clone())]);
     assert_eq!(wake_at(&store), None, "off: never stale by time");
     assert!(store.wake(t("10:00")).unwrap().activity.is_empty());
     let out = store
         .set_bridge_enabled(&slack, true, t("09:01"))
         .unwrap()
         .unwrap();
-    assert_eq!(out.activity, vec![id.clone()]);
-    let on = source("slack", Some("c"), Lag::Stale, t("08:15"), None, false);
-    assert_eq!(sources(&store), vec![(id.clone(), on)]);
+    assert!(out.activity.is_empty(), "{out:?}");
+    assert_eq!(sources(&store), vec![(id.clone(), off)]);
 
-    // Off for an hour: a new episode, from when it was watched again.
+    // Off for an hour: a new episode, from the grace of when it was watched again.
     store.set_bridge_enabled(&slack, false, t("09:02")).unwrap();
     let out = store
         .set_bridge_enabled(&slack, true, t("10:02"))
         .unwrap()
         .unwrap();
-    let new = one(&out.activity);
+    assert!(out.activity.is_empty(), "{out:?}");
+    let new = one(&store
+        .wake(t("10:17").checked_add(ns(1)).unwrap())
+        .unwrap()
+        .activity);
     assert_ne!(new, id);
     assert_eq!(
         sources(&store)[0],
         (
             new,
-            source("slack", Some("c"), Lag::Stale, t("10:02"), None, false)
+            source("slack", Some("c"), Lag::Stale, t("10:17"), None, false)
         )
     );
 
@@ -643,6 +646,11 @@ fn each_lookup_uses_its_index() {
         (DUE, vec![Sql::Integer(0)]),
         (NEXT, vec![]),
         (WATCHED, vec![text("slack"), text("c")]),
+        (crate::store::report::DECLARED_PLACES, vec![text("slack")]),
+        (
+            crate::store::scans::SCOPE_WATCH,
+            vec![text("slack"), text("c")],
+        ),
     ] {
         let conn = store.connection();
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();

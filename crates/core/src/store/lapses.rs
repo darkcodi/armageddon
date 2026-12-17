@@ -11,8 +11,10 @@
 //! Its `lag` is the worst so far: stale then failing is one failing lapse, degraded then failed
 //! one failed lapse. It ends when its source is fresh again, or, `unwatched`, when its source
 //! stops being watched: its bridge turned off or removed, or its scope dropped by a hello. A
-//! source behind again within [`FLAP_NS`] of the end is the same lapse, reopened, so a flapping
-//! source is one line.
+//! source that recovered and is behind again within [`FLAP_NS`] of the end is the same lapse,
+//! reopened, so a flapping source is one line; a lapse that ended unwatched is never reopened.
+//! A lapse never begins before its source was watched: its scope's declaration, or the
+//! person's last turn-on of its bridge (`bridges.watched_since`).
 //!
 //! Each lapse has one Activity row, type `source`, appended when it opens; the item is read from
 //! the lapse as it now stands. [`Executed::activity`] names it whenever it changes: opened,
@@ -24,7 +26,7 @@ use armageddon_proto::local_api::activity::{Happened, Lag};
 use armageddon_proto::{BridgeId, ScopeId};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use super::report::{self, Place};
+use super::report::{self, Declared, Place};
 use super::scans::saturating_ns;
 use super::time::from_ns;
 use super::{Store, StoreError, now_ns};
@@ -71,7 +73,8 @@ pub(super) const NEXT: &str = "SELECT min(stale_at) FROM scopes WHERE stale_at I
 
 /// A scope's watch: its interval and when it was declared, if its bridge is registered,
 /// enabled and not being removed, and the bridge's hello declares it.
-pub(super) const WATCHED: &str = "SELECT s.interval_seconds, s.declared_at FROM scopes s
+pub(super) const WATCHED: &str = "SELECT s.interval_seconds, s.declared_at, b.watched_since
+     FROM scopes s
      JOIN bridges b ON b.bridge_id = s.bridge_id
      WHERE s.bridge_id = ?1 AND s.scope = ?2 AND b.enabled = 1 AND b.removing = 0";
 
@@ -147,26 +150,29 @@ fn latest(
     .transpose()
 }
 
-/// The source is behind with `lag` since `from`: its open lapse at its worst, its lapse that
-/// ended within [`FLAP_NS`] of `from` reopened, or a new lapse with its Activity row. After a
-/// lapse that ended unwatched, nothing watched the source until now, so it is behind from `now`
-/// at the earliest: turned off and on again within the flap it is one episode, and an hour
-/// later a new one.
+struct Behind {
+    lag: Lag,
+    from: i64,
+    watched_from: i64,
+}
+
+/// Keep the worst lag of the open lapse, reopen a recent recovery within the same watch,
+/// or start a new lapse with its own Activity row. A turn-off can follow a recovery, so
+/// even a lapse that ended without the `unwatched` flag can belong to an earlier watch.
 fn open(
     conn: &Connection,
     bridge: &BridgeId,
     scope: Option<&str>,
-    lag: Lag,
-    from: i64,
+    behind: Behind,
     now: jiff::Timestamp,
     out: &mut Executed,
 ) -> Result<(), StoreError> {
-    let latest = latest(conn, bridge, scope)?;
-    let from = match &latest {
-        Some(ended) if ended.unwatched => from.max(now_ns(now)?),
-        _ => from,
-    };
-    match latest {
+    let Behind {
+        lag,
+        from,
+        watched_from,
+    } = behind;
+    match latest(conn, bridge, scope)? {
         Some(open) if open.until.is_none() => {
             let lag = worse(open.lag, lag);
             if lag != open.lag {
@@ -176,14 +182,14 @@ fn open(
             }
         }
         Some(ended)
-            if ended
-                .until
-                .is_some_and(|until| from <= until.saturating_add(FLAP_NS)) =>
+            if !ended.unwatched
+                && ended.from >= watched_from
+                && ended
+                    .until
+                    .is_some_and(|until| from <= until.saturating_add(FLAP_NS)) =>
         {
-            conn.prepare_cached(
-                "UPDATE lapses SET until = NULL, unwatched = 0, lag = ?2 WHERE seq = ?1",
-            )?
-            .execute(params![ended.seq, lag_str(worse(ended.lag, lag))])?;
+            conn.prepare_cached("UPDATE lapses SET until = NULL, lag = ?2 WHERE seq = ?1")?
+                .execute(params![ended.seq, lag_str(worse(ended.lag, lag))])?;
             out.activity.push(ended.activity);
         }
         _ => {
@@ -247,16 +253,21 @@ pub(super) fn sync_scope(
     now: jiff::Timestamp,
     out: &mut Executed,
 ) -> Result<(), StoreError> {
-    let watched: Option<(Option<u32>, i64)> = conn
+    let watched: Option<Declared> = conn
         .prepare_cached(WATCHED)?
         .query_row(params![bridge.as_str(), scope], |row| {
-            Ok((row.get(0)?, row.get(1)?))
+            Ok(Declared {
+                interval_seconds: row.get(0)?,
+                declared_at: row.get(1)?,
+                watched_since: row.get(2)?,
+            })
         })
         .optional()?;
     let Some(declared) = watched else {
         set_stale_at(conn, bridge, scope, None)?;
         return close(conn, bridge, Some(scope), true, now, out);
     };
+    let watched_from = declared.declared_at.max(declared.watched_since);
     let place = Place {
         scope: ScopeId::try_from(scope).map_err(|e| StoreError::decode("scope", e))?,
         declared: Some(declared),
@@ -273,16 +284,30 @@ pub(super) fn sync_scope(
                 conn,
                 bridge,
                 Some(scope),
-                Lag::Stale,
-                saturating_ns(since),
+                Behind {
+                    lag: Lag::Stale,
+                    from: saturating_ns(since),
+                    watched_from,
+                },
                 now,
                 out,
             )
         }
         ScopeHealth::Broken => {
             set_stale_at(conn, bridge, scope, None)?;
-            let since = report::failing_since(conn, bridge, scope)?;
-            open(conn, bridge, Some(scope), Lag::Failing, since, now, out)
+            let since = report::failing_since(conn, bridge, scope)?.max(watched_from);
+            open(
+                conn,
+                bridge,
+                Some(scope),
+                Behind {
+                    lag: Lag::Failing,
+                    from: since,
+                    watched_from,
+                },
+                now,
+                out,
+            )
         }
     }
 }
@@ -300,6 +325,39 @@ pub(super) fn sync_bridge(
         .collect::<Result<_, _>>()?;
     for scope in scopes {
         sync_scope(conn, bridge, &scope, now, out)?;
+    }
+    Ok(())
+}
+
+/// The person turned the bridge on: each scope its hello declares, synced, each in a savepoint
+/// of its own. One whose lapse can't be read ([`StoreError::Decode`]) is left as it was and
+/// named in [`Executed::unread`], so a damaged Activity row never keeps a bridge off; any other
+/// error fails the turn-on.
+pub(super) fn turned_on(
+    conn: &Connection,
+    bridge: &BridgeId,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    let scopes: Vec<String> = conn
+        .prepare_cached("SELECT scope FROM scopes WHERE bridge_id = ?1 ORDER BY scope")?
+        .query_map([bridge.as_str()], |row| row.get(0))?
+        .collect::<Result<_, _>>()?;
+    for scope in scopes {
+        conn.execute_batch("SAVEPOINT turned_on")?;
+        let before = out.activity.len();
+        match sync_scope(conn, bridge, &scope, now, out) {
+            Ok(()) => conn.execute_batch("RELEASE turned_on")?,
+            Err(e @ StoreError::Decode { .. }) => {
+                conn.execute_batch("ROLLBACK TO turned_on; RELEASE turned_on")?;
+                out.activity.truncate(before);
+                out.unread.push(format!("lapses: {bridge}/{scope}: {e}"));
+            }
+            Err(e) => {
+                conn.execute_batch("ROLLBACK TO turned_on; RELEASE turned_on")?;
+                return Err(e);
+            }
+        }
     }
     Ok(())
 }
@@ -400,7 +458,8 @@ pub(super) fn item(conn: &Connection, activity: &ActivityId) -> Result<Happened,
 
 impl Store {
     /// The daemon's word on a bridge itself: behind with `lag` since `since` (never after
-    /// `now`), or, `None`, not behind. The daemon calls it when the bridge's runtime state
+    /// `now`, nor before the person last turned the bridge on), or, `None`, not behind.
+    /// The daemon calls it when the bridge's runtime state
     /// enters a behind state, moves between two, or leaves one, and on the bridge's first
     /// settled state after the daemon starts, so a lapse left open when it stopped ends, or
     /// carries on, then. A bridge that isn't registered, is turned off or is being removed
@@ -418,15 +477,28 @@ impl Store {
         let mut out = Executed::default();
         let watched: Option<i64> = tx
             .prepare_cached(
-                "SELECT 1 FROM bridges WHERE bridge_id = ?1 AND enabled = 1 AND removing = 0",
+                "SELECT watched_since FROM bridges
+                 WHERE bridge_id = ?1 AND enabled = 1 AND removing = 0",
             )?
             .query_row([bridge.as_str()], |row| row.get(0))
             .optional()?;
-        if watched.is_some() {
+        if let Some(watched_since) = watched {
             match lag {
                 Some(lag) => {
-                    let from = now_ns(since)?.min(now_ns(now)?);
-                    open(&tx, bridge, None, lag.into(), from, now, &mut out)?;
+                    let now_at = now_ns(now)?;
+                    let from = now_ns(since)?.max(watched_since).min(now_at);
+                    open(
+                        &tx,
+                        bridge,
+                        None,
+                        Behind {
+                            lag: lag.into(),
+                            from,
+                            watched_from: watched_since,
+                        },
+                        now,
+                        &mut out,
+                    )?;
                 }
                 None => close(&tx, bridge, None, false, now, &mut out)?,
             }

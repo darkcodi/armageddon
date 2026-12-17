@@ -56,6 +56,7 @@ fn enter(cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+#[track_caller]
 fn wait(cx: &mut VisualTestContext, done: impl Fn(&mut VisualTestContext) -> bool) {
     let (tx, rx) = flume::unbounded();
     let _watch = cx.update(|_, cx| {
@@ -118,7 +119,11 @@ fn rig(cx: &mut TestAppContext, setup: impl FnOnce(&FakeDaemon)) -> (Rig, &mut V
         cx.update(|_, cx| Store::global(cx).unwrap().read(cx).inbox().is_some())
     });
 
-    wait(cx, |cx| cx.update(|_, cx| version(cx).is_some()));
+    // A first bridge snapshot arriving during a search clears its results,
+    // just like any later change of account. Start with both subscriptions ready.
+    wait(cx, |cx| {
+        cx.update(|_, cx| version(cx).is_some() && accounts(cx).is_some())
+    });
     (
         Rig {
             shell: root.unwrap(),

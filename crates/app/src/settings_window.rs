@@ -10,6 +10,7 @@ mod autonomy;
 mod bridge_pages;
 pub mod form_view;
 pub mod log_view;
+mod recent;
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -112,6 +113,7 @@ pub const NOTE_SHOWN: Duration = Duration::from_secs(10);
 pub const TICK: Duration = Duration::from_secs(30);
 
 pub struct SettingsWindow {
+    recent: recent::Recent,
     autonomy: Option<Entity<autonomy::Page>>,
     attention: Option<Entity<attention::Page>>,
     agents: Option<Entity<agents::Agents>>,
@@ -249,6 +251,7 @@ impl SettingsWindow {
                 this.set_bridges(bridges, window, cx);
                 this.show_wanted(settled, cx);
                 this.want_coverage(cx);
+                this.sync_recent(false, cx);
             })
             .detach();
         }
@@ -258,12 +261,19 @@ impl SettingsWindow {
         let ticking = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(TICK).await;
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                if this
+                    .update(cx, |this, cx| {
+                        this.sync_recent(true, cx);
+                        cx.notify()
+                    })
+                    .is_err()
+                {
                     return;
                 }
             }
         });
         let mut this = Self {
+            recent: Default::default(),
             autonomy: None,
             attention: None,
             agents: None,
@@ -305,6 +315,7 @@ impl SettingsWindow {
             this.wanted = (!settled).then_some(page);
         }
         this.want_coverage(cx);
+        this.sync_recent(false, cx);
         this
     }
 
@@ -511,6 +522,7 @@ impl SettingsWindow {
         self.page = page;
         self.keep_token_on_its_page();
         self.want_coverage(cx);
+        self.sync_recent(false, cx);
         cx.notify();
     }
 

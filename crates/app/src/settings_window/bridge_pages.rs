@@ -504,12 +504,14 @@ impl SettingsWindow {
             .get(&bridge.id)
             .cloned()
             .and_then(|form| form.update(cx, |form, cx| form.json_part(window, cx)));
-        let above = has_settings || can_do.is_some();
+        let recent = self.recent_part(bridge, at, window, cx);
+        let above = has_settings || can_do.is_some() || recent.is_some();
         column()
             .child(head)
             .children(coverage)
             .children(settings)
             .children(can_do)
+            .children(recent)
             .children(json)
             .child(if above {
                 group_label_at("Connection", 40.).into_any_element()
@@ -1203,7 +1205,7 @@ fn section_title(title: &'static str, after_head: bool) -> impl IntoElement {
 }
 
 /// A group's label `above` below what is above it, 8 above its group.
-fn group_label_at(label: &'static str, above: f32) -> impl IntoElement {
+pub(super) fn group_label_at(label: &'static str, above: f32) -> impl IntoElement {
     div()
         .mt(px(above))
         .text_size(px(13.))

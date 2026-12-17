@@ -205,13 +205,14 @@ pub(super) const RANGE: &str =
 fn select_work(
     tx: &Transaction<'_>,
     after: i64,
-    through: i64,
+    write: &TriageWrite,
+    select_incident: Option<&dyn Fn(&IntakeEvent) -> bool>,
     select: &dyn Fn(&IntakeEvent) -> bool,
     include_work: bool,
     fix_intake_enabled: bool,
 ) -> Result<WorkQueued, AgentsError> {
     let mut stmt = tx.prepare_cached(&RANGE.replace("{EVENT_COLUMNS}", EVENT_COLUMNS))?;
-    let mut rows = stmt.query(params![after, through, MAX_INTAKE_BATCH + 1])?;
+    let mut rows = stmt.query(params![after, write.through, MAX_INTAKE_BATCH + 1])?;
     let mut picks = WorkQueued::default();
     let mut n = 0;
     while let Some(row) = rows.next()? {
@@ -226,6 +227,11 @@ fn select_work(
             picks.reviews.push(id);
         }
         if include_work {
+            if let Some(choose) = select_incident
+                && choose(&e)
+            {
+                picks.incidents |= super::incident::select(tx, &e, write.at, &mut picks.executed)?;
+            }
             picks.commitments |= commitments::select(tx, e.seq)?;
             if fix_intake_enabled {
                 picks.fixes |= crate::store::fixes::intake::select(tx, e.seq)?;
@@ -262,7 +268,7 @@ impl Store {
     /// events yet to come), or with an event outside what the batch read (at or below the
     /// cursor, or above `through`).
     pub fn record_triage(&mut self, w: &TriageWrite) -> Result<(), AgentsError> {
-        self.commit_triage(w, None, false).map(|_| ())
+        self.commit_triage(w, None, false, None).map(|_| ())
     }
 
     /// Select only by the deterministic triage rule. The callback receives
@@ -272,7 +278,7 @@ impl Store {
         w: &TriageWrite,
         select: impl Fn(&IntakeEvent) -> bool,
     ) -> Result<Vec<ReviewId>, AgentsError> {
-        self.commit_triage(w, Some(&select), false)
+        self.commit_triage(w, Some(&select), false, None)
             .map(|p| p.reviews)
     }
 
@@ -284,7 +290,21 @@ impl Store {
         w: &TriageWrite,
         select_review: impl Fn(&IntakeEvent) -> bool,
     ) -> Result<WorkQueued, AgentsError> {
-        self.commit_triage(w, Some(&select_review), true)
+        self.commit_triage(w, Some(&select_review), true, None)
+    }
+
+    /// Both callbacks implement deterministic rules on actual committed rows.
+    /// A model verdict cannot substitute for the stamp taken at ingest.
+    pub fn record_triage_with_incidents(
+        &mut self,
+        w: &TriageWrite,
+        select_review: impl Fn(&IntakeEvent) -> bool,
+        select_incident: impl Fn(&IntakeEvent) -> bool,
+    ) -> Result<WorkQueued, AgentsError> {
+        let select = self
+            .incident_intake_enabled
+            .then_some(&select_incident as &dyn Fn(&IntakeEvent) -> bool);
+        self.commit_triage(w, Some(&select_review), true, select)
     }
 
     fn commit_triage(
@@ -292,6 +312,7 @@ impl Store {
         w: &TriageWrite,
         select: Option<&dyn Fn(&IntakeEvent) -> bool>,
         include_work: bool,
+        select_incident: Option<&dyn Fn(&IntakeEvent) -> bool>,
     ) -> Result<WorkQueued, AgentsError> {
         if w.record.len() > MAX_RECORD_BYTES {
             return Err(invalid(
@@ -331,7 +352,8 @@ impl Store {
             select_work(
                 &tx,
                 after,
-                w.through,
+                w,
+                select_incident,
                 select,
                 include_work,
                 self.fix_intake_enabled,

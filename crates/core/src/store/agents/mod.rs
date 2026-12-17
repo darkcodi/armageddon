@@ -17,6 +17,7 @@ pub(super) mod assistant;
 pub(super) mod commitments;
 mod entries;
 pub(super) mod fetched;
+pub(super) mod incident;
 mod investigate;
 mod ledger;
 pub(super) mod review;

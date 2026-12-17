@@ -25,6 +25,8 @@ pub struct WorkQueued {
     pub reviews: Vec<ReviewId>,
     pub commitments: bool,
     pub fixes: bool,
+    pub incidents: bool,
+    pub executed: crate::effects::Executed,
 }
 
 /// Private adapter evidence. Use an unnamed recipient in the inference

@@ -26,6 +26,8 @@ pub struct ScansReceipt {
     pub response: PushResponse,
     /// The indexes, in the batch, of the reports whose `window.to` was clamped to now.
     pub clamped: Vec<u32>,
+    /// A newly confirmed incident is ready for the investigator.
+    pub incidents: bool,
     /// Activity's lapses the reports opened or ended: a scope failing, or fresh again.
     pub executed: Executed,
 }
@@ -293,6 +295,14 @@ impl Store {
                     json,
                 ])?;
             if inserted == 1 {
+                if self.incident_intake_enabled {
+                    receipt.incidents |= tx
+                        .prepare_cached(
+                            "SELECT 1 FROM incident_intake
+                      WHERE confirmed=?1 AND stage='ready'",
+                        )?
+                        .exists([tx.last_insert_rowid()])?;
+                }
                 touched.insert(report.scope.as_str().to_owned());
                 if clamped {
                     receipt.clamped.push(index);

@@ -204,6 +204,15 @@ fn timeline(
         };
         by_status[slot].push(window);
     }
+    Ok(segments(by_status, range, fresh, complete_until))
+}
+
+pub(super) fn segments(
+    by_status: [Vec<Interval>; 3],
+    range: Interval,
+    fresh: bool,
+    complete_until: Option<i64>,
+) -> (Vec<Segment>, Vec<Window>) {
     let [complete, partial, failed] = by_status.map(|w| coverage::clip(&coverage::merge(w), range));
     let partial_only = coverage::subtract(&partial, &complete);
     let above_failed = coverage::merge(complete.iter().chain(&partial).copied().collect());
@@ -228,7 +237,7 @@ fn timeline(
         .into_iter()
         .filter_map(|g| Window::new(from_ns(g.from), from_ns(g.to)).ok())
         .collect();
-    Ok((segments, gaps))
+    (segments, gaps)
 }
 
 impl Store {

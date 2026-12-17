@@ -84,7 +84,7 @@ pub(super) fn summarizer(conn: &Connection) -> Result<Option<RoleSettings>, Stor
         .find(|r| r.role == AgentRole::Summarize && r.at_once > 0 && limits.total.at_once > 0))
 }
 
-fn read(conn: &Connection) -> Result<AgentSettings, StoreError> {
+pub(super) fn read(conn: &Connection) -> Result<AgentSettings, StoreError> {
     let (revision, limits) = limits(conn)?;
     let investigator_ask = conn
         .prepare_cached(ASK)?

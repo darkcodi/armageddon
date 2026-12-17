@@ -37,6 +37,7 @@ pub use agents::commitments::{
     CommitmentBatch, CommitmentClaim, CommitmentInput, CommitmentPage, CommitmentPick,
     MAX_COMMITMENT_BATCH, WorkQueued,
 };
+pub use agents::incident::{IncidentEvidence, IncidentKey, IncidentPage, IncidentSearch};
 pub use agents::review::session::finish::{ReviewBatch, ReviewCard, ReviewFinished, ReviewResult};
 pub use agents::review::session::{
     ReviewClaim, ReviewClaimed, ReviewClosed, ReviewEnd, ReviewJob, ReviewKey, ReviewPending,
@@ -110,6 +111,7 @@ impl StoreError {
 pub struct Store {
     conn: Connection,
     fix_intake_enabled: bool,
+    incident_intake_enabled: bool,
 }
 
 impl Store {
@@ -134,6 +136,7 @@ impl Store {
         Ok(Self {
             conn,
             fix_intake_enabled: false,
+            incident_intake_enabled: false,
         })
     }
 

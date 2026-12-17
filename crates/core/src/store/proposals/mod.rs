@@ -76,7 +76,9 @@ pub(super) use stale::upgrade_targets;
 pub(in crate::store) use suggest::needs_settings;
 pub(super) use upgrade::review_legacy_approvals;
 pub(in crate::store) use workstreams::Arrived;
-pub(super) use workstreams::create::{review_workstream, subject as link_subject};
+pub(super) use workstreams::create::{
+    incident_workstream, review_workstream, subject as link_subject,
+};
 pub(super) use workstreams::read::{found, head as search_head};
 pub(super) use workstreams::review::upgrade_review_posts;
 pub use workstreams::{WATCH_GRACE, WATCH_LIFE};

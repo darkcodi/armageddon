@@ -133,6 +133,15 @@ impl Store {
             };
             let result = ingest_one(&tx, bridge, event, (now, clock), &mut covered, &mut out)?;
             if let Ok(outcome) = &result {
+                if event.subject.system() == "splunk" {
+                    super::agents::incident::ingested(
+                        &tx,
+                        bridge,
+                        event,
+                        clock,
+                        self.incident_intake_enabled && matches!(outcome, Outcome::Accepted),
+                    )?;
+                }
                 super::fixes::intake::ingested(
                     &tx,
                     bridge,

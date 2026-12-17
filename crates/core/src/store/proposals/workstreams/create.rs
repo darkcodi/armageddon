@@ -215,3 +215,34 @@ pub(in crate::store) fn review_workstream(
     out.touched(id);
     Ok(())
 }
+
+/// Ownership is exact, even though the visible timeline also keeps mentions.
+pub(in crate::store) fn incident_workstream(
+    conn: &Connection,
+    bridge: &BridgeId,
+    event: &Event,
+    identity: Vec<u8>,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<WorkstreamId, StoreError> {
+    let id = crate::ids::workstream_id(now)?;
+    let source = Source {
+        bridge: bridge.clone(),
+        identity,
+        label: read::label(&event.subject, event),
+    };
+    let title = armageddon_proto::text::cleaned(
+        &format!("Investigate {}", source.label),
+        armageddon_proto::local_api::bounds::MAX_LABEL_CHARS,
+    );
+    conn.execute("INSERT INTO workstreams(id,title,state,created_at,updated_at,priority) VALUES(?1,?2,'next',?3,?3,'normal')",params![id.as_str(),title,now_ns(now)?])?;
+    link_sources(
+        conn,
+        &id,
+        std::iter::once((&event.subject, Some(&source))),
+        now,
+        out,
+    )?;
+    out.touched(&id);
+    Ok(id)
+}

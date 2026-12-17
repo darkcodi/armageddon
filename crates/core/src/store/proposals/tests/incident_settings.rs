@@ -530,3 +530,4 @@ fn a_different_source_cannot_use_the_dialog_or_inherit_its_query() {
     deny(&mut s, &set(&off, config(&v)), Unavailable);
     assert!(apply(&mut s, &remove(&off)).saved.is_none());
 }
+mod intake;

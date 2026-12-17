@@ -39,7 +39,13 @@ pub fn session_settings(spec: &SessionSpec) -> Value {
     s.insert("autoMemoryEnabled".into(), json!(false));
     s.insert("includeGitInstructions".into(), json!(false));
     s.insert("permissions".into(), json!({ "allow": role.allow_rules() }));
-    if let Some(hook) = &spec.hook {
+    fence_settings(&mut s, spec.hook.as_ref(), role.sandbox);
+    Value::Object(s)
+}
+
+/// The hook and the sandbox, written once for every session that has them.
+fn fence_settings(s: &mut Map<String, Value>, hook: Option<&HookCommand>, sandbox: bool) {
+    if let Some(hook) = hook {
         s.insert(
             "hooks".into(),
             json!({ "PreToolUse": [{
@@ -48,7 +54,10 @@ pub fn session_settings(spec: &SessionSpec) -> Value {
             }] }),
         );
     }
-    if role.sandbox {
+    if sandbox {
+        // A host without the sandbox refuses to start the session
+        // (startup_failure_reason "sandbox_required_unavailable"), never
+        // runs it unsandboxed.
         s.insert(
             "sandbox".into(),
             json!({
@@ -58,7 +67,6 @@ pub fn session_settings(spec: &SessionSpec) -> Value {
             }),
         );
     }
-    Value::Object(s)
 }
 
 /// The `--mcp-config` JSON: our server alone.
@@ -144,6 +152,62 @@ pub(super) fn reviewer_args(
     args.extend([
         canonical(&json!({"autoMemoryEnabled":false,"includeGitInstructions":false,"permissions":{"allow":[]}}))?,
         "--model".into(), spec.model.as_str().into(), "--system-prompt".into(), spec.system.clone(),
+    ]);
+    if let Some(b) = spec.ticket.budget {
+        args.extend(["--max-budget-usd".into(), b.arg()]);
+    }
+    Ok(args)
+}
+
+/// One admitted Coder turn: the six tools, fenced by the hook and the
+/// sandbox, every ask answered by the runtime itself. No MCP server, no
+/// pre-allowed rule, nothing of the person's settings (`--restricted`).
+pub(super) fn coder_args(
+    spec: &crate::runtime::AdmittedCoder,
+    hook: &HookCommand,
+) -> Result<Vec<String>, SpecError> {
+    let role = crate::roles::CODER;
+    let mut s = Map::new();
+    s.insert("autoMemoryEnabled".into(), json!(false));
+    s.insert("includeGitInstructions".into(), json!(false));
+    s.insert("permissions".into(), json!({ "allow": [] }));
+    fence_settings(&mut s, Some(hook), role.sandbox);
+    // Unattended: its sandbox's proxy refuses every host without asking
+    // (2.1.351 otherwise asks as SandboxNetworkAccess). Sessions a person
+    // drives keep asking them.
+    if let Some(Value::Object(sandbox)) = s.get_mut("sandbox") {
+        sandbox.insert(
+            "network".into(),
+            json!({ "strictAllowlist": true, "allowedDomains": [] }),
+        );
+    }
+    let mut args: Vec<String> = [
+        "-p",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--session-id",
+        spec.ticket.session.as_str(),
+        "--restricted",
+        "--disable-slash-commands",
+        "--tools",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    args.extend([
+        role.tools_arg(),
+        "--strict-mcp-config".into(),
+        "--permission-prompt-tool".into(),
+        "stdio".into(),
+        "--settings".into(),
+        canonical(&Value::Object(s))?,
+        "--model".into(),
+        spec.model.as_str().into(),
+        "--system-prompt".into(),
+        spec.system.clone(),
     ]);
     if let Some(b) = spec.ticket.budget {
         args.extend(["--max-budget-usd".into(), b.arg()]);
@@ -330,6 +394,35 @@ fn shell_quote(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_unattended_coder_refuses_every_host_without_asking() {
+        let (gone, _proof) = tokio::sync::oneshot::channel();
+        let spec = crate::runtime::AdmittedCoder {
+            ticket: crate::governor::Ticket {
+                role: crate::Role::Coder,
+                session: crate::SessionId::random(),
+                budget: None,
+                resumed: false,
+            },
+            model: "opus".parse().unwrap(),
+            cwd: "/w".into(),
+            system: "s".into(),
+            gone,
+            gate: None,
+        };
+        let hook = HookCommand {
+            argv: vec!["/a/armctl".into(), "hook".into()],
+        };
+        let args = coder_args(&spec, &hook).unwrap();
+        let i = args.iter().position(|a| a == "--settings").unwrap();
+        let s: Value = serde_json::from_str(&args[i + 1]).unwrap();
+        assert_eq!(
+            s["sandbox"]["network"],
+            json!({"strictAllowlist": true, "allowedDomains": []})
+        );
+        assert_eq!(s["sandbox"]["failIfUnavailable"], true);
+    }
 
     #[test]
     fn quotes_what_the_shell_would_split_or_expand() {

@@ -5,6 +5,7 @@ pub mod env;
 pub(crate) mod group;
 pub mod inference;
 pub mod session;
+pub(crate) mod strays;
 pub mod wire;
 
 pub use argv::{LaunchSpec, Start};

@@ -827,3 +827,89 @@ fn a_prompt_offers_always_allow_only_when_a_rule_could_cover_it() {
     let read = req("Read", json!({"file_path": "/etc/hostname"}));
     assert!(Prompt::new(&coder, &read, now()).rule.is_none());
 }
+
+/// The Coder's asks, answered with nobody to ask. Shapes as Claude Code 2.1.351 sent them.
+#[test]
+fn the_coder_answers_alone_within_its_six_tools_and_its_worktree() {
+    let dir = tempfile::tempdir().unwrap();
+    let tree = dir.path().join("tree");
+    std::fs::create_dir_all(&tree).unwrap();
+    std::fs::create_dir_all(dir.path().join("meta")).unwrap();
+    let tree = tree.canonicalize().unwrap();
+    let socket = dir.path().join("api.sock");
+    let facts = RunFacts {
+        session: SessionId::random(),
+        role: Role::Coder,
+        workstream: None,
+        worktree: Some(tree.clone()),
+        api_socket: Some(socket.clone()),
+    };
+    let ask = |tool: &str, input: Value| builtin::unattended(&facts, &req(tool, input));
+    let inside = tree.join("src/lib.rs");
+    for (tool, input) in [
+        ("Write", json!({"file_path": inside, "content": "x"})),
+        (
+            "Edit",
+            json!({"file_path": inside, "old_string": "a", "new_string": "b"}),
+        ),
+        ("Read", json!({"file_path": "/etc/hostname"})),
+        ("Grep", json!({"pattern": "x"})),
+        ("Glob", json!({"pattern": "*.rs"})),
+        ("Bash", json!({"command": "cargo test"})),
+        // Measured: a curl asks as any Bash does; the sandbox's network is the fence.
+        (
+            "Bash",
+            json!({"command": "curl -s -m 5 http://127.0.0.1:33553/probe; echo rc=$?",
+                "description": "measure step 3"}),
+        ),
+    ] {
+        assert_eq!(
+            ask(tool, input.clone()),
+            PermissionAnswer::AllowOnce,
+            "{tool} {input}"
+        );
+    }
+    for (tool, input) in [
+        ("Write", json!({"file_path": tree.join("../meta/planted")})),
+        ("Edit", json!({"file_path": tree.join("../meta/receipt")})),
+        ("Write", json!({"file_path": tree.join(".git/config")})),
+        ("Bash", json!({"command": "echo x > ../meta/planted"})),
+        (
+            "Bash",
+            json!({"command": format!("socat - UNIX-CONNECT:{}", socket.display())}),
+        ),
+        // Measured: the sandbox proxy's own ask, for a host.
+        ("SandboxNetworkAccess", json!({"host": "localhost"})),
+        ("mcp__armageddon__events_search", json!({"query": "x"})),
+        ("mcp__armageddon__propose_action", json!({})),
+        ("WebFetch", json!({"url": "https://example.invalid/"})),
+        ("Task", json!({})),
+        // Longer than any call is kept whole: denied, as for every role.
+        (
+            "Bash",
+            json!({"command": format!("echo {}", "x".repeat(SHOWN))}),
+        ),
+    ] {
+        assert!(
+            matches!(ask(tool, input.clone()), PermissionAnswer::Deny { .. }),
+            "{tool} {input}"
+        );
+    }
+    // The measured proxy ask, whole, with its own fields.
+    let mut proxy = req("SandboxNetworkAccess", json!({"host": "localhost"}));
+    proxy.tool_use_id = Some("7eb71505-69b6-4e70-93ca-afaa7e27649a".into());
+    proxy.display_name = Some("Network access".into());
+    assert!(matches!(
+        builtin::unattended(&facts, &proxy),
+        PermissionAnswer::Deny { .. }
+    ));
+    // Only a Coder's facts allow anything.
+    let reviewer = RunFacts {
+        role: Role::Reviewer,
+        ..facts.clone()
+    };
+    assert!(matches!(
+        builtin::unattended(&reviewer, &req("Read", json!({"file_path": inside}))),
+        PermissionAnswer::Deny { .. }
+    ));
+}

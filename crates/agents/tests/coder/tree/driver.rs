@@ -438,10 +438,12 @@ async fn a_missing_or_late_confirmation_keeps_the_run_outstanding_without_proof(
 }
 
 #[tokio::test]
-async fn permission_or_tool_events_and_bad_results_cannot_supply_a_report() {
+async fn permission_or_partial_events_and_bad_results_cannot_supply_a_report() {
     for fault in [
         "permission",
-        "tool",
+        "delta",
+        "diagnostic",
+        "sandbox",
         "init",
         "tools",
         "model",
@@ -483,13 +485,12 @@ async fn permission_or_tool_events_and_bad_results_cannot_supply_a_report() {
                     reason_type: None,
                 },
             )),
-            "tool" => p.emit(Event::ToolCall {
-                id: "a".into(),
-                name: "mcp__armageddon__propose_action".into(),
-                input: json!({}),
-            }),
+            // The runtime answers every ask: one that reaches the driver fails it.
+            "delta" => p.emit(Event::TextDelta { text: "x".into() }),
+            "diagnostic" => p.emit(Event::Diagnostic { line: "x".into() }),
             "session" => r.session_id = Some(SessionId::random().to_string()),
-            "startup" => r.startup_failure_reason = Some("sandbox_required_unavailable".into()),
+            "sandbox" => r.startup_failure_reason = Some("sandbox_required_unavailable".into()),
+            "startup" => r.startup_failure_reason = Some("other_reason".into()),
             "oversize" => r.result = Some("x".repeat(8193)),
             "duplicate" => {
                 p.emit(Event::Result(r.clone()));
@@ -504,10 +505,51 @@ async fn permission_or_tool_events_and_bad_results_cannot_supply_a_report() {
         p.stopped().await;
         p.leader();
         a.peer.spec.writers_gone();
-        assert_eq!(wait(a.waiter.wait()).await, Ok(End::Failed), "{fault}");
+        // A host without the sandbox has an end of its own, with no report.
+        let end = if fault == "sandbox" {
+            End::Unavailable
+        } else {
+            End::Failed
+        };
+        assert_eq!(wait(a.waiter.wait()).await, Ok(end), "{fault}");
         let review = a.run.finish(c.current(&a.id)).await.unwrap();
         assert_eq!(review.claim().err(), Some(NoReport::Failed));
     }
+}
+
+#[tokio::test]
+async fn a_real_turns_tool_work_between_init_and_result_is_part_of_it() {
+    let c = Case::new().await;
+    let mut a = c.start().await;
+    fs::write(a.peer.spec.cwd().join("plain"), "private edit").unwrap();
+    let p = &mut a.peer;
+    p.emit(p.init());
+    p.emit(Event::Text {
+        text: "Looking.".into(),
+    });
+    p.emit(Event::ToolCall {
+        id: "t".into(),
+        name: "Edit".into(),
+        input: json!({"file_path": "plain"}),
+    });
+    p.emit(Event::ToolResult {
+        tool_use_id: "t".into(),
+        content: json!("ok"),
+        is_error: false,
+    });
+    p.emit(Event::PermissionCancelled {
+        request_id: armageddon_agents::RequestId("gone".into()),
+    });
+    p.emit(Event::Result(p.result(&a.report)));
+    let Some(Control::CloseInput(ack)) = wait(p.commands.recv()).await else {
+        panic!("expected stdin closure");
+    };
+    ack.send(Ok(())).unwrap();
+    p.leader();
+    a.peer.spec.writers_gone();
+    assert_eq!(wait(a.waiter.wait()).await, Ok(End::Reported));
+    let review = a.run.finish(c.current(&a.id)).await.unwrap();
+    assert_eq!(review.assessment(), Assessment::Edits);
 }
 
 #[tokio::test]

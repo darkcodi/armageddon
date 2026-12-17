@@ -55,7 +55,7 @@ pub(crate) struct ReviewGuard {
     pub gone: oneshot::Sender<()>,
 }
 
-/// A one-turn scripted Coder. No tool dispatcher, endpoint or launch command.
+/// A one-turn Coder. No tool dispatcher, endpoint or launch command.
 /// Only the supervised backend can attest that every writer has exited.
 pub struct AdmittedCoder {
     pub(crate) ticket: crate::governor::Ticket,
@@ -93,8 +93,9 @@ impl AdmittedCoder {
 
 /// Sessions with tools: Claude Code now, others later. Object-safe, for `dyn`.
 pub trait AgentRuntime: Send + Sync {
-    /// Nonblocking handoff. None means nothing started. Only private scripts
-    /// implement this. There is no fallback to the ordinary session launcher.
+    /// Nonblocking handoff. None means nothing started. Claude Code's runtime
+    /// and private scripts implement this. There is no fallback to the
+    /// ordinary session launcher.
     fn admitted_coder(&self, _spec: AdmittedCoder) -> Option<SessionHandle> {
         None
     }

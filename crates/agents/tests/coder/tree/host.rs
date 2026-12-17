@@ -15,7 +15,7 @@ use armageddon_agents::{
     },
     host::{HostSessionId, StoreError, coder::*},
     playbook::coder::{plan::Coverage, result::Assessment},
-    runtime::{BoxFuture, Command as Control},
+    runtime::{AgentRuntime, BoxFuture, Command as Control},
 };
 use serde_json::json;
 use std::{
@@ -117,7 +117,7 @@ impl Ledger for Book {
 }
 
 #[derive(Default)]
-struct Record {
+pub(super) struct Record {
     claims: usize,
     owner: Option<Claim>,
     creating: bool,
@@ -125,10 +125,10 @@ struct Record {
     run: Option<RunId>,
     cancelled: bool,
     stale: bool,
-    terminal: Option<Outcome>,
-    editor: Option<Editor>,
+    pub(super) terminal: Option<Outcome>,
+    pub(super) editor: Option<Editor>,
 }
-struct Store {
+pub(super) struct Store {
     current: Mutex<Job>,
     row: Mutex<Record>,
     fault: &'static str,
@@ -140,7 +140,7 @@ struct Store {
 }
 
 impl Store {
-    fn row(&self) -> MutexGuard<'_, Record> {
+    pub(super) fn row(&self) -> MutexGuard<'_, Record> {
         self.row.lock().unwrap()
     }
     async fn hold(&self, stage: &str) {
@@ -301,7 +301,8 @@ impl CoderStore for Store {
         Box::pin(async move {
             let mut r = self.row();
             assert!(r.owner.as_ref() == Some(&c) && r.run.as_ref() == Some(&run));
-            assert_eq!(editor, Editor::observe(std::process::id()).unwrap());
+            // The leader as it is now: the script's own process, or the gate's stub.
+            assert_eq!(editor, Editor::observe(editor.pid).unwrap());
             if self.fault == "refuse spawned" {
                 return Ok(false);
             }
@@ -315,9 +316,9 @@ impl CoderStore for Store {
     }
 }
 
-struct World {
-    repo: Repo,
-    store: Arc<Store>,
+pub(super) struct World {
+    pub(super) repo: Repo,
+    pub(super) store: Arc<Store>,
     governor: Governor,
     runtime: Arc<dyn Admit>,
     wall: Arc<ManualWall>,
@@ -333,6 +334,7 @@ fn label(o: &Outcome) -> &'static str {
     match o {
         Outcome::Unverified(_) => "unverified",
         Outcome::Failed => "failed",
+        Outcome::Unavailable => "unavailable",
         Outcome::Stale => "stale",
         Outcome::Stopped => "stopped",
         Outcome::Unsettled => "unsettled",
@@ -348,6 +350,13 @@ fn config(repo: &Repo) -> Config {
 }
 impl World {
     async fn new(fault: &'static str) -> Self {
+        Self::with(fault, |tx, _| Script(tx)).await
+    }
+    /// The same host and writer double over another runtime.
+    pub(super) async fn with<R: AgentRuntime + 'static>(
+        fault: &'static str,
+        runtime: impl FnOnce(mpsc::Sender<Peer>, &Repo) -> R,
+    ) -> Self {
         let repo = Repo::new();
         let book = Arc::new(Book {
             hold: fault == "charge",
@@ -361,7 +370,7 @@ impl World {
             .await
             .unwrap();
         let (tx, peers) = mpsc::channel(2);
-        let runtime = Arc::new(GovernedRuntime::new(Script(tx), governor.clone()));
+        let runtime = Arc::new(GovernedRuntime::new(runtime(tx, &repo), governor.clone()));
         let store = Arc::new(Store {
             current: Mutex::new(job(&repo)),
             row: Mutex::default(),
@@ -389,7 +398,7 @@ impl World {
     fn session(&self) -> HostSessionId {
         self.repo.binding().setup.session.clone()
     }
-    async fn offer(&self) {
+    pub(super) async fn offer(&self) {
         assert_eq!(wait(self.host.offer(self.key())).await, Ok(self.session()));
     }
     fn submit(&self) -> tokio::task::JoinHandle<Result<HostSessionId, Error>> {
@@ -402,7 +411,7 @@ impl World {
         let id = self.session();
         tokio::spawn(async move { host.stop(&id).await })
     }
-    async fn finished(&self) {
+    pub(super) async fn finished(&self) {
         wait(self.store.finished.notified()).await;
     }
     fn ledger(&self) -> &MemoryLedger {
@@ -466,18 +475,18 @@ impl World {
         let mut seen = self.store.seen.subscribe();
         wait(seen.wait_for(|v| v.contains(&stage))).await.unwrap();
     }
-    fn outcome(&self) -> &'static str {
+    pub(super) fn outcome(&self) -> &'static str {
         self.store.row().terminal.as_ref().map_or("open", label)
     }
     /// The unrecorded or unsettled job holds every later start.
-    async fn uncertain(&mut self) {
+    pub(super) async fn uncertain(&mut self) {
         assert_eq!(wait(self.host.offer(self.other())).await, Err(Error::Busy));
         assert_eq!(wait(self.host.offer(self.key())).await, Ok(self.session()));
         assert_eq!(wait(self.host.shutdown()).await, Err(Error::Uncertain));
         assert_eq!(self.store.row().claims, 1);
         assert!(self.peers.try_recv().is_err());
     }
-    fn kept(&self, bytes: &[u8]) {
+    pub(super) fn kept(&self, bytes: &[u8]) {
         let dir = self.repo.dir().join("tree");
         assert_eq!(fs::read(dir.join("plain")).unwrap(), bytes);
     }
@@ -492,7 +501,7 @@ impl World {
         wait(host.shutdown()).await.unwrap();
         assert!(self.peers.try_recv().is_err());
     }
-    async fn released(&self) {
+    pub(super) async fn released(&self) {
         wait(async {
             while self.governor.status().total.running != 0 {
                 tokio::task::yield_now().await;

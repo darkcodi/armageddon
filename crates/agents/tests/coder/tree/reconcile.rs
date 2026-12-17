@@ -49,6 +49,11 @@ impl Drop for Procs {
 }
 
 impl Procs {
+    /// Not ours: killed at the end only while still this process.
+    pub(super) fn other(&mut self, e: Editor) {
+        self.others.push(e);
+    }
+
     fn hold(&mut self, child: Child, reap: bool) -> u32 {
         let pid = child.id();
         let kid = Arc::new(Mutex::new(child));

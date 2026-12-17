@@ -527,6 +527,8 @@ mod host;
 mod cleanup;
 #[path = "tree/commit.rs"]
 mod commit;
+#[path = "tree/launcher.rs"]
+mod launcher;
 #[path = "tree/reconcile.rs"]
 mod reconcile;
 #[path = "tree/sweep.rs"]

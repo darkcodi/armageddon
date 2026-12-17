@@ -50,6 +50,8 @@ struct Script {
     checked_review: Option<CheckedReview>,
     /// One private commitment selection, using only the incoming handle.
     checked_promise: Option<CheckedPromise>,
+    /// One Coder turn through Claude Code's own launcher.
+    checked_coder: Option<CheckedCoder>,
     /// What an inference call does (`--output-format json`).
     inference: Vec<Step>,
 }
@@ -92,6 +94,16 @@ enum Decision {
 }
 
 fn main() -> ExitCode {
+    // A Coder's leftover: ignores SIGTERM, lives this long at most, so a
+    // failing test leaves nothing for long.
+    if let Some(ms) = std::env::var("FAKE_CLAUDE_CODER_CHILD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        ignore_term();
+        std::thread::sleep(Duration::from_millis(ms));
+        return ExitCode::SUCCESS;
+    }
     if std::env::var_os("FAKE_CLAUDE_CHILD").is_some() {
         ignore_term();
         loop {
@@ -220,6 +232,9 @@ fn run() -> Res<u8> {
     };
     if let Some(review) = script.checked_review {
         return review.answer(&args, &log);
+    }
+    if let Some(coder) = script.checked_coder {
+        return coder.answer(&args, &log);
     }
     if let Some(promise) = script.checked_promise {
         return promise.answer(&args, &log);
@@ -925,6 +940,169 @@ impl CheckedPanel {
             json!({"type":"result","subtype":"success","session_id":session,
             "result":result,"total_cost_usd":0.01})
         );
+        Ok(0)
+    }
+}
+
+/// A Coder turn as Claude Code's launcher drives it: records how it was
+/// started, asks what it is told to ask, edits, leaves what it is told to
+/// leave, and reports with the prompt's nonce.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct CheckedCoder {
+    /// can_use_tool requests, sent in order; `$CWD` in a string becomes the
+    /// cwd. Each answer goes to `answers.jsonl`.
+    asks: Vec<Value>,
+    /// Written to `plain` in the cwd.
+    write: Option<String>,
+    /// Children in its group that ignore SIGTERM and live this long (ms).
+    /// Their identities go to `children.jsonl`.
+    children: Vec<u64>,
+    /// A child in a session of its own, carrying the environment and no
+    /// pipes, that lives this long (ms). Its identity goes to
+    /// `straggler.json`.
+    straggler_ms: Option<u64>,
+    /// A result with this startup_failure_reason instead of a turn.
+    startup_failure: Option<String>,
+    /// The report's change.
+    change: Option<String>,
+}
+
+impl CheckedCoder {
+    fn answer(self, args: &[String], log: &Path) -> Res<u8> {
+        use armageddon_agents::host::coder::Editor;
+        fs::write(log.join("pid"), std::process::id().to_string())?;
+        fs::write(log.join("argv.json"), serde_json::to_vec_pretty(args)?)?;
+        let env: serde_json::Map<String, Value> = std::env::vars()
+            .map(|(k, v)| (k, Value::String(v)))
+            .collect();
+        fs::write(log.join("env.json"), serde_json::to_vec_pretty(&env)?)?;
+        let cwd = std::env::current_dir()?;
+        fs::write(log.join("cwd.txt"), cwd.display().to_string())?;
+        let flag = |name: &str| {
+            args.iter()
+                .position(|a| a == name)
+                .and_then(|i| args.get(i + 1))
+                .cloned()
+                .ok_or(format!("no {name}"))
+        };
+        fs::copy(flag("--settings")?, log.join("settings.json"))?;
+        let session = flag("--session-id")?;
+        if let Some(reason) = self.startup_failure {
+            println!(
+                "{}",
+                json!({"type":"result","subtype":"success","is_error":false,"session_id":session,
+                    "startup_failure_reason":reason,"result":"","total_cost_usd":0.0})
+            );
+            return Ok(1);
+        }
+        println!(
+            "{}",
+            json!({"type":"system","subtype":"init","session_id":session,"model":flag("--model")?,
+                "tools":["Bash","Edit","Glob","Grep","Read","Write"],"mcp_servers":[]})
+        );
+        let mut stdin = BufReader::new(std::io::stdin().lock());
+        let mut line = String::new();
+        stdin.read_line(&mut line)?;
+        let turn: Value = serde_json::from_str(&line)?;
+        let text = turn["message"]["content"].as_str().ok_or("no prompt")?;
+        let nonce = text
+            .lines()
+            .find_map(|l| l.strip_prefix("<<<DATA ")?.strip_suffix(">>>"))
+            .ok_or("no nonce")?
+            .to_owned();
+        let mut denials = Vec::new();
+        let here = cwd.display().to_string();
+        for (i, ask) in self.asks.iter().enumerate() {
+            let ask: Value = serde_json::from_str(&ask.to_string().replace("$CWD", &here))?;
+            let id = format!("ask-{i}");
+            let mut request = ask.as_object().cloned().ok_or("an ask is an object")?;
+            request.insert("subtype".into(), json!("can_use_tool"));
+            request
+                .entry("tool_use_id")
+                .or_insert_with(|| json!(format!("toolu_{i}")));
+            println!(
+                "{}",
+                json!({"type":"control_request","request_id":id,"request":request})
+            );
+            let answer = loop {
+                line.clear();
+                if stdin.read_line(&mut line)? == 0 {
+                    return Err("stdin closed while asking".into());
+                }
+                let v: Value = serde_json::from_str(&line)?;
+                if v["type"] == "control_response" && v["response"]["request_id"] == id {
+                    break v["response"]["response"].clone();
+                }
+            };
+            if answer["behavior"] != "allow" {
+                denials.push(
+                    json!({"tool_name":ask["tool_name"],"tool_use_id":format!("toolu_{i}"),
+                    "tool_input":ask["input"]}),
+                );
+            }
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log.join("answers.jsonl"))?;
+            writeln!(f, "{answer}")?;
+        }
+        if let Some(w) = &self.write {
+            fs::write(cwd.join("plain"), w)?;
+        }
+        let me = std::env::current_exe()?;
+        for ms in &self.children {
+            let child = std::process::Command::new(&me)
+                .env("FAKE_CLAUDE_CODER_CHILD", ms.to_string())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?;
+            let mut f = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log.join("children.jsonl"))?;
+            writeln!(
+                f,
+                "{}",
+                serde_json::to_string(&Editor::observe(child.id())?)?
+            )?;
+        }
+        if let Some(ms) = self.straggler_ms {
+            use std::os::unix::process::CommandExt;
+            let mut c = std::process::Command::new(&me);
+            c.env("FAKE_CLAUDE_CODER_CHILD", ms.to_string())
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            // SAFETY: setsid is async-signal-safe and touches no memory.
+            #[allow(unsafe_code)]
+            unsafe {
+                c.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+            let child = c.spawn()?;
+            fs::write(
+                log.join("straggler.json"),
+                serde_json::to_vec(&Editor::observe(child.id())?)?,
+            )?;
+        }
+        let report = json!({"task":nonce,"change":self.change.unwrap_or_default(),
+            "summary":"A local edit.","checks":[{"kind":"tests","outcome":"passed"}]})
+        .to_string();
+        println!(
+            "{}",
+            json!({"type":"result","subtype":"success","is_error":false,"session_id":session,
+                "result":report,"total_cost_usd":0.01,"permission_denials":denials})
+        );
+        // Until the driver closes the input.
+        while stdin.read_line(&mut line)? > 0 {
+            line.clear();
+        }
         Ok(0)
     }
 }

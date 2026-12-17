@@ -1,5 +1,6 @@
-//! A single governed turn for private scripts. No production runtime accepts
-//! this handoff. Neither the script nor a waiter receives a tool dispatcher.
+//! A single governed Coder turn: Claude Code's runtime, or a private script.
+//! Neither the editor nor a waiter receives a tool dispatcher; the runtime
+//! answers the editor's asks itself.
 //! The host keeps one Driver and durably records the outstanding run before
 //! calling start. After a crash, only the writer can reconcile that record.
 
@@ -26,7 +27,10 @@ use crate::{
 
 const TURN: Duration = Duration::from_secs(15 * 60);
 const DRAIN: Duration = Duration::from_secs(10);
-const MAX_EVENTS: usize = 256;
+/// About four events a tool call; the turn's time bounds it too.
+const MAX_EVENTS: usize = 8192;
+/// Claude Code's word for a host without the sandbox the Coder requires.
+const NO_SANDBOX: &str = "sandbox_required_unavailable";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -45,6 +49,8 @@ pub enum End {
     Reported,
     Failed,
     Stopped,
+    /// Claude Code refused to start without its sandbox. Nothing ran.
+    Unavailable,
 }
 
 pub struct Waiter {
@@ -187,7 +193,7 @@ impl Driver {
             End::Reported => {
                 Exit::Completed(turn.report.as_deref().ok_or(Error::Uncertain)?.as_bytes())
             }
-            End::Failed => Exit::Failed,
+            End::Failed | End::Unavailable => Exit::Failed,
             End::Stopped => Exit::Stopped,
         });
         Ok(end)
@@ -270,6 +276,12 @@ impl Turn {
                     };
                 }
                 _ if self.report.is_some() => return End::Failed,
+                // Before or after the init: the sandbox check comes first.
+                Some(AgentEvent::Result(r))
+                    if r.startup_failure_reason.as_deref() == Some(NO_SANDBOX) =>
+                {
+                    return End::Unavailable;
+                }
                 Some(AgentEvent::Init {
                     session_id,
                     model,
@@ -288,7 +300,14 @@ impl Turn {
                 {
                     initialized = true
                 }
-                Some(AgentEvent::Usage(_)) if initialized => {}
+                // The turn's own work: the files are checked after it ends.
+                Some(
+                    AgentEvent::Usage(_)
+                    | AgentEvent::Text { .. }
+                    | AgentEvent::ToolCall { .. }
+                    | AgentEvent::ToolResult { .. }
+                    | AgentEvent::PermissionCancelled { .. },
+                ) if initialized => {}
                 Some(AgentEvent::Result(r)) if initialized => {
                     if r.session_id.as_deref() != Some(self.native.as_str()) {
                         return End::Failed;
@@ -310,7 +329,7 @@ impl Turn {
                         return End::Failed;
                     }
                 }
-                // No prompts, tool calls, diagnostics or free-form output.
+                // No prompt reaches the driver, nor diagnostics or deltas.
                 _ => return End::Failed,
             }
         }

@@ -401,6 +401,7 @@ async fn execute(
         Err(driver::Error::Settlement) => return Ok(Outcome::Unsettled),
         Err(_) => return Ok(Outcome::UncertainExit),
         Ok(driver::End::Stopped) => return Ok(Outcome::Stopped),
+        Ok(driver::End::Unavailable) => return Ok(Outcome::Unavailable),
         Ok(_) => {}
     }
     if *stop.borrow() {

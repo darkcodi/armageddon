@@ -4,6 +4,8 @@ mod editor;
 mod sweep;
 mod worker;
 
+#[cfg(target_os = "linux")]
+pub(crate) use editor::start_field;
 pub use editor::{Editor, Seen};
 
 pub use sweep::{RETAIN, Recovered, Swept};
@@ -106,6 +108,9 @@ pub enum Snapshot {
 pub enum Outcome {
     Unverified(Box<Review>),
     Failed,
+    /// Claude Code refused to start without the sandbox the Coder requires
+    /// (bubblewrap and socat on Linux). Certain; nothing ran.
+    Unavailable,
     Stale,
     Stopped,
     /// Exit confirmed, charge unconfirmed. No review or retry.

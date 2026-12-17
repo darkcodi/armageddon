@@ -189,11 +189,14 @@ async fn only_the_recorded_directory_and_lock_are_removed() {
                 Error::Busy
             }
         };
-        assert_eq!(
-            receipt.remove(&f.root, Step::DEFAULT),
-            Err(expected),
-            "{case}"
-        );
+        // Only an expected Busy is read once: any other may meet a fork's
+        // passing hold on the lock first.
+        let got = if expected == Error::Busy {
+            receipt.remove(&f.root, Step::DEFAULT)
+        } else {
+            settled(|| receipt.remove(&f.root, Step::DEFAULT))
+        };
+        assert_eq!(got, Err(expected), "{case}");
         assert!(dir.symlink_metadata().is_ok(), "{case}");
         assert!(dir.join("lock").exists(), "{case}");
         if aside.exists() {
@@ -223,7 +226,10 @@ async fn removal_is_bounded_and_a_crash_between_steps_resumes() {
         unlinks: usize::MAX,
         time: Duration::ZERO,
     };
-    assert_eq!(receipt.remove(&f.root, none), Ok(Progress::More));
+    assert_eq!(
+        settled(|| receipt.remove(&f.root, none)),
+        Ok(Progress::More)
+    );
     let small = Step {
         unlinks: 500,
         time: Duration::from_secs(60),

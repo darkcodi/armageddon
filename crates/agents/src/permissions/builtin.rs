@@ -11,7 +11,8 @@ use super::RunFacts;
 use super::facts::{Cut, Facts, SHORT};
 use super::rule::bridge_request;
 use crate::mcp::hook::{self, Fence, Verdict};
-use crate::model::{McpTool, PermissionAnswer, PermissionRequest};
+use crate::model::{McpTool, PermissionAnswer, PermissionRequest, Role};
+use crate::roles::CODER;
 
 /// What the model is told of a `bridge_request` whose input isn't the tool's arguments.
 pub const UNREADABLE_BRIDGE: &str = "bridge_request's input doesn't match its schema.";
@@ -95,6 +96,36 @@ pub fn answer(
     Facts::of(req)
         .too_long()
         .map(|message| PermissionAnswer::Deny { message })
+}
+
+/// The Coder's answer, with nobody to ask: its turn is unattended, and
+/// nothing it does leaves the machine (the sandbox has no network of its
+/// own, and a push is the daemon's own proposal later).
+/// - whatever [`answer`] denies, with nothing pre-allowed;
+/// - whatever the hook's [`fence`] denies: a write outside the worktree,
+///   the API socket, `.git`;
+/// - anything but the Coder's six tools, whatever asks for it.
+///
+/// Measured on 2.1.351: every Bash call asks, network or not, in the same
+/// shape, so no words here mark a network call. The sandbox's own network
+/// namespace holds those.
+pub fn unattended(run: &RunFacts, req: &PermissionRequest) -> PermissionAnswer {
+    if let Some(deny @ PermissionAnswer::Deny { .. }) = answer(run, req, &PreAllowed::none()) {
+        return deny;
+    }
+    if let Some(message) = fence(run, req) {
+        return PermissionAnswer::Deny { message };
+    }
+    if run.role == Role::Coder && CODER.tools.iter().any(|t| t.name() == req.tool_name) {
+        PermissionAnswer::AllowOnce
+    } else {
+        PermissionAnswer::Deny {
+            message: format!(
+                "The Coder has no tool {}.",
+                Cut::new(&req.tool_name, SHORT).text
+            ),
+        }
+    }
 }
 
 /// The hook's judge again, on a call about to be allowed: its words when it denies. Nothing

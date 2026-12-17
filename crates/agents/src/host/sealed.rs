@@ -50,6 +50,12 @@ impl HostStore for Sealed {
         at: Timestamp,
         what: EntryWhat,
     ) -> BoxFuture<'_, Result<u64, StoreError>> {
+        // An ask enters the transcript when it ends, including on restart.
+        // Its entry marks the start. The answer or withdrawal has its own time.
+        let at = match &what {
+            EntryWhat::Ask { ask } => ask.asked_at,
+            _ => at,
+        };
         self.0.append(id, at, what)
     }
 

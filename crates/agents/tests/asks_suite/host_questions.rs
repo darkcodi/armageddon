@@ -1747,3 +1747,32 @@ async fn retry_sends_the_acknowledged_message_if_the_new_run_never_took_it() {
     assert_eq!(x.at_rest(&id).await.state, SessionState::Idle);
     assert_eq!(x.sent(), ["FIRST", "resume"]);
 }
+
+// seeded asks at 10:00, and the host opens at 11:00. The entry belongs
+// to the earlier time even though only the completed ask is appended.
+fn check_ask_time(x: &World, id: &HostSessionId) {
+    let entries = x.store.entries(id);
+    let (at, ask) = entries
+        .iter()
+        .find_map(|entry| match &entry.what {
+            EntryWhat::Ask { ask } => Some((entry.at, ask)),
+            _ => None,
+        })
+        .unwrap();
+    assert_ne!(ask.asked_at, x.wall.now().into());
+    assert_eq!(at, ask.asked_at);
+}
+
+#[tokio::test]
+async fn ask_time_on_a_question_answered_after_its_run() {
+    let (x, id, ask) = restarted(true, false).await;
+    x.answer_question(&ask, words("Rounded")).await.unwrap();
+    x.at_rest(&id).await;
+    check_ask_time(&x, &id);
+}
+
+#[tokio::test]
+async fn ask_time_on_a_permission_withdrawn_by_restart() {
+    let (x, id, _) = restarted(false, false).await;
+    check_ask_time(&x, &id);
+}

@@ -1674,3 +1674,37 @@ async fn focus_leaves_countdown_and_sending_reachable_and_does_not_send() {
     assert_eq!(fake.action_calls().len(), 1);
     h.stop_now().await;
 }
+
+/// A read can win the select against an expired timer, especially after resume.
+#[tokio::test]
+async fn a_bridge_read_observes_stale_scopes_even_before_the_timer_branch_runs() {
+    let timer = Arc::new(ManualTimer::new(jiff::Timestamp::now()));
+    let (h, mut app, _fake, mut hold) = held_with(Options {
+        timer: timer.clone(),
+        ..Options::default()
+    })
+    .await;
+    let before = app.ok("bridges.get", json!({"id": "b1"})).await;
+    assert_eq!(before["coverage"]["stale"], 0, "{before}");
+    let mut reader = h.app().await;
+    hold.send_replace(true);
+    // Wake the publisher and ensure it has entered the hold.
+    propose(&mut app, "wake").await;
+    let first = app.send("bridges.list", json!({})).await;
+    hold.waiting(1).await;
+
+    // Both 5-minute scopes have now exhausted their grace. Queue the read
+    // before letting the publisher return to its select.
+    timer.advance(Duration::from_secs(901));
+    let id = reader.send("bridges.get", json!({"id": "b1"})).await;
+    hold.waiting(2).await;
+    hold.send_replace(false);
+    let after = reader.reply(id).await;
+    assert_eq!(after["result"]["coverage"]["stale"], 2, "{after}");
+    let list = app.reply(first).await;
+    assert_eq!(
+        list["result"]["bridges"][0]["coverage"]["stale"], 2,
+        "{list}"
+    );
+    h.stop_now().await;
+}

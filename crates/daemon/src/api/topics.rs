@@ -358,13 +358,8 @@ impl Task {
                 },
                 () = self.changes.changed() => {}
                 () = tokio::time::sleep_until(self.agents.next_flush), if self.changes.entries_pending() => {}
-                () = sleep => {
-                    let now: Timestamp = self.timer.now().into();
-                    for (bridge, _) in self.stale_at.iter().filter(|(_, at)| **at <= now) {
-                        self.changes.coverage(bridge);
-                    }
-                    // apply checks the stored calendar deadline on every wake.
-                }
+                // apply checks all deadlines, regardless of which wake won.
+                () = sleep => {}
             }
         }
     }
@@ -583,7 +578,7 @@ impl Task {
     /// holds its counts; then the Inbox, whose summary holds what is behind, and the
     /// workstreams.
     async fn apply(&mut self, asks: &[Ask]) {
-        let dirty = self.changes.take();
+        let mut dirty = self.changes.take();
         // Check before answering a subscribe even when the request wins
         // the race with a calendar wake. Retry a lost snapshot on demand.
         let retry = self.briefings.missing()
@@ -599,8 +594,16 @@ impl Task {
         self.briefings
             .refresh(&self.store, &self.timer, dirty.briefings || retry)
             .await;
+        // After a sleep, a bridge read or subscription may run before the
+        // timer branch. Refresh expired scopes before answering that read.
+        let now = self.timer.now();
+        for (id, at) in &self.stale_at {
+            if at.as_jiff() <= now {
+                dirty.coverage.insert(id.clone());
+            }
+        }
         let (requested_inbox, requested_workstreams, page) = self.requested(asks);
-        let requested_inbox = requested_inbox || self.live.attention_changed(self.timer.now());
+        let requested_inbox = requested_inbox || self.live.attention_changed(now);
         let plan = self
             .agents
             .plan(asks, dirty.agents || dirty.workstreams, &self.changes);

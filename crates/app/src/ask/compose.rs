@@ -15,7 +15,7 @@ impl Panel {
             .is_some_and(|a| matches!(a.head.state, SessionState::Working { .. }))
     }
     pub(super) fn blocked(&self, cx: &App) -> Option<&'static str> {
-        if self.local.blocks_turn() {
+        if self.local.blocks_question() {
             return Some("Finish the local change first.");
         }
         let Some(store) = Store::global(cx) else {

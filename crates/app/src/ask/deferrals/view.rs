@@ -201,6 +201,53 @@ impl Panel {
         let t = cx.theme();
         let l = &self.local;
         let generation = l.generation;
+        if !l.writing
+            && let Some(write) = &l.pending
+        {
+            let msg = match write {
+                Write::Apply(..) => "Couldn’t confirm the deferral.",
+                Write::Undo(..) => "Couldn’t confirm Undo.",
+            };
+            let mut actions = h_flex().justify_end().gap(px(4.)).child(button(
+                "defer-leave",
+                "Dismiss",
+                false,
+                cx,
+                move |s, w, cx| s.recover_deferral(generation, true, w, cx),
+            ));
+            if l.lookup.is_some() {
+                actions =
+                    actions.child(text(13., 400, t.muted_foreground, "Checking…").px(px(10.)));
+            } else if self.receipt_version(cx).is_some() {
+                actions = actions.child(button(
+                    "defer-check",
+                    "Check",
+                    false,
+                    cx,
+                    move |s, w, cx| s.recover_deferral(generation, false, w, cx),
+                ));
+            }
+            return Some(
+                v_flex()
+                    .flex_none()
+                    .gap(px(4.))
+                    .my(px(8.))
+                    .p(px(10.))
+                    .rounded(px(10.))
+                    .bg(t.background)
+                    .child(
+                        text(13., 500, t.foreground, msg).debug_selector(|| "defer-notice".into()),
+                    )
+                    .child(text(
+                        12.,
+                        400,
+                        t.muted_foreground,
+                        "Dismiss stops checking this change.",
+                    ))
+                    .child(actions)
+                    .into_any_element(),
+            );
+        }
         let mut row = h_flex()
             .w_full()
             .flex_none()
@@ -222,7 +269,7 @@ impl Panel {
             )
         } else if let Some(msg) = l.notice {
             if l.lookup.is_none() && self.version(cx).is_some() {
-                let check = l.pending.is_some() || l.receipt.is_some();
+                let check = l.receipt.is_some();
                 action = Some(button(
                     "defer-check",
                     if check { "Check" } else { "Dismiss" },

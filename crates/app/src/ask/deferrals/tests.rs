@@ -619,6 +619,218 @@ fn a_late_apply_after_close_is_verified_by_id_without_losing_new_words(cx: &mut 
 }
 
 #[gpui::test]
+fn an_absent_receipt_after_a_lost_apply_does_not_lock_out_ask(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        local(f);
+        f.silence(APPLY);
+    });
+    apply(cx);
+    wait(cx, |_| r.requests(APPLY).len() == 1);
+    cx.simulate_input("Next question");
+    r.fake.hang_up();
+    wait(cx, |cx| r.panel(cx, |p, _| p.read.connection.is_none()));
+    cx.executor().advance_clock(Duration::from_secs(2));
+    wait(cx, |cx| {
+        cx.debug_bounds("defer-check").is_some() && r.requests(READ).len() >= 2
+    });
+    click(cx, "defer-check");
+    wait(cx, |cx| {
+        cx.debug_bounds("defer-check").is_some() && r.requests(READ).len() >= 3
+    });
+    key(cx, PERIOD, false);
+    key(cx, PERIOD, false);
+    wait(cx, |cx| {
+        cx.debug_bounds("defer-check").is_some() && r.panel(cx, |p, _| p.read.discovered)
+    });
+    assert_eq!(r.requests(APPLY).len(), 1);
+    assert!(r.requests(ASK).is_empty());
+    assert_eq!(
+        r.panel(cx, |p, cx| p.input.read(cx).value().to_string()),
+        "Next question"
+    );
+    assert!(r.panel(cx, |p, cx| p.blocked(cx).is_none()));
+    assert!(cx.debug_bounds("defer-leave").is_some());
+    session(&r.fake, "idle");
+    send_next(&r, cx);
+    known(&r.fake, "active");
+    click(cx, "defer-check");
+    wait(cx, |cx| cx.debug_bounds("defer-undo").is_some());
+    for req in r.requests(READ).iter().skip(1) {
+        assert_eq!(
+            req.params,
+            json!({"key":r.requests(APPLY)[0].params["key"]})
+        );
+    }
+    assert_eq!(r.requests(APPLY).len(), 1);
+    assert!(r.requests(UNDO).is_empty());
+}
+
+// A genuine new question may finish while recovery is still unresolved.
+fn send_next(r: &Rig, cx: &mut VisualTestContext) {
+    r.fake.answer_with(
+        ASK,
+        Response::ok(
+            0,
+            &json!({"session":ID,"entry":entry(9,"you","Next question")}),
+        )
+        .unwrap(),
+    );
+    key(cx, "enter", true);
+    assert!(r.requests(ASK).is_empty());
+    assert_eq!(
+        r.panel(cx, |p, cx| p.input.read(cx).value().to_string()),
+        "Next question"
+    );
+    key(cx, "enter", false);
+    wait(cx, |cx| {
+        r.panel(cx, |p, cx| {
+            p.pending.is_none()
+                && p.read.current(cx).is_some()
+                && p.input.read(cx).value().is_empty()
+        })
+    });
+    assert_eq!(r.requests(ASK).len(), 1);
+    assert_eq!(r.requests(ASK)[0].params["turn"]["text"], "Next question");
+}
+
+#[gpui::test]
+fn lost_operate_keeps_exact_checks_and_a_fresh_question_after_either_write(
+    cx: &mut TestAppContext,
+) {
+    for method in [APPLY, UNDO] {
+        let (r, cx) = rig(cx, |f| {
+            local(f);
+            session(f, "idle");
+            f.silence(method);
+            if method == UNDO {
+                known(f, "active");
+            }
+        });
+        if method == APPLY {
+            apply(cx);
+        } else {
+            r.start(cx);
+            wait(cx, |cx| cx.debug_bounds("defer-undo").is_some());
+            click(cx, "defer-undo");
+        }
+        wait(cx, |_| r.requests(method).len() == 1);
+        cx.simulate_input("Next question");
+        key(cx, "enter", false);
+        assert!(r.requests(ASK).is_empty());
+        r.fake.hang_up();
+        wait(cx, |cx| r.panel(cx, |p, _| p.read.connection.is_none()));
+        role(&r.fake, json!(["read", "decide"]));
+        r.fake.answer_with(
+            READ,
+            Response::error(0, ApiError::new(ApiErrorCode::UnknownMethod, "internal")),
+        );
+        cx.executor().advance_clock(Duration::from_secs(2));
+        wait(cx, |cx| {
+            cx.debug_bounds("defer-check").is_some()
+                && r.panel(cx, |p, cx| p.read.current(cx).is_some())
+        });
+        click(cx, "defer-check");
+        wait(cx, |cx| {
+            r.requests(READ).len() >= 3 && cx.debug_bounds("defer-check").is_some()
+        });
+        send_next(&r, cx);
+        known(&r.fake, "active");
+        click(cx, "defer-check");
+        wait(cx, |cx| cx.debug_bounds("defer-receipt").is_some());
+        assert!(cx.debug_bounds("defer-undo").is_none());
+        assert_eq!(r.requests(method).len(), 1);
+        let selector = if method == APPLY {
+            json!({"key":r.requests(APPLY)[0].params["key"]})
+        } else {
+            json!({"id":GROUP})
+        };
+        for req in r.requests(READ).iter().skip(1) {
+            assert_eq!(req.params, selector)
+        }
+    }
+}
+
+#[gpui::test]
+fn a_partial_undo_receipt_during_the_next_turn_is_never_substituted(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        local(f);
+        session(f, "idle");
+        known(f, "active");
+        f.answer_with(
+            UNDO,
+            Response::error(0, ApiError::new(ApiErrorCode::Internal, "diagnostic")),
+        );
+    });
+    r.start(cx);
+    wait(cx, |cx| cx.debug_bounds("defer-undo").is_some());
+    r.fake
+        .answer_with(READ, Response::ok(0, &json!({})).unwrap());
+    click(cx, "defer-undo");
+    wait(cx, |cx| cx.debug_bounds("defer-check").is_some());
+    r.fake.silence(READ);
+    click(cx, "defer-check");
+    wait(cx, |_| r.requests(READ).len() == 3);
+    cx.simulate_input("Next question");
+    r.fake.silence(ASK);
+    key(cx, "enter", false);
+    wait(cx, |_| r.requests(ASK).len() == 1);
+    let mut partial = receipt("undone");
+    partial["items"].as_array_mut().unwrap().pop();
+    r.send(json!({"id":r.requests(READ)[2].id,"result":{"receipt":partial}}));
+    r.send(json!({"id":r.requests(ASK)[0].id,"result":{"session":ID,"entry":entry(9,"you","Next question")}}));
+    wait(cx, |cx| cx.debug_bounds("defer-check").is_some());
+    assert!(cx.debug_bounds("defer-undone").is_none());
+    assert!(cx.debug_bounds("defer-undo").is_none());
+    known(&r.fake, "undone");
+    click(cx, "defer-check");
+    wait(cx, |cx| cx.debug_bounds("defer-undone").is_some());
+    for req in r.requests(READ).iter().skip(1) {
+        assert_eq!(req.params, json!({"id":GROUP}));
+    }
+    assert_eq!(r.requests(UNDO).len(), 1);
+    assert_eq!(r.requests(ASK).len(), 1);
+}
+
+#[gpui::test]
+fn only_explicit_dismissal_releases_the_next_deferral_and_retires_a_late_check(
+    cx: &mut TestAppContext,
+) {
+    let (r, cx) = rig(cx, |f| {
+        local(f);
+        f.answer_with(
+            APPLY,
+            Response::error(0, ApiError::new(ApiErrorCode::Internal, "diagnostic")),
+        );
+    });
+    apply(cx);
+    wait(cx, |cx| cx.debug_bounds("defer-check").is_some());
+    cx.simulate_input(COMMAND);
+    key(cx, "enter", false);
+    click(cx, "ask-submit");
+    assert!(cx.debug_bounds("defer-denied").is_some());
+    assert_eq!(r.requests(PREVIEW).len(), 1);
+    r.fake.silence(READ);
+    click(cx, "defer-check");
+    wait(cx, |_| r.requests(READ).len() == 3);
+    click(cx, "defer-leave");
+    assert!(cx.debug_bounds("defer-notice").is_none());
+    key(cx, "enter", true);
+    assert_eq!(r.requests(PREVIEW).len(), 1);
+    key(cx, PERIOD, false);
+    key(cx, PERIOD, false);
+    wait(cx, |cx| r.panel(cx, |p, _| p.read.discovered));
+    r.send(json!({"id":r.requests(READ)[2].id,"result":{"receipt":receipt("active")}}));
+    key(cx, "enter", false);
+    wait(cx, |cx| cx.debug_bounds("defer-confirm").is_some());
+    key(cx, "escape", false);
+    assert!(cx.debug_bounds("defer-undo").is_none());
+    assert_eq!(r.requests(PREVIEW).len(), 2);
+    assert_eq!(r.requests(READ).len(), 3);
+    assert_eq!(r.requests(APPLY).len(), 1);
+    no_side_effects(&r);
+}
+
+#[gpui::test]
 fn a_walkthrough_cannot_restore_cleared_context_during_a_deferral(cx: &mut TestAppContext) {
     let (r, cx) = rig(cx, |f| {
         local(f);

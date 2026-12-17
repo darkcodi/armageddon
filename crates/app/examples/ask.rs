@@ -148,6 +148,8 @@ fn main() {
 // This local operation shares neither questions nor messages with the fixture assistant.
 fn suggestions(fake: &FakeDaemon) {
     use armageddon_proto::local_api::wire::{ApiError, ApiErrorCode};
+    let lost_apply = std::env::args().any(|a| a == "--lost-apply");
+    let lost_undo = std::env::args().any(|a| a == "--lost-undo");
     let until = "2026-12-21T17:00:00Z";
     let id = "def_01JFP000000000000000000001";
     let items = json!([
@@ -166,6 +168,12 @@ fn suggestions(fake: &FakeDaemon) {
     let state = stored.clone();
     let conflict = std::env::args().any(|arg| arg == "--conflict");
     fake.handle("proposals.defer_suggestions", move |r| {
+        if lost_apply {
+            return Some((
+                Response::error(r.id, ApiError::new(ApiErrorCode::Internal, "fixture")),
+                vec![],
+            ));
+        }
         if conflict || r.params["revision"] != "set_42" || r.params["until"] != until {
             return Some((
                 Response::error(r.id, ApiError::new(ApiErrorCode::Conflict, "revision")),
@@ -181,6 +189,13 @@ fn suggestions(fake: &FakeDaemon) {
         let receipt = lock.as_mut()?;
         if r.params["id"] != id {
             return None;
+        }
+        if lost_undo {
+            *lock = None;
+            return Some((
+                Response::error(r.id, ApiError::new(ApiErrorCode::Internal, "fixture")),
+                vec![],
+            ));
         }
         receipt["status"] = json!("undone");
         Some((Response::ok(r.id, receipt).ok()?, vec![]))

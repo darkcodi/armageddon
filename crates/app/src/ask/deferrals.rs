@@ -29,12 +29,26 @@ struct Version {
 
 impl Panel {
     fn version(&self, cx: &App) -> Option<Version> {
+        self.access(Capability::Operate, cx)
+    }
+
+    // Recovery only reads the result of a prior write. Losing Operate
+    // disables both writes but needn't hide the outcome from a reader.
+    fn receipt_version(&self, cx: &App) -> Option<Version> {
+        if self.local.pending.is_some() {
+            self.access(Capability::Read, cx)
+        } else {
+            self.version(cx)
+        }
+    }
+
+    fn access(&self, capability: Capability, cx: &App) -> Option<Version> {
         let s = Store::global(cx)?.read(cx);
         let connection = s.client().connection()?;
         let inbox = s.inbox()?.mark();
         (self.open
             && s.client().has_snapshot(&Topic::Inbox)
-            && s.can(Capability::Operate)
+            && s.can(capability)
             && self.read.connection == Some(connection))
         .then_some(Version {
             visit: self.visit,
@@ -53,7 +67,7 @@ impl Panel {
         } else if self.working(cx) {
             Some("Wait for the current turn to finish.")
         } else if self.local.pending.is_some() {
-            Some("Check the previous change first.")
+            Some("Check or dismiss the previous result first.")
         } else {
             None
         }
@@ -98,6 +112,9 @@ pub(super) struct Local {
     // read can settle it, even when another receipt looks identical.
     pending: Option<Write>,
     writing: bool,
+    // Dismiss is window-local. A later open must not rediscover the
+    // dismissed operation by silently falling back to the latest receipt.
+    dismissed: bool,
     notice: Option<&'static str>,
     verified: Option<Version>,
     lookup: Option<Task<()>>,
@@ -105,6 +122,11 @@ pub(super) struct Local {
 }
 
 impl Local {
+    // A deliberate new question can coexist with a lost receipt. A
+    // prefill or a second local operation must not take its place.
+    pub(super) fn blocks_question(&self) -> bool {
+        self.reviewing() || self.writing
+    }
     pub(super) fn blocks_turn(&self) -> bool {
         self.reviewing() || self.pending.is_some()
     }
@@ -371,6 +393,7 @@ impl Shell {
         let local = &mut p.local;
         p.route += 1;
         local.generation += 1;
+        local.dismissed = false;
         local.pending = Some(write);
         local.writing = true;
         local.lookup = None;
@@ -389,15 +412,55 @@ impl Shell {
         .detach();
     }
 
+    fn recover_deferral(
+        &mut self,
+        generation: u64,
+        dismiss: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_ask(w, cx) {
+            return;
+        }
+        let Some(p) = self.ask.as_mut().filter(|p| {
+            p.open
+                && !p.held
+                && !p.sending
+                && p.pending.is_none()
+                && p.evidence.is_none()
+                && p.local.generation == generation
+                && p.local.pending.is_some()
+                && !p.local.writing
+        }) else {
+            return;
+        };
+        p.input.focus_handle(cx).focus(w, cx);
+        if dismiss {
+            // Dropping the lookup also retires any outstanding Check.
+            p.local = Local {
+                generation: generation + 1,
+                dismissed: true,
+                ..Local::default()
+            };
+        } else if p.local.lookup.is_none() {
+            p.local.verified = None;
+            self.sync_deferral(cx);
+        }
+        cx.notify();
+    }
+
     /// A new visit can discover the last group. Once a group or a lost
     /// command is known, never substitute the latest for that operation.
     pub(super) fn sync_deferral(&mut self, cx: &mut Context<Self>) {
         let (Some(p), Some(store)) = (&mut self.ask, Store::global(cx)) else {
             return;
         };
-        let Some(version) = p.version(cx) else { return };
+        let Some(version) = p.receipt_version(cx) else {
+            return;
+        };
         let local = &mut p.local;
-        if local.writing
+        if local.dismissed
+            || local.writing
             || local.lookup.is_some()
             || local.verified.is_some_and(|v| {
                 v == version
@@ -419,8 +482,11 @@ impl Shell {
             let result = reply.await;
             let _ = shell.update(cx, |s, cx| {
                 let Some(p) = &mut s.ask else { return };
-                let current = p.version(cx);
+                let current = p.receipt_version(cx);
                 let local = &mut p.local;
+                if local.dismissed || local.query() != query {
+                    return;
+                }
                 local.lookup = None;
                 if current != Some(version) {
                     s.sync_deferral(cx);

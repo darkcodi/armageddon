@@ -1148,7 +1148,8 @@ CREATE TABLE agent_investigator_ask (
 ) STRICT;
 CREATE TRIGGER agent_settings_on_removal AFTER DELETE ON bridges
 BEGIN
-  UPDATE agent_settings SET revision = revision + 1 WHERE singleton = 1;
+  -- At the maximum revision all puts already conflict. Removal must still work.
+  UPDATE agent_settings SET revision = revision + 1 WHERE singleton = 1 AND revision < 4294967295;
 END;
 
 CREATE INDEX events_by_thread ON events (bridge_id, subject, occurred_at, id) WHERE deleted = 0;

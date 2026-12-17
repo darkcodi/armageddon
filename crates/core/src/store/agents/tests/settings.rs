@@ -134,3 +134,26 @@ fn a_revision_cannot_wrap_and_corrupt_settings_are_not_defaults() {
         .unwrap();
     assert!(store.agent_settings().is_err());
 }
+
+#[test]
+fn an_exhausted_revision_cannot_block_removal_or_reapply_a_stale_override() {
+    let mut store = Store::open_in_memory().unwrap();
+    let jira = register(&mut store, "jira");
+    store
+        .conn
+        .execute("UPDATE agent_settings SET revision = 4294967294", [])
+        .unwrap();
+    let mut form = store.agent_settings().unwrap();
+    form.investigator_ask.push(jira.clone());
+    let stale = put(&mut store, form).unwrap();
+    assert_eq!(stale.revision, u32::MAX);
+    store.forget_bridge(&jira, j("10:00")).unwrap();
+    register(&mut store, "jira");
+    let after = store.agent_settings().unwrap();
+    assert_eq!(after.revision, u32::MAX);
+    assert!(after.investigator_ask.is_empty());
+    assert!(matches!(
+        put(&mut store, stale),
+        Err(AgentsError::Conflict(_))
+    ));
+}

@@ -315,6 +315,7 @@ impl Links {
             links.timer.clone(),
             links.store.clone(),
             links.sweep.clone(),
+            links.changes().clone(),
         ));
         *lock(&links.sweeper) = Some(sweeper);
         let keeper = links.runtime.spawn(heard::keeper(

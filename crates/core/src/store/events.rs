@@ -186,6 +186,27 @@ impl Store {
         Ok(events)
     }
 
+    /// Live references for a bridge answer. A request can span many
+    /// pushes. Read only ids through events_by_request, never all the bodies.
+    pub fn request_event_ids(
+        &self,
+        bridge: &BridgeId,
+        request: &armageddon_proto::RequestId,
+        limit: u32,
+    ) -> Result<Vec<EventId>, StoreError> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id FROM events WHERE request_id = ?1 AND bridge_id = ?2 AND deleted = 0
+             ORDER BY occurred_at, rowid LIMIT ?3",
+        )?;
+        let mut rows = stmt.query(params![request.as_str(), bridge.as_str(), limit])?;
+        let mut ids = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            ids.push(EventId::try_from(id).map_err(|e| StoreError::decode("event id", e))?);
+        }
+        Ok(ids)
+    }
+
     /// The indexed event identity kept by an agent that read this event.
     pub fn event_rowid(&self, bridge: &BridgeId, id: &EventId) -> Result<Option<i64>, StoreError> {
         Ok(self

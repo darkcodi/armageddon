@@ -39,6 +39,17 @@ impl Links {
         params: Map<String, Value>,
         deadline: jiff::Timestamp,
     ) -> Result<RequestId, ApiError> {
+        self.request_for(id, kind, params, deadline, None).await
+    }
+
+    pub(crate) async fn request_for(
+        &self,
+        id: &BridgeId,
+        kind: RequestKind,
+        params: Map<String, Value>,
+        deadline: jiff::Timestamp,
+        agent: Option<crate::agents::Submission>,
+    ) -> Result<RequestId, ApiError> {
         let callable = self.callable(id)?;
         let now = self.timer.now();
         if deadline <= now {
@@ -54,9 +65,12 @@ impl Links {
             ));
         }
         let call = RequestCall {
-            request_id: request_id(now).map_err(|e| {
-                ApiError::new(ApiErrorCode::Internal, format!("no request id: {e:?}"))
-            })?,
+            request_id: match &agent {
+                Some(a) => a.request.clone(),
+                None => request_id(now).map_err(|e| {
+                    ApiError::new(ApiErrorCode::Internal, format!("no request id: {e:?}"))
+                })?,
+            },
             kind: kind.clone(),
             params,
             deadline: deadline.into(),
@@ -96,19 +110,22 @@ impl Links {
         let stored = self
             .store
             .call(move |s| {
+                if let Some(agent) = agent {
+                    return Ok(agent.start(s, &row, now, max));
+                }
                 if s.open_requests(&row.bridge)? >= max {
-                    return Ok(false);
+                    return Ok(Err(ApiError::new(
+                        ApiErrorCode::Unavailable,
+                        format!("the bridge has {max} requests open; try again when one ends"),
+                    )));
                 }
                 s.new_request(&row, now)?;
-                Ok(true)
+                Ok(Ok(true))
             })
             .await
-            .map_err(|e| ApiError::new(ApiErrorCode::Internal, e.to_string()))?;
+            .map_err(|e| ApiError::new(ApiErrorCode::Internal, e.to_string()))??;
         if !stored {
-            return Err(ApiError::new(
-                ApiErrorCode::Unavailable,
-                format!("the bridge has {max} requests open; try again when one ends"),
-            ));
+            return Ok(call.request_id);
         }
         self.sweep.notify_one();
 
@@ -123,6 +140,7 @@ impl Links {
             timer: self.timer.clone(),
             store: self.store.clone(),
             links: self.me.clone(),
+            changes: self.changes().clone(),
             _counted: Counted::new(&self.tasks),
         };
         if let Some(link) = lock(&self.bridges).get_mut(id)
@@ -251,6 +269,7 @@ struct Send {
     store: StoreHandle,
     /// For the bridge's turn to check a final answer.
     links: Weak<Links>,
+    changes: Arc<crate::changes::Changes>,
     _counted: Counted,
 }
 
@@ -276,6 +295,7 @@ impl Send {
         let id = self.prepared.id().clone();
         let bridge = self.bridge.clone();
         let now = self.timer.now();
+        let changes = self.changes.clone();
         let recorded = match sent.delivery {
             RequestDelivery::Accepted => self.store.call(move |s| s.request_sent(&id, now)).await,
             RequestDelivery::Final(outcome) => {
@@ -300,13 +320,21 @@ impl Send {
                     return;
                 };
                 self.store
-                    .call(move |s| s.record_outcome(&bridge, &outcome, &check, now).map(|_| ()))
+                    .call(move |s| {
+                        let (_, receipt) =
+                            s.record_outcome_with_changes(&bridge, &outcome, &check, now)?;
+                        changes.requests(receipt);
+                        Ok(())
+                    })
                     .await
             }
             RequestDelivery::Refused(error) | RequestDelivery::Failed(error) => {
                 let detail = detail(&error);
                 self.store
-                    .call(move |s| s.request_failed(&id, &detail, now))
+                    .call(move |s| {
+                        changes.requests(s.request_failed_with_changes(&id, &detail, now)?);
+                        Ok(())
+                    })
                     .await
             }
         };
@@ -332,12 +360,18 @@ fn detail(error: &CallError) -> ErrorDetail {
 /// The one task that keeps every request's deadline: at each wake it marks every open request
 /// past its deadline `expired`, then sleeps until the earliest open deadline, at most a minute
 /// at a time, or until a new request is made. Ends when the store closes.
-pub(super) async fn sweeper(timer: Arc<dyn Timer>, store: StoreHandle, sweep: Arc<Notify>) {
+pub(super) async fn sweeper(
+    timer: Arc<dyn Timer>,
+    store: StoreHandle,
+    sweep: Arc<Notify>,
+    changes: Arc<crate::changes::Changes>,
+) {
     loop {
         let now = timer.now();
+        let publish = changes.clone();
         let next = store
             .call(move |s| {
-                s.expire_requests(now)?;
+                publish.requests(s.expire_requests_with_changes(now)?);
                 s.next_deadline()
             })
             .await;

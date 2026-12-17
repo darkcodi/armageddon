@@ -72,12 +72,14 @@ pub trait DaemonTools: Send + Sync {
         key: CallKey,
         a: WorkstreamNote,
     ) -> BoxFuture<'_, ToolResult<Done>>;
+    fn new_request(&self) -> ToolResult<armageddon_proto::RequestId>;
     /// Sends the request and answers once it is kept, never after the bridge answers: the
     /// answer comes later, through [`super::Host::bridge_answered`] with the call's key.
     fn bridge_request(
         &self,
         run: &HostRun,
         key: CallKey,
+        request: armageddon_proto::RequestId,
         a: BridgeRequest,
     ) -> BoxFuture<'_, ToolResult<Done>>;
     fn pin_set(&self, run: &HostRun, key: CallKey, a: PinSet) -> BoxFuture<'_, ToolResult<Done>>;

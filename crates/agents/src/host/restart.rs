@@ -36,6 +36,8 @@ pub enum Reasked {
     Asked,
     /// It can't be: the session is told so.
     Lost,
+    /// Recovery failed. Keep the wait intact for the next startup.
+    Unavailable,
 }
 
 /// The daemon's bridge requests, for the restart.
@@ -67,11 +69,18 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
         // Each wait asked again; one that can't be is out, and the session told.
         let mut lost = false;
         for wait in std::mem::take(&mut rec.bridge_waits) {
-            if p.requests.reask(rec.clone(), wait.clone()).await == Reasked::Lost {
-                hold(&mut rec, Turn::lost());
-                lost = true;
-            } else {
-                rec.bridge_waits.push(wait);
+            match p.requests.reask(rec.clone(), wait.clone()).await {
+                Reasked::Unavailable => {
+                    return Err(super::StoreError::Failed(
+                        "Cannot recover agent bridge requests".into(),
+                    )
+                    .into());
+                }
+                Reasked::Lost => {
+                    hold(&mut rec, Turn::lost());
+                    lost = true;
+                }
+                Reasked::Asked => rec.bridge_waits.push(wait),
             }
         }
         // The record's question is a copy: the store's row says whether it waits.

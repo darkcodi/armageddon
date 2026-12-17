@@ -989,6 +989,7 @@ async fn a_restart_leaves_a_question_live_and_idle_sessions_as_they_were() {
 
 fn wait(key: &str) -> BridgeWait {
     BridgeWait {
+        request: "req_00000000000000000000000001".try_into().unwrap(),
         key: key.into(),
         bridge: armageddon_proto::ids::BridgeId::try_from("jira").unwrap(),
         kind: armageddon_proto::vocab::RequestKind::try_from("search").unwrap(),

@@ -579,7 +579,15 @@ async fn bridge_answered(
     key: &CallKey,
     v: serde_json::Value,
 ) -> Result<(), HostError> {
-    w(x.host.bridge_answered(id, key.as_str(), answer_of(v))).await
+    let wait = x
+        .store
+        .record(id)
+        .unwrap()
+        .bridge_waits
+        .into_iter()
+        .find(|w| w.key == key.as_str())
+        .unwrap();
+    w(x.host.bridge_answered(id, wait, answer_of(v))).await
 }
 
 /// A run that asks one bridge request while it waits at `g`, then rests Idle: its key.
@@ -623,10 +631,11 @@ async fn a_bridge_answer_for_a_key_not_waited_on_changes_nothing() {
     let (id, _) = waiting_on_one(&x, &g).await;
     let before = x.store.record(&id).unwrap();
     let writes = x.store.log().len();
-    w(x.host
-        .bridge_answered(&id, "not-a-key", answer_of(json!({}))))
-    .await
-    .unwrap();
+    let mut stale = before.bridge_waits[0].clone();
+    stale.key = "not-a-key".into();
+    w(x.host.bridge_answered(&id, stale, answer_of(json!({}))))
+        .await
+        .unwrap();
     x.no_tasks().await;
     assert_eq!(x.store.record(&id).unwrap(), before);
     assert_eq!(x.store.log().len(), writes);
@@ -723,9 +732,16 @@ async fn a_bridge_answer_to_a_run_under_way_is_its_next_message() {
     let answering = {
         let host = x.host.clone();
         let id = id.clone();
-        let key = key.as_str().to_owned();
+        let wait = x
+            .store
+            .record(&id)
+            .unwrap()
+            .bridge_waits
+            .into_iter()
+            .find(|w| w.key == key.as_str())
+            .unwrap();
         tokio::spawn(async move {
-            host.bridge_answered(&id, &key, Data::from(json!("the ticket")))
+            host.bridge_answered(&id, wait, Data::from(json!("the ticket")))
                 .await
         })
     };
@@ -807,6 +823,7 @@ async fn a_restart_asks_each_wait_again_and_tells_of_one_lost() {
     let at: armageddon_proto::time::Timestamp = "2027-01-10T10:00:00Z".parse().unwrap();
     let id = s.new_id().unwrap();
     let wait = |key: &str| BridgeWait {
+        request: "req_00000000000000000000000001".try_into().unwrap(),
         key: key.into(),
         bridge: armageddon_proto::ids::BridgeId::try_from("jira").unwrap(),
         kind: armageddon_proto::vocab::RequestKind::try_from("search").unwrap(),
@@ -1099,9 +1116,16 @@ async fn a_bridge_answer_the_store_refuses_in_a_run_breaks_it() {
     let answering = {
         let host = x.host.clone();
         let id = id.clone();
-        let key = key.as_str().to_owned();
+        let wait = x
+            .store
+            .record(&id)
+            .unwrap()
+            .bridge_waits
+            .into_iter()
+            .find(|w| w.key == key.as_str())
+            .unwrap();
         tokio::spawn(async move {
-            host.bridge_answered(&id, &key, Data::from(json!("t")))
+            host.bridge_answered(&id, wait, Data::from(json!("t")))
                 .await
         })
     };
@@ -1466,4 +1490,76 @@ async fn wire_a_full_held_turn_refuses_a_new_wait_before_asking_the_bridge() {
             .bridge_waits
             .is_empty()
     );
+}
+
+async fn refused_submission(
+    x: &World,
+) -> (
+    Arc<tokio::sync::Notify>,
+    tokio::task::JoinHandle<Result<Done, ToolError>>,
+) {
+    x.launched(0).await;
+    let (reached, go) = x.tools.hold_bridge();
+    x.tools.fail_bridge(1);
+    let (run, tools) = x.run_tools(0);
+    let asking = tokio::spawn(async move {
+        let a = bridge_args("PROJ-1");
+        let key = CallKey::of(
+            &run,
+            McpTool::BridgeRequest,
+            &serde_json::to_value(&a).unwrap(),
+        )
+        .unwrap();
+        tools.bridge_request(&run, key, a).await
+    });
+    w(reached.notified()).await;
+    (go, asking)
+}
+
+#[tokio::test]
+async fn a_submission_refused_after_exit_withdraws_the_idle_wait() {
+    let g = Gate::default();
+    let x = world(vec![asking(&g)]).await;
+    let id = x.start().await;
+    let (go, asking) = refused_submission(&x).await;
+    g.open();
+    assert_eq!(x.at_rest(&id).await.bridge_waits.len(), 1);
+    go.notify_one();
+    assert_eq!(w(asking).await.unwrap(), Err(ToolError::Unavailable));
+    assert!(x.at_rest(&id).await.bridge_waits.is_empty());
+    assert_eq!(x.launcher.launched().len(), 1);
+}
+
+#[tokio::test]
+async fn a_retry_accepted_before_the_first_refusal_keeps_the_wait() {
+    let g = Gate::default();
+    let x = world(vec![asking(&g), replies()]).await;
+    let id = x.start().await;
+    let (go, asking) = refused_submission(&x).await;
+    let first = x.store.record(&id).unwrap().bridge_waits.remove(0);
+    let (key, done) = x.bridge(0, "PROJ-1").await;
+    done.unwrap();
+    go.notify_one();
+    assert_eq!(w(asking).await.unwrap(), Err(ToolError::Unavailable));
+    g.open();
+    assert_eq!(x.at_rest(&id).await.bridge_waits, [first]);
+    bridge_answered(&x, &id, &key, json!("once")).await.unwrap();
+    assert!(x.at_rest(&id).await.bridge_waits.is_empty());
+}
+
+#[tokio::test]
+async fn a_stale_resolution_cannot_take_a_new_wait_with_the_same_key() {
+    let g = Gate::default();
+    let x = world(vec![asking(&g)]).await;
+    let id = x.start().await;
+    let (_, done) = x.bridge(0, "PROJ-1").await;
+    done.unwrap();
+    let first = x.store.record(&id).unwrap().bridge_waits.remove(0);
+    let mut stale = first.clone();
+    stale.request = "req_00000000000000000099999999".try_into().unwrap();
+    w(x.host.bridge_answered(&id, stale, answer_of(json!("old"))))
+        .await
+        .unwrap();
+    g.open();
+    assert_eq!(x.at_rest(&id).await.bridge_waits, [first]);
 }

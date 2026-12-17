@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use armageddon_agents::McpTool;
 use armageddon_agents::host::agent_role;
-use armageddon_agents::host::{BridgeWait, DaemonTools, HostRun, Reasked, Requests, SessionRecord};
+use armageddon_agents::host::{DaemonTools, HostRun, SessionRecord};
 use armageddon_agents::mcp::catalogue::{
     BridgeRequest, Check, EventsGet, EventsSearch, PinSet, ProposeAction, WorkstreamGet,
     WorkstreamNote, tools_for,
@@ -322,13 +322,38 @@ impl DaemonTools for Tools {
             })
         })
     }
+    fn new_request(&self) -> ToolResult<armageddon_proto::RequestId> {
+        armageddon_core::ids::request_id(self.clock.now()).map_err(unavailable)
+    }
     fn bridge_request(
         &self,
-        _: &HostRun,
-        _: CallKey,
-        _: BridgeRequest,
+        run: &HostRun,
+        key: CallKey,
+        request: armageddon_proto::RequestId,
+        a: BridgeRequest,
     ) -> BoxFuture<'_, ToolResult<Done>> {
-        Box::pin(async { Err(ToolError::Unavailable) })
+        let submission = Submission {
+            run: run.clone(),
+            key,
+            request,
+        };
+        Box::pin(async move {
+            a.check().map_err(invalid)?;
+            let deadline = self
+                .clock
+                .now()
+                .checked_add(jiff::SignedDuration::from_secs(600))
+                .map_err(unavailable)?;
+            let id = self
+                .links
+                .request_for(&a.bridge, a.kind, a.params, deadline, Some(submission))
+                .await
+                .map_err(|e| data(&e).map_or(ToolError::Unavailable, ToolError::Refused))?;
+            Ok(Done {
+                words: DoneWords::RequestSent,
+                data: Data::from(json!({"request_id":id})),
+            })
+        })
     }
     fn pin_set(&self, _: &HostRun, _: CallKey, _: PinSet) -> BoxFuture<'_, ToolResult<Done>> {
         Box::pin(async { Err(ToolError::Unavailable) })
@@ -338,8 +363,62 @@ impl DaemonTools for Tools {
     }
 }
 
-impl Requests for Tools {
-    fn reask(&self, _: SessionRecord, _: BridgeWait) -> BoxFuture<'_, Reasked> {
-        Box::pin(async { Reasked::Lost })
+pub(crate) struct Submission {
+    run: HostRun,
+    key: CallKey,
+    pub request: armageddon_proto::RequestId,
+}
+
+impl Submission {
+    /// In Links' writer job. Check the actual run and reservation after
+    /// potentially slow parameter validation. Old retries cannot submit
+    /// against a later run, or against a reused key.
+    pub(crate) fn start(
+        &self,
+        s: &mut Store,
+        row: &armageddon_core::store::NewRequest,
+        now: jiff::Timestamp,
+        max: u32,
+    ) -> Result<bool, armageddon_proto::local_api::ApiError> {
+        use armageddon_core::store::AgentRequestStart;
+        use armageddon_proto::local_api::{ApiError, ApiErrorCode};
+        let refused = || {
+            ApiError::new(
+                ApiErrorCode::Unavailable,
+                "This run cannot start the request.",
+            )
+        };
+        let rec = live(s, &self.run, McpTool::BridgeRequest).map_err(|_| refused())?;
+        let key = self.key.as_str();
+        if !rec.bridge_waits.iter().any(|w| {
+            w.request == row.id && w.key == key && w.bridge == row.bridge && w.kind == row.kind
+        }) {
+            return Err(refused());
+        }
+        if let Some(previous) = s.agent_request(&rec.id, key).map_err(|_| refused())?
+            && previous.id == row.id
+        {
+            if previous.params != row.params
+                || previous.bridge != row.bridge
+                || previous.kind != row.kind
+            {
+                return Err(refused());
+            }
+            return Ok(false);
+        }
+        if s.open_requests(&row.bridge).map_err(|_| refused())? >= max {
+            return Err(ApiError::new(
+                ApiErrorCode::Unavailable,
+                "The bridge has too many requests open.",
+            ));
+        }
+        match s
+            .new_agent_request(row, &rec.id, key, now)
+            .map_err(|_| refused())?
+        {
+            AgentRequestStart::Created => Ok(true),
+            AgentRequestStart::Pending(id) if id == row.id => Ok(false),
+            _ => Err(refused()),
+        }
     }
 }

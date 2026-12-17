@@ -81,15 +81,6 @@ pub(super) enum RunAsk {
         CallKey,
         oneshot::Sender<ToolResult<Done>>,
     ),
-    /// What the daemon answered of a `bridge_request` whose wait is `key` (made by this
-    /// call, or by the same call before): the agent's answer, sent once a wait this call
-    /// made, for a request the daemon couldn't make, is out of the record.
-    Sent {
-        key: String,
-        made: bool,
-        sent: ToolResult<Done>,
-        reply: oneshot::Sender<ToolResult<Done>>,
-    },
 }
 
 /// The run's side of [`PermissionHost`]: each call goes to the session's task.

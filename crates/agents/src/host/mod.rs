@@ -138,6 +138,10 @@ pub struct Host(Arc<Shared>);
 pub(crate) struct Shared {
     parts: Parts,
     tasks: Mutex<HashMap<HostSessionId, mpsc::Sender<Cmd>>>,
+    // Only submissions with no successful acknowledgement yet. Sessions
+    // may end and restart while the daemon checks the request parameters.
+    submissions: Mutex<HashMap<armageddon_proto::RequestId, usize>>,
+    sending: AtomicUsize,
     running: AtomicUsize,
     closing: tokio::sync::watch::Sender<bool>,
     drained: tokio::sync::Notify,
@@ -157,8 +161,8 @@ pub(crate) enum Cmd {
     More(Turn, i64, Reply),
     /// The person's answer to an ask of the session, at a time.
     Answer(AskId, Answer, Timestamp, Reply),
-    /// A `bridge_request`'s answer, by its key.
-    Bridge(String, Data, Reply),
+    /// None withdraws an unsubmitted wait without waking the agent.
+    Bridge(BridgeWait, Option<Data>, Reply),
 }
 
 impl Cmd {
@@ -184,6 +188,12 @@ pub(crate) enum Begin {
 }
 
 impl Shared {
+    fn submissions(&self) -> MutexGuard<'_, HashMap<armageddon_proto::RequestId, usize>> {
+        self.submissions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
     fn tasks(&self) -> MutexGuard<'_, HashMap<HostSessionId, mpsc::Sender<Cmd>>> {
         self.tasks.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -197,6 +207,8 @@ impl Host {
         let host = Host(Arc::new(Shared {
             parts,
             tasks: Mutex::default(),
+            submissions: Mutex::default(),
+            sending: AtomicUsize::new(0),
             running: AtomicUsize::new(0),
             closing: tokio::sync::watch::channel(false).0,
             drained: tokio::sync::Notify::new(),
@@ -321,17 +333,17 @@ impl Host {
         self.answer(ask, Answer::Question(answer), at).await
     }
 
-    /// A `bridge_request`'s answer, by the key its call was given: the session runs again
+    /// A `bridge_request`'s answer, by the exact wait: the session runs again
     /// with it as data, or it joins the session's next turn. A key the session doesn't wait
     /// on changes nothing.
     pub async fn bridge_answered(
         &self,
         session: &HostSessionId,
-        key: &str,
+        wait: BridgeWait,
         answer: Data,
     ) -> Result<(), HostError> {
-        let key = key.to_owned();
-        self.command(session, |r| Cmd::Bridge(key, answer, r)).await
+        self.command(session, |r| Cmd::Bridge(wait, Some(answer), r))
+            .await
     }
 
     async fn answer(&self, ask: &AskId, answer: Answer, at: Timestamp) -> Result<(), HostError> {
@@ -357,7 +369,9 @@ impl Host {
         self.0.tasks().clear();
         loop {
             let drained = self.0.drained.notified();
-            if self.0.running.load(Ordering::SeqCst) == 0 {
+            if self.0.running.load(Ordering::SeqCst) == 0
+                && self.0.sending.load(Ordering::SeqCst) == 0
+            {
                 return;
             }
             drained.await;

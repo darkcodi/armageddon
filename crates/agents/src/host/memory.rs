@@ -758,10 +758,19 @@ impl DaemonTools for FakeTools {
         self.done(run, McpTool::WorkstreamNote, DoneWords::NoteAdded)
     }
 
+    fn new_request(&self) -> ToolResult<armageddon_proto::RequestId> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        format!("req_{:026}", NEXT.fetch_add(1, Ordering::Relaxed))
+            .try_into()
+            .map_err(|_| ToolError::Unavailable)
+    }
+
     fn bridge_request(
         &self,
         run: &HostRun,
         key: CallKey,
+        _: armageddon_proto::RequestId,
         _: BridgeRequest,
     ) -> BoxFuture<'_, ToolResult<Done>> {
         self.called(run, McpTool::BridgeRequest);

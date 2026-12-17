@@ -13,6 +13,9 @@ pub use store::CoreStore;
 #[cfg(test)]
 mod tests;
 
+mod answers;
+pub(crate) use answers::Pending;
+pub(crate) use tools::Submission;
 mod launch;
 mod settings;
 mod tools;
@@ -46,6 +49,7 @@ pub struct Drivers {
 
 pub(crate) struct Agents {
     host: Host,
+    answers: tokio::task::JoinHandle<()>,
     intake: Arc<Intake>,
 }
 
@@ -94,6 +98,15 @@ impl Agents {
         // The listener is bound but no bridge push can commit yet. The first
         // start skips an existing archive. Every later start keeps its cursor.
         core.begin_intake().await.map_err(|e| e.to_string())?;
+        // Attach before recovering waits, since the deadline sweeper
+        // can already run. Delivery starts after restart writes finish.
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        links
+            .changes()
+            .answers
+            .set(tx)
+            .map_err(|_| "Agents already started")?;
+        let delivery = store.clone();
         let permissions = store.clone();
         let tools = Arc::new(tools::Tools {
             store,
@@ -138,10 +151,17 @@ impl Agents {
             },
         ));
         let _ = links.changes().intake.set(Arc::downgrade(&intake));
-        Ok(Some(Self { host, intake }))
+        let answers = tokio::spawn(answers::deliver(host.clone(), delivery, rx));
+        Ok(Some(Self {
+            host,
+            intake,
+            answers,
+        }))
     }
 
     pub(crate) async fn close(self) {
+        self.answers.abort();
+        let _ = self.answers.await;
         self.intake.close().await;
         self.host.close().await;
     }

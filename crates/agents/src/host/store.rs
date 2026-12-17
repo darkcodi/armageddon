@@ -290,7 +290,8 @@ impl WaitingQuestion {
 /// answer as the session's next turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BridgeWait {
-    /// The request's key: asking again with it is never a second request.
+    /// Allocated before sending. A later call may reuse the key after resolution.
+    pub request: armageddon_proto::RequestId,
     pub key: String,
     pub bridge: BridgeId,
     pub kind: RequestKind,

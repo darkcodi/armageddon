@@ -469,13 +469,19 @@ pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Respons
             let clock = ingest.clock.clone();
             let bridge = id.clone();
             let executor = ingest.executor.clone();
+            let changes = ingest.status.changes().clone();
             let (recorded, pushed) = ingest
                 .store(push.deadline, move |s| {
                     let now = clock.now();
                     let mut out = Vec::with_capacity(checked.len());
                     for (index, outcome, check) in checked {
                         let recorded = match check {
-                            Some(check) => s.record_outcome(&bridge, &outcome, &check, now)?,
+                            Some(check) => {
+                                let (recorded, receipt) =
+                                    s.record_outcome_with_changes(&bridge, &outcome, &check, now)?;
+                                changes.requests(receipt);
+                                recorded
+                            }
                             None => Recorded::Unknown,
                         };
                         out.push((index, recorded));

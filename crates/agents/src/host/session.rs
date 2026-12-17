@@ -94,6 +94,15 @@ impl Drop for Counted {
     }
 }
 
+struct Sending(Arc<Shared>);
+impl Drop for Sending {
+    fn drop(&mut self) {
+        if self.0.sending.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.drained.notify_waiters();
+        }
+    }
+}
+
 struct Task {
     shared: Arc<Shared>,
     id: HostSessionId,
@@ -547,7 +556,9 @@ impl Task {
                 let _ = reply.send(self.ended_ask(&ask).await);
                 Some(rec)
             }
-            Cmd::Bridge(key, data, reply) => self.bridge_at_rest(rec, &key, &data, reply).await,
+            Cmd::Bridge(key, data, reply) => {
+                self.bridge_at_rest(rec, &key, data.as_ref(), reply).await
+            }
             Cmd::Retry(reply) => {
                 if !matches!(rec.state, SessionState::Failed { retry: true, .. }) {
                     let _ = reply.send(Err(HostError::Conflict(
@@ -702,10 +713,12 @@ impl Task {
                     }
                     Some(Cmd::Bridge(key, data, r)) => {
                         // Joined to the turn its run will send.
-                        if let Some(i) = rec.bridge_waits.iter().position(|w| w.key == key) {
+                        if let Some(i) = self.resolve(&rec, &key, data.is_some()) {
                             let wait = rec.bridge_waits.remove(i);
-                            let turn = bridge_turn(&rec, &wait, &data, Destination::Held);
-                            hold(&mut rec, turn);
+                            if let Some(data)=data {
+                                let turn = bridge_turn(&rec, &wait, &data, Destination::Held);
+                                hold(&mut rec, turn);
+                            }
                             let saved = self.save(&rec).await;
                             let ok = saved.is_ok();
                             let _ = r.send(saved);
@@ -935,7 +948,7 @@ impl Task {
                         }
                     }
                     Some(Cmd::Bridge(key, data, r)) => {
-                        let sent = self.bridge_in_run(&mut rec, &mut run, &handle, &key, &data).await;
+                        let sent = self.bridge_in_run(&mut rec, &mut run, &handle, &key, data.as_ref()).await;
                         if let Err(HostError::Store(e)) = &sent {
                             let e = e.clone();
                             let _ = r.send(sent);
@@ -977,18 +990,6 @@ impl Task {
                 // The run that would have asked has ended: nothing is kept.
                 RunAsk::Question(_, _, reply) | RunAsk::Bridge(_, _, reply) => {
                     let _ = reply.send(Err(ToolError::Unavailable));
-                }
-                // Into the record its end writes.
-                RunAsk::Sent {
-                    key,
-                    made,
-                    sent,
-                    reply,
-                } => {
-                    if made && sent.is_err() {
-                        rec.bridge_waits.retain(|w| w.key != key);
-                    }
-                    let _ = reply.send(sent);
                 }
                 RunAsk::Show(..) | RunAsk::ByRule(..) | RunAsk::Expire(..) | RunAsk::Retry => {}
             }
@@ -1289,27 +1290,6 @@ impl Task {
                 entries?;
             }
             RunAsk::Bridge(a, key, reply) => self.bridge_request(rec, run, *a, key, reply).await,
-            RunAsk::Sent {
-                key,
-                made,
-                sent,
-                reply,
-            } => {
-                // The daemon couldn't make the request: the wait this call made goes.
-                if made
-                    && sent.is_err()
-                    && let Some(i) = rec.bridge_waits.iter().position(|w| w.key == key)
-                {
-                    let mut next = rec.clone();
-                    next.bridge_waits.remove(i);
-                    if let Err(e) = self.write(&next).await {
-                        let _ = reply.send(sent);
-                        return Err(e);
-                    }
-                    *rec = next;
-                }
-                let _ = reply.send(sent);
-            }
         }
         Ok(())
     }
@@ -1420,9 +1400,9 @@ impl Task {
     }
 
     /// The agent's `bridge_request`: its wait kept in the record, then the daemon asked on a
-    /// task of its own, so this one never waits on it; its answer comes back as
-    /// [`RunAsk::Sent`]. The same call again asks the daemon again, which answers it as the
-    /// same request.
+    /// task of its own. Retrying a pending call shares its request id. The last
+    /// failure withdraws the wait only if no attempt succeeded, even if the
+    /// originating run has already exited.
     async fn bridge_request(
         &self,
         rec: &mut SessionRecord,
@@ -1432,8 +1412,10 @@ impl Task {
         reply: tokio::sync::oneshot::Sender<ToolResult<Done>>,
     ) {
         let k = key.as_str().to_owned();
-        let made = !rec.bridge_waits.iter().any(|w| w.key == k);
-        if made {
+        let daemon = self.shared.tools.daemon();
+        let wait = if let Some(wait) = rec.bridge_waits.iter().find(|w| w.key == k) {
+            wait.clone()
+        } else {
             let refusal = if rec.bridge_waits.len() >= MAX_BRIDGE_WAITS {
                 Some(TOO_MANY_REQUESTS)
             } else if !rec.room_to_hold(NOTICE_BYTES) {
@@ -1447,35 +1429,82 @@ impl Task {
                 return;
             }
             let mut next = rec.clone();
-            next.bridge_waits.push(BridgeWait {
-                key: k.clone(),
+            let Ok(request) = daemon.new_request() else {
+                let _ = reply.send(Err(ToolError::Unavailable));
+                return;
+            };
+            let wait = BridgeWait {
+                request,
+                key: k,
                 bridge: a.bridge.clone(),
                 kind: a.kind.clone(),
-            });
+            };
+            next.bridge_waits.push(wait.clone());
             if let Err(e) = self.write(&next).await {
                 tracing::warn!(error = %e, "a bridge request's wait couldn't be kept");
                 let _ = reply.send(Err(ToolError::Unavailable));
                 return;
             }
             *rec = next;
+            self.shared.submissions().insert(wait.request.clone(), 0);
+            wait
+        };
+        let shared = self.shared.clone();
+        if let Some(n) = shared.submissions().get_mut(&wait.request) {
+            *n += 1;
         }
-        let daemon = self.shared.tools.daemon();
         let served = run.served.clone();
-        let tx = run.ask_tx.clone();
+        shared.sending.fetch_add(1, Ordering::SeqCst);
+        let counted = Sending(shared.clone());
         tokio::spawn(async move {
-            let sent = daemon.bridge_request(&served, key, a).await;
-            // The run has ended: its record keeps the wait, which the restart asks again.
-            if let Err(mpsc::error::SendError(RunAsk::Sent { sent, reply, .. })) =
-                tx.send(RunAsk::Sent {
-                    key: k,
-                    made,
-                    sent,
-                    reply,
-                })
-            {
+            let _counted = counted;
+            let mut closing = shared.closing.subscribe();
+            let submit = async {
+                let sent = daemon
+                    .bridge_request(&served, key, wait.request.clone(), a)
+                    .await;
+                let withdraw = {
+                    let mut map = shared.submissions();
+                    if sent.is_ok() {
+                        map.remove(&wait.request);
+                        false
+                    } else if let Some(n) = map.get_mut(&wait.request) {
+                        *n -= 1;
+                        *n == 0
+                    } else {
+                        false
+                    }
+                };
+                if withdraw {
+                    let host = super::Host(shared);
+                    while let Err(HostError::Busy) = host
+                        .command(&served.session, |r| Cmd::Bridge(wait.clone(), None, r))
+                        .await
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                }
                 let _ = reply.send(sent);
+            };
+            tokio::select! {
+                _ = closing.wait_for(|stop| *stop) => {}
+                _ = submit => {}
             }
         });
+    }
+
+    /// Recheck in the session task. Another retry may have been accepted
+    /// between the last failure and this command.
+    fn resolve(&self, rec: &SessionRecord, wait: &BridgeWait, answer: bool) -> Option<usize> {
+        let mut map = self.shared.submissions();
+        if !answer && map.get(&wait.request) != Some(&0) {
+            return None;
+        }
+        let index = rec.bridge_waits.iter().position(|w| w == wait);
+        if !answer || index.is_some() {
+            map.remove(&wait.request);
+        }
+        index
     }
 
     /// Keeps the prompt as an ask that waits, the session needing you: for it, or, when it
@@ -1825,18 +1854,23 @@ impl Task {
         rec: &mut SessionRecord,
         run: &mut Running,
         handle: &SessionHandle,
-        key: &str,
-        data: &Data,
+        key: &BridgeWait,
+        data: Option<&Data>,
     ) -> Result<(), HostError> {
-        let Some(i) = rec.bridge_waits.iter().position(|w| w.key == key) else {
+        let Some(i) = self.resolve(rec, key, data.is_some()) else {
             tracing::debug!(
-                key,
+                request = %key.request,
                 "a bridge answer the session doesn't wait on: nothing changes"
             );
             return Ok(());
         };
         let mut next = rec.clone();
         let wait = next.bridge_waits.remove(i);
+        let Some(data) = data else {
+            self.save(&next).await?;
+            *rec = next;
+            return Ok(());
+        };
         if next.question.is_some() {
             let turn = bridge_turn(&next, &wait, data, Destination::Held);
             hold(&mut next, turn);
@@ -1860,19 +1894,25 @@ impl Task {
     async fn bridge_at_rest(
         &mut self,
         mut rec: SessionRecord,
-        key: &str,
-        data: &Data,
+        key: &BridgeWait,
+        data: Option<&Data>,
         reply: Reply,
     ) -> Option<SessionRecord> {
-        let Some(i) = rec.bridge_waits.iter().position(|w| w.key == key) else {
+        let Some(i) = self.resolve(&rec, key, data.is_some()) else {
             tracing::debug!(
-                key,
+                request = %key.request,
                 "a bridge answer the session doesn't wait on: nothing changes"
             );
             let _ = reply.send(Ok(()));
             return Some(rec);
         };
         let wait = rec.bridge_waits.remove(i);
+        let Some(data) = data else {
+            let saved = self.save(&rec).await;
+            let ok = saved.is_ok();
+            let _ = reply.send(saved);
+            return ok.then_some(rec);
+        };
         match rec.state {
             SessionState::Idle | SessionState::Done { .. } => {
                 let turn = bridge_turn(&rec, &wait, data, Destination::AtRest);

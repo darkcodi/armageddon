@@ -301,6 +301,15 @@ async fn resume(
     h: &mut Harness,
     scripts: Vec<Script>,
 ) -> (Arc<FakeLauncher>, armageddon_agents::fake::Record) {
+    let (launcher, record) = start_injected(h, scripts).await;
+    until("the resumed session's first turn", async || {
+        !turns(&record).is_empty()
+    })
+    .await;
+    (launcher, record)
+}
+
+async fn start_injected(h: &mut Harness, scripts: Vec<Script>) -> (Arc<FakeLauncher>, Record) {
     h.stop().await;
     let launcher = Arc::new(FakeLauncher::new(h.root.path()));
     let launch = launcher.clone();
@@ -315,13 +324,6 @@ async fn resume(
     })));
     h.running = Some(Daemon::start(config).await.unwrap());
     h.base = format!("http://{}", h.daemon().local_addr());
-    until("the resumed session's first turn", async || {
-        record
-            .actions()
-            .iter()
-            .any(|a| matches!(a, HostAction::Sent(_)))
-    })
-    .await;
     (launcher, record)
 }
 
@@ -524,5 +526,313 @@ async fn investigator_reads_use_the_latest_settings_and_restart_with_a_new_promp
         AskState::Waiting
     );
     drop((core, launcher));
+    h.stop().await;
+}
+
+use armageddon_agents::fake::{Gate, Record};
+use armageddon_agents::host::{HostSessionId, LaunchFor};
+use armageddond::timer::ManualTimer;
+
+const OBJECT: &str = "slack:msg:C1:12";
+async fn bridge_fixture() -> (Harness, Fake, Arc<ManualTimer>) {
+    let timer = Arc::new(ManualTimer::new(jiff::Timestamp::now()));
+    let h = Harness::start(Options {
+        timer: timer.clone(),
+        ..Options::default()
+    })
+    .await;
+    let fake = Fake::start().await;
+    let mut app = h.app().await;
+    app.ok("bridges.register", url("b1", "B1", &fake.url)).await;
+    let mut hello = common::hello(&fake.url);
+    hello["request_kinds"] = json!([{"kind":"test.ping"},{"kind":"object"},{"kind":"search"}]);
+    let (status, body) = h.push("b1", "/v1/hello", &hello).await;
+    assert_eq!(status, 200, "{body}");
+    push(&h, &[question(1)]).await;
+    queue(&h, Role::Investigator).await;
+    (h, fake, timer)
+}
+
+async fn request(run: &LaunchFor, kind: &str, params: Value) -> Value {
+    let args = json!({"bridge":"b1","kind":kind,"params":params,"why":"Check the release"});
+    let key = CallKey::of(&run.run, McpTool::BridgeRequest, &args).unwrap();
+    let done = run
+        .tools
+        .bridge_request(&run.run, key, serde_json::from_value(args).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(done.words, DoneWords::RequestSent);
+    let id = done.data.value()["request_id"].clone();
+    assert!(id.is_string());
+    id
+}
+
+async fn object(run: &LaunchFor) -> Value {
+    request(run, "object", json!({"ref":OBJECT})).await
+}
+
+async fn outcome(h: &Harness, id: &Value, result: Value) {
+    let (status,body)=h.push("b1","/v1/outcomes",&json!({"outcomes":[{
+        "type":"request","request_id":id,"status":"completed","at":jiff::Timestamp::now().to_string(),
+        "events":1,"result":result
+    }]})).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["accepted"], 1, "{body}");
+}
+
+fn turns(record: &Record) -> Vec<String> {
+    record
+        .actions()
+        .into_iter()
+        .filter_map(|a| {
+            if let HostAction::Sent(text) = a {
+                Some(text)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+async fn stored(h: &Harness, id: &HostSessionId) -> SessionRecord {
+    CoreStore::new(h.daemon().store().clone())
+        .session(id.clone())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn concurrent_reads_share_a_request_then_the_same_key_can_read_again() {
+    let (mut h, fake, _) = bridge_fixture().await;
+    let (launcher, record) = resume(&mut h, vec![working()]).await;
+    let runs = launcher.launched();
+    let run = &runs[0].0;
+    let other = Fake::start().await;
+    let mut app = h.app().await;
+    app.ok("bridges.register", url("b2", "B2", &other.url))
+        .await;
+    assert_eq!(
+        h.push("b2", "/v1/hello", &common::hello(&other.url))
+            .await
+            .0,
+        200
+    );
+    let (status, body) = h
+        .push("b2", "/v1/events", &json!({"events":[question(1)]}))
+        .await;
+    assert_eq!(status, 200, "{body}");
+    drop(app);
+    let (a, b) = tokio::join!(object(run), object(run));
+    assert_eq!(a, b);
+    until("one bridge request", async || !fake.requests().is_empty()).await;
+    assert_eq!(fake.requests().len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fake.requests()[0]).unwrap()["request_id"],
+        a
+    );
+    outcome(&h, &a, json!({"ref":OBJECT,"text":"first answer"})).await;
+    until("the first answer", async || turns(&record).len() >= 2).await;
+    assert!(turns(&record)[1].contains("first answer"));
+    let propose = async |name: &str, bridge: &str| {
+        let args = json!({"bridge":bridge,"kind":"test.echo","payload":{"text":"echo"},
+            "why_now":"Checked the release.","sources":[{"bridge":bridge,"id":question(1)["id"]}],
+            "objects":[name]});
+        let key = CallKey::of(&run.run, McpTool::ProposeAction, &args).unwrap();
+        run.tools
+            .propose_action(&run.run, key, serde_json::from_value(args).unwrap())
+            .await
+    };
+    assert!(matches!(
+        propose("slack:msg:C1:13", "b1").await,
+        Err(ToolError::Invalid(_))
+    ));
+    assert!(matches!(
+        propose(OBJECT, "b2").await,
+        Err(ToolError::Refused(_))
+    ));
+    assert_eq!(
+        propose(OBJECT, "b1").await.unwrap().words,
+        DoneWords::ProposalSaved
+    );
+    let second = object(run).await;
+    assert_ne!(second, a);
+    until("a new call for the same key", async || {
+        fake.requests().len() >= 2
+    })
+    .await;
+    assert_eq!(
+        stored(&h, &run.session).await.bridge_waits[0]
+            .request
+            .as_str(),
+        second.as_str().unwrap()
+    );
+    outcome(&h, &second, json!({"ref":OBJECT,"text":"second answer"})).await;
+    until("the second answer", async || turns(&record).len() >= 3).await;
+    assert!(turns(&record)[2].contains("second answer"));
+    assert_eq!(fake.requests().len(), 2);
+    assert!(fake.action_calls().is_empty());
+    drop(runs);
+    drop(launcher);
+    h.stop().await;
+}
+
+async fn idle_wait(h: &mut Harness, fake: &Fake) -> (HostSessionId, Value) {
+    let g = Gate::default();
+    let (launcher, _) = resume(
+        h,
+        vec![Script {
+            on_start: vec![],
+            turns: vec![vec![Step::Gate(g.clone())]],
+        }],
+    )
+    .await;
+    let runs = launcher.launched();
+    let run = &runs[0].0;
+    let id = object(run).await;
+    until("bridge accepted", async || !fake.requests().is_empty()).await;
+    g.open();
+    until("idle with one saved wait", async || {
+        let rec = stored(h, &run.session).await;
+        rec.state == SessionState::Idle && rec.bridge_waits.len() == 1
+    })
+    .await;
+    (run.session.clone(), id)
+}
+
+#[tokio::test]
+async fn a_completed_request_while_agents_were_off_resumes_once_with_its_result() {
+    let (mut h, fake, _) = bridge_fixture().await;
+    let (session, id) = idle_wait(&mut h, &fake).await;
+    h.restart().await;
+    outcome(&h, &id, json!({"ref":OBJECT,"text":"across restart"})).await;
+    let (launcher, record) = resume(&mut h, vec![working()]).await;
+    assert!(turns(&record)[0].contains("across restart"));
+    assert_eq!(launcher.launched().len(), 1);
+    assert_eq!(fake.requests().len(), 1);
+    assert!(stored(&h, &session).await.bridge_waits.is_empty());
+    drop(launcher);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn expired_then_late_success_still_resumes_with_expiry() {
+    let (mut h, fake, timer) = bridge_fixture().await;
+    let (_, id) = idle_wait(&mut h, &fake).await;
+    h.restart().await;
+    timer.advance(std::time::Duration::from_secs(601));
+    until("the request expires", async || {
+        let key = serde_json::from_value(id.clone()).unwrap();
+        h.daemon()
+            .store()
+            .call(move |s| s.request(&key))
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+            == armageddon_core::store::RequestState::Expired
+    })
+    .await;
+    outcome(&h, &id, json!({"ref":OBJECT,"text":"too late"})).await;
+    let (launcher, record) = resume(&mut h, vec![working()]).await;
+    let words = &turns(&record)[0];
+    assert!(words.contains("expired") && !words.contains("too late"));
+    assert_eq!(fake.requests().len(), 1);
+    drop(launcher);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn final_invalid_result_refusal_and_expiry_each_resolve_once() {
+    let (mut h, fake, timer) = bridge_fixture().await;
+    let (launcher, record) = resume(&mut h, vec![working()]).await;
+    let runs = launcher.launched();
+    let run = &runs[0].0;
+    *fake.state.final_outcome.lock().unwrap() = Some(json!({
+        "status":"completed","at":jiff::Timestamp::now().to_string(),"result":{"ref":"invalid secret"}
+    }));
+    object(run).await;
+    until("invalid final", async || turns(&record).len() >= 2).await;
+    assert!(turns(&record)[1].contains("Invalid bridge result"));
+    assert!(!turns(&record)[1].contains("invalid secret"));
+    *fake.state.final_outcome.lock().unwrap() = None;
+    fake.state
+        .refuse_requests
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    object(run).await;
+    until("refusal", async || turns(&record).len() >= 3).await;
+    assert!(turns(&record)[2].contains("not this one"));
+    fake.state
+        .refuse_requests
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let id = object(run).await;
+    until("request on wire", async || fake.requests().len() >= 3).await;
+    timer.advance(std::time::Duration::from_secs(601));
+    until("the deadline", async || turns(&record).len() >= 4).await;
+    assert!(turns(&record)[3].contains("expired"));
+    outcome(&h, &id, json!({"ref":OBJECT,"text":"too late"})).await;
+    assert_eq!(turns(&record).len(), 4);
+    assert!(stored(&h, &run.session).await.bridge_waits.is_empty());
+    drop(runs);
+    drop(launcher);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn an_idle_pending_wait_survives_restart_without_resending() {
+    let (mut h, fake, _) = bridge_fixture().await;
+    let (session, id) = idle_wait(&mut h, &fake).await;
+    let (launcher, record) = start_injected(&mut h, vec![working()]).await;
+    let before = stored(&h, &session).await;
+    assert_eq!(before.state, SessionState::Idle);
+    assert_eq!(
+        before.bridge_waits[0].request.as_str(),
+        id.as_str().unwrap()
+    );
+    assert!(launcher.launched().is_empty());
+    outcome(&h, &id, json!({"ref":OBJECT,"text":"after restart"})).await;
+    until("saved wait answered", async || !turns(&record).is_empty()).await;
+    assert!(turns(&record)[0].contains("after restart"));
+    assert_eq!(launcher.launched().len(), 1);
+    assert_eq!(fake.requests().len(), 1);
+    assert!(stored(&h, &session).await.bridge_waits.is_empty());
+    drop(launcher);
+    h.stop().await;
+}
+
+#[tokio::test]
+async fn search_returns_only_the_matching_event_refs() {
+    let (mut h, fake, _) = bridge_fixture().await;
+    let (launcher, record) = resume(&mut h, vec![working()]).await;
+    let runs = launcher.launched();
+    let run = &runs[0].0;
+    let id = request(run, "search", json!({"query":"ship"})).await;
+    until("a search on the bridge", async || {
+        !fake.requests().is_empty()
+    })
+    .await;
+    let batch: Vec<_> = (2..=102)
+        .map(|n| {
+            let mut result = common::event(n);
+            result["request_id"] = id.clone();
+            result
+        })
+        .collect();
+    for part in batch.chunks(50) {
+        push(&h, part).await;
+    }
+    outcome(&h, &id, Value::Null).await;
+    until("search references", async || turns(&record).len() >= 2).await;
+    let answer = &turns(&record)[1];
+    assert!(
+        answer.contains("slack:msg:D1:2.0") && answer.contains("b1"),
+        "{answer}"
+    );
+    assert!(!answer.contains("message 2") && !answer.contains("slack:msg:D1:1.0"));
+    assert_eq!(answer.matches("slack:msg:D1:").count(), 100);
+    assert!(!answer.contains("slack:msg:D1:102.0"));
+    assert!(answer.contains("\"more\":true"));
+    drop(runs);
+    drop(launcher);
     h.stop().await;
 }

@@ -656,9 +656,18 @@ async fn new_events_a_drafter_waiting_for_you_cant_hold_leave_the_intake_going()
     .await;
     // Four answers held, then a fifth that leaves less room than any new events take.
     let n = 500_000;
+    let waiting = |k: &CallKey| {
+        x.store
+            .record(&a)
+            .unwrap()
+            .bridge_waits
+            .into_iter()
+            .find(|w| w.key == k.as_str())
+            .unwrap()
+    };
     for k in &keys[..4] {
         w(x.host
-            .bridge_answered(&a, k.as_str(), Data::from(json!("x".repeat(n)))))
+            .bridge_answered(&a, waiting(k), Data::from(json!("x".repeat(n)))))
         .await
         .unwrap();
     }
@@ -667,7 +676,7 @@ async fn new_events_a_drafter_waiting_for_you_cant_hold_leave_the_intake_going()
     let room = MAX_QUEUED_TURN_BYTES - held - 2;
     let fifth = room - overhead - 2 - 40;
     w(x.host
-        .bridge_answered(&a, keys[4].as_str(), Data::from(json!("x".repeat(fifth)))))
+        .bridge_answered(&a, waiting(&keys[4]), Data::from(json!("x".repeat(fifth)))))
     .await
     .unwrap();
     let before = x.store.record(&a).unwrap();

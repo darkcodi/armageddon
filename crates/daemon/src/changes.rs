@@ -128,6 +128,8 @@ struct ActivityQueue {
 
 #[derive(Debug, Default)]
 pub struct Changes {
+    pub(crate) answers:
+        std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<crate::agents::Pending>>,
     pub(crate) intake: std::sync::OnceLock<std::sync::Weak<armageddon_agents::host::Intake>>,
     dirty: Mutex<Dirty>,
     notices: Mutex<VecDeque<Queued>>,
@@ -136,6 +138,16 @@ pub struct Changes {
 }
 
 impl Changes {
+    /// In the committing writer job. Only ids cross the channel. The
+    /// request table retains the first resolution through shutdown.
+    pub(crate) fn requests(&self, receipt: armageddon_core::store::RequestChanges) {
+        if let Some(tx) = self.answers.get() {
+            for a in receipt.answers {
+                let _ = tx.send(crate::agents::Pending::from(a));
+            }
+        }
+    }
+
     pub fn new() -> Self {
         Self::default()
     }

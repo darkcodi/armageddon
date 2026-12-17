@@ -561,6 +561,7 @@ impl Workstreams {
 
 impl Render for Workstreams {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.refocus(w, cx);
         let body = if self.id.is_none() {
             self.board_view(w, cx)
         } else {
@@ -582,7 +583,7 @@ impl Render for Workstreams {
                 if v.form.is_some() || v.menu {
                     v.cancel(w, cx);
                 } else if v.id.is_none() && v.board.menu.is_some() {
-                    v.close_menu(w, cx);
+                    v.close_menu(cx);
                 } else if v.id.is_some() {
                     cx.emit(Open::Index);
                 } else {

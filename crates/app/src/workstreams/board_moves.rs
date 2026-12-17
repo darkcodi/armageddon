@@ -171,18 +171,28 @@ impl Workstreams {
         cx.notify();
     }
 
-    pub(in crate::workstreams) fn close_menu(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    /// Escape or a click outside. However a menu closes, [`Self::refocus`]
+    /// puts focus back on the Board.
+    pub(in crate::workstreams) fn close_menu(&mut self, cx: &mut Context<Self>) {
         self.board.menu = None;
-        self.focus.focus(w, cx);
         cx.notify();
     }
 
-    fn choose(&mut self, to: WorkstreamState, w: &mut Window, cx: &mut Context<Self>) {
+    /// The one place focus leaves a closed menu: a sync, a drag, a move or a
+    /// key may close it while one of its items has focus, and that item is no
+    /// longer drawn. Runs before each render, against the last drawn frame.
+    pub(in crate::workstreams) fn refocus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.board.menu.is_none() && self.menu_area.contains_focused(w, cx) {
+            self.focus.focus(w, cx);
+        }
+    }
+
+    fn choose(&mut self, to: WorkstreamState, cx: &mut Context<Self>) {
         // A menu whose card changed is already closed, in sync.
         let Some((id, ..)) = self.board.menu.take() else {
             return;
         };
-        self.close_menu(w, cx);
+        self.close_menu(cx);
         self.move_card(&id, to, self.generation, cx);
     }
 
@@ -195,7 +205,8 @@ impl Workstreams {
             .bg(t.popover)
             .shadow(crate::dialogs::popover_shadow(t.mode.is_dark()))
             .occlude()
-            .on_mouse_down_out(cx.listener(|v, _, w, cx| v.close_menu(w, cx)));
+            .track_focus(&self.menu_area)
+            .on_mouse_down_out(cx.listener(|v, _, _, cx| v.close_menu(cx)));
         let mut first = true;
         for (to, name) in LANES.into_iter().zip(["Doing", "Waiting", "Next"]) {
             if to == from {
@@ -223,9 +234,9 @@ impl Workstreams {
                         t.popover_foreground,
                         format!("Move to {name}"),
                     ))
-                    .on_click(cx.listener(move |v, e: &gpui::ClickEvent, w, cx| {
+                    .on_click(cx.listener(move |v, e: &gpui::ClickEvent, _, cx| {
                         if e.click_count() <= 1 && !v.held {
-                            v.choose(to, w, cx);
+                            v.choose(to, cx);
                         }
                     })),
             );

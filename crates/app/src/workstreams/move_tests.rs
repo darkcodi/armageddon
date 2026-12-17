@@ -381,3 +381,24 @@ fn done_and_archived_cards_do_not_move(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("end shift-left");
     assert!(r.requests(MOVE).is_empty());
 }
+
+// A menu closed by anything else than Escape or a choice leaves the board
+// working by keyboard, from any item that had focus.
+#[gpui::test]
+fn a_menu_closed_by_a_change_returns_focus_to_the_board(cx: &mut TestAppContext) {
+    for keys in ["g w j j j shift-f10", "g w j j j shift-f10 tab"] {
+        let (r, cx) = rig(cx, |_| {});
+        cx.simulate_keystrokes(keys);
+        assert!(cx.debug_bounds("ws-move-next").is_some());
+        r.send(
+            json!({"topic":"workstreams","seq":881,"data":{"change":"changed",
+            "workstream":billing_moved("doing","2026-12-15T11:20:00Z")}}),
+        );
+        wait(cx, |cx| cx.debug_bounds("ws-move-next").is_none());
+        cx.simulate_keystrokes("j");
+        let selected = r
+            .view(cx)
+            .read_with(cx, |v, _| v.board.selected.clone().unwrap());
+        assert_eq!(selected.as_str(), "ws_01JFW000000000000000000PS7", "{keys}");
+    }
+}

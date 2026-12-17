@@ -4,9 +4,30 @@ use crate::store::NewRequest;
 use crate::store::schema::MIGRATIONS;
 use rusqlite::Connection;
 
-macro_rules! undo_v18 {
+macro_rules! undo_v19 {
     () => {
         "
+    DROP INDEX briefing_lapses;
+    DROP INDEX briefing_coverage;
+    DROP INDEX briefing_waits;
+    DROP INDEX briefing_promises;
+    DROP INDEX briefing_changes;
+    DROP INDEX briefing_arrivals;
+    DROP INDEX briefing_sent;
+    DROP INDEX briefing_needs;
+    DROP TABLE scope_watches;
+    DROP TABLE briefing_slots;
+    DROP TABLE app_actions;
+    PRAGMA user_version = 18;"
+    };
+}
+pub(super) const UNDO_V19: &str = undo_v19!();
+
+macro_rules! undo_v18 {
+    () => {
+        concat!(
+            undo_v19!(),
+            "
     DROP TRIGGER attention_on_removal;
     DROP TRIGGER attention_duplicate;
     DROP TABLE attention_refreshed;
@@ -16,6 +37,7 @@ macro_rules! undo_v18 {
     DROP TABLE attention_people;
     DROP TABLE attention;
     PRAGMA user_version = 17;"
+        )
     };
 }
 pub(super) const UNDO_V18: &str = undo_v18!();

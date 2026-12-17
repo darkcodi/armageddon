@@ -241,8 +241,10 @@ impl Store {
         }
         let mut out = Executed::default();
         if enabled {
+            super::briefings::open_watches(&tx, id)?;
             super::lapses::turned_on(&tx, id, now, &mut out)?;
         } else {
+            super::briefings::close_watches(&tx, id, None, super::now_ns(now)?)?;
             super::lapses::close_bridge(&tx, id, now, &mut out)?;
         }
         tx.commit()?;
@@ -287,6 +289,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut out = Executed::default();
+        super::briefings::close_watches(&tx, id, None, super::now_ns(now)?)?;
         forget_what_waits(&tx, id, now, &mut out)?;
         for table in ["bridges", "hellos", "scopes"] {
             tx.execute(

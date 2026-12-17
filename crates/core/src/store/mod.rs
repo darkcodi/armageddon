@@ -13,6 +13,7 @@
 mod agents;
 mod attention;
 mod bridges;
+mod briefings;
 mod events;
 mod lapses;
 mod proposals;

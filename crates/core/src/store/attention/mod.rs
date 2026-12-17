@@ -101,8 +101,18 @@ impl Store {
         set: &SetAttention,
         now: jiff::Timestamp,
     ) -> Result<Attention, CallError> {
+        self.set_attention_in(set, now, &TimeZone::system())
+    }
+
+    /// Account for the last elapsed slots of the old schedule before replacing it.
+    pub fn set_attention_in(
+        &mut self,
+        set: &SetAttention,
+        at: jiff::Timestamp,
+        zone: &TimeZone,
+    ) -> Result<Attention, CallError> {
         set.check().map_err(invalid_all)?;
-        let now = ns(now)?;
+        let now = ns(at)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -113,6 +123,7 @@ impl Store {
                 "Attention settings changed or the revision is exhausted",
             ));
         }
+        super::briefings::sync(&tx, &old, at, zone)?;
         let days_changed = armageddon_proto::local_api::attention::Weekday::ALL
             .iter()
             .any(|day| {

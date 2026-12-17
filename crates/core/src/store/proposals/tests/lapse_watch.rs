@@ -25,7 +25,7 @@ fn after(time: jiff::Timestamp, n: i64) -> jiff::Timestamp {
 }
 
 /// `id` registered at `when`, its hello declaring scope `c`, scanned every 5 minutes.
-fn registered(store: &mut Store, id: &str, when: jiff::Timestamp) {
+pub(super) fn registered(store: &mut Store, id: &str, when: jiff::Timestamp) {
     store
         .insert_bridge(&Registration {
             id: bridge(id),
@@ -47,7 +47,7 @@ fn registered(store: &mut Store, id: &str, when: jiff::Timestamp) {
 }
 
 /// A `complete` report on `c` for `from`..`to`, stored at `received`: what it named in Activity.
-fn complete(
+pub(super) fn complete(
     store: &mut Store,
     on: &str,
     id: &str,

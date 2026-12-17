@@ -4,7 +4,7 @@
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18,
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1305,4 +1305,53 @@ LEFT JOIN attention_detached d ON d.bridge_id = e.bridge_id
 LEFT JOIN attention_refreshed f ON f.bridge_id = e.bridge_id AND f.event_id = e.id
 WHERE p.orphaned = 0 AND r.created_at >= b.created_at
   AND (e.change_seq > coalesce(d.last_change, 0) OR f.event_id IS NOT NULL);
+"#;
+
+/// V19. A briefing keeps the period it started with. Its lists are read live.
+/// An exact instant and a local date are separate guards against repeat display.
+/// Keep app calls by instant so a later call cannot obscure the last before
+/// midnight, even after a change of time zone.
+const V19: &str = r#"
+CREATE TABLE app_actions (at INTEGER PRIMARY KEY) STRICT;
+CREATE TABLE briefing_slots (
+  kind TEXT NOT NULL CHECK (kind IN ('morning', 'end_of_day')),
+  at INTEGER NOT NULL,
+  local_date TEXT NOT NULL,
+  since INTEGER NOT NULL CHECK (since <= at),
+  seen_at INTEGER,
+  seen_on TEXT,
+  PRIMARY KEY (kind, at),
+  CHECK ((seen_at IS NULL) = (seen_on IS NULL))
+) STRICT;
+CREATE UNIQUE INDEX briefings_seen_day ON briefing_slots (kind, seen_on)
+  WHERE seen_on IS NOT NULL;
+
+-- Earlier closed watches cannot be recovered from the current scope list.
+CREATE TABLE scope_watches (
+  seq INTEGER PRIMARY KEY,
+  bridge_id TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  from_at INTEGER NOT NULL,
+  fresh_at_close INTEGER,
+  until INTEGER CHECK (until IS NULL OR until >= from_at)
+) STRICT;
+CREATE UNIQUE INDEX scope_watches_open ON scope_watches (bridge_id, scope) WHERE until IS NULL;
+CREATE INDEX scope_watches_ended ON scope_watches (until) WHERE until IS NOT NULL;
+INSERT INTO scope_watches (bridge_id, scope, from_at)
+SELECT b.bridge_id, s.scope, max(b.watched_since, s.declared_at)
+FROM bridges b JOIN scopes s ON s.bridge_id = b.bridge_id
+WHERE b.enabled = 1 AND b.removing = 0;
+
+CREATE INDEX briefing_needs ON proposals (created_at DESC, seq DESC) WHERE needs_you = 1;
+-- Canonical UTC times sort chronologically without the final Z, including
+-- a whole second just before its first fraction. state_at can be a restore.
+CREATE INDEX briefing_sent ON proposals (rtrim(json_extract(state, '$.at'), 'Z'), seq)
+  WHERE state_name = 'sent';
+CREATE INDEX briefing_arrivals ON events (received_at) WHERE deleted = 0;
+CREATE INDEX briefing_changes ON workstream_events (arrived_at, event, workstream_id);
+CREATE INDEX briefing_promises ON commitments (due, created_at, id) WHERE due IS NOT NULL;
+CREATE INDEX briefing_waits ON watches (created_at, id)
+  WHERE ended IS NULL AND workstream_id IS NOT NULL AND json_type(watch, '$.by') = 'object';
+CREATE INDEX briefing_coverage ON scan_reports (bridge_id, scope, window_to, window_from) WHERE status = 'complete';
+CREATE INDEX briefing_lapses ON lapses (from_at, seq) WHERE scope IS NULL;
 "#;

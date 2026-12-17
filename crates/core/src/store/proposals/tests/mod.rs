@@ -9,6 +9,8 @@ mod attention;
 mod attention_migration;
 mod autonomy;
 mod autonomy_model;
+mod briefings;
+mod briefings_migration;
 mod bytes;
 mod countdowns;
 mod db;

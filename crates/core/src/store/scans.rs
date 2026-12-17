@@ -175,10 +175,12 @@ impl Store {
             .collect();
         let mut out = Executed::default();
         for scope in gone {
+            super::briefings::close_watches(&tx, bridge, Some(&scope), now)?;
             tx.prepare_cached("DELETE FROM scopes WHERE bridge_id = ?1 AND scope = ?2")?
                 .execute(params![bridge.as_str(), scope])?;
             lapses::dropped(&tx, bridge, &scope, at, &mut out)?;
         }
+        super::briefings::open_watches(&tx, bridge)?;
         lapses::sync_bridge(&tx, bridge, at, &mut out)?;
         tx.commit()?;
         Ok(out)

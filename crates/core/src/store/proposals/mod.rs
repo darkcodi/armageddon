@@ -165,7 +165,7 @@ fn names_an_item<P: rusqlite::Params>(
     }
 }
 
-fn not_found(message: impl Into<String>) -> CallError {
+pub(super) fn not_found(message: impl Into<String>) -> CallError {
     CallError::Refused(ApiError::new(ApiErrorCode::NotFound, message))
 }
 

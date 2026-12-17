@@ -446,6 +446,37 @@ fn the_inbox_carries_the_newest_hundred_asks() {
     assert_eq!(focused.summary.needs_you, 103);
     assert_eq!(focused.asks_more, 3);
     assert_eq!(ids(&focused.asks), shown);
+
+    // The briefing has a single cap across both kinds, with proposals first on ties.
+    use armageddon_proto::local_api::briefings::{BriefingKind, GetBriefing, NeedsYou};
+    store.finish_first_run(j("08:00")).unwrap();
+    store
+        .connection()
+        .execute(
+            r#"INSERT INTO proposals (id,created_at,suggestion,state,state_name,state_at,needs_you)
+        VALUES ('prop_01JFS000000000000000000001',?1,?2,'{"state":"pending"}','pending',?1,1)"#,
+            params![
+                crate::store::now_ns(j("11:42")).unwrap(),
+                json!({"suggestion":"workstream.start","title":"Checkout","state":"next"})
+                    .to_string()
+            ],
+        )
+        .unwrap();
+    let page = store
+        .briefing(
+            &GetBriefing {
+                kind: BriefingKind::Morning,
+            },
+            j("12:00"),
+            &zone,
+        )
+        .unwrap()
+        .needs_you;
+    assert_eq!((page.rows.len(), page.more, page.total()), (100, 4, 104));
+    assert!(matches!(page.rows[0], NeedsYou::Proposal { .. }));
+    for (row, id) in page.rows[1..].iter().zip(shown) {
+        assert!(matches!(row,NeedsYou::Ask{ask} if ask.id.as_str()==id));
+    }
 }
 
 /// A run's end withdraws its waiting permission requests, whose process is gone, and writes

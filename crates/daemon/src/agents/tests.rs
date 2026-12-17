@@ -527,3 +527,51 @@ async fn panel_publication_survives_dropped_waiters_and_is_silent_on_replay_and_
     drop((store, handle));
     thread.join();
 }
+
+fn review_candidate(store: &CoreStore) -> SessionRecord {
+    use armageddon_agents::host::review::ReviewCandidate;
+    use armageddon_proto::local_api::agents::settings::RoleSettings;
+
+    ReviewCandidate {
+        session: store.new_id().unwrap(),
+        claude: SessionId::random(),
+        settings: RoleSettings {
+            role: armageddon_agents::host::agent_role(Role::Reviewer),
+            model: "sonnet".try_into().unwrap(),
+            at_once: 1,
+            per_run_micros: None,
+            per_day_micros: None,
+        },
+        at: at(),
+    }
+    .record(None)
+}
+
+#[tokio::test]
+async fn an_ordinary_save_cannot_invent_an_automatic_review() {
+    let (thread, handle) = StoreThread::spawn(Store::open_in_memory().unwrap(), 8).unwrap();
+    let store = CoreStore::new(handle);
+    let record = review_candidate(&store);
+    let result = store.save(record.clone(), at()).await;
+    assert!(matches!(result, Err(StoreError::Conflict(_))));
+    assert!(store.session(record.id).await.unwrap().is_none());
+    drop(store);
+    thread.join();
+}
+
+#[tokio::test]
+async fn a_marker_without_a_review_binding_cannot_be_recovered() {
+    let (thread, handle) = StoreThread::spawn(Store::open_in_memory().unwrap(), 8).unwrap();
+    let store = CoreStore::new(handle.clone());
+    let record = review_candidate(&store);
+    let row = to_core(&record).unwrap();
+    handle
+        .call(move |s| Ok(s.save_session(&row, at())))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(store.session(record.id).await.is_err());
+    assert!(store.open_sessions().await.is_err());
+    drop((handle, store));
+    thread.join();
+}

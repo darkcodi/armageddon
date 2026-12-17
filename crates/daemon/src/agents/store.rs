@@ -100,6 +100,15 @@ impl CoreStore {
     }
 }
 
+/// Automatic review records are created by claim_review only. A marker in
+/// host JSON alone cannot turn an ordinary session into a private job.
+fn ordinary(record: &SessionRecord) -> Result<(), StoreError> {
+    if record.setup.first.kind == armageddon_agents::host::TurnKind::Review {
+        return Err(StoreError::Conflict("Reserved review session.".into()));
+    }
+    Ok(())
+}
+
 fn conflict(why: String) -> Refused {
     Refused::Host(StoreError::Conflict(why))
 }
@@ -113,6 +122,7 @@ struct Next {
 
 impl Next {
     fn of(r: &SessionRecord) -> Result<Self, StoreError> {
+        ordinary(r)?;
         Ok(Self {
             core: to_core(r)?,
             question: r.question.clone(),
@@ -258,6 +268,16 @@ impl HostStore for CoreStore {
             };
             let record = from_core(stored).map_err(Refused::Host)?;
             assistant::check_marker(&record, s.assistant()?.session.as_ref() == Some(&id))?;
+            if record.setup.role == Role::Reviewer
+                && s.session_brief(&id)?
+                    .is_some_and(|brief| brief.automatic_review)
+            {
+                if record.setup.first.kind != armageddon_agents::host::TurnKind::Review {
+                    return Err(conflict("Missing review marker.".into()));
+                }
+            } else {
+                ordinary(&record).map_err(Refused::Host)?;
+            }
             Ok(Some(record))
         }))
     }
@@ -324,7 +344,11 @@ impl HostStore for CoreStore {
             self.read(|s| s.open_agent_sessions())
                 .await?
                 .into_iter()
-                .map(from_core)
+                .map(|row| {
+                    let record = from_core(row)?;
+                    ordinary(&record)?;
+                    Ok(record)
+                })
                 .collect()
         })
     }

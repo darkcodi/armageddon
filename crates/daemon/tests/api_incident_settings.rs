@@ -401,8 +401,7 @@ async fn secrets_are_checked_in_decoded_values_and_only_during_the_launch() {
     quiet(h, &mut app, &fake).await;
 }
 
-#[tokio::test]
-async fn a_new_live_secret_blocks_disclosure_but_allows_exact_removal() {
+async fn rotate_after_save(secret: &str) -> (Harness, Client, Fake, Value) {
     use armageddon_core::secrets::{BridgeSecrets, SecretValue, Secrets};
     let (mut h, mut app, fake) = setup().await;
     launch(&mut app, "previous-value").await;
@@ -415,14 +414,38 @@ async fn a_new_live_secret_blocks_disclosure_but_allows_exact_removal() {
     let user = h.keyring_user("local");
     let mut item = BridgeSecrets::from_json(&h.secrets.get(&user).unwrap().unwrap()).unwrap();
     item.env
-        .insert("PRIVATE".to_owned(), SecretValue::new(PRIVATE));
+        .insert("PRIVATE".to_owned(), SecretValue::new(secret));
     h.secrets.set(&user, &item.to_json()).unwrap();
     h.restart().await;
-    let mut app = h.app().await;
+    let app = h.app().await;
+    (h, app, fake, saved)
+}
+
+#[tokio::test]
+async fn a_new_live_secret_blocks_disclosure_but_allows_exact_removal() {
+    let (h, mut app, fake, saved) = rotate_after_save(PRIVATE).await;
     let e = app.err(GET, json!({"bridge":"splunk"})).await;
     assert_eq!(e["code"], "unavailable");
     assert!(!e.to_string().contains(PRIVATE));
     assert!(apply(&mut app, remove(&saved)).await["saved"].is_null());
+    quiet(h, &mut app, &fake).await;
+}
+
+#[tokio::test]
+async fn a_withheld_answer_after_removal_cannot_be_reported_as_a_refused_edit() {
+    // The channel account is still in the picker after the mapping is gone.
+    let (h, mut app, fake, saved) = rotate_after_save("U12").await;
+    let reply = app.err(APPLY, remove(&saved)).await;
+    assert!(!reply.to_string().contains(PRIVATE));
+    assert!(!reply.to_string().contains("U12"));
+    assert_eq!(
+        app.err(GET, json!({"bridge":"splunk"})).await["code"],
+        "unavailable"
+    );
+    app.ok("bridges.set_enabled", json!({"id":"local","enabled":false}))
+        .await;
+    assert!(get(&mut app).await["saved"].is_null());
+    assert_eq!(reply["code"], "internal", "removal already committed");
     quiet(h, &mut app, &fake).await;
 }
 

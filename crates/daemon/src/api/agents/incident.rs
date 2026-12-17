@@ -181,7 +181,13 @@ fn checked(
             .as_ref()
             .is_some_and(|m| !clean(m.id.as_str()) || !safe_config(&m.config, &clean))
     {
-        return Err(unavailable());
+        // An edit reaching this point has committed. The app must reload
+        // to reconcile the result, even when we cannot disclose it.
+        return Err(if edit.is_some() {
+            CallError::Refused(internal())
+        } else {
+            unavailable()
+        });
     }
     Ok(view)
 }

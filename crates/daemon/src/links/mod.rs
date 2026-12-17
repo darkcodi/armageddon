@@ -8,6 +8,8 @@
 //! of the daemon or an enable, since nothing tells it to say hello again. The stored hello
 //! describes how to call it, but its state is from the previous run. Check health as soon
 //! as its token is available and wait for a current report or answer.
+//! Changing the endpoint, command or credentials retires the declaration.
+//! An action then needs a fresh hello, even if the same URL is reused.
 //!
 //! Every call holds one of the bridge's `max_in_flight` permits (§9). Health takes one only if
 //! one is free, and skips the check otherwise: a busy bridge isn't an unhealthy one.
@@ -36,6 +38,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
+use crate::dispatch::{Authority, Lifetime};
 use armageddon_bridge::{BridgeClient, Timeouts};
 use armageddon_core::bridge_state::{self, Facts, Health, Process, Reported};
 use armageddon_core::store::{Mode, Registration, StoredHello};
@@ -111,6 +114,12 @@ pub struct Known {
 }
 
 impl Known {
+    fn same_sender(&self, hello: &Hello) -> bool {
+        self.facts.system == hello.system
+            && self.facts.account.as_ref().map(|a| &a.id) == hello.account.as_ref().map(|a| &a.id)
+            && self.base_url.endpoint("") == hello.base_url.endpoint("")
+    }
+
     pub fn new(hello: &Hello, schemas: Schemas, at: Timestamp) -> Self {
         Self {
             at,
@@ -141,7 +150,10 @@ struct Link {
     waiting_since: Timestamp,
     token: Option<Token>,
     known: Option<Arc<Known>>,
-    /// A hello committed but rotation retired its caller before publication.
+    /// Present for a verified sender. A suspended URL can reuse its identity
+    /// on enable, but the old authority stays retired for all queued calls.
+    sender: Option<Authority>,
+    /// A hello committed but its caller or process retired before publication.
     /// Its stored declaration can't stand in for a fresh hello in this run.
     unpublished: bool,
     /// Only a stored hello describes this URL bridge. Its timestamp can equal or
@@ -173,6 +185,12 @@ struct Link {
 }
 
 impl Link {
+    fn retire(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            sender.retire();
+        }
+    }
+
     fn new(url_mode: bool, enabled: bool, since: Timestamp) -> Self {
         Self {
             url_mode,
@@ -180,6 +198,7 @@ impl Link {
             waiting_since: since,
             token: None,
             known: None,
+            sender: None,
             unpublished: false,
             restored_url: false,
             client: None,
@@ -200,6 +219,7 @@ impl Link {
 /// A bridge ready to be called: its client, its permits and its hello.
 #[derive(Clone)]
 struct Callable {
+    sender: Option<Authority>,
     client: Arc<BridgeClient>,
     permits: Arc<Semaphore>,
     known: Arc<Known>,
@@ -209,6 +229,7 @@ struct Callable {
 
 /// A bridge's client and permits, for one action call.
 pub struct ActionCaller {
+    pub(crate) sender: Authority,
     pub client: Arc<BridgeClient>,
     pub permits: Arc<Semaphore>,
 }
@@ -345,6 +366,7 @@ impl Links {
         let mut health = Vec::new();
         let mut requests = Vec::new();
         for link in lock(&self.bridges).values_mut() {
+            link.retire();
             health.extend(link.health_task.take());
             requests.push(std::mem::take(&mut link.requests));
         }
@@ -446,7 +468,7 @@ impl Links {
             .await;
             match checked {
                 Ok(Ok((hello, schemas))) => {
-                    self.set_known(&bridge, &hello, schemas, received_at, true)
+                    self.set_known(&bridge, &hello, schemas, received_at, true, None)
                 }
                 Ok(Err(_)) | Err(_) => tracing::warn!(
                     bridge = bridge.as_str(),
@@ -478,6 +500,9 @@ impl Links {
         };
         if !link.enabled {
             link.enabled = true;
+            if link.url_mode && link.sender.is_some() {
+                link.sender = Some(Authority::new(None));
+            }
             link.waiting_since = now;
             link.health = Health::default();
             self.rebuild(link);
@@ -496,6 +521,9 @@ impl Links {
                 return;
             };
             link.enabled = false;
+            if let Some(sender) = &link.sender {
+                sender.retire();
+            }
             link.health_task.take()
         };
         self.config.changes.bridge(id);
@@ -532,6 +560,7 @@ impl Links {
         lock(&self.previous).remove(id);
         self.board.forget(id);
         if let Some(mut link) = link {
+            link.retire();
             if let Some(task) = link.health_task.take() {
                 task.abort();
                 let _ = task.await;
@@ -546,7 +575,62 @@ impl Links {
     /// and only a check says the daemon reaches it, so its state is brought to the present now
     /// rather than at the next round.
     pub fn hello_accepted(&self, id: &BridgeId, hello: &Hello, schemas: Schemas, at: Timestamp) {
-        self.set_known(id, hello, schemas, at, false);
+        self.publish_hello(id, hello, schemas, at, self.process(id));
+    }
+
+    pub(crate) fn process(&self, id: &BridgeId) -> Option<Lifetime> {
+        self.supervisor.process(id)
+    }
+
+    /// Close the old sender before a different identity can be committed.
+    /// If the write fails only another successful hello can rearm it.
+    pub(crate) fn before_hello(&self, id: &BridgeId, hello: &Hello) {
+        if let Some(link) = lock(&self.bridges).get_mut(id)
+            && link
+                .known
+                .as_ref()
+                .is_some_and(|known| !known.same_sender(hello))
+        {
+            link.retire();
+        }
+    }
+
+    /// Split queued calls from a registration write before touching SQLite.
+    /// On rollback the old declaration remains usable by subsequent calls.
+    /// On success the writer retires the replacement too, before any queued
+    /// final admission check can run.
+    pub(crate) fn fence_calls(&self, id: &BridgeId) {
+        if let Some(sender) = lock(&self.bridges)
+            .get_mut(id)
+            .and_then(|l| l.sender.as_mut())
+            && sender.live()
+        {
+            sender.replace();
+        }
+    }
+
+    /// Retire queued calls in the writer, before the async reset or restart.
+    pub(crate) fn suspend_sender(&self, id: &BridgeId) {
+        if let Some(sender) = lock(&self.bridges).get(id).and_then(|l| l.sender.as_ref()) {
+            sender.retire();
+        }
+    }
+
+    pub(crate) fn retire_sender(&self, id: &BridgeId) {
+        if let Some(link) = lock(&self.bridges).get_mut(id) {
+            link.retire();
+        }
+    }
+
+    pub(crate) fn publish_hello(
+        &self,
+        id: &BridgeId,
+        hello: &Hello,
+        schemas: Schemas,
+        at: Timestamp,
+        process: Option<Lifetime>,
+    ) {
+        self.set_known(id, hello, schemas, at, false, process);
         if let Some(link) = lock(&self.bridges).get(id)
             && link.health.failures > 0
         {
@@ -564,6 +648,7 @@ impl Links {
         let Some(link) = bridges.get_mut(id) else {
             return;
         };
+        link.retire();
         link.unpublished = true;
         link.known = None;
         link.restored_url = false;
@@ -608,12 +693,24 @@ impl Links {
         schemas: Schemas,
         at: Timestamp,
         restored: bool,
+        process: Option<Lifetime>,
     ) {
         let known = Arc::new(Known::new(hello, schemas, at));
         let mut bridges = lock(&self.bridges);
         let Some(link) = bridges.get_mut(id) else {
             return;
         };
+        if link
+            .known
+            .as_ref()
+            .is_none_or(|old| !old.same_sender(hello))
+            || link.sender.as_ref().is_none_or(|sender| !sender.live())
+        {
+            link.retire();
+            if link.url_mode || process.is_some() {
+                link.sender = Some(Authority::new(process));
+            }
+        }
         link.restored_url = restored && link.url_mode;
         link.unpublished = false;
         if !restored {
@@ -748,7 +845,13 @@ impl Links {
             None
         } else {
             match run {
-                Some(RunState::Running { since, .. }) if since <= known.at => Some(since),
+                // A child can say hello before its pid is recorded, or after
+                // the wall clock rolls back. Its lifetime is unique either way.
+                Some(RunState::Running { since, .. })
+                    if link.sender.as_ref().is_some_and(Authority::live) =>
+                {
+                    Some(since)
+                }
                 Some(RunState::Running { .. }) => {
                     return Err(unavailable("the bridge is starting: no hello yet"));
                 }
@@ -756,6 +859,7 @@ impl Links {
             }
         };
         Ok(Callable {
+            sender: link.sender.clone(),
             client,
             permits: link.permits.clone(),
             known,
@@ -770,10 +874,24 @@ impl Links {
     /// hello since its process started. Nothing reached the bridge then.
     pub fn action_caller(&self, id: &BridgeId) -> Result<ActionCaller, ApiError> {
         let callable = self.callable(id)?;
+        let sender = callable.sender.filter(Authority::live).ok_or_else(|| {
+            ApiError::new(
+                ApiErrorCode::Unavailable,
+                "Waiting for a fresh bridge hello.",
+            )
+        })?;
         Ok(ActionCaller {
+            sender,
             client: callable.client,
             permits: callable.permits,
         })
+    }
+
+    pub(crate) fn sender_published(&self, id: &BridgeId) -> bool {
+        lock(&self.bridges)
+            .get(id)
+            .and_then(|l| l.sender.as_ref())
+            .is_some_and(Authority::live)
     }
 
     /// The hello's facts, for checking results: `None` before a hello.
@@ -791,6 +909,7 @@ impl Links {
         if link.url_mode != matches!(registration.mode, Mode::Url(_))
             || link.enabled != registration.enabled
             || link.regenerated_at.is_some()
+            || (link.enabled && !link.sender.as_ref().is_some_and(Authority::live))
         {
             return None;
         }

@@ -727,6 +727,19 @@ async fn last_heard_from_never_goes_back_and_is_the_daemon_s_own_time() {
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(seen(&mut app).await, heard);
 
+    assert_eq!(
+        h.push("splunk", "/v1/status", &json!({"state":"ok"}))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(
+        h.push("splunk", "/v1/hello", &common::hello(&fake.url))
+            .await
+            .0,
+        200
+    );
+
     // A status that dates itself an hour ahead moves it to when the daemon heard it, no further.
     let ahead = jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1);
     let (status, body) = h

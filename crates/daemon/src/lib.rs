@@ -6,6 +6,7 @@ pub mod api;
 pub mod changes;
 pub mod config;
 pub mod daemon;
+mod dispatch;
 pub mod executor;
 pub mod ingest;
 pub mod keyring;

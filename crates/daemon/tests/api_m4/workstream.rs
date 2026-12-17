@@ -330,6 +330,7 @@ async fn a_reset_second_link_cannot_approve_from_the_stored_hello_alone() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_regenerated_url_must_confirm_its_account_again_before_approval() {
     let mut g = group().await;
+    let stored = g.h.daemon().store().call(second_hello).await.unwrap();
     let before_rotation = g.reviewed.clone();
     g.app
         .ok("bridges.regenerate_token", json!({"id":"b2"}))
@@ -339,9 +340,9 @@ async fn a_regenerated_url_must_confirm_its_account_again_before_approval() {
     assert_ne!(g.reviewed["revision"], before_rotation["revision"]);
     g.refused(g.reviewed.clone(), "unavailable").await;
 
-    let stored = g.h.daemon().store().call(second_hello).await.unwrap();
     let hello = serde_json::to_value(stored.hello).unwrap();
     assert_eq!(g.h.push("b2", "/v1/hello", &hello).await.0, 200);
+    g.reviewed["revision"] = g.app.ok("autonomy.get", json!({})).await["revision"].clone();
     g.refused(before_rotation, "conflict").await;
     for bridge in &g.bridges {
         bridge.answer_post(succeeded());
@@ -351,9 +352,9 @@ async fn a_regenerated_url_must_confirm_its_account_again_before_approval() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn both_the_reviewed_revision_and_the_published_second_account_are_required() {
+async fn both_the_reviewed_revision_and_the_published_second_label_are_required() {
     let mut g = group().await;
-    // Commit a new account at exactly the same clock reading. Hold publication
+    // Commit a new account label at exactly the same clock reading. Hold publication
     // as if a token switch had interrupted the hello. Even someone who knows
     // the new revision cannot authorize the still-displayed account.
     let current =
@@ -361,7 +362,10 @@ async fn both_the_reviewed_revision_and_the_published_second_account_are_require
             .store()
             .call(|s| {
                 let mut row = second_hello(s)?;
-                row.hello.account = Some(read("account", json!({"id":"undisclosed-account"})));
+                row.hello.account = Some(read(
+                    "account",
+                    json!({"id":"reviewed","display_name":"undisclosed-account"}),
+                ));
                 let _ = s.set_hello(&row.bridge, &row.hello, row.received_at)?;
                 Ok(s.autonomy()?.revision.unwrap())
             })
@@ -390,7 +394,7 @@ async fn equal_display_facts_at_a_different_live_endpoint_cannot_send() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn matching_live_and_stored_hellos_are_insufficient_after_the_registration_moves() {
+async fn the_old_live_hello_is_insufficient_after_the_registration_moves() {
     let mut g = group().await;
     let moved = Fake::start().await;
     let old = g.h.daemon().store().call(second_hello).await.unwrap();
@@ -439,4 +443,30 @@ async fn the_registry_must_publish_a_registration_change_before_approval() {
             .unwrap();
     g.reviewed["revision"] = json!(current);
     g.refused(g.reviewed.clone(), "unavailable").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reannouncing_the_same_account_after_a_switch_cannot_revive_the_review() {
+    let mut g = group().await;
+    let stored = g.h.daemon().store().call(second_hello).await.unwrap();
+    let original = serde_json::to_value(stored.hello).unwrap();
+    let mut changed = original.clone();
+    changed["account"]["id"] = json!("other");
+    for hello in [changed, original] {
+        assert_eq!(g.h.push("b2", "/v1/hello", &hello).await.0, 200);
+        let error = g.app.err(APPROVE, g.reviewed.clone()).await;
+        assert_eq!(code(&error), "conflict");
+        g.reviewed["revision"] = g.app.ok("autonomy.get", json!({})).await["revision"].clone();
+        let error = g.app.err(APPROVE, g.reviewed.clone()).await;
+        assert_eq!(code(&error), "conflict");
+        assert_eq!(
+            state(&get(&mut g.app, &g.ids[0]).await.brief),
+            StateName::Pending
+        );
+        assert_eq!(
+            state(&get(&mut g.app, &g.ids[1]).await.brief),
+            StateName::Withdrawn
+        );
+        assert!(g.bridges.iter().all(|b| b.action_calls().is_empty()));
+    }
 }

@@ -9,6 +9,10 @@
 //!   The task takes one of the bridge's permits (SPEC §8.1 `limits.max_in_flight`, 4 unless its
 //!   hello says), waiting at most a call's time (SPEC §17.3, 10 s); the client's own limits
 //!   are SPEC §17.3's 2 s to connect and 10 s to answer, and §18's 1 MiB answer.
+//!   After the permit wait, the writer checks the exact outstanding call. A
+//!   sender change or command exit wakes a waiter and prevents the first
+//!   HTTP poll even if it races that check. Calls already begun keep their
+//!   answers. Core decides whether a later effect can still be issued.
 //! - **Exactly one answer per call.** Each task holds an [`Answer`] guard. Its answer goes on
 //!   a queue, synchronously, so no cancellation can cut it halfway; a guard dropped unanswered
 //!   (a panic, an abort, the daemon stopping) queues `NoAnswer` once its call began, and
@@ -60,7 +64,7 @@ use armageddon_proto::local_api::proposals::{
 use armageddon_proto::local_api::recent::{CheckAction, RecentItem};
 use armageddon_proto::local_api::workstreams::AddWatch;
 use armageddon_proto::local_api::{
-    ApiError, ApiErrorCode, HelloFacts, NoticeKind, ProposalBrief, StateName,
+    ApiError, ApiErrorCode, HelloFacts, NoticeKind, ProposalBrief, ProposalId, StateName, What,
 };
 use armageddon_proto::{ActionOutcome, BridgeId, IdempotencyKey};
 use tokio::runtime::Handle;
@@ -165,7 +169,9 @@ pub(crate) fn autonomy_published(
         }
         match links.known(&row.bridge) {
             Some(known) => {
-                if !facts_match(&known, &row) {
+                if (editing.is_some() && !links.sender_published(&row.bridge))
+                    || !facts_match(&known, &row)
+                {
                     return Ok(false);
                 }
             }
@@ -176,9 +182,40 @@ pub(crate) fn autonomy_published(
     Ok(true)
 }
 
+/// Core owns the revision, eligibility and missing-hello errors. Also
+/// refuse a declaration not published by the daemon (including a command
+/// which restarted since its last hello).
+fn require_publication<'a>(
+    s: &Store,
+    links: &Links,
+    ids: impl IntoIterator<Item = &'a ProposalId>,
+) -> Result<(), CallError> {
+    let mut participants = BTreeSet::new();
+    for id in ids {
+        let proposal = s.proposal(&GetProposal { id: id.clone() })?;
+        if let What::Action(action) = proposal.brief.what {
+            participants.insert(action.bridge);
+        }
+    }
+    for row in s.hellos()? {
+        if participants.contains(&row.bridge)
+            && (!links.sender_published(&row.bridge)
+                || links
+                    .known(&row.bridge)
+                    .is_none_or(|k| !facts_match(&k, &row) || k.base_url != row.hello.base_url))
+        {
+            return Err(CallError::Refused(ApiError::new(
+                ApiErrorCode::Unavailable,
+                "Wait for the bridge to reconnect and review the action again.",
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Only the bridges behind the reviewed actions matter. Each must have a
 /// registration and a hello on both sides of publication. HelloFacts omits
-/// the endpoint, and a changed URL can leave the previous hello on disk.
+/// the endpoint. Check the registered URL against the live client too.
 fn participants_published(
     s: &Store,
     registry: &Registry,
@@ -292,7 +329,12 @@ impl Executor {
 
     /// `proposals.approve`.
     pub async fn approve(&self, params: Approve) -> Result<ProposalBrief, ExecutorError> {
-        self.approving(move |s, now| s.approve(&params, now)).await
+        let links = self.links.clone();
+        self.approving(move |s, now| {
+            require_publication(s, &links, [&params.id])?;
+            s.approve(&params, now)
+        })
+        .await
     }
 
     /// `proposals.edit_and_approve`, its payload checked by `check`.
@@ -301,8 +343,12 @@ impl Executor {
         params: EditAndApprove,
         check: Arc<dyn PayloadCheck + Send + Sync>,
     ) -> Result<ProposalBrief, ExecutorError> {
-        self.approving(move |s, now| s.edit_and_approve(&params, check.as_ref(), now))
-            .await
+        let links = self.links.clone();
+        self.approving(move |s, now| {
+            require_publication(s, &links, [&params.id])?;
+            s.edit_and_approve(&params, check.as_ref(), now)
+        })
+        .await
     }
 
     /// `proposals.approve_group`.
@@ -310,8 +356,14 @@ impl Executor {
         &self,
         params: ApproveGroup,
     ) -> Result<GroupApproved, ExecutorError> {
-        self.approving(move |s, now| s.approve_group(&params, now))
-            .await
+        let links = self.links.clone();
+        self.approving(move |s, now| {
+            if params.check().is_ok() {
+                require_publication(s, &links, params.items.iter().map(|i| &i.id))?;
+            }
+            s.approve_group(&params, now)
+        })
+        .await
     }
 
     /// Check publication in the writer job that commits the whole review.
@@ -782,6 +834,7 @@ impl Executor {
         }
         let guard = Answer::new(key, call, matches!(what, Call::Post(_)), &self.answers);
         let task = CallTask {
+            store: self.store.clone(),
             bridge,
             what,
             guard,
@@ -815,6 +868,7 @@ enum Call {
 
 /// One call, carried out once.
 struct CallTask {
+    store: StoreHandle,
     bridge: BridgeId,
     what: Call,
     guard: Answer,
@@ -827,6 +881,7 @@ struct CallTask {
 impl CallTask {
     async fn run(self) {
         let Self {
+            store,
             bridge,
             what,
             mut guard,
@@ -850,8 +905,10 @@ impl CallTask {
             },
             Call::Get => None,
         };
-        let permit =
-            match tokio::time::timeout(permit_wait, caller.permits.clone().acquire_owned()).await {
+        let changed = "the bridge changed before the call began";
+        let permit = tokio::select! {
+            () = caller.sender.retired() => return guard.unreached(changed.into()),
+            result = tokio::time::timeout(permit_wait, caller.permits.clone().acquire_owned()) => match result {
                 Ok(Ok(permit)) => permit,
                 _ => {
                     let why = format!(
@@ -861,7 +918,22 @@ impl CallTask {
                     unreached.missed(&bridge, &why);
                     return guard.unreached(why);
                 }
-            };
+            }
+        };
+        // A delayed carry can see a new caller even at issue. Recheck the
+        // durable call after the wait. The captured sender covers the gap
+        // from that writer job through the first synchronous HTTP poll.
+        let target = bridge.clone();
+        let recorded = key.clone();
+        let call = guard.call;
+        let post = prepared.is_some();
+        let current = tokio::select! {
+            () = caller.sender.retired() => return guard.unreached(changed.into()),
+            result = store.call(move |s| s.action_call_current(&target, &recorded, call, post)) => result,
+        };
+        if !matches!(current, Ok(true)) {
+            return guard.unreached("the action call could not be confirmed".into());
+        }
         // The bridge could have gone before our first poll or during the wait. Even
         // the same URL can now be a different process. Only begin a request with
         // the very client the store job saw, still current after taking the permit.
@@ -869,21 +941,25 @@ impl CallTask {
             .action_caller(&bridge)
             .is_ok_and(|live| Arc::ptr_eq(&live.client, &caller.client))
         {
-            return guard.unreached("the bridge changed before the call began".into());
+            return guard.unreached(changed.into());
         }
         unreached.reached(&bridge);
         let reply = match prepared {
             Some(prepared) => {
                 let posting = caller.client.post_action(&prepared);
-                guard.began = true;
-                let answer = post_answer(posting.await);
+                let Some(result) = caller.sender.start(&mut guard.began, posting).await else {
+                    return guard.unreached(changed.into());
+                };
+                let answer = post_answer(result);
                 pause::at(PausePoint::PostAnswered);
                 Reply::Post(answer)
             }
             None => {
                 let asking = caller.client.get_action(&key);
-                guard.began = true;
-                Reply::Get(get_answer(asking.await))
+                let Some(result) = caller.sender.start(&mut guard.began, asking).await else {
+                    return guard.unreached(changed.into());
+                };
+                Reply::Get(get_answer(result))
             }
         };
         drop(permit);

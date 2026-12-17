@@ -667,11 +667,18 @@ impl Registry {
         let row = id.clone();
         let now = self.clock.now();
         let carrier = self.carrier.clone();
+        let links = self.links.clone();
         let off = (!enabled).then(|| self.caller(id)).flatten();
         // Its lapses ended (off) or kept again (on), carried in the job.
         self.store
             .call(move |s| {
+                if !enabled {
+                    links.fence_calls(&row);
+                }
                 if let Some(executed) = s.set_bridge_enabled(&row, enabled, now)? {
+                    if !enabled {
+                        links.suspend_sender(&row);
+                    }
                     if let Some(caller) = off {
                         caller.retire(Retired::Disabled);
                     }
@@ -826,9 +833,12 @@ impl Registry {
         }
         let row = id.clone();
         let caller = self.caller(id);
+        let links = self.links.clone();
         self.store
             .call(move |s| {
+                links.fence_calls(&row);
                 s.mark_bridge_removing(&row)?;
+                links.retire_sender(&row);
                 if let Some(caller) = caller {
                     caller.retire(Retired::Revoked);
                 }
@@ -1270,11 +1280,29 @@ impl Registry {
                 let Some(owner) = owner.upgrade() else {
                     return Ok(None);
                 };
+                // An enabled command update restarts its process even
+                // if only the name changed. A URL rename keeps its sender.
+                let retiring = basis.registration().filter(|old| match &change {
+                    KeyringChange::Update { mode, .. } | KeyringChange::Edit { mode, .. } => {
+                        pending.is_some()
+                            || &old.mode != mode
+                            || (old.enabled && matches!(mode, Mode::Command(_)))
+                    }
+                    KeyringChange::Rotate => true,
+                    KeyringChange::Register(_) => false,
+                });
+                if let Some(old) = retiring {
+                    owner.links.fence_calls(&old.id);
+                }
                 let Some(applied) =
                     s.activate_keyring(&basis, pending.as_ref().map(|p| p.stage()), change)?
                 else {
                     return Ok(None);
                 };
+                if let Some(old) = retiring {
+                    owner.links.retire_sender(&old.id);
+                    owner.supervisor.retire_process(&old.id);
+                }
                 if let Some(pending) = &mut pending {
                     pending.activated();
                     owner.cleanup.send_replace(());

@@ -9,6 +9,8 @@
 //! events the app words (local_api's `DaemonEvent`): started, stopping and why, killed, exited
 //! and how long it ran, a restart scheduled, a spawn that failed with the OS's words.
 
+use crate::dispatch::Lifetime;
+
 mod group;
 mod leftovers;
 mod log;
@@ -172,6 +174,7 @@ impl std::error::Error for SupervisorError {}
 /// sets it, whether the task returns, panics or is aborted. Until then the bridge
 /// counts as running, however its stop is going, so a bridge never has two runs.
 struct Entry {
+    process: Arc<Mutex<Option<Lifetime>>>,
     state: watch::Receiver<RunState>,
     stop: watch::Sender<Option<StopReason>>,
     done: watch::Receiver<bool>,
@@ -274,8 +277,10 @@ impl Supervisor {
         let (stop_tx, stop_rx) = watch::channel(None);
         let (done_tx, done_rx) = watch::channel(false);
         let id = launch.id.clone();
+        let process = Arc::new(Mutex::new(Some(Lifetime::new())));
         // The bridge's runs are tracked by `done`, not by the handle.
         drop(tokio::spawn(run::bridge(run::Run {
+            process: process.clone(),
             cfg: self.cfg.clone(),
             launch,
             state_dir,
@@ -287,6 +292,7 @@ impl Supervisor {
         bridges.insert(
             id.clone(),
             Entry {
+                process,
                 state: state_rx.clone(),
                 stop: stop_tx,
                 done: done_rx,
@@ -308,6 +314,9 @@ impl Supervisor {
             let entry = bridges
                 .get(id)
                 .ok_or_else(|| SupervisorError::Unknown(id.clone()))?;
+            if let Some(run) = lock(&entry.process).take() {
+                run.retire();
+            }
             entry.stop.send_if_modified(|asked| {
                 let first = asked.is_none();
                 if first {
@@ -359,6 +368,23 @@ impl Supervisor {
         lock(&self.bridges)
             .get(id)
             .map(|e| e.state.borrow().clone())
+    }
+
+    /// Identity of the current spawn attempt. The child can say hello
+    /// before its pid has been recorded. An automatic restart has a new
+    /// lifetime even with the same pid and clock reading.
+    pub(crate) fn process(&self, id: &BridgeId) -> Option<Lifetime> {
+        let bridges = lock(&self.bridges);
+        let entry = bridges.get(id)?;
+        lock(&entry.process).clone()
+    }
+
+    pub(crate) fn retire_process(&self, id: &BridgeId) {
+        if let Some(entry) = lock(&self.bridges).get(id)
+            && let Some(run) = lock(&entry.process).take()
+        {
+            run.retire();
+        }
     }
 
     /// The bridge's state as a channel that changes with it.

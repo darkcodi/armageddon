@@ -235,9 +235,21 @@ async fn unchanged_token_on_command_restart_keeps_the_accepted_push() {
     let token = d.register_command("slack").await;
     d.hello(&token, URL).await;
     let old = Held::open(d.server.local_addr(), &token, "/v1/events", events(8..9)).await;
+    let old_hello = Held::open(d.server.local_addr(), &token, "/v1/hello", hello(URL)).await;
     d.registry.restart(&id("slack")).await.unwrap();
+    common::api::until("replacement command", async || {
+        matches!(
+            d.sup.status(&id("slack")),
+            Some(armageddond::supervisor::RunState::Running { .. })
+        )
+    })
+    .await;
+    assert_eq!(old_hello.finish().await, 503);
+    assert!(d.links.action_caller(&id("slack")).is_err());
     assert_eq!(old.finish().await, 200);
     assert!(stored(&d, "slack", "slack:msg:D1:8.0").await.is_some());
+    d.hello(&token, URL).await;
+    assert!(d.links.action_caller(&id("slack")).is_ok());
     d.close().await;
 }
 
@@ -380,15 +392,25 @@ async fn rotation_during_commit(command: bool) {
     });
     assert_eq!(status, 200);
     let stored = d.store.call(|s| s.hellos()).await.unwrap();
-    assert_eq!(stored[0].hello.account.as_ref().unwrap().id.as_str(), "B");
+    assert!(stored.is_empty(), "rotation retires the active hello");
+    let previous: String = rusqlite::Connection::open_with_flags(
+        dir.path().join("armageddon.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap()
+    .query_row(
+        "SELECT account FROM awaiting_hello WHERE bridge_id = 'slack'",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap();
+    assert_eq!(previous, "B");
     let published = d.links.known(&bridge).unwrap();
     assert_eq!(published.facts.account.as_ref().unwrap().id.as_str(), "B");
     assert_eq!(d.get("/v1/coverage", &token).await.status, 401);
     let before = d.status.get(&bridge).unwrap();
     assert_eq!(before.at, published.at);
-    if command {
-        assert!(d.links.action_caller(&bridge).is_err());
-    }
+    assert!(d.links.action_caller(&bridge).is_err());
     fake.hold(false);
     assert!(matches!(
         health.await.unwrap(),
@@ -404,7 +426,7 @@ async fn rotation_during_commit(command: bool) {
             ..
         }
     ));
-    assert_eq!(d.get("/v1/coverage", &fresh).await.status, 200);
+    assert_eq!(d.get("/v1/coverage", &fresh).await.status, 409);
     assert_eq!(d.post("/v1/hello", &fresh, &declaration).await.status, 200);
     assert!(d.links.action_caller(&bridge).is_ok());
     assert!(matches!(

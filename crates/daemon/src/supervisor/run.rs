@@ -25,6 +25,7 @@ use super::{EX_CONFIG, EX_TEMPFAIL, Launch, RunState, SupervisorConfig, group, r
 const READERS_GRACE: Duration = Duration::from_secs(1);
 
 pub struct Run {
+    pub process: Arc<Mutex<Option<super::Lifetime>>>,
     pub cfg: Arc<SupervisorConfig>,
     pub launch: Launch,
     pub state_dir: PathBuf,
@@ -45,7 +46,19 @@ impl Drop for Done {
     }
 }
 
+impl Drop for Run {
+    fn drop(&mut self) {
+        self.retire_process();
+    }
+}
+
 impl Run {
+    fn retire_process(&self) {
+        if let Some(run) = super::lock(&self.process).as_ref() {
+            run.retire();
+        }
+    }
+
     /// Moves the bridge to `state`, and tells the local API.
     fn set_state(&self, state: RunState) {
         self.state.send_replace(state);
@@ -250,6 +263,7 @@ pub async fn bridge(mut run: Run) {
                     status = child.wait() => Some(status),
                     _ = run.stop.wait_for(Option::is_some) => None,
                 };
+                run.retire_process();
                 match exited {
                     None => {
                         run.set_state(RunState::Stopping);
@@ -358,6 +372,13 @@ pub async fn bridge(mut run: Run) {
             });
             break;
         }
+        // A registry change can permanently retire this launch while
+        // it is backing off. Only a new supervisor launch can replace it.
+        let mut process = super::lock(&run.process);
+        if process.is_none() {
+            break;
+        }
+        *process = Some(super::Lifetime::new());
     }
     run.set_state(RunState::Stopped);
 }

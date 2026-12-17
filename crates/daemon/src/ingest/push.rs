@@ -115,8 +115,8 @@ impl Ingest {
         F: FnOnce(&mut Store, &Caller) -> Result<Result<T, ApiError>, StoreError> + Send + 'static,
     {
         // Registration changes retire the caller on this same serial writer.
-        // Rotation can also retire it off-thread. Once admitted the job can
-        // commit, but publication back into the live link still needs a check.
+        // Once admitted the job can commit. A command can still exit
+        // independently, so a hello checks its run again at publication.
         let caller = caller.clone();
         let work = self.store.call(move |s| {
             if let Err(e) = caller.check() {
@@ -212,6 +212,11 @@ fn refusal(error: &ApiError, at: jiff::Timestamp) -> Option<HelloRefused> {
 }
 
 async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse, usize), Stop> {
+    // Capture the spawn before the body can be delayed.
+    let process = request
+        .extensions()
+        .get::<Caller>()
+        .and_then(|c| ingest.links.process(&c.id));
     let push = ingest.push(request).await?;
     let size = push.bytes.len();
     let stop = |error: ApiError| Stop {
@@ -232,6 +237,7 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
     // The schemas are compiled on a blocking thread: CPU work, and a dependency that could
     // panic on odd input must not take a worker down.
     // In the bridge's turn (`Links::check_turn`), which the blocking task holds until it ends.
+    let command = matches!(mode, armageddon_core::store::Mode::Command(_));
     let checked = Arc::new(parsed);
     let checking = checked.clone();
     let links = ingest.links.clone();
@@ -270,9 +276,17 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
     ingest
         .store(&push.caller, push.deadline, move |s, caller| {
             let now = clock.now();
+            if command && !process.as_ref().is_some_and(|run| run.live()) {
+                return Ok(Err(ApiError::unavailable("the bridge process changed")));
+            }
+            links.before_hello(&id, &checked);
             // Each scope's health kept again, a scope no longer declared ending its lapse:
             // carried in this job.
             executor.carry(s.set_hello(&id, &checked, now)?);
+            if command && !process.as_ref().is_some_and(|run| run.live()) {
+                links.hello_unpublished(&id);
+                return Ok(Err(ApiError::unavailable("the bridge process changed")));
+            }
             if let Err(e) = caller.publish(|| {
                 board.set(
                     &id,
@@ -283,7 +297,7 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
                         at: now,
                     },
                 );
-                links.hello_accepted(&id, &checked, schemas, now);
+                links.publish_hello(&id, &checked, schemas, now, process);
             }) {
                 links.hello_unpublished(&id);
                 return Ok(Err(e));

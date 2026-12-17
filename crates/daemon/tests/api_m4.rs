@@ -700,8 +700,8 @@ async fn a_vendor_payload_is_checked_by_the_schema_its_bridge_said_hello_with() 
     );
     assert!(proposed.created);
 
-    // b1 moved: the hello on record names its old address, so at the next start it no longer
-    // passes, and until b1 says hello again its payloads can't be checked.
+    // Moving b1 retires the declaration itself. Even after restart the kind
+    // is unavailable until a fresh hello at the new address.
     let fake2 = Fake::start().await;
     app.ok("bridges.update", url("b1", "B1", &fake2.url)).await;
     h.restart().await;
@@ -710,9 +710,9 @@ async fn a_vendor_payload_is_checked_by_the_schema_its_bridge_said_hello_with() 
         .err("dev.propose", dev_params("v6", "x.b1.pin", json!({"n": 1})))
         .await;
     assert_eq!(code(&e), "invalid_params", "{e}");
-    assert_eq!(e["path"], "payload", "{e}");
+    assert_eq!(e["path"], "kind", "{e}");
     assert_eq!(
-        e["message"], "payload: b1 has no hello the daemon accepts: its payload can't be checked",
+        e["message"], "b1 doesn't declare x.b1.pin in its hello",
         "{e}"
     );
     hello["base_url"] = json!(fake2.url);

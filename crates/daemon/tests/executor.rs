@@ -4,6 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
+#[path = "executor/account.rs"]
+mod account;
 mod common;
 
 use std::path::Path;

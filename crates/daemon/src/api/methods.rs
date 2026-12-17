@@ -101,7 +101,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
     match method {
         // Only with `--dev`.
         Method::DevPropose => dev,
-        Method::ProposalsRecheck => false,
         Method::Hello
         | Method::BriefingsGet
         | Method::BriefingsSeen
@@ -160,6 +159,7 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::ProposalsFeedback
         | Method::ProposalsCancelCountdown
         | Method::ProposalsSaveDraft
+        | Method::ProposalsRecheck
         | Method::WorkstreamsNote
         | Method::WorkstreamsWatch
         | Method::WorkstreamsMarkLooked
@@ -201,7 +201,7 @@ pub(super) async fn call(
                 "answered by the connection",
             ))
         }
-        // M4's methods (`super::proposals`), those not served yet included. Each is named, so
+        // M4's methods and Recheck (`super::proposals`). Each is named, so
         // a method added to proto stops the build here.
         params @ (Params::WorkstreamsList(_)
         | Params::WorkstreamsGet(_)
@@ -218,6 +218,7 @@ pub(super) async fn call(
         | Params::ProposalsFeedback(_)
         | Params::ProposalsCancelCountdown(_)
         | Params::ProposalsSaveDraft(_)
+        | Params::ProposalsRecheck(_)
         | Params::WorkstreamsNote(_)
         | Params::WorkstreamsWatch(_)
         | Params::WorkstreamsMarkLooked(_)
@@ -254,8 +255,6 @@ pub(super) async fn call(
         | Params::FocusStart(_)
         | Params::AttentionSet(_)
         | Params::FirstRunDone(_)) => super::attention::call(ctx, params).await,
-        // What the connection refuses before parsing params.
-        params @ Params::ProposalsRecheck(_) => Err(not_served(params.method())),
         Params::Status(_) => ok(&status(ctx).await?),
         Params::BridgesList(_) => ok(&BridgeList {
             bridges: ctx.topics.bridges().await.map_err(stopping)?,

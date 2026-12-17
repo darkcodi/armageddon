@@ -13,8 +13,9 @@
 //!   can't be called is `unavailable`.
 //! - **`workstreams.set_state`** into or out of Archived changes which items Activity lists:
 //!   marked, inside its job, for every `activity` subscriber to take a fresh snapshot.
-//! - **Not served yet**, as any method this daemon doesn't have: `proposals.recheck` (M6).
-//!   `dev.propose` is served only with `--dev`.
+//! - **Recheck** reads fresh evidence, runs one tool-free redraft outside the writer, then
+//!   revalidates and records a pending revision in a change job. It never calls the executor.
+//! - `dev.propose` is served only with `--dev`.
 //!
 //! A refusal is core's own `ApiError`: `not_found`, `invalid_params` at the field's path (the
 //! payload's at `payload.…`), `conflict`.
@@ -58,6 +59,18 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         Params::ActivityList(p) => ok(&read(ctx, move |s| s.activity(&p)).await?),
         Params::BridgesRecent(p) => ok(&read(ctx, move |s| s.recent(&p)).await?),
         // Operate.
+        Params::ProposalsRecheck(p) => {
+            let commands = super::agents::commands(ctx)?;
+            let draft = commands
+                .rechecks
+                .draft(ctx, &commands.cwd, p.id.clone())
+                .await?;
+            let check = check();
+            ok(&change(ctx, Some(p.id), move |s, now| {
+                draft.finish(s, check.as_ref(), now)
+            })
+            .await?)
+        }
         Params::ProposalsDefer(p) => ok(&ctx.executor.defer(p).await.map_err(executor_error)?),
         Params::ProposalsReject(p) => {
             let of = Some(p.id.clone());

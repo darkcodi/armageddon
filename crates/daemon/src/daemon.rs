@@ -667,6 +667,9 @@ impl Running {
             _locks,
             ..
         } = self;
+        if let Some(agents) = &parts.agents {
+            agents.commands.rechecks.stop();
+        }
         api.shutdown().await;
         ingest.shutdown().await;
         topics_stop.send_replace(true);

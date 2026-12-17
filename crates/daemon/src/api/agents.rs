@@ -191,7 +191,7 @@ fn host(ctx: &Ctx) -> Result<&Host, ApiError> {
     Ok(&commands(ctx)?.host)
 }
 
-fn commands(ctx: &Ctx) -> Result<&crate::agents::Commands, ApiError> {
+pub(super) fn commands(ctx: &Ctx) -> Result<&crate::agents::Commands, ApiError> {
     ctx.agents
         .as_ref()
         .ok_or_else(|| ApiError::new(Code::Unavailable, "the agent host isn't running"))

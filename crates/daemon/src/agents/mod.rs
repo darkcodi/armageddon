@@ -5,6 +5,7 @@ mod errors;
 pub(crate) mod handovers;
 pub(crate) mod investigate;
 mod ledger;
+pub(crate) mod recheck;
 mod record;
 mod store;
 
@@ -56,6 +57,7 @@ pub struct Drivers {
 pub(crate) struct Commands {
     pub host: Host,
     pub handovers: handovers::Handovers,
+    pub rechecks: Arc<recheck::Rechecks>,
     pub cwd: PathBuf,
     pub settings: settings::Running,
 }
@@ -178,7 +180,7 @@ impl Agents {
             host.clone(),
             IntakeParts {
                 store: core,
-                inference: drivers.inference,
+                inference: drivers.inference.clone(),
                 triage,
                 drafter,
                 wall,
@@ -190,6 +192,7 @@ impl Agents {
             commands: Commands {
                 host,
                 handovers,
+                rechecks: Arc::new(recheck::Rechecks::new(drivers.inference)),
                 cwd,
                 settings: settings::Running { governor, roles },
             },

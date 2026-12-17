@@ -12,6 +12,7 @@ use armageddon_proto::{
 };
 
 mod intake;
+mod search;
 mod wait;
 
 const END: &str = "2026-12-15T11:06:00Z";
@@ -24,6 +25,10 @@ async fn read_settings(api: &mut Api, get: &GetIncidentSettings) -> IncidentSett
 }
 
 async fn configure(api: &mut Api, ask: bool) -> IncidentSettings {
+    configure_route(api, ask, true).await
+}
+
+async fn configure_route(api: &mut Api, ask: bool, on_call: bool) -> IncidentSettings {
     let get = GetIncidentSettings {
         bridge: "splunk".try_into().unwrap(),
     };
@@ -56,7 +61,7 @@ async fn configure(api: &mut Api, ask: bool) -> IncidentSettings {
         query: QUERY.to_owned().try_into().unwrap(),
         metric: "Checkout p95".to_owned().try_into().unwrap(),
         unit: IncidentUnit::Milliseconds,
-        channel: Some(channel.clone()),
+        channel: on_call.then(|| channel.clone()),
     };
     let apply = ApplyIncidentSettings {
         bridge: get.bridge.clone(),

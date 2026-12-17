@@ -219,6 +219,17 @@ impl PrivateMock {
             )
             .await
             .unwrap();
+        self.receipt(e, api, id, params).await
+    }
+
+    async fn receipt(
+        &self,
+        e: &E2e,
+        api: &mut Api,
+        id: armageddon_proto::RequestId,
+        params: serde_json::Value,
+    ) -> Search {
+        let bridge = armageddon_proto::BridgeId::try_from("splunk").unwrap();
         let stored = requests::finished(e, &id).await;
         assert_eq!(stored.state, RequestState::Completed);
         assert_eq!(stored.bridge, bridge);
@@ -226,6 +237,8 @@ impl PrivateMock {
             serde_json::from_value(self.calls.of("POST", "/v1/requests").last().unwrap().json())
                 .unwrap();
         assert_eq!(call.request_id, id);
+        assert_eq!(stored.params, call.params);
+        assert_eq!(stored.deadline, call.deadline);
         assert_eq!(call.kind.as_str(), "search");
         assert_eq!(call.params, *params.as_object().unwrap());
         let batch = self

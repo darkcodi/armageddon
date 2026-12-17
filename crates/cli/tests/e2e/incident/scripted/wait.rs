@@ -28,9 +28,14 @@ impl Case {
     }
 }
 
-async fn session(e: &E2e, waiting: bool) -> AgentSession {
+pub(super) async fn session(e: &E2e, waiting: bool) -> AgentSession {
+    let state = if waiting {
+        "one waiting Investigator"
+    } else {
+        "one completed Investigator"
+    };
     let head = e
-        .until("agents", "one automatic Investigator", async |api| {
+        .until("agents", state, async |api| {
             let snapshot = api.ok("subscribe", json!({"topic":"agents"})).await;
             let list: AgentList = serde_json::from_value(snapshot["snapshot"].clone()).unwrap();
             assert_eq!(list.current_more, 0);
@@ -68,7 +73,7 @@ async fn session(e: &E2e, waiting: bool) -> AgentSession {
     view
 }
 
-async fn inbox(e: &E2e) -> Vec<AskRow> {
+pub(super) async fn inbox(e: &E2e) -> Vec<AskRow> {
     let snapshot = e
         .api()
         .await
@@ -96,7 +101,7 @@ async fn no_generic_actions(api: &mut Api, head: &SessionBrief) {
     }
 }
 
-async fn permission(
+pub(super) async fn permission(
     e: &E2e,
     api: &mut Api,
     saved: &IncidentSettings,
@@ -107,8 +112,6 @@ async fn permission(
         panic!("expected permission")
     };
     assert!(view.entries.is_empty() && view.head.ended_at.is_none());
-    let stream = view.head.workstream.as_ref().unwrap();
-    intake::investigation(api, &stream.id, trigger).await;
     let lookup = json!({"session":view.head.id,"ask":ask.id});
     let row: AskRow =
         serde_json::from_value(api.ok("agents.waiting", lookup.clone()).await).unwrap();
@@ -238,7 +241,7 @@ async fn story(case: Case) {
     let timer = Arc::new(ManualTimer::new(at));
     let clock = FakeClock::manual_at(at.into());
     let mut e = E2e::prepare(timer.clone());
-    let config = dana::scripted_investigators(&e);
+    let config = dana::scripted_investigators(&e, &json!({}));
     e.boot_with_agents(config(&e)).await;
     let mut api = e.api().await;
     let (mock, destination) = alert_mocks(&e, &mut api, &clock).await;
@@ -260,6 +263,7 @@ async fn story(case: Case) {
         // Hold at 11:06 until the same frozen permission is visible in
         // the session, Inbox and direct lookup.
         let mut row = permission(&e, &mut api, &saved, &trigger).await;
+        intake::investigation(&mut api, &row.workstream.as_ref().unwrap().id, &trigger).await;
         quiet(&e, &bridges);
         row.needs_you = false;
         if case == Case::Deny {

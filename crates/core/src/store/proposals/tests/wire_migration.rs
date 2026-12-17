@@ -3,6 +3,7 @@ use super::*;
 use crate::store::NewRequest;
 use crate::store::schema::MIGRATIONS;
 use rusqlite::Connection;
+
 macro_rules! undo_v22 {
     () => {
         "

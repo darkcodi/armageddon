@@ -2,7 +2,8 @@
 //! level a proposal gets.
 //!
 //! - **A kind's level** is *Ask* until the person sets another. *Auto* is reached only through
-//!   [`SetAutonomy::check`]'s confirmation; the database refuses it unconfirmed too.
+//!   confirmation. [`ApplyAutonomy::check_against`] also checks whether removing a rule
+//!   could expose *Auto* in the current snapshot.
 //! - **The level a proposal gets** is its bridge and kind's, unless overrides apply: those of the
 //!   kind whose scope the target is in. They are exceptions to the kind's level, and of several
 //!   the most cautious wins: *Never* > *Ask* > the longest countdown > *Auto*.
@@ -33,6 +34,7 @@
 //!   it covers, so a target's scopes are those it was found through so far. An override applies
 //!   to a target once an event of it is reported under the scope.
 
+use armageddon_proto::error::Problem;
 use armageddon_proto::local_api::autonomy::{
     AppliedAutonomy, ApplyAutonomy, ApplyError, Autonomy, AutonomyChange, KindLevel, Level,
     Override, RemoveOverride, SetAutonomy,
@@ -475,10 +477,10 @@ fn write(
     if guarded || matches!(change, AutonomyChange::Set { .. }) {
         let hello = hello(conn, bridge)?.ok_or_else(|| not_found(format!("no bridge {bridge}")))?;
         if !listed(&hello).any(|k| k == kind) {
-            return Err(invalid(
-                &format!("{prefix}kind"),
+            return Err(invalid_all(vec![Problem::new(
+                format!("{prefix}kind"),
                 format!("{bridge} declares no {kind} with a level of its own"),
-            ));
+            )]));
         }
         if let AutonomyChange::Set {
             scope: Some(scope), ..
@@ -533,13 +535,23 @@ fn write(
                      ON CONFLICT (bridge_id, kind) DO UPDATE SET level = excluded.level,
                        seconds = excluded.seconds, confirmed = excluded.confirmed,
                        set_at = excluded.set_at",
-                )?.execute(params![bridge.as_str(),kind.as_str(),level,seconds,confirmed,at])?;
+                )?
+                .execute(params![
+                    bridge.as_str(),
+                    kind.as_str(),
+                    level,
+                    seconds,
+                    confirmed,
+                    at
+                ])?;
             }
         }
         AutonomyChange::Remove { scope, .. } => {
-            let removed = conn.prepare_cached(
-                "DELETE FROM autonomy_overrides WHERE bridge_id = ?1 AND kind = ?2 AND scope = ?3",
-            )?.execute(params![bridge.as_str(),kind.as_str(),scope.as_str()])?;
+            let removed = conn
+                .prepare_cached(
+                    "DELETE FROM autonomy_overrides WHERE bridge_id = ?1 AND kind = ?2 AND scope = ?3",
+                )?
+                .execute(params![bridge.as_str(), kind.as_str(), scope.as_str()])?;
             if removed == 0 {
                 return Err(not_found(format!(
                     "no override of {kind} in {scope} on {bridge}"

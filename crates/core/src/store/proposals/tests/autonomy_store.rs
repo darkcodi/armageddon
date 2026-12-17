@@ -224,3 +224,300 @@ fn v21_gains_a_stable_revision_without_changing_rules_or_countdowns() {
         .unwrap();
     denied(&mut store, &old, ApiErrorCode::Conflict, None);
 }
+
+#[test]
+fn only_authority_changes_in_a_hello_invalidate_a_dialog() {
+    let mut store = world();
+    let id = bridge("slack");
+    let mut h = hello_with("slack", world_kinds("slack"), &[("mentions", "Mentions")]);
+    store.set_hello(&id, &h, t("11:19")).unwrap();
+    let snapshot = version(&store);
+    store.set_heard(&id, t("11:20").into()).unwrap();
+    store.set_hello(&id, &h, t("11:20")).unwrap();
+    h.message = Some("caught up".into());
+    store.set_hello(&id, &h, t("11:20")).unwrap();
+    super::autonomy::dana_under(&mut store, "mentions");
+    assert_eq!(version(&store), snapshot);
+
+    let base = serde_json::to_value(&h).unwrap();
+    for path in [
+        "/account",
+        "/bridge/version",
+        "/base_url",
+        "/action_kinds/0/label",
+        "/action_kinds/0/preconditions",
+        "/scopes/0/label",
+        "/scopes/0/id",
+    ] {
+        let old = change(&store, Some("mentions"), Level::Auto);
+        let mut altered = base.clone();
+        altered["account"] = Value::Null;
+        *altered.pointer_mut(path).unwrap() = match path {
+            "/account" => json!({"id":"different"}),
+            "/base_url" => json!("http://127.0.0.1:47901"),
+            "/action_kinds/0/preconditions" => json!(["exists"]),
+            _ => json!("different"),
+        };
+        let next: Hello = serde_json::from_value(altered).unwrap();
+        store.set_hello(&id, &next, t("11:18")).unwrap();
+        assert_ne!(version(&store), old.revision, "{path}");
+        store.set_hello(&id, &h, t("11:18")).unwrap();
+        denied(&mut store, &old, ApiErrorCode::Conflict, None);
+    }
+}
+
+#[test]
+fn registration_edits_cover_the_environment_without_exposing_it() {
+    use crate::store::{CommandSpec, EnvValue, EnvVar};
+    let mut store = world();
+    let id = bridge("slack");
+    let mut cmd = CommandSpec {
+        program: "test".into(),
+        path: "/test".into(),
+        args: vec![],
+        cwd: None,
+        env: vec![EnvVar {
+            name: "TEST_ENVIRONMENT".into(),
+            value: EnvValue::Plain("fixture-only".into()),
+        }],
+    };
+    for value in ["fixture-only", "changed-value"] {
+        let prior = change(&store, None, Level::Ask);
+        cmd.env[0].value = EnvValue::Plain(value.into());
+        store
+            .update_bridge(&id, "slack", &Mode::Command(cmd.clone()))
+            .unwrap();
+        denied(&mut store, &prior, ApiErrorCode::Conflict, None);
+        let wire = serde_json::to_string(&store.autonomy().unwrap()).unwrap();
+        assert!(!wire.contains("TEST_ENVIRONMENT") && !wire.contains(value));
+    }
+    let old = change(&store, None, Level::Auto);
+    store.set_bridge_enabled(&id, false, t("11:20")).unwrap();
+    store.set_bridge_enabled(&id, true, t("11:20")).unwrap();
+    denied(&mut store, &old, ApiErrorCode::Conflict, None);
+    let old = change(&store, None, Level::Auto);
+    store.mark_bridge_removing(&id).unwrap();
+    denied(&mut store, &old, ApiErrorCode::Conflict, None);
+    let current = change(&store, None, Level::Auto);
+    denied(&mut store, &current, ApiErrorCode::NotFound, None);
+}
+
+#[test]
+fn invalid_changes_leave_the_revision_and_rules_intact() {
+    let mut store = world();
+    declare_scopes(&mut store);
+    for (target, within, level, confirmed, path) in [
+        (
+            "message.reply",
+            None,
+            Level::Countdown { seconds: 0 },
+            false,
+            "change.seconds",
+        ),
+        (
+            "message.reply",
+            None,
+            Level::Countdown { seconds: 3601 },
+            false,
+            "change.seconds",
+        ),
+        (
+            "message.reply",
+            None,
+            Level::Auto,
+            false,
+            "change.confirmed",
+        ),
+        (
+            "message.reply",
+            None,
+            Level::Never,
+            true,
+            "change.confirmed",
+        ),
+        (
+            "message.reply",
+            Some("project:PAY"),
+            Level::Ask,
+            false,
+            "change.scope",
+        ),
+        (
+            "ticket.transition",
+            None,
+            Level::Never,
+            false,
+            "change.kind",
+        ),
+        ("test.echo", None, Level::Never, false, "change.kind"),
+    ] {
+        let mut request = change(&store, within, level);
+        let AutonomyChange::Set {
+            kind: k,
+            confirmed: c,
+            ..
+        } = &mut request.change
+        else {
+            panic!()
+        };
+        *k = kind(target);
+        *c = confirmed;
+        denied(
+            &mut store,
+            &request,
+            ApiErrorCode::InvalidParams,
+            Some(path),
+        );
+    }
+    let missing = remove(&store, false);
+    denied(&mut store, &missing, ApiErrorCode::NotFound, None);
+}
+
+#[test]
+fn removal_requires_a_listed_kind_even_when_the_scope_has_gone() {
+    let mut store = world();
+    declare_scopes(&mut store);
+    set(
+        &mut store,
+        "slack",
+        "message.reply",
+        Some("mentions"),
+        Level::Never,
+    )
+    .unwrap();
+    let old = remove(&store, false);
+    store
+        .set_hello(
+            &bridge("slack"),
+            &hello("slack", world_kinds("splunk")),
+            t("11:18"),
+        )
+        .unwrap();
+    denied(&mut store, &old, ApiErrorCode::Conflict, None);
+    let hidden = remove(&store, false);
+    denied(
+        &mut store,
+        &hidden,
+        ApiErrorCode::InvalidParams,
+        Some("change.kind"),
+    );
+    store
+        .set_hello(
+            &bridge("slack"),
+            &hello("slack", world_kinds("slack")),
+            t("11:18"),
+        )
+        .unwrap();
+    let reset = change(&store, Some("mentions"), Level::Ask);
+    denied(
+        &mut store,
+        &reset,
+        ApiErrorCode::InvalidParams,
+        Some("change.scope"),
+    );
+    let remove = remove(&store, false);
+    apply(&mut store, &remove);
+    assert!(store.autonomy().unwrap().overrides.is_empty());
+}
+
+#[test]
+fn a_vendor_kind_has_a_base_level_but_legacy_overrides_can_only_be_removed() {
+    let mut store = world();
+    let vendor = kind("acme.do_thing");
+    let h = hello_with(
+        "slack",
+        json!([decl("test.echo",&[]),{"kind":vendor,"label":"Do it","payload_schema":{"type":"object"}}]),
+        &[("mentions", "Mentions")],
+    );
+    store.set_hello(&bridge("slack"), &h, t("11:10")).unwrap();
+    let mut request = change(&store, None, Level::Ask);
+    let AutonomyChange::Set { kind: k, .. } = &mut request.change else {
+        panic!()
+    };
+    *k = vendor.clone();
+    apply(&mut store, &request);
+    request.revision = version(&store);
+    let AutonomyChange::Set { scope: s, .. } = &mut request.change else {
+        panic!()
+    };
+    *s = Some(scope("mentions"));
+    denied(
+        &mut store,
+        &request,
+        ApiErrorCode::InvalidParams,
+        Some("change.scope"),
+    );
+    store.connection().execute("INSERT INTO autonomy_overrides (bridge_id,kind,scope,level,confirmed,set_at) VALUES ('slack','acme.do_thing','mentions','ask',0,0)",[]).unwrap();
+    request.revision = version(&store);
+    request.change = AutonomyChange::Remove {
+        bridge: bridge("slack"),
+        kind: vendor,
+        scope: scope("mentions"),
+        confirmed: false,
+    };
+    apply(&mut store, &request);
+    assert!(store.autonomy().unwrap().overrides.is_empty());
+}
+
+#[test]
+fn a_failure_after_writing_rolls_back_the_rule_version_and_deadline() {
+    let mut store = world();
+    set(
+        &mut store,
+        "slack",
+        "message.reply",
+        None,
+        Level::Countdown { seconds: 30 },
+    )
+    .unwrap();
+    reply(&mut store, "pending");
+    let old = (store.autonomy().unwrap(), dump(&store));
+    let request = change(&store, None, Level::Never);
+    store.connection().execute_batch("CREATE TEMP TRIGGER blocked BEFORE DELETE ON countdowns BEGIN SELECT RAISE(ABORT,'test rollback'); END;").unwrap();
+    assert!(matches!(
+        store.apply_autonomy(&request, t("11:20")),
+        Err(CallError::Store(_))
+    ));
+    assert_eq!((store.autonomy().unwrap(), dump(&store)), old);
+    store
+        .connection()
+        .execute_batch("DROP TRIGGER blocked")
+        .unwrap();
+    let out = apply(&mut store, &request);
+    assert_eq!(out.changed.len(), 1);
+}
+
+#[test]
+fn exhaustion_rotates_the_prefix_without_blocking_removal() {
+    let mut store = world();
+    store
+        .connection()
+        .execute(
+            "UPDATE autonomy_revision SET counter=9223372036854775806",
+            [],
+        )
+        .unwrap();
+    let old = change(&store, None, Level::Auto);
+    store.forget_bridge(&bridge("slack"), t("11:18")).unwrap();
+    let new = version(&store);
+    assert_ne!(
+        old.revision.as_str().split('-').next(),
+        new.as_str().split('-').next()
+    );
+    denied(&mut store, &old, ApiErrorCode::Conflict, None);
+}
+
+#[test]
+fn equal_writes_via_either_writer_invalidate_an_older_revision() {
+    let mut store = world();
+    for within in [None, Some("mentions")] {
+        declare_scopes(&mut store);
+        let request = change(&store, within, Level::Ask);
+        apply(&mut store, &request);
+        let again = change(&store, within, Level::Ask);
+        apply(&mut store, &again);
+        let old = change(&store, within, Level::Auto);
+        set(&mut store, "slack", "message.reply", within, Level::Ask).unwrap();
+        denied(&mut store, &old, ApiErrorCode::Conflict, None);
+    }
+}

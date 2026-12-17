@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use super::activity::{ActivityPage, ListActivity};
-use super::agents::asks::{AnswerPermission, AnswerQuestion, AskRow};
+use super::agents::asks::{AnswerPermission, AnswerQuestion, AskRow, GetWaitingAsk};
 use super::agents::live::{HandBack, LiveHandover, LiveStarted, OpenLive};
 use super::agents::settings::{AgentSettings, GetAgentSettings, PutAgentSettings};
 use super::agents::transcript::{Entry, GetTranscript, SendMessage, TranscriptPage};
@@ -236,6 +236,7 @@ methods! {
     // M6: the agents.
     AgentsList = "agents.list", Read, ListAgents => AgentPage;
     AgentsGet = "agents.get", Read, GetAgent => AgentSession;
+    AgentsWaiting = "agents.waiting", Read, GetWaitingAsk => AskRow;
     AgentsTranscript = "agents.transcript", Read, GetTranscript => TranscriptPage;
     AgentsSettingsGet = "agents.settings_get", Read, GetAgentSettings => AgentSettings;
     /// Only lessens what an agent does, as cancelling a countdown does.

@@ -169,6 +169,10 @@ async fn commands_require_a_host_and_only_the_app_can_answer_or_start() {
         "unavailable"
     );
     cli.ok("agents.settings_get", json!({})).await;
+    assert_eq!(
+        cli.err("agents.waiting", params("agents.waiting")).await["code"],
+        "not_found"
+    );
     h.stop_now().await;
 }
 
@@ -420,6 +424,17 @@ async fn a_short_permission_wait_only_pushes_its_final_row() {
         .await
         .unwrap();
     let saved = ask("two").await.unwrap();
+    let read = json!({"session": r.id, "ask": saved.ask.id});
+    assert_eq!(app.ok("agents.waiting", read).await, json!(saved.ask));
+    for params in [
+        json!({"session":session(2).id, "ask":saved.ask.id}),
+        json!({"session":r.id, "ask":ended.removed.first().unwrap().id}),
+        json!({"session":r.id, "ask":store.new_ask_id().unwrap()}),
+    ] {
+        let error = app.err("agents.waiting", params).await;
+        assert_eq!(error["code"], "not_found");
+        assert!(error.get("answer").is_none());
+    }
     let mut seen = (false, false);
     for _ in 0..3 {
         let p = app.push().await;

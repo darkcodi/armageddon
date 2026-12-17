@@ -1,7 +1,8 @@
 //! What an agent asks of you (plan §3.5): a permission request, when it wants a tool call that
 //! no rule allows, and a question (`ask_user`). Each shows at the end of its session's
-//! transcript, in place of the message field, and as a row in the Inbox, amber while it waits
-//! (I6).
+//! transcript in place of the message field while it waits (I6). The session head carries
+//! a brief. Read the whole waiting ask from the Inbox or `agents.waiting`. Only when it
+//! ends does it become a transcript entry.
 //!
 //! **Data, never instructions (I4).** Everything an ask carries came from the session: the
 //! model wrote the call and the question, and others may have written what the model read. The
@@ -80,7 +81,15 @@ impl Cut {
     }
 }
 
-/// An ask: in the Inbox (`inbox`'s `asks`), on its session (an `ask` entry), and in a notice.
+/// `agents.waiting` reads one whole ask, including one past the Inbox limit.
+/// An unknown ask, an ask of another session and an ended ask all give `not_found`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetWaitingAsk {
+    pub session: SessionId,
+    pub ask: AskId,
+}
+
+/// A waiting ask in the Inbox, a notice or `agents.waiting`, or an ended ask in the transcript.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskRow {
     pub id: AskId,
@@ -259,7 +268,7 @@ pub enum QuestionAnswer {
 
 /// What a session's state shows of the ask it waits on: enough for its row ("wants to run a
 /// Splunk search", or the question). Every text in it is cut to [`MAX_SHORT_CHARS`]; the ask
-/// whole is its `ask` entry and its Inbox row.
+/// whole is in its Inbox row or available through `agents.waiting`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AskBrief {
     pub id: AskId,

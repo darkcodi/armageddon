@@ -5,6 +5,7 @@
 //! | --- | --- | --- |
 //! | `agents.list` | read | finished sessions, a page older than the `agents` snapshot's |
 //! | `agents.get` | read | a session's head and its newest entries |
+//! | `agents.waiting` | read | one whole ask still waiting on that session |
 //! | `agents.transcript` | read | older entries |
 //! | `agents.settings_get` | read | Settings → Agents |
 //! | `agents.stop` | operate | stops a session: it only lessens what an agent does |

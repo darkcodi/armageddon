@@ -948,6 +948,7 @@ mod tests {
                 AutonomyRemoveOverride,
                 AgentsList,
                 AgentsGet,
+                AgentsWaiting,
                 AgentsTranscript,
                 AgentsSettingsGet,
                 AgentsStop,

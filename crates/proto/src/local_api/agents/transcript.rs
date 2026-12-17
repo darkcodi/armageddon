@@ -44,7 +44,7 @@ pub const MAX_DIFF_LINE_CHARS: usize = 500;
 pub const SESSION_ENTRIES: u32 = 50;
 
 /// One entry, numbered from 1 within its session. A push of an entry whose `n` is held
-/// replaces it: words as they stream, a tool row once its call ends, an ask once answered.
+/// replaces it: words as they stream, or a tool row once its call ends.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub n: u64,
@@ -75,7 +75,7 @@ pub enum EntryWhat {
     You {
         text: String,
     },
-    /// A permission request or a question, with how it was answered.
+    /// A permission request or question once answered, withdrawn or expired.
     Ask {
         ask: Box<AskRow>,
     },

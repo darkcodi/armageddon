@@ -111,6 +111,7 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         Method::Hello
         | Method::AgentsList
         | Method::AgentsGet
+        | Method::AgentsWaiting
         | Method::AgentsTranscript
         | Method::AgentsSettingsGet
         | Method::AgentsStop
@@ -225,6 +226,7 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         | Params::AutonomyRemoveOverride(_)) => super::proposals::call(ctx, params).await,
         params @ (Params::AgentsList(_)
         | Params::AgentsGet(_)
+        | Params::AgentsWaiting(_)
         | Params::AgentsTranscript(_)
         | Params::AgentsSettingsGet(_)
         | Params::AgentsStop(_)

@@ -20,6 +20,14 @@ pub(super) async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             })
             .await
         }
+        Params::AgentsWaiting(p) => {
+            stored(ctx, move |s| {
+                s.ask_row(&p.ask)?
+                    .filter(|row| row.session == p.session && row.state.needs_you())
+                    .ok_or(AgentsError::NotFound("waiting ask"))
+            })
+            .await
+        }
         Params::AgentsTranscript(p) => stored(ctx, move |s| s.transcript(&p)).await,
         Params::AgentsSettingsGet(_) => stored(ctx, |s| s.agent_settings()).await,
         Params::AgentsSettingsPut(p) => {

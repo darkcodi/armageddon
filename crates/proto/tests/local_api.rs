@@ -80,7 +80,9 @@ fn result_again(method: Method, value: &Value) -> Value {
         again::<C::Result>(value)
     }
     use armageddon_proto::local_api::activity::ListActivity;
-    use armageddon_proto::local_api::agents::asks::{AnswerPermission, AnswerQuestion};
+    use armageddon_proto::local_api::agents::asks::{
+        AnswerPermission, AnswerQuestion, GetWaitingAsk,
+    };
     use armageddon_proto::local_api::agents::live::{HandBack, LiveStarted, OpenLive};
     use armageddon_proto::local_api::agents::settings::{GetAgentSettings, PutAgentSettings};
     use armageddon_proto::local_api::agents::transcript::{GetTranscript, SendMessage};
@@ -159,6 +161,7 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::AutonomyRemoveOverride => of::<RemoveOverride>(value),
         Method::AgentsList => of::<ListAgents>(value),
         Method::AgentsGet => of::<GetAgent>(value),
+        Method::AgentsWaiting => of::<GetWaitingAsk>(value),
         Method::AgentsTranscript => of::<GetTranscript>(value),
         Method::AgentsSettingsGet => of::<GetAgentSettings>(value),
         Method::AgentsStop => of::<StopAgent>(value),
@@ -852,6 +855,7 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("autonomy.remove_override", Decide),
         ("agents.list", Read),
         ("agents.get", Read),
+        ("agents.waiting", Read),
         ("agents.transcript", Read),
         ("agents.settings_get", Read),
         ("agents.stop", Operate),
@@ -2188,7 +2192,7 @@ fn the_m6_fixtures_tell_the_frames_story() {
     assert_eq!(
         kinds,
         [
-            "words", "tool", "tool", "tool", "words", "diff", "tool", "words", "ask"
+            "words", "tool", "tool", "tool", "words", "diff", "tool", "words"
         ]
     );
     // "Ran saved search checkout-p95 · 1,204 events 2.1 s", "· 3 files 0.6 s", "0.1 s".
@@ -2228,7 +2232,12 @@ fn the_m6_fixtures_tell_the_frames_story() {
     );
     // "Investigator wants to run a Splunk search · 3 min": the same ask in the Inbox and in a
     // notice, with Always allow offered.
-    let ask = &entries[8]["what"]["ask"];
+    let ask = &result_of("agents.waiting");
+    let request = params_in("agents.waiting");
+    assert_eq!(request["session"], session["head"]["id"]);
+    assert_eq!(request["ask"], session["head"]["state"]["ask"]["id"]);
+    assert_eq!(ask["session"], request["session"]);
+    assert_eq!(ask["id"], request["ask"]);
     assert_eq!(age(&ask["asked_at"]), 3);
     assert_eq!(ask["state"]["state"], "waiting");
     assert_eq!(

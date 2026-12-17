@@ -230,7 +230,11 @@ impl Conn {
         }
         let params = match Params::parse(&request) {
             Ok(params) => params,
-            Err(error) => {
+            Err(mut error) => {
+                // A serde diagnostic can quote rejected credential input.
+                if method == Method::BridgesEditConnection {
+                    error.message = "Check the connection details.".into();
+                }
                 self.answer(Response::error(id, error)).await;
                 return;
             }

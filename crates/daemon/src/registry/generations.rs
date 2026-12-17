@@ -90,22 +90,37 @@ impl Drop for Pending {
     }
 }
 
+pub(super) enum Purpose<'a> {
+    Register(&'a BridgeId),
+    Edit,
+    Change,
+}
+
 impl Registry {
     pub(super) async fn stage(
         &self,
         basis: &KeyringBasis,
         item: &BridgeSecrets,
-        registering: Option<&BridgeId>,
+        purpose: Purpose<'_>,
     ) -> Result<Pending, RegistryError> {
         let permit = WRITERS
             .try_acquire()
             .map_err(|_| RegistryError::KeyringTimeout)?;
+        let editing = matches!(purpose, Purpose::Edit);
         let registry = self.me.clone();
         let runtime = Handle::current();
         let basis = basis.clone();
         let mut pending = self
             .store
             .call(move |s| {
+                if editing {
+                    let Some(owner) = registry.upgrade() else {
+                        return Ok(None);
+                    };
+                    if !owner.edit_published(s, &basis)? {
+                        return Ok(None);
+                    }
+                }
                 Ok(s.stage_keyring(&basis)?.and_then(|stage| {
                     let lease = Lease::take(stage.user())?;
                     Some(Pending {
@@ -139,7 +154,7 @@ impl Registry {
             Err(_) => {
                 // Preserve the fast duplicate-registration refusal until the
                 // original write finishes. No caller waits for its prompt.
-                if let Some(id) = registering {
+                if let Purpose::Register(id) = purpose {
                     self.undoing
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)

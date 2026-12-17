@@ -149,7 +149,7 @@ pub struct Executor {
     me: Weak<Executor>,
 }
 
-fn facts_match(known: &Known, row: &StoredHello) -> bool {
+pub(crate) fn facts_match(known: &Known, row: &StoredHello) -> bool {
     known.facts == HelloFacts::from_hello(&row.hello, row.received_at.into())
 }
 

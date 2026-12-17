@@ -19,13 +19,14 @@
 //! | `id` | `bridges.register` | not in SPEC §6.3's grammar |
 //! | `id` | `bridges.token` | a command-mode bridge: its token is never shown |
 //! | `id` | `bridges.restart` | a URL-mode bridge: whoever runs it restarts it |
-//! | `name` | `register`, `update` | empty |
-//! | `mode.program` | `register`, `update` | empty, relative, not on the daemon's PATH, or NUL |
-//! | `mode.args[i]` | `register`, `update` | holds NUL |
-//! | `mode.cwd` | `register`, `update` | relative, or `~/` with no HOME |
-//! | `mode.env[i].name` | `register`, `update` | empty, `=` or NUL, `ARMAGEDDON_*`, or given twice |
-//! | `mode.env[i].value` | `register`, `update` | NUL; or no value, with none to keep |
-//! | `mode.base_url` | `register`, `update` | not a loopback URL (the params' own check) |
+//! | `mode` | `edit_connection` | changing between a URL and a command |
+//! | `name` | `register`, `update`, `edit_connection` | empty |
+//! | `mode.program` | `register`, `update`, `edit_connection` | empty, relative, not on the daemon's PATH, or NUL |
+//! | `mode.args[i]` | `register`, `update`, `edit_connection` | holds NUL |
+//! | `mode.cwd` | `register`, `update`, `edit_connection` | relative, or `~/` with no HOME |
+//! | `mode.env[i].name` | `register`, `update`, `edit_connection` | empty, `=` or NUL, `ARMAGEDDON_*`, or given twice |
+//! | `mode.env[i].value` | `register`, `update`, `edit_connection` | NUL; or no value, with none to keep |
+//! | `mode.base_url` | `register`, `update`, `edit_connection` | not a loopback URL (the params' own check) |
 //! | `scopes[i]` | `bridges.scan_now` | not one of the bridge's scopes |
 //! | `from` | `coverage` | not before `to` |
 //! | `text`, `to`, `before` | `search.query` | no words or overlong, invalid interval, or a cursor outside this section and query |
@@ -104,8 +105,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
     match method {
         // Only with `--dev`.
         Method::DevPropose => dev,
-        // Keep Edit closed until the registry can switch credentials atomically.
-        Method::BridgesEditConnection => false,
         Method::Hello
         | Method::BriefingsGet
         | Method::BriefingsSeen
@@ -133,6 +132,7 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::BridgesList
         | Method::BridgesGet
         | Method::BridgesRegister
+        | Method::BridgesEditConnection
         | Method::BridgesUpdate
         | Method::BridgesSetEnabled
         | Method::BridgesRegenerateToken
@@ -269,9 +269,19 @@ pub(super) async fn call(
             bridges: ctx.topics.bridges().await.map_err(stopping)?,
         }),
         Params::BridgesGet(p) => ok(&bridge(ctx, &p.id).await?),
-        Params::BridgesEditConnection(_) => Err(ApiError::unknown_method(
-            Method::BridgesEditConnection.as_str(),
-        )),
+        Params::BridgesEditConnection(p) => {
+            let change = Changed {
+                id: p.id.clone(),
+                name: p.name,
+                mode: new_mode(p.mode),
+            };
+            ctx.registry
+                .edit_connection(change, p.revision)
+                .await
+                .map_err(edit_error)?;
+            spawned(ctx, &p.id).await;
+            ok(&Empty {})
+        }
         Params::BridgesRegister(p) => {
             let id = register(ctx, p).await?;
             ok(&bridge(ctx, &id).await?)
@@ -537,6 +547,44 @@ fn new_mode(mode: NewMode) -> RegistryMode {
                 })
                 .collect(),
         },
+    }
+}
+
+/// No backend text, command, environment name or value goes into an edit
+/// response or log. The app can act on the path and typed keyring failure.
+fn edit_error(error: RegistryError) -> ApiError {
+    use ApiErrorCode as C;
+    if let Some(failure) = error.keyring_failure() {
+        return ApiError::keyring(failure, "The keyring could not complete this edit.");
+    }
+    match error {
+        RegistryError::Invalid { path, .. } => {
+            ApiError::invalid_params(Some(path), "Check the connection details.")
+        }
+        RegistryError::Unknown(_) | RegistryError::Changed | RegistryError::Removing(_) => {
+            ApiError::new(
+                C::Conflict,
+                "The connection changed. Reload it before editing.",
+            )
+        }
+        RegistryError::SecretMissing(_) => ApiError::new(
+            C::Unavailable,
+            "Re-enter missing secret values before saving.",
+        ),
+        RegistryError::TokenMissing(_) => ApiError::new(
+            C::Unavailable,
+            "Restore the missing keyring item before saving.",
+        ),
+        RegistryError::Store(StoreCallError::Store(
+            armageddon_core::store::StoreError::KeyringFull,
+        )) => ApiError::new(
+            C::Unavailable,
+            "The keyring needs to finish clearing old entries.",
+        ),
+        _ => ApiError::new(
+            C::Internal,
+            "The connection edit could not be confirmed. Reload the bridge.",
+        ),
     }
 }
 

@@ -33,11 +33,14 @@ use armageddon_core::clock::Clock;
 use armageddon_core::secrets::{self, BridgeSecrets, SecretValue, Secrets, SecretsError};
 use armageddon_core::store::{
     CommandSpec, EnvValue, EnvVar, KeyringApplied, KeyringBasis, KeyringChange, Mode, Registration,
+    Store, StoreError,
 };
 use armageddon_core::token::{Digest, Token};
 use armageddon_proto::local_api::KeyringFailure;
+use armageddon_proto::local_api::autonomy::AutonomyRevision;
 use armageddon_proto::local_api::bridges::{BlockedReason, StopReason};
 use armageddon_proto::{BridgeId, LoopbackUrl};
+use generations::Purpose;
 
 use crate::executor::Carrier;
 use crate::links::{LinkStatus, Links, Registered};
@@ -292,7 +295,7 @@ impl RegistryError {
 struct Checked {
     mode: Mode,
     given: BTreeMap<String, SecretValue>,
-    kept: Vec<String>,
+    kept: Vec<(usize, String)>,
 }
 
 /// An id taken by a registration under way, from its acceptance until the bridge is in the map
@@ -510,7 +513,7 @@ impl Registry {
             env: checked.given,
         };
 
-        let pending = self.stage(&basis, &item, Some(&id)).await?;
+        let pending = self.stage(&basis, &item, Purpose::Register(&id)).await?;
         let item = self
             .activate(
                 basis,
@@ -546,12 +549,60 @@ impl Registry {
     /// Changed credentials are staged as one complete item. The new
     /// command and the slot it reads become current in the same commit.
     pub async fn update(&self, changed: Changed) -> Result<Bridge, RegistryError> {
+        self.change(changed, None).await
+    }
+
+    /// A reviewed edit never changes the registration's mode. The same
+    /// per-id lock covers admission, the keyring, publication and restart.
+    pub(crate) async fn edit_connection(
+        &self,
+        changed: Changed,
+        revision: AutonomyRevision,
+    ) -> Result<(), RegistryError> {
+        self.change(changed, Some(revision)).await.map(|_| ())
+    }
+
+    async fn change(
+        &self,
+        changed: Changed,
+        review: Option<AutonomyRevision>,
+    ) -> Result<Bridge, RegistryError> {
         let id = changed.id;
-        let name = check_name(&changed.name)?;
         let lock = self.lock_for(&id);
         let _guard = lock.lock().await;
-        let bridge = self.live(&id)?;
+        let bridge = match &review {
+            Some(_) => self.live(&id).map_err(|_| RegistryError::Changed)?,
+            None => self.live(&id)?,
+        };
         let old = &bridge.registration;
+        let basis = if let Some(revision) = review.clone() {
+            let registry = self.me.clone();
+            let row = id.clone();
+            self.store
+                .call(move |s| {
+                    let Some(basis) = s.guarded_keyring_basis(&row, &revision)? else {
+                        return Ok(None);
+                    };
+                    let Some(registry) = registry.upgrade() else {
+                        return Ok(None);
+                    };
+                    Ok(registry.edit_published(s, &basis)?.then_some(basis))
+                })
+                .await?
+                .ok_or(RegistryError::Changed)?
+        } else {
+            self.basis(&id, Some(&bridge)).await?
+        };
+        if review.is_some()
+            && matches!(changed.mode, NewMode::Command { .. })
+                != matches!(old.mode, Mode::Command(_))
+        {
+            return Err(RegistryError::invalid(
+                "mode",
+                "the connection type cannot change",
+            ));
+        }
+        let name = check_name(&changed.name)?;
         let old_spec = match &old.mode {
             Mode::Command(spec) => Some(spec),
             Mode::Url(_) => None,
@@ -561,15 +612,36 @@ impl Registry {
             old_spec.is_some_and(|s| s.env.iter().any(|v| v.value == EnvValue::Secret));
         let command = matches!(checked.mode, Mode::Command(_));
         let must_read = had_secrets || !checked.given.is_empty() || (command && old.enabled);
-        let basis = self.basis(&id, Some(&bridge)).await?;
         let (item, pending) = if must_read {
-            let old_item = self.read_item(&id, self.interactive_timeout).await?;
+            // A failed edit must not change the running bridge's status.
+            let old_item = if review.is_some() {
+                self.read_optional(&id, self.interactive_timeout)
+                    .await?
+                    .ok_or_else(|| RegistryError::TokenMissing(id.clone()))?
+            } else {
+                self.read_item(&id, self.interactive_timeout).await?
+            };
+            // A readable item from another registration must never switch
+            // the live token as a side effect of editing a command.
+            if review.is_some() {
+                let owner = self.resolve(old_item.token.expose());
+                if owner.as_ref().is_some_and(|other| other != &id)
+                    || (owner.is_none() && self.mapped(&id))
+                {
+                    return Err(RegistryError::Changed);
+                }
+            }
             let mut env = checked.given;
-            for name in checked.kept {
-                let value = old_item
-                    .env
-                    .get(&name)
-                    .ok_or_else(|| RegistryError::SecretMissing(name.clone()))?;
+            for (i, name) in checked.kept {
+                let Some(value) = old_item.env.get(&name) else {
+                    if review.is_some() {
+                        return Err(RegistryError::invalid(
+                            format!("mode.env[{i}].value"),
+                            "a value is needed",
+                        ));
+                    }
+                    return Err(RegistryError::SecretMissing(name));
+                };
                 env.insert(name, value.clone());
             }
             let changed = env != old_item.env;
@@ -578,7 +650,12 @@ impl Registry {
                 env,
             };
             let pending = if changed {
-                Some(self.stage(&basis, &item, None).await?)
+                let purpose = if review.is_some() {
+                    Purpose::Edit
+                } else {
+                    Purpose::Change
+                };
+                Some(self.stage(&basis, &item, purpose).await?)
             } else {
                 None
             };
@@ -587,9 +664,12 @@ impl Registry {
             (None, None)
         };
 
+        // A guarded connection change also retires pushes and the old
+        // client while the replacement command gets ready to say hello.
+        let editing = review.is_some();
         let moved = match (&old.mode, &checked.mode) {
             (Mode::Url(a), Mode::Url(b)) => a != b,
-            (Mode::Command(_), Mode::Command(_)) => false,
+            (Mode::Command(a), Mode::Command(b)) => editing && (a != b || pending.is_some()),
             _ => true,
         };
         let retire = if moved { self.caller(&id) } else { None };
@@ -597,15 +677,25 @@ impl Registry {
             .activate(
                 basis,
                 pending,
-                KeyringChange::Update {
-                    name,
-                    mode: checked.mode,
+                match review {
+                    Some(revision) => KeyringChange::Edit {
+                        revision,
+                        name,
+                        mode: checked.mode,
+                    },
+                    None => KeyringChange::Update {
+                        name,
+                        mode: checked.mode,
+                    },
                 },
                 move |registry, applied| {
                     if let Some(caller) = retire {
                         caller.retire(Retired::Moved);
                     }
                     let id = applied.registration.id.clone();
+                    if moved && editing {
+                        registry.links.hello_unpublished(&id);
+                    }
                     registry.modify(&id, |b| {
                         b.registration = applied.registration;
                         b.user = applied.user;
@@ -773,7 +863,7 @@ impl Registry {
         let read = started.elapsed();
         let token = Token::generate().map_err(|e| RegistryError::Random(e.to_string()))?;
         let item = BridgeSecrets { token, env };
-        let pending = self.stage(&basis, &item, None).await?;
+        let pending = self.stage(&basis, &item, Purpose::Change).await?;
         let item = self
             .activate(
                 basis,
@@ -1049,7 +1139,7 @@ impl Registry {
                         }
                         (Some(value), false) => EnvValue::Plain(value),
                         (None, true) if was_secret(&var.name) => {
-                            kept.push(var.name.clone());
+                            kept.push((i, var.name.clone()));
                             EnvValue::Secret
                         }
                         (None, _) => {
@@ -1264,6 +1354,28 @@ impl Registry {
         Ok(basis)
     }
 
+    /// Check the exact registration and slot behind the display. A bridge
+    /// that has never declared itself can still be repaired. If a current
+    /// declaration exists, the display must agree with it. A stopped command
+    /// needs no live process to edit its connection.
+    fn edit_published(&self, s: &Store, basis: &KeyringBasis) -> Result<bool, StoreError> {
+        let Some(old) = basis.registration() else {
+            return Ok(false);
+        };
+        if self
+            .get(&old.id)
+            .is_none_or(|b| b.registration != *old || Some(b.user) != basis.user())
+        {
+            return Ok(false);
+        }
+        let Some(row) = s.hellos()?.into_iter().find(|h| h.bridge == old.id) else {
+            return Ok(true);
+        };
+        Ok(self.links.known(&old.id).is_some_and(|known| {
+            known.base_url == row.hello.base_url && crate::executor::facts_match(&known, &row)
+        }))
+    }
+
     /// Publish the selected slot and token before the next writer can see
     /// the new revision, even if the caller never polls its reply. No keyring
     /// operation or process restart runs on this thread.
@@ -1280,6 +1392,18 @@ impl Registry {
                 let Some(owner) = owner.upgrade() else {
                     return Ok(None);
                 };
+                // Refuse a stale edit before fencing any queued call. Core
+                // repeats the comparison inside the activation transaction.
+                if let KeyringChange::Edit { revision, .. } = &change {
+                    let Some(old) = basis.registration() else {
+                        return Ok(None);
+                    };
+                    if s.guarded_keyring_basis(&old.id, revision)?.as_ref() != Some(&basis)
+                        || !owner.edit_published(s, &basis)?
+                    {
+                        return Ok(None);
+                    }
+                }
                 // An enabled command update restarts its process even
                 // if only the name changed. A URL rename keeps its sender.
                 let retiring = basis.registration().filter(|old| match &change {

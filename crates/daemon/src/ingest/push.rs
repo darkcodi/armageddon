@@ -61,8 +61,9 @@ impl Ingest {
                 error: r.error,
                 body: Some(r.inflated),
             })?;
+        let at = self.clock.now();
         caller
-            .publish(|| self.links.heard(&caller.id, self.clock.now()))
+            .publish(|| self.links.heard(&caller.id, at))
             .map_err(|e| sized(e, read.bytes.len()))?;
         Ok(Push {
             caller,
@@ -153,10 +154,9 @@ pub async fn hello(State(ingest): State<Ingest>, request: Request) -> Response {
     let result = hello_inner(&ingest, request).await;
     if let (Err(stop), Some(caller)) = (&result, caller)
         && let Some(refusal) = refusal(&stop.error, ingest.clock.now())
+        && let Err(e) = caller.publish(|| ingest.links.hello_refused(&caller.id, refusal))
     {
-        if let Err(e) = caller.publish(|| ingest.links.hello_refused(&caller.id, refusal)) {
-            return with_size(e.into_response(), stop.body);
-        }
+        return with_size(e.into_response(), stop.body);
     }
     answer(result)
 }
@@ -580,17 +580,13 @@ pub async fn status(State(ingest): State<Ingest>, request: Request) -> Response 
                 if !s.has_hello(&id)? {
                     return Ok(Err(ApiError::hello_required()));
                 }
-                Ok(caller.publish(|| {
-                    board.set(
-                        &id,
-                        BridgeStatus {
-                            state: parsed.state,
-                            message: parsed.message,
-                            until: parsed.until,
-                            at: clock.now(),
-                        },
-                    )
-                }))
+                let status = BridgeStatus {
+                    state: parsed.state,
+                    message: parsed.message,
+                    until: parsed.until,
+                    at: clock.now(),
+                };
+                Ok(caller.publish(|| board.set(&id, status)))
             })
             .await;
         result.map(|()| size).map_err(|e| sized(e, size))

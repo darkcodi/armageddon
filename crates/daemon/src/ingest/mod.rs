@@ -294,6 +294,83 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn coverage_queued_behind_disable_cannot_read_even_before_registry_publication() {
+        use crate::daemon::{Config, Daemon, Tuning};
+        use crate::registry::{NewBridge, NewMode};
+        use crate::timer::SystemTimer;
+        use armageddon_core::{clock::SystemClock, secrets::MemorySecrets};
+
+        let dir = tempfile::tempdir().unwrap();
+        let d = Daemon::start(Config {
+            data_dir: dir.path().join("data"),
+            socket: dir.path().join("run/api.sock"),
+            listen: ([127, 0, 0, 1], 0).into(),
+            secrets: Arc::new(MemorySecrets::new()),
+            timer: Arc::new(SystemTimer),
+            app_path: None,
+            tuning: Tuning::default(),
+        })
+        .await
+        .unwrap();
+        let registry = d.registry();
+        let bridge = registry
+            .register(NewBridge {
+                id: Some("test".into()),
+                name: "Test".into(),
+                enabled: true,
+                mode: NewMode::Url {
+                    url: "http://127.0.0.1:1".into(),
+                },
+            })
+            .await
+            .unwrap()
+            .registration
+            .id;
+        let token = registry.token(&bridge).await.unwrap();
+        let request = Request::get("/v1/coverage")
+            .header("authorization", format!("Bearer {}", token.expose()))
+            .body(Body::empty())
+            .unwrap();
+        let routes = router(Ingest {
+            registry: registry.clone(),
+            links: registry.links().clone(),
+            store: d.store().clone(),
+            executor: d.executor().clone(),
+            status: Arc::new(StatusBoard::new()),
+            clock: Arc::new(SystemClock),
+            body_timeout: Duration::from_secs(10),
+            push_timeout: Duration::from_secs(10),
+        });
+        {
+            let (release, wait) = std::sync::mpsc::channel();
+            let held = d.store().call(move |_| {
+                wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(())
+            });
+            let off = registry.set_enabled(&bridge, false);
+            let coverage = routes.oneshot(request);
+            tokio::pin!(held, off, coverage);
+            // Poll each through its enqueue, in order. No writer job can
+            // finish until the authenticated GET is waiting behind disable.
+            tokio::select! {
+                biased;
+                _ = &mut held => panic!("writer was not held"),
+                _ = &mut off => panic!("disable did not wait for writer"),
+                _ = &mut coverage => panic!("coverage did not wait for writer"),
+                () = std::future::ready(()) => {}
+            }
+            release.send(()).unwrap();
+            held.await.unwrap();
+            let response = coverage.await.unwrap();
+            assert!(registry.get(&bridge).unwrap().registration.enabled);
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.headers()["retry-after"], "60");
+            off.await.unwrap();
+        }
+        d.stop().await;
+    }
+
     /// What a router answers to `GET path`: its status and its §16.1 body.
     async fn answer(router: Router, path: &str) -> (StatusCode, armageddon_proto::ErrorBody) {
         let request = Request::get(path).body(Body::empty()).unwrap();

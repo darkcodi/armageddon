@@ -143,6 +143,7 @@ async fn rotation_rejects_a_parsed_hello_and_the_second_outcome_job() {
     d.hello(&token, URL).await;
     for (path, body) in [
         ("/v1/hello", hello(URL)),
+        ("/v1/hello", hello("http://127.0.0.1:47901")),
         (
             "/v1/outcomes",
             json!({"outcomes":[common::spec_json("12.5").remove(0)]}),
@@ -170,6 +171,68 @@ async fn rotation_rejects_a_parsed_hello_and_the_second_outcome_job() {
 }
 
 #[tokio::test]
+async fn the_mode_change_is_effective_before_registry_publication() {
+    let (_dir, d, token) = ready(config()).await;
+    d.hello(&token, URL).await;
+    let bridge = id("slack");
+    let next = "http://127.0.0.1:47901";
+    let (release, wait) = std::sync::mpsc::channel();
+    let (ready, held) = tokio::sync::oneshot::channel();
+    let store = d.store.clone();
+    let blocker = tokio::spawn(async move {
+        store
+            .call(move |_| {
+                ready.send(()).unwrap();
+                wait.recv_timeout(10 * SECOND).unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+    held.await.unwrap();
+    let change = d.registry.update(Changed {
+        id: bridge.clone(),
+        name: "Test".into(),
+        mode: NewMode::Url { url: next.into() },
+    });
+    {
+        tokio::pin!(change);
+        // Queue the update, but stop polling it until the next writer job
+        // proves the database has changed. The old mode is still in memory.
+        tokio::select! {
+            biased;
+            _ = &mut change => panic!("update did not wait for the writer"),
+            () = std::future::ready(()) => {}
+        }
+        release.send(()).unwrap();
+        blocker.await.unwrap();
+        let rows = d.store.call(|s| s.bridges()).await.unwrap();
+        assert_ne!(
+            rows[0].mode,
+            d.registry.get(&bridge).unwrap().registration.mode
+        );
+        assert_eq!(d.get("/v1/coverage", &token).await.status, 503);
+        assert_eq!(d.post("/v1/hello", &token, &hello(URL)).await.status, 503);
+        change.await.unwrap();
+    }
+    d.hello(&token, next).await;
+    d.close().await;
+}
+
+#[tokio::test]
+async fn unchanged_token_on_command_restart_keeps_the_accepted_push() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = start(dir.path(), Arc::default(), config()).await;
+    let token = d.register_command("slack").await;
+    d.hello(&token, URL).await;
+    let old = Held::open(d.server.local_addr(), &token, "/v1/events", events(8..9)).await;
+    d.registry.restart(&id("slack")).await.unwrap();
+    assert_eq!(old.finish().await, 200);
+    assert!(stored(&d, "slack", "slack:msg:D1:8.0").await.is_some());
+    d.close().await;
+}
+
+#[tokio::test]
 async fn a_parsed_hello_cannot_reinstate_the_old_endpoint() {
     let (_dir, d, token) = ready(config()).await;
     let bridge = id("slack");
@@ -191,5 +254,65 @@ async fn a_parsed_hello_cannot_reinstate_the_old_endpoint() {
     assert_eq!(answer.status, 503);
     assert!(d.links.known(&bridge).is_none());
     d.hello(&token, next).await;
+    d.close().await;
+}
+
+/// A clock for one private server. Hold its writer at the first timestamp
+/// inside the job, after admission and before publishing its result.
+struct WriterClock {
+    calls: std::sync::atomic::AtomicUsize,
+    ready: tokio::sync::Notify,
+    wait: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl armageddon_core::clock::Clock for WriterClock {
+    fn now(&self) -> jiff::Timestamp {
+        if self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+            self.ready.notify_one();
+            self.wait.lock().unwrap().recv_timeout(10 * SECOND).unwrap();
+        }
+        jiff::Timestamp::now()
+    }
+}
+
+#[tokio::test]
+async fn rotation_after_writer_admission_keeps_the_commit_but_not_the_old_live_hello() {
+    let (_dir, d, token) = ready(config()).await;
+    let bridge = id("slack");
+    let (release, wait) = std::sync::mpsc::channel();
+    let clock = Arc::new(WriterClock {
+        calls: Default::default(),
+        ready: Default::default(),
+        wait: std::sync::Mutex::new(wait),
+    });
+    let server = IngestServer::bind(
+        config(),
+        d.registry.clone(),
+        d.store.clone(),
+        d.status.clone(),
+        clock.clone(),
+        d.executor.clone(),
+    )
+    .await
+    .unwrap();
+    let held = Held::open(server.local_addr(), &token, "/v1/hello", hello(URL)).await;
+    let (status, fresh) = tokio::join!(held.finish(), async {
+        tokio::time::timeout(5 * SECOND, clock.ready.notified())
+            .await
+            .unwrap();
+        let fresh = d.registry.regenerate(&bridge).await.unwrap().unwrap();
+        release.send(()).unwrap();
+        fresh
+    });
+    assert_eq!(status, 401);
+    assert!(d.store.call(|s| s.has_hello(&id("slack"))).await.unwrap());
+    assert!(d.status.get(&bridge).is_none());
+    assert!(d.links.known(&bridge).is_none());
+    assert!(matches!(
+        d.registry.status(&bridge).unwrap().status,
+        BridgeStatus::Starting { .. }
+    ));
+    d.hello(&fresh, URL).await;
+    server.shutdown().await;
     d.close().await;
 }

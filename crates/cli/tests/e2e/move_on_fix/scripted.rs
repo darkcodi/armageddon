@@ -8,9 +8,15 @@ fn update() -> Value {
         "playbook":"none", "why_now":"The pipeline passed."}]})
 }
 
+pub(super) fn script() -> Value {
+    let answer = json!({"type":"result","subtype":"success","is_error":false,
+        "total_cost_usd":0.001,"structured_output":update()});
+    json!({"inference":[{"emit":answer}]})
+}
+
 // The replay record uses the host's wall clock. Bind it to the stored
 // pipeline sequence instead of guessing the record's time.
-async fn triaged(e: &E2e, seq: i64) {
+pub(super) async fn triaged(e: &E2e, seq: i64) {
     e.until("bridges", "triage of pipeline #5531", async |_| {
         let cursor = e
             .running()
@@ -48,20 +54,21 @@ async fn triaged(e: &E2e, seq: i64) {
     );
 }
 
-fn check_binding(
+pub(super) fn check_binding(
     e: &E2e,
     seq: i64,
     link: &FixLink,
     stage: &str,
     first: &RequestId,
     second: Option<&RequestId>,
+    proposal: Option<&str>,
 ) {
     let bound: bool = read_db(e)
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM fix_intake
                WHERE seq=?1 AND workstream=?2 AND gitlab=?3 AND change_ref=?4 AND head=?5
                  AND jira=?6 AND ticket=?7 AND stage=?8 AND change_id=?9 AND ticket_id IS ?10
-                 AND waiting IS ?11 AND proposal IS NULL)",
+                 AND waiting IS ?11 AND proposal IS ?12)",
             rusqlite::params![
                 seq,
                 link.workstream.as_str(),
@@ -73,7 +80,8 @@ fn check_binding(
                 stage,
                 first.as_str(),
                 second.map(RequestId::as_str),
-                (stage == "waiting").then_some(first.as_str())
+                (stage == "waiting").then_some(first.as_str()),
+                proposal
             ],
             |row| row.get(0),
         )
@@ -90,7 +98,7 @@ fn check_binding(
     assert_eq!(reads, 1 + i64::from(second.is_some()));
 }
 
-async fn moved(e: &E2e) {
+pub(super) async fn moved(e: &E2e) {
     let transition = json!({"id":"jira:changelog:PAY-42:99001","subject":TICKET,
         "scope":"project:PAY", "kind":"ticket.transitioned", "occurred_at":e.timer.now(),
         "fields":{"from_status":"In Progress","to_status":"Done"}});
@@ -120,9 +128,7 @@ async fn run(late_change: bool) {
     let timer = Arc::new(ManualTimer::new(story.now().as_jiff()));
     let clock = FakeClock::manual_at(story.now());
     let mut e = E2e::prepare(timer.clone());
-    let answer = json!({"type":"result","subtype":"success","is_error":false,
-        "total_cost_usd":0.001,"structured_output":update()});
-    let config = dana::scripted_fixes(&e, &json!({"inference":[{"emit":answer}]}));
+    let config = dana::scripted_fixes(&e, &script());
     e.boot_with_agents(config(&e)).await;
     let mut api = e.api().await;
     api.ok("first_run.done", json!({})).await;
@@ -145,14 +151,14 @@ async fn run(late_change: bool) {
         (request.state == RequestState::Sent).then_some(())
     })
     .await;
-    check_binding(&e, seq, &link, "waiting", &first, None);
+    check_binding(&e, seq, &link, "waiting", &first, None, None);
     assert!(jira.calls.of("POST", "/v1/requests").is_empty());
     if late_change {
         let step = Duration::from_secs(1);
         timer.advance(step);
         clock.advance(step);
         moved(&e).await;
-        check_binding(&e, seq, &link, "stale", &first, None);
+        check_binding(&e, seq, &link, "stale", &first, None, None);
     }
     gitlab.pushes.release();
     let mr = receipt(&e, &gitlab, &link.gitlab, &link.change, &first).await;
@@ -180,12 +186,12 @@ async fn run(late_change: bool) {
         Some(call.request_id)
     };
     let stage = if late_change { "stale" } else { "ready" };
-    check_binding(&e, seq, &link, stage, &first, second.as_ref());
+    check_binding(&e, seq, &link, stage, &first, second.as_ref(), None);
     no_actions(&e);
     drop(api);
     e.stop().await;
     e.boot_with_agents(config(&e)).await;
-    check_binding(&e, seq, &link, stage, &first, second.as_ref());
+    check_binding(&e, seq, &link, stage, &first, second.as_ref(), None);
     no_actions(&e);
     let ready = e
         .running()

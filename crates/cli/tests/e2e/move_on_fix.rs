@@ -24,6 +24,7 @@ use crate::harness::{Api, E2e};
 use crate::private_mock::{PrivateMock, read_db, start};
 use crate::requests;
 
+mod approval;
 mod scripted;
 
 const CHANGE: &str = "gitlab:mr:pay/api!123";

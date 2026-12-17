@@ -2940,7 +2940,15 @@ mod tests {
         let daemon = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
         daemon.answer_with("bridges.settings_get", unavailable());
         let store = live(dir.path(), cx);
-        until(&store, cx, |s| s.client().live() && !s.bridges().is_empty()).await;
+        // If the coverage snapshot arrives after the page opens it schedules
+        // another fetch in ten seconds. Advancing the test clock through
+        // that real socket call can time it out and reconnect the form.
+        until(&store, cx, |s| {
+            s.client()
+                .has_snapshot(&armageddon_proto::local_api::Topic::Coverage)
+                && !s.bridges().is_empty()
+        })
+        .await;
         let (view, cx) = rooted(Page::Bridge(id("slack")), cx);
         let form = view.read_with(cx, |v, _| v.forms.get(&id("slack")).cloned());
         let form = form.expect("Slack's page made its form");
@@ -3230,6 +3238,13 @@ mod tests {
         );
         assert_eq!(reads(&open, cx), 2, "opening the page asks again");
         wait(cx, 90);
+        assert_eq!(
+            open.store.read_with(cx, |s, _| s
+                .client()
+                .sent(armageddon_proto::local_api::Method::Coverage)),
+            1,
+            "no other read can time out and reconnect during the retry check"
+        );
         assert_eq!(reads(&open, cx), 2);
     }
 

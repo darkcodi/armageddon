@@ -3,7 +3,7 @@
 use super::*;
 use crate::dana;
 use armageddon_proto::local_api::{
-    AgentSession, Inbox, SessionBrief, SessionState,
+    AgentList, AgentSession, Inbox, SessionBrief, SessionState,
     agents::{
         AgentPage,
         asks::{Answer, AskBrief, AskRow, AskState, AskWhat, Call, PermissionChoice},
@@ -31,28 +31,38 @@ impl Case {
 async fn session(e: &E2e, waiting: bool) -> AgentSession {
     let head = e
         .until("agents", "one automatic Investigator", async |api| {
-            let page: AgentPage =
-                serde_json::from_value(api.ok("agents.list", json!({})).await).unwrap();
-            assert!(page.next.is_none() && page.sessions.len() <= 1);
-            let head = page.sessions.into_iter().next()?;
+            let snapshot = api.ok("subscribe", json!({"topic":"agents"})).await;
+            let list: AgentList = serde_json::from_value(snapshot["snapshot"].clone()).unwrap();
+            assert_eq!(list.current_more, 0);
+            assert!(list.next.is_none());
+            let current = !list.current.is_empty();
+            let mut sessions = list.current.into_iter().chain(list.earlier);
+            let head = sessions.next()?;
+            assert!(sessions.next().is_none(), "only one investigation");
+            assert_eq!(head.ended_at.is_none(), current);
             assert!(head.automatic_incident && !head.automatic_review);
             assert_eq!(head.role, AgentRole::Investigator);
             assert_eq!(head.started_at, END.parse().unwrap());
             match &head.state {
                 SessionState::Queued { .. } | SessionState::Working { .. } => None,
-                SessionState::NeedsYou { .. } => waiting.then_some(head),
-                SessionState::Done { .. } if !waiting => Some(head),
+                SessionState::NeedsYou { .. } if current => waiting.then_some(head),
+                SessionState::Done { .. } if !waiting && !current => Some(head),
                 other => panic!("unexpected investigation state {other:?}"),
             }
         })
         .await;
-    let view: AgentSession = serde_json::from_value(
-        e.api()
-            .await
-            .ok("agents.get", json!({"session":head.id}))
-            .await,
-    )
-    .unwrap();
+    // agents.list only pages ended sessions. Check the page independently
+    // once the snapshot has reached the expected state.
+    let mut api = e.api().await;
+    let page: AgentPage = serde_json::from_value(api.ok("agents.list", json!({})).await).unwrap();
+    assert!(page.next.is_none());
+    if waiting {
+        assert!(page.sessions.is_empty());
+    } else {
+        assert_eq!(page.sessions.as_slice(), std::slice::from_ref(&head));
+    }
+    let view: AgentSession =
+        serde_json::from_value(api.ok("agents.get", json!({"session":head.id})).await).unwrap();
     assert_eq!(view.head, head);
     assert!(view.next.is_none());
     view

@@ -3558,6 +3558,49 @@ fn coder_project_changes_require_matching_snapshots_and_leave_neighbors_alone() 
 }
 
 #[test]
+fn a_latched_coder_problem_stays_visible_and_only_disable_can_clear_it() {
+    use armageddon_proto::local_api::agents::coder::{
+        ApplyCoderProject, CoderProblem, CoderProjectChange, CoderProjects,
+    };
+    let apply = "agents.apply_coder_project";
+    let enable: ApplyCoderProject = of(params_in(apply));
+    let before: CoderProjects = of(result_of("agents.coder_projects"));
+    let after: CoderProjects = of(result_of(apply));
+    assert!(!json!(after).to_string().contains("problem"));
+    for (problem, name) in [
+        (CoderProblem::RegistrationChanged, "registration_changed"),
+        (CoderProblem::AccountChanged, "account_changed"),
+        (CoderProblem::MissingScope, "missing_scope"),
+        (CoderProblem::MissingDeclaration, "missing_declaration"),
+    ] {
+        let mut kept = after.clone();
+        kept.projects[0].problem = Some(problem);
+        let value = json!(kept);
+        assert_eq!(value["projects"][0]["problem"], name);
+        assert_eq!(of::<CoderProjects>(value), kept);
+        kept.check().unwrap();
+        // A new selection never starts with a problem.
+        assert!(enable.check_result(&before, &kept).is_err(), "{name}");
+        let mut removed = before.clone();
+        removed.revision = "coder_23".parse().unwrap();
+        let disable = ApplyCoderProject {
+            revision: kept.revision.clone(),
+            change: CoderProjectChange::DisableLocalFixes {
+                project: kept.projects[0].project.clone(),
+                id: kept.projects[0].id.clone(),
+            },
+            ..enable.clone()
+        };
+        disable.check_result(&kept, &removed).unwrap();
+    }
+    for wrong in [json!(null), json!("unavailable"), json!(1)] {
+        let mut value = result_of(apply);
+        value["projects"][0]["problem"] = wrong;
+        assert!(serde_json::from_value::<CoderProjects>(value).is_err());
+    }
+}
+
+#[test]
 fn only_the_app_can_read_or_change_a_review_project() {
     let get = "agents.review_projects";
     let apply = "agents.apply_review_project";

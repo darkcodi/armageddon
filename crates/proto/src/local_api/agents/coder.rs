@@ -51,6 +51,32 @@ pub struct CoderProject {
     pub project: Ref,
     pub account: OpaqueId,
     pub directory: ReviewDirectory,
+    /// Why a kept selection can no longer prepare fixes. Latched: only
+    /// Disable clears it, even if the original state returns.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub problem: Option<CoderProblem>,
+}
+
+/// Live availability (a disabled bridge, no current declaration) comes
+/// from the bridges list. These reasons are permanent for a selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoderProblem {
+    RegistrationChanged,
+    AccountChanged,
+    MissingScope,
+    MissingDeclaration,
+}
+
+// An explicit null must never clear a problem.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,8 +178,9 @@ impl ApplyCoderProject {
                 project,
                 account,
                 directory,
-            } => added(before, after, project)
-                .is_some_and(|row| &row.account == account && &row.directory == directory),
+            } => added(before, after, project).is_some_and(|row| {
+                &row.account == account && &row.directory == directory && row.problem.is_none()
+            }),
             CoderProjectChange::DisableLocalFixes { project, id } => {
                 added(after, before, project).is_some_and(|row| &row.id == id)
             }

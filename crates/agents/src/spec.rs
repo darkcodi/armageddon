@@ -95,6 +95,15 @@ impl McpConfigFile {
         Ok(made)
     }
 
+    /// A separate file for the driver to keep after the endpoint accepts MCP.
+    pub(crate) fn settings(json: &str) -> io::Result<Self> {
+        let dir = std::env::temp_dir().join(format!("arm-{}", uuid::Uuid::now_v7()));
+        if !dir.is_absolute() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Self::private(dir, "settings.json", json)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

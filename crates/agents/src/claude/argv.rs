@@ -1,8 +1,8 @@
 //! The command lines of plan §3.5, as pure functions, so the daemon, `armctl doctor
 //! --probe` and the app's Open live all run exactly the same flags.
 //!
-//! Settings and the MCP config go inline, as JSON on the command line: the driver writes
-//! nothing into the run's folder, which for a reviewer is someone's MR.
+//! MCP is always a file. Session settings remain editable JSON here for the probe.
+//! The driver materializes them outside the working directory at spawn time.
 
 use std::ffi::OsString;
 use std::path::PathBuf;

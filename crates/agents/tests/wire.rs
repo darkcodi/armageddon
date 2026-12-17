@@ -456,18 +456,37 @@ async fn a_spent_budget_is_an_error_result() {
     );
 }
 
+/// Read the actual file while the child is alive and compare its contents
+/// with the launch template. Each start needs a fresh, private path.
+fn settings(d: &Dirs) -> (Vec<String>, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut argv = d.argv();
+    let i = argv.iter().position(|a| a == "--settings").unwrap() + 1;
+    let path = std::path::PathBuf::from(&argv[i]);
+    assert!(path.is_absolute() && path.ends_with("settings.json"));
+    assert!(!path.starts_with(&d.work));
+    for (p, mode) in [(path.as_path(), 0o600), (path.parent().unwrap(), 0o700)] {
+        assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, mode);
+    }
+    argv[i] = std::fs::read_to_string(&path).unwrap();
+    (argv, path)
+}
+
 #[tokio::test]
 async fn resume_repeats_every_flag() {
     let d = Dirs::new(&json!({"on_start": [init()]}));
     let rt = runtime(&d);
     let mut h = rt.start(spec(Role::Reviewer, &d.work)).await.unwrap();
     next(&mut h).await;
+    let (started, path) = settings(&d);
     w(h.stop()).await.unwrap();
-    let started = d.argv();
+    assert!(!path.parent().unwrap().exists());
     let mut h = rt.resume(spec(Role::Reviewer, &d.work)).await.unwrap();
     next(&mut h).await;
+    let (resumed, second) = settings(&d);
+    assert_ne!(path, second);
     w(h.stop()).await.unwrap();
-    let resumed = d.argv();
+    assert!(!second.parent().unwrap().exists());
     let i = started.iter().position(|a| a == "--session-id").unwrap();
     let mut want = started.clone();
     want[i] = "--resume".into();
@@ -482,7 +501,9 @@ async fn the_child_gets_the_clean_env_the_cwd_and_the_args() {
     let rt = runtime(&d);
     let mut h = rt.start(spec(Role::Coder, &d.work)).await.unwrap();
     next(&mut h).await;
+    let (argv, path) = settings(&d);
     w(h.stop()).await.unwrap();
+    assert!(!path.exists());
     let env = d.env();
     for gone in [
         "CLAUDECODE",
@@ -512,7 +533,6 @@ async fn the_child_gets_the_clean_env_the_cwd_and_the_args() {
         std::fs::canonicalize(cwd).unwrap(),
         std::fs::canonicalize(&d.work).unwrap()
     );
-    let argv = d.argv();
     assert_eq!(
         argv,
         rt.launch(

@@ -27,7 +27,7 @@ use crate::claude::group;
 use crate::claude::wire::{self, Inbound};
 use crate::model::{AgentEvent, PermissionAnswer, RequestId, RuntimeCaps};
 use crate::runtime::{AgentRuntime, BoxFuture, Command, DropHook, RuntimeError, SessionHandle};
-use crate::spec::{SessionSpec, SpecError};
+use crate::spec::{McpConfigFile, SessionSpec, SpecError};
 
 /// How long a stopped `claude` has between SIGTERM and SIGKILL.
 pub const DEFAULT_GRACE: Duration = Duration::from_secs(5);
@@ -155,8 +155,21 @@ pub(crate) fn spawn(
     tap: Option<WireTap>,
     started: Option<&group::Started>,
 ) -> Result<SessionHandle, RuntimeError> {
+    // Keep the file until the group exits, independent of the MCP handshake.
+    let mut args = launch.args.clone();
+    let json = args
+        .windows(2)
+        .position(|pair| pair[0] == "--settings")
+        .map(|i| i + 1)
+        .ok_or_else(|| RuntimeError::Other("session settings missing".into()))?;
+    let settings = McpConfigFile::settings(&args[json]).map_err(RuntimeError::Spawn)?;
+    args[json] = settings
+        .path()
+        .to_str()
+        .ok_or_else(|| RuntimeError::Other("settings path is not UTF-8".into()))?
+        .to_owned();
     let mut child = Process::new(&launch.program)
-        .args(&launch.args)
+        .args(args)
         .env_clear()
         .envs(launch.env.iter().map(|(k, v)| (k, v)))
         .current_dir(&launch.cwd)
@@ -210,6 +223,7 @@ pub(crate) fn spawn(
         stderr: err_rx,
     };
     let st = State {
+        settings,
         pgid: pid,
         grace,
         commands_open: true,
@@ -251,6 +265,7 @@ struct Io {
 }
 
 struct State {
+    settings: McpConfigFile,
     pgid: u32,
     grace: Duration,
     commands_open: bool,
@@ -466,6 +481,7 @@ impl State {
     }
 
     fn finish(&mut self) {
+        self.settings.remove();
         *lock(&self.slot) = None;
         self.cancel_pending();
         let (code, signal) = self.exit.unwrap_or((None, None));

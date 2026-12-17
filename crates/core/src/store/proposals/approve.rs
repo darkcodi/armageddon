@@ -55,7 +55,10 @@ fn approvable(
         return Ok(Err(Refusal::Conflict));
     }
     let stored = super::revision(conn, &row.id, *n)?;
-    if stored.payload_hash != *hash || super::stale::head::stale(conn, row)?.is_some() {
+    if stored.payload_hash != *hash
+        || super::stale::head::stale(conn, row)?.is_some()
+        || (kind.as_str() == "ticket.transition" && super::fixes::retired(conn, &row.id)?)
+    {
         return Ok(Err(Refusal::Conflict));
     }
     // An older daemon may have accepted fields the card doesn't show.
@@ -285,7 +288,7 @@ impl Store {
         if let Some(refused) = unavailable(&tx, &row)? {
             return Err(refused);
         }
-        if super::stale::head::stale(&tx, &row)?.is_some() {
+        if super::stale::head::stale(&tx, &row)?.is_some() || super::fixes::retired(&tx, &row.id)? {
             return Err(conflict(vec![row.conflict()]));
         }
         let Kind::Action {
@@ -304,6 +307,11 @@ impl Store {
             .check(bridge, kind, &params.payload)
             .map_err(invalid_all)?;
         let base = revision(&tx, &row.id, *n)?;
+        if kind.as_str() == "ticket.transition"
+            && !super::fixes::keeps_target(&tx, &row.id, &params.payload)?
+        {
+            return Err(conflict(vec![row.conflict()]));
+        }
         if base.preconditions.change_head_sha().is_some()
             && crate::basis::target(kind, &base.payload)
                 != crate::basis::target(kind, &params.payload)

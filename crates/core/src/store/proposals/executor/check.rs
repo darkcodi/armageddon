@@ -24,6 +24,17 @@ pub(super) fn before_sending(conn: &Connection, a: &Action) -> Result<Option<Fin
         .query_row([a.proposal.as_str()], |row| row.get(0))?;
     let kind: ActionKind = checked("action kind", &kind)?;
     let revision = super::super::revision(conn, &a.proposal, a.revision)?;
+    if kind.as_str() == "ticket.transition" && super::super::fixes::retired(conn, &a.proposal)? {
+        // A local playbook guard. The two bridge preconditions and the
+        // approved bytes remain unchanged.
+        return Ok(Some(Finding {
+            precondition: "the linked fix"
+                .try_into()
+                .map_err(|_| StoreError::decode("move", "invalid guard"))?,
+            found: None,
+            changed_at: None,
+        }));
+    }
     let Some(target) = basis::target(&kind, &revision.payload) else {
         return Ok(None);
     };

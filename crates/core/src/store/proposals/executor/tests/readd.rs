@@ -219,7 +219,13 @@ fn only_the_current_calls_exact_permit_can_dispatch() {
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(plans.len(), 4);
+    assert_eq!(plans.len(), 5);
+    assert!(
+        plans
+            .iter()
+            .any(|p| p.contains("fix_intake") && p.contains("proposal=?")),
+        "{plans:?}"
+    );
     assert!(
         plans
             .iter()

@@ -14,10 +14,11 @@ use crate::store::{Store, StoreError};
 pub(super) const CURRENT_CALL: &str = "SELECT 1 FROM actions a
     JOIN bridges b USING (bridge_id) JOIN hellos h USING (bridge_id)
     LEFT JOIN proposal_heads r ON r.proposal_id=a.proposal_id AND r.n=a.revision
+    LEFT JOIN fix_intake f ON f.proposal=a.proposal_id
     WHERE a.idempotency_key = ?1 AND a.bridge_id = ?2 AND a.call = ?3
       AND a.orphaned_at IS NULL AND b.removing = 0 AND b.enabled = 1
       AND ((?4 AND a.calling = 'post' AND a.state = 'sent' AND a.acked_at IS NULL
-            AND r.stale_at IS NULL)
+            AND r.stale_at IS NULL AND (f.proposal IS NULL OR f.stage='proposed'))
         OR (NOT ?4 AND (a.calling = 'check' OR
             (a.calling IN ('get', 'deadline', 'resume') AND a.state IN ('sent', 'accepted')))))";
 

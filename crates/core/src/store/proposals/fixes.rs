@@ -102,3 +102,27 @@ impl Store {
         Ok((Some(card), out))
     }
 }
+
+/// An edit may change the words on an approved move. A different issue
+/// or transition would need its own evidence and approval.
+pub(super) fn keeps_target(
+    conn: &rusqlite::Connection,
+    card: &ProposalId,
+    payload: &serde_json::Value,
+) -> Result<bool, StoreError> {
+    use rusqlite::OptionalExtension;
+    let ticket: Option<String> = conn
+        .prepare_cached("SELECT ticket FROM fix_intake WHERE proposal=?1")?
+        .query_row([card.as_str()], |r| r.get(0))
+        .optional()?;
+    Ok(ticket.is_none_or(|t| payload["ticket"] == t && payload["to_status"] == "In Review"))
+}
+
+/// A retired source remains retired even if the same link reappears.
+/// Only new Posts are gated. Outcomes and status checks still belong to
+/// the original idempotency key.
+pub(super) fn retired(conn: &rusqlite::Connection, card: &ProposalId) -> Result<bool, StoreError> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM fix_intake WHERE proposal=?1 AND stage<>'proposed'")?
+        .exists([card.as_str()])?)
+}

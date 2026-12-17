@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26,
+    V22, V23, V24, V25, V26, V27,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1575,4 +1575,31 @@ DROP INDEX workstream_events_by_arrival;
 CREATE INDEX workstream_events_unread
   ON workstream_events (workstream_id, arrived_at, occurred_at, event)
   WHERE looked_revision IS NULL;
+"#;
+
+/// V27. Only explicit creations have a replay key. Legacy links have no
+/// selected source. Their event history and last-seen lookup are unchanged.
+const V27: &str = r#"
+ALTER TABLE workstreams ADD COLUMN goal TEXT;
+ALTER TABLE workstreams ADD COLUMN priority TEXT CHECK (priority IN ('high','normal','low'));
+ALTER TABLE workstreams ADD COLUMN create_key TEXT;
+ALTER TABLE workstreams ADD COLUMN create_digest BLOB;
+CREATE UNIQUE INDEX workstreams_by_create_key ON workstreams (create_key)
+  WHERE create_key IS NOT NULL;
+
+-- No clock comparisons. V26 uses the existing registration and V18
+-- detachment barriers as a baseline. Subsequent registrations and sender
+-- changes get a fresh identity, also stamped on duplicate observations.
+ALTER TABLE bridges ADD COLUMN link_source BLOB NOT NULL DEFAULT X'';
+CREATE TRIGGER workstream_registration AFTER INSERT ON bridges
+BEGIN
+  UPDATE bridges SET link_source=randomblob(16) WHERE bridge_id=NEW.bridge_id;
+END;
+ALTER TABLE events ADD COLUMN link_source BLOB DEFAULT X'';
+
+-- Keep the selection even after deletion. Never take the replacement's
+-- URL or fields for a historical chip.
+ALTER TABLE workstream_links ADD COLUMN source_bridge TEXT;
+ALTER TABLE workstream_links ADD COLUMN source_identity BLOB;
+ALTER TABLE workstream_links ADD COLUMN source_label TEXT;
 "#;

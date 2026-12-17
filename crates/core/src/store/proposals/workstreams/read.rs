@@ -7,7 +7,7 @@ use armageddon_proto::local_api::proposals::{Watch, WatchFor};
 use armageddon_proto::local_api::workstreams::{
     Commitment, GetWorkstream, Linked, ListWorkstreams, MAX_COMMITMENTS, MAX_DECISIONS, MAX_LINKS,
     MAX_NOTES, MAX_SINCE_LOOKED, MAX_TIMELINE_SHOWN, MAX_WAITING_ON, MAX_WORKSTREAMS, Note,
-    TimelineFilter, Workstream, WorkstreamHead, WorkstreamList,
+    Priority, TimelineFilter, Workstream, WorkstreamHead, WorkstreamList,
 };
 use armageddon_proto::text::cleaned;
 use armageddon_proto::{Event, Ref};
@@ -25,23 +25,35 @@ pub(in crate::store) fn head(
     conn: &Connection,
     id: &WorkstreamId,
 ) -> Result<Option<WorkstreamHead>, StoreError> {
-    let row: Option<(String, String, i64, u32)> = conn
+    let row = conn
         .prepare_cached(
-            "SELECT w.title, w.state, w.updated_at,
+            "SELECT w.title, w.state, w.updated_at, w.priority,
                (SELECT count(*) FROM proposals p WHERE p.workstream_id = w.id AND p.needs_you = 1)
              FROM workstreams w WHERE w.id = ?1",
         )?
         .query_row([id.as_str()], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            Ok((
+                row.get(0)?,
+                row.get::<_, String>(1)?,
+                row.get(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, u32>(4)?,
+            ))
         })
         .optional()?;
-    row.map(|(title, state, updated_at, needs_you)| {
+    row.map(|(title, state, updated_at, priority, needs_you)| {
         Ok(WorkstreamHead {
             id: id.clone(),
             title,
             state: read_state(&state)?,
             needs_you: needs_you.saturating_add(crate::store::agents::asks::waiting_in(conn, id)?),
-            priority: None,
+            priority: match priority.as_deref() {
+                None => None,
+                Some("high") => Some(Priority::High),
+                Some("low") => Some(Priority::Low),
+                Some("normal") => Some(Priority::Normal),
+                Some(_) => return Err(StoreError::decode("priority", "unknown value")),
+            },
             updated_at: at(updated_at),
         })
     })
@@ -89,7 +101,28 @@ pub(in crate::store::proposals) const LAST_SEEN: &str = "SELECT e.bridge_id, e.e
 
 /// `r` as last seen; `None` until an event has it as its subject, since a link names its
 /// bridge.
-fn linked(conn: &Connection, r: &Ref) -> Result<Option<Linked>, StoreError> {
+fn linked(
+    conn: &Connection,
+    r: &Ref,
+    source: Option<super::create::Source>,
+) -> Result<Option<Linked>, StoreError> {
+    if let Some(source) = source {
+        let mut chip = Linked {
+            r#ref: r.clone(),
+            bridge: source.bridge,
+            label: source.label,
+            url: None,
+            fields: Default::default(),
+        };
+        if let Some(live) = super::create::subject(conn, &chip.bridge, r)?
+            && live.identity == source.identity
+        {
+            chip.label = label(r, &live.event);
+            chip.url = live.event.url;
+            chip.fields = live.event.fields;
+        }
+        return Ok(Some(chip));
+    }
     let row: Option<(String, String)> = conn
         .prepare_cached(LAST_SEEN)?
         .query_row([r.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))
@@ -185,7 +218,7 @@ impl Store {
         let mut links = Vec::new();
         {
             let mut stmt = conn.prepare_cached(
-                "SELECT ref FROM workstream_links WHERE workstream_id = ?1 ORDER BY n",
+                "SELECT ref,source_bridge,source_identity,source_label FROM workstream_links WHERE workstream_id = ?1 ORDER BY n",
             )?;
             let mut rows = stmt.query([id.as_str()])?;
             while let Some(row) = rows.next()? {
@@ -193,7 +226,16 @@ impl Store {
                     break;
                 }
                 let r: Ref = checked("ref", row.get(0)?)?;
-                if let Some(link) = linked(conn, &r)? {
+                let source = if let Some(bridge) = row.get::<_, Option<String>>(1)? {
+                    Some(super::create::Source {
+                        bridge: checked("bridge id", bridge)?,
+                        identity: row.get(2)?,
+                        label: row.get(3)?,
+                    })
+                } else {
+                    None
+                };
+                if let Some(link) = linked(conn, &r, source)? {
                     links.push(link);
                 }
             }
@@ -222,9 +264,9 @@ impl Store {
             decisions.len(),
         );
 
-        let looked: Option<i64> = conn
-            .prepare_cached("SELECT looked_at FROM workstreams WHERE id = ?1")?
-            .query_row([id.as_str()], |row| row.get(0))?;
+        let (looked, goal): (Option<i64>, Option<String>) = conn
+            .prepare_cached("SELECT looked_at,goal FROM workstreams WHERE id = ?1")?
+            .query_row([id.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?;
         let mut since_looked = Vec::new();
         {
             let mut stmt = conn.prepare_cached(SINCE_LOOKED)?;
@@ -321,6 +363,7 @@ impl Store {
         tx.commit()?;
         let mut page = Workstream {
             head,
+            goal,
             links,
             decisions,
             decisions_more,

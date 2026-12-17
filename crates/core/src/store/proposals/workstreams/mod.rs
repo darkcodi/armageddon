@@ -19,6 +19,7 @@
 //! - **The state is yours**: only [`Store::set_workstream_state`] changes it.
 //! - **Time is passed in**; every answer is bounded by proto's `fit`.
 
+pub(super) mod create;
 pub(super) mod read;
 pub(super) mod timeline;
 
@@ -141,10 +142,14 @@ fn link_event(
 }
 
 /// The events whose subject is a ref: one range of `events_by_subject`.
-pub(super) const BY_SUBJECT: &str = "SELECT rowid, occurred_at FROM events WHERE subject = ?1";
+pub(super) const BY_SUBJECT: &str = "INSERT OR IGNORE INTO workstream_events
+    (workstream_id,event,occurred_at,arrived_at)
+    SELECT ?2,rowid,occurred_at,?3 FROM events WHERE subject = ?1";
 /// The events that carry a ref among their `refs`: one range of `event_refs`.
-pub(super) const BY_REF: &str = "SELECT e.rowid, e.occurred_at FROM event_refs r
-                                 JOIN events e ON e.rowid = r.event WHERE r.ref = ?1";
+pub(super) const BY_REF: &str = "INSERT OR IGNORE INTO workstream_events
+    (workstream_id,event,occurred_at,arrived_at)
+    SELECT ?2,e.rowid,e.occurred_at,?3 FROM event_refs r
+    JOIN events e ON e.rowid = r.event WHERE r.ref = ?1";
 /// The deferrals due: one range of `proposals_deferred_until`.
 pub(super) const DEFERRED_DUE: &str =
     "SELECT id FROM proposals WHERE deferred_until <= ?1 ORDER BY deferred_until, seq";
@@ -165,33 +170,46 @@ pub(super) fn link(
     now: jiff::Timestamp,
     out: &mut Executed,
 ) -> Result<(), StoreError> {
+    link_sources(conn, workstream, refs.iter().map(|r| (r, None)), now, out)
+}
+
+fn link_sources<'a>(
+    conn: &Connection,
+    workstream: &WorkstreamId,
+    refs: impl IntoIterator<Item = (&'a Ref, Option<&'a create::Source>)>,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
     let at = now_ns(now)?;
     let mut n: i64 = conn
         .prepare_cached(
             "SELECT coalesce(max(n) + 1, 0) FROM workstream_links WHERE workstream_id = ?1",
         )?
         .query_row([workstream.as_str()], |row| row.get(0))?;
-    for r in refs {
+    for (r, source) in refs {
         let added = conn
             .prepare_cached(
-                "INSERT OR IGNORE INTO workstream_links (workstream_id, ref, n) VALUES (?1, ?2, ?3)",
+                "INSERT OR IGNORE INTO workstream_links
+                 (workstream_id, ref, n, source_bridge, source_identity, source_label)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?
-            .execute(params![workstream.as_str(), r.as_str(), n])?;
+            .execute(params![
+                workstream.as_str(),
+                r.as_str(),
+                n,
+                source.map(|s| s.bridge.as_str()),
+                source.map(|s| &s.identity),
+                source.map(|s| &s.label)
+            ])?;
         if added == 0 {
             continue;
         }
         n += 1;
         super::suggest::linked(conn, r, now, out)?;
-        let mut found: Vec<(i64, i64)> = Vec::new();
+        // Copy each index range inside SQLite, even for very long threads.
         for query in [BY_SUBJECT, BY_REF] {
-            let mut stmt = conn.prepare_cached(query)?;
-            let rows = stmt.query_map([r.as_str()], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            for row in rows {
-                found.push(row?);
-            }
-        }
-        for (rowid, occurred_at) in found {
-            link_event(conn, workstream, rowid, occurred_at, at)?;
+            conn.prepare_cached(query)?
+                .execute(params![r.as_str(), workstream.as_str(), at])?;
         }
     }
     touch(conn, workstream, now)

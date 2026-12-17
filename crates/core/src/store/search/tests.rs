@@ -289,7 +289,7 @@ fn board(store: &Store) {
         INSERT INTO workstreams(id,title,state,created_at,updated_at) VALUES
           ('ws_01JFW0000000000000000PAY42','Rounding','doing',0,2),
           ('ws_01JFW0000000000000000PAY43','Rounding newer','next',0,3);
-        INSERT INTO workstream_links VALUES ('ws_01JFW0000000000000000PAY42','jira:issue:PAY-42',0);
+        INSERT INTO workstream_links(workstream_id,ref,n) VALUES ('ws_01JFW0000000000000000PAY42','jira:issue:PAY-42',0);
         INSERT INTO proposals(id,workstream_id,created_at,about,place,bridge_id,kind,revision,
           state,state_name,state_at,needs_you,target) VALUES
           ('prop_01JFP000000000000000000001','ws_01JFW0000000000000000PAY42',1,

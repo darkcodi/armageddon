@@ -803,3 +803,99 @@ fn an_action_never_holds_a_key() {
         .unwrap_err();
     assert_eq!(key_of(&store, &action), None);
 }
+
+#[test]
+fn explicit_creation_withdraws_exactly_the_matching_suggestion_only_on_commit() {
+    use armageddon_proto::local_api::search::{SearchQuery, Section};
+    use armageddon_proto::local_api::workstreams::CreateWorkstream;
+    let mut store = jira_as_zed();
+    let id = made(&push(
+        &mut store,
+        "jira",
+        vec![assigned(1, PAY57, "dana", json!({"assignee":"zed"}))],
+        t("11:05"),
+    ));
+    let second = made(&push(
+        &mut store,
+        "jira",
+        vec![assigned(
+            2,
+            "jira:issue:PAY-58",
+            "dana",
+            json!({"assignee":"zed"}),
+        )],
+        t("11:06"),
+    ));
+    let hit = store
+        .search_query(&SearchQuery {
+            text: PAY57.into(),
+            section: Some(Section::Refs),
+            ..Default::default()
+        })
+        .unwrap();
+    let mut p: CreateWorkstream =
+        serde_json::from_value(json!({"key":"once","title":"Independent title"})).unwrap();
+    p.links.push(hit.refs[0].workstream_link().unwrap());
+    let before = [
+        "activity",
+        "actions",
+        "agent_sessions",
+        "requests",
+        "proposals",
+    ]
+    .map(|table| count(&store, table));
+    store
+        .connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER reject_history BEFORE INSERT ON workstream_events
+         BEGIN SELECT RAISE(ABORT,'private test'); END;",
+        )
+        .unwrap();
+    assert!(matches!(
+        store.create_workstream(&p, t("11:07")),
+        Err(CallError::Store(_))
+    ));
+    assert_eq!(count(&store, "workstreams"), 0);
+    assert_eq!(count(&store, "workstream_links"), 0);
+    assert_eq!(state_of(&store, &id), ProposalState::Pending);
+    store
+        .connection()
+        .execute_batch("DROP TRIGGER reject_history")
+        .unwrap();
+    let (head, out) = store.create_workstream(&p, t("11:08")).unwrap();
+    assert_eq!(
+        out,
+        Executed {
+            workstreams: vec![head.id.clone()],
+            withdrawn: vec![id.clone()],
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        store.create_workstream(&p, t("11:09")).unwrap(),
+        (head, Executed::default())
+    );
+    assert_eq!(
+        state_of(&store, &id),
+        ProposalState::Withdrawn {
+            at: t("11:08").into(),
+            bridge_change: None
+        }
+    );
+    assert_eq!(state_of(&store, &second), ProposalState::Pending);
+    assert_eq!(
+        before,
+        [
+            "activity",
+            "actions",
+            "agent_sessions",
+            "requests",
+            "proposals"
+        ]
+        .map(|table| count(&store, table))
+    );
+    assert_eq!(
+        refused(accept(&mut store, &id)).code,
+        ApiErrorCode::Conflict
+    );
+}

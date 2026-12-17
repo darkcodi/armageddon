@@ -112,6 +112,12 @@ fn v20_reconciles_only_unproven_policy_deadlines_before_first_wake() {
     assert_eq!(approval.by, Approver::You);
     let policy = reply(&mut store, "policy");
     assert_eq!(count(&store, "countdowns"), 2);
+    let old = Connection::open_in_memory().unwrap();
+    for sql in &MIGRATIONS[..20] {
+        old.execute_batch(sql).unwrap();
+    }
+    // Compare every column V20 held. The V27 receipt source doesn't
+    // exist before the migration and gets its own baseline on upgrade.
     let snapshot = |s: &Store| {
         let c = s.connection();
         [
@@ -121,14 +127,10 @@ fn v20_reconciles_only_unproven_policy_deadlines_before_first_wake() {
             "event_revisions",
             "revisions",
         ]
-        .map(|table| rows(c, table, &columns(c, table, "main")))
+        .map(|table| rows(c, table, &columns(&old, table, "main")))
     };
     let history = snapshot(&store);
     store.connection().execute_batch(UNDO_V21).unwrap();
-    let old = Connection::open_in_memory().unwrap();
-    for sql in &MIGRATIONS[..20] {
-        old.execute_batch(sql).unwrap();
-    }
     assert_eq!(schema(&old), schema(store.connection()));
     drop(store);
 

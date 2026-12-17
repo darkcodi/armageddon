@@ -26,6 +26,7 @@ use super::*;
 use crate::effects::{Effect, Ended, Executed};
 use crate::store::WATCH_LIFE;
 
+mod create;
 mod shown;
 
 fn ts(hm: &str) -> Timestamp {
@@ -377,9 +378,20 @@ fn each_lookup_uses_its_index() {
         .replace("{ROW_COLUMNS}", ROW_COLUMNS)
         .replace("{filter}", action_filter(TimelineFilter::Agents));
     let cases: Vec<(&str, Vec<Sql>)> = vec![
+        (
+            super::super::workstreams::create::SUBJECT,
+            vec![text("jira"), text("jira:issue:PAY-42"), text("jira")],
+        ),
+        (super::super::workstreams::create::REPLAY, vec![text("key")]),
         (LINKED_TO, vec![text("jira:issue:PAY-42")]),
-        (BY_SUBJECT, vec![text("jira:issue:PAY-42")]),
-        (BY_REF, vec![text("jira:issue:PAY-42")]),
+        (
+            BY_SUBJECT,
+            vec![text("jira:issue:PAY-42"), text("ws_x"), int(0)],
+        ),
+        (
+            BY_REF,
+            vec![text("jira:issue:PAY-42"), text("ws_x"), int(0)],
+        ),
         (WATCHING, vec![text("jira:issue:PAY-42"), int(0)]),
         (LAST_SEEN, vec![text("jira:issue:PAY-42")]),
         (SINCE_LOOKED, vec![text("ws_x"), int(20)]),

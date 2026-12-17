@@ -11,14 +11,36 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
-macro_rules! undo_v26 {
+macro_rules! undo_v27 {
     () => {
         "
+    ALTER TABLE workstream_links DROP COLUMN source_label;
+    ALTER TABLE workstream_links DROP COLUMN source_identity;
+    ALTER TABLE workstream_links DROP COLUMN source_bridge;
+    ALTER TABLE events DROP COLUMN link_source;
+    DROP TRIGGER workstream_registration;
+    ALTER TABLE bridges DROP COLUMN link_source;
+    DROP INDEX workstreams_by_create_key;
+    ALTER TABLE workstreams DROP COLUMN create_digest;
+    ALTER TABLE workstreams DROP COLUMN create_key;
+    ALTER TABLE workstreams DROP COLUMN priority;
+    ALTER TABLE workstreams DROP COLUMN goal;
+    PRAGMA user_version = 26;"
+    };
+}
+pub(super) const UNDO_V27: &str = undo_v27!();
+
+macro_rules! undo_v26 {
+    () => {
+        concat!(
+            undo_v27!(),
+            "
     DROP INDEX workstream_events_unread;
     ALTER TABLE workstream_events DROP COLUMN looked_revision;
     CREATE INDEX workstream_events_by_arrival
       ON workstream_events (workstream_id, arrived_at, occurred_at, event);
     PRAGMA user_version = 25;"
+        )
     };
 }
 pub(super) const UNDO_V26: &str = undo_v26!();

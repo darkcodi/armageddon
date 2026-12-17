@@ -454,8 +454,9 @@ fn insert(
     tx.prepare_cached(
         "INSERT INTO events
            (bridge_id, id, kind, scope, subject, occurred_at, observed_at, received_at,
-            revised_at, seen_at, deleted, request_id, scan_id, revision, late, event, change_seq)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14)",
+            revised_at, seen_at, deleted, request_id, scan_id, revision, late, event, change_seq, link_source)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14,
+                 (SELECT link_source FROM bridges WHERE bridge_id=?1))",
     )?
     .execute(params![
         bridge.as_str(),
@@ -541,7 +542,8 @@ fn refresh(
            kind = ?2, scope = ?3, subject = ?4, occurred_at = ?5,
            observed_at = coalesce(?6, observed_at), revised_at = coalesce(?7, revised_at),
            seen_at = ?8, deleted = ?9, request_id = ?10, scan_id = ?11, revision = ?12,
-           event = ?13, change_seq = coalesce(?14, change_seq)
+           event = ?13, change_seq = coalesce(?14, change_seq),
+           link_source = (SELECT b.link_source FROM bridges b WHERE b.bridge_id=events.bridge_id)
          WHERE rowid = ?1",
     )?
     .execute(params![

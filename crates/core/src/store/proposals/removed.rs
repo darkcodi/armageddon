@@ -59,6 +59,8 @@ pub(in crate::store) fn sender_changed(
     now: jiff::Timestamp,
     out: &mut Executed,
 ) -> Result<(), StoreError> {
+    conn.prepare_cached("UPDATE bridges SET link_source=randomblob(16) WHERE bridge_id=?1")?
+        .execute([bridge.as_str()])?;
     retire(
         conn,
         bridge,

@@ -1,9 +1,9 @@
-//! A workstream link has no bridge of its own. Attribute it only where
-//! the exact ref occurs in a live event or a checked stored object.
+//! Search occurrences across bridges. Only a live subject from the current
+//! registration can also back an explicit workstream selection.
 
 use armageddon_proto::local_api::WorkstreamId;
 use armageddon_proto::local_api::bounds::{MAX_LABEL_CHARS, MAX_LINK_BYTES, cut_text};
-use armageddon_proto::local_api::search::{RefHit, SearchHits};
+use armageddon_proto::local_api::search::{RefHit, SearchHits, Section};
 use armageddon_proto::{BridgeId, Link, Ref};
 use rusqlite::{Connection, params};
 
@@ -38,8 +38,18 @@ pub(super) fn collect(
     page: &mut Page<'_>,
     hits: &mut SearchHits,
 ) -> Result<(), StoreError> {
+    let url = search.query.exact_url();
+    let sources = if url.is_some() {
+        // Prefilter on the reader. An older event can carry an obsolete
+        // URL, so also check the current live subject before paging.
+        "sources(bridge,ref,at,source,id,slot) AS (
+          SELECT bridge_id,subject,occurred_at,'subject',rowid,0 FROM events WHERE deleted=0
+            AND (subject='url:'||?4 OR json_extract(event,'$.url')=?4))"
+    } else {
+        SOURCES
+    };
     let mut stmt = search.conn.prepare_cached(&format!(
-        "WITH {SOURCES}, linked AS (
+        "WITH {sources}, linked AS (
            SELECT ref, w.id AS ws, row_number() OVER (
              PARTITION BY ref ORDER BY w.updated_at DESC,w.id) AS n
            FROM workstream_links l JOIN workstreams w ON w.id=l.workstream_id)
@@ -52,7 +62,12 @@ pub(super) fn collect(
            CASE source WHEN 'mention' THEN 2 WHEN 'subject' THEN 1 ELSE 0 END,
            s.at DESC,s.source,s.id DESC,s.slot"
     ))?;
-    let mut rows = stmt.query(search.filters())?;
+    let (filter, from, to) = search.filters();
+    let mut rows = if let Some(url) = url {
+        stmt.query((filter, from, to, url))?
+    } else {
+        stmt.query((filter, from, to))?
+    };
     let mut previous = None;
     while !page.more
         && let Some(row) = rows.next()?
@@ -63,29 +78,72 @@ pub(super) fn collect(
         }
         previous = Some(key.clone());
         let (bridge, name) = key;
-        let mut matched = search.terms.start();
-        matched.reference(&name);
-        let Some(matched) = matched.finish() else {
-            continue;
+        let matched = if url.is_some() {
+            vec![]
+        } else {
+            let mut matched = search.terms.start();
+            matched.reference(&name);
+            let Some(pieces) = matched.finish() else {
+                continue;
+            };
+            pieces
         };
         let ws: Option<String> = row.get(2)?;
-        if !page.take((ws.is_some(), &bridge, &name))? {
+        let bridge = BridgeId::try_from(bridge).map_err(|e| StoreError::decode("bridge id", e))?;
+        let r#ref = Ref::try_from(name).map_err(|_| StoreError::decode("ref", "invalid ref"))?;
+        let key = (ws.is_some(), &bridge, &r#ref);
+        // For ordinary queries first skip previous pages without fetching bodies.
+        if url.is_none() && !page.take(key)? {
             continue;
+        }
+        let current = if search.query.section == Some(Section::Refs) {
+            proposals::link_subject(search.conn, &bridge, &r#ref)?.filter(|live| {
+                let at = live.event.occurred_at;
+                search.query.from.is_none_or(|from| at >= from)
+                    && search.query.to.is_none_or(|to| at < to)
+            })
+        } else {
+            None
+        };
+        if let Some(url) = url {
+            let Some(live) = &current else { continue };
+            if r#ref.as_str().strip_prefix("url:") != Some(url)
+                && live.event.url.as_ref().map(Link::as_str) != Some(url)
+            {
+                continue;
+            }
+            if !page.take(key)? {
+                continue;
+            }
         }
         let ws = ws
             .map(WorkstreamId::try_from)
             .transpose()
             .map_err(|e| StoreError::decode("workstream id", e))?;
         let workstream = proposals::workstream_title(search.conn, ws.as_ref())?;
-        let bridge = BridgeId::try_from(bridge).map_err(|e| StoreError::decode("bridge id", e))?;
-        let r#ref = Ref::try_from(name).map_err(|e| StoreError::decode("ref", e))?;
-        let (title, link) = details(
-            search.conn,
-            &row.get::<_, String>(3)?,
-            row.get(4)?,
-            row.get(5)?,
-        )?;
+        let (title, link, link_revision) = if let Some(live) = current {
+            let revision = live.revision(search.conn, &bridge)?;
+            let mut title = live.event.subject_title.or(live.event.title);
+            if let Some(title) = &mut title {
+                cut_text(title, MAX_LABEL_CHARS);
+                title.shrink_to_fit();
+            }
+            let link = live
+                .event
+                .url
+                .filter(|u| u.as_str().len() <= MAX_LINK_BYTES);
+            (title, link, Some(revision))
+        } else {
+            let (title, link) = details(
+                search.conn,
+                &row.get::<_, String>(3)?,
+                row.get(4)?,
+                row.get(5)?,
+            )?;
+            (title, link, None)
+        };
         hits.refs.push(RefHit {
+            link_revision,
             r#ref,
             bridge,
             title,

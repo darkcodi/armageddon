@@ -7,7 +7,7 @@
 //! Linux only: the copy's path is read in /proc, and the peer check on macOS is unrun here.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 
 use armageddon_proto::local_api::{Capability, Method};
@@ -15,7 +15,7 @@ use armageddond::api::methods::serves;
 use armageddond::timer::SystemTimer;
 use serde_json::{Value, json};
 
-use crate::harness::{Api, E2e};
+use crate::harness::{Api, E2e, run_copy};
 use crate::m4::{approval, bridge, card, propose, until_state};
 
 const SOCKET: &str = "ARMAGEDDON_E2E_PLAIN_SOCKET";
@@ -71,29 +71,22 @@ async fn only_the_app_may_approve() {
 
     let copy = e2e.path("plain-client");
     std::fs::copy(std::env::current_exe().unwrap(), &copy).unwrap();
-    let output = tokio::task::spawn_blocking({
-        let socket = e2e.socket();
-        let params = params.to_string();
-        let id = id.clone();
-        move || {
-            Command::new(&copy)
-                .args([
-                    "--exact",
-                    "decide::plain_client",
-                    "--ignored",
-                    "--nocapture",
-                ])
-                .env_clear()
-                .env(SOCKET, socket)
-                .env(PROPOSAL, id)
-                .env(APPROVE, params)
-                .stdin(Stdio::null())
-                .output()
-                .unwrap()
-        }
-    })
-    .await
-    .unwrap();
+    let output = run_copy(
+        tokio::process::Command::new(&copy)
+            .args([
+                "--exact",
+                "decide::plain_client",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env(SOCKET, e2e.socket())
+            .env(PROPOSAL, &id)
+            .env(APPROVE, params.to_string())
+            .stdin(Stdio::null())
+            .kill_on_drop(true),
+    )
+    .await;
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(output.status.success(), "{output:?}");
     let answers: Vec<(&str, &str)> = stdout

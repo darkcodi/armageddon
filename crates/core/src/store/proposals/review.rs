@@ -88,6 +88,14 @@ fn context(
     if card.comment.change != c.key.change
         || card.comment.in_reply_to.is_some()
         || card.comment.text.as_str().trim().is_empty()
+        || card.comment.text.as_str().chars().count()
+            > armageddon_proto::local_api::proposals::MAX_PACKET_TEXT_CHARS
+        || card
+            .comment
+            .text
+            .as_str()
+            .chars()
+            .any(armageddon_proto::text::is_escaped)
         || packet.provenance
             != (Provenance::Agent {
                 role: AgentRole::Reviewer,
@@ -99,12 +107,16 @@ fn context(
         || claim.text.trim().is_empty()
         || claim.text.chars().any(armageddon_proto::text::is_escaped)
         || packet.risk.is_some()
-        || !packet.alternatives.is_empty()
-        || !(1..=2).contains(&packet.sources.len())
     {
         return Err(invalid());
     }
-    let primary = position(job, &packet.sources[0], diff, index).ok_or_else(invalid)?;
+    let primary = position(
+        job,
+        packet.sources.first().ok_or_else(invalid)?,
+        diff,
+        index,
+    )
+    .ok_or_else(invalid)?;
     if card.comment.position.as_ref() != Some(&primary) {
         return Err(invalid());
     }
@@ -174,7 +186,10 @@ pub(in crate::store) fn publish(
     let mut ready = Vec::new();
     for (i, card) in batch.findings.iter().enumerate() {
         if !positions.insert(card.comment.position.as_ref().ok_or_else(invalid)?)
-            || card.packet.prepared_at != batch.findings[0].packet.prepared_at
+            || batch
+                .findings
+                .first()
+                .is_some_and(|first| card.packet.prepared_at != first.packet.prepared_at)
         {
             return Err(invalid());
         }

@@ -30,8 +30,11 @@ pub struct ReviewBatch {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReviewResult {
+    /// First successful finish, possibly with no material findings.
     Published,
+    /// Review ended as Failed because the evidence or authority changed.
     Stale,
+    /// The same terminal result has already been committed. No new marks.
     Replay,
 }
 
@@ -57,6 +60,12 @@ const SETTLED: &str = "SELECT 1 FROM review_sessions j
  AND l.charged_at IS NOT NULL AND l.failed=0 AND l.session_total IS ?5
  AND ((?5 IS NULL AND l.estimated=1 AND l.usd=coalesce(l.most,0))
  OR (?5 IS NOT NULL AND l.estimated=0 AND l.usd=?5))";
+
+// V32 checks the current SHA. V30 also remembers contrary observations.
+// A source clock ahead of the object read can make an apparently matching
+// SHA stale even before this generation was acquired.
+const CONTRARY: &str = "SELECT 1 FROM change_heads
+ WHERE bridge_id=?1 AND subject=?2 AND link_source=?3 AND last_other_at>=?4";
 
 const CLOSED: &str = "SELECT 1 FROM events
  WHERE bridge_id=?1 AND subject=?2 AND link_source=?3 AND occurred_at>=?4
@@ -99,6 +108,17 @@ fn verify(c: &ReviewClaim, b: &ReviewBatch, r: &SessionRecord) -> Result<Timesta
     {
         return Err(conflict("review completion does not match the claim"));
     }
+    // Bound the serialized receipt input even on an exact-replay lookup.
+    for card in &b.findings {
+        let p = &card.packet;
+        if !(1..=2).contains(&p.sources.len())
+            || p.checked.len() != 1
+            || !p.alternatives.is_empty()
+            || p.check().is_err()
+        {
+            return Err(invalid("review", "invalid review packet"));
+        }
+    }
     r.ended_at.ok_or_else(|| conflict("review has no end"))
 }
 
@@ -131,6 +151,7 @@ impl Store {
     ) -> Result<ReviewFinished, AgentsError> {
         let at = verify(c, batch, record)?;
         let generation = sequence(&c.key)?;
+        let fingerprint = digest(batch, record)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -139,7 +160,6 @@ impl Store {
             .query_row(params![generation, encode(c)?, run], |r| r.get(0))
             .optional()?
             .ok_or_else(|| conflict("different review or run"))?;
-        let fingerprint = digest(batch, record)?;
         let old: Option<([u8; 32], String)> = tx
             .prepare_cached(COMPLETION)?
             .query_row([generation], |r| Ok((r.get(0)?, r.get(1)?)))
@@ -179,6 +199,12 @@ impl Store {
                 c.key.change.as_str(),
                 c.source,
                 ns(job.evidence.trigger.event.event.occurred_at)?
+            ])?
+            && !tx.prepare_cached(CONTRARY)?.exists(params![
+                c.key.bridge.as_str(),
+                c.key.change.as_str(),
+                c.source,
+                ns(job.evidence.object.outcome.at)?
             ])?
         {
             published = proposals::review::publish(&tx, &job, batch, &summary(batch), at, check)?;
@@ -247,5 +273,32 @@ impl Store {
             executed,
             cleanup: true,
         })
+    }
+}
+
+#[test]
+fn finish_uses_the_generation_run_and_subject_indexes() {
+    let s = crate::store::tests::blank();
+    for sql in [SETTLED, COMPLETION, CLOSED, CONTRARY] {
+        let mut stmt = s
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let values = vec![0; stmt.parameter_count()];
+        let plan = stmt
+            .query_map(rusqlite::params_from_iter(values), |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            !plan.contains("SCAN ") && !plan.contains("TEMP B-TREE"),
+            "{plan}"
+        );
+        if sql == CLOSED {
+            assert!(plan.contains("review_closed"), "{plan}");
+        }
     }
 }

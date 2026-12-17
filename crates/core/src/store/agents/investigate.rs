@@ -129,7 +129,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::store::agents::tests::{j, messages};
-    use crate::store::schema::MIGRATIONS;
+    use crate::store::proposals::tests::wire_migration::UNDO_V18;
 
     #[test]
     fn investigation_of_a_setup_suggestion_requires_its_original_registration() {
@@ -152,17 +152,13 @@ mod tests {
 
     #[test]
     fn investigation_after_v17_upgrade_requires_a_new_report_for_a_removed_bridge() {
-        let conn = rusqlite::Connection::open_in_memory().unwrap();
-        conn.pragma_update(None, "foreign_keys", false).unwrap();
-        for step in MIGRATIONS.iter().take(17) {
-            conn.execute_batch(step).unwrap();
-        }
-        conn.pragma_update(None, "user_version", 17).unwrap();
-        conn.pragma_update(None, "foreign_keys", true).unwrap();
-        let mut store = Store { conn };
+        // Populate through today’s store, then roll the fixture back to V17.
+        // New writes (including set_hello) already require later tables.
+        let mut store = Store::open_in_memory().unwrap();
         messages(&mut store, 1, 2);
         let bridge = BridgeId::try_from("slack").unwrap();
         store.forget_bridge(&bridge, j("11:05")).unwrap();
+        store.connection().execute_batch(UNDO_V18).unwrap();
         let mut store = Store::init(store.conn).unwrap();
         let current = |s: &Store, n| {
             let id = format!("slack:msg:c:{n}").parse().unwrap();

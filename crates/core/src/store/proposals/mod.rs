@@ -51,7 +51,7 @@ mod results;
 mod stale;
 mod suggest;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 mod workstreams;
 
 pub use agent::AgentProposed;

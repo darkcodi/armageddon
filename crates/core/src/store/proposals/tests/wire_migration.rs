@@ -40,7 +40,7 @@ macro_rules! undo_v18 {
         )
     };
 }
-pub(super) const UNDO_V18: &str = undo_v18!();
+pub(in crate::store) const UNDO_V18: &str = undo_v18!();
 
 macro_rules! undo_v17 {
     () => {

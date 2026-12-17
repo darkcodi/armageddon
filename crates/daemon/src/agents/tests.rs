@@ -394,8 +394,10 @@ async fn panel_publication_survives_dropped_waiters_and_is_silent_on_replay_and_
             selection: AskSelection::None,
         },
     };
+    // A session write reads the workstreams again too: a card's agent is its session's.
     let session_mark = Dirty {
         agents: true,
+        workstreams: true,
         ..Default::default()
     };
     drop_waiter(

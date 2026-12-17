@@ -20,7 +20,8 @@ use crate::store::events::read_event;
 use crate::store::{Store, StoreError};
 
 /// What the list and a page show of `id`; `None` when there is no such workstream. `needs_you`
-/// counts its proposals waiting on you and its sessions' asks waiting for you.
+/// counts its proposals waiting on you and its sessions' asks waiting for you; `line` and
+/// `agent` are [`super::line`]'s.
 pub(in crate::store) fn head(
     conn: &Connection,
     id: &WorkstreamId,
@@ -55,8 +56,8 @@ pub(in crate::store) fn head(
                 Some(_) => return Err(StoreError::decode("priority", "unknown value")),
             },
             updated_at: at(updated_at),
-            line: None,
-            agent: None,
+            line: super::line::line(conn, id)?,
+            agent: super::line::agent(conn, id)?,
         })
     })
     .transpose()

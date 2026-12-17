@@ -20,6 +20,7 @@
 //! - **Time is passed in**; every answer is bounded by proto's `fit`.
 
 pub(super) mod create;
+pub(in crate::store) mod line;
 mod moves;
 pub(super) mod read;
 pub(super) mod review;

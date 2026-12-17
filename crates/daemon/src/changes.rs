@@ -23,7 +23,9 @@
 //! `activity` subscriber to take a fresh snapshot.
 
 //!
-//! The host marks session changes in the committing job. [`agents`] also keeps the
+//! The host marks session changes in the committing job ([`Changes::session`]), which reads the
+//! workstreams again too: a board card's agent and line are its sessions' states and asks. Every
+//! writer of a session or an ask marks it, the Coder's job store's included. [`agents`] also keeps the
 //! final rows of ended asks and the latest change to each watched transcript entry.
 //! The publisher drains those queues alongside the snapshots they belong to.
 

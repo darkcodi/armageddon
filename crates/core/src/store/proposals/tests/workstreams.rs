@@ -28,6 +28,7 @@ use crate::store::WATCH_LIFE;
 
 mod create;
 mod fixes;
+mod lines;
 mod moves;
 mod shown;
 

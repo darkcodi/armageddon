@@ -492,10 +492,15 @@ fn an_agents_card_is_its_sessions_and_only_where_it_may_propose() {
         )
         .unwrap();
     let mut s = drafter(&mut store, "11:10", Some("ws_01JFN00000000000000000000A"));
-    let (made, _) = propose(&mut store, &s.id, "k1", "On it.", "11:18");
+    let (made, out) = propose(&mut store, &s.id, "k1", "On it.", "11:18");
     assert_eq!(touched(&store), crate::store::now_ns(t("11:18")).unwrap());
+    // Named, so the daemon pushes its head: its needs and its line changed.
+    let ws: armageddon_proto::local_api::WorkstreamId =
+        "ws_01JFN00000000000000000000A".parse().unwrap();
+    assert_eq!(out.workstreams, std::slice::from_ref(&ws));
     // A revision touches it too.
-    propose(&mut store, &s.id, "k1b", "On it, again.", "11:19");
+    let (_, out) = propose(&mut store, &s.id, "k1b", "On it, again.", "11:19");
+    assert_eq!(out.workstreams, [ws]);
     assert_eq!(touched(&store), crate::store::now_ns(t("11:19")).unwrap());
     assert_eq!(
         get(&store, &made.proposal)

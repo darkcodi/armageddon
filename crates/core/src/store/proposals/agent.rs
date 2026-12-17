@@ -163,6 +163,8 @@ impl Store {
         let mut out = Executed::default();
         if let Some(id) = &workstream {
             workstreams::touch(&tx, id, now)?;
+            // Its head changes (its needs, its time, its line): the daemon pushes it.
+            out.touched(id);
         }
         let open: Option<String> = tx
             .prepare_cached(&OPEN_OF.replace("{OPEN}", OPEN))?

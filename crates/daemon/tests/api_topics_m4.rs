@@ -8,6 +8,8 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
+#[path = "api_topics_m4/board.rs"]
+mod board;
 mod common;
 #[path = "api_topics_m4/counts.rs"]
 mod counts;

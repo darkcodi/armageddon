@@ -40,6 +40,11 @@ impl Changes {
         self.agents.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// A session or its asks changed, in the committing writer job. Every writer of a session's
+    /// state or of an ask calls it, so a board card's agent and line are pushed when they
+    /// change: the Coder's job store's writers too, whose job row gives [`Line::Fixing`].
+    ///
+    /// [`Line::Fixing`]: armageddon_proto::local_api::workstreams::Line::Fixing
     pub(crate) fn session(&self, asks: &AskChanges) {
         if !asks.is_empty() {
             let mut feed = self.feed();
@@ -61,9 +66,11 @@ impl Changes {
         }
         let mut dirty = self.dirty();
         dirty.agents = true;
+        // A session's state is its workstream's card's agent, and its asks the card's line and
+        // needs: the list is read again on every session write, and only heads that differ go.
+        dirty.workstreams = true;
         if !asks.is_empty() {
             dirty.proposals = true;
-            dirty.workstreams = true;
         }
         drop(dirty);
         self.wake.notify_one();

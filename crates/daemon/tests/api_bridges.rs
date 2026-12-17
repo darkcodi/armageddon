@@ -757,3 +757,169 @@ async fn the_bridges_keep_the_order_they_were_added_in_across_a_restart() {
     }
     h.stop_now().await;
 }
+
+// Restored URL bridges ---------------------------------------------------------
+
+/// With the clock still, only the startup check or an explicit Test can call health.
+async fn recorded_url(
+    address: &str,
+    state: &str,
+) -> (Harness, Arc<armageddond::timer::ManualTimer>) {
+    let timer = Arc::new(armageddond::timer::ManualTimer::new(jiff::Timestamp::now()));
+    let h = Harness::start(Options {
+        timer: timer.clone(),
+        links: Default::default(),
+        ..Options::default()
+    })
+    .await;
+    let mut app = h.app().await;
+    app.ok("bridges.register", url("hook", "Hook", address))
+        .await;
+    let mut hello = common::hello(address);
+    hello["state"] = json!(state);
+    hello["settings_schema"] = json!({"type":"object"});
+    let (status, body) = h.push("hook", "/v1/hello", &hello).await;
+    assert_eq!(status, 200, "{body}");
+    (h, timer)
+}
+
+async fn hook(app: &mut common::api::Client) -> Value {
+    app.ok("bridges.get", json!({"id":"hook"})).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restored_url_with_no_listener_starts_then_becomes_unreachable() {
+    use armageddon_core::clock::Clock;
+
+    // Keep the port reserved without listening so no other test can answer.
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = format!("http://{}", socket.local_addr().unwrap());
+    let (mut h, timer) = recorded_url(&address, "ok").await;
+    let before = hook(&mut h.app().await).await;
+    assert_eq!(before["status"]["state"], "ok");
+    assert_eq!(before["hello"]["has_settings"], true);
+    let db = h.data.join("armageddon.db");
+    let watched = || {
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .query_row(
+                "SELECT watched_since FROM bridges WHERE bridge_id = 'hook'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    let since = watched();
+    // First tied with the hello, then earlier even than registration.
+    for start in [
+        timer.now(),
+        timer.now() - jiff::SignedDuration::from_mins(2),
+    ] {
+        timer.set(start);
+        h.restart().await;
+        let mut app = h.app().await;
+        let got = hook(&mut app).await;
+        assert_eq!(got["status"]["state"], "starting", "{got}");
+        assert_eq!(
+            got["status"]["since"]
+                .as_str()
+                .unwrap()
+                .parse::<jiff::Timestamp>()
+                .unwrap(),
+            start
+        );
+        assert_eq!(got["hello"], before["hello"]);
+        assert_eq!(got["last_seen_at"], before["last_seen_at"]);
+        assert_eq!(watched(), since);
+        let sub = app.ok("subscribe", json!({"topic": "bridges"})).await;
+        assert_eq!(sub["snapshot"][0]["status"], got["status"]);
+
+        // Two more rounds plus the immediate one. The test clock hasn't moved.
+        for _ in 0..2 {
+            app.ok("bridges.test", json!({"id":"hook"})).await;
+        }
+        let down = app
+            .push_where("third failure", |push| {
+                let state = &push["data"]["bridge"]["status"]["state"];
+                assert_ne!(state, "ok", "{push}");
+                state == "unreachable"
+            })
+            .await;
+        let status = &down["data"]["bridge"]["status"];
+        assert_eq!(status["failures"], 3, "{status}");
+        assert_eq!(status["failure"]["kind"], "connect");
+    }
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restored_url_uses_its_first_health_answer_even_with_the_clock_set_back() {
+    use armageddon_core::clock::Clock;
+
+    let fake = Fake::start().await;
+    let (mut h, timer) = recorded_url(&fake.url, "degraded").await;
+    fake.set_health(json!({"state":"ok", "message":"live"}));
+    for n in 1..=2 {
+        h.restart().await;
+        let mut app = h.app().await;
+        until("the first answer", async || {
+            hook(&mut app).await["status"]["message"] == "live"
+        })
+        .await;
+        assert_eq!(hook(&mut app).await["status"]["state"], "ok");
+        assert_eq!(fake.health_calls(), n);
+        timer.set(timer.now() - jiff::SignedDuration::from_mins(1));
+    }
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restored_url_accepts_a_fresh_hello_before_the_next_health_round() {
+    let fake = Fake::start().await;
+    let (mut h, _timer) = recorded_url(&fake.url, "ok").await;
+    fake.set_healthy(false);
+    h.restart().await;
+    let mut app = h.app().await;
+    assert_eq!(hook(&mut app).await["status"]["state"], "starting");
+    let mut hello = common::hello(&fake.url);
+    hello["state"] = json!("needs_settings");
+    assert_eq!(h.push("hook", "/v1/hello", &hello).await.0, 200);
+    assert_eq!(hook(&mut app).await["status"]["state"], "needs_settings");
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restored_url_checks_once_when_its_token_arrives_late_and_again_when_enabled() {
+    let fake = Fake::start().await;
+    let (mut h, _timer) = recorded_url(&fake.url, "ok").await;
+    let mut gate = Gated::new(h.secrets.clone());
+    gate.gate_reads = true;
+    let gate = Arc::new(gate);
+    let _release = open_at_end(gate.clone());
+    h.set_secrets(gate.clone());
+    h.restart().await;
+    let mut app = h.app().await;
+    assert_eq!(hook(&mut app).await["status"]["state"], "blocked");
+    assert_eq!(h.daemon().registry().links().tasks(), 0);
+    assert_eq!(fake.health_calls(), 0);
+    fake.set_health(json!({"state":"degraded", "message":"first"}));
+    gate.open();
+    until("the late token's check", async || {
+        hook(&mut app).await["status"]["state"] == "degraded"
+    })
+    .await;
+    assert_eq!(fake.health_calls(), 1);
+    assert_eq!(h.daemon().registry().links().tasks(), 1);
+    app.ok("bridges.set_enabled", json!({"id":"hook", "enabled":false}))
+        .await;
+    fake.set_health(json!({"state":"ok", "message":"second"}));
+    app.ok("bridges.set_enabled", json!({"id":"hook", "enabled":true}))
+        .await;
+    until("the turn-on's check", async || {
+        hook(&mut app).await["status"]["message"] == "second"
+    })
+    .await;
+    assert_eq!(fake.health_calls(), 2);
+    h.stop_now().await;
+}

@@ -5,7 +5,9 @@
 //! schemas, its `max_in_flight`) with the token the registry gives. A command bridge is called
 //! only once its current process has said hello: before that, the hello on record is the last
 //! process's, and its port is gone. A URL bridge is called by its stored hello after a restart
-//! of the daemon or an enable, since nothing tells it to say hello again.
+//! of the daemon or an enable, since nothing tells it to say hello again. The stored hello
+//! describes how to call it, but its state is from the previous run. Check health as soon
+//! as its token is available and wait for a current report or answer.
 //!
 //! Every call holds one of the bridge's `max_in_flight` permits (§9). Health takes one only if
 //! one is free, and skips the check otherwise: a busy bridge isn't an unhealthy one.
@@ -139,6 +141,9 @@ struct Link {
     waiting_since: Timestamp,
     token: Option<Token>,
     known: Option<Arc<Known>>,
+    /// Only a stored hello describes this URL bridge. Its timestamp can equal or
+    /// follow the start of this run if the clock stood still or moved back.
+    restored_url: bool,
     /// Built from `known.base_url` and `token`; rebuilt only when either changes, so the health
     /// counter it holds survives a hello that changes neither.
     client: Option<Arc<BridgeClient>>,
@@ -172,6 +177,7 @@ impl Link {
             waiting_since: since,
             token: None,
             known: None,
+            restored_url: false,
             client: None,
             permits: Arc::new(Semaphore::new(1)),
             checks: Arc::new(Semaphore::new(1)),
@@ -394,7 +400,8 @@ impl Links {
     }
 
     /// The hellos on record at start, with their schemas compiled: what a URL bridge is called
-    /// by until it says hello again. One that no longer passes the daemon's checks is left out.
+    /// by until it says hello again. Its old state is left out, as is a whole hello that
+    /// no longer passes the daemon's checks.
     pub async fn restore(&self, registered: Vec<(BridgeId, armageddon_core::store::Mode)>) {
         match self.store.call(|s| s.heard()).await {
             Ok(heard) => {
@@ -432,7 +439,9 @@ impl Links {
             })
             .await;
             match checked {
-                Ok(Ok((hello, schemas))) => self.set_known(&bridge, &hello, schemas, received_at),
+                Ok(Ok((hello, schemas))) => {
+                    self.set_known(&bridge, &hello, schemas, received_at, true)
+                }
                 Ok(Err(_)) | Err(_) => tracing::warn!(
                     bridge = bridge.as_str(),
                     "the hello on record no longer passes the daemon's checks; waiting for a new one"
@@ -536,10 +545,7 @@ impl Links {
     /// and only a check says the daemon reaches it, so its state is brought to the present now
     /// rather than at the next round.
     pub fn hello_accepted(&self, id: &BridgeId, hello: &Hello, schemas: Schemas, at: Timestamp) {
-        if let Some(link) = lock(&self.bridges).get_mut(id) {
-            link.regenerated_at = None;
-        }
-        self.set_known(id, hello, schemas, at);
+        self.set_known(id, hello, schemas, at, false);
         if let Some(link) = lock(&self.bridges).get(id)
             && link.health.failures > 0
         {
@@ -567,12 +573,23 @@ impl Links {
         self.config.changes.bridge(id);
     }
 
-    fn set_known(&self, id: &BridgeId, hello: &Hello, schemas: Schemas, at: Timestamp) {
+    fn set_known(
+        &self,
+        id: &BridgeId,
+        hello: &Hello,
+        schemas: Schemas,
+        at: Timestamp,
+        restored: bool,
+    ) {
         let known = Arc::new(Known::new(hello, schemas, at));
         let mut bridges = lock(&self.bridges);
         let Some(link) = bridges.get_mut(id) else {
             return;
         };
+        link.restored_url = restored && link.url_mode;
+        if !restored {
+            link.regenerated_at = None;
+        }
         link.refused = None;
         let moved = link
             .known
@@ -643,6 +660,14 @@ impl Links {
         let running = link.health_task.as_ref().is_some_and(|t| !t.is_finished());
         if running || !link.enabled || link.known.is_none() || self.closed() {
             return;
+        }
+        if link.restored_url {
+            // Restore precedes the keyring read. Start and poke the loop together
+            // once the client exists, even if the token arrives after startup.
+            if link.client.is_none() {
+                return;
+            }
+            link.check_now.notify_one();
         }
         let counted = Counted::new(&self.tasks);
         link.health_task = Some(self.runtime.spawn(health::run(
@@ -779,7 +804,11 @@ impl Links {
         });
         // Regenerated, a URL bridge has said no hello with its token until one is taken.
         let regenerated_at = link.and_then(|l| l.regenerated_at);
-        let hello = said.clone().filter(|_| regenerated_at.is_none());
+        let restored_url = link.is_some_and(|l| l.restored_url) && regenerated_at.is_none();
+        let hello = said
+            .clone()
+            .filter(|_| regenerated_at.is_none() && !restored_url);
+        let waiting_since = link.map_or(registered.registered_at, |l| l.waiting_since);
         let facts = Facts {
             now,
             enabled: registered.enabled,
@@ -788,9 +817,8 @@ impl Links {
             keyring: registered.keyring.clone(),
             hello_refused: link.and_then(|l| l.refused.clone()),
             process,
-            waiting_since: link
-                .map_or(registered.registered_at, |l| l.waiting_since)
-                .max(regenerated_at.unwrap_or(registered.registered_at)),
+            waiting_since: regenerated_at.map_or(waiting_since, |at| at.max(waiting_since)),
+            restored_url,
             reported: newest(pushed.clone(), hello.clone()),
             hello: hello.clone(),
             health: link.map(|l| l.health.clone()).unwrap_or_default(),

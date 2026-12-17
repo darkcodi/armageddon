@@ -116,7 +116,14 @@ async fn last_heard_from_is_the_latest_of_anything_the_bridge_said() {
     let mut api = e2e.api().await;
     let b: Value = api.ok("bridges.get", json!({"id": "played"})).await;
     assert_eq!(time(&b["last_seen_at"]), Some(minute), "{b}");
-    // And it goes on from there: the next health answer, a minute after the restart.
+    // Its immediate health answer at 10:00:05 settles it, without moving the
+    // persisted time back. Wait for that round before moving the clock again.
+    e2e.until("bridges", "the startup health answer", async |api| {
+        let b = api.ok("bridges.get", json!({"id": "played"})).await;
+        (b["status"]["state"] == "ok" && time(&b["status"]["since"]) == Some(now())).then_some(())
+    })
+    .await;
+    // The next periodic health answer moves it forward.
     let later = now() + jiff::SignedDuration::from_mins(2);
     timer.set(later);
     heard_at(&e2e, later, "a health answer after the restart").await;

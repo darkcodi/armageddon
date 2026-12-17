@@ -14,10 +14,9 @@
 //!
 //! **Settled.** `starting` never is. A state the daemon decides itself (stopped, removing,
 //! blocked, exited, unreachable) is at once. A state the bridge reports (ok, degraded, error,
-//! needs_settings) is once the bridge has been heard from since this daemon started. Until its
-//! first health answer, a URL bridge's state is its restored hello's, from before the restart.
-//! Telling core that would withdraw a card the bridge still needs, or end a lapse the first
-//! answer opens again.
+//! needs_settings) is once the bridge has been heard from since this daemon started. A
+//! restored URL hello leaves the state starting until a live report or health answer,
+//! so its old state can't withdraw a card or end a lapse while the daemon waits.
 //!
 //! A call that fails leaves the bridge due, so the next recompute tells it again. A bridge
 //! removed is forgotten: core's `forget_bridge` withdraws its suggestion and ends its lapses
@@ -29,7 +28,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use armageddon_core::store::BridgeLag;
-use armageddon_proto::local_api::bridges::{BlockedReason, Bridge, BridgeStatus};
+use armageddon_proto::local_api::bridges::{BlockedReason, Bridge, BridgeStatus, Mode};
 use armageddon_proto::{BridgeId, Timestamp};
 
 /// How far behind a bridge's runtime status puts it, and since when: the one mapping for core's
@@ -92,7 +91,7 @@ enum Kind {
 
 #[derive(Debug)]
 pub struct Settled {
-    /// When this daemon started: a bridge's own state is settled once it was heard from since.
+    /// When this daemon started, for command bridges.
     started: Timestamp,
     needs: BTreeMap<BridgeId, bool>,
     behind: BTreeMap<BridgeId, Option<BridgeLag>>,
@@ -162,7 +161,10 @@ impl Settled {
 
     /// The bridge's status if it is settled.
     fn settled<'a>(&self, bridge: &'a Bridge) -> Option<&'a BridgeStatus> {
-        let heard = bridge.last_seen_at.is_some_and(|at| at >= self.started);
+        // A URL bridge's reported state already comes from this run. Its stored
+        // last_seen_at can be ahead of the clock, or a fresh report can predate startup.
+        let heard = matches!(bridge.mode, Mode::Url { .. })
+            || bridge.last_seen_at.is_some_and(|at| at >= self.started);
         match bridge.status {
             BridgeStatus::Starting { .. } => None,
             BridgeStatus::NeedsSettings { .. }
@@ -312,9 +314,29 @@ mod tests {
     }
 
     #[test]
-    fn a_reported_state_settles_once_heard_from_since_the_start() {
+    fn restored_url_settles_by_its_live_state_even_if_the_clock_went_back() {
+        let mut s = settled();
+        let mut b = bridge("url", status("starting"), true, STARTED);
+        b.mode = Mode::Url {
+            base_url: "http://127.0.0.1:47831".try_into().unwrap(),
+        };
+        for seen in [STARTED, "2026-12-16T10:01:00Z"] {
+            b.last_seen_at = Some(seen.parse().unwrap());
+            assert!(
+                s.due(&BTreeMap::from([(b.id.clone(), b.clone())]))
+                    .is_empty()
+            );
+        }
+        b.status = serde_json::from_value(status("degraded")).unwrap();
+        b.last_seen_at = Some(since());
+        let due = s.due(&BTreeMap::from([(b.id.clone(), b)]));
+        assert_eq!(behind(&due), [(id("url"), Some(BridgeLag::Degraded))]);
+    }
+
+    #[test]
+    fn a_command_bridges_reported_state_settles_once_heard_from_since_the_start() {
         let mut settled = settled();
-        // Only the restored hello's state: not settled. The daemon's own states are.
+        // Nothing heard from the current run. The daemon's own states still settle.
         let before = heard(
             &[
                 ("a", "needs_settings"),

@@ -9,10 +9,11 @@
 //! 4. `exited`: a command bridge's process ended unasked, and is backing off or waiting for the
 //!    person;
 //! 5. `starting`: a command bridge whose current process hasn't said hello yet, or a URL bridge
-//!    that never has (SPEC §7.4); or one whose latest hello was refused after one was taken;
+//!    that never has (SPEC §7.4), or one whose latest hello was refused after one was taken;
 //! 6. `unreachable`: three health checks or more failed in a row (SPEC §9.1), saying how the
 //!    latest failed: a `401` is the bridge refusing the token;
-//! 7. the bridge's own state: what it reported last, by hello or status push, unless a newer
+//! 7. a restored URL bridge without a current report or health answer is still `starting`;
+//! 8. the bridge's own state: what it reported last, by hello or status push, unless a newer
 //!    health answer disagrees. A health answer that agrees (the same state and message) changes
 //!    nothing, so a push's `until` survives it: §9.1's health has none.
 //!
@@ -44,10 +45,11 @@ pub struct Facts {
     pub hello_refused: Option<HelloRefused>,
     /// Command mode: its process. `None` for a URL bridge.
     pub process: Option<Process>,
-    /// When it last became able to start: registered or enabled. A URL bridge with no hello
-    /// has been starting since then.
+    /// When it last became able to start: registration, enable or daemon startup.
     pub waiting_since: Timestamp,
-    /// Its latest accepted hello.
+    /// A stored URL hello permits health checks, but supplies no current state.
+    pub restored_url: bool,
+    /// Its latest accepted hello, excluding a restored URL hello.
     pub hello: Option<Reported>,
     /// What it reported last, by hello or status push, whichever is newer.
     pub reported: Option<Reported>,
@@ -183,7 +185,7 @@ pub fn status(facts: &Facts, previous: Option<&BridgeStatus>) -> BridgeStatus {
                 };
             }
         }
-        None if hello_at.is_none() => {
+        None if hello_at.is_none() && !facts.restored_url => {
             return BridgeStatus::Starting {
                 since: keep("starting", facts.waiting_since),
                 hello_refused: from(facts.waiting_since),
@@ -213,10 +215,10 @@ pub fn status(facts: &Facts, previous: Option<&BridgeStatus>) -> BridgeStatus {
         (Some(r), Some(h)) if h.at > r.at && (h.state, &h.message) != (r.state, &r.message) => h,
         (Some(r), _) => r,
         (None, Some(h)) => h,
-        // A hello is there: `starting` above caught its absence.
+        // Only a restored URL bridge can get here without a current report.
         (None, None) => {
             return BridgeStatus::Starting {
-                since: keep("starting", facts.now),
+                since: keep("starting", facts.waiting_since),
                 hello_refused: None,
             };
         }
@@ -300,6 +302,7 @@ mod tests {
             hello_refused: None,
             process: Some(Process::Running { since: t(1) }),
             waiting_since: t(0),
+            restored_url: false,
             hello: Some(said(2, BridgeState::Ok, None, None)),
             reported: Some(said(2, BridgeState::Ok, None, None)),
             health: Health::default(),
@@ -353,6 +356,34 @@ mod tests {
             since: pt(since),
             hello_refused: refused.map(refusal),
         }
+    }
+
+    #[test]
+    fn a_restored_url_waits_for_a_report_or_three_failures() {
+        let mut f = Facts {
+            restored_url: true,
+            hello: None,
+            reported: None,
+            ..url()
+        };
+        for failures in 0..3 {
+            f.health.failures = failures;
+            assert_eq!(status(&f, None), starting(0, None));
+        }
+        assert_eq!(
+            status(&unreachable(f.clone()), None),
+            BridgeStatus::Unreachable {
+                since: pt(25),
+                failures: 3,
+                failure: Some(CallFailure::Connect)
+            }
+        );
+        f.health = Health::default();
+        f.health.last = Some(said(4, BridgeState::Ok, None, None));
+        assert_eq!(status(&f, None), ok(4));
+        f.health.last = None;
+        f.reported = Some(said(5, BridgeState::Ok, None, None));
+        assert_eq!(status(&f, None), ok(5));
     }
 
     #[test]
@@ -793,7 +824,7 @@ mod tests {
                 },
             ),
             (
-                "the daemon restarted: no push kept, the stored hello",
+                "a live hello with no status push",
                 Facts {
                     reported: None,
                     ..url()

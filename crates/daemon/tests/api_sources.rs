@@ -157,8 +157,8 @@ async fn a_bridge_failing_across_a_restart_is_one_item_closed_or_still_open_afte
     says(&h, &fake, "error").await;
     let open = sources_once(&h, "the item open", |s| s.len() == 1).await;
 
-    // Still failing after a restart: the same item, open. Its restored hello's "ok" comes
-    // first, and isn't settled: the item never closes in between.
+    // Still failing after a restart: the same item, open. While starting, the
+    // stored hello's "ok" never closes it.
     h.restart().await;
     let mut sub = Sub::new(&h, "activity").await;
     until("b1 error again", async || {

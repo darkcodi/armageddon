@@ -1203,7 +1203,7 @@ async fn at_start_each_bridge_s_settled_status_is_told_again() {
     assert_eq!(cards[0]["id"], card);
 
     // Started again not needing them any more: once b1's health says so, the card is
-    // withdrawn. (Its restored hello says ok before that: not yet settled.)
+    // withdrawn. The stored hello alone leaves it starting.
     fake.set_health(json!({"state": "ok"}));
     h.restart().await;
     until("the card withdrawn", async || {

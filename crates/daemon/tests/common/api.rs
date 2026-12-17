@@ -451,9 +451,10 @@ pub fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     out
 }
 
-/// A keyring whose writes wait at a gate until it opens.
+/// A keyring whose writes (and optionally reads) wait at a gate until it opens.
 pub struct Gated {
     pub inner: Arc<MemorySecrets>,
+    pub gate_reads: bool,
     open: std::sync::Mutex<bool>,
     opened: std::sync::Condvar,
     pub waiting: std::sync::atomic::AtomicUsize,
@@ -466,6 +467,7 @@ impl Gated {
     pub fn new(inner: Arc<MemorySecrets>) -> Self {
         Self {
             inner,
+            gate_reads: false,
             open: std::sync::Mutex::new(false),
             opened: std::sync::Condvar::new(),
             waiting: std::sync::atomic::AtomicUsize::new(0),
@@ -482,20 +484,26 @@ impl Gated {
     pub fn waiting(&self) -> usize {
         self.waiting.load(std::sync::atomic::Ordering::SeqCst)
     }
-}
 
-impl Secrets for Gated {
-    fn get(&self, user: &str) -> Result<Option<String>, armageddon_core::secrets::SecretsError> {
-        self.inner.get(user)
-    }
-    fn set(&self, user: &str, secret: &str) -> Result<(), armageddon_core::secrets::SecretsError> {
+    fn wait(&self) {
         self.waiting
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let mut open = self.open.lock().unwrap();
         while !*open {
             open = self.opened.wait(open).unwrap();
         }
-        drop(open);
+    }
+}
+
+impl Secrets for Gated {
+    fn get(&self, user: &str) -> Result<Option<String>, armageddon_core::secrets::SecretsError> {
+        if self.gate_reads {
+            self.wait();
+        }
+        self.inner.get(user)
+    }
+    fn set(&self, user: &str, secret: &str) -> Result<(), armageddon_core::secrets::SecretsError> {
+        self.wait();
         self.inner.set(user, secret)
     }
     fn delete(&self, user: &str) -> Result<(), armageddon_core::secrets::SecretsError> {

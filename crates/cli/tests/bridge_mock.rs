@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 use armageddon_bridge::testing::{FakeDaemon, Reply, TOKEN};
 use serde_json::{Value, json};
 
+#[path = "../../daemon/tests/common/port.rs"]
+mod port;
+
 const DANA: &str = "slack:msg:C0123:1734259200.000100";
 const WITHIN: Duration = Duration::from_secs(30);
 
@@ -22,13 +25,20 @@ fn terminate(child: &Child) {
 }
 
 /// The mock, killed if the test fails part way.
-struct Running(Option<Child>);
+struct Running<'a> {
+    child: Option<Child>,
+    daemon: &'a FakeDaemon,
+    dir: &'a Path,
+}
 
-impl Running {
-    fn start(daemon: &FakeDaemon, dir: &Path, args: &[&str]) -> Self {
+impl<'a> Running<'a> {
+    fn start(daemon: &'a FakeDaemon, dir: &'a Path, args: &[&str]) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_armctl"))
             .args(["bridge", "mock"])
             .args(args)
+            // The tests run in parallel, each with a daemon runtime and a
+            // separate mock runtime. Bound both without serializing the tests.
+            .env("TOKIO_WORKER_THREADS", "2")
             .env("ARMAGEDDON_URL", &daemon.url)
             .env("ARMAGEDDON_BRIDGE_ID", "echo")
             .env("ARMAGEDDON_TOKEN", TOKEN)
@@ -39,28 +49,90 @@ impl Running {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        Self(Some(child))
+        Self {
+            child: Some(child),
+            daemon,
+            dir,
+        }
+    }
+
+    /// History is queued on disk before hello. Report sizes and counts only.
+    /// Never include the environment, paths, child output or request contents.
+    fn progress(&self) -> String {
+        let queued_bytes: u64 = std::fs::read_dir(self.dir.join("outbox"))
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "seg"))
+            .filter_map(|entry| entry.metadata().ok())
+            .map(|meta| meta.len())
+            .sum();
+        format!(
+            "outbox_bytes={queued_bytes} hellos={} history={} events={} outcomes={}",
+            self.daemon.of("/v1/hello").len(),
+            history(self.daemon).len(),
+            self.daemon.event_ids().len(),
+            self.daemon.outcomes().len()
+        )
+    }
+
+    async fn until(&mut self, what: &str, mut done: impl FnMut() -> bool) -> Result<(), String> {
+        let start = Instant::now();
+        loop {
+            if let Some(status) = self.child.as_mut().unwrap().try_wait().unwrap() {
+                let output = self.child.take().unwrap().wait_with_output().unwrap();
+                return Err(format!(
+                    "mock exited ({status}, {}) waiting for {what} after {:?}, {}",
+                    exit_reason(&output.stderr),
+                    start.elapsed(),
+                    self.progress()
+                ));
+            }
+            if done() {
+                return Ok(());
+            }
+            if start.elapsed() >= WITHIN {
+                return Err(format!(
+                    "mock still running after {WITHIN:?} waiting for {what}, {}",
+                    self.progress()
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     /// Sends `SIGTERM` and waits for the exit, at most 10 s (SPEC §7.2).
     fn stop(mut self) -> Output {
-        let child = self.0.take().unwrap();
+        let child = self.child.take().unwrap();
         terminate(&child);
         finish(child, Duration::from_secs(10))
     }
 
     /// Waits for it to end by itself.
     fn ended(mut self) -> Output {
-        finish(self.0.take().unwrap(), WITHIN)
+        finish(self.child.take().unwrap(), WITHIN)
     }
 }
 
-impl Drop for Running {
+impl Drop for Running<'_> {
     fn drop(&mut self) {
-        if let Some(child) = &mut self.0 {
+        if let Some(child) = &mut self.child {
             let _ = child.kill();
             let _ = child.wait();
         }
+    }
+}
+
+fn exit_reason(stderr: &[u8]) -> &'static str {
+    let log = String::from_utf8_lossy(stderr);
+    if log.contains("error can't serve on 127.0.0.1:") {
+        "bind failure"
+    } else if log.contains("the runtime can't start") || log.contains("spawn worker thread") {
+        "runtime failure"
+    } else if log.contains("panicked at") {
+        "panic"
+    } else {
+        "other exit"
     }
 }
 
@@ -69,6 +141,7 @@ fn finish(mut child: Child, within: Duration) -> Output {
     while child.try_wait().unwrap().is_none() {
         if start.elapsed() > within {
             let _ = child.kill();
+            let _ = child.wait();
             panic!("still running after {within:?}");
         }
         std::thread::sleep(Duration::from_millis(20));
@@ -91,14 +164,6 @@ fn history(daemon: &FakeDaemon) -> Vec<Value> {
         .collect()
 }
 
-async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let start = Instant::now();
-    while !done() {
-        assert!(start.elapsed() < WITHIN, "waited for {what}");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
 fn at(value: &Value) -> jiff::Timestamp {
     value.as_str().unwrap().parse().unwrap()
 }
@@ -114,13 +179,15 @@ fn mock_next(dir: &Path, args: &[&str]) -> Output {
 
 /// On the system clock the story is moved to now; a queued outcome is taken; `SIGTERM` ends
 /// it.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_mock_runs_as_a_bridge_until_sigterm() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
     let started = jiff::Timestamp::now();
-    let mock = Running::start(&daemon, dir.path(), &["--scenario", "slack"]);
-    until("the history", || history(&daemon).len() == 120).await;
+    let mut mock = Running::start(&daemon, dir.path(), &["--scenario", "slack"]);
+    mock.until("the history", || history(&daemon).len() == 120)
+        .await
+        .unwrap();
     let queued = mock_next(
         dir.path(),
         &["message.reply", "failed:upstream_error:Slack answered 500"],
@@ -164,7 +231,9 @@ async fn the_mock_runs_as_a_bridge_until_sigterm() {
         .await
         .unwrap();
     assert_eq!(answer.status().as_u16(), 202);
-    until("the outcome", || !daemon.outcomes().is_empty()).await;
+    mock.until("the outcome", || !daemon.outcomes().is_empty())
+        .await
+        .unwrap();
     let outcome = &daemon.outcomes()[0];
     assert_eq!(outcome["status"], "failed", "{outcome}");
     assert_eq!(outcome["error"]["message"], "Slack answered 500");
@@ -178,7 +247,7 @@ async fn the_mock_runs_as_a_bridge_until_sigterm() {
 /// back at the next scan as the account's own message, whose id is the receipt's ref (SPEC
 /// §21.3). The scenario is slack's with #team-payments scanned every 2 s, so the next scan
 /// comes soon.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_process_queues_and_counts_and_a_reply_comes_back_as_mine() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
@@ -198,8 +267,10 @@ async fn another_process_queues_and_counts_and_a_reply_comes_back_as_mine() {
         "the scope's interval is in the scenario as written"
     );
     std::fs::write(&scenario, fast).unwrap();
-    let mock = Running::start(&daemon, &state, &["--scenario", scenario.to_str().unwrap()]);
-    until("hello", || !daemon.of("/v1/hello").is_empty()).await;
+    let mut mock = Running::start(&daemon, &state, &["--scenario", scenario.to_str().unwrap()]);
+    mock.until("hello", || !daemon.of("/v1/hello").is_empty())
+        .await
+        .unwrap();
 
     armageddon_mock::queue(
         &state,
@@ -230,7 +301,9 @@ async fn another_process_queues_and_counts_and_a_reply_comes_back_as_mine() {
         .await
         .unwrap();
     assert_eq!(answer.status().as_u16(), 202);
-    until("the outcome", || !daemon.outcomes().is_empty()).await;
+    mock.until("the outcome", || !daemon.outcomes().is_empty())
+        .await
+        .unwrap();
     let outcome = daemon.outcomes().remove(0);
     assert_eq!(outcome["status"], "succeeded", "{outcome}");
     let made = outcome["receipt"]["ref"].as_str().unwrap().to_owned();
@@ -238,13 +311,14 @@ async fn another_process_queues_and_counts_and_a_reply_comes_back_as_mine() {
     assert_eq!(counted.get(key), Some(&1), "{counted:?}");
 
     let mut found = None;
-    until("the reply at the next scan", || {
+    mock.until("the reply at the next scan", || {
         found = items(&daemon, "/v1/events", "events")
             .into_iter()
             .find(|e| e["id"] == made.as_str());
         found.is_some()
     })
-    .await;
+    .await
+    .unwrap();
     let found = found.unwrap();
     assert_eq!(found["kind"], "message.thread_reply");
     assert_eq!(found["scope"], "channel:C0123");
@@ -275,16 +349,18 @@ fn the_help_names_the_mocks_files() {
 
 /// With `--now`, the story is played at its own times; and `--now` again on that folder is
 /// refused, in words, as what a restart can't mend.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_now_the_story_plays_at_its_times_on_a_fresh_folder_only() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let mock = Running::start(
+    let mut mock = Running::start(
         &daemon,
         dir.path(),
         &["--scenario", "slack", "--now", "11:24"],
     );
-    until("the history", || history(&daemon).len() == 120).await;
+    mock.until("the history", || history(&daemon).len() == 120)
+        .await
+        .unwrap();
     let dana = items(&daemon, "/v1/events", "events")
         .into_iter()
         .find(|e| e["id"] == DANA)
@@ -313,7 +389,7 @@ async fn with_now_the_story_plays_at_its_times_on_a_fresh_folder_only() {
 
 /// An unknown scenario is refused with the built-in names, once; a mistake in a file is about
 /// that file, with no names, and the parser's lines stay lines.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_scenario_is_refused_with_the_names_there_are() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
@@ -357,12 +433,14 @@ async fn an_unknown_scenario_is_refused_with_the_names_there_are() {
 }
 
 /// A state folder keeps its story: another scenario there is refused, with where the story is.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_scenario_on_a_folder_with_a_story_is_refused() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let mock = Running::start(&daemon, dir.path(), &["--scenario", "slack"]);
-    until("the history", || history(&daemon).len() == 120).await;
+    let mut mock = Running::start(&daemon, dir.path(), &["--scenario", "slack"]);
+    mock.until("the history", || history(&daemon).len() == 120)
+        .await
+        .unwrap();
     assert!(mock.stop().status.success());
 
     let other = FakeDaemon::accepting().await;
@@ -381,7 +459,7 @@ async fn another_scenario_on_a_folder_with_a_story_is_refused() {
 
 /// A scenario file's story is named by its file: changed since it started, or another
 /// scenario playing there. The same text at another path is the same story (QA 158338f/01).
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_scenario_files_story_is_named_by_its_file() {
     let scratch = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(scratch.path()).unwrap();
@@ -393,8 +471,11 @@ async fn a_scenario_files_story_is_named_by_its_file() {
     std::fs::write(&mine, &slack).unwrap();
     let state = root.join("state");
     let daemon = FakeDaemon::accepting().await;
-    let first = Running::start(&daemon, &state, &["--scenario", mine.to_str().unwrap()]);
-    until("hello", || !daemon.of("/v1/hello").is_empty()).await;
+    let mut first = Running::start(&daemon, &state, &["--scenario", mine.to_str().unwrap()]);
+    first
+        .until("hello", || !daemon.of("/v1/hello").is_empty())
+        .await
+        .unwrap();
     assert!(first.stop().status.success());
     let at = state.join("mock");
     let refused_with = |args: &[&str]| {
@@ -407,8 +488,11 @@ async fn a_scenario_files_story_is_named_by_its_file() {
     // The same text at another path: the same story.
     let copy = root.join("copy.toml");
     std::fs::write(&copy, &slack).unwrap();
-    let again = Running::start(&daemon, &state, &["--scenario", copy.to_str().unwrap()]);
-    until("a second hello", || daemon.of("/v1/hello").len() >= 2).await;
+    let mut again = Running::start(&daemon, &state, &["--scenario", copy.to_str().unwrap()]);
+    again
+        .until("a second hello", || daemon.of("/v1/hello").len() >= 2)
+        .await
+        .unwrap();
     assert!(again.stop().status.success());
 
     std::fs::write(&mine, slack.replace("1.4.2", "9.9.9")).unwrap();
@@ -456,7 +540,7 @@ async fn a_scenario_files_story_is_named_by_its_file() {
 
 /// Starting settings the scenario's own checks refuse stop the mock with 78, naming the value;
 /// nothing is written and no hello is sent.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn starting_settings_the_mock_refuses_stop_it() {
     let scratch = tempfile::tempdir().unwrap();
     let file = scratch.path().join("zero.toml");
@@ -525,21 +609,19 @@ fn an_outcome_for_test_echo_is_refused_as_the_sdks() {
 }
 
 /// `--port` serves on that port, as a URL-mode bridge does.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn with_port_it_serves_there() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mock = Running::start(
+    let port = port::free_port();
+    let mut mock = Running::start(
         &daemon,
         dir.path(),
         &["--scenario", "slack", "--port", &port.to_string()],
     );
-    until("hello", || !daemon.of("/v1/hello").is_empty()).await;
+    mock.until("hello", || !daemon.of("/v1/hello").is_empty())
+        .await
+        .unwrap();
     let hello = daemon.of("/v1/hello").remove(0).body;
     assert_eq!(hello["base_url"], format!("http://127.0.0.1:{port}"));
     assert!(mock.stop().status.success());
@@ -547,12 +629,14 @@ async fn with_port_it_serves_there() {
 
 /// With nothing on its way (the daemon isn't taking its history), a `SIGTERM` ends the mock at
 /// once; what it holds waits for the next start.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_mock_with_nothing_on_its_way_ends_at_once_on_sigterm() {
     let daemon = FakeDaemon::start(|_, _| Reply::Error(503, "unavailable", None)).await;
     let dir = tempfile::tempdir().unwrap();
-    let mock = Running::start(&daemon, dir.path(), &["--scenario", "slack"]);
-    until("hello", || daemon.of("/v1/hello").len() >= 2).await;
+    let mut mock = Running::start(&daemon, dir.path(), &["--scenario", "slack"]);
+    mock.until("hello", || daemon.of("/v1/hello").len() >= 2)
+        .await
+        .unwrap();
     let stopping = Instant::now();
     assert!(mock.stop().status.success());
     // With something on its way it would drain for up to SHUTDOWN_DRAIN (8 s).
@@ -565,7 +649,7 @@ async fn a_mock_with_nothing_on_its_way_ends_at_once_on_sigterm() {
 
 /// An outcome for an action the scenario doesn't declare would never be used: refused, with
 /// the kinds it has.
-#[tokio::test(flavor = "multi_thread")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_outcome_for_an_undeclared_kind_is_refused() {
     let daemon = FakeDaemon::accepting().await;
     let dir = tempfile::tempdir().unwrap();
@@ -583,4 +667,43 @@ async fn an_outcome_for_an_undeclared_kind_is_refused() {
         "{said}"
     );
     assert!(daemon.seen().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn occupied_port_reports_the_bind_exit_instead_of_waiting_for_hello() {
+    let daemon = FakeDaemon::accepting().await;
+    let dir = tempfile::tempdir().unwrap();
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = held.local_addr().unwrap().port().to_string();
+    let mut mock = Running::start(
+        &daemon,
+        dir.path(),
+        &["--scenario", "slack", "--port", &port],
+    );
+    let error = mock
+        .until("hello", || !daemon.of("/v1/hello").is_empty())
+        .await
+        .unwrap_err();
+    assert!(error.contains("bind failure"), "{error}");
+    assert!(error.contains("waiting for hello"), "{error}");
+    assert!(
+        error.ends_with("hellos=0 history=0 events=0 outcomes=0"),
+        "{error}"
+    );
+    assert!(daemon.seen().is_empty());
+    assert!(!error.contains(TOKEN));
+    assert!(!error.contains(dir.path().to_str().unwrap()));
+    assert!(!error.contains("127.0.0.1"));
+}
+
+#[test]
+fn only_fixed_categories_leave_the_child_log() {
+    for (line, reason) in [
+        ("error the runtime can't start", "runtime failure"),
+        ("OS can't spawn worker thread", "runtime failure"),
+        ("thread panicked at", "panic"),
+        ("unknown message", "other exit"),
+    ] {
+        assert_eq!(exit_reason(format!("{line} {TOKEN}").as_bytes()), reason);
+    }
 }

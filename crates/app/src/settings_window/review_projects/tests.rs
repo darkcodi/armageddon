@@ -550,3 +550,38 @@ async fn a_reply_for_another_bridge_cannot_add_a_section_to_slack(cx: &mut TestA
     assert!(cx.debug_bounds("review-projects").is_none());
     assert!(o.calls(APPLY).is_empty());
 }
+
+#[gpui::test]
+async fn lead_a_write_reported_as_an_internal_failure_has_an_unknown_outcome(cx: &mut TestAppContext) {
+    let (o, cx) = open(cx, |d| {
+        d.answer_with(APPLY, Response::error(0, ApiError::new(ApiErrorCode::Internal, "private")));
+    }).await;
+    enter(cx, PROJECT, DIRECTORY);
+    click(cx, "project-confirm");
+    o.done(cx).await;
+    assert_eq!(o.view.read_with(cx, |v, _| v.projects.note), Some(UNKNOWN));
+    o.draft(cx);
+    click(cx, "project-reload");
+    o.done(cx).await;
+    assert_eq!(o.calls(APPLY).len(), 1);
+    assert!(cx.debug_bounds("project-confirm").is_none());
+}
+
+#[gpui::test]
+async fn lead_a_disabled_bridge_can_reload_after_the_initial_read_fails(cx: &mut TestAppContext) {
+    let (o, cx) = open(cx, |d| {
+        declare(d, |b| {
+            b["enabled"] = json!(false);
+            b["hello"] = Value::Null;
+        });
+        d.answer_with(READ, Response::error(0, ApiError::new(ApiErrorCode::Unavailable, "private")));
+    }).await;
+    assert_eq!(o.calls(READ).len(), 1);
+    o.fake.answer_with(READ, Response::ok(0, &connected()).unwrap());
+    assert!(cx.debug_bounds("project-reload").is_some());
+    click(cx, "project-reload");
+    o.done(cx).await;
+    assert!(cx.debug_bounds("project-add").is_none());
+    assert!(cx.debug_bounds("project-remove").is_some());
+    assert!(o.calls(APPLY).is_empty());
+}

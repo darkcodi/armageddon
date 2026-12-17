@@ -854,9 +854,15 @@ impl DaemonTools for FakeTools {
     }
 }
 
+struct TerminalSignals {
+    connected: tokio::sync::oneshot::Receiver<()>,
+    ended: tokio::sync::oneshot::Receiver<crate::mcp::endpoint::End>,
+}
+
 /// A [`Launcher`] that writes each run's `--mcp-config` file, holding a secret of its own,
 /// as the daemon's does; the file goes when the run's launch is dropped.
 pub struct FakeLauncher {
+    terminal: Mutex<Option<TerminalSignals>>,
     end: Mutex<Option<crate::mcp::endpoint::End>>,
     dir: PathBuf,
     secret: String,
@@ -871,6 +877,7 @@ impl FakeLauncher {
         let _ = getrandom::fill(&mut b);
         Self {
             dir: dir.to_owned(),
+            terminal: Mutex::default(),
             end: Mutex::default(),
             secret: b.iter().map(|x| format!("{x:02x}")).collect(),
             launched: Mutex::default(),
@@ -888,6 +895,20 @@ impl FakeLauncher {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+
+    /// Give the next endpoint independent connect and disconnect gates.
+    pub fn terminal_next(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Sender<crate::mcp::endpoint::End>,
+    ) {
+        let (connect, connected) = tokio::sync::oneshot::channel();
+        let (end, ended) = tokio::sync::oneshot::channel();
+        *self.terminal.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(TerminalSignals { connected, ended });
+        (connect, end)
     }
 
     /// The next endpoint ends while its process is working.
@@ -928,7 +949,7 @@ impl Launcher for FakeLauncher {
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
                             .push((run.clone(), path.clone()));
-                        Launch {
+                        let mut launch=Launch {
                             mcp_config: path,
                             hook: Some(HookCommand {
                                 argv: vec![
@@ -945,7 +966,7 @@ impl Launcher for FakeLauncher {
                                         .unwrap_or_else(|_| run.cwd.clone())
                                 }),
                             api_socket: None,
-                            parent: None,
+                            parent: Some(crate::mcp::endpoint::ParentPid::simulated()),
                             ended: match self
                                 .end
                                 .lock()
@@ -955,8 +976,20 @@ impl Launcher for FakeLauncher {
                                 Some(end) => Box::pin(std::future::ready(end)),
                                 None => Box::pin(std::future::pending()),
                             },
-                            keep: Box::new(file),
+                            keep: Box::new(()),
+                        };
+                        if let Some(mut signals)=self.terminal.lock().unwrap_or_else(PoisonError::into_inner).take(){
+                            launch.ended=Box::pin(async move{
+                                use crate::mcp::endpoint::End;
+                                tokio::select!{
+                                    _=&mut signals.connected=>{drop(file); signals.ended.await.unwrap_or(End::Closed)}
+                                    end=&mut signals.ended=>{drop(file);end.unwrap_or(End::NeverConnected)}
+                                }
+                            });
+                        }else{
+                            launch.keep=Box::new(file);
                         }
+                        launch
                     })
             }
         };

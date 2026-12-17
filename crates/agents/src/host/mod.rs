@@ -15,6 +15,7 @@ mod asks;
 pub use asks::Backoff;
 pub mod intake;
 pub mod launch;
+mod live;
 #[cfg(any(test, feature = "fake"))]
 pub mod memory;
 mod restart;
@@ -142,6 +143,7 @@ pub type SettingsSource = Arc<dyn Fn(Role) -> Option<RoleSettings> + Send + Sync
 
 pub(crate) struct Shared {
     settings: SettingsSource,
+    live_pids: Arc<Mutex<std::collections::HashSet<u32>>>,
     parts: Parts,
     tasks: Mutex<HashMap<HostSessionId, mpsc::Sender<Cmd>>>,
     // Only submissions with no successful acknowledgement yet. Sessions
@@ -160,6 +162,7 @@ pub(crate) struct Shared {
 pub(crate) type Reply = oneshot::Sender<Result<(), HostError>>;
 
 pub(crate) enum Cmd {
+    Live(live::Command),
     Stop(Reply),
     Retry(Reply),
     Message(String, oneshot::Sender<Entry>, Reply),
@@ -174,6 +177,7 @@ pub(crate) enum Cmd {
 impl Cmd {
     fn reply(self, r: Result<(), HostError>) {
         let tx = match self {
+            Cmd::Live(c) => return c.reject(r.err().unwrap_or(HostError::Gone)),
             Cmd::Stop(tx)
             | Cmd::Retry(tx)
             | Cmd::Message(_, _, tx)
@@ -230,6 +234,7 @@ impl Host {
         let tools = Arc::new(HostTools::new(Arc::clone(&parts.tools)));
         let host = Host(Arc::new(Shared {
             settings,
+            live_pids: Default::default(),
             parts,
             tasks: Mutex::default(),
             submissions: Mutex::default(),
@@ -424,7 +429,11 @@ impl Host {
         make: impl FnOnce(Reply) -> Cmd,
     ) -> Result<(), HostError> {
         let (tx, rx) = oneshot::channel();
-        let mut cmd = make(tx);
+        self.dispatch(id, make(tx))?;
+        rx.await.map_err(|_| HostError::Gone)?
+    }
+
+    fn dispatch(&self, id: &HostSessionId, mut cmd: Cmd) -> Result<(), HostError> {
         // A task that ended without taking its sender out (it panicked) is replaced once.
         for _ in 0..2 {
             let mut tasks = self.0.tasks();
@@ -441,7 +450,7 @@ impl Host {
                 }
             };
             match sender.try_send(cmd) {
-                Ok(()) => break,
+                Ok(()) => return Ok(()),
                 Err(TrySendError::Full(_)) => return Err(HostError::Busy),
                 Err(TrySendError::Closed(c)) => {
                     tasks.remove(id);
@@ -449,7 +458,7 @@ impl Host {
                 }
             }
         }
-        rx.await.map_err(|_| HostError::Gone)?
+        Err(HostError::Gone)
     }
 }
 

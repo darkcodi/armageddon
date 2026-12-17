@@ -106,14 +106,42 @@ pub enum End {
 
 /// Where the driver gives the endpoint its claude's pid.
 #[derive(Debug, Clone)]
-pub struct ParentPid(Arc<watch::Sender<Option<Given>>>);
+pub struct ParentPid {
+    sender: Arc<watch::Sender<Option<Given>>>,
+    until: Instant,
+}
 
 /// The pid, and when it was given: the deadline runs from then.
 type Given = (u32, Instant);
 
 impl ParentPid {
     pub fn set(&self, pid: u32) {
-        self.0.send_replace(Some((pid, Instant::now())));
+        self.sender.send_replace(Some((pid, Instant::now())));
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        Instant::now() < self.until && self.sender.borrow().is_none()
+    }
+
+    /// A live start may neither replace an earlier parent nor revive a
+    /// listener whose initial deadline has passed.
+    pub(crate) fn register(&self, pid: u32) -> bool {
+        self.sender.send_if_modified(|current| {
+            let now = Instant::now();
+            if current.is_some() || now >= self.until {
+                return false;
+            }
+            *current = Some((pid, now));
+            true
+        })
+    }
+
+    #[cfg(any(test, feature = "fake"))]
+    pub(crate) fn simulated() -> Self {
+        Self {
+            sender: Arc::new(watch::channel(None).0),
+            until: Instant::now() + DEADLINE,
+        }
     }
 }
 
@@ -206,7 +234,10 @@ impl Endpoint {
     }
 
     pub fn parent(&self) -> ParentPid {
-        ParentPid(Arc::clone(&self.parent))
+        ParentPid {
+            sender: Arc::clone(&self.parent),
+            until: self.bound_at + self.deadline,
+        }
     }
 
     /// The MCP server entry for `--mcp-config`: `armctl mcp --socket PATH`, with the secret
@@ -385,4 +416,21 @@ pub fn parent_of(pid: u32) -> Option<u32> {
         )
     };
     (n == size).then_some(info.pbi_ppid)
+}
+
+#[cfg(test)]
+mod live_parent {
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_pid_is_final_and_a_late_pid_cannot_extend_the_deadline() {
+        let parent = ParentPid::simulated();
+        assert!(parent.register(42));
+        assert!(!parent.register(43));
+        assert_eq!(parent.sender.borrow().map(|(pid, _)| pid), Some(42));
+        let late = ParentPid::simulated();
+        tokio::time::advance(DEADLINE).await;
+        assert!(!late.register(42));
+        assert!(late.sender.borrow().is_none());
+    }
 }

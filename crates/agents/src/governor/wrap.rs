@@ -79,6 +79,12 @@ impl<R> GovernedRuntime<R> {
 
 /// Sessions through the governor in two steps: object-safe, for the agent host.
 pub trait Admit: Send + Sync {
+    /// Build an interactive launch from this runtime's own program and
+    /// environment. The app owns that process, outside headless admission.
+    fn live_launch(&self, _spec: &SessionSpec) -> Result<crate::claude::LaunchSpec, RuntimeError> {
+        Err(RuntimeError::Gone)
+    }
+
     /// Waits for the session's permit. Dropping the future at any point leaves nothing
     /// reserved and nothing charged.
     fn admit(&self, ticket: Ticket) -> BoxFuture<'_, Result<Admitted, RuntimeError>>;
@@ -181,6 +187,10 @@ impl Drop for Admitted {
 }
 
 impl<R: AgentRuntime + 'static> Admit for GovernedRuntime<R> {
+    fn live_launch(&self, spec: &SessionSpec) -> Result<crate::claude::LaunchSpec, RuntimeError> {
+        self.inner.live_launch(spec)
+    }
+
     fn admit(&self, ticket: Ticket) -> BoxFuture<'_, Result<Admitted, RuntimeError>> {
         Box::pin(self.admit_ticket(ticket))
     }
@@ -191,6 +201,10 @@ impl<R: AgentRuntime + 'static> Admit for GovernedRuntime<R> {
 }
 
 impl<R: AgentRuntime + 'static> AgentRuntime for GovernedRuntime<R> {
+    fn live_launch(&self, spec: &SessionSpec) -> Result<crate::claude::LaunchSpec, RuntimeError> {
+        self.inner.live_launch(spec)
+    }
+
     fn capabilities(&self) -> RuntimeCaps {
         self.inner.capabilities()
     }

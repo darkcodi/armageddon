@@ -15,6 +15,12 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
 /// Sessions with tools: Claude Code now, others later. Object-safe, for `dyn`.
 pub trait AgentRuntime: Send + Sync {
+    /// Build an interactive launch from this runtime's own program and
+    /// environment. The app owns that process, outside headless admission.
+    fn live_launch(&self, _spec: &SessionSpec) -> Result<crate::claude::LaunchSpec, RuntimeError> {
+        Err(RuntimeError::Gone)
+    }
+
     fn capabilities(&self) -> RuntimeCaps;
     /// Starts a new session with `spec.id`.
     fn start(&self, spec: SessionSpec) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>>;
@@ -242,6 +248,20 @@ impl SessionHandle {
     ) -> Result<(), RuntimeError> {
         let id = id.clone();
         self.ask(|tx| Command::Answer(id, answer, tx)).await
+    }
+
+    /// Queue the two park commands in order while the owner continues
+    /// draining events. Only the driver's exit, never a command reply,
+    /// allows a second process to take over the conversation.
+    pub(crate) fn park(&self) -> BoxFuture<'static, ()> {
+        let commands = self.commands.clone();
+        Box::pin(async move {
+            let (interrupt, _) = oneshot::channel();
+            let (stop, _) = oneshot::channel();
+            if commands.send(Command::Interrupt(interrupt)).await.is_ok() {
+                let _ = commands.send(Command::Stop(stop)).await;
+            }
+        })
     }
 
     /// Ends the turn now. The session stays up for the next message.

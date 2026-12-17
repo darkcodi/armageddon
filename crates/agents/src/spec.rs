@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use crate::model::{Role, SessionId};
 use crate::roles::{RoleKind, RoleSpec};
+use armageddon_proto::local_api::ids::LiveId;
 
 /// A run's budget in US dollars: positive and finite (`--max-budget-usd`).
 #[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
@@ -63,7 +64,7 @@ pub struct McpServer {
 pub struct McpConfigFile {
     dir: PathBuf,
     path: PathBuf,
-    removed: bool,
+    cleanup: bool,
 }
 
 impl McpConfigFile {
@@ -74,13 +75,16 @@ impl McpConfigFile {
         let mut b = [0u8; 8];
         getrandom::fill(&mut b).map_err(|e| io::Error::other(e.to_string()))?;
         let name: String = b.iter().map(|x| format!("{x:02x}")).collect();
-        let dir = parent.join(name);
+        Self::private(parent.join(name), "mcp.json", &json)
+    }
+
+    fn private(dir: PathBuf, filename: &str, json: &str) -> io::Result<Self> {
         // `create`, not `recursive`: a folder that is there already is refused.
         fs::DirBuilder::new().mode(0o700).create(&dir)?;
         let made = Self {
-            path: dir.join("mcp.json"),
+            path: dir.join(filename),
             dir,
-            removed: false,
+            cleanup: true,
         };
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -97,10 +101,48 @@ impl McpConfigFile {
 
     /// Removes the file and its folder now.
     pub fn remove(&mut self) {
-        if !self.removed {
+        if self.cleanup {
             let _ = fs::remove_file(&self.path);
             let _ = fs::remove_dir(&self.dir);
-            self.removed = true;
+            self.cleanup = false;
+        }
+    }
+}
+
+/// Claude can reread the hooks after connecting. Put them in a separate
+/// private directory so removal of the endpoint's secret cannot remove them.
+pub(crate) struct LiveSettings(McpConfigFile);
+
+impl LiveSettings {
+    // Both ids are fixed-format and unique to this conversation and
+    // handover. Reconstruct the name across a daemon restart without
+    // trusting a stored path or needing to start a fresh endpoint.
+    fn dir(claude: &SessionId, live: &LiveId) -> PathBuf {
+        std::env::temp_dir().join(format!("arm-{claude}-{live}"))
+    }
+
+    pub(crate) fn write(claude: &SessionId, live: &LiveId, json: &str) -> io::Result<Self> {
+        let dir = Self::dir(claude, live);
+        if !dir.is_absolute() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        McpConfigFile::private(dir, "settings.json", json).map(Self)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        self.0.path()
+    }
+
+    /// An accepted offer outlives the daemon. Hand-back now owns cleanup.
+    pub(crate) fn accepted(&mut self) {
+        self.0.cleanup = false;
+    }
+
+    pub(crate) fn finish(claude: &SessionId, live: &LiveId) {
+        let dir = Self::dir(claude, live);
+        if dir.is_absolute() && dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            let _ = fs::remove_file(dir.join("settings.json"));
+            let _ = fs::remove_dir(dir);
         }
     }
 }

@@ -30,6 +30,9 @@ use super::asks::{
     Episode, Held as HeldAsk, RunAsk, RunAsks, RunPermissionHost, choice, expiry_of, moved_off,
 };
 use super::launch::LaunchFor;
+use super::live::{self, Command as LiveCommand};
+#[path = "session_live.rs"]
+mod session_live;
 use super::store::{
     ANSWER_TOO_LARGE, ANSWERS_WITHDRAWN, AskChanges, BRIDGE_ANSWERED, BridgeWait, Ends,
     HostSessionId, MAX_BRIDGE_ANSWER_BYTES, MAX_BRIDGE_TURN_BYTES, MAX_BRIDGE_WAITS,
@@ -366,6 +369,44 @@ fn failure_of(r: &RunResult, budget: Option<Budget>) -> (Failure, bool) {
 }
 
 impl Task {
+    fn host_run(rec: &SessionRecord, run: RunRef) -> HostRun {
+        HostRun {
+            effects: Default::default(),
+            session: rec.id.clone(),
+            run,
+            record: RunRecord {
+                role: rec.setup.role,
+                live: true,
+                worktree: (RoleSpec::of(rec.setup.role).dir == DirKind::Worktree)
+                    .then(|| rec.setup.cwd.clone()),
+                proposes: rec.setup.proposes.clone(),
+                workstream: rec.setup.workstream.clone(),
+            },
+        }
+    }
+
+    async fn launch_for(
+        &self,
+        rec: &SessionRecord,
+        run: RunRef,
+        resumed: bool,
+    ) -> Result<super::launch::Launch, String> {
+        self.shared
+            .parts
+            .launcher
+            .launch(LaunchFor {
+                session: rec.id.clone(),
+                claude: rec.claude.clone(),
+                role: rec.setup.role,
+                workstream: rec.setup.workstream.clone(),
+                cwd: rec.setup.cwd.clone(),
+                resumed,
+                run,
+                tools: Arc::clone(&self.shared.tools) as Arc<dyn crate::mcp::ToolHost>,
+            })
+            .await
+    }
+
     fn now(&self) -> Timestamp {
         self.shared.parts.wall.now().into()
     }
@@ -478,6 +519,25 @@ impl Task {
     /// A command to a session with no process.
     async fn at_rest(&mut self, mut rec: SessionRecord, cmd: Cmd) -> Option<SessionRecord> {
         match cmd {
+            Cmd::Live(cmd) => {
+                let after = match cmd {
+                    LiveCommand::Open(open) => self.open_terminal(rec, open, false).await,
+                    LiveCommand::Back(id, reply) if matches!(&rec.state, SessionState::Live { live, .. } if live == &id) =>
+                    {
+                        // No active terminal task here: the daemon restarted.
+                        self.return_to_host(rec, Some(reply), false).await
+                    }
+                    other => {
+                        other.reject(HostError::Conflict("not the current live session"));
+                        return Some(rec);
+                    }
+                };
+                match after {
+                    After::Rest(r) => Some(r),
+                    After::Again(r) => self.run(r, None).await,
+                    After::Lost => None,
+                }
+            }
             Cmd::More(turn, through, reply) => {
                 // Run again only while it may still be its thread's drafter: never over a
                 // person's Stop, nor after a failure.
@@ -791,35 +851,9 @@ impl Task {
         // The run's permission requests, questions and bridge requests come to this task on
         // `asks`, each answered once the store has it.
         let (ask_tx, mut asks) = mpsc::unbounded_channel();
-        let served = HostRun {
-            effects: Default::default(),
-            session: rec.id.clone(),
-            run: serving_run.clone(),
-            record: RunRecord {
-                role: rec.setup.role,
-                live: true,
-                worktree: (RoleSpec::of(rec.setup.role).dir == DirKind::Worktree)
-                    .then(|| rec.setup.cwd.clone()),
-                proposes: rec.setup.proposes.clone(),
-                workstream: rec.setup.workstream.clone(),
-            },
-        };
+        let served = Self::host_run(&rec, serving_run.clone());
         let serving = self.shared.tools.serve(served.clone(), ask_tx.clone());
-        let launch = self
-            .shared
-            .parts
-            .launcher
-            .launch(LaunchFor {
-                session: rec.id.clone(),
-                claude: rec.claude.clone(),
-                role: rec.setup.role,
-                workstream: rec.setup.workstream.clone(),
-                cwd: rec.setup.cwd.clone(),
-                resumed,
-                run: serving_run.clone(),
-                tools: Arc::clone(&self.shared.tools) as Arc<dyn crate::mcp::ToolHost>,
-            })
-            .await;
+        let launch = self.launch_for(&rec, serving_run, resumed).await;
         let mut launch = match launch {
             Ok(l) => l,
             Err(e) => {
@@ -913,19 +947,29 @@ impl Task {
         // waits on this task to show a prompt before it passes the next event on.
         let mut closing = self.shared.closing.subscribe();
         let mut tools_lost = None;
+        let mut parking: Option<live::Open> = None;
+        let mut stop_driver: crate::runtime::BoxFuture<'static, ()> =
+            Box::pin(std::future::pending());
         let (code, signal) = loop {
             tokio::select! {
                 _ = async { let _ = closing.wait_for(|stop| *stop).await; } => {
                     let _ = handle.stop().await;
                     return After::Lost;
                 }
-                end = &mut launch.ended, if tools_lost.is_none() && !run.closing && run.stopping.is_empty() => {
+                () = &mut stop_driver => stop_driver = Box::pin(std::future::pending()),
+                end = &mut launch.ended, if parking.is_none() && tools_lost.is_none() && !run.closing && run.stopping.is_empty() => {
                     tools_lost = Some(end);
                     let _ = handle.stop().await;
                 }
                 ev = handle.next_event() => match ev {
                     Some(AgentEvent::Exited { code, signal }) => break (code, signal),
-                    None => break (None, None),
+                    None => {
+                        // A dead channel alone is not proof of a process exit.
+                        if let Some(open) = parking.take() {
+                            open.refuse(HostError::Gone);
+                        }
+                        break (None, None);
+                    }
                     Some(ev) => {
                         if let Err(e) = self.event(&mut rec, &mut run, &handle, ev).await {
                             self.broke(&mut run, &handle, e).await;
@@ -937,7 +981,21 @@ impl Task {
                         self.broke(&mut run, &handle, e).await;
                     }
                 }
-                c = self.rx.recv(), if run.stopping.is_empty() => match c {
+                c = self.rx.recv(), if run.stopping.is_empty() && parking.is_none() => match c {
+                    Some(Cmd::Live(LiveCommand::Open(open))) => {
+                        if open.cancelled() {
+                            open.refuse(HostError::Gone);
+                        } else if run.closing || run.broken.is_some() || tools_lost.is_some() || first_failed {
+                            open.refuse(HostError::Conflict("the driver is closing"));
+                        } else {
+                            // Continue draining the driver, including its final
+                            // tool results. Only its exit can grant the terminal.
+                            run.closing = true;
+                            stop_driver = handle.park();
+                            parking = Some(open);
+                        }
+                    }
+                    Some(Cmd::Live(c)) => c.reject(HostError::Conflict("not live")),
                     Some(Cmd::Stop(r)) => {
                         run.stopping.push(r);
                         // Returns once the process has ended, which never waits on the
@@ -1085,6 +1143,9 @@ impl Task {
                 )
                 .await;
         }
+        if let Some(open) = parking {
+            return self.open_terminal(rec, open, true).await;
+        }
         if !first_failed && rec.queued_turn.is_some() && rec.question.is_none() {
             rec.state = SessionState::Queued {
                 why: Held::AtOnce,
@@ -1184,6 +1245,15 @@ impl Task {
         &mut self,
         rec: &SessionRecord,
         outcome: RunOutcome,
+        replies: Vec<Reply>,
+    ) -> Result<(), StoreError> {
+        self.finish_run(Some(rec), outcome, replies).await
+    }
+
+    async fn finish_run(
+        &mut self,
+        rec: Option<&SessionRecord>,
+        outcome: RunOutcome,
         mut replies: Vec<Reply>,
     ) -> Result<(), StoreError> {
         let at = self.now();
@@ -1200,7 +1270,7 @@ impl Task {
                 .shared
                 .parts
                 .store
-                .end_run(self.id.clone(), outcome, at, Some(rec.clone()))
+                .end_run(self.id.clone(), outcome, at, rec.cloned())
                 .await;
             match ended {
                 Ok(changes) => {
@@ -1315,7 +1385,9 @@ impl Task {
                 let _ = reply.send(asked);
                 entries?;
             }
-            RunAsk::Bridge(a, key, reply) => self.bridge_request(rec, run, *a, key, reply).await,
+            RunAsk::Bridge(a, key, reply) => {
+                self.bridge_request(rec, &run.served, *a, key, reply).await
+            }
         }
         Ok(())
     }
@@ -1432,7 +1504,7 @@ impl Task {
     async fn bridge_request(
         &self,
         rec: &mut SessionRecord,
-        run: &Running,
+        served: &HostRun,
         a: BridgeRequest,
         key: CallKey,
         reply: tokio::sync::oneshot::Sender<ToolResult<Done>>,
@@ -1479,7 +1551,7 @@ impl Task {
         if let Some(n) = shared.submissions().get_mut(&wait.request) {
             *n += 1;
         }
-        let served = run.served.clone();
+        let served = served.clone();
         shared.sending.fetch_add(1, Ordering::SeqCst);
         let counted = Sending(shared.clone());
         tokio::spawn(async move {
@@ -1929,36 +2001,43 @@ impl Task {
         data: Option<&Data>,
         reply: Reply,
     ) -> Option<SessionRecord> {
-        let Some(i) = self.resolve(&rec, key, data.is_some()) else {
-            tracing::debug!(
-                request = %key.request,
-                "a bridge answer the session doesn't wait on: nothing changes"
-            );
-            let _ = reply.send(Ok(()));
-            return Some(rec);
-        };
-        let wait = rec.bridge_waits.remove(i);
-        let Some(data) = data else {
-            let saved = self.save(&rec).await;
-            let ok = saved.is_ok();
-            let _ = reply.send(saved);
-            return ok.then_some(rec);
-        };
-        match rec.state {
-            SessionState::Idle | SessionState::Done { .. } => {
+        if let Some(data) = data
+            && matches!(rec.state, SessionState::Idle | SessionState::Done { .. })
+        {
+            if let Some(i) = self.resolve(&rec, key, true) {
+                let wait = rec.bridge_waits.remove(i);
                 let turn = bridge_turn(&rec, &wait, data, Destination::Next);
                 hold(&mut rec, turn);
-                self.run(rec, Some(reply)).await
+                return self.run(rec, Some(reply)).await;
             }
-            _ => {
-                let turn = bridge_turn(&rec, &wait, data, Destination::Held);
-                hold(&mut rec, turn);
-                let saved = self.save(&rec).await;
-                let ok = saved.is_ok();
-                let _ = reply.send(saved);
-                ok.then_some(rec)
-            }
+            let _ = reply.send(Ok(()));
+            return Some(rec);
         }
+        let result = self.held_bridge(&mut rec, key, data).await;
+        let ok = result.is_ok();
+        let _ = reply.send(result);
+        ok.then_some(rec)
+    }
+
+    /// A held answer never starts a driver. Keep the old wait on a failed save.
+    async fn held_bridge(
+        &self,
+        rec: &mut SessionRecord,
+        key: &BridgeWait,
+        data: Option<&Data>,
+    ) -> Result<(), HostError> {
+        let Some(i) = self.resolve(rec, key, data.is_some()) else {
+            return Ok(());
+        };
+        let mut next = rec.clone();
+        let wait = next.bridge_waits.remove(i);
+        if let Some(data) = data {
+            let turn = bridge_turn(&next, &wait, data, Destination::Held);
+            hold(&mut next, turn);
+        }
+        self.save(&next).await?;
+        *rec = next;
+        Ok(())
     }
 
     /// The record is the single ordered queue for a closing or broken
@@ -2000,6 +2079,22 @@ impl Task {
         Ok(())
     }
 
+    async fn hold_more(
+        &self,
+        rec: &mut SessionRecord,
+        turn: Turn,
+        through: i64,
+    ) -> Result<(), HostError> {
+        if !rec.holds(&turn) || !Destination::Next.fits(rec, &turn) {
+            return Err(HostError::Full);
+        }
+        let mut next = rec.clone();
+        give(&mut next, turn, through);
+        self.save(&next).await?;
+        *rec = next;
+        Ok(())
+    }
+
     /// A drafter's new events while its process runs: its next turn, or, once its input is
     /// closed, the next run's. The record says what it was given before it is sent.
     async fn more(
@@ -2010,17 +2105,14 @@ impl Task {
         turn: Turn,
         through: i64,
     ) -> Result<(), HostError> {
+        // Save held events with their cursor, including while a question waits.
+        if rec.question.is_some() || run.closing || rec.queued_turn.is_some() {
+            return self.hold_more(rec, turn, through).await;
+        }
         if !rec.holds(&turn) || !Destination::Next.fits(rec, &turn) {
             return Err(HostError::Full);
         }
         let mut next = rec.clone();
-        // Save held events with their cursor, including while a question waits.
-        if rec.question.is_some() || run.closing || rec.queued_turn.is_some() {
-            give(&mut next, turn, through);
-            self.save(&next).await?;
-            *rec = next;
-            return Ok(());
-        }
         next.given_through = Some(rec.given_through.map_or(through, |g| g.max(through)));
         self.save(&next).await?;
         *rec = next;

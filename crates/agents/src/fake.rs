@@ -204,6 +204,17 @@ impl FakeRuntime {
 }
 
 impl AgentRuntime for FakeRuntime {
+    fn live_launch(&self, spec: &SessionSpec) -> Result<crate::claude::LaunchSpec, RuntimeError> {
+        Ok(crate::claude::argv::open_live_launch(
+            "/fake/claude".into(),
+            [
+                ("LANG".into(), "C".into()),
+                ("PRIVATE_TOKEN".into(), "omit".into()),
+            ],
+            spec,
+        )?)
+    }
+
     fn capabilities(&self) -> RuntimeCaps {
         RuntimeCaps {
             resume: true,

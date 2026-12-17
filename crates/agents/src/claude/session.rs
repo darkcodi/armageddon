@@ -122,6 +122,10 @@ impl ClaudeRuntime {
 }
 
 impl AgentRuntime for ClaudeRuntime {
+    fn live_launch(&self, spec: &SessionSpec) -> Result<crate::claude::LaunchSpec, RuntimeError> {
+        Ok(self.open_live(spec)?)
+    }
+
     fn capabilities(&self) -> RuntimeCaps {
         RuntimeCaps {
             resume: true,

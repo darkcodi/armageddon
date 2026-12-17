@@ -586,6 +586,14 @@ async fn a_start_that_fails_charges_nothing_and_retry_starts_it_afresh() {
         }
     );
     assert!(!r.claude_started);
+    // Dropping an unused permit schedules its charge independently of
+    // the host task. Wait for the ledger itself before checking the cost.
+    w(async {
+        while x.ledger.entries()[0].charge.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
     let c = x.ledger.entries()[0].charge.unwrap();
     assert_eq!((c.usd, c.estimated), (0, false));
     w(x.host.retry(&id)).await.unwrap();
@@ -1348,4 +1356,54 @@ async fn settings_one_snapshot_per_run_drives_admission_launch_and_the_record() 
         );
         assert_eq!(x.ledger.entries()[i].reservation.most, most);
     }
+}
+
+#[tokio::test]
+async fn an_interactive_resume_uses_current_settings_without_a_headless_reservation() {
+    use armageddon_agents::host::agent_role;
+    use armageddon_proto::local_api::agents::settings::RoleSettings;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let count = AtomicUsize::new(0);
+    let x = configured(
+        roomy(),
+        (0..2)
+            .map(|_| turns(vec![vec![result("ok", 0.01)]]))
+            .collect(),
+        MemoryStore::default(),
+        Reasked::Lost,
+        Some(Arc::new(move |role| {
+            Some(RoleSettings {
+                role: agent_role(role),
+                model: ["sonnet", "haiku", "opus"][count.fetch_add(1, Ordering::SeqCst)]
+                    .try_into()
+                    .unwrap(),
+                per_run_micros: Some(500_000),
+                at_once: 1,
+                per_day_micros: None,
+            })
+        })),
+    )
+    .await;
+    let id = w(x.host.start(setup(Ends::Idle))).await.unwrap();
+    let r = x.at_rest(&id).await;
+    let (_connect, end) = x.launcher.terminal_next();
+    let offer = w(x.host.open_live(&id)).await.unwrap();
+    assert!(
+        offer
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--model", "haiku"])
+    );
+    assert!(offer.args.windows(2).any(|pair| pair == ["--tools", ""]));
+    assert!(!offer.args.iter().any(|a| a == "--max-budget-usd"));
+    let live = x.store.record(&id).unwrap();
+    assert_eq!(live.model, "haiku");
+    assert_eq!(live.setup, r.setup);
+    assert_eq!(live.cost_micros, r.cost_micros);
+    assert_eq!(x.ledger.entries().len(), 1);
+    end.send(armageddon_agents::mcp::endpoint::End::NeverConnected)
+        .unwrap();
+    w(x.host.hand_back(&id, &offer.live)).await.unwrap();
+    assert_eq!(x.at_rest(&id).await.model, "opus");
+    assert_eq!(x.ledger.entries().len(), 2);
 }

@@ -215,9 +215,82 @@ fn a_withdrawal_while_picking_never_defers(cx: &mut TestAppContext) {
     click(cx, "defer");
     click(cx, "pick-time");
     withdraw(&r, 1, cx);
+    edit_picker(cx, "defer-time", "11:00");
+    assert!(cx.debug_bounds("preference-error").is_some());
     click(cx, "preference-submit");
     assert!(cx.debug_bounds("preference-error").is_some());
     only_local(&r, "");
+}
+
+fn edit_picker(cx: &mut VisualTestContext, field: &'static str, value: &str) {
+    click(cx, field);
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
+    cx.simulate_input(value);
+    cx.simulate_keystrokes("tab");
+}
+
+fn correct_picker(cx: &mut TestAppContext, date: &str, time: &str, field: &'static str, fix: &str) {
+    let (r, cx) = rig(id(1), |_| {}, |_| {}, cx);
+    cx.update(|_, cx| Card::set_picker_zone(TimeZone::get("America/Los_Angeles").unwrap(), cx));
+    cx.simulate_keystrokes("shift-d");
+    click(cx, "pick-time");
+    edit_picker(cx, "defer-date", date);
+    edit_picker(cx, "defer-time", time);
+    click(cx, "preference-submit");
+    assert!(cx.debug_bounds("preference-error").is_some());
+    click(cx, field);
+    cx.simulate_keystrokes("tab");
+    assert!(cx.debug_bounds("preference-error").is_some());
+    edit_picker(cx, field, fix);
+    assert!(cx.debug_bounds("preference-error").is_none());
+    only_local(&r, "");
+    click(cx, "preference-submit");
+    r.after(DEFER, 1, cx);
+    let calls = r.sent(DEFER);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].params,
+        json!({"id":id(1),"until":{"on":"time","at":"2027-03-14T10:30:00Z"}})
+    );
+    only_local(&r, DEFER);
+}
+
+#[gpui::test]
+fn correcting_a_skipped_hour_clears_the_warning_before_defer(cx: &mut TestAppContext) {
+    correct_picker(cx, "2027-03-14", "02:30", "defer-time", "03:30");
+}
+
+#[gpui::test]
+fn correcting_a_past_date_clears_the_warning_before_defer(cx: &mut TestAppContext) {
+    correct_picker(cx, "2026-03-14", "03:30", "defer-date", "2027-03-14");
+}
+
+#[gpui::test]
+fn editing_the_time_keeps_a_refusal_or_uncertain_outcome(cx: &mut TestAppContext) {
+    let (r, cx) = rig(id(1), |_| {}, |_| {}, cx);
+    cx.simulate_keystrokes("shift-d");
+    click(cx, "pick-time");
+    for (n, code, time) in [
+        (1, ApiErrorCode::Forbidden, "11:00"),
+        (2, ApiErrorCode::Internal, "12:00"),
+    ] {
+        r.fake
+            .answer_with(DEFER, Response::error(0, ApiError::new(code, "canary")));
+        click(cx, "preference-submit");
+        r.after(DEFER, n, cx);
+        assert!(cx.debug_bounds("preference-error").is_some());
+        edit_picker(cx, "defer-time", time);
+        assert!(cx.debug_bounds("preference-error").is_some());
+        assert_eq!(r.sent(DEFER).len(), n);
+    }
+    click(cx, "preference-submit");
+    assert!(!cx.update(|_, cx| r.card_busy(cx)));
+    assert_eq!(r.sent(DEFER).len(), 2);
+    only_local(&r, DEFER);
 }
 
 #[gpui::test]

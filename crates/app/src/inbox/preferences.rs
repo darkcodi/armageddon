@@ -160,7 +160,7 @@ impl Card {
                         Ok(_) => v.close(w, cx),
                         Err(e) => {
                             let (words, uncertain) = problem(e, feedback);
-                            v.error = Some(words);
+                            v.submission_error = Some(words);
                             v.uncertain = uncertain;
                             v.target = issued;
                             v.disable(false, cx);
@@ -230,7 +230,28 @@ pub(super) struct Form {
     sending: bool,
     uncertain: bool,
     held: bool,
-    error: Option<String>,
+    validation: Option<&'static str>,
+    submission_error: Option<String>,
+}
+
+#[cfg(test)]
+struct PickerZone(TimeZone);
+#[cfg(test)]
+impl gpui::Global for PickerZone {}
+
+#[cfg(test)]
+impl Card {
+    pub(in crate::inbox) fn set_picker_zone(zone: TimeZone, cx: &mut App) {
+        cx.set_global(PickerZone(zone));
+    }
+}
+
+fn picker_zone(_cx: &App) -> Option<TimeZone> {
+    #[cfg(test)]
+    if let Some(zone) = _cx.try_global::<PickerZone>() {
+        return Some(zone.0.clone());
+    }
+    TimeZone::try_system().ok()
 }
 
 pub(super) fn open(target: PreferenceTarget, pick: bool, w: &mut Window, cx: &mut Context<Card>) {
@@ -239,7 +260,7 @@ pub(super) fn open(target: PreferenceTarget, pick: bool, w: &mut Window, cx: &mu
     }
     let card = cx.weak_entity();
     let (fields, focus) = if pick {
-        let zone = TimeZone::try_system().ok();
+        let zone = picker_zone(cx);
         let tomorrow = zone
             .as_ref()
             .and_then(|tz| {
@@ -266,8 +287,13 @@ pub(super) fn open(target: PreferenceTarget, pick: bool, w: &mut Window, cx: &mu
         }
         if let Fields::Time { date, time, .. } = &fields {
             for field in [date, time] {
-                cx.subscribe(field, |_, _, _: &InputEvent, cx| cx.notify())
-                    .detach();
+                cx.subscribe(field, |form, _, event: &InputEvent, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        form.validation = None;
+                    }
+                    cx.notify();
+                })
+                .detach();
             }
         }
         Form {
@@ -279,7 +305,8 @@ pub(super) fn open(target: PreferenceTarget, pick: bool, w: &mut Window, cx: &mu
             sending: false,
             uncertain: false,
             held: false,
-            error: None,
+            validation: None,
+            submission_error: None,
         }
     });
     let view = form.clone();
@@ -355,7 +382,7 @@ impl Form {
                 Ok(Request::Feedback(Some(text.to_string())))
             }
             Fields::Time { date, time, zone } => {
-                let current = TimeZone::try_system().ok();
+                let current = picker_zone(cx);
                 if *zone != current {
                     *zone = current;
                     return Err("Your time zone changed. Check the time again.");
@@ -379,13 +406,14 @@ impl Form {
         let req = match self.request(cx) {
             Ok(r) => r,
             Err(e) => {
-                self.error = Some(e.to_owned());
+                self.validation = Some(e);
                 cx.notify();
                 return;
             }
         };
         self.sending = true;
-        self.error = None;
+        self.validation = None;
+        self.submission_error = None;
         self.cancel.focus(w, cx);
         self.disable(true, cx);
         let form = cx.weak_entity();
@@ -475,7 +503,9 @@ impl Render for Form {
         };
         let current = self.current(cx);
         let error = if self.uncertain || self.sending || current {
-            self.error.clone()
+            self.validation
+                .map(str::to_owned)
+                .or_else(|| self.submission_error.clone())
         } else {
             Some("This card changed or is no longer available. Open it again.".to_owned())
         };

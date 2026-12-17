@@ -61,17 +61,6 @@ const SETTLED: &str = "SELECT 1 FROM review_sessions j
  AND ((?5 IS NULL AND l.estimated=1 AND l.usd=coalesce(l.most,0))
  OR (?5 IS NOT NULL AND l.estimated=0 AND l.usd=?5))";
 
-// V32 checks the current SHA. V30 also remembers contrary observations.
-// A source clock ahead of the object read can make an apparently matching
-// SHA stale even before this generation was acquired.
-const CONTRARY: &str = "SELECT 1 FROM change_heads
- WHERE bridge_id=?1 AND subject=?2 AND link_source=?3 AND last_other_at>=?4";
-
-const CLOSED: &str = "SELECT 1 FROM events
- WHERE bridge_id=?1 AND subject=?2 AND link_source=?3 AND occurred_at>=?4
- AND deleted=0 AND kind GLOB 'change.*' AND (kind IN ('change.closed','change.merged')
- OR json_extract(event,'$.fields.state') IN ('closed','merged'))";
-
 fn summary(batch: &ReviewBatch) -> String {
     let findings = match batch.findings.len() {
         1 => "1 finding".to_owned(),
@@ -192,23 +181,12 @@ impl Store {
         if working.started_at != record.started_at || working.model != record.model {
             return Err(conflict("review record changed"));
         }
-        let mut published = None;
-        if let Some(job) = live(&tx, c, "started")?
-            && !tx.prepare_cached(CLOSED)?.exists(params![
-                c.key.bridge.as_str(),
-                c.key.change.as_str(),
-                c.source,
-                ns(job.evidence.trigger.event.event.occurred_at)?
-            ])?
-            && !tx.prepare_cached(CONTRARY)?.exists(params![
-                c.key.bridge.as_str(),
-                c.key.change.as_str(),
-                c.source,
-                ns(job.evidence.object.outcome.at)?
-            ])?
-        {
-            published = proposals::review::publish(&tx, &job, batch, &summary(batch), at, check)?;
-        }
+        // live rechecks acquisition in this writer, including a close or
+        // conflicting head observed after the provider started.
+        let published = match live(&tx, c, "started")? {
+            Some(job) => proposals::review::publish(&tx, &job, batch, &summary(batch), at, check)?,
+            None => None,
+        };
         let (result, ids, executed, terminal, outcome) = match published {
             Some((ids, out)) => (
                 ReviewResult::Published,
@@ -277,9 +255,9 @@ impl Store {
 }
 
 #[test]
-fn finish_uses_the_generation_run_and_subject_indexes() {
+fn finish_uses_the_generation_and_run_indexes() {
     let s = crate::store::tests::blank();
-    for sql in [SETTLED, COMPLETION, CLOSED, CONTRARY] {
+    for sql in [SETTLED, COMPLETION] {
         let mut stmt = s
             .connection()
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
@@ -297,8 +275,5 @@ fn finish_uses_the_generation_run_and_subject_indexes() {
             !plan.contains("SCAN ") && !plan.contains("TEMP B-TREE"),
             "{plan}"
         );
-        if sql == CLOSED {
-            assert!(plan.contains("review_closed"), "{plan}");
-        }
     }
 }

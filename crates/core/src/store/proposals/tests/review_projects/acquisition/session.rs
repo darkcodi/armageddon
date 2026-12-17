@@ -757,3 +757,104 @@ fn bounded_recovery_keeps_staging_ownership_across_restart_and_skips_closed_rows
     );
     assert!(s.open_agent_sessions().unwrap().is_empty());
 }
+
+// V33 accepted a previously known close and could have kept the read
+// waiting, the acquisition Ready, or a session already queued. Recreate
+// those durable states without depending on today's admission rules.
+fn v33_late_evidence(s: &mut Store, contrary: bool) {
+    s.connection()
+        .execute_batch(wire_migration::UNDO_V34)
+        .unwrap();
+    if contrary {
+        // Keep the same current SHA and tie the prior head to object.at.
+        let changed = s
+            .connection()
+            .execute(
+                "UPDATE change_heads SET last_other_at=
+             (SELECT outcome_at FROM requests WHERE kind='object') WHERE subject=?1",
+                [MR],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    } else {
+        // This event was formerly recorded without invalidating the intake.
+        let previous: (String, Option<String>) = s
+            .connection()
+            .query_row("SELECT stage,waiting FROM review_intake", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        report(s, vec![merged("11:26")]);
+        s.connection()
+            .execute(
+                "UPDATE review_intake SET stage=?1,waiting=?2",
+                rusqlite::params![previous.0, previous.1],
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn v33_waiting_reads_lose_dispatch_authority_on_upgrade() {
+    for (diff, contrary) in [(false, false), (true, false), (true, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("waiting");
+        let mut s = Store::open(&path).unwrap();
+        populate(&mut s);
+        setup(&mut s);
+        report(&mut s, vec![update("known", "11:37", A)]);
+        let id = start(&mut s);
+        let mut q = dispatch(&mut s, id, "object");
+        if diff {
+            answer(&mut s, &q, object());
+            q = dispatch(&mut s, id, "change.diff");
+        }
+        v33_late_evidence(&mut s, contrary);
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        assert!(!s.review_request_current(id, &q.id, t("11:36")).unwrap());
+        assert_eq!(step(&mut s, id), ReviewStep::Stale);
+        assert_eq!(count(&s, "requests"), if diff { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn v33_ready_and_queued_reviews_recheck_both_observations_before_launch() {
+    for queued in [false, true] {
+        for contrary in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("queue");
+            let mut s = Store::open(&path).unwrap();
+            populate(&mut s);
+            setup(&mut s);
+            report(&mut s, vec![update("known", "11:37", A)]);
+            let id = start(&mut s);
+            complete(&mut s, id);
+            let job = queued.then(|| {
+                let (j, _) = claim(&mut s, id, 1);
+                prepared(&mut s, &j);
+                j
+            });
+            v33_late_evidence(&mut s, contrary);
+            drop(s);
+            let mut s = Store::open(&path).unwrap();
+            if let Some(j) = job {
+                assert!(s.fresh_review(&j.claim).unwrap().is_none());
+                let (run, r) = reserve(&mut s, &j, "late");
+                assert!(
+                    s.begin_review(&j.claim, &run, &r, &role(&s))
+                        .unwrap()
+                        .is_none()
+                );
+            } else {
+                assert!(
+                    s.claim_review(&key(id), &role(&s), |_| panic!("stale candidate"))
+                        .is_err()
+                );
+                assert!(s.ready_reviews(None, 1).unwrap().is_empty());
+            }
+            assert_eq!(count(&s, "agent_runs"), 0);
+            assert_eq!(count(&s, "requests"), 2);
+        }
+    }
+}

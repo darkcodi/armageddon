@@ -1,7 +1,7 @@
 //! Only the writer that inserts a new request can return Dispatch. A
 //! restart observes waiting, or validates a first settlement. There is
 //! no request replay and no separate review clock.
-use super::{IntakeEvent, ReviewId, grant, head};
+use super::{IntakeEvent, ReviewId, grant, head, ns};
 use crate::store::agents::invalid;
 use crate::store::{
     AgentsError, NewRequest, Store, StoreError, events, now_ns, requests, time::from_ns,
@@ -63,9 +63,22 @@ impl std::fmt::Debug for ReviewEvidence {
 
 const PAGE: &str =
     "SELECT seq FROM review_intake WHERE stage=?1 AND claimed=0 AND seq>?2 ORDER BY seq LIMIT ?3";
+// V32 checks the current SHA. V30 also remembers contrary observations.
+// A source clock ahead of the object read can make an apparently matching
+// SHA stale even before this generation was acquired.
+const CONTRARY: &str = "SELECT 1 FROM change_heads
+ WHERE bridge_id=?1 AND subject=?2 AND link_source=?3 AND last_other_at>=?4";
+
+const CLOSED: &str = "SELECT 1 FROM events
+ WHERE bridge_id=?1 AND subject=?2 AND link_source=?3 AND occurred_at>=?4
+ AND deleted=0 AND kind GLOB 'change.*' AND (kind IN ('change.closed','change.merged')
+ OR json_extract(event,'$.fields.state') IN ('closed','merged'))";
+
 const CURRENT: &str =
-    "SELECT {EVENT_COLUMNS},r.link_source,r.mapping,r.workstream,r.sha,r.object_id,r.diff_id
+    "SELECT {EVENT_COLUMNS},r.link_source,r.mapping,r.workstream,r.sha,r.object_id,r.diff_id,q.outcome_at
  FROM review_intake r JOIN events e ON e.change_seq=r.seq
+ LEFT JOIN requests q ON q.request_id=r.object_id AND q.state='completed'
+  AND q.bridge_id=r.bridge_id AND q.kind='object'
  WHERE r.seq=?1 AND e.bridge_id=r.bridge_id AND e.link_source=r.link_source
  AND e.id=r.event_id AND e.subject=r.subject AND e.scope=r.scope
  AND e.occurred_at=r.occurred_at AND e.revision=r.revision AND e.deleted=0";
@@ -78,7 +91,7 @@ const CAPACITY: &str = "SELECT 1 FROM requests INDEXED BY review_capacity
  WHERE bridge_id=?1 AND state IN ('created','sent') LIMIT 1 OFFSET ?2";
 // Bound the stored JSON before copying either read into Rust. The
 // playbook admits at most 64 KiB per result.
-const READ: &str = "SELECT params,deadline,outcome FROM requests
+const READ: &str = "SELECT params,deadline,outcome,outcome_at FROM requests
  WHERE request_id=?1 AND bridge_id=?2 AND kind=?3 AND state='completed'
  AND result_valid=1 AND length(CAST(result AS BLOB))<=65536 AND finished_at<deadline
  AND error IS NULL AND agent_session IS NULL";
@@ -111,6 +124,34 @@ fn current(conn: &Connection, id: ReviewId) -> Result<Option<Basis>, StoreError>
     if mapping.as_str() != row.get::<_, String>(9)? {
         return Ok(None);
     }
+    // Shared by reservation, the capacity permit, Ready, admission and
+    // completion. A close may have arrived before an older request, or
+    // the intake may already have been queued by an earlier version.
+    let source: Vec<u8> = row.get(8)?;
+    let bridge = event.bridge.as_str();
+    let subject = event.event.subject.as_str();
+    if conn.prepare_cached(CLOSED)?.exists(params![
+        bridge,
+        subject,
+        source,
+        ns(event.event.occurred_at)?
+    ])? {
+        return Ok(None);
+    }
+    // Use the object's source time as soon as its outcome is committed.
+    // The diff and this machine's receipt time can both be later.
+    let object_at: Option<i64> = row.get(14)?;
+    let diff: Option<String> = row.get(13)?;
+    if diff.is_some() && object_at.is_none() {
+        return Ok(None);
+    }
+    if let Some(at) = object_at
+        && conn
+            .prepare_cached(CONTRARY)?
+            .exists(params![bridge, subject, source, at])?
+    {
+        return Ok(None);
+    }
     let sha: Option<String> = row.get(11)?;
     if let Some(observed) = head(conn, &event.bridge, &event.event.subject)?
         && (observed.is_none() || observed != sha)
@@ -130,11 +171,11 @@ fn current(conn: &Connection, id: ReviewId) -> Result<Option<Basis>, StoreError>
             answered: false,
             history: false,
         },
-        source: row.get(8)?,
+        source,
         mapping,
         sha,
         object: row.get(12)?,
-        diff: row.get(13)?,
+        diff,
     }))
 }
 
@@ -150,13 +191,14 @@ impl Basis {
         kind: &str,
     ) -> Result<Option<ReviewRead>, StoreError> {
         let event = &self.trigger.event;
-        let Some((params, deadline, json)) = conn
+        let Some((params, deadline, json, outcome_at)) = conn
             .prepare_cached(READ)?
             .query_row(params![key, event.bridge.as_str(), kind], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
                     r.get::<_, String>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
                 ))
             })
             .optional()?
@@ -166,6 +208,7 @@ impl Basis {
         let expected = exact_params(&event.event.subject);
         let outcome: RequestOutcome = serde_json::from_str(&json).map_err(|_| corrupt())?;
         if outcome.request_id.as_str() != key
+            || outcome_at != Some(ns(outcome.at)?)
             || outcome.status != RequestStatus::Completed
             || outcome.error.is_some()
             || serde_json::from_str::<Map<String, Value>>(&params).ok() != Some(expected.clone())
@@ -450,6 +493,9 @@ fn acquisition_reads_use_index_ranges_in_order() {
     let queries = [
         (PAGE, "reviews_unclaimed"),
         (CURRENT, "events_by_change"),
+        (CURRENT, "requests"),
+        (CLOSED, "review_closed"),
+        (CONTRARY, "change_heads"),
         (PERMIT, "requests"),
         (READ, "requests"),
         (CAPACITY, "review_capacity"),

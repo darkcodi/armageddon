@@ -612,12 +612,12 @@ fn losing_authority_or_evidence_fails_only_this_run_and_never_leaves_a_success_s
 #[test]
 fn an_old_read_cannot_publish_after_an_observed_head_round_trip() {
     let mut s = connected();
-    // The source's clock may be ahead of the committed object read.
+    let a = started(&mut s, &["old"], 0);
+    // The contrary report and subsequent return arrive during the run.
     report(
         &mut s,
-        vec![update("other", "11:35", B), update("back", "11:36", A)],
+        vec![update("other", "11:36", B), update("back", "11:37", A)],
     );
-    let a = started(&mut s, &["old"], 0);
     charged(&mut s);
     level(&mut s, Level::Auto);
     let before = dump(&s);
@@ -626,21 +626,34 @@ fn an_old_read_cannot_publish_after_an_observed_head_round_trip() {
 }
 
 #[test]
-fn closed_before_intake_or_edited_away_after_launch_is_still_unsafe() {
-    for before in [true, false] {
-        let mut s = connected();
-        let mut closed = update("close", "11:37", A);
-        closed["fields"] = json!({"state":"merged"});
-        if before {
-            report(&mut s, vec![closed.clone()]);
-        }
+fn a_merge_edited_away_after_launch_is_still_unsafe() {
+    let mut s = connected();
+    let a = started(&mut s, &["new"], 0);
+    charged(&mut s);
+    report(&mut s, vec![merged("11:37")]);
+    report(&mut s, vec![update("done", "11:38", A)]);
+    assert_eq!(a.finish(&mut s).unwrap().result, ReviewResult::Stale);
+    assert_eq!(count(&s, "proposals"), 0);
+}
+
+#[test]
+fn finish_revalidates_a_v33_run_even_without_an_ingest_invalidation() {
+    for contrary in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("started");
+        let mut s = Store::open(&path).unwrap();
+        populate(&mut s);
+        setup(&mut s);
+        report(&mut s, vec![update("known", "11:37", A)]);
         let a = started(&mut s, &["new"], 0);
         charged(&mut s);
-        if !before {
-            report(&mut s, vec![closed]);
-            report(&mut s, vec![update("close", "11:38", A)]);
-        }
-        assert_eq!(a.finish(&mut s).unwrap().result, ReviewResult::Stale);
+        v33_late_evidence(&mut s, contrary);
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        let out = a.finish(&mut s).unwrap();
+        assert_eq!(out.result, ReviewResult::Stale);
+        assert!(out.entries.is_empty() && out.proposals.is_empty());
+        assert_eq!(out.executed, Executed::default());
         assert_eq!(count(&s, "proposals"), 0);
     }
 }

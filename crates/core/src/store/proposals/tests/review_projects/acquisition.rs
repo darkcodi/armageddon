@@ -211,11 +211,14 @@ fn dispatch(s: &mut Store, id: ReviewId, kind: &str) -> NewRequest {
     q
 }
 fn answer(s: &mut Store, q: &NewRequest, result: Value) -> Recorded {
+    received(s, q, result, t("11:35"))
+}
+fn received(s: &mut Store, q: &NewRequest, result: Value, now: jiff::Timestamp) -> Recorded {
     let o: RequestOutcome = serde_json::from_value(json!({
         "request_id":q.id,"status":"completed","at":"2026-12-15T11:35:00Z",
         "result":result}))
     .unwrap();
-    s.record_outcome(&q.bridge, &o, &ResultCheck::Valid, t("11:35"))
+    s.record_outcome(&q.bridge, &o, &ResultCheck::Valid, now)
         .unwrap()
 }
 fn object() -> Value {
@@ -493,7 +496,7 @@ fn mapping_sender_role_declaration_and_enablement_aba_never_revive_work() {
 
 #[test]
 fn even_ready_rechecks_both_reads_and_current_authority() {
-    for case in 0..4 {
+    for case in 0..5 {
         let mut s = connected();
         let id = start(&mut s);
         complete(&mut s, id);
@@ -501,6 +504,7 @@ fn even_ready_rechecks_both_reads_and_current_authority() {
             0 => "UPDATE events SET link_source=x'BB' WHERE id='gitlab:note:sam'",
             1 => "UPDATE requests SET params='{}' WHERE kind='object'",
             2 => "UPDATE requests SET result_valid=0,result_problem='bad' WHERE kind='change.diff'",
+            3 => "UPDATE requests SET outcome_at=outcome_at+1 WHERE kind='object'",
             _ => "UPDATE review_intake SET mapping='obsolete'",
         };
         s.connection().execute_batch(statement).unwrap();
@@ -663,4 +667,64 @@ fn a_changed_trigger_moves_out_of_the_range_without_skipping_its_neighbors() {
     assert!(commit(&mut s).is_empty());
     assert!(s.review_work(None, 10).unwrap().is_empty());
 }
+
+fn merged(at: &str) -> Value {
+    let mut closed = update("done", at, A);
+    closed["fields"] = json!({"state":"merged"});
+    closed
+}
+
+#[test]
+fn a_known_merge_stops_an_older_or_tied_request_before_the_first_read() {
+    for at in ["11:26", "11:22"] {
+        let mut s = connected();
+        report(&mut s, vec![merged(at)]);
+        let old = start(&mut s);
+        assert_eq!(step(&mut s, old), ReviewStep::Stale);
+        assert_eq!(count(&s, "requests"), 0);
+        report(&mut s, vec![event("fresh", "11:27")]);
+        let fresh = commit(&mut s);
+        assert_eq!(fresh.len(), 1);
+        complete(&mut s, fresh[0]);
+    }
+}
+
+#[test]
+fn a_contrary_observation_at_the_object_read_stops_before_diff() {
+    for at in ["11:35", "11:36", "11:34"] {
+        let mut s = connected();
+        report(
+            &mut s,
+            vec![update("other", at, B), update("back", "11:37", A)],
+        );
+        let id = start(&mut s);
+        let q = dispatch(&mut s, id, "object");
+        // A late delivery doesn't advance the object's own 11:35 observation.
+        received(&mut s, &q, object(), t("11:38"));
+        if at == "11:34" {
+            dispatch(&mut s, id, "change.diff");
+        } else {
+            assert_eq!(step(&mut s, id), ReviewStep::Stale);
+            assert_eq!(count(&s, "requests"), 1);
+        }
+    }
+}
+
+#[test]
+fn a_waiting_diff_cannot_dispatch_without_its_object_clock() {
+    let mut s = connected();
+    let id = start(&mut s);
+    let q = dispatch(&mut s, id, "object");
+    answer(&mut s, &q, object());
+    let diff = dispatch(&mut s, id, "change.diff");
+    s.connection()
+        .execute(
+            "UPDATE requests SET outcome_at=NULL WHERE kind='object'",
+            [],
+        )
+        .unwrap();
+    assert!(!s.review_request_current(id, &diff.id, t("11:37")).unwrap());
+    assert_eq!(step(&mut s, id), ReviewStep::Stale);
+}
+
 mod session;

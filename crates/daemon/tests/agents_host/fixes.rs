@@ -20,14 +20,18 @@ fn issue() -> Value {
     json!({"ref":TICKET,"fields":{"status":"In Progress","assignee":"zed"}})
 }
 
-fn proposals(h: &Harness) -> i64 {
+fn database(h: &Harness) -> rusqlite::Connection {
     rusqlite::Connection::open_with_flags(
         h.data.join("armageddon.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap()
-    .query_row("SELECT count(*) FROM proposals", [], |r| r.get(0))
-    .unwrap()
+}
+
+fn proposals(h: &Harness) -> i64 {
+    database(h)
+        .query_row("SELECT count(*) FROM proposals", [], |r| r.get(0))
+        .unwrap()
 }
 
 struct Case {
@@ -89,24 +93,19 @@ impl Case {
             hello(&h, fake, id).await;
         }
         let at = timer.now().to_string();
-        push(
-            &h,
-            &[
-                json!({"id":MR,"subject":MR,"kind":"change.opened","scope":"project:pay/api",
+        let opening = json!({
+            "id":MR,"subject":MR,"kind":"change.opened","scope":"project:pay/api",
             "occurred_at":at,"refs":[TICKET],"actor":{"id":"U0ZZZ","name":"zzz","is_me":true},
-            "url":"https://private.invalid/mr","fields":{"head_sha":SHA}}),
-            ],
-        )
-        .await;
-        let (status, reply) = h
-            .push(
-                "b2",
-                "/v1/events",
-                &json!({"events":[{
+            "url":"https://private.invalid/mr","fields":{"head_sha":SHA}
+        });
+        push(&h, &[opening]).await;
+        let ticket = json!({
             "id":"jira:changelog:PAY-42:40210","subject":TICKET,"kind":"ticket.assigned",
             "scope":"project:PAY","occurred_at":at,"fields":{"assignee":"zed"},
-            "url":"https://private.invalid/ticket"}]}),
-            )
+            "url":"https://private.invalid/ticket"
+        });
+        let (status, reply) = h
+            .push("b2", "/v1/events", &json!({"events":[ticket]}))
             .await;
         assert_eq!(status, 200, "{reply}");
         let links = [
@@ -131,13 +130,20 @@ impl Case {
     }
 
     async fn start(&mut self) {
+        self.start_with(Config::InjectedFixes).await;
+    }
+
+    async fn start_with(
+        &mut self,
+        wrap: fn(Box<dyn FnOnce(Governor) -> Drivers + Send>) -> Config,
+    ) {
         self.h.stop().await;
         let mut config = self.h.config();
         let launcher = Arc::new(FakeLauncher::new(self.h.root.path()));
         let model = self.model.clone();
         let runtime = FakeRuntime::new([]);
         self.record = runtime.record();
-        config.tuning.agents = Some(Config::InjectedFixes(Box::new(move |gov| Drivers {
+        config.tuning.agents = Some(wrap(Box::new(move |gov| Drivers {
             runtime: Arc::new(GovernedRuntime::new(runtime, gov.clone())),
             inference: Arc::new(GovernedInference::new(model, gov)),
             launcher,
@@ -171,17 +177,20 @@ impl Case {
     }
 
     fn stage(&self) -> (String, Option<String>) {
-        rusqlite::Connection::open_with_flags(
-            self.h.data.join("armageddon.db"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap()
-        .query_row(
-            "SELECT stage,waiting FROM fix_intake ORDER BY seq DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .unwrap()
+        database(&self.h)
+            .query_row(
+                "SELECT stage,waiting FROM fix_intake ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+    }
+
+    fn assert_no_intake(&self) {
+        let count: i64 = database(&self.h)
+            .query_row("SELECT count(*) FROM fix_intake", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 0);
     }
 
     async fn wait(&self, stage: &str) {
@@ -261,6 +270,13 @@ async fn both_checked_objects_follow_the_committed_pipeline_once_and_stop_at_rea
     assert_eq!(json!(c.stage().1), second);
     c.outcome("b2", &second, issue()).await;
     c.wait("ready").await;
+    let ready =
+        c.h.daemon()
+            .store()
+            .call(|s| s.ready_fixes(None, 2))
+            .await
+            .unwrap();
+    assert_eq!(ready.len(), 1);
     c.outcome("b1", &first, change()).await;
     c.outcome("b2", &second, issue()).await;
     let (status, body) =
@@ -454,14 +470,7 @@ async fn investigator_ask_at_ingestion_cannot_be_backfilled_by_a_later_grant() {
         c.ask(Some(blocked)).await;
         c.trigger().await;
         c.ask(None).await;
-        let count: i64 = rusqlite::Connection::open_with_flags(
-            c.h.data.join("armageddon.db"),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )
-        .unwrap()
-        .query_row("SELECT count(*) FROM fix_intake", [], |r| r.get(0))
-        .unwrap();
-        assert_eq!(count, 0);
+        c.assert_no_intake();
         c.finish(0, 0).await;
     }
 }
@@ -475,16 +484,13 @@ async fn a_new_change_head_cancels_the_queued_ticket_on_the_other_bridge() {
     c.outcome("b1", &first, change()).await;
     c.wait("waiting").await;
     c.timer.advance(Duration::from_secs(1));
-    push(
-        &c.h,
-        &[
-            json!({"id":"gitlab:note:another","subject":MR,"kind":"change.updated",
+    let updated = json!({
+        "id":"gitlab:note:another","subject":MR,"kind":"change.updated",
         "scope":"project:pay/api","occurred_at":c.timer.now().to_string(),
         "actor":{"id":"U0ZZZ","name":"zzz","is_me":true},
-        "fields":{"head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}),
-        ],
-    )
-    .await;
+        "fields":{"head_sha":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}
+    });
+    push(&c.h, &[updated]).await;
     c.wait("stale").await;
     until("cancelled ticket", async || {
         c.h.daemon()
@@ -496,5 +502,55 @@ async fn a_new_change_head_cancels_the_queued_ticket_on_the_other_bridge() {
     })
     .await;
     drop(held);
+    c.finish(1, 0).await;
+}
+
+#[tokio::test]
+async fn disabled_intake_never_leaves_a_candidate_for_a_later_enabled_start() {
+    for commitments in [false, true] {
+        // Leave a durable cursor behind. Both disabled modes must still
+        // invalidate old evidence, but cannot create new work.
+        let mut c = Case::running().await;
+        if commitments {
+            c.start_with(Config::InjectedCommitments).await;
+        } else {
+            c.h.restart().await;
+        }
+        hello(&c.h, &c.git, "b1").await;
+        hello(&c.h, &c.jira, "b2").await;
+        if commitments {
+            c.trigger().await;
+        } else {
+            push(&c.h, &[c.pipeline()]).await;
+            assert_eq!(cursor(&c.h).await, Some(2));
+        }
+        c.assert_no_intake();
+        c.start().await;
+        hello(&c.h, &c.git, "b1").await;
+        hello(&c.h, &c.jira, "b2").await;
+        until("cross the disabled interval", async || {
+            cursor(&c.h).await == Some(3)
+        })
+        .await;
+        c.assert_no_intake();
+        c.finish(0, 0).await;
+    }
+}
+
+#[tokio::test]
+async fn a_refused_first_read_stays_failed_after_a_late_answer_and_restart() {
+    let mut c = Case::running().await;
+    c.git
+        .state
+        .refuse_requests
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    c.trigger().await;
+    let first = object(&c.git, MR).await;
+    c.wait("failed").await;
+    c.outcome("b1", &first, change()).await;
+    c.start().await;
+    hello(&c.h, &c.git, "b1").await;
+    hello(&c.h, &c.jira, "b2").await;
+    assert_eq!(c.stage().0, "failed");
     c.finish(1, 0).await;
 }

@@ -156,7 +156,6 @@ impl Agents {
         if enable_commitments {
             commitments::recover(&store).await?;
             core.commitments = true;
-            core.fixes = enable_fixes;
         }
         if enable_review {
             core.enable_review(
@@ -169,6 +168,17 @@ impl Agents {
         let core = Arc::new(core);
         // The listener is bound but no bridge push can commit yet. The first
         // start skips an existing archive. Every later start keeps its cursor.
+        // Unlike that cursor, permission to stamp a passing pipeline lasts
+        // only for this open store and only when its reader will be running.
+        if enable_fixes {
+            store
+                .call(|s| {
+                    s.enable_fix_intake();
+                    Ok(())
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+        }
         core.begin_intake().await.map_err(|e| e.to_string())?;
         // Attach before recovering waits, since the deadline sweeper
         // can already run. Delivery starts after restart writes finish.

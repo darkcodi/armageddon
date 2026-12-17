@@ -105,6 +105,7 @@ fn main() {
             .find(|p| p.brief.id.as_str() == r.params["id"])?;
         Some((Response::ok(r.id, p).ok()?, vec![]))
     });
+    suggestions(&fake);
     let config = Config {
         socket: Ok(fake.path().to_owned()),
         cache: None,
@@ -138,4 +139,56 @@ fn main() {
             .detach();
             cx.activate(true);
         });
+}
+
+// This local operation shares neither questions nor messages with the fixture assistant.
+fn suggestions(fake: &FakeDaemon) {
+    use armageddon_proto::local_api::wire::{ApiError, ApiErrorCode};
+    let until = "2026-12-21T17:00:00Z";
+    let id = "def_01JFP000000000000000000001";
+    let items = json!([
+        {"id":"prop_01JFP000000000000000000006","suggestion":{"suggestion":"workstream.start","title":"PAY-57 Webhook retries","state":"next"},"held":false},
+        {"id":"prop_01JFP000000000000000000007","suggestion":{"suggestion":"bridge.setup","bridge":"jira"},"held":true},
+        {"id":"prop_01JFP000000000000000000008","suggestion":{"suggestion":"rule.add","name":"Hide daily CI summaries","dismissed":3,"since":"2026-12-11T17:00:00Z"},"held":true}
+    ]);
+    let preview = json!({"revision":"set_42","until":until,"items":items,"too_many":false});
+    fake.answer_with(
+        "proposals.preview_defer_suggestions",
+        Response::ok(0, &preview).unwrap(),
+    );
+    let active =
+        json!({"id":id,"at":"2026-12-15T11:24:00Z","until":until,"items":items,"status":"active"});
+    let stored = Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+    let state = stored.clone();
+    let conflict = std::env::args().any(|arg| arg == "--conflict");
+    fake.handle("proposals.defer_suggestions", move |r| {
+        if conflict || r.params["revision"] != "set_42" || r.params["until"] != until {
+            return Some((
+                Response::error(r.id, ApiError::new(ApiErrorCode::Conflict, "revision")),
+                vec![],
+            ));
+        }
+        *state.lock().ok()? = Some(active.clone());
+        Some((Response::ok(r.id, &active).ok()?, vec![]))
+    });
+    let state = stored.clone();
+    fake.handle("proposals.undo_defer", move |r| {
+        let mut lock = state.lock().ok()?;
+        let receipt = lock.as_mut()?;
+        if r.params["id"] != id {
+            return None;
+        }
+        receipt["status"] = json!("undone");
+        Some((Response::ok(r.id, receipt).ok()?, vec![]))
+    });
+    fake.handle("proposals.suggestion_deferral", move |r| {
+        let receipt = stored.lock().ok()?;
+        let result = match &*receipt {
+            Some(value) if r.params == json!({}) || r.params == json!({"id":id}) => {
+                json!({"receipt":value})
+            }
+            _ => json!({}),
+        };
+        Some((Response::ok(r.id, &result).ok()?, vec![]))
+    });
 }

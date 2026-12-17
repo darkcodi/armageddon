@@ -69,6 +69,9 @@ impl Shell {
                     .pl(px(4.))
                     .child(text(15., 600, t.foreground, "Ask")),
             );
+        if let Some(review) = p.review_panel(cx) {
+            return Some(panel.child(review).into_any_element());
+        }
         if let Some(body) = &p.evidence {
             return Some(
                 panel
@@ -159,6 +162,10 @@ impl Shell {
             .w_full(),
         );
         let retry = p.pending.is_some() && !p.sending;
+        if !p.sending && !retry {
+            panel = panel.children(p.receipt_panel(cx));
+        }
+        let local = p.local_command(cx);
         let pending_key = p.pending.as_ref().map(|q| q.key.clone());
         let stale = p.chip.is_some() && p.chip != self.ask_context(cx) && !retry;
         let blocked = p.blocked(cx);
@@ -177,10 +184,14 @@ impl Shell {
                 })
             })
         });
+        let note = if local { p.command_note(cx) } else { note };
         if let Some(note) = note {
             panel = panel.child(
                 text(12., 400, muted, note)
                     .debug_selector(|| "ask-note".into())
+                    .when(local && !p.can_preview(cx), |n| {
+                        n.debug_selector(|| "defer-denied".into())
+                    })
                     .py(px(6.))
                     .flex_none(),
             )
@@ -192,9 +203,15 @@ impl Shell {
         let stop = working
             && !p.stopped
             && Store::global(cx).is_some_and(|s| s.read(cx).can(Capability::Operate));
-        let active = send || stop;
+        let active = if local {
+            p.can_preview(cx)
+        } else {
+            send || stop
+        };
         let button = h_flex()
-            .id(if working {
+            .id(if local {
+                "ask-review"
+            } else if working {
                 "ask-stop"
             } else if retry {
                 "ask-retry"
@@ -218,12 +235,13 @@ impl Shell {
                             || !s.ask.as_ref().is_some_and(|p| {
                                 p.open
                                     && p.stamp() == stamp
+                                    && p.local_command(cx) == local
                                     && p.pending.as_ref().map(|q| &q.key) == pending_key.as_ref()
                             })
                         {
                             return;
                         }
-                        if stop {
+                        if stop && !local {
                             s.ask_stop(stamp, w, cx)
                         } else {
                             s.ask_send(retry, w, cx)
@@ -231,13 +249,13 @@ impl Shell {
                     }))
             })
             .when_else(
-                retry && !working,
+                local || retry && !working,
                 |b| {
                     b.px(px(10.)).child(text(
                         12.,
                         500,
                         if active { t.primary_foreground } else { muted },
-                        "Retry",
+                        if local { "Review" } else { "Retry" },
                     ))
                 },
                 |b| {

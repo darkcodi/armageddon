@@ -15,6 +15,7 @@ use armageddon_proto::local_api::{
 use gpui::{FollowMode, ListAlignment, ListState};
 use gpui_component::input::{InputEvent, InputState};
 mod compose;
+mod deferrals;
 mod routes;
 mod session;
 #[cfg(test)]
@@ -29,6 +30,7 @@ struct Chip {
 }
 
 pub(super) struct Panel {
+    local: deferrals::Local,
     open: bool,
     previous: Option<FocusHandle>,
     input: Entity<InputState>,
@@ -75,6 +77,7 @@ impl Panel {
         let list = ListState::new(0, ListAlignment::Top, px(220.));
         list.set_follow_mode(FollowMode::Tail);
         Self {
+            local: deferrals::Local::default(),
             open: false,
             previous: None,
             input,
@@ -95,6 +98,7 @@ impl Panel {
         }
     }
     fn release(&mut self, cx: &mut App) {
+        self.local.leave();
         self.visit += 1;
         self.walk = None;
         if let Some(id) = self.read.session.take()
@@ -112,6 +116,9 @@ impl Panel {
 impl Shell {
     pub(super) fn watch_ask(&self, w: &mut Window, cx: &mut Context<Self>) {
         self.watch_walkthrough(w, cx);
+        if let Some(store) = Store::global(cx) {
+            cx.observe(&store, |s, _, cx| s.sync_deferral(cx)).detach();
+        }
         cx.observe(&self.inbox, |s, _, cx| {
             if s.ask_open() {
                 cx.notify()
@@ -188,6 +195,7 @@ impl Shell {
         if let Some(panel) = &mut self.ask {
             panel.read.origin = self.inbox.read(cx).walkthrough_target(cx);
         }
+        self.sync_deferral(cx);
         cx.notify();
     }
 
@@ -203,6 +211,9 @@ impl Shell {
             return Err("Finish the current edit before opening Ask.");
         }
         if let Some(p) = &self.ask {
+            if p.local.blocks_turn() {
+                return Err("Finish reviewing the suggestions in Ask first.");
+            }
             if p.sending || p.pending.is_some() {
                 return Err("Check the previous question in Ask first.");
             }
@@ -246,6 +257,10 @@ impl Shell {
                 p.held = e.is_held;
             }
             if k.key == "escape" && !e.is_held && !self.palette_open() && !self.focus_menu_open() {
+                if self.cancel_deferral(w, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if let Some(p) = &mut self.ask
                     && p.evidence.take().is_some()
                 {

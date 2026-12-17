@@ -771,5 +771,7 @@ fn a_changed_session_allows_leaving_but_not_replaying_the_question(cx: &mut Test
     assert_eq!(r.requests(ASK).len(), 1);
 }
 
+#[path = "deferrals/tests.rs"]
+mod deferrals;
 #[path = "walkthrough_tests.rs"]
 mod walkthrough;

@@ -15,6 +15,9 @@ impl Panel {
             .is_some_and(|a| matches!(a.head.state, SessionState::Working { .. }))
     }
     pub(super) fn blocked(&self, cx: &App) -> Option<&'static str> {
+        if self.local.blocks_turn() {
+            return Some("Finish the local change first.");
+        }
         let Some(store) = Store::global(cx) else {
             return Some("Ask is unavailable.");
         };
@@ -106,6 +109,9 @@ impl Shell {
     }
 
     pub(super) fn ask_send(&mut self, retry: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_ask(w, cx) || self.local_submission(retry, w, cx) {
+            return;
+        }
         self.submit_turn(
             if retry {
                 Submit::Retry
@@ -305,7 +311,7 @@ fn matches_turn(receipt: &AskReceipt, request: &Ask) -> bool {
         })
 }
 
-fn refused(e: &CallError) -> bool {
+pub(super) fn refused(e: &CallError) -> bool {
     match e {
         CallError::Busy | CallError::Offline | CallError::NotAllowed | CallError::TooLarge => true,
         CallError::Api(a) => matches!(

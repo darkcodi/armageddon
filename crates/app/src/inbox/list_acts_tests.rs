@@ -2165,5 +2165,6 @@ mod focus;
 
 #[path = "../palette/tests.rs"]
 mod palette;
+
 #[path = "draft_tests.rs"]
 mod drafts;

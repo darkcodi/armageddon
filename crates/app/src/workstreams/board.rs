@@ -5,6 +5,10 @@ use crate::model::WorkstreamState as Glyph;
 use armageddon_proto::local_api::agents::SessionState;
 use std::collections::{HashMap, HashSet};
 
+#[path = "board_moves.rs"]
+mod moves;
+use moves::Pending;
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Column {
     Needs,
@@ -41,6 +45,12 @@ pub(crate) struct Board {
     viewport: Option<gpui::Size<gpui::Pixels>>,
     // One previously opened page, in this visit only, for offline return.
     previous: Option<Workstream>,
+    dragging: Option<WorkstreamId>,
+    over: Option<WorkstreamState>,
+    pub(super) pending: Option<Pending>,
+    moves_off: bool,
+    notice: Option<String>,
+    pub(super) menu: Option<(WorkstreamId, WorkstreamState, Timestamp)>,
 }
 
 impl Board {
@@ -71,13 +81,30 @@ impl Board {
         }
         let before = self.position();
         self.more = active.more;
+        // A move shows in its new column until the topic confirms it, and
+        // stops showing the moment the card is seen changed in any other way.
+        if let Some(p) = &self.pending
+            && !active
+                .workstreams
+                .iter()
+                .any(|h| h.id == p.id && h.state == p.from && h.updated_at == p.at)
+        {
+            self.pending = None;
+        }
         let mut seen = HashSet::new();
+        let pending = self.pending.as_ref();
         self.rows = active
             .workstreams
             .iter()
             .filter(|h| self.expanded || column(h) < Column::Done)
             .filter(|h| seen.insert(h.id.clone()))
-            .cloned()
+            .map(|h| {
+                let mut h = h.clone();
+                if let Some(p) = pending.filter(|p| p.id == h.id) {
+                    h.state = p.to;
+                }
+                h
+            })
             .collect();
         if self.expanded
             && let Some((_, list)) = &self.history
@@ -90,8 +117,16 @@ impl Board {
             );
         }
         // Match sidebar ordering. Positions are never used for activation.
-        self.rows
-            .sort_by_key(|h| (column(h), std::cmp::Reverse(h.needs_you), h.updated_at));
+        // A moved card lands at the end of its column, as the topic will put it.
+        let moved = self.pending.as_ref().map(|p| p.id.clone());
+        self.rows.sort_by_key(|h| {
+            (
+                column(h),
+                std::cmp::Reverse(h.needs_you),
+                Some(&h.id) == moved.as_ref(),
+                h.updated_at,
+            )
+        });
         if !self.known && self.selected.is_none() {
             self.selected = self.rows.first().map(|h| h.id.clone());
         } else if (!self.expanded || self.history.is_some())
@@ -100,6 +135,15 @@ impl Board {
             // The active snapshot alone cannot confirm removal from history.
             // During its refresh, shows_card still requires a displayed row.
             self.selected = None;
+        }
+        // A menu for a card that changed or left offers nothing.
+        if let Some((id, from, at)) = &self.menu
+            && !self
+                .rows
+                .iter()
+                .any(|h| &h.id == id && h.state == *from && h.updated_at == *at)
+        {
+            self.menu = None;
         }
         self.known = true;
         self.reveal |= before != self.position();
@@ -185,6 +229,12 @@ impl Workstreams {
             if let Some(id) = self.board.selected.clone() {
                 self.open_card(&id, self.generation, cx);
             }
+        } else if let Some(right) = match key {
+            "shift-left" => Some(false),
+            "shift-right" => Some(true),
+            _ => None,
+        } {
+            self.shift_selected(right, cx);
         } else if self.board.step(key) {
             cx.notify();
         } else {
@@ -280,7 +330,25 @@ impl Workstreams {
                 if e.click_count() <= 1 {
                     v.open_card(&id, generation, cx);
                 }
-            }));
+            }))
+            .when(self.movable(h, cx), |d| {
+                d.on_drag(self.drag_source(h, cx), |d, _, _, cx| Self::lift(d, cx))
+            })
+            .when(
+                self.board.pending.as_ref().is_some_and(|p| p.id == h.id),
+                |d| d.opacity(0.6),
+            )
+            .on_mouse_down(gpui::MouseButton::Right, {
+                let id = h.id.clone();
+                cx.listener(move |v, _, w, cx| {
+                    w.prevent_default();
+                    v.open_menu(&id, w, cx);
+                })
+            })
+            .when(
+                self.board.menu.as_ref().is_some_and(|(id, ..)| id == &h.id),
+                |d| d.relative().child(self.move_menu(h.state, cx)),
+            );
         if h.needs_you > 0 || hint.is_some() {
             let mut line = h_flex().flex_wrap().gap(px(8.)).mt(px(12.));
             if h.needs_you > 0 {
@@ -353,6 +421,16 @@ impl Workstreams {
         let t = cx.theme();
         let muted = t.muted_foreground;
         let hint = activity(cx);
+        // A drag that ended anywhere but a column leaves nothing behind.
+        if self.board.dragging.is_some() && !cx.has_active_drag() {
+            self.board.dragging = None;
+            self.board.over = None;
+        }
+        let lifted = self.board.dragging.clone();
+        let from = lifted
+            .as_ref()
+            .and_then(|id| self.board.rows.iter().find(|h| &h.id == id))
+            .map(|h| h.state);
         // Reveal on keyboard navigation or resize. Never fight wheel scrolling.
         let focus = w.focused(cx);
         let changed =
@@ -404,14 +482,34 @@ impl Workstreams {
         if !self.board.known {
             return board.child(text(13., 400, muted, "Waiting for workstreams…"));
         }
-        let mut cols = h_flex().w_full().items_start().gap(px(16.));
-        for (lane, title, glyph) in [
-            (Column::Needs, "Needs you", Glyph::NeedsYou),
-            (Column::Doing, "Doing", Glyph::Working),
-            (Column::Waiting, "Waiting", Glyph::Waiting),
-            (Column::Next, "Next", Glyph::Next),
+        // Columns reach down to the fold, so a short one is still a target.
+        let mut cols = h_flex().w_full().flex_1().items_stretch().gap(px(16.));
+        for (lane, title, glyph, target) in [
+            (Column::Needs, "Needs you", Glyph::NeedsYou, None),
+            (
+                Column::Doing,
+                "Doing",
+                Glyph::Working,
+                Some(WorkstreamState::Doing),
+            ),
+            (
+                Column::Waiting,
+                "Waiting",
+                Glyph::Waiting,
+                Some(WorkstreamState::Waiting),
+            ),
+            (
+                Column::Next,
+                "Next",
+                Glyph::Next,
+                Some(WorkstreamState::Next),
+            ),
         ] {
-            let cards = self.board.rows.iter().filter(|h| column(h) == lane);
+            let cards = self
+                .board
+                .rows
+                .iter()
+                .filter(|h| column(h) == lane && Some(&h.id) != lifted.as_ref());
             let count = cards.clone().count();
             let header = h_flex()
                 .h(px(28.))
@@ -429,17 +527,21 @@ impl Workstreams {
                     )
                     .tabular(),
                 );
-            cols = cols.child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(8.))
-                    .child(header)
-                    .children(
-                        cards
-                            .map(|h| self.card(h, hint.get(&h.id).and_then(Option::as_ref), w, cx)),
-                    ),
-            );
+            let mut col = v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(8.))
+                .child(header)
+                .children(
+                    cards.map(|h| self.card(h, hint.get(&h.id).and_then(Option::as_ref), w, cx)),
+                );
+            if let Some(to) = target {
+                if lifted.is_some() && self.board.over == Some(to) && from != Some(to) {
+                    col = col.child(self.slot(cx));
+                }
+                col = self.drop_target(col, to, cx);
+            }
+            cols = cols.child(col);
         }
         board = board.child(cols);
         if self.board.more > 0 {
@@ -460,9 +562,16 @@ impl Workstreams {
         if let Some(issue) = &self.issue {
             board = board.child(text(13., 400, muted, issue.clone()).mt(px(12.)));
         }
+        if let Some(notice) = &self.board.notice {
+            board = board.child(
+                text(13., 400, muted, notice.clone())
+                    .mt(px(12.))
+                    .debug_selector(|| "ws-move-notice".into()),
+            );
+        }
         let expanded = self.board.expanded;
         let enabled = version(cx).is_some() || self.board.history.is_some() || expanded;
-        board = board.child(div().flex_1().min_h(px(24.))).child(
+        board = board.child(div().min_h(px(24.))).child(
             h_flex().child(
                 h_flex()
                     .id("ws-include")

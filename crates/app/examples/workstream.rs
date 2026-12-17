@@ -1,7 +1,8 @@
 //! The isolated Workstreams frames. G W, J Enter opens PAY-42.
 //! G W, N opens New workstream. Its picker has PAY-57 on Jira.
 //! --partial leaves one partial body and an omitted event, --conflict simulates an edit.
-//! --board includes PAY-57 in Next, a completed workstream and an archived one.
+//! --board includes PAY-57 in Next, a completed workstream and an archived one. There a move
+//! answers and pushes the head at 11:30, or conflict with --refuse-move.
 #![allow(clippy::unwrap_used)]
 use armageddon::{
     api::{
@@ -44,6 +45,32 @@ fn main() {
         });
         board = cards.clone();
         fake.answer_with("workstreams.list", Response::ok(0, &all).unwrap());
+        // A move answers with the head at 11:30 and pushes it, as the daemon
+        // would; --refuse-move answers conflict instead.
+        let refuse = std::env::args().any(|a| a == "--refuse-move");
+        let heads = std::sync::Mutex::new(all["workstreams"].clone());
+        let seq = std::sync::atomic::AtomicU64::new(881);
+        fake.handle("workstreams.move", move |r| {
+            use armageddon_proto::local_api::{ApiError, ApiErrorCode, wire::encode_line};
+            if refuse {
+                let changed = ApiError::new(ApiErrorCode::Conflict, "the workstream changed");
+                return Some((Response::error(r.id, changed), vec![]));
+            }
+            let mut heads = heads.lock().ok()?;
+            let head = heads
+                .as_array_mut()?
+                .iter_mut()
+                .find(|h| h["id"] == r.params["id"])?;
+            head["state"] = r.params["to"].clone();
+            head["updated_at"] = json!("2026-12-15T11:30:00Z");
+            let n = seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let push = json!({"topic":"workstreams","seq":n,
+                "data":{"change":"changed","workstream":head.clone()}});
+            Some((
+                Response::ok(r.id, &*head).ok()?,
+                vec![encode_line(&push).ok()?],
+            ))
+        });
     }
     fake.handle("search.query", |r| {
         let hits = if r.params["section"] == "refs" && r.params["text"] == "PAY-57" {

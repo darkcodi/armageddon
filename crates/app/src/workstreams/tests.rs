@@ -24,6 +24,8 @@ const MARK: &str = "workstreams.mark_shown";
 mod board;
 #[path = "create_tests.rs"]
 mod create;
+#[path = "move_tests.rs"]
+mod moves;
 #[path = "seen_tests.rs"]
 mod seen;
 const SECOND: &str = "prop_01JFP000000000000000000002";

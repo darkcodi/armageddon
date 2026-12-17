@@ -581,6 +581,8 @@ impl Render for Workstreams {
             .on_action(cx.listener(|v, _: &crate::keys::Dismiss, w, cx| {
                 if v.form.is_some() || v.menu {
                     v.cancel(w, cx);
+                } else if v.id.is_none() && v.board.menu.is_some() {
+                    v.close_menu(w, cx);
                 } else if v.id.is_some() {
                     cx.emit(Open::Index);
                 } else {
@@ -588,10 +590,34 @@ impl Render for Workstreams {
                 }
             }))
             .on_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, w, cx| {
-                if e.keystroke.modifiers.modified() {
+                let m = e.keystroke.modifiers;
+                let k = e.keystroke.key.as_str();
+                // ⇧F10 or the Menu key: the selected card's Move to menu.
+                if v.id.is_none()
+                    && v.focus.is_focused(w)
+                    && ((m == gpui::Modifiers::shift() && k == "f10")
+                        || (!m.modified() && matches!(k, "menu" | "contextmenu" | "context-menu")))
+                {
+                    if !e.is_held
+                        && let Some(id) = v.board.selected.clone()
+                    {
+                        v.open_menu(&id, w, cx);
+                    }
+                    cx.stop_propagation();
                     return;
                 }
-                let key = e.keystroke.key.as_str();
+                let shifted = m == gpui::Modifiers::shift()
+                    && v.id.is_none()
+                    && matches!(k, "left" | "right");
+                if m.modified() && !shifted {
+                    return;
+                }
+                let shifted_key = format!("shift-{}", e.keystroke.key);
+                let key = if shifted {
+                    shifted_key.as_str()
+                } else {
+                    e.keystroke.key.as_str()
+                };
                 // Keep keyboard focus on Done after toggling it. Movement
                 // returns to the cards, while Enter and Space stay local.
                 let fold = v.done_button.is_focused(w);

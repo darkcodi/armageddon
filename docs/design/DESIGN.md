@@ -186,6 +186,7 @@ Shortcuts appear in tooltips, menus and the palette, not on buttons.
 | `C` | Cancel a countdown |
 | `Esc` | Close, cancel editing |
 | `N` | New workstream |
+| `⇧←` / `⇧→` | Move a workstream between columns |
 | `⌘S` | Save a bridge's settings |
 | `⌘L` | A command bridge's log |
 | `⌘⇧C` | Copy all, in the log |
@@ -313,7 +314,8 @@ terminal palette:
 rows.
 
 **Board.** Drag a workstream between columns; the drop slot shows where it lands. A
-workstream with pending decisions stays in Needs you until they're decided.
+workstream with pending decisions stays in Needs you until they're decided. A moved workstream
+lands at the end of its column; the keyboard moves it with ⇧← and ⇧→.
 
 ## Accessibility
 

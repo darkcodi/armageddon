@@ -1,6 +1,9 @@
 //! Private host for a single local Coder job at a time. No ordinary session
 //! records, public commands, tools, activation or automatic recovery.
+mod sweep;
 mod worker;
+
+pub use sweep::{RETAIN, Recovered, Swept};
 
 use std::{
     borrow::Cow,
@@ -89,6 +92,7 @@ pub enum Claimed {
     New(Box<Job>),
 }
 
+#[derive(Clone)]
 pub enum Snapshot {
     Creating(Owner),
     Prepared(Receipt),
@@ -128,6 +132,27 @@ impl Finish {
     }
 }
 
+/// Where a job's private checkout stands, as the writer last committed it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// No finish yet. Started: begin committed, so an editor may have run.
+    Open { started: bool },
+    /// Finished. Uncertain: UncertainExit, an editor may still run.
+    Finished { uncertain: bool },
+    /// Retired: remove the checkout, then report it cleaned.
+    Cleanup,
+}
+
+/// A job whose checkout was never reported cleaned.
+#[derive(Clone)]
+pub struct Kept {
+    pub claim: Claim,
+    pub snapshot: Option<Snapshot>,
+    pub phase: Phase,
+    /// A commit of this checkout is recorded for a push.
+    pub commit: bool,
+}
+
 pub type Write<'a, T> = BoxFuture<'a, std::result::Result<T, StoreError>>;
 
 /// Each write compares the complete immutable claim and expected phase in
@@ -151,6 +176,19 @@ pub trait CoderStore: Send + Sync {
     /// Recheck current evidence, authority, cancellation and durable charge.
     /// Call Finish::decide inside the transaction. Never expose a successor.
     fn finish(&self, finish: Finish) -> Write<'_, ()>;
+    /// Jobs not yet cleaned, ordered by session after `after`, at most `limit`.
+    fn kept(&self, after: Option<HostSessionId>, limit: usize) -> Write<'_, Vec<Kept>>;
+    /// Restart only: close an open job that never began as interrupted.
+    /// False when it began or changed meanwhile.
+    fn interrupt(&self, claim: Claim) -> Write<'_, bool>;
+    /// Move a finished, certain job to Cleanup when no proposal still needs
+    /// its checkout, or when `retain` has passed since its finish at `now`.
+    /// Withdraw a pending or approved push of it "Checkout gone" in the same
+    /// transaction. A dispatched, unknown or sent push doesn't need it.
+    /// True when the job is in Cleanup, now or already.
+    fn retire(&self, claim: Claim, now: jiff::Timestamp, retain: Duration) -> Write<'_, bool>;
+    /// The checkout is gone. Idempotent.
+    fn cleaned(&self, claim: Claim) -> Write<'_, ()>;
 }
 
 pub struct Config {
@@ -183,6 +221,7 @@ struct Shared {
     config: Config,
     driver: Driver,
     state: Mutex<State>,
+    sweep: sweep::Sweeper,
 }
 
 #[derive(Default)]
@@ -226,6 +265,7 @@ impl CoderHost {
             config,
             driver: Driver::default(),
             state: Mutex::default(),
+            sweep: sweep::Sweeper::default(),
         }))
     }
 
@@ -298,6 +338,7 @@ impl CoderHost {
         let active = {
             let mut state = self.state();
             state.closing = true;
+            self.0.sweep.close();
             if state.uncertain {
                 return Err(Error::Uncertain);
             }
@@ -307,6 +348,7 @@ impl CoderHost {
             active.stop.send_replace(true);
             answer(active.done.subscribe(), worker::DRAIN).await?;
         }
-        Ok(())
+        // A sweep ends within its current step.
+        self.0.sweep.idle(worker::DRAIN).await
     }
 }

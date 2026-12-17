@@ -284,6 +284,18 @@ impl CoderStore for Store {
             self.reply("lost finish", ())
         })
     }
+    fn kept(&self, _: Option<HostSessionId>, _: usize) -> Write<'_, Vec<Kept>> {
+        Box::pin(async { Ok(vec![]) })
+    }
+    fn interrupt(&self, _: Claim) -> Write<'_, bool> {
+        panic!("no restart here")
+    }
+    fn retire(&self, _: Claim, _: jiff::Timestamp, _: std::time::Duration) -> Write<'_, bool> {
+        panic!("no restart here")
+    }
+    fn cleaned(&self, _: Claim) -> Write<'_, ()> {
+        panic!("no restart here")
+    }
 }
 
 struct World {

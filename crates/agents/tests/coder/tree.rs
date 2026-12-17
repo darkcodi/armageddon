@@ -523,5 +523,9 @@ mod result;
 #[path = "tree/host.rs"]
 mod host;
 
+#[path = "tree/cleanup.rs"]
+mod cleanup;
 #[path = "tree/commit.rs"]
 mod commit;
+#[path = "tree/sweep.rs"]
+mod sweep;

@@ -1,0 +1,301 @@
+//! Restart and retention for the private checkouts. Every removal goes
+//! through the writer's Cleanup phase first, so a crash at any point leaves
+//! a job the next sweep finishes. A job whose editor may still run is never
+//! cleaned and never ages out.
+use std::collections::BTreeSet;
+
+use tokio::sync::Notify;
+
+use super::{worker::write, *};
+use crate::git::coder::{self as git, Progress, Step};
+
+/// The longest a checkout is kept for a proposal that hasn't settled.
+pub const RETAIN: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+/// How often retention is checked without a finish to prompt it.
+const EVERY: Duration = Duration::from_secs(60 * 60);
+const PAGE: usize = 64;
+/// coder-* entries read under the root at restart.
+const LISTED: usize = 100_000;
+
+/// What a restart found and did before the host took offers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Recovered {
+    /// Open jobs that never began, closed as interrupted.
+    pub interrupted: usize,
+    /// Jobs whose editor may still run: kept, and the host blocks new jobs.
+    pub uncertain: usize,
+    /// Commit stores no record names, removed.
+    pub discarded: usize,
+    /// coder-* entries with no job: counted and left alone.
+    pub unknown: usize,
+    /// The first sweep, run before recover returns.
+    pub swept: Swept,
+}
+
+/// One pass over the kept jobs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Swept {
+    pub removed: usize,
+    /// Still needed, open or uncertain.
+    pub kept: usize,
+    /// Owner, lock or directory didn't verify: left alone, retried later.
+    pub changed: usize,
+    /// In use by a live lease: retried later.
+    pub busy: usize,
+    /// Closing stopped the pass between steps.
+    pub stopped: bool,
+    /// A writer call failed or lost its reply: the pass stopped, and the
+    /// next one repeats whatever didn't commit.
+    pub failed: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Sweeper {
+    /// One pass at a time. Shutdown waits for it.
+    running: tokio::sync::Mutex<()>,
+    closed: watch::Sender<bool>,
+    wake: Notify,
+    started: Mutex<bool>,
+}
+
+impl Sweeper {
+    pub(super) fn close(&self) {
+        self.closed.send_replace(true);
+        self.wake.notify_one();
+    }
+
+    fn closing(&self) -> bool {
+        *self.closed.borrow()
+    }
+
+    /// After a finish, so a checkout nothing needs goes at once.
+    pub(super) fn poke(&self) {
+        self.wake.notify_one();
+    }
+
+    pub(super) async fn idle(&self, bound: Duration) -> Result<()> {
+        tokio::time::timeout(bound, self.running.lock())
+            .await
+            .map(drop)
+            .map_err(|_| Error::Uncertain)
+    }
+}
+
+fn changed() -> Error {
+    Error::Uncertain
+}
+
+/// The writer's page, checked for order and size like the review pages.
+async fn page(store: &dyn CoderStore, after: &mut Option<HostSessionId>) -> Result<Vec<Kept>> {
+    let rows = write(store.kept(after.clone(), PAGE)).await?;
+    if rows.len() > PAGE {
+        return Err(changed());
+    }
+    for k in &rows {
+        if after.as_ref().is_some_and(|id| id >= k.claim.session()) {
+            return Err(changed());
+        }
+        *after = Some(k.claim.session().clone());
+    }
+    Ok(rows)
+}
+
+/// The snapshot must belong to the claim's own session.
+fn owned(k: &Kept) -> bool {
+    k.claim.checked_id(&k.claim.key).is_ok()
+        && match &k.snapshot {
+            None => true,
+            Some(Snapshot::Creating(o)) => o.session() == k.claim.session(),
+            Some(Snapshot::Prepared(r)) => r.session() == k.claim.session(),
+        }
+}
+
+enum Removal {
+    Removed,
+    Changed,
+    Busy,
+    Stopped,
+}
+
+async fn remove(shared: &Shared, k: &Kept) -> Removal {
+    loop {
+        if shared.sweep.closing() {
+            return Removal::Stopped;
+        }
+        let root = shared.config.root.clone();
+        let snapshot = k.snapshot.clone();
+        let session = k.claim.session().clone();
+        let step = tokio::task::spawn_blocking(move || match &snapshot {
+            None => git::remove_unowned(&root, &session),
+            Some(Snapshot::Creating(owner)) => owner.remove(&root, Step::DEFAULT),
+            Some(Snapshot::Prepared(receipt)) => receipt.remove(&root, Step::DEFAULT),
+        })
+        .await;
+        match step {
+            Ok(Ok(Progress::Done)) => return Removal::Removed,
+            Ok(Ok(Progress::More)) => tokio::task::yield_now().await,
+            Ok(Err(git::Error::Busy)) => return Removal::Busy,
+            _ => return Removal::Changed,
+        }
+    }
+}
+
+impl CoderHost {
+    /// Once, before the first offer after a start. Closes the jobs a crash
+    /// left open before they began, removes commit stores no record names,
+    /// and blocks new jobs while an editor may still run. Then sweeps in the
+    /// background until shutdown: after each finish and every hour.
+    pub async fn recover(&self) -> Result<Recovered> {
+        {
+            let state = self.state();
+            let mut started = self
+                .0
+                .sweep
+                .started
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.closing || state.active.is_some() || *started {
+                return Err(Error::Busy);
+            }
+            *started = true;
+        }
+        // Offers only look up existing jobs until recovery has decided.
+        // An error below leaves the host blocked: it fails closed.
+        self.state().uncertain = true;
+        let shared = &self.0;
+        let store = shared.store.as_ref();
+        let mut found = Recovered::default();
+        let mut seen = BTreeSet::new();
+        let mut after = None;
+        loop {
+            let rows = page(store, &mut after).await?;
+            if rows.is_empty() {
+                break;
+            }
+            for k in rows {
+                seen.insert(k.claim.session().as_str().to_owned());
+                match k.phase {
+                    Phase::Open { started: true } | Phase::Finished { uncertain: true } => {
+                        found.uncertain += 1;
+                    }
+                    Phase::Open { started: false } => {
+                        if write(store.interrupt(k.claim.clone())).await? {
+                            found.interrupted += 1;
+                        } else {
+                            // It began after all: an editor may have run.
+                            found.uncertain += 1;
+                        }
+                    }
+                    Phase::Finished { uncertain: false } if !k.commit && owned(&k) => {
+                        let Some(Snapshot::Prepared(receipt)) = k.snapshot else {
+                            continue;
+                        };
+                        let root = shared.config.root.clone();
+                        let discarded =
+                            tokio::task::spawn_blocking(move || receipt.discard_store(&root)).await;
+                        if matches!(discarded, Ok(Ok(true))) {
+                            found.discarded += 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let root = shared.config.root.clone();
+        let listed = tokio::task::spawn_blocking(move || git::listed(&root, LISTED))
+            .await
+            .map_err(|_| changed())?
+            .map_err(|_| changed())?;
+        found.unknown = listed.iter().filter(|s| !seen.contains(*s)).count();
+        if found.unknown > 0 {
+            tracing::warn!(
+                count = found.unknown,
+                "private Coder checkouts without a job are left in place"
+            );
+        }
+        self.state().uncertain = found.uncertain > 0;
+        found.swept = self.sweep().await;
+        let host = self.clone();
+        tokio::spawn(async move { host.sweeping().await });
+        Ok(found)
+    }
+
+    async fn sweeping(&self) {
+        let sweep = &self.0.sweep;
+        let mut closed = sweep.closed.subscribe();
+        loop {
+            let next = self
+                .0
+                .wall
+                .now()
+                .checked_add(EVERY)
+                .unwrap_or(jiff::Timestamp::MAX);
+            tokio::select! {
+                biased;
+                _ = closed.wait_for(|v| *v) => return,
+                () = sweep.wake.notified() => {}
+                () = self.0.wall.sleep_until(next) => {}
+            }
+            // A failed pass is retried at the next prompt or hour.
+            self.sweep().await;
+        }
+    }
+
+    /// One pass: retire what nothing needs, then remove it in bounded steps.
+    pub async fn sweep(&self) -> Swept {
+        let mut swept = Swept::default();
+        if self.pass(&mut swept).await.is_err() {
+            swept.failed = true;
+        }
+        swept
+    }
+
+    async fn pass(&self, swept: &mut Swept) -> Result<()> {
+        let shared = &self.0;
+        let _one = shared.sweep.running.lock().await;
+        let store = shared.store.as_ref();
+        let mut after = None;
+        loop {
+            let rows = page(store, &mut after).await?;
+            if rows.is_empty() {
+                return Ok(());
+            }
+            for k in rows {
+                if shared.sweep.closing() {
+                    swept.stopped = true;
+                    return Ok(());
+                }
+                match k.phase {
+                    Phase::Open { .. } | Phase::Finished { uncertain: true } => {
+                        swept.kept += 1;
+                        continue;
+                    }
+                    Phase::Finished { uncertain: false } => {
+                        let now = shared.wall.now();
+                        if !write(store.retire(k.claim.clone(), now, RETAIN)).await? {
+                            swept.kept += 1;
+                            continue;
+                        }
+                    }
+                    Phase::Cleanup => {}
+                }
+                if !owned(&k) {
+                    swept.changed += 1;
+                    continue;
+                }
+                match remove(shared, &k).await {
+                    Removal::Removed => {
+                        write(store.cleaned(k.claim.clone())).await?;
+                        swept.removed += 1;
+                    }
+                    Removal::Changed => swept.changed += 1,
+                    Removal::Busy => swept.busy += 1,
+                    Removal::Stopped => {
+                        swept.stopped = true;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+}

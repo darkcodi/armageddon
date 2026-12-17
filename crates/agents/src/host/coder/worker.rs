@@ -175,6 +175,7 @@ async fn close(
         stop,
     }))
     .await?;
+    shared.sweep.poke();
     if uncertain {
         Err(Error::Uncertain)
     } else {
@@ -253,6 +254,16 @@ async fn execute(
         return Ok(Outcome::Stopped);
     }
     let claim = &job.claim;
+    let settings = &claim.binding.setup.role;
+    // Before any checkout exists. A budget the governor can't take ends
+    // the job as Failed through close(), never as an open Prepared row.
+    let Ok(budget) = settings
+        .per_run_micros
+        .map(|v| Budget::usd(day::usd(v)))
+        .transpose()
+    else {
+        return Ok(Outcome::Failed);
+    };
     let store = shared.store.clone();
     let creating = claim.clone();
     let cancelled = stop.clone();
@@ -290,12 +301,6 @@ async fn execute(
     {
         return Ok(Outcome::Stale);
     }
-    let settings = &claim.binding.setup.role;
-    let budget = settings
-        .per_run_micros
-        .map(|v| Budget::usd(day::usd(v)))
-        .transpose()
-        .map_err(|_| Error::Refused)?;
     let ticket = Ticket {
         role: Role::Coder,
         session: claim.native.clone(),

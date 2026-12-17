@@ -7,6 +7,9 @@
 pub mod changes;
 pub mod commit;
 mod pack;
+mod remove;
+
+pub use remove::{Progress, Step, listed, remove_unowned};
 
 use std::{
     fs::{self, File},
@@ -326,6 +329,10 @@ impl Lease {
 }
 
 impl Receipt {
+    pub fn session(&self) -> &SessionId {
+        &self.owner.session
+    }
+
     fn check_dirs(&self, dir: &Path, held: &CheckoutLock) -> Result<()> {
         self.owner.verify(dir, held)?;
         let tree = dir.join("tree");

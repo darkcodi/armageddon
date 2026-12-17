@@ -15,6 +15,7 @@
 pub(super) mod asks;
 mod entries;
 pub(super) mod fetched;
+mod investigate;
 mod ledger;
 mod runs;
 mod sessions;

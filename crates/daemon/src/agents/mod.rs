@@ -2,6 +2,7 @@
 //! bridges and the local API. One host per daemon, with a single intake cursor.
 
 mod errors;
+pub(crate) mod investigate;
 mod ledger;
 mod record;
 mod store;
@@ -20,7 +21,7 @@ mod launch;
 pub(crate) mod settings;
 mod tools;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,6 +52,7 @@ pub struct Drivers {
 #[derive(Clone)]
 pub(crate) struct Commands {
     pub host: Host,
+    pub cwd: PathBuf,
     pub settings: settings::Running,
 }
 
@@ -102,7 +104,7 @@ impl Agents {
         });
         let triage = armageddon_agents::triage::TriageConfig::new(cwd.clone());
         let drafter = DrafterConfig {
-            cwd,
+            cwd: cwd.clone(),
             model: None,
             budget_usd: None,
         };
@@ -182,6 +184,7 @@ impl Agents {
         Ok(Some(Self {
             commands: Commands {
                 host,
+                cwd,
                 settings: settings::Running { governor, roles },
             },
             intake,

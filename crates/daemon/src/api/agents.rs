@@ -2,6 +2,7 @@
 //! the daemon's host, after the connection has checked the method's capability.
 
 use armageddon_agents::host::{Host, HostError, StoreError};
+use armageddon_agents::prompt::Nonce;
 use armageddon_core::store::{AgentsError, Store};
 use armageddon_proto::error::Problem;
 use armageddon_proto::local_api::agents::asks::{AskState, QuestionAnswer};
@@ -10,6 +11,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::Ctx;
+use crate::agents::investigate::Start;
 
 pub(super) async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
     match params {
@@ -51,10 +53,16 @@ pub(super) async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
                 "live handover isn't available yet",
             ))
         }
-        Params::AgentsInvestigate(_) => Err(ApiError::new(
-            Code::Unavailable,
-            "the investigation playbook isn't available yet",
-        )),
+        Params::AgentsInvestigate(p) => {
+            let commands = commands(ctx)?;
+            let cwd = commands.cwd.clone();
+            let at = ctx.timer.now().into();
+            let nonce = Nonce::fresh()
+                .map_err(|_| ApiError::new(Code::Internal, "couldn't prepare an investigation"))?;
+            let start = read(ctx, move |s| Start::prepare(s, p.on, at, nonce, &cwd)).await?;
+            let id = start.run(&commands.host).await.map_err(command_error)?;
+            head(ctx, id).await
+        }
         Params::AgentsStop(p) => {
             host(ctx)?.stop(&p.session).await.map_err(command_error)?;
             head(ctx, p.session).await
@@ -101,9 +109,12 @@ pub(super) async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
 }
 
 fn host(ctx: &Ctx) -> Result<&Host, ApiError> {
+    Ok(&commands(ctx)?.host)
+}
+
+fn commands(ctx: &Ctx) -> Result<&crate::agents::Commands, ApiError> {
     ctx.agents
         .as_ref()
-        .map(|c| &c.host)
         .ok_or_else(|| ApiError::new(Code::Unavailable, "the agent host isn't running"))
 }
 
@@ -152,13 +163,19 @@ where
     T: Serialize + Send + 'static,
     F: FnOnce(&mut Store) -> Result<T, AgentsError> + Send + 'static,
 {
-    let value = ctx
-        .store
+    encode(read(ctx, job).await?)
+}
+
+async fn read<T, F>(ctx: &Ctx, job: F) -> Result<T, ApiError>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut Store) -> Result<T, AgentsError> + Send + 'static,
+{
+    ctx.store
         .call(move |s| Ok(job(s)))
         .await
         .map_err(|e| ApiError::new(Code::Internal, e.to_string()))?
-        .map_err(refused)?;
-    encode(value)
+        .map_err(refused)
 }
 
 fn encode(value: impl Serialize) -> Result<Value, ApiError> {

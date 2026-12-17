@@ -237,8 +237,12 @@ impl HostStore for CoreStore {
     ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
         Box::pin(async move {
             let next = Next::of(&record)?;
+            let check = super::investigate::first_save().map(|check| (check, record.setup));
             let saved = self
                 .write(move |s, c| {
+                    if let Some((check, setup)) = check {
+                        check.validate(s, &setup)?;
+                    }
                     next.check(s, None, None)?;
                     Ok(s.save_session(&next.core, at)
                         .inspect(|r| c.session(&r.asks))?)

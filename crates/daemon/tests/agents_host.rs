@@ -11,6 +11,8 @@
 #[path = "agents_host/api.rs"]
 mod api;
 mod common;
+#[path = "agents_host/investigate.rs"]
+mod investigate;
 
 use armageddon_agents::McpTool;
 use armageddon_agents::fake::{FakeInference, FakeRuntime, HostAction, Script, Step};

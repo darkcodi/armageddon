@@ -112,6 +112,8 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         Method::DevPropose => dev,
         // An id alone cannot tell us which arrivals the person saw.
         Method::WorkstreamsMarkLooked => false,
+        // Await the guarded incident settings writer before accepting either call.
+        Method::AgentsIncidentSettings | Method::AgentsApplyIncidentSettings => false,
         Method::Hello
         | Method::BriefingsGet
         | Method::BriefingsSeen
@@ -227,6 +229,10 @@ pub(super) async fn call(
             ))
         }
         Params::WorkstreamsMarkLooked(_) => Err(not_served(Method::WorkstreamsMarkLooked)),
+        Params::AgentsIncidentSettings(_) => Err(not_served(Method::AgentsIncidentSettings)),
+        Params::AgentsApplyIncidentSettings(_) => {
+            Err(not_served(Method::AgentsApplyIncidentSettings))
+        }
         // Proposal and workstream methods (`super::proposals`). Each is named, so
         // a method added to proto stops the build here.
         params @ (Params::WorkstreamsList(_)

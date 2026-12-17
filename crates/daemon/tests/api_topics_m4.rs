@@ -9,6 +9,8 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
 mod common;
+#[path = "api_topics_m4/counts.rs"]
+mod counts;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

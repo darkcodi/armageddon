@@ -424,9 +424,11 @@ impl Live {
             return;
         };
         let Some(next) = &self.inbox else { return };
-        // A displaced, still-waiting ask has no final state and the wire
-        // cannot change asks_more. Make subscribers take the new snapshot.
+        // Only a snapshot carries the omitted counts. Reset on a change,
+        // keeping the new snapshot for resubscribe and the diff for notices.
+        // A displaced, still-waiting ask also has no final state to push.
         pushes.lost.inbox |= asks.lost
+            || old.more != next.more
             || old.asks_more != next.asks_more
             || old.asks.iter().any(|a| {
                 !next.asks.iter().any(|b| b.id == a.id)
@@ -493,6 +495,8 @@ impl Live {
         let Some(next) = &self.workstreams else {
             return;
         };
+        // As in the Inbox, no push can update the count of older entries.
+        pushes.lost.workstreams |= old.more != next.more;
         let ids: HashSet<_> = next.workstreams.iter().map(|w| &w.id).collect();
         for gone in old.workstreams.iter().filter(|w| !ids.contains(&w.id)) {
             pushes.workstreams.push(WorkstreamsChange::Removed {

@@ -1,0 +1,829 @@
+//! One transactional writer double and the same channel-only script as the driver.
+#![allow(clippy::panic)]
+use super::{
+    super::{Receipt as Object, story},
+    GIT, Repo,
+    driver::{Peer, Script, wait},
+};
+use armageddon_agents::{
+    Role, SessionId,
+    fake::ManualWall,
+    git::coder::{Error as TreeError, Receipt},
+    governor::{
+        Admit, Charge, Entry, GovernedRuntime, Governor, Ledger, LedgerError, Limits, MemoryLedger,
+        Micros, Reservation, RunId,
+    },
+    host::{HostSessionId, StoreError, coder::*},
+    playbook::coder::{plan::Coverage, result::Assessment},
+    runtime::{BoxFuture, Command as Control},
+};
+use serde_json::json;
+use std::{
+    borrow::Cow,
+    fs,
+    sync::{Arc, Mutex, MutexGuard},
+};
+use tokio::sync::{Notify, mpsc, watch};
+
+fn object(r: Object) -> Read {
+    Read {
+        bridge: r.bridge,
+        registration: r.registration,
+        submitted_at: r.sent,
+        received_at: r.received,
+        call: r.call,
+        outcome: r.outcome,
+    }
+}
+
+fn job(repo: &Repo) -> Job {
+    let mut s = story();
+    let head = &repo.source.current.verified_head;
+    s.change.edit(|v| v["fields"]["head_sha"] = json!(head));
+    s.pipeline.edit(|v| v["fields"]["sha"] = json!(head));
+    let binding = repo.binding().clone();
+    let key = Key {
+        bridge: s.bridge,
+        registration: s.registration,
+        pipeline: binding.candidate.pipeline.clone(),
+        change: binding.candidate.change.clone(),
+        generation: 7,
+    };
+    Job {
+        claim: Claim {
+            key,
+            native: SessionId::random(),
+            binding,
+        },
+        source: repo.source.clone(),
+        evidence: Evidence {
+            enabled: s.enabled,
+            system: s.system,
+            project: s.project,
+            scope: s.scope,
+            account: s.account.unwrap(),
+            watched_since: s.since,
+            registration: s.registration,
+            trigger_registration: s.registration,
+            trigger: s.row,
+            change: object(s.change),
+            pipeline: object(s.pipeline),
+        },
+    }
+}
+
+#[derive(Default)]
+struct Gate {
+    entered: Notify,
+    release: Notify,
+}
+impl Gate {
+    async fn hold(&self) {
+        self.entered.notify_one();
+        self.release.notified().await;
+    }
+    async fn held(&self) {
+        wait(self.entered.notified()).await;
+    }
+    fn open(&self) {
+        self.release.notify_one();
+    }
+}
+
+#[derive(Default)]
+struct Book {
+    ledger: MemoryLedger,
+    hold: bool,
+    gate: Gate,
+}
+impl Ledger for Book {
+    fn reserve(&self, r: Reservation) -> BoxFuture<'_, Result<(), LedgerError>> {
+        self.ledger.reserve(r)
+    }
+    fn charge(&self, id: RunId, charge: Charge) -> BoxFuture<'_, Result<(), LedgerError>> {
+        Box::pin(async move {
+            if self.hold {
+                self.gate.hold().await;
+            }
+            self.ledger.charge(id, charge).await
+        })
+    }
+    fn since(&self, from: jiff::Timestamp) -> BoxFuture<'_, Result<Vec<Entry>, LedgerError>> {
+        self.ledger.since(from)
+    }
+    fn session_total(&self, s: String) -> BoxFuture<'_, Result<Option<Micros>, LedgerError>> {
+        self.ledger.session_total(s)
+    }
+}
+
+#[derive(Default)]
+struct Record {
+    claims: usize,
+    owner: Option<Claim>,
+    creating: bool,
+    prepared: Option<Receipt>,
+    run: Option<RunId>,
+    cancelled: bool,
+    stale: bool,
+    terminal: Option<Outcome>,
+}
+struct Store {
+    current: Mutex<Job>,
+    row: Mutex<Record>,
+    fault: &'static str,
+    gate: Gate,
+    book: Arc<Book>,
+    cancelled: Notify,
+    finished: Notify,
+    seen: watch::Sender<Vec<&'static str>>,
+}
+
+impl Store {
+    fn row(&self) -> MutexGuard<'_, Record> {
+        self.row.lock().unwrap()
+    }
+    async fn hold(&self, stage: &str) {
+        if self.fault == stage {
+            self.gate.hold().await;
+        }
+    }
+    /// After the write committed, just before its reply.
+    fn reply<T>(&self, stage: &'static str, answer: T) -> Result<T, StoreError> {
+        self.seen.send_modify(|v| v.push(stage));
+        if self.fault == stage {
+            Err(StoreError::Failed("lost reply".into()))
+        } else {
+            Ok(answer)
+        }
+    }
+}
+
+impl CoderStore for Store {
+    fn existing(&self, key: Key) -> Write<'_, Option<Claim>> {
+        Box::pin(async move {
+            self.hold("lookup").await;
+            Ok(self.row().owner.clone().filter(|c| c.key == key))
+        })
+    }
+    fn claim(&self, key: Key, native: SessionId) -> Write<'_, Claimed> {
+        Box::pin(async move {
+            let job = {
+                let mut r = self.row();
+                r.claims += 1;
+                let mut job = self.current.lock().unwrap();
+                if key != job.claim.key {
+                    return Ok(Claimed::Refused);
+                }
+                if self.fault == "swapped" {
+                    let mut other = job.claim.clone();
+                    other.key.generation += 1;
+                    return Ok(Claimed::Existing(Box::new(other)));
+                }
+                if let Some(c) = &r.owner {
+                    return Ok(Claimed::Existing(Box::new(c.clone())));
+                }
+                job.claim.native = if self.fault == "native" {
+                    SessionId::random()
+                } else {
+                    native
+                };
+                r.owner = Some(job.claim.clone());
+                job.clone()
+            };
+            self.hold("claim").await;
+            self.reply("lost claim", Claimed::New(Box::new(job)))
+        })
+    }
+    fn checkpoint(&self, c: Claim, s: Snapshot) -> Write<'_, bool> {
+        Box::pin(async move {
+            if matches!(s, Snapshot::Creating(_)) {
+                self.hold("creating").await;
+            }
+            let mut r = self.row();
+            assert!(r.owner.as_ref() == Some(&c) && r.prepared.is_none());
+            match s {
+                Snapshot::Creating(owner) => {
+                    assert!(!r.creating);
+                    assert_eq!(owner.session(), c.session());
+                    if self.fault == "refuse creating" {
+                        return Ok(false);
+                    }
+                    r.creating = true;
+                    self.reply("lost creating", true)
+                }
+                Snapshot::Prepared(receipt) => {
+                    assert!(r.creating);
+                    r.prepared = Some(receipt);
+                    self.reply("lost prepared", true)
+                }
+            }
+        })
+    }
+    fn fresh(&self, c: Claim) -> Write<'_, Option<Job>> {
+        Box::pin(async move {
+            let r = self.row();
+            assert!(r.owner.as_ref() == Some(&c) && r.prepared.is_some());
+            Ok((!r.cancelled && !r.stale).then(|| self.current.lock().unwrap().clone()))
+        })
+    }
+    fn begin(&self, c: Claim, run: RunId) -> Write<'_, Option<Reservation>> {
+        Box::pin(async move {
+            let mut reservation = {
+                let mut r = self.row();
+                assert!(r.owner.as_ref() == Some(&c) && r.prepared.is_some());
+                assert!(!r.cancelled && r.run.replace(run.clone()).is_none());
+                let entry = self
+                    .book
+                    .ledger
+                    .entries()
+                    .into_iter()
+                    .find(|e| e.reservation.id == run)
+                    .unwrap();
+                assert!(entry.charge.is_none());
+                entry.reservation
+            };
+            self.hold("begin").await;
+            match self.fault {
+                "reviewer" => reservation.role = Role::Reviewer,
+                "interactive" => reservation.session = Some(SessionId::random().to_string()),
+                "budget" => reservation.most = None,
+                "other run" => reservation.id = RunId::random(),
+                _ => {}
+            }
+            self.reply("lost begin", Some(reservation))
+        })
+    }
+    fn cancel(&self, c: Claim) -> Write<'_, ()> {
+        Box::pin(async move {
+            let mut r = self.row();
+            assert!(r.owner.as_ref() == Some(&c));
+            r.cancelled = true;
+            self.cancelled.notify_one();
+            self.reply("lost cancel", ())
+        })
+    }
+    fn finish(&self, f: Finish) -> Write<'_, ()> {
+        Box::pin(async move {
+            self.hold("finish").await;
+            let mut r = self.row();
+            assert!(r.owner.as_ref() == Some(&f.claim));
+            assert_eq!(f.run, r.run);
+            let outcome = f.decide(!r.stale, r.cancelled);
+            if matches!(outcome, Outcome::Unverified(_)) {
+                let id = r.run.as_ref().unwrap();
+                assert!(
+                    self.book
+                        .ledger
+                        .entries()
+                        .iter()
+                        .any(|e| &e.reservation.id == id && e.charge.is_some())
+                );
+            }
+            assert!(r.terminal.replace(outcome).is_none());
+            self.finished.notify_one();
+            self.reply("lost finish", ())
+        })
+    }
+}
+
+struct World {
+    repo: Repo,
+    store: Arc<Store>,
+    governor: Governor,
+    runtime: Arc<dyn Admit>,
+    wall: Arc<ManualWall>,
+    host: CoderHost,
+    peers: mpsc::Receiver<Peer>,
+}
+fn answer(nonce: &str, change: &str) -> String {
+    json!({"task":nonce,"change":change,"summary":"A local edit.",
+        "checks":[{"kind":"tests","outcome":"passed"}]})
+    .to_string()
+}
+fn label(o: &Outcome) -> &'static str {
+    match o {
+        Outcome::Unverified(_) => "unverified",
+        Outcome::Failed => "failed",
+        Outcome::Stale => "stale",
+        Outcome::Stopped => "stopped",
+        Outcome::Unsettled => "unsettled",
+        Outcome::UncertainExit => "uncertain exit",
+    }
+}
+fn config(repo: &Repo) -> Config {
+    Config {
+        root: repo.root.clone(),
+        git: GIT.into(),
+        mask: |s| Cow::Borrowed(s),
+    }
+}
+impl World {
+    async fn new(fault: &'static str) -> Self {
+        let repo = Repo::new();
+        let book = Arc::new(Book {
+            hold: fault == "charge",
+            ..Book::default()
+        });
+        let wall = Arc::new(ManualWall::new(
+            "2026-12-15T11:24:00Z".parse().unwrap(),
+            jiff::tz::TimeZone::UTC,
+        ));
+        let governor = Governor::open(Limits::proposed(), book.clone(), wall.clone())
+            .await
+            .unwrap();
+        let (tx, peers) = mpsc::channel(2);
+        let runtime = Arc::new(GovernedRuntime::new(Script(tx), governor.clone()));
+        let store = Arc::new(Store {
+            current: Mutex::new(job(&repo)),
+            row: Mutex::default(),
+            fault,
+            gate: Gate::default(),
+            book,
+            cancelled: Notify::new(),
+            finished: Notify::new(),
+            seen: watch::channel(vec![]).0,
+        });
+        let host = CoderHost::new(store.clone(), runtime.clone(), wall.clone(), config(&repo));
+        Self {
+            repo,
+            store,
+            governor,
+            runtime,
+            wall,
+            host,
+            peers,
+        }
+    }
+    fn key(&self) -> Key {
+        self.store.current.lock().unwrap().claim.key.clone()
+    }
+    fn session(&self) -> HostSessionId {
+        self.repo.binding().setup.session.clone()
+    }
+    async fn offer(&self) {
+        assert_eq!(wait(self.host.offer(self.key())).await, Ok(self.session()));
+    }
+    fn submit(&self) -> tokio::task::JoinHandle<Result<HostSessionId, Error>> {
+        let host = self.host.clone();
+        let key = self.key();
+        tokio::spawn(async move { host.offer(key).await })
+    }
+    fn stop(&self) -> tokio::task::JoinHandle<Result<(), Error>> {
+        let host = self.host.clone();
+        let id = self.session();
+        tokio::spawn(async move { host.stop(&id).await })
+    }
+    async fn finished(&self) {
+        wait(self.store.finished.notified()).await;
+    }
+    fn ledger(&self) -> &MemoryLedger {
+        &self.store.book.ledger
+    }
+    fn locked(&self) {
+        assert_eq!(
+            self.store
+                .row()
+                .prepared
+                .as_ref()
+                .unwrap()
+                .recover(&self.repo.root, &self.repo.source, self.repo.binding())
+                .err(),
+            Some(TreeError::Busy)
+        );
+        assert_eq!(self.governor.status().total.running, 1);
+        assert!(self.ledger().entries()[0].charge.is_none());
+    }
+    async fn peer(&mut self) -> (Peer, String) {
+        let mut p = wait(self.peers.recv()).await.unwrap();
+        {
+            let r = self.store.row();
+            assert!(r.run.is_some());
+            assert_eq!(p.spec.ticket().session, r.owner.as_ref().unwrap().native);
+        }
+        let Some(Control::Send(input, ack)) = wait(p.commands.recv()).await else {
+            panic!("missing prompt")
+        };
+        ack.send(Ok(())).unwrap();
+        let nonce = input
+            .lines()
+            .find_map(|l| l.strip_prefix("<<<DATA ")?.strip_suffix(">>>"))
+            .unwrap();
+        (p, answer(nonce, "changed"))
+    }
+    async fn report(&mut self, bytes: &[u8]) {
+        let (mut p, answer) = self.peer().await;
+        fs::write(p.spec.cwd().join("plain"), bytes).unwrap();
+        p.report(&answer).await;
+        p.leader();
+        p.spec.writers_gone();
+    }
+    fn edit(&self, f: impl FnOnce(&mut Job)) {
+        f(&mut self.store.current.lock().unwrap());
+    }
+    fn other(&self) -> Key {
+        let mut key = self.key();
+        key.generation += 1;
+        key
+    }
+    async fn reached(&self, stage: &'static str) {
+        let mut seen = self.store.seen.subscribe();
+        wait(seen.wait_for(|v| v.contains(&stage))).await.unwrap();
+    }
+    fn outcome(&self) -> &'static str {
+        self.store.row().terminal.as_ref().map_or("open", label)
+    }
+    /// The unrecorded or unsettled job holds every later start.
+    async fn uncertain(&mut self) {
+        assert_eq!(wait(self.host.offer(self.other())).await, Err(Error::Busy));
+        assert_eq!(wait(self.host.offer(self.key())).await, Ok(self.session()));
+        assert_eq!(wait(self.host.shutdown()).await, Err(Error::Uncertain));
+        assert_eq!(self.store.row().claims, 1);
+        assert!(self.peers.try_recv().is_err());
+    }
+    fn kept(&self, bytes: &[u8]) {
+        let dir = self.repo.dir().join("tree");
+        assert_eq!(fs::read(dir.join("plain")).unwrap(), bytes);
+    }
+    async fn replay(&mut self) {
+        let host = CoderHost::new(
+            self.store.clone(),
+            self.runtime.clone(),
+            self.wall.clone(),
+            config(&self.repo),
+        );
+        assert_eq!(wait(host.offer(self.key())).await, Ok(self.session()));
+        wait(host.shutdown()).await.unwrap();
+        assert!(self.peers.try_recv().is_err());
+    }
+    async fn released(&self) {
+        wait(async {
+            while self.governor.status().total.running != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn duplicate_offers_and_lost_waiters_share_one_local_run() {
+    let mut w = World::new("claim").await;
+    let first = w.submit();
+    w.store.gate.held().await;
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    let duplicate = w.submit();
+    w.store.gate.open();
+    assert_eq!(wait(duplicate).await.unwrap(), Ok(w.session()));
+    w.offer().await;
+    w.report(b"local").await;
+    w.finished().await;
+    assert_eq!(w.store.row().claims, 1);
+    let Some(Outcome::Unverified(review)) = w.store.row().terminal.take() else {
+        panic!("missing local observations")
+    };
+    assert_eq!(review.assessment(), Assessment::Edits);
+    assert_eq!(
+        review.claim().unwrap().coverage,
+        Coverage::PartialUnverified
+    );
+    assert_eq!(w.ledger().entries()[0].charge.unwrap().usd, 15000);
+    assert_eq!(w.governor.status().total.running, 0);
+    w.replay().await;
+    assert_eq!(w.ledger().entries().len(), 1);
+}
+
+#[tokio::test]
+async fn a_saturated_lookup_never_creates_or_starts_a_second_job() {
+    let mut w = World::new("lookup").await;
+    w.offer().await;
+    let (mut p, answer) = w.peer().await;
+    w.offer().await;
+    let host = w.host.clone();
+    let other = w.other();
+    let waiting = tokio::spawn(async move { host.offer(other).await });
+    w.store.gate.held().await;
+    p.report(&answer).await;
+    p.leader();
+    p.spec.writers_gone();
+    w.finished().await;
+    w.released().await;
+    // Capacity has returned, yet the waiting lookup still only looks.
+    w.store.gate.open();
+    assert_eq!(wait(waiting).await.unwrap(), Err(Error::Busy));
+    assert_eq!(w.store.row().claims, 1);
+    assert_eq!(w.outcome(), "unverified");
+    assert_eq!(w.ledger().entries().len(), 1);
+    assert!(w.peers.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn stop_while_the_charge_is_held_keeps_ownership_until_settled() {
+    let mut w = World::new("charge").await;
+    w.offer().await;
+    w.report(b"held").await;
+    w.store.book.gate.held().await;
+    w.locked();
+    let stop = w.stop();
+    wait(w.store.cancelled.notified()).await;
+    w.locked();
+    assert!(!stop.is_finished());
+    w.store.book.gate.open();
+    assert_eq!(wait(stop).await.unwrap(), Ok(()));
+    assert_eq!(w.outcome(), "stopped");
+    assert_eq!(w.ledger().entries()[0].charge.unwrap().usd, 15000);
+    w.released().await;
+    w.kept(b"held");
+    w.replay().await;
+}
+
+#[tokio::test]
+async fn lost_writer_replies_never_start_again_and_release_unstarted_charges() {
+    for fault in [
+        "lost claim",
+        "lost creating",
+        "lost prepared",
+        "lost begin",
+        "lost finish",
+    ] {
+        let mut w = World::new(fault).await;
+        let first = wait(w.host.offer(w.key())).await;
+        assert_eq!(first.is_ok(), fault != "lost claim", "{fault}");
+        if fault == "lost finish" {
+            w.report(b"finished").await;
+            w.finished().await;
+            assert_eq!(w.outcome(), "unverified");
+            w.kept(b"finished");
+        } else {
+            w.reached(fault).await;
+            assert_eq!(w.outcome(), "open", "{fault}");
+        }
+        w.uncertain().await;
+        w.released().await;
+        {
+            let r = w.store.row();
+            assert_eq!(r.creating, fault != "lost claim", "{fault}");
+            assert_eq!(
+                r.run.is_some(),
+                matches!(fault, "lost begin" | "lost finish")
+            );
+        }
+        let charges: Vec<_> = w
+            .ledger()
+            .entries()
+            .iter()
+            .map(|e| e.charge.map(|c| c.usd))
+            .collect();
+        match fault {
+            "lost begin" => assert_eq!(charges, [Some(0)]),
+            "lost finish" => assert_eq!(charges, [Some(15000)]),
+            _ => assert!(charges.is_empty(), "{fault}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn drift_before_or_during_the_run_is_stale() {
+    for stage in ["claim", "begin", "turn"] {
+        for drift in ["account", "settings", "head", "pipeline", "cancelled"] {
+            let mut w = World::new(if stage == "turn" { "" } else { stage }).await;
+            let mut turn = None;
+            let offer = w.submit();
+            if stage == "turn" {
+                turn = Some(w.peer().await);
+            } else {
+                w.store.gate.held().await;
+            }
+            let parent = w.repo.parent.clone();
+            w.edit(|j| match drift {
+                "account" => j.evidence.account.display_name = Some("Someone Else".into()),
+                "settings" => j.claim.binding.setup.settings_revision += 1,
+                "head" => j.source.current.verified_head = parent.parse().unwrap(),
+                "pipeline" => j.evidence.pipeline.registration[0] ^= 1,
+                _ => {}
+            });
+            if drift == "cancelled" {
+                w.store.row().stale = true;
+            }
+            w.store.gate.open();
+            if let Some((mut p, answer)) = turn {
+                p.report(&answer).await;
+                p.leader();
+                p.spec.writers_gone();
+            }
+            assert_eq!(wait(offer).await.unwrap(), Ok(w.session()), "{drift}");
+            w.finished().await;
+            assert_eq!(w.outcome(), "stale", "{stage} {drift}");
+            w.released().await;
+            assert!(w.peers.try_recv().is_err());
+            assert_eq!(w.store.row().run.is_some(), stage != "claim");
+            // Admitted but never started: closed at $0. The host stays usable.
+            let charges: Vec<_> = w
+                .ledger()
+                .entries()
+                .iter()
+                .map(|e| e.charge.unwrap().usd)
+                .collect();
+            let charged = if stage == "turn" { 15000 } else { 0 };
+            assert_eq!(charges, [charged], "{stage} {drift}");
+            assert_eq!(wait(w.host.shutdown()).await, Ok(()));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_claim_for_another_job_or_session_is_never_adopted() {
+    for fault in ["swapped", "native"] {
+        let mut w = World::new(fault).await;
+        assert_eq!(wait(w.host.offer(w.key())).await, Err(Error::Refused));
+        assert!(!w.store.row().creating);
+        if fault == "native" {
+            w.uncertain().await;
+        } else {
+            assert_eq!(wait(w.host.shutdown()).await, Ok(()));
+        }
+        assert!(w.ledger().entries().is_empty());
+        assert!(!w.repo.dir().exists());
+    }
+}
+
+#[tokio::test]
+async fn a_failure_that_no_longer_selects_closes_its_claim_as_stale() {
+    let mut w = World::new("").await;
+    w.edit(|j| j.evidence.account.id = "U0OTHER".parse().unwrap());
+    assert_eq!(wait(w.host.offer(w.key())).await, Err(Error::Refused));
+    w.finished().await;
+    assert_eq!(w.outcome(), "stale");
+    assert!(!w.store.row().creating);
+    assert!(w.ledger().entries().is_empty());
+    assert!(!w.repo.dir().exists());
+    assert_eq!(wait(w.host.shutdown()).await, Ok(()));
+    assert!(w.peers.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn only_the_reserved_coder_run_can_begin() {
+    for fault in ["reviewer", "interactive", "budget", "other run"] {
+        let mut w = World::new(fault).await;
+        w.offer().await;
+        w.reached("lost begin").await;
+        w.uncertain().await;
+        w.released().await;
+        assert_eq!(w.outcome(), "open", "{fault}");
+        assert_eq!(w.ledger().entries()[0].charge.unwrap().usd, 0, "{fault}");
+    }
+}
+
+#[tokio::test]
+async fn stop_during_preparation_or_shutdown_during_the_turn_reports_nothing() {
+    let mut w = World::new("creating").await;
+    w.offer().await;
+    w.store.gate.held().await;
+    let stop = w.stop();
+    wait(w.store.cancelled.notified()).await;
+    w.store.gate.open();
+    assert_eq!(wait(stop).await.unwrap(), Ok(()));
+    assert_eq!(w.outcome(), "stopped");
+    {
+        let r = w.store.row();
+        assert!(r.creating && r.prepared.is_none() && r.run.is_none());
+    }
+    assert!(w.ledger().entries().is_empty());
+    assert!(w.peers.try_recv().is_err());
+
+    let mut w = World::new("").await;
+    w.offer().await;
+    let (mut p, _) = w.peer().await;
+    fs::write(p.spec.cwd().join("plain"), "partial").unwrap();
+    let host = w.host.clone();
+    let shutdown = tokio::spawn(async move { host.shutdown().await });
+    p.stopped().await;
+    w.locked();
+    p.leader();
+    p.spec.writers_gone();
+    assert_eq!(wait(shutdown).await.unwrap(), Ok(()));
+    assert_eq!(w.outcome(), "stopped");
+    assert!(w.store.row().cancelled);
+    assert!(w.ledger().entries()[0].charge.is_some());
+    w.kept(b"partial");
+    assert_eq!(wait(w.host.offer(w.key())).await, Err(Error::Closed));
+}
+
+#[tokio::test]
+async fn an_unproven_exit_or_unsettled_charge_keeps_files_and_blocks_new_starts() {
+    let mut w = World::new("").await;
+    w.offer().await;
+    let (mut p, answer) = w.peer().await;
+    fs::write(p.spec.cwd().join("plain"), "unproven").unwrap();
+    p.report(&answer).await;
+    p.leader();
+    // The backend never confirms that the last writer has gone.
+    drop(p);
+    w.finished().await;
+    assert_eq!(w.outcome(), "uncertain exit");
+    w.locked();
+    w.uncertain().await;
+    w.locked();
+    w.kept(b"unproven");
+
+    // Stop cannot turn an unproven exit into a definite one.
+    let mut w = World::new("").await;
+    w.offer().await;
+    let (mut p, _) = w.peer().await;
+    let stop = w.stop();
+    p.stopped().await;
+    drop(p);
+    assert_eq!(wait(stop).await.unwrap(), Err(Error::Uncertain));
+    assert_eq!(w.outcome(), "uncertain exit");
+    assert!(w.store.row().cancelled);
+    w.locked();
+    w.uncertain().await;
+
+    let mut w = World::new("").await;
+    w.store.book.ledger.fail_charge(true);
+    w.offer().await;
+    w.report(b"unsettled").await;
+    w.finished().await;
+    assert_eq!(w.outcome(), "unsettled");
+    assert!(w.ledger().entries()[0].charge.is_none());
+    w.uncertain().await;
+    w.kept(b"unsettled");
+}
+
+#[tokio::test]
+async fn stale_or_cancelled_settlement_never_reports() {
+    for late in ["stale", "cancelled"] {
+        let mut w = World::new("finish").await;
+        w.offer().await;
+        w.report(b"late").await;
+        w.store.gate.held().await;
+        if late == "stale" {
+            w.store.row().stale = true;
+        } else {
+            w.store.row().cancelled = true;
+        }
+        w.store.gate.open();
+        w.finished().await;
+        assert_eq!(
+            w.outcome(),
+            if late == "stale" { "stale" } else { "stopped" }
+        );
+        assert_eq!(w.ledger().entries()[0].charge.unwrap().usd, 15000);
+        w.kept(b"late");
+        assert_eq!(wait(w.host.shutdown()).await, Ok(()));
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_report_with_edits_stays_unverified() {
+    let mut w = World::new("").await;
+    w.offer().await;
+    let (mut p, answer) = w.peer().await;
+    fs::write(p.spec.cwd().join("plain"), "attempt").unwrap();
+    p.report(&answer.replace("\"changed\"", "\"blocked\""))
+        .await;
+    p.leader();
+    p.spec.writers_gone();
+    w.finished().await;
+    let Some(Outcome::Unverified(review)) = w.store.row().terminal.take() else {
+        panic!("missing local observations")
+    };
+    assert_eq!(review.assessment(), Assessment::Blocked { edits: true });
+    assert_eq!(
+        review.claim().unwrap().coverage,
+        Coverage::PartialUnverified
+    );
+    w.kept(b"attempt");
+}
+
+#[tokio::test]
+async fn a_preparation_refused_or_failed_before_its_checkpoint_is_definite() {
+    for case in ["missing source", "refuse creating"] {
+        let mut w = World::new(case).await;
+        let moved = w.repo.src.with_extension("moved");
+        if case == "missing source" {
+            fs::rename(&w.repo.src, &moved).unwrap();
+        }
+        w.offer().await;
+        w.finished().await;
+        assert_eq!(
+            w.outcome(),
+            if case == "missing source" {
+                "failed"
+            } else {
+                "stale"
+            }
+        );
+        {
+            let r = w.store.row();
+            assert!(
+                !r.creating && r.prepared.is_none() && r.run.is_none(),
+                "{case}"
+            );
+        }
+        assert!(w.ledger().entries().is_empty());
+        // Nothing could have started, so the host stays available.
+        assert_eq!(wait(w.host.shutdown()).await, Ok(()), "{case}");
+        assert!(w.peers.try_recv().is_err());
+    }
+}

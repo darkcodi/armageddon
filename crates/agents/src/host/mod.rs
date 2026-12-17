@@ -17,6 +17,7 @@ pub use assistant::{
 };
 
 pub use asks::Backoff;
+pub mod coder;
 pub mod incident;
 pub mod intake;
 pub mod launch;

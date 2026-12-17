@@ -519,3 +519,6 @@ mod changes;
 mod driver;
 #[path = "tree/result.rs"]
 mod result;
+
+#[path = "tree/host.rs"]
+mod host;

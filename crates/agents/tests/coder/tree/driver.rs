@@ -19,15 +19,15 @@ use tokio::{
     time::timeout,
 };
 
-async fn wait<T>(f: impl Future<Output = T>) -> T {
+pub(super) async fn wait<T>(f: impl Future<Output = T>) -> T {
     timeout(Duration::from_secs(8), f).await.unwrap()
 }
 
-struct Script(mpsc::Sender<Peer>);
+pub(super) struct Script(pub(super) mpsc::Sender<Peer>);
 
-struct Peer {
-    spec: AdmittedCoder,
-    commands: mpsc::Receiver<Control>,
+pub(super) struct Peer {
+    pub(super) spec: AdmittedCoder,
+    pub(super) commands: mpsc::Receiver<Control>,
     events: mpsc::Sender<Event>,
 }
 
@@ -210,13 +210,13 @@ impl Peer {
             ..RunResult::default()
         }
     }
-    fn leader(&self) {
+    pub(super) fn leader(&self) {
         self.emit(Event::Exited {
             code: Some(0),
             signal: None,
         });
     }
-    async fn report(&mut self, text: &str) {
+    pub(super) async fn report(&mut self, text: &str) {
         self.emit(self.init());
         self.emit(Event::Result(self.result(text)));
         let Control::CloseInput(ack) = wait(self.commands.recv()).await.unwrap() else {
@@ -224,7 +224,7 @@ impl Peer {
         };
         ack.send(Ok(())).unwrap();
     }
-    async fn stopped(&mut self) {
+    pub(super) async fn stopped(&mut self) {
         assert!(matches!(
             wait(self.commands.recv()).await,
             Some(Control::Interrupt(_))

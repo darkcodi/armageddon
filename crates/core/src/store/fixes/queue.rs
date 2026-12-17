@@ -333,6 +333,26 @@ impl Store {
         self.fix_page("work", after, limit)
     }
 
+    /// The two original registrations for a ready row. The daemon checks both
+    /// live declarations in the same writer job as publication.
+    pub fn fix_bridges(&self, id: FixId) -> Result<Option<(BridgeId, BridgeId)>, StoreError> {
+        let found = self
+            .conn
+            .prepare_cached("SELECT gitlab,jira FROM fix_intake WHERE seq=?1 AND stage='ready'")?
+            .query_row([id.0], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?;
+        found
+            .map(|(g, j)| {
+                Ok((
+                    g.try_into().map_err(|_| corrupt())?,
+                    j.try_into().map_err(|_| corrupt())?,
+                ))
+            })
+            .transpose()
+    }
+
     /// Candidates for the proposal writer, which must recheck the evidence.
     pub fn ready_fixes(&self, after: Option<FixId>, limit: u32) -> Result<Vec<FixId>, StoreError> {
         self.fix_page("ready", after, limit)

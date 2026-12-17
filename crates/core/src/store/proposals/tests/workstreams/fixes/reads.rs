@@ -318,3 +318,4 @@ fn a_full_bridge_and_a_rollback_neither_lose_nor_duplicate_the_move() {
     let _ticket = reserve(&mut s, id, "jira", TICKET);
     assert_eq!(count(&s, "requests"), 3);
 }
+mod publication;

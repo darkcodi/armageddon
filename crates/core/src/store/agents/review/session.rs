@@ -1,15 +1,24 @@
 //! Private host adapter. Only Saved and the workstream marks are published.
 //! Ownership bytes are checked by the daemon against the typed checkout
 //! binding. The store keeps them write-once and never interprets a path.
-use super::ReviewEvidence;
-use crate::{
-    effects::Executed,
-    store::{Saved, StoredSession},
+
+use super::{ReviewEvidence, ReviewId, acquire};
+use crate::effects::Executed;
+use crate::store::{
+    AgentsError, MayPropose, Saved, SessionRecord, Store, StoreError, StoredSession,
+    agents::{RunOutcome, conflict, invalid, known_session, ns, runs, sessions, settings},
+    proposals,
+    time::from_ns,
+};
+use armageddon_proto::local_api::{
+    agents::{Failure, Held, SessionState, settings::RoleSettings},
+    proposals::AgentRole,
 };
 use armageddon_proto::{
     BridgeId, CommitSha, EventId, Ref, RequestId, Timestamp,
     local_api::{ReviewMappingId, WorkstreamId, agents::review::ReviewProject, ids::SessionId},
 };
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,6 +45,8 @@ pub struct ReviewClaim {
     pub diff_read: RequestId,
 }
 
+/// Only a fresh or freshly revalidated job includes the private directory.
+/// The immutable claim itself contains only the repository fingerprint.
 pub struct ReviewJob {
     pub claim: ReviewClaim,
     pub record: StoredSession,
@@ -75,28 +86,25 @@ pub struct ReviewPending {
 pub enum ReviewEnd {
     Failed,
     Stopped,
+    /// Recovery established that the run never started.
     Interrupted,
+    /// The launch might have succeeded. Retain the receipt indefinitely.
     Uncertain,
 }
 
 pub struct ReviewClosed {
     pub saved: Option<Saved>,
+    /// The host may try verified cleanup, subject to its exclusive lock.
     pub cleanup: bool,
 }
 
-use super::{ReviewId, acquire};
-use crate::store::{
-    AgentsError, MayPropose, SessionRecord, Store, StoreError,
-    agents::{RunOutcome, conflict, invalid, known_session, ns, runs, sessions, settings},
-    proposals,
-    time::from_ns,
-};
-use armageddon_proto::local_api::{
-    agents::{Failure, Held, SessionState, settings::RoleSettings},
-    proposals::AgentRole,
-};
-use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
-
+const MAX_RECORD_BYTES: usize = 64 * 1024;
+const ELIGIBLE: &str = "SELECT 1 FROM review_intake WHERE seq=?1 AND bridge_id=?2
+ AND subject=?3 AND stage='ready' AND claimed=0";
+const OWNED: &str =
+    "SELECT 1 FROM agent_sessions s JOIN review_sessions r ON r.session_id=s.id WHERE s.seq=?1";
+const END: &str = "SELECT phase,owner IS NOT NULL FROM review_sessions
+ WHERE generation=?1 AND binding=?2 AND run IS ?3";
 const BINDING: &str = "SELECT binding FROM review_sessions WHERE generation=?1";
 const MAPPING: &str =
     "SELECT b.created_at,p.project,p.directory,p.repository FROM review_projects p
@@ -112,9 +120,11 @@ const LINKS: &str = "SELECT l.workstream_id,w.state,k.ref,k.source_bridge,k.sour
 fn corrupt() -> StoreError {
     StoreError::decode("review session", "inconsistent review receipt")
 }
+
 fn encode(value: &impl Serialize) -> Result<String, StoreError> {
     serde_json::to_string(value).map_err(|_| corrupt())
 }
+
 fn sequence(key: &ReviewKey) -> Result<i64, AgentsError> {
     i64::try_from(key.sequence)
         .ok()
@@ -127,10 +137,11 @@ pub(in crate::store) fn bound(conn: &Connection, id: &SessionId) -> Result<bool,
         .prepare_cached("SELECT 1 FROM review_sessions WHERE session_id=?1")?
         .exists([id.as_str()])?)
 }
+
 pub(in crate::store) fn ordinary(conn: &Connection, seq: i64) -> Result<(), AgentsError> {
-    if conn.prepare_cached("SELECT 1 FROM agent_sessions s JOIN review_sessions r ON r.session_id=s.id WHERE s.seq=?1")?.exists([seq])?{
-  return Err(conflict("reserved review session"))
- }
+    if conn.prepare_cached(OWNED)?.exists([seq])? {
+        return Err(conflict("reserved review session"));
+    }
     Ok(())
 }
 
@@ -220,7 +231,7 @@ fn valid_candidate(r: &SessionRecord, role: &RoleSettings, ws: &WorkstreamId) ->
         && r.running_since.is_none()
         && r.ran_ms == 0
         && r.cost_micros.is_none()
-        && r.host.len() <= 65536
+        && r.host.len() <= MAX_RECORD_BYTES
         && r.claude.len() == 36
         && r.claude.bytes().enumerate().all(|(i, c)| match i {
             8 | 13 | 18 | 23 => c == b'-',
@@ -231,7 +242,7 @@ fn valid_candidate(r: &SessionRecord, role: &RoleSettings, ws: &WorkstreamId) ->
 }
 
 fn save(tx: &Transaction, r: &SessionRecord, at: Timestamp) -> Result<Saved, AgentsError> {
-    if r.host.len() > 65536 {
+    if r.host.len() > MAX_RECORD_BYTES {
         return Err(invalid("host", "review record too large"));
     }
     let (mut brief, removed) = sessions::save_in(tx, r, at)?;
@@ -249,6 +260,8 @@ fn save(tx: &Transaction, r: &SessionRecord, at: Timestamp) -> Result<Saved, Age
 impl Store {
     /// Duplicates return only the original id. Neither a duplicate nor a
     /// different triple can invoke the candidate factory.
+    /// The factory runs in the writer and must not perform I/O. New
+    /// workstreams and displaced suggestions are in the returned Executed.
     pub fn claim_review(
         &mut self,
         key: &ReviewKey,
@@ -270,8 +283,13 @@ impl Store {
             }
             return Ok(ReviewClaimed::Existing(old.session));
         }
-        if !tx.prepare_cached("SELECT 1 FROM review_intake WHERE seq=?1 AND bridge_id=?2 AND subject=?3 AND stage='ready' AND claimed=0")?
- .exists(params![seq,key.bridge.as_str(),key.change.as_str()])? {return Err(conflict("review is not ready"))}
+        if !tx.prepare_cached(ELIGIBLE)?.exists(params![
+            seq,
+            key.bridge.as_str(),
+            key.change.as_str()
+        ])? {
+            return Err(conflict("review is not ready"));
+        }
         let evidence = acquire::ready(&tx, ReviewId(seq))?;
         let linked = evidence
             .as_ref()
@@ -397,6 +415,7 @@ impl Store {
         Ok(true)
     }
 
+    /// Current evidence and the live private mapping, only before launch.
     pub fn fresh_review(&self, c: &ReviewClaim) -> Result<Option<ReviewJob>, AgentsError> {
         let tx = self.conn.unchecked_transaction()?;
         let result = live(&tx, c, "queued")?;
@@ -472,10 +491,13 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (phase,owner):(String,bool)=tx.prepare_cached(
- "SELECT phase,owner IS NOT NULL FROM review_sessions WHERE generation=?1 AND binding=?2 AND run IS ?3")?
- .query_row(params![sequence(&c.key)?,encode(c)?,run],|row|Ok((row.get(0)?,row.get(1)?))).optional()?
- .ok_or_else(||conflict("different review or run"))?;
+        let (phase, owner): (String, bool) = tx
+            .prepare_cached(END)?
+            .query_row(params![sequence(&c.key)?, encode(c)?, run], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+            .optional()?
+            .ok_or_else(|| conflict("different review or run"))?;
         if matches!(phase.as_str(), "closed" | "cleanup" | "uncertain") {
             return Ok(ReviewClosed {
                 saved: None,
@@ -538,6 +560,7 @@ impl Store {
     }
 
     /// Exclusive keyset. The host freezes this scan before accepting starts.
+    /// Returns at most eight jobs, including cleanup after a terminal failure.
     pub fn pending_reviews(
         &self,
         after: Option<&SessionId>,
@@ -591,5 +614,35 @@ impl Store {
         }
         tx.commit()?;
         Ok(())
+    }
+}
+
+#[test]
+fn recovery_and_admission_use_only_their_index_ranges() {
+    let store = Store::open_in_memory().unwrap();
+    for (query, name) in [
+        (PENDING, "review_recovery"),
+        (LINKS, "workstream_events_by_event"),
+        (MAPPING, "review_projects"),
+        (BINDING, "PRIMARY KEY"),
+        (OWNED, "review_sessions"),
+        (RESERVED, "agent_ledger"),
+    ] {
+        let mut stmt = store
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {query}"))
+            .unwrap();
+        let args = vec![0; stmt.parameter_count()];
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            rows.iter()
+                .all(|s| !s.contains("SCAN") && !s.contains("TEMP B-TREE"))
+                && rows.iter().any(|s| s.contains(name)),
+            "{query} {rows:?}"
+        );
     }
 }

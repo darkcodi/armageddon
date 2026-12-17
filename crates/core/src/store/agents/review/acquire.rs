@@ -284,6 +284,9 @@ fn transition(
             deadline: from_ns(at),
         });
     }
+    if b.diff.is_some() || stage.as_deref() == Some("ready") {
+        return finish_reads(conn, id, b);
+    }
     let Some(key) = &b.object else {
         return b.reserve(conn, now, deadline, max_open);
     };
@@ -293,13 +296,11 @@ fn transition(
     let Some(sha) = b.object_head(&object) else {
         return Ok(ReviewStep::Stale);
     };
-    if b.diff.is_none() {
-        b.sha = Some(sha.as_str().to_owned());
-        return b.reserve(conn, now, deadline, max_open);
-    };
-    finish_reads(conn, id, b, object, sha)
+    b.sha = Some(sha.as_str().to_owned());
+    b.reserve(conn, now, deadline, max_open)
 }
 
+/// Revalidate a complete acquisition without any path to dispatch.
 pub(super) fn ready(
     conn: &Connection,
     id: ReviewId,
@@ -313,30 +314,21 @@ pub(super) fn ready(
     let Some(b) = current(conn, id)? else {
         return Ok(None);
     };
-    let Some(key) = b.object.as_ref() else {
-        return Ok(None);
-    };
-    let Some(object) = b.read(conn, key, "object")? else {
-        return Ok(None);
-    };
-    let Some(sha) = b.object_head(&object) else {
-        return Ok(None);
-    };
-    match finish_reads(conn, id, b, object, sha)? {
+    match finish_reads(conn, id, b)? {
         ReviewStep::Ready(e) => Ok(Some(*e)),
         _ => Ok(None),
     }
 }
 
-fn finish_reads(
-    conn: &Connection,
-    id: ReviewId,
-    b: Basis,
-    object: ReviewRead,
-    sha: CommitSha,
-) -> Result<ReviewStep, AgentsError> {
-    let Some(key) = b.diff.as_ref() else {
+fn finish_reads(conn: &Connection, id: ReviewId, b: Basis) -> Result<ReviewStep, AgentsError> {
+    let (Some(object_key), Some(key)) = (&b.object, &b.diff) else {
         return Ok(ReviewStep::Failed);
+    };
+    let Some(object) = b.read(conn, object_key, "object")? else {
+        return Ok(ReviewStep::Failed);
+    };
+    let Some(sha) = b.object_head(&object) else {
+        return Ok(ReviewStep::Stale);
     };
     let Some(diff) = b.read(conn, key, "change.diff")? else {
         return Ok(ReviewStep::Failed);

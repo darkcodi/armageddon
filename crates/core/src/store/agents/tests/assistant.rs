@@ -168,17 +168,19 @@ fn v28_migration_keeps_the_panel_and_run_independent_of_suggestion_receipts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("v28.db");
     let mut store = Store::open(&path).unwrap();
-    store
-        .connection()
-        .execute_batch(crate::store::proposals::tests::wire_migration::UNDO_V29)
-        .unwrap();
-    assert_eq!(store.schema_version().unwrap(), 28);
+    // Seed with today's writer before removing the automatic review tables
+    // it checks. Compare the resulting V28 rows across the actual upgrade.
     let request = ask("independent", None);
     let (q, _) = submit(&mut store, &request);
     start(&mut store, &q, "in-progress");
     let words = store
         .preview_assistant(&preview(&q, "in-progress"))
         .unwrap();
+    store
+        .connection()
+        .execute_batch(crate::store::proposals::tests::wire_migration::UNDO_V29)
+        .unwrap();
+    assert_eq!(store.schema_version().unwrap(), 28);
     let pending = store.pending_assistant().unwrap().unwrap();
     let before = details(&store, &q);
     drop(store);

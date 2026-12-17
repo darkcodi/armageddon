@@ -142,7 +142,8 @@ impl Store {
         Ok(ended)
     }
 
-    /// A run by its id: its session, its `n`, and whether it is under way.
+    /// Generic run lookup for tools. Automatic reviews have no tool grant
+    /// and are visible only through their dedicated recovery API.
     pub fn run_of(&self, run_id: &str) -> Result<Option<RunOf>, StoreError> {
         let row: Option<(String, i64, bool)> = self
             .conn
@@ -166,7 +167,7 @@ impl Store {
     }
 
     /// At startup, recover the Ask panel separately with [`Store::pending_assistant`] first.
-    /// Mark each remaining non-panel run still under way as `interrupted` at the later
+    /// Mark each remaining ordinary run still under way as `interrupted` at the later
     /// of its start and its session's last entry (the last thing
     /// known to have happened). Their permission requests still waiting are withdrawn at
     /// that time, in the same transaction; a question waits on.

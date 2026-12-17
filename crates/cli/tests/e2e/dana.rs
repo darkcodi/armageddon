@@ -19,6 +19,7 @@ use crate::harness::{Api, E2e, Played, armctl};
 use crate::m4::{get, key_of};
 use crate::relay::Relay;
 
+mod ask;
 mod permission;
 
 const MESSAGE: &str = "slack:msg:C0123:1734259200.000100";

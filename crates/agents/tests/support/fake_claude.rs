@@ -4,7 +4,9 @@
 //! - `FAKE_CLAUDE_SCRIPT`: the script, JSON (see `Script`).
 //! - `FAKE_CLAUDE_LOG`: a folder for the records: `argv.json`, `env.json`, `cwd.txt`,
 //!   `stdin.jsonl` (stream mode, a line as it arrives) or `stdin.txt` (inference), `pid`
-//!   (its own) and `child.pid` for a child it starts.
+//!   (its own) and `child.pid` for a child it starts. The checked Ask script
+//!   writes only a launch count and fingerprints of opaque identifiers.
+//!   It skips the fake transcript below too.
 //! - `CLAUDE_CONFIG_DIR`, when it names a folder that exists: a session writes its transcript where Claude Code does,
 //!   `projects/<the cwd's slug>/<id>.jsonl`, and, with `flush_on_term_ms`, once more when
 //!   it is sent SIGTERM. A slug over 200 characters is cut to 200 and given `-` and
@@ -41,6 +43,8 @@ struct Script {
     turns: Vec<Vec<Step>>,
     /// Substitute the current Ask tag and first evidence handle in Emit strings.
     panel: bool,
+    /// Scripted Ask acceptance. Only record launch checks, never the prompt.
+    checked_panel: Option<CheckedPanel>,
     /// What an inference call does (`--output-format json`).
     inference: Vec<Step>,
 }
@@ -205,6 +209,13 @@ fn run() -> Res<u8> {
     }
     let log = PathBuf::from(std::env::var_os("FAKE_CLAUDE_LOG").ok_or("no FAKE_CLAUDE_LOG")?);
     fs::create_dir_all(&log)?;
+    let script: Script = match std::env::var_os("FAKE_CLAUDE_SCRIPT") {
+        Some(p) => serde_json::from_slice(&fs::read(p)?)?,
+        None => Script::default(),
+    };
+    if let Some(panel) = script.checked_panel {
+        return panel.answer(&args, &log);
+    }
     fs::write(log.join("pid"), std::process::id().to_string())?;
     fs::write(log.join("argv.json"), serde_json::to_vec_pretty(&args)?)?;
     let env: serde_json::Map<String, Value> = std::env::vars()
@@ -215,10 +226,6 @@ fn run() -> Res<u8> {
         log.join("cwd.txt"),
         std::env::current_dir()?.display().to_string(),
     )?;
-    let script: Script = match std::env::var_os("FAKE_CLAUDE_SCRIPT") {
-        Some(p) => serde_json::from_slice(&fs::read(p)?)?,
-        None => Script::default(),
-    };
     if script.ignore_term {
         ignore_term();
     }
@@ -605,5 +612,176 @@ impl Relay {
             }
         }
         Ok(())
+    }
+}
+
+/// A single question answered from the current user line. The script
+/// describes facts and JSON pointers, never local IDs or citation handles.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckedPanel {
+    resume: bool,
+    waits: usize,
+    facts: std::collections::BTreeMap<String, Value>,
+    sources: Vec<String>,
+    text: String,
+}
+
+impl CheckedPanel {
+    fn answer(self, args: &[String], log: &Path) -> Res<u8> {
+        let mut starts = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log.join("starts"))?;
+        writeln!(starts, "launch")?;
+        let (session, model, system) = self.launch(args)?;
+        println!(
+            "{}",
+            json!({"type":"system","subtype":"init","session_id":session,
+            "tools":[],"mcp_servers":[],"model":model})
+        );
+        let data = Self::read_turn(system)?;
+        self.respond(&data, session, log)
+    }
+
+    // Check the whole argv. Even an extra tool flag after an empty
+    // --tools, or a hook in the settings file, must fail this script.
+    fn launch<'a>(&self, args: &'a [String]) -> Res<(&'a str, &'a str, &'a str)> {
+        let mode = if self.resume {
+            "--resume"
+        } else {
+            "--session-id"
+        };
+        let mut args = args.iter().map(String::as_str);
+        for expected in [
+            "-p",
+            "--verbose",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            mode,
+        ] {
+            if args.next() != Some(expected) {
+                return Err("wrong Ask invocation".into());
+            }
+        }
+        let session = args
+            .next()
+            .filter(|s| !s.is_empty())
+            .ok_or("missing session")?;
+        for expected in [
+            "--restricted",
+            "--disable-slash-commands",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--permission-prompt-tool",
+            "stdio",
+            "--include-partial-messages",
+            "--settings",
+        ] {
+            if args.next() != Some(expected) {
+                return Err("unexpected Ask tools or mode".into());
+            }
+        }
+        let settings = args.next().ok_or("missing settings")?;
+        let settings: Value =
+            serde_json::from_slice(&fs::read(settings)?).map_err(|_| "bad settings")?;
+        if settings
+            != json!({"autoMemoryEnabled":false,"includeGitInstructions":false,"permissions":{"allow":[]}})
+            || args.next() != Some("--model")
+        {
+            return Err("unexpected Ask settings".into());
+        }
+        let model = args.next().ok_or("no model")?;
+        if args.next() != Some("--system-prompt") {
+            return Err("missing system prompt".into());
+        }
+        let system = args.next().ok_or("missing system prompt")?;
+        if let Some(extra) = args.next()
+            && (extra != "--max-budget-usd"
+                || args.next().and_then(|s| s.parse::<f64>().ok()).is_none()
+                || args.next().is_some())
+        {
+            return Err("unexpected extra Ask arguments".into());
+        }
+        Ok((session, model, system))
+    }
+
+    fn read_turn(system: &str) -> Res<Value> {
+        let mut input = std::io::stdin().lock().take(1024 * 1024);
+        let mut line = String::new();
+        input.read_line(&mut line)?;
+        let msg: Value = serde_json::from_str(&line).map_err(|_| "invalid user line")?;
+        let text = msg["message"]["content"]
+            .as_str()
+            .ok_or("missing user content")?;
+        let mut lines = text.lines().skip(1);
+        let nonce = lines
+            .next()
+            .and_then(|s| s.strip_prefix("<<<DATA "))
+            .and_then(|s| s.strip_suffix(">>>"))
+            .ok_or("missing Ask data")?;
+        let data: Value = serde_json::from_str(lines.next().ok_or("missing Ask facts")?)
+            .map_err(|_| "bad Ask facts")?;
+        if msg["type"] != "user"
+            || msg["message"]["role"] != "user"
+            || nonce.len() != 32
+            || !system.contains(nonce)
+            || lines.next() != Some(format!("<<<END DATA {nonce}>>>").as_str())
+            || lines.next().is_some()
+        {
+            return Err("invalid Ask framing".into());
+        }
+        Ok(data)
+    }
+
+    fn respond(self, data: &Value, session: &str, log: &Path) -> Res<u8> {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        if data["evidence"]["waits"].as_array().map(Vec::len) != Some(self.waits) {
+            return Err("wrong number of Ask waits".into());
+        }
+        for (index, (path, expected)) in self.facts.into_iter().enumerate() {
+            if data.pointer(&path) != Some(&expected) {
+                return Err(format!("missing or changed Ask fact {index}").into());
+            }
+        }
+        let handle = |path: &str| {
+            data.pointer(path)
+                .and_then(Value::as_str)
+                .filter(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .ok_or("missing Ask handle")
+        };
+        let tag = handle("/turn")?;
+        let citations = self
+            .sources
+            .iter()
+            .map(|path| handle(path))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut trace = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log.join("turns"))?;
+        // Compare native session, turn and source freshness without recording inputs.
+        for word in [session, tag].into_iter().chain(citations.iter().copied()) {
+            let mut hash = DefaultHasher::new();
+            word.hash(&mut hash);
+            write!(trace, "{:x} ", hash.finish())?;
+        }
+        writeln!(trace)?;
+        let words = json!({"text":self.text}).to_string() + "\n";
+        println!(
+            "{}",
+            json!({"type":"stream_event","event":{"type":"content_block_delta",
+            "delta":{"type":"text_delta","text":words}}})
+        );
+        let result = words + &json!({"turn":tag,"citations":citations}).to_string();
+        println!(
+            "{}",
+            json!({"type":"result","subtype":"success","session_id":session,
+            "result":result,"total_cost_usd":0.01})
+        );
+        Ok(0)
     }
 }

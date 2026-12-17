@@ -410,26 +410,7 @@ async fn investigate_refuses_missing_deleted_removed_and_orphaned_cards_and_chec
 async fn investigate_disconnect_after_dispatch_does_not_strand_a_session() {
     let (mut h, _fake) = fixture().await;
     let (launcher, record) = start_injected(&mut h, vec![working()]).await;
-    let mut app = h.app().await;
-    let store = h.daemon().store().clone();
-    let (entered, ready) = tokio::sync::oneshot::channel();
-    let (release, gate) = std::sync::mpsc::channel();
-    let held = tokio::spawn(async move {
-        store
-            .call(move |_| {
-                let _ = entered.send(());
-                Ok(gate.recv_timeout(std::time::Duration::from_secs(25)))
-            })
-            .await
-    });
-    ready.await.unwrap();
-    app.send(METHOD, event(1)).await;
-    // A parse refusal is synchronous on this connection. The previous
-    // command was dispatched, but can't have passed its first read.
-    assert_eq!(app.err(METHOD, json!({})).await["code"], "invalid_params");
-    drop(app);
-    release.send(()).unwrap();
-    held.await.unwrap().unwrap().unwrap();
+    disconnect_after_dispatch(&h, METHOD, event(1)).await;
     until("driver after disconnect", async || {
         !turns(&record).is_empty()
     })

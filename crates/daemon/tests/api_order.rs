@@ -69,8 +69,13 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
             "agents.ask_details"
         ]
     );
-    for method in ["agents.assistant", "agents.ask", "agents.ask_details"] {
-        assert!(!serves(Method::parse(method).unwrap(), true));
+    for (method, capability) in [
+        (Method::AgentsAssistant, Capability::Read),
+        (Method::AgentsAsk, Capability::Decide),
+        (Method::AgentsAskDetails, Capability::Read),
+    ] {
+        assert_eq!(method.capability(), capability);
+        assert!(!serves(method, true));
     }
     assert!(!serves(Method::WorkstreamsMarkLooked, true));
     assert!(serves(Method::WorkstreamsCreate, false));

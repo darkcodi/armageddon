@@ -10,6 +10,8 @@
 
 #[path = "agents_host/api.rs"]
 mod api;
+#[path = "agents_host/assistant.rs"]
+mod assistant;
 mod common;
 #[path = "agents_host/investigate.rs"]
 mod investigate;
@@ -20,7 +22,7 @@ mod recheck;
 
 use armageddon_agents::McpTool;
 use armageddon_agents::fake::{FakeInference, FakeRuntime, HostAction, Script, Step};
-use armageddon_agents::governor::{GovernedInference, GovernedRuntime};
+use armageddon_agents::governor::{GovernedInference, GovernedRuntime, Governor};
 use armageddon_agents::host::memory::FakeLauncher;
 use armageddon_agents::mcp::{CallKey, DoneWords, ToolError};
 use armageddond::agents::{Config, Drivers};
@@ -334,6 +336,15 @@ async fn start_with_limit(
     scripts: Vec<Script>,
     max_line: usize,
 ) -> (Arc<FakeLauncher>, Record) {
+    let (launcher, record, _) = start_with_governor(h, scripts, max_line).await;
+    (launcher, record)
+}
+
+async fn start_with_governor(
+    h: &mut Harness,
+    scripts: Vec<Script>,
+    max_line: usize,
+) -> (Arc<FakeLauncher>, Record, Governor) {
     h.stop().await;
     let launcher = Arc::new(FakeLauncher::new(h.root.path()));
     let launch = launcher.clone();
@@ -342,14 +353,41 @@ async fn start_with_limit(
     let mut config = h.config();
     config.tuning.dev = false;
     config.tuning.limits.max_line = max_line;
-    config.tuning.agents = Some(Config::Injected(Box::new(move |gov| Drivers {
-        runtime: Arc::new(GovernedRuntime::new(runtime, gov)),
-        inference: Arc::new(FakeInference::new([])),
-        launcher: launch,
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    config.tuning.agents = Some(Config::Injected(Box::new(move |gov| {
+        let _ = tx.send(gov.clone());
+        Drivers {
+            runtime: Arc::new(GovernedRuntime::new(runtime, gov)),
+            inference: Arc::new(FakeInference::new([])),
+            launcher: launch,
+        }
     })));
     h.running = Some(Daemon::start(config).await.unwrap());
     h.base = format!("http://{}", h.daemon().local_addr());
-    (launcher, record)
+    (launcher, record, rx.await.unwrap())
+}
+
+async fn disconnect_after_dispatch(h: &Harness, method: &str, params: Value) {
+    let mut app = h.app().await;
+    let store = h.daemon().store().clone();
+    let (entered, ready) = tokio::sync::oneshot::channel();
+    let (release, gate) = std::sync::mpsc::channel();
+    let held = tokio::spawn(async move {
+        store
+            .call(move |_| {
+                let _ = entered.send(());
+                Ok(gate.recv_timeout(std::time::Duration::from_secs(25)))
+            })
+            .await
+    });
+    ready.await.unwrap();
+    app.send(method, params).await;
+    // A parse refusal is synchronous on this connection. The previous
+    // command was dispatched, but can't have passed its first read.
+    assert_eq!(app.err(method, json!({})).await["code"], "invalid_params");
+    drop(app);
+    release.send(()).unwrap();
+    held.await.unwrap().unwrap().unwrap();
 }
 
 fn working() -> Script {

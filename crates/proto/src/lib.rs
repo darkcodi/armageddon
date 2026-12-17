@@ -34,6 +34,7 @@ mod serde_util;
 
 pub mod actions;
 pub mod batch;
+pub mod commitment;
 pub mod error;
 pub mod events;
 pub mod hello;

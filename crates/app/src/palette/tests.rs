@@ -345,7 +345,7 @@ fn read_only_omits_commands_that_need_more(cx: &mut TestAppContext) {
     );
     cx.simulate_keystrokes(OPEN);
     assert!(cx.debug_bounds("palette-row-0").is_some());
-    for tag in ["palette-add", "palette-focus"] {
+    for tag in ["palette-add", "palette-focus", "palette-new"] {
         assert!(cx.debug_bounds(tag).is_none());
     }
     type_into(cx, "pay-42");
@@ -369,6 +369,7 @@ fn disconnect_drops_results_and_keeps_local_go_to(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     cx.simulate_keystrokes(OPEN);
     assert!(cx.debug_bounds("palette-focus").is_none());
+    assert!(cx.debug_bounds("palette-new").is_none());
     assert!(cx.debug_bounds("palette-row-0").is_some());
 }
 

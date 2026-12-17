@@ -288,6 +288,52 @@ fn attempt_from_palette(r: &Rig, cx: &mut VisualTestContext) {
     cx.run_until_parked();
 }
 
+fn palette(cx: &mut VisualTestContext) {
+    cx.update(|w, _| w.activate_window());
+    cx.run_until_parked();
+    key(
+        cx,
+        if cfg!(target_os = "macos") {
+            "cmd-k"
+        } else {
+            "ctrl-k"
+        },
+        false,
+    );
+    assert!(cx.debug_bounds("palette").is_some());
+}
+
+#[gpui::test]
+fn new_workstream_from_search_opens_the_form_once_without_creating(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |_| {});
+    palette(cx);
+    key(cx, "n", false);
+    assert!(cx.debug_bounds("new-title").is_none());
+    assert!(cx.debug_bounds("palette").is_some());
+    key(cx, "escape", false);
+    palette(cx);
+    assert!(cx.debug_bounds("palette-new").is_some());
+    click(cx, "palette-new");
+    wait(cx, |cx| cx.debug_bounds("new-title").is_some());
+    assert!(cx.debug_bounds("palette").is_none());
+    cx.simulate_input(TITLE);
+    assert!(r.requests(CREATE).is_empty());
+    submit(cx, false);
+    wait(cx, |_| !r.requests(GET).is_empty());
+    assert_eq!(r.requests(CREATE).len(), 1);
+    assert_eq!(r.requests(CREATE)[0].params["title"], TITLE);
+}
+
+#[gpui::test]
+fn a_shortcut_callback_cannot_open_a_workstream_over_search(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |_| {});
+    palette(cx);
+    attempt_from_palette(&r, cx);
+    assert!(cx.debug_bounds("new-title").is_none());
+    assert!(cx.debug_bounds("palette").is_some());
+    assert!(r.requests(CREATE).is_empty());
+}
+
 #[gpui::test]
 fn keys_and_palette_leave_an_editor_and_a_modal_alone(cx: &mut TestAppContext) {
     use gpui_component::WindowExt as _;

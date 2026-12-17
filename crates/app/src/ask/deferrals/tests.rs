@@ -850,3 +850,49 @@ fn a_walkthrough_cannot_restore_cleared_context_during_a_deferral(cx: &mut TestA
     assert!(r.panel(cx, |p, _| p.chip.is_none()));
     no_side_effects(&r);
 }
+
+#[gpui::test]
+fn clearing_context_by_keyboard_passes_the_visible_undo_button(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        local(f);
+        known(f, "active");
+    });
+    r.start(cx);
+    r.type_question(cx);
+    wait(cx, |cx| cx.debug_bounds("defer-undo").is_some());
+    key(cx, "shift-tab", false); // Undo, just above the input.
+    key(cx, "shift-tab", false); // Clear context.
+    clear_without_undo(&r, cx);
+}
+
+#[gpui::test]
+fn a_late_receipt_keeps_focus_on_clear_context(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        local(f);
+        f.silence(READ);
+    });
+    r.start(cx);
+    r.type_question(cx);
+    wait(cx, |_| !r.requests(READ).is_empty());
+    assert!(cx.debug_bounds("defer-undo").is_none());
+    key(cx, "shift-tab", false);
+    r.send(json!({"id":r.requests(READ)[0].id,"result":{"receipt":receipt("active")}}));
+    wait(cx, |cx| cx.debug_bounds("defer-undo").is_some());
+    clear_without_undo(&r, cx);
+}
+
+fn clear_without_undo(r: &Rig, cx: &mut VisualTestContext) {
+    assert!(cx.debug_bounds("ask-clear").is_some());
+    key(cx, "enter", false);
+    assert!(cx.debug_bounds("ask-clear").is_none());
+    assert!(cx.debug_bounds("defer-undo").is_some());
+    let input = r.panel(cx, |p, cx| {
+        assert!(p.chip.is_none());
+        assert_eq!(p.input.read(cx).value(), "What changed?");
+        p.input.focus_handle(cx)
+    });
+    assert!(cx.update(|w, _| input.is_focused(w)));
+    assert!(r.requests(UNDO).is_empty());
+    assert!(r.requests(APPLY).is_empty());
+    no_side_effects(r);
+}

@@ -302,9 +302,19 @@ fn clearing_search_context_keeps_the_editable_draft_and_shortcuts(cx: &mut TestA
 
 #[gpui::test]
 fn keyboard_removal_returns_to_the_composer(cx: &mut TestAppContext) {
-    let (r, cx) = rig(cx, empty);
+    // Without a receipt the control before the input is Clear context.
+    // The deferral tests exercise both a visible Undo and a late arrival.
+    let (r, cx) = rig(cx, |f| {
+        empty(f);
+        f.answer_with(
+            "proposals.suggestion_deferral",
+            Response::ok(0, &json!({})).unwrap(),
+        );
+    });
     r.start(cx);
     r.type_question(cx);
+    assert!(cx.debug_bounds("ask-clear").is_some());
+    assert!(cx.debug_bounds("defer-undo").is_none());
     key(cx, "shift-tab", false);
     key(cx, "enter", false);
     assert!(cx.debug_bounds("ask-clear").is_none());
@@ -313,6 +323,7 @@ fn keyboard_removal_returns_to_the_composer(cx: &mut TestAppContext) {
     key(cx, PERIOD, false);
     assert!(!r.shell.read_with(cx, |s, _| s.ask_open()));
     assert!(r.requests(ASK).is_empty());
+    assert!(r.requests("proposals.undo_defer").is_empty());
 }
 
 #[gpui::test]

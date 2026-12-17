@@ -22,6 +22,7 @@ mod focus_day;
 mod found;
 mod harness;
 mod heard;
+mod incident;
 mod killed;
 mod m4;
 #[cfg(target_os = "linux")]

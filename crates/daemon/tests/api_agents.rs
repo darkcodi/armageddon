@@ -1,6 +1,6 @@
 //! The local agents API on an isolated daemon. The library starts without a model.
 
-#![allow(clippy::unwrap_used)]
+#![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
 mod common;
 

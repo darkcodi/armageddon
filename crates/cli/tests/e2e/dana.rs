@@ -288,6 +288,11 @@ async fn dana_live() {
     .await;
 }
 
+pub(super) async fn boot_scripted(e: &mut E2e, steps: &Value) {
+    let (program, env) = scripted(e, steps);
+    boot(e, program, env).await;
+}
+
 async fn boot(e: &mut E2e, program: PathBuf, env: Env) {
     let launcher = test_launcher(e.path("m"), armctl().into(), e.socket());
     e.boot_with_agents(Config::Injected(Box::new(move |gov| Drivers {

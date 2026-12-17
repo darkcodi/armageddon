@@ -291,7 +291,7 @@ impl E2e {
         self.running = Some(Daemon::start(self.config()).await.unwrap());
     }
 
-    /// Only the Dana tests opt into the agent host. All paths are supplied.
+    /// Opt into the agent host with all paths supplied by the test.
     pub async fn boot_with_agents(&mut self, agents: armageddond::agents::Config) {
         assert!(self.running.is_none());
         let mut config = self.config();

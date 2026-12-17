@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 use crate::harness::E2e;
 use crate::{m4, requests};
 
+mod scripted;
+
 const MR: &str = "gitlab:mr:pay/api!118";
 const PROJECT: &str = "gitlab:project:pay/api";
 const STORY: &str = include_str!("../../../../fixtures/scenarios/gitlab.toml");
@@ -24,6 +26,7 @@ struct Project {
     scenario: PathBuf,
     base: String,
     head: String,
+    diff: ChangeDiffResult,
 }
 
 fn git(root: &Path, args: &[&str]) -> String {
@@ -126,6 +129,11 @@ impl Project {
         Self {
             bare: root.join("pay.git"),
             scenario,
+            diff: ChangeDiffResult {
+                base_sha: base.as_str().try_into().unwrap(),
+                head_sha: head.as_str().try_into().unwrap(),
+                ..diff
+            },
             base,
             head,
         }

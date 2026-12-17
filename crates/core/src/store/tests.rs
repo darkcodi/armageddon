@@ -1,10 +1,35 @@
-//! The store tests that need its connection: an injected failure, the SQLite build, and a
-//! newer schema.
+//! Store tests and in-memory database fixtures shared by the domain tests.
 
 use armageddon_proto::{BridgeId, Event, PerItem};
 use serde_json::json;
 
 use super::*;
+
+mod arrivals;
+
+/// Copy all pages onto a new connection. The caller still runs the store's
+/// normal connection setup, including the current schema version check.
+pub(super) fn copy_database(source: &Store) -> rusqlite::Connection {
+    use rusqlite::backup::{Backup, StepResult};
+
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    {
+        let backup = Backup::new(source.connection(), &mut conn).unwrap();
+        assert!(matches!(backup.step(-1).unwrap(), StepResult::Done));
+    }
+    conn
+}
+
+/// Migrate the empty database once. Only the backup reads it under the lock.
+/// Every test writes and populates its own database, including fresh keys.
+pub(super) fn blank() -> Store {
+    use std::sync::{LazyLock, Mutex};
+
+    static EMPTY: LazyLock<Mutex<Store>> =
+        LazyLock::new(|| Mutex::new(Store::open_in_memory().unwrap()));
+    let conn = copy_database(&EMPTY.lock().unwrap());
+    Store::init(conn).unwrap()
+}
 
 fn t(time: &str) -> jiff::Timestamp {
     format!("2026-12-15T{time}:00Z").parse().unwrap()

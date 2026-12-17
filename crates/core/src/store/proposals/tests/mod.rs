@@ -52,6 +52,7 @@ use armageddon_proto::{
 use serde_json::{Value, json};
 
 use super::{CallError, PayloadCheck, set_state};
+use crate::store::tests::blank;
 use crate::store::{Mode, Registration, Store};
 
 /// `2026-12-15T{hm}:00Z`.
@@ -159,30 +160,6 @@ pub(super) fn world_kinds(id: &str) -> Value {
 
 fn decl(kind: &str, preconditions: &[&str]) -> Value {
     json!({"kind": kind, "label": kind, "preconditions": preconditions})
-}
-
-/// Copy all pages onto a new connection. The caller still runs the store's
-/// normal connection setup, including the current schema version check.
-pub(super) fn copy_database(source: &Store) -> rusqlite::Connection {
-    use rusqlite::backup::{Backup, StepResult};
-
-    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
-    {
-        let backup = Backup::new(source.connection(), &mut conn).unwrap();
-        assert!(matches!(backup.step(-1).unwrap(), StepResult::Done));
-    }
-    conn
-}
-
-/// Migrate the empty database once. Only the backup reads it under the lock.
-/// Every test writes and populates its own database, including fresh keys.
-fn blank() -> Store {
-    use std::sync::{LazyLock, Mutex};
-
-    static EMPTY: LazyLock<Mutex<Store>> =
-        LazyLock::new(|| Mutex::new(Store::open_in_memory().unwrap()));
-    let conn = copy_database(&EMPTY.lock().unwrap());
-    Store::init(conn).unwrap()
 }
 
 #[test]

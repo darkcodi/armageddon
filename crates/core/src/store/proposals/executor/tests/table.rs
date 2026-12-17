@@ -10,7 +10,8 @@ use serde_json::json;
 
 use super::*;
 use crate::effects::{GetAnswer, PostAnswer, Pushed};
-use crate::store::proposals::tests::{bridge, copy_database, dump, previews};
+use crate::store::proposals::tests::{bridge, dump, previews};
+use crate::store::tests::copy_database;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Setup {

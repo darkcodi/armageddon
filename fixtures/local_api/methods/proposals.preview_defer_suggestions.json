@@ -1,0 +1,26 @@
+{
+  "request": {
+    "id": 240,
+    "method": "proposals.preview_defer_suggestions",
+    "params": {}
+  },
+  "response": {
+    "id": 240,
+    "result": {
+      "revision": "suggestions_C3QU4x_21",
+      "until": "2026-12-21T17:00:00Z",
+      "items": [
+        {
+          "id": "prop_01JFP000000000000000000006",
+          "suggestion": {
+            "suggestion": "workstream.start",
+            "title": "PAY-57 Refund webhook retries",
+            "state": "next"
+          },
+          "held": false
+        }
+      ],
+      "too_many": false
+    }
+  }
+}

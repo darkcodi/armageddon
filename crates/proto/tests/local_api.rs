@@ -232,6 +232,40 @@ fn a_cited_event_needs_all_three_parts_of_the_reference() {
 }
 
 #[test]
+fn suggestion_deferral_requires_the_reviewed_set_and_undo_names_one_receipt() {
+    let parse = |name: &str, params: Value| {
+        let request =
+            serde_json::from_value(json!({"method":name, "id":1, "params":params})).unwrap();
+        Params::parse(&request)
+    };
+    let apply = "proposals.defer_suggestions";
+    let p = params_in(apply);
+    assert!(parse(apply, p.clone()).is_ok());
+    for field in ["key", "revision", "until"] {
+        let mut bad = p.clone();
+        bad.as_object_mut().unwrap().remove(field);
+        assert!(parse(apply, bad.clone()).is_err());
+        bad[field] = json!("");
+        assert!(parse(apply, bad).is_err());
+    }
+    for revision in ["/".to_owned(), "a".repeat(129)] {
+        let mut bad = p.clone();
+        bad["revision"] = json!(revision);
+        assert!(parse(apply, bad).is_err());
+    }
+    let undo = "proposals.undo_defer";
+    let receipt = params_in(undo);
+    assert!(parse(undo, receipt.clone()).is_ok());
+    assert!(parse(undo, json!({})).is_err());
+    assert!(parse(undo, json!({"id":null})).is_err());
+    assert!(parse(undo, params_in("proposals.defer")).is_err());
+    let get = "proposals.suggestion_deferral";
+    assert!(parse(get, receipt).is_ok());
+    assert!(parse(get, json!({})).is_ok());
+    assert!(parse(get, json!({"id":"def_wrong"})).is_err());
+}
+
+#[test]
 fn every_method_has_a_fixture_that_round_trips() {
     let found = files("methods");
     let names: BTreeSet<_> = found.iter().map(|(name, _)| name.as_str()).collect();
@@ -945,6 +979,10 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("agents.assistant", Read),
         ("agents.ask", Decide),
         ("agents.ask_details", Read),
+        ("proposals.preview_defer_suggestions", Read),
+        ("proposals.defer_suggestions", Operate),
+        ("proposals.undo_defer", Operate),
+        ("proposals.suggestion_deferral", Read),
         ("search.query", Read),
         ("attention.get", Read),
         ("briefings.get", Read),

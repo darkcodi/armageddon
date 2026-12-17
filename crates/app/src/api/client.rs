@@ -1099,6 +1099,8 @@ mod tests {
                 ProposalsDeferSuggestions,
                 ProposalsUndoDefer,
                 ProposalsSuggestionDeferral,
+                AgentsReviewProjects,
+                AgentsApplyReviewProject,
                 Search,
                 AttentionGet,
                 BriefingsGet,

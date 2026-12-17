@@ -12,6 +12,7 @@ use super::agents::assistant::{
     Ask, AskDetails, AskReceipt, Assistant, GetAskDetails, GetAssistant,
 };
 use super::agents::live::{HandBack, LiveHandover, LiveStarted, OpenLive};
+use super::agents::review::{ApplyReviewProject, GetReviewProjects, ReviewProjects};
 use super::agents::settings::{AgentSettings, GetAgentSettings, PutAgentSettings};
 use super::agents::transcript::{Entry, GetTranscript, SendMessage, TranscriptPage};
 use super::agents::{
@@ -45,7 +46,7 @@ use super::recent::{CheckAction, GetRecent, RecentItem, RecentPage};
 use super::search::{SearchHits, SearchQuery};
 use super::status::{GetStatus, Status};
 use super::topics::{Subscribe, Subscribed, Unsubscribe};
-use super::wire::{ApiError, Request, params_as};
+use super::wire::{ApiError, ApiErrorCode, Request, params_as};
 use super::workstreams::{
     AddCommitment, AddNote, AddWatch, Commitment, CreateWorkstream, GetTimeline, GetWorkstream,
     ListWorkstreams, MarkLooked, MarkShown, Note, SetWorkstreamState, TimelinePage, Workstream,
@@ -162,6 +163,8 @@ macro_rules! methods {
                 let invalid = |mut error: ApiError| {
                     if matches!(method, Method::AgentsAsk | Method::AgentsAskDetails | Method::AgentsAssistant) {
                         error.message = "invalid assistant parameters".into();
+                    } else if matches!(method, Method::AgentsApplyReviewProject | Method::AgentsReviewProjects) {
+                        error = ApiError::new(ApiErrorCode::InvalidParams, "invalid review project parameters");
                     }
                     error
                 };
@@ -287,6 +290,9 @@ methods! {
     ProposalsDeferSuggestions = "proposals.defer_suggestions", Operate, DeferSuggestions => SuggestionReceipt;
     ProposalsUndoDefer = "proposals.undo_defer", Operate, UndoDefer => SuggestionReceipt;
     ProposalsSuggestionDeferral = "proposals.suggestion_deferral", Read, GetSuggestionDeferral => SuggestionDeferral;
+    // M8a. The local directory is private to the app and daemon.
+    AgentsReviewProjects = "agents.review_projects", Decide, GetReviewProjects => ReviewProjects;
+    AgentsApplyReviewProject = "agents.apply_review_project", Decide, ApplyReviewProject => ReviewProjects;
 
     // M5: attention.
     /// The palette and its full results view; local, never asking a bridge.

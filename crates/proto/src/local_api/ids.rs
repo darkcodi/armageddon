@@ -99,3 +99,10 @@ checked_string! {
 
 /// Where a page ends: given back as `before` for the next one. Opaque to the client.
 pub type Cursor = crate::ids::OpaqueId;
+
+checked_string! {
+    /// One connection of a local repository to a review project.
+    pub struct ReviewMappingId;
+    check = |value| check_prefixed_ulid(value, "review mapping id", "repo_");
+    schema = {"type": "string", "pattern": "^repo_[A-Za-z0-9]{26}$"};
+}

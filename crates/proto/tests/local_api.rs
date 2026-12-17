@@ -85,6 +85,7 @@ fn result_again(method: Method, value: &Value) -> Value {
     };
     use armageddon_proto::local_api::agents::assistant::{Ask, GetAskDetails, GetAssistant};
     use armageddon_proto::local_api::agents::live::{HandBack, LiveStarted, OpenLive};
+    use armageddon_proto::local_api::agents::review::{ApplyReviewProject, GetReviewProjects};
     use armageddon_proto::local_api::agents::settings::{GetAgentSettings, PutAgentSettings};
     use armageddon_proto::local_api::agents::transcript::{GetTranscript, SendMessage};
     use armageddon_proto::local_api::agents::{
@@ -190,6 +191,8 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::ProposalsDeferSuggestions => of::<DeferSuggestions>(value),
         Method::ProposalsUndoDefer => of::<UndoDefer>(value),
         Method::ProposalsSuggestionDeferral => of::<GetSuggestionDeferral>(value),
+        Method::AgentsReviewProjects => of::<GetReviewProjects>(value),
+        Method::AgentsApplyReviewProject => of::<ApplyReviewProject>(value),
         Method::Search => of::<SearchQuery>(value),
         Method::AttentionGet => of::<GetAttention>(value),
         Method::BriefingsGet => of::<GetBriefing>(value),
@@ -1083,6 +1086,8 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("proposals.defer_suggestions", Operate),
         ("proposals.undo_defer", Operate),
         ("proposals.suggestion_deferral", Read),
+        ("agents.review_projects", Decide),
+        ("agents.apply_review_project", Decide),
         ("search.query", Read),
         ("attention.get", Read),
         ("briefings.get", Read),
@@ -3389,4 +3394,136 @@ fn creating_a_workstream_requires_operate_and_never_needs_decide() {
     hello.capabilities.push(Capability::Operate);
     assert!(hello.grants(required));
     assert!(!hello.grants(Capability::Decide));
+}
+
+#[test]
+fn only_the_app_can_read_or_change_a_review_project() {
+    let get = "agents.review_projects";
+    let apply = "agents.apply_review_project";
+    let parse = |method: &str, params: Value| {
+        let req = of(json!({"id":1, "method":method, "params":params}));
+        Params::parse(&req)
+    };
+    for method in [get, apply] {
+        let params = params_in(method);
+        let parsed = parse(method, params.clone()).unwrap();
+        assert_eq!(parsed.method().capability(), Capability::Decide);
+        assert_eq!(parsed.to_value().unwrap(), params);
+        assert!(parse(method, json!({})).is_err());
+    }
+    let params = params_in(apply);
+    assert_eq!(result_of(get)["revision"], params["revision"]);
+    let after = result_of(apply);
+    assert_ne!(after["revision"], params["revision"]);
+    let project = &after["projects"][0];
+    let mut disconnect = params.clone();
+    disconnect["revision"] = after["revision"].clone();
+    disconnect["change"] =
+        json!({"op":"disconnect","project":project["project"],"id":project["id"]});
+    assert_eq!(
+        parse(apply, disconnect.clone())
+            .unwrap()
+            .to_value()
+            .unwrap(),
+        disconnect
+    );
+    for (value, fields) in [
+        (params.clone(), &["project", "directory"][..]),
+        (disconnect, &["project", "id"][..]),
+    ] {
+        for field in ["bridge", "revision", "change"] {
+            let mut bad = value.clone();
+            bad.as_object_mut().unwrap().remove(field);
+            assert!(parse(apply, bad).is_err());
+        }
+        for field in fields {
+            let mut bad = value.clone();
+            bad["change"].as_object_mut().unwrap().remove(*field);
+            assert!(parse(apply, bad).is_err());
+        }
+    }
+    for field in ["op", "directory"] {
+        let mut bad = params.clone();
+        bad["change"][field] = if field == "op" {
+            json!("private-place")
+        } else {
+            json!({"private-place":true})
+        };
+        let e = parse(apply, bad).unwrap_err();
+        assert_eq!(e.code, ApiErrorCode::InvalidParams);
+        assert!(!json!(e).to_string().contains("private-place"));
+    }
+}
+
+#[test]
+fn review_projects_match_one_subject_under_the_same_system() {
+    use armageddon_proto::local_api::agents::review::{
+        ApplyReviewProject, ReviewProjects, contains_merge_request, is_review_project,
+    };
+    let apply = "agents.apply_review_project";
+    let mut p = params_in(apply);
+    let answer: ReviewProjects = of(result_of(apply));
+    assert_eq!(answer.projects.len(), 1);
+    let project = &answer.projects[0];
+    assert_eq!(project.directory.as_str(), "/Projects/Team Pay/api.git");
+    assert!(!format!("{answer:?}").contains("Team Pay"));
+    assert!(contains_merge_request(
+        &project.project,
+        &of(json!("gitlab:mr:pay/api!118"))
+    ));
+    let group = of(json!("gitlab-team:project:pay/clients/api"));
+    let mr = |id: &str| contains_merge_request(&group, &of(json!(id)));
+    assert!(mr("gitlab-team:mr:pay/clients/api!118"));
+    for id in [
+        "gitlab:mr:pay/clients/api!118",
+        "gitlab-team:note:pay/clients/api!118:88101",
+        "gitlab-team:mr:pay/clients/Api!118",
+        "gitlab-team:mr:pay/clients/api2!118",
+        "gitlab-team:mr:pay/clients/api",
+        "gitlab-team:mr:pay/clients/api!",
+        "gitlab-team:mr:pay/clients/api!0",
+        "gitlab-team:mr:pay/clients/api!01",
+        "gitlab-team:mr:pay/clients/api!118!119",
+        "gitlab-team:mr:pay/clients/api!118/extra",
+    ] {
+        assert!(!mr(id), "{id}");
+    }
+    assert!(is_review_project(&group));
+    assert_eq!(of::<ApplyReviewProject>(p.clone()).check(), Ok(()));
+    for bad in [
+        "gitlab:mr:pay/api!118",
+        "gitlab:project:../api",
+        "gitlab:project:pay//api",
+        "gitlab:project:/pay/api",
+        "gitlab:project:pay/api!118",
+        "gitlab:project:pay/api/",
+    ] {
+        p["change"]["project"] = json!(bad);
+        assert!(of::<ApplyReviewProject>(p.clone()).check().is_err());
+    }
+}
+
+#[test]
+fn a_review_directory_is_an_absolute_local_path_and_keeps_its_bytes() {
+    use armageddon_proto::local_api::agents::review::ReviewDirectory;
+    let path = format!("/{}", "é".repeat(2047)) + " ";
+    assert_eq!(path.len(), 4096);
+    assert_eq!(again::<ReviewDirectory>(&json!(path)), json!(path));
+    assert!(ReviewDirectory::try_from(path + "x").is_err());
+    for bad in [
+        "",
+        "/",
+        "./C",
+        "ssh://host/pay",
+        "~/api",
+        "//host/pay",
+        "/a/../b",
+        "/a/./b",
+        "/a//b",
+        "/t\0x",
+        "/A\nB",
+        "/A\u{202e}B",
+    ] {
+        assert!(serde_json::from_value::<ReviewDirectory>(json!(bad)).is_err());
+    }
 }

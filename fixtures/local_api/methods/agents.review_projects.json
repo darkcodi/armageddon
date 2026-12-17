@@ -1,0 +1,11 @@
+{
+  "request": {
+    "id": 244,
+    "method": "agents.review_projects",
+    "params": { "bridge": "gitlab" }
+  },
+  "response": {
+    "id": 244,
+    "result": { "bridge": "gitlab", "revision": "review_21", "projects": [] }
+  }
+}

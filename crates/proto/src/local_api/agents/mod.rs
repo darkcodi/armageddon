@@ -32,6 +32,7 @@
 pub mod asks;
 pub mod assistant;
 pub mod live;
+pub mod review;
 pub mod settings;
 pub mod transcript;
 

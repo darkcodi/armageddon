@@ -27,6 +27,8 @@ serde.workspace = true
 shlex.workspace = true
 
 [dev-dependencies]
+# Build a private Git repository from the two hunks in the GitLab mock.
+toml.workspace = true
 # The MCP relay's tests serve a fake host on a real endpoint.
 armageddon-agents = { workspace = true, features = ["fake"] }
 armageddon-core.workspace = true

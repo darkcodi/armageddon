@@ -114,8 +114,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         Method::WorkstreamsMarkLooked => false,
         // The local fix settings contract precedes its durable writer.
         Method::AgentsCoderProjects | Method::AgentsApplyCoderProject => false,
-        // Until the store moves a head only from the column and time the person saw.
-        Method::WorkstreamsMove => false,
         Method::Hello
         | Method::BriefingsGet
         | Method::BriefingsSeen
@@ -193,6 +191,7 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::WorkstreamsWatch
         | Method::WorkstreamsMarkShown
         | Method::WorkstreamsSetState
+        | Method::WorkstreamsMove
         | Method::CommitmentsAdd
         | Method::BridgesCheckAction
         | Method::ProposalsApprove
@@ -236,7 +235,6 @@ pub(super) async fn call(
         Params::WorkstreamsMarkLooked(_) => Err(not_served(Method::WorkstreamsMarkLooked)),
         Params::AgentsCoderProjects(_) => Err(not_served(Method::AgentsCoderProjects)),
         Params::AgentsApplyCoderProject(_) => Err(not_served(Method::AgentsApplyCoderProject)),
-        Params::WorkstreamsMove(_) => Err(not_served(Method::WorkstreamsMove)),
         // Proposal and workstream methods (`super::proposals`). Each is named, so
         // a method added to proto stops the build here.
         params @ (Params::WorkstreamsList(_)
@@ -264,6 +262,7 @@ pub(super) async fn call(
         | Params::WorkstreamsWatch(_)
         | Params::WorkstreamsMarkShown(_)
         | Params::WorkstreamsSetState(_)
+        | Params::WorkstreamsMove(_)
         | Params::CommitmentsAdd(_)
         | Params::BridgesCheckAction(_)
         | Params::DevPropose(_)

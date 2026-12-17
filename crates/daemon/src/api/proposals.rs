@@ -180,6 +180,12 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             change(ctx, None, move |s, now| s.mark_shown(&p, now)).await?;
             ok(&Empty {})
         }
+        // Between open columns only: no watch ends and no move or
+        // archived view changes, so neither the executor nor activity
+        // needs telling.
+        Params::WorkstreamsMove(p) => {
+            ok(&change(ctx, None, move |s, now| s.move_workstream(&p, now)).await?)
+        }
         Params::WorkstreamsSetState(p) => {
             let changes = ctx.changes.clone();
             let executor = ctx.executor.clone();

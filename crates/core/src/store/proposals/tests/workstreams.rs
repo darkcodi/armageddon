@@ -28,6 +28,7 @@ use crate::store::WATCH_LIFE;
 
 mod create;
 mod fixes;
+mod moves;
 mod shown;
 
 fn ts(hm: &str) -> Timestamp {

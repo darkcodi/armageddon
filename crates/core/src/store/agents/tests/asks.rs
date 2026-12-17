@@ -1136,3 +1136,37 @@ fn workstream_group_checks_waiting_asks_even_beyond_the_inbox_limit() {
         3
     );
 }
+
+/// A card whose session asks you something stays in its column: the ask
+/// leaves the workstream's time as it was, so only needs-you refuses it.
+#[test]
+fn a_card_with_an_ask_waiting_does_not_move() {
+    use armageddon_proto::local_api::ApiErrorCode;
+    use armageddon_proto::local_api::workstreams::{MoveWorkstream, WorkstreamState};
+    let mut store = Store::open_in_memory().unwrap();
+    let ws = workstream(&store, 1, "Billing", "doing");
+    let a = working(&mut store, 1, AgentRole::Coder, Some(&ws));
+    let head = |store: &Store| {
+        store
+            .workstream(&GetWorkstream { id: ws.clone() })
+            .unwrap()
+            .head
+    };
+    let before = head(&store);
+    let qa = new_ask(&a, 1, question(), "09:05");
+    store.ask(&qa, Some(&needing(&a, &qa))).unwrap();
+    let seen = head(&store);
+    assert_eq!(seen.updated_at, before.updated_at);
+    assert_eq!(seen.needs_you, 1);
+    let mv = MoveWorkstream {
+        id: ws.clone(),
+        from: seen.state,
+        to: WorkstreamState::Waiting,
+        updated_at: seen.updated_at,
+    };
+    match store.move_workstream(&mv, t("09:10").into()) {
+        Err(crate::store::CallError::Refused(e)) => assert_eq!(e.code, ApiErrorCode::Conflict),
+        other => panic!("expected a conflict, got {other:?}"),
+    }
+    assert_eq!(head(&store), seen);
+}

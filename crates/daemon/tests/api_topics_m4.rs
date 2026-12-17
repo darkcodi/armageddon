@@ -284,6 +284,54 @@ async fn carried_commitment_refreshes_only_its_workstream_even_with_an_equal_hea
     h.stop_now().await;
 }
 
+/// A drag from a Board read before the card changed is refused whole: the
+/// card stays where it is and nothing is pushed. One as read moves it.
+#[tokio::test]
+async fn a_stale_drag_is_a_conflict_that_writes_nothing() {
+    let start = jiff::Timestamp::from_nanosecond(1_797_000_000_123_456_789).unwrap();
+    let clock = Arc::new(ManualTimer::new(start));
+    let h = Harness::start(Options {
+        timer: clock.clone(),
+        ..Default::default()
+    })
+    .await;
+    let mut app = h.app().await;
+    let seen = app
+        .ok("workstreams.create", json!({"key":"one","title":"First"}))
+        .await;
+    assert_eq!(seen["state"], "next");
+    let mut sub = Sub::new(&h, "workstreams").await;
+    clock.set(start + jiff::SignedDuration::from_secs(60));
+    let get = json!({"id": seen["id"]});
+    let page = app.ok("workstreams.get", get.clone()).await;
+    let drag = |from: &str| json!({"id": seen["id"], "from": from, "to": "doing", "updated_at": seen["updated_at"]});
+    let error = app.err("workstreams.move", drag("waiting")).await;
+    assert_eq!(error["code"], "conflict", "{error}");
+    let since = seen["updated_at"].as_str().unwrap();
+    assert_eq!(
+        error["message"],
+        format!("the workstream changed since {since}")
+    );
+    assert_eq!(app.ok("workstreams.get", get.clone()).await, page);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), sub.c.push())
+            .await
+            .is_err(),
+        "a refused move pushed"
+    );
+    let moved = app.ok("workstreams.move", drag("next")).await;
+    assert_eq!(moved["state"], "doing");
+    assert_eq!(moved["updated_at"], json!(clock.now().to_string()));
+    let push = tokio::time::timeout(Duration::from_secs(3), sub.c.push())
+        .await
+        .unwrap();
+    assert_eq!(push["data"], json!({"change":"changed","workstream":moved}));
+    // The same drag again is from a column the card has left.
+    let error = app.err("workstreams.move", drag("next")).await;
+    assert_eq!(error["code"], "conflict", "{error}");
+    h.stop_now().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn each_workstream_change_is_pushed_and_one_done_leaves_the_list() {
     let (h, mut app, fake) = setup(Options::default()).await;

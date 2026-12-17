@@ -72,8 +72,8 @@ fn serious(e: &Event) -> bool {
 
 const STAMP: &str = "INSERT INTO incident_intake
  (seq,bridge_id,registration,subject,scope,event_id,revision,occurred_at,watched_since,
- settings_revision,mapping,generation,scan_id,expires,stage)
- SELECT change_seq,bridge_id,?3,subject,scope,id,revision,occurred_at,?4,?5,?6,?7,scan_id,?8,'intake'
+ settings_revision,mapping,generation,scan_id,after_scan,expires,stage)
+ SELECT change_seq,bridge_id,?3,subject,scope,id,revision,occurred_at,?4,?5,?6,?7,scan_id,(SELECT coalesce(max(seq),0) FROM scan_reports),?8,'intake'
  FROM events WHERE bridge_id=?1 AND id=?2 AND revision=1
  AND EXISTS(SELECT 1 FROM agent_intake WHERE only=1 AND cursor<change_seq)
  AND NOT EXISTS(SELECT 1 FROM scan_reports r WHERE r.bridge_id=?1 AND r.scan_id=events.scan_id)";
@@ -191,6 +191,15 @@ fn link(
     Ok(Link::Active(id.try_into().map_err(|_| corrupt())?))
 }
 
+// The event may have arrived before its report, while the cursor
+// commits afterwards. Never walk untriaged alerts at scan ingest.
+const FIRST_REPORT: &str = "UPDATE incident_intake SET confirmed=CASE WHEN scan_id IS NULL THEN
+ (SELECT r.seq FROM scan_reports r WHERE r.bridge_id=incident_intake.bridge_id
+  AND r.scope=incident_intake.scope AND r.seq>incident_intake.after_scan ORDER BY r.seq LIMIT 1)
+ ELSE (SELECT r.seq FROM scan_reports r WHERE r.bridge_id=incident_intake.bridge_id
+  AND r.scan_id=incident_intake.scan_id AND r.seq>incident_intake.after_scan) END
+ WHERE seq=?1 AND stage='intake' AND confirmed IS NULL";
+
 pub(super) fn select(
     conn: &Connection,
     row: &IntakeEvent,
@@ -201,6 +210,7 @@ pub(super) fn select(
     if !serious(e) || row.history || row.answered {
         return Ok(false);
     }
+    conn.prepare_cached(FIRST_REPORT)?.execute([row.seq])?;
     let Some(bound) = source::binding(conn, row.seq, "intake", at)? else {
         return Ok(false);
     };
@@ -320,6 +330,8 @@ fn investigation_read_and_invalidation_use_bounded_indexes() {
         (LINKS, "PRIMARY KEY"),
         (PAGE, "incident_stage"),
         (EXPIRING, "incident_expiry"),
+        (FIRST_REPORT,"scan_reports_by_scope"),
+        (FIRST_REPORT,"sqlite_autoindex_scan_reports"),
         (source::SOURCE, "PRIMARY KEY"),
         (source::CHANNEL, "sqlite_autoindex_scopes"),
         (evidence::CHANGES, "incident_transitions"),
@@ -328,7 +340,7 @@ fn investigation_read_and_invalidation_use_bounded_indexes() {
         (evidence::TRIGGER, "events_by_change"),
         ("SELECT 1 FROM incident_intake WHERE confirmed=?1 AND stage='ready'", "incident_confirmed"),
         ("SELECT seq FROM incident_intake WHERE bridge_id=?1 AND scope=?2 AND (scan_id IS NULL OR scan_id=?3)
-           AND confirmed IS NULL AND stage IN ('intake','waiting')", "incident_waiting"),
+           AND stage='waiting'", "incident_waiting"),
     ];
     for (sql, index) in plans {
         let sql = sql.replace("{EVENT_COLUMNS}", crate::store::events::EVENT_COLUMNS);

@@ -30,6 +30,7 @@ DROP TRIGGER incident_linked;
 DROP TRIGGER incident_edited;
 DROP TRIGGER incident_cursor;
 DROP TRIGGER incident_scan;
+DROP TRIGGER incident_confirm;
 DROP TABLE incident_intake;
 DROP TABLE incident_watches;
 DROP INDEX incident_transitions;

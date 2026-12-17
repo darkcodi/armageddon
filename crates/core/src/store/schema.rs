@@ -2294,7 +2294,7 @@ CREATE TABLE incident_intake (
  revision INTEGER NOT NULL CHECK(revision=1), occurred_at INTEGER NOT NULL,
  watched_since INTEGER NOT NULL, settings_revision INTEGER NOT NULL,
  mapping TEXT, generation INTEGER CHECK(generation>0),
- scan_id TEXT, confirmed INTEGER REFERENCES scan_reports(seq),
+ scan_id TEXT, after_scan INTEGER NOT NULL, confirmed INTEGER REFERENCES scan_reports(seq),
  expires INTEGER NOT NULL, workstream TEXT REFERENCES workstreams(id),
  stage TEXT NOT NULL CHECK(stage IN ('intake','waiting','ready','stale','superseded','resolved','expired')),
  CHECK((mapping IS NULL)=(generation IS NULL)),
@@ -2302,7 +2302,7 @@ CREATE TABLE incident_intake (
  UNIQUE(bridge_id,event_id)
 ) STRICT;
 CREATE INDEX incident_waiting ON incident_intake(bridge_id,scope,scan_id)
- WHERE confirmed IS NULL AND stage IN ('intake','waiting');
+ WHERE stage='waiting';
 CREATE INDEX incident_confirmed ON incident_intake(confirmed) WHERE confirmed IS NOT NULL;
 CREATE INDEX incident_stage ON incident_intake(stage,seq);
 CREATE INDEX incident_active ON incident_intake(bridge_id,subject,scope)
@@ -2418,13 +2418,21 @@ BEGIN
  UPDATE incident_watches SET complete_until=NEW.window_to
  WHERE bridge_id=NEW.bridge_id AND scope=NEW.scope AND NEW.status='complete' AND NEW.request_id IS NULL
  AND (complete_until IS NULL OR NEW.window_to>complete_until);
- UPDATE incident_intake SET
-   stage=CASE WHEN NEW.received_at>=expires THEN 'expired'
-              WHEN NEW.request_id IS NOT NULL OR NEW.status='failed'
-                OR NEW.window_from>occurred_at OR NEW.window_to<=occurred_at THEN 'stale'
-              WHEN stage='waiting' THEN 'ready' ELSE stage END,
-   confirmed=NEW.seq
+ -- Only already-triaged waits (at most 256). Earlier reports are
+ -- found by sequence or scan id when triage reaches the observation.
+ UPDATE incident_intake SET confirmed=NEW.seq
  WHERE bridge_id=NEW.bridge_id AND scope=NEW.scope AND (scan_id IS NULL OR scan_id=NEW.scan_id)
- AND confirmed IS NULL AND stage IN ('intake','waiting');
+ AND stage='waiting';
+END;
+CREATE TRIGGER incident_confirm AFTER UPDATE OF confirmed ON incident_intake
+WHEN NEW.confirmed IS NOT NULL AND OLD.confirmed IS NULL
+BEGIN
+ UPDATE incident_intake SET stage=(
+    SELECT CASE WHEN r.received_at>=NEW.expires THEN 'expired'
+                WHEN r.request_id IS NOT NULL OR r.status='failed'
+                  OR r.scope<>NEW.scope OR r.window_from>NEW.occurred_at OR r.window_to<=NEW.occurred_at THEN 'stale'
+                WHEN NEW.stage='waiting' THEN 'ready' ELSE NEW.stage END
+    FROM scan_reports r WHERE r.seq=NEW.confirmed)
+ WHERE seq=NEW.seq;
 END;
 "#;

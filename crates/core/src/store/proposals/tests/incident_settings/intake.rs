@@ -523,7 +523,10 @@ fn cursor_rollback_and_two_writers_leave_one_exact_investigation() {
     assert!(s.incident_work(None, 25).unwrap().keys.is_empty());
     push(&mut s, alert("a", "11:20"));
     start(&mut s);
-    assert_eq!(s.incident_work(None, 25).unwrap().keys, [key.clone()]);
+    assert_eq!(
+        s.incident_work(None, 25).unwrap().keys,
+        std::slice::from_ref(&key)
+    );
     assert!(s.incident_evidence(&key, t("11:25")).unwrap().is_some());
     assert!(
         s.record_triage_with_incidents(&update, |_| false, |_| true)
@@ -711,4 +714,30 @@ fn a_sender_change_begins_a_new_watch_even_when_the_scope_is_unchanged() {
     report(&mut s, "one", "partial");
     assert!(!commit(&mut s).incidents);
     assert_eq!(count(&s, "incident_intake"), 0);
+}
+
+#[test]
+fn a_scan_never_walks_the_untriaged_backlog_and_the_first_report_still_wins() {
+    let mut s = ready();
+    start(&mut s);
+    let mut named = alert("named", "11:21");
+    named["scan_id"] = json!("target");
+    let mut untitled = alert("unnamed", "11:21");
+    untitled["subject"] = json!("splunk:search:other/latency");
+    push(&mut s, named);
+    push(&mut s, untitled);
+    s.connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER no_backlog BEFORE UPDATE ON incident_intake
+       WHEN OLD.stage='intake' BEGIN SELECT RAISE(ABORT,'walked pre-triage backlog'); END;",
+        )
+        .unwrap();
+    assert!(!report(&mut s, "initial", "failed"));
+    assert!(!report(&mut s, "target", "partial"));
+    s.connection()
+        .execute_batch("DROP TRIGGER no_backlog")
+        .unwrap();
+    assert!(commit(&mut s).incidents);
+    assert_eq!(stage(&s, "named"), "ready");
+    assert_eq!(stage(&s, "unnamed"), "stale");
 }

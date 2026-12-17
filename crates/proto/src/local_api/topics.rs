@@ -13,6 +13,7 @@
 //! | `agents` | an [`AgentList`]: the sessions not ended, and the newest ended page | [`AgentsChange`]: a session came or changed, or was removed |
 //! | `agent:<id>` | an [`AgentSession`]: its head and newest entries | [`SessionChange`]: its head changed, or an entry came or changed |
 //! | `briefings` | [`BriefingsDue`]: the briefing due, if one is | [`BriefingsDue`], whole: one came due, was seen, or the settings changed it |
+//! | `pins` | every [`Pin`](super::pins::Pin), as a [`PinList`] | [`PinsChange`]: a pin came or changed, whole, or was removed |
 //!
 //! Every snapshot and push is brought within its bounds by its type's `fit` first
 //! ([`bounds`](super::bounds)). A workstream's page asks `workstreams.get` again when a push for it comes on `workstreams`, as
@@ -39,6 +40,7 @@ use super::briefings::BriefingsDue;
 use super::coverage::ScopeSummary;
 use super::ids::{SessionId, WorkstreamId};
 use super::inbox::{Inbox, InboxChange, Notice};
+use super::pins::{PinList, PinsChange};
 use super::wire::{LAGGED, Push};
 use super::workstreams::{WorkstreamHead, WorkstreamList};
 
@@ -57,6 +59,7 @@ pub enum Topic {
     /// `agent:<id>`: one session's head and transcript.
     Agent(SessionId),
     Briefings,
+    Pins,
 }
 
 const BRIDGE_LOG: &str = "bridge_log:";
@@ -75,6 +78,7 @@ impl fmt::Display for Topic {
             Self::Agents => f.write_str("agents"),
             Self::Agent(id) => write!(f, "{AGENT}{id}"),
             Self::Briefings => f.write_str("briefings"),
+            Self::Pins => f.write_str("pins"),
         }
     }
 }
@@ -92,6 +96,7 @@ impl FromStr for Topic {
             "notifications" => Ok(Self::Notifications),
             "agents" => Ok(Self::Agents),
             "briefings" => Ok(Self::Briefings),
+            "pins" => Ok(Self::Pins),
             _ => {
                 if let Some(id) = text.strip_prefix(BRIDGE_LOG) {
                     id.parse().map(Self::BridgeLog)
@@ -169,6 +174,7 @@ impl Subscribed {
                 (Topic::Agent(id.clone()), serde_json::to_value(session)?)
             }
             Snapshot::Briefings(due) => (Topic::Briefings, serde_json::to_value(due)?),
+            Snapshot::Pins(list) => (Topic::Pins, serde_json::to_value(list)?),
         };
         Ok(Self {
             topic,
@@ -191,6 +197,7 @@ impl Subscribed {
             Topic::Agents => Snapshot::Agents(Box::new(from_value(value)?)),
             Topic::Agent(id) => Snapshot::Agent(id.clone(), Box::new(from_value(value)?)),
             Topic::Briefings => Snapshot::Briefings(from_value(value)?),
+            Topic::Pins => Snapshot::Pins(Box::new(from_value(value)?)),
         })
     }
 }
@@ -209,6 +216,7 @@ pub enum Snapshot {
     Agents(Box<AgentList>),
     Agent(SessionId, Box<AgentSession>),
     Briefings(BriefingsDue),
+    Pins(Box<PinList>),
 }
 
 /// A push's `data` on `bridges`: `{"change": "changed", "bridge": {...}}` or
@@ -262,6 +270,7 @@ pub enum PushData {
     Agents(AgentsChange),
     Agent(SessionId, SessionChange),
     Briefings(BriefingsDue),
+    Pins(PinsChange),
 }
 
 impl Push {
@@ -284,6 +293,7 @@ impl Push {
                 (Topic::Agent(id.clone()), serde_json::to_value(change)?)
             }
             PushData::Briefings(due) => (Topic::Briefings, serde_json::to_value(due)?),
+            PushData::Pins(change) => (Topic::Pins, serde_json::to_value(change)?),
         };
         Ok(Self {
             topic,
@@ -306,6 +316,7 @@ impl Push {
             Topic::Agents => PushData::Agents(from_value(value)?),
             Topic::Agent(id) => PushData::Agent(id.clone(), from_value(value)?),
             Topic::Briefings => PushData::Briefings(from_value(value)?),
+            Topic::Pins => PushData::Pins(from_value(value)?),
         })
     }
 }

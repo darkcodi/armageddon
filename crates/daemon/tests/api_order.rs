@@ -82,7 +82,10 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
             "workstreams.mark_looked",
             "dev.propose",
             "agents.coder_projects",
-            "agents.apply_coder_project"
+            "agents.apply_coder_project",
+            "pins.list",
+            "pins.unpin",
+            "pins.press"
         ]
     );
     for method in [Method::AgentsCoderProjects, Method::AgentsApplyCoderProject] {

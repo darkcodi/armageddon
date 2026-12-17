@@ -114,6 +114,8 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         Method::WorkstreamsMarkLooked => false,
         // The local fix settings contract precedes its durable writer.
         Method::AgentsCoderProjects | Method::AgentsApplyCoderProject => false,
+        // Pins' wire precedes their store.
+        Method::PinsList | Method::PinsUnpin | Method::PinsPress => false,
         Method::Hello
         | Method::BriefingsGet
         | Method::BriefingsSeen
@@ -235,6 +237,9 @@ pub(super) async fn call(
         Params::WorkstreamsMarkLooked(_) => Err(not_served(Method::WorkstreamsMarkLooked)),
         Params::AgentsCoderProjects(_) => Err(not_served(Method::AgentsCoderProjects)),
         Params::AgentsApplyCoderProject(_) => Err(not_served(Method::AgentsApplyCoderProject)),
+        Params::PinsList(_) => Err(not_served(Method::PinsList)),
+        Params::PinsUnpin(_) => Err(not_served(Method::PinsUnpin)),
+        Params::PinsPress(_) => Err(not_served(Method::PinsPress)),
         // Proposal and workstream methods (`super::proposals`). Each is named, so
         // a method added to proto stops the build here.
         params @ (Params::WorkstreamsList(_)

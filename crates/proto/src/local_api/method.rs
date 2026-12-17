@@ -37,6 +37,7 @@ use super::coverage::{CoverageReport, GetCoverage};
 use super::dev::{DevPropose, Proposed};
 use super::events::{FoundEvent, GetEvent, SearchEvents, SearchResult};
 use super::hello::{ClientHello, HelloResult};
+use super::pins::{ListPins, Pin, PinList, PressPin, UnpinPin};
 use super::proposals::{
     AcceptSuggestion, AnswerUnknown, Approve, ApproveGroup, ApproveWorkstream, CancelCountdown,
     DeferProposal, DeferSuggestions, DismissProposal, EditAndApprove, GetProposal,
@@ -319,6 +320,12 @@ methods! {
     AttentionSet = "attention.set", Decide, SetAttention => Attention;
     BriefingsSeen = "briefings.seen", Decide, SeenBriefing => Empty;
     FirstRunDone = "first_run.done", Decide, FinishFirstRun => Empty;
+    // M9: pins.
+    PinsList = "pins.list", Read, ListPins => PinList;
+    /// Only lessens what you see, as dismissing does.
+    PinsUnpin = "pins.unpin", Operate, UnpinPin => Empty;
+    /// Answers the pin's owner for you, as answering its question does.
+    PinsPress = "pins.press", Decide, PressPin => Pin;
 }
 
 impl fmt::Display for Method {

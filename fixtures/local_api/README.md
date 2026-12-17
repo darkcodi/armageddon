@@ -25,7 +25,7 @@ briefings of Tuesday 15 December, and first run done.
 | Folder | Each file |
 | --- | --- |
 | `methods/` | One per method, named after it: `{"request": <line>, "response": <line>}` |
-| `errors/` | One per error code, named after it, and more of a code as `code.case.json` (a proposal's `conflict`, a group's, a session already live, an ask already answered, Attention's at a stale revision, a workstream moved from a board that changed, a packet's `invalid_params`, a `git.push` level other than ask or never, an `unavailable` for each `keyring` value): `{"request": <line>, "response": <line>}` |
+| `errors/` | One per error code, named after it, and more of a code as `code.case.json` (a proposal's `conflict`, a group's, a session already live, an ask already answered, Attention's at a stale revision, a workstream moved from a board that changed, a pin pressed at a version gone, a packet's `invalid_params`, a `git.push` level other than ask or never, an `unavailable` for each `keyring` value): `{"request": <line>, "response": <line>}` |
 | `topics/` | One per topic: the `subscribe` request and response, then `"pushes"` in order; `lagged.json` holds a lagged line |
 | `objects/bridge-states.json` | Every `BridgeStatus`, each exit kind and each blocked reason, and `unreachable` by a refused token |
 | `objects/log-lines.json` | Both bridge streams, and every daemon event and stop reason |
@@ -38,6 +38,9 @@ briefings of Tuesday 15 December, and first run done.
 | `objects/transcript.json` | Every transcript entry and every tool call, each with the glyph its row draws (`null` for an entry that isn't a call) |
 | `objects/asks.json` | Every permission request's call and rule, every question, every ask state and every answer; `agent-question`'s question |
 | `objects/briefings.json` | The morning's briefing and the end of day's |
+| `objects/pins.json` | `pins`' six pins at 11:24, in its order: On-call by the Investigator, Sprint 48 by Jira, the Coder's two questions, My MRs by GitLab, Today by you and the Coder's plan; the same in `pins.list` and the `pins` topic |
+| `objects/pin-blocks.json` | `pins-blocks`' library, one block of each kind in its order (two sections, and the choice before and after) |
+| `objects/pin-set.json` | The Coder's `pin_set` for its plan: the plan pin's own blocks |
 | `objects/source-lapses.json` | Activity's `source` items: a lapse still behind, one recovered, and one that ended when its source stopped being watched |
 
 Every file is in canonical form: read as its type and written back, it gives the same JSON. The
@@ -60,6 +63,8 @@ each.
 
 | The frame shows | The fixtures have | Why |
 | --- | --- | --- |
+| The Coder's "Round half-even or half-up?" on the Billing pin since 11:12 (pins), and as its question at 11:24:30 (agent-question) | Both: the pin's choice in `objects/pins.json`, the ask in `objects/asks.json` | A pin's choice never blocks its agent; `ask_user` is the road that does |
+| On-call's last line, a bell, "Alert firing since 11:02 · /payments/authorize leads" (pins) | A list of one item, the `alert` glyph and its note | The block library has no such line; where the note sits is the app's |
 | Drafter idle (workstream), "Coder finished the rounding fix" (workstream-full), "Reviewer finished pay/api!118" (activity) | Nothing | A workstream's page and Activity don't show sessions yet |
 | The Billing coder working at 11:24 (agents), asking "Round once…" for 2 min (agent-question), and asking "keep the old column?" for 14 min (inbox-many) | `agents` has it working, the column question answered at 11:19 (`agents.transcript`); the rounding question is in `objects/asks.json`, asked at 11:24:30; inbox-many's moment has the column question waiting (`inbox-many.json`, `objects/asks.json`) | The frames are three moments; the topics keep `agents`' |
 | "Ran cargo test -p billing · 1 failed" (agent-question) | The run's exit status, 101 | Counting failed tests would mean reading their output; the app shows the run as failed |

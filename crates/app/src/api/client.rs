@@ -757,6 +757,8 @@ impl Client {
                 self.due = page.due;
                 self.due_epoch += 1;
             }
+            // The Pins page is a later item.
+            Snapshot::Pins(_) => {}
         }
         if let Some(watch) = self.watched.get_mut(&topic) {
             watch.seq = Some(seq);
@@ -881,7 +883,7 @@ fn apply(
         PushData::Agents(change) => return sessions.change(change),
         PushData::Agent(id, change) => sessions.push(&id, change),
         PushData::Activity(item) => activity.push(item),
-        PushData::Notifications(_) | PushData::Briefings(_) => {}
+        PushData::Notifications(_) | PushData::Briefings(_) | PushData::Pins(_) => {}
     }
     false
 }
@@ -1113,7 +1115,10 @@ mod tests {
                 FocusStart,
                 AttentionSet,
                 BriefingsSeen,
-                FirstRunDone
+                FirstRunDone,
+                PinsList,
+                PinsUnpin,
+                PinsPress
             );
             let name = file.display();
             assert_eq!(result, golden["response"]["result"], "{name}: the result");

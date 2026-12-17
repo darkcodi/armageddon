@@ -462,6 +462,13 @@ impl Conn {
                     },
                 )
             }
+            // Pins' wire precedes their store.
+            Topic::Pins => {
+                return Some(Response::error(
+                    id,
+                    ApiError::new(ApiErrorCode::Unavailable, "pins aren't served yet"),
+                ));
+            }
             Topic::BridgeLog(bridge) => {
                 if ctx.registry.get(bridge).is_none() {
                     return Some(Response::error(

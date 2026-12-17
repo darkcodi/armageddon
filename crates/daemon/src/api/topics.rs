@@ -204,7 +204,7 @@ impl Which {
             Topic::Agents => Some(Self::Agents),
             Topic::Agent(id) => Some(Self::Agent(id.clone())),
             Topic::Briefings => Some(Self::Briefings),
-            Topic::BridgeLog(_) => None,
+            Topic::BridgeLog(_) | Topic::Pins => None,
         }
     }
 }

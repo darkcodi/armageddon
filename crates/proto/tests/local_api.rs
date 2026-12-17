@@ -104,6 +104,7 @@ fn result_again(method: Method, value: &Value) -> Value {
     use armageddon_proto::local_api::coverage::GetCoverage;
     use armageddon_proto::local_api::dev::DevPropose;
     use armageddon_proto::local_api::events::{GetEvent, SearchEvents};
+    use armageddon_proto::local_api::pins::{ListPins, PressPin, UnpinPin};
     use armageddon_proto::local_api::proposals::*;
     use armageddon_proto::local_api::recent::{CheckAction, GetRecent};
     use armageddon_proto::local_api::search::SearchQuery;
@@ -210,6 +211,9 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::AttentionSet => of::<SetAttention>(value),
         Method::BriefingsSeen => of::<SeenBriefing>(value),
         Method::FirstRunDone => of::<FinishFirstRun>(value),
+        Method::PinsList => of::<ListPins>(value),
+        Method::PinsUnpin => of::<UnpinPin>(value),
+        Method::PinsPress => of::<PressPin>(value),
     }
 }
 
@@ -1007,6 +1011,8 @@ fn unknown_fields_are_ignored_everywhere() {
         "objects/source-lapses.json",
     );
     each_with_unknown::<armageddon_proto::local_api::Briefing>("objects/briefings.json");
+    each_with_unknown::<armageddon_proto::local_api::pins::Pin>("objects/pins.json");
+    each_with_unknown::<armageddon_proto::local_api::pins::Block>("objects/pin-blocks.json");
 }
 
 /// Plan §3.3's table: read for what you can see; operate for scan now, test, restart and
@@ -1111,6 +1117,9 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("attention.set", Decide),
         ("briefings.seen", Decide),
         ("first_run.done", Decide),
+        ("pins.list", Read),
+        ("pins.unpin", Operate),
+        ("pins.press", Decide),
     ];
     assert_eq!(table.len(), Method::ALL.len());
     for (name, capability) in table {
@@ -1816,12 +1825,14 @@ fn workstream_approval_requires_the_authority_workstream_and_each_review() {
 fn the_params_pass_their_checks() {
     use armageddon_proto::local_api::autonomy::SetAutonomy;
     use armageddon_proto::local_api::dev::DevPropose;
+    use armageddon_proto::local_api::pins::PressPin;
     use armageddon_proto::local_api::proposals::{
         DeferProposal, EditAndApprove, RejectProposal, SaveDraft, SendFeedback,
     };
     use armageddon_proto::local_api::workstreams::{AddCommitment, AddNote, AddWatch};
 
     assert_eq!(of::<DevPropose>(params_in("dev.propose")).check(), Ok(()));
+    assert_eq!(of::<PressPin>(params_in("pins.press")).check(), Ok(()));
     assert_eq!(of::<AddNote>(params_in("workstreams.note")).check(), Ok(()));
     assert_eq!(
         of::<AddWatch>(params_in("workstreams.watch")).check(),
@@ -4108,4 +4119,109 @@ mod incident_settings {
         row["channels"][MAX_SCOPES]["bridge"] = channels[0]["bridge"].clone();
         assert!(of::<IncidentSettings>(row).check().is_err());
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// M9: pins.
+
+/// The `pins` frame's six pins at 11:24, the same in `pins.list`, the topic and its pushes: each
+/// within its bounds, waiting on you as its blocks say. Its press and unpin are what the pushes
+/// show, and pressing the version already answered is `conflict`.
+#[test]
+fn the_pins_frame_is_one_story_across_its_fixtures() {
+    use PinKind::{Agent, MyMrs, OnCall, Sprint, Today};
+    use armageddon_proto::local_api::pins::{
+        Pin, PinKind, PinList, PinsChange, PressError, PressPin, UnpinPin,
+    };
+
+    let pins: Vec<Pin> = of(read(&fixtures().join("objects/pins.json")));
+    let list = PinList { pins: pins.clone() };
+    assert_eq!(list.check(), Ok(()));
+    let kinds: Vec<&PinKind> = pins.iter().map(|p| &p.kind).collect();
+    assert_eq!(kinds, [&OnCall, &Sprint, &Agent, &MyMrs, &Today, &Agent]);
+    let waits: Vec<bool> = pins.iter().map(|p| p.waits_on_you).collect();
+    assert_eq!(waits, [false, false, true, false, false, true]);
+    let wide: Vec<bool> = pins.iter().map(|p| p.wide).collect();
+    assert_eq!(wide, [true, false, false, true, false, false]);
+    assert_eq!(of::<PinList>(result_of("pins.list")), list);
+
+    let press: PressPin = of(params_in("pins.press"));
+    let mut pressed = pins.iter().find(|p| p.id == press.pin).unwrap().clone();
+    pressed.press(&press).unwrap();
+    assert_eq!(of::<Pin>(result_of("pins.press")), pressed);
+    assert!(pressed.waits_on_you, "the flag question is still open");
+
+    let topic = read(&fixtures().join("topics/pins.json"));
+    let snapshot: PinList = of(topic["response"]["result"]["snapshot"].clone());
+    assert_eq!(snapshot, list);
+    let pushes: Vec<PinsChange> = topic["pushes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| of(p["data"].clone()))
+        .collect();
+    let unpin: UnpinPin = of(params_in("pins.unpin"));
+    assert_eq!(
+        pushes,
+        [
+            PinsChange::Changed {
+                pin: Box::new(pressed.clone())
+            },
+            PinsChange::Removed { id: unpin.pin }
+        ]
+    );
+
+    let fixture = read(&fixtures().join("errors/conflict.pin.json"));
+    let stale: PressPin = of(fixture["request"]["params"].clone());
+    assert_eq!(stale.version, press.version);
+    assert_eq!(pressed.clone().press(&stale), Err(PressError::Conflict));
+}
+
+/// The `pins-blocks` frame: every block there is, each within its bounds, and the Coder's
+/// `pin_set` for its plan is the plan pin's own blocks.
+#[test]
+fn the_block_library_has_every_block() {
+    use armageddon_proto::local_api::pins::{Block, Pin, SetPin};
+
+    let blocks: Vec<Value> = of(read(&fixtures().join("objects/pin-blocks.json")));
+    let template = read(&fixtures().join("objects/pins.json"))[0].clone();
+    let mut tags = BTreeSet::new();
+    for block in &blocks {
+        tags.insert(block["block"].as_str().unwrap().to_owned());
+        let mut pin = template.clone();
+        pin["blocks"] = json!([block]);
+        let mut pin: Pin = of(pin);
+        pin.waits_on_you = pin.waiting();
+        assert_eq!(pin.check(), Ok(()), "{block}");
+        assert_ne!(of::<Block>(block.clone()), Block::Unknown);
+    }
+    let every = [
+        "stat",
+        "progress",
+        "pills",
+        "table",
+        "list",
+        "chart",
+        "facts",
+        "text",
+        "section",
+        "input",
+        "buttons",
+        "choice",
+        "checklist",
+        "flow",
+    ];
+    assert_eq!(tags, every.iter().map(|t| (*t).to_owned()).collect());
+    let styles: BTreeSet<&str> = blocks.iter().filter_map(|b| b["style"].as_str()).collect();
+    assert_eq!(styles, ["area", "bar", "line"].into_iter().collect());
+
+    let set: SetPin = of(read(&fixtures().join("objects/pin-set.json")));
+    assert_eq!(set.check(), Ok(()));
+    let pins: Vec<Pin> = of(read(&fixtures().join("objects/pins.json")));
+    let plan = pins.iter().find(|p| p.title == set.title).unwrap();
+    assert_eq!(plan.blocks, set.blocks);
+    assert_eq!(
+        plan.workstream.as_ref().map(|w| &w.id),
+        set.workstream.as_ref()
+    );
 }

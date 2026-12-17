@@ -138,6 +138,7 @@ impl PermissionView for Snapshot {
             | Self::Activity(_)
             | Self::Workstreams(_)
             | Self::Briefings(_)
+            | Self::Pins(_)
             | Self::BridgeLog(..) => {}
         }
     }

@@ -69,6 +69,13 @@ checked_string! {
 }
 
 checked_string! {
+    /// A pin on the Pins page: `pin_` and a ULID.
+    pub struct PinId;
+    check = |value| check_prefixed_ulid(value, "pin id", "pin_");
+    schema = {"type": "string", "pattern": "^pin_[A-Za-z0-9]{26}$"};
+}
+
+checked_string! {
     /// An agent's ask, a permission request's or a question's: `ask_` and a ULID.
     pub struct AskId;
     check = |value| check_prefixed_ulid(value, "ask id", "ask_");

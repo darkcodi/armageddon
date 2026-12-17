@@ -624,6 +624,8 @@ Each frame is `mock/png/<frame>.dark.png` and `mock/png/<frame>.light.png`, at 2
 | [`pins`](mock/png/pins.dark.png) | 1440×900 | Pins · live panels |
 | [`pins-blocks`](mock/png/pins-blocks.dark.png) | 1440×1680 | Pin blocks |
 
+A press on a pin only answers its agent. Anything it leads to comes as its own card.
+
 ### P1 · Settings
 
 | Frame | Size | What it shows |

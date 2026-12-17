@@ -26,7 +26,8 @@
 //! - **the person's own**: notes, commitments, a reject's reason, feedback, an edited payload, a
 //!   rule's name, a workstream's title;
 //! - **agent text**, from an agent or a playbook: a proposal's [`Packet`] and payload, a
-//!   suggestion's goal and a suggested rule's name, a chart's title; and from a session
+//!   suggestion's goal and a suggested rule's name, a chart's title, a pin's title and blocks
+//!   ([`pins`]); and from a session
 //!   ([`agents`]): its words, its summary, why it failed in its own words, its tool calls'
 //!   input, the diffs it made, the calls it asks to make and the questions it asks. The app
 //!   shows it as data, attributed to who prepared it, never in its own voice.
@@ -50,6 +51,7 @@ pub mod ids;
 pub mod inbox;
 pub mod method;
 pub mod paths;
+pub mod pins;
 pub mod proposals;
 pub mod recent;
 pub mod search;
@@ -74,7 +76,8 @@ pub use coverage::{ScopeCoverage, ScopeHealth, ScopeSummary, Segment};
 pub use hello::{ClientHello, ClientKind, DecideRefused, HelloResult};
 pub use ids::{
     ActivityId, AskId, CoderMappingId, CommitmentId, Cursor, DeferralId, IncidentMappingId, LiveId,
-    ModelName, NoteId, ProposalId, ReviewMappingId, RuleId, SessionId, WatchId, WorkstreamId,
+    ModelName, NoteId, PinId, ProposalId, ReviewMappingId, RuleId, SessionId, WatchId,
+    WorkstreamId,
 };
 pub use inbox::{AskedKind, Behind, HealthKind, Inbox, InboxChange, Notice, NoticeKind, Summary};
 pub use method::{Call, Capability, Empty, Method, Params};

@@ -5,9 +5,9 @@
 //! | --- | --- |
 //! | Queued | queued again, oldest first |
 //! | Working, or NeedsYou with a permission (a process was alive) | its open tool rows cut; resumed with the daemon's line ([`super::store::RESTARTED`]), shown as a `resumed` entry. Its tool calls are safe to repeat |
-//! | …the same, with a question of its run waiting beside the permission | its open tool rows cut; needing you for the question, in one write. The daemon's line goes in the turn your answer starts |
+//! | NeedsYou with a running process and a waiting question, whichever ask is first | its open tool rows cut; needing you for the question. The daemon's line goes in the turn your answer starts |
 //! | …the same, already resumed after a restart in this run | its open tool rows cut; Failed{Interrupted}, with Retry: no resume loop across crashes |
-//! | Idle, NeedsYou with a question, Live | unchanged: no process was alive. Live keeps its live id, and the app reconciles on connecting |
+//! | Idle, NeedsYou with a question at rest, Live | unchanged: no headless process was alive. Live keeps its live id, and the app reconciles on connecting |
 //!
 //! Every `bridge_request` a session waits on is asked again by its key. One that can't be is
 //! no longer waited on, and the session is told: an Idle one runs with that line, any other
@@ -95,7 +95,11 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
         }
         let had_process = match &rec.state {
             SessionState::Working { .. } => true,
-            SessionState::NeedsYou { ask } => matches!(ask.what, AskWhat::Permission(_)),
+            // A question can be first while its tool call is still running.
+            // Once parked, it stays first but no longer has a running_since.
+            SessionState::NeedsYou { ask } => {
+                rec.running_since.is_some() || matches!(ask.what, AskWhat::Permission(_))
+            }
             _ => false,
         };
         if had_process {

@@ -1776,3 +1776,56 @@ async fn ask_time_on_a_permission_withdrawn_by_restart() {
     let (x, id, _) = restarted(false, false).await;
     check_ask_time(&x, &id);
 }
+
+#[tokio::test]
+async fn a_restart_cuts_a_running_question_once_even_if_the_question_is_in_front() {
+    use armageddon_proto::local_api::agents::transcript::OutcomeStatus;
+
+    let gate = Gate::new();
+    let x = world(vec![turns(vec![vec![
+        Step::Emit(AgentEvent::ToolCall {
+            id: "t1".into(),
+            name: "mcp__armageddon__ask_user".into(),
+            input: json!({"question": "Which total?"}),
+        }),
+        Step::Gate(gate.clone()),
+    ]])])
+    .await;
+    let id = x.start().await;
+    x.until(&id, |s| {
+        matches!(s, SessionState::Working { doing: Some(_) })
+    })
+    .await;
+    x.ask_user(0, "Which total?", &[]).await.unwrap();
+    let ask = x.needs_you_for_question(&id).await;
+    let before = x.store.record(&id).unwrap();
+    assert!(before.running_since.is_some());
+    assert_eq!(before.open_tools.len(), 1);
+    let interrupted = x.store.copy();
+    gate.open();
+    x.no_tasks().await;
+
+    let y = world_in(vec![], interrupted, HOUR, x.dir.clone()).await;
+    let z = world_in(vec![replies()], y.store.copy(), HOUR, x.dir.clone()).await;
+    for host in [&y, &z] {
+        let r = host.store.record(&id).unwrap();
+        assert_eq!(r.running_since, None);
+        assert!(r.cut_mid_turn && r.resumed_after_restart);
+        assert!(r.open_tools.is_empty());
+        assert_eq!(r.question, before.question);
+        assert!(matches!(r.state, SessionState::NeedsYou{ask: a} if a.id==ask));
+        assert_eq!(r.queued_turn.unwrap().text, RESTARTED);
+        assert!(host.launcher.launched().is_empty());
+        assert!(
+            matches!(&host.entries(&id)[..], [EntryWhat::Tool{outcome:Some(o),took_ms:None,..}] if o.status==OutcomeStatus::Cut)
+        );
+    }
+    assert_eq!(count(&y.store.calls(), "update"), 1);
+    assert_eq!(count(&z.store.calls(), "update"), 0);
+    z.answer_question(&ask, words("Rounded")).await.unwrap();
+    assert_eq!(z.at_rest(&id).await.state, SessionState::Idle);
+    let sent = z.sent();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].starts_with(&format!("{RESTARTED}\n\n{QUESTION_ANSWERED}")));
+    assert_eq!(sent[0].matches(RESTARTED).count(), 1);
+}

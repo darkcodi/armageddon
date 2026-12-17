@@ -6,19 +6,18 @@ use armageddon_proto::events::{Event, FieldValue};
 use armageddon_proto::hello::Account;
 use armageddon_proto::local_api::bridges::HelloFacts;
 use armageddon_proto::local_api::proposals::{ActionDetail, Proposal, What};
-use armageddon_proto::payloads::{Assignee, Side, StandardPayload, TextFormat};
-use armageddon_proto::requests::{ChangeDiffResult, ObjectResult};
+use armageddon_proto::payloads::{Assignee, StandardPayload, TextFormat};
+use armageddon_proto::requests::ObjectResult;
 use armageddon_proto::{Actor, BridgeId, Ref};
 use gpui::prelude::FluentBuilder as _;
-use gpui::{
-    AnyElement, App, Hsla, IntoElement, ParentElement as _, SharedString, Styled as _, div, px,
-};
+use gpui::{AnyElement, App, Hsla, IntoElement, ParentElement as _, Styled as _, div, px};
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde_json::Value;
 
 pub use crate::inbox::flow::Unfold;
+use crate::inbox::inline;
 use crate::inbox::look::{self, cut, lozenge, message, message_time, preview_box, rich, separator};
 use crate::inbox::markdown::{self, Block};
 use crate::inbox::reactions;
@@ -129,7 +128,7 @@ pub fn next_assignee(to: &Assignee, hello: Option<&HelloFacts>) -> (String, Stri
 /// How a preview is shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct View {
-    /// The states sheet's small card: your part alone, 16 in, 13 px.
+    /// The states sheet's small card, 16 in, 13 px.
     pub compact: bool,
     /// ⋯ › Show raw: the text as it will be sent.
     pub raw: bool,
@@ -217,27 +216,79 @@ pub fn raw_source(f: &Facts) -> Option<String> {
 
 /// The preview: exactly what will be sent, where it lands.
 pub fn preview(f: &Facts, view: View, hooks: Hooks, cx: &App) -> AnyElement {
+    // Activity removes the packet's diff from historical receipts.
+    let review = if f.detail().is_some_and(|d| d.context.diff.is_some()) {
+        inline::check(f.proposal, None)
+    } else {
+        Ok(None)
+    };
+    with_review(f, view, hooks, &review, cx)
+}
+
+pub(super) fn with_review(
+    f: &Facts,
+    view: View,
+    hooks: Hooks,
+    review: &inline::Review,
+    cx: &App,
+) -> AnyElement {
     let compact = view.compact;
+    let mut panel = preview_box(compact, cx);
+    match review {
+        Ok(Some(checked)) => {
+            let compact_history = compact
+                && !matches!(
+                    f.proposal.brief.state,
+                    armageddon_proto::local_api::proposals::ProposalState::Pending
+                );
+            panel = panel.child(checked.draw(view.excerpt, compact_history, cx));
+        }
+        Err(reason) => {
+            let message = if !compact
+                && matches!(
+                    f.proposal.brief.state,
+                    armageddon_proto::local_api::proposals::ProposalState::Pending
+                ) {
+                format!("{reason} Reopen the card to check again.")
+            } else {
+                reason.to_string()
+            };
+            let notice = div().w_full().mb(px(12.)).child(look::rich(
+                &markdown::plain(&message),
+                14.,
+                cx.theme().foreground,
+                cx,
+            ));
+            #[cfg(test)]
+            let notice =
+                gpui::InteractiveElement::debug_selector(notice, || "inline-unavailable".into());
+            panel = panel.child(notice);
+        }
+        Ok(None) => {}
+    }
     if view.raw
         && hooks.editor.is_none()
         && let Some(raw) = raw_source(f)
     {
-        let raw = div()
-            .w_full()
-            .mono()
-            .text_size(px(12.))
-            .line_height(px(20.))
-            .text_color(cx.theme().muted_foreground)
-            .child(raw);
+        let raw = if matches!(review, Ok(None)) {
+            div()
+                .w_full()
+                .mono()
+                .text_size(px(12.))
+                .line_height(px(20.))
+                .text_color(cx.theme().muted_foreground)
+                .child(raw)
+        } else {
+            div()
+                .w_full()
+                .child(look::verbatim(&raw, cx.theme().muted_foreground, cx))
+        };
         #[cfg(test)]
         let raw = gpui::InteractiveElement::debug_selector(raw, || "raw".to_owned());
-        return preview_box(compact, cx).child(raw).into_any_element();
+        return panel.child(raw).into_any_element();
     }
     let Some(payload) = f.payload() else {
-        return v_flex()
-            .w_full()
-            .child(preview_box(compact, cx).child(fields(f, cx)))
-            .into_any_element();
+        return panel.child(fields(f, cx)).into_any_element();
     };
     let mine = || yours(f, &payload, view, hooks, cx);
     let body: AnyElement = match &payload {
@@ -288,33 +339,18 @@ pub fn preview(f: &Facts, view: View, hooks: Hooks, cx: &App) -> AnyElement {
         StandardPayload::TicketAssign(a) => assign(f, &a.ticket, &a.assignee, cx),
         StandardPayload::ChangeComment(c) => {
             let mut col = v_flex().w_full();
-            if !compact {
-                if let Some(at) = &c.position {
-                    col = col.children(diff_excerpt(
-                        f,
-                        at.path.as_str(),
-                        at.line.get(),
-                        at.side,
-                        view.excerpt,
-                        cx,
-                    ));
-                } else if let Some(note) = c.in_reply_to.as_ref().and_then(|r| f.event(r.as_str()))
-                {
-                    col = col.child(context_message(f, note, cx)).child(separator(cx));
-                }
+            if !compact
+                && c.position.is_none()
+                && let Some(note) = c.in_reply_to.as_ref().and_then(|r| f.event(r.as_str()))
+            {
+                col = col.child(context_message(f, note, cx)).child(separator(cx));
             }
-            let gap = if c.position.is_some() && !compact {
-                if view.excerpt { 16. } else { 20. }
-            } else {
-                0.
-            };
-            col.child(div().mt(px(gap)).w_full().child(mine()))
-                .into_any_element()
+            col.child(mine()).into_any_element()
         }
         StandardPayload::ChangeApprove(a) => approve(f, &a.change, cx),
         _ => fields(f, cx),
     };
-    preview_box(compact, cx).child(body).into_any_element()
+    panel.child(body).into_any_element()
 }
 
 /// What the proposal shows as evidence, under its preview and outside it (I1): its charts.
@@ -595,139 +631,6 @@ fn assign(f: &Facts, ticket: &Ref, to: &Assignee, cx: &App) -> AnyElement {
                 .child(who(next)),
         )
         .into_any_element()
-}
-
-/// The short form of the commit whose lines a side shows: the base's for the old side, the
-/// head's for the new (QA e32006a/02).
-fn commit_of(diff: &ChangeDiffResult, side: Side) -> String {
-    let commit = match side {
-        Side::New => &diff.head_sha,
-        Side::Old => &diff.base_sha,
-    };
-    commit.as_str().chars().take(7).collect()
-}
-
-/// The lines a line comment sits on, from the MR's diff: the hunk around it (or the excerpt's
-/// four lines), their common indent taken off, the commented line highlighted.
-fn diff_excerpt(
-    f: &Facts,
-    path: &str,
-    line: u32,
-    side: Side,
-    excerpt: bool,
-    cx: &App,
-) -> Vec<AnyElement> {
-    let Some(diff) = f
-        .detail()
-        .and_then(|d| d.context.diff.as_ref())
-        .filter(|d| f.ours(&d.bridge))
-    else {
-        return Vec::new();
-    };
-    let Some(file) = diff.diff.files.iter().find(|d| d.path.as_str() == path) else {
-        return Vec::new();
-    };
-    let Some(hunk) = hunk_with(&file.diff, line, side) else {
-        return Vec::new();
-    };
-    let shown: Vec<(u32, &str)> = hunk
-        .into_iter()
-        .filter(|(n, _)| !excerpt || (line.saturating_sub(2)..=line + 1).contains(n))
-        .collect();
-    let indent = shown
-        .iter()
-        .filter(|(_, l)| !l.trim().is_empty())
-        .map(|(_, l)| l.len() - l.trim_start().len())
-        .min()
-        .unwrap_or(0);
-    let theme = cx.theme();
-    let states = States::current(cx);
-    let sha = commit_of(&diff.diff, side);
-    let head = h_flex()
-        .w_full()
-        .gap(px(8.))
-        .mb(px(8.))
-        .mono()
-        .text_size(px(12.))
-        .line_height(px(16.))
-        .text_color(theme.muted_foreground)
-        .child(path.to_owned())
-        .child(div().flex_1())
-        .child(sha);
-    let code = v_flex()
-        .w_full()
-        .py(px(8.))
-        .rounded(px(8.))
-        .overflow_hidden()
-        .bg(states.code_background.0)
-        .mono()
-        .text_size(px(12.))
-        .line_height(px(20.))
-        .children(shown.into_iter().map(|(n, l)| {
-            let hl = n == line;
-            h_flex()
-                .w_full()
-                .when(hl, |s| s.bg(states.line_highlight.0))
-                .child(
-                    div()
-                        .w(px(48.))
-                        .flex_none()
-                        .pr(px(16.))
-                        .flex()
-                        .justify_end()
-                        .text_color(if hl {
-                            theme.foreground
-                        } else {
-                            states.foreground_subtle.0
-                        })
-                        .child(n.to_string()),
-                )
-                .child(
-                    div()
-                        .whitespace_nowrap()
-                        .text_color(theme.foreground)
-                        .child(SharedString::from(l.get(indent..).unwrap_or(l).to_owned())),
-                )
-        }));
-    vec![head.into_any_element(), code.into_any_element()]
-}
-
-/// The lines of `side` in the hunk holding `line` on that side, numbered: the new side's
-/// context and added lines, or the old side's context and removed ones.
-pub fn hunk_with(diff: &str, line: u32, side: Side) -> Option<Vec<(u32, &str)>> {
-    let (ours, theirs) = match side {
-        Side::New => ('+', '-'),
-        Side::Old => ('-', '+'),
-    };
-    let mut hunks: Vec<Vec<(u32, &str)>> = Vec::new();
-    let mut next = 0u32;
-    for l in diff.lines() {
-        if let Some(head) = l.strip_prefix("@@ ") {
-            next = head
-                .split_whitespace()
-                .find_map(|w| w.strip_prefix(ours))
-                .and_then(|w| w.split(',').next())
-                .and_then(|n| n.parse().ok())
-                .unwrap_or(1);
-            hunks.push(Vec::new());
-        } else if let Some(hunk) = hunks.last_mut() {
-            match l.chars().next() {
-                Some(c) if c == theirs => {}
-                Some(c) if c == ours || c == ' ' => {
-                    hunk.push((next, l.get(1..).unwrap_or_default()));
-                    next += 1;
-                }
-                None => {
-                    hunk.push((next, ""));
-                    next += 1;
-                }
-                _ => {}
-            }
-        }
-    }
-    hunks
-        .into_iter()
-        .find(|h| h.iter().any(|(n, _)| *n == line))
 }
 
 /// `change.approve`: the MR, its branches and facts, and whom it approves as.
@@ -1090,38 +993,6 @@ mod tests {
         let ticket: Ref = "jira:issue:PAY-57".parse().unwrap();
         let status = f.object(&ticket).and_then(|o| field_str(o, "status"));
         assert_eq!(status.as_deref(), Some("To Do"));
-    }
-
-    /// The excerpt's header names the commit whose lines it shows (QA e32006a/02): the base
-    /// for the old side, the head for the new.
-    #[test]
-    fn the_excerpt_names_the_commit_of_its_side() {
-        let p = cards().swap_remove(14);
-        let diff = p.action.unwrap().context.diff.unwrap().diff;
-        assert_eq!(commit_of(&diff, Side::Old), "5e0f2a7");
-        assert_eq!(commit_of(&diff, Side::New), "a41c9e2");
-    }
-
-    /// A comment on the old side sits on the old side's line, numbered as the old side
-    /// numbers it.
-    #[test]
-    fn a_comment_on_the_old_side_is_on_its_line() {
-        let diff = "@@ -116,4 +116,5 @@ fn retry\n a\n b\n-old 118\n+new 118\n+new 119\n c\n";
-        let line = |side| {
-            hunk_with(diff, 118, side)
-                .unwrap()
-                .into_iter()
-                .find(|(n, _)| *n == 118)
-                .map(|(_, l)| l.to_owned())
-        };
-        assert_eq!(line(Side::Old).as_deref(), Some("old 118"));
-        assert_eq!(line(Side::New).as_deref(), Some("new 118"));
-        let old: Vec<u32> = hunk_with(diff, 118, Side::Old)
-            .unwrap()
-            .into_iter()
-            .map(|(n, _)| n)
-            .collect();
-        assert_eq!(old, [116, 117, 118, 119]);
     }
 
     /// ⋯ › Show raw on a payload with no text shows the payload as it will be sent.

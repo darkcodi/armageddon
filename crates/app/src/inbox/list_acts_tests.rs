@@ -2166,3 +2166,6 @@ mod menu;
 
 #[path = "refresh_tests.rs"]
 mod refresh;
+
+#[path = "inline_tests.rs"]
+mod inline;

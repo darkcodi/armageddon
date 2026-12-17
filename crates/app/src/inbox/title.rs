@@ -71,7 +71,14 @@ pub fn title(proposal: &Proposal, hello: Option<&HelloFacts>) -> String {
         Some(StandardPayload::ChangeComment(c)) => {
             let change = place.map_or_else(|| c.change.key().to_owned(), str::to_owned);
             match (&c.position, &c.in_reply_to) {
-                (Some(at), _) => format!("Comment on {}:{}", at.path.as_str(), at.line),
+                (Some(at), _) if at.path.as_str().len() > super::inline::MAX_SHOWN => {
+                    format!("Comment on line {}", at.line)
+                }
+                (Some(at), _) => format!(
+                    "Comment on {}:{}",
+                    crate::agents::words::visible(at.path.as_str()),
+                    at.line
+                ),
                 (None, Some(_)) => match to_whom {
                     Some(name) => format!("Reply to {name} on {change}"),
                     None => format!("Reply on {change}"),

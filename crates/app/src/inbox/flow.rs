@@ -59,6 +59,7 @@ pub struct Flow {
 }
 
 struct Inner {
+    bare_code: bool,
     blocks: Vec<Block>,
     size: f32,
     colors: Colors,
@@ -68,6 +69,21 @@ struct Inner {
 }
 
 impl Flow {
+    /// A numbered diff row or raw source. Preserve spaces, break long tokens
+    /// at glyphs, and let the caller paint the row's highlight.
+    pub(super) fn verbatim(text: String, colors: Colors) -> Self {
+        Self {
+            inner: Rc::new(Inner {
+                blocks: vec![Block::Code(text)],
+                size: CODE_SIZE,
+                colors,
+                bare_code: true,
+                fold: false,
+                unfold: None,
+            }),
+        }
+    }
+
     pub fn new(blocks: Vec<Block>, size: f32, colors: Colors) -> Self {
         Self {
             inner: Rc::new(Inner {
@@ -75,6 +91,7 @@ impl Flow {
                 size,
                 colors,
                 fold: false,
+                bare_code: false,
                 unfold: None,
             }),
         }
@@ -88,6 +105,7 @@ impl Flow {
                 size,
                 colors,
                 fold: true,
+                bare_code: false,
                 unfold,
             }),
         }
@@ -213,24 +231,26 @@ impl Inner {
                 Block::Code(code) => {
                     let top = y;
                     let face = self.code_face();
-                    let mut pen = Pen::new(
-                        &mut laid,
-                        CODE_X,
-                        y + CODE_Y,
-                        CODE_LINE,
-                        (width - 2. * CODE_X).max(0.),
-                    );
+                    let (x, pad) = if self.bare_code {
+                        (0., 0.)
+                    } else {
+                        (CODE_X, CODE_Y)
+                    };
+                    let mut pen =
+                        Pen::new(&mut laid, x, y + pad, CODE_LINE, (width - 2. * x).max(0.));
                     for (j, l) in code.lines().enumerate() {
                         if j > 0 {
                             pen.newline();
                         }
                         pen.piece(l, &face, window);
                     }
-                    let bottom = pen.y + pen.row + CODE_Y;
-                    laid.panels.push(Panel {
-                        y: top,
-                        h: bottom - top,
-                    });
+                    let bottom = pen.y + pen.row + pad;
+                    if !self.bare_code {
+                        laid.panels.push(Panel {
+                            y: top,
+                            h: bottom - top,
+                        });
+                    }
                     y = bottom;
                 }
             }

@@ -71,6 +71,9 @@ fn main() {
     });
     if std::env::args().any(|a| a == "--many") {
         let mut many = group_fixtures::Many::new(load("cards.json"));
+        if std::env::args().any(|a| a == "--inline") {
+            many.inline();
+        }
         if std::env::args().any(|a| a == "--broadcast") {
             many.broadcast();
         }
@@ -142,17 +145,17 @@ fn main() {
     gpui_platform::application()
         .with_assets(assets::Assets)
         .run(move |cx| {
-            if let Some(p) = mismatch {
-                let mut once = Some(p);
-                cx.observe_keystrokes(move |key, _, _| {
-                    if key.keystroke.key == "f8"
-                        && let Some(p) = once.take()
-                    {
-                        push_mismatch(&fake, p);
-                    }
-                })
-                .detach();
-            }
+            // Keep the private daemon alive after the launch callback, including
+            // when this run does not need the optional F8 mismatch.
+            let mut once = mismatch;
+            cx.observe_keystrokes(move |key, _, _| {
+                if key.keystroke.key == "f8"
+                    && let Some(p) = once.take()
+                {
+                    push_mismatch(&fake, p);
+                }
+            })
+            .detach();
             gpui_component::init(cx);
             assets::load_fonts(cx).unwrap();
             theme::init(cx).unwrap();

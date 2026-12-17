@@ -7,6 +7,7 @@ pub mod details;
 pub mod flow;
 #[cfg(test)]
 pub(crate) mod group_fixtures;
+mod inline;
 pub mod list;
 pub mod look;
 pub mod markdown;

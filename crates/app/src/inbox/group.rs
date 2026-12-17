@@ -683,6 +683,9 @@ impl review::Evidence {
                 t.muted_foreground,
             ));
         }
+        if let Some(code) = &self.inline {
+            panel = panel.child(code.draw(false, false, cx));
+        }
         if let Some(msg) = message {
             let (seed, name) = &self.author;
             panel = panel.child(

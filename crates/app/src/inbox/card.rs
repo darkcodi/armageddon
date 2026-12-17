@@ -29,6 +29,7 @@ use crate::api::store::Store;
 use crate::clock::Clock;
 use crate::identity;
 use crate::inbox::details;
+use crate::inbox::inline;
 use crate::inbox::look::preview_box;
 use crate::inbox::preview::{self, Facts, Hooks, View};
 use crate::inbox::state_line;
@@ -142,6 +143,8 @@ pub struct Card {
     saving_words: Option<SharedString>,
     pub(super) recovery: Recovery,
     proposal: Proposal,
+    /// Checked once when we install the detail. Editing only changes text.
+    inline: inline::Review,
     hello: Option<HelloFacts>,
     /// The bridge's name, for "Slack" and "View in Slack".
     source: String,
@@ -164,7 +167,7 @@ pub struct Card {
     /// An edit you left without approving, shown in place of the payload.
     draft: Option<Draft>,
     /// A countdown commits the revision, even if this card was showing a draft of it.
-    reply_base: Option<Value>,
+    draft_base: Option<Value>,
     /// The row has a newer revision than the one shown: nothing approves until it shows.
     outdated: bool,
     /// A call for this card is on its way.
@@ -221,23 +224,27 @@ impl Card {
         // A draft made on the revision shown is what the card shows, and what Approve sends.
         let mut proposal = proposal;
         let revision = revision_of(&proposal.brief);
-        let is_reply = reply(&proposal).is_some();
-        let mut reply_base = None;
+        let is_inline = inline::positioned(&proposal);
+        let keep_base = reply(&proposal).is_some() || is_inline;
+        let mut draft_base = None;
         let draft = proposal.action.as_mut().and_then(|detail| {
             let draft = detail.draft.take()?;
-            if is_reply && matches!(proposal.brief.state, ProposalState::CountingDown { .. }) {
+            if (keep_base && matches!(proposal.brief.state, ProposalState::CountingDown { .. }))
+                || (is_inline && matches!(proposal.brief.state, ProposalState::Unknown { .. }))
+            {
                 return None;
             }
             (draft.base_revision == revision).then(|| {
                 let base = std::mem::replace(&mut detail.payload, draft.payload.clone());
-                if is_reply {
-                    reply_base = Some(base);
+                if keep_base {
+                    draft_base = Some(base);
                 }
                 draft
             })
         });
-        check_reply_destination(&mut proposal, reply_base.as_ref());
+        check_reply_destination(&mut proposal, draft_base.as_ref());
         Self {
+            inline: inline::check(&proposal, draft_base.as_ref()),
             owner: None,
             menu_focus: menu::Controls::new(cx),
             feedback_saved: false,
@@ -250,7 +257,7 @@ impl Card {
             source,
             proposal,
             draft,
-            reply_base,
+            draft_base,
             defer_open: false,
             outdated: false,
             busy: false,
@@ -324,8 +331,12 @@ impl Card {
             self.menu = false;
             self.defer_open = false;
         }
-        if matches!(brief.state, ProposalState::CountingDown { .. })
-            && reply(&self.proposal).is_some()
+        if (matches!(brief.state, ProposalState::CountingDown { .. })
+            && reply(&self.proposal).is_some())
+            || (matches!(
+                brief.state,
+                ProposalState::CountingDown { .. } | ProposalState::Unknown { .. }
+            ) && self.has_inline())
         {
             self.discard();
             self.draft = None;
@@ -333,17 +344,21 @@ impl Card {
                 // The push can beat the read. Show the countdown and its audience now,
                 // without pairing them with the previous revision's text.
                 self.outdated = true;
-                self.reply_base = None;
+                self.draft_base = None;
                 self.proposal.action = None;
                 self.proposal.brief = brief.clone();
                 check_reply_destination(&mut self.proposal, None);
-            } else if let Some(base) = self.reply_base.take()
+            } else if let Some(base) = self.draft_base.take()
                 && let Some(detail) = &mut self.proposal.action
             {
                 detail.payload = base;
                 self.proposal.brief = brief.clone();
                 check_reply_destination(&mut self.proposal, None);
             }
+            self.inline = inline::check(&self.proposal, None);
+        }
+        if !self.matches_inline(brief) {
+            self.inline = Err(inline::TARGET);
         }
         self.proposal.brief.state = brief.state.clone();
         self.proposal.brief.needs_you = brief.needs_you;
@@ -361,6 +376,35 @@ impl Card {
 
     pub fn outdated(&self) -> bool {
         self.outdated
+    }
+
+    fn has_inline(&self) -> bool {
+        !matches!(self.inline, Ok(None))
+    }
+
+    /// Check the live row too, even when the revision number didn't move.
+    pub(super) fn matches_inline(&self, row: &ProposalBrief) -> bool {
+        if !self.has_inline()
+            && !matches!(&row.what, What::Action(a)
+            if a.kind.as_str() == "change.comment" && !a.gist["position"].is_null())
+        {
+            return true;
+        }
+        self.proposal.brief.what == row.what
+            && row
+                .place
+                .as_ref()
+                .and_then(|p| p.r#ref.as_ref())
+                .is_none_or(|target| {
+                    self.proposal
+                        .action
+                        .as_ref()
+                        .is_some_and(|d| d.payload["change"] == target.as_str())
+                })
+    }
+
+    pub(super) fn needs_review(&self) -> bool {
+        self.inline.is_err()
     }
 
     pub fn busy(&self) -> bool {
@@ -436,7 +480,7 @@ impl Card {
     /// (I1): the revision shown with its hash; or your text (the field's, else the draft's) as
     /// `edit_and_approve` on the revision it was made from.
     pub fn approval(&self, cx: &App) -> Option<Approval> {
-        if self.outdated || self.busy || self.detached() || self.paused(cx) {
+        if self.outdated || self.busy || self.detached() || self.paused(cx) || self.needs_review() {
             return None;
         }
         if !matches!(self.proposal.brief.state, ProposalState::Pending) {
@@ -639,7 +683,22 @@ impl Card {
             What::Action(_) => {
                 let _ = cx;
                 let mut parts = vec![identity::source_display_name(&self.source)];
-                if let Some(place) = &self.proposal.brief.place {
+                if self.has_inline() {
+                    if let Some(target) = f.detail().and_then(|d| d.payload["change"].as_str()) {
+                        let label = self
+                            .proposal
+                            .brief
+                            .place
+                            .as_ref()
+                            .filter(|l| {
+                                l.r#ref
+                                    .as_ref()
+                                    .is_some_and(|r| r.as_str() == target && r.key() == l.label)
+                            })
+                            .map_or(target, |l| l.label.as_str());
+                        parts.push(crate::agents::words::visible(label));
+                    }
+                } else if let Some(place) = &self.proposal.brief.place {
                     parts.push(place.label.clone());
                 } else if let Some(target) = self.reply_target() {
                     parts.push(target.to_owned());
@@ -1090,7 +1149,7 @@ impl Render for Card {
             };
             v_flex()
                 .w_full()
-                .child(preview::preview(&f, self.view, hooks, cx))
+                .child(preview::with_review(&f, self.view, hooks, &self.inline, cx))
                 .children(evidence)
                 .into_any_element()
         };

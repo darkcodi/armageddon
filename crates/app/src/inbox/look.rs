@@ -33,6 +33,10 @@ pub fn rich(blocks: &[Block], size: f32, color: Hsla, cx: &App) -> AnyElement {
     Flow::new(blocks.to_vec(), size, colors(color, cx)).into_any_element()
 }
 
+pub(super) fn verbatim(s: &str, color: Hsla, cx: &App) -> AnyElement {
+    Flow::verbatim(crate::agents::words::visible(s), colors(color, cx)).into_any_element()
+}
+
 /// Your text: folded at FOLD_LINES drawn lines, with "Show all N lines" under it, unless
 /// `whole`.
 pub fn folding(

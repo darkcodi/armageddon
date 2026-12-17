@@ -94,6 +94,31 @@ impl Many {
             self.inbox["rows"][1]["what"].clone();
     }
 
+    /// Replace the third member (an ordinary GitLab reply) with the !118 line review.
+    pub fn inline(&mut self) {
+        let mut p = self
+            .details
+            .iter()
+            .find(|p| p.brief.id.as_str().ends_with("003"))
+            .unwrap()
+            .clone();
+        let third = self
+            .details
+            .iter_mut()
+            .find(|p| p.brief.id.as_str().ends_with("009"))
+            .unwrap();
+        p.brief.id = third.brief.id.clone();
+        p.brief.workstream = third.brief.workstream.clone();
+        self.inbox["rows"][3] = serde_json::to_value(&p.brief).unwrap();
+        self.method["request"]["params"]["items"][2]["payload_hash"] =
+            p.action.as_ref().unwrap().payload_hash.to_string().into();
+        let result = &mut self.method["response"]["result"]["rows"][2];
+        for key in ["what", "place", "cause", "why_now"] {
+            result[key] = self.inbox["rows"][3][key].clone();
+        }
+        *third = p;
+    }
+
     pub fn serve(self, f: &FakeDaemon) {
         let mut topic = load("topics/inbox.json")["response"]["result"].take();
         topic["snapshot"] = self.inbox;

@@ -209,6 +209,13 @@ them, and everything else, links and HTML included, stays literal. Nothing
 in a preview is clickable, and ⋯ › *Show raw* shows the source. Your own @handle is tinted where
 it appears; no other mention is.
 
+An inline review comment keeps its numbered code excerpt while editing, in *Show raw* and
+in group review. Highlight the line on the requested side, naming the head for new code
+and the base for old code. A rename also shows the previous path. If the destination,
+required head or line cannot be verified from the supplied context, explain why and
+withhold approval until a fresh review. Countdown cancellation and unknown outcomes
+remain available.
+
 **Approve.** Approves exactly what is on screen. If the kind is set to *Countdown*, the card
 shows `Sends in 0:24 unless you cancel` with a ring; otherwise it sends at once, shows
 *Sending…*, then *Sent* with a link, and moves to Decided. A toast confirms it.

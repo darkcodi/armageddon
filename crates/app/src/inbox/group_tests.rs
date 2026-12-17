@@ -560,3 +560,68 @@ fn a_held_member_cannot_join_even_after_revealing_the_rows(cx: &mut TestAppConte
     assert!(cx.debug_bounds("approve-all").is_none());
     no_send(&r);
 }
+
+fn inline_group() -> Many {
+    let mut m = many();
+    m.inline();
+    m
+}
+
+#[gpui::test]
+fn inline_group_requires_the_same_code_at_confirmation(cx: &mut TestAppContext) {
+    let (r, cx) = setup(inline_group(), cx);
+    open(&r, cx);
+    wait_for(&r, cx, "approve-all");
+    assert!(cx.debug_bounds("inline-code").is_some());
+    let mut m = inline_group();
+    let p = m.details.iter_mut().find(|p| p.brief.id == id(9)).unwrap();
+    let f = &mut p
+        .action
+        .as_mut()
+        .unwrap()
+        .context
+        .diff
+        .as_mut()
+        .unwrap()
+        .diff
+        .files[0];
+    f.diff = f.diff.replace("take()", "changed()");
+    m.serve(&r.fake);
+    cx.simulate_keystrokes("tab");
+    more::enter(cx);
+    wait_for(&r, cx, "review-error");
+    no_send(&r);
+}
+
+#[gpui::test]
+fn inline_group_never_approves_a_subset_when_the_mr_is_missing(cx: &mut TestAppContext) {
+    let mut m = inline_group();
+    m.details
+        .iter_mut()
+        .find(|p| p.brief.id == id(9))
+        .unwrap()
+        .action
+        .as_mut()
+        .unwrap()
+        .context
+        .objects
+        .clear();
+    let (r, cx) = setup(m, cx);
+    open(&r, cx);
+    assert!(issue(&r, cx).contains("destination"));
+    no_send(&r);
+}
+
+#[gpui::test]
+fn inline_group_sends_the_exact_three_hashes(cx: &mut TestAppContext) {
+    let m = inline_group();
+    let expected = m.method["request"]["params"].clone();
+    let (r, cx) = setup(m, cx);
+    cx.simulate_resize(size(px(1024.), px(680.)));
+    open(&r, cx);
+    wait_for(&r, cx, "approve-all");
+    cx.simulate_keystrokes("tab");
+    more::enter(cx);
+    until(cx, &[], |_| !r.sent(METHOD).is_empty());
+    assert_eq!(r.sent(METHOD)[0].params, expected);
+}

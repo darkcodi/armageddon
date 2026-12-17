@@ -1,7 +1,8 @@
-//! A group is indivisible. Only verified outgoing fields cross into the view.
+//! A group is indivisible. Only verified outgoing fields and checked code cross into the view.
 //! In particular the review owns no Proposal, draft, packet, or thread context.
 
 use super::*;
+use crate::inbox::inline;
 use crate::inbox::preview;
 use armageddon_proto::BridgeId;
 use armageddon_proto::actions::Preconditions;
@@ -138,6 +139,7 @@ pub(super) struct Evidence {
     pub text_key: Option<&'static str>,
     pub payload: Value,
     pub conditions: Preconditions,
+    pub inline: Option<inline::Excerpt>,
 }
 
 #[derive(PartialEq)]
@@ -228,6 +230,8 @@ impl Review {
         Ok((
             item,
             Evidence {
+                inline: inline::check(&p, None)
+                    .map_err(|reason| format!("{reason} Open the group again to review it."))?,
                 author: preview::you(Some(&b.hello)),
                 text_key: preview::text_field(&parsed),
                 heading,

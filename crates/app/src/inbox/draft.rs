@@ -345,11 +345,12 @@ impl Card {
             return;
         }
         let Some(payload) = save.payload else { return };
-        let keep_base = self.reply_base.is_none() && reply(&self.proposal).is_some();
+        let keep_base =
+            self.draft_base.is_none() && (reply(&self.proposal).is_some() || self.has_inline());
         if let Some(detail) = self.proposal.action.as_mut() {
             let base = std::mem::replace(&mut detail.payload, payload.clone());
             if keep_base {
-                self.reply_base = Some(base);
+                self.draft_base = Some(base);
             }
         }
         self.draft = Some(Draft {

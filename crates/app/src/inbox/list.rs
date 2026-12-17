@@ -896,7 +896,7 @@ impl InboxView {
             return;
         }
         if let Some(card) = self.shown_card() {
-            if card.read(cx).outdated() {
+            if card.read(cx).outdated() || card.read(cx).needs_review() {
                 self.attempt = None;
                 self.request_detail(id, cx);
             }
@@ -960,7 +960,7 @@ impl InboxView {
             v.cache.insert(key, proposal.clone());
             if card.is_some_and(|c| {
                 let c = c.read(cx);
-                c.editing() || c.busy() || (same && !c.outdated())
+                c.editing() || c.busy() || (same && !c.outdated() && !c.needs_review())
             }) {
                 return;
             }
@@ -1107,7 +1107,9 @@ impl InboxView {
                 && (c.outdated()
                     || Store::global(cx).is_none_or(|s| !s.read(cx).has_inbox_snapshot())
                     || self.row_of(&c.proposal().brief.id, cx).is_none_or(|row| {
-                        revision_of(&row) != c.revision() || row.state != c.proposal().brief.state
+                        revision_of(&row) != c.revision()
+                            || row.state != c.proposal().brief.state
+                            || !c.matches_inline(&row)
                     }))
             {
                 return;
@@ -1312,6 +1314,10 @@ impl InboxView {
         if self.ask.is_some() {
             window.focus(&self.ask_focus, cx);
         } else if let Some(card) = self.shown_card() {
+            let c = card.read(cx);
+            if c.needs_review() && !c.editing() && !c.busy() {
+                self.select(c.proposal().brief.id.clone(), cx);
+            }
             window.focus(&card.focus_handle(cx), cx);
         }
     }

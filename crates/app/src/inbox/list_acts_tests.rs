@@ -2159,3 +2159,6 @@ mod more;
 
 #[path = "group_tests.rs"]
 mod group;
+
+#[path = "focus_tests.rs"]
+mod focus;

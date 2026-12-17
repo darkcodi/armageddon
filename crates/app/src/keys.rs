@@ -8,6 +8,7 @@ actions!(
     [
         /// Show or hide the sidebar.
         ToggleSidebar,
+        ShowFocus,
         /// Show the Inbox card on its own.
         ToggleTriage,
         /// Move focus between the terminal and its controls without activating either.
@@ -69,7 +70,7 @@ actions!(
 pub const SHELL: &str = "Shell";
 /// GPUI checks !Input along the whole focus path. Even the first g must go straight
 /// to a focused field, without waiting for a possible second key.
-const GO_KEYS: &str = "Shell && !Input";
+const GO_KEYS: &str = "Shell && !Input && !FocusMenu";
 /// The key context of a list of rows that Up and Down move through.
 pub const ROWS: &str = "Rows";
 /// The history list has navigation keys and no proposal actions.
@@ -100,8 +101,17 @@ macro_rules! secondary {
 
 pub fn bind(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new(secondary!("\\"), ToggleTriage, Some(SHELL)),
-        KeyBinding::new(secondary!("alt-s"), ToggleSidebar, Some(SHELL)),
+        KeyBinding::new(secondary!("\\"), ToggleTriage, Some("Shell && !FocusMenu")),
+        KeyBinding::new(
+            secondary!("shift-f"),
+            ShowFocus,
+            Some("Shell && !Input && !LivePanel"),
+        ),
+        KeyBinding::new(
+            secondary!("alt-s"),
+            ToggleSidebar,
+            Some("Shell && !FocusMenu"),
+        ),
         KeyBinding::new(secondary!(","), OpenSettings, None),
         KeyBinding::new("g i", GoInbox, Some(GO_KEYS)),
         KeyBinding::new("g a", GoAgents, Some(GO_KEYS)),

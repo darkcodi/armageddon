@@ -13,6 +13,8 @@ use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use crate::api::store::Store;
 use crate::workstreams::Workstreams;
+#[path = "focus.rs"]
+mod focus;
 #[path = "workstreams/routes.rs"]
 mod routes;
 use crate::inbox::card::Card;
@@ -68,6 +70,7 @@ pub struct Shell {
     overlay_open: bool,
     focus: FocusHandle,
     toggle: FocusHandle,
+    attention: focus::Tool,
     /// One per sidebar row, in `rows()` order.
     row_focus: Vec<FocusHandle>,
     /// The sidebar's scrolled rows.
@@ -105,6 +108,7 @@ impl Shell {
             overlay_open: false,
             focus: cx.focus_handle(),
             toggle: cx.focus_handle(),
+            attention: focus::Tool::new(cx),
             row_focus: Vec::new(),
             scroll: ScrollHandle::new(),
             revealed: None,
@@ -142,6 +146,7 @@ impl Shell {
     /// replaced): with the Inbox showing, the keys go to its list.
     pub fn watch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.watch_streams(window, cx);
+        self.watch_attention(window, cx);
         self._focus_lost = Some(cx.on_focus_lost(window, Self::focus_lost));
         cx.subscribe_in(
             &self.inbox,
@@ -630,21 +635,6 @@ impl Shell {
                 cx.listener(|this, _, window, cx| this.toggle_sidebar(&ToggleSidebar, window, cx)),
             )
     }
-
-    /// The tools at the top right. Focus (M5), Search (M5) and Ask (M7) join with their
-    /// milestones; until then only Linux's window controls are here.
-    fn tools(&self, window: &Window, cx: &App) -> Option<AnyElement> {
-        chrome::draws_controls(window).then(|| {
-            h_flex()
-                .absolute()
-                // Centred on the 28 px tools' row, 12 from the top and right.
-                .top(px(14.))
-                .right(px(12.))
-                .gap(px(4.))
-                .child(chrome::window_controls(window, cx))
-                .into_any_element()
-        })
-    }
 }
 
 impl Focusable for Shell {
@@ -702,6 +692,7 @@ impl Render for Shell {
         let root = keys::tab_order(h_flex().id("shell"))
             .key_context(keys::SHELL)
             .track_focus(&self.focus)
+            .on_action(cx.listener(Self::show_focus))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(|s, _: &ToggleTriage, w, cx| {
                 if s.place == Place::Inbox {
@@ -740,7 +731,8 @@ impl Render for Shell {
             root.children(sidebar).child(content)
         };
         root.child(self.toggle_button(window, cx))
-            .children(tools)
+            .child(tools)
+            .children(self.focus_menu(window, cx))
             .children(crate::notifications::overlay(
                 window,
                 cx,

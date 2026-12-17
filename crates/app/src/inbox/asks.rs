@@ -92,6 +92,7 @@ impl InboxView {
     }
 
     pub(super) fn held(&self, n: u32, until: jiff::Timestamp, cx: &Context<Self>) -> AnyElement {
+        let period = Store::global(cx).and_then(|s| s.read(cx).inbox()?.period());
         let time = until
             .to_zoned_datetime(TimeZone::system())
             .strftime("%H:%M");
@@ -102,7 +103,7 @@ impl InboxView {
             .child(icon("moon", 14, cx.theme().muted_foreground))
             .child(
                 ui::button(
-                    "held",
+                    format!("held-{period:?}"),
                     format!("{n} held until {time}"),
                     ButtonKind::Link,
                     ButtonHeight::Small,
@@ -110,18 +111,13 @@ impl InboxView {
                     cx,
                 )
                 .debug_selector(|| "held".into())
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.revealed = Store::global(cx).and_then(|s| {
-                        Some(
-                            s.read(cx)
-                                .inbox()?
-                                .summary
-                                .focus
-                                .as_ref()?
-                                .started_at
-                                .as_jiff(),
-                        )
-                    });
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if period.is_none()
+                        || period != Store::global(cx).and_then(|s| s.read(cx).inbox()?.period())
+                    {
+                        return;
+                    }
+                    this.revealed = period;
                     this.follow(cx);
                     this.focus.focus(window, cx);
                     cx.notify();

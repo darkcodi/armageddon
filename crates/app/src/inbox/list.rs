@@ -3,6 +3,7 @@
 //! last, and the selected row's card beside it. Or, with nothing in it, what that means: all
 //! quiet, sources behind, the Inbox unreadable, or not known yet.
 
+use crate::api::inbox::Period;
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -161,12 +162,12 @@ pub(crate) fn through(row: &ProposalBrief) -> bool {
 }
 
 pub fn entries(inbox: &InboxState) -> Vec<Entry> {
-    visible_entries(inbox, false)
+    visible_entries(inbox, false, None)
 }
 
 /// Stable newest first. Ties keep wire order, with proposals before asks.
 /// The first visible member sets each workstream's place and title.
-fn visible_entries(inbox: &InboxState, reveal: bool) -> Vec<Entry> {
+fn visible_entries(inbox: &InboxState, reveal: bool, keep: Option<&RowId>) -> Vec<Entry> {
     let focus = inbox.summary.focus.as_ref().filter(|_| !reveal);
     let mut loose = Vec::new();
     let mut groups: Vec<(&armageddon_proto::local_api::WorkstreamId, &str, Vec<Entry>)> =
@@ -174,7 +175,10 @@ fn visible_entries(inbox: &InboxState, reveal: bool) -> Vec<Entry> {
     let mut suggestions = Vec::new();
     let mut rows = Vec::new();
     for row in &inbox.rows {
-        if focus.is_some() && !through(row) {
+        if focus.is_some()
+            && !through(row)
+            && !matches!(keep, Some(RowId::Proposal(id)) if *id == row.id)
+        {
             continue;
         }
         let entry = Entry::Row(RowId::Proposal(row.id.clone()));
@@ -184,18 +188,19 @@ fn visible_entries(inbox: &InboxState, reveal: bool) -> Vec<Entry> {
             rows.push((row.created_at, row.workstream.as_ref(), entry));
         }
     }
-    if focus.is_none() {
-        rows.extend(inbox.asks.iter().map(|a| {
-            (
-                a.asked_at,
-                a.workstream.as_ref(),
-                Entry::Row(RowId::Ask(a.session.clone(), a.id.clone())),
-            )
-        }));
+    for ask in &inbox.asks {
+        let key = RowId::Ask(ask.session.clone(), ask.id.clone());
+        if focus.is_none() || keep == Some(&key) {
+            rows.push((ask.asked_at, ask.workstream.as_ref(), Entry::Row(key)));
+        }
     }
+    // With just one exception there is nothing to group (frame focus).
+    let lone = focus.is_some() && rows.len() + suggestions.len() == 1;
     rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     for (_, ws, entry) in rows {
-        if let Some(ws) = ws {
+        if let Some(ws) = ws
+            && !lone
+        {
             match groups.iter_mut().find(|(id, _, _)| *id == &ws.id) {
                 Some((_, _, rows)) => rows.push(entry),
                 None => groups.push((&ws.id, ws.title.as_str(), vec![entry])),
@@ -218,8 +223,9 @@ fn visible_entries(inbox: &InboxState, reveal: bool) -> Vec<Entry> {
         out.extend(suggestions);
     }
     if let Some(focus) = focus {
-        if focus.held > 0 {
-            out.push(Entry::Held(focus.held, focus.until.as_jiff()));
+        let held = focus.held.saturating_sub(u32::from(keep.is_some()));
+        if held > 0 {
+            out.push(Entry::Held(held, focus.until.as_jiff()));
         }
     } else {
         let more = inbox.more.saturating_add(inbox.asks_more);
@@ -281,7 +287,9 @@ pub struct InboxView {
     ask: Option<Entity<AskBar>>,
     ask_focus: FocusHandle,
     focus_list: bool,
-    revealed: Option<jiff::Timestamp>,
+    revealed: Option<Period>,
+    retained: Option<RowId>,
+    retention: Option<Subscription>,
     /// Where the selection is among the rows: J and K go on from there once its row has gone.
     at: usize,
     card: Option<(ProposalId, Entity<Card>)>,
@@ -346,6 +354,8 @@ impl InboxView {
             ask_focus: cx.focus_handle(),
             focus_list: false,
             revealed: None,
+            retained: None,
+            retention: None,
             at: 0,
             card: None,
             _card_acts: None,
@@ -395,11 +405,13 @@ impl InboxView {
                 .map(|r| Entry::Row(RowId::Proposal(r.id.clone())))
                 .collect();
         }
-        if self.revealed.is_some() {
-            visible_entries(inbox, true)
-        } else {
-            entries(inbox)
-        }
+        visible_entries(
+            inbox,
+            self.revealed == inbox.period(),
+            self.retained
+                .as_ref()
+                .filter(|r| Some(*r) == self.selected.as_ref()),
+        )
     }
 
     fn order(&self, inbox: &InboxState) -> Vec<RowId> {
@@ -429,8 +441,8 @@ impl InboxView {
                     && store.inbox().is_some_and(|i| {
                         i.epoch() == epoch
                             && (i.summary.focus.is_none()
-                                || self.revealed
-                                    == i.summary.focus.as_ref().map(|f| f.started_at.as_jiff()))
+                                || self.revealed == i.period()
+                                || self.retained.as_ref().and_then(|r| r.ask(i)) == Some(row))
                             && i.asks.contains(row)
                     })
             })
@@ -630,7 +642,7 @@ impl InboxView {
         let Some(inbox) = store.read(cx).inbox() else {
             return;
         };
-        let focus = inbox.summary.focus.as_ref().map(|f| f.started_at.as_jiff());
+        let focus = inbox.period();
         if self.revealed != focus {
             self.revealed = None;
         }
@@ -638,19 +650,40 @@ impl InboxView {
             self.follow_filter(cx);
             return;
         }
-        // Starting Focus cannot take the input or its keys away mid-sentence.
-        if self.shown
-            && (self.ask.as_ref().is_some_and(|a| a.read(cx).writing())
-                || self.shown_card().is_some_and(|c| {
-                    c.read(cx).editing()
-                        && inbox
-                            .rows
-                            .iter()
-                            .any(|r| Some(&r.id) == self.selected() && !through(r))
-                }))
-        {
-            self.revealed = focus;
+        // Keep just the field already in use. When it closes, apply the
+        // usual visibility rules even if no further push arrives.
+        self.retention = None;
+        if focus.is_some() && self.revealed.is_none() {
+            if let Some(bar) = &self.ask
+                && bar.read(cx).writing()
+                && bar.read(cx).epoch() == Some(inbox.epoch())
+                && inbox.asks.contains(bar.read(cx).row())
+            {
+                self.retention = Some(cx.observe(bar, |v, bar, cx| {
+                    if !bar.read(cx).writing() {
+                        v.follow(cx);
+                        cx.notify();
+                    }
+                }));
+            } else if let Some(card) = self.shown_card()
+                && card.read(cx).editing()
+                && inbox
+                    .rows
+                    .iter()
+                    .any(|r| Some(&r.id) == self.selected() && !through(r))
+            {
+                self.retention = Some(cx.observe(&card, |v, card, cx| {
+                    if !card.read(cx).editing() {
+                        v.follow(cx);
+                        cx.notify();
+                    }
+                }));
+            }
         }
+        self.retained = self.selected.clone().filter(|_| self.retention.is_some());
+        let Some(inbox) = store.read(cx).inbox() else {
+            return;
+        };
         let order = self.order(inbox);
         if self.groups.open() && order.is_empty() {
             self.groups.leave();
@@ -690,6 +723,8 @@ impl InboxView {
     }
 
     fn clear_card(&mut self) {
+        self.retention = None;
+        self.retained = None;
         self.selected = None;
         self.card = None;
         self.ask = None;
@@ -758,6 +793,10 @@ impl InboxView {
         if self.filters.active() {
             self.select_filtered(id, cx);
             return;
+        }
+        if self.selected() != Some(&id) {
+            self.retained = None;
+            self.retention = None;
         }
         if self.selected() != Some(&id)
             && let Some((_, card)) = self.card.clone()
@@ -1298,8 +1337,12 @@ impl InboxView {
                 || row_title(brief, bridges),
                 |c| short_title(c.proposal(), None),
             );
+        let in_focus = !self.filters.active()
+            && Store::global(cx)
+                .and_then(|s| s.read(cx).inbox()?.period())
+                .is_some();
         let line = current.and_then(Card::reply_target).map_or_else(
-            || words::quiet_line(brief, &title, bridges, now, &tz),
+            || words::row_line(brief, &title, bridges, now, &tz, in_focus),
             str::to_owned,
         );
         #[cfg(test)]
@@ -1411,6 +1454,8 @@ impl InboxView {
         } else {
             self.selected.as_ref() == Some(&id)
         };
+        #[cfg(test)]
+        let detail = line.clone();
         let label = match &id {
             RowId::Proposal(id) => format!("row-{id}"),
             RowId::Ask(session, ask) => format!("row-{session}-{ask}"),
@@ -1458,9 +1503,14 @@ impl InboxView {
                     .gap(px(12.))
                     .items_center()
                     .child(
-                        cut(12., 400, theme.muted_foreground, line)
-                            .flex_1()
-                            .line_height(px(16.)),
+                        {
+                            let line = cut(12., 400, theme.muted_foreground, line);
+                            #[cfg(test)]
+                            let line = line.debug_selector(move || detail);
+                            line
+                        }
+                        .flex_1()
+                        .line_height(px(16.)),
                     )
                     .children(cancel),
             )

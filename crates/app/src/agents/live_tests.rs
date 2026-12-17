@@ -120,11 +120,23 @@ fn actual_pty_input_and_natural_exit_return_the_session(cx: &mut TestAppContext)
     let (rig, cx) = screen(cx, |_| {});
     click(cx, "open-live");
     driving(&rig, cx);
-    cx.simulate_keystrokes("g i g a tab escape enter");
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-shift-f"
+    } else {
+        "ctrl-shift-f"
+    });
+    assert!(cx.debug_bounds("focus-menu").is_none());
+    click(cx, "focus-tool");
+    assert!(cx.debug_bounds("focus-menu").is_some());
+    cx.simulate_keystrokes("escape g i g a tab escape enter");
     released(&rig, cx);
     assert_eq!(
         fs::read(rig._dir.path().join("typed")).unwrap(),
-        b"giga\t\x1b\n"
+        if cfg!(target_os = "macos") {
+            &b"giga\t\x1b\n"[..]
+        } else {
+            &b"\x06giga\t\x1b\n"[..]
+        }
     );
 }
 

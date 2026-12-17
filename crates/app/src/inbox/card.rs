@@ -1412,6 +1412,16 @@ impl Render for Card {
         } else {
             #[cfg(test)]
             let label = card_title.clone();
+            // Classification is live and can change without a revision.
+            // The detail (or a cached draft) can predate that change.
+            let exception = Store::global(cx).is_some_and(|s| {
+                s.read(cx).inbox().is_some_and(|i| {
+                    i.summary.focus.is_some()
+                        && i.rows
+                            .iter()
+                            .any(|r| r.id == self.proposal.brief.id && r.breaks_through.is_some())
+                })
+            });
             let heading = text(22., 600, theme.foreground, card_title)
                 .mb(px(4.))
                 .flex_none();
@@ -1438,6 +1448,25 @@ impl Render for Card {
                         )
                     },
                 )
+                .when(exception, |v| {
+                    v.child(
+                        h_flex()
+                            .debug_selector(|| "focus-exception".into())
+                            .gap(px(6.))
+                            .mb(px(8.))
+                            .child(crate::ui::icon(
+                                "bell-ring",
+                                14,
+                                States::current(cx).needs_you.foreground.0,
+                            ))
+                            .child(text(
+                                12.,
+                                400,
+                                theme.muted_foreground,
+                                "Broke through focus",
+                            )),
+                    )
+                })
                 .child(heading);
             let content = |column: gpui::Div| {
                 column

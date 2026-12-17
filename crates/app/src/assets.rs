@@ -27,6 +27,7 @@ icon_assets!(
         ArrowRight,
         ArrowUpRight,
         Bell,
+        BellRing,
         Cable,
         Check,
         ChevronDown,

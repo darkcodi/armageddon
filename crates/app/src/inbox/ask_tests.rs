@@ -180,10 +180,11 @@ fn later_moves_locally_even_at_the_end(cx: &mut TestAppContext) {
 #[gpui::test]
 fn focus_keeps_an_answer_and_never_sends_it(cx: &mut TestAppContext) {
     let q = question();
-    let (rig, cx) = only(cx, vec![q.clone()], |_| {});
+    let (rig, cx) = only(cx, vec![q.clone(), permission()], |_| {});
     press(cx, "write-answer");
     cx.simulate_input("again j k a d e x c");
-    rig.push(focus(1), cx);
+    rig.push(focus(2), cx);
+    assert!(cx.debug_bounds("held").is_some());
     assert!(cx.debug_bounds("ask-submit").is_some());
     cx.simulate_input(" go");
     assert!(rig.sent(QUESTION).is_empty());
@@ -381,7 +382,7 @@ fn a_new_ask_and_focus_do_not_interrupt_a_proposal_edit(cx: &mut TestAppContext)
     assert!(rig.card(cx).read_with(cx, |c, _| c.editing()));
     assert!(rig.sent("proposals.save_draft").is_empty());
     cx.simulate_keystrokes("escape");
-    rig.after("proposals.save_draft", 1, cx);
+    assert!(rig.fake.wait_for("proposals.save_draft", 1));
     assert!(
         rig.sent("proposals.save_draft")[0].params["payload"]["text"]
             .as_str()

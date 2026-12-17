@@ -106,7 +106,14 @@ impl InboxView {
         let pos = order
             .iter()
             .position(|id| Some(id) == self.selected.as_ref());
-        let mut bar = self.filter_bar(w, cx).pr(px(176.)).gap(px(8.));
+        // A running Focus replaces the moon with its remaining time. Keep
+        // the navigation arrows clear of it even with Linux window controls.
+        let right = if inbox.period().is_some() && crate::chrome::draws_controls(w) {
+            224.
+        } else {
+            176.
+        };
+        let mut bar = self.filter_bar(w, cx).pr(px(right)).gap(px(8.));
         if !self.filters.active()
             && let Some(Entry::Held(n, until)) = self
                 .entries(inbox)

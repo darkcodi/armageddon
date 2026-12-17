@@ -9,7 +9,7 @@ use armageddon_proto::local_api::proposals::{
     ProposalPage, RevisionEntry, page_limit,
 };
 use armageddon_proto::local_api::{
-    Behind, Context, Cursor, Inbox, Proposal, ProposalBrief, ProposalId, Summary,
+    Behind, Context, Cursor, Inbox, Proposal, ProposalBrief, Summary,
 };
 use armageddon_proto::{BridgeId, Timestamp};
 use rusqlite::{Connection, OptionalExtension, params};

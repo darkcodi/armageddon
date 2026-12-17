@@ -841,3 +841,6 @@ mod review;
 
 #[path = "link_tests.rs"]
 mod links;
+
+#[path = "incident_tests.rs"]
+mod incident;

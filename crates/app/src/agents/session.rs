@@ -56,8 +56,13 @@ pub struct Session {
     message: Entity<InputState>,
 }
 
-fn stoppable(state: &SessionState) -> bool {
-    !state.ended() && !matches!(state, SessionState::Live { .. })
+fn stoppable(head: &super::SessionBrief, cx: &App) -> bool {
+    let active =
+        |h: &super::SessionBrief| !h.state.ended() && !matches!(h.state, SessionState::Live { .. });
+    active(head)
+        && (!super::automatic(head)
+            || Store::global(cx)
+                .is_some_and(|store| store.read(cx).client().sessions.heads(&head.id).all(active)))
 }
 
 fn ask_id(s: &AgentSession) -> Option<&AskId> {
@@ -172,7 +177,7 @@ impl Session {
         // available without taking focus back from a dialog or another view.
         cx.on_focus_lost(window, |s, w, cx| {
             if w.focus_lost_restore_target(cx).as_ref() == Some(&s.focus)
-                && super::automatic_review(&s.id, cx)
+                && super::restricted(&s.id, cx)
             {
                 w.focus(&s.focus, cx);
                 w.defer(cx, |w, _| w.refresh());
@@ -231,7 +236,7 @@ impl Session {
             self.waiting = None;
             return;
         };
-        if session.head.automatic_review && !stoppable(&session.head.state) {
+        if super::automatic(&session.head) && !stoppable(&session.head, cx) {
             self.menu = false;
         }
         if self.list.item_count() == 0 {
@@ -260,8 +265,16 @@ impl Session {
         self.sync_ask(cx);
     }
 
+    pub(super) fn owns_bar(&self, id: gpui::EntityId) -> bool {
+        self.waiting
+            .as_ref()
+            .and_then(|w| w.bar.as_ref())
+            .is_some_and(|bar| bar.entity_id() == id)
+    }
+
     fn bar(row: AskRow, cx: &mut Context<Self>) -> Entity<AskBar> {
-        let bar = cx.new(|_| AskBar::new(row));
+        let owner = cx.weak_entity();
+        let bar = cx.new(|_| AskBar::in_session(row, owner));
         cx.subscribe(&bar, |_, _, _: &Later, cx| cx.emit(Later))
             .detach();
         bar
@@ -396,7 +409,7 @@ impl Session {
             || !ready(&self.id, C::METHOD.capability(), cx)
             || !get(&self.id, cx).is_some_and(|p| match C::METHOD {
                 Method::AgentsRetry => super::retryable(&p.head),
-                Method::AgentsStop => stoppable(&p.head.state),
+                Method::AgentsStop => stoppable(&p.head, cx),
                 _ => false,
             })
         {
@@ -425,7 +438,7 @@ impl Session {
         !live::blocked(&self.id, cx)
             && ready(&self.id, Capability::Decide, cx)
             && get(&self.id, cx).is_some_and(|s| {
-                !s.head.automatic_review
+                !super::automatic(&s.head)
                     && !matches!(
                         s.head.state,
                         SessionState::NeedsYou { .. }
@@ -473,7 +486,8 @@ impl Session {
     fn footer(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
         let mut footer = v_flex().w_full().pt(px(32.)).pb(px(48.));
         if let Some(page) = get(&self.id, cx)
-            && page.head.automatic_review
+            && super::automatic(&page.head)
+            && ask_id(page).is_none()
         {
             return footer
                 .when(
@@ -648,7 +662,7 @@ impl Session {
         let enabled = self.can_open(cx);
         let opening = live::owner(cx).is_some_and(|o| o.read(cx).opening(&self.id));
         let retry = super::retryable(head);
-        let stop = stoppable(&head.state);
+        let stop = stoppable(head, cx);
         let controls = h_flex()
             .gap(px(8.))
             .when(page.next.is_some(), |v| {
@@ -665,7 +679,7 @@ impl Session {
                     .on_click(cx.listener(|s, _, _, cx| s.older(cx))),
                 )
             })
-            .children((!head.automatic_review).then(|| {
+            .children((!super::automatic(head)).then(|| {
                 h_flex()
                     .id("open-live")
                     .debug_selector(|| "open-live".into())
@@ -730,7 +744,7 @@ impl Session {
                         if opening { "Opening…" } else { "Open live" },
                     ))
             }))
-            .children((!head.automatic_review || stop).then(|| {
+            .children((!super::automatic(head) || stop).then(|| {
                 ui::button(
                     "session-menu",
                     "…",
@@ -871,7 +885,7 @@ impl Session {
 
 impl Render for Session {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let automatic = super::automatic_review(&self.id, cx);
+        let automatic = super::restricted(&self.id, cx);
         // The Open live handle outlives the button, so removing that button
         // does not trigger GPUI's focus-lost listener.
         if automatic && self.open_live.is_focused(w) {

@@ -53,12 +53,16 @@ fn error(e: &CallError) -> String {
     }
 }
 
-fn automatic_review(id: &SessionId, cx: &App) -> bool {
-    Store::global(cx).is_some_and(|s| s.read(cx).client().sessions.automatic_review(id))
+fn automatic(head: &SessionBrief) -> bool {
+    head.automatic_review || head.automatic_incident
+}
+
+fn restricted(id: &SessionId, cx: &App) -> bool {
+    Store::global(cx).is_some_and(|s| s.read(cx).client().sessions.heads(id).any(automatic))
 }
 
 fn retryable(head: &SessionBrief) -> bool {
-    !head.automatic_review && matches!(head.state, SessionState::Failed { retry: true, .. })
+    !automatic(head) && matches!(head.state, SessionState::Failed { retry: true, .. })
 }
 
 fn ready(id: &SessionId, cap: Capability, cx: &App) -> bool {

@@ -2,6 +2,7 @@
 //! investigator opens the permission and the coder opens the question.
 //! Use `--review-links` for the completed session, finding and workstream.
 //! Use `--review-working`, `--review-done`, `--review-failed` or `--historical` for !118.
+//! Use `--incident`, `--incident-working`, `--incident-done` or `--incident-failed` for an automatic search.
 //! Use `--question` for the question frame's later clock. For the Inbox use
 //! `--inbox-question`, `--held` or `--offline` and J to open a waiting ask.
 #![allow(clippy::unwrap_used)]
@@ -31,7 +32,38 @@ fn main() {
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
     let (coder, ask) = fixtures::coder();
-    let agent = fixtures::investigator();
+    let incident = std::env::args().find(|a| {
+        matches!(
+            a.as_str(),
+            "--incident" | "--incident-working" | "--incident-done" | "--incident-failed"
+        )
+    });
+    let mut inbox = fixtures::read("topics/inbox.json")["response"]["result"].take();
+    let mut agent_list = None;
+    let agent = if let Some(mode) = incident {
+        let (mut page, search) = fixtures::incident();
+        if mode == "--incident" {
+            inbox["snapshot"]["asks"] = json!([search]);
+        } else {
+            inbox["snapshot"]["asks"] = json!([]);
+            let state = if mode == "--incident-working" {
+                json!({"state":"working"})
+            } else {
+                page.head.ended_at = Some("2026-12-15T11:22:00Z".parse().unwrap());
+                page.head.running_since = None;
+                if mode == "--incident-done" {
+                    json!({"state":"done"})
+                } else {
+                    json!({"state":"failed","why":{"failure":"error","text":"The search was unavailable"},"retry":true})
+                }
+            };
+            page.head.state = serde_json::from_value(state).unwrap();
+        }
+        agent_list = Some(fixtures::incident_list(&page));
+        page
+    } else {
+        fixtures::investigator()
+    };
     if std::env::args().any(|arg| arg == "--investigate-refused") {
         fake.answer_with(
             "agents.investigate",
@@ -69,7 +101,7 @@ fn main() {
         "--historical" => Some(fixtures::reviewer(fixtures::Review::Failed, false)),
         _ => None,
     });
-    let review_list = review.as_ref().map(fixtures::review_list);
+    let agent_list = agent_list.or_else(|| review.as_ref().map(fixtures::review_list));
     let session = move |id: &str| {
         if let Some(page) = review.as_ref().filter(|p| p.head.id.as_str() == id) {
             return json!(page);
@@ -102,7 +134,6 @@ fn main() {
             vec![],
         ))
     });
-    let mut inbox = fixtures::read("topics/inbox.json")["response"]["result"].take();
     if std::env::args().any(|a| a == "--inbox-question") {
         inbox["snapshot"]["asks"] = json!([ask]);
     }
@@ -113,7 +144,7 @@ fn main() {
     fake.handle("subscribe", move |r| {
         let topic = r.params["topic"].as_str()?;
         if topic == "agents" {
-            return Some((Response::ok(r.id, review_list.as_ref()?).ok()?, vec![]));
+            return Some((Response::ok(r.id, agent_list.as_ref()?).ok()?, vec![]));
         }
         if topic == "inbox" {
             return Some((Response::ok(r.id, &inbox).ok()?, vec![]));

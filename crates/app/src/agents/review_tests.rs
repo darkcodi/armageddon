@@ -263,10 +263,11 @@ fn the_same_binding_disables_an_inbox_answer_before_navigation(cx: &mut TestAppC
     let mut head = page.head;
     head.automatic_review = true;
     rig.deliver(json!({"topic":"agents","seq":89,"data":{"change":"changed","session":head}}));
-    wait(cx, |cx| cx.update(|_, cx| automatic_review(&head.id, cx)));
+    wait(cx, |cx| cx.update(|_, cx| restricted(&head.id, cx)));
     cx.simulate_keystrokes("g i j");
     wait(cx, |cx| cx.debug_bounds("open-session").is_some());
-    click(cx, "allow-once");
+    assert!(cx.debug_bounds("allow-once").is_none());
+    assert!(cx.debug_bounds("permission-menu").is_none());
     click(cx, "open-session");
     wait(cx, |cx| cx.debug_bounds("entry-1").is_some());
     rig.expect("agents.get", json!({"session":head.id}));

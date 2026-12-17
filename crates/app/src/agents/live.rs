@@ -178,7 +178,7 @@ impl Live {
             && self.opening.is_none()
             && self.child.is_none()
             && !self.busy(id)
-            && !super::automatic_review(id, cx)
+            && !super::restricted(id, cx)
             && socket(cx).is_some()
             && self.scanned == socket(cx)
     }
@@ -261,7 +261,7 @@ impl Live {
                 }
                 state.opening = None;
                 cx.notify();
-                if super::automatic_review(&id, cx) {
+                if super::restricted(&id, cx) {
                     return;
                 }
                 match &reply {
@@ -394,7 +394,7 @@ impl Live {
     }
 
     pub fn hand_back(&mut self, key: &Key, cx: &mut Context<Self>) {
-        if super::automatic_review(&key.session, cx) {
+        if super::restricted(&key.session, cx) {
             return;
         }
         if self.child.as_ref().is_some_and(|c| &c.key == key) {
@@ -440,10 +440,7 @@ impl Live {
         let (Some(store), Some(connection)) = (Store::global(cx), socket(cx)) else {
             return;
         };
-        if self.quitting
-            || self.returns.contains_key(&key)
-            || super::automatic_review(&key.session, cx)
-        {
+        if self.quitting || self.returns.contains_key(&key) || super::restricted(&key.session, cx) {
             return;
         }
         // A local hand-back can succeed before this live ID has even
@@ -521,7 +518,7 @@ impl Live {
 
         let mut missing = Vec::new();
         let mut consider = |row: &SessionBrief, initial: bool| {
-            if row.automatic_review {
+            if super::automatic(row) {
                 return;
             }
             let SessionState::Live { live, .. } = &row.state else {

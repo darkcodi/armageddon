@@ -122,3 +122,41 @@ pub fn linked_review() -> (AgentSession, Value, Value) {
         "priority":"high","updated_at":"2026-12-15T11:20:00Z"},"decisions":[card["brief"]]});
     (page, card, stream)
 }
+
+/// The automatic search has an exact watched scope and offers no rule.
+pub fn incident() -> (AgentSession, AskRow) {
+    let mut page = investigator();
+    let mut row = read("topics/inbox.json")["response"]["result"]["snapshot"]["asks"][0].take();
+    let why = "Check splunk:search:checkout/p95 for latency (ms), every 60 seconds from 2026-12-15T10:51:00Z up to but excluding 2026-12-15T11:21:00Z. Saved search revision 7.";
+    row["what"]["call"]["params"] = Value::String(
+        json!({
+            "limit":50, "query":"index=checkout | timechart span=1m p95(duration) as latency",
+            "scope":"saved:checkout-p95"
+        })
+        .to_string(),
+    );
+    row["what"]["call"]["why"] = json!({"text":why,"chars":why.chars().count()});
+    row["what"].as_object_mut().unwrap().remove("always_allow");
+    let row: AskRow = serde_json::from_value(row).unwrap();
+    page.head.automatic_incident = true;
+    page.head.state = armageddon_proto::local_api::agents::SessionState::NeedsYou {
+        ask: Box::new(AskBrief::of(&row)),
+    };
+    page.entries.retain(|e| e.n == 1);
+    (page, row)
+}
+
+pub fn incident_list(page: &AgentSession) -> Value {
+    let mut topic = read("topics/agents.json")["response"]["result"].take();
+    let list = &mut topic["snapshot"];
+    if page.head.state.ended() {
+        list["current"].as_array_mut().unwrap().remove(0);
+        list["earlier"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, json!(page.head));
+    } else {
+        list["current"][0] = json!(page.head);
+    }
+    topic
+}

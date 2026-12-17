@@ -780,12 +780,39 @@ fn a_review_push_leaves_the_other_terminal_and_its_focus_alone(cx: &mut TestAppC
     driving(&rig, cx);
     let page = fixtures::reviewer(fixtures::Review::Done, true);
     push_list(&rig, &page.head);
-    wait(cx, |cx| {
-        cx.update(|_, cx| automatic_review(&page.head.id, cx))
-    });
+    wait(cx, |cx| cx.update(|_, cx| restricted(&page.head.id, cx)));
     let term = panel(cx).unwrap().terminal.unwrap();
     assert!(cx.update(|w, cx| term.focus_handle(cx).is_focused(w)));
     assert!(rig.calls(BACK).is_empty());
     click(cx, "hand-back");
     released(&rig, cx);
+}
+
+#[gpui::test]
+fn an_incident_list_push_retires_a_pending_live_offer(cx: &mut TestAppContext) {
+    let (rig, cx) = screen(cx, |f| f.silence(OPEN));
+    click(cx, "open-live");
+    assert!(rig.fake.wait_for(OPEN, 1));
+    let (p, _) = fixtures::incident();
+    push_list(&rig, &p.head);
+    wait(cx, |cx| cx.debug_bounds("open-live").is_none());
+    rig.reply(OPEN, offer(rig._dir.path()));
+    wait(cx, |cx| {
+        cx.update(|_, cx| !live::owner(cx).unwrap().read(cx).opening(&p.head.id))
+    });
+    assert!(panel(cx).is_none());
+    assert!(rig.calls(STARTED).is_empty());
+    assert!(rig.calls(BACK).is_empty());
+}
+
+#[gpui::test]
+fn recovery_does_not_return_an_automatic_incident(cx: &mut TestAppContext) {
+    let mut p = live_page();
+    p.head.automatic_incident = true;
+    let (rig, cx) = open(cx, p.clone(), None, |f| {
+        prepare(f);
+        publish(f, p.clone(), true, 0);
+    });
+    assert!(cx.debug_bounds("retry-hand-back").is_none());
+    assert!(rig.calls(BACK).is_empty());
 }

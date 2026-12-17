@@ -1,6 +1,6 @@
 //! The full ask is the unit of display and decision. No conversion from AskBrief.
 use super::{
-    session, state,
+    SessionBrief, SessionState, session, state,
     words::{self, visible},
 };
 use crate::{
@@ -20,7 +20,79 @@ use gpui::{
 use gpui_component::{ActiveTheme as _, h_flex, input::InputState, v_flex};
 
 pub(crate) use super::session::Later;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Interactive,
+    Search,
+    Unavailable,
+}
+
+/// The worker only offers a single bridge search. A brief may have cut
+/// the JSON at 200 characters. Always validate and display the full row.
+pub(super) fn exact_search<'a>(
+    row: &AskRow,
+    heads: impl Iterator<Item = &'a SessionBrief>,
+) -> bool {
+    use armageddon_proto::{
+        ScopeId,
+        local_api::{
+            agents::{
+                asks::{AskBrief, MAX_CALL_CHARS},
+                incident::{IncidentQuery, SEARCH_LIMIT},
+            },
+            proposals::AgentRole,
+        },
+    };
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Search {
+        limit: u32,
+        #[serde(rename = "query")]
+        _query: IncidentQuery,
+        #[serde(rename = "scope")]
+        _scope: ScopeId,
+    }
+    let AskWhat::Permission(p) = &row.what else {
+        return false;
+    };
+    let Call::Bridge {
+        kind, params, why, ..
+    } = &p.call
+    else {
+        return false;
+    };
+    let Some(stream) = &row.workstream else {
+        return false;
+    };
+    if row.role != AgentRole::Investigator
+        || !row.needs_you
+        || !row.state.needs_you()
+        || p.always_allow.is_some()
+        || p.tool.is_cut()
+        || p.tool.text != "mcp__armageddon__bridge_request"
+        || kind.as_str() != "search"
+        || why.is_cut()
+        || params.chars().count() > MAX_CALL_CHARS
+        || !serde_json::from_str::<Search>(params).is_ok_and(|s| s.limit == SEARCH_LIMIT)
+    {
+        return false;
+    }
+    let brief = AskBrief::of(row);
+    let mut heads = heads.peekable();
+    heads.peek().is_some()
+        && heads.all(|head| {
+            head.automatic_incident
+                && !head.automatic_review
+                && head.id == row.session
+                && head.role == row.role
+                && head.workstream.as_ref().is_some_and(|w| w.id == stream.id)
+                && matches!(&head.state, SessionState::NeedsYou {ask} if **ask == brief)
+        })
+}
+
 pub struct AskBar {
+    session: Option<gpui::WeakEntity<session::Session>>,
     inbox: Option<(gpui::WeakEntity<crate::inbox::list::InboxView>, u64)>,
     row: AskRow,
 
@@ -104,10 +176,18 @@ impl AskBar {
     pub fn new(row: AskRow) -> Self {
         Self {
             row,
+            session: None,
             inbox: None,
             menu: false,
             field: None,
             problem: None,
+        }
+    }
+
+    pub(super) fn in_session(row: AskRow, owner: gpui::WeakEntity<session::Session>) -> Self {
+        Self {
+            session: Some(owner),
+            ..Self::new(row)
         }
     }
 
@@ -136,14 +216,42 @@ impl AskBar {
         self.inbox.as_ref().map(|(_, epoch)| *epoch)
     }
 
-    fn current(&self, cx: &Context<Self>) -> bool {
-        if super::automatic_review(&self.row.session, cx)
-            || super::live::blocked(&self.row.session, cx)
+    fn access(&self, cx: &Context<Self>) -> Access {
+        let Some(store) = Store::global(cx) else {
+            return Access::Unavailable;
+        };
+        let sessions = &store.read(cx).client().sessions;
+        let id = &self.row.session;
+        if !sessions.heads(id).any(super::automatic) {
+            return Access::Interactive;
+        }
+        // A list push may precede the detail push or vice versa. Neither
+        // can grant an answer against a contradictory head or an ended ask.
+        if exact_search(&self.row, sessions.heads(id))
+            && sessions
+                .open
+                .as_ref()
+                .is_none_or(|p| p.head.id != *id || sessions.waiting(id, &self.row.id))
         {
+            Access::Search
+        } else {
+            Access::Unavailable
+        }
+    }
+
+    fn current(&self, cx: &Context<Self>) -> bool {
+        if super::live::blocked(&self.row.session, cx) {
             return false;
         }
         match &self.inbox {
-            None => session::current(&self.row, cx),
+            None => {
+                session::current(&self.row, cx)
+                    && self.session.as_ref().is_none_or(|owner| {
+                        owner
+                            .upgrade()
+                            .is_some_and(|s| s.read(cx).owns_bar(cx.entity_id()))
+                    })
+            }
             Some((owner, epoch)) => owner.upgrade().is_some_and(|view| {
                 view.read(cx)
                     .can_answer(cx.entity_id(), *epoch, &self.row, cx)
@@ -168,6 +276,9 @@ impl AskBar {
     }
 
     fn write(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if super::restricted(&self.row.session, cx) || !self.current(cx) {
+            return;
+        }
         self.menu = false;
         let field = cx.new(|cx| InputState::new(w, cx));
         field.update(cx, |input, cx| input.focus(w, cx));
@@ -190,6 +301,14 @@ impl AskBar {
     pub(super) fn answer(&mut self, answer: Answer, cx: &mut Context<Self>) {
         if self.busy(cx) || !self.current(cx) {
             return;
+        }
+        match (self.access(cx), &answer) {
+            (Access::Interactive, _)
+            | (
+                Access::Search,
+                Answer::Permission(PermissionChoice::AllowOnce | PermissionChoice::Deny),
+            ) => {}
+            _ => return,
         }
         let Some(store) = Store::global(cx) else {
             return;
@@ -264,7 +383,13 @@ impl AskBar {
         .detach();
     }
 
-    fn permission(&self, p: &Permission, enabled: bool, cx: &Context<Self>) -> AnyElement {
+    fn permission(
+        &self,
+        p: &Permission,
+        enabled: bool,
+        incident: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let allowed = enabled && !p.tool.is_cut();
         let cut = match &p.call {
@@ -304,7 +429,7 @@ impl AskBar {
             .when(p.tool.is_cut(), |v| {
                 v.child(ui::field_problem("The tool name is incomplete", cx))
             });
-        if self.field.is_some() {
+        if !incident && self.field.is_some() {
             return b.into_any_element();
         }
         b.child(
@@ -313,7 +438,7 @@ impl AskBar {
                 .w_full()
                 .justify_end()
                 .gap(px(8.))
-                .child(
+                .children((!incident).then(|| {
                     ui::button(
                         "permission-menu",
                         "…",
@@ -324,10 +449,12 @@ impl AskBar {
                     )
                     .debug_selector(|| "permission-menu".into())
                     .on_click(cx.listener(|b, _, _, cx| {
-                        b.menu = !b.menu;
-                        cx.notify();
-                    })),
-                )
+                        if b.current(cx) && !super::restricted(&b.row.session, cx) {
+                            b.menu = !b.menu;
+                            cx.notify();
+                        }
+                    }))
+                }))
                 .child(
                     ui::button(
                         "deny",
@@ -357,7 +484,7 @@ impl AskBar {
                     })),
                 ),
         )
-        .when(self.menu, |v| {
+        .when(!incident && self.menu, |v| {
             v.child(
                 v_flex()
                     .items_end()
@@ -485,6 +612,17 @@ impl AskBar {
 
 impl Render for AskBar {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let access = self.access(cx);
+        if access != Access::Interactive {
+            self.menu = false;
+        }
+        if access == Access::Unavailable {
+            return ui::field_problem("Couldn’t verify the request", cx).into_any_element();
+        }
+        let field = self
+            .field
+            .as_ref()
+            .filter(|_| access == Access::Interactive);
         let enabled = !self.busy(cx) && self.current(cx);
         let theme = cx.theme();
         let tokens = States::current(cx);
@@ -492,7 +630,7 @@ impl Render for AskBar {
         let (label, body, send) = match &self.row.what {
             AskWhat::Permission(p) => (
                 format!("{role} wants to {}", words::permission(&p.call)),
-                self.permission(p, enabled, cx),
+                self.permission(p, enabled, access == Access::Search, cx),
                 "Deny",
             ),
             AskWhat::Question(q) => (
@@ -527,7 +665,7 @@ impl Render for AskBar {
                     .child(text(12., 400, tokens.foreground_subtle.0, age)),
             )
             .child(body)
-            .when_some(self.field.as_ref(), |v, field| {
+            .when_some(field, |v, field| {
                 v.child(
                     h_flex()
                         .w_full()
@@ -584,5 +722,6 @@ impl Render for AskBar {
             .when_some(self.problem.as_ref(), |v, s| {
                 v.child(ui::field_problem(s.clone(), cx))
             })
+            .into_any_element()
     }
 }

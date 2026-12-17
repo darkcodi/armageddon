@@ -3,8 +3,8 @@
 //! Only object files are copied. Git never opens the selected repository.
 //! No settings, remotes, templates, links or Git commands come from the MR.
 
-mod checkout;
-mod objects;
+pub(super) mod checkout;
+pub(super) mod objects;
 
 use std::{
     fs::{self, File, OpenOptions},
@@ -29,13 +29,13 @@ use crate::mcp::RunRef;
 
 pub use objects::repository;
 
-const TIME: Duration = Duration::from_secs(30);
-const MAX_FILES: usize = 10_000;
-const MAX_TREE: u64 = 128 << 20;
+pub(super) const TIME: Duration = Duration::from_secs(30);
+pub(super) const MAX_FILES: usize = 10_000;
+pub(super) const MAX_TREE: u64 = 128 << 20;
 const MAX_BLOB: u64 = 8 << 20;
 const MAX_DEPTH: usize = 64;
 const MAX_OBJECTS: usize = 100_000;
-const MAX_COPY: u64 = 512 << 20;
+pub(super) const MAX_COPY: u64 = 512 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -63,7 +63,7 @@ impl From<io::Error> for Error {
     }
 }
 
-type Result<T> = std::result::Result<T, Error>;
+pub(super) type Result<T> = std::result::Result<T, Error>;
 
 /// The current mapping read by the daemon. The opaque id changes on reconnect.
 #[derive(Clone)]
@@ -117,7 +117,7 @@ fn directory(path: &Path) -> Result<fs::Metadata> {
     Ok(m)
 }
 
-fn private(path: &Path) -> Result<()> {
+pub(super) fn private(path: &Path) -> Result<()> {
     let m = directory(path)?;
     // SAFETY: geteuid takes no arguments and has no preconditions.
     #[allow(unsafe_code)]
@@ -128,11 +128,11 @@ fn private(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn mkdir(path: &Path) -> io::Result<()> {
+pub(super) fn mkdir(path: &Path) -> io::Result<()> {
     fs::DirBuilder::new().mode(0o700).create(path)
 }
 
-fn create_file(path: &Path) -> Result<File> {
+pub(super) fn create_file(path: &Path) -> Result<File> {
     Ok(OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -140,7 +140,7 @@ fn create_file(path: &Path) -> Result<File> {
         .open(path)?)
 }
 
-fn regular(path: &Path) -> Result<File> {
+pub(super) fn regular(path: &Path) -> Result<File> {
     let file = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -151,7 +151,7 @@ fn regular(path: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn time_left(deadline: Instant) -> Result<()> {
+pub(super) fn time_left(deadline: Instant) -> Result<()> {
     if Instant::now() >= deadline {
         Err(Error::Limit)
     } else {
@@ -161,7 +161,7 @@ fn time_left(deadline: Instant) -> Result<()> {
 
 /// Bind the final snapshot and its private lock to this session. Enumeration
 /// is bounded even if someone has since replaced part of the checkout.
-struct Seal {
+pub(super) struct Seal {
     hash: Sha256,
     entries: usize,
     bytes: u64,
@@ -218,14 +218,23 @@ impl Seal {
     }
 
     fn of(path: &Path, binding: &Binding, deadline: Instant) -> Result<[u8; 32]> {
+        let prefix = serde_json::to_vec(binding).map_err(|_| Error::Mapping)?;
+        Self::digest(path, &prefix, MAX_TREE + 32, deadline)
+    }
+
+    pub(super) fn digest(
+        path: &Path,
+        prefix: &[u8],
+        bytes: u64,
+        deadline: Instant,
+    ) -> Result<[u8; 32]> {
         let mut seal = Self {
             hash: Sha256::new(),
             entries: MAX_FILES * 2 + 2,
-            bytes: MAX_TREE + 32,
+            bytes,
             deadline,
         };
-        seal.hash
-            .update(serde_json::to_vec(binding).map_err(|_| Error::Mapping)?);
+        seal.hash.update(prefix);
         seal.visit(path, 0)?;
         time_left(deadline)?;
         Ok(seal.hash.finalize().into())
@@ -245,7 +254,7 @@ fn path(data: &Path, session: &SessionId) -> PathBuf {
     data.join("worktrees").join(format!("review-{session}"))
 }
 
-fn owner(path: &Path) -> Result<(u64, u64)> {
+pub(super) fn owner(path: &Path) -> Result<(u64, u64)> {
     private(path)?;
     let m = path.symlink_metadata()?;
     Ok((m.dev(), m.ino()))
@@ -302,10 +311,21 @@ pub(crate) fn absent(data: &Path, session: &SessionId) -> Result<bool> {
     }
 }
 
-struct Staging {
+pub(super) struct Staging {
     dir: PathBuf,
     owner: (u64, u64),
     keep: bool,
+}
+
+impl Staging {
+    pub(super) fn create(dir: PathBuf) -> Result<Self> {
+        mkdir(&dir)?;
+        Ok(Self {
+            owner: owner(&dir)?,
+            dir,
+            keep: false,
+        })
+    }
 }
 
 impl Drop for Staging {
@@ -364,13 +384,7 @@ where
                 Err(e) => return Err(e.into()),
             }
             private(&root)?;
-            let dir = path(&data, &binding.session);
-            mkdir(&dir)?;
-            let stage = Staging {
-                owner: owner(&dir)?,
-                dir,
-                keep: false,
-            };
+            let stage = Staging::create(path(&data, &binding.session))?;
             let mut generation = [0u8; 32];
             getrandom::fill(&mut generation).map_err(|_| Error::Directory)?;
             let mut file = create_file(&stage.dir.join("lock"))?;
@@ -394,9 +408,14 @@ where
             }
             let control = stage.dir.join("meta");
             mkdir(&control)?;
-            objects::copy(source, &binding.repository, &control, deadline, || {
-                reply.is_closed()
-            })?;
+            objects::copy(
+                source,
+                &binding.repository,
+                &control,
+                MAX_COPY,
+                deadline,
+                || reply.is_closed(),
+            )?;
             binding.check(&current)?;
             tokio::runtime::Handle::current().block_on(async {
                 tokio::select! {
@@ -451,7 +470,7 @@ impl Lease {
 
 // A concurrent fork can hold another descriptor for the same open file
 // until exec. Explicitly unlock on all exits, including failed seal checks.
-struct CheckoutLock(File);
+pub(super) struct CheckoutLock(pub(super) File);
 
 impl Drop for CheckoutLock {
     fn drop(&mut self) {

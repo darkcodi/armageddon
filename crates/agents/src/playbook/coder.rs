@@ -60,7 +60,7 @@ pub struct Read<'a> {
 }
 
 /// Only observed identities and matching facts. No narrative or launch inputs.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Candidate {
     pub bridge: BridgeId,
     pub registration: [u8; 16],

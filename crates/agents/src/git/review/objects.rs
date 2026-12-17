@@ -2,8 +2,7 @@
 //! Only ordinary loose objects and pack/index pairs enter the private copy.
 
 use super::{
-    Error, MAX_COPY, MAX_OBJECTS, Result, ReviewDirectory, create_file, directory, mkdir, regular,
-    time_left,
+    Error, MAX_OBJECTS, Result, ReviewDirectory, create_file, directory, mkdir, regular, time_left,
 };
 use std::{
     ffi::CString,
@@ -188,10 +187,11 @@ fn child(parent: &File, component: &str, dir: bool) -> Result<File> {
     Ok(file)
 }
 
-pub(super) fn copy(
+pub(in crate::git) fn copy(
     source: &ReviewDirectory,
     expected: &[u8; 32],
     control: &Path,
+    mut bytes: u64,
     deadline: Instant,
     cancelled: impl Fn() -> bool,
 ) -> Result<()> {
@@ -206,7 +206,6 @@ pub(super) fn copy(
     }
     let to = control.join("objects");
     mkdir(&to)?;
-    let mut bytes = MAX_COPY;
     let mut count = MAX_OBJECTS;
     visit(&from, &mut count, &mut |relative, len| {
         time_left(deadline)?;
@@ -219,14 +218,14 @@ pub(super) fn copy(
             .and_then(|s| s.split_once('/'))
             .ok_or(Error::Repository)?;
         let fanout = child(&db, dir, true)?;
-        let mut file = child(&fanout, object, false)?.take(len + 1);
+        let mut file = child(&fanout, object, false)?.take(len);
         let dest = to.join(relative);
         let dir = dest.parent().ok_or(Error::Directory)?;
         if !dir.exists() {
             mkdir(dir)?;
         }
         let mut out = create_file(&dest)?;
-        if io::copy(&mut file, &mut out)? != len {
+        if io::copy(&mut file, &mut out)? != len || file.into_inner().read(&mut [0])? != 0 {
             return Err(Error::Repository);
         }
         Ok(())

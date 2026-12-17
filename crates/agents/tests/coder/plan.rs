@@ -20,7 +20,7 @@ fn mask(s: &str) -> Cow<'_, str> {
     }
 }
 
-fn setup() -> Setup {
+pub(super) fn setup() -> Setup {
     Setup {
         opted_in: true,
         bridge: "gitlab".parse().unwrap(),
@@ -39,7 +39,7 @@ fn setup() -> Setup {
     }
 }
 
-fn plan(s: &Story, current: Setup) -> Result<Prepared, Error> {
+pub(super) fn plan(s: &Story, current: Setup) -> Result<Prepared, Error> {
     let original = s.select().unwrap();
     let approved = current.clone();
     prepare(

@@ -44,7 +44,7 @@ pub enum Error {
 
 /// Path-free facts supplied by the writer. The selection changes on reconnect,
 /// even when the same repository is selected again. No directory or remote.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct Setup {
     pub opted_in: bool,
     pub bridge: BridgeId,
@@ -68,7 +68,7 @@ pub struct Approved<'a> {
 
 /// Private host facts. A future explicit Ask origin needs its own verification
 /// before sharing the branch derivation and report parser.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize)]
 pub struct Binding {
     pub candidate: Candidate,
     pub setup: Setup,
@@ -116,17 +116,8 @@ fn enabled(role: &RoleSettings) -> bool {
             .is_none_or(|v| (MIN_BUDGET_MICROS..=MAX_DAY_BUDGET_MICROS).contains(&v))
 }
 
-/// Compare a freshly selected candidate and verified setup to the original pair.
-/// Nothing here reads a repository or grants permission to run.
-pub fn prepare(
-    candidate: Candidate,
-    approved: Approved<'_>,
-    current: Setup,
-    mask: Mask,
-) -> Result<Prepared, Error> {
-    if &current != approved.setup
-        || &candidate != approved.candidate
-        || !current.opted_in
+pub(crate) fn checked_branch(candidate: &Candidate, current: &Setup) -> Result<BranchName, Error> {
+    if !current.opted_in
         || !enabled(&current.role)
         || current.bridge != candidate.bridge
         || current.registration != candidate.registration
@@ -140,6 +131,21 @@ pub fn prepare(
     if overlaps(&branch, &candidate.source) || overlaps(&branch, &candidate.target) {
         return Err(Error::Branch);
     }
+    Ok(branch)
+}
+
+/// Compare a freshly selected candidate and verified setup to the original pair.
+/// Nothing here reads a repository or grants permission to run.
+pub fn prepare(
+    candidate: Candidate,
+    approved: Approved<'_>,
+    current: Setup,
+    mask: Mask,
+) -> Result<Prepared, Error> {
+    if &current != approved.setup || &candidate != approved.candidate {
+        return Err(Error::Setup);
+    }
+    let branch = checked_branch(&candidate, &current)?;
     let prompt = prompt(&candidate, mask)?;
     Ok(Prepared {
         binding: Binding {

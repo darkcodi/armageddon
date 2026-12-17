@@ -538,3 +538,6 @@ fn jobs_are_one_bounded_set_and_reads_have_a_byte_limit() {
 
 #[path = "coder/plan.rs"]
 mod plan;
+
+#[path = "coder/tree.rs"]
+mod tree;

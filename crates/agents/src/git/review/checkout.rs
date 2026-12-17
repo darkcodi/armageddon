@@ -1,20 +1,22 @@
 //! Plumbing against an independent private object store. Never check out
 //! through Git: project attributes must not invoke filters or rewrite bytes.
 use super::{Error, MAX_BLOB, MAX_DEPTH, MAX_FILES, MAX_TREE, Result, create_file, mkdir};
-use armageddon_proto::{CommitSha, text::is_escaped};
+use armageddon_proto::{BranchName, CommitSha, text::is_escaped};
+use std::collections::BTreeSet;
 use std::{fs::Permissions, io::Write, os::unix::fs::PermissionsExt, path::Path, process::Stdio};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
 };
 
-struct Git<'a> {
-    program: &'a Path,
-    root: &'a Path,
+pub(in crate::git) struct Git<'a> {
+    pub(in crate::git) program: &'a Path,
+    pub(in crate::git) root: &'a Path,
+    pub(in crate::git) objects: Option<&'a Path>,
 }
 
 impl Git<'_> {
-    fn command(&self) -> Command {
+    pub(in crate::git) fn command(&self) -> Command {
         let mut git = Command::new(self.program);
         git.current_dir(self.root)
             .env_clear()
@@ -48,10 +50,13 @@ impl Git<'_> {
             .stderr(Stdio::null())
             .stdout(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(objects) = self.objects {
+            git.env("GIT_OBJECT_DIRECTORY", objects);
+        }
         git
     }
 
-    async fn run(&self, args: &[&str], limit: u64) -> Result<Vec<u8>> {
+    pub(in crate::git) async fn run(&self, args: &[&str], limit: u64) -> Result<Vec<u8>> {
         let mut child = self.command().args(args).spawn().map_err(|_| Error::Git)?;
         let mut output = Vec::new();
         child
@@ -70,7 +75,8 @@ impl Git<'_> {
         Ok(output)
     }
 
-    async fn files(&self, listing: &[u8]) -> Result<()> {
+    async fn files(&self, listing: &[u8], writable: bool) -> Result<BTreeSet<String>> {
+        let mut ids = BTreeSet::new();
         let mut child = self
             .command()
             .args(["cat-file", "--batch"])
@@ -107,6 +113,9 @@ impl Git<'_> {
             {
                 return Err(Error::Tree);
             }
+            if writable {
+                ids.insert(id.to_owned());
+            }
             let dest = self.root.join("tree").join(path);
             match (mode, kind) {
                 ("040000", "tree") => {
@@ -138,21 +147,29 @@ impl Git<'_> {
             let mut file = create_file(&dest).map_err(|_| Error::Tree)?;
             file.write_all(&bytes)?;
             let mode = if mode == "100755" { 0o500 } else { 0o400 };
-            file.set_permissions(Permissions::from_mode(mode))?;
+            file.set_permissions(Permissions::from_mode(if writable {
+                mode | 0o200
+            } else {
+                mode
+            }))?;
         }
         drop(input);
         if !child.wait().await?.success() {
             return Err(Error::Git);
         }
-        Ok(())
+        Ok(ids)
     }
 }
 
-pub(super) async fn populate(program: &Path, root: &Path, head: &CommitSha) -> Result<()> {
-    if !program.is_absolute() {
+pub(in crate::git) async fn extract(
+    git: &Git<'_>,
+    head: &CommitSha,
+    branch: Option<&BranchName>,
+) -> Result<BTreeSet<String>> {
+    if !git.program.is_absolute() {
         return Err(Error::Git);
     }
-    let git = Git { program, root };
+    let root = git.root;
     let oid = head.as_str().to_ascii_lowercase();
     let config = if oid.len() == 64 {
         "[core]\nrepositoryformatversion = 1\nbare = false\n[extensions]\nobjectFormat = sha256\n"
@@ -162,9 +179,18 @@ pub(super) async fn populate(program: &Path, root: &Path, head: &CommitSha) -> R
     mkdir(&root.join("meta/refs"))?;
     mkdir(&root.join("tree"))?;
     create_file(&root.join("meta/config"))?.write_all(config.as_bytes())?;
-    create_file(&root.join("meta/HEAD"))?.write_all(format!("{oid}\n").as_bytes())?;
-    // Only the explicit --git-dir arguments point to the private object store.
-    // The final reader gets a detached snapshot without any Git context.
+    let mut reference = create_file(&root.join("meta/HEAD"))?;
+    if let Some(branch) = branch {
+        mkdir(&root.join("meta/refs/heads"))?;
+        mkdir(&root.join("meta/refs/heads/armageddon"))?;
+        writeln!(
+            create_file(&root.join("meta/refs/heads").join(branch.as_str()))?,
+            "{oid}"
+        )?;
+        writeln!(reference, "ref: refs/heads/{branch}")?;
+    } else {
+        writeln!(reference, "{oid}")?;
+    }
     if git
         .run(&["cat-file", "-t", &oid], 64)
         .await
@@ -189,7 +215,22 @@ pub(super) async fn populate(program: &Path, root: &Path, head: &CommitSha) -> R
     let listing = git
         .run(&["ls-tree", "-rztl", "--full-tree", &oid], 8 << 20)
         .await?;
-    git.files(&listing).await?;
+    let mut ids = git.files(&listing, branch.is_some()).await?;
+    if branch.is_some() {
+        let tree = git.run(&["rev-parse", "HEAD^{tree}"], 128).await?;
+        ids.insert(
+            std::str::from_utf8(&tree)
+                .map_err(|_| Error::Tree)?
+                .trim_end()
+                .to_owned(),
+        );
+        ids.insert(oid);
+    }
+    Ok(ids)
+}
+
+pub(in crate::git) async fn index(git: &Git<'_>, head: &CommitSha) -> Result<()> {
+    let oid = head.as_str().to_ascii_lowercase();
     git.run(&["read-tree", &oid], 0).await?;
     if git.run(&["rev-parse", "HEAD"], 128).await? != format!("{oid}\n").as_bytes()
         || git.run(&["write-tree"], 128).await?
@@ -197,6 +238,17 @@ pub(super) async fn populate(program: &Path, root: &Path, head: &CommitSha) -> R
     {
         return Err(Error::Tree);
     }
+    Ok(())
+}
+
+pub(super) async fn populate(program: &Path, root: &Path, head: &CommitSha) -> Result<()> {
+    let git = Git {
+        program,
+        root,
+        objects: None,
+    };
+    extract(&git, head, None).await?;
+    index(&git, head).await?;
     // Do not expose any private history, refs or unrelated objects, even to
     // an otherwise legitimate reviewer reading everything under its cwd.
     std::fs::remove_dir_all(root.join("meta"))?;

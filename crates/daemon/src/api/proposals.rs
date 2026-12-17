@@ -66,6 +66,7 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
                 if s.bridges()?
                     .into_iter()
                     .ne(registry.list().into_iter().map(|b| b.registration))
+                    || !crate::executor::autonomy_published(s, registry.links(), None)?
                 {
                     return Err(CallError::Refused(ApiError::new(
                         ApiErrorCode::Unavailable,

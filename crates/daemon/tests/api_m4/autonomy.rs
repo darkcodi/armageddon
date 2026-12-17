@@ -149,3 +149,44 @@ async fn a_new_revision_is_not_disclosed_beside_old_registration_facts() {
     let error = app.err("autonomy.apply", apply(&old, auto())).await;
     assert_eq!(code(&error), "conflict");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_account_must_be_published_before_the_new_rules_can_be_reviewed() {
+    let Setup { mut app, h, .. } = setup(false).await;
+    let old = snapshot(&mut app).await;
+    // Reproduce a token switch between committing a hello and publishing it.
+    // Use the same instant to distinguish identities even with a fixed clock.
+    let next = h
+        .daemon()
+        .store()
+        .call(|s| {
+            let mut row = s.hellos()?.remove(0);
+            row.hello.account = Some(serde_json::from_value(json!({"id":"account-b"})).unwrap());
+            let _ = s.set_hello(&row.bridge, &row.hello, row.received_at)?;
+            s.autonomy()
+        })
+        .await
+        .unwrap();
+    let next = serde_json::to_value(next).unwrap();
+    assert_ne!(old["revision"], next["revision"]);
+    let err = app.err("autonomy.apply", apply(&old, auto())).await;
+    assert_eq!(code(&err), "conflict");
+    let err = app.err("autonomy.get", json!({})).await;
+    assert_eq!(code(&err), "unavailable");
+    let err = app.err("autonomy.apply", apply(&next, auto())).await;
+    assert_eq!(code(&err), "unavailable");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_link_cannot_use_a_stored_declaration_to_enable_auto() {
+    let Setup { mut app, h, .. } = setup(false).await;
+    let seen = snapshot(&mut app).await;
+    h.daemon()
+        .registry()
+        .links()
+        .reset(&common::id("b1"), true, true, jiff::Timestamp::now())
+        .await;
+    let err = app.err("autonomy.apply", apply(&seen, auto())).await;
+    assert_eq!(code(&err), "unavailable");
+    assert_eq!(snapshot(&mut app).await, seen);
+}

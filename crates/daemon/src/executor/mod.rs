@@ -46,7 +46,7 @@ use std::time::Duration;
 use armageddon_bridge::PreparedAction;
 use armageddon_core::effects::{Changed, Effect, Executed, GetAnswer, PostAnswer, Pushed};
 use armageddon_core::store::{BridgeLag, CallError, PayloadCheck, Store, StoreError};
-use armageddon_proto::local_api::autonomy::{AppliedAutonomy, ApplyAutonomy};
+use armageddon_proto::local_api::autonomy::{AppliedAutonomy, ApplyAutonomy, AutonomyChange};
 use armageddon_proto::local_api::bridges::DaemonEvent;
 use armageddon_proto::local_api::dev::{DevPropose, Proposed};
 use armageddon_proto::local_api::proposals::{
@@ -57,7 +57,9 @@ use armageddon_proto::local_api::proposals::{
 };
 use armageddon_proto::local_api::recent::{CheckAction, RecentItem};
 use armageddon_proto::local_api::workstreams::AddWatch;
-use armageddon_proto::local_api::{ApiError, NoticeKind, ProposalBrief, StateName};
+use armageddon_proto::local_api::{
+    ApiError, ApiErrorCode, HelloFacts, NoticeKind, ProposalBrief, StateName,
+};
 use armageddon_proto::{ActionOutcome, BridgeId, IdempotencyKey};
 use tokio::runtime::Handle;
 use tokio::sync::{Notify, broadcast, mpsc, oneshot, watch};
@@ -138,6 +140,33 @@ pub struct Executor {
     checks: Arc<Checks>,
     unreached: Arc<Unreached>,
     me: Weak<Executor>,
+}
+
+/// The account and labels in bridges.list must describe the declarations
+/// behind the revision. A token switch can interrupt publication of a hello
+/// after its database commit. A reset link with no published facts may still
+/// be listed, but must not authorize an edit (even removing an exception).
+/// Check in the writer job, without holding a link lock across a store call.
+pub(crate) fn autonomy_published(
+    s: &Store,
+    links: &Links,
+    editing: Option<&BridgeId>,
+) -> Result<bool, StoreError> {
+    for row in s.hellos()? {
+        if editing.is_some_and(|id| id != &row.bridge) {
+            continue;
+        }
+        match links.known(&row.bridge) {
+            Some(known) => {
+                if known.facts != HelloFacts::from_hello(&row.hello, row.received_at.into()) {
+                    return Ok(false);
+                }
+            }
+            None if editing.is_some() => return Ok(false),
+            None => {}
+        }
+    }
+    Ok(true)
 }
 
 impl Executor {
@@ -264,8 +293,28 @@ impl Executor {
         &self,
         params: ApplyAutonomy,
     ) -> Result<AppliedAutonomy, ExecutorError> {
-        self.refusable(move |s, now| s.apply_autonomy(&params, now))
-            .await
+        let links = self.links.clone();
+        self.refusable(move |s, now| {
+            let id = match &params.change {
+                AutonomyChange::Set { bridge, .. } | AutonomyChange::Remove { bridge, .. } => {
+                    bridge
+                }
+            };
+            if !autonomy_published(s, &links, Some(id))? {
+                // A stale revision still takes precedence.
+                let code = if s.autonomy()?.revision.as_ref() == Some(&params.revision) {
+                    ApiErrorCode::Unavailable
+                } else {
+                    ApiErrorCode::Conflict
+                };
+                return Err(CallError::Refused(ApiError::new(
+                    code,
+                    "Wait for the bridge to reconnect and review Autonomy again.",
+                )));
+            }
+            s.apply_autonomy(&params, now)
+        })
+        .await
     }
 
     /// `dev.propose`, its payload checked by `check`.

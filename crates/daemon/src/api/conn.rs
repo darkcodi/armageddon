@@ -304,6 +304,8 @@ impl Conn {
             | Topic::Inbox
             | Topic::Workstreams
             | Topic::Notifications
+            | Topic::Agents
+            | Topic::Agent(_)
             | Topic::Activity => {
                 let which = match Which::of(&topic) {
                     Some(which) => which,
@@ -311,7 +313,7 @@ impl Conn {
                 };
                 let subscription = match ctx.topics.subscribe(which).await {
                     Ok(Ok(s)) => s,
-                    Ok(Err(e)) => return Some(Response::error(id, internal(e))),
+                    Ok(Err(e)) => return Some(Response::error(id, e)),
                     Err(e) => {
                         return Some(Response::error(
                             id,
@@ -319,20 +321,22 @@ impl Conn {
                         ));
                     }
                 };
-                let hub = subscription.hub.clone();
+                let hub = subscription.hub;
+                let lease = subscription.lease;
                 let last = subscription.subscribed.seq;
                 (
                     subscription.subscribed,
                     Forwarder::Topic {
                         lines: subscription.lines,
                         last,
-                        seq: Box::new(move || hub.seq()),
+                        seq: Box::new(move || {
+                            let _keep = &lease;
+                            hub.seq()
+                        }),
                     },
                 )
             }
-            // The agents' topics are served with M6's, briefings with M5's. Each is named, so a
-            // topic added to proto stops the build here.
-            Topic::Agents | Topic::Agent(_) | Topic::Briefings => {
+            Topic::Briefings => {
                 return Some(Response::error(
                     id,
                     ApiError::invalid_params(

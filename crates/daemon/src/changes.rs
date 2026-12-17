@@ -21,6 +21,7 @@
 //! items Activity lists at all: that is marked apart, `activity_reset`, and the task tells every
 //! `activity` subscriber to take a fresh snapshot.
 
+pub(crate) mod agents;
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -31,6 +32,7 @@ use tokio::sync::Notify;
 /// What changed, by bridge.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Dirty {
+    pub agents: bool,
     /// Its state, or a fact beside it (hello, enabled, errors, `restart_required`, last seen).
     pub bridges: BTreeSet<BridgeId>,
     /// Its scopes' coverage: a scan report stored, or a new hello.
@@ -53,6 +55,7 @@ impl Dirty {
             && self.coverage.is_empty()
             && self.removed.is_empty()
             && !self.proposals
+            && !self.agents
             && !self.workstreams
             && !self.activity
             && !self.activity_reset
@@ -131,6 +134,7 @@ pub struct Changes {
     pub(crate) answers:
         std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<crate::agents::Pending>>,
     pub(crate) intake: std::sync::OnceLock<std::sync::Weak<armageddon_agents::host::Intake>>,
+    agents: Mutex<agents::Feed>,
     dirty: Mutex<Dirty>,
     notices: Mutex<VecDeque<Queued>>,
     activity: Mutex<ActivityQueue>,

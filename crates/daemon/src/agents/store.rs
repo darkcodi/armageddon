@@ -8,6 +8,8 @@
 //! between the check and the write.
 
 use armageddon_agents::host::store::Current;
+use std::sync::Arc;
+
 use armageddon_agents::host::{
     AskChanges, AskSaved, EventWorkstream, HostSessionId, HostStore, IntakeStore, Interrupted,
     NewAsk, RunOutcome, SessionRecord, StoreError, StoredEvent, ThreadKey, TriageWrite,
@@ -26,18 +28,20 @@ use armageddon_proto::hello::Account;
 use armageddon_proto::ids::{BridgeId, Ref};
 use armageddon_proto::local_api::agents::SessionState;
 use armageddon_proto::local_api::agents::asks::{Answer, AskRow, AskState};
-use armageddon_proto::local_api::agents::transcript::EntryWhat;
+use armageddon_proto::local_api::agents::transcript::{Entry, EntryWhat};
 use armageddon_proto::local_api::ids::{AskId, WorkstreamId};
 use armageddon_proto::time::Timestamp;
 
 use super::errors;
 use super::record::{from_core, thread_key, to_core};
+use crate::changes::Changes;
 use crate::store::StoreHandle;
 
 /// Core's store, for the host and its intake.
 #[derive(Clone)]
 pub struct CoreStore {
     store: StoreHandle,
+    changes: Arc<Changes>,
 }
 
 /// Why a write's job refused: core's refusal, or the host's rule.
@@ -60,7 +64,12 @@ impl From<CoreError> for Refused {
 
 impl CoreStore {
     pub fn new(store: StoreHandle) -> Self {
-        Self { store }
+        Self::with_changes(store, Arc::default())
+    }
+
+    /// Mark commits on the store thread, even if the host drops the waiting future.
+    pub fn with_changes(store: StoreHandle, changes: Arc<Changes>) -> Self {
+        Self { store, changes }
     }
 
     /// One read: core's own error, as the host's.
@@ -77,9 +86,10 @@ impl CoreStore {
     async fn write<T, F>(&self, f: F) -> Result<T, StoreError>
     where
         T: Send + 'static,
-        F: FnOnce(&mut Store) -> Result<T, Refused> + Send + 'static,
+        F: FnOnce(&mut Store, &Changes) -> Result<T, Refused> + Send + 'static,
     {
-        match self.store.call(move |s| Ok(f(s))).await {
+        let changes = self.changes.clone();
+        match self.store.call(move |s| Ok(f(s, &changes))).await {
             Ok(Ok(t)) => Ok(t),
             Ok(Err(Refused::Core(e))) => Err(errors::agents(e)),
             Ok(Err(Refused::Host(e))) => Err(e),
@@ -228,9 +238,10 @@ impl HostStore for CoreStore {
         Box::pin(async move {
             let next = Next::of(&record)?;
             let saved = self
-                .write(move |s| {
+                .write(move |s, c| {
                     next.check(s, None, None)?;
-                    Ok(s.save_session(&next.core, at)?)
+                    Ok(s.save_session(&next.core, at)
+                        .inspect(|r| c.session(&r.asks))?)
                 })
                 .await?;
             Ok(changes(saved.asks))
@@ -244,8 +255,12 @@ impl HostStore for CoreStore {
         what: EntryWhat,
     ) -> BoxFuture<'_, Result<u64, StoreError>> {
         Box::pin(async move {
-            self.write(move |s| Ok(s.append_entry(&id, at, &what)?))
-                .await
+            self.write(move |s, c| {
+                let n = s.append_entry(&id, at, &what)?;
+                c.entry(&id, Entry { n, at, what });
+                Ok(n)
+            })
+            .await
         })
     }
 
@@ -256,8 +271,8 @@ impl HostStore for CoreStore {
         what: EntryWhat,
     ) -> BoxFuture<'_, Result<(), StoreError>> {
         Box::pin(async move {
-            self.write(move |s| {
-                s.replace_entry(&id, n, &what)?;
+            self.write(move |s, c| {
+                c.entry(&id, s.replace_entry(&id, n, &what)?);
                 Ok(())
             })
             .await
@@ -291,8 +306,11 @@ impl HostStore for CoreStore {
         at: Timestamp,
     ) -> BoxFuture<'_, Result<u32, StoreError>> {
         Box::pin(async move {
-            self.write(move |s| Ok(s.start_run(&session, &run.0, at)?))
-                .await
+            self.write(move |s, c| {
+                Ok(s.start_run(&session, &run.0, at)
+                    .inspect(|_| c.session(&CoreChanges::default()))?)
+            })
+            .await
         })
     }
 
@@ -306,11 +324,14 @@ impl HostStore for CoreStore {
         Box::pin(async move {
             let next = Next::of_some(next)?;
             let ended = self
-                .write(move |s| {
+                .write(move |s, c| {
                     if let Some(n) = &next {
                         n.check(s, None, None)?;
                     }
-                    Ok(s.end_run(&session, outcome(o), at, next.as_ref().map(|n| &n.core))?)
+                    Ok(
+                        s.end_run(&session, outcome(o), at, next.as_ref().map(|n| &n.core))
+                            .inspect(|r| c.session(&r.asks))?,
+                    )
                 })
                 .await?;
             Ok(changes(ended.asks))
@@ -319,7 +340,9 @@ impl HostStore for CoreStore {
 
     fn interrupt_runs(&self) -> BoxFuture<'_, Result<Interrupted, StoreError>> {
         Box::pin(async move {
-            let i = self.write(|s| Ok(s.interrupt_runs()?)).await?;
+            let i = self
+                .write(|s, c| Ok(s.interrupt_runs().inspect(|r| c.session(&r.asks))?))
+                .await?;
             Ok(Interrupted {
                 runs: i.runs,
                 asks: changes(i.asks),
@@ -339,11 +362,12 @@ impl HostStore for CoreStore {
         Box::pin(async move {
             let next = Next::of_some(next)?;
             let a = new_ask(a);
-            self.write(move |s| {
+            self.write(move |s, c| {
                 if let Some(n) = &next {
                     n.check(s, Some(&a), None)?;
                 }
-                Ok(s.ask(&a, next.as_ref().map(|n| &n.core))?)
+                Ok(s.ask(&a, next.as_ref().map(|n| &n.core))
+                    .inspect(|r| c.session(&r.changes))?)
             })
             .await
             .map(saved)
@@ -359,9 +383,10 @@ impl HostStore for CoreStore {
     ) -> BoxFuture<'_, Result<AskSaved, StoreError>> {
         Box::pin(async move {
             let next = Next::of(&next)?;
-            self.write(move |s| {
+            self.write(move |s, c| {
                 next.check(s, None, Some(&id))?;
-                Ok(s.answer_ask(&id, &answer, at, &next.core)?)
+                Ok(s.answer_ask(&id, &answer, at, &next.core)
+                    .inspect(|r| c.session(&r.changes))?)
             })
             .await
             .map(saved)
@@ -376,12 +401,13 @@ impl HostStore for CoreStore {
     ) -> BoxFuture<'_, Result<AskSaved, StoreError>> {
         Box::pin(async move {
             let next = Next::of_some(next)?;
-            self.write(move |s| {
+            self.write(move |s, c| {
                 match &next {
                     Some(n) => n.check(s, None, Some(&id))?,
                     None => not_its_question(s, &id)?,
                 }
-                Ok(s.withdraw_ask(&id, at, next.as_ref().map(|n| &n.core))?)
+                Ok(s.withdraw_ask(&id, at, next.as_ref().map(|n| &n.core))
+                    .inspect(|r| c.session(&r.changes))?)
             })
             .await
             .map(saved)
@@ -396,12 +422,13 @@ impl HostStore for CoreStore {
     ) -> BoxFuture<'_, Result<AskSaved, StoreError>> {
         Box::pin(async move {
             let next = Next::of_some(next)?;
-            self.write(move |s| {
+            self.write(move |s, c| {
                 match &next {
                     Some(n) => n.check(s, None, Some(&id))?,
                     None => not_its_question(s, &id)?,
                 }
-                Ok(s.expire_ask(&id, at, next.as_ref().map(|n| &n.core))?)
+                Ok(s.expire_ask(&id, at, next.as_ref().map(|n| &n.core))
+                    .inspect(|r| c.session(&r.changes))?)
             })
             .await
             .map(saved)
@@ -487,7 +514,7 @@ impl IntakeStore for CoreStore {
                 events: write.events,
                 record: write.record,
             };
-            self.write(move |s| Ok(s.record_triage(&w)?)).await
+            self.write(move |s, _| Ok(s.record_triage(&w)?)).await
         })
     }
 

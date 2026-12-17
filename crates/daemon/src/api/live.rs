@@ -41,13 +41,14 @@ use armageddon_proto::local_api::{
     WorkstreamsChange,
 };
 
-use crate::changes::{ActivityQueued, Changes};
+use crate::changes::{ActivityQueued, Changes, agents::Asks};
 
 /// What one store job read. A part that couldn't be read holds the store's error, for the
 /// log alone: the task drops that topic's state, which it can no longer vouch for
 /// ([`Live::take`]).
 pub struct Read {
     pub at: jiff::Timestamp,
+    asks: Asks,
     /// `None`: the proposals weren't marked. With the rows shown before that the Inbox no
     /// longer has, as they are now.
     pub inbox: Option<Result<(Inbox, Vec<ProposalBrief>), StoreError>>,
@@ -77,6 +78,11 @@ pub fn read(
     workstreams: bool,
     page: bool,
 ) -> Read {
+    let asks = if inbox {
+        changes.take_asks()
+    } else {
+        Asks::default()
+    };
     let inbox = inbox.then(|| {
         let (midnight, _) = day(now);
         let inbox = store.inbox(now, midnight)?;
@@ -119,6 +125,7 @@ pub fn read(
     });
     Read {
         at: now,
+        asks,
         inbox,
         workstreams,
         notices,
@@ -254,7 +261,7 @@ impl Live {
         match read.inbox {
             Some(Ok((inbox, removed))) => {
                 self.read_again(Part::Inbox);
-                self.take_inbox(inbox, removed, read.at, &mut pushes);
+                self.take_inbox(inbox, removed, read.asks, read.at, &mut pushes);
             }
             Some(Err(e)) => self.lose(Part::Inbox, &e, &mut pushes.lost),
             None => {}
@@ -347,6 +354,7 @@ impl Live {
         &mut self,
         read: Inbox,
         removed: Vec<ProposalBrief>,
+        asks: Asks,
         at: jiff::Timestamp,
         pushes: &mut Pushes,
     ) {
@@ -362,6 +370,31 @@ impl Live {
             return;
         };
         let Some(next) = &self.inbox else { return };
+        // A displaced, still-waiting ask has no final state and the wire
+        // cannot change asks_more. Make subscribers take the new snapshot.
+        pushes.lost.inbox |= asks.lost
+            || old.asks_more != next.asks_more
+            || old.asks.iter().any(|a| {
+                !next.asks.iter().any(|b| b.id == a.id)
+                    && !asks.removed.iter().any(|b| b.id == a.id)
+            });
+        for ask in asks.removed {
+            pushes
+                .inbox
+                .push(InboxChange::AskRemoved { ask: Box::new(ask) });
+        }
+        for ask in next.asks.iter().rev() {
+            if !old.asks.contains(ask) {
+                pushes.inbox.push(InboxChange::Ask {
+                    ask: Box::new(ask.clone()),
+                });
+                if asks.asked.contains(&ask.id) {
+                    pushes
+                        .notices
+                        .push(Notice::asked(ask.asked_at, ask.clone()));
+                }
+            }
+        }
         for row in removed {
             pushes
                 .inbox
@@ -523,6 +556,7 @@ mod tests {
     fn holding() -> Live {
         let mut live = Live::default();
         let pushes = live.take(Read {
+            asks: Default::default(),
             at: jiff::Timestamp::now(),
             inbox: Some(Ok((
                 snapshot(include_str!(
@@ -581,6 +615,7 @@ mod tests {
     fn activity_reads_again_only_when_its_page_does() {
         let mut live = holding();
         let drained = |activity| Read {
+            asks: Default::default(),
             at: jiff::Timestamp::now(),
             inbox: None,
             workstreams: None,
@@ -672,6 +707,7 @@ mod tests {
             },
         );
         let read = Read {
+            asks: Default::default(),
             at,
             inbox: Some(Ok((inbox, Vec::new()))),
             workstreams: None,

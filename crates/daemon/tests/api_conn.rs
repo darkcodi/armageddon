@@ -474,7 +474,7 @@ async fn stop_ends_within_its_graces_with_a_subscriber_to_a_busy_log_that_never_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_method_not_served_yet_is_unknown_and_every_topic_but_the_agents_is_served() {
+async fn an_unserved_method_and_topic_are_refused_and_an_unknown_session_is_not_found() {
     let h = Harness::start(Options::default()).await;
     let mut c = Client::connect(&h.socket).await;
     c.hello("armctl").await;
@@ -493,6 +493,7 @@ async fn a_method_not_served_yet_is_unknown_and_every_topic_but_the_agents_is_se
         "workstreams",
         "notifications",
         "activity",
+        "agents",
     ] {
         let subscribed = c.ok("subscribe", json!({"topic": topic})).await;
         assert!(
@@ -500,8 +501,15 @@ async fn a_method_not_served_yet_is_unknown_and_every_topic_but_the_agents_is_se
             "{topic}: {subscribed}"
         );
     }
-    // The agents' topics come with M6.
-    for topic in ["agents", "agent:ses_01JFN0000000000INVESTIGAT1"] {
+    let e = c
+        .err(
+            "subscribe",
+            json!({"topic":"agent:ses_01JFN0000000000INVESTIGAT1"}),
+        )
+        .await;
+    assert_eq!(e["code"], "not_found");
+    {
+        let topic = "briefings";
         let e = c.err("subscribe", json!({"topic": topic})).await;
         assert_eq!(
             (e["code"].as_str(), e["path"].as_str()),

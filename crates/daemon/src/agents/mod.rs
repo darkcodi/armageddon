@@ -94,7 +94,10 @@ impl Agents {
         .await
         .map_err(|e| e.to_string())?;
         let drivers = make(governor);
-        let core = Arc::new(CoreStore::new(store.clone()));
+        let core = Arc::new(CoreStore::with_changes(
+            store.clone(),
+            links.changes().clone(),
+        ));
         // The listener is bound but no bridge push can commit yet. The first
         // start skips an existing archive. Every later start keeps its cursor.
         core.begin_intake().await.map_err(|e| e.to_string())?;

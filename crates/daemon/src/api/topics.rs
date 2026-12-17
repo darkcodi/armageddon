@@ -1,4 +1,4 @@
-//! The `bridges`, `coverage`, `inbox`, `workstreams` and `notifications` topics (plan §3.3): one
+//! The live topics, including the agents and watched sessions (plan §3.3): one
 //! task, their only publisher. What it holds of the last three, and how it reads them, is
 //! [`live`](super::live).
 //!
@@ -22,6 +22,8 @@
 //! subscription ends (the connection's forwarder does that). Nothing waits on a subscriber: a
 //! send to a broadcast never blocks, and a topic holds at most its capacity of lines.
 
+mod agents;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::pending;
 use std::sync::Arc;
@@ -31,7 +33,8 @@ use armageddon_proto::local_api::activity::ActivityPage;
 use armageddon_proto::local_api::topics::Topic;
 use armageddon_proto::local_api::wire::encode_line;
 use armageddon_proto::local_api::{
-    Bridge, BridgesChange, CoverageChange, Push, PushData, ScopeSummary, Snapshot, Subscribed,
+    ApiError, ApiErrorCode, Bridge, BridgesChange, CoverageChange, Push, PushData, ScopeSummary,
+    SessionId, Snapshot, Subscribed,
 };
 use armageddon_proto::{BridgeId, ScopeId, Timestamp};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
@@ -64,7 +67,26 @@ pub struct Hub {
     seq: AtomicU64,
 }
 
+fn internal(message: impl Into<String>) -> ApiError {
+    ApiError::new(ApiErrorCode::Internal, message)
+}
+
 impl Hub {
+    fn subscribe(
+        self: &Arc<Self>,
+        snapshot: Snapshot,
+        lease: Option<Arc<agents::Lease>>,
+    ) -> Result<Subscription, ApiError> {
+        let subscribed =
+            Subscribed::new(self.seq(), &snapshot).map_err(|e| internal(e.to_string()))?;
+        Ok(Subscription {
+            subscribed,
+            lines: self.tx.subscribe(),
+            hub: self.clone(),
+            lease,
+        })
+    }
+
     fn new(capacity: usize) -> Self {
         Self {
             tx: broadcast::channel(capacity.max(1)).0,
@@ -123,11 +145,14 @@ pub struct Subscription {
     pub subscribed: Subscribed,
     pub lines: broadcast::Receiver<Line>,
     pub hub: Arc<Hub>,
+    pub(super) lease: Option<Arc<agents::Lease>>,
 }
 
 /// A topic the task publishes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Which {
+    Agents,
+    Agent(SessionId),
     Bridges,
     Coverage,
     Inbox,
@@ -146,7 +171,9 @@ impl Which {
             Topic::Workstreams => Some(Self::Workstreams),
             Topic::Notifications => Some(Self::Notifications),
             Topic::Activity => Some(Self::Activity),
-            Topic::BridgeLog(_) | Topic::Agents | Topic::Agent(_) | Topic::Briefings => None,
+            Topic::Agents => Some(Self::Agents),
+            Topic::Agent(id) => Some(Self::Agent(id.clone())),
+            Topic::BridgeLog(_) | Topic::Briefings => None,
         }
     }
 }
@@ -154,7 +181,7 @@ impl Which {
 enum Ask {
     Subscribe {
         which: Which,
-        reply: oneshot::Sender<Result<Subscription, String>>,
+        reply: oneshot::Sender<Result<Subscription, ApiError>>,
     },
     Bridges(oneshot::Sender<Vec<Bridge>>),
     Bridge(BridgeId, oneshot::Sender<Option<Bridge>>),
@@ -205,6 +232,7 @@ impl Topics {
             scopes: BTreeMap::new(),
             stale_at: BTreeMap::new(),
             live: Live::default(),
+            agents: agents::Agents::new(capacity),
             hold,
         };
         let handle = tokio::spawn(task.run(rx, stop));
@@ -218,7 +246,10 @@ impl Topics {
     }
 
     /// Subscribes to `which`.
-    pub async fn subscribe(&self, which: Which) -> Result<Result<Subscription, String>, Stopping> {
+    pub async fn subscribe(
+        &self,
+        which: Which,
+    ) -> Result<Result<Subscription, ApiError>, Stopping> {
         self.ask(|reply| Ask::Subscribe { which, reply }).await
     }
 
@@ -257,6 +288,7 @@ struct Task {
     activity_hub: Arc<Hub>,
     /// The Inbox and the workstreams as last pushed.
     live: Live,
+    agents: agents::Agents,
     /// Tells core each bridge's settled status, through the executor.
     executor: Arc<Executor>,
     settled: Settled,
@@ -309,6 +341,7 @@ impl Task {
                     None => return,
                 },
                 () = self.changes.changed() => {}
+                () = tokio::time::sleep_until(self.agents.next_flush), if self.changes.entries_pending() => {}
                 () = sleep => {
                     let now: Timestamp = self.timer.now().into();
                     for (bridge, _) in self.stale_at.iter().filter(|(_, at)| **at <= now) {
@@ -367,7 +400,17 @@ impl Task {
     ///
     /// Then core is told each bridge's settled status that is due.
     async fn respond(&mut self, asks: Vec<Ask>) {
-        self.apply().await;
+        self.agents.reap(&self.changes);
+        self.apply(&asks).await;
+        for ask in asks {
+            self.answer(ask);
+        }
+        self.agents.reap(&self.changes);
+        self.page = None;
+        self.settle().await;
+    }
+
+    fn requested(&self, asks: &[Ask]) -> (bool, bool, bool) {
         let asked = |want: Which| {
             asks.iter()
                 .any(|a| matches!(a, Ask::Subscribe { which, .. } if *which == want))
@@ -375,14 +418,7 @@ impl Task {
         let inbox = asked(Which::Inbox) && self.live.inbox().is_none();
         let workstreams = asked(Which::Workstreams) && self.live.workstreams().is_none();
         let page = asked(Which::Activity);
-        if inbox || workstreams || page {
-            self.reread(inbox, workstreams, page).await;
-        }
-        for ask in asks {
-            self.answer(ask);
-        }
-        self.page = None;
-        self.settle().await;
+        (inbox, workstreams, page)
     }
 
     /// Tells core what is due of each bridge's settled status. One that fails stays due, for
@@ -457,19 +493,27 @@ impl Task {
                 // A topic the task holds no good read of is refused, never answered empty. The
                 // words are the daemon's own: nothing of the store's error.
                 let (hub, snapshot) = match which {
+                    Which::Agents => {
+                        let _ = reply.send(self.agents.subscribe());
+                        return;
+                    }
+                    Which::Agent(id) => {
+                        let _ = reply.send(self.agents.session(id, &self.changes));
+                        return;
+                    }
                     Which::Bridges => (&self.bridges_hub, Snapshot::Bridges(self.listed())),
                     Which::Coverage => (&self.coverage_hub, Snapshot::Coverage(self.all_scopes())),
                     Which::Inbox => match self.live.inbox() {
                         Some(inbox) => (&self.inbox_hub, Snapshot::Inbox(Box::new(inbox))),
                         None => {
-                            let _ = reply.send(Err("the Inbox couldn't be read".to_owned()));
+                            let _ = reply.send(Err(internal("the Inbox couldn't be read")));
                             return;
                         }
                     },
                     Which::Workstreams => match self.live.workstreams() {
                         Some(list) => (&self.workstreams_hub, Snapshot::Workstreams(list)),
                         None => {
-                            let _ = reply.send(Err("the workstreams couldn't be read".to_owned()));
+                            let _ = reply.send(Err(internal("the workstreams couldn't be read")));
                             return;
                         }
                     },
@@ -479,23 +523,16 @@ impl Task {
                     Which::Activity => match &self.page {
                         Some(Ok(page)) => (&self.activity_hub, Snapshot::Activity(page.clone())),
                         Some(Err(why)) => {
-                            let _ = reply.send(Err(why.clone()));
+                            let _ = reply.send(Err(internal(why.clone())));
                             return;
                         }
                         None => {
-                            let _ = reply.send(Err("Activity couldn't be read".to_owned()));
+                            let _ = reply.send(Err(internal("Activity couldn't be read")));
                             return;
                         }
                     },
                 };
-                let subscribed = Subscribed::new(hub.seq(), &snapshot)
-                    .map(|subscribed| Subscription {
-                        subscribed,
-                        lines: hub.tx.subscribe(),
-                        hub: hub.clone(),
-                    })
-                    .map_err(|e| e.to_string());
-                let _ = reply.send(subscribed);
+                let _ = reply.send(hub.subscribe(snapshot, None));
             }
             Ask::Bridges(reply) => {
                 let _ = reply.send(self.listed());
@@ -527,15 +564,24 @@ impl Task {
     /// Takes what is marked, and pushes what changed: coverage first, since a bridge's view
     /// holds its counts; then the Inbox, whose summary holds what is behind, and the
     /// workstreams.
-    async fn apply(&mut self) {
+    async fn apply(&mut self, asks: &[Ask]) {
         let dirty = self.changes.take();
-        if dirty.is_empty() {
+        let (requested_inbox, requested_workstreams, page) = self.requested(asks);
+        let plan = self
+            .agents
+            .plan(asks, dirty.agents || dirty.workstreams, &self.changes);
+        if dirty.is_empty() && !requested_inbox && !requested_workstreams && !page && !plan.needed()
+        {
             return;
         }
         // The summary's behind is core's too: a scope stale or failing, of an enabled bridge.
         // What changes that reads it again: a proposal, coverage (a report, a hello, or a
         // scope's time to go stale), a bridge removed, or one turned on or off.
-        let mut inbox = dirty.proposals || !dirty.coverage.is_empty() || !dirty.removed.is_empty();
+        let mut inbox = requested_inbox
+            || dirty.workstreams
+            || dirty.proposals
+            || !dirty.coverage.is_empty()
+            || !dirty.removed.is_empty();
         let mut touched: BTreeSet<BridgeId> = dirty.bridges;
         touched.extend(dirty.removed);
         for id in dirty.coverage {
@@ -551,8 +597,9 @@ impl Task {
             inbox |= was.zip(is).is_some_and(|(was, is)| was != is);
         }
         self.runtime_behind();
-        if inbox || dirty.workstreams || dirty.activity {
-            self.reread(inbox, dirty.workstreams, false).await;
+        let workstreams = dirty.workstreams || requested_workstreams;
+        if inbox || workstreams || dirty.activity || page || plan.needed() {
+            self.reread(inbox, workstreams, page, plan).await;
         }
         // After the pushes read before it: Activity's set changed, and each subscriber takes a
         // fresh snapshot.
@@ -574,28 +621,24 @@ impl Task {
     /// in `self.page` for the subscribes answered next), and pushes what differs. A part that
     /// fails is logged and keeps its last good state: the next mark, or a subscribe while none
     /// is held, reads again.
-    async fn reread(&mut self, inbox: bool, workstreams: bool, page: bool) {
+    async fn reread(&mut self, inbox: bool, workstreams: bool, page: bool, plan: agents::Plan) {
         let shown = self.live.shown();
         let changes = self.changes.clone();
         let timer = self.timer.clone();
         let read = self
             .store
             .call(move |s| {
-                Ok(live::read(
-                    s,
-                    &changes,
-                    timer.now(),
-                    &shown,
-                    inbox,
-                    workstreams,
-                    page,
+                Ok((
+                    live::read(s, &changes, timer.now(), &shown, inbox, workstreams, page),
+                    plan.read(s, &changes),
                 ))
             })
             .await;
-        let mut read = match read {
+        let (mut read, agents) = match read {
             Ok(read) => read,
             Err(e) => {
                 // Failed whole: each topic it was reading is lost, as a part that fails is.
+                self.agents.lose(&self.changes);
                 let lost = self.live.lose_all(inbox, workstreams, &e);
                 if page {
                     self.page = Some(Err("Activity couldn't be read".to_owned()));
@@ -605,6 +648,13 @@ impl Task {
             }
         };
         // The store's words go to the log alone.
+        match agents {
+            Ok(read) => self.agents.take(read, &self.changes),
+            Err(e) => {
+                tracing::error!(error=%e,"couldn't read agent topics");
+                self.agents.lose(&self.changes);
+            }
+        }
         let page = read.page.take();
         let mut pushes = self.live.take(read);
         self.page = page.map(|page| match page {

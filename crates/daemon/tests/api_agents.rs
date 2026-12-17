@@ -155,3 +155,302 @@ async fn commands_require_a_host_and_only_the_app_can_answer_or_start() {
     cli.ok("agents.settings_get", json!({})).await;
     h.stop_now().await;
 }
+
+#[tokio::test]
+async fn a_session_has_its_own_snapshot_and_the_list_tracks_its_state() {
+    let h = Harness::start(Options::default()).await;
+    let mut app = h.app().await;
+    let list = app.ok("subscribe", json!({"topic":"agents"})).await;
+    assert_eq!(list["snapshot"], json!({}));
+    let r = session(1);
+    let id = r.id.clone();
+    let topic = format!("agent:{id}");
+    let changes = h.daemon().registry().links().changes().clone();
+    let marks = changes.clone();
+    let mut r = h
+        .daemon()
+        .store()
+        .call(move |s| {
+            s.save_session(&r, r.started_at).unwrap();
+            marks.workstreams();
+            Ok(r)
+        })
+        .await
+        .unwrap();
+    let pushed = app.push().await;
+    assert_eq!(pushed["data"]["session"]["id"], id.as_str());
+    let view = app.ok("subscribe", json!({"topic":topic})).await;
+    assert_eq!(view["snapshot"]["head"], pushed["data"]["session"]);
+    r.state = SessionState::Stopped;
+    r.ended_at = Some(r.started_at);
+    h.daemon()
+        .store()
+        .call(move |s| {
+            s.save_session(&r, r.started_at).unwrap();
+            changes.workstreams();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let (mut head, mut row) = (Value::Null, Value::Null);
+    for _ in 0..2 {
+        let push = app.push().await;
+        if push["topic"] == "agents" {
+            row = push["data"]["session"].clone();
+        } else {
+            assert_eq!(push["topic"], topic);
+            head = push["data"]["session"].clone();
+        }
+    }
+    assert_eq!(row["state"]["state"], "stopped");
+    assert_eq!(head, row);
+    let fresh = app.ok("subscribe", json!({"topic":"agents"})).await;
+    assert_eq!(fresh["snapshot"], json!({"earlier":[row]}));
+    h.stop_now().await;
+}
+
+use armageddon_agents::host::{HostStore, NewAsk, RunOutcome};
+use armageddon_agents::mcp::RunRef;
+use armageddond::{agents::CoreStore, api::topics::Hold};
+use std::time::Duration;
+use tokio::sync::watch;
+
+async fn seeded(options: Options, count: u32) -> (Harness, CoreStore) {
+    let h = Harness::start(options).await;
+    h.daemon()
+        .store()
+        .call(move |s| {
+            for n in 1..=count {
+                let r = session(n);
+                s.save_session(&r, r.started_at).unwrap();
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let store = CoreStore::with_changes(
+        h.daemon().store().clone(),
+        h.daemon().registry().links().changes().clone(),
+    );
+    (h, store)
+}
+
+fn words(n: u32) -> EntryWhat {
+    EntryWhat::Words {
+        text: n.to_string(),
+    }
+}
+
+#[tokio::test]
+async fn joining_mid_stream_gets_the_rest_including_replacements_beyond_the_snapshot() {
+    let (h, store) = seeded(Options::default(), 2).await;
+    let mut app = h.app().await;
+    let mut late = h.app().await;
+    let r = session(1);
+    let id = r.id;
+    let topic = json!({"topic":format!("agent:{id}")});
+    app.ok("subscribe", topic.clone()).await;
+    store
+        .append(session(2).id, r.started_at, words(0))
+        .await
+        .unwrap();
+    let start = tokio::time::Instant::now();
+    store
+        .append(id.clone(), r.started_at, words(1))
+        .await
+        .unwrap();
+    let first = app.push().await;
+    assert_eq!(first["data"]["entry"]["what"]["text"], "1");
+    store
+        .append(id.clone(), r.started_at, words(2))
+        .await
+        .unwrap();
+    let join = late.ok("subscribe", topic.clone()).await;
+    let seen = join["seq"].as_u64().unwrap();
+    assert_eq!(join["snapshot"]["entries"][0]["n"], seen);
+    for n in 3..=80 {
+        store
+            .append(id.clone(), r.started_at, words(n))
+            .await
+            .unwrap();
+    }
+    for n in 2..=80 {
+        let push = app.push().await;
+        if n == 2 {
+            assert!(start.elapsed() >= Duration::from_millis(250));
+        }
+        assert_eq!(push["data"]["entry"]["n"], n);
+        assert_eq!(push["seq"], n);
+        if n > seen {
+            assert_eq!(late.push().await, push);
+        }
+    }
+    for n in 81..=90 {
+        store.update(id.clone(), 1, words(n)).await.unwrap();
+    }
+    let mut count = 0;
+    for _ in 0..10 {
+        count += 1;
+        let push = app.push().await;
+        assert_eq!(push["data"]["entry"]["n"], 1);
+        assert_eq!(late.push().await, push);
+        if push["data"]["entry"]["what"]["text"] == "90" {
+            break;
+        }
+    }
+    assert!(count < 10);
+    let saved = app.ok("agents.get", json!({"session":id})).await;
+    assert_eq!(saved["entries"].as_array().unwrap().len(), 50);
+    assert_eq!(app.ok("subscribe", topic).await["snapshot"], saved);
+    drop(store);
+    h.stop_now().await;
+}
+
+#[tokio::test]
+async fn session_slots_are_released_on_unsubscribe_and_disconnect() {
+    let (h, store) = seeded(Options::default(), 18).await;
+    let mut app = h.app().await;
+    let mut other = h.app().await;
+    let topic = |n| json!({"topic": format!("agent:{}",session(n).id)});
+    for n in 1..=16 {
+        app.ok("subscribe", topic(n)).await;
+    }
+    assert_eq!(
+        other.err("subscribe", topic(17)).await["code"],
+        "unavailable"
+    );
+    app.ok("unsubscribe", topic(1)).await;
+    other.ok("subscribe", topic(17)).await;
+    drop(app);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let result = other.call("subscribe", topic(18)).await;
+            if result.get("result").is_some() {
+                break;
+            }
+            assert_eq!(result["error"]["code"], "unavailable");
+        }
+    })
+    .await
+    .unwrap();
+    drop(store);
+    h.stop_now().await;
+}
+
+async fn held() -> (
+    Harness,
+    CoreStore,
+    watch::Sender<bool>,
+    watch::Receiver<usize>,
+) {
+    let (hold, held) = watch::channel(false);
+    let (tx, waiting) = watch::channel(0);
+    let (h, store) = seeded(
+        Options {
+            topics_hold: Some(Hold {
+                held,
+                waiting: tx.into(),
+            }),
+            ..Options::default()
+        },
+        1,
+    )
+    .await;
+    (h, store, hold, waiting)
+}
+
+async fn freeze(h: &Harness, hold: &watch::Sender<bool>, waiting: &mut watch::Receiver<usize>) {
+    let mut probe = h.app().await;
+    hold.send_replace(true);
+    h.daemon().registry().links().changes().workstreams();
+    // The first request can itself wake the publisher before it sees the hold.
+    for _ in 0..2 {
+        probe.send("subscribe", json!({"topic":"bridges"})).await;
+    }
+    tokio::time::timeout(Duration::from_secs(5), waiting.wait_for(|w| *w > 0))
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_short_permission_wait_only_pushes_its_final_row() {
+    let (h, store, hold, mut waiting) = held().await;
+    let mut app = h.app().await;
+    for topic in ["inbox", "notifications"] {
+        app.ok("subscribe", json!({"topic":topic})).await;
+    }
+    let r = session(1);
+    let at = r.started_at;
+    let ask = |key: &str| {
+        NewAsk {
+        id:store.new_ask_id().unwrap(),session:r.id.clone(),key:key.into(),
+        what:serde_json::from_value(json!({"ask":"permission","tool":{"text":"Bash","chars":4},"call":{"call":"bash","command":"cargo test"}})).unwrap(),
+        asked_at:at,rule:None,by_rule:false,
+    }
+    };
+    store
+        .start_run(r.id.clone(), RunRef("first".into()), at)
+        .await
+        .unwrap();
+    freeze(&h, &hold, &mut waiting).await;
+    store.ask(ask("one"), None).await.unwrap();
+    let ended = store
+        .end_run(r.id.clone(), RunOutcome::Stopped, at, None)
+        .await
+        .unwrap();
+    assert_eq!(ended.removed.len(), 1);
+    hold.send_replace(false);
+    let gone = app.push().await;
+    assert_eq!(gone["data"]["change"], "ask_removed", "{gone}");
+    assert_eq!(gone["data"]["ask"], json!(ended.removed[0]));
+    store
+        .start_run(r.id.clone(), RunRef("second".into()), at)
+        .await
+        .unwrap();
+    let saved = store.ask(ask("two"), None).await.unwrap();
+    let mut seen = (false, false);
+    for _ in 0..3 {
+        let p = app.push().await;
+        if p["topic"] == "notifications" {
+            assert_eq!(p["data"]["what"], "asked");
+            seen.0 = true;
+        } else if p["data"]["change"] == "ask" {
+            seen.1 = true;
+        } else {
+            assert_eq!(p["data"]["change"], "summary");
+            continue;
+        }
+        assert_eq!(p["data"]["ask"], json!(saved.ask));
+        if seen == (true, true) {
+            break;
+        }
+    }
+    assert_eq!(seen, (true, true));
+    drop(store);
+    h.stop_now().await;
+}
+
+#[tokio::test]
+async fn overflowing_a_session_feed_is_explicit_lag_and_the_next_snapshot_is_fresh() {
+    let (h, store, hold, mut waiting) = held().await;
+    let mut app = h.app().await;
+    let r = session(1);
+    let topic = json!({"topic":format!("agent:{}",r.id)});
+    app.ok("subscribe", topic.clone()).await;
+    freeze(&h, &hold, &mut waiting).await;
+    for n in 1..=1025 {
+        store
+            .append(r.id.clone(), r.started_at, words(n))
+            .await
+            .unwrap();
+    }
+    hold.send_replace(false);
+    let lagged = app.push().await;
+    assert_eq!(lagged["topic"], "lagged", "{lagged}");
+    assert_eq!(lagged["data"]["topic"], topic["topic"]);
+    let view = app.ok("subscribe", topic).await;
+    assert_eq!(view["snapshot"]["entries"][0]["n"], 1025);
+    drop(store);
+    h.stop_now().await;
+}

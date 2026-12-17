@@ -111,8 +111,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         Method::DevPropose => dev,
         // An id alone cannot tell us which arrivals the person saw.
         Method::WorkstreamsMarkLooked => false,
-        // Ask is unavailable until every turn goes through the persistent assistant.
-        Method::AgentsAssistant | Method::AgentsAsk | Method::AgentsAskDetails => false,
         Method::Hello
         | Method::BriefingsGet
         | Method::BriefingsSeen
@@ -122,6 +120,9 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::AttentionSet
         | Method::FirstRunDone
         | Method::AgentsList
+        | Method::AgentsAssistant
+        | Method::AgentsAsk
+        | Method::AgentsAskDetails
         | Method::AgentsGet
         | Method::AgentsWaiting
         | Method::AgentsTranscript
@@ -219,9 +220,6 @@ pub(super) async fn call(
             ))
         }
         Params::WorkstreamsMarkLooked(_) => Err(not_served(Method::WorkstreamsMarkLooked)),
-        params @ (Params::AgentsAssistant(_)
-        | Params::AgentsAsk(_)
-        | Params::AgentsAskDetails(_)) => Err(not_served(params.method())),
         // M4's methods and Recheck (`super::proposals`). Each is named, so
         // a method added to proto stops the build here.
         params @ (Params::WorkstreamsList(_)
@@ -258,6 +256,9 @@ pub(super) async fn call(
         | Params::AutonomySet(_)
         | Params::AutonomyRemoveOverride(_)) => super::proposals::call(ctx, params).await,
         params @ (Params::AgentsList(_)
+        | Params::AgentsAssistant(_)
+        | Params::AgentsAsk(_)
+        | Params::AgentsAskDetails(_)
         | Params::AgentsGet(_)
         | Params::AgentsWaiting(_)
         | Params::AgentsTranscript(_)

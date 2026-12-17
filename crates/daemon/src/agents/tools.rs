@@ -72,7 +72,9 @@ fn live(s: &Store, run: &HostRun, tool: McpTool) -> ToolResult<SessionRecord> {
         .map_err(unavailable)?
         .ok_or(ToolError::Unavailable)?;
     let rec = super::from_core(stored).map_err(unavailable)?;
-    if rec.ended_at.is_some()
+    if rec.is_panel()
+        || s.assistant().map_err(unavailable)?.session.as_ref() == Some(&run.session)
+        || rec.ended_at.is_some()
         || !run.record.live
         || rec.setup.role != run.record.role
         || rec.setup.proposes != run.record.proposes

@@ -11,9 +11,10 @@ use armageddon_agents::host::store::Current;
 use std::sync::Arc;
 
 use armageddon_agents::host::{
-    AskChanges, AskSaved, EventWorkstream, HostSessionId, HostStore, IntakeStore, Interrupted,
-    NewAsk, RunOutcome, SessionRecord, StoreError, StoredEvent, ThreadKey, TriageWrite,
-    WaitingQuestion, agent_role,
+    AskAdapter, AskChanges, AskSaved, AssistantFinish, AssistantPending, AssistantPreview,
+    EventWorkstream, HostSessionId, HostStore, IntakeStore, Interrupted, NewAsk, RunOutcome,
+    SessionRecord, StoreError, StoredEvent, Submitted, ThreadKey, TriageWrite, WaitingQuestion,
+    agent_role,
 };
 use armageddon_agents::mcp::RunRef;
 use armageddon_agents::model::Role;
@@ -28,12 +29,13 @@ use armageddon_proto::hello::Account;
 use armageddon_proto::ids::{BridgeId, Ref};
 use armageddon_proto::local_api::agents::SessionState;
 use armageddon_proto::local_api::agents::asks::{Answer, AskRow, AskState};
+use armageddon_proto::local_api::agents::assistant::Ask;
 use armageddon_proto::local_api::agents::transcript::{Entry, EntryWhat};
 use armageddon_proto::local_api::ids::{AskId, WorkstreamId};
 use armageddon_proto::time::Timestamp;
 
-use super::errors;
 use super::record::{from_core, thread_key, to_core};
+use super::{assistant, errors};
 use crate::changes::Changes;
 use crate::store::StoreHandle;
 
@@ -214,6 +216,34 @@ fn now() -> jiff::Timestamp {
 }
 
 impl HostStore for CoreStore {
+    fn assistant(&self) -> BoxFuture<'_, Result<Option<HostSessionId>, StoreError>> {
+        Box::pin(self.read(|s| Ok(s.assistant()?.session)))
+    }
+
+    fn pending_assistant(&self) -> BoxFuture<'_, Result<Option<AssistantPending>, StoreError>> {
+        Box::pin(self.write(|s, _| Ok(assistant::pending(s)?)))
+    }
+
+    fn submit_assistant(
+        &self,
+        request: Ask,
+        adapter: AskAdapter,
+        at: Timestamp,
+    ) -> BoxFuture<'_, Result<Submitted, StoreError>> {
+        Box::pin(self.write(move |s, c| Ok(assistant::submit(s, c, request, adapter, at)?)))
+    }
+
+    fn preview_assistant(
+        &self,
+        preview: AssistantPreview,
+    ) -> BoxFuture<'_, Result<u64, StoreError>> {
+        Box::pin(self.write(move |s, c| Ok(assistant::preview(s, c, preview)?)))
+    }
+
+    fn finish_assistant(&self, finish: AssistantFinish) -> BoxFuture<'_, Result<(), StoreError>> {
+        Box::pin(self.write(move |s, c| Ok(assistant::finish(s, c, finish)?)))
+    }
+
     fn new_id(&self) -> Result<HostSessionId, StoreError> {
         armageddon_core::ids::session_id(now()).map_err(|e| StoreError::Failed(e.to_string()))
     }
@@ -222,12 +252,14 @@ impl HostStore for CoreStore {
         &self,
         id: HostSessionId,
     ) -> BoxFuture<'_, Result<Option<SessionRecord>, StoreError>> {
-        Box::pin(async move {
-            self.read(move |s| s.agent_session_record(&id))
-                .await?
-                .map(from_core)
-                .transpose()
-        })
+        Box::pin(self.write(move |s, _| {
+            let Some(stored) = s.agent_session_record(&id)? else {
+                return Ok(None);
+            };
+            let record = from_core(stored).map_err(Refused::Host)?;
+            assistant::check_marker(&record, s.assistant()?.session.as_ref() == Some(&id))?;
+            Ok(Some(record))
+        }))
     }
 
     fn save(
@@ -237,9 +269,13 @@ impl HostStore for CoreStore {
     ) -> BoxFuture<'_, Result<AskChanges, StoreError>> {
         Box::pin(async move {
             let next = Next::of(&record)?;
+            let panel = record.is_panel();
             let check = super::investigate::first_save().map(|check| (check, record.setup));
             let saved = self
                 .write(move |s, c| {
+                    if panel != (s.assistant()?.session.as_ref() == Some(&next.core.id)) {
+                        return Err(conflict("inconsistent panel identity".into()));
+                    }
                     if let Some((check, setup)) = check {
                         check.validate(s, &setup)?;
                     }

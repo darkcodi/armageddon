@@ -1,9 +1,10 @@
 //! Stored agent sessions are readable without a running model. Commands go only to
 //! the daemon's host, after the connection has checked the method's capability.
 
-use armageddon_agents::host::{Host, HostError, StoreError};
+use armageddon_agents::host::{AskAdapter, Host, HostError, StoreError};
 use armageddon_agents::prompt::Nonce;
 use armageddon_core::store::{AgentsError, Store};
+use armageddon_core::token::mask_all;
 use armageddon_proto::error::Problem;
 use armageddon_proto::local_api::Response;
 use armageddon_proto::local_api::agents::asks::{AskState, QuestionAnswer};
@@ -64,6 +65,33 @@ pub(super) async fn call(
     caller: Option<Caller>,
 ) -> Result<Value, ApiError> {
     match params {
+        Params::AgentsAssistant(_) => stored(ctx, |s| Ok(s.assistant()?)).await,
+        Params::AgentsAskDetails(p) => {
+            p.check().map_err(invalid)?;
+            stored(ctx, move |s| s.ask_details(&p)).await
+        }
+        Params::AgentsAsk(p) => {
+            // A receipt is immutable and needs neither the host nor the current
+            // selection. Core repeats this check inside the acceptance transaction.
+            let (p, receipt) = read(ctx, move |s| {
+                let receipt = s.ask_receipt(&p)?;
+                Ok((p, receipt))
+            })
+            .await?;
+            if let Some(receipt) = receipt {
+                return encode(receipt);
+            }
+            p.check().map_err(invalid)?;
+            let commands = commands(ctx)?;
+            let adapter = AskAdapter::new(commands.cwd.clone(), mask_all);
+            encode(
+                commands
+                    .host
+                    .submit_assistant(p, adapter)
+                    .await
+                    .map_err(command_error)?,
+            )
+        }
         Params::AgentsList(p) => stored(ctx, move |s| s.agents_page(&p)).await,
         Params::AgentsGet(p) => {
             stored(ctx, move |s| {
@@ -97,6 +125,7 @@ pub(super) async fn call(
             .await
         }
         Params::AgentsOpenLive(p) => {
+            ordinary(ctx, &p.session).await?;
             let caller = terminal(ctx, caller)?;
             let offer = caller.app.open(&p.session).await.map_err(command_error)?;
             // The normal writer substitutes an error for a line over the cap.
@@ -147,11 +176,13 @@ pub(super) async fn call(
             head(ctx, p.session).await
         }
         Params::AgentsRetry(p) => {
+            ordinary(ctx, &p.session).await?;
             host(ctx)?.retry(&p.session).await.map_err(command_error)?;
             head(ctx, p.session).await
         }
         Params::AgentsMessage(p) => {
             p.check().map_err(invalid)?;
+            ordinary(ctx, &p.session).await?;
             // Another message may already have arrived before we answer. Only
             // the host knows the number assigned to this particular command.
             let entry = host(ctx)?
@@ -185,6 +216,14 @@ pub(super) async fn call(
         }
         other => Err(super::methods::not_served(other.method())),
     }
+}
+
+async fn ordinary(ctx: &Ctx, id: &SessionId) -> Result<(), ApiError> {
+    let panel = read(ctx, |s| Ok(s.assistant()?.session)).await?;
+    if panel.as_ref() == Some(id) {
+        return Err(ApiError::new(Code::Conflict, "Use Ask for this session."));
+    }
+    Ok(())
 }
 
 fn host(ctx: &Ctx) -> Result<&Host, ApiError> {

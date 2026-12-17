@@ -1,6 +1,7 @@
 //! The daemon's half of the agent host (M6-host-wire): the host's traits over core's store, the
 //! bridges and the local API. One host per daemon, with a single intake cursor.
 
+mod assistant;
 mod errors;
 pub(crate) mod handovers;
 pub(crate) mod investigate;

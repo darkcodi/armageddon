@@ -6,7 +6,8 @@
 //!   `stdin.jsonl` (stream mode, a line as it arrives) or `stdin.txt` (inference), `pid`
 //!   (its own) and `child.pid` for a child it starts. The checked Ask script
 //!   writes only a launch count and fingerprints of opaque identifiers.
-//!   The checked review records starts and matching inputs only. Both skip the fake transcript.
+//!   The checked review and promise scripts record starts and matching inputs only.
+//!   These checked scripts skip the fake transcript.
 //! - `CLAUDE_CONFIG_DIR`, when it names a folder that exists: a session writes its transcript where Claude Code does,
 //!   `projects/<the cwd's slug>/<id>.jsonl`, and, with `flush_on_term_ms`, once more when
 //!   it is sent SIGTERM. A slug over 200 characters is cut to 200 and given `-` and
@@ -47,6 +48,8 @@ struct Script {
     checked_panel: Option<CheckedPanel>,
     /// GitLab !118. Get the nonce only from a real review turn.
     checked_review: Option<CheckedReview>,
+    /// One private commitment selection, using only the incoming handle.
+    checked_promise: Option<CheckedPromise>,
     /// What an inference call does (`--output-format json`).
     inference: Vec<Step>,
 }
@@ -217,6 +220,9 @@ fn run() -> Res<u8> {
     };
     if let Some(review) = script.checked_review {
         return review.answer(&args, &log);
+    }
+    if let Some(promise) = script.checked_promise {
+        return promise.answer(&args, &log);
     }
     if let Some(panel) = script.checked_panel {
         return panel.answer(&args, &log);
@@ -620,6 +626,64 @@ impl Relay {
     }
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckedPromise {
+    quote: String,
+    date: String,
+    accept: bool,
+}
+
+impl CheckedPromise {
+    fn answer(self, args: &[String], log: &Path) -> Res<u8> {
+        let mut trace = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log.join("promise"))?;
+        writeln!(trace, "start")?;
+        let arg = |name: &str| {
+            args.windows(2)
+                .find(|pair| pair[0] == name)
+                .map(|pair| pair[1].as_str())
+        };
+        if arg("--output-format") != Some("json")
+            || arg("--tools") != Some("")
+            || !arg("--json-schema").is_some_and(|s| s.contains("commitments"))
+            || !args.iter().any(|s| s == "--no-session-persistence")
+            || args
+                .iter()
+                .any(|s| matches!(s.as_str(), "--mcp-config" | "--resume" | "--session-id"))
+        {
+            return Err("expected one tool-free commitment call".into());
+        }
+        let mut prompt = String::new();
+        std::io::stdin()
+            .lock()
+            .take(64 * 1024)
+            .read_to_string(&mut prompt)?;
+        let (_, data) = Checked::data_block(
+            arg("--system-prompt").ok_or("missing system prompt")?,
+            &prompt,
+        )?;
+        let handle = data
+            .pointer("/0/handle")
+            .and_then(Value::as_str)
+            .filter(|h| h.len() == 32 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or("missing commitment handle")?;
+        if data != json!([{"handle":handle,"quote":self.quote,"date":self.date}]) {
+            return Err("unexpected commitment evidence".into());
+        }
+        writeln!(trace, "checked")?;
+        let picks = if self.accept { data } else { json!([]) };
+        println!(
+            "{}",
+            json!({"type":"result","subtype":"success","is_error":false,
+            "total_cost_usd":0.001,"structured_output":{"commitments":picks}})
+        );
+        Ok(0)
+    }
+}
+
 /// A single question answered from the current user line. The script
 /// describes facts and JSON pointers, never local IDs or citation handles.
 #[derive(Debug, Deserialize)]
@@ -789,6 +853,13 @@ impl Checked {
         let text = msg["message"]["content"]
             .as_str()
             .ok_or("missing user content")?;
+        if msg["type"] != "user" || msg["message"]["role"] != "user" {
+            return Err("invalid turn framing".into());
+        }
+        Self::data_block(system, text)
+    }
+
+    fn data_block(system: &str, text: &str) -> Res<(String, Value)> {
         let mut lines = text.lines().skip(1);
         let nonce = lines
             .next()
@@ -797,9 +868,7 @@ impl Checked {
             .ok_or("missing data")?;
         let data: Value =
             serde_json::from_str(lines.next().ok_or("missing facts")?).map_err(|_| "bad facts")?;
-        if msg["type"] != "user"
-            || msg["message"]["role"] != "user"
-            || nonce.len() != 32
+        if nonce.len() != 32
             || !system.contains(nonce)
             || lines.next() != Some(format!("<<<END DATA {nonce}>>>").as_str())
             || lines.next().is_some()

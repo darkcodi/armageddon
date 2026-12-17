@@ -21,6 +21,7 @@ use crate::relay::Relay;
 
 mod ask;
 mod permission;
+mod promise;
 
 const MESSAGE: &str = "slack:msg:C0123:1734259200.000100";
 const THREAD: &str = "slack:msg:C0123:1734259000.000050";

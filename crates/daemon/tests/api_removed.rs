@@ -141,12 +141,7 @@ async fn a_send_that_may_have_reached_a_removed_bridge_goes_on_to_did_it_post() 
     // Removed: it may have reached the bridge, so it stays, and its Gets can't be made.
     app.ok("bridges.remove", json!({"id": "b1"})).await;
     assert_eq!(state(&mut app, &id).await, "sending");
-    let mut steps = 0;
-    while state(&mut app, &id).await == "sending" {
-        assert!(steps < 80, "still sending after {steps} steps");
-        clock.advance(Duration::from_secs(30));
-        steps += 1;
-    }
+    advance(&h, &clock, 10 * 60).await;
     assert_eq!(state(&mut app, &id).await, "unknown");
     assert_eq!(lines(start, UNREACHED), 0, "no attempt after removal");
 
@@ -177,24 +172,18 @@ async fn a_send_whose_bridge_cant_be_called_is_logged_once_until_it_can() {
     app.ok("bridges.set_enabled", json!({"id": "b1", "enabled": false}))
         .await;
     // Several Gets come due while it is off: one line.
-    for _ in 0..6 {
-        clock.advance(Duration::from_secs(30));
-        state(&mut app, &id).await;
+    for _ in 0..3 {
+        advance(&h, &clock, 60).await;
     }
-    until("the line", async || lines(start, UNREACHED) == 1).await;
+    assert_eq!(lines(start, UNREACHED), 1);
     // Turned on again: the next Get reaches it, and that is said once.
     fake.answer_get(ActionAnswer::Bare(404));
     app.ok("bridges.set_enabled", json!({"id": "b1", "enabled": true}))
         .await;
     let calls = fake.action_calls().len();
-    let mut steps = 0;
-    while fake.action_calls().len() == calls {
-        assert!(steps < 20, "no Get after {steps} steps");
-        clock.advance(Duration::from_secs(30));
-        state(&mut app, &id).await;
-        steps += 1;
-    }
-    until("reaches again", async || lines(start, REACHED) == 1).await;
+    advance(&h, &clock, 60).await;
+    assert!(fake.action_calls()[calls].starts_with("GET "));
+    assert_eq!(lines(start, REACHED), 1);
     assert_eq!(lines(start, UNREACHED), 1);
     h.stop_now().await;
 }
@@ -237,6 +226,14 @@ async fn idle(h: &Harness) {
         .expect("the executor's calls didn't end");
 }
 
+/// Run everything due at this instant, including recording the answers. Advancing
+/// again while a disabled bridge's Get is still in flight can skip its next retry.
+async fn advance(h: &Harness, clock: &ManualTimer, seconds: u64) {
+    clock.advance(Duration::from_secs(seconds));
+    h.daemon().executor().wake().await.unwrap();
+    idle(h).await;
+}
+
 /// The first bridge loses both connections. Its replacement has an empty outbox
 /// (the fake's default Get answers 404).
 async fn readd(after_unknown: bool) {
@@ -257,9 +254,7 @@ async fn readd(after_unknown: bool) {
     app.ok("bridges.remove", json!({"id":"b1"})).await;
 
     if after_unknown {
-        clock.advance(Duration::from_secs(16 * 60));
-        h.daemon().executor().wake().await.unwrap();
-        idle(&h).await;
+        advance(&h, &clock, 16 * 60).await;
         assert_eq!(state(&mut app, &id).await, "unknown");
     }
     let new = Fake::start().await;
@@ -272,9 +267,7 @@ async fn readd(after_unknown: bool) {
     assert!(new.action_calls().is_empty(), "{:?}", new.action_calls());
     if !after_unknown {
         for _ in 0..16 {
-            clock.advance(Duration::from_secs(60));
-            h.daemon().executor().wake().await.unwrap();
-            idle(&h).await;
+            advance(&h, &clock, 60).await;
             assert!(new.action_calls().is_empty(), "{:?}", new.action_calls());
         }
     }

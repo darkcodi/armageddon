@@ -58,9 +58,27 @@ fn automatic_review_opens_by_key_and_operate_stops_exactly_that_reader(cx: &mut 
         f.set_hello(serde_json::from_value(hello).unwrap());
     });
     tabs(cx, 12);
+    rig.fake.handle("subscribe", |_| None);
+    rig.fake.silence("subscribe");
     activate(cx);
     wait(cx, |cx| cx.debug_bounds("entry-1").is_some());
     rig.expect("agents.get", json!({"session":p.head.id}));
+    // agents.get paints the transcript before the subscription makes
+    // the workstream a tab stop. Exercise both frames in that order.
+    assert!(cx.debug_bounds("session-workstream").is_none());
+    let topic = format!("agent:{}", p.head.id.as_str());
+    let subscription = || {
+        rig.fake
+            .received()
+            .into_iter()
+            .find(|r| r.method == "subscribe" && r.params["topic"] == topic)
+    };
+    wait(cx, |_| subscription().is_some());
+    rig.deliver(json!({
+        "id":subscription().unwrap().id,
+        "result":{"topic":topic,"seq":9,"snapshot":p}
+    }));
+    wait(cx, |cx| cx.debug_bounds("session-workstream").is_some());
     cx.simulate_resize(size(px(1024.), px(680.)));
     inspect_only(cx);
     tabs(cx, 2);

@@ -294,17 +294,15 @@ fn a_removed_bridges_waiting_proposals_are_withdrawn_and_what_may_have_gone_stay
         .unwrap();
     assert_eq!(needs, 0);
 
-    // The executor takes up only what may have gone.
-    let resumed = called(&store.resume(now).unwrap());
-    assert!(!resumed.contains(zoo.undelivered.as_str()), "{resumed:?}");
+    // The executor takes up what may have gone without calling the removed bridge.
+    assert!(called(&store.resume(now).unwrap()).is_empty());
     for key in &zoo.may_have_gone {
-        assert!(
-            resumed.contains(key.as_str()),
-            "{key} not taken up: {resumed:?}"
-        );
+        assert_eq!(action_row(&store, key).2.as_deref(), Some("get"));
     }
-    let woken = called(&store.wake(t("11:50")).unwrap());
-    assert!(!woken.contains(zoo.undelivered.as_str()), "{woken:?}");
+    assert!(called(&store.wake(t("11:50")).unwrap()).is_empty());
+    for key in &zoo.may_have_gone {
+        assert_eq!(action_row(&store, key).0, "unknown");
+    }
 
     // A second forget finds nothing to do.
     assert_eq!(
@@ -365,6 +363,7 @@ fn proposals_of_a_bridge_whose_row_is_gone_are_withdrawn_at_start() {
     for id in &zoo.kept {
         assert_ne!(state(&store, id).name(), StateName::Withdrawn, "{id}");
     }
+    assert!(called(&store.resume(now).unwrap()).is_empty());
     // Idempotent.
     assert_eq!(
         store.withdraw_orphans(t("11:41")).unwrap(),

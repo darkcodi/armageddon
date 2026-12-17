@@ -92,7 +92,7 @@ fn lines(start: usize, what: &str) -> usize {
 }
 
 /// Approves `id` with the bridge's Post answered by a closed connection: `no_answer`, so the
-/// action may have reached it, and waits for its Get.
+/// action may have reached it, and waits for its Post.
 async fn approved_without_answer(app: &mut Client, fake: &Fake, id: &str) {
     fake.answer_post(ActionAnswer::Reset);
     let params = approval(app, id).await;
@@ -133,7 +133,9 @@ async fn a_send_that_may_have_reached_a_removed_bridge_goes_on_to_did_it_post() 
     })
     .await;
     let id = propose(&mut app, "maybe", clock.now()).await;
+    fake.answer_get(ActionAnswer::Reset);
     approved_without_answer(&mut app, &fake, &id).await;
+    idle(&h).await;
     until_state(&mut app, &id, "sending").await;
 
     // Removed: it may have reached the bridge, so it stays, and its Gets can't be made.
@@ -146,7 +148,7 @@ async fn a_send_that_may_have_reached_a_removed_bridge_goes_on_to_did_it_post() 
         steps += 1;
     }
     assert_eq!(state(&mut app, &id).await, "unknown");
-    assert_eq!(lines(start, UNREACHED), 1, "one line per episode");
+    assert_eq!(lines(start, UNREACHED), 0, "no attempt after removal");
 
     // "Did it post?" answered with no bridge.
     app.ok(
@@ -169,7 +171,9 @@ async fn a_send_whose_bridge_cant_be_called_is_logged_once_until_it_can() {
     })
     .await;
     let id = propose(&mut app, "off", clock.now()).await;
+    fake.answer_get(ActionAnswer::Reset);
     approved_without_answer(&mut app, &fake, &id).await;
+    idle(&h).await;
     app.ok("bridges.set_enabled", json!({"id": "b1", "enabled": false}))
         .await;
     // Several Gets come due while it is off: one line.
@@ -197,8 +201,6 @@ async fn a_send_whose_bridge_cant_be_called_is_logged_once_until_it_can() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn proposals_of_a_bridge_removed_before_are_withdrawn_at_start() {
-    // Its send's Gets can't reach b1 after the start: a line the counting tests mustn't see.
-    let _counting = COUNTING.lock().await;
     let (mut h, mut app, fake) = setup(Options::default()).await;
     let pending = propose(&mut app, "pending", jiff::Timestamp::now()).await;
     let maybe = propose(&mut app, "maybe", jiff::Timestamp::now()).await;
@@ -227,4 +229,88 @@ async fn proposals_of_a_bridge_removed_before_are_withdrawn_at_start() {
         inbox.items.keys()
     );
     h.stop_now().await;
+}
+
+async fn idle(h: &Harness) {
+    tokio::time::timeout(Duration::from_secs(20), h.daemon().executor().idle())
+        .await
+        .expect("the executor's calls didn't end");
+}
+
+/// The first bridge loses both connections. Its replacement has an empty outbox
+/// (the fake's default Get answers 404).
+async fn readd(after_unknown: bool) {
+    let _counting = COUNTING.lock().await;
+    let clock = Arc::new(ManualTimer::new(jiff::Timestamp::now()));
+    let (h, mut app, old) = setup(Options {
+        timer: clock.clone(),
+        ..Options::default()
+    })
+    .await;
+    let id = propose(&mut app, "old", clock.now()).await;
+    old.answer_get(ActionAnswer::Reset);
+    approved_without_answer(&mut app, &old, &id).await;
+    idle(&h).await;
+    let calls = old.action_calls();
+    let key = calls[0].strip_prefix("POST ").unwrap();
+    assert_eq!(calls[1], format!("GET {key}"));
+    app.ok("bridges.remove", json!({"id":"b1"})).await;
+
+    if after_unknown {
+        clock.advance(Duration::from_secs(16 * 60));
+        h.daemon().executor().wake().await.unwrap();
+        idle(&h).await;
+        assert_eq!(state(&mut app, &id).await, "unknown");
+    }
+    let new = Fake::start().await;
+    new.answer_post(ActionAnswer::Bare(404));
+    app.ok("bridges.register", url("b1", "Replacement", &new.url))
+        .await;
+    let (status, body) = h.push("b1", "/v1/hello", &common::hello(&new.url)).await;
+    assert_eq!(status, 200, "{body}");
+    idle(&h).await;
+    assert!(new.action_calls().is_empty(), "{:?}", new.action_calls());
+    if !after_unknown {
+        for _ in 0..16 {
+            clock.advance(Duration::from_secs(60));
+            h.daemon().executor().wake().await.unwrap();
+            idle(&h).await;
+            assert!(new.action_calls().is_empty(), "{:?}", new.action_calls());
+        }
+    }
+    assert_eq!(state(&mut app, &id).await, "unknown");
+    let item = app
+        .ok(
+            "bridges.check_action",
+            json!({"bridge":"b1","idempotency_key":key}),
+        )
+        .await;
+    assert_eq!(item["call"]["status"], "unknown", "{item}");
+    assert!(new.action_calls().is_empty());
+    app.ok("proposals.answer_unknown", json!({"id":id, "posted":false}))
+        .await;
+    assert_eq!(state(&mut app, &id).await, "failed");
+
+    // The new registration can still take a new approval and answer its Get.
+    new.state.post_answers.lock().unwrap().clear();
+    new.answer_get(ActionAnswer::Json(200, json!({"status": "pending"})));
+    let next = propose(&mut app, "new", clock.now()).await;
+    approved_without_answer(&mut app, &new, &next).await;
+    idle(&h).await;
+    let calls = new.action_calls();
+    let next_key = calls[0].strip_prefix("POST ").unwrap();
+    assert_ne!(next_key, key);
+    assert_eq!(calls[1], format!("GET {next_key}"));
+    assert_eq!(calls.len(), 2);
+    h.stop_now().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn readd_before_the_deadline_neither_retries_nor_settles_the_old_send() {
+    readd(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn readd_after_unknown_does_not_settle_it_at_hello() {
+    readd(true).await;
 }

@@ -9,9 +9,9 @@
 //!
 //! **Start order:** the locks; the socket, bound; the store; the ingest port, bound, which gives
 //! the bridges' `ARMAGEDDON_URL`; the supervisor, the status board, Links and the registry,
-//! whose load starts the bridges; the executor, which takes up the actions the last run left
-//! open (`resume`); ingest, serving; the topics task; the API, serving. A failure stops what
-//! had started.
+//! whose load starts the bridges; the proposals of previously removed bridges, withdrawn
+//! (`withdraw_orphans`); the executor, which takes up the actions the last run left open
+//! (`resume`); ingest, serving; the topics task; the API, serving. A failure stops what had started.
 //!
 //! **Stop is the reverse:** the API stops accepting and reading, and its calls in flight get
 //! 5 s; ingest stops; the topics task ends; the executor cuts its calls and records their

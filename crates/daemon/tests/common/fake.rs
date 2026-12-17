@@ -85,6 +85,17 @@ pub struct Inner {
 
 impl Fake {
     pub async fn start() -> Self {
+        Self::listen("127.0.0.1:0").await
+    }
+
+    /// Stop serving and bind a fresh bridge at exactly the old address.
+    pub async fn replace(mut self) -> Self {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+        Self::listen(self.url.strip_prefix("http://").unwrap()).await
+    }
+
+    async fn listen(address: &str) -> Self {
         let state = Arc::new(Inner {
             health_calls: AtomicUsize::new(0),
             healthy: AtomicBool::new(true),
@@ -119,7 +130,7 @@ impl Fake {
             .route("/v1/actions", post(post_action))
             .route("/v1/actions/{key}", get(get_action))
             .with_state(state.clone());
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap();

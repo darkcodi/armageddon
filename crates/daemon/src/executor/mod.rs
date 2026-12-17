@@ -66,7 +66,7 @@ use tokio::task::{JoinHandle, JoinSet};
 pub use wire::{get_answer, post_answer};
 
 use crate::changes::{Changes, Queued};
-use crate::links::Links;
+use crate::links::{ActionCaller, Links};
 use crate::pause::{self, PausePoint};
 use crate::store::{StoreCallError, StoreHandle};
 use crate::supervisor::Supervisor;
@@ -653,6 +653,9 @@ impl Executor {
 
     /// Starts one call. Once stopped, none starts: core's call stays open for `resume`.
     fn call(&self, bridge: BridgeId, key: IdempotencyKey, call: u32, what: Call) {
+        // Still in the store job that chose the call: the registration can't have
+        // been replaced yet. Look it up before locking the set of tasks.
+        let caller = self.links.action_caller(&bridge);
         let mut calls = lock(&self.calls);
         if self.closed() {
             tracing::info!(
@@ -667,6 +670,7 @@ impl Executor {
             bridge,
             what,
             guard,
+            caller,
             links: self.links.clone(),
             permit_wait: self.config.permit_wait,
             unreached: self.unreached.clone(),
@@ -699,6 +703,7 @@ struct CallTask {
     bridge: BridgeId,
     what: Call,
     guard: Answer,
+    caller: Result<ActionCaller, ApiError>,
     links: Arc<Links>,
     permit_wait: Duration,
     unreached: Arc<Unreached>,
@@ -710,12 +715,13 @@ impl CallTask {
             bridge,
             what,
             mut guard,
+            caller,
             links,
             permit_wait,
             unreached,
         } = self;
         let key = guard.key.clone();
-        let caller = match links.action_caller(&bridge) {
+        let caller = match caller {
             Ok(caller) => caller,
             Err(refused) => {
                 unreached.missed(&bridge, &refused.message);
@@ -741,6 +747,15 @@ impl CallTask {
                     return guard.unreached(why);
                 }
             };
+        // The bridge could have gone before our first poll or during the wait. Even
+        // the same URL can now be a different process. Only begin a request with
+        // the very client the store job saw, still current after taking the permit.
+        if !links
+            .action_caller(&bridge)
+            .is_ok_and(|live| Arc::ptr_eq(&live.client, &caller.client))
+        {
+            return guard.unreached("the bridge changed before the call began".into());
+        }
         unreached.reached(&bridge);
         let reply = match prepared {
             Some(prepared) => {

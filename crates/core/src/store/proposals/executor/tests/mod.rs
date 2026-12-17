@@ -7,6 +7,7 @@ mod check;
 mod db;
 mod found;
 mod model;
+mod readd;
 mod table;
 mod walkthroughs;
 

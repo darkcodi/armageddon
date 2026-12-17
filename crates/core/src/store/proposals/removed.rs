@@ -19,13 +19,18 @@ use crate::store::StoreError;
 
 /// `bridge` is being forgotten: each of its proposals that can't be sent any more, withdrawn
 /// (named in `changed` for a countdown, in `withdrawn` otherwise); its levels and overrides
-/// go.
+/// go. Even a send kept because it may have gone belongs to this registration
+/// alone. Mark it in the same transaction that removes the bridge.
 pub(in crate::store) fn forget(
     conn: &Connection,
     bridge: &BridgeId,
     now: jiff::Timestamp,
     out: &mut Executed,
 ) -> Result<(), StoreError> {
+    conn.prepare_cached(
+        "UPDATE actions SET orphaned_at = ?2 WHERE bridge_id = ?1 AND orphaned_at IS NULL",
+    )?
+    .execute(params![bridge.as_str(), ns(Timestamp::from(now))?])?;
     let ids: Vec<String> = conn
         .prepare_cached(
             "SELECT id FROM proposals

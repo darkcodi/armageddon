@@ -8,6 +8,8 @@
 //! - **One call in flight per key.** `call` numbers them; an answer quotes its number, and one
 //!   for any other call (it died in a crash, or the action moved on) changes nothing.
 //! - **The same bytes every time.** A Post carries the body stored at reservation, read back.
+//! - **The same registration every time.** After removal no Post or Get goes out for the
+//!   key. A bridge added under the same id cannot say what happened to that action.
 //! - **Before every Post:** never at or after the deadline, and never when what the store
 //!   already knows breaks a precondition ([`check`]).
 //! - **A Post with no answer** is never assumed lost: a Get follows. `404` within the deadline
@@ -248,6 +250,7 @@ struct Action {
     key: IdempotencyKey,
     proposal: ProposalId,
     bridge: BridgeId,
+    orphaned: bool,
     revision: u32,
     approval: Approval,
     state: ActionState,
@@ -275,7 +278,7 @@ struct Action {
 const ACTION_COLUMNS: &str = "a.idempotency_key, a.proposal_id, a.bridge_id, a.revision, a.state, \
      a.call, a.calling, a.wake_at, a.wake_for, a.misses, a.heard_at, a.outcome, a.outcomes, \
      a.unknown_by, a.settled_at, a.finding, a.answered, a.answered_at, a.asks, a.last_ask_at, \
-     p.by, p.at, p.deadline, a.acked_at";
+     p.by, p.at, p.deadline, a.acked_at, a.orphaned_at IS NOT NULL";
 
 fn checked<T>(what: &'static str, text: &str) -> Result<T, StoreError>
 where
@@ -356,6 +359,7 @@ fn read_action(row: &rusqlite::Row<'_>) -> Result<Action, StoreError> {
         asks: row.get(18)?,
         last_ask_at: row.get::<_, Option<i64>>(19)?.map(from_ns),
         acked_at: row.get::<_, Option<i64>>(23)?.map(from_ns),
+        orphaned: row.get(24)?,
     })
 }
 
@@ -578,6 +582,9 @@ fn ask(
     now: Timestamp,
     out: &mut Executed,
 ) -> Result<(), StoreError> {
+    if a.orphaned {
+        return answers::missed(conn, a, kind, now);
+    }
     if kind.logged() && logged_calls(conn, &a.key)? >= MAX_CALLS {
         // Past the bound: what the window's end does.
         if kind == Calling::Get && a.heard_at.is_some() {

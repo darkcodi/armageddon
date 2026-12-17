@@ -1135,3 +1135,64 @@ async fn a_bridges_refusal_puts_what_it_found_on_the_card() {
     assert_eq!(state["found"], "In Progress", "{state}");
     assert_eq!(state["by"], "bridge", "{state}");
 }
+
+/// On one thread the spawned call can't run until we yield. Between carry and that
+/// first poll, a replacement bridge has said hello at a different address.
+#[tokio::test]
+async fn readd_cannot_redirect_a_queued_call() {
+    use armageddon_core::effects::{Effect, Executed};
+
+    let s = setup().await;
+    let replacement = Fake::start().await;
+    let bridge = id("b1");
+    let key = IdempotencyKey::try_from("act_01JFAX3K6Q0W8M9V2B7N4C5D1E").unwrap();
+    s.d.executor.carry(Executed {
+        effects: vec![Effect::Get {
+            bridge: bridge.clone(),
+            key: key.clone(),
+            call: 1,
+        }],
+        ..Executed::default()
+    });
+    s.d.links.hello_accepted(
+        &bridge,
+        &serde_json::from_value(hello(&replacement.url)).unwrap(),
+        Default::default(),
+        s.clock.now(),
+    );
+    idle(&s.d).await;
+    assert!(replacement.action_calls().is_empty());
+    assert!(s.fake.action_calls().is_empty());
+    s.d.close().await;
+}
+
+#[tokio::test]
+async fn readd_at_the_same_url_cannot_take_a_post_waiting_for_a_permit() {
+    let s = setup_with(ExecutorConfig::default(), SPEC_CALL, |h| {
+        h["limits"] = json!({"max_in_flight": 1});
+    })
+    .await;
+    let bridge = id("b1");
+    let caller = s.d.links.action_caller(&bridge).unwrap();
+    let held = caller.permits.try_acquire().unwrap();
+    let key = approved(&s.d, &s.clock, s.data.path(), "b1", 1).await;
+    // This runtime has one thread. Let the queued Post run to its permit wait.
+    tokio::task::yield_now().await;
+    assert!(s.fake.action_calls().is_empty());
+    s.d.registry.remove(&bridge).await.unwrap();
+    let replacement = s.fake.replace().await;
+    let token = s.d.register_url("b1", &replacement.url).await;
+    s.d.hello(&token, &replacement.url).await;
+    drop(held);
+    idle(&s.d).await;
+    assert!(
+        replacement.action_calls().is_empty(),
+        "{:?}",
+        replacement.action_calls()
+    );
+    assert_eq!(
+        calls(s.data.path(), &key),
+        calls_of(&["post not_delivered"])
+    );
+    s.d.close().await;
+}

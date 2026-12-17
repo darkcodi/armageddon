@@ -41,9 +41,7 @@ impl Store {
             PostAnswer::NotDelivered(_) => {
                 log_answer(&tx, key, call, "not_delivered", now)?;
                 if open {
-                    a.misses += 1;
-                    let next = later(now, backoff(a.misses)).min(a.approval.deadline);
-                    a.wake = Some((next, WakeFor::Send));
+                    not_delivered(&mut a, now);
                 }
             }
             PostAnswer::NoAnswer(_) => {
@@ -140,7 +138,7 @@ impl Store {
                         &mut out,
                     );
                     holds(&tx, &mut a, now, &mut out)?;
-                    missed(&tx, &mut a, kind, now, &mut out)?;
+                    missed(&tx, &mut a, kind, now)?;
                 }
             }
             GetAnswer::Reply(ActionReply::Accepted | ActionReply::Pending) => {
@@ -161,7 +159,7 @@ impl Store {
             }
             GetAnswer::NoAnswer(_) => {
                 logged(&tx, &a, kind, call, "no_answer", now)?;
-                missed(&tx, &mut a, kind, now, &mut out)?;
+                missed(&tx, &mut a, kind, now)?;
             }
         }
         finish(&tx, &a, now, &mut out)?;
@@ -266,13 +264,19 @@ fn not_found(
     Ok(())
 }
 
-/// A Get with no answer to go by.
-fn missed(
+/// A Post that couldn't connect. The deadline still bounds the wait.
+pub(super) fn not_delivered(a: &mut Action, now: Timestamp) {
+    a.misses += 1;
+    let next = later(now, backoff(a.misses)).min(a.approval.deadline);
+    a.wake = Some((next, WakeFor::Send));
+}
+
+/// A Get with no answer to go by, including one we can no longer make.
+pub(super) fn missed(
     conn: &Connection,
     a: &mut Action,
     kind: Calling,
     now: Timestamp,
-    _out: &mut Executed,
 ) -> Result<(), StoreError> {
     if !a.state.open() {
         return Ok(());

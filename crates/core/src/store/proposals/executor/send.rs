@@ -56,6 +56,11 @@ pub(super) fn send(
         }
         return Ok(());
     }
+    if a.orphaned {
+        // The call in flight at removal may only now have reported it never connected.
+        super::answers::not_delivered(a, now);
+        return Ok(());
+    }
     if let Some(finding) = check::before_sending(conn, a)? {
         a.finding = Some(finding);
         if sent.reached == 0 {

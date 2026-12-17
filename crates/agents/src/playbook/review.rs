@@ -1,9 +1,11 @@
-//! Offline review of a checked MR snapshot. No checkout, model call or proposal.
+//! Review of a checked MR snapshot. Preparation and card validation are offline.
 //! Only the reader of the original calls can say which MR a diff belongs to.
 //! The caller supplies the first accepted results and current intake facts.
 
 mod cards;
+mod driver;
 pub use cards::InlineCard;
+pub use driver::{ReviewExit, ReviewFailure};
 
 use std::{borrow::Cow, collections::HashSet};
 

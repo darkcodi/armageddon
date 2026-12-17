@@ -122,6 +122,38 @@ impl ClaudeRuntime {
 }
 
 impl AgentRuntime for ClaudeRuntime {
+    fn admitted_reviewer(
+        &self,
+        spec: crate::runtime::AdmittedReviewer,
+    ) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>> {
+        Box::pin(async move {
+            if !self.program.is_absolute() {
+                return Err(RuntimeError::Spawn(std::io::ErrorKind::InvalidInput.into()));
+            }
+            let mut env = clean_env(self.parent_env.iter().cloned());
+            // Never resolve a helper relative to untrusted checkout contents.
+            env.retain(|(k, _)| !k.as_encoded_bytes().starts_with(b"GIT_"));
+            for (key, value) in &mut env {
+                if key == "PATH" {
+                    *value = std::env::join_paths(
+                        std::env::split_paths(value).filter(|p| p.is_absolute()),
+                    )
+                    .map_err(|_| RuntimeError::Spawn(std::io::ErrorKind::InvalidInput.into()))?;
+                    if value.is_empty() {
+                        *value = "/usr/bin:/bin".into();
+                    }
+                }
+            }
+            let launch = LaunchSpec {
+                program: self.program.clone(),
+                args: argv::reviewer_args(&spec)?,
+                env,
+                cwd: spec.guard.lease.cwd().into(),
+            };
+            spawn_guarded(&launch, self.grace, None, None, Some(spec.guard))
+        })
+    }
+
     fn admitted_assistant(
         &self,
         spec: crate::runtime::AdmittedAssistant,
@@ -170,6 +202,16 @@ pub(crate) fn spawn(
     tap: Option<WireTap>,
     started: Option<&group::Started>,
 ) -> Result<SessionHandle, RuntimeError> {
+    spawn_guarded(launch, grace, tap, started, None)
+}
+
+fn spawn_guarded(
+    launch: &LaunchSpec,
+    grace: Duration,
+    tap: Option<WireTap>,
+    started: Option<&group::Started>,
+    review: Option<crate::runtime::ReviewGuard>,
+) -> Result<SessionHandle, RuntimeError> {
     // Keep the file until the group exits, independent of the MCP handshake.
     let mut args = launch.args.clone();
     let json = args
@@ -209,7 +251,12 @@ pub(crate) fn spawn(
     let (err_tx, err_rx) = mpsc::channel(DIAGNOSTICS);
     let (write_tx, write_rx) = mpsc::unbounded_channel();
     let tasks = vec![
-        tokio::spawn(read_stdout(BufReader::new(stdout), in_tx, tap.clone())),
+        tokio::spawn(read_stdout(
+            BufReader::new(stdout),
+            in_tx,
+            tap.clone(),
+            review.is_some(),
+        )),
         tokio::spawn(read_stderr(BufReader::new(stderr), err_tx, tap.clone())),
         tokio::spawn(write_stdin(stdin, write_rx, tap)),
     ];
@@ -238,6 +285,7 @@ pub(crate) fn spawn(
         stderr: err_rx,
     };
     let st = State {
+        review,
         settings,
         pgid: pid,
         grace,
@@ -280,6 +328,7 @@ struct Io {
 }
 
 struct State {
+    review: Option<crate::runtime::ReviewGuard>,
     settings: McpConfigFile,
     pgid: u32,
     grace: Duration,
@@ -333,7 +382,7 @@ async fn drive(mut io: Io, mut st: State, tasks: Vec<JoinHandle<()>>) {
                 st.exited_at = Some(Instant::now());
                 st.leader_exited();
             }
-            _ = sleep_until(kill_at), if st.kill_at.is_some() && !st.killed => {
+            _ = sleep_until(kill_at), if st.kill_at.is_some() && !st.group_gone && !st.killed => {
                 group::kill(st.pgid);
                 st.killed = true;
             }
@@ -341,6 +390,10 @@ async fn drive(mut io: Io, mut st: State, tasks: Vec<JoinHandle<()>>) {
                 st.check_group();
             }
             _ = sleep_until(pipes_until), if st.exit.is_some() && (st.stdout_open || st.stderr_open) => {
+                if st.review.is_some() && st.stdout_open {
+                    // An incomplete stream cannot establish a unique result.
+                    st.push(AgentEvent::Diagnostic { line: String::new() });
+                }
                 st.stdout_open = false;
                 st.stderr_open = false;
             }
@@ -361,7 +414,7 @@ async fn drive(mut io: Io, mut st: State, tasks: Vec<JoinHandle<()>>) {
             },
             l = io.stderr.recv(), if st.stderr_open => match l {
                 Some(line) => {
-                    if st.queue.len() < QUEUE + DIAGNOSTICS {
+                    if st.review.is_none() && st.queue.len() < QUEUE + DIAGNOSTICS {
                         st.push(AgentEvent::Diagnostic { line });
                     }
                 }
@@ -435,7 +488,7 @@ impl State {
     }
 
     fn begin_stop(&mut self) {
-        if self.kill_at.is_none() {
+        if !self.group_gone && self.kill_at.is_none() {
             group::term(self.pgid);
             self.kill_at = Some(Instant::now() + self.grace);
         }
@@ -496,6 +549,17 @@ impl State {
     }
 
     fn finish(&mut self) {
+        if let Some(guard) = self.review.take() {
+            // KILL may have been sent without confirming the group's exit.
+            // In that case the caller must retain the checkout for reconciliation.
+            if !self.group_gone {
+                self.check_group();
+            }
+            drop(guard.lease);
+            if self.group_gone && self.exit.is_some_and(|(c, s)| c.is_some() || s.is_some()) {
+                let _ = guard.gone.send(());
+            }
+        }
         self.settings.remove();
         *lock(&self.slot) = None;
         self.cancel_pending();
@@ -524,11 +588,40 @@ async fn write_stdin(
     // The sender is gone: closing stdin tells `claude` no more is coming.
 }
 
+// Bound the entire review stream as well as individual lines. An unread
+// line could hide a second result. Fail closed even on invalid UTF-8.
+async fn read_review<R: AsyncBufRead + Unpin>(mut r: R, out: mpsc::Sender<Vec<Inbound>>) {
+    let mut remaining = MAX_LINE;
+    loop {
+        let line = match read_line_capped(&mut r, remaining.min(4 << 20)).await {
+            Ok(Some(Ok(line))) if line.ends_with(b"\n") => line,
+            Ok(None) => return,
+            _ => break,
+        };
+        remaining -= line.len();
+        let Some(items) = wire::review_line(&line) else {
+            break;
+        };
+        if !items.is_empty() && out.send(items).await.is_err() {
+            return;
+        }
+    }
+    let _ = out
+        .send(vec![Inbound::Event(AgentEvent::Diagnostic {
+            line: String::new(),
+        })])
+        .await;
+}
+
 async fn read_stdout<R: AsyncBufRead + Unpin>(
     mut r: R,
     out: mpsc::Sender<Vec<Inbound>>,
     tap: Option<WireTap>,
+    review: bool,
 ) {
+    if review {
+        return read_review(r, out).await;
+    }
     loop {
         let items = match read_line_capped(&mut r, MAX_LINE).await {
             Ok(Some(Ok(line))) => {

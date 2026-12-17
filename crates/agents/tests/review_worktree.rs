@@ -1,6 +1,10 @@
 //! Private bare repositories only. No source is executed.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+mod common;
+#[path = "review_worktree/driver.rs"]
+mod driver;
+
 use armageddon_agents::{
     git::review::{self, Binding, Error, Mapping, Receipt, repository},
     mcp::RunRef,
@@ -162,7 +166,7 @@ fn card() -> Value {
     serde_json::from_str(include_str!("../../../fixtures/cards/comment-118.json")).unwrap()
 }
 
-fn check_evidence(repo: &Repo) {
+fn evidence(repo: &Repo) -> armageddon_agents::playbook::review::Prepared {
     let card = card();
     let mut mr = card["context"]["objects"][0]["object"].clone();
     let mut diff = card["context"]["diff"]["diff"].clone();
@@ -183,7 +187,7 @@ fn check_evidence(repo: &Repo) {
     };
     let (a, b) = pair("req_01JFAX7Z9Y8X7W6V5U4T3S2R1Q", "object", mr);
     let (c, d) = pair("req_01JFAX7Z9Y8X7W6V5U4T3S2R1R", "change.diff", diff);
-    let p = prepare(
+    prepare(
         &event,
         &repo.binding.head,
         Read {
@@ -198,7 +202,12 @@ fn check_evidence(repo: &Repo) {
         },
         |s| Cow::Borrowed(s),
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn check_evidence(repo: &Repo) {
+    let p = evidence(repo);
+    let card = card();
     let answer = json!({"review":p.prompt().nonce(),"items":[{"kind":"issue","position":card["payload"]["position"],
         "text":card["payload"]["text"],"uncertainty":"Concurrent refill was not reproduced."}]});
     let result = p.finish(answer.to_string().as_bytes()).unwrap();
@@ -274,7 +283,7 @@ async fn a_second_run_or_cleanup_must_wait_and_restart_rechecks_the_binding() {
     drop(first);
     let second = acquire().unwrap();
     assert_eq!(second.cwd(), path);
-    assert_eq!(second.run, run("two"));
+    assert_eq!(second.run(), &run("two"));
     drop(second);
     assert!(
         restored

@@ -345,10 +345,19 @@ pub async fn create(
 pub struct Lease {
     _lock: CheckoutLock,
     cwd: PathBuf,
-    pub run: RunRef,
+    run: RunRef,
+    binding: Binding,
 }
 
 impl Lease {
+    pub fn run(&self) -> &RunRef {
+        &self.run
+    }
+
+    pub(crate) fn binding(&self) -> &Binding {
+        &self.binding
+    }
+
     pub fn cwd(&self) -> &Path {
         &self.cwd
     }
@@ -423,6 +432,7 @@ impl Receipt {
         Ok(Lease {
             _lock: lock,
             cwd: dir.join("tree"),
+            binding: binding.clone(),
             run,
         })
     }

@@ -200,6 +200,37 @@ impl Admitted {
         self.forward_started(started, permit, session).await
     }
 
+    pub(crate) async fn start_review(
+        mut self,
+        guard: crate::runtime::ReviewGuard,
+        model: armageddon_proto::local_api::ids::ModelName,
+        system: String,
+    ) -> Result<(SessionId, SessionHandle), RuntimeError> {
+        let ledger = self.run().ok_or(RuntimeError::Gone)?;
+        if self.ticket.role != Role::Reviewer
+            || self.ticket.resumed
+            || guard.lease.run().0
+                != format!("{}/{}", guard.lease.binding().session, ledger.as_str())
+        {
+            return Err(RuntimeError::Gone);
+        }
+        let session = self.ticket.session.clone();
+        let permit = self.permit.take().ok_or(RuntimeError::Gone)?;
+        let started = self
+            .inner
+            .admitted_reviewer(crate::runtime::AdmittedReviewer {
+                ticket: self.ticket.clone(),
+                guard,
+                model,
+                system,
+            })
+            .await;
+        let handle = self
+            .forward_started(started, permit, session.as_str().into())
+            .await?;
+        Ok((session, handle))
+    }
+
     pub(crate) async fn start_assistant(
         mut self,
         cwd: std::path::PathBuf,

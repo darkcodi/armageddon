@@ -38,8 +38,29 @@ impl AdmittedAssistant {
     }
 }
 
+/// A single admitted review. The process driver owns the checkout even
+/// if the consumer disappears. No caller-supplied command or tool list.
+pub struct AdmittedReviewer {
+    pub(crate) ticket: crate::governor::Ticket,
+    pub(crate) model: armageddon_proto::local_api::ids::ModelName,
+    pub(crate) system: String,
+    pub(crate) guard: ReviewGuard,
+}
+
+pub(crate) struct ReviewGuard {
+    pub lease: crate::git::review::Lease,
+    pub gone: oneshot::Sender<()>,
+}
+
 /// Sessions with tools: Claude Code now, others later. Object-safe, for `dyn`.
 pub trait AgentRuntime: Send + Sync {
+    fn admitted_reviewer(
+        &self,
+        _spec: AdmittedReviewer,
+    ) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>> {
+        Box::pin(async { Err(RuntimeError::Gone) })
+    }
+
     fn admitted_assistant(
         &self,
         _spec: AdmittedAssistant,

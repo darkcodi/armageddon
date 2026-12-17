@@ -115,6 +115,42 @@ fn config_flags(spec: &SessionSpec) -> Result<Vec<String>, SpecError> {
     Ok(a)
 }
 
+/// A fresh, confined file reader. The checked review batch is its only
+/// output. This launch has no generic Reviewer MCP capabilities.
+pub(super) fn reviewer_args(
+    spec: &crate::runtime::AdmittedReviewer,
+) -> Result<Vec<String>, SpecError> {
+    let mut args: Vec<String> = [
+        "-p",
+        "--verbose",
+        "--input-format",
+        "stream-json",
+        "--output-format",
+        "stream-json",
+        "--session-id",
+        spec.ticket.session.as_str(),
+        "--restricted",
+        "--disable-slash-commands",
+        "--tools",
+        "Read,Grep,Glob",
+        "--strict-mcp-config",
+        "--permission-prompt-tool",
+        "stdio",
+        "--settings",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    args.extend([
+        canonical(&json!({"autoMemoryEnabled":false,"includeGitInstructions":false,"permissions":{"allow":[]}}))?,
+        "--model".into(), spec.model.as_str().into(), "--system-prompt".into(), spec.system.clone(),
+    ]);
+    if let Some(b) = spec.ticket.budget {
+        args.extend(["--max-budget-usd".into(), b.arg()]);
+    }
+    Ok(args)
+}
+
 /// The persistent panel is always tool-free, including on resume. No
 /// endpoint, config, pre-allowed rules or hooks are inherited from Assistant.
 pub(super) fn assistant_args(

@@ -1615,6 +1615,33 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
+    fn a_withdrawn_card_never_names_the_current_sender(cx: &mut TestAppContext) {
+        let (card, cx) = opened(cx, 0);
+        card.update(cx, |c, cx| {
+            let mut row = c.proposal().brief.clone();
+            assert!(c.facts(&TimeZone::UTC, cx).me().is_some());
+            row.state = ProposalState::Withdrawn {
+                at: row.created_at,
+                bridge_change: Some(armageddon_proto::local_api::wire::BridgeChange::SenderChanged),
+            };
+            c.set_state(&row, cx);
+            assert!(c.facts(&TimeZone::UTC, cx).me().is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn a_historical_card_cannot_borrow_an_account_or_be_approved(cx: &mut TestAppContext) {
+        let (card, cx) = opened_with(cx, 0, |v| {
+            v["action"]["bridge_change"] = Value::String("upgrade_review".into());
+        });
+        card.read_with(cx, |c, cx| {
+            assert!(c.facts(&TimeZone::UTC, cx).me().is_none());
+            assert!(c.approval(cx).is_none());
+            assert!(!c.editable());
+        });
+    }
+
+    #[gpui::test]
     fn details_open_shut_and_say_what_wasnt_checked(cx: &mut TestAppContext) {
         let (card, cx) = opened(cx, 0);
         card.read_with(cx, |card, _| {

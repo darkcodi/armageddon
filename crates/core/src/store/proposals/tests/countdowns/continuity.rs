@@ -401,7 +401,10 @@ fn restore_explains_the_original_sender_even_after_reopen_and_switch_back() {
     announce(&mut store, A, t("11:18"));
     drop(store);
     let mut store = Store::open(&db).unwrap();
-    assert_eq!(get(&store, &id), before);
+    let after = serde_json::to_value(get(&store, &id)).unwrap();
+    let mut expected = serde_json::to_value(before).unwrap();
+    expected["action"]["bridge_change"] = json!("sender_changed");
+    assert_eq!(after, expected);
     let history = dump(&store);
     let err = refused(store.restore(&RestoreProposal { id: id.clone() }, t("11:22")));
     assert_eq!(err.code, ApiErrorCode::Conflict);

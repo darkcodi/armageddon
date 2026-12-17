@@ -68,6 +68,20 @@ fn one_strict_request_for_every_displayed_item(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_group_cannot_offer_an_action_from_a_prior_sender(cx: &mut TestAppContext) {
+    let mut m = many();
+    let p = m.details.last_mut().unwrap();
+    let mut data = json!(&*p);
+    data["action"]["bridge_change"] = json!("sender_changed");
+    *p = serde_json::from_value(data).unwrap();
+    let (r, cx) = setup(m, cx);
+    open(&r, cx);
+    wait_for(&r, cx, "review-error");
+    assert!(cx.debug_bounds("approve-all").is_none());
+    no_send(&r);
+}
+
+#[gpui::test]
 fn no_subset_when_one_member_has_a_saved_edit(cx: &mut TestAppContext) {
     let mut m = many();
     let p = m.details.last_mut().unwrap();

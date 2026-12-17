@@ -543,6 +543,10 @@ fn a_dismissed_unattempted_card_stays_with_its_registration() {
         );
         let before = dump(&store);
         removed_conflict(&mut store, &id, StateName::Dismissed);
+        assert_eq!(
+            json!(get(&store, &id))["action"]["bridge_change"],
+            "removed"
+        );
         let attempted = store.approve(&approve_params(&store, &id), t("11:43"));
         assert_eq!(refused(attempted).code, ApiErrorCode::Conflict);
         assert_eq!(dump(&store), before);

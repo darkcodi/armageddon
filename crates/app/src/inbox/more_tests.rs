@@ -316,6 +316,22 @@ fn filtered(r: &Rig, cx: &mut VisualTestContext, p: Proposal, name: &'static str
 }
 
 #[gpui::test]
+fn a_dismissed_card_after_replacement_cannot_request_restore(cx: &mut TestAppContext) {
+    let (r, cx) = rig(id(1), |_| {}, |_| {}, cx);
+    let mut p = json!(states().remove(10));
+    p["action"]["bridge_change"] = json!("removed");
+    filtered(&r, cx, serde_json::from_value(p).unwrap(), "filter-decided");
+    let card = r.card(cx);
+    let line = card
+        .read_with(cx, |c, cx| c.state_words(&jiff::tz::TimeZone::UTC, cx))
+        .unwrap();
+    assert!(line.contains("removed"), "{line}");
+    card.update(cx, |_, cx| cx.emit(Act::Restore));
+    cx.run_until_parked();
+    assert!(r.sent("proposals.restore").is_empty());
+}
+
+#[gpui::test]
 fn hidden_restore_shows_a_conflict_and_a_retry_refreshes_the_list(cx: &mut TestAppContext) {
     let (r, cx) = rig(id(1), |_| {}, |_| {}, cx);
     let mut p = states().remove(12);

@@ -264,7 +264,9 @@ fn late_finals_and_manual_answers_survive_but_no_legacy_key_can_call() {
         s.action_state(&key).unwrap(),
         Some(get(&s, &miss).brief.state)
     );
-    assert_eq!(get(&s, &unknown), prior);
+    let mut expected = json!(prior);
+    expected["action"]["bridge_change"] = json!("upgrade_review");
+    assert_eq!(json!(get(&s, &unknown)), expected);
     quiet(s.resume(t("11:25")).unwrap());
     fresh(&mut s);
     assert!(!s.action_call_current(&id, &open_key, post, true).unwrap());

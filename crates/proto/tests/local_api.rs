@@ -83,6 +83,7 @@ fn result_again(method: Method, value: &Value) -> Value {
     use armageddon_proto::local_api::agents::asks::{
         AnswerPermission, AnswerQuestion, GetWaitingAsk,
     };
+    use armageddon_proto::local_api::agents::assistant::{Ask, GetAskDetails, GetAssistant};
     use armageddon_proto::local_api::agents::live::{HandBack, LiveStarted, OpenLive};
     use armageddon_proto::local_api::agents::settings::{GetAgentSettings, PutAgentSettings};
     use armageddon_proto::local_api::agents::transcript::{GetTranscript, SendMessage};
@@ -181,6 +182,9 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::AgentsRetry => of::<RetryAgent>(value),
         Method::AgentsSettingsPut => of::<PutAgentSettings>(value),
         Method::AgentsInvestigate => of::<Investigate>(value),
+        Method::AgentsAssistant => of::<GetAssistant>(value),
+        Method::AgentsAsk => of::<Ask>(value),
+        Method::AgentsAskDetails => of::<GetAskDetails>(value),
         Method::Search => of::<SearchQuery>(value),
         Method::AttentionGet => of::<GetAttention>(value),
         Method::BriefingsGet => of::<GetBriefing>(value),
@@ -913,6 +917,9 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("agents.retry", Decide),
         ("agents.settings_put", Decide),
         ("agents.investigate", Decide),
+        ("agents.assistant", Read),
+        ("agents.ask", Decide),
+        ("agents.ask_details", Read),
         ("search.query", Read),
         ("attention.get", Read),
         ("briefings.get", Read),

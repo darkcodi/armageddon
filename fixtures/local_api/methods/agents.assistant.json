@@ -1,0 +1,12 @@
+{
+  "request": {
+    "id": 236,
+    "method": "agents.assistant"
+  },
+  "response": {
+    "id": 236,
+    "result": {
+      "session": "ses_01JFN00000000000ASSISTANT1"
+    }
+  }
+}

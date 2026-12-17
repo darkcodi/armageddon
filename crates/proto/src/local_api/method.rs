@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 
 use super::activity::{ActivityPage, ListActivity};
 use super::agents::asks::{AnswerPermission, AnswerQuestion, AskRow, GetWaitingAsk};
+use super::agents::assistant::{
+    Ask, AskDetails, AskReceipt, Assistant, GetAskDetails, GetAssistant,
+};
 use super::agents::live::{HandBack, LiveHandover, LiveStarted, OpenLive};
 use super::agents::settings::{AgentSettings, GetAgentSettings, PutAgentSettings};
 use super::agents::transcript::{Entry, GetTranscript, SendMessage, TranscriptPage};
@@ -64,7 +67,7 @@ pub enum Capability {
     /// What sends, or sets what may send: approve, edit and approve, answer *Did it post?*,
     /// autonomy, rules (a suggestion accepted), bridges and their secrets. And what lets an
     /// agent act or speaks for you: answer its permission request or question, a message to
-    /// it, Open live, live started and Hand back, Retry, Investigate, Settings → Agents. And
+    /// it, Ask, Open live, live started and Hand back, Retry, Investigate, Settings → Agents. And
     /// what changes what reaches you, so no agent can silence or hide it: Settings →
     /// Attention, focus on, a briefing seen, first run done. The app only.
     Decide,
@@ -153,8 +156,16 @@ macro_rules! methods {
                     return Err(ApiError::unknown_method(&request.method));
                 };
                 let params = request.params.clone();
+                // Serde can quote an unexpected value or tag. A malformed
+                // assistant request may have private text in any field.
+                let invalid = |mut error: ApiError| {
+                    if matches!(method, Method::AgentsAsk | Method::AgentsAskDetails | Method::AgentsAssistant) {
+                        error.message = "invalid assistant parameters".into();
+                    }
+                    error
+                };
                 Ok(match method {
-                    $(Method::$variant => Params::$variant(params_as(params)?),)*
+                    $(Method::$variant => Params::$variant(params_as(params).map_err(invalid)?),)*
                 })
             }
 
@@ -263,6 +274,11 @@ methods! {
     AgentsRetry = "agents.retry", Decide, RetryAgent => SessionBrief;
     AgentsSettingsPut = "agents.settings_put", Decide, PutAgentSettings => AgentSettings;
     AgentsInvestigate = "agents.investigate", Decide, Investigate => SessionBrief;
+
+    // M7: the persistent assistant.
+    AgentsAssistant = "agents.assistant", Read, GetAssistant => Assistant;
+    AgentsAsk = "agents.ask", Decide, Ask => AskReceipt;
+    AgentsAskDetails = "agents.ask_details", Read, GetAskDetails => AskDetails;
 
     // M5: attention.
     /// The palette and its full results view; local, never asking a bridge.

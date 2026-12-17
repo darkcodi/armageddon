@@ -59,7 +59,19 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
         .filter(|m| !serves(**m, false))
         .map(|m| m.as_str())
         .collect();
-    assert_eq!(not_served, ["workstreams.mark_looked", "dev.propose"]);
+    assert_eq!(
+        not_served,
+        [
+            "workstreams.mark_looked",
+            "dev.propose",
+            "agents.assistant",
+            "agents.ask",
+            "agents.ask_details"
+        ]
+    );
+    for method in ["agents.assistant", "agents.ask", "agents.ask_details"] {
+        assert!(!serves(Method::parse(method).unwrap(), true));
+    }
     assert!(!serves(Method::WorkstreamsMarkLooked, true));
     assert!(serves(Method::WorkstreamsCreate, false));
     assert_eq!(Method::WorkstreamsCreate.capability(), Capability::Operate);

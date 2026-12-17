@@ -15,6 +15,8 @@
 //! | `agents.retry` | decide | runs a failed session again |
 //! | `agents.settings_put` | decide | Settings → Agents |
 //! | `agents.investigate` | decide | starts an investigator on a card's proposal or event |
+//! | `agents.assistant`, `agents.ask_details` | read | the assistant and metadata for its transcript |
+//! | `agents.ask` | decide | explicit questions, follow-ups and Walk me through |
 //!
 //! | Topic | Snapshot | Push |
 //! | --- | --- | --- |
@@ -28,6 +30,7 @@
 //! The app draws them as text, attributed, never as markup and never in its own voice.
 
 pub mod asks;
+pub mod assistant;
 pub mod live;
 pub mod settings;
 pub mod transcript;

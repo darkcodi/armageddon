@@ -808,3 +808,258 @@ fn investigator_asks_are_optional_and_each_bridge_occurs_once() {
         ["settings.investigator_ask"]
     );
 }
+
+mod assistant_wire {
+    use super::{Entry, EntryWhat, SES, T, Value, json, json_len, of, paths};
+    use crate::local_api::agents::assistant::*;
+    use crate::local_api::{Params, Request};
+
+    const PROP: &str = "prop_01JFP000000000000000000001";
+    const WS: &str = "ws_01JFW000000000000000CHK231";
+
+    #[test]
+    fn a_first_question_and_followups_keep_exact_text_and_explicit_context() {
+        let none: Assistant = of(json!({}));
+        assert!(none.session.is_none());
+        for selection in [
+            json!({"selection":"none"}),
+            json!({"selection":"proposal","id":PROP,"revision":1}),
+            json!({"selection":"workstream","id":WS}),
+        ] {
+            let request = json!({"key":"fresh","turn":{"turn":"question",
+                "text":"  界\nwhy?  ","selection":selection}});
+            let mut ask: Ask = of(request.clone());
+            assert!(ask.check().is_ok());
+            assert_eq!(serde_json::to_value(&ask).unwrap(), request);
+            ask.expected_session = Some(SES.parse().unwrap());
+            let again: Ask = of(serde_json::to_value(&ask).unwrap());
+            assert_eq!(again, ask);
+            assert!(again.check().is_ok());
+        }
+        for turn in [
+            json!({"turn":"question","text":"q"}),
+            json!({"turn":"question","text":"q","selection":null}),
+            json!({"turn":"walkthrough","proposal":PROP}),
+            json!({"turn":"walkthrough","proposal":"bad","revision":1}),
+        ] {
+            assert!(serde_json::from_value::<Ask>(json!({"key":"k","turn":turn})).is_err());
+        }
+    }
+
+    #[test]
+    fn questions_and_walkthroughs_are_bounded_and_path_specific() {
+        let mut ask: Ask = of(json!({"key":"  ","turn":{"turn":"question","text":"\t",
+            "selection":{"selection":"proposal","id":PROP,"revision":0}}}));
+        assert_eq!(
+            paths(ask.check()),
+            ["key", "turn.text", "turn.selection.revision"]
+        );
+        ask.key = "a".repeat(512).try_into().unwrap();
+        ask.turn = AskTurn::Question {
+            text: "é".repeat(MAX_QUESTION_CHARS),
+            selection: AskSelection::None,
+        };
+        assert!(ask.check().is_ok());
+        if let AskTurn::Question { text, .. } = &mut ask.turn {
+            text.push('界');
+        }
+        assert_eq!(paths(ask.check()), ["turn.text"]);
+        ask.turn = AskTurn::Walkthrough {
+            proposal: PROP.parse().unwrap(),
+            revision: 0,
+        };
+        assert_eq!(paths(ask.check()), ["turn.revision"]);
+        ask.turn = AskTurn::Walkthrough {
+            proposal: PROP.parse().unwrap(),
+            revision: 1,
+        };
+        assert!(ask.check().is_ok());
+        let back: Ask = of(serde_json::to_value(&ask).unwrap());
+        assert_eq!(back, ask);
+    }
+
+    #[test]
+    fn malformed_params_never_echo_the_input() {
+        for (method, params) in [
+            (
+                "agents.ask",
+                json!({"key":"k","turn":{"turn":"private-marker"}}),
+            ),
+            (
+                "agents.ask",
+                json!({"key":"k","turn":{"turn":"question","text":"q","selection":{"selection":"private-marker"}}}),
+            ),
+            (
+                "agents.ask_details",
+                json!({"session":SES,"entries":["private-marker"]}),
+            ),
+            ("agents.assistant", json!("private-marker")),
+        ] {
+            let r: Request = of(json!({"id":1,"method":method,"params":params}));
+            let e = Params::parse(&r).unwrap_err();
+            assert!(
+                !serde_json::to_string(&e)
+                    .unwrap()
+                    .contains("private-marker")
+            );
+        }
+    }
+
+    #[test]
+    fn only_a_numbered_persons_entry_is_a_receipt() {
+        let mut receipt =
+            json!({"session":SES,"entry":{"n":2,"at":T,"what":{"entry":"you","text":"why?"}}});
+        let mut ok: AskReceipt = of(receipt.clone());
+        assert_eq!(serde_json::to_value(&ok).unwrap(), receipt);
+        ok.entry.what = EntryWhat::Words {
+            text: "agent".into(),
+        };
+        assert!(serde_json::to_value(ok).is_err());
+        receipt["entry"]["what"]["entry"] = json!("words");
+        assert!(serde_json::from_value::<AskReceipt>(receipt.clone()).is_err());
+        receipt["entry"]["what"]["entry"] = json!("you");
+        receipt["entry"]["n"] = json!(0);
+        assert!(serde_json::from_value::<AskReceipt>(receipt).is_err());
+    }
+
+    fn request(entries: Vec<u64>) -> GetAskDetails {
+        GetAskDetails {
+            session: SES.parse().unwrap(),
+            entries,
+        }
+    }
+
+    #[test]
+    fn a_page_names_distinct_positive_numbers_and_only_its_own_session() {
+        assert_eq!(paths(request(vec![]).check()), ["entries"]);
+        assert_eq!(
+            paths(request(vec![0, 5, 5]).check()),
+            ["entries[0]", "entries[2]"]
+        );
+        assert_eq!(
+            paths(request(vec![0; MAX_ASK_ENTRIES + 1]).check()),
+            ["entries"]
+        );
+        assert!(request((1..=50).collect()).check().is_ok());
+        let mut page: AskDetails = of(json!({"session":SES,"details":[
+            {"detail":"question","n":1,"selection":{"selection":"workstream","id":WS}},
+            {"detail":"answer","n":3,"question_n":1}
+        ]}));
+        assert!(page.check_for(&request(vec![3, 2, 1])).is_ok());
+        assert!(page.check_for(&request(vec![2, 1])).is_err());
+        page.details.remove(0);
+        assert!(page.check_for(&request(vec![3])).is_ok());
+        page.session = "ses_01JFN00000000000ASSISTANT1".parse().unwrap();
+        assert!(page.check_for(&request(vec![3])).is_err());
+        page.details.push(page.details[0].clone());
+        assert!(serde_json::to_value(page).is_err());
+    }
+
+    fn answer() -> Value {
+        json!({"detail":"answer","n":4,"question_n":1})
+    }
+    fn bad(details: Value) {
+        assert!(
+            serde_json::from_value::<AskDetails>(json!({"session":SES,"details":details})).is_err()
+        );
+    }
+
+    #[test]
+    fn no_repeated_entries_answers_or_impossible_revisions() {
+        bad(json!([answer(), answer()]));
+        bad(json!([answer(),{"detail":"answer","n":5,"question_n":1}]));
+        bad(json!([answer(),{"detail":"answer","n":5,"question_n":4}]));
+        bad(json!([{"detail":"walkthrough","n":1,"proposal":PROP,"revision":0}]));
+        bad(json!([{"detail":"question","n":0,"selection":{"selection":"none"}}]));
+        bad(
+            json!([{"detail":"question","n":1,"selection":{"selection":"proposal","id":PROP,"revision":0}}]),
+        );
+        for q in [0, 4, 5] {
+            bad(json!([{"detail":"answer","n":4,"question_n":q}]));
+        }
+        bad(json!(vec![answer(); MAX_ASK_ENTRIES + 1]));
+    }
+
+    #[test]
+    fn citations_use_exact_targets_and_stay_bounded() {
+        let mut a = answer();
+        let event =
+            json!({"citation":"event","bridge":"jira","id":"jira:issue:PAY-57","revision":1});
+        let mut other = event.clone();
+        other["bridge"] = json!("other");
+        a["citations"] = json!([event, other]);
+        let _: AskDetails = of(json!({"session":SES,"details":[a]}));
+        for citations in [
+            json!([event, event]),
+            json!([{"citation":"event","bridge":"jira","id":"jira:issue:PAY-57","revision":0}]),
+            json!([{"citation":"proposal","id":PROP,"revision":0}]),
+            json!([{"citation":"url","url":"https://example.invalid"}]),
+            json!(vec![event; MAX_CITATIONS + 1]),
+        ] {
+            a["citations"] = citations;
+            bad(json!([a]));
+        }
+    }
+
+    #[test]
+    fn walkthrough_order_and_scalar_ranges_refer_to_completed_words() {
+        let mut a = answer();
+        let review: Vec<_> = StepKind::REVIEW
+            .iter()
+            .enumerate()
+            .map(|(i, kind)| json!({"kind":kind,"start":i,"end":i+1}))
+            .collect();
+        a["steps"] = json!(review);
+        let w = json!({"detail":"walkthrough","n":1,"proposal":PROP,"revision":2});
+        let page: AskDetails = of(json!({"session":SES,"details":[w,a]}));
+        let mut entry: Entry = of(json!({"n":4,"at":T,"what":{"entry":"words","text":"界éabc"}}));
+        assert!(page.details[1].matches_entry(&entry));
+        entry.what = EntryWhat::Words {
+            text: "界éab".into(),
+        };
+        assert!(!page.details[1].matches_entry(&entry));
+        entry.what = EntryWhat::You {
+            text: "界éabc".into(),
+        };
+        assert!(!page.details[1].matches_entry(&entry));
+        a["steps"][0]["kind"] = json!("before_and_after");
+        a["steps"][1]["kind"] = json!("mr_changes");
+        bad(json!([a]));
+        a["steps"] = json!(&review[..4]);
+        bad(json!([a]));
+        a["steps"] = json!([{"kind":"summary","start":0,"end":MAX_STEP_CHARS}]);
+        let _: AskDetails = of(json!({"session":SES,"details":[w,a]}));
+        for end in [0, MAX_STEP_CHARS + 1] {
+            a["steps"][0]["end"] = json!(end);
+            bad(json!([a]));
+        }
+        a["steps"] =
+            json!([{"kind":"summary","start":0,"end":4},{"kind":"reason","start":3,"end":5}]);
+        bad(json!([a]));
+        a["steps"] = json!(vec![review[0].clone(); MAX_STEPS + 1]);
+        bad(json!([a]));
+        bad(json!([w, answer()]));
+    }
+
+    #[test]
+    fn the_largest_citation_page_fits_the_budget() {
+        let citations: Vec<_> = (0..MAX_CITATIONS)
+            .map(|i| {
+                json!({
+                    "citation":"event","bridge":"x".repeat(40),
+                    "id":format!("x:y:{i:02}{}", "\\".repeat(506)), "revision":u32::MAX
+                })
+            })
+            .collect();
+        let details: Vec<_> = (0..MAX_ASK_ENTRIES)
+            .map(|i| {
+                json!({
+                    "detail":"answer","n":u64::MAX-i as u64,"question_n":i+1,"citations":citations
+                })
+            })
+            .collect();
+        let page: AskDetails = of(json!({"session":SES,"details":details}));
+        assert!(json_len(&page) <= MAX_ASK_DETAILS_BYTES);
+        assert!(json_len(&page) < super::MAX_LINE);
+    }
+}

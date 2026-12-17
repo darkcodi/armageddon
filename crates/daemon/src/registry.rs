@@ -511,22 +511,27 @@ impl Registry {
         };
 
         let pending = self.stage(&basis, &item, Some(&id)).await?;
-        let applied = self
+        let item = self
             .activate(
                 basis,
                 Some(pending),
                 KeyringChange::Register(registration),
-                None,
+                move |registry, applied| {
+                    let id = applied.registration.id.clone();
+                    registry.put(Bridge {
+                        registration: applied.registration,
+                        user: applied.user,
+                        error: None,
+                    });
+                    registry
+                        .links
+                        .add(&id, !command, new.enabled, registry.clock.now());
+                    registry.set_token(&id, Some(&item.token));
+                    item
+                },
             )
             .await?;
-        self.put(Bridge {
-            registration: applied.registration,
-            user: applied.user,
-            error: None,
-        });
         drop(reservation);
-        self.links.add(&id, !command, new.enabled, self.clock.now());
-        self.set_token(&id, Some(&item.token));
         if command && new.enabled {
             self.start(&id, &item);
         }
@@ -588,7 +593,7 @@ impl Registry {
             _ => true,
         };
         let retire = if moved { self.caller(&id) } else { None };
-        let applied = self
+        let item = self
             .activate(
                 basis,
                 pending,
@@ -596,23 +601,29 @@ impl Registry {
                     name,
                     mode: checked.mode,
                 },
-                retire,
+                move |registry, applied| {
+                    if let Some(caller) = retire {
+                        caller.retire(Retired::Moved);
+                    }
+                    let id = applied.registration.id.clone();
+                    registry.modify(&id, |b| {
+                        b.registration = applied.registration;
+                        b.user = applied.user;
+                        if moved {
+                            registry.links.changes().reset_health(&id);
+                        }
+                    });
+                    // Supersede an outstanding startup read even for a disabled bridge.
+                    if let Some(item) = &item {
+                        registry.set_token(&id, Some(&item.token));
+                        registry.set_error(&id, None);
+                    }
+                    item
+                },
             )
             .await?;
         let was_command = old_spec.is_some();
         let enabled = old.enabled;
-        self.modify(&id, |b| {
-            b.registration = applied.registration;
-            b.user = applied.user;
-            if moved {
-                self.links.changes().reset_health(&id);
-            }
-        });
-        // Supersede an outstanding startup read even for a disabled bridge.
-        if let Some(item) = &item {
-            self.set_token(&id, Some(&item.token));
-            self.set_error(&id, None);
-        }
         let stopped = if was_command && (!command || !enabled) {
             match self.supervisor.stop(&id, StopReason::Restart).await {
                 Ok(()) | Err(SupervisorError::Unknown(_)) => Ok(()),
@@ -756,17 +767,24 @@ impl Registry {
         let token = Token::generate().map_err(|e| RegistryError::Random(e.to_string()))?;
         let item = BridgeSecrets { token, env };
         let pending = self.stage(&basis, &item, None).await?;
-        let applied = self
-            .activate(basis, Some(pending), KeyringChange::Rotate, None)
+        let item = self
+            .activate(
+                basis,
+                Some(pending),
+                KeyringChange::Rotate,
+                move |registry, applied| {
+                    let id = &applied.registration.id;
+                    let url = matches!(applied.registration.mode, Mode::Url(_));
+                    registry.switch_token(id, Some(&item.token), url);
+                    registry.modify(id, |b| {
+                        b.user = applied.user;
+                        b.error = None;
+                    });
+                    item
+                },
+            )
             .await?;
-        self.modify(id, |b| b.user = applied.user);
         let written = started.elapsed();
-        self.switch_token(
-            id,
-            Some(&item.token),
-            matches!(bridge.registration.mode, Mode::Url(_)),
-        );
-        self.set_error(id, None);
         // Where the time goes: the lock (another call on this bridge), the keyring's read and
         // its write, and the rest.
         let step = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
@@ -1236,28 +1254,32 @@ impl Registry {
         Ok(basis)
     }
 
-    async fn activate(
+    /// Publish the selected slot and token before the next writer can see
+    /// the new revision, even if the caller never polls its reply. No keyring
+    /// operation or process restart runs on this thread.
+    async fn activate<T: Send + 'static>(
         &self,
         basis: KeyringBasis,
         mut pending: Option<generations::Pending>,
         change: KeyringChange,
-        retire: Option<Caller>,
-    ) -> Result<KeyringApplied, RegistryError> {
-        let cleanup = self.cleanup.clone();
+        publish: impl FnOnce(&Self, KeyringApplied) -> T + Send + 'static,
+    ) -> Result<T, RegistryError> {
+        let owner = self.me.clone();
         self.store
             .call(move |s| {
-                let applied =
-                    s.activate_keyring(&basis, pending.as_ref().map(|p| p.stage()), change)?;
-                if applied.is_some() {
-                    if let Some(pending) = &mut pending {
-                        pending.activated();
-                        cleanup.send_replace(());
-                    }
-                    if let Some(caller) = retire {
-                        caller.retire(Retired::Moved);
-                    }
+                let Some(owner) = owner.upgrade() else {
+                    return Ok(None);
+                };
+                let Some(applied) =
+                    s.activate_keyring(&basis, pending.as_ref().map(|p| p.stage()), change)?
+                else {
+                    return Ok(None);
+                };
+                if let Some(pending) = &mut pending {
+                    pending.activated();
+                    owner.cleanup.send_replace(());
                 }
-                Ok(applied)
+                Ok(Some(publish(&owner, applied)))
             })
             .await?
             .ok_or(RegistryError::Changed)

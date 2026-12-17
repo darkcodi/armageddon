@@ -171,7 +171,7 @@ async fn rotation_rejects_a_parsed_hello_and_the_second_outcome_job() {
 }
 
 #[tokio::test]
-async fn the_mode_change_is_effective_before_registry_publication() {
+async fn the_mode_change_retires_the_old_caller_before_links_reset() {
     let (_dir, d, token) = ready(config()).await;
     d.hello(&token, URL).await;
     let bridge = id("slack");
@@ -198,7 +198,7 @@ async fn the_mode_change_is_effective_before_registry_publication() {
     {
         tokio::pin!(change);
         // Queue the update, but stop polling it until the next writer job
-        // proves the database has changed. The old mode is still in memory.
+        // proves the database has changed. Links still has the old hello.
         tokio::select! {
             biased;
             _ = &mut change => panic!("update did not wait for the writer"),
@@ -207,7 +207,7 @@ async fn the_mode_change_is_effective_before_registry_publication() {
         release.send(()).unwrap();
         blocker.await.unwrap();
         // The first job reads the credential basis. Poll again to queue
-        // activation, leaving the in-memory mode unpublished as before.
+        // activation, leaving reset waiting on the caller.
         d.store.call(|_| Ok(())).await.unwrap();
         tokio::select! {
             biased;
@@ -215,7 +215,8 @@ async fn the_mode_change_is_effective_before_registry_publication() {
             () = std::future::ready(()) => {}
         }
         let rows = d.store.call(|s| s.bridges()).await.unwrap();
-        assert_ne!(
+        assert!(d.links.known(&bridge).is_some());
+        assert_eq!(
             rows[0].mode,
             d.registry.get(&bridge).unwrap().registration.mode
         );

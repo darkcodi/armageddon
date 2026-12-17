@@ -232,3 +232,94 @@ async fn dropping_a_pending_edit_never_selects_its_slot() {
     assert!(item(data.path(), &secrets.memory, "proof").unwrap() == original);
     d.close().await;
 }
+
+#[tokio::test]
+async fn the_writer_switches_tokens_before_the_rotation_caller_resumes() {
+    use std::task::{Context, Wake, Waker};
+
+    struct Ready(Notify);
+    impl Wake for Ready {
+        fn wake(self: Arc<Self>) {
+            self.0.notify_one();
+        }
+    }
+
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(Gated::default());
+    let d = open(data.path(), secrets.clone(), 10 * SECOND).await;
+    let old = register(&d, &secrets).await;
+    let bridge = id("proof");
+    let previous = user(data.path(), "proof");
+    // Drive one wake at a time. Stop polling immediately after the
+    // activation job replies, as if the caller were lost at shutdown.
+    {
+        let ready = Arc::new(Ready(Notify::new()));
+        let waker = Waker::from(ready.clone());
+        let mut rotate = std::pin::pin!(d.registry.regenerate(&bridge));
+        timeout(5 * SECOND, async {
+            while user(data.path(), "proof") == previous {
+                if rotate
+                    .as_mut()
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_ready()
+                {
+                    break;
+                }
+                ready.0.notified().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    // A following writer must already see the matching token map.
+    let fresh = secrets.written();
+    let owner = d.registry.clone();
+    let consistent = d
+        .store
+        .call(move |s| {
+            let selected = s.keyring_basis(&bridge)?.user();
+            Ok(selected.is_some_and(|slot| slot != previous)
+                && owner.resolve(old.token.expose()).is_none()
+                && owner.resolve(fresh.token.expose()) == Some(bridge))
+        })
+        .await
+        .unwrap();
+    assert!(consistent, "a new generation still admitted the old token");
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_skips_a_writer_still_alive_but_disposes_later_entries() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(Gated::default());
+    let d = open(data.path(), secrets.clone(), 5 * SECOND).await;
+    let original = register(&d, &secrets).await;
+    let release = secrets.hold_one_set();
+    tokio::select! {
+        _ = d.registry.update(change()) => panic!("the edit passed the gate"),
+        entered = timeout(5 * SECOND, secrets.entered.notified()) => entered.unwrap()
+    }
+    d.close().await;
+
+    let (d, read) = secrets.reopened(data.path()).await;
+    assert!(read == original);
+    d.registry.regenerate(&id("proof")).await.unwrap();
+    let selected = user(data.path(), "proof");
+    // This rotation retired the old active item at a later cursor. If
+    // recovery deleted the held stage first it could never reclaim its write.
+    timeout(5 * SECOND, secrets.deleted.notified())
+        .await
+        .unwrap();
+    assert!(secrets.memory.users() == [selected.clone()]);
+    let held = d.store.call(|s| s.retired_keyring(0)).await.unwrap();
+    assert!(!held.is_empty());
+    release.send(()).unwrap();
+    timeout(5 * SECOND, secrets.landed.notified())
+        .await
+        .unwrap();
+    timeout(5 * SECOND, secrets.deleted.notified())
+        .await
+        .unwrap();
+    assert!(secrets.memory.users() == [selected]);
+    d.close().await;
+}

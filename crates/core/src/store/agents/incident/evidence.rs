@@ -186,7 +186,14 @@ pub(super) fn read(
     let Some(r) = rows.next()? else {
         return Ok(None);
     };
-    let trigger = proposals::found(r)?;
+    let mut trigger = proposals::found(r)?;
+    // A duplicate delivery refreshes the public transport tag. Only
+    // this investigation's authenticated echo is still a watched alert.
+    if let Some(request) = trigger.event.request_id.take()
+        && !session::request::receipt::echo(conn, seq, &request, &trigger.event.id)?
+    {
+        return Ok(None);
+    }
     let e = &trigger.event;
     if trigger.bridge != key.bridge
         || e.subject != key.subject

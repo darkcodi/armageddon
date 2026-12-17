@@ -144,7 +144,7 @@ pub(super) fn binding(
         AND e.bridge_id=incident_intake.bridge_id AND e.id=incident_intake.event_id
         AND e.revision=incident_intake.revision AND e.scope=incident_intake.scope
         AND e.subject=incident_intake.subject AND e.occurred_at=incident_intake.occurred_at
-        AND e.deleted=0 AND e.request_id IS NULL AND e.received_at<=?3 AND e.observed_at<=?3)",
+        AND e.deleted=0 AND (e.request_id IS NULL OR ?2='ready') AND e.received_at<=?3 AND e.observed_at<=?3)",
         )?
         .query_row(params![seq, stage, ns(at)?], |r| {
             Ok(Binding {

@@ -133,6 +133,11 @@ impl Store {
             };
             let result = ingest_one(&tx, bridge, event, (now, clock), &mut covered, &mut out)?;
             if let Ok(outcome) = &result {
+                if let Some(id) = &event.request_id {
+                    super::agents::incident::session::request::receipt::capture(
+                        &tx, bridge, id, &event.id, now,
+                    )?;
+                }
                 if event.subject.system() == "splunk" {
                     super::agents::incident::ingested(
                         &tx,

@@ -212,6 +212,7 @@ impl RequestChanges {
             agents::fetched::capture(tx, &answer)?;
             self.answers.push(answer);
         }
+        agents::incident::session::request::receipt::settle(tx, &id)?;
         self.ids.push(id);
         Ok(())
     }

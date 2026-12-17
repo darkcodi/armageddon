@@ -737,3 +737,54 @@ fn a_foreign_refusal_cannot_exhaust_recovery_of_an_omitted_live(cx: &mut TestApp
     assert!(rig.calls(OPEN).is_empty());
     assert!(rig.calls(STARTED).is_empty());
 }
+
+#[gpui::test]
+fn a_bound_head_retires_an_outstanding_offer_without_spawning_or_returning(
+    cx: &mut TestAppContext,
+) {
+    let (rig, cx) = screen(cx, |f| f.silence(OPEN));
+    click(cx, "open-live");
+    assert!(rig.fake.wait_for(OPEN, 1));
+    let mut page = live_page();
+    page.head.automatic_review = true;
+    push_head(&rig, &page);
+    wait(cx, |cx| cx.debug_bounds("open-live").is_none());
+    rig.reply(OPEN, offer(rig._dir.path()));
+    wait(cx, |cx| {
+        cx.update(|_, cx| !live::owner(cx).unwrap().read(cx).opening(&page.head.id))
+    });
+    assert!(panel(cx).is_none());
+    cx.simulate_keystrokes("escape");
+    assert!(rig.fake.wait_for("unsubscribe", 1));
+    assert!(rig.calls(STARTED).is_empty());
+    assert!(rig.calls(BACK).is_empty());
+}
+
+#[gpui::test]
+fn recovery_skips_a_contradictory_automatic_live_head(cx: &mut TestAppContext) {
+    let mut page = live_page();
+    page.head.automatic_review = true;
+    let (rig, cx) = open(cx, page.clone(), None, |f| {
+        prepare(f);
+        publish(f, page.clone(), true, 0);
+    });
+    assert!(cx.debug_bounds("retry-hand-back").is_none());
+    assert!(rig.calls(BACK).is_empty());
+}
+
+#[gpui::test]
+fn a_review_push_leaves_the_other_terminal_and_its_focus_alone(cx: &mut TestAppContext) {
+    let (rig, cx) = screen(cx, |_| {});
+    click(cx, "open-live");
+    driving(&rig, cx);
+    let page = fixtures::reviewer(fixtures::Review::Done, true);
+    push_list(&rig, &page.head);
+    wait(cx, |cx| {
+        cx.update(|_, cx| automatic_review(&page.head.id, cx))
+    });
+    let term = panel(cx).unwrap().terminal.unwrap();
+    assert!(cx.update(|w, cx| term.focus_handle(cx).is_focused(w)));
+    assert!(rig.calls(BACK).is_empty());
+    click(cx, "hand-back");
+    released(&rig, cx);
+}

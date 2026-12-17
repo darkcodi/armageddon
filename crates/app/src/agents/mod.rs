@@ -14,7 +14,10 @@ pub(crate) mod words;
 
 use crate::api::{client::CallError, store::Store};
 use crate::ui::ButtonState;
-use armageddon_proto::local_api::{Capability, SessionId, Topic};
+use armageddon_proto::local_api::{
+    Capability, SessionId, Topic,
+    agents::{SessionBrief, SessionState},
+};
 use gpui::{
     App, AppContext as _, Context, Entity, IntoElement, ListAlignment, ListState, Render, Window,
     div, prelude::*, px,
@@ -47,6 +50,14 @@ fn error(e: &CallError) -> String {
         }
         _ => crate::api::words::call_error(e).into(),
     }
+}
+
+fn automatic_review(id: &SessionId, cx: &App) -> bool {
+    Store::global(cx).is_some_and(|s| s.read(cx).client().sessions.automatic_review(id))
+}
+
+fn retryable(head: &SessionBrief) -> bool {
+    !head.automatic_review && matches!(head.state, SessionState::Failed { retry: true, .. })
 }
 
 fn ready(id: &SessionId, cap: Capability, cx: &App) -> bool {

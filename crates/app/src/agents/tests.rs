@@ -173,6 +173,7 @@ fn selector(page: &AgentSession) -> &'static str {
     match page.head.id.as_str() {
         "ses_01JFN0000000000INVESTIGAT1" => "session-ses_01JFN0000000000INVESTIGAT1",
         "ses_01JFN000000000000000CODER2" => "session-ses_01JFN000000000000000CODER2",
+        "ses_01JFN000000000000REVIEWER1" => "session-ses_01JFN000000000000REVIEWER1",
         _ => panic!("no fixture for this session"),
     }
 }
@@ -823,3 +824,6 @@ fn palette_does_not_leave_an_agents_message(cx: &mut TestAppContext) {
     click(cx, "agent-send");
     rig.expect("agents.message", want);
 }
+
+#[path = "review_tests.rs"]
+mod review;

@@ -55,3 +55,51 @@ pub fn coder() -> (AgentSession, AskRow) {
     let session = serde_json::from_value(json!({"head":head,"entries":entries})).unwrap();
     (session, ask)
 }
+
+pub enum Review {
+    Working,
+    Failed,
+    Done,
+}
+
+/// A synthetic transcript for the !118 list fixture. Keep the flag independent
+/// of the workstream title and role, including a historical retryable failure.
+pub fn reviewer(state: Review, automatic: bool) -> AgentSession {
+    let mut head =
+        read("topics/agents.json")["response"]["result"]["snapshot"]["earlier"][0].take();
+    head["automatic_review"] = json!(automatic);
+    let mut entries = vec![json!({
+        "n":1, "at":"2026-12-15T11:17:00Z",
+        "what":{"entry":"tool","call":{"tool":"read","path":"src/client.rs"},
+            "outcome":{"status":"ok"},"took_ms":100}
+    })];
+    match state {
+        Review::Working => {
+            head.as_object_mut().unwrap().remove("ended_at");
+            head["state"] = json!({"state":"working","doing":{"tool":"read","path":"src/client.rs"}});
+        }
+        Review::Failed => {
+            head["state"] = json!({"state":"failed","why":{"failure":"error","text":"The checkout was unavailable"},"retry":true});
+        }
+        Review::Done => entries.insert(0, json!({
+            "n":2, "at":"2026-12-15T11:19:00Z",
+            "what":{"entry":"words","text":"In `src/client.rs`, a concurrent refill can keep the retry loop running past `max_retries`."}
+        })),
+    }
+    serde_json::from_value(json!({"head":head,"entries":entries})).unwrap()
+}
+
+pub fn review_list(page: &AgentSession) -> Value {
+    let mut topic = read("topics/agents.json")["response"]["result"].take();
+    let list = &mut topic["snapshot"];
+    if page.head.state.ended() {
+        list["earlier"][0] = json!(page.head);
+    } else {
+        list["earlier"].as_array_mut().unwrap().remove(0);
+        list["current"]
+            .as_array_mut()
+            .unwrap()
+            .insert(1, json!(page.head));
+    }
+    topic
+}

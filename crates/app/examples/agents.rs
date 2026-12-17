@@ -1,5 +1,6 @@
 //! Agents frame harness. Run on a private screen. G A shows the list, the
 //! investigator opens the permission and the coder opens the question.
+//! Use `--review-working`, `--review-done`, `--review-failed` or `--historical` for !118.
 //! Use `--question` for the question frame's later clock. For the Inbox use
 //! `--inbox-question`, `--held` or `--offline` and J to open a waiting ask.
 #![allow(clippy::unwrap_used)]
@@ -51,7 +52,18 @@ fn main() {
         .chain(earlier["earlier"].as_array().unwrap())
         .cloned()
         .collect::<Vec<_>>();
+    let review = std::env::args().find_map(|arg| match arg.as_str() {
+        "--review-working" => Some(fixtures::reviewer(fixtures::Review::Working, true)),
+        "--review-done" => Some(fixtures::reviewer(fixtures::Review::Done, true)),
+        "--review-failed" => Some(fixtures::reviewer(fixtures::Review::Failed, true)),
+        "--historical" => Some(fixtures::reviewer(fixtures::Review::Failed, false)),
+        _ => None,
+    });
+    let review_list = review.as_ref().map(fixtures::review_list);
     let session = move |id: &str| {
+        if let Some(page) = review.as_ref().filter(|p| p.head.id.as_str() == id) {
+            return json!(page);
+        }
         if id == agent.head.id.as_str() {
             return json!(agent);
         }
@@ -90,6 +102,9 @@ fn main() {
     }
     fake.handle("subscribe", move |r| {
         let topic = r.params["topic"].as_str()?;
+        if topic == "agents" {
+            return Some((Response::ok(r.id, review_list.as_ref()?).ok()?, vec![]));
+        }
         if topic == "inbox" {
             return Some((Response::ok(r.id, &inbox).ok()?, vec![]));
         }

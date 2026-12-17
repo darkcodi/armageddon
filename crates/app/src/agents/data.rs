@@ -26,8 +26,58 @@ fn rank(s: &SessionBrief) -> u8 {
     }
 }
 
+/// The assignment belongs to the ID. A late page or head without the
+/// flag must not restore interactive controls. Keep it only on loaded heads.
+fn merge_review(
+    head: &mut SessionBrief,
+    open: Option<&mut AgentSession>,
+    row: Option<&mut SessionBrief>,
+) {
+    let open = open.filter(|s| s.head.id == head.id);
+    head.automatic_review |= open.as_ref().is_some_and(|s| s.head.automatic_review)
+        || row.as_ref().is_some_and(|r| r.automatic_review);
+    if let Some(s) = open {
+        s.head.automatic_review = head.automatic_review;
+    }
+    if let Some(r) = row {
+        r.automatic_review = head.automatic_review;
+    }
+}
+
+fn listed<'a>(list: &'a mut AgentList, id: &SessionId) -> Option<&'a mut SessionBrief> {
+    list.current
+        .iter_mut()
+        .chain(&mut list.earlier)
+        .find(|r| r.id == *id)
+}
+
 impl Sessions {
-    pub fn list_snapshot(&mut self, list: Option<AgentList>) {
+    pub(super) fn automatic_review(&self, id: &SessionId) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|s| s.head.id == *id && s.head.automatic_review)
+            || self.list.as_ref().is_some_and(|l| {
+                l.current
+                    .iter()
+                    .chain(&l.earlier)
+                    .any(|r| r.id == *id && r.automatic_review)
+            })
+    }
+
+    pub fn list_snapshot(&mut self, mut list: Option<AgentList>) {
+        if let Some(new) = &mut list {
+            let known: std::collections::HashSet<_> = self
+                .list
+                .iter()
+                .flat_map(|l| l.current.iter().chain(&l.earlier))
+                .filter(|r| r.automatic_review)
+                .map(|r| &r.id)
+                .collect();
+            for row in new.current.iter_mut().chain(&mut new.earlier) {
+                row.automatic_review |= known.contains(&row.id);
+                merge_review(row, self.open.as_mut(), None);
+            }
+        }
         self.list_epoch += 1;
         self.list = list;
     }
@@ -35,6 +85,8 @@ impl Sessions {
     pub fn session_snapshot(&mut self, mut session: Option<AgentSession>) {
         self.session_epoch += 1;
         if let Some(s) = &mut session {
+            let row = self.list.as_mut().and_then(|l| listed(l, &s.head.id));
+            merge_review(&mut s.head, self.open.as_mut(), row);
             s.entries.reverse();
         }
         self.closed = None;
@@ -52,7 +104,11 @@ impl Sessions {
         let SessionState::NeedsYou { ask: brief } = &page.head.state else {
             return false;
         };
-        if &page.head.id != id || &brief.id != ask || self.closed.as_ref() == Some(ask) {
+        if page.head.automatic_review
+            || &page.head.id != id
+            || &brief.id != ask
+            || self.closed.as_ref() == Some(ask)
+        {
             return false;
         }
         !page.entries.iter().rev().any(|entry| {
@@ -66,7 +122,7 @@ impl Sessions {
         let Some(list) = &mut self.list else {
             return false;
         };
-        let s = match change {
+        let mut s = match change {
             AgentsChange::Removed { id } => {
                 list.current.retain(|row| row.id != id);
                 list.earlier.retain(|row| row.id != id);
@@ -78,6 +134,8 @@ impl Sessions {
             }
             AgentsChange::Changed { session } => *session,
         };
+        let row = listed(list, &s.id);
+        merge_review(&mut s, self.open.as_mut(), row);
         let key = |row: &SessionBrief| {
             (
                 rank(row),
@@ -111,13 +169,10 @@ impl Sessions {
 
     pub fn earlier(&mut self, page: AgentPage) {
         let Some(list) = &mut self.list else { return };
-        for session in page.sessions {
-            if !list
-                .current
-                .iter()
-                .chain(&list.earlier)
-                .any(|s| s.id == session.id)
-            {
+        for mut session in page.sessions {
+            let mut row = listed(list, &session.id);
+            merge_review(&mut session, self.open.as_mut(), row.as_deref_mut());
+            if row.is_none() {
                 list.earlier.push(session);
             }
         }
@@ -129,7 +184,11 @@ impl Sessions {
             return;
         };
         match change {
-            SessionChange::Head { session } if session.id == *id => s.head = *session,
+            SessionChange::Head { mut session } if session.id == *id => {
+                let row = self.list.as_mut().and_then(|l| listed(l, id));
+                merge_review(&mut session, Some(s), row);
+                s.head = *session;
+            }
             SessionChange::Head { .. } => {}
             SessionChange::Entry { entry } => {
                 match s.entries.binary_search_by_key(&entry.n, |e| e.n) {

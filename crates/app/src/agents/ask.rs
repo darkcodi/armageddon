@@ -137,7 +137,9 @@ impl AskBar {
     }
 
     fn current(&self, cx: &Context<Self>) -> bool {
-        if super::live::blocked(&self.row.session, cx) {
+        if super::automatic_review(&self.row.session, cx)
+            || super::live::blocked(&self.row.session, cx)
+        {
             return false;
         }
         match &self.inbox {

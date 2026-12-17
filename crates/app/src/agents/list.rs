@@ -1,6 +1,6 @@
 use armageddon_proto::local_api::{
     Capability, SessionId, Topic,
-    agents::{AgentList, ListAgents, RetryAgent, SessionBrief, SessionState},
+    agents::{AgentList, ListAgents, RetryAgent, SessionBrief},
 };
 use gpui::{AnyElement, App, Context, Hsla, IntoElement, SharedString, div, list, prelude::*, px};
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
@@ -143,11 +143,12 @@ impl Agents {
         let s = store.read(cx);
         if !s.can(Capability::Decide)
             || !s.client().has_snapshot(&Topic::Agents)
-            || !s.client().sessions.list.as_ref().is_some_and(|l| {
-                l.earlier.iter().any(|r| {
-                    r.id == id && matches!(r.state, SessionState::Failed { retry: true, .. })
-                })
-            })
+            || !s
+                .client()
+                .sessions
+                .list
+                .as_ref()
+                .is_some_and(|l| l.earlier.iter().any(|r| r.id == id && super::retryable(r)))
         {
             return;
         }
@@ -204,37 +205,34 @@ impl Agents {
                 l.child(cut(12., 400, muted, format!("· {}", status.detail)))
             })
             .when_some(status.code, |l, c| l.child(cut(12., 400, muted, c).mono()))
-            .when(
-                matches!(s.state, SessionState::Failed { retry: true, .. }),
-                |l| {
-                    l.child(text(12., 400, muted, "·")).child(
-                        div()
-                            .id("retry-hit")
-                            .on_click(|_, _, cx| cx.stop_propagation())
-                            .child(
-                                ui::button(
-                                    SharedString::from(format!("retry-{}", id.as_str())),
-                                    "Retry",
-                                    ButtonKind::Link,
-                                    ButtonHeight::Small,
-                                    state(
-                                        self.retrying.as_ref() == Some(&id),
-                                        can && self.retrying.is_none()
-                                            && !super::live::blocked(&id, cx),
-                                    ),
-                                    cx,
-                                )
-                                .debug_selector(|| "retry-session".into())
-                                .on_click(cx.listener(
-                                    move |a, _, _, cx| {
-                                        cx.stop_propagation();
-                                        a.retry(id.clone(), cx)
-                                    },
-                                )),
-                            ),
-                    )
-                },
-            );
+            .when(super::retryable(s), |l| {
+                l.child(text(12., 400, muted, "·")).child(
+                    div()
+                        .id("retry-hit")
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            ui::button(
+                                SharedString::from(format!("retry-{}", id.as_str())),
+                                "Retry",
+                                ButtonKind::Link,
+                                ButtonHeight::Small,
+                                state(
+                                    self.retrying.as_ref() == Some(&id),
+                                    can && self.retrying.is_none()
+                                        && !super::live::blocked(&id, cx),
+                                ),
+                                cx,
+                            )
+                            .debug_selector(|| "retry-session".into())
+                            .on_click(cx.listener(
+                                move |a, _, _, cx| {
+                                    cx.stop_propagation();
+                                    a.retry(id.clone(), cx)
+                                },
+                            )),
+                        ),
+                )
+            });
         h_flex()
             .id(SharedString::from(label.clone()))
             .debug_selector(move || label)

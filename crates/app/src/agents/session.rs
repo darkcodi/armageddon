@@ -9,7 +9,7 @@ use crate::{
     ui::{self, ButtonHeight, ButtonKind, ButtonState, FieldLook, StyledExt as _, text},
 };
 use armageddon_proto::local_api::{
-    AskId, Call, Capability, SessionId, Topic,
+    AskId, Call, Capability, Method, SessionId, Topic,
     agents::{
         AgentSession, GetAgent, RetryAgent, SessionState, StopAgent,
         asks::{AskRow, GetWaitingAsk},
@@ -53,7 +53,14 @@ pub struct Session {
     message: Entity<InputState>,
 }
 
+fn stoppable(state: &SessionState) -> bool {
+    !state.ended() && !matches!(state, SessionState::Live { .. })
+}
+
 fn ask_id(s: &AgentSession) -> Option<&AskId> {
+    if s.head.automatic_review {
+        return None;
+    }
     match &s.head.state {
         SessionState::NeedsYou { ask } => Some(&ask.id),
         _ => None,
@@ -150,6 +157,17 @@ impl Session {
             .detach();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        // A push can retire the focused composer, Retry or Stop. Keep Escape
+        // available without taking focus back from a dialog or another view.
+        cx.on_focus_lost(window, |s, w, cx| {
+            if w.focus_lost_restore_target(cx).as_ref() == Some(&s.focus)
+                && super::automatic_review(&s.id, cx)
+            {
+                w.focus(&s.focus, cx);
+                w.defer(cx, |w, _| w.refresh());
+            }
+        })
+        .detach();
         Self {
             focus,
             open_live,
@@ -190,6 +208,9 @@ impl Session {
             self.waiting = None;
             return;
         };
+        if session.head.automatic_review && !stoppable(&session.head.state) {
+            self.menu = false;
+        }
         if self.list.item_count() == 0 {
             self.error = None;
         }
@@ -347,7 +368,14 @@ impl Session {
     }
 
     fn action<C: Call + 'static>(&mut self, call: C, cx: &mut Context<Self>) {
-        if self.busy || live::blocked(&self.id, cx) || !ready(&self.id, C::METHOD.capability(), cx)
+        if self.busy
+            || live::blocked(&self.id, cx)
+            || !ready(&self.id, C::METHOD.capability(), cx)
+            || !get(&self.id, cx).is_some_and(|p| match C::METHOD {
+                Method::AgentsRetry => super::retryable(&p.head),
+                Method::AgentsStop => stoppable(&p.head.state),
+                _ => false,
+            })
         {
             return;
         }
@@ -374,12 +402,13 @@ impl Session {
         !live::blocked(&self.id, cx)
             && ready(&self.id, Capability::Decide, cx)
             && get(&self.id, cx).is_some_and(|s| {
-                !matches!(
-                    s.head.state,
-                    SessionState::NeedsYou { .. }
-                        | SessionState::Live { .. }
-                        | SessionState::Queued { .. }
-                )
+                !s.head.automatic_review
+                    && !matches!(
+                        s.head.state,
+                        SessionState::NeedsYou { .. }
+                            | SessionState::Live { .. }
+                            | SessionState::Queued { .. }
+                    )
             })
     }
 
@@ -420,6 +449,26 @@ impl Session {
 
     fn footer(&self, w: &Window, cx: &Context<Self>) -> AnyElement {
         let mut footer = v_flex().w_full().pt(px(32.)).pb(px(48.));
+        if let Some(page) = get(&self.id, cx)
+            && page.head.automatic_review
+        {
+            return footer
+                .when(
+                    matches!(
+                        page.head.state,
+                        SessionState::Done { .. }
+                            | SessionState::Failed { .. }
+                            | SessionState::Queued { .. }
+                    ),
+                    |f| {
+                        let detail = words::status(&page.head.state).detail;
+                        f.when(!detail.is_empty(), |f| {
+                            f.child(text(13., 400, cx.theme().muted_foreground, detail))
+                        })
+                    },
+                )
+                .into_any_element();
+        }
         if get(&self.id, cx).and_then(ask_id).is_some() {
             if let Some(bar) = self.waiting.as_ref().and_then(|a| a.bar.as_ref()) {
                 return footer.child(bar.clone()).into_any_element();
@@ -563,8 +612,8 @@ impl Session {
         let title = self.title(head, false, cx);
         let enabled = self.can_open(cx);
         let opening = live::owner(cx).is_some_and(|o| o.read(cx).opening(&self.id));
-        let retry = matches!(head.state, SessionState::Failed { retry: true, .. });
-        let stop = !head.state.ended() && !matches!(head.state, SessionState::Live { .. });
+        let retry = super::retryable(head);
+        let stop = stoppable(&head.state);
         let controls = h_flex()
             .gap(px(8.))
             .when(page.next.is_some(), |v| {
@@ -581,7 +630,7 @@ impl Session {
                     .on_click(cx.listener(|s, _, _, cx| s.older(cx))),
                 )
             })
-            .child(
+            .children((!head.automatic_review).then(|| {
                 h_flex()
                     .id("open-live")
                     .debug_selector(|| "open-live".into())
@@ -644,9 +693,9 @@ impl Session {
                         500,
                         theme.foreground,
                         if opening { "Opening…" } else { "Open live" },
-                    )),
-            )
-            .child(
+                    ))
+            }))
+            .children((!head.automatic_review || stop).then(|| {
                 ui::button(
                     "session-menu",
                     "…",
@@ -660,8 +709,8 @@ impl Session {
                     s.menu = !s.menu;
                     s.list.remeasure();
                     cx.notify();
-                })),
-            );
+                }))
+            }));
         v_flex()
             .w_full()
             .flex_none()
@@ -762,7 +811,13 @@ impl Session {
 
 impl Render for Session {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let owner = live::owner(cx);
+        let automatic = super::automatic_review(&self.id, cx);
+        // The Open live handle outlives the button, so removing that button
+        // does not trigger GPUI's focus-lost listener.
+        if automatic && self.open_live.is_focused(w) {
+            w.focus(&self.focus, cx);
+        }
+        let owner = live::owner(cx).filter(|_| !automatic);
         if let Some(panel) = owner.as_ref().and_then(|o| o.read(cx).panel(&self.id, cx)) {
             return self.live_panel(panel, w, cx);
         }

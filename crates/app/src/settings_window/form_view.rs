@@ -1968,6 +1968,47 @@ mod tests {
         assert_eq!(changed, Some(false), "nothing to save");
     }
 
+    #[gpui::test]
+    async fn secret_paste_replaces_with_the_exact_bytes_once(cx: &mut TestAppContext) {
+        use crate::settings_window::paste_tests::*;
+        let (o, cx) = slack(cx).await;
+        let token = ix(&o.form, "api_token", cx);
+        click(
+            cx,
+            Box::leak(format!("settings-replace-{token}").into_boxed_str()),
+        );
+        let input = o.form.read_with(cx, |v, _| v.secrets[&token].clone());
+        let value = sample();
+        paste(&input, &value, cx);
+        cannot_copy(cx);
+        click(cx, "settings-save");
+        until(&o.form, cx, |f| !f.saving).await;
+        let calls = sent(&o.daemon, "bridges.settings_put");
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0]["put"]["secrets"]["api_token"].as_str() == Some(value.as_str()));
+        no_history(&input, cx);
+    }
+
+    #[gpui::test]
+    async fn secret_paste_cancel_discards_the_value_and_undo(cx: &mut TestAppContext) {
+        use crate::settings_window::paste_tests::*;
+        let (o, cx) = slack(cx).await;
+        let token = ix(&o.form, "api_token", cx);
+        let replace: &'static str = Box::leak(format!("settings-replace-{token}").into_boxed_str());
+        click(cx, replace);
+        let input = o.form.read_with(cx, |v, _| v.secrets[&token].clone());
+        paste(&input, &sample(), cx);
+        click(
+            cx,
+            Box::leak(format!("settings-secret-cancel-{token}").into_boxed_str()),
+        );
+        assert!(input.read_with(cx, |i, _| i.value().is_empty()));
+        click(cx, replace);
+        let fresh = o.form.read_with(cx, |v, _| v.secrets[&token].clone());
+        no_history(&fresh, cx);
+        assert!(sent(&o.daemon, "bridges.settings_put").is_empty());
+    }
+
     /// Save sends every value, from the revision the form was built from, and the secret typed
     /// into Replace… once: the field is emptied as the call goes, and the secret reaches
     /// neither the form, nor the cache. The answer's restart shows its bar.

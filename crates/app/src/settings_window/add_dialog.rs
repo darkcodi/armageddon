@@ -3081,6 +3081,63 @@ pub(crate) mod tests {
         );
     }
 
+    #[gpui::test]
+    async fn secret_paste_in_a_locked_variable_is_exact(cx: &mut TestAppContext) {
+        use crate::settings_window::paste_tests::*;
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, |f| {
+            command(f);
+            f.env = vec![EnvRow {
+                name: "TEST_VALUE".into(),
+                ..EnvRow::default()
+            }];
+        });
+        click(cx, "add-env-lock-0");
+        let value = flow(&a.dialog, cx, |d, _| d.env[0].value.clone());
+        let expected = sample();
+        paste(&value, &expected, cx);
+        cannot_copy(cx);
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| d.add.step == Step::Connect).await;
+        let calls = sent(&a.daemon, "bridges.register");
+        assert_eq!(calls.len(), 1);
+        let var = &calls[0]["mode"]["env"][0];
+        assert!(var["secret"] == true);
+        assert!(var["value"].as_str() == Some(expected.as_str()));
+        click(cx, "add-back");
+        no_history(&value, cx);
+    }
+
+    #[gpui::test]
+    async fn secret_paste_is_forgotten_at_unlock_and_cancel(cx: &mut TestAppContext) {
+        use crate::settings_window::paste_tests::*;
+        let (a, cx) = adding(Kind::Command, cx).await;
+        fill(&a.dialog, cx, |f| {
+            command(f);
+            f.env = vec![EnvRow {
+                name: "TEST_VALUE".into(),
+                secret: true,
+                ..EnvRow::default()
+            }];
+        });
+        let value = flow(&a.dialog, cx, |d, _| d.env[0].value.clone());
+        paste(&value, &sample(), cx);
+        click(cx, "add-env-lock-0");
+        no_history(&value, cx);
+        click(cx, "add-env-lock-0");
+        paste(&value, &sample(), cx);
+        cx.update(|w, cx| a.dialog.update(cx, |d, cx| d.cancel(w, cx)));
+        cx.run_until_parked();
+        assert!(value.read_with(cx, |i, _| i.value().is_empty()));
+        assert!(flow(&a.dialog, cx, |d, _| d
+            .add
+            .fields()
+            .env
+            .iter()
+            .all(|r| r.value.is_empty())));
+        assert!(sent(&a.daemon, "bridges.register").is_empty());
+    }
+
     /// A secret goes to the daemon once, in register; once answered, what was typed is gone,
     /// from the flow and its field, and an update after leaves it as the daemon keeps it. It is
     /// in no Debug and never in the cache.

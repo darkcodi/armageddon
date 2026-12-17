@@ -2119,3 +2119,47 @@ mod tests {
         assert_eq!(column_left_at(900.), 20.);
     }
 }
+
+#[cfg(test)]
+mod paste_tests {
+    use gpui::{ClipboardItem, Entity, VisualTestContext};
+    use gpui_component::input::{Copy, Cut, InputState, Paste, Redo, SelectAll, Undo};
+    pub(super) fn sample() -> String {
+        format!(
+            "  Δ{}\r\nsecond\n\nthird\r\n\t \r  \t \n",
+            std::process::id()
+        )
+    }
+
+    pub(super) fn paste(input: &Entity<InputState>, value: &str, cx: &mut VisualTestContext) {
+        cx.update(|w, cx| {
+            input.update(cx, |i, cx| i.focus(w, cx));
+            cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(Paste);
+        cx.run_until_parked();
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("untouched".into())));
+    }
+
+    pub(super) fn cannot_copy(cx: &mut VisualTestContext) {
+        cx.dispatch_action(SelectAll);
+        cx.dispatch_action(Copy);
+        cx.run_until_parked();
+        assert!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref() == Some("untouched"));
+        cx.dispatch_action(Cut);
+        cx.run_until_parked();
+        assert!(cx.read_from_clipboard().and_then(|c| c.text()).as_deref() == Some("untouched"));
+    }
+
+    pub(super) fn no_history(input: &Entity<InputState>, cx: &mut VisualTestContext) {
+        cx.update(|w, cx| input.update(cx, |i, cx| i.focus(w, cx)));
+        cx.run_until_parked();
+        cx.dispatch_action(Undo);
+        cx.run_until_parked();
+        assert!(input.read_with(cx, |i, _| i.value().is_empty()));
+        cx.dispatch_action(Redo);
+        cx.run_until_parked();
+        assert!(input.read_with(cx, |i, _| i.value().is_empty()));
+    }
+}

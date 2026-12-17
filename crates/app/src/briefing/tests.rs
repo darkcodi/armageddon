@@ -294,6 +294,26 @@ fn catching_up_replaces_coverage_in_place_and_retires_old_controls(cx: &mut Test
 }
 
 #[gpui::test]
+fn a_due_briefing_waits_for_the_palette_to_close(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |_| {});
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    });
+    assert!(cx.debug_bounds("palette").is_some());
+    r.start(cx);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(r.requests(GET).is_empty());
+    assert!(cx.debug_bounds("palette").is_some());
+    key(cx, "escape", false);
+    cx.executor().advance_clock(Duration::from_secs(1));
+    wait(cx, |cx| r.opened(cx));
+    assert!(r.requests(SEEN).is_empty());
+}
+
+#[gpui::test]
 fn focus_menu_and_dialog_take_priority(cx: &mut TestAppContext) {
     let (r, cx) = rig(cx, |_| {});
     cx.simulate_keystrokes(if cfg!(target_os = "macos") {

@@ -297,6 +297,28 @@ fn go_to_activity_is_an_explicit_choice(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn add_bridge_does_not_replace_a_settings_review_opening_at_the_same_time(cx: &mut TestAppContext) {
+    use crate::settings_window::Page;
+    let (r, cx) = rig(id(1), |_| {}, |_| {}, cx);
+    let before = cx.update(|_, cx| {
+        crate::app::windows_for_tests(cx);
+        let before = cx.windows().len();
+        crate::app::open_settings(Some(Page::Autonomy), cx);
+        crate::app::add_bridge(cx);
+        before
+    });
+    until(cx, &[], |cx| {
+        cx.update(|_, cx| crate::app::settings_page(cx).is_some())
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(crate::app::settings_page(cx), Some(Page::Autonomy));
+        assert_eq!(cx.windows().len(), before + 1);
+    });
+    assert!(r.sent("bridges.register").is_empty());
+}
+
+#[gpui::test]
 fn add_bridge_opens_settings_without_registering(cx: &mut TestAppContext) {
     let (r, cx) = rig(id(1), |_| {}, |_| {}, cx);
     cx.update(|_, cx| crate::app::windows_for_tests(cx));

@@ -51,9 +51,15 @@ pub enum Config {
     InjectedReview(Box<dyn FnOnce(Governor) -> Drivers + Send>),
     /// Private scripted tests of commitment extraction from sent messages.
     InjectedCommitments(Box<dyn FnOnce(Governor) -> Drivers + Send>),
+    /// Private combined intake with the two linked fix reads. No proposal.
+    InjectedFixes(Box<dyn FnOnce(Governor) -> Drivers + Send>),
 }
 
 impl Config {
+    fn fix_reads(&self) -> bool {
+        matches!(self, Self::InjectedFixes(_))
+    }
+
     fn review_sessions(&self) -> bool {
         matches!(self, Self::Production | Self::InjectedReview(_))
     }
@@ -78,6 +84,7 @@ pub(crate) struct Agents {
     pub commands: Commands,
     answers: tokio::task::JoinHandle<()>,
     reviews: crate::links::reviews::Worker,
+    fixes: Option<crate::links::fixes::Worker>,
     commitments: Option<commitments::Worker>,
     intake: Arc<Intake>,
 }
@@ -94,8 +101,9 @@ impl Agents {
     ) -> Result<Option<Self>, String> {
         let links = registry.links().clone();
         let enable_review = config.review_sessions();
+        let enable_fixes = config.fix_reads();
         let enable_commitments =
-            matches!(config, Config::Production | Config::InjectedCommitments(_));
+            enable_fixes || matches!(config, Config::Production | Config::InjectedCommitments(_));
         let make: Box<dyn FnOnce(Governor) -> Drivers + Send> = match config {
             Config::Production => {
                 let Some(program) = launch::discover() else {
@@ -109,7 +117,8 @@ impl Agents {
             }
             Config::Injected(make)
             | Config::InjectedReview(make)
-            | Config::InjectedCommitments(make) => make,
+            | Config::InjectedCommitments(make)
+            | Config::InjectedFixes(make) => make,
         };
         let cwd = data.join("agents");
         std::fs::create_dir_all(&cwd).map_err(|e| format!("agents folder: {e}"))?;
@@ -147,6 +156,7 @@ impl Agents {
         if enable_commitments {
             commitments::recover(&store).await?;
             core.commitments = true;
+            core.fixes = enable_fixes;
         }
         if enable_review {
             core.enable_review(
@@ -228,6 +238,7 @@ impl Agents {
                 cwd.clone(),
             )
         });
+        let fixes = enable_fixes.then(|| crate::links::fixes::Worker::start(links.clone()));
         let reviews = if enable_review {
             crate::links::reviews::Worker::start_with_host(links, Some(host.clone()))
         } else {
@@ -244,18 +255,25 @@ impl Agents {
             intake,
             answers,
             reviews,
+            fixes,
             commitments,
         }))
     }
 
     pub(crate) fn stop(&self) {
         self.commands.rechecks.stop();
+        if let Some(worker) = &self.fixes {
+            worker.stop();
+        }
         if let Some(worker) = &self.commitments {
             worker.stop();
         }
     }
 
     pub(crate) async fn close(self) {
+        if let Some(worker) = self.fixes {
+            worker.close().await;
+        }
         if let Some(worker) = self.commitments {
             worker.close().await;
         }

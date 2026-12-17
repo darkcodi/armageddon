@@ -308,10 +308,16 @@ impl Send {
     pub(super) async fn record(self, delivery: RequestDelivery) {
         let id = self.prepared.id().clone();
         let bridge = self.bridge.clone();
-        let now = self.timer.now();
+        // Validation can queue behind another answer. The local settlement
+        // time belongs to the writer that decides whether this answer is late.
+        let timer = self.timer.clone();
         let changes = self.changes.clone();
         let recorded = match delivery {
-            RequestDelivery::Accepted => self.store.call(move |s| s.request_sent(&id, now)).await,
+            RequestDelivery::Accepted => {
+                self.store
+                    .call(move |s| s.request_sent(&id, timer.now()))
+                    .await
+            }
             RequestDelivery::Final(outcome) => {
                 let kind = self.kind.clone();
                 let known = self.known.clone();
@@ -336,7 +342,7 @@ impl Send {
                 self.store
                     .call(move |s| {
                         let (_, receipt) =
-                            s.record_outcome_with_changes(&bridge, &outcome, &check, now)?;
+                            s.record_outcome_with_changes(&bridge, &outcome, &check, timer.now())?;
                         changes.requests(receipt);
                         Ok(())
                     })
@@ -346,7 +352,11 @@ impl Send {
                 let detail = detail(&error);
                 self.store
                     .call(move |s| {
-                        changes.requests(s.request_failed_with_changes(&id, &detail, now)?);
+                        changes.requests(s.request_failed_with_changes(
+                            &id,
+                            &detail,
+                            timer.now(),
+                        )?);
                         Ok(())
                     })
                     .await

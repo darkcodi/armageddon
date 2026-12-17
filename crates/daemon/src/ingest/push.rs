@@ -351,6 +351,7 @@ pub async fn events(State(ingest): State<Ingest>, request: Request) -> Response 
                     // (SPEC §10.2). Both can change a break-through reason
                     // without a new revision or an agent intake wake.
                     if receipt.through.is_some() || receipt.response.duplicates != 0 {
+                        changes.recheck_fixes();
                         changes.proposals();
                     }
                     if let Some(seq) = receipt.through

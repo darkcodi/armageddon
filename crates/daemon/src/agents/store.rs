@@ -45,6 +45,7 @@ use crate::store::StoreHandle;
 #[derive(Clone)]
 pub struct CoreStore {
     pub(super) commitments: bool,
+    pub(super) fixes: bool,
     reviews: Option<Arc<review::Writer>>,
     store: StoreHandle,
     changes: Arc<Changes>,
@@ -98,6 +99,7 @@ impl CoreStore {
             changes,
             reviews: None,
             commitments: false,
+            fixes: false,
         }
     }
 
@@ -612,6 +614,7 @@ impl IntakeStore for CoreStore {
                 record: write.record,
             };
             let commitments = self.commitments;
+            let fixes = self.fixes;
             self.write(move |s, changes| {
                 // Only the deterministic rule over the committed range can
                 // select a review. Neither model input nor its verdict can.
@@ -635,6 +638,9 @@ impl IntakeStore for CoreStore {
                     let queued = s.record_triage_with_work(&w, select)?;
                     if queued.commitments {
                         changes.commitments.notify_one();
+                    }
+                    if fixes && queued.fixes {
+                        changes.fixes.notify_one();
                     }
                     queued.reviews
                 } else {

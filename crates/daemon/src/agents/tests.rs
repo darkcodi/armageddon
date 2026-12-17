@@ -586,3 +586,20 @@ fn production_and_the_scripted_review_host_both_consume_ready_requests() {
     );
     assert!(!Config::Injected(Box::new(|_| panic!("unexpected driver start"))).review_sessions());
 }
+
+#[test]
+fn only_the_private_combined_fixture_starts_linked_fix_reads() {
+    use super::Config;
+    let make = |_| panic!("unexpected driver start");
+    for config in [
+        Config::Production,
+        Config::Injected(Box::new(make)),
+        Config::InjectedReview(Box::new(make)),
+        Config::InjectedCommitments(Box::new(make)),
+    ] {
+        assert!(!config.fix_reads());
+    }
+    let injected = Config::InjectedFixes(Box::new(make));
+    assert!(injected.fix_reads());
+    assert!(!injected.review_sessions());
+}

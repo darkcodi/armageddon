@@ -122,6 +122,7 @@ pub(super) async fn call(
             let links = ctx.registry.links().clone();
             stored(ctx, move |s| {
                 let saved = s.put_agent_settings(&p)?;
+                links.changes().recheck_fixes();
                 if let Some(running) = running
                     && running.publish(&saved, limits)
                 {

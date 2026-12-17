@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use armageddon_bridge::{PreparedRequest, RequestDelivery, client::REQUEST_RETRY_WAITS};
-use armageddon_core::store::{NewRequest, ReviewId};
+use armageddon_core::store::{FixId, NewRequest, ReviewId};
 use armageddon_proto::{ErrorCode, ErrorDetail, RequestCall, RequestId, RequestReply};
 
 use super::{Callable, Links, lock, requests::Send};
@@ -12,6 +12,7 @@ use super::{Callable, Links, lock, requests::Send};
 #[derive(Clone, Copy)]
 enum Owner {
     Review(ReviewId),
+    Fix(FixId),
 }
 
 pub(super) struct Reservation {
@@ -23,6 +24,13 @@ impl Reservation {
     pub(super) fn review(id: ReviewId, row: NewRequest) -> Self {
         Self {
             owner: Owner::Review(id),
+            row,
+        }
+    }
+
+    pub(super) fn fix(id: FixId, row: NewRequest) -> Self {
+        Self {
+            owner: Owner::Fix(id),
             row,
         }
     }
@@ -40,6 +48,7 @@ impl Reservation {
             biased;
             () = links.timer.sleep_until(deadline) => return,
             result = deliver(&links, owner, &row.bridge, &call) => result,
+            () = revoked(&links, owner, &call.request_id) => None,
         };
         if let Some((send, delivery)) = result {
             send.record(delivery).await;
@@ -57,6 +66,7 @@ impl Reservation {
                             ErrorCode::Unavailable,
                             match owner {
                                 Owner::Review(_) => "Review request no longer available.",
+                                Owner::Fix(_) => "Linked change request no longer available.",
                             },
                         );
                         changes.requests(s.request_failed_with_changes(
@@ -91,15 +101,33 @@ pub(super) fn published(links: &Links, id: &armageddon_proto::BridgeId) -> Optio
 async fn current(links: &Links, owner: Owner, request: &RequestId) -> bool {
     let timer = links.timer.clone();
     let request = request.clone();
-    matches!(
-        links
-            .store
-            .call(move |s| Ok(match owner {
-                Owner::Review(id) => s.review_request_current(id, &request, timer.now()),
-            }))
-            .await,
-        Ok(Ok(true))
-    )
+    links
+        .store
+        .call(move |s| match owner {
+            Owner::Review(id) => Ok(s
+                .review_request_current(id, &request, timer.now())
+                .unwrap_or(false)),
+            Owner::Fix(id) => s.fix_request_current(id, &request, timer.now()),
+        })
+        .await
+        .unwrap_or(false)
+}
+
+// A settlement or a change on either bridge can release a delivery slot
+// before this bridge publishes or grants capacity. Keep the original
+// permit wait and retry timer alive across unrelated notifications.
+async fn revoked(links: &Links, owner: Owner, request: &RequestId) {
+    if let Owner::Review(_) = owner {
+        return std::future::pending().await;
+    }
+    let mut guards = links.changes().fix_guards();
+    let mut publication = links.review_publication();
+    while current(links, owner, request).await {
+        tokio::select! {
+            _ = guards.changed() => {}
+            _ = publication.changed() => {}
+        }
+    }
 }
 
 async fn deliver(
@@ -110,6 +138,7 @@ async fn deliver(
 ) -> Option<(Send, RequestDelivery)> {
     let allowed = match owner {
         Owner::Review(_) => matches!(call.kind.as_str(), "object" | "change.diff"),
+        Owner::Fix(_) => call.kind.as_str() == "object" && call.params.contains_key("ref"),
     };
     if !allowed || call.params.len() != 1 {
         return None;

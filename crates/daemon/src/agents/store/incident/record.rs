@@ -204,14 +204,19 @@ mod tests {
             let db = dir.path().join("store");
             let c = create(&db, true);
             let conn = rusqlite::Connection::open(&db).unwrap();
-            assert_eq!(
-                conn.execute(
-                    "UPDATE incident_sessions SET binding=json_set(binding,?1,(json_extract(binding,?1)+1)%256)",
-                    [path]
-                )
-                .unwrap(),
-                1
+            let change = "UPDATE incident_sessions SET binding=\
+                json_set(binding,?1,(json_extract(binding,?1)+1)%256)";
+            assert!(
+                matches!(conn.execute(change, [path]),
+                    Err(rusqlite::Error::SqliteFailure(error, Some(reason)))
+                        if error.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+                            && reason == "fixed incident binding"),
+                "{path}"
             );
+            // Simulate damaged storage only in this fixture, beyond the write-once guard.
+            conn.execute_batch("DROP TRIGGER incident_binding_fixed")
+                .unwrap();
+            assert_eq!(conn.execute(change, [path]).unwrap(), 1, "{path}");
             drop(conn);
             let s = Store::open(&db).unwrap();
             assert!(s.pending_incidents(None, 8).is_err(), "{path}");

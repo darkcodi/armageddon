@@ -84,14 +84,30 @@ fn request(kind: &str, label: Option<&str>, params: &Value) -> String {
                 format!("Read {path}")
             }
         }
-        "object" if let Some(id) = hint(params, "ref") => format!("{} for {id}", safe(label)),
+        "object" if let Some(id) = hint(params, "ref") => {
+            if let Ok(reference) = id.parse::<armageddon_proto::Ref>()
+                && reference.system() == "gitlab"
+                && reference.ref_type() == "pipeline"
+            {
+                return format!("{} for {}", safe(label), reference.key());
+            }
+            format!("{} for {id}", safe(label))
+        }
         _ => safe(label),
     }
 }
 
-fn action(kind: &str, label: Option<&str>, place: Option<String>) -> String {
+fn action(kind: &str, label: Option<&str>, place: Option<String>, gist: &Value) -> String {
     let verb = match kind {
         "change.approve" => "Approve",
+        "change.comment"
+            if gist
+                .get("in_reply_to")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.parse::<armageddon_proto::Ref>().is_ok()) =>
+        {
+            "Reply in"
+        }
         "change.comment" | "ticket.comment" => "Comment on",
         "message.reply" => "Reply in",
         "message.send" => "Post in",
@@ -154,7 +170,10 @@ impl Row {
                     what: safe(&what),
                     state: State::Request(status),
                     outcome,
-                    detail: error.as_ref().map(error_text),
+                    detail: error
+                        .as_ref()
+                        .filter(|e| e.code != ErrorCode::RateLimited)
+                        .map(error_text),
                     receipt: None,
                 }
             }
@@ -163,6 +182,7 @@ impl Row {
                 proposal,
                 kind,
                 place,
+                gist,
                 status,
                 receipt,
                 error,
@@ -171,7 +191,7 @@ impl Row {
                 let label = hello
                     .and_then(|h| h.action_kinds.iter().find(|k| k.kind == kind))
                     .map(|k| k.label.as_str());
-                let what = action(kind.as_str(), label, place.map(|p| p.label));
+                let what = action(kind.as_str(), label, place.map(|p| p.label), &gist);
                 let outcome = match status {
                     ActionState::Pending => "Pending",
                     ActionState::Succeeded => "Sent",

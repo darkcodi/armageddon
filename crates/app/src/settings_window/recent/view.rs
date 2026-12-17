@@ -185,10 +185,12 @@ impl SettingsWindow {
                 row.what.clone(),
             ));
         let who = text(12., 400, muted, row.who).flex_none();
-        let state = h_flex()
-            .gap(px(6.))
-            .child(glyph)
-            .child(text(12., 400, muted, row.outcome.clone()).tabular());
+        let state = h_flex().gap(px(6.)).child(glyph).min_w_0().child(
+            text(12., 400, muted, row.outcome.clone())
+                .tabular()
+                .min_w_0()
+                .truncate(),
+        );
         let time = text(12., 400, subtle, when(row, at)).tabular().flex_none();
         let mut end = h_flex().flex_none().justify_end().w(px(56.));
         if can_check

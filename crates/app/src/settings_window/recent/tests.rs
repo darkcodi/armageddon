@@ -395,3 +395,43 @@ async fn rows_keep_the_asker_and_skip_content_errors_and_unsafe_links(cx: &mut T
         }
     });
 }
+
+#[gpui::test]
+async fn the_pipeline_number_and_reply_are_visible_without_payload_text(cx: &mut TestAppContext) {
+    let (o, cx) = open(cx, |_| {}).await;
+    o.view.read_with(cx, |v, _| {
+        let rows = &v.recent.rows;
+        assert_eq!(rows[1].what, "Pipeline status for pay/api#5520");
+        assert_eq!(rows[1].detail, None);
+        assert_eq!(rows[4].what, "Reply in pay/api!118");
+    });
+}
+
+#[gpui::test]
+async fn a_late_success_cannot_settle_a_reopened_page(cx: &mut TestAppContext) {
+    let (o, cx) = open(cx, |d| d.silence(CHECK)).await;
+    click(cx, "recent-Check");
+    until(&o.view, cx, |v| !v.recent.checking.is_empty()).await;
+    assert!(o.fake.wait_for(CHECK, 1));
+    let id = o
+        .fake
+        .received()
+        .into_iter()
+        .find(|r| r.method == CHECK)
+        .unwrap()
+        .id;
+    o.nav(Page::General, cx);
+    o.nav(Page::Bridge("gitlab".parse().unwrap()), cx);
+    o.done(cx).await;
+    assert!(cx.debug_bounds("recent-Check").is_none());
+    let mut result = data()["items"][0].take();
+    result["call"]["status"] = json!("succeeded");
+    let response = json!({"id":id,"result":result});
+    o.fake.send(format!("{response}\n").as_bytes()).unwrap();
+    until(&o.view, cx, |v| v.recent.checking.is_empty()).await;
+    assert!(
+        o.view
+            .read_with(cx, |v, _| v.recent.rows[3].unknown().is_some())
+    );
+    assert_eq!(o.calls(CHECK).len(), 1);
+}

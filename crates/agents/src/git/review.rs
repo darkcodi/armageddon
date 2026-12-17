@@ -1,16 +1,41 @@
-//! Check explicit local bare repositories without opening them in Git.
+//! Offline, detached reviewer checkouts. The caller supplies a trusted private
+//! data root and Git executable, and current registration and intake facts.
+//! Only object files are copied. Git never opens the selected repository.
+//! No settings, remotes, templates, links or Git commands come from the MR.
+
+mod checkout;
 mod objects;
 
-use armageddon_proto::local_api::agents::review::ReviewDirectory;
 use std::{
     fs::{self, File, OpenOptions},
-    io,
-    os::unix::fs::OpenOptionsExt,
-    path::Path,
+    io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
+use armageddon_proto::{
+    BridgeId, CommitSha, Ref, Timestamp,
+    local_api::{
+        ReviewMappingId, SessionId,
+        agents::review::{ReviewDirectory, ReviewProject, contains_merge_request},
+    },
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
+
+use crate::mcp::RunRef;
+
 pub use objects::repository;
+
+const TIME: Duration = Duration::from_secs(30);
+const MAX_FILES: usize = 10_000;
+const MAX_TREE: u64 = 128 << 20;
+const MAX_BLOB: u64 = 8 << 20;
+const MAX_DEPTH: usize = 64;
 const MAX_OBJECTS: usize = 100_000;
+const MAX_COPY: u64 = 512 << 20;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum Error {
@@ -40,12 +65,79 @@ impl From<io::Error> for Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
+/// The current mapping read by the daemon. The opaque id changes on reconnect.
+#[derive(Clone)]
+pub struct Mapping {
+    pub bridge: BridgeId,
+    pub registered_at: Timestamp,
+    pub project: ReviewProject,
+    pub repository: [u8; 32],
+}
+
+/// Durable identity, with no local paths. Compare against a fresh mapping on
+/// every admission, including after a restart.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Binding {
+    pub bridge: BridgeId,
+    pub registered_at: Timestamp,
+    pub project: Ref,
+    pub mapping: ReviewMappingId,
+    pub repository: [u8; 32],
+    pub change: Ref,
+    pub head: CommitSha,
+    pub session: SessionId,
+}
+
+impl Binding {
+    fn check(&self, current: &Mapping) -> Result<()> {
+        if self.bridge != current.bridge
+            || self.registered_at != current.registered_at
+            || self.mapping != current.project.id
+            || self.project != current.project.project
+            || self.repository != current.repository
+            || !contains_merge_request(&self.project, &self.change)
+        {
+            return Err(Error::Mapping);
+        }
+        if !matches!(self.head.as_str().len(), 40 | 64) {
+            return Err(Error::Commit);
+        }
+        if repository(&current.project.directory)? != self.repository {
+            return Err(Error::Mapping);
+        }
+        Ok(())
+    }
+}
+
 fn directory(path: &Path) -> Result<fs::Metadata> {
     let m = path.symlink_metadata()?;
     if !path.is_absolute() || !m.is_dir() || path.canonicalize()? != path {
         return Err(Error::Directory);
     }
     Ok(m)
+}
+
+fn private(path: &Path) -> Result<()> {
+    let m = directory(path)?;
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    #[allow(unsafe_code)]
+    let uid = unsafe { libc::geteuid() };
+    if m.uid() != uid || m.mode() & 0o077 != 0 {
+        return Err(Error::Directory);
+    }
+    Ok(())
+}
+
+fn mkdir(path: &Path) -> io::Result<()> {
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+fn create_file(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?)
 }
 
 fn regular(path: &Path) -> Result<File> {
@@ -57,4 +149,262 @@ fn regular(path: &Path) -> Result<File> {
         return Err(Error::Directory);
     }
     Ok(file)
+}
+
+fn time_left(deadline: Instant) -> Result<()> {
+    if Instant::now() >= deadline {
+        Err(Error::Limit)
+    } else {
+        Ok(())
+    }
+}
+
+/// Bind the final snapshot and its private lock to this session. Enumeration
+/// is bounded even if someone has since replaced part of the checkout.
+struct Seal {
+    hash: Sha256,
+    entries: usize,
+    bytes: u64,
+    deadline: Instant,
+}
+
+impl Seal {
+    fn visit(&mut self, path: &Path, depth: usize) -> Result<()> {
+        if depth > MAX_DEPTH + 4 {
+            return Err(Error::Limit);
+        }
+        let mut children = Vec::new();
+        for entry in fs::read_dir(path)? {
+            self.entries = self.entries.checked_sub(1).ok_or(Error::Limit)?;
+            children.push(entry?.path());
+        }
+        children.sort_unstable();
+        for child in children {
+            time_left(self.deadline)?;
+            let meta = child.symlink_metadata()?;
+            let name = child
+                .file_name()
+                .ok_or(Error::Directory)?
+                .as_encoded_bytes();
+            self.hash.update((name.len() as u64).to_be_bytes());
+            self.hash.update(name);
+            self.hash.update(meta.mode().to_be_bytes());
+            self.hash.update(meta.dev().to_be_bytes());
+            self.hash.update(meta.ino().to_be_bytes());
+            if meta.is_dir() {
+                self.visit(&child, depth + 1)?;
+            } else if meta.is_file() && meta.nlink() == 1 {
+                self.hash.update(meta.len().to_be_bytes());
+                self.bytes = self.bytes.checked_sub(meta.len()).ok_or(Error::Limit)?;
+                let mut file = regular(&child)?.take(meta.len() + 1);
+                let mut buf = [0u8; 8192];
+                loop {
+                    time_left(self.deadline)?;
+                    let n = file.read(&mut buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    self.hash.update(&buf[..n]);
+                }
+                if file.limit() != 1 {
+                    return Err(Error::Directory);
+                }
+            } else {
+                return Err(Error::Directory);
+            }
+        }
+        self.hash.update(0u64.to_be_bytes());
+        Ok(())
+    }
+
+    fn of(path: &Path, binding: &Binding, deadline: Instant) -> Result<[u8; 32]> {
+        let mut seal = Self {
+            hash: Sha256::new(),
+            entries: MAX_FILES * 2 + 2,
+            bytes: MAX_TREE + 32,
+            deadline,
+        };
+        seal.hash
+            .update(serde_json::to_vec(binding).map_err(|_| Error::Mapping)?);
+        seal.visit(path, 0)?;
+        time_left(deadline)?;
+        Ok(seal.hash.finalize().into())
+    }
+}
+
+/// Keep this in trusted local storage. Only the session id forms part of the
+/// path. No directory name from the repository, event or saved cwd is used.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Receipt {
+    pub binding: Binding,
+    owner: (u64, u64),
+    seal: [u8; 32],
+}
+
+fn path(data: &Path, session: &SessionId) -> PathBuf {
+    data.join("worktrees").join(format!("review-{session}"))
+}
+
+fn owner(path: &Path) -> Result<(u64, u64)> {
+    private(path)?;
+    let m = path.symlink_metadata()?;
+    Ok((m.dev(), m.ino()))
+}
+
+struct Staging {
+    dir: PathBuf,
+    owner: (u64, u64),
+    keep: bool,
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        if !self.keep && owner(&self.dir) == Ok(self.owner) {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+}
+
+/// Prepare off the runtime workers. Dropping the caller cancels Git and
+/// leaves staging cleanup to the worker. Never overwrite an existing session.
+pub async fn create(
+    data: &Path,
+    git: &Path,
+    current: Mapping,
+    binding: Binding,
+) -> Result<Receipt> {
+    let data = data.to_owned();
+    let git = git.to_owned();
+    let deadline = Instant::now() + TIME;
+    let (mut reply, receive) = oneshot::channel();
+    tokio::task::spawn_blocking(move || {
+        let result: Result<(Staging, Receipt)> = (|| {
+            time_left(deadline)?;
+            if reply.is_closed() {
+                return Err(Error::Directory);
+            }
+            binding.check(&current)?;
+            let source = &current.project.directory;
+            directory(&data)?;
+            let root = data.join("worktrees");
+            if root.starts_with(source.as_str()) || Path::new(source.as_str()).starts_with(&root) {
+                return Err(Error::Directory);
+            }
+            match mkdir(&root) {
+                Ok(()) => (),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                Err(e) => return Err(e.into()),
+            }
+            private(&root)?;
+            let dir = path(&data, &binding.session);
+            mkdir(&dir)?;
+            let stage = Staging {
+                owner: owner(&dir)?,
+                dir,
+                keep: false,
+            };
+            let mut generation = [0u8; 32];
+            getrandom::fill(&mut generation).map_err(|_| Error::Directory)?;
+            create_file(&stage.dir.join("lock"))?.write_all(&generation)?;
+            let control = stage.dir.join("meta");
+            mkdir(&control)?;
+            objects::copy(source, &binding.repository, &control, deadline, || {
+                reply.is_closed()
+            })?;
+            binding.check(&current)?;
+            tokio::runtime::Handle::current().block_on(async {
+                tokio::select! {
+                    _ = reply.closed() => Err(Error::Directory),
+                    _ = tokio::time::sleep_until(deadline.into()) => Err(Error::Limit),
+                    result = checkout::populate(&git,&stage.dir,&binding.head) => result,
+                }
+            })?;
+            binding.check(&current)?;
+            let seal = Seal::of(&stage.dir, &binding, deadline)?;
+            let receipt = Receipt {
+                binding,
+                owner: stage.owner,
+                seal,
+            };
+            Ok((stage, receipt))
+        })();
+        // A caller can disappear even after send succeeds. Let the receiver
+        // take ownership only when it actually consumes the receipt.
+        let _ = reply.send(result);
+    });
+    let (mut stage, receipt) = tokio::time::timeout_at(deadline.into(), receive)
+        .await
+        .map_err(|_| Error::Limit)?
+        .map_err(|_| Error::Directory)??;
+    stage.keep = true;
+    Ok(receipt)
+}
+
+/// Keep until this run's last reader has exited. Dropping releases only its
+/// lock. The next run must prove both identities and the contents again.
+pub struct Lease {
+    _lock: File,
+    cwd: PathBuf,
+    pub run: RunRef,
+}
+
+impl Lease {
+    pub fn cwd(&self) -> &Path {
+        &self.cwd
+    }
+}
+
+impl Receipt {
+    fn lock(&self, data: &Path) -> Result<(PathBuf, File)> {
+        let dir = path(data, &self.binding.session);
+        private(&data.join("worktrees"))?;
+        if owner(&dir)? != self.owner {
+            return Err(Error::Directory);
+        }
+        let lock = regular(&dir.join("lock"))?;
+        lock.try_lock().map_err(|_| Error::Busy)?;
+        if lock.metadata()?.ino() != dir.join("lock").symlink_metadata()?.ino()
+            || owner(&dir)? != self.owner
+            || Seal::of(&dir, &self.binding, Instant::now() + TIME)? != self.seal
+        {
+            return Err(Error::Directory);
+        }
+        Ok((dir, lock))
+    }
+
+    /// On a blocking worker, just before launch. Supply the current session
+    /// binding from the writer, never one chosen by a tool.
+    pub fn acquire(
+        &self,
+        data: &Path,
+        current: &Mapping,
+        binding: &Binding,
+        run: RunRef,
+    ) -> Result<Lease> {
+        if &self.binding != binding
+            || !run
+                .0
+                .strip_prefix(binding.session.as_str())
+                .and_then(|s| s.strip_prefix('/'))
+                .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        {
+            return Err(Error::Mapping);
+        }
+        binding.check(current)?;
+        let (dir, lock) = self.lock(data)?;
+        binding.check(current)?;
+        Ok(Lease {
+            _lock: lock,
+            cwd: dir.join("tree"),
+            run,
+        })
+    }
+
+    /// Only after the daemon has ruled out any live owner, including across
+    /// restart. Never prune by age or follow a stored checkout path.
+    pub fn remove(&self, data: &Path) -> Result<()> {
+        let (dir, _lock) = self.lock(data)?;
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
 }

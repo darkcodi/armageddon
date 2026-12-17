@@ -1,12 +1,18 @@
 //! Inspect the explicit bare source without asking Git to discover or open it.
 //! Only ordinary loose objects and pack/index pairs enter the private copy.
 
-use super::{Error, MAX_OBJECTS, Result, ReviewDirectory, directory, regular};
+use super::{
+    Error, MAX_COPY, MAX_OBJECTS, Result, ReviewDirectory, create_file, directory, mkdir, regular,
+    time_left,
+};
 use std::{
-    fs,
+    ffi::CString,
+    fs::{self, File},
     io::{self, Read},
-    os::unix::fs::MetadataExt,
+    os::fd::{AsRawFd, FromRawFd},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
+    time::Instant,
 };
 
 /// Settings calls this on a blocking worker. Identity is the directory and
@@ -83,6 +89,10 @@ fn inspect(root: &Path) -> Result<[u8; 32]> {
     // Check redirections even if the requested SHA is already available locally.
     let mut count = MAX_OBJECTS;
     visit(&objects, &mut count, &mut |_, _| Ok(()))?;
+    Ok(identity(&repo, &db))
+}
+
+fn identity(repo: &fs::Metadata, db: &fs::Metadata) -> [u8; 32] {
     let mut id = [0; 32];
     for (chunk, n) in id
         .chunks_mut(8)
@@ -90,7 +100,7 @@ fn inspect(root: &Path) -> Result<[u8; 32]> {
     {
         chunk.copy_from_slice(&n.to_be_bytes());
     }
-    Ok(id)
+    id
 }
 
 fn visit(
@@ -148,4 +158,77 @@ fn visit(
         }
     }
     Ok(())
+}
+
+// Pin both directories while copying. Enumeration supplies names only. Even
+// if a fanout directory is swapped for a symlink, open relative to the
+// checked directory descriptors, one component at a time.
+fn child(parent: &File, component: &str, dir: bool) -> Result<File> {
+    if component.contains('/') || matches!(component, "" | "." | "..") {
+        return Err(Error::Repository);
+    }
+    let name = CString::new(component).map_err(|_| Error::Repository)?;
+    let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
+    if dir {
+        flags |= libc::O_DIRECTORY;
+    }
+    // SAFETY: the parent fd and NUL-terminated name are alive for the call.
+    // O_CREAT is absent, and only a newly opened descriptor is adopted.
+    #[allow(unsafe_code)]
+    let file = unsafe {
+        let fd = libc::openat(parent.as_raw_fd(), name.as_ptr(), flags);
+        if fd < 0 {
+            return Err(Error::Repository);
+        }
+        File::from_raw_fd(fd)
+    };
+    if !dir && !file.metadata()?.is_file() {
+        return Err(Error::Repository);
+    }
+    Ok(file)
+}
+
+pub(super) fn copy(
+    source: &ReviewDirectory,
+    expected: &[u8; 32],
+    control: &Path,
+    deadline: Instant,
+    cancelled: impl Fn() -> bool,
+) -> Result<()> {
+    let from = Path::new(source.as_str()).join("objects");
+    let source_dir = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(source.as_str())?;
+    let db = child(&source_dir, "objects", true)?;
+    if &identity(&source_dir.metadata()?, &db.metadata()?) != expected {
+        return Err(Error::Mapping);
+    }
+    let to = control.join("objects");
+    mkdir(&to)?;
+    let mut bytes = MAX_COPY;
+    let mut count = MAX_OBJECTS;
+    visit(&from, &mut count, &mut |relative, len| {
+        time_left(deadline)?;
+        if cancelled() {
+            return Err(Error::Directory);
+        }
+        bytes = bytes.checked_sub(len).ok_or(Error::Limit)?;
+        let (dir, object) = relative
+            .to_str()
+            .and_then(|s| s.split_once('/'))
+            .ok_or(Error::Repository)?;
+        let fanout = child(&db, dir, true)?;
+        let mut file = child(&fanout, object, false)?.take(len + 1);
+        let dest = to.join(relative);
+        let dir = dest.parent().ok_or(Error::Directory)?;
+        if !dir.exists() {
+            mkdir(dir)?;
+        }
+        let mut out = create_file(&dest)?;
+        if io::copy(&mut file, &mut out)? != len {
+            return Err(Error::Repository);
+        }
+        Ok(())
+    })
 }

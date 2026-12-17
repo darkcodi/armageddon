@@ -21,6 +21,10 @@
 //! payload's target fails closed at the bridge (`precondition_failed`, then
 //! [`ProposalState::NotSent`]), never against the wrong object.
 //!
+//! The daemon checks [`check_preview_fields`] when making a revision and before approving a
+//! stored one. An unknown standard field is `invalid_params` under `payload` (in a group,
+//! `items[i].payload`). A countdown for such an old revision returns to pending when due.
+//!
 //! **Nothing approves a suggestion into a send.** `approve`, `edit_and_approve` and
 //! `approve_group` on a suggestion are `invalid_params` at `id` (`items[i].id` in a group), and
 //! so is `suggestions.accept` on an action.
@@ -49,6 +53,9 @@ use super::bounds::{MAX_LABEL_CHARS, json_len, too_long};
 use super::events::FoundEvent;
 use super::ids::{Cursor, ProposalId, RuleId, SessionId, WatchId, WorkstreamId};
 use super::workstreams::{WorkstreamState, WorkstreamTitle};
+
+mod preview;
+pub use preview::check_preview_fields;
 
 /// A packet's `why_now`, in characters: the agents' own bound for it. At least one.
 pub const MAX_WHY_NOW_CHARS: usize = 200;

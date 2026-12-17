@@ -818,3 +818,22 @@ fn a_stale_card_revised_goes_at_its_level() {
     assert_eq!(sends_at, t("11:26").into());
     assert_eq!(count(&store, "countdowns"), 1);
 }
+
+#[test]
+fn preview_fields_are_checked_on_both_agent_creation_and_revision() {
+    let mut store = world();
+    let s = drafter(&mut store, "11:10", None);
+    for key in ["first", "second"] {
+        let mut p = words(key, "Hello");
+        p.payload["hidden"] = Value::Null;
+        let before = dump(&store);
+        assert_invalid_at(
+            store.propose_as_agent(&s.id, &p, &Accept, t("11:18")),
+            "payload.hidden",
+        );
+        assert_eq!(dump(&store), before);
+        let (made, _) = propose(&mut store, &s.id, key, "Hello", "11:18");
+        assert_eq!(made.created, key == "first");
+        assert_eq!(made.revised, key == "second");
+    }
+}

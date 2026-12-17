@@ -501,6 +501,81 @@ fn dev_params(key: &str, kind: &str, payload: Value) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn preview_fields_are_checked_by_the_daemon_independently_of_the_store() {
+    use armageddon_core::store::PayloadCheck;
+    use armageddond::payload::Payloads;
+
+    let setup = setup(true).await;
+    let check = Payloads::new(setup.h.daemon().registry().links().clone());
+    let bridge = "b1".try_into().unwrap();
+    let kind = "change.comment".try_into().unwrap();
+    let mut payload = json!({"change": "gitlab:mr:api!1", "text": "hi", "in_reply_to": null,
+        "position": {"path": "lib.rs", "side": "new", "line": 1}});
+    assert_eq!(check.check(&bridge, &kind, &payload), Ok(()));
+    payload["position"]["hidden"] = Value::Null;
+    let problems = check.check(&bridge, &kind, &payload).unwrap_err();
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].path, "payload.position.hidden");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preview_fields_never_echo_a_malformed_standard_value() {
+    let Setup {
+        mut app,
+        fake,
+        h: _h,
+    } = setup(true).await;
+    let payload =
+        json!({"to": "b1:channel:C1", "text": "hi", "text_format": "private-value".repeat(100)});
+    let e = app
+        .err("dev.propose", dev_params("format", "message.send", payload))
+        .await;
+    assert_eq!(code(&e), "invalid_params", "{e}");
+    assert_eq!(e["path"], "payload.text_format");
+    assert!(!e.to_string().contains("private-value"));
+    assert!(e.to_string().len() < 512);
+    assert!(fake.action_calls().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn preview_fields_are_checked_on_dev_propose_and_on_a_hashed_edit() {
+    let Setup {
+        mut app,
+        fake,
+        h: _h,
+    } = setup(true).await;
+    let before = everything(&mut app, &fake).await;
+    for hidden in [json!(true), Value::Null] {
+        let p = dev_params(
+            "preview",
+            "test.echo",
+            json!({"text": "echo", "hidden": hidden}),
+        );
+        let e = app.err("dev.propose", p).await;
+        assert_eq!(code(&e), "invalid_params", "{e}");
+        assert_eq!(e["path"], "payload.hidden");
+        assert_eq!(everything(&mut app, &fake).await, before);
+    }
+    let id = propose(&mut app, "preview", None).await;
+    let before = everything(&mut app, &fake).await;
+    let payload = json!({"text": "edited", "recipient": "private-value"});
+    let hash = hash_of(&mut app, &id, &payload).await;
+    let e = app
+        .err(
+            "proposals.edit_and_approve",
+            json!({
+                "id": id, "base_revision": 1, "payload": payload, "payload_hash": hash
+            }),
+        )
+        .await;
+    assert_eq!(code(&e), "invalid_params", "{e}");
+    assert_eq!(e["path"], "payload.recipient");
+    assert!(!e.to_string().contains("private-value"));
+    assert_eq!(everything(&mut app, &fake).await, before);
+    assert!(fake.action_calls().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_vendor_payload_is_checked_by_the_schema_its_bridge_said_hello_with() {
     let mut h = Harness::start(Options {
         dev: true,
@@ -523,12 +598,27 @@ async fn a_vendor_payload_is_checked_by_the_schema_its_bridge_said_hello_with() 
     let (status, body) = h.push("b1", "/v1/hello", &hello).await;
     assert_eq!(status, 200, "{body}");
 
+    let payload = json!({"n": 1, "other": {"position": {"extra": null}}});
     let proposed: Proposed = read(
         "dev.propose",
-        app.ok("dev.propose", dev_params("v1", "x.b1.pin", json!({"n": 1})))
+        app.ok("dev.propose", dev_params("v1", "x.b1.pin", payload.clone()))
             .await,
     );
     assert!(proposed.created);
+    assert_eq!(
+        get(&mut app, &proposed.proposal)
+            .await
+            .action
+            .unwrap()
+            .payload,
+        payload
+    );
+    fake.answer_post(succeeded());
+    let params = approval(&mut app, &proposed.proposal).await;
+    app.ok("proposals.approve", params).await;
+    until_state(&mut app, &proposed.proposal, StateName::Sent).await;
+    let sent: Value = serde_json::from_slice(&fake.action_bodies()[0]).unwrap();
+    assert_eq!(sent["payload"], payload);
     let e = app
         .err(
             "dev.propose",

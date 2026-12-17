@@ -17,6 +17,7 @@ mod invariants;
 mod lapse_watch;
 mod lapses;
 mod migration;
+mod preview;
 mod propose;
 mod propose_migration;
 mod recent_action;

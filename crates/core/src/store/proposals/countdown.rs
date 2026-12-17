@@ -14,7 +14,7 @@
 //! - An approval covers its revision only: a live countdown's approval is always the
 //!   proposal's current revision's.
 
-use armageddon_proto::local_api::proposals::CancelCountdown;
+use armageddon_proto::local_api::proposals::{CancelCountdown, check_preview_fields};
 use armageddon_proto::local_api::{
     Approval, Approver, ProposalBrief, ProposalId, ProposalState, StateName,
 };
@@ -173,8 +173,8 @@ pub(super) fn recheck(
     Ok(())
 }
 
-/// Every countdown due at `now`, the earliest first, ends: the action is reserved for its
-/// approval and the executor begins it.
+/// End each due countdown, earliest first. Withdraw an old approval that covered fields
+/// outside the preview. Otherwise reserve its action and begin it.
 pub(super) fn due(
     conn: &Connection,
     now: jiff::Timestamp,
@@ -187,6 +187,14 @@ pub(super) fn due(
         };
         if approval.idempotency_key != key {
             return Err(StoreError::decode("countdown", "another approval's").into());
+        }
+        let Kind::Action { kind, .. } = &row.what else {
+            return Err(StoreError::decode("countdown", "a suggestion").into());
+        };
+        let approved = revision(conn, &id, approval.revision)?;
+        if check_preview_fields(kind, &approved.payload).is_err() {
+            withdraw(conn, &id, &key, &ProposalState::Pending, now, out)?;
+            continue;
         }
         let approval = approval.clone();
         conn.prepare_cached("DELETE FROM countdowns WHERE idempotency_key = ?1")?

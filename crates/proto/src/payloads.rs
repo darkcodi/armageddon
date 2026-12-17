@@ -269,7 +269,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_standard_kind_reads_its_payload_and_writes_it_back() {
+    fn every_standard_kind_reads_its_payload_and_checks_preview_fields_locally() {
+        use crate::local_api::proposals::check_preview_fields;
         let cases = [
             (
                 StandardActionKind::MessageReply,
@@ -320,6 +321,27 @@ mod tests {
                 StandardPayload::parse(kind, &payload).unwrap_or_else(|e| panic!("{kind}: {e}"));
             assert_eq!(parsed.kind(), kind);
             assert_eq!(parsed.to_value().unwrap(), payload, "{kind}");
+            let action = kind.into();
+            assert_eq!(check_preview_fields(&action, &payload), Ok(()), "{kind}");
+            for value in [json!(true), Value::Null] {
+                let mut extra = payload.clone();
+                extra["hidden"] = value.clone();
+                assert_eq!(StandardPayload::parse(kind, &extra).unwrap(), parsed);
+                assert_eq!(
+                    check_preview_fields(&action, &extra).unwrap_err().path,
+                    "payload.hidden",
+                    "{kind}"
+                );
+                if kind == StandardActionKind::ChangeComment {
+                    let mut extra = payload.clone();
+                    extra["position"]["hidden"] = value;
+                    assert_eq!(StandardPayload::parse(kind, &extra).unwrap(), parsed);
+                    assert_eq!(
+                        check_preview_fields(&action, &extra).unwrap_err().path,
+                        "payload.position.hidden"
+                    );
+                }
+            }
         }
     }
 

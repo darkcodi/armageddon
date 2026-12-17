@@ -104,7 +104,7 @@ fn an_edit_the_check_refuses_writes_nothing() {
     );
     assert_invalid_at(store.edit_and_approve(&big, &Accept, t("11:24")), "payload");
     let huge = EditAndApprove {
-        payload: json!({"n": 9_007_199_254_740_993_u64}),
+        payload: json!({"text": 9_007_199_254_740_993_u64}),
         ..params.clone()
     };
     assert_invalid_at(

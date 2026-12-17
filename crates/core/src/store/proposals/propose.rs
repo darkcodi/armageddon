@@ -4,7 +4,7 @@
 use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::dev::{DevPropose, Proposed, Target};
 use armageddon_proto::local_api::events::FoundEvent;
-use armageddon_proto::local_api::proposals::{Author, Packet};
+use armageddon_proto::local_api::proposals::{Author, Packet, check_preview_fields};
 use armageddon_proto::local_api::{Approver, Context, ProposalId, ProposalState, WorkstreamId};
 use armageddon_proto::{
     ActionKind, Actor, BridgeId, Event, Hello, Location, PayloadHash, Ref, Timestamp, jcs,
@@ -184,6 +184,8 @@ pub(super) fn make(
     for (i, id) in params.context.events.iter().enumerate() {
         events.push(context_event(tx, &params.bridge, id.as_str(), i)?);
     }
+    // The preview binds what may be approved even with a permissive payload checker.
+    check_preview_fields(&params.kind, &params.payload).map_err(|p| invalid_all(vec![p]))?;
     check
         .check(&params.bridge, &params.kind, &params.payload)
         .map_err(invalid_all)?;

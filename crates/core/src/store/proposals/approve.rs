@@ -2,9 +2,10 @@
 //! Each approval is a new key. One that sends is reserved with the exact bytes the executor
 //! will send; one for a kind at *Countdown* in its scope starts a countdown ([`countdown`]).
 
+use armageddon_proto::error::Problem;
 use armageddon_proto::local_api::autonomy::Level;
 use armageddon_proto::local_api::proposals::{
-    Approve, ApproveGroup, EditAndApprove, GroupApproved, SendStep,
+    Approve, ApproveGroup, EditAndApprove, GroupApproved, SendStep, check_preview_fields,
 };
 use armageddon_proto::local_api::{ApiError, ApiErrorCode};
 use armageddon_proto::local_api::{Approval, Approver, ProposalBrief, ProposalState};
@@ -29,6 +30,7 @@ pub const DEADLINE: SignedDuration = SignedDuration::from_mins(15);
 enum Refusal {
     Suggestion,
     Conflict,
+    Preview(Problem),
 }
 
 /// Whether `row` can be approved at `revision` with `hash`: an action, in a state that takes an
@@ -39,16 +41,21 @@ fn approvable(
     revision: u32,
     hash: &PayloadHash,
 ) -> Result<Result<(), Refusal>, StoreError> {
-    let Kind::Action { revision: n, .. } = &row.what else {
+    let Kind::Action {
+        kind, revision: n, ..
+    } = &row.what
+    else {
         return Ok(Err(Refusal::Suggestion));
     };
     if !APPROVABLE.contains(&row.state.name()) || revision != *n {
         return Ok(Err(Refusal::Conflict));
     }
-    if super::revision(conn, &row.id, *n)?.payload_hash != *hash {
+    let stored = super::revision(conn, &row.id, *n)?;
+    if stored.payload_hash != *hash {
         return Ok(Err(Refusal::Conflict));
     }
-    Ok(Ok(()))
+    // An older daemon may have accepted fields the card doesn't show.
+    Ok(check_preview_fields(kind, &stored.payload).map_err(Refusal::Preview))
 }
 
 /// `Some` refusal when `row`'s bridge is being removed: nothing of it can be sent any more. The
@@ -232,6 +239,7 @@ impl Store {
             Ok(()) => {}
             Err(Refusal::Suggestion) => return Err(suggestion_refused("id")),
             Err(Refusal::Conflict) => return Err(conflict(vec![row.conflict()])),
+            Err(Refusal::Preview(p)) => return Err(invalid_all(vec![p])),
         }
         let mut out = Executed::default();
         approve_row(&tx, &row, now, &mut out)?;
@@ -273,6 +281,7 @@ impl Store {
         if !APPROVABLE.contains(&row.state.name()) || params.base_revision != *n {
             return Err(conflict(vec![row.conflict()]));
         }
+        check_preview_fields(kind, &params.payload).map_err(|p| invalid_all(vec![p]))?;
         check
             .check(bridge, kind, &params.payload)
             .map_err(invalid_all)?;
@@ -360,16 +369,19 @@ impl Store {
         }
         let mut suggestions = Vec::new();
         let mut conflicts = Vec::new();
+        let mut fields = Vec::new();
         for (i, (item, row)) in params.items.iter().zip(&rows).enumerate() {
             match approvable(&tx, row, item.revision, &item.payload_hash)? {
                 Ok(()) => {}
-                Err(Refusal::Suggestion) => {
-                    suggestions.push(armageddon_proto::error::Problem::new(
-                        format!("items[{i}].id"),
-                        "a suggestion sends nothing: it is accepted or dismissed",
-                    ))
-                }
+                Err(Refusal::Suggestion) => suggestions.push(Problem::new(
+                    format!("items[{i}].id"),
+                    "a suggestion sends nothing: it is accepted or dismissed",
+                )),
                 Err(Refusal::Conflict) => conflicts.push(row.conflict()),
+                Err(Refusal::Preview(mut p)) => {
+                    p.path = format!("items[{i}].{}", p.path);
+                    fields.push(p);
+                }
             }
         }
         if !suggestions.is_empty() {
@@ -377,6 +389,9 @@ impl Store {
         }
         if !conflicts.is_empty() {
             return Err(conflict(conflicts));
+        }
+        if !fields.is_empty() {
+            return Err(invalid_all(fields));
         }
         let mut out = Executed::default();
         let mut answers = Vec::with_capacity(rows.len());

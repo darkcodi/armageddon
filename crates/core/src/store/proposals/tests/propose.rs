@@ -156,7 +156,7 @@ fn what_propose_refuses_it_refuses_whole() {
 
     let mut big = base();
     big.payload =
-        json!({"in": "slack:msg:C0123:1734259200.000100", "n": 9_007_199_254_740_993_u64});
+        json!({"in": "slack:msg:C0123:1734259200.000100", "text": 9_007_199_254_740_993_u64});
     assert_invalid_at(attempt(&mut store, big, &Accept), "payload");
 
     assert_eq!(dump(&store), before);

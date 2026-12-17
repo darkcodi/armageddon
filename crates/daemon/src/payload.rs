@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use armageddon_core::store::PayloadCheck;
+use armageddon_proto::local_api::proposals::check_preview_fields;
 use armageddon_proto::payloads::StandardPayload;
 use armageddon_proto::vocab::ActionKind;
 use armageddon_proto::{BridgeId, Problem};
@@ -41,12 +42,15 @@ impl PayloadCheck for Payloads {
         payload: &Value,
     ) -> Result<(), Vec<Problem>> {
         if let Some(standard) = kind.standard() {
+            check_preview_fields(kind, payload).map_err(|p| vec![p])?;
             return StandardPayload::parse(standard, payload)
                 .map(|_| ())
                 .map_err(|e| {
                     vec![Problem::new(
                         e.field.unwrap_or_else(|| "payload".to_owned()),
-                        e.message,
+                        // Serde's message can quote the entire value. Only the field
+                        // path is safe here, after checking the object's keys above.
+                        "invalid value for this standard action",
                     )]
                 });
         }

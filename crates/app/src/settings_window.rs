@@ -11,6 +11,7 @@ mod bridge_pages;
 pub mod form_view;
 pub mod log_view;
 mod recent;
+mod review_projects;
 mod secret_input;
 
 use std::collections::{HashMap, HashSet};
@@ -115,6 +116,7 @@ pub const TICK: Duration = Duration::from_secs(30);
 
 pub struct SettingsWindow {
     recent: recent::Recent,
+    projects: review_projects::Projects,
     edit_connection: Option<gpui::WeakEntity<add_dialog::AddDialog>>,
     unsupported_edit: Option<u64>,
     autonomy: Option<Entity<autonomy::Page>>,
@@ -214,6 +216,9 @@ fn on_page(cx: &mut App, what: fn(&mut SettingsWindow, &mut Window, &mut Context
 impl SettingsWindow {
     /// ⌘S saves the current page's form.
     pub fn save_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.projects.editing() {
+            return;
+        }
         // The modal owns Save. Never submit the bridge settings underneath it.
         if self
             .edit_connection
@@ -243,6 +248,9 @@ impl SettingsWindow {
     /// ⌘L: the bridge page's Show log, if a command bridge's page is shown and the log can
     /// be read.
     pub fn show_page_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.projects.editing() {
+            return;
+        }
         let Page::Bridge(id) = &self.page else {
             return;
         };
@@ -264,6 +272,7 @@ impl SettingsWindow {
                 this.show_wanted(settled, cx);
                 this.want_coverage(cx);
                 this.sync_recent(false, cx);
+                this.sync_projects(window, cx);
             })
             .detach();
         }
@@ -286,6 +295,7 @@ impl SettingsWindow {
         });
         let mut this = Self {
             recent: Default::default(),
+            projects: Default::default(),
             edit_connection: None,
             unsupported_edit: None,
             autonomy: None,
@@ -330,6 +340,7 @@ impl SettingsWindow {
         }
         this.want_coverage(cx);
         this.sync_recent(false, cx);
+        this.sync_projects(window, cx);
         this
     }
 
@@ -436,6 +447,9 @@ impl SettingsWindow {
     /// The bridge's Settings, with its first empty field that needs a value focused (Add
     /// bridge's Open settings).
     pub fn fill_in(&mut self, id: &BridgeId, window: &mut Window, cx: &mut Context<Self>) {
+        if self.projects.editing() {
+            return;
+        }
         let Some(bridge) = self.bridges.iter().find(|b| b.id == *id).cloned() else {
             return;
         };
@@ -500,6 +514,9 @@ impl SettingsWindow {
     }
 
     pub fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.projects.editing() {
+            return;
+        }
         self.wanted = None;
         if let Some(ix) = self.pages().iter().position(|p| *p == page) {
             self.row_focus[ix].focus(window, cx);
@@ -540,6 +557,7 @@ impl SettingsWindow {
         self.keep_token_on_its_page();
         self.want_coverage(cx);
         self.sync_recent(false, cx);
+        self.sync_projects(window, cx);
         cx.notify();
     }
 

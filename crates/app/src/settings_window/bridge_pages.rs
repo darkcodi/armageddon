@@ -505,12 +505,14 @@ impl SettingsWindow {
             .cloned()
             .and_then(|form| form.update(cx, |form, cx| form.json_part(window, cx)));
         let recent = self.recent_part(bridge, at, window, cx);
-        let above = has_settings || can_do.is_some() || recent.is_some();
+        let projects = self.projects_part(bridge, cx);
+        let above = has_settings || can_do.is_some() || recent.is_some() || projects.is_some();
         column()
             .child(head)
             .children(coverage)
             .children(settings)
             .children(can_do)
+            .children(projects)
             .children(recent)
             .children(json)
             .child(self.connection_title(

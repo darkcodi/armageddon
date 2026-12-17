@@ -489,6 +489,15 @@ kinds left out, and a vendor kind as its id.
 **Connection**: Mode (Command or URL); Program in mono, truncated; Version; Running, "Since
 08:02", or for a URL bridge Last heard from.
 
+**Review projects** appears for a bridge that answers `object` and `change.diff` and declares
+`change.comment` with `change_head_sha`, or has connected projects. Each row shows the project
+ref, local repository and *Disconnect*. *Connect a project…* asks for the exact *Project ref*
+and the absolute path to a *Local bare repository*. Before *Connect*, show the bridge, project
+and directory and say “Future review requests let Reviewer read files at the requested commit
+and send their contents to the configured model.” *Disconnect* remains available when the
+bridge is disabled. It asks “Stop future reviews for this project? Your local files will stay
+where they are.” Both confirmations focus *Cancel* first.
+
 **Edit connection.** *Edit…* opens the Add bridge form with *Cancel* and *Save*. The bridge
 id and mode stay fixed. A kept secret says "Kept". Type a replacement or remove the variable
 to stop passing it to the command. Changing its name requires a new value. Removing a variable

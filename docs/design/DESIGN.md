@@ -476,6 +476,18 @@ kinds left out, and a vendor kind as its id.
 **Connection**: Mode (Command or URL); Program in mono, truncated; Version; Running, "Since
 08:02", or for a URL bridge Last heard from.
 
+**Edit connection.** *Edit…* opens the Add bridge form with *Cancel* and *Save*. The bridge
+id and mode stay fixed. A kept secret says "Kept". Type a replacement or remove the variable
+to stop passing it to the command. Changing its name requires a new value. Removing a variable
+leaves the bridge’s Settings alone. "A running command restarts. The new command receives any
+secrets you keep." For a disabled command, "When you enable this bridge, the new command receives
+any secrets you keep." A missing revision or unsupported edit leaves the connection read-only.
+
+If Regenerate fails for a command, the daemon's recovery advice determines the words.
+"Re-enter missing secrets in Edit connection, then regenerate the token." Or "Restore this
+bridge’s keyring item. Removing and adding the bridge again deletes its settings and state."
+The Remove dialog warns that removing this bridge deletes its settings, state and token.
+
 **Show log** (command bridges, at the left of the actions) opens "{name} log": time with
 milliseconds, level and message in mono, warn and error in their state colours. The daemon's
 own lines take a level too. An anomaly is error, with its explanation capitalised. A secret

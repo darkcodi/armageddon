@@ -344,12 +344,16 @@ pub struct Add {
 
 impl Add {
     pub fn new(kind: Kind) -> Self {
+        Self::with_fields(Fields {
+            kind,
+            ..Fields::default()
+        })
+    }
+
+    pub(crate) fn with_fields(fields: Fields) -> Self {
         Self {
             step: Step::Form,
-            fields: Fields {
-                kind,
-                ..Fields::default()
-            },
+            fields,
             id: None,
             refused: BTreeSet::new(),
             registration: Registration::None,

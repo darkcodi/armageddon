@@ -513,11 +513,17 @@ impl SettingsWindow {
             .children(can_do)
             .children(recent)
             .children(json)
-            .child(if above {
-                group_label_at("Connection", 40.).into_any_element()
-            } else {
-                group_label("Connection", !has_coverage).into_any_element()
-            })
+            .child(self.connection_title(
+                bridge,
+                if above {
+                    40.
+                } else if has_coverage {
+                    24.
+                } else {
+                    0.
+                },
+                cx,
+            ))
             .child(connection)
             .children(note)
             .child(actions)
@@ -533,6 +539,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut line = words::head_line(bridge, at);
+        let showing_note = self.note.as_ref().is_some_and(|(id, _)| *id == bridge.id);
         if let Some((id, note)) = &self.note
             && *id == bridge.id
         {
@@ -580,7 +587,7 @@ impl SettingsWindow {
                                         text(13., 400, colour, line.words)
                                             .debug_selector(|| "head-words".into())
                                             .min_w_0()
-                                            .truncate(),
+                                            .when(!showing_note, |s| s.truncate()),
                                     )
                                     .when(!line.until.is_empty(), |s| {
                                         s.child(
@@ -831,14 +838,30 @@ impl SettingsWindow {
     /// Regenerates the bridge's token. A URL bridge's row that showed the old one shows the new
     /// one; one that didn't stays masked, with nothing fetched.
     fn regenerate(&mut self, id: BridgeId, cx: &mut Context<Self>) {
+        let command = self
+            .bridges
+            .iter()
+            .any(|b| b.id == id && matches!(b.mode, Mode::Command(_)));
         let params = RegenerateToken { id: id.clone() };
         self.call(
             id,
             "token-regenerate",
             params,
             cx,
-            |this, id, result, cx| match result {
-                Err(e) => this.show_note(id, Line::failed(call_error(&e)), cx),
+            move |this, id, result, cx| match result {
+                Err(e) => {
+                    use armageddon_proto::local_api::RegenerationRecovery;
+                    let advice = match &e {
+                        CallError::Api(error) if command => error.regeneration_recovery(),
+                        _ => None,
+                    };
+                    let words = match advice {
+                        Some(RegenerationRecovery::ReenterSecrets) => "Re-enter missing secrets in Edit connection, then regenerate the token.",
+                        Some(RegenerationRecovery::RestoreItem) => "Restore this bridge’s keyring item. Removing and adding the bridge again deletes its settings and state.",
+                        _ => call_error(&e),
+                    };
+                    this.show_note(id, Line::failed(words), cx);
+                }
                 Ok(_) => {
                     let shown = this.token.as_ref().is_some_and(|(t, _)| *t == id);
                     this.token = None;
@@ -2122,6 +2145,51 @@ mod tests {
                 due,
                 "{new_page} {changed} {since:?}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod connection_tests {
+    use crate::api::fake::FakeDaemon;
+    use crate::settings_window::tests::{id, live, rooted_live, until};
+    use gpui::TestAppContext;
+    use serde_json::json;
+
+    #[gpui::test]
+    async fn edit_connection_is_offered_without_any_write(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        let store = live(dir.path(), cx);
+        until(&store, cx, |s| s.has_bridges_snapshot()).await;
+        let (_view, cx) = rooted_live("gitlab", cx).await;
+        assert!(cx.debug_bounds("edit-connection").is_some());
+        assert!(
+            !fake
+                .received()
+                .iter()
+                .any(|r| r.method == "bridges.edit_connection")
+        );
+    }
+
+    #[gpui::test]
+    async fn regeneration_recovery_uses_the_reason_instead_of_the_message(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        let store = live(dir.path(), cx);
+        until(&store, cx, |s| s.has_bridges_snapshot()).await;
+        let (view, cx) = rooted_live("gitlab", cx).await;
+        for (reason, advice) in [
+            ("reenter_secrets", "Re-enter"),
+            ("restore_item", "settings and state"),
+        ] {
+            fake.answer_with("bridges.regenerate_token", serde_json::from_value(json!({
+                "id":0,"error":{"code":"unavailable","message":"untrusted","regeneration_recovery":reason}
+            })).unwrap());
+            cx.update(|_, cx| view.update(cx, |v, cx| v.regenerate(id("gitlab"), cx)));
+            until(&view, cx, |v| v.busy.is_empty()).await;
+            let line = view.read_with(cx, |v, _| v.note.as_ref().unwrap().1.words.clone());
+            assert!(line.contains(advice) && !line.contains("untrusted"));
         }
     }
 }

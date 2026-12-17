@@ -115,6 +115,8 @@ pub const TICK: Duration = Duration::from_secs(30);
 
 pub struct SettingsWindow {
     recent: recent::Recent,
+    edit_connection: Option<gpui::WeakEntity<add_dialog::AddDialog>>,
+    unsupported_edit: Option<u64>,
     autonomy: Option<Entity<autonomy::Page>>,
     attention: Option<Entity<attention::Page>>,
     agents: Option<Entity<agents::Agents>>,
@@ -212,6 +214,15 @@ fn on_page(cx: &mut App, what: fn(&mut SettingsWindow, &mut Window, &mut Context
 impl SettingsWindow {
     /// ⌘S saves the current page's form.
     pub fn save_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The modal owns Save. Never submit the bridge settings underneath it.
+        if self
+            .edit_connection
+            .as_ref()
+            .and_then(|e| e.upgrade())
+            .is_some()
+        {
+            return;
+        }
         if self.page == Page::Attention
             && let Some(form) = &self.attention
         {
@@ -275,6 +286,8 @@ impl SettingsWindow {
         });
         let mut this = Self {
             recent: Default::default(),
+            edit_connection: None,
+            unsupported_edit: None,
             autonomy: None,
             attention: None,
             agents: None,
@@ -492,6 +505,9 @@ impl SettingsWindow {
             self.row_focus[ix].focus(window, cx);
         }
         if page != self.page {
+            if let Some(edit) = self.edit_connection.take().and_then(|e| e.upgrade()) {
+                edit.update(cx, |d, cx| d.leave_edit(window, cx));
+            }
             if let Some(form) = &self.autonomy {
                 if self.page == Page::Autonomy {
                     form.update(cx, |p, cx| p.leave(window, cx));

@@ -1,6 +1,8 @@
 //! Add bridge (frames `bridge-add-1`, `-2`, `-3`, `-3-waiting`, `-3-error`): a dialog over
 //! Settings › Bridges that draws [`Add`], the flow, and runs what it asks for through the store.
 
+mod edit;
+
 use super::secret_input::SecretField;
 use std::rc::Rc;
 use std::time::Duration;
@@ -40,6 +42,8 @@ const LABELS: f32 = 104.;
 
 /// An environment row's fields and buttons.
 struct EnvInputs {
+    kept_name: Option<String>,
+    original: Option<usize>,
     name: Entity<InputState>,
     value: SecretField,
     lock: FocusHandle,
@@ -55,6 +59,8 @@ struct Held {
 }
 
 pub struct AddDialog {
+    // In Edit only the first step's fields are shared. No registration effects.
+    edit: Option<edit::Editor>,
     add: Add,
     settings: WeakEntity<SettingsWindow>,
     name: Entity<InputState>,
@@ -129,6 +135,7 @@ impl AddDialog {
         }
         let focus = |cx: &mut Context<Self>| cx.focus_handle().tab_stop(true);
         Self {
+            edit: None,
             add: Add::new(kind),
             own: cx.focus_handle(),
             last_edited: None,
@@ -223,8 +230,19 @@ impl AddDialog {
             self._subscriptions.push(cx.subscribe_in(
                 input,
                 window,
-                move |this, _, event: &InputEvent, _, cx| {
+                move |this, changed, event: &InputEvent, window, cx| {
                     if matches!(event, InputEvent::Change) {
+                        // A changed name must not inherit a kept or newly pasted secret.
+                        // Look up the control itself, since removing a row shifts indexes.
+                        if this.edit.is_some()
+                            && let Some(row) = this.env.iter_mut().find(|row| row.name == *changed)
+                            && row.value.read(cx).context_menu_capabilities().is_masked()
+                        {
+                            row.kept_name = None;
+                            row.value.clear(window, cx);
+                            row.value
+                                .update(cx, |i, cx| i.set_placeholder("", window, cx));
+                        }
                         this.read_fields(cx);
                         this.last_edited = Some(field);
                         cx.notify();
@@ -234,6 +252,8 @@ impl AddDialog {
         }
         let focus = |cx: &mut Context<Self>| cx.focus_handle().tab_stop(true);
         self.env.push(EnvInputs {
+            original: None,
+            kept_name: row.kept.then(|| row.name.clone()),
             name,
             value,
             lock: focus(cx),
@@ -273,6 +293,10 @@ impl AddDialog {
         let Some(secret) = self.add.toggle_secret(ix) else {
             return;
         };
+        if self.edit.is_some() {
+            self.env[ix].kept_name = None;
+            value.update(cx, |input, cx| input.set_placeholder("", window, cx));
+        }
         value.update(cx, |input, cx| input.set_masked(secret, window, cx));
         cx.notify();
     }
@@ -290,6 +314,8 @@ impl AddDialog {
                         let text = input.read(cx).value().to_string();
                         if text.ends_with(' ') && !opens_quote(&text) {
                             this.commit_arg(window, cx);
+                        } else if this.edit.is_some() {
+                            cx.notify();
                         }
                     }
                     InputEvent::Blur => this.commit_arg(window, cx),
@@ -311,7 +337,9 @@ impl AddDialog {
         };
         let text = input.read(cx).value().to_string();
         let word = unquote(text.trim());
-        if word.is_empty() {
+        // Edit preserves literal empty arguments, including one explicitly typed as "".
+        let explicit_empty = self.edit.is_some() && matches!(text.trim(), "\"\"" | "''");
+        if word.is_empty() && !explicit_empty {
             self.arg = None;
         } else {
             self.add.push_arg(word);
@@ -346,7 +374,7 @@ impl AddDialog {
         let [before, last] = self.buttons.clone();
         if before.is_focused(window) {
             self.secondary(window, cx);
-        } else if last.is_focused(window) || !self.footer_focused(window) {
+        } else if last.is_focused(window) || (self.edit.is_none() && !self.footer_focused(window)) {
             self.main(window, cx);
         }
     }
@@ -357,6 +385,10 @@ impl AddDialog {
 
     /// The main button: Continue, Done, Open settings or Try again.
     fn main(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.is_some() {
+            self.save_edit(window, cx);
+            return;
+        }
         // Open settings: Done, then the bridge's first empty field that needs a value.
         let open_settings = self
             .needs_settings(cx)
@@ -455,6 +487,10 @@ impl AddDialog {
 
     /// Cancel: the dialog closes at once, and a bridge it registered is removed.
     pub fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.is_some() {
+            self.close_edit(window, cx);
+            return;
+        }
         let (_, live) = self.known(cx);
         let effects = self.add.cancel(live);
         self.run(effects, window, cx);
@@ -462,6 +498,10 @@ impl AddDialog {
 
     /// Escape: Close. A bridge that has connected is kept; before, as Cancel.
     pub fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.is_some() {
+            self.close_edit(window, cx);
+            return;
+        }
         let (known, live) = self.known(cx);
         let needs_settings = self.needs_settings(cx);
         let effects = self.add.escape(&known, needs_settings, live);
@@ -503,6 +543,10 @@ impl AddDialog {
 
     /// The store changed: the flow settles a lost register and follows its bridge.
     fn look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.edit.is_some() {
+            self.check_edit(window, cx);
+            return;
+        }
         let (known, live) = self.known(cx);
         let effect = self.add.look(&known, live, Clock::current(cx));
         if let Some(bridge) = self.add.bridge(&known)
@@ -878,15 +922,17 @@ impl AddDialog {
                     .when(self.has(Field::Name), |s| s.child(problem(Field::Name, cx))),
                 cx,
             ))
-            .child(row(
-                "Mode",
-                v_flex()
-                    .gap(px(6.))
-                    .items_start()
-                    .child(mode)
-                    .child(hint(mode_hint, cx)),
-                cx,
-            ));
+            .when(self.edit.is_none(), |s| {
+                s.child(row(
+                    "Mode",
+                    v_flex()
+                        .gap(px(6.))
+                        .items_start()
+                        .child(mode)
+                        .child(hint(mode_hint, cx)),
+                    cx,
+                ))
+            });
         form = match kind {
             Kind::Command => form
                 .child(row(
@@ -974,7 +1020,13 @@ impl AddDialog {
         let args = self.add.fields().args.clone();
         let chips = args.iter().enumerate().map(|(ix, arg)| {
             let wrong = self.add.problems.contains(&Field::Arg(ix));
-            let whole = SharedString::from(arg.clone());
+            let shown =
+                if self.edit.is_some() && (arg.is_empty() || arg.contains(['\r', '\t', '\n'])) {
+                    format!("{arg:?}")
+                } else {
+                    arg.clone()
+                };
+            let whole = SharedString::from(shown.clone());
             // The chip's state (its hover, a bubble on its way) is its argument's: keyed by
             // place, the chip that slides into a removed one's place would take the removed
             // one's bubble (QA 9362966/02). Equal arguments are told apart by their count.
@@ -997,7 +1049,7 @@ impl AddDialog {
                 // As it will be passed: mono, as the chip, whole.
                 .tooltip(ui::whole_text_tip(format!("add-arg-tip-{ix}"), whole))
                 .child(
-                    text(12., 400, theme.foreground, arg.clone())
+                    text(12., 400, theme.foreground, shown)
                         .mono()
                         .min_w_0()
                         .truncate()
@@ -1499,7 +1551,13 @@ fn footer_button(
 ) -> AnyElement {
     let button = ui::button(id, label, kind, ButtonHeight::Regular, state, cx).track_focus(focus);
     let button = if state == ButtonState::Ready {
-        button.on_click(cx.listener(move |this, _, window, cx| act(this, window, cx)))
+        button.on_click(cx.listener(
+            move |this: &mut AddDialog, e: &gpui::ClickEvent, window, cx| {
+                if this.edit.is_none() || e.click_count() <= 1 {
+                    act(this, window, cx)
+                }
+            },
+        ))
     } else {
         button
     };
@@ -1582,6 +1640,9 @@ fn level_split(line: &BridgeLine) -> (Option<&str>, &str) {
 
 impl Render for AddDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.edit.is_some() {
+            return self.edit_view(window, cx).into_any_element();
+        }
         let (step, of) = self.add.counted();
         let body = match self.add.step {
             Step::Form | Step::Token => self.form(window, cx).into_any_element(),
@@ -1621,6 +1682,7 @@ impl Render for AddDialog {
             )
             .child(body)
             .child(footer)
+            .into_any_element()
     }
 }
 

@@ -1012,10 +1012,10 @@ pub fn remove_confirm(bridge: &Bridge) -> (String, String) {
         .flat_map(|h| h.scopes.iter().map(|s| s.label.clone()))
         .collect();
     let body = if scopes.is_empty() {
-        format!("Armageddon stops {name} and deletes its settings and token.")
+        format!("Armageddon stops {name} and deletes its settings, state and token.")
     } else {
         format!(
-            "Armageddon stops watching {} and deletes the bridge's settings and token.",
+            "Armageddon stops watching {} and deletes the bridge's settings, state and token.",
             listed(&scopes)
         )
     };
@@ -1707,7 +1707,7 @@ mod tests {
             remove_confirm(&bridge("gitlab")),
             (
                 "Remove GitLab?".into(),
-                "Armageddon stops watching pay/api and pay/web and deletes the bridge's settings and token.".into()
+                "Armageddon stops watching pay/api and pay/web and deletes the bridge's settings, state and token.".into()
             )
         );
         assert_eq!(
@@ -1723,7 +1723,7 @@ mod tests {
         );
         assert_eq!(
             remove_confirm(&bridge("slack")).1,
-            "Armageddon stops watching #team-payments, #checkout-oncall, Direct messages and 1 more and deletes the bridge's settings and token."
+            "Armageddon stops watching #team-payments, #checkout-oncall, Direct messages and 1 more and deletes the bridge's settings, state and token."
         );
         let mut none = bridge("confluence");
         if let Some(hello) = none.hello.as_mut() {
@@ -1731,7 +1731,7 @@ mod tests {
         }
         assert_eq!(
             remove_confirm(&none).1,
-            "Armageddon stops Confluence and deletes its settings and token."
+            "Armageddon stops Confluence and deletes its settings, state and token."
         );
         let names = |n: usize| (0..n).map(|i| format!("s{i}")).collect::<Vec<_>>();
         assert_eq!(listed(&names(1)), "s0");

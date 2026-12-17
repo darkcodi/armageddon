@@ -1,5 +1,5 @@
-//! A passing pipeline on a pair of explicitly selected subjects, with the
-//! agent host off. Only the two object reads go to the private bridges.
+//! A passing pipeline on a pair of explicitly selected subjects. The control
+//! supplies the reads itself. The scripted host must make them on its own.
 
 use std::{sync::Arc, time::Duration};
 
@@ -10,7 +10,7 @@ use armageddon_core::{
 };
 use armageddon_mock::Scenario;
 use armageddon_proto::{
-    BridgeId, Ref, RequestCall, RequestOutcome,
+    BridgeId, Ref, RequestCall, RequestId, RequestOutcome,
     local_api::{
         Workstream, WorkstreamHead, WorkstreamState, events::FoundEvent, proposals::ContextObject,
         search::SearchHits, workstreams::WorkstreamLink,
@@ -23,6 +23,8 @@ use serde_json::{Value, json};
 use crate::harness::{Api, E2e};
 use crate::private_mock::{PrivateMock, read_db, start};
 use crate::requests;
+
+mod scripted;
 
 const CHANGE: &str = "gitlab:mr:pay/api!123";
 const UPDATE: &str = "gitlab:note:pay/api!123:88177";
@@ -111,26 +113,54 @@ async fn object(e: &E2e, mock: &PrivateMock, bridge: &BridgeId, target: &Ref) ->
         )
         .await
         .unwrap();
-    let stored = requests::finished(e, &id).await;
-    assert_eq!(stored.bridge, *bridge);
-    assert_eq!(stored.state, RequestState::Completed);
+    receipt(e, mock, bridge, target, &id).await
+}
+
+fn object_call(mock: &PrivateMock, bridge: &BridgeId, target: &Ref) -> RequestCall {
     let calls = mock.calls.of("POST", "/v1/requests");
     let [call] = calls.as_slice() else {
         panic!("expected one object read on {bridge}")
     };
     let wire: RequestCall = serde_json::from_value(call.json()).unwrap();
-    assert_eq!(wire.request_id, id);
     assert_eq!(wire.kind.as_str(), "object");
-    assert_eq!(wire.params, *params.as_object().unwrap());
+    assert_eq!(json!(wire.params), json!({"ref":target}));
+    wire
+}
+
+async fn receipt(
+    e: &E2e,
+    mock: &PrivateMock,
+    bridge: &BridgeId,
+    target: &Ref,
+    id: &RequestId,
+) -> ContextObject {
+    let stored = requests::finished(e, id).await;
+    assert_eq!(stored.id, *id);
+    assert_eq!(stored.bridge, *bridge);
+    assert_eq!(stored.state, RequestState::Completed);
+    let wire = object_call(mock, bridge, target);
+    assert_eq!(wire.request_id, *id);
+    assert_eq!(stored.kind, wire.kind);
+    assert_eq!(stored.params, wire.params);
+    assert_eq!(stored.deadline, wire.deadline);
     let pushes = mock.pushes.of("POST", "/v1/outcomes");
     let [push] = pushes.as_slice() else {
         panic!("expected one outcome on {bridge}")
     };
     let [receipt] =
         serde_json::from_value::<[RequestOutcome; 1]>(push.json()["outcomes"].clone()).unwrap();
-    assert_eq!(receipt.request_id, id);
+    assert_eq!(receipt.request_id, *id);
     assert_eq!(receipt.status, RequestStatus::Completed);
     assert_eq!(receipt.events, 0);
+    let timely = stored.created_at..stored.deadline;
+    assert!(
+        timely.contains(&receipt.at),
+        "bridge outcome outside {timely:?}"
+    );
+    assert!(
+        timely.contains(&stored.finished_at.unwrap()),
+        "daemon receipt outside {timely:?}"
+    );
     let accepted = stored.outcome.unwrap();
     assert_eq!(accepted.at, receipt.at);
     assert_eq!(
@@ -149,25 +179,32 @@ async fn object(e: &E2e, mock: &PrivateMock, bridge: &BridgeId, target: &Ref) ->
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_linked_pipeline_prepares_only_the_pay_42_move() {
-    let story = gitlab_story();
-    let at = story.now();
-    let timer = Arc::new(ManualTimer::new(at.as_jiff()));
-    let clock = FakeClock::manual_at(at);
-    let mut e = E2e::start_on(timer.clone()).await;
-    let mut api = e.api().await;
-    let gitlab = start(&e, &mut api, clock.clone(), "gitlab", story).await;
+async fn register(
+    e: &E2e,
+    api: &mut Api,
+    clock: &FakeClock,
+    story: Scenario,
+) -> (PrivateMock, PrivateMock) {
+    let gitlab = start(e, api, clock.clone(), "gitlab", story).await;
     let jira = start(
-        &e,
-        &mut api,
+        e,
+        api,
         clock.clone(),
         "jira",
         Scenario::named("jira").unwrap(),
     )
     .await;
-    let opened = event(&mut api, CHANGE).await;
-    let update = event(&mut api, UPDATE).await;
+    (gitlab, jira)
+}
+
+async fn fresh_pipeline(
+    e: &E2e,
+    api: &mut Api,
+    timer: &ManualTimer,
+    clock: &FakeClock,
+) -> (FoundEvent, FoundEvent, i64, FixLink) {
+    let opened = event(api, CHANGE).await;
+    let update = event(api, UPDATE).await;
     assert_eq!(opened.event.kind.as_str(), "change.opened");
     assert_eq!(
         opened.event.occurred_at,
@@ -190,7 +227,7 @@ async fn the_linked_pipeline_prepares_only_the_pay_42_move() {
             .as_str(),
         HEAD
     );
-    let head = connect(&mut api).await;
+    let head = connect(api).await;
     let before = api
         .call(
             "events.get",
@@ -214,7 +251,7 @@ async fn the_linked_pipeline_prepares_only_the_pay_42_move() {
         .map(|_| ())
     })
     .await;
-    let passed = event(&mut api, PIPELINE).await;
+    let passed = event(api, PIPELINE).await;
     assert!(passed.event.scan_id.is_some() && passed.event.request_id.is_none());
     assert_eq!(
         passed.event.occurred_at,
@@ -257,6 +294,20 @@ async fn the_linked_pipeline_prepares_only_the_pay_42_move() {
             ticket: TICKET.try_into().unwrap(),
         }
     );
+    (opened, passed, seq, link)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_linked_pipeline_prepares_only_the_pay_42_move() {
+    let story = gitlab_story();
+    let at = story.now();
+    let timer = Arc::new(ManualTimer::new(at.as_jiff()));
+    let clock = FakeClock::manual_at(at);
+    let mut e = E2e::start_on(timer.clone()).await;
+    let mut api = e.api().await;
+    let (gitlab, jira) = register(&e, &mut api, &clock, story).await;
+    let (opened, passed, seq, link) = fresh_pipeline(&e, &mut api, &timer, &clock).await;
+    let store = e.running().store();
     let hellos = store.call(|s| s.hellos()).await.unwrap();
     let hello = |id: &BridgeId| &hellos.iter().find(|h| &h.bridge == id).unwrap().hello;
     let fix = Fix::select(&opened, &passed, hello(&link.gitlab)).unwrap();
@@ -303,9 +354,19 @@ async fn the_linked_pipeline_prepares_only_the_pay_42_move() {
         json!(draft.objects[1].object),
         json!({"ref":CHANGE,"fields":{"state":"opened","head_sha":HEAD,"pipeline_status":"success"}})
     );
-    // History can create local suggestions. No action proposal may exist.
+    no_actions(&e);
+    for mock in [gitlab, jira] {
+        assert_eq!(mock.calls.of("POST", "/v1/requests").len(), 1);
+        assert!(mock.calls.of("POST", "/v1/actions").is_empty());
+        mock.bridge.stop(Duration::from_secs(5)).await;
+    }
+    e.stop().await;
+}
+
+// History can create local suggestions. No action proposal may exist.
+fn no_actions(e: &E2e) {
     assert_eq!(
-        read_db(&e)
+        read_db(e)
             .query_row(
                 "SELECT count(*) FROM proposals WHERE kind IS NOT NULL",
                 [],
@@ -314,10 +375,4 @@ async fn the_linked_pipeline_prepares_only_the_pay_42_move() {
             .unwrap(),
         0
     );
-    for mock in [gitlab, jira] {
-        assert_eq!(mock.calls.of("POST", "/v1/requests").len(), 1);
-        assert!(mock.calls.of("POST", "/v1/actions").is_empty());
-        mock.bridge.stop(Duration::from_secs(5)).await;
-    }
-    e.stop().await;
 }

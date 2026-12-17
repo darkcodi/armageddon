@@ -170,6 +170,38 @@ async fn remove(shared: &Shared, k: &Kept) -> Removal {
     }
 }
 
+/// What a Coder run leaves with Claude Code: its session, its cwd under the
+/// canonical root (as Claude Code's slug sees it, even once the checkout is
+/// gone), and its own `CLAUDE_CODE_TMPDIR`.
+fn leftovers(config: &super::Config, k: &Kept) -> crate::claude::leftovers::Run {
+    let root = config
+        .root
+        .canonicalize()
+        .unwrap_or_else(|_| config.root.clone());
+    crate::claude::leftovers::Run {
+        session: k.claim.native.clone(),
+        cwd: git::tree(&root, k.claim.session()),
+        tmp: config.claude_tmp.join(k.claim.native.as_str()),
+    }
+}
+
+/// Claude Code's transcript and scratch of the run, in bounded steps.
+async fn forget(shared: &Shared, k: &Kept) -> Removal {
+    let run = leftovers(&shared.config, k);
+    loop {
+        if shared.sweep.closing() {
+            return Removal::Stopped;
+        }
+        let runtime = shared.runtime.clone();
+        let run = run.clone();
+        match tokio::task::spawn_blocking(move || runtime.forget(&run, Step::DEFAULT)).await {
+            Ok(Ok(Progress::Done)) => return Removal::Removed,
+            Ok(Ok(Progress::More)) => tokio::task::yield_now().await,
+            _ => return Removal::Changed,
+        }
+    }
+}
+
 impl CoderHost {
     /// Once, before the first offer after a start. Closes the jobs a crash
     /// left open before they began, removes commit stores no record names,
@@ -320,6 +352,18 @@ impl CoderHost {
                 if !owned(&k) {
                     swept.changed += 1;
                     continue;
+                }
+                // Claude Code's copy first: the checkout names its folder.
+                match forget(shared, &k).await {
+                    Removal::Removed => {}
+                    Removal::Changed | Removal::Busy => {
+                        swept.changed += 1;
+                        continue;
+                    }
+                    Removal::Stopped => {
+                        swept.stopped = true;
+                        return Ok(());
+                    }
                 }
                 match remove(shared, &k).await {
                     Removal::Removed => {

@@ -152,6 +152,7 @@ impl Case {
                 self.ticket.session.clone(),
                 editor,
                 self.current(&id),
+                self.f.root.with_file_name("claude-tmp").join("run"),
                 signal,
             )
             .unwrap();
@@ -272,7 +273,14 @@ async fn only_the_admitted_native_session_and_fresh_editor_can_start() {
         };
         assert_eq!(
             c.driver
-                .start(a, c.ticket.session.clone(), editor, current, signal)
+                .start(
+                    a,
+                    c.ticket.session.clone(),
+                    editor,
+                    current,
+                    c.f.root.with_file_name("claude-tmp").join("run"),
+                    signal
+                )
                 .err(),
             Some(Failure::Refused),
             "{drift}"
@@ -293,7 +301,14 @@ async fn the_default_runtime_refuses_without_a_generic_launch_or_charge() {
     let (_stop, signal) = oneshot::channel();
     assert_eq!(
         c.driver
-            .start(a, c.ticket.session.clone(), editor, c.current(&id), signal)
+            .start(
+                a,
+                c.ticket.session.clone(),
+                editor,
+                c.current(&id),
+                c.f.root.with_file_name("claude-tmp").join("run"),
+                signal
+            )
             .err(),
         Some(Failure::Refused)
     );

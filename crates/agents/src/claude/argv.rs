@@ -410,6 +410,7 @@ mod tests {
             system: "s".into(),
             gone,
             gate: None,
+            tmp: "/d/claude-tmp/s".into(),
         };
         let hook = HookCommand {
             argv: vec!["/a/armctl".into(), "hook".into()],

@@ -210,6 +210,15 @@ pub trait Admit: Send + Sync {
         Err(RuntimeError::Gone)
     }
 
+    /// See [`AgentRuntime::forget`].
+    fn forget(
+        &self,
+        _run: &crate::claude::leftovers::Run,
+        _step: crate::fdtree::Step,
+    ) -> Result<crate::fdtree::Progress, crate::claude::leftovers::Error> {
+        Ok(crate::fdtree::Progress::Done)
+    }
+
     /// Waits for the session's permit. Dropping the future at any point leaves nothing
     /// reserved and nothing charged.
     fn admit(&self, ticket: Ticket) -> BoxFuture<'_, Result<Admitted, RuntimeError>>;
@@ -309,6 +318,7 @@ impl Admitted {
         guard: crate::runtime::ReviewGuard,
         model: armageddon_proto::local_api::ids::ModelName,
         system: String,
+        tmp: std::path::PathBuf,
     ) -> Result<(SessionId, SessionHandle), RuntimeError> {
         let ledger = self.run().ok_or(RuntimeError::Gone)?;
         if self.ticket.role != Role::Reviewer
@@ -327,6 +337,7 @@ impl Admitted {
                 guard,
                 model,
                 system,
+                tmp,
             })
             .await;
         let handle = self
@@ -429,6 +440,14 @@ impl<R: AgentRuntime + 'static> Admit for GovernedRuntime<R> {
         self.inner.live_launch(spec)
     }
 
+    fn forget(
+        &self,
+        run: &crate::claude::leftovers::Run,
+        step: crate::fdtree::Step,
+    ) -> Result<crate::fdtree::Progress, crate::claude::leftovers::Error> {
+        self.inner.forget(run, step)
+    }
+
     fn admit(&self, ticket: Ticket) -> BoxFuture<'_, Result<Admitted, RuntimeError>> {
         Box::pin(self.admit_ticket(ticket))
     }
@@ -441,6 +460,14 @@ impl<R: AgentRuntime + 'static> Admit for GovernedRuntime<R> {
 impl<R: AgentRuntime + 'static> AgentRuntime for GovernedRuntime<R> {
     fn live_launch(&self, spec: &SessionSpec) -> Result<crate::claude::LaunchSpec, RuntimeError> {
         self.inner.live_launch(spec)
+    }
+
+    fn forget(
+        &self,
+        run: &crate::claude::leftovers::Run,
+        step: crate::fdtree::Step,
+    ) -> Result<crate::fdtree::Progress, crate::claude::leftovers::Error> {
+        self.inner.forget(run, step)
     }
 
     fn capabilities(&self) -> RuntimeCaps {

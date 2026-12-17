@@ -520,6 +520,8 @@ async fn the_child_gets_the_clean_env_the_cwd_and_the_args() {
         assert!(!env.contains_key(gone), "{gone} reached claude");
     }
     assert_eq!(env["CLAUDE_CONFIG_DIR"], "/home/someone/.claude-work");
+    // Only an admitted run's scratch is moved: a person's session keeps theirs.
+    assert!(!env.contains_key("CLAUDE_CODE_TMPDIR"));
     for k in [
         "CLAUDE_CODE_DISABLE_AUTO_MEMORY",
         "CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS",

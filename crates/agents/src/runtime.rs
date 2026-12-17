@@ -48,6 +48,20 @@ pub struct AdmittedReviewer {
     pub(crate) model: armageddon_proto::local_api::ids::ModelName,
     pub(crate) system: String,
     pub(crate) guard: ReviewGuard,
+    /// The run's own `CLAUDE_CODE_TMPDIR`, made by the launcher.
+    pub(crate) tmp: std::path::PathBuf,
+}
+
+impl AdmittedReviewer {
+    pub fn ticket(&self) -> &crate::governor::Ticket {
+        &self.ticket
+    }
+    pub fn cwd(&self) -> &std::path::Path {
+        self.guard.lease.cwd()
+    }
+    pub fn tmp(&self) -> &std::path::Path {
+        &self.tmp
+    }
 }
 
 pub(crate) struct ReviewGuard {
@@ -64,6 +78,8 @@ pub struct AdmittedCoder {
     pub(crate) system: String,
     pub(crate) gone: oneshot::Sender<()>,
     pub(crate) gate: Option<crate::playbook::coder::gate::Gate>,
+    /// The run's own `CLAUDE_CODE_TMPDIR`, made by the launcher.
+    pub(crate) tmp: std::path::PathBuf,
 }
 
 impl AdmittedCoder {
@@ -81,6 +97,9 @@ impl AdmittedCoder {
     }
     pub fn cwd(&self) -> &std::path::Path {
         &self.cwd
+    }
+    pub fn tmp(&self) -> &std::path::Path {
+        &self.tmp
     }
     pub fn system(&self) -> &str {
         &self.system
@@ -118,6 +137,18 @@ pub trait AgentRuntime: Send + Sync {
     /// environment. The app owns that process, outside headless admission.
     fn live_launch(&self, _spec: &SessionSpec) -> Result<crate::claude::LaunchSpec, RuntimeError> {
         Err(RuntimeError::Gone)
+    }
+
+    /// One bounded step of removing what an admitted run left with this
+    /// runtime outside the daemon's record: Claude Code's transcript and
+    /// scratch ([`crate::claude::leftovers`]). Blocking. Done once nothing is
+    /// left, or when the runtime keeps nothing.
+    fn forget(
+        &self,
+        _run: &crate::claude::leftovers::Run,
+        _step: crate::fdtree::Step,
+    ) -> Result<crate::fdtree::Progress, crate::claude::leftovers::Error> {
+        Ok(crate::fdtree::Progress::Done)
     }
 
     fn capabilities(&self) -> RuntimeCaps;

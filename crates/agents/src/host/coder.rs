@@ -212,6 +212,9 @@ pub trait CoderStore: Send + Sync {
 
 pub struct Config {
     pub root: PathBuf,
+    /// `<data>/claude-tmp`: each run's own `CLAUDE_CODE_TMPDIR` is made in
+    /// it, named by its Claude Code session, and removed at cleanup.
+    pub claude_tmp: PathBuf,
     pub git: PathBuf,
     pub mask: fn(&str) -> Cow<'_, str>,
 }

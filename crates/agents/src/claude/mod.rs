@@ -4,6 +4,7 @@ pub mod argv;
 pub mod env;
 pub(crate) mod group;
 pub mod inference;
+pub mod leftovers;
 pub mod session;
 pub(crate) mod strays;
 pub mod wire;

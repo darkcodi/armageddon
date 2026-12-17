@@ -167,6 +167,21 @@ pub trait ReviewStore: Send + Sync {
     fn review_cleaned(&self, claim: ReviewClaim) -> Write<'_, ()>;
 }
 
+/// What a reviewer run leaves with Claude Code: its session, its cwd under
+/// the canonical data folder (as Claude Code's slug sees it, even once the
+/// checkout is gone), and its own `CLAUDE_CODE_TMPDIR`.
+pub(crate) fn leftovers(
+    data: &std::path::Path,
+    claim: &ReviewClaim,
+) -> crate::claude::leftovers::Run {
+    let data = data.canonicalize().unwrap_or_else(|_| data.to_owned());
+    crate::claude::leftovers::Run {
+        session: claim.claude.clone(),
+        cwd: crate::git::review::tree(&data, &claim.binding.session),
+        tmp: data.join("claude-tmp").join(claim.claude.as_str()),
+    }
+}
+
 impl ReviewCandidate {
     /// Build inside claim_review. Keep the private checkout out of the
     /// session record. The marker can never be used as a launch directory.

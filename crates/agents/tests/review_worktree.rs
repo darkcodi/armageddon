@@ -6,6 +6,8 @@ mod common;
 mod driver;
 #[path = "review_worktree/host.rs"]
 mod host;
+#[path = "support/leftovers.rs"]
+mod planted;
 
 use armageddon_agents::{
     git::review::{self, Binding, Error, Mapping, Receipt, repository},

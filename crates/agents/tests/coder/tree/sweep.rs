@@ -7,7 +7,8 @@ use super::{
     driver::{Script, wait},
 };
 use armageddon_agents::{
-    SessionId,
+    SessionId, SessionSpec,
+    claude::leftovers::{self, Run},
     fake::ManualWall,
     git::coder::{Progress, Receipt, Step},
     governor::{Admit, GovernedRuntime, Governor, Limits, MemoryLedger, RunId},
@@ -15,7 +16,9 @@ use armageddon_agents::{
         HostSessionId, StoreError,
         coder::{Error as Error2, *},
     },
+    model::RuntimeCaps,
     playbook::coder::plan::Binding,
+    runtime::{AdmittedCoder, AgentRuntime, BoxFuture, RuntimeError, SessionHandle},
 };
 use std::{
     borrow::Cow,
@@ -208,6 +211,27 @@ fn claim(binding: &Binding) -> Claim {
     }
 }
 
+/// The scripted Coder, whose leftovers live in a config folder of the test's.
+struct Keeps(Script, PathBuf);
+
+impl AgentRuntime for Keeps {
+    fn admitted_coder(&self, spec: AdmittedCoder) -> Option<SessionHandle> {
+        self.0.admitted_coder(spec)
+    }
+    fn forget(&self, run: &Run, step: Step) -> Result<Progress, leftovers::Error> {
+        leftovers::remove(Some(&self.1), run, step)
+    }
+    fn capabilities(&self) -> RuntimeCaps {
+        self.0.capabilities()
+    }
+    fn start(&self, s: SessionSpec) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>> {
+        self.0.start(s)
+    }
+    fn resume(&self, s: SessionSpec) -> BoxFuture<'_, Result<SessionHandle, RuntimeError>> {
+        self.0.resume(s)
+    }
+}
+
 pub(super) enum Disk {
     /// Only the lock: the Creating checkpoint never committed.
     Lock,
@@ -230,7 +254,10 @@ impl World {
         .await
         .unwrap();
         let (tx, _) = mpsc::channel(1);
-        let runtime: Arc<dyn Admit> = Arc::new(GovernedRuntime::new(Script(tx), governor));
+        let runtime: Arc<dyn Admit> = Arc::new(GovernedRuntime::new(
+            Keeps(Script(tx), f.root.with_file_name("claude-config")),
+            governor,
+        ));
         let store = Arc::new(Rows::default());
         let host = Self::host(&f, &store, &runtime, &wall);
         Self {
@@ -255,6 +282,7 @@ impl World {
             wall.clone(),
             Config {
                 root: f.root.clone(),
+                claude_tmp: f.root.with_file_name("claude-tmp"),
                 git: GIT.into(),
                 mask: |s| Cow::Borrowed(s),
             },
@@ -312,6 +340,21 @@ impl World {
 
     pub(super) fn get<T>(&self, n: usize, f: impl FnOnce(&Row) -> T) -> T {
         f(&self.store.rows()[self.claims[&n].session()])
+    }
+
+    /// Plants job `n`'s leftovers where its run would have left them.
+    fn plant(&self, n: usize) -> crate::planted::Planted {
+        let claim = &self.claims[&n];
+        let run = Run {
+            session: claim.native.clone(),
+            cwd: self.dirs[&n].join("tree"),
+            tmp: self
+                .f
+                .root
+                .with_file_name("claude-tmp")
+                .join(claim.native.as_str()),
+        };
+        crate::planted::plant(&self.f.root.with_file_name("claude-config"), &run)
     }
 
     pub(super) fn exists(&self, n: usize) -> bool {
@@ -532,4 +575,49 @@ async fn shutdown_stops_a_sweep_and_never_removes_a_live_lease() {
     assert!(w.exists(1) && w.exists(0));
     // Nothing is retired once closing.
     assert_eq!(w.get(0, |r| r.kept.phase), FINISHED);
+}
+
+#[tokio::test]
+async fn claude_codes_copy_goes_before_the_checkout_and_a_changed_one_holds_both() {
+    let mut w = World::new().await;
+    w.add(1, Disk::Prepared, Phase::Cleanup).await;
+    w.add(2, Disk::Prepared, Phase::Finished { uncertain: true })
+        .await;
+    w.add(3, Disk::Prepared, Phase::Cleanup).await;
+    // Nothing left with Claude Code: done all the same.
+    w.add(4, Disk::Prepared, Phase::Cleanup).await;
+    w.add(5, Disk::Prepared, FINISHED).await;
+    let one = w.plant(1);
+    let two = w.plant(2);
+    let three = w.plant(3);
+    let five = w.plant(5);
+    // Job 3's slug folder is a link: nothing goes through it.
+    let parked = w.f.root.with_file_name("parked");
+    fs::rename(&three.folder, &parked).unwrap();
+    std::os::unix::fs::symlink(&parked, &three.folder).unwrap();
+
+    // A plain sweep: recovery would settle job 2, which has no editor.
+    let found = wait(w.host.sweep()).await;
+    assert!(one.left().is_empty() && !w.exists(1) && w.get(1, |r| r.cleaned));
+    assert_eq!(two.left().len(), 5, "an uncertain run keeps its copy");
+    assert!(w.exists(2) && !w.get(2, |r| r.cleaned));
+    assert!(
+        w.exists(3) && !w.get(3, |r| r.cleaned),
+        "the checkout waits for it"
+    );
+    assert!(
+        parked
+            .join(format!("{}.jsonl", three.run.session))
+            .is_file()
+    );
+    assert!(!w.exists(4) && w.get(4, |r| r.cleaned));
+    assert!(five.left().is_empty() && !w.exists(5) && w.get(5, |r| r.cleaned));
+    assert_eq!(found.changed, 1);
+
+    fs::remove_file(&three.folder).unwrap();
+    fs::rename(&parked, &three.folder).unwrap();
+    let again = wait(w.host.sweep()).await;
+    assert_eq!(again.removed, 1);
+    assert!(three.left().is_empty() && !w.exists(3) && w.get(3, |r| r.cleaned));
+    wait(w.host.shutdown()).await.unwrap();
 }

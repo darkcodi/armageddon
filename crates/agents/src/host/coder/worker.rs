@@ -372,6 +372,10 @@ async fn execute(
             tree.job.claim.native.clone(),
             editor,
             tree.current(),
+            tree.shared
+                .config
+                .claude_tmp
+                .join(tree.job.claim.native.as_str()),
             signal,
         )
     });

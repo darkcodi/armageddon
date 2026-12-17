@@ -52,6 +52,7 @@ impl Prepared {
         admitted: Admitted,
         lease: Lease,
         model: ModelName,
+        tmp: std::path::PathBuf,
         wall: &dyn Wall,
         mut stop: oneshot::Receiver<()>,
     ) -> ReviewExit {
@@ -78,6 +79,7 @@ impl Prepared {
                 ReviewGuard { lease, gone },
                 model,
                 self.prompt.system().into(),
+                tmp,
             )
             .await
         {

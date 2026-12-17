@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::os::unix::process::ExitStatusExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,6 +24,7 @@ use tokio::time::{Instant, sleep, sleep_until};
 use crate::claude::argv::{self, LaunchSpec, Start};
 use crate::claude::env::clean_env;
 use crate::claude::group;
+use crate::claude::leftovers;
 use crate::claude::strays::{self, Mark};
 use crate::claude::wire::{self, Inbound};
 use crate::mcp::hook;
@@ -107,9 +108,15 @@ impl ClaudeRuntime {
     }
 
     /// The environment of an admitted run: the clean one, without `GIT_*`
-    /// (never resolve a helper relative to untrusted checkout contents), and
-    /// a `PATH` of absolute folders only.
-    fn admitted_env(&self) -> Result<Vec<(OsString, OsString)>, RuntimeError> {
+    /// (never resolve a helper relative to untrusted checkout contents), a
+    /// `PATH` of absolute folders only, and `CLAUDE_CODE_TMPDIR` at `tmp`, a
+    /// folder of the run's own that this makes (0700, in `<data>/claude-tmp`)
+    /// and cleanup removes ([`leftovers`]). Claude Code's scratch for the run,
+    /// background tasks' whole output among it, then stays out of the shared
+    /// `/tmp/claude-<uid>`. The Coder's sandboxed Bash may write there, as it
+    /// could in `/tmp` before.
+    fn admitted_env(&self, tmp: &Path) -> Result<Vec<(OsString, OsString)>, RuntimeError> {
+        leftovers::make_tmp(tmp).map_err(RuntimeError::Spawn)?;
         let mut env = clean_env(self.parent_env.iter().cloned());
         env.retain(|(k, _)| !k.as_encoded_bytes().starts_with(b"GIT_"));
         for (key, value) in &mut env {
@@ -124,6 +131,7 @@ impl ClaudeRuntime {
                 }
             }
         }
+        env.push(("CLAUDE_CODE_TMPDIR".into(), tmp.into()));
         Ok(env)
     }
 
@@ -144,7 +152,7 @@ impl ClaudeRuntime {
             Some(&fence.api_socket),
         );
         let nonce = Mark::nonce().ok()?;
-        let mut env = self.admitted_env().ok()?;
+        let mut env = self.admitted_env(&spec.tmp).ok()?;
         env.push((strays::VAR.into(), nonce.clone().into()));
         let launch = LaunchSpec {
             program: self.program.clone(),
@@ -235,6 +243,21 @@ impl AgentRuntime for ClaudeRuntime {
         self.coder(spec)
     }
 
+    /// Claude Code's config folder is this runtime's: `CLAUDE_CONFIG_DIR`,
+    /// else `HOME/.claude`, from the environment it was given.
+    fn forget(
+        &self,
+        run: &leftovers::Run,
+        step: crate::fdtree::Step,
+    ) -> Result<crate::fdtree::Progress, leftovers::Error> {
+        let config = leftovers::config_dir(
+            self.parent_env
+                .iter()
+                .map(|(k, v)| (k.as_os_str(), v.as_os_str())),
+        );
+        leftovers::remove(config.as_deref(), run, step)
+    }
+
     fn admitted_reviewer(
         &self,
         spec: crate::runtime::AdmittedReviewer,
@@ -246,7 +269,7 @@ impl AgentRuntime for ClaudeRuntime {
             let launch = LaunchSpec {
                 program: self.program.clone(),
                 args: argv::reviewer_args(&spec)?,
-                env: self.admitted_env()?,
+                env: self.admitted_env(&spec.tmp)?,
                 cwd: spec.guard.lease.cwd().into(),
             };
             spawn_guarded(

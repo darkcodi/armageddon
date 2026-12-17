@@ -254,6 +254,11 @@ fn path(data: &Path, session: &SessionId) -> PathBuf {
     data.join("worktrees").join(format!("review-{session}"))
 }
 
+/// A reviewer's cwd: the checkout's tree, by name only.
+pub(crate) fn tree(data: &Path, session: &SessionId) -> PathBuf {
+    path(data, session).join("tree")
+}
+
 pub(super) fn owner(path: &Path) -> Result<(u64, u64)> {
     private(path)?;
     let m = path.symlink_metadata()?;

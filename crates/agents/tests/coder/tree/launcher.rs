@@ -14,6 +14,7 @@ use armageddon_agents::{
 use serde_json::{Value, json};
 use std::{
     fs,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -160,6 +161,17 @@ async fn edits_and_reports_to_a_settled_job_with_the_coders_launch() {
     assert!(env.get("GIT_DIR").is_none());
     let mark = env["ARMAGEDDON_CODER_RUN"].as_str().unwrap();
     assert!(mark.len() == 32 && mark.bytes().all(|b| b.is_ascii_hexdigit()));
+    // Claude Code's scratch goes in a folder of the run's own, 0700.
+    let tmp = PathBuf::from(env["CLAUDE_CODE_TMPDIR"].as_str().unwrap());
+    assert_eq!(
+        tmp,
+        w.repo
+            .root
+            .with_file_name("claude-tmp")
+            .join(at("--session-id"))
+    );
+    let m = fs::symlink_metadata(&tmp).unwrap();
+    assert!(m.is_dir() && m.permissions().mode() & 0o777 == 0o700);
 }
 
 #[tokio::test]

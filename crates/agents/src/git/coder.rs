@@ -43,7 +43,7 @@ const OVERHEAD: u64 = 32 << 20;
 const COPY: u64 = MAX_COPY - MAX_TREE - pack::PACK - OVERHEAD;
 const POINTER: u64 = 4096;
 const ADMIN: u64 = pack::PACK + OVERHEAD - POINTER - 32;
-type Id = (u64, u64);
+use crate::fdtree::Id;
 type Digest32 = [u8; 32];
 type Result<T> = std::result::Result<T, Error>;
 
@@ -131,6 +131,11 @@ impl Source {
 
 fn path(root: &Path, session: &SessionId) -> PathBuf {
     root.join(format!("coder-{session}"))
+}
+
+/// A Coder's cwd: the checkout's tree, by name only.
+pub(crate) fn tree(root: &Path, session: &SessionId) -> PathBuf {
+    path(root, session).join("tree")
 }
 
 fn file_id(path: &Path) -> Result<Id> {
@@ -440,5 +445,11 @@ impl Receipt {
             return Err(Error::Binding);
         }
         self.verify(root, source, binding, &lease.parked, true)
+    }
+}
+
+impl From<crate::fdtree::Changed> for Error {
+    fn from(_: crate::fdtree::Changed) -> Self {
+        Self::Directory
     }
 }

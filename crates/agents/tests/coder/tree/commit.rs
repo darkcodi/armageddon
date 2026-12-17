@@ -307,3 +307,24 @@ fn only_a_signature_git_keeps_exactly_is_accepted() {
         );
     }
 }
+
+#[tokio::test]
+async fn claude_codes_empty_write_marker_in_the_tree_is_never_part_of_the_fix() {
+    let c = Case::new().await;
+    let (r, p) = review(&c, "changed", |cwd| {
+        fs::write(cwd.join("plain"), "fixed\n").unwrap();
+        // Claude Code 2.1.351 makes it, empty, on a Write or Edit (measured).
+        fs::create_dir_all(cwd.join(".claude/.cc-writes")).unwrap();
+    })
+    .await;
+    let (commit, preview) = make(&c, &r, &p).await.unwrap().unwrap();
+    let paths: Vec<&str> = preview.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(paths, ["plain"]);
+    assert!(preview.left_out.is_empty() && commit.left_out.is_empty());
+    let tree = String::from_utf8(store(
+        &c,
+        &["ls-tree", "-r", "--name-only", commit.sha.as_str()],
+    ))
+    .unwrap();
+    assert!(!tree.lines().any(|l| l.starts_with(".claude")), "{tree}");
+}

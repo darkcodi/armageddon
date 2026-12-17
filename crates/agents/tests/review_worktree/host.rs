@@ -7,8 +7,12 @@ use super::{
 };
 use armageddon_agents::{
     AgentRuntime, Role, RuntimeCaps, RuntimeError, SessionHandle, SessionSpec,
-    claude::ClaudeRuntime,
+    claude::{
+        ClaudeRuntime,
+        leftovers::{self, Run},
+    },
     fake::{ManualWall, review_nonce},
+    git::coder::{Progress, Step},
     governor::{GovernedRuntime, Governor, Limit, Limits, MemoryLedger},
     host::{
         Backoff, Host, HostError, HostSessionId, Parts, PermissionParts, Reasked, StoreError,
@@ -31,7 +35,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
     },
     time::Duration,
 };
@@ -83,7 +87,26 @@ impl AgentRuntime for Script {
         let script = json!({"on_start":[{"emit":{"type":"system","subtype":"init","tools":["Read","Grep","Glob"],
             "mcp_servers":[],"session_id":"$SESSION"}}],"turns":[[step]]});
         fs::write(&x.d.script, script.to_string()).unwrap();
+        // What Claude Code would leave of this run, in this runtime's config.
+        let run = Run {
+            session: spec.ticket().session.clone(),
+            cwd: spec.cwd().canonicalize().unwrap(),
+            tmp: spec.tmp().to_owned(),
+        };
+        x.planted
+            .lock()
+            .unwrap()
+            .push(crate::planted::plant(&x.d.work.join(".claude"), &run));
+        if x.link.load(SeqCst) {
+            let folder = &x.planted.lock().unwrap()[0].folder;
+            let parked = x.d.work.join("parked");
+            fs::rename(folder, &parked).unwrap();
+            std::os::unix::fs::symlink(&parked, folder).unwrap();
+        }
         self.runtime.admitted_reviewer(spec)
+    }
+    fn forget(&self, run: &Run, step: Step) -> Result<Progress, leftovers::Error> {
+        self.runtime.forget(run, step)
     }
 }
 
@@ -111,6 +134,10 @@ struct Writer {
     claims: AtomicUsize,
     at_gate: Notify,
     release: Notify,
+    /// Each launched run's leftovers, planted as it starts.
+    planted: Mutex<Vec<crate::planted::Planted>>,
+    /// Make the slug folder a link as the run starts.
+    link: AtomicBool,
 }
 
 fn lost() -> StoreError {
@@ -394,6 +421,8 @@ impl Writer {
             role: Mutex::new(Some(role())),
             calls: AtomicUsize::new(0),
             claims: AtomicUsize::new(0),
+            planted: Mutex::default(),
+            link: AtomicBool::new(false),
             at_gate: Notify::new(),
             release: Notify::new(),
         })
@@ -933,4 +962,63 @@ async fn stopping_during_the_ownership_write_drains_staging_before_returning() {
     assert_eq!(x.finished(), ["stopped"]);
     assert!(x.ledger.entries().is_empty());
     assert_eq!(x.calls.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn claude_codes_copy_goes_with_the_checkout_and_an_uncertain_run_keeps_both() {
+    let x = Writer::new("normal");
+    let (host, _) = x.open().await;
+    let id = w(host.start_review(x.key())).await.unwrap();
+    drain(&host).await;
+    assert_eq!(x.finished(), ["complete"]);
+    assert!(!x.path(&id).exists());
+    let left = x.planted.lock().unwrap().pop().unwrap().left();
+    assert!(left.is_empty(), "{left:?}");
+    w(host.close()).await;
+
+    // Left uncertain, both stay.
+    let x = Writer::new("finish");
+    let (host, _) = x.open().await;
+    let id = w(host.start_review(x.key())).await.unwrap();
+    drain(&host).await;
+    w(host.close()).await;
+    *x.mode.lock().unwrap() = "normal";
+    let (h, _) = x.open().await;
+    drain(&h).await;
+    assert_eq!(x.finished(), ["uncertain"]);
+    assert!(x.path(&id).exists());
+    assert_eq!(x.planted.lock().unwrap()[0].left().len(), 5);
+    w(h.close()).await;
+}
+
+#[tokio::test]
+async fn a_changed_copy_holds_the_cleanup_and_the_restart_finishes_it() {
+    let x = Writer::new("normal");
+    x.link.store(true, SeqCst);
+    let (host, _) = x.open().await;
+    let id = w(host.start_review(x.key())).await.unwrap();
+    drain(&host).await;
+    w(host.close()).await;
+    assert_eq!(x.finished(), ["complete"]);
+    assert!(
+        x.path(&id).exists(),
+        "the checkout waits for Claude Code's copy"
+    );
+    let (folder, session) = {
+        let p = &x.planted.lock().unwrap()[0];
+        (p.folder.clone(), p.run.session.clone())
+    };
+    let parked = x.d.work.join("parked");
+    assert!(parked.join(format!("{session}.jsonl")).is_file());
+    assert!(x.rows.lock().unwrap().pending.contains_key(&id));
+
+    fs::remove_file(&folder).unwrap();
+    fs::rename(&parked, &folder).unwrap();
+    let (h, _) = x.open().await;
+    until(|| !x.rows.lock().unwrap().pending.contains_key(&id)).await;
+    drain(&h).await;
+    assert!(!x.path(&id).exists());
+    let left = x.planted.lock().unwrap()[0].left();
+    assert!(left.is_empty(), "{left:?}");
+    w(h.close()).await;
 }

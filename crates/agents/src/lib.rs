@@ -7,6 +7,7 @@
 pub mod claude;
 #[cfg(any(test, feature = "fake"))]
 pub mod fake;
+pub(crate) mod fdtree;
 pub mod git;
 pub mod governor;
 pub mod host;

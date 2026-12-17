@@ -344,6 +344,7 @@ fn label(o: &Outcome) -> &'static str {
 fn config(repo: &Repo) -> Config {
     Config {
         root: repo.root.clone(),
+        claude_tmp: repo.root.with_file_name("claude-tmp"),
         git: GIT.into(),
         mask: |s| Cow::Borrowed(s),
     }

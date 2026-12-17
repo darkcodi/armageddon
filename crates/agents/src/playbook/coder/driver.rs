@@ -104,6 +104,7 @@ impl Driver {
         native: SessionId,
         editor: Editor,
         current: Current<'_>,
+        tmp: std::path::PathBuf,
         mut stop: oneshot::Receiver<()>,
     ) -> Result<Waiter, Error> {
         editor.recheck(current).map_err(|_| Error::Refused)?;
@@ -134,6 +135,7 @@ impl Driver {
             system: editor.prompt().system().into(),
             gone,
             gate: Some(closed),
+            tmp,
         };
         let input = editor.prompt().user().to_owned();
         let id = current.run.clone();

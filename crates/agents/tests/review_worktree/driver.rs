@@ -104,7 +104,15 @@ impl World {
     async fn run(&self, prepared: Prepared) -> ReviewExit {
         let (a, l) = self.start(ticket()).await;
         let (_keep, stop) = oneshot::channel();
-        w(prepared.run(a, l, "opus".try_into().unwrap(), self.wall.as_ref(), stop)).await
+        w(prepared.run(
+            a,
+            l,
+            "opus".try_into().unwrap(),
+            self.repo.data.join("claude-tmp").join("run"),
+            self.wall.as_ref(),
+            stop,
+        ))
+        .await
     }
 
     async fn input(&self) {
@@ -141,7 +149,15 @@ async fn the_only_output_is_one_checked_batch_after_exit() {
     let cwd = l.cwd().to_path_buf();
     let expected = l.run().clone();
     let (_keep, stop) = oneshot::channel();
-    let end = w(p.run(a, l, "opus".try_into().unwrap(), x.wall.as_ref(), stop)).await;
+    let end = w(p.run(
+        a,
+        l,
+        "opus".try_into().unwrap(),
+        x.repo.data.join("claude-tmp").join("run"),
+        x.wall.as_ref(),
+        stop,
+    ))
+    .await;
     assert_eq!(end.run, expected);
     assert!(end.binding == x.repo.binding);
     assert_eq!(end.cost_usd, Some(0.02));
@@ -197,6 +213,12 @@ async fn the_only_output_is_one_checked_batch_after_exit() {
     assert!(!env.values().any(|v| v == SECRET));
     assert_eq!(env["PATH"], "/usr/bin:/bin");
     assert_eq!(env["CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS"], "1");
+    let tmp = x.repo.data.join("claude-tmp").join("run");
+    assert_eq!(env["CLAUDE_CODE_TMPDIR"], tmp.to_str().unwrap());
+    let m = fs::symlink_metadata(&tmp).unwrap();
+    assert!(
+        m.is_dir() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o777 == 0o700
+    );
     assert_eq!(x.d.stdin().len(), 1);
     let input: Value = serde_json::from_str(&x.d.stdin()[0]).unwrap();
     assert!(input["message"]["content"] == user);
@@ -244,7 +266,15 @@ async fn exact_admission_and_evidence_are_required_even_for_an_empty_review() {
         }
         let bad = evidence(&x.repo);
         x.repo.binding.head = head;
-        let end = w(bad.run(a, l, "opus".try_into().unwrap(), x.wall.as_ref(), stop)).await;
+        let end = w(bad.run(
+            a,
+            l,
+            "opus".try_into().unwrap(),
+            x.repo.data.join("claude-tmp").join("run"),
+            x.wall.as_ref(),
+            stop,
+        ))
+        .await;
         assert_eq!(end.outcome.err(), Some(expected), "{mode}");
         assert!(!x.d.log.exists());
     }
@@ -334,7 +364,14 @@ async fn stop_waits_for_the_stubborn_reader_and_its_private_settings() {
     x.script(init(), vec![json!({"sleep_ms": 10_000})]);
     let (a, l) = x.start(ticket()).await;
     let (tx, stop) = oneshot::channel();
-    let mut running = Box::pin(p.run(a, l, "opus".try_into().unwrap(), x.wall.as_ref(), stop));
+    let mut running = Box::pin(p.run(
+        a,
+        l,
+        "opus".try_into().unwrap(),
+        x.repo.data.join("claude-tmp").join("run"),
+        x.wall.as_ref(),
+        stop,
+    ));
     tokio::select! {
         _ = &mut running => panic!("reader exited early"),
         () = x.input() => {}
@@ -367,7 +404,14 @@ async fn dropping_the_consumer_leaves_the_lease_with_the_process() {
     x.script(init(), vec![json!({"sleep_ms": 10_000})]);
     let (a, l) = x.start(ticket()).await;
     let (tx, stop) = oneshot::channel();
-    let mut running = Box::pin(p.run(a, l, "opus".try_into().unwrap(), x.wall.as_ref(), stop));
+    let mut running = Box::pin(p.run(
+        a,
+        l,
+        "opus".try_into().unwrap(),
+        x.repo.data.join("claude-tmp").join("run"),
+        x.wall.as_ref(),
+        stop,
+    ));
     tokio::select! {
         _ = &mut running => panic!("reader exited early"),
         () = x.input() => {}

@@ -4,8 +4,9 @@
 use super::*;
 use crate::{
     Budget, Role,
+    fdtree::{Progress, Step},
     git::review as git,
-    governor::{Ticket, day},
+    governor::{Admit, Ticket, day},
     host::{Cmd, Host, HostError, Shared, session::Counted},
     playbook::review::{self, Prepared, Read, ReviewFailure},
 };
@@ -451,6 +452,7 @@ impl State<'_> {
                 admitted,
                 lease,
                 role.model,
+                super::leftovers(&self.config.data, &self.claim).tmp,
                 self.shared.parts.wall.as_ref(),
                 stop,
             )
@@ -483,6 +485,7 @@ impl State<'_> {
         }
         if cleanup && let Some(receipt) = self.receipt {
             remove(
+                &self.shared.parts.runtime,
                 self.store,
                 self.config.data,
                 self.claim,
@@ -537,6 +540,7 @@ async fn commit(
 }
 
 async fn remove(
+    runtime: &Arc<dyn Admit>,
     store: &dyn ReviewStore,
     data: PathBuf,
     claim: ReviewClaim,
@@ -544,8 +548,17 @@ async fn remove(
     slot: Option<Arc<OwnedSemaphorePermit>>,
 ) -> Result<(), HostError> {
     let binding = claim.binding.clone();
+    let run = super::leftovers(&data, &claim);
+    let runtime = runtime.clone();
     let removed = tokio::task::spawn_blocking(move || {
         let _slot = slot;
+        // Claude Code's copy first: the checkout names its folder. Busy or
+        // changed, the run stays in the cleanup queue with its checkout.
+        while runtime
+            .forget(&run, Step::DEFAULT)
+            .map_err(|_| git::Error::Directory)?
+            == Progress::More
+        {}
         if git::absent(&data, &binding.session)? {
             return Ok(());
         }
@@ -667,7 +680,15 @@ async fn cleanup_pages(shared: &Shared) -> Result<(), HostError> {
         }
         for p in rows {
             if let ReviewPhase::Cleanup(snapshot) = p.phase {
-                remove(store, store.config().data, p.claim, snapshot, None).await?;
+                remove(
+                    &shared.parts.runtime,
+                    store,
+                    store.config().data,
+                    p.claim,
+                    snapshot,
+                    None,
+                )
+                .await?;
             }
         }
     }

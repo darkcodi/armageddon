@@ -9,44 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// The longest slug Claude Code uses whole as a folder name (measured, 2.1.348).
-pub const SLUG_MAX: usize = 200;
-/// The most characters of `[0-9a-z]` after a shortened slug's `-`: a 32-bit hash in base36,
-/// not padded, so 1 to 6 (seen: `kb72k` and `703wlk`).
-const SUFFIX_MAX: usize = 6;
-
-/// The cwd's slug: the canonical path with every character that isn't a letter or a digit
-/// turned into `-` (S3). Claude Code's folder for the cwd's transcripts is named by it (see
-/// [`named_by`]).
-pub fn slug(cwd: &Path) -> String {
-    let p = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
-    p.to_string_lossy()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
-}
-
-/// Whether a folder of `<claude home>/projects` is named by `slug`, as Claude Code names
-/// them: the slug itself, up to [`SLUG_MAX`] characters; past that, its first
-/// [`SLUG_MAX`], `-`, and 1 to 6 of `[0-9a-z]` (a hash of the path, which isn't computed
-/// here).
-pub fn named_by(name: &str, slug: &str) -> bool {
-    if slug.len() <= SLUG_MAX {
-        return name == slug;
-    }
-    let Some(rest) = slug
-        .get(..SLUG_MAX)
-        .and_then(|head| name.strip_prefix(head))
-    else {
-        return false;
-    };
-    rest.strip_prefix('-').is_some_and(|suffix| {
-        (1..=SUFFIX_MAX).contains(&suffix.len())
-            && suffix
-                .bytes()
-                .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
-    })
-}
+pub use crate::claude::leftovers::{SLUG_MAX, named_by, slug};
 
 /// Whether `p` is a regular file or folder itself, not a link to one.
 fn real(p: &Path, dir: bool) -> bool {

@@ -13,6 +13,8 @@ use armageddon_proto::local_api::proposals::MAX_CONTEXT_EVENTS;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Thread {
+    pub bridge: BridgeId,
+    pub target: EventId,
     pub subject: Ref,
     pub events: Vec<FoundEvent>,
     pub citations: Vec<EventId>,
@@ -139,6 +141,8 @@ pub(super) fn read(
         })?
         .ok_or_else(|| refused(row))?;
     Ok(Thread {
+        bridge: bridge.clone(),
+        target: target.clone(),
         subject: subject.clone(),
         events,
         citations,

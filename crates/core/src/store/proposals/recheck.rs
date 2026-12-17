@@ -80,10 +80,7 @@ impl RecheckBasis {
         &self.proposes
     }
     pub fn bridge(&self) -> &BridgeId {
-        let MayPropose::Reply { bridge, .. } = &self.proposes else {
-            unreachable!()
-        };
-        bridge
+        &self.evidence.bridge
     }
     pub fn account(&self) -> Option<&Account> {
         self.hello.account.as_ref()
@@ -92,10 +89,7 @@ impl RecheckBasis {
         self.session.workstream.as_ref()
     }
     pub fn target(&self) -> &EventId {
-        let MayPropose::Reply { r#in, .. } = &self.proposes else {
-            unreachable!()
-        };
-        r#in
+        &self.evidence.target
     }
     pub fn subject(&self) -> &Ref {
         &self.evidence.subject
@@ -129,10 +123,10 @@ impl RecheckBasis {
             .collect();
         let params = DevPropose {
             // Only for validation. No dev or agent key is written.
-            key: self.id.as_str().try_into().unwrap(),
+            key: checked("proposal key", self.id.to_string())?,
             workstream: Target::None,
             bridge: self.bridge().clone(),
-            kind: "message.reply".parse().unwrap(),
+            kind: checked("action kind", "message.reply".into())?,
             payload,
             packet: Box::new(Packet {
                 why_now: reply.why_now.clone(),
@@ -143,7 +137,7 @@ impl RecheckBasis {
                 alternatives: vec![],
                 prepared_at: now.into(),
                 provenance: Provenance::Playbook {
-                    name: PLAYBOOK.try_into().unwrap(),
+                    name: checked("playbook", PLAYBOOK.into())?,
                 },
             }),
             context: DevContext {
@@ -282,7 +276,7 @@ impl Store {
         let made = make(&tx, &params, check)?;
         let next = basis.revision.checked_add(1).ok_or_else(|| refused(&row))?;
         let author = Author::Playbook {
-            name: PLAYBOOK.try_into().unwrap(),
+            name: checked("playbook", PLAYBOOK.into())?,
         };
         add_revision(&tx, id, next, &made, &params.packet, &author, None, at)?;
         tx.prepare_cached(
@@ -331,10 +325,7 @@ fn draft(
             },
         ) if &id == session => (),
         (Author::Playbook { name }, Provenance::Playbook { name: from })
-            if n > 1 && name == from && name.as_str() == PLAYBOOK =>
-        {
-            ()
-        }
+            if n > 1 && name == from && name.as_str() == PLAYBOOK => {}
         _ => return Err(refused(row)),
     }
     let payload = rev.payload;

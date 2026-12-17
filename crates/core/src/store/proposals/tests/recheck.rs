@@ -386,7 +386,7 @@ fn a_changed_audience_or_lost_citation_is_never_a_new_task() {
                 h.account = Some(serde_json::from_value(json!({"id":"U0DANA"})).unwrap());
                 store.set_hello(&bridge("slack"), &h, t("11:30")).unwrap();
             }
-            _ => unreachable!(),
+            other => panic!("unknown case {other}"),
         }
         push(&mut store, "slack", vec![event], t("11:30"));
         assert_eq!(
@@ -481,7 +481,7 @@ fn finish_compares_the_registration_and_session_and_enforces_never() {
                 );
                 continue;
             }
-            _ => unreachable!(),
+            other => panic!("unknown case {other}"),
         }
         let before = dump(&store);
         assert_eq!(

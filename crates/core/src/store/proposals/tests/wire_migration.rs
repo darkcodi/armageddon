@@ -11,9 +11,33 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v37 {
+    () => {
+        "DROP TRIGGER fix_binding;
+DROP TRIGGER fix_settlement;
+DROP TRIGGER fix_cursor;
+DROP TRIGGER fix_off;
+DROP TRIGGER fix_ask;
+DROP TRIGGER fix_no_hello;
+DROP TRIGGER fix_scope;
+DROP TRIGGER fix_declaration;
+DROP TRIGGER fix_refresh;
+DROP TRIGGER fix_pair_link;
+DROP TRIGGER fix_pair_state;
+DROP TABLE fix_intake;
+DROP TABLE fix_pipelines;
+DROP INDEX fix_openings;
+DROP INDEX fix_tickets;
+PRAGMA user_version = 36;"
+    };
+}
+pub(super) const UNDO_V37: &str = undo_v37!();
+
 macro_rules! undo_v36 {
     () => {
-        "DROP TRIGGER commitment_link;
+        concat!(
+            undo_v37!(),
+            "DROP TRIGGER commitment_link;
 DROP TRIGGER commitment_competitor;
 DROP TRIGGER commitment_switch;
 DROP TRIGGER commitment_cursor;
@@ -36,6 +60,7 @@ DROP TABLE commitment_legacy;
 DROP INDEX commitment_system;
 DROP TABLE commitment_alias;
 PRAGMA user_version = 35;"
+        )
     };
 }
 pub(super) const UNDO_V36: &str = undo_v36!();

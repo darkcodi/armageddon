@@ -276,3 +276,4 @@ fn both_sources_must_still_be_enabled_and_exactly_the_ones_chosen() {
         assert!(s.linked_fix(seq).unwrap().is_none());
     }
 }
+mod intake;

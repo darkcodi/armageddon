@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -2030,4 +2030,152 @@ WHEN EXISTS(SELECT 1 FROM commitment_intake WHERE event=OLD.rowid)
  OR json_extract(NEW.event,'$.actor.id','$.actor.is_me','$.actor.is_bot','$.truncated','$.text_format','$.edited_at')
  IS NOT json_extract(OLD.event,'$.actor.id','$.actor.is_me','$.actor.is_bot','$.truncated','$.text_format','$.edited_at'))
 BEGIN DELETE FROM commitment_intake WHERE event=OLD.rowid; END;
+"#;
+
+/// V37. The latest pipeline observation is evidence, never a grant.
+/// Keep one winner per source and MR, with a NULL winner on a tie.
+/// A correction cannot restore an earlier winner. Only a strictly newer
+/// report can resolve conflicting evidence. Seed no work on upgrade.
+const V37: &str = r#"
+CREATE TABLE fix_pipelines (
+ gitlab TEXT NOT NULL REFERENCES bridges(bridge_id) ON DELETE CASCADE,
+ change_ref TEXT NOT NULL,
+ source BLOB NOT NULL,
+ at INTEGER NOT NULL,
+ winner INTEGER,
+ PRIMARY KEY(gitlab,change_ref)
+) STRICT, WITHOUT ROWID;
+INSERT INTO fix_pipelines
+ SELECT e.bridge_id,r.value,e.link_source,e.occurred_at,e.change_seq
+ FROM events e JOIN bridges b ON b.bridge_id=e.bridge_id AND e.link_source=b.link_source
+ JOIN json_each(e.event,'$.refs') r
+ WHERE e.kind GLOB 'pipeline.*' AND e.deleted=0 AND r.value GLOB 'gitlab:mr:*'
+ ON CONFLICT(gitlab,change_ref) DO UPDATE SET
+ winner=CASE WHEN excluded.at>at THEN excluded.winner END,at=excluded.at
+ WHERE excluded.at>at OR (excluded.at=at AND winner IS NOT excluded.winner);
+
+CREATE INDEX fix_openings ON events(bridge_id,subject,link_source)
+ WHERE deleted=0 AND kind='change.opened';
+CREATE INDEX fix_tickets ON events(bridge_id,subject,link_source,occurred_at DESC,change_seq DESC)
+ WHERE deleted=0 AND kind GLOB 'ticket.*' AND request_id IS NULL;
+
+-- No cascading registration FK here. A proposed card and its evidence
+-- outlive either sender. A stale row keeps its proposal and read ids.
+CREATE TABLE fix_intake (
+ seq INTEGER PRIMARY KEY CHECK(seq>0),
+ gitlab TEXT NOT NULL, gitlab_source BLOB NOT NULL, gitlab_scope TEXT NOT NULL,
+ jira TEXT NOT NULL, jira_source BLOB NOT NULL, jira_scope TEXT NOT NULL,
+ change_ref TEXT NOT NULL, ticket TEXT NOT NULL, head TEXT NOT NULL,
+ opening_seq INTEGER NOT NULL, ticket_seq INTEGER NOT NULL,
+ workstream TEXT NOT NULL REFERENCES workstreams(id),
+ stage TEXT NOT NULL CHECK(stage IN
+  ('intake','work','waiting','ready','stale','failed','expired','proposed')),
+ change_id TEXT REFERENCES requests(request_id),
+ ticket_id TEXT REFERENCES requests(request_id),
+ waiting TEXT UNIQUE REFERENCES requests(request_id),
+ proposal TEXT UNIQUE REFERENCES proposals(id),
+ UNIQUE(gitlab,gitlab_source,change_ref,jira,jira_source,ticket,head),
+ CHECK((stage='waiting')=(waiting IS NOT NULL)),
+ CHECK(waiting IS NULL OR waiting IS change_id OR waiting IS ticket_id)
+) STRICT;
+CREATE INDEX fix_stage ON fix_intake(stage,seq);
+CREATE INDEX fix_mr ON fix_intake(gitlab,change_ref);
+CREATE INDEX fix_issue ON fix_intake(jira,ticket);
+CREATE INDEX fix_stream ON fix_intake(workstream);
+CREATE INDEX fix_opened ON fix_intake(opening_seq);
+CREATE INDEX fix_observed ON fix_intake(ticket_seq);
+CREATE TRIGGER fix_binding BEFORE UPDATE OF proposal ON fix_intake
+WHEN OLD.proposal IS NOT NULL AND OLD.proposal IS NOT NEW.proposal
+BEGIN SELECT RAISE(ABORT,'a proposed move keeps its original card'); END;
+
+-- Revalidate the committed result before either next step. Never
+-- reschedule a settled request on a correction or late success.
+CREATE TRIGGER fix_settlement AFTER UPDATE OF state ON requests
+WHEN OLD.state IN ('created','sent') AND NEW.state NOT IN ('created','sent')
+BEGIN
+ UPDATE fix_intake SET waiting=NULL,stage=CASE
+  WHEN NEW.state='expired' OR NEW.finished_at>=NEW.deadline THEN 'expired'
+  WHEN NEW.state='completed' AND NEW.result_valid=1 THEN 'work'
+  ELSE 'failed' END WHERE waiting=NEW.request_id;
+END;
+CREATE TRIGGER fix_cursor AFTER UPDATE OF cursor ON agent_intake
+BEGIN UPDATE fix_intake SET stage='stale' WHERE stage='intake' AND seq<=NEW.cursor; END;
+
+-- A brief loss of permission or ownership is final, even on clock ties.
+CREATE TRIGGER fix_off AFTER UPDATE OF enabled,removing,link_source ON bridges
+WHEN NEW.enabled=0 OR NEW.removing=1 OR NEW.link_source IS NOT OLD.link_source
+BEGIN UPDATE fix_intake SET stage='stale',waiting=NULL
+ WHERE (gitlab=NEW.bridge_id OR jira=NEW.bridge_id) AND stage NOT IN ('stale','failed','expired'); END;
+CREATE TRIGGER fix_ask AFTER INSERT ON agent_investigator_ask
+BEGIN UPDATE fix_intake SET stage='stale',waiting=NULL
+ WHERE (gitlab=NEW.bridge_id OR jira=NEW.bridge_id) AND stage NOT IN ('stale','failed','expired'); END;
+CREATE TRIGGER fix_no_hello AFTER DELETE ON hellos
+BEGIN UPDATE fix_intake SET stage='stale',waiting=NULL
+ WHERE (gitlab=OLD.bridge_id OR jira=OLD.bridge_id) AND stage NOT IN ('stale','failed','expired'); END;
+CREATE TRIGGER fix_scope AFTER DELETE ON scopes
+BEGIN UPDATE fix_intake SET stage='stale',waiting=NULL
+ WHERE ((gitlab=OLD.bridge_id AND gitlab_scope=OLD.scope) OR (jira=OLD.bridge_id AND jira_scope=OLD.scope))
+ AND stage NOT IN ('stale','failed','expired'); END;
+
+CREATE TRIGGER fix_declaration AFTER UPDATE OF hello ON hellos
+WHEN json_extract(OLD.hello,'$.state','$.event_kinds','$.action_kinds','$.request_kinds')
+ IS NOT json_extract(NEW.hello,'$.state','$.event_kinds','$.action_kinds','$.request_kinds')
+BEGIN
+ UPDATE fix_intake SET stage='stale',waiting=NULL
+ WHERE (gitlab=NEW.bridge_id OR jira=NEW.bridge_id) AND stage NOT IN ('stale','failed','expired')
+ AND (json_extract(NEW.hello,'$.state') NOT IN ('ok','degraded')
+ OR NOT EXISTS(SELECT 1 FROM json_each(NEW.hello,'$.request_kinds') WHERE json_extract(value,'$.kind')='object')
+ OR (gitlab=NEW.bridge_id AND
+     (SELECT count(DISTINCT value) FROM json_each(NEW.hello,'$.event_kinds')
+       WHERE value IN ('pipeline.succeeded','change.opened'))<>2)
+ OR (jira=NEW.bridge_id AND (
+     NOT EXISTS(SELECT 1 FROM json_each(NEW.hello,'$.action_kinds') a
+       WHERE json_extract(a.value,'$.kind')='ticket.transition'
+       AND (SELECT count(DISTINCT value) FROM json_each(a.value,'$.preconditions')
+            WHERE value IN ('exists','ticket_status'))=2)
+     OR (SELECT kind FROM events WHERE change_seq=ticket_seq)
+        NOT IN (SELECT value FROM json_each(NEW.hello,'$.event_kinds')))));
+END;
+
+-- Latch exact evidence changes, including metadata-only refreshes.
+CREATE TRIGGER fix_refresh AFTER UPDATE OF event ON events
+WHEN OLD.kind IN ('pipeline.succeeded','change.opened') OR OLD.kind GLOB 'ticket.*'
+BEGIN
+ UPDATE fix_intake SET stage='stale',waiting=NULL
+ WHERE (seq=OLD.change_seq OR opening_seq=OLD.change_seq OR ticket_seq=OLD.change_seq)
+ AND stage NOT IN ('stale','failed','expired')
+ AND (NEW.change_seq<>OLD.change_seq OR NEW.link_source IS NOT OLD.link_source
+  OR NEW.subject<>OLD.subject OR NEW.scope IS NOT OLD.scope OR NEW.occurred_at<>OLD.occurred_at
+  OR NEW.request_id IS NOT OLD.request_id
+  OR json_extract(NEW.event,'$.refs','$.fields','$.truncated','$.actor.id','$.actor.is_me','$.actor.is_bot','$.edited_at')
+   IS NOT json_extract(OLD.event,'$.refs','$.fields','$.truncated','$.actor.id','$.actor.is_me','$.actor.is_bot','$.edited_at'));
+END;
+
+-- At most one active explicitly selected pair. Both link insertion
+-- orders and an archived competitor returning can introduce ambiguity.
+CREATE TRIGGER fix_pair_link AFTER INSERT ON workstream_links
+WHEN NEW.source_bridge IS NOT NULL AND EXISTS
+ (SELECT 1 FROM workstreams WHERE id=NEW.workstream_id AND state NOT IN ('done','archived'))
+BEGIN
+ UPDATE fix_intake SET stage='stale',waiting=NULL
+ WHERE seq IN (
+   SELECT f.seq FROM workstream_links g JOIN fix_intake f ON f.gitlab=g.source_bridge AND f.change_ref=g.ref
+    JOIN workstream_links j ON j.workstream_id=g.workstream_id AND j.ref=f.ticket
+   WHERE g.workstream_id=NEW.workstream_id AND g.source_identity=f.gitlab_source AND j.source_bridge IS NOT NULL
+    AND (g.ref=NEW.ref OR j.ref=NEW.ref) AND f.workstream<>g.workstream_id)
+ AND stage NOT IN ('stale','failed','expired');
+END;
+CREATE TRIGGER fix_pair_state AFTER UPDATE OF state ON workstreams
+WHEN (NEW.state IN ('done','archived'))<>(OLD.state IN ('done','archived'))
+BEGIN
+ UPDATE fix_intake SET stage='stale',waiting=NULL
+ WHERE workstream=NEW.id AND NEW.state IN ('done','archived') AND stage NOT IN ('stale','failed','expired');
+ UPDATE fix_intake SET stage='stale',waiting=NULL
+ WHERE NEW.state NOT IN ('done','archived') AND seq IN (
+   SELECT f.seq FROM workstream_links g JOIN fix_intake f ON f.gitlab=g.source_bridge AND f.change_ref=g.ref
+    JOIN workstream_links j ON j.workstream_id=g.workstream_id AND j.ref=f.ticket
+   WHERE g.workstream_id=NEW.id AND g.source_identity=f.gitlab_source AND j.source_bridge IS NOT NULL
+     AND f.workstream<>g.workstream_id)
+ AND stage NOT IN ('stale','failed','expired');
+END;
 "#;

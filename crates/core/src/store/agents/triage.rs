@@ -226,6 +226,7 @@ fn select_work(
         }
         if messages {
             picks.commitments |= commitments::select(tx, e.seq)?;
+            picks.fixes |= crate::store::fixes::intake::select(tx, e.seq)?;
         }
     }
     Ok(picks)

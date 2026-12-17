@@ -2,6 +2,8 @@
 //! A workstream's timeline includes mentions. Only the exact links chosen
 //! by the person identify the two registrations for this playbook.
 
+pub(super) mod intake;
+
 use super::{Store, StoreError, events, proposals};
 use crate::move_on_fix::{Fix, destination};
 use armageddon_proto::{
@@ -36,9 +38,8 @@ const PIPELINE: &str = "SELECT {EVENT_COLUMNS},b.link_source,h.hello
 const OPENING: &str = "SELECT {EVENT_COLUMNS} FROM events e
     WHERE e.bridge_id=?1 AND e.subject=?2 AND e.deleted=0
       AND e.link_source=?3 AND e.kind='change.opened' LIMIT 2";
-const COMPETING: &str = "SELECT 1 FROM event_refs r CROSS JOIN events e ON e.rowid=r.event
-    WHERE r.ref=?2 AND e.bridge_id=?1 AND e.link_source=?3 AND e.deleted=0
-      AND e.kind GLOB 'pipeline.*' AND e.occurred_at>=?4 AND e.change_seq<>?5";
+const LATEST: &str = "SELECT 1 FROM fix_pipelines
+ WHERE gitlab=?1 AND change_ref=?2 AND source=?3 AND at=?4 AND winner=?5";
 
 // Count every live pair, including a newer one. Only a pair that already
 // existed at the trigger can be selected, even if it is the only one.
@@ -117,8 +118,8 @@ fn resolve(conn: &Connection, seq: i64) -> Result<Option<FixLink>, StoreError> {
     if conn
         .prepare_cached(CLOSED)?
         .exists(params![bridge, mr, source, opened])?
-        || conn
-            .prepare_cached(COMPETING)?
+        || !conn
+            .prepare_cached(LATEST)?
             .exists(params![bridge, mr, source, at, seq])?
         || !conn.prepare_cached(HEAD)?.exists(params![
             bridge,
@@ -191,7 +192,7 @@ mod tests {
     #[test]
     fn fix_reads_use_the_trigger_subject_and_link_indexes() {
         let store = Store::open_in_memory().unwrap();
-        for sql in [PIPELINE, OPENING, COMPETING, PAIR, JIRA, CLOSED, HEAD] {
+        for sql in [PIPELINE, OPENING, LATEST, PAIR, JIRA, CLOSED, HEAD] {
             let sql = sql.replace("{EVENT_COLUMNS}", events::EVENT_COLUMNS);
             let mut stmt = store
                 .connection()

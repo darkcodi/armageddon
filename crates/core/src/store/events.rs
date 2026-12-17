@@ -133,6 +133,12 @@ impl Store {
             };
             let result = ingest_one(&tx, bridge, event, (now, clock), &mut covered, &mut out)?;
             if let Ok(outcome) = &result {
+                super::fixes::intake::ingested(
+                    &tx,
+                    bridge,
+                    event,
+                    matches!(outcome, Outcome::Accepted),
+                )?;
                 super::agents::review::ingested(
                     &tx,
                     bridge,

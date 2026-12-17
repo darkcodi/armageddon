@@ -24,6 +24,7 @@ pub const MAX_COMMITMENT_BATCH: usize = 25;
 pub struct WorkQueued {
     pub reviews: Vec<ReviewId>,
     pub commitments: bool,
+    pub fixes: bool,
 }
 
 /// Private adapter evidence. Use an unnamed recipient in the inference

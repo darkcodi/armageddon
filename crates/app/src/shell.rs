@@ -17,6 +17,8 @@ use crate::workstreams::Workstreams;
 mod briefing;
 #[path = "focus.rs"]
 mod focus;
+#[path = "palette/mod.rs"]
+mod palette;
 #[path = "workstreams/routes.rs"]
 mod routes;
 use crate::inbox::card::Card;
@@ -74,6 +76,8 @@ pub struct Shell {
     toggle: FocusHandle,
     briefing: briefing::State,
     attention: focus::Tool,
+    palette: Option<palette::Palette>,
+    search: FocusHandle,
     /// One per sidebar row, in `rows()` order.
     row_focus: Vec<FocusHandle>,
     /// The sidebar's scrolled rows.
@@ -113,6 +117,8 @@ impl Shell {
             toggle: cx.focus_handle(),
             briefing: Default::default(),
             attention: focus::Tool::new(cx),
+            palette: None,
+            search: cx.focus_handle(),
             row_focus: Vec::new(),
             scroll: ScrollHandle::new(),
             revealed: None,
@@ -151,12 +157,14 @@ impl Shell {
     pub fn watch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.watch_streams(window, cx);
         self.watch_attention(window, cx);
+        self.watch_palette(window, cx);
         self._focus_lost = Some(cx.on_focus_lost(window, Self::focus_lost));
         cx.subscribe_in(
             &self.inbox,
             window,
             |shell, inbox, request: &crate::inbox::list::OpenSession, window, cx| {
-                if shell.place == Place::Inbox
+                if !shell.palette_open()
+                    && shell.place == Place::Inbox
                     && let Some(session) = inbox.read(cx).session_to_open(request, cx)
                 {
                     shell.go(Place::Agents, window, cx);
@@ -274,6 +282,7 @@ impl Shell {
             .as_ref()
             .is_some_and(|a| a.read(cx).notice_has_session())
             || self.overlay_open
+            || self.palette_open()
             || self.focus_menu_open()
             || !self.may_leave_stream(cx)
             || !self
@@ -305,7 +314,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.route_stream(place, id, window, cx) {
+        if self.palette_open() || !self.route_stream(place, id, window, cx) {
             return;
         }
         if place != Place::Inbox && self.triage {
@@ -698,6 +707,7 @@ impl Render for Shell {
         let root = keys::tab_order(h_flex().id("shell"))
             .key_context(keys::SHELL)
             .track_focus(&self.focus)
+            .on_action(cx.listener(Self::show_palette))
             .on_action(cx.listener(Self::show_focus))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(|s, _: &ToggleTriage, w, cx| {
@@ -737,6 +747,9 @@ impl Render for Shell {
             root.children(sidebar).child(content)
         };
         let root = root.child(self.toggle_button(window, cx)).child(tools);
+        if let Some(p) = &self.palette {
+            return root.child(p.render(window, cx));
+        }
         if self.focus_menu_open() {
             return root.children(self.focus_menu(window, cx));
         }

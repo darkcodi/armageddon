@@ -574,3 +574,24 @@ fn triage_reveals_held_asks_locally_and_the_filter_still_opens_when_empty(cx: &m
     until(cx, &[], |_| !r.sent("proposals.list").is_empty());
     assert!(r.sent(QUESTION).is_empty());
 }
+#[gpui::test]
+fn the_palette_keeps_a_typed_answer(cx: &mut TestAppContext) {
+    let q = question();
+    let (r, cx) = only(cx, vec![q.clone()], |_| {});
+    press(cx, "write-answer");
+    cx.simulate_input("one");
+    press(cx, "search-tool");
+    cx.simulate_keystrokes("down down");
+    super::more::enter(cx);
+    assert!(cx.debug_bounds("palette-message").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.simulate_input(" two");
+    assert!(cx.debug_bounds("ask-submit").is_some());
+    assert!(r.sent(QUESTION).is_empty());
+    press(cx, "ask-submit");
+    expect(
+        &r,
+        QUESTION,
+        json!({"ask":q["id"],"answer":{"answer":"words","text":"one two"}}),
+    );
+}

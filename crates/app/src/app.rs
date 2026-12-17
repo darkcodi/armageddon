@@ -54,6 +54,7 @@ pub struct CardArgs {
 /// A dialog the command line opens over Settings, for its picture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Asking {
+    AddBridge,
     Confirm(Confirming),
     Add(AddFrame),
     Form(FormFrame),
@@ -565,6 +566,31 @@ pub(crate) fn settings_page(cx: &App) -> Option<Page> {
     Some(view.read(cx).page().clone())
 }
 
+/// Enter the real first step without leaving an open Settings form.
+pub(crate) fn add_bridge(cx: &mut App) -> bool {
+    use gpui_component::WindowExt as _;
+    if !cx.has_global::<Windows>() {
+        return false;
+    }
+    if open_now(cx).settings.is_none() {
+        notice_new_settings(Some(Page::Bridges), Some(Asking::AddBridge), |_| true, cx);
+        return true;
+    }
+    let Some((handle, view)) = cx.global::<Windows>().settings.clone() else {
+        return false;
+    };
+    handle
+        .update(cx, |_, w, cx| {
+            if w.has_active_dialog(cx) || view.read(cx).page() != &Page::Bridges {
+                return false;
+            }
+            w.activate_window();
+            view.update(cx, |v, cx| v.open_add(w, cx));
+            true
+        })
+        .unwrap_or(false)
+}
+
 /// [`open_settings`], then, when it opens, asks `dialog` over its page.
 fn open_settings_asking(page: Option<Page>, dialog: Option<Asking>, cx: &mut App) {
     let settings = cx.global::<Windows>().settings.clone();
@@ -601,6 +627,9 @@ fn notice_new_settings(
             let asking = view.clone();
             window.defer(cx, move |window, cx| {
                 asking.update(cx, |view, cx| match dialog {
+                    Asking::AddBridge => {
+                        view.open_add(window, cx);
+                    }
                     Asking::Confirm(dialog) => view.confirm(dialog, window, cx),
                     Asking::Add(frame) => view.open_add_at(frame, window, cx),
                     Asking::Form(frame) => view.show_form_frame(frame, window, cx),

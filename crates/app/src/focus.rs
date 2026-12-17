@@ -14,7 +14,7 @@ use gpui_component::WindowExt as _;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct State {
+pub(super) struct State {
     connection: u64,
     epoch: u64,
     period: Option<Period>,
@@ -107,7 +107,7 @@ impl Tool {
     }
 }
 
-fn modal(w: &mut Window, cx: &mut App) -> bool {
+pub(super) fn modal(w: &mut Window, cx: &mut App) -> bool {
     matches!(w.root::<gpui_component::Root>(), Some(Some(_))) && w.has_active_dialog(cx)
 }
 
@@ -177,7 +177,7 @@ impl Shell {
             return;
         }
         let Some(state) = live(cx) else { return };
-        if modal(w, cx) || state.choices().is_empty() || self.overlay_open {
+        if self.palette_open() || modal(w, cx) || state.choices().is_empty() || self.overlay_open {
             return;
         }
         let tool = &mut self.attention;
@@ -187,6 +187,25 @@ impl Shell {
         tool.previous = w.focused(cx);
         tool.panel.focus(w, cx);
         cx.notify();
+    }
+
+    pub(super) fn two_hours(&self, cx: &App) -> Option<(State, &'static str)> {
+        let state = live(cx)?;
+        (state.start && self.attention.pending.is_none()).then_some((
+            state,
+            if state.period.is_some() {
+                "Restart focus for 2 h"
+            } else {
+                "Focus for 2 h"
+            },
+        ))
+    }
+
+    pub(super) fn start_two_hours(&mut self, state: State, w: &mut Window, cx: &mut Context<Self>) {
+        if live(cx) == Some(state) && !self.focus_menu_open() {
+            self.show_focus(&ShowFocus, w, cx);
+            self.choose_focus(self.attention.visit, Choice::Start(Some(120)), w, cx);
+        }
     }
 
     fn choose_focus(&mut self, visit: u64, choice: Choice, w: &mut Window, cx: &mut Context<Self>) {
@@ -310,6 +329,7 @@ impl Shell {
             .right(px(12.))
             .gap(px(4.))
             .child(tool)
+            .child(self.search_button(w, cx))
             .when(chrome::draws_controls(w), |row| {
                 row.child(chrome::window_controls(w, cx))
             })

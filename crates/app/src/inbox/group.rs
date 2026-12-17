@@ -124,7 +124,7 @@ fn read_error(error: CallError) -> String {
     crate::api::words::call_error(&error).into()
 }
 
-fn conflict_state(state: StateName) -> &'static str {
+pub(crate) fn conflict_state(state: StateName) -> &'static str {
     match state {
         StateName::Pending => "Pending",
         StateName::CountingDown => "Counting down",

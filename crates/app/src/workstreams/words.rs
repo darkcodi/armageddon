@@ -23,7 +23,7 @@ pub(super) fn author(a: &Author) -> String {
         Author::Dev => "Dev".into(),
     }
 }
-pub(super) fn state(head: &WorkstreamHead) -> &'static str {
+pub(crate) fn state(head: &WorkstreamHead) -> &'static str {
     match head.state {
         WorkstreamState::Archived => "Archived",
         _ if head.needs_you > 0 => "Needs you",

@@ -6,6 +6,7 @@ mod page;
 mod tests;
 mod timeline;
 mod words;
+pub(crate) use words::state as state_label;
 
 use crate::agents::words::{self as agent, visible};
 use crate::api::{client::CallError, store::Store, words::call_error};

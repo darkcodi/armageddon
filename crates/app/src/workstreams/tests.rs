@@ -672,3 +672,24 @@ fn a_toast_leaves_an_open_note_and_the_inbox_selection_alone(cx: &mut TestAppCon
     );
     assert!(r.writes().is_empty());
 }
+
+#[gpui::test]
+fn palette_navigation_leaves_a_workstream_note_in_its_field(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    click(cx, "ws-menu");
+    click(cx, "ws-note");
+    cx.simulate_input("pay");
+    click(cx, "search-tool");
+    assert!(cx.debug_bounds("palette-row-0").is_some());
+    cx.simulate_keystrokes("down");
+    enter(cx);
+    assert!(cx.debug_bounds("palette-message").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.simulate_input("-42");
+    assert!(
+        r.view(cx)
+            .read_with(cx, |v, cx| v.form.as_ref().unwrap().input.read(cx).value()
+                == "pay-42")
+    );
+    assert!(r.writes().is_empty());
+}

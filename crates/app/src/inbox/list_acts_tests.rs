@@ -2162,3 +2162,6 @@ mod group;
 
 #[path = "focus_tests.rs"]
 mod focus;
+
+#[path = "../palette/tests.rs"]
+mod palette;

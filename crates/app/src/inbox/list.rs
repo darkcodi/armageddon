@@ -54,6 +54,7 @@ mod asks;
 mod filters;
 #[path = "group.rs"]
 mod group;
+pub(crate) use group::conflict_state as state_words;
 #[path = "investigate.rs"]
 mod investigate;
 #[path = "triage.rs"]
@@ -534,6 +535,12 @@ impl InboxView {
                 .shown_card()
                 .is_some_and(|c| c.read(cx).busy() || c.read(cx).menu_open())
             && !self.ask.as_ref().is_some_and(|a| a.read(cx).menu_open())
+    }
+
+    pub(crate) fn palette_blocked(&self, cx: &App) -> bool {
+        self.groups.open()
+            || self.filters.menu
+            || self.shown_card().is_some_and(|c| c.read(cx).menu_open())
     }
 
     pub(crate) fn can_leave_for_stream(&self, cx: &App) -> bool {

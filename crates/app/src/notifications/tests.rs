@@ -844,16 +844,30 @@ async fn a_held_decided_reply_cannot_replace_a_group_review(cx: &mut TestAppCont
 
 #[gpui::test]
 async fn a_toast_does_not_take_the_focus_menu_or_its_decision(cx: &mut TestAppContext) {
+    toast_during_overlay(cx, "cmd-shift-f", "ctrl-shift-f", Shell::focus_menu_open).await;
+}
+
+#[gpui::test]
+async fn a_toast_does_not_take_the_palette_or_its_selection(cx: &mut TestAppContext) {
+    toast_during_overlay(cx, "cmd-k", "ctrl-k", Shell::palette_open).await;
+}
+
+async fn toast_during_overlay(
+    cx: &mut TestAppContext,
+    mac: &str,
+    linux: &str,
+    open: fn(&Shell) -> bool,
+) {
     let rig = Rig::new(cx).await;
     let before = rig.selection(cx);
     let shortcut = if cfg!(target_os = "macos") {
-        "cmd-shift-f"
+        mac
     } else {
-        "ctrl-shift-f"
+        linux
     };
     cx.simulate_keystrokes(rig.main, shortcut);
     cx.run_until_parked();
-    assert!(rig.shell.read_with(cx, |s, _| s.focus_menu_open()));
+    assert!(rig.shell.read_with(cx, |s, _| open(s)));
     rig.emit(notice(0), cx);
     let key = rig.current(cx).unwrap();
     let Notice::Asked { ask, .. } = notice(0) else {
@@ -874,10 +888,10 @@ async fn a_toast_does_not_take_the_focus_menu_or_its_decision(cx: &mut TestAppCo
     rig.center.update(cx, |center, cx| center.view(key, cx));
     cx.run_until_parked();
     assert_eq!(rig.selection(cx), before);
-    assert!(rig.shell.read_with(cx, |s, _| s.focus_menu_open()));
+    assert!(rig.shell.read_with(cx, |s, _| open(s)));
     cx.simulate_keystrokes(rig.main, "escape");
     cx.run_until_parked();
-    assert!(!rig.shell.read_with(cx, |s, _| s.focus_menu_open()));
+    assert!(!rig.shell.read_with(cx, |s, _| open(s)));
     assert_eq!(rig.selection(cx), before);
     assert!(
         rig.fake

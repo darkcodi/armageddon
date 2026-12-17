@@ -224,6 +224,39 @@ impl Workstreams {
         cx.notify();
     }
 
+    pub(crate) fn finished_read(&self) -> bool {
+        !self.reading
+    }
+
+    pub(crate) fn offer_watch(
+        &mut self,
+        hit: &armageddon_proto::local_api::search::RefHit,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.form.is_some() || self.menu || !self.can_change(cx) || !self.focus.is_focused(w) {
+            return;
+        }
+        let unique = self.page.as_ref().is_some_and(|p| {
+            let mut links = p.links.iter().filter(|l| l.r#ref == hit.r#ref);
+            hit.workstream.as_ref().is_some_and(|ws| ws.id == p.head.id)
+                && links.next().is_some_and(|l| l.bridge == hit.bridge)
+                && links.next().is_none()
+        });
+        if !unique {
+            self.issue = Some("This item isn't linked to the workstream on that bridge.".into());
+            cx.notify();
+            return;
+        }
+        self.start(Kind::Watch, w, cx);
+        if let Some(f) = &mut self.form {
+            f.subject = Some(hit.r#ref.clone());
+            f.input.update(cx, |input, cx| {
+                input.set_value("ticket.transitioned", w, cx)
+            });
+        }
+    }
+
     fn start(&mut self, kind: Kind, w: &mut Window, cx: &mut Context<Self>) {
         let hint = match kind {
             Kind::Note => "Add a note",

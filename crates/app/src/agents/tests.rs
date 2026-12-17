@@ -803,3 +803,23 @@ fn tool_bridge_and_command_are_literal_and_include_the_reason() {
 
 #[path = "live_tests.rs"]
 mod live_tests;
+
+#[gpui::test]
+fn palette_does_not_leave_an_agents_message(cx: &mut TestAppContext) {
+    let mut page = fixtures::investigator();
+    page.head.state = SessionState::Idle;
+    let want = json!({"session":page.head.id,"text":"again"});
+    let (rig, cx) = open(cx, page, None, |_| {});
+    click(cx, "agent-message");
+    cx.simulate_input("ag");
+    click(cx, "search-tool");
+    assert!(cx.debug_bounds("palette-row-0").is_some());
+    cx.simulate_keystrokes("down");
+    activate(cx);
+    assert!(cx.debug_bounds("palette-message").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.simulate_input("ain");
+    assert!(rig.calls("agents.message").is_empty());
+    click(cx, "agent-send");
+    rig.expect("agents.message", want);
+}

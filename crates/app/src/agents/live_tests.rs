@@ -126,6 +126,15 @@ fn actual_pty_input_and_natural_exit_return_the_session(cx: &mut TestAppContext)
         "ctrl-shift-f"
     });
     assert!(cx.debug_bounds("focus-menu").is_none());
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-k"
+    } else {
+        "ctrl-k"
+    });
+    assert!(cx.debug_bounds("palette").is_none());
+    click(cx, "search-tool");
+    assert!(cx.debug_bounds("palette").is_some());
+    cx.simulate_keystrokes("escape");
     click(cx, "focus-tool");
     assert!(cx.debug_bounds("focus-menu").is_some());
     cx.simulate_keystrokes("escape g i g a tab escape enter");
@@ -135,7 +144,7 @@ fn actual_pty_input_and_natural_exit_return_the_session(cx: &mut TestAppContext)
         if cfg!(target_os = "macos") {
             &b"giga\t\x1b\n"[..]
         } else {
-            &b"\x06giga\t\x1b\n"[..]
+            &b"\x06\x0bgiga\t\x1b\n"[..]
         }
     );
 }

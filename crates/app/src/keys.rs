@@ -9,6 +9,7 @@ actions!(
         /// Show or hide the sidebar.
         ToggleSidebar,
         ShowFocus,
+        ShowPalette,
         /// Show the Inbox card on its own.
         ToggleTriage,
         /// Move focus between the terminal and its controls without activating either.
@@ -101,7 +102,18 @@ macro_rules! secondary {
 
 pub fn bind(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new(secondary!("\\"), ToggleTriage, Some("Shell && !FocusMenu")),
+        KeyBinding::new(
+            secondary!("k"),
+            ShowPalette,
+            Some("Shell && !Input && !LivePanel && !FocusMenu"),
+        ),
+        KeyBinding::new("up", PreviousRow, Some("Palette")),
+        KeyBinding::new("down", NextRow, Some("Palette")),
+        KeyBinding::new(
+            secondary!("\\"),
+            ToggleTriage,
+            Some("Shell && !FocusMenu && !Palette"),
+        ),
         KeyBinding::new(
             secondary!("shift-f"),
             ShowFocus,
@@ -110,7 +122,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new(
             secondary!("alt-s"),
             ToggleSidebar,
-            Some("Shell && !FocusMenu"),
+            Some("Shell && !FocusMenu && !Palette"),
         ),
         KeyBinding::new(secondary!(","), OpenSettings, None),
         KeyBinding::new("g i", GoInbox, Some(GO_KEYS)),

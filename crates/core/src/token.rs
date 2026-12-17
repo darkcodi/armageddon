@@ -356,15 +356,25 @@ mod tests {
         );
     }
 
+    // Include a valid body sharing four letters with the replacement text. Generate
+    // the others from the proptest seed so the saved case reproduces the whole input.
+    fn split_token_body() -> impl Strategy<Value = String> {
+        prop_oneof![
+            1 => Just(format!("reda{}", "A".repeat(39))),
+            9 => any::<[u8; RANDOM_BYTES]>().prop_map(|bytes| base64url(&bytes)),
+        ]
+    }
+
     proptest! {
         #[test]
         fn a_token_with_escaped_characters_anywhere_inside_is_masked_to_nothing_of_it(
             before in ".{0,20}",
             after in ".{0,20}",
+            body in split_token_body(),
             inserts in prop::collection::vec((1usize..LEN, any::<prop::sample::Index>(), 1usize..3), 1..8),
         ) {
             let escaped = every_escaped();
-            let token = Token::generate().unwrap();
+            let token = Token::parse(&format!("{PREFIX}{body}")).unwrap();
             // Inserted from the last place back, so each place counts in the token's characters.
             let mut places = inserts;
             places.sort_by_key(|p| std::cmp::Reverse(p.0));
@@ -379,7 +389,9 @@ mod tests {
                 masked.as_ref(),
                 format!("{}{REDACTED}{}", mask_all(&before), mask_all(&after))
             );
-            prop_assert!(holds_nothing_of(&masked, token.expose().get(5..).unwrap()));
+            // Only the token's span must disappear. Both the literal replacement
+            // and the surrounding text can contain fragments of this random body.
+            prop_assert_eq!(mask_all(&split), REDACTED);
         }
     }
 

@@ -54,8 +54,8 @@ impl Store {
     /// workstream is the session's (`params.workstream` must be `none`). The packet's provenance
     /// is the session's, whatever the caller put there.
     ///
-    /// - A key seen before, on any revision, answers that proposal as it is now, and nothing
-    ///   else is read.
+    /// - The Ask panel is refused even for a replay. For other sessions a key seen before,
+    ///   on any revision, answers that proposal as it is now.
     /// - With the session's open card ([`OPEN`]) for the same kind and target on the same
     ///   bridge registration, the payload is its revision n+1, fixed anew from its own context as a new
     ///   proposal's is. A countdown on revision n is withdrawn (I1); a pending, stale or

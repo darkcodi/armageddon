@@ -1,4 +1,5 @@
 mod asks;
+mod assistant;
 mod entries;
 mod explain;
 mod fetched;

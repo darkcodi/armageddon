@@ -163,8 +163,9 @@ impl Store {
         .transpose()
     }
 
-    /// At the daemon's start, before anything runs: every run still under way ended with it,
-    /// `interrupted`, at the latest of its start and its session's last entry (the last thing
+    /// At startup, recover the Ask panel separately with [`Store::pending_assistant`] first.
+    /// Mark each remaining non-panel run still under way as `interrupted` at the later
+    /// of its start and its session's last entry (the last thing
     /// known to have happened). Their permission requests still waiting are withdrawn at
     /// that time, in the same transaction; a question waits on.
     ///

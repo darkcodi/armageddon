@@ -110,7 +110,7 @@ pub(in crate::store) fn is_panel(conn: &Connection, id: &SessionId) -> Result<bo
     Ok(panel(conn)?.as_ref() == Some(id))
 }
 
-pub(super) fn ordinary(conn: &Connection, seq: i64) -> Result<(), AgentsError> {
+pub(in crate::store) fn ordinary(conn: &Connection, seq: i64) -> Result<(), AgentsError> {
     if conn
         .prepare_cached("SELECT 1 FROM assistant_panel WHERE session_seq=?1")?
         .exists([seq])?
@@ -300,4 +300,26 @@ fn active(tx: &Transaction) -> Result<Option<Active>, StoreError> {
             .map(|n| from_col(n, "words"))
             .transpose()?,
     }))
+}
+
+#[test]
+fn assistant_lookups_are_indexed() {
+    let store = crate::store::tests::blank();
+    for sql in [DETAIL, ACTIVE, submit::RECEIPT] {
+        let mut stmt = store
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let args = rusqlite::params_from_iter(vec![0; stmt.parameter_count()]);
+        let plan = stmt
+            .query_map(args, |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            !plan.contains("SCAN ") && !plan.contains("TEMP B-TREE"),
+            "{plan}"
+        );
+    }
 }

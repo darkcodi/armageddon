@@ -33,7 +33,7 @@ pub enum MayPropose {
 }
 
 /// A session as the host writes it, whole, each time.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SessionRecord {
     pub id: SessionId,
     /// Triage and summarize have no sessions.
@@ -60,6 +60,16 @@ pub struct SessionRecord {
     /// The rest of the host's record, as JSON core keeps and never reads; at most
     /// [`MAX_HOST_BYTES`].
     pub host: String,
+}
+
+// The opaque host record can include a queued question and its private evidence.
+impl std::fmt::Debug for SessionRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionRecord")
+            .field("id", &self.id)
+            .field("role", &self.role)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What a write of a session did.
@@ -491,15 +501,16 @@ impl Store {
         read(&self.conn, id)
     }
 
-    /// Open sessions for generic restart, excluding the separately recovered Ask panel: needing you, then working, then the
-    /// rest, each newest first.
+    /// Open sessions for generic restart, excluding the separately recovered Ask panel.
+    /// Sessions needing you come first, then working, then the rest, each newest first.
     pub fn open_agent_sessions(&self) -> Result<Vec<StoredSession>, StoreError> {
-        let restart = sql(CURRENT).replace(
-            "WHERE s.ended_at IS NULL",
-            "WHERE s.ended_at IS NULL AND s.seq NOT IN (SELECT session_seq FROM assistant_panel)",
+        let restart = sql(
+            "SELECT {COLUMNS} FROM agent_sessions s INDEXED BY agent_sessions_current
+             WHERE s.ended_at IS NULL AND s.seq NOT IN (SELECT session_seq FROM assistant_panel)
+             ORDER BY s.rank, s.started_at DESC, s.seq DESC",
         );
         let mut stmt = self.conn.prepare_cached(&restart)?;
-        let rows = stmt.query_map([i64::MAX], |row| Ok(stored(row)))?;
+        let rows = stmt.query_map([], |row| Ok(stored(row)))?;
         rows.map(|r| r?).collect()
     }
 

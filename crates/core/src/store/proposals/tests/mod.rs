@@ -68,7 +68,7 @@ pub(super) fn t(hm: &str) -> jiff::Timestamp {
 }
 
 /// The daemon's schemas, standing in: every payload passes.
-pub(super) struct Accept;
+pub(in crate::store) struct Accept;
 
 impl PayloadCheck for Accept {
     fn check(&self, _: &BridgeId, _: &ActionKind, _: &Value) -> Result<(), Vec<Problem>> {
@@ -89,7 +89,7 @@ impl PayloadCheck for Refuse {
 }
 
 /// The Inbox's five action cards and three suggestions, as `proposals.get` answers them.
-pub(super) fn previews() -> Vec<Proposal> {
+pub(in crate::store) fn previews() -> Vec<Proposal> {
     serde_json::from_str(include_str!(
         "../../../../../../fixtures/local_api/objects/previews.json"
     ))
@@ -240,7 +240,7 @@ fn blank_copies_match_a_new_store_and_own_their_writes() {
 
 /// The fixtures' bridges, registered and with their hellos, and every event the cards rest on,
 /// with a message in #checkout-oncall and Sam's request for a review of pay/api!118.
-pub(super) fn world() -> Store {
+pub(in crate::store) fn world() -> Store {
     let mut store = blank();
     populate(&mut store);
     store
@@ -308,7 +308,7 @@ pub(super) fn populate(store: &mut Store) {
 }
 
 /// `dev.propose` for one of the fixtures' cards, under `key`.
-pub(super) fn dev(card: &Proposal, key: &str) -> DevPropose {
+pub(in crate::store) fn dev(card: &Proposal, key: &str) -> DevPropose {
     let What::Action(brief) = &card.brief.what else {
         panic!("a suggestion")
     };

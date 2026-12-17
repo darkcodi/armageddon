@@ -287,6 +287,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let seq = agents::known_session(&tx, session)?;
+        agents::assistant::ordinary(&tx, seq)?;
         let pending = tx
             .prepare_cached(&sql(PENDING))?
             .query_row(params![session.as_str(), key], |row| Ok(read_request(row)))

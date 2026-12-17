@@ -11,6 +11,8 @@ use armageddon_proto::{
     },
 };
 
+mod intake;
+
 const END: &str = "2026-12-15T11:06:00Z";
 
 async fn read_settings(api: &mut Api, get: &GetIncidentSettings) -> IncidentSettings {

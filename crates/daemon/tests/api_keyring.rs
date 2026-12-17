@@ -21,6 +21,7 @@ use serde_json::{Value, json};
 struct Failing {
     inner: Arc<MemorySecrets>,
     read_error: Mutex<Option<SecretsError>>,
+    held_read: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     write_error: Mutex<Option<SecretsError>>,
     sets: AtomicUsize,
     deletes: Mutex<Vec<String>>,
@@ -67,6 +68,10 @@ impl Failing {
 
 impl Secrets for Failing {
     fn get(&self, user: &str) -> Result<Option<String>, SecretsError> {
+        let held = self.held_read.lock().unwrap().take();
+        if let Some(release) = held {
+            release.recv_timeout(Duration::from_secs(20)).unwrap();
+        }
         self.failed(&self.read_error)?;
         self.inner.get(user)
     }
@@ -221,7 +226,9 @@ async fn a_read_waiting_or_read_again_says_what_the_keyring_did() {
     )
     .await;
 
-    fake.hang.store(true, Ordering::SeqCst);
+    // A late client must still see the pending read until we release it.
+    let (release, held) = std::sync::mpsc::channel();
+    *fake.held_read.lock().unwrap() = Some(held);
     h.restart().await;
     let mut app = h.app().await;
     let status = app.ok("bridges.get", json!({"id": "wiki"})).await["status"].clone();
@@ -230,8 +237,12 @@ async fn a_read_waiting_or_read_again_says_what_the_keyring_did() {
         (&json!("blocked"), &json!("no_answer")),
         "{status}"
     );
-    fake.hang.store(false, Ordering::SeqCst);
     fake.fail_read(Some(SecretsError::NoAccess("prompt dismissed".into())));
+    release.send(()).unwrap();
+    until("the pending read to report its refusal", async || {
+        app.ok("bridges.get", json!({"id": "wiki"})).await["status"]["keyring"] == "refused"
+    })
+    .await;
     h.restart().await;
     let mut app = h.app().await;
     until("the read at start to be refused", async || {

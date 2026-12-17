@@ -1,7 +1,7 @@
 use crate::api::fake::FakeDaemon;
 use crate::settings_window::{
     Page as Nav,
-    tests::{live, rooted, until},
+    tests::{has_dialog, live, rooted, until},
 };
 use gpui::TestAppContext;
 
@@ -347,14 +347,26 @@ async fn matching_facts_after_a_replacement_still_require_a_new_decision(cx: &mu
 async fn live_label_change_closes_the_dialog_and_discards_the_editor(cx: &mut TestAppContext) {
     let (o, cx) = open(cx, data(), |_| {}).await;
     auto(cx);
+    assert!(has_dialog(cx));
     let mut b = bridges()["bridges"][0].take();
     b["hello"]["action_kinds"][0]["label"] = json!("New meaning");
+    let mut list = bridges();
+    list["bridges"][0] = b.clone();
+    o.fake.answer_with(LIST, Response::ok(0, &list).unwrap());
     let push = json!({"topic":"bridges","seq":413,"data":{"change":"changed","bridge":b}});
     o.fake.send(format!("{push}\n").as_bytes()).unwrap();
     until(&o.page, cx, |p| !p.confirming).await;
     o.done(cx).await;
-    assert!(cx.debug_bounds("dialog-body").is_none());
-    assert!(o.page.read_with(cx, |p, _| p.editor.is_none()));
+    // The closing frame can still have debug bounds after the socket update.
+    assert!(!has_dialog(cx));
+    o.page.read_with(cx, |p, _| {
+        assert!(p.editor.is_none());
+        let s = p.snapshot.as_ref().unwrap();
+        assert_eq!(
+            s.names(&Target::base(&s.rules.kinds[0])).title,
+            "New meaning"
+        );
+    });
     assert!(o.writes().is_empty());
 }
 

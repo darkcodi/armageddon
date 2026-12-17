@@ -197,7 +197,9 @@ On Linux, `⌘` is `Ctrl` and `⌥` is `Alt`.
 **Titles.** A card's title is the app's words over what the card does: its kind, whom it
 answers, where it lands and the payload's target ("Reply to Dana", "Move PAY-42 to In Review",
 "Comment on src/client.rs:118"). Never words a model wrote, so a title can't describe anything
-but what is approved. A kind the app doesn't know takes the bridge's own label for it, as text.
+but what is approved. A reply that also posts to the channel is titled `Reply in thread and channel`,
+including while editing, showing raw text and counting down. A kind the app doesn't know takes
+the bridge's own label for it, as text.
 
 **Previews.** Every text that came from an event or an agent is drawn as text: nothing in it is
 markup, a link or a command. The one exception is a body written as Markdown for a target that

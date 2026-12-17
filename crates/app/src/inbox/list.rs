@@ -13,6 +13,7 @@ use armageddon_proto::local_api::proposals::{
 use futures::FutureExt as _;
 use futures::future::{LocalBoxFuture, Shared};
 
+use armageddon_proto::local_api::bridges::HelloFacts;
 use armageddon_proto::local_api::proposals::{
     Proposal, ProposalBrief, ProposalState, Suggestion, What,
 };
@@ -33,7 +34,7 @@ use crate::clock::Clock;
 use crate::inbox::card::{Act, Approval, Card, Size as CardSize, revision_of, tomorrow_nine};
 use crate::inbox::look::{cut, preview_box};
 use crate::inbox::state_line;
-use crate::inbox::title::title;
+use crate::inbox::title::{broadcast, reply, title};
 use crate::inbox::words;
 use crate::keys::{
     self, ApproveCard, CancelCountdown, DeferMenu, DeferTomorrow, Dismiss, DismissCard, EditCard,
@@ -142,7 +143,7 @@ fn order(inbox: &InboxState) -> Vec<ProposalId> {
         .collect()
 }
 
-/// A row's title: the card's own (DESIGN §Behaviour, Titles), from its brief.
+/// The short title before we have the full card, from the current revision's gist.
 fn row_title(brief: &ProposalBrief, bridges: &[Bridge]) -> String {
     let hello = match &brief.what {
         What::Action(a) => bridges
@@ -155,7 +156,15 @@ fn row_title(brief: &ProposalBrief, bridges: &[Bridge]) -> String {
         brief: brief.clone(),
         action: None,
     };
-    title(&proposal, hello)
+    short_title(&proposal, hello)
+}
+
+fn short_title(proposal: &Proposal, hello: Option<&HelloFacts>) -> String {
+    if broadcast(proposal) {
+        "Thread + channel".to_owned()
+    } else {
+        title(proposal, hello)
+    }
 }
 
 /// An action's answer: the row as it now is, or nothing to put (feedback).
@@ -921,9 +930,28 @@ impl InboxView {
         let subtle = states.foreground_subtle.0;
         let now = Clock::current(cx);
         let tz = TimeZone::system();
-        let title = row_title(brief, bridges);
-        let line = words::quiet_line(brief, &title, bridges, now, &tz);
         let selected = self.selected.as_ref() == Some(&brief.id);
+        // The row has no draft or target history. Prefer its open card for a pending
+        // reply. A countdown takes its audience from the committed revision.
+        let shown = if selected { self.shown_card() } else { None };
+        let current = shown.as_ref().map(|card| card.read(cx)).filter(|card| {
+            card.revision() == revision_of(brief) && reply(card.proposal()).is_some()
+        });
+        let title = current
+            .filter(|_| matches!(brief.state, ProposalState::Pending))
+            .map_or_else(
+                || row_title(brief, bridges),
+                |c| short_title(c.proposal(), None),
+            );
+        let line = current.and_then(Card::reply_target).map_or_else(
+            || words::quiet_line(brief, &title, bridges, now, &tz),
+            str::to_owned,
+        );
+        #[cfg(test)]
+        let label = title.clone();
+        let title = cut(13., 500, theme.foreground, title).flex_1();
+        #[cfg(test)]
+        let title = title.debug_selector(move || label);
         let id = brief.id.clone();
         let countdown = match &brief.state {
             ProposalState::CountingDown { approval, sends_at } => Some(state_line::countdown(
@@ -1018,7 +1046,7 @@ impl InboxView {
                 h_flex()
                     .gap(px(12.))
                     .items_center()
-                    .child(cut(13., 500, theme.foreground, title).flex_1())
+                    .child(title)
                     .child(right),
             )
             .child(

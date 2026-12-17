@@ -8,8 +8,8 @@ use armageddon_proto::local_api::Bridge;
 use armageddon_proto::local_api::Method;
 use armageddon_proto::local_api::bridges::HelloFacts;
 use armageddon_proto::local_api::proposals::{
-    Approve, Defer, Draft, EditAndApprove, Proposal, ProposalBrief, ProposalState, SaveDraft,
-    Suggestion, WatchFor, What,
+    Approve, Author, Defer, Draft, EditAndApprove, Proposal, ProposalBrief, ProposalState,
+    SaveDraft, Suggestion, WatchFor, What,
 };
 use armageddon_proto::{EventKind, PayloadHash};
 use gpui::prelude::FluentBuilder as _;
@@ -32,7 +32,7 @@ use crate::inbox::details;
 use crate::inbox::look::preview_box;
 use crate::inbox::preview::{self, Facts, Hooks, View};
 use crate::inbox::state_line;
-use crate::inbox::title::title;
+use crate::inbox::title::{broadcast, first_name, reply, title};
 use crate::theme::States;
 use crate::ui::{
     self, ButtonHeight, ButtonKind, ButtonState, IconSize, StyledExt as _, icon, text,
@@ -129,6 +129,8 @@ pub struct Card {
     defer_open: bool,
     /// An edit you left without approving, shown in place of the payload.
     draft: Option<Draft>,
+    /// A countdown commits the revision, even if this card was showing a draft of it.
+    reply_base: Option<Value>,
     /// The row has a newer revision than the one shown: nothing approves until it shows.
     outdated: bool,
     /// A call for this card is on its way.
@@ -141,6 +143,36 @@ pub struct Card {
 }
 
 impl gpui::EventEmitter<Act> for Card {}
+
+/// A draft or a revision edited by you can change the message without changing the
+/// proposal's place or person. Those came from the last revision prepared for you.
+/// When that history was cut, prefer the actual ref over an unverified label.
+fn check_reply_destination(proposal: &mut Proposal, base: Option<&Value>) {
+    let Some(payload) = reply(proposal) else {
+        return;
+    };
+    let original = proposal.action.as_ref().and_then(|detail| {
+        detail
+            .revisions
+            .iter()
+            .find(|r| r.by != Author::You)
+            .map(|r| &r.payload)
+    });
+    let changed = base.is_some_and(|b| b["in"] != payload["in"])
+        || (revision_of(&proposal.brief) > 1 && original.is_none_or(|p| p["in"] != payload["in"]));
+    if changed
+        || proposal
+            .brief
+            .place
+            .as_ref()
+            .is_some_and(|p| p.label.trim().is_empty())
+    {
+        proposal.brief.place = None;
+    }
+    if changed {
+        proposal.brief.about = None;
+    }
+}
 
 impl Card {
     pub fn new(proposal: Proposal, bridges: &[Bridge], size: Size, cx: &mut Context<Self>) -> Self {
@@ -155,18 +187,28 @@ impl Card {
         // A draft made on the revision shown is what the card shows, and what Approve sends.
         let mut proposal = proposal;
         let revision = revision_of(&proposal.brief);
+        let is_reply = reply(&proposal).is_some();
+        let mut reply_base = None;
         let draft = proposal.action.as_mut().and_then(|detail| {
             let draft = detail.draft.take()?;
+            if is_reply && matches!(proposal.brief.state, ProposalState::CountingDown { .. }) {
+                return None;
+            }
             (draft.base_revision == revision).then(|| {
-                detail.payload = draft.payload.clone();
+                let base = std::mem::replace(&mut detail.payload, draft.payload.clone());
+                if is_reply {
+                    reply_base = Some(base);
+                }
                 draft
             })
         });
+        check_reply_destination(&mut proposal, reply_base.as_ref());
         Self {
             hello: bridge.and_then(|b| b.hello.clone()),
             source,
             proposal,
             draft,
+            reply_base,
             defer_open: false,
             outdated: false,
             busy: false,
@@ -204,7 +246,8 @@ impl Card {
     }
 
     /// The row's state, from the Inbox's pushes: the card's body stays the revision shown. A
-    /// newer revision marks it outdated until the Inbox shows that one.
+    /// newer revision marks it outdated until the Inbox shows that one. A countdown
+    /// already commits the new audience, so hide the old reply while loading it.
     /// A refusal goes once the state moves on. A withdrawn card offers nothing to do: an edit
     /// open on it ends with no draft kept, since it can never be sent, and so does ⋯'s menu.
     pub fn set_state(&mut self, brief: &ProposalBrief, cx: &mut Context<Self>) {
@@ -215,6 +258,27 @@ impl Card {
             self.edit = None;
             self.menu = false;
             self.defer_open = false;
+        }
+        if matches!(brief.state, ProposalState::CountingDown { .. })
+            && reply(&self.proposal).is_some()
+        {
+            self.edit = None;
+            self.draft = None;
+            if revision_of(brief) > self.revision() {
+                // The push can beat the read. Show the countdown and its audience now,
+                // without pairing them with the previous revision's text.
+                self.outdated = true;
+                self.reply_base = None;
+                self.proposal.action = None;
+                self.proposal.brief = brief.clone();
+                check_reply_destination(&mut self.proposal, None);
+            } else if let Some(base) = self.reply_base.take()
+                && let Some(detail) = &mut self.proposal.action
+            {
+                detail.payload = base;
+                self.proposal.brief = brief.clone();
+                check_reply_destination(&mut self.proposal, None);
+            }
         }
         self.proposal.brief.state = brief.state.clone();
         self.proposal.brief.needs_you = brief.needs_you;
@@ -320,8 +384,12 @@ impl Card {
             .draft
             .as_ref()
             .map_or(self.revision(), |d| d.base_revision);
+        let keep_base = self.reply_base.is_none() && reply(&self.proposal).is_some();
         if let Some(detail) = self.proposal.action.as_mut() {
-            detail.payload = payload.clone();
+            let base = std::mem::replace(&mut detail.payload, payload.clone());
+            if keep_base {
+                self.reply_base = Some(base);
+            }
         }
         self.draft = Some(Draft {
             base_revision,
@@ -492,6 +560,7 @@ impl Card {
         let states = States::current(cx);
         let size = if self.size == Size::Compact { 13. } else { 15. };
         v_flex()
+            .debug_selector(|| "reply-editor".to_owned())
             .mt(px(2.))
             .mx(px(-10.))
             // `.edit-field`'s 8/10 padding, less the border's 1 px, the textarea's 4 across and
@@ -536,6 +605,13 @@ impl Card {
                 let mut parts = vec![identity::source_display_name(&self.source)];
                 if let Some(place) = &self.proposal.brief.place {
                     parts.push(place.label.clone());
+                } else if let Some(target) = self.reply_target() {
+                    parts.push(target.to_owned());
+                }
+                if broadcast(&self.proposal)
+                    && let Some(actor) = &self.proposal.brief.about
+                {
+                    parts.push(format!("to {}", first_name(actor)));
                 }
                 if let Some(handle) = f.handle() {
                     parts.push(format!("as @{handle}"));
@@ -543,6 +619,14 @@ impl Card {
                 parts
             }
         }
+    }
+
+    /// A message ref is opaque. Without a reliable place, name the exact target.
+    pub(super) fn reply_target(&self) -> Option<&str> {
+        if self.proposal.brief.place.is_some() {
+            return None;
+        }
+        reply(&self.proposal)?["in"].as_str()
     }
 
     /// Whether a button that sends `method` can act now: the daemon live and granting it, and
@@ -1019,6 +1103,7 @@ impl Render for Card {
         let subtle = states.foreground_subtle.0;
         let compact = self.size == Size::Compact;
         let card_title = title(&self.proposal, self.hello.as_ref());
+        let pin_header = !compact && (broadcast(&self.proposal) || self.reply_target().is_some());
         let hooks = Hooks {
             editor: self.edit.as_ref().map(|e| self.editor(e, cx)),
             unfold: Some(Rc::new({
@@ -1036,6 +1121,8 @@ impl Render for Card {
         let meta = self.meta(&f, cx);
         let shown = if let What::Suggestion(s) = &self.proposal.brief.what {
             suggestion(&self.proposal, s, compact, f.now, &tz, cx)
+        } else if self.proposal.action.is_none() {
+            div().into_any_element()
         } else {
             let evidence = if compact {
                 Vec::new()
@@ -1062,7 +1149,7 @@ impl Render for Card {
         };
         // The small card's meta is one line of text (`.mini-m`); the full card's, a row of its
         // parts 6 apart with quieter dots between.
-        let mini_meta = meta.join(" · ");
+        let joined_meta = meta.join(" · ");
         let meta_line =
             h_flex()
                 .gap(px(6.))
@@ -1141,25 +1228,60 @@ impl Render for Card {
             v_flex()
                 .w_full()
                 .child(text(15., 600, theme.foreground, card_title))
-                .child(text(12., 400, theme.muted_foreground, mini_meta).mb(px(12.)))
+                .child(text(12., 400, theme.muted_foreground, joined_meta).mb(px(12.)))
                 .child(shown)
                 .child(acts)
                 .children(refusal)
         } else {
-            v_flex()
-                .w_full()
-                .max_w(px(680.))
-                .child(text(22., 600, theme.foreground, card_title).mb(px(4.)))
-                .child(
-                    meta_line
-                        .text_size(px(13.))
-                        .line_height(px(20.))
-                        .text_color(theme.muted_foreground),
+            #[cfg(test)]
+            let label = card_title.clone();
+            let heading = text(22., 600, theme.foreground, card_title)
+                .mb(px(4.))
+                .flex_none();
+            #[cfg(test)]
+            let heading = heading.debug_selector(move || label);
+            let column = v_flex().w_full().max_w(px(680.)).child(heading);
+            let content = |column: gpui::Div| {
+                column
+                    .child(
+                        div()
+                            .mt(px(if pin_header { 16. } else { 24. }))
+                            .w_full()
+                            .child(shown),
+                    )
+                    .child(acts)
+                    .children(refusal)
+                    .children(details)
+            };
+            // The audience must still be visible at the end of a long thread, where
+            // Approve sits. Let long identifiers wrap together with their separators.
+            if pin_header {
+                column
+                    .h_full()
+                    .child(
+                        text(13., 400, theme.muted_foreground, joined_meta)
+                            .debug_selector(|| "reply-destination".to_owned())
+                            .flex_none()
+                            .mb(px(8.)),
+                    )
+                    .child(
+                        div()
+                            .id("reply-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .child(content(v_flex().w_full().pb(px(48.)))),
+                    )
+            } else {
+                content(
+                    column.child(
+                        meta_line
+                            .text_size(px(13.))
+                            .line_height(px(20.))
+                            .text_color(theme.muted_foreground),
+                    ),
                 )
-                .child(div().mt(px(24.)).w_full().child(shown))
-                .child(acts)
-                .children(refusal)
-                .children(details)
+            }
         };
         let mut context = gpui::KeyContext::default();
         context.add(crate::keys::INBOX_CARD);
@@ -1176,7 +1298,8 @@ impl Render for Card {
                 .justify_center()
                 .px(px(40.))
                 .pt(px(28.))
-                .pb(px(48.))
+                .when(pin_header, |s| s.h_full())
+                .when(!pin_header, |s| s.pb(px(48.)))
                 .child(column)
                 .into_any_element()
         }
@@ -1401,6 +1524,132 @@ pub(super) mod tests {
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
         probe::take()
+    }
+
+    /// The title names the wider audience even when the row says otherwise and the preview
+    /// is replaced by the raw message or the editor.
+    #[gpui::test]
+    fn broadcast_is_visible_in_the_preview_raw_and_editor(cx: &mut TestAppContext) {
+        let (card, cx) = opened_with(cx, 0, |v| {
+            v["action"]["payload"]["broadcast"] = Value::Bool(true);
+        });
+        let check = |card: &Card, cx: &App| {
+            assert_eq!(card.edited_payload(cx).unwrap()["broadcast"], true);
+            assert!(card.approval(cx).is_some());
+            assert_eq!(title(&card.proposal, None), "Reply in thread and channel");
+            let meta = card.meta(&card.facts(&TimeZone::UTC, cx), cx);
+            assert_eq!(meta, ["Slack", "#team-payments", "to Dana", "as @zzz"]);
+        };
+        card.read_with(cx, check);
+        card.update(cx, |c, cx| c.set_view(true, false, false, cx));
+        redrawn(cx);
+        assert!(cx.debug_bounds("raw").is_some());
+        card.read_with(cx, check);
+        card.update_in(cx, |c, w, cx| c.edit(w, cx));
+        card.read_with(cx, check);
+    }
+
+    #[gpui::test]
+    fn editing_from_raw_shows_the_editor_until_cancel(cx: &mut TestAppContext) {
+        let (card, cx) = opened(cx, 0);
+        card.update(cx, |c, cx| c.set_view(true, false, false, cx));
+        card.update_in(cx, |c, w, cx| c.edit(w, cx));
+        redrawn(cx);
+        assert!(cx.debug_bounds("raw").is_none());
+        assert!(cx.debug_bounds("reply-editor").is_some());
+        card.update(cx, |c, cx| c.cancel(cx));
+        redrawn(cx);
+        assert!(cx.debug_bounds("raw").is_some());
+    }
+
+    #[gpui::test]
+    fn a_retargeted_broadcast_draft_names_only_its_own_target(cx: &mut TestAppContext) {
+        let target = format!("slack:msg:{}", "W".repeat(502));
+        let (card, cx) = opened_with(cx, 0, |v| {
+            v["action"]["draft"] = serde_json::json!({
+                "base_revision": 1, "saved_at": "2026-12-15T11:20:00Z",
+                "payload": {"in":target, "broadcast":true, "text":"new text"}
+            });
+        });
+        card.read_with(cx, |c, cx| {
+            let zone = TimeZone::UTC;
+            let f = c.facts(&zone, cx);
+            assert_eq!(c.meta(&f, cx), ["Slack", &target, "as @zzz"]);
+            assert!(c.reply_watch().is_none());
+            assert_eq!(c.edited_payload(cx).unwrap()["in"], target);
+            let Some(Approval::EditAndApprove(sent)) = c.approval(cx) else {
+                panic!("draft")
+            };
+            assert_eq!(
+                sent.payload,
+                serde_json::json!({"in":target,"broadcast":true,"text":"new text"})
+            );
+            assert_eq!(
+                sent.payload_hash,
+                PayloadHash::of(
+                    "message.reply",
+                    &sent.payload,
+                    f.detail().unwrap().preconditions.as_map()
+                )
+                .unwrap()
+            );
+        });
+        let drawn = redrawn(cx);
+        assert!(!drawn.iter().any(|d| d.text.starts_with("Releaseis")));
+        let bounds = cx.debug_bounds("reply-destination").unwrap();
+        let preview = cx.debug_bounds("preview").unwrap();
+        assert!(bounds.size.height > px(20.) && bounds.right() <= preview.right());
+    }
+
+    #[gpui::test]
+    fn a_retargeted_broadcast_keeps_its_target_after_approval(cx: &mut TestAppContext) {
+        let (card, cx) = opened_with(cx, 0, |v| {
+            v["brief"]["what"]["revision"] = Value::from(2);
+            v["action"]["payload"] = serde_json::json!({"in":"slack:msg:another", "text":"Sent there", "broadcast":true});
+            let mut revision = v["action"]["revisions"][0].clone();
+            revision["payload"] = v["action"]["payload"].clone();
+            revision["revision"] = Value::from(2);
+            revision["by"] = serde_json::json!({"by":"you"});
+            v["action"]["revisions"]
+                .as_array_mut()
+                .unwrap()
+                .insert(0, revision);
+        });
+        card.read_with(cx, |c, cx| {
+            assert_eq!(
+                c.meta(&c.facts(&TimeZone::UTC, cx), cx),
+                ["Slack", "slack:msg:another", "as @zzz"]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_stale_broadcast_draft_cannot_change_the_current_audience(cx: &mut TestAppContext) {
+        let (card, cx) = opened_with(cx, 0, |v| {
+            v["brief"]["what"]["revision"] = Value::from(2);
+            v["action"]["draft"] = serde_json::json!({
+                "base_revision":1,"saved_at":"2026-12-15T11:20:00Z",
+                "payload":{"in":"slack:msg:another","text":"Old","broadcast":true}
+            });
+        });
+        card.read_with(cx, |c, cx| {
+            assert_eq!(title(c.proposal(), None), "Reply to Dana");
+            assert!(matches!(c.approval(cx), Some(Approval::Approve(_))));
+        });
+    }
+
+    #[gpui::test]
+    fn a_broadcast_without_a_place_uses_the_exact_message_ref(cx: &mut TestAppContext) {
+        let (card, cx) = opened_with(cx, 0, |v| {
+            v["brief"]["place"] = Value::Null;
+            v["action"]["payload"]["broadcast"] = Value::Bool(true);
+        });
+        card.read_with(cx, |c, cx| {
+            assert!(
+                c.meta(&c.facts(&TimeZone::UTC, cx), cx)
+                    .contains(&"slack:msg:C0123:1734259200.000100".to_owned())
+            );
+        });
     }
 
     /// A word wider than the line breaks inside itself, within the preview: every character

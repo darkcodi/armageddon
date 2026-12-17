@@ -13,9 +13,26 @@ use crate::inbox::reactions;
 /// The longest title a bridge's own label makes, as the local API bounds a label.
 const LABEL_CHARS: usize = armageddon_proto::limits::MAX_LABEL_CHARS;
 
+/// The card has the exact payload, including any current draft. A row has only a gist,
+/// which can keep the audience even when a cut ref would no longer parse.
+pub(super) fn reply(proposal: &Proposal) -> Option<&serde_json::Value> {
+    let What::Action(a) = &proposal.brief.what else {
+        return None;
+    };
+    (a.kind.as_str() == "message.reply")
+        .then(|| proposal.action.as_ref().map_or(&a.gist, |d| &d.payload))
+}
+
+pub(super) fn broadcast(proposal: &Proposal) -> bool {
+    reply(proposal).is_some_and(|p| p["broadcast"] == true)
+}
+
 /// `proposal`'s title. `hello` is its bridge's, for the label of a kind the app doesn't know and
 /// for whether an assignee is you.
 pub fn title(proposal: &Proposal, hello: Option<&HelloFacts>) -> String {
+    if broadcast(proposal) {
+        return "Reply in thread and channel".to_owned();
+    }
     let brief = &proposal.brief;
     let action = match &brief.what {
         What::Action(action) => action,
@@ -172,6 +189,27 @@ mod tests {
             a.name = Some(account.to_owned());
         }
         hello
+    }
+
+    #[test]
+    fn only_a_true_broadcast_on_a_reply_names_the_channel() {
+        for value in [Value::Null, json!(false), json!(true)] {
+            let payload = json!({"in":"slack:msg:C1:1.2","text":"broadcast","broadcast":value});
+            let p = proposal("message.reply", payload, dana(), None);
+            let want = if value == true {
+                "Reply in thread and channel"
+            } else {
+                "Reply to Dana"
+            };
+            assert_eq!(title(&p, None), want);
+        }
+        let vendor = proposal(
+            "acknowledge_incident",
+            json!({"broadcast":true}),
+            dana(),
+            None,
+        );
+        assert_eq!(title(&vendor, None), "acknowledge_incident");
     }
 
     #[test]

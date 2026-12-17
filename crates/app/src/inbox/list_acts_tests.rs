@@ -261,6 +261,225 @@ fn approve_sends_the_revision_shown_and_its_answer_replaces_the_row(cx: &mut Tes
     ));
 }
 
+fn reply_hash(payload: &Value) -> Value {
+    let fixture = cards();
+    let base = fixture.api.proposals[0].action.as_ref().unwrap();
+    json!(
+        armageddon_proto::PayloadHash::of("message.reply", payload, base.preconditions.as_map())
+            .unwrap()
+    )
+}
+
+#[gpui::test]
+fn a_broadcast_stays_in_view_while_scrolling_to_approve(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(
+        id(1),
+        |p| {
+            if p.brief.id == id(1) {
+                p.brief.about.as_mut().unwrap().display_name = Some("a".repeat(200));
+                p.brief.place.as_mut().unwrap().label = "p".repeat(200);
+                let detail = p.action.as_mut().unwrap();
+                detail.payload["broadcast"] = json!(true);
+                detail.payload["text"] = json!("A long raw reply.\n".repeat(70));
+            }
+        },
+        |_| {},
+        cx,
+    );
+    cx.simulate_resize(size(px(1024.), px(680.)));
+    let card = rig.card(cx);
+    card.update(cx, |c, cx| c.set_view(true, false, false, cx));
+    cx.run_until_parked();
+    let title = cx.debug_bounds("Reply in thread and channel").unwrap();
+    let destination = cx.debug_bounds("reply-destination").unwrap();
+    assert!(title.left() >= px(320.) && title.right() <= px(1024.) && title.top() >= px(0.));
+    assert_eq!(title.size.height, px(28.));
+    assert!(cx.debug_bounds("Thread + channel").is_some());
+    let approve = format!("{}-approve", id(1)).leak();
+    let start = cx.debug_bounds(approve).unwrap();
+    assert!(start.top() > px(680.));
+    cx.simulate_event(gpui::ScrollEvent {
+        position: gpui::point(px(700.), px(420.)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-3000.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let button = cx.debug_bounds(approve).unwrap();
+    assert!(
+        button.bottom() <= px(680.) && button.top() > title.bottom(),
+        "{button:?}"
+    );
+    assert_eq!(cx.debug_bounds("Reply in thread and channel"), Some(title));
+    assert_eq!(cx.debug_bounds("reply-destination"), Some(destination));
+    cx.simulate_click(button.center(), gpui::Modifiers::none());
+    rig.after("proposals.approve", 1, cx);
+    let mut expected = cards().api.proposals[0]
+        .action
+        .as_ref()
+        .unwrap()
+        .payload
+        .clone();
+    expected["broadcast"] = json!(true);
+    expected["text"] = json!("A long raw reply.\n".repeat(70));
+    assert_eq!(
+        rig.sent("proposals.approve")[0].params,
+        json!({"id":id(1),"revision":1,"payload_hash":reply_hash(&expected)})
+    );
+}
+
+fn draft_reply(p: &mut Proposal, original: bool, draft: bool) {
+    if p.brief.id != id(1) {
+        return;
+    }
+    let detail = p.action.as_mut().unwrap();
+    detail.payload["broadcast"] = json!(original);
+    let mut payload = detail.payload.clone();
+    payload["broadcast"] = json!(draft);
+    payload["text"] = json!("As drafted");
+    detail.draft = Some(
+        serde_json::from_value(json!({
+            "base_revision":1,"payload":payload,"saved_at":"2026-12-15T11:20:00Z"
+        }))
+        .unwrap(),
+    );
+}
+
+fn approve_reply_draft(broadcast: bool, edit: bool, cx: &mut TestAppContext) {
+    let (rig, cx) = rig(
+        id(1),
+        move |p| draft_reply(p, !broadcast, broadcast),
+        |_| {},
+        cx,
+    );
+    let mut row = rig.row(1, cx).unwrap();
+    if let What::Action(a) = &mut row.what {
+        a.gist["broadcast"] = json!(!broadcast);
+    }
+    rig.push_row(row, cx);
+    let mut payload = cards().api.proposals[0]
+        .action
+        .as_ref()
+        .unwrap()
+        .payload
+        .clone();
+    payload["broadcast"] = json!(broadcast);
+    payload["text"] = json!("As drafted");
+    if edit {
+        type_reply(&rig, cx);
+        payload["text"] = json!(format!("As drafted{KEPT}"));
+    }
+    assert_eq!(cx.debug_bounds("Thread + channel").is_some(), broadcast);
+    assert_eq!(
+        cx.debug_bounds("Reply in thread and channel").is_some(),
+        broadcast
+    );
+    if edit {
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        });
+    } else {
+        cx.simulate_keystrokes("a");
+    }
+    rig.after("proposals.edit_and_approve", 1, cx);
+    assert!(rig.sent("proposals.approve").is_empty());
+    assert_eq!(
+        rig.sent("proposals.edit_and_approve")[0].params,
+        json!({
+            "id":id(1),"base_revision":1,"payload":payload,"payload_hash":reply_hash(&payload)
+        })
+    );
+}
+
+#[gpui::test]
+fn a_broadcast_draft_is_shown_and_hashed_when_approved_with_a(cx: &mut TestAppContext) {
+    approve_reply_draft(true, false, cx);
+}
+
+#[gpui::test]
+fn an_edited_broadcast_draft_keeps_its_audience_and_target(cx: &mut TestAppContext) {
+    approve_reply_draft(true, true, cx);
+}
+
+#[gpui::test]
+fn a_thread_only_draft_replaces_a_broadcast_revision(cx: &mut TestAppContext) {
+    approve_reply_draft(false, false, cx);
+}
+
+#[gpui::test]
+fn a_broadcast_countdown_uses_the_committed_revision_instead_of_the_draft(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(id(1), |p| draft_reply(p, true, false), |_| {}, cx);
+    let mut row = rig.row(1, cx).unwrap();
+    row.state = rig.row(5, cx).unwrap().state;
+    if let What::Action(a) = &mut row.what {
+        a.gist["broadcast"] = json!(true);
+    }
+    rig.push_row(row, cx);
+    let card = rig.card(cx);
+    assert!(card.read_with(cx, |c, cx| c.approval(cx).is_none()
+        && c.draft().is_none()
+        && c.edited_payload(cx).unwrap()["broadcast"] == true));
+    assert!(cx.debug_bounds("Reply in thread and channel").is_some());
+    cx.simulate_keystrokes("c");
+    rig.after("proposals.cancel_countdown", 1, cx);
+    assert_eq!(
+        rig.sent("proposals.cancel_countdown")[0].params,
+        json!({"id":id(1)})
+    );
+}
+
+#[gpui::test]
+fn a_new_broadcast_countdown_names_its_audience_while_detail_loads(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(id(1), |_| {}, |_| {}, cx);
+    rig.fake.silence("proposals.get");
+    rig.hold.store(true, Ordering::SeqCst);
+    let mut row = rig.row(1, cx).unwrap();
+    row.state = rig.row(5, cx).unwrap().state;
+    if let ProposalState::CountingDown { approval, .. } = &mut row.state {
+        approval.revision = 2;
+    }
+    if let What::Action(a) = &mut row.what {
+        a.revision = 2;
+        a.gist = json!({"broadcast":true,"in":"slack:msg:C0123:1.2"});
+        a.gist_cut = true;
+    }
+    assert_eq!(row_title(&row, &[]), "Thread + channel");
+    let requests = rig.sent("proposals.get").len();
+    rig.push_row(row.clone(), cx);
+    assert!(cx.debug_bounds("Reply in thread and channel").is_some());
+    assert_eq!(
+        rig.card(cx)
+            .read_with(cx, |c, _| c.reply_target().map(str::to_owned)),
+        Some("slack:msg:C0123:1.2".to_owned())
+    );
+    assert!(
+        rig.card(cx)
+            .read_with(cx, |c, cx| c.outdated() && c.approval(cx).is_none())
+    );
+    assert!(rig.fake.wait_for("proposals.get", requests + 1));
+    let request = rig.sent("proposals.get").pop().unwrap();
+    let mut proposal = cards().api.proposals[0].clone();
+    proposal.brief = row;
+    proposal.action.as_mut().unwrap().payload = json!({
+        "in":"slack:msg:C0123:1.2","text":"The committed reply","broadcast":true
+    });
+    rig.fake
+        .send(&encode_line(&json!({"id":request.id,"result":proposal})).unwrap())
+        .unwrap();
+    let inbox = rig.inbox(cx);
+    until(cx, &[Watched::Inbox(inbox)], |cx| {
+        rig.card(cx).read_with(cx, |c, _| !c.outdated())
+    });
+    assert!(
+        rig.card(cx)
+            .read_with(cx, |c, cx| c.edited_payload(cx).unwrap()["text"]
+                == "The committed reply"
+                && c.reply_target() == Some("slack:msg:C0123:1.2"))
+    );
+    assert!(cx.debug_bounds("Reply in thread and channel").is_some());
+}
+
 /// A card showing a kept draft approves the draft's text (I1): `edit_and_approve` on the
 /// draft's base revision.
 #[gpui::test]

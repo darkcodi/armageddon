@@ -219,6 +219,7 @@ pub fn raw_source(f: &Facts) -> Option<String> {
 pub fn preview(f: &Facts, view: View, hooks: Hooks, cx: &App) -> AnyElement {
     let compact = view.compact;
     if view.raw
+        && hooks.editor.is_none()
         && let Some(raw) = raw_source(f)
     {
         let raw = div()

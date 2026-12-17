@@ -16,6 +16,28 @@ use gpui_component::{
 };
 use model::{Snapshot, Target, same_bridges};
 
+/// First run uses the same registration comparison and unambiguous rule
+/// names as Settings. It has no editor or write path.
+pub(crate) fn same_setup_bridges(left: &[Bridge], right: &[Bridge]) -> bool {
+    same_bridges(left, right)
+}
+
+pub(crate) fn setup_rows(rules: &Autonomy, bridges: &[Bridge]) -> Vec<(String, String, String)> {
+    let snapshot = Snapshot {
+        rules: rules.clone(),
+        bridges: bridges.to_vec(),
+    };
+    let kinds = rules.kinds.iter().map(|r| (Target::base(r), r.level));
+    let scopes = rules.overrides.iter().map(|r| (Target::scoped(r), r.level));
+    kinds
+        .chain(scopes)
+        .map(|(target, level)| {
+            let names = snapshot.names(&target);
+            (names.title, names.subtitle, model::level_name(level))
+        })
+        .collect()
+}
+
 #[derive(Default, PartialEq, Eq)]
 enum Pending {
     #[default]

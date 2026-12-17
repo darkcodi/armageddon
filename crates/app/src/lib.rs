@@ -10,6 +10,7 @@ pub mod chrome;
 pub mod clock;
 pub mod dialogs;
 pub mod emoji;
+mod first_run;
 pub mod fixture;
 pub mod identity;
 pub mod inbox;

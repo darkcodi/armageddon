@@ -6,7 +6,7 @@
 pub mod add_dialog;
 mod agents;
 mod attention;
-mod autonomy;
+pub(crate) mod autonomy;
 mod bridge_pages;
 pub mod form_view;
 pub mod log_view;

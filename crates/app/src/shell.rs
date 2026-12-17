@@ -62,6 +62,7 @@ pub enum Row {
 }
 
 pub struct Shell {
+    setup: Option<Entity<crate::first_run::Setup>>,
     /// What the shell was opened with: a fixture's, or empty. The daemon's state, once the
     /// app's store has any, is laid over it.
     base: Snapshot,
@@ -107,6 +108,7 @@ impl Shell {
             None => snapshot.clone(),
         };
         let mut shell = Self {
+            setup: crate::first_run::open(cx),
             base: snapshot,
             snapshot: shown,
             place: Place::Inbox,
@@ -155,6 +157,18 @@ impl Shell {
     /// Watches for the focused element going away (a button that goes when pressed, a card
     /// replaced): with the Inbox showing, the keys go to its list.
     pub fn watch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(setup) = &self.setup {
+            cx.observe_in(setup, window, |shell, setup, window, cx| {
+                if setup.read(cx).done() {
+                    shell.setup = None;
+                    if !gpui_component::WindowExt::has_active_dialog(window, cx) {
+                        window.focus(&shell.first_focus(cx), cx);
+                    }
+                    cx.notify();
+                }
+            })
+            .detach();
+        }
         self.watch_streams(window, cx);
         self.watch_attention(window, cx);
         self.watch_palette(window, cx);
@@ -198,6 +212,9 @@ impl Shell {
 
     /// Where the window's focus goes first: the Inbox's list, so J and K work at once.
     pub fn first_focus(&self, cx: &App) -> FocusHandle {
+        if let Some(setup) = &self.setup {
+            return setup.read(cx).primary.clone();
+        }
         if self.place == Place::Inbox {
             self.inbox.read(cx).list_focus()
         } else if let Some(view) = &self.streams {
@@ -660,6 +677,9 @@ impl Focusable for Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(setup) = &self.setup {
+            return h_flex().id("onboarding").size_full().child(setup.clone());
+        }
         self.keep_focus_drawn(window, cx);
         self.reveal_focus(window);
         let narrow = self.triage || Self::is_narrow(window);

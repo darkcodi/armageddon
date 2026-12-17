@@ -57,6 +57,8 @@ pub enum Asking {
     AddBridge,
     Confirm(Confirming),
     Add(AddFrame),
+    /// Real Add from first run on this connection.
+    FirstBridge(u64),
     Form(FormFrame),
     /// The shown bridge's log, searching `query`, at its `n`th match.
     Log {
@@ -308,6 +310,7 @@ pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
     });
 
     if !fixture_run {
+        crate::first_run::install(cx);
         crate::notifications::install(cx);
     }
     if opening.main {
@@ -503,6 +506,9 @@ pub(crate) fn notice_open(
     still_current: impl FnOnce(&App) -> bool + 'static,
     cx: &mut App,
 ) -> bool {
+    if crate::first_run::active(cx) {
+        return false;
+    }
     use crate::notifications::Destination;
     use gpui_component::WindowExt as _;
     if let Destination::Bridge(id) = destination {
@@ -609,6 +615,34 @@ pub(crate) fn add_bridge(cx: &mut App) -> bool {
         .unwrap_or(false)
 }
 
+/// Reuse the Add dialog. An existing form or dialog keeps its page and input.
+pub(crate) fn first_bridge(connection: u64, cx: &mut App) -> bool {
+    use gpui_component::WindowExt as _;
+    let Some(windows) = cx.try_global::<Windows>() else {
+        return false;
+    };
+    if let Some((handle, view)) = windows.settings.clone()
+        && let Ok(added) = handle.update(cx, |_, window, cx| {
+            window.activate_window();
+            if view.read(cx).page() != &Page::Bridges || window.has_active_dialog(cx) {
+                return false;
+            }
+            view.update(cx, |v, cx| v.open_add(window, cx));
+            true
+        })
+    {
+        return added;
+    }
+    let opened = notice_new_settings(
+        Some(Page::Bridges),
+        Some(Asking::FirstBridge(connection)),
+        move |cx| crate::first_run::can_add(connection, cx),
+        cx,
+    );
+    report(opened, "Settings", false, cx);
+    true
+}
+
 /// [`open_settings`], then, when it opens, asks `dialog` over its page.
 fn open_settings_asking(page: Option<Page>, dialog: Option<Asking>, cx: &mut App) {
     let settings = cx.global::<Windows>().settings.clone();
@@ -650,6 +684,11 @@ fn notice_new_settings(
                     }
                     Asking::Confirm(dialog) => view.confirm(dialog, window, cx),
                     Asking::Add(frame) => view.open_add_at(frame, window, cx),
+                    Asking::FirstBridge(connection) => {
+                        if crate::first_run::can_add(connection, cx) {
+                            view.open_add(window, cx);
+                        }
+                    }
                     Asking::Form(frame) => view.show_form_frame(frame, window, cx),
                     Asking::Log { query, n } => {
                         if let Page::Bridge(id) = view.page().clone()

@@ -16,12 +16,11 @@
 //! **Stop is the reverse:** the API stops accepting and reading, and its calls in flight get
 //! 5 s; ingest stops; the topics task ends; the executor cuts its calls and records their
 //! answers (2 s); the bridges get SIGTERM, then SIGKILL after their grace (10 s); Links ends
-//! its tasks; the store closes last, and the locks go with the process.
+//! its tasks; the store closes last, then both locks are released.
 
-use std::fs::File;
+use std::fs::{File, TryLockError};
 use std::io;
 use std::net::SocketAddr;
-use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -134,10 +133,9 @@ impl StartError {
 }
 
 /// An exclusive `flock` on a file, held until dropped.
-struct Lock(#[allow(dead_code)] File);
+struct Lock(File);
 
 impl Lock {
-    #[allow(unsafe_code)]
     fn take(path: &Path) -> Result<Self, StartError> {
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -146,17 +144,26 @@ impl Lock {
             .mode(0o600)
             .open(path)
             .map_err(|e| StartError::Config(format!("{}: {e}", path.display())))?;
-        // SAFETY: the descriptor is the open file's, alive for the call.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-        if rc != 0 {
-            let e = io::Error::last_os_error();
-            return Err(if e.kind() == io::ErrorKind::WouldBlock {
-                StartError::AlreadyRunning(format!("{} is held", path.display()))
-            } else {
-                StartError::Other(format!("{}: {e}", path.display()))
-            });
+        match file.try_lock() {
+            Ok(()) => Ok(Self(file)),
+            Err(TryLockError::WouldBlock) => Err(StartError::AlreadyRunning(format!(
+                "{} is held",
+                path.display()
+            ))),
+            Err(TryLockError::Error(e)) => {
+                Err(StartError::Other(format!("{}: {e}", path.display())))
+            }
         }
-        Ok(Self(file))
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        // Between fork and exec a child can still hold the same open file description.
+        // Closing our descriptor alone would leave the next daemon locked out until exec.
+        if let Err(e) = self.0.unlock() {
+            tracing::warn!(error = %e, "couldn't release a daemon lock");
+        }
     }
 }
 
@@ -642,4 +649,38 @@ impl Running {
         tracing::info!("the daemon has stopped");
         drop(_locks);
     }
+}
+
+/// A fork before exec can keep both open file descriptions alive past shutdown.
+/// Duplicate them here so the test doesn't depend on the timing of a spawn.
+#[tokio::test]
+async fn daemon_locks_exclude_peers_until_stop_even_with_duplicate_descriptors()
+-> Result<(), Box<dyn std::error::Error>> {
+    use armageddon_core::secrets::MemorySecrets;
+
+    let dir = tempfile::tempdir()?;
+    let config = |data: &str, socket: &str| Config {
+        data_dir: dir.path().join(data),
+        socket: dir.path().join("run").join(socket),
+        listen: ([127, 0, 0, 1], 0).into(),
+        secrets: Arc::new(MemorySecrets::new()),
+        timer: Arc::new(crate::timer::SystemTimer),
+        app_path: None,
+        tuning: Tuning::default(),
+    };
+    let running = Daemon::start(config("data", "api.sock")).await?;
+    let [socket, data] = &running._locks;
+    let inherited = [socket.0.try_clone()?, data.0.try_clone()?];
+    for peer in [config("data", "other.sock"), config("other", "api.sock")] {
+        assert!(matches!(
+            Daemon::start(peer).await,
+            Err(StartError::AlreadyRunning(_))
+        ));
+    }
+    running.stop().await;
+
+    let next = Daemon::start(config("data", "api.sock")).await?;
+    drop(inherited);
+    next.stop().await;
+    Ok(())
 }

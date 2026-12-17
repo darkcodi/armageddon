@@ -10,6 +10,8 @@
 #[path = "api_m4/autonomy.rs"]
 mod autonomy;
 mod common;
+#[path = "api_m4/workstream.rs"]
+mod workstream;
 
 use armageddon_proto::local_api::autonomy::Autonomy;
 use armageddon_proto::local_api::dev::Proposed;

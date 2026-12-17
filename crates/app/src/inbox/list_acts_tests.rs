@@ -780,6 +780,52 @@ fn a_revision_changing_under_the_card_shows_before_anything_approves(cx: &mut Te
     assert_eq!(params["id"], json!(id(1)));
 }
 
+#[gpui::test]
+fn go_keys_in_an_edit_are_saved_verbatim_on_navigation(cx: &mut TestAppContext) {
+    use crate::shell::Place;
+
+    let (rig, cx) = rig(id(1), |_| {}, |_| {}, cx);
+    cx.simulate_keystrokes("e");
+    cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    });
+    cx.simulate_keystrokes("shift-p l e a s e space t r y space a g a i n");
+    assert_eq!(rig.shell.read_with(cx, |s, _| s.place()), Place::Inbox);
+    let card = rig.card(cx);
+    let edited = |cx: &mut VisualTestContext| {
+        card.read_with(cx, |c, cx| c.edited_payload(cx).unwrap()["text"].clone())
+    };
+    assert_eq!(edited(cx), "Please try again");
+    cx.simulate_keystrokes("space g i space g p space g v space g w space g");
+    assert_eq!(edited(cx), "Please try again gi gp gv gw g");
+    assert!(!cx.update(|w, _| w.has_pending_keystrokes()));
+    cx.simulate_keystrokes("backspace a");
+    assert_eq!(edited(cx), "Please try again gi gp gv gw a");
+    assert!(rig.sent("proposals.save_draft").is_empty());
+    assert!(rig.sent("proposals.approve").is_empty());
+    assert!(rig.sent("proposals.edit_and_approve").is_empty());
+
+    // The edit is still open, but the sidebar now has the keys.
+    cx.update(|window, cx| rig.shell.read(cx).row_focus(0).focus(window, cx));
+    assert!(card.read_with(cx, |c, _| c.editing()));
+    cx.simulate_keystrokes("g a");
+    assert_eq!(rig.shell.read_with(cx, |s, _| s.place()), Place::Agents);
+    assert!(rig.fake.wait_for("proposals.save_draft", 1));
+    let saves = rig.sent("proposals.save_draft");
+    assert_eq!(saves.len(), 1);
+    assert_eq!(saves[0].params["id"], json!(id(1)));
+    assert_eq!(
+        saves[0].params["payload"]["text"],
+        "Please try again gi gp gv gw a"
+    );
+    cx.simulate_keystrokes("g i");
+    assert_eq!(rig.shell.read_with(cx, |s, _| s.place()), Place::Inbox);
+    cx.simulate_keystrokes("g p");
+    assert_eq!(rig.shell.read_with(cx, |s, _| s.place()), Place::Pins);
+}
+
 /// E, typing, then Esc: the edit is kept as a draft and saved; the letters typed never act.
 #[gpui::test]
 fn esc_from_an_edit_saves_the_draft_and_typing_never_acts(cx: &mut TestAppContext) {

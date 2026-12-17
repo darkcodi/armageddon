@@ -1983,6 +1983,17 @@ pub(crate) mod tests {
         assert!(!has_dialog(cx));
     }
 
+    #[gpui::test]
+    async fn go_keys_are_text_in_a_bridge_name(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        cx.simulate_keystrokes("g a g i g p g v g w g");
+        assert_eq!(
+            flow(&a.dialog, cx, |d, _| d.add.fields().name.clone()),
+            "gagigpgvgwg"
+        );
+        assert!(!cx.update(|w, _| w.has_pending_keystrokes()));
+    }
+
     /// What is typed reaches the flow: the name as it is typed, and Continue disabled until
     /// the form is filled.
     #[gpui::test]

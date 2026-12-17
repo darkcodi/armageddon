@@ -64,6 +64,9 @@ actions!(
 
 /// The key context of the main window.
 pub const SHELL: &str = "Shell";
+/// GPUI checks !Input along the whole focus path. Even the first g must go straight
+/// to a focused field, without waiting for a possible second key.
+const GO_KEYS: &str = "Shell && !Input";
 /// The key context of a list of rows that Up and Down move through.
 pub const ROWS: &str = "Rows";
 /// The key context of the Inbox's list.
@@ -93,11 +96,11 @@ pub fn bind(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new(secondary!("alt-s"), ToggleSidebar, Some(SHELL)),
         KeyBinding::new(secondary!(","), OpenSettings, None),
-        KeyBinding::new("g i", GoInbox, Some(SHELL)),
-        KeyBinding::new("g a", GoAgents, Some(SHELL)),
-        KeyBinding::new("g p", GoPins, Some(SHELL)),
-        KeyBinding::new("g v", GoActivity, Some(SHELL)),
-        KeyBinding::new("g w", GoWorkstreams, Some(SHELL)),
+        KeyBinding::new("g i", GoInbox, Some(GO_KEYS)),
+        KeyBinding::new("g a", GoAgents, Some(GO_KEYS)),
+        KeyBinding::new("g p", GoPins, Some(GO_KEYS)),
+        KeyBinding::new("g v", GoActivity, Some(GO_KEYS)),
+        KeyBinding::new("g w", GoWorkstreams, Some(GO_KEYS)),
         KeyBinding::new("down", NextRow, Some(ROWS)),
         KeyBinding::new("up", PreviousRow, Some(ROWS)),
         KeyBinding::new("enter", Choose, Some(ROWS)),
@@ -146,4 +149,52 @@ pub fn tab_order<E: gpui::InteractiveElement>(element: E) -> E {
     element
         .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
         .on_action(|_: &FocusPrevious, window, cx| window.focus_prev(cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{
+        AppContext, Context, Entity, FocusHandle, InteractiveElement, IntoElement, ParentElement,
+        Render, TestAppContext, Window, div,
+    };
+    use gpui_component::command::{Command, CommandState};
+
+    struct Search {
+        focus: FocusHandle,
+        query: Entity<CommandState>,
+    }
+
+    impl Render for Search {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .key_context(SHELL)
+                .track_focus(&self.focus)
+                .child(Command::new(&self.query))
+        }
+    }
+
+    #[gpui::test]
+    fn go_keys_type_in_the_command_field_even_after_a_pending_prefix(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx).unwrap();
+            bind(cx);
+        });
+        let (search, cx) = cx.add_window_view(|window, cx| Search {
+            focus: cx.focus_handle(),
+            query: cx.new(|cx| CommandState::new(window, cx)),
+        });
+        cx.update(|w, cx| search.read(cx).focus.clone().focus(w, cx));
+        cx.simulate_keystrokes("g");
+        assert!(cx.update(|w, _| w.has_pending_keystrokes()));
+        let query = search.read_with(cx, |s, _| s.query.clone());
+        cx.update(|w, cx| query.update(cx, |q, cx| q.focus(w, cx)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("a");
+        assert_eq!(query.read_with(cx, |q, cx| q.query(cx)), "a");
+        cx.simulate_keystrokes("g a g i g p g v g w g");
+        assert_eq!(query.read_with(cx, |q, cx| q.query(cx)), "agagigpgvgwg");
+        assert!(!cx.update(|w, _| w.has_pending_keystrokes()));
+    }
 }

@@ -164,6 +164,9 @@ fn run_steps(conn: &mut Connection, check: bool) -> Result<(), StoreError> {
         .skip_while(|(n, _)| *n <= found)
     {
         tx.execute_batch(step)?;
+        if done == 20 {
+            proposals::upgrade_targets(&tx)?;
+        }
         tx.pragma_update(None, "user_version", done)?;
     }
     if check {

@@ -32,6 +32,7 @@ mod results;
 mod runs_migration;
 mod sources_migration;
 mod stale;
+mod stale_migration;
 mod suggest;
 mod suggest_migration;
 mod table;
@@ -397,6 +398,7 @@ pub(super) fn dump(store: &Store) -> Vec<String> {
         "workstreams",
         "proposals",
         "revisions",
+        "proposal_targets",
         "drafts",
         "approvals",
         "actions",
@@ -418,6 +420,7 @@ pub(super) fn dump(store: &Store) -> Vec<String> {
             .prepare(&format!(
                 "SELECT * FROM {table} ORDER BY {}",
                 match table {
+                    "proposal_targets" => "proposal_id, n",
                     "target_scopes" => "bridge_id, ref, role, scope",
                     "workstream_links" => "ref, workstream_id",
                     "workstream_events" => "workstream_id, event",

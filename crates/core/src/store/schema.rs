@@ -4,7 +4,7 @@
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19,
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1354,4 +1354,38 @@ CREATE INDEX briefing_waits ON watches (created_at, id)
   WHERE ended IS NULL AND workstream_id IS NOT NULL AND json_type(watch, '$.by') = 'object';
 CREATE INDEX briefing_coverage ON scan_reports (bridge_id, scope, window_to, window_from) WHERE status = 'complete';
 CREATE INDEX briefing_lapses ON lapses (from_at, seq) WHERE scope IS NULL;
+"#;
+
+/// V20. Event revisions give a target's edits a strict order even when clock readings tie.
+/// At creation the proposal already has its target and revision number, and the immutable
+/// revision row follows inside the transaction. Later the revision row comes first and
+/// the proposal adopts it together with any new target. The first observation of an
+/// absent target is still revision 1. Only a replacement makes the card stale.
+/// Existing current revisions are backfilled by `proposals::upgrade_targets`.
+const V20: &str = r#"
+CREATE TABLE proposal_targets (
+  proposal_id    TEXT NOT NULL,
+  n              INTEGER NOT NULL,
+  target         TEXT NOT NULL,
+  event_revision INTEGER NOT NULL CHECK (event_revision >= 1),
+  PRIMARY KEY (proposal_id, n),
+  FOREIGN KEY (proposal_id, n) REFERENCES revisions (proposal_id, n) DEFERRABLE INITIALLY DEFERRED
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER proposal_targets_never_change BEFORE UPDATE ON proposal_targets
+BEGIN SELECT RAISE(ABORT, 'a revision keeps its target'); END;
+CREATE TRIGGER proposal_targets_stay BEFORE DELETE ON proposal_targets
+BEGIN SELECT RAISE(ABORT, 'a revision keeps its target'); END;
+
+CREATE TRIGGER target_on_creation AFTER INSERT ON proposals
+WHEN NEW.target IS NOT NULL
+BEGIN
+  INSERT INTO proposal_targets VALUES (NEW.id, NEW.revision, NEW.target,
+    coalesce((SELECT revision FROM events WHERE bridge_id = NEW.bridge_id AND id = NEW.target), 1));
+END;
+CREATE TRIGGER target_on_revision AFTER UPDATE OF revision ON proposals
+WHEN NEW.revision <> OLD.revision AND NEW.target IS NOT NULL
+BEGIN
+  INSERT INTO proposal_targets VALUES (NEW.id, NEW.revision, NEW.target,
+    coalesce((SELECT revision FROM events WHERE bridge_id = NEW.bridge_id AND id = NEW.target), 1));
+END;
 "#;

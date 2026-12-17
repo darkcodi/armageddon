@@ -388,3 +388,216 @@ fn a_changed_target_keeps_the_outcome_on_restore_watch_fire_and_expiry() {
         );
     }
 }
+
+#[test]
+fn order_an_edit_at_the_same_instant_withdraws_a_countdown_before_wake() {
+    let mut store = world();
+    set(
+        &mut store,
+        "slack",
+        "message.reply",
+        None,
+        Level::Countdown { seconds: 60 },
+    )
+    .unwrap();
+    let id = reply(&mut store, "clock-tie");
+    let ProposalState::CountingDown { approval, .. } = state(&store, &id) else {
+        panic!()
+    };
+    let out = push(
+        &mut store,
+        "slack",
+        vec![dana("please do not reply")],
+        t("11:18"),
+    );
+    let woke = store.wake(t("11:19")).unwrap();
+    assert_eq!(count(&store, "actions"), 0);
+    assert!(woke.effects.is_empty() && out.effects.is_empty());
+    assert_stale(&store, &id, t("11:18"));
+    assert_eq!(out.stale, std::slice::from_ref(&id));
+    assert_eq!(
+        out.changed,
+        [Changed {
+            proposal: id,
+            key: approval.idempotency_key,
+            from: StateName::CountingDown,
+            to: StateName::Stale
+        }]
+    );
+    assert_eq!(count(&store, "countdowns"), 0);
+    assert_eq!(store.next_wake().unwrap(), None);
+}
+
+#[test]
+fn order_restore_uses_the_first_replacement_even_across_clock_rollback() {
+    let mut store = world();
+    let id = reply(&mut store, "clock-back");
+    store
+        .dismiss(&DismissProposal { id: id.clone() }, t("11:19"))
+        .unwrap();
+    push(&mut store, "slack", vec![dana("first edit")], t("11:17"));
+    push(&mut store, "slack", vec![dana("second edit")], t("11:16"));
+    store
+        .restore(&RestoreProposal { id: id.clone() }, t("11:20"))
+        .unwrap();
+    assert_stale(&store, &id, t("11:17"));
+}
+
+fn bases(store: &Store, id: &ProposalId) -> Vec<(u32, String, u32)> {
+    store
+        .connection()
+        .prepare(
+            "SELECT n,target,event_revision FROM proposal_targets
+        WHERE proposal_id=?1 ORDER BY n",
+        )
+        .unwrap()
+        .query_map([id.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn order_the_first_observation_of_an_absent_target_is_not_a_replacement() {
+    let mut store = world();
+    let mut params = dev(&previews()[0], "absent");
+    let new = "slack:msg:absent";
+    params.payload["in"] = json!(new);
+    let kinds = json!([decl("message.reply", &[]), decl("test.echo", &[])]);
+    store
+        .set_hello(&bridge("slack"), &hello("slack", kinds), t("11:17"))
+        .unwrap();
+    let id = store
+        .propose(&params, &Author::Dev, &Accept, t("11:18"))
+        .unwrap()
+        .0
+        .proposal;
+    assert_eq!(bases(&store, &id), [(1, new.into(), 1)]);
+    let first = message(new, "11:17", &[], "sam", "first");
+    let out = push(
+        &mut store,
+        "slack",
+        vec![first.clone(), first.clone()],
+        t("11:18"),
+    );
+    assert!(out.stale.is_empty());
+    assert_eq!(state(&store, &id), ProposalState::Pending);
+    let mut gone = first;
+    gone["deleted"] = true.into();
+    push(&mut store, "slack", vec![gone], t("11:16"));
+    assert_eq!(
+        state(&store, &id),
+        ProposalState::Stale {
+            since: t("11:16").into(),
+            changed: new.try_into().unwrap()
+        }
+    );
+}
+
+#[test]
+fn order_a_manual_retarget_takes_the_new_targets_current_revision() {
+    let mut store = world();
+    let id = reply(&mut store, "retarget");
+    let mut root = dana("root edited before retarget");
+    root["id"] = THREAD.into();
+    push(&mut store, "slack", vec![root.clone()], t("11:30"));
+    set(
+        &mut store,
+        "slack",
+        "message.reply",
+        None,
+        Level::Countdown { seconds: 60 },
+    )
+    .unwrap();
+    let edit = edit_params(&store, &id, json!({"in":THREAD,"text":"To the root"}));
+    store.edit_and_approve(&edit, &Accept, t("11:20")).unwrap();
+    assert_eq!(
+        bases(&store, &id),
+        [(1, DANA.into(), 1), (2, THREAD.into(), 2)]
+    );
+    push(
+        &mut store,
+        "slack",
+        vec![dana("old target changed"), root.clone()],
+        t("11:20"),
+    );
+    assert_eq!(state(&store, &id).name(), StateName::CountingDown);
+    root["text"] = "root edited after retarget".into();
+    push(&mut store, "slack", vec![root], t("11:19"));
+    assert_eq!(
+        state(&store, &id),
+        ProposalState::Stale {
+            since: t("11:19").into(),
+            changed: THREAD.try_into().unwrap()
+        }
+    );
+    assert!(store.wake(t("11:21")).unwrap().effects.is_empty());
+    assert_eq!(count(&store, "actions"), 0);
+    for sql in [
+        "UPDATE proposal_targets SET event_revision=9",
+        "DELETE FROM proposal_targets",
+    ] {
+        assert!(store.connection().execute(sql, []).is_err());
+    }
+}
+
+#[test]
+fn order_an_agent_redraft_during_deferral_starts_at_what_it_read() {
+    for again in [false, true] {
+        let mut store = world();
+        let s = agent::drafter(&mut store, "11:10", None);
+        let draft = |store: &mut Store, key, at| {
+            store
+                .propose_as_agent(&s.id, &dev(&previews()[0], key), &Accept, t(at))
+                .unwrap()
+                .0
+        };
+        let id = draft(&mut store, "one", "11:18").proposal;
+        defer(
+            &mut store,
+            &id,
+            json!({"on":"time","at":"2026-12-15T12:00:00Z"}),
+            t("11:19"),
+        );
+        push(
+            &mut store,
+            "slack",
+            vec![dana("before revision two")],
+            t("11:30"),
+        );
+        assert_eq!(draft(&mut store, "two", "11:20").proposal, id);
+        assert_eq!(
+            bases(&store, &id),
+            [(1, DANA.into(), 1), (2, DANA.into(), 2)]
+        );
+        if again {
+            push(
+                &mut store,
+                "slack",
+                vec![dana("after revision two")],
+                t("11:19"),
+            );
+        }
+        let woke = store.wake(t("12:00")).unwrap();
+        assert_eq!(woke.returned, std::slice::from_ref(&id));
+        assert!(woke.effects.is_empty());
+        if again {
+            assert_stale(&store, &id, t("11:19"));
+        } else {
+            assert_eq!(state(&store, &id), ProposalState::Pending);
+        }
+    }
+}
+
+#[test]
+fn order_a_watch_returns_stale_even_when_the_clock_runs_back() {
+    let mut store = world();
+    let id = reply(&mut store, "watch");
+    defer(&mut store, &id, until_dana_replies(), t("11:19"));
+    push(&mut store, "slack", vec![dana("edited")], t("11:16"));
+    let answer = message("slack:msg:watch", "11:21", &[], "U0DANA", "OK");
+    let out = push(&mut store, "slack", vec![answer], t("11:21"));
+    assert_eq!(out.returned, std::slice::from_ref(&id));
+    assert!(out.effects.is_empty());
+    assert_stale(&store, &id, t("11:16"));
+}

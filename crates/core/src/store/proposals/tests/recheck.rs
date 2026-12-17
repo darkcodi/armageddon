@@ -492,3 +492,37 @@ fn finish_compares_the_registration_and_session_and_enforces_never() {
         assert_eq!(before, dump(&store));
     }
 }
+
+#[test]
+fn order_a_recheck_covers_exactly_the_event_revision_it_read() {
+    let (mut store, id) = stale_card();
+    let basis = store.prepare_recheck(&id).unwrap();
+    store
+        .finish_recheck(&basis, &words(), &Accept, t("11:30"))
+        .unwrap();
+    let n: u32 = store
+        .connection()
+        .query_row(
+            "SELECT event_revision FROM proposal_targets
+        WHERE proposal_id=?1 AND n=2 AND target=?2",
+            rusqlite::params![id.as_str(), DANA],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 2);
+    edit(&mut store);
+    assert_eq!(get(&store, &id).brief.state, ProposalState::Pending);
+    push(
+        &mut store,
+        "slack",
+        vec![dana("Edited at the same instant")],
+        t("11:30"),
+    );
+    assert_eq!(
+        get(&store, &id).brief.state,
+        ProposalState::Stale {
+            since: t("11:30").into(),
+            changed: DANA.try_into().unwrap()
+        }
+    );
+}

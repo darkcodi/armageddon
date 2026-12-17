@@ -5,11 +5,9 @@
 //! or reacted to, the ticket, the change. Only its own bridge says what its target is (SPEC
 //! §6.2). A new message in the thread is not a change to it; an edit or a delete is.
 //!
-//! **Changed after the current revision was made**: the store keeps each replaced revision of an
-//! event in `event_revisions`, with `replaced_at`, when it learned of the next, a tombstone
-//! included. The target changed when one was replaced after the current revision's `created_at`;
-//! `since` is the first such time and `changed` the target ([`changed`]). A revision made after
-//! that, a redraft, rests on what it saw.
+//! Each proposal revision remembers the target event revision it saw. Its history entry in
+//! `event_revisions` appears on the very first replacement, including a tombstone. That entry's
+//! `replaced_at` is the time to show, even if the clock stood still or went backwards.
 //!
 //! **Where it applies:**
 //! - at ingest, as the change arrives: a `pending` card becomes stale; one `counting_down` has
@@ -21,9 +19,12 @@
 //! Approving and `edit_and_approve` refuse a stale card (`APPROVABLE`); `proposals.recheck`
 //! redrafts it (M6). No Activity item: nothing was decided.
 
+mod upgrade;
+pub(in crate::store) use upgrade::upgrade_targets;
+
 use armageddon_proto::local_api::{ProposalId, ProposalState};
 use armageddon_proto::{BridgeId, Event, Ref};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use super::workstreams::{Arrived, touch};
 use super::{Kind, Row, StoreError, checked, countdown, load, set_state};
@@ -37,21 +38,22 @@ pub(super) const RESTING_ON: &str = "SELECT id FROM proposals
                                        AND state_name IN ('pending', 'counting_down')
                                      ORDER BY seq";
 /// When `?1`'s target first changed after its current revision was made, and what it is.
-pub(super) const CHANGED: &str = "SELECT p.target, min(v.replaced_at) FROM proposals p
-                                  JOIN revisions r ON r.proposal_id = p.id AND r.n = p.revision
-                                  JOIN events e ON e.bridge_id = p.bridge_id AND e.id = p.target
-                                  JOIN event_revisions v ON v.event = e.rowid
-                                  WHERE p.id = ?1 AND v.replaced_at > r.created_at";
+pub(super) const CHANGED: &str = "SELECT t.target, v.replaced_at FROM proposals p
+    JOIN proposal_targets t ON t.proposal_id = p.id AND t.n = p.revision
+    JOIN events e ON e.bridge_id = p.bridge_id AND e.id = t.target
+    JOIN event_revisions v ON v.event = e.rowid AND v.revision = t.event_revision
+    WHERE p.id = ?1";
 
 /// The stale state of `row`, if its target changed after its current revision was made.
 pub(super) fn changed(conn: &Connection, row: &Row) -> Result<Option<ProposalState>, StoreError> {
     if !matches!(row.what, Kind::Action { .. }) {
         return Ok(None);
     }
-    let (target, since): (Option<String>, Option<i64>) = conn
+    let first: Option<(String, i64)> = conn
         .prepare_cached(CHANGED)?
-        .query_row([row.id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    let (Some(target), Some(since)) = (target, since) else {
+        .query_row([row.id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((target, since)) = first else {
         return Ok(None);
     };
     let changed: Ref = checked("target", target)?;
@@ -102,17 +104,29 @@ pub(super) fn ingested(
         let Some(stale) = changed(conn, &row)? else {
             continue;
         };
-        match &row.state {
-            ProposalState::CountingDown { approval, .. } => {
-                countdown::withdraw(conn, &id, &approval.idempotency_key, &stale, now, out)?
-            }
-            _ => set_state(conn, &id, &stale, now)?,
-        }
-        if let Some(workstream) = &row.workstream {
-            touch(conn, workstream, now)?;
-            out.touched(workstream);
-        }
-        out.stale.push(id);
+        mark(conn, &row, &stale, now, out)?;
     }
+    Ok(())
+}
+
+fn mark(
+    conn: &Connection,
+    row: &Row,
+    stale: &ProposalState,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    let id = &row.id;
+    match &row.state {
+        ProposalState::CountingDown { approval, .. } => {
+            countdown::withdraw(conn, id, &approval.idempotency_key, stale, now, out)?
+        }
+        _ => set_state(conn, id, stale, now)?,
+    }
+    if let Some(workstream) = &row.workstream {
+        touch(conn, workstream, now)?;
+        out.touched(workstream);
+    }
+    out.stale.push(id.clone());
     Ok(())
 }

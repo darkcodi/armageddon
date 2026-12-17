@@ -76,6 +76,14 @@ pub(super) fn reviewer(conn: &Connection) -> Result<Option<RoleSettings>, StoreE
         .find(|r| r.role == AgentRole::Reviewer && r.at_once > 0))
 }
 
+pub(super) fn summarizer(conn: &Connection) -> Result<Option<RoleSettings>, StoreError> {
+    let (_, limits) = limits(conn)?;
+    Ok(limits
+        .roles
+        .into_iter()
+        .find(|r| r.role == AgentRole::Summarize && r.at_once > 0 && limits.total.at_once > 0))
+}
+
 fn read(conn: &Connection) -> Result<AgentSettings, StoreError> {
     let (revision, limits) = limits(conn)?;
     let investigator_ask = conn
@@ -139,6 +147,9 @@ impl Store {
             return Err(conflict(
                 "agent settings changed or their revision is exhausted",
             ));
+        }
+        if summarizer(&tx)?.is_none() {
+            tx.execute("DELETE FROM commitment_intake", [])?;
         }
         if !reviewing(&tx)? {
             tx.execute("UPDATE review_intake SET stage='stale',waiting=NULL WHERE stage IN ('intake','work','waiting','ready')",[])?;

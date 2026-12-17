@@ -14,6 +14,7 @@
 
 pub(super) mod asks;
 pub(super) mod assistant;
+pub(super) mod commitments;
 mod entries;
 pub(super) mod fetched;
 mod investigate;

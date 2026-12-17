@@ -11,6 +11,7 @@
 use armageddon_proto::Timestamp;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 
+use super::commitments::{self, WorkQueued};
 use super::review::ReviewId;
 use super::{AgentsError, conflict, invalid, ns, review};
 use armageddon_proto::local_api::workstreams::WorkstreamTitle;
@@ -201,15 +202,16 @@ pub(super) const RANGE: &str =
     "SELECT {EVENT_COLUMNS},e.change_seq, NULL,e.rowid,e.occurred_at,e.scope,e.subject
  FROM events e WHERE e.change_seq>?1 AND e.change_seq<=?2 ORDER BY e.change_seq LIMIT ?3";
 
-fn select_reviews(
+fn select_work(
     tx: &Transaction<'_>,
     after: i64,
     through: i64,
     select: &dyn Fn(&IntakeEvent) -> bool,
-) -> Result<Vec<ReviewId>, AgentsError> {
+    messages: bool,
+) -> Result<WorkQueued, AgentsError> {
     let mut stmt = tx.prepare_cached(&RANGE.replace("{EVENT_COLUMNS}", EVENT_COLUMNS))?;
     let mut rows = stmt.query(params![after, through, MAX_INTAKE_BATCH + 1])?;
-    let mut picks = Vec::new();
+    let mut picks = WorkQueued::default();
     let mut n = 0;
     while let Some(row) = rows.next()? {
         n += 1;
@@ -220,7 +222,10 @@ fn select_reviews(
         if select(&e)
             && let Some(id) = review::select(tx, &e)?
         {
-            picks.push(id);
+            picks.reviews.push(id);
+        }
+        if messages {
+            picks.commitments |= commitments::select(tx, e.seq)?;
         }
     }
     Ok(picks)
@@ -253,7 +258,7 @@ impl Store {
     /// events yet to come), or with an event outside what the batch read (at or below the
     /// cursor, or above `through`).
     pub fn record_triage(&mut self, w: &TriageWrite) -> Result<(), AgentsError> {
-        self.commit_triage(w, None).map(|_| ())
+        self.commit_triage(w, None, false).map(|_| ())
     }
 
     /// Select only by the deterministic triage rule. The callback receives
@@ -263,14 +268,26 @@ impl Store {
         w: &TriageWrite,
         select: impl Fn(&IntakeEvent) -> bool,
     ) -> Result<Vec<ReviewId>, AgentsError> {
-        self.commit_triage(w, Some(&select))
+        self.commit_triage(w, Some(&select), false)
+            .map(|p| p.reviews)
+    }
+
+    /// Select from the full committed range, including own messages
+    /// dropped by triage. The callback chooses reviews only.
+    pub fn record_triage_with_work(
+        &mut self,
+        w: &TriageWrite,
+        select_review: impl Fn(&IntakeEvent) -> bool,
+    ) -> Result<WorkQueued, AgentsError> {
+        self.commit_triage(w, Some(&select_review), true)
     }
 
     fn commit_triage(
         &mut self,
         w: &TriageWrite,
         select: Option<&dyn Fn(&IntakeEvent) -> bool>,
-    ) -> Result<Vec<ReviewId>, AgentsError> {
+        messages: bool,
+    ) -> Result<WorkQueued, AgentsError> {
         if w.record.len() > MAX_RECORD_BYTES {
             return Err(invalid(
                 "record",
@@ -306,9 +323,9 @@ impl Store {
             ));
         }
         let picks = if let Some(select) = select {
-            select_reviews(&tx, after, w.through, select)?
+            select_work(&tx, after, w.through, select, messages)?
         } else {
-            Vec::new()
+            WorkQueued::default()
         };
         let events = serde_json::to_string(&w.events)
             .map_err(|e| StoreError::decode("a record's events", e))?;

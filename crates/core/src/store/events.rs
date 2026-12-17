@@ -341,6 +341,7 @@ fn ingest_one(
         };
         let rowid = insert(tx, bridge, event, occurred_at, observed_at, now, late)?;
         proposals_ingested(tx, bridge, rowid, event, Arrived::New, clock, out)?;
+        super::agents::commitments::ingested(tx, event)?;
         return Ok(Ok(Outcome::Accepted));
     };
     let known = Known {

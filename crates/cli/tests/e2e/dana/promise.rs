@@ -91,16 +91,32 @@ async fn summaries(e: &E2e) -> Vec<LedgerEntry> {
         .collect()
 }
 
-// A charge can precede settlement. In particular, an empty workstream
-// before a decline commits would look just like a successful decline.
-fn settled(e: &E2e, run: &str, posted: &str) -> bool {
+// In this test database alone, observe how the guard left the queue.
+// Settlement deletes a claimed run directly. Failure and recovery first
+// mark it abandoned, even if the backend was successfully charged.
+fn observe_settlement(e: &E2e) {
+    rusqlite::Connection::open_with_flags(
+        e.data().join("armageddon.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .unwrap()
+    .execute_batch(
+        "CREATE TABLE fixture_finished (run TEXT PRIMARY KEY);
+         CREATE TRIGGER fixture_finish AFTER DELETE ON commitment_runs
+         WHEN OLD.state='claimed' AND OLD.members=1
+         BEGIN INSERT INTO fixture_finished VALUES(OLD.run); END;",
+    )
+    .unwrap();
+}
+
+fn settled(e: &E2e, run: &str, posted: &str, accepted: bool) -> bool {
     super::read_db(e)
         .query_row(
-            "SELECT EXISTS (SELECT 1 FROM commitment_runs
-                            WHERE run=?1 AND members=1 AND state='finished')
-                AND NOT EXISTS (SELECT 1 FROM commitment_intake
-                                WHERE bridge_id='slack' AND event_id=?2)",
-            [run, posted],
+            "SELECT EXISTS (SELECT 1 FROM fixture_finished WHERE run=?1)
+                AND NOT EXISTS (SELECT 1 FROM commitment_runs WHERE run=?1)
+                AND coalesce((SELECT stage FROM commitment_intake
+                              WHERE bridge_id='slack' AND event_id=?2),'')=?3",
+            [run, posted, if accepted { "published" } else { "" }],
             |row| row.get(0),
         )
         .unwrap()
@@ -132,6 +148,8 @@ async fn story(accept: bool) {
     let config = |e: &E2e| Config::InjectedCommitments(drivers(e, program.clone(), env.clone()));
     e.boot_with_agents(config(&e)).await;
     let mut app = e.api().await;
+    observe_settlement(&e);
+    app.ok("first_run.done", json!({})).await;
     let (bridge, calls) = slack(&e, &mut app, clock.clone()).await;
     let target = event(&mut app, MESSAGE).await.event;
     assert_eq!(target.kind.as_str(), "message.mention");
@@ -247,7 +265,7 @@ async fn story(accept: bool) {
                 let summary = rows.first()?;
                 let charge = summary.charge?;
                 let run = &summary.reservation.run;
-                settled(&e, run, posted).then(|| (run.clone(), charge))
+                settled(&e, run, posted, accept).then(|| (run.clone(), charge))
             },
         )
         .await;
@@ -261,6 +279,15 @@ async fn story(accept: bool) {
         assert_eq!(item.text, WORDS);
         assert_eq!(item.due.unwrap().to_string(), "2026-12-16");
     }
+    bridge.stop(Duration::from_secs(5)).await;
+    // The fixture started after Tuesday's slot. Read Wednesday's briefing
+    // once the first morning since setup is due.
+    timer.set(
+        TimeZone::system()
+            .to_ambiguous_timestamp(date(2026, 12, 16).at(8, 45, 0, 0))
+            .earlier()
+            .unwrap(),
+    );
     let briefing: Briefing =
         serde_json::from_value(app.ok("briefings.get", json!({"kind":"morning"})).await).unwrap();
     assert_eq!(briefing.promises.more, 0);
@@ -270,7 +297,6 @@ async fn story(accept: bool) {
         assert_eq!(row.workstream, sent.brief.workstream);
     }
 
-    bridge.stop(Duration::from_secs(5)).await;
     drop(app);
     e.stop().await;
     e.boot_with_agents(config(&e)).await;
@@ -279,7 +305,7 @@ async fn story(accept: bool) {
     let rows = summaries(&e).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].reservation.run, run);
-    assert!(settled(&e, &run, posted));
+    assert!(settled(&e, &run, posted, accept));
     e.stop().await;
     assert_eq!(
         std::fs::read_to_string(e.path("log/promise")).unwrap(),

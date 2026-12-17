@@ -123,10 +123,21 @@ impl<'a> Calendar<'a> {
         morning.into_iter().chain(end)
     }
 
+    // A fold just after midnight can put us back on a date that already ended.
+    fn rolled_back_from(&self, day: Date, now: Timestamp) -> Option<Date> {
+        let next = day.tomorrow().ok()?;
+        (self.start_of_day(next)? <= now).then_some(next)
+    }
+
     /// The slot from its instant up to the next enabled slot or local midnight, whichever
     /// comes first. The caller still checks scheduling eligibility and seen state.
     pub fn active(&self, now: Timestamp) -> Option<DueBriefing> {
-        self.slots(self.date(now))
+        let day = self.date(now);
+        // A return to yesterday cannot reopen a briefing that expired at midnight.
+        if self.rolled_back_from(day, now).is_some() {
+            return None;
+        }
+        self.slots(day)
             .filter(|slot| slot.at.as_jiff() <= now)
             .last()
     }
@@ -134,8 +145,12 @@ impl<'a> Calendar<'a> {
     /// Most recent possible slot of this kind at or before `now` under the current
     /// settings and zone. This is not evidence that it was actually scheduled.
     pub fn latest(&self, kind: BriefingKind, now: Timestamp) -> Option<DueBriefing> {
-        std::iter::successors(Some(self.date(now)), |d| d.yesterday().ok())
-            .take(SEARCH_DAYS + 1)
+        let day = self.date(now);
+        let past = std::iter::successors(Some(day), |d| d.yesterday().ok()).take(SEARCH_DAYS + 1);
+        // A slot before the rollback is still the latest, even on the later local date.
+        self.rolled_back_from(day, now)
+            .into_iter()
+            .chain(past)
             .flat_map(|day| self.slots(day))
             .find(|slot| slot.kind == kind && slot.at.as_jiff() <= now)
     }
@@ -157,10 +172,27 @@ impl<'a> Calendar<'a> {
             .into_iter()
             .filter(|_| self.works_on(day))
             .filter_map(|time| self.at(day, time));
+        // A clock transition can take us back across midnight. Wake at that jump,
+        // then at the second midnight, keeping the first occurrence for every slot.
+        let transition = self
+            .zone
+            .following(now)
+            .next()
+            .map(|change| change.timestamp())
+            .filter(|&at| self.date(at) != day);
+        let rollover = match self.rolled_back_from(day, now) {
+            Some(next) => self
+                .zone
+                .to_ambiguous_timestamp(next.at(0, 0, 0, 0))
+                .later()
+                .ok(),
+            None => self.end_of_day(day),
+        };
         self.slots(day)
             .map(|slot| slot.at.as_jiff())
             .chain(edges)
-            .chain(self.end_of_day(day))
+            .chain(rollover)
+            .chain(transition)
             .filter(|&at| at > now)
             .min()
     }

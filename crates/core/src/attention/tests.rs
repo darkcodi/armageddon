@@ -343,3 +343,33 @@ fn a_repeated_midnight_uses_its_first_occurrence() {
     assert_eq!(c.active(second).unwrap().at.as_jiff(), first);
     assert_eq!(c.next_wake(first), Some(ts("2027-11-07T09:00:00Z")));
 }
+
+#[test]
+fn a_fold_back_into_saturday_wakes_at_both_date_changes() {
+    let zone = TimeZone::posix("STD0DST,M3.2.0/0,M11.1.0/0:30").unwrap();
+    let mut settings = sunday("00:15", "01:45");
+    settings.working_hours.days.push(Weekday::Saturday);
+    settings.working_hours.from = clock("00:45");
+    settings.working_hours.to = clock("01:55");
+    let c = Calendar::new(&settings, &zone);
+    let rollback = ts("2027-11-06T23:30:00Z");
+    let second_midnight = ts("2027-11-07T00:00:00Z");
+    let morning = due(Morning, "2027-11-06T23:15:00Z");
+    let end = due(EndOfDay, "2027-11-07T01:45:00Z");
+
+    assert_eq!(c.next_wake(ts("2027-11-06T23:29:00Z")), Some(rollback));
+    assert_eq!(c.date(rollback), date(2027, 11, 6));
+    assert_eq!(
+        c.active(rollback),
+        None,
+        "Saturday ended at the first midnight"
+    );
+    assert_eq!(c.next_wake(rollback), Some(second_midnight));
+    assert_eq!(c.latest(Morning, rollback), Some(morning.clone()));
+    assert_eq!(c.next_briefing(rollback), Some(end));
+    assert_eq!(c.active(second_midnight), Some(morning));
+    assert_eq!(
+        c.next_wake(second_midnight),
+        Some(ts("2027-11-07T00:45:00Z"))
+    );
+}

@@ -62,6 +62,11 @@ impl Store {
             workstreams::next(&self.conn)?,
             crate::store::lapses::next(&self.conn)?,
             crate::store::agents::triage::next(&self.conn)?,
+            if self.incident_intake_enabled {
+                crate::store::agents::incident::next(&self.conn)?
+            } else {
+                None
+            },
         ]
         .into_iter()
         .flatten()
@@ -86,6 +91,9 @@ impl Store {
         workstreams::due(&tx, now, &mut out)?;
         crate::store::lapses::due(&tx, now, &mut out)?;
         crate::store::agents::triage::due(&tx, now)?;
+        if self.incident_intake_enabled {
+            crate::store::agents::incident::expire(&tx, now)?;
+        }
         let now = Timestamp::from(now);
         let due = keys(
             &tx,

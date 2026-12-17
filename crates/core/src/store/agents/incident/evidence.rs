@@ -9,16 +9,18 @@ use crate::{
 use armageddon_proto::{ScanStatus, local_api::ScopeHealth, scans::LastReport};
 use std::collections::HashSet;
 
-pub(super) const WINDOW: i64 = 1_800_000_000_000;
-const CHANGES: &str = "SELECT {EVENT_COLUMNS},length(CAST(e.event AS BLOB)) FROM events e
+pub(super) const WINDOW: i64 =
+    armageddon_proto::local_api::agents::incident::MAX_WINDOW_SECONDS as i64 * 1_000_000_000;
+pub(super) const CHANGES: &str =
+    "SELECT {EVENT_COLUMNS},length(CAST(e.event AS BLOB)) FROM events e
  WHERE e.bridge_id=?1 AND e.link_source=?2 AND e.subject=?3 AND e.occurred_at>=?4
  AND e.kind IN ('alert.fired','query.threshold_breached','alert.resolved')
  AND e.id<>?5 ORDER BY e.occurred_at LIMIT 101";
-const TRIGGER: &str = "SELECT {EVENT_COLUMNS} FROM events e WHERE e.change_seq=?1";
-const REPORTS: &str = "SELECT seq,window_from,window_to,status FROM scan_reports
+pub(super) const TRIGGER: &str = "SELECT {EVENT_COLUMNS} FROM events e WHERE e.change_seq=?1";
+pub(super) const REPORTS: &str = "SELECT seq,window_from,window_to,status FROM scan_reports
  WHERE bridge_id=?1 AND scope=?2 AND request_id IS NULL AND window_to>?3
  AND seq>?4 AND window_from<?5 LIMIT 513";
-const LAST: &str = "SELECT scan_id,status,received_at FROM scan_reports
+pub(super) const LAST: &str = "SELECT scan_id,status,received_at FROM scan_reports
  WHERE bridge_id=?1 AND scope=?2 AND seq>?3 AND request_id IS NULL ORDER BY seq DESC LIMIT 3";
 
 pub(super) fn changes(
@@ -91,15 +93,7 @@ fn coverage(
         }
         latest.push(status);
     }
-    let until: Option<i64> = conn
-        .prepare_cached(
-            "SELECT max(window_to) FROM scan_reports WHERE bridge_id=?1
-       AND scope=?2 AND request_id IS NULL AND seq>?3 AND status='complete'",
-        )?
-        .query_row(
-            params![bridge.as_str(), scope.as_str(), source.after_scan],
-            |r| r.get(0),
-        )?;
+    let until = source.complete_until;
     let input = HealthInput {
         latest: &latest,
         interval_seconds: source.interval,

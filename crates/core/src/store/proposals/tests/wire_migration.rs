@@ -16,8 +16,11 @@ macro_rules! undo_v39 {
         "DROP TRIGGER incident_watch;
 DROP TRIGGER incident_drop;
 DROP TRIGGER incident_reset;
+DROP TRIGGER incident_sender;
+DROP TRIGGER incident_sender_insert;
 DROP TRIGGER incident_no_hello;
 DROP TRIGGER incident_unavailable;
+DROP TRIGGER incident_route;
 DROP TRIGGER incident_policy;
 DROP TRIGGER incident_configured;
 DROP TRIGGER incident_disconnected;
@@ -30,6 +33,7 @@ DROP TRIGGER incident_scan;
 DROP TABLE incident_intake;
 DROP TABLE incident_watches;
 DROP INDEX incident_transitions;
+DROP INDEX incident_latest;
 DROP INDEX incident_reports;
 PRAGMA user_version = 38;"
     };

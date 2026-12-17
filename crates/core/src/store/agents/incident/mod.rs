@@ -111,7 +111,8 @@ pub(in crate::store) fn ingested(
         && e.request_id.is_none()
         && e.id.system() == "splunk"
         && e.fields.operations().is_ok()
-        && e.occurred_at.as_jiff() <= now;
+        && e.occurred_at.as_jiff() <= now
+        && e.observed_at.is_none_or(|t| t.as_jiff() <= now);
     let end = if !valid {
         "stale"
     } else if e.kind.as_str() == "alert.resolved" {
@@ -217,6 +218,8 @@ pub(super) fn select(
             proposals::incident_workstream(conn, bridge, e, source.identity, at.as_jiff(), out)?
         }
     };
+    // Keep the workstream even under pressure. Bound pending scan joins
+    // independently of the number of historic investigations.
     let stage = if bound.confirmed {
         "ready"
     } else if conn
@@ -271,6 +274,8 @@ impl Store {
         Ok(page)
     }
 
+    /// Private, consistent evidence for a ready generation. Missing,
+    /// expired or no longer eligible work returns None.
     pub fn incident_evidence(
         &self,
         key: &IncidentKey,
@@ -283,5 +288,70 @@ impl Store {
         let result = evidence::read(&tx, key, now.into())?;
         tx.commit()?;
         Ok(result)
+    }
+}
+
+// Expiry is latched by the same wake sweep as the triage cursor's records.
+// Bound each sweep and leave the next deadline due if there's more.
+const EXPIRING: &str = "SELECT seq FROM incident_intake INDEXED BY incident_expiry WHERE stage IN ('intake','waiting','ready')
+ AND expires<=?1 ORDER BY expires LIMIT 500";
+
+pub(in crate::store) fn expire(conn: &Connection, now: jiff::Timestamp) -> Result<(), StoreError> {
+    conn.prepare_cached(&format!(
+        "UPDATE incident_intake SET stage='expired' WHERE seq IN ({EXPIRING})"
+    ))?
+    .execute([crate::store::now_ns(now)?])?;
+    Ok(())
+}
+pub(in crate::store) fn next(conn: &Connection) -> Result<Option<i64>, StoreError> {
+    Ok(conn.query_row(
+        "SELECT min(expires) FROM incident_intake INDEXED BY incident_expiry WHERE stage IN ('intake','waiting','ready')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+#[test]
+fn investigation_read_and_invalidation_use_bounded_indexes() {
+    let s = crate::store::tests::blank();
+    let plans = [
+        (STAMP, "sqlite_autoindex_events"),
+        (END, "incident_active"),
+        (LINKS, "PRIMARY KEY"),
+        (PAGE, "incident_stage"),
+        (EXPIRING, "incident_expiry"),
+        (source::SOURCE, "PRIMARY KEY"),
+        (source::CHANNEL, "sqlite_autoindex_scopes"),
+        (evidence::CHANGES, "incident_transitions"),
+        (evidence::REPORTS, "incident_reports"),
+        (evidence::LAST, "incident_latest"),
+        (evidence::TRIGGER, "events_by_change"),
+        ("SELECT 1 FROM incident_intake WHERE confirmed=?1 AND stage='ready'", "incident_confirmed"),
+        ("SELECT seq FROM incident_intake WHERE bridge_id=?1 AND scope=?2 AND (scan_id IS NULL OR scan_id=?3)
+           AND confirmed IS NULL AND stage IN ('intake','waiting')", "incident_waiting"),
+    ];
+    for (sql, index) in plans {
+        let sql = sql.replace("{EVENT_COLUMNS}", crate::store::events::EVENT_COLUMNS);
+        let mut stmt = s
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let plan = stmt
+            .query_map(
+                rusqlite::params_from_iter(vec![0; stmt.parameter_count()]),
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains(index)
+                && !plan.contains("TEMP B-TREE")
+                && !plan
+                    .lines()
+                    .any(|l| l.starts_with("SCAN ") && !l.contains("VIRTUAL TABLE")),
+            "{sql}\n{plan}"
+        );
     }
 }

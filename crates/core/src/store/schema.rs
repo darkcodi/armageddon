@@ -2281,11 +2281,11 @@ BEGIN UPDATE incident_epoch SET generation=generation+1; END;
 /// is runnable. Existing watches start with no attributable scans.
 const V39: &str = r#"
 CREATE TABLE incident_watches (
- bridge_id TEXT NOT NULL, scope TEXT NOT NULL, after_scan INTEGER NOT NULL,
+ bridge_id TEXT NOT NULL, scope TEXT NOT NULL, since INTEGER, after_scan INTEGER NOT NULL, complete_until INTEGER,
  PRIMARY KEY(bridge_id,scope)
 ) STRICT, WITHOUT ROWID;
 INSERT INTO incident_watches
- SELECT bridge_id,scope,(SELECT coalesce(max(seq),0) FROM scan_reports) FROM scopes;
+ SELECT bridge_id,scope,declared_at,(SELECT coalesce(max(seq),0) FROM scan_reports),NULL FROM scopes;
 
 CREATE TABLE incident_intake (
  seq INTEGER PRIMARY KEY CHECK(seq>0),
@@ -2301,21 +2301,27 @@ CREATE TABLE incident_intake (
  CHECK(stage<>'ready' OR (confirmed IS NOT NULL AND workstream IS NOT NULL)),
  UNIQUE(bridge_id,event_id)
 ) STRICT;
+CREATE INDEX incident_waiting ON incident_intake(bridge_id,scope,scan_id)
+ WHERE confirmed IS NULL AND stage IN ('intake','waiting');
 CREATE INDEX incident_confirmed ON incident_intake(confirmed) WHERE confirmed IS NOT NULL;
 CREATE INDEX incident_stage ON incident_intake(stage,seq);
-CREATE INDEX incident_active ON incident_intake(bridge_id,scope,subject)
+CREATE INDEX incident_active ON incident_intake(bridge_id,subject,scope)
  WHERE stage IN ('intake','waiting','ready');
 CREATE INDEX incident_expiry ON incident_intake(expires)
  WHERE stage IN ('intake','waiting','ready');
+CREATE INDEX incident_by_mapping ON incident_intake(mapping) WHERE mapping IS NOT NULL;
+CREATE INDEX incident_stream ON incident_intake(workstream) WHERE stage IN ('intake','waiting','ready');
 CREATE INDEX incident_links ON incident_intake(subject,workstream)
  WHERE stage IN ('intake','waiting','ready');
 CREATE INDEX incident_transitions ON events(bridge_id,link_source,subject,occurred_at)
  WHERE kind IN ('alert.fired','query.threshold_breached','alert.resolved');
+CREATE INDEX incident_latest ON scan_reports(bridge_id,scope,seq) WHERE request_id IS NULL;
+
 CREATE INDEX incident_reports ON scan_reports(bridge_id,scope,window_to,seq) WHERE request_id IS NULL;
 
 CREATE TRIGGER incident_watch AFTER INSERT ON scopes
 BEGIN
- INSERT INTO incident_watches VALUES(NEW.bridge_id,NEW.scope,(SELECT coalesce(max(seq),0) FROM scan_reports));
+ INSERT INTO incident_watches VALUES(NEW.bridge_id,NEW.scope,NEW.declared_at,(SELECT coalesce(max(seq),0) FROM scan_reports),NULL);
 END;
 CREATE TRIGGER incident_drop AFTER DELETE ON scopes
 BEGIN
@@ -2326,9 +2332,20 @@ END;
 CREATE TRIGGER incident_reset AFTER UPDATE OF enabled,removing,link_source ON bridges
 WHEN NEW.enabled<>OLD.enabled OR NEW.removing<>OLD.removing OR NEW.link_source IS NOT OLD.link_source
 BEGIN
- UPDATE incident_watches SET after_scan=(SELECT coalesce(max(seq),0) FROM scan_reports)
+ UPDATE incident_watches SET complete_until=NULL,after_scan=(SELECT coalesce(max(seq),0) FROM scan_reports),
+   since=CASE WHEN NEW.link_source IS NOT OLD.link_source THEN NULL ELSE since END
  WHERE bridge_id=NEW.bridge_id;
  UPDATE incident_intake SET stage='stale' WHERE bridge_id=NEW.bridge_id AND stage IN ('intake','waiting','ready');
+END;
+-- set_hello replaces the private source identity before upserting
+-- the declaration. A retained scope may predate this sender.
+CREATE TRIGGER incident_sender AFTER UPDATE OF hello ON hellos
+BEGIN
+ UPDATE incident_watches SET since=NEW.received_at WHERE bridge_id=NEW.bridge_id AND since IS NULL;
+END;
+CREATE TRIGGER incident_sender_insert AFTER INSERT ON hellos
+BEGIN
+ UPDATE incident_watches SET since=NEW.received_at WHERE bridge_id=NEW.bridge_id AND since IS NULL;
 END;
 CREATE TRIGGER incident_no_hello AFTER DELETE ON hellos
 BEGIN
@@ -2339,6 +2356,12 @@ WHEN json_extract(NEW.hello,'$.state') IS NOT 'ok'
  OR json_extract(OLD.hello,'$.event_kinds','$.request_kinds') IS NOT json_extract(NEW.hello,'$.event_kinds','$.request_kinds')
 BEGIN
  UPDATE incident_intake SET stage='stale' WHERE bridge_id=NEW.bridge_id AND stage IN ('intake','waiting','ready');
+END;
+CREATE TRIGGER incident_route AFTER UPDATE OF hello ON hellos
+WHEN json_extract(NEW.hello,'$.state') IS NOT 'ok'
+BEGIN
+ UPDATE incident_intake SET stage='stale' WHERE stage IN ('intake','waiting','ready')
+ AND mapping IN (SELECT id FROM incident_searches WHERE json_extract(config,'$.channel.bridge')=NEW.bridge_id);
 END;
 CREATE TRIGGER incident_policy AFTER UPDATE OF revision ON agent_settings
 WHEN NEW.revision<>OLD.revision
@@ -2375,7 +2398,10 @@ END;
 
 -- A metadata refresh can change the observation without changing its seq.
 CREATE TRIGGER incident_edited AFTER UPDATE OF event ON events
-WHEN OLD.event IS NOT NEW.event OR OLD.link_source IS NOT NEW.link_source
+WHEN OLD.kind IN ('alert.fired','query.threshold_breached') AND (
+  OLD.link_source IS NOT NEW.link_source OR OLD.change_seq<>NEW.change_seq OR
+  json_remove(OLD.event,'$.observed_at','$.scan_id','$.raw') IS NOT
+  json_remove(NEW.event,'$.observed_at','$.scan_id','$.raw'))
 BEGIN
  UPDATE incident_intake SET stage='stale' WHERE bridge_id=OLD.bridge_id AND event_id=OLD.id
  AND stage IN ('intake','waiting','ready');
@@ -2389,6 +2415,9 @@ END;
 -- owns the event. No later backfill can repair a failed confirmation.
 CREATE TRIGGER incident_scan AFTER INSERT ON scan_reports
 BEGIN
+ UPDATE incident_watches SET complete_until=NEW.window_to
+ WHERE bridge_id=NEW.bridge_id AND scope=NEW.scope AND NEW.status='complete' AND NEW.request_id IS NULL
+ AND (complete_until IS NULL OR NEW.window_to>complete_until);
  UPDATE incident_intake SET
    stage=CASE WHEN NEW.received_at>=expires THEN 'expired'
               WHEN NEW.request_id IS NOT NULL OR NEW.status='failed'
@@ -2396,6 +2425,6 @@ BEGIN
               WHEN stage='waiting' THEN 'ready' ELSE stage END,
    confirmed=NEW.seq
  WHERE bridge_id=NEW.bridge_id AND scope=NEW.scope AND (scan_id IS NULL OR scan_id=NEW.scan_id)
- AND confirmed IS NULL AND stage IN ('intake','waiting','ready');
+ AND confirmed IS NULL AND stage IN ('intake','waiting');
 END;
 "#;

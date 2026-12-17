@@ -8,24 +8,25 @@ pub(super) struct Source {
     pub identity: Vec<u8>,
     pub since: i64,
     pub after_scan: i64,
+    pub complete_until: Option<i64>,
     pub interval: Option<u32>,
     pub settings: AgentSettings,
     pub mapping: Option<IncidentSearch>,
 }
 
-const SOURCE:&str="SELECT b.link_source,coalesce(nullif(b.link_source,x''),a.registration),
- max(s.declared_at,b.watched_since),w.after_scan,s.interval_seconds,h.hello
+pub(super) const SOURCE: &str = "SELECT b.link_source,coalesce(nullif(b.link_source,x''),a.registration),
+ max(w.since,s.declared_at,b.watched_since),w.after_scan,s.interval_seconds,h.hello,w.complete_until
  FROM bridges b JOIN hellos h ON h.bridge_id=b.bridge_id
  LEFT JOIN commitment_alias a ON a.bridge_id=b.bridge_id
  JOIN scopes s ON s.bridge_id=b.bridge_id JOIN incident_watches w ON w.bridge_id=b.bridge_id AND w.scope=s.scope
  JOIN events e ON e.bridge_id=b.bridge_id AND e.link_source=b.link_source AND e.scope=s.scope
  WHERE b.bridge_id=?1 AND s.scope=?2 AND e.id=?3 AND b.enabled=1 AND b.removing=0
- AND e.occurred_at>=max(s.declared_at,b.watched_since)";
+ AND e.occurred_at>=max(w.since,s.declared_at,b.watched_since)";
 
 const SEARCH: &str =
     "SELECT id,generation,config,channel_registration,retired,registration,saved_at
  FROM incident_searches WHERE bridge_id=?1";
-const CHANNEL:&str="SELECT 1 FROM bridges b JOIN hellos h ON h.bridge_id=b.bridge_id
+pub(super) const CHANNEL: &str = "SELECT 1 FROM bridges b JOIN hellos h ON h.bridge_id=b.bridge_id
  LEFT JOIN commitment_alias a ON a.bridge_id=b.bridge_id
  JOIN scopes s ON s.bridge_id=b.bridge_id WHERE b.bridge_id=?1 AND b.enabled=1 AND b.removing=0
  AND coalesce(nullif(b.link_source,x''),a.registration)=?2
@@ -53,7 +54,13 @@ pub(super) fn current(
     {
         return Ok(None);
     }
-    let settings = settings::read(conn)?;
+    let settings = match settings::read(conn) {
+        Ok(s) => s,
+        Err(
+            StoreError::Decode { .. } | StoreError::Sqlite(rusqlite::Error::QueryReturnedNoRows),
+        ) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     if settings.total.at_once == 0
         || !settings
             .roles
@@ -68,14 +75,16 @@ pub(super) fn current(
         since: row.get(2)?,
         after_scan: row.get(3)?,
         interval: row.get(4)?,
+        complete_until: row.get(6)?,
         settings,
         mapping: None,
     };
     let mut stmt = conn.prepare_cached(SEARCH)?;
     let mut rows = stmt.query([bridge.as_str()])?;
     if let Some(row) = rows.next()? {
-        let config: IncidentConfig =
-            serde_json::from_str(&row.get::<_, String>(2)?).map_err(|_| corrupt())?;
+        let Ok(config) = serde_json::from_str::<IncidentConfig>(&row.get::<_, String>(2)?) else {
+            return Ok(None);
+        };
         if config.subject == e.subject && config.scope == *scope {
             if row.get::<_, Option<String>>(4)?.is_some()
                 || row.get::<_, [u8; 16]>(5)? != source.registration
@@ -130,7 +139,12 @@ pub(super) fn binding(
         .prepare_cached(
             "SELECT registration,watched_since,settings_revision,mapping,generation,
       confirmed IS NOT NULL,workstream FROM incident_intake
-      WHERE seq=?1 AND stage=?2 AND expires>?3 AND occurred_at<=?3",
+      WHERE seq=?1 AND stage=?2 AND expires>?3 AND occurred_at<=?3
+      AND EXISTS(SELECT 1 FROM events e WHERE e.change_seq=incident_intake.seq
+        AND e.bridge_id=incident_intake.bridge_id AND e.id=incident_intake.event_id
+        AND e.revision=incident_intake.revision AND e.scope=incident_intake.scope
+        AND e.subject=incident_intake.subject AND e.occurred_at=incident_intake.occurred_at
+        AND e.deleted=0 AND e.request_id IS NULL AND e.received_at<=?3 AND e.observed_at<=?3)",
         )?
         .query_row(params![seq, stage, ns(at)?], |r| {
             Ok(Binding {

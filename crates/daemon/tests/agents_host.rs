@@ -336,20 +336,21 @@ async fn start_with_limit(
     scripts: Vec<Script>,
     max_line: usize,
 ) -> (Arc<FakeLauncher>, Record) {
-    let (launcher, record, _) = start_with_governor(h, scripts, max_line).await;
+    let runtime = FakeRuntime::new(scripts);
+    let record = runtime.record();
+    let (launcher, _) = start_with_driver(h, runtime, FakeInference::default(), max_line).await;
     (launcher, record)
 }
 
-async fn start_with_governor(
+async fn start_with_driver(
     h: &mut Harness,
-    scripts: Vec<Script>,
+    runtime: impl armageddon_agents::AgentRuntime + 'static,
+    inference: FakeInference,
     max_line: usize,
-) -> (Arc<FakeLauncher>, Record, Governor) {
+) -> (Arc<FakeLauncher>, Governor) {
     h.stop().await;
     let launcher = Arc::new(FakeLauncher::new(h.root.path()));
     let launch = launcher.clone();
-    let runtime = FakeRuntime::new(scripts);
-    let record = runtime.record();
     let mut config = h.config();
     config.tuning.dev = false;
     config.tuning.limits.max_line = max_line;
@@ -358,13 +359,13 @@ async fn start_with_governor(
         let _ = tx.send(gov.clone());
         Drivers {
             runtime: Arc::new(GovernedRuntime::new(runtime, gov)),
-            inference: Arc::new(FakeInference::new([])),
+            inference: Arc::new(inference),
             launcher: launch,
         }
     })));
     h.running = Some(Daemon::start(config).await.unwrap());
     h.base = format!("http://{}", h.daemon().local_addr());
-    (launcher, record, rx.await.unwrap())
+    (launcher, rx.await.unwrap())
 }
 
 async fn disconnect_after_dispatch(h: &Harness, method: &str, params: Value) {

@@ -342,3 +342,188 @@ fn a_stored_nonce_is_exactly_sixteen_hex_pairs() {
         assert!(serde_json::from_value::<Nonce>(malformed.into()).is_err());
     }
 }
+
+// Queue one store call behind a held writer, then lose the waiting task before the commit.
+async fn drop_waiter(handle: &crate::store::StoreHandle, call: impl Future) {
+    let (release, gate) = std::sync::mpsc::channel();
+    let (entered, ready) = tokio::sync::oneshot::channel();
+    let writer = handle.clone();
+    let held = tokio::spawn(async move {
+        writer
+            .call(move |_| {
+                entered.send(()).unwrap();
+                gate.recv_timeout(Duration::from_secs(10)).unwrap();
+                Ok(())
+            })
+            .await
+            .unwrap();
+    });
+    tokio::time::timeout(Duration::from_secs(10), ready)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::select! {
+        biased;
+        _ = call => panic!("writer still held"),
+        () = std::future::ready(()) => {}
+    }
+    release.send(()).unwrap();
+    held.await.unwrap();
+    handle.call(|_| Ok(())).await.unwrap();
+}
+
+#[tokio::test]
+async fn panel_publication_survives_dropped_waiters_and_is_silent_on_replay_and_rollback() {
+    use crate::changes::{Changes, Dirty};
+    use armageddon_agents::host::{
+        AskAdapter, AssistantFinish, AssistantOutcome, AssistantPreview, Submitted,
+    };
+    use armageddon_agents::mcp::RunRef;
+    use armageddon_core::token::mask_all;
+    use armageddon_proto::local_api::agents::assistant::{Ask, AskSelection, AskTurn};
+    use armageddon_proto::local_api::agents::transcript::EntryWhat;
+    let (thread, handle) = StoreThread::spawn(Store::open_in_memory().unwrap(), 8).unwrap();
+    let changes = Arc::new(Changes::default());
+    let store = CoreStore::with_changes(handle.clone(), changes.clone());
+    let adapter = AskAdapter::new("/private/test".into(), mask_all);
+    let request = Ask {
+        key: "key".try_into().unwrap(),
+        expected_session: None,
+        turn: AskTurn::Question {
+            text: "What's left?".into(),
+            selection: AskSelection::None,
+        },
+    };
+    let session_mark = Dirty {
+        agents: true,
+        ..Default::default()
+    };
+    drop_waiter(
+        &handle,
+        store.submit_assistant(request.clone(), adapter.clone(), at()),
+    )
+    .await;
+    assert_eq!(changes.take(), session_mark);
+    let mut p = store.pending_assistant().await.unwrap().unwrap();
+    let id = p.session.id.clone();
+    changes.watch_session(&id);
+    let committed_entry = || {
+        let entries = changes.take_entries(&id).unwrap();
+        assert!(!entries.lost);
+        assert_eq!(entries.rows.len(), 1);
+        let (entry, _) = entries.rows.into_values().next().unwrap();
+        entry
+    };
+    let replay = store
+        .submit_assistant(request.clone(), adapter.clone(), at())
+        .await
+        .unwrap();
+    let Submitted::Replay(original) = replay else {
+        panic!("replayed a launch")
+    };
+    assert_eq!(original.session, id);
+    assert_eq!(original.entry.n, p.question_n);
+    assert!(changes.take().is_empty() && !changes.entries_pending());
+
+    let mut wrong = p.session.clone();
+    wrong.setup.first.kind = TurnKind::First;
+    assert!(store.save(wrong, at()).await.is_err());
+    assert!(
+        store
+            .append(
+                id.clone(),
+                at(),
+                EntryWhat::Words {
+                    text: "generic".into()
+                }
+            )
+            .await
+            .is_err()
+    );
+    assert!(changes.take().is_empty() && !changes.entries_pending());
+    let run = RunRef("panel-run".into());
+    store
+        .start_run(id.clone(), run.clone(), at())
+        .await
+        .unwrap();
+    p.session.queued_turn = None;
+    p.session.state = SessionState::Working { doing: None };
+    p.session.running_since = Some(at());
+    store.save(p.session.clone(), at()).await.unwrap();
+    assert_eq!(changes.take(), session_mark);
+    let preview = |question_n| AssistantPreview {
+        session: id.clone(),
+        question_n,
+        run: run.clone(),
+        words_n: None,
+        at: at(),
+        text: "Partial".into(),
+    };
+    assert!(
+        store
+            .preview_assistant(preview(p.question_n + 1))
+            .await
+            .is_err()
+    );
+    assert!(changes.take().is_empty() && !changes.entries_pending());
+    drop_waiter(&handle, store.preview_assistant(preview(p.question_n))).await;
+    let partial = committed_entry();
+    assert_eq!(partial.n, p.question_n + 1);
+    assert_eq!(
+        partial.what,
+        EntryWhat::Words {
+            text: "Partial".into()
+        }
+    );
+    assert!(changes.take().is_empty());
+
+    // A non-running record cannot retain running_since. Core discovers this after
+    // the provisional final Words and metadata writes, and must roll them back.
+    p.session.state = SessionState::Idle;
+    let mut finish = AssistantFinish {
+        session: id.clone(),
+        question_n: p.question_n,
+        run: Some(run),
+        words_n: Some(partial.n),
+        record: p.session,
+        at: at(),
+        outcome: AssistantOutcome::Answer {
+            text: "Done".into(),
+            citations: vec![],
+            steps: vec![],
+        },
+    };
+    assert!(store.finish_assistant(finish.clone()).await.is_err());
+    assert!(changes.take().is_empty() && !changes.entries_pending());
+    assert_eq!(
+        store.pending_assistant().await.unwrap().unwrap().words_n,
+        Some(partial.n)
+    );
+    finish.record.running_since = None;
+    drop_waiter(&handle, store.finish_assistant(finish.clone())).await;
+    assert_eq!(changes.take(), session_mark);
+    let done = committed_entry();
+    assert_eq!(done.n, partial.n);
+    assert_eq!(done.at, partial.at);
+    assert_eq!(
+        done.what,
+        EntryWhat::Words {
+            text: "Done".into()
+        }
+    );
+    assert!(store.pending_assistant().await.unwrap().is_none());
+    let next = Ask {
+        key: "next".try_into().unwrap(),
+        expected_session: Some(id.clone()),
+        ..request
+    };
+    drop_waiter(&handle, store.submit_assistant(next, adapter, at())).await;
+    assert_eq!(changes.take(), session_mark);
+    let question = committed_entry();
+    assert_eq!(question.n, done.n + 1);
+    assert_eq!(question.what, original.entry.what);
+    assert!(store.finish_assistant(finish).await.is_err());
+    assert!(changes.take().is_empty() && !changes.entries_pending());
+    drop((store, handle));
+    thread.join();
+}

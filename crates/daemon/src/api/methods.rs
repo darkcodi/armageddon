@@ -109,6 +109,11 @@ pub const fn serves(method: Method, dev: bool) -> bool {
     match method {
         // Only with `--dev`.
         Method::DevPropose => dev,
+        // These calls require atomic deferral and durable receipts together.
+        Method::ProposalsPreviewDeferSuggestions
+        | Method::ProposalsDeferSuggestions
+        | Method::ProposalsUndoDefer
+        | Method::ProposalsSuggestionDeferral => false,
         // An id alone cannot tell us which arrivals the person saw.
         Method::WorkstreamsMarkLooked => false,
         Method::Hello
@@ -219,6 +224,10 @@ pub(super) async fn call(
                 "answered by the connection",
             ))
         }
+        params @ (Params::ProposalsPreviewDeferSuggestions(_)
+        | Params::ProposalsDeferSuggestions(_)
+        | Params::ProposalsUndoDefer(_)
+        | Params::ProposalsSuggestionDeferral(_)) => Err(not_served(params.method())),
         Params::WorkstreamsMarkLooked(_) => Err(not_served(Method::WorkstreamsMarkLooked)),
         // M4's methods and Recheck (`super::proposals`). Each is named, so
         // a method added to proto stops the build here.

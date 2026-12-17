@@ -246,3 +246,30 @@ fn preview_fields_withdraw_an_old_countdown_without_blocking_the_next_on_restart
         assert_eq!(posts, [&approval.idempotency_key]);
     }
 }
+
+#[test]
+fn workstream_group_checks_the_last_preview_before_any_approval() {
+    let (mut store, mut group) = super::workstream_group::reviewed();
+    let id = legacy(&mut store);
+    store
+        .connection()
+        .execute(
+            "UPDATE proposals SET workstream_id=?1 WHERE id=?2",
+            params![group.workstream.as_str(), id.as_str()],
+        )
+        .unwrap();
+    group.items.push(approve_params(&store, &id));
+    store
+        .connection()
+        .execute_batch(
+            "CREATE TEMP TRIGGER too_soon BEFORE INSERT ON approvals
+         BEGIN SELECT RAISE(ABORT, 'approval before validation'); END;",
+        )
+        .unwrap();
+    let before = dump(&store);
+    assert_invalid_at(
+        store.approve_workstream(&group, t("11:24")),
+        "items[3].payload.hidden",
+    );
+    assert_eq!(dump(&store), before);
+}

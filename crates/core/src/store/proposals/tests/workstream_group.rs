@@ -77,6 +77,9 @@ fn mixed_group_uses_the_reviewed_order_and_each_items_ordinary_effects() {
         Level::Countdown { seconds: 60 },
     )
     .unwrap();
+    // Never stops new proposals. An existing pending action still
+    // takes an explicit approval after review of the updated settings.
+    set(&mut store, "slack", "message.reply", None, Level::Never).unwrap();
     group.revision = store.autonomy().unwrap().revision.unwrap();
     let before = dump(&store);
     assert_eq!(
@@ -134,7 +137,7 @@ fn draft_or_changed_hash_or_revision_blocks_every_item_in_review_order() {
         std::slice::from_ref(&group.items[1].id)
     );
     group.items[0].revision += 1;
-    group.items[2].payload_hash = group.items[1].payload_hash.clone();
+    group.items[2].payload_hash = group.items[1].payload_hash;
     assert_eq!(
         blocked(&mut store, &group),
         group.items.iter().map(|i| i.id.clone()).collect::<Vec<_>>()
@@ -258,10 +261,14 @@ fn even_a_suggestion_omitted_from_the_snapshot_is_a_member() {
             rusqlite::params![group.workstream.as_str(), id.as_str()],
         )
         .unwrap();
-    let mut extra=store.connection().prepare(
-        "INSERT INTO proposals(id,created_at,suggestion,state,state_name,state_at,needs_you)
-         SELECT ?1,created_at,suggestion,state,state_name,state_at,needs_you FROM proposals WHERE id=?2"
-    ).unwrap();
+    let mut extra = store
+        .connection()
+        .prepare(
+            "INSERT INTO proposals(id,created_at,suggestion,state,state_name,state_at,needs_you)
+         SELECT ?1,created_at,suggestion,state,state_name,state_at,needs_you
+         FROM proposals WHERE id=?2",
+        )
+        .unwrap();
     for i in 0..MAX_INBOX_ROWS {
         extra
             .execute(rusqlite::params![
@@ -340,6 +347,11 @@ fn a_fresh_token_alone_cannot_authorize_an_unavailable_or_undeclared_member() {
                 store
                     .set_hello(&id, &hello("slack", world_kinds("slack")), t("08:00"))
                     .unwrap();
+                // Even if a pending state survived withdrawal, the old registration
+                // cannot supply an action to a group on the new one.
+                for item in &group.items[..2] {
+                    force(&mut store, &item.id, &ProposalState::Pending, t("11:21"));
+                }
             }
             "kind" => {
                 store

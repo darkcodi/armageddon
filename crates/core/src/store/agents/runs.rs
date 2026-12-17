@@ -87,6 +87,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let seq = known_session(&tx, session)?;
+        super::review::session::ordinary(&tx, seq)?;
         let open: Option<i64> = tx
             .prepare_cached(OPEN_RUN)?
             .query_row([seq], |row| row.get(0))
@@ -147,7 +148,8 @@ impl Store {
             .conn
             .prepare_cached(
                 "SELECT s.id, r.n, r.ended_at IS NULL FROM agent_runs r
-                 JOIN agent_sessions s ON s.seq = r.session_seq WHERE r.run_id = ?1",
+                 JOIN agent_sessions s ON s.seq = r.session_seq WHERE r.run_id = ?1
+                 AND NOT EXISTS(SELECT 1 FROM review_sessions j WHERE j.session_id=s.id)",
             )?
             .query_row([run_id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
             .optional()?;
@@ -184,6 +186,7 @@ impl Store {
                              WHERE e.session_seq = agent_runs.session_seq
                              ORDER BY e.n DESC LIMIT 1), started_at))
                  WHERE ended_at IS NULL AND session_seq NOT IN (SELECT session_seq FROM assistant_panel)
+                 AND NOT EXISTS(SELECT 1 FROM agent_sessions s JOIN review_sessions j ON j.session_id=s.id WHERE s.seq=agent_runs.session_seq)
                  RETURNING seq, ended_at",
             )?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?

@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1806,4 +1806,37 @@ WHEN OLD.kind='change.review_requested' AND
   OR json_extract(NEW.event,'$.fields.head_sha') IS NOT json_extract(OLD.event,'$.fields.head_sha'))
 BEGIN UPDATE review_intake SET stage='stale',waiting=NULL
   WHERE bridge_id=OLD.bridge_id AND event_id=OLD.id; END;
+"#;
+
+/// V33. Intake follows the latest request. The receipt for each claimed
+/// generation outlives the mapping, the intake row and checkout cleanup.
+const V33: &str = r#"
+ALTER TABLE review_intake ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0 CHECK(claimed IN (0,1));
+CREATE INDEX reviews_unclaimed ON review_intake(stage,seq) WHERE claimed=0;
+CREATE INDEX agent_native ON agent_sessions(claude);
+CREATE TABLE review_sessions (
+ generation INTEGER PRIMARY KEY CHECK(generation>0),
+ session_id TEXT NOT NULL UNIQUE REFERENCES agent_sessions(id),
+ binding TEXT NOT NULL CHECK(json_valid(binding)),
+ settings TEXT NOT NULL CHECK(json_valid(settings)),
+ phase TEXT NOT NULL CHECK(phase IN ('preparing','creating','queued','started','cleanup','closed','uncertain')),
+ owner BLOB CHECK(length(owner) BETWEEN 1 AND 16384),
+ receipt BLOB CHECK(length(receipt) BETWEEN 1 AND 16384),
+ run TEXT UNIQUE REFERENCES agent_runs(run_id),
+ ledger TEXT UNIQUE REFERENCES agent_ledger(run_id),
+ CHECK((run IS NULL)=(ledger IS NULL)),
+ CHECK(receipt IS NULL OR owner IS NOT NULL),
+ CHECK(phase NOT IN ('queued','started') OR receipt IS NOT NULL),
+ CHECK(phase NOT IN ('creating','cleanup') OR owner IS NOT NULL),
+ CHECK(phase NOT IN ('preparing','creating','queued') OR run IS NULL),
+ CHECK(phase!='started' OR run IS NOT NULL)
+) STRICT;
+CREATE INDEX review_recovery ON review_sessions(session_id)
+ WHERE phase IN ('preparing','creating','queued','started','cleanup');
+CREATE TRIGGER review_native_reserved BEFORE INSERT ON agent_sessions
+WHEN EXISTS(SELECT 1 FROM agent_sessions s JOIN review_sessions r ON s.id=r.session_id
+            WHERE s.claude=NEW.claude)
+BEGIN SELECT RAISE(ABORT,'reserved review identity'); END;
+CREATE TRIGGER review_binding_fixed BEFORE UPDATE OF generation,session_id,binding,settings ON review_sessions
+BEGIN SELECT RAISE(ABORT,'fixed review binding'); END;
 "#;

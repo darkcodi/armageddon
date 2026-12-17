@@ -11,9 +11,23 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v33 {
+    () => {
+        "DROP TRIGGER review_native_reserved;
+ DROP TABLE review_sessions;
+ DROP INDEX agent_native;
+ DROP INDEX reviews_unclaimed;
+ ALTER TABLE review_intake DROP COLUMN claimed;
+ PRAGMA user_version = 32;"
+    };
+}
+pub(super) const UNDO_V33: &str = undo_v33!();
+
 macro_rules! undo_v32 {
     () => {
-        "DROP TRIGGER review_edited;
+        concat!(
+            undo_v33!(),
+            "DROP TRIGGER review_edited;
     DROP TRIGGER review_no_scope;
     DROP TRIGGER review_no_hello;
     DROP TRIGGER review_unmapped;
@@ -24,6 +38,7 @@ macro_rules! undo_v32 {
     DROP TABLE review_intake;
     ALTER TABLE review_projects DROP COLUMN connected_at;
     PRAGMA user_version = 31;"
+        )
     };
 }
 pub(super) const UNDO_V32: &str = undo_v32!();

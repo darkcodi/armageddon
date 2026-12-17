@@ -116,7 +116,7 @@ const STAMP: &str = "INSERT INTO review_intake
  FROM events WHERE bridge_id=?1 AND id=?2
  ON CONFLICT(bridge_id,subject) DO UPDATE SET seq=excluded.seq,link_source=excluded.link_source,
  mapping=excluded.mapping,event_id=excluded.event_id,revision=excluded.revision,scope=excluded.scope,
- occurred_at=excluded.occurred_at,sha=excluded.sha,stage='intake',workstream=NULL,
+ occurred_at=excluded.occurred_at,sha=excluded.sha,stage='intake',claimed=0,workstream=NULL,
  object_id=NULL,diff_id=NULL,waiting=NULL
  WHERE (excluded.occurred_at,excluded.seq)>(review_intake.occurred_at,review_intake.seq)";
 
@@ -215,3 +215,4 @@ impl ReviewId {
         self.0.unsigned_abs()
     }
 }
+pub mod session;

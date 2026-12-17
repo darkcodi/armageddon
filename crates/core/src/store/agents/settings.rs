@@ -65,11 +65,15 @@ fn limits(conn: &Connection) -> Result<(u32, Limits), StoreError> {
 }
 
 pub(super) fn reviewing(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(reviewer(conn)?.is_some())
+}
+
+pub(super) fn reviewer(conn: &Connection) -> Result<Option<RoleSettings>, StoreError> {
     Ok(limits(conn)?
         .1
         .roles
-        .iter()
-        .any(|r| r.role == AgentRole::Reviewer && r.at_once > 0))
+        .into_iter()
+        .find(|r| r.role == AgentRole::Reviewer && r.at_once > 0))
 }
 
 fn read(conn: &Connection) -> Result<AgentSettings, StoreError> {

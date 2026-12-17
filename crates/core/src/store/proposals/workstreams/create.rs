@@ -185,3 +185,33 @@ impl Store {
         Ok((head, out))
     }
 }
+
+/// A review creates an ordinary workstream. Linking the MR includes the
+/// triggering request and other history through the normal timeline indexes.
+pub(in crate::store) fn review_workstream(
+    conn: &Connection,
+    id: &WorkstreamId,
+    evidence: &crate::store::ReviewEvidence,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    let source = Source {
+        bridge: evidence.bridge.clone(),
+        identity: evidence.source.clone(),
+        label: read::label(&evidence.change, &evidence.trigger.event.event),
+    };
+    conn.execute(
+        "INSERT INTO workstreams(id,title,state,created_at,updated_at,priority)
+       VALUES(?1,?2,'next',?3,?3,'normal')",
+        params![id.as_str(), source.label, now_ns(now)?],
+    )?;
+    link_sources(
+        conn,
+        id,
+        std::iter::once((&evidence.change, Some(&source))),
+        now,
+        out,
+    )?;
+    out.touched(id);
+    Ok(())
+}

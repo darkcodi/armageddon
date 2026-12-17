@@ -663,3 +663,4 @@ fn a_changed_trigger_moves_out_of_the_range_without_skipping_its_neighbors() {
     assert!(commit(&mut s).is_empty());
     assert!(s.review_work(None, 10).unwrap().is_empty());
 }
+mod session;

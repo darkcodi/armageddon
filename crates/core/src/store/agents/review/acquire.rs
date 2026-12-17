@@ -61,7 +61,8 @@ impl std::fmt::Debug for ReviewEvidence {
     }
 }
 
-const PAGE: &str = "SELECT seq FROM review_intake WHERE stage=?1 AND seq>?2 ORDER BY seq LIMIT ?3";
+const PAGE: &str =
+    "SELECT seq FROM review_intake WHERE stage=?1 AND claimed=0 AND seq>?2 ORDER BY seq LIMIT ?3";
 const CURRENT: &str =
     "SELECT {EVENT_COLUMNS},r.link_source,r.mapping,r.workstream,r.sha,r.object_id,r.diff_id
  FROM review_intake r JOIN events e ON e.change_seq=r.seq
@@ -292,9 +293,50 @@ fn transition(
     let Some(sha) = b.object_head(&object) else {
         return Ok(ReviewStep::Stale);
     };
-    let Some(key) = &b.diff else {
+    if b.diff.is_none() {
         b.sha = Some(sha.as_str().to_owned());
         return b.reserve(conn, now, deadline, max_open);
+    };
+    finish_reads(conn, id, b, object, sha)
+}
+
+pub(super) fn ready(
+    conn: &Connection,
+    id: ReviewId,
+) -> Result<Option<ReviewEvidence>, AgentsError> {
+    if !conn
+        .prepare_cached("SELECT 1 FROM review_intake WHERE seq=?1 AND stage='ready'")?
+        .exists([id.0])?
+    {
+        return Ok(None);
+    }
+    let Some(b) = current(conn, id)? else {
+        return Ok(None);
+    };
+    let Some(key) = b.object.as_ref() else {
+        return Ok(None);
+    };
+    let Some(object) = b.read(conn, key, "object")? else {
+        return Ok(None);
+    };
+    let Some(sha) = b.object_head(&object) else {
+        return Ok(None);
+    };
+    match finish_reads(conn, id, b, object, sha)? {
+        ReviewStep::Ready(e) => Ok(Some(*e)),
+        _ => Ok(None),
+    }
+}
+
+fn finish_reads(
+    conn: &Connection,
+    id: ReviewId,
+    b: Basis,
+    object: ReviewRead,
+    sha: CommitSha,
+) -> Result<ReviewStep, AgentsError> {
+    let Some(key) = b.diff.as_ref() else {
+        return Ok(ReviewStep::Failed);
     };
     let Some(diff) = b.read(conn, key, "change.diff")? else {
         return Ok(ReviewStep::Failed);
@@ -383,6 +425,12 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if tx
+            .prepare_cached("SELECT 1 FROM review_intake WHERE seq=?1 AND claimed=1")?
+            .exists([id.0])?
+        {
+            return Ok(ReviewStep::Stale);
+        }
         let step = transition(&tx, id, now, deadline, max_open)?;
         let end = match &step {
             ReviewStep::Stale => Some("stale"),
@@ -408,7 +456,7 @@ fn acquisition_reads_use_index_ranges_in_order() {
     let s = Store::open_in_memory().unwrap();
     let c = s.connection();
     let queries = [
-        (PAGE, "reviews_by_stage"),
+        (PAGE, "reviews_unclaimed"),
         (CURRENT, "events_by_change"),
         (PERMIT, "requests"),
         (READ, "requests"),

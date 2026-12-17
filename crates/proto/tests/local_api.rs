@@ -90,7 +90,9 @@ fn result_again(method: Method, value: &Value) -> Value {
         GetAgent, Investigate, ListAgents, RetryAgent, StopAgent,
     };
     use armageddon_proto::local_api::attention::*;
-    use armageddon_proto::local_api::autonomy::{GetAutonomy, RemoveOverride, SetAutonomy};
+    use armageddon_proto::local_api::autonomy::{
+        ApplyAutonomy, GetAutonomy, RemoveOverride, SetAutonomy,
+    };
     use armageddon_proto::local_api::bridges::*;
     use armageddon_proto::local_api::briefings::{GetBriefing, SeenBriefing};
     use armageddon_proto::local_api::coverage::GetCoverage;
@@ -159,6 +161,7 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::SuggestionsAccept => of::<AcceptSuggestion>(value),
         Method::AutonomySet => of::<SetAutonomy>(value),
         Method::AutonomyRemoveOverride => of::<RemoveOverride>(value),
+        Method::AutonomyApply => of::<ApplyAutonomy>(value),
         Method::AgentsList => of::<ListAgents>(value),
         Method::AgentsGet => of::<GetAgent>(value),
         Method::AgentsWaiting => of::<GetWaitingAsk>(value),
@@ -853,6 +856,7 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("suggestions.accept", Decide),
         ("autonomy.set", Decide),
         ("autonomy.remove_override", Decide),
+        ("autonomy.apply", Decide),
         ("agents.list", Read),
         ("agents.get", Read),
         ("agents.waiting", Read),
@@ -2762,4 +2766,183 @@ fn m5s_fields_are_additive() {
     let status: Status = of(old.clone());
     assert_eq!(status.first_run_done_at, None);
     assert_eq!(serde_json::to_value(&status).unwrap(), old);
+}
+
+mod autonomy_apply {
+    use super::*;
+    use armageddon_proto::local_api::autonomy::{
+        AppliedAutonomy, ApplyAutonomy, ApplyError, Autonomy, AutonomyRevision, Level,
+    };
+
+    fn request(change: Value) -> ApplyAutonomy {
+        let params = json!({"revision":"r1","change":change});
+        let call: ApplyAutonomy = of(params.clone());
+        let line = Request::new(17, &call).unwrap();
+        assert_eq!(line.method, "autonomy.apply");
+        assert_eq!(line.params, params);
+        let Params::AutonomyApply(decoded) = Params::parse(&line).unwrap() else {
+            panic!("wrong method")
+        };
+        assert_eq!(decoded, call);
+        decoded
+    }
+
+    fn current() -> Autonomy {
+        let mut a: Autonomy = of(result_of("autonomy.get"));
+        a.revision = Some("r1".parse().unwrap());
+        a
+    }
+
+    fn invalid_at(call: &ApplyAutonomy, a: &Autonomy, path: &str) {
+        let Err(ApplyError::Invalid(p)) = call.check_against(a) else {
+            panic!("expected invalid_params at {path}")
+        };
+        assert_eq!(p.path, path);
+    }
+
+    #[test]
+    fn legacy_reads_work_but_a_guarded_request_and_its_result_need_revisions() {
+        let legacy = result_of("autonomy.get");
+        let read: Autonomy = of(legacy.clone());
+        assert!(read.revision.is_none());
+        assert_eq!(json!(read), legacy);
+        assert!(serde_json::from_value::<AppliedAutonomy>(legacy).is_err());
+        let mut params = params_in("autonomy.apply");
+        let apply: ApplyAutonomy = of(params.clone());
+        assert_eq!(apply.check_against(&read), Err(ApplyError::Conflict));
+        let mut before: Autonomy = of(result_of("autonomy.remove_override"));
+        before.revision = Some(apply.revision.clone());
+        assert_eq!(apply.check_against(&before), Ok(()));
+        let after: Autonomy = of::<AppliedAutonomy>(result_of("autonomy.apply")).into();
+        assert_eq!(json!(after), result_of("autonomy.apply"));
+        assert_eq!(apply.check_against(&after), Err(ApplyError::Conflict));
+        params.as_object_mut().unwrap().remove("revision");
+        assert!(serde_json::from_value::<ApplyAutonomy>(params.clone()).is_err());
+        let mut result = result_of("autonomy.apply");
+        for bad in [
+            Value::Null,
+            json!(""),
+            json!(" "),
+            json!("r\n"),
+            json!("oops!"),
+            json!("é"),
+            json!("x".repeat(129)),
+            json!(1),
+        ] {
+            params["revision"] = bad.clone();
+            result["revision"] = bad;
+            assert!(serde_json::from_value::<ApplyAutonomy>(params.clone()).is_err());
+            assert!(serde_json::from_value::<AppliedAutonomy>(result.clone()).is_err());
+            assert!(serde_json::from_value::<Autonomy>(result.clone()).is_err());
+        }
+        for good in ["0", "a-Z_9", &"X".repeat(128)] {
+            let revision: AutonomyRevision = of(json!(good));
+            assert_eq!(revision.as_str(), good);
+            assert_eq!(json!(revision), good);
+        }
+    }
+
+    #[test]
+    fn bad_scope_never_widens_a_change_and_remove_always_requires_scope() {
+        for op in ["set", "remove"] {
+            let mut p = params_in("autonomy.apply");
+            p["change"]["op"] = json!(op);
+            if op == "remove" {
+                p["change"] = json!({"op":"remove","bridge":"slack","kind":"message.reply"});
+                assert!(serde_json::from_value::<ApplyAutonomy>(p.clone()).is_err());
+            }
+            for bad in [
+                Value::Null,
+                json!(""),
+                json!("wrong id"),
+                json!("x".repeat(201)),
+                json!(false),
+            ] {
+                p["change"]["scope"] = bad;
+                assert!(serde_json::from_value::<ApplyAutonomy>(p.clone()).is_err());
+            }
+        }
+        for field in ["op", "kind", "bridge", "seconds", "level"] {
+            let mut p = params_in("autonomy.apply");
+            p["change"].as_object_mut().unwrap().remove(field);
+            assert!(
+                serde_json::from_value::<ApplyAutonomy>(p).is_err(),
+                "{field}"
+            );
+        }
+    }
+
+    #[test]
+    fn countdown_and_explicit_auto_for_both_a_kind_and_an_override() {
+        let snapshot = current();
+        for scope in [None, Some("channel:C0123")] {
+            let mut change =
+                json!({"op":"set","bridge":"slack","kind":"message.reply","level":"countdown"});
+            if let Some(id) = scope {
+                change["scope"] = json!(id);
+            }
+            for seconds in [0, 1, 3600, 3601, u32::MAX] {
+                change["seconds"] = json!(seconds);
+                let apply = request(change.clone());
+                if (1..=3600).contains(&seconds) {
+                    assert_eq!(apply.check_against(&snapshot), Ok(()));
+                } else {
+                    invalid_at(&apply, &snapshot, "change.seconds");
+                }
+            }
+            change.as_object_mut().unwrap().remove("seconds");
+            change["level"] = json!("auto");
+            invalid_at(&request(change.clone()), &snapshot, "change.confirmed");
+            change["confirmed"] = json!(true);
+            assert_eq!(request(change.clone()).check_against(&snapshot), Ok(()));
+            for level in ["ask", "never"] {
+                change["level"] = json!(level);
+                invalid_at(&request(change.clone()), &snapshot, "change.confirmed");
+            }
+        }
+    }
+
+    #[test]
+    fn removal_checks_the_base_and_other_overrides_of_only_this_bridge_and_kind() {
+        let mut a = current();
+        let mut change =
+            json!({"op":"remove","bridge":"slack","kind":"message.reply","scope":"channel:C0123"});
+        let remove = request(change.clone());
+        change["confirmed"] = json!(true);
+        let confirmed = request(change);
+        assert_eq!(remove.check_against(&a), Ok(()));
+        invalid_at(&confirmed, &a, "change.confirmed");
+        let base = a
+            .kinds
+            .iter_mut()
+            .find(|k| k.bridge == "slack" && k.kind.as_str() == "message.reply")
+            .unwrap();
+        base.level = Level::Auto;
+        invalid_at(&remove, &a, "change.confirmed");
+        assert_eq!(confirmed.check_against(&a), Ok(()));
+        let mut a = current();
+        let mut other = a.overrides[0].clone();
+        other.level = Level::Auto;
+        a.overrides[0].level = Level::Auto;
+        assert_eq!(
+            remove.check_against(&a),
+            Ok(()),
+            "the override being removed is excluded"
+        );
+        other.scope = "channel:C2".parse().unwrap();
+        other.bridge = "other".parse().unwrap();
+        a.overrides.push(other.clone());
+        other.bridge = "slack".parse().unwrap();
+        other.kind = "message.react".parse().unwrap();
+        a.overrides.push(other.clone());
+        assert_eq!(remove.check_against(&a), Ok(()));
+        other.kind = "message.reply".parse().unwrap();
+        a.overrides.push(other);
+        invalid_at(&remove, &a, "change.confirmed");
+        assert_eq!(confirmed.check_against(&a), Ok(()));
+        a.revision = Some("R1".parse().unwrap());
+        for old in [remove, confirmed] {
+            assert_eq!(old.check_against(&a), Err(ApplyError::Conflict));
+        }
+    }
 }

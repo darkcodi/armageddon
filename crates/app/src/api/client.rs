@@ -974,6 +974,7 @@ mod tests {
                 SuggestionsAccept,
                 AutonomySet,
                 AutonomyRemoveOverride,
+                AutonomyApply,
                 AgentsList,
                 AgentsGet,
                 AgentsWaiting,

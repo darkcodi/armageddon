@@ -3,12 +3,19 @@
 //! Every kind a bridge declares starts at [`Level::Ask`], so nothing is sent without you. A
 //! level is set per bridge and kind, and an override per scope ("Reply in #team-payments"). Every
 //! bridge kind is outward (`test.echo` isn't listed), so *Auto* is set only with
-//! [`SetAutonomy::confirmed`], which the app sets only from the confirmation dialog (I1).
+//! the person's explicit confirmation (I1).
+//!
+//! During rollout the daemon still serves the legacy `autonomy.set` and
+//! `autonomy.remove_override`. Neither compares the context the person saw.
+//! Settings must use [`ApplyAutonomy`] exclusively for edits. A snapshot without a
+//! revision or an `unknown_method` response leaves it read-only. Never retry a write
+//! via a legacy method or reuse a confirmation after a refresh.
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::Problem;
-use crate::ids::{BridgeId, ScopeId};
+use crate::ids::{BridgeId, ScopeId, ascii_grammar};
+use crate::macros::checked_string;
 use crate::vocab::ActionKind;
 
 /// A kind's level. `{"level": "countdown", "seconds": 30}` where it sits in its owner.
@@ -28,9 +35,37 @@ pub enum Level {
 /// The longest countdown, in seconds.
 pub const MAX_COUNTDOWN_SECONDS: u32 = 3_600;
 
+checked_string! {
+    /// An opaque comparison token for the whole snapshot. Echo the exact string.
+    /// Stable across reads, fresh on changes to registrations, account, declared
+    /// kinds or scopes (including labels), or rules. Removing and re-adding the
+    /// same id must invalidate an old token even when the clock and facts match.
+    pub struct AutonomyRevision;
+    check = |value| {
+        fn allowed(b:u8)->bool { b.is_ascii_alphanumeric() || matches!(b,b'_'|b'-') }
+        ascii_grammar(value, "autonomy revision", allowed, allowed, 128)
+    };
+    schema = {"type":"string","pattern":"^[A-Za-z0-9_-]{1,128}$"};
+}
+
+// Absence has a defined meaning. An explicit null must never turn a scoped
+// request into one that changes the whole kind.
+fn present<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 /// `autonomy.get`'s answer: every kind each bridge declares, and the overrides.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Autonomy {
+    /// Absent on legacy replies. A guarded write always needs a revision.
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub revision: Option<AutonomyRevision>,
     pub kinds: Vec<KindLevel>,
     pub overrides: Vec<Override>,
 }
@@ -77,16 +112,20 @@ impl SetAutonomy {
     /// What the daemon refuses as `invalid_params`, at its path: *Auto* without the dialog's
     /// confirmation, and a countdown of 0 or over [`MAX_COUNTDOWN_SECONDS`].
     pub fn check(&self) -> Result<(), Problem> {
-        match self.level {
-            Level::Auto if !self.confirmed => Err(Problem::new(
-                "confirmed",
-                "auto sends without asking: it needs the person's confirmation",
-            )),
-            Level::Countdown { seconds } if seconds == 0 || seconds > MAX_COUNTDOWN_SECONDS => Err(
-                Problem::new("seconds", format!("1 to {MAX_COUNTDOWN_SECONDS} seconds")),
-            ),
-            _ => Ok(()),
-        }
+        check_level(self.level, self.confirmed)
+    }
+}
+
+fn check_level(level: Level, confirmed: bool) -> Result<(), Problem> {
+    match level {
+        Level::Auto if !confirmed => Err(Problem::new(
+            "confirmed",
+            "auto sends without asking: it needs the person's confirmation",
+        )),
+        Level::Countdown { seconds } if seconds == 0 || seconds > MAX_COUNTDOWN_SECONDS => Err(
+            Problem::new("seconds", format!("1 to {MAX_COUNTDOWN_SECONDS} seconds")),
+        ),
+        _ => Ok(()),
     }
 }
 
@@ -97,4 +136,130 @@ pub struct RemoveOverride {
     pub bridge: BridgeId,
     pub kind: ActionKind,
     pub scope: ScopeId,
+}
+
+/// `autonomy.apply` updates one setting at the exact revision the person saw.
+/// A conflict requires a fresh read and a new choice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyAutonomy {
+    pub revision: AutonomyRevision,
+    pub change: AutonomyChange,
+}
+
+/// One change, tagged by `op`. Confirmation belongs only to this change.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum AutonomyChange {
+    Set {
+        bridge: BridgeId,
+        kind: ActionKind,
+        /// Omit for the whole kind. Include for an override.
+        #[serde(
+            default,
+            deserialize_with = "present",
+            skip_serializing_if = "Option::is_none"
+        )]
+        scope: Option<ScopeId>,
+        #[serde(flatten)]
+        level: Level,
+        /// True only after confirming Auto for this target.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        confirmed: bool,
+    },
+    Remove {
+        bridge: BridgeId,
+        kind: ActionKind,
+        scope: ScopeId,
+        /// True only after confirming removal can expose Auto.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        confirmed: bool,
+    },
+}
+
+/// The resulting snapshot. Unlike a legacy read, a successful apply always
+/// carries the revision needed for the next edit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppliedAutonomy {
+    pub revision: AutonomyRevision,
+    pub kinds: Vec<KindLevel>,
+    pub overrides: Vec<Override>,
+}
+
+impl From<AppliedAutonomy> for Autonomy {
+    fn from(value: AppliedAutonomy) -> Self {
+        Self {
+            revision: Some(value.revision),
+            kinds: value.kinds,
+            overrides: value.overrides,
+        }
+    }
+}
+
+impl Autonomy {
+    /// Removing the last override may expose the base level even for targets
+    /// of unknown scope. On overlapping scopes a remaining Auto override may
+    /// take effect even when the base level is Ask.
+    pub fn removal_may_enable_auto(
+        &self,
+        bridge: &BridgeId,
+        kind: &ActionKind,
+        scope: &ScopeId,
+    ) -> bool {
+        self.kinds
+            .iter()
+            .any(|k| &k.bridge == bridge && &k.kind == kind && k.level == Level::Auto)
+            || self.overrides.iter().any(|o| {
+                &o.bridge == bridge
+                    && &o.kind == kind
+                    && &o.scope != scope
+                    && o.level == Level::Auto
+            })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ApplyError {
+    Conflict,
+    Invalid(Problem),
+}
+
+impl ApplyAutonomy {
+    /// Check the complete current snapshot inside the same transaction as
+    /// target validation and the write. The store still checks declarations,
+    /// registration and the existence of an override being removed.
+    pub fn check_against(&self, current: &Autonomy) -> Result<(), ApplyError> {
+        if current.revision.as_ref() != Some(&self.revision) {
+            return Err(ApplyError::Conflict);
+        }
+        let (needs_confirmation, confirmed) = match &self.change {
+            AutonomyChange::Set {
+                level, confirmed, ..
+            } => {
+                check_level(*level, *confirmed).map_err(|p| {
+                    ApplyError::Invalid(Problem::new(format!("change.{}", p.path), p.message))
+                })?;
+                (*level == Level::Auto, *confirmed)
+            }
+            AutonomyChange::Remove {
+                bridge,
+                kind,
+                scope,
+                confirmed,
+            } => (
+                current.removal_may_enable_auto(bridge, kind, scope),
+                *confirmed,
+            ),
+        };
+        if confirmed != needs_confirmation {
+            return Err(ApplyError::Invalid(Problem::new(
+                "change.confirmed",
+                if needs_confirmation {
+                    "removing this override can enable Auto and needs confirmation"
+                } else {
+                    "only a change that can enable Auto takes confirmation"
+                },
+            )));
+        }
+        Ok(())
+    }
 }

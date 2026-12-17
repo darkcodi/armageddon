@@ -17,7 +17,9 @@ use super::agents::{
 use super::attention::{
     Attention, FinishFirstRun, FocusOn, GetAttention, SetAttention, StartFocus, StopFocus,
 };
-use super::autonomy::{Autonomy, GetAutonomy, RemoveOverride, SetAutonomy};
+use super::autonomy::{
+    AppliedAutonomy, ApplyAutonomy, Autonomy, GetAutonomy, RemoveOverride, SetAutonomy,
+};
 use super::bridges::{
     Bridge, BridgeList, GetBridge, GetBridgeLog, GetSettings, ListBridges, LogPage, PutSettings,
     RegenerateToken, RegisterBridge, RemoveBridge, RestartBridge, RevealToken, ScanNow,
@@ -232,6 +234,8 @@ methods! {
     SuggestionsAccept = "suggestions.accept", Decide, AcceptSuggestion => ProposalBrief;
     AutonomySet = "autonomy.set", Decide, SetAutonomy => Autonomy;
     AutonomyRemoveOverride = "autonomy.remove_override", Decide, RemoveOverride => Autonomy;
+    /// Change one level or remove an override at a specific revision.
+    AutonomyApply = "autonomy.apply", Decide, ApplyAutonomy => AppliedAutonomy;
 
     // M6: the agents.
     AgentsList = "agents.list", Read, ListAgents => AgentPage;

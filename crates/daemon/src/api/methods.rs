@@ -101,6 +101,9 @@ pub const fn serves(method: Method, dev: bool) -> bool {
     match method {
         // Only with `--dev`.
         Method::DevPropose => dev,
+        // Keep the guarded method unavailable until the store compares the
+        // revision and applies the change in one transaction.
+        Method::AutonomyApply => false,
         Method::Hello
         | Method::BriefingsGet
         | Method::BriefingsSeen
@@ -195,6 +198,7 @@ pub(super) async fn call(
     caller: Option<super::agents::Caller>,
 ) -> Result<Value, ApiError> {
     match params {
+        Params::AutonomyApply(_) => Err(not_served(Method::AutonomyApply)),
         Params::Hello(_) | Params::Subscribe(_) | Params::Unsubscribe(_) | Params::Search(_) => {
             Err(ApiError::new(
                 ApiErrorCode::Internal,

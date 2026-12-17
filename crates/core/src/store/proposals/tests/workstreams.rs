@@ -6,24 +6,27 @@ use armageddon_proto::local_api::proposals::{DeferProposal, RestoreProposal, Sav
 use armageddon_proto::local_api::workstreams::{
     AddCommitment, AddNote, AddWatch, GetTimeline, GetWorkstream, ListWorkstreams, MAX_COMMITMENTS,
     MAX_DECISIONS, MAX_LINKS, MAX_NOTES, MAX_SINCE_LOOKED, MAX_WAITING_ON, MAX_WORKSTREAMS,
-    MarkLooked, SetWorkstreamState, TimelineFilter, TimelineItem, Workstream, WorkstreamState,
+    MarkLooked, MarkShown, SetWorkstreamState, ShownEvent, TimelineFilter, TimelineItem,
+    Workstream, WorkstreamState,
 };
 use armageddon_proto::local_api::{StateName, WorkstreamId};
 use armageddon_proto::{Ref, Timestamp};
 use rusqlite::params;
 use rusqlite::types::Value as Sql;
 
-use super::super::workstreams::read::{LAST_SEEN, SINCE_LOOKED, WAITING_ON, label};
+use super::super::workstreams::read::{LAST_SEEN, SINCE_LOOKED, UNREAD_COUNT, WAITING_ON, label};
 use super::super::workstreams::timeline::{ACTIONS, EVENTS, action_filter, event_filter};
 use super::super::workstreams::{
-    BY_REF, BY_SUBJECT, DEFERRED_DUE, EXPIRED, LINKED_TO, NEWEST_BY_REF, NEWEST_ON_SUBJECT,
-    WATCHING, link,
+    ACKNOWLEDGE, BY_REF, BY_SUBJECT, DEFERRED_DUE, EXPIRED, LINKED_TO, NEWEST_BY_REF,
+    NEWEST_ON_SUBJECT, SHOWN, WATCHING, link,
 };
 use super::super::{ROW_COLUMNS, now_ns};
 use super::autonomy::set;
 use super::*;
 use crate::effects::{Effect, Ended, Executed};
 use crate::store::WATCH_LIFE;
+
+mod shown;
 
 fn ts(hm: &str) -> Timestamp {
     Timestamp::from(t(hm))
@@ -74,6 +77,13 @@ fn push(store: &mut Store, on: &str, events: Vec<Value>, now: jiff::Timestamp) -
 
 fn page(store: &Store, id: &WorkstreamId) -> Workstream {
     store.workstream(&GetWorkstream { id: id.clone() }).unwrap()
+}
+
+pub(super) fn shown(page: &Workstream) -> MarkShown {
+    MarkShown {
+        id: page.head.id.clone(),
+        shown: page.since_looked.iter().map(ShownEvent::from).collect(),
+    }
 }
 
 /// The ids of the events a workstream's timeline shows, newest first.
@@ -372,7 +382,13 @@ fn each_lookup_uses_its_index() {
         (BY_REF, vec![text("jira:issue:PAY-42")]),
         (WATCHING, vec![text("jira:issue:PAY-42"), int(0)]),
         (LAST_SEEN, vec![text("jira:issue:PAY-42")]),
-        (SINCE_LOOKED, vec![text("ws_x"), int(0), int(20)]),
+        (SINCE_LOOKED, vec![text("ws_x"), int(20)]),
+        (UNREAD_COUNT, vec![text("ws_x")]),
+        (
+            SHOWN,
+            vec![text("ws_x"), text("slack"), text("slack:msg:1"), int(1)],
+        ),
+        (ACKNOWLEDGE, vec![text("ws_x"), int(1), int(1)]),
         (WAITING_ON, vec![text("ws_x"), int(50)]),
         (&events, vec![text("ws_x"), int(0), int(0), int(11)]),
         (&actions, vec![text("ws_x"), int(0), int(0), int(11)]),
@@ -390,6 +406,16 @@ fn each_lookup_uses_its_index() {
             .map(Result::unwrap)
             .collect();
         assert!(!plan.is_empty());
+        if matches!(sql, SINCE_LOOKED | UNREAD_COUNT) {
+            assert!(
+                plan.iter().any(|s| s.contains("workstream_events_unread")),
+                "{sql}: {plan:?}"
+            );
+            assert!(
+                plan.iter().all(|s| !s.contains("TEMP B-TREE")),
+                "{sql}: {plan:?}"
+            );
+        }
         for step in &plan {
             assert!(!step.contains("SCAN"), "{sql}: {plan:?}");
         }
@@ -563,7 +589,7 @@ fn since_you_last_looked_holds_what_came_after() {
         t("10:01"),
     );
     store
-        .mark_looked(&MarkLooked { id: ws.clone() }, t("10:30"))
+        .mark_shown(&shown(&page(&store, &ws)), t("10:30"))
         .unwrap();
     assert_eq!(page(&store, &ws).looked_at, Some(ts("10:30")));
     assert!(page(&store, &ws).since_looked.is_empty());
@@ -613,9 +639,16 @@ fn since_you_last_looked_holds_what_came_after() {
     assert!(seen.since_looked.iter().all(|e| e.event.raw.is_none()));
     assert!(!since_ids(&seen).contains(&"slack:msg:C0999:0".to_owned()));
 
-    store
-        .mark_looked(&MarkLooked { id: ws.clone() }, t("11:10"))
-        .unwrap();
+    store.mark_shown(&shown(&seen), t("11:10")).unwrap();
+    let rest = page(&store, &ws);
+    assert_eq!(rest.since_looked.len(), 5);
+    assert_eq!(rest.since_looked_more, 0);
+    assert!(
+        since_ids(&rest)
+            .iter()
+            .all(|id| !since_ids(&seen).contains(id))
+    );
+    store.mark_shown(&shown(&rest), t("11:10")).unwrap();
     let seen = page(&store, &ws);
     assert!(seen.since_looked.is_empty());
     assert_eq!(seen.since_looked_more, 0);

@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25,
+    V22, V23, V24, V25, V26,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1564,4 +1564,15 @@ ALTER TABLE proposals ADD COLUMN upgrade_review INTEGER NOT NULL DEFAULT 0
 CREATE TRIGGER proposals_review_once BEFORE UPDATE OF upgrade_review ON proposals
 WHEN OLD.upgrade_review = 1 AND NEW.upgrade_review IS NOT 1
 BEGIN SELECT RAISE(ABORT, 'a proposal stays with its original approval'); END;
+"#;
+
+/// V26. Acknowledgment belongs to an arrival on one workstream. The old
+/// looked_at cannot prove which rows were displayed, so leave every link
+/// unread until explicitly acknowledged. Keep looked_at for display.
+const V26: &str = r#"
+ALTER TABLE workstream_events ADD COLUMN looked_revision INTEGER CHECK (looked_revision > 0);
+DROP INDEX workstream_events_by_arrival;
+CREATE INDEX workstream_events_unread
+  ON workstream_events (workstream_id, arrived_at, occurred_at, event)
+  WHERE looked_revision IS NULL;
 "#;

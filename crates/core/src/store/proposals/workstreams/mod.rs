@@ -24,10 +24,12 @@ pub(super) mod timeline;
 
 use armageddon_proto::local_api::proposals::{Author, Defer, Watch, WatchFor};
 use armageddon_proto::local_api::workstreams::{
-    AddCommitment, AddNote, AddWatch, Commitment, MarkLooked, Note, SetWorkstreamState,
+    AddCommitment, AddNote, AddWatch, Commitment, MarkLooked, MarkShown, Note, SetWorkstreamState,
     WorkstreamHead, WorkstreamState,
 };
-use armageddon_proto::local_api::{ProposalId, ProposalState, WatchId, WorkstreamId};
+use armageddon_proto::local_api::{
+    ApiError, ApiErrorCode, ProposalId, ProposalState, WatchId, WorkstreamId,
+};
 use armageddon_proto::{BridgeId, Event, Ref, Timestamp};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -568,6 +570,16 @@ pub(super) fn next(conn: &Connection) -> Result<Option<i64>, StoreError> {
 // ---------------------------------------------------------------------------------------------
 // The calls that write.
 
+/// A row can become an action result after the page was read. It then
+/// disappears from unread arrivals without needing an acknowledgment.
+pub(super) const SHOWN: &str = "SELECT w.event, w.looked_revision IS NULL AND
+            NOT EXISTS (SELECT 1 FROM action_results r WHERE r.event = w.event)
+     FROM events e JOIN workstream_events w ON w.event = e.rowid
+     WHERE w.workstream_id = ?1 AND e.bridge_id = ?2 AND e.id = ?3 AND e.revision = ?4";
+
+pub(super) const ACKNOWLEDGE: &str =
+    "UPDATE workstream_events SET looked_revision = ?3 WHERE workstream_id = ?1 AND event = ?2";
+
 impl Store {
     /// `workstreams.note`: your note, newest first on the page. `not_found` for an unknown id.
     pub fn add_note(&mut self, params: &AddNote, now: jiff::Timestamp) -> Result<Note, CallError> {
@@ -627,21 +639,62 @@ impl Store {
         Ok((watch, out))
     }
 
-    /// `workstreams.mark_looked`: *Since you last looked* starts again from `now`. `not_found`
-    /// for an unknown id.
+    /// An id alone says nothing about what was displayed. Fail closed for old callers.
     pub fn mark_looked(
         &mut self,
         params: &MarkLooked,
+        _now: jiff::Timestamp,
+    ) -> Result<(), CallError> {
+        must_exist(&self.conn, &params.id)?;
+        Err(CallError::Refused(ApiError::new(
+            ApiErrorCode::Unavailable,
+            "Read the workstream and use workstreams.mark_shown",
+        )))
+    }
+
+    /// `workstreams.mark_shown`: acknowledge only the displayed arrivals.
+    /// Their revisions must still match. Once acknowledged, an edit of an
+    /// existing link isn't a new arrival. Other links remain independent.
+    pub fn mark_shown(
+        &mut self,
+        params: &MarkShown,
         now: jiff::Timestamp,
     ) -> Result<(), CallError> {
+        params.check().map_err(invalid_all)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let changed = tx
-            .prepare_cached("UPDATE workstreams SET looked_at = ?2 WHERE id = ?1")?
-            .execute(params![params.id.as_str(), now_ns(now)?])?;
-        if changed == 0 {
-            return Err(not_found(format!("no workstream {}", params.id)));
+        must_exist(&tx, &params.id)?;
+        let id = params.id.as_str();
+        let mut unread = Vec::new();
+        for row in &params.shown {
+            let link: Option<(i64, bool)> = tx
+                .prepare_cached(SHOWN)?
+                .query_row(
+                    params![id, row.bridge.as_str(), row.id.as_str(), row.revision],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            let Some((event, needs_mark)) = link else {
+                return Err(CallError::Refused(ApiError::new(
+                    ApiErrorCode::Conflict,
+                    "The displayed events have changed. Read the workstream again.",
+                )));
+            };
+            if needs_mark {
+                unread.push((event, row.revision));
+            }
+        }
+        if !unread.is_empty() {
+            let mut mark = tx.prepare_cached(ACKNOWLEDGE)?;
+            for (event, revision) in unread {
+                mark.execute(params![id, event, revision])?;
+            }
+            tx.prepare_cached(
+                "UPDATE workstreams SET looked_at = ?2
+                 WHERE id = ?1 AND (looked_at IS NULL OR looked_at < ?2)",
+            )?
+            .execute(params![id, now_ns(now)?])?;
         }
         tx.commit()?;
         Ok(())

@@ -123,18 +123,19 @@ fn limit(most: usize) -> i64 {
     i64::try_from(most).unwrap_or(i64::MAX)
 }
 
-/// Since you last looked: linked events that came after it (all, when you never looked), the
-/// newest first, through `workstream_events_by_arrival`.
+/// Unacknowledged arrivals, newest first. Keep arrival time for sorting only.
 pub(in crate::store::proposals) const SINCE_LOOKED: &str =
     "SELECT e.bridge_id, e.event, e.received_at, e.revised_at,
-                                         e.seen_at, e.observed_at, e.revision, e.late
-                                       FROM workstream_events w JOIN events e ON e.rowid = w.event
-                                       WHERE w.workstream_id = ?1 AND w.arrived_at > ?2
-                                         AND NOT EXISTS (SELECT 1 FROM action_results r
-                                                         WHERE r.event = w.event)
-                                       ORDER BY w.arrived_at DESC, w.occurred_at DESC,
-                                         w.event DESC
-                                       LIMIT ?3";
+            e.seen_at, e.observed_at, e.revision, e.late
+     FROM workstream_events w JOIN events e ON e.rowid = w.event
+     WHERE w.workstream_id = ?1 AND w.looked_revision IS NULL
+       AND NOT EXISTS (SELECT 1 FROM action_results r WHERE r.event = w.event)
+     ORDER BY w.arrived_at DESC, w.occurred_at DESC, w.event DESC LIMIT ?2";
+
+pub(in crate::store::proposals) const UNREAD_COUNT: &str =
+    "SELECT count(*) FROM workstream_events w
+     WHERE w.workstream_id = ?1 AND w.looked_revision IS NULL
+       AND NOT EXISTS (SELECT 1 FROM action_results r WHERE r.event = w.event)";
 
 /// The live watches of a workstream, a deferral's among them, oldest first.
 pub(in crate::store::proposals) const WAITING_ON: &str = "SELECT id, watch, created_at FROM watches
@@ -174,7 +175,10 @@ impl Store {
     /// `workstreams.get`: the whole page, then [`Workstream::fit`]. `not_found` for an unknown
     /// id.
     pub fn workstream(&self, params: &GetWorkstream) -> Result<Workstream, CallError> {
-        let conn = &self.conn;
+        // Keep the displayed revisions and the count in one snapshot, even
+        // when another connection acknowledges arrivals during the read.
+        let tx = self.conn.unchecked_transaction()?;
+        let conn = &tx;
         let id = &params.id;
         let head = head(conn, id)?.ok_or_else(|| not_found(format!("no workstream {id}")))?;
 
@@ -221,22 +225,15 @@ impl Store {
         let looked: Option<i64> = conn
             .prepare_cached("SELECT looked_at FROM workstreams WHERE id = ?1")?
             .query_row([id.as_str()], |row| row.get(0))?;
-        let since = looked.unwrap_or(i64::MIN);
         let mut since_looked = Vec::new();
         {
             let mut stmt = conn.prepare_cached(SINCE_LOOKED)?;
-            let mut rows = stmt.query(params![id.as_str(), since, limit(MAX_SINCE_LOOKED)])?;
+            let mut rows = stmt.query(params![id.as_str(), limit(MAX_SINCE_LOOKED)])?;
             while let Some(row) = rows.next()? {
                 since_looked.push(found(row)?);
             }
         }
-        let since_total: u32 = conn
-            .prepare_cached(
-                "SELECT count(*) FROM workstream_events w
-                 WHERE w.workstream_id = ?1 AND w.arrived_at > ?2
-                   AND NOT EXISTS (SELECT 1 FROM action_results r WHERE r.event = w.event)",
-            )?
-            .query_row(params![id.as_str(), since], |row| row.get(0))?;
+        let since_total = count(conn, UNREAD_COUNT, id)?;
         let since_looked_more = more(since_total, since_looked.len());
 
         let mut waiting_on = Vec::new();
@@ -321,6 +318,7 @@ impl Store {
         );
 
         let first = timeline::page(conn, id, TimelineFilter::All, None, MAX_TIMELINE_SHOWN)?;
+        tx.commit()?;
         let mut page = Workstream {
             head,
             links,

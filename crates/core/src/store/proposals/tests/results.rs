@@ -468,11 +468,9 @@ fn a_result_is_never_new_input() {
         &mut Executed::default(),
     )
     .unwrap();
+    let page = store.workstream(&GetWorkstream { id: ws.clone() }).unwrap();
     store
-        .mark_looked(
-            &armageddon_proto::local_api::workstreams::MarkLooked { id: ws.clone() },
-            t("11:00"),
-        )
+        .mark_shown(&super::workstreams::shown(&page), t("11:00"))
         .unwrap();
     let (_, key, call) = approved(&mut store, "news");
     succeed(&mut store, &key, call);
@@ -644,11 +642,9 @@ fn watched(store: &mut Store) -> WorkstreamId {
         &mut Executed::default(),
     )
     .unwrap();
+    let page = store.workstream(&GetWorkstream { id: ws.clone() }).unwrap();
     store
-        .mark_looked(
-            &armageddon_proto::local_api::workstreams::MarkLooked { id: ws.clone() },
-            t("11:00"),
-        )
+        .mark_shown(&super::workstreams::shown(&page), t("11:00"))
         .unwrap();
     store
         .add_watch(
@@ -691,6 +687,26 @@ fn seen_on(store: &Store, ws: &WorkstreamId) -> (Vec<String>, Vec<String>) {
         .map(|e| e.event.id.as_str().to_owned())
         .collect();
     (timeline, since)
+}
+
+#[test]
+fn an_arrival_recognized_as_a_result_after_display_needs_no_mark() {
+    let mut store = world();
+    let (_, key, call) = approved(&mut store, "late-result");
+    let ws = watched(&mut store);
+    push(&mut store, "slack", vec![my_reply()], t("11:25"));
+    let read = store.workstream(&GetWorkstream { id: ws.clone() }).unwrap();
+    assert_eq!(read.since_looked.len(), 1);
+    assert_eq!(read.since_looked[0].event.id.as_str(), RECEIPT);
+    succeed(&mut store, &key, call);
+    let before = dump(&store);
+    store
+        .mark_shown(&super::workstreams::shown(&read), t("11:26"))
+        .unwrap();
+    assert_eq!(dump(&store), before);
+    let after = store.workstream(&GetWorkstream { id: ws }).unwrap();
+    assert!(after.since_looked.is_empty());
+    assert_eq!(after.since_looked_more, 0);
 }
 
 /// Two events of yours name one succeeded action's receipt, after its outcome, in either order:

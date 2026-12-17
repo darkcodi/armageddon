@@ -155,6 +155,7 @@ pub struct Changes {
     fix_guards: std::sync::OnceLock<tokio::sync::watch::Sender<()>>,
     pub(crate) commitments: Notify,
     pub(crate) ready_reviews: Notify,
+    pub(crate) incidents: Notify,
     pub(crate) answers:
         std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<crate::agents::Pending>>,
     pub(crate) intake: std::sync::OnceLock<std::sync::Weak<armageddon_agents::host::Intake>>,
@@ -216,6 +217,15 @@ impl Changes {
     pub fn coverage(&self, id: &BridgeId) {
         self.dirty().coverage.insert(id.clone());
         self.wake.notify_one();
+    }
+
+    pub(crate) fn scanned(&self, id: &BridgeId, receipt: &armageddon_core::store::ScansReceipt) {
+        if receipt.incidents {
+            self.incidents.notify_one();
+        }
+        if receipt.response.accepted > 0 {
+            self.coverage(id);
+        }
     }
 
     pub(crate) fn reset_health(&self, id: &BridgeId) {

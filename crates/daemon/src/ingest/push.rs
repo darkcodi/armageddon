@@ -386,9 +386,7 @@ pub async fn scans(State(ingest): State<Ingest>, request: Request) -> Response {
                     let mut receipt = s.ingest_scans(&id, &parsed.scans, clock.now())?;
                     // The lapses the reports opened or ended, carried in this job.
                     executor.carry(std::mem::take(&mut receipt.executed));
-                    if receipt.response.accepted > 0 {
-                        changes.coverage(&id);
-                    }
+                    changes.scanned(&id, &receipt);
                     for index in &receipt.clamped {
                         let scan = parsed
                             .scans

@@ -45,6 +45,7 @@ use crate::store::StoreHandle;
 #[derive(Clone)]
 pub struct CoreStore {
     pub(super) commitments: bool,
+    pub(super) incident_carry: Option<Arc<dyn crate::executor::Carry>>,
     reviews: Option<Arc<review::Writer>>,
     store: StoreHandle,
     changes: Arc<Changes>,
@@ -98,6 +99,7 @@ impl CoreStore {
             changes,
             reviews: None,
             commitments: false,
+            incident_carry: None,
         }
     }
 
@@ -613,13 +615,12 @@ impl IntakeStore for CoreStore {
                 record: write.record,
             };
             let commitments = self.commitments;
+            let incident_carry = self.incident_carry.clone();
             self.write(move |s, changes| {
-                // Only the deterministic rule over the committed range can
-                // select a review. Neither model input nor its verdict can.
-                let select = |e: &armageddon_core::store::IntakeEvent| {
-                    use armageddon_agents::triage::{
-                        Playbook, Rule, Ruled, TriageEvent, Why, rule,
-                    };
+                // Selection uses deterministic rules over the committed range.
+                // Neither a model verdict nor the caller's list supplies a trigger.
+                use armageddon_agents::triage::{Playbook, Rule, Ruled, TriageEvent, Why, rule};
+                let selected = |e: &armageddon_core::store::IntakeEvent, playbook, reason| {
                     let event = TriageEvent {
                         bridge: Some(e.event.bridge.clone()),
                         event: e.event.event.clone(),
@@ -628,12 +629,26 @@ impl IntakeStore for CoreStore {
                         history: e.history,
                     };
                     matches!(rule(&event), Ruled::Decided(v)
-                        if v.playbook == Some(Playbook::Review)
-                        && matches!(v.why, Why::Rule { rule: Rule::ReviewRequested }))
+                        if v.playbook == Some(playbook)
+                        && matches!(v.why, Why::Rule { rule } if rule == reason))
                 };
+                let select = |e: &_| selected(e, Playbook::Review, Rule::ReviewRequested);
                 let ids = if commitments {
                     // Core includes Mine even when the triage input is empty.
-                    let queued = s.record_triage_with_work(&w, select)?;
+                    let queued = if let Some(carry) = incident_carry {
+                        let mut work = s.record_triage_with_incidents(&w, select, |e| {
+                            selected(e, Playbook::Investigate, Rule::Alert)
+                        })?;
+                        if !work.executed.workstreams.is_empty() {
+                            carry.carry(std::mem::take(&mut work.executed));
+                        }
+                        if work.incidents {
+                            changes.incidents.notify_one();
+                        }
+                        work
+                    } else {
+                        s.record_triage_with_work(&w, select)?
+                    };
                     if queued.commitments {
                         changes.commitments.notify_one();
                     }

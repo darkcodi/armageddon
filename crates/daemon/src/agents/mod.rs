@@ -55,6 +55,8 @@ pub enum Config {
     InjectedFixes(Box<dyn FnOnce(Governor) -> Drivers + Send>),
     /// Private combined intake including guarded ticket proposals.
     InjectedMoves(Box<dyn FnOnce(Governor) -> Drivers + Send>),
+    /// Only private tests opt into creating incident workstreams at triage.
+    InjectedIncidents(Box<dyn FnOnce(Governor) -> Drivers + Send>),
 }
 
 impl Config {
@@ -109,8 +111,10 @@ impl Agents {
         let enable_review = config.review_sessions();
         let enable_fixes = config.fix_reads();
         let publish_moves = config.publish_moves();
-        let enable_commitments =
-            enable_fixes || matches!(config, Config::Production | Config::InjectedCommitments(_));
+        let enable_incidents = matches!(config, Config::InjectedIncidents(_));
+        let enable_commitments = enable_incidents
+            || enable_fixes
+            || matches!(config, Config::Production | Config::InjectedCommitments(_));
         let make: Box<dyn FnOnce(Governor) -> Drivers + Send> = match config {
             Config::Production => {
                 let Some(program) = launch::discover() else {
@@ -126,7 +130,8 @@ impl Agents {
             | Config::InjectedReview(make)
             | Config::InjectedCommitments(make)
             | Config::InjectedFixes(make)
-            | Config::InjectedMoves(make) => make,
+            | Config::InjectedMoves(make)
+            | Config::InjectedIncidents(make) => make,
         };
         let cwd = data.join("agents");
         std::fs::create_dir_all(&cwd).map_err(|e| format!("agents folder: {e}"))?;
@@ -164,6 +169,16 @@ impl Agents {
         if enable_commitments {
             commitments::recover(&store).await?;
             core.commitments = true;
+        }
+        if enable_incidents {
+            core.incident_carry = Some(executor.clone());
+            store
+                .call(|s| {
+                    s.enable_incident_intake();
+                    Ok(())
+                })
+                .await
+                .map_err(|e| e.to_string())?;
         }
         if enable_review {
             core.enable_review(

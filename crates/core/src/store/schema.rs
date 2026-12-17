@@ -1497,6 +1497,11 @@ BEGIN UPDATE keyring_sequence SET pending = pending - 1; END;
 -- Their writes might still be running, so don't retire them yet.
 CREATE TRIGGER keyring_registered AFTER INSERT ON bridges
 BEGIN
+  -- A legacy writer must never republish the destination of an outstanding delete.
+  SELECT RAISE(ABORT, 'legacy keyring item awaiting deletion')
+    WHERE NEW.keyring_generation IS NULL AND EXISTS (
+      SELECT 1 FROM keyring_journal
+      WHERE bridge_id = NEW.bridge_id AND state = 'retired' AND generation IS NULL);
   UPDATE bridges SET keyring_epoch = randomblob(16) WHERE bridge_id = NEW.bridge_id;
   UPDATE keyring_journal SET state = 'lost' WHERE bridge_id = NEW.bridge_id AND state = 'staged';
 END;

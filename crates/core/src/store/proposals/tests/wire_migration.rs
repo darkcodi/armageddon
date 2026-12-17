@@ -208,3 +208,42 @@ fn a_v15_database_keeps_every_row_and_gives_no_request_an_agent() {
     assert_eq!(changes.ids, [request.id]);
     assert!(changes.answers.is_empty());
 }
+
+#[test]
+fn v22_keyring_upgrade_preserves_every_row_including_a_removal_in_progress() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v22.db");
+    let mut store = Store::open(&path).unwrap();
+    populate(&mut store);
+    store.mark_bridge_removing(&bridge("jira")).unwrap();
+    let bridges = store.bridges().unwrap();
+    let revision = store.autonomy().unwrap().revision.unwrap();
+    store.connection().execute_batch(undo_v23!()).unwrap();
+    let old = Connection::open_in_memory().unwrap();
+    for step in &MIGRATIONS[..22] {
+        old.execute_batch(step).unwrap();
+    }
+    assert_eq!(schema(store.connection()), schema(&old));
+    let history = |s: &Store| {
+        tables(&old)
+            .iter()
+            .map(|name| rows(s.connection(), name, &columns(&old, name, "main")))
+            .collect::<Vec<_>>()
+    };
+    let before = history(&store);
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(history(&store), before);
+    assert_eq!(store.recover_keyring().unwrap(), 0);
+    assert_eq!(store.bridges().unwrap(), bridges);
+    for r in bridges {
+        let snapshot = store.keyring_basis(&r.id).unwrap();
+        assert_eq!(snapshot.registration(), Some(&r));
+        assert_eq!(snapshot.user(), Some(format!("bridge/{}", r.id)));
+        assert_eq!(snapshot.revision(), &revision);
+        if r.removing {
+            assert!(store.stage_keyring(&snapshot).unwrap().is_none());
+        }
+    }
+}

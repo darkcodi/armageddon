@@ -110,14 +110,18 @@ fn insert_env(tx: &Connection, id: &BridgeId, mode: &Mode) -> Result<(), StoreEr
     Ok(())
 }
 
-fn insert(tx: &Connection, bridge: &Registration) -> Result<(), StoreError> {
+fn insert(
+    tx: &Connection,
+    bridge: &Registration,
+    generation: Option<&str>,
+) -> Result<(), StoreError> {
     let created_at = to_ns(bridge.created_at).ok_or(StoreError::Clock(bridge.created_at))?;
     let (mode, program, path, args, cwd, url) = mode_columns(&bridge.mode);
     tx.execute(
         "INSERT INTO bridges
                (bridge_id, name, created_at, enabled, removing, mode, program, path, args, cwd,
-                url, watched_since)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?3)",
+                url, watched_since, keyring_generation)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?3, ?12)",
         params![
             bridge.id.as_str(),
             bridge.name,
@@ -129,7 +133,8 @@ fn insert(tx: &Connection, bridge: &Registration) -> Result<(), StoreError> {
             path,
             args,
             cwd,
-            url
+            url,
+            generation
         ],
     )?;
     insert_env(tx, &bridge.id, &bridge.mode)
@@ -151,9 +156,8 @@ fn update(tx: &Connection, id: &BridgeId, name: &str, mode: &Mode) -> Result<boo
     Ok(true)
 }
 
-const REGISTRATION: &str =
-    "SELECT bridge_id, name, created_at, enabled, removing, mode, program, path, args, cwd, url
-     FROM bridges";
+const COLUMNS: &str =
+    "bridge_id, name, created_at, enabled, removing, mode, program, path, args, cwd, url";
 
 fn registration(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<Registration, StoreError> {
     let id: String = row.get(0)?;
@@ -190,12 +194,13 @@ fn registration(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<Registrati
 }
 
 impl Store {
-    /// Adds a registration. Fails if the id is taken.
+    /// Adds a legacy registration. Fails if its id is taken or its legacy
+    /// item is awaiting deletion. New credentials use [`Store::activate_keyring`].
     pub fn insert_bridge(&mut self, bridge: &Registration) -> Result<(), StoreError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        insert(&tx, bridge)?;
+        insert(&tx, bridge, None)?;
         tx.commit()?;
         Ok(())
     }
@@ -220,7 +225,7 @@ impl Store {
     pub fn bridges(&self) -> Result<Vec<Registration>, StoreError> {
         let mut stmt = self
             .conn
-            .prepare_cached(&format!("{REGISTRATION} ORDER BY bridge_id"))?;
+            .prepare_cached(&format!("SELECT {COLUMNS} FROM bridges ORDER BY bridge_id"))?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {

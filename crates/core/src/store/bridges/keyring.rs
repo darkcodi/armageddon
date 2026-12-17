@@ -12,7 +12,7 @@ use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::autonomy::AutonomyRevision;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
-use super::{EnvValue, Mode, REGISTRATION, Registration, insert, registration, update};
+use super::{COLUMNS, EnvValue, Mode, Registration, insert, registration, update};
 use crate::secrets;
 use crate::store::{Store, StoreError, proposals::autonomy_revision};
 
@@ -20,7 +20,9 @@ use crate::store::{Store, StoreError, proposals::autonomy_revision};
 mod tests;
 
 const SLOT: &str = "SELECT keyring_generation FROM bridges WHERE bridge_id = ?1";
-const EPOCH: &str = "SELECT keyring_epoch FROM bridges WHERE bridge_id = ?1";
+fn snapshot_sql() -> String {
+    format!("SELECT {COLUMNS}, keyring_epoch, keyring_generation FROM bridges WHERE bridge_id = ?1")
+}
 const ALLOCATE: &str = "UPDATE keyring_sequence SET issued = issued + 1, pending = pending + 1
     WHERE singleton = 1 AND pending < 1024 RETURNING issued, hex(randomblob(16))";
 const RETIRED: &str = "SELECT seq, bridge_id, generation FROM keyring_journal
@@ -83,18 +85,15 @@ impl KeyringBasis {
 }
 
 fn basis(conn: &Connection, id: &BridgeId) -> Result<KeyringBasis, StoreError> {
-    let mut stmt = conn.prepare_cached(&format!("{REGISTRATION} WHERE bridge_id = ?1"))?;
+    let mut stmt = conn.prepare_cached(&snapshot_sql())?;
     let mut rows = stmt.query([id.as_str()])?;
-    let registration = rows.next()?.map(|r| registration(conn, r)).transpose()?;
-    let epoch = conn
-        .prepare_cached(EPOCH)?
-        .query_row([id.as_str()], |r| r.get(0))
-        .optional()?;
-    let generation = if registration.is_some() {
-        conn.prepare_cached(SLOT)?
-            .query_row([id.as_str()], |r| r.get(0))?
-    } else {
-        None
+    let (registration, epoch, generation) = match rows.next()? {
+        Some(row) => (
+            Some(registration(conn, row)?),
+            Some(row.get("keyring_epoch")?),
+            row.get("keyring_generation")?,
+        ),
+        None => (None, None, None),
     };
     Ok(KeyringBasis {
         id: id.clone(),
@@ -296,28 +295,25 @@ impl Store {
         {
             return Ok(None);
         }
+        let generation = stage.map(|s| s.generation.as_str());
         if basis.registration.is_none() {
-            insert(&tx, &next)?;
-        } else if !rotate && !update(&tx, &next.id, &next.name, &next.mode)? {
-            return Ok(None);
-        }
-        if let Some(stage) = stage {
-            let changed = tx.execute(
-                "UPDATE bridges SET keyring_generation = ?2 WHERE bridge_id = ?1",
-                params![basis.id.as_str(), stage.generation],
-            )?;
-            if changed != 1 {
+            insert(&tx, &next, generation)?;
+        } else {
+            if !rotate && !update(&tx, &next.id, &next.name, &next.mode)? {
                 return Ok(None);
+            }
+            if let Some(slot) = generation {
+                let changed = tx.execute(
+                    "UPDATE bridges SET keyring_generation = ?2 WHERE bridge_id = ?1",
+                    params![basis.id.as_str(), slot],
+                )?;
+                if changed != 1 {
+                    return Ok(None);
+                }
             }
         }
         let applied = KeyringApplied {
-            user: user(
-                &next.id,
-                stage
-                    .map(|s| &s.generation)
-                    .or(basis.generation.as_ref())
-                    .map(String::as_str),
-            ),
+            user: user(&next.id, generation.or(basis.generation.as_deref())),
             registration: next,
             revision: autonomy_revision(&tx)?,
         };

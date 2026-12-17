@@ -251,3 +251,292 @@ fn a_failed_update_rolls_back_the_registration_pointer_and_journal_together() {
     assert!(store.abandon_keyring(&stage).unwrap());
     assert_eq!(store.retired_keyring(0).unwrap()[0].user(), stage.user());
 }
+
+#[test]
+fn the_registration_race_cannot_be_replayed_even_after_the_winner_is_removed() {
+    let mut store = blank();
+    let a = bridge("a");
+    let b = bridge("b");
+    let empty = store.keyring_basis(&a.id).unwrap();
+    let first = store.stage_keyring(&empty).unwrap().unwrap();
+    let second = store.stage_keyring(&empty).unwrap().unwrap();
+    let other = store.keyring_basis(&b.id).unwrap();
+    let add = KeyringChange::Register(a.clone());
+    assert!(
+        store
+            .activate_keyring(&empty, None, add.clone())
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .activate_keyring(&empty, Some(&first), KeyringChange::Register(b.clone()))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .activate_keyring(&other, Some(&first), KeyringChange::Register(b))
+            .unwrap()
+            .is_none()
+    );
+    let mut removing = a.clone();
+    removing.removing = true;
+    assert!(
+        store
+            .activate_keyring(&empty, Some(&first), KeyringChange::Register(removing))
+            .unwrap()
+            .is_none()
+    );
+    store
+        .activate_keyring(&empty, Some(&first), add.clone())
+        .unwrap()
+        .unwrap();
+    store.forget_bridge(&a.id, now()).unwrap();
+    for old in [&first, &second] {
+        assert!(
+            store
+                .activate_keyring(&empty, Some(old), add.clone())
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(!store.abandon_keyring(&first).unwrap());
+    assert!(store.retired_keyring(0).unwrap().is_empty());
+    assert!(store.abandon_keyring(&second).unwrap());
+    assert!(!store.abandon_keyring(&second).unwrap());
+    assert_eq!(store.retired_keyring(0).unwrap()[0].user(), second.user());
+}
+
+#[test]
+fn only_the_current_slot_and_exact_registration_can_switch() {
+    let mut store = blank();
+    let a = bridge("a");
+    let initial = register(&mut store, &a);
+    let before = store.keyring_basis(&a.id).unwrap();
+    let stage = store.stage_keyring(&before).unwrap().unwrap();
+    store.update_bridge(&a.id, "changed", &a.mode).unwrap();
+    store.update_bridge(&a.id, &a.name, &a.mode).unwrap();
+    let same = store.keyring_basis(&a.id).unwrap();
+    assert_eq!(before.registration(), same.registration());
+    assert_eq!(before.user(), same.user());
+    for review in [&before, &same] {
+        assert!(
+            store
+                .activate_keyring(review, Some(&stage), KeyringChange::Rotate)
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(store.abandon_keyring(&stage).unwrap());
+    let active = store
+        .activate_keyring(
+            &same,
+            None,
+            KeyringChange::Update {
+                name: "label".into(),
+                mode: a.mode.clone(),
+            },
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(active.user, initial.user);
+    let token = store.keyring_basis(&a.id).unwrap();
+    assert!(
+        store
+            .activate_keyring(&token, None, KeyringChange::Rotate)
+            .unwrap()
+            .is_none()
+    );
+    let older = store.stage_keyring(&token).unwrap().unwrap();
+    let newer = store.stage_keyring(&token).unwrap().unwrap();
+    store
+        .activate_keyring(&token, Some(&newer), KeyringChange::Rotate)
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .activate_keyring(&token, Some(&older), KeyringChange::Rotate)
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.abandon_keyring(&older).unwrap());
+    let garbage = store.retired_keyring(0).unwrap();
+    assert_eq!(
+        garbage.iter().map(RetiredKeyring::user).collect::<Vec<_>>(),
+        [stage.user(), older.user(), initial.user]
+    );
+    let current = store.keyring_basis(&a.id).unwrap();
+    assert_eq!(current.user().unwrap(), newer.user());
+    assert_eq!(current.registration().unwrap().name, "label");
+}
+
+#[test]
+fn recovery_cannot_publish_an_unfinished_write_or_delete_the_active_item() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("restart.db");
+    let fake = MemorySecrets::new();
+    let r = bridge("a");
+    let mut store = Store::open(&path).unwrap();
+    store.insert_bridge(&r).unwrap();
+    let old = store.keyring_basis(&r.id).unwrap();
+    let legacy = old.user().unwrap();
+    fake.set(&legacy, "old-marker-5892").unwrap();
+    let unfinished = store.stage_keyring(&old).unwrap().unwrap();
+    fake.set(&unfinished.user(), "failed-marker-9234").unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.recover_keyring().unwrap(), 1);
+    assert_eq!(store.recover_keyring().unwrap(), 0);
+    assert_eq!(old, store.keyring_basis(&r.id).unwrap());
+    assert!(
+        store
+            .activate_keyring(&old, Some(&unfinished), KeyringChange::Rotate)
+            .unwrap()
+            .is_none()
+    );
+    let stage = store.stage_keyring(&old).unwrap().unwrap();
+    fake.set(&stage.user(), "new-marker-4173").unwrap();
+    let applied = store
+        .activate_keyring(&old, Some(&stage), KeyringChange::Rotate)
+        .unwrap()
+        .unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.recover_keyring().unwrap(), 0);
+    assert!(!store.abandon_keyring(&stage).unwrap());
+    let current = store.keyring_basis(&r.id).unwrap();
+    assert_eq!(current.user().unwrap(), applied.user);
+    assert_eq!(*current.revision(), applied.revision);
+    let queue = store.retired_keyring(0).unwrap();
+    assert_eq!(
+        queue.iter().map(RetiredKeyring::user).collect::<Vec<_>>(),
+        [unfinished.user(), legacy]
+    );
+    fake.delete(&queue[0].user()).unwrap();
+    drop(store);
+
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.retired_keyring(0).unwrap(), queue);
+    for entry in &queue {
+        fake.delete(&entry.user()).unwrap();
+        assert!(store.finish_keyring_cleanup(entry).unwrap());
+        assert!(!store.finish_keyring_cleanup(entry).unwrap());
+    }
+    assert!(store.retired_keyring(0).unwrap().is_empty());
+    assert_eq!(fake.users(), [stage.user()]);
+    assert_eq!(
+        fake.get(&stage.user()).unwrap().as_deref(),
+        Some("new-marker-4173")
+    );
+    let next = store.stage_keyring(&current).unwrap().unwrap();
+    assert!(next.seq > stage.seq);
+    assert_ne!(next.user(), stage.user());
+    assert_eq!(
+        store
+            .connection()
+            .query_row("SELECT value FROM bridge_env WHERE secret=1", [], |r| {
+                r.get::<_, Option<String>>(0)
+            })
+            .unwrap(),
+        None
+    );
+    drop(store);
+    let bytes = std::fs::read(&path).unwrap();
+    for marker in ["old-marker-5892", "failed-marker-9234", "new-marker-4173"] {
+        assert!(!bytes.windows(marker.len()).any(|s| s == marker.as_bytes()));
+    }
+}
+
+#[test]
+fn the_journal_pages_past_locked_items_and_reserves_room_for_activation() {
+    let mut store = blank();
+    let r = bridge("full");
+    let initial = register(&mut store, &r);
+    let basis = store.keyring_basis(&r.id).unwrap();
+    let last = store.stage_keyring(&basis).unwrap().unwrap();
+    for _ in 1..1024 {
+        let stage = store.stage_keyring(&basis).unwrap().unwrap();
+        assert!(store.abandon_keyring(&stage).unwrap());
+    }
+    assert!(matches!(
+        store.stage_keyring(&basis),
+        Err(StoreError::KeyringFull)
+    ));
+    store
+        .activate_keyring(&basis, Some(&last), KeyringChange::Rotate)
+        .unwrap()
+        .unwrap();
+    let page = store.retired_keyring(0).unwrap();
+    assert_eq!(page.len(), 32);
+    assert_eq!(page[0].user(), initial.user);
+    let mut cursor = 0;
+    for _ in 0..32 {
+        let page = store.retired_keyring(cursor).unwrap();
+        assert_eq!(page.len(), 32);
+        for item in page {
+            assert!(item.cursor() > cursor);
+            cursor = item.cursor();
+        }
+    }
+    assert!(store.retired_keyring(cursor).unwrap().is_empty());
+    assert!(store.finish_keyring_cleanup(&page[1]).unwrap());
+    let current = store.keyring_basis(&r.id).unwrap();
+    let stage = store.stage_keyring(&current).unwrap().unwrap();
+    assert!(stage.seq > cursor);
+    assert_eq!(store.retired_keyring(0).unwrap()[0], page[0]);
+}
+
+#[test]
+fn keyring_lookups_and_cleanup_pages_use_indexes() {
+    let store = blank();
+    let registration = snapshot_sql();
+    for sql in [SLOT, &registration, RETIRED, ALLOCATE] {
+        let mut stmt = store
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let args = vec!["1"; stmt.parameter_count()];
+        let plan = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains("SEARCH") && !plan.contains("SCAN") && !plan.contains("TEMP B-TREE"),
+            "{sql}: {plan}"
+        );
+    }
+}
+
+#[test]
+fn legacy_cleanup_cannot_target_the_next_registration() {
+    let mut store = blank();
+    let r = bridge("replace");
+    store.insert_bridge(&r).unwrap();
+    let legacy = store.keyring_basis(&r.id).unwrap();
+    let stage = store.stage_keyring(&legacy).unwrap().unwrap();
+    store
+        .activate_keyring(&legacy, Some(&stage), KeyringChange::Rotate)
+        .unwrap()
+        .unwrap();
+    store.mark_bridge_removing(&r.id).unwrap();
+    assert_eq!(
+        store.keyring_basis(&r.id).unwrap().user().unwrap(),
+        stage.user()
+    );
+    store.forget_bridge(&r.id, now()).unwrap();
+    let retiring = store.retired_keyring(0).unwrap().pop().unwrap();
+    assert_eq!(retiring.user(), legacy.user().unwrap());
+    assert!(store.insert_bridge(&r).is_err());
+    let fresh = register(&mut store, &r);
+    assert_ne!(retiring.user(), fresh.user);
+    assert!(store.finish_keyring_cleanup(&retiring).unwrap());
+    assert_eq!(
+        store.keyring_basis(&r.id).unwrap().user().unwrap(),
+        fresh.user
+    );
+}

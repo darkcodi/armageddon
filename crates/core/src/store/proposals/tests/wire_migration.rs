@@ -11,9 +11,22 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v40 {
+    () => {
+        "DROP TABLE incident_sessions;
+DROP INDEX incident_unclaimed;
+DROP INDEX incident_ledger;
+ALTER TABLE incident_intake DROP COLUMN claimed;
+PRAGMA user_version = 39;"
+    };
+}
+pub(super) const UNDO_V40: &str = undo_v40!();
+
 macro_rules! undo_v39 {
     () => {
-        "DROP TRIGGER incident_watch;
+        concat!(
+            undo_v40!(),
+            "DROP TRIGGER incident_watch;
 DROP TRIGGER incident_drop;
 DROP TRIGGER incident_reset;
 DROP TRIGGER incident_sender;
@@ -37,6 +50,7 @@ DROP INDEX incident_transitions;
 DROP INDEX incident_latest;
 DROP INDEX incident_reports;
 PRAGMA user_version = 38;"
+        )
     };
 }
 pub(super) const UNDO_V39: &str = undo_v39!();

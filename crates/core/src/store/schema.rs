@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -2435,4 +2435,33 @@ BEGIN
     FROM scan_reports r WHERE r.seq=NEW.confirmed)
  WHERE seq=NEW.seq;
 END;
+"#;
+
+/// V40. Ownership survives edits, expiry, terminal closure and removal.
+/// Keep V39 in charge of eligibility even while a session owns the row.
+const V40: &str = r#"
+ALTER TABLE incident_intake ADD COLUMN claimed INTEGER NOT NULL DEFAULT 0 CHECK(claimed IN (0,1));
+CREATE INDEX incident_unclaimed ON incident_intake(seq) WHERE stage='ready' AND claimed=0;
+CREATE INDEX incident_ledger ON agent_ledger(session) WHERE session IS NOT NULL;
+CREATE TABLE incident_sessions (
+ generation INTEGER PRIMARY KEY REFERENCES incident_intake(seq),
+ session_id TEXT NOT NULL UNIQUE REFERENCES agent_sessions(id),
+ binding TEXT NOT NULL,
+ run TEXT UNIQUE REFERENCES agent_runs(run_id),
+ ledger TEXT UNIQUE REFERENCES agent_ledger(run_id),
+ as_of INTEGER,
+ request TEXT UNIQUE,
+ deadline INTEGER,
+ search_key TEXT,
+ window_from INTEGER,
+ window_to INTEGER,
+ ask TEXT UNIQUE REFERENCES agent_asks(id),
+ terminal BLOB CHECK(length(terminal)=32),
+ CHECK ((run IS NULL)=(ledger IS NULL) AND (run IS NULL)=(as_of IS NULL)),
+ CHECK ((request IS NULL)=(deadline IS NULL) AND (request IS NULL)=(search_key IS NULL)),
+ CHECK ((request IS NULL)=(window_from IS NULL) AND (request IS NULL)=(window_to IS NULL)),
+ CHECK (request IS NULL OR (run IS NOT NULL AND deadline>as_of)),
+ CHECK (ask IS NULL OR request IS NOT NULL)
+) STRICT;
+CREATE INDEX incident_pending ON incident_sessions(session_id) WHERE terminal IS NULL;
 "#;

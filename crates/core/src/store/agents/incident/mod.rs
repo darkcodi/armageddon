@@ -2,6 +2,7 @@
 //! investigation. Only the matching scan can confirm the observed event.
 //! No session, permission, search or action is created here.
 mod evidence;
+pub(in crate::store) mod session;
 mod source;
 
 use std::num::NonZeroU64;
@@ -22,7 +23,7 @@ use armageddon_proto::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IncidentKey {
     pub bridge: BridgeId,
     pub subject: Ref,
@@ -247,7 +248,7 @@ pub(super) fn select(
     Ok(stage == "ready")
 }
 
-const PAGE: &str = "SELECT seq,bridge_id,subject FROM incident_intake WHERE stage='ready' AND seq>?1 ORDER BY seq LIMIT ?2";
+const PAGE: &str = "SELECT seq,bridge_id,subject FROM incident_intake INDEXED BY incident_unclaimed WHERE stage='ready' AND claimed=0 AND seq>?1 ORDER BY seq LIMIT ?2";
 impl Store {
     /// Opt in on this writer only, before begin_intake. Never restored by reopening.
     pub fn enable_incident_intake(&mut self) {
@@ -328,7 +329,7 @@ fn investigation_read_and_invalidation_use_bounded_indexes() {
         (STAMP, "sqlite_autoindex_events"),
         (END, "incident_active"),
         (LINKS, "PRIMARY KEY"),
-        (PAGE, "incident_stage"),
+        (PAGE, "incident_unclaimed"),
         (EXPIRING, "incident_expiry"),
         (FIRST_REPORT,"scan_reports_by_scope"),
         (FIRST_REPORT,"sqlite_autoindex_scan_reports"),

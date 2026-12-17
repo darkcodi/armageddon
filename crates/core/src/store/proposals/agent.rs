@@ -83,6 +83,12 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if crate::store::agents::incident::session::bound(&tx, session)? {
+            return Err(invalid(
+                "session",
+                "automatic investigations cannot propose actions",
+            ));
+        }
         if crate::store::agents::review::session::bound(&tx, session)? {
             return Err(invalid(
                 "session",

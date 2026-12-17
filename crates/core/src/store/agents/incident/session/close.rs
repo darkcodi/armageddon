@@ -1,0 +1,286 @@
+//! Recovery never depends on a still-live setting or alert. No pending
+//! phase is permission to relaunch, even before admission.
+use super::*;
+use crate::store::{
+    RunOutcome, StoredSession,
+    agents::{asks, entries, runs},
+};
+use armageddon_proto::local_api::agents::{
+    Failure,
+    asks::{Answer, AskRow, AskState, PermissionChoice},
+    transcript::{Entry, EntryWhat},
+};
+use sha2::{Digest, Sha256};
+
+pub struct IncidentPending {
+    pub claim: IncidentClaim,
+    pub record: StoredSession,
+    pub run: Option<String>,
+    pub waiting: Option<Box<AskRow>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum IncidentEnd {
+    Observed,
+    Denied,
+    Expired,
+    Failed,
+    Stopped,
+    Interrupted,
+}
+pub struct IncidentClosed {
+    pub saved: Option<Saved>,
+    pub entries: Vec<Entry>,
+}
+
+const PENDING: &str = "SELECT session_id,binding,run FROM incident_sessions WHERE terminal IS NULL AND session_id>?1 ORDER BY session_id LIMIT ?2";
+const ASK:&str="SELECT a.seq,a.id IS i.ask AND r.run_id=i.run AND a.rule IS NULL AND a.kind='permission'
+ AND (a.answered_by IS NULL OR a.answered_by='you') FROM agent_asks a
+ JOIN agent_sessions s ON s.seq=a.session_seq JOIN incident_sessions i ON i.session_id=s.id
+ JOIN agent_runs r ON r.seq=a.run_seq AND r.session_seq=a.session_seq WHERE a.session_seq=?1 LIMIT 2";
+const SETTLED:&str="SELECT 1 FROM incident_sessions i JOIN agent_ledger l ON l.run_id=i.ledger
+ WHERE i.session_id=?1 AND l.session=?2 AND l.role='investigator' AND l.most=0
+ AND l.usd=0 AND l.session_total=0 AND l.estimated=0 AND l.failed=?3 AND l.charged_at>=l.at AND l.charged_at<=?4";
+
+fn ask(conn: &Connection, c: &IncidentClaim) -> Result<Option<AskRow>, AgentsError> {
+    let seq = known_session(conn, &c.session)?;
+    let mut stmt = conn.prepare_cached(ASK)?;
+    let mut rows = stmt.query([seq])?;
+    let Some(row) = rows.next()? else {
+        return Ok(None);
+    };
+    let seq = row.get(0)?;
+    if !row.get::<_, bool>(1)? || rows.next()?.is_some() {
+        return Err(corrupt().into());
+    }
+    Ok(Some(asks::by_seq(conn, seq)?))
+}
+
+impl IncidentEnd {
+    fn state(self) -> SessionState {
+        let done = |s: &str| SessionState::Done {
+            summary: Some(s.to_owned()),
+        };
+        match self {
+            Self::Observed => done("Alert observed. No search configured."),
+            Self::Denied => done("Search declined."),
+            Self::Expired => done("Search permission expired."),
+            Self::Failed => SessionState::Failed {
+                why: Failure::Error {
+                    text: "Could not complete this investigation.".into(),
+                },
+                retry: false,
+            },
+            Self::Stopped => SessionState::Stopped,
+            Self::Interrupted => SessionState::Failed {
+                why: Failure::Interrupted,
+                retry: false,
+            },
+        }
+    }
+    fn outcome(self) -> RunOutcome {
+        match self {
+            Self::Failed => RunOutcome::Failed,
+            Self::Stopped => RunOutcome::Stopped,
+            Self::Interrupted => RunOutcome::Interrupted,
+            _ => RunOutcome::Rested,
+        }
+    }
+    fn proven(self, c: &IncidentClaim, ask: Option<&AskRow>) -> bool {
+        match self {
+            Self::Observed => c.mapping_id.is_none() && ask.is_none(),
+            Self::Denied => matches!(
+                ask.map(|a| &a.state),
+                Some(AskState::Answered {
+                    answer: Answer::Permission(
+                        PermissionChoice::Deny | PermissionChoice::DenyAndExplain { .. }
+                    ),
+                    ..
+                })
+            ),
+            Self::Expired => matches!(ask.map(|a| &a.state), Some(AskState::Expired { .. })),
+            _ => false,
+        }
+    }
+}
+
+fn valid_end(c: &IncidentClaim, r: &SessionRecord, end: IncidentEnd) -> bool {
+    fixed(r, c)
+        && r.state == end.state()
+        && r.ended_at.is_some()
+        && r.running_since.is_none()
+        && r.cost_micros == Some(0)
+}
+
+impl Store {
+    pub fn pending_incidents(
+        &self,
+        after: Option<&SessionId>,
+        limit: usize,
+    ) -> Result<Vec<IncidentPending>, AgentsError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut out = Vec::new();
+        {
+            let mut stmt = tx.prepare_cached(PENDING)?;
+            let mut rows = stmt.query(params![
+                after.map_or("", SessionId::as_str),
+                u32::try_from(limit).unwrap_or(u32::MAX).min(8)
+            ])?;
+            while let Some(row) = rows.next()? {
+                let claim = decode(&row.get::<_, String>(1)?)?;
+                let run: Option<String> = row.get(2)?;
+                let record = sessions::read(&tx, &claim.session)?.ok_or_else(corrupt)?;
+                let waiting = ask(&tx, &claim)?.filter(|a| a.needs_you).map(Box::new);
+                let r = &record.record;
+                let consistent = match (&r.state, &waiting, &run) {
+                    (
+                        SessionState::Queued {
+                            why: Held::AtOnce,
+                            since,
+                        },
+                        None,
+                        None,
+                    ) => *since == claim.at && r.running_since.is_none(),
+                    (SessionState::Working { doing: None }, None, Some(_)) => {
+                        r.running_since.is_some()
+                    }
+                    (SessionState::NeedsYou { ask }, Some(w), Some(_)) => {
+                        r.running_since.is_some() && ask.id == w.id && ask.what == w.what
+                    }
+                    _ => false,
+                };
+                if !consistent
+                    || !initial(r, &claim)
+                    || claim.session.as_str() != row.get::<_, String>(0)?
+                    || run.is_some() != tx.prepare_cached(LIVE)?.exists([claim.session.as_str()])?
+                {
+                    return Err(corrupt().into());
+                }
+                out.push(IncidentPending {
+                    claim,
+                    record,
+                    run,
+                    waiting,
+                });
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
+    /// Supply the canonical failed host record alongside a normal completion.
+    /// Never commit a successful host record on a stale or unproven result.
+    pub fn close_incident(
+        &mut self,
+        c: &IncidentClaim,
+        run: Option<&str>,
+        end: IncidentEnd,
+        r: &SessionRecord,
+        failed: Option<&SessionRecord>,
+        now: Timestamp,
+    ) -> Result<IncidentClosed, AgentsError> {
+        let reject = || conflict("invalid incident completion");
+        if !valid_end(c, r, end) || r.ended_at.is_some_and(|at| at > now) {
+            return Err(reject());
+        }
+        let at = r.ended_at.ok_or_else(reject)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let terminal:Option<[u8;32]>=tx.query_row("SELECT terminal FROM incident_sessions WHERE session_id=?1 AND binding=?2 AND run IS ?3",params![c.session.as_str(),encode(c)?,run],|r|r.get(0)).optional()?.ok_or_else(reject)?;
+        let digest: [u8; 32] = Sha256::digest(
+            serde_json::to_vec(&(end, at, r.ran_ms, &r.host)).map_err(|_| corrupt())?,
+        )
+        .into();
+        if let Some(previous) = terminal {
+            if previous != digest {
+                return Err(reject());
+            }
+            return Ok(IncidentClosed {
+                saved: None,
+                entries: Vec::new(),
+            });
+        }
+        let old = sessions::read(&tx, &c.session)?.ok_or_else(corrupt)?.record;
+        let elapsed = old.running_since.map_or(0, |since| {
+            u64::try_from(
+                at.as_jiff()
+                    .as_millisecond()
+                    .saturating_sub(since.as_jiff().as_millisecond()),
+            )
+            .unwrap_or(0)
+        });
+        if r.ran_ms != elapsed
+            || !initial(&old, c)
+            || run.is_some() != tx.prepare_cached(LIVE)?.exists([c.session.as_str()])?
+        {
+            return Err(reject());
+        }
+        let row = ask(&tx, c)?;
+        let (r, outcome) = if end.outcome() == RunOutcome::Rested {
+            let fallback = failed
+                .filter(|f| {
+                    valid_end(c, f, IncidentEnd::Failed)
+                        && f.ended_at == Some(at)
+                        && f.ran_ms == elapsed
+                })
+                .ok_or_else(reject)?;
+            if run.is_none() || !end.proven(c, row.as_ref()) {
+                return Err(reject());
+            }
+            if current(&tx, c, now)?.is_some()
+                && tx.prepare_cached(SETTLED)?.exists(params![
+                    c.session.as_str(),
+                    c.claude,
+                    end != IncidentEnd::Observed,
+                    ns(at)?
+                ])?
+            {
+                (r, end.outcome())
+            } else {
+                (fallback, RunOutcome::Failed)
+            }
+        } else {
+            (r, end.outcome())
+        };
+        let seq = known_session(&tx, &c.session)?;
+        let saved = if run.is_some() {
+            let done = runs::end_in(&tx, seq, outcome, at, Some(r))?;
+            Saved {
+                brief: done.session.ok_or_else(corrupt)?,
+                asks: done.asks,
+            }
+        } else {
+            let (mut brief, removed) = sessions::save_in(&tx, r, at)?;
+            if !removed.is_empty() {
+                return Err(corrupt().into());
+            }
+            brief.fit();
+            Saved {
+                brief,
+                asks: Default::default(),
+            }
+        };
+        let mut entries = Vec::new();
+        if let Some(row) = ask(&tx, c)? {
+            if row.needs_you {
+                return Err(corrupt().into());
+            }
+            let at = row.asked_at;
+            let what = EntryWhat::Ask { ask: Box::new(row) };
+            let n = entries::append_in(&tx, seq, at, &what)?;
+            let mut entry = Entry { n, at, what };
+            entry.fit();
+            entries.push(entry);
+        }
+        tx.execute(
+            "UPDATE incident_sessions SET terminal=?2 WHERE session_id=?1",
+            params![c.session.as_str(), digest],
+        )?;
+        tx.commit()?;
+        Ok(IncidentClosed {
+            saved: Some(saved),
+            entries,
+        })
+    }
+}

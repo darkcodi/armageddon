@@ -116,6 +116,7 @@ pub(in crate::store) fn is_panel(conn: &Connection, id: &SessionId) -> Result<bo
 
 pub(in crate::store) fn ordinary(conn: &Connection, seq: i64) -> Result<(), AgentsError> {
     super::review::session::ordinary(conn, seq)?;
+    super::incident::session::ordinary(conn, seq)?;
     if conn
         .prepare_cached("SELECT 1 FROM assistant_panel WHERE session_seq=?1")?
         .exists([seq])?

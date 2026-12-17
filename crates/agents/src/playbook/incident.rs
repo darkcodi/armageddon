@@ -3,6 +3,7 @@
 //! A local draft requires a configured route. Nothing authorizes a read or send.
 
 mod draft;
+pub mod search;
 pub use draft::{
     Channel, ConfiguredRoute, Destination, DraftBasis, DraftError, IncidentDraft, SavedSearch,
     SavedSeries, Unit, draft,

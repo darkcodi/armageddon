@@ -15,7 +15,7 @@ use std::num::NonZeroU64;
 const AFTER: &str = "2026-12-15T11:03:00Z";
 const SLACK: [u8; 16] = [9; 16];
 
-fn slack() -> Value {
+pub(super) fn slack() -> Value {
     json!({
         "protocol":"1.0", "bridge":{"name":"slack-bridge","version":"1.4.2"},
         "base_url":"http://127.0.0.1:47900","state":"ok","system":"slack",

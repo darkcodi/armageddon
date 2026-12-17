@@ -965,8 +965,9 @@ async fn two_restarts_at_once_leave_one_run() {
         sup.restart(sh("slack", STUBBORN), StopReason::Restart)
     );
     assert!(a.is_ok() || b.is_ok(), "{a:?} {b:?}");
-    // Every run started has set its trap, so the last one is really stubborn.
-    log_until(&sup, "slack", |l| ready(l) == started(l)).await;
+    // The previous run alone already has matching Started and ready counts.
+    // Wait for the replacement to install its trap, even if its task has yet to run.
+    log_until(&sup, "slack", |l| started(l) > 1 && ready(l) == started(l)).await;
     tokio::time::sleep(ms(200)).await;
     let pids = run_pids(&sup, "slack");
     assert_eq!(pids.iter().filter(|p| alive(**p)).count(), 1, "{pids:?}");

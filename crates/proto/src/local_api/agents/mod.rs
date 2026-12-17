@@ -39,7 +39,9 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{BridgeId, EventId};
 use crate::time::Timestamp;
 
-use crate::local_api::bounds::{MAX_LABEL_CHARS, MAX_PAGE_BYTES, cut_text, gist, keep, shed};
+use crate::local_api::bounds::{
+    MAX_LABEL_CHARS, MAX_PAGE_BYTES, cut_text, gist, keep, keep_counted, shed, shed_counted,
+};
 use crate::local_api::ids::{Cursor, LiveId, ModelName, ProposalId, SessionId};
 use crate::local_api::proposals::AgentRole;
 use crate::local_api::workstreams::WorkstreamTitle;
@@ -482,11 +484,17 @@ impl AgentList {
     /// `current_more`. Answers how many ended ones it left out: the daemon makes `next` from
     /// the last kept.
     pub fn fit(&mut self) -> u32 {
-        self.current_more += keep(&mut self.current, MAX_CURRENT);
+        self.fit_with_budget(MAX_PAGE_BYTES)
+    }
+
+    fn fit_with_budget(&mut self, budget: usize) -> u32 {
+        keep_counted(&mut self.current, MAX_CURRENT, &mut self.current_more);
         self.current.iter_mut().for_each(SessionBrief::fit);
         self.earlier.iter_mut().for_each(SessionBrief::fit);
-        let earlier = shed(self, MAX_PAGE_BYTES, 0, |list| &mut list.earlier);
-        self.current_more += shed(self, MAX_PAGE_BYTES, 0, |list| &mut list.current);
+        let earlier = shed(self, budget, 0, |list| &mut list.earlier);
+        shed_counted(self, budget, |list| {
+            (&mut list.current, &mut list.current_more)
+        });
         earlier
     }
 }

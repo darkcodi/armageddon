@@ -494,6 +494,67 @@ fn the_largest_agents_list_is_within_a_line() {
     assert!(json_len(&page) <= MAX_PAGE_BYTES);
 }
 
+fn small_list(n: usize, current_more: u32) -> AgentList {
+    let mut session: SessionBrief = of(json!({"id": SES, "role": "coder", "model": "short",
+        "state": {"state": "idle"}, "started_at": T, "ran_ms": 0}));
+    let mut current = vec![session.clone(); n];
+    current[0].ran_ms = 1;
+    session.state = SessionState::Stopped;
+    AgentList {
+        current,
+        current_more,
+        earlier: vec![session],
+        next: None,
+    }
+}
+
+#[test]
+fn omitted_current_sessions_at_the_cap() {
+    for room in 0..=3 {
+        let mut list = small_list(MAX_CURRENT + 2, u32::MAX - room);
+        assert_eq!(list.fit(), 0);
+        assert_eq!(
+            list,
+            small_list(MAX_CURRENT, u32::MAX - room.saturating_sub(2))
+        );
+    }
+}
+
+#[test]
+fn omitted_current_sessions_at_the_byte_budget() {
+    for room in 0..=3 {
+        let mut list = small_list(3, u32::MAX - room);
+        let mut expected = small_list(1, u32::MAX - room.saturating_sub(2));
+        expected.earlier.clear();
+        assert_eq!(list.fit_with_budget(json_len(&expected)), 1);
+        assert_eq!(list, expected);
+    }
+}
+
+#[test]
+fn omitted_current_sessions_count_towards_the_budget() {
+    for (n, before, after) in [(2, 0, 1), (2, 9, 10), (3, 9, 11)] {
+        let mut expected = small_list(1, after);
+        expected.earlier.clear();
+        let mut list = small_list(n, before);
+        let budget = json_len(&expected);
+        assert_eq!(list.fit_with_budget(budget), 1);
+        assert_eq!(list, expected);
+        assert_eq!(list.fit_with_budget(budget), 0);
+    }
+}
+
+#[test]
+fn omitted_current_sessions_include_the_new_count_in_the_budget() {
+    let mut list = small_list(3, 0);
+    let mut two = small_list(2, 0);
+    two.earlier.clear();
+    let budget = json_len(&two) + 1;
+    assert_eq!(list.fit_with_budget(budget), 1);
+    assert!(json_len(&list) <= budget);
+    assert_eq!((list.current.len(), list.current_more), (1, 2));
+}
+
 #[test]
 fn fit_cuts_what_came_over_its_bounds() {
     let mut entry = Entry {

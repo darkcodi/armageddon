@@ -12,6 +12,8 @@
 //! 4. Then, in a stated order, it leaves out whole entries until the answer is within its
 //!    budget, and says what it left out: `cut`, a `*_more` count, or a page that ends sooner.
 //!
+//! Omitted counts include any entries already left out by the store and saturate at [`u32::MAX`].
+//!
 //! Texts the person or an agent writes are refused over their bounds where they are made
 //! (`check()`, `invalid_params` at their path), so `fit` cuts them only as a last guard.
 //!
@@ -229,6 +231,11 @@ pub(crate) fn keep<T>(list: &mut Vec<T>, most: usize) -> u32 {
     u32::try_from(over).unwrap_or(u32::MAX)
 }
 
+/// Counts omissions on top of any entries already left out by the store.
+pub(crate) fn keep_counted<T>(list: &mut Vec<T>, most: usize, more: &mut u32) {
+    *more = more.saturating_add(keep(list, most));
+}
+
 // ---------------------------------------------------------------------------------------------
 // The gist.
 
@@ -427,9 +434,13 @@ impl Proposal {
     /// that order, and setting `context.cut` and `revisions_more`. Answers whether it fits, which
     /// it does whenever its payload, draft and packet are within their bounds.
     pub fn fit(&mut self) -> bool {
+        self.fit_with_budget(MAX_PROPOSAL_BYTES)
+    }
+
+    fn fit_with_budget(&mut self, budget: usize) -> bool {
         self.brief.fit();
         let Some(action) = &mut self.action else {
-            return json_len(self) <= MAX_PROPOSAL_BYTES;
+            return json_len(self) <= budget;
         };
         action.context.events.iter_mut().for_each(strip);
         for chart in &mut action.context.charts {
@@ -438,37 +449,32 @@ impl Proposal {
         for source in &mut action.packet.sources {
             cut_link(&mut source.url);
         }
-        action.revisions_more += keep(&mut action.revisions, MAX_REVISIONS_SHOWN);
-        let mut total = json_len(self);
-        while total > MAX_PROPOSAL_BYTES {
-            let Some(action) = &mut self.action else {
-                return false;
-            };
+        keep_counted(
+            &mut action.revisions,
+            MAX_REVISIONS_SHOWN,
+            &mut action.revisions_more,
+        );
+        shed_until_fit(self, budget, |proposal| {
+            let action = proposal.action.as_mut()?;
             let context = &mut action.context;
-            let freed = if !context.events.is_empty() {
+            if !context.events.is_empty() {
                 context.cut = true;
-                json_len(&context.events.remove(0))
+                let event = context.events.remove(0);
+                Some(removed(event, &context.events))
             } else if action.revisions.len() > 1 {
-                action.revisions_more += 1;
-                action.revisions.pop().map_or(0, |gone| json_len(&gone))
+                pop_counted(&mut action.revisions, &mut action.revisions_more)
             } else if let Some(chart) = context.charts.pop() {
                 context.cut = true;
-                json_len(&chart)
+                Some(removed(chart, &context.charts))
             } else if let Some(object) = context.objects.pop() {
                 context.cut = true;
-                json_len(&object)
-            } else if let Some(diff) = context.diff.take() {
-                context.cut = true;
-                json_len(&diff)
+                Some(removed(object, &context.objects))
             } else {
-                return false;
-            };
-            total = total.saturating_sub(freed);
-            if total <= MAX_PROPOSAL_BYTES {
-                total = json_len(self);
+                context.diff.take()?;
+                context.cut = true;
+                Some(Removed::Field)
             }
-        }
-        true
+        })
     }
 }
 
@@ -481,7 +487,7 @@ impl WorkstreamHead {
 impl WorkstreamList {
     /// At most [`MAX_WORKSTREAMS`], the rest counted in `more`, each title cut.
     pub fn fit(&mut self) {
-        self.more += keep(&mut self.workstreams, MAX_WORKSTREAMS);
+        keep_counted(&mut self.workstreams, MAX_WORKSTREAMS, &mut self.more);
         self.workstreams.iter_mut().for_each(WorkstreamHead::fit);
     }
 }
@@ -513,55 +519,59 @@ impl Workstream {
     /// Brings it within its counts and [`MAX_WORKSTREAM_BYTES`], leaving out what the module's
     /// table says, in that order, and counting it. Answers whether it fits.
     pub fn fit(&mut self) -> bool {
+        self.fit_with_budget(MAX_WORKSTREAM_BYTES)
+    }
+
+    fn fit_with_budget(&mut self, budget: usize) -> bool {
         self.head.fit();
         self.links.truncate(MAX_LINKS);
         self.links.iter_mut().for_each(fit_link);
-        self.decisions_more += keep(&mut self.decisions, MAX_DECISIONS);
+        keep_counted(&mut self.decisions, MAX_DECISIONS, &mut self.decisions_more);
         self.decisions.iter_mut().for_each(ProposalBrief::fit);
-        self.since_looked_more += keep(&mut self.since_looked, MAX_SINCE_LOOKED);
+        keep_counted(
+            &mut self.since_looked,
+            MAX_SINCE_LOOKED,
+            &mut self.since_looked_more,
+        );
         self.since_looked.iter_mut().for_each(strip);
-        self.waiting_on_more += keep(&mut self.waiting_on, MAX_WAITING_ON);
+        keep_counted(
+            &mut self.waiting_on,
+            MAX_WAITING_ON,
+            &mut self.waiting_on_more,
+        );
         for watch in &mut self.waiting_on {
             cut_watch(&mut watch.watch);
         }
-        self.commitments_more += keep(&mut self.commitments, MAX_COMMITMENTS);
+        keep_counted(
+            &mut self.commitments,
+            MAX_COMMITMENTS,
+            &mut self.commitments_more,
+        );
         for commitment in &mut self.commitments {
             if let Some(to) = &mut commitment.to {
                 cut_actor(to);
             }
             cut_text(&mut commitment.text, MAX_COMMITMENT_CHARS);
         }
-        self.notes_more += keep(&mut self.notes, MAX_NOTES);
+        keep_counted(&mut self.notes, MAX_NOTES, &mut self.notes_more);
         for note in &mut self.notes {
             cut_text(&mut note.text, MAX_NOTE_CHARS);
         }
         self.timeline_more |= keep(&mut self.timeline, MAX_TIMELINE_SHOWN) > 0;
         self.timeline.iter_mut().for_each(TimelineItem::fit);
-        let mut total = json_len(self);
-        while total > MAX_WORKSTREAM_BYTES {
-            let freed = if let Some(item) = self.timeline.pop() {
-                self.timeline_more = true;
-                json_len(&item)
-            } else if let Some(event) = self.since_looked.pop() {
-                self.since_looked_more += 1;
-                json_len(&event)
-            } else if let Some(note) = self.notes.pop() {
-                self.notes_more += 1;
-                json_len(&note)
-            } else {
-                return false;
-            };
-            total = total.saturating_sub(freed);
-            if total <= MAX_WORKSTREAM_BYTES {
-                total = json_len(self);
+        shed_until_fit(self, budget, |w| {
+            if let Some(item) = w.timeline.pop() {
+                w.timeline_more = true;
+                return Some(removed(item, &w.timeline));
             }
-        }
-        true
+            pop_counted(&mut w.since_looked, &mut w.since_looked_more)
+                .or_else(|| pop_counted(&mut w.notes, &mut w.notes_more))
+        })
     }
 }
 
-/// Leaves out a page's last items, never its first, until it is within `budget`; answers how
-/// many it left out.
+/// Leaves out a page's last items until within `budget`, keeping at least `keep_first`
+/// if present. Answers how many it left out.
 pub(crate) fn shed<P: Serialize, T: Serialize>(
     page: &mut P,
     budget: usize,
@@ -569,22 +579,70 @@ pub(crate) fn shed<P: Serialize, T: Serialize>(
     items: fn(&mut P) -> &mut Vec<T>,
 ) -> u32 {
     let mut dropped = 0;
-    let mut total = json_len(page);
-    while total > budget {
+    shed_until_fit(page, budget, |page| {
         let list = items(page);
         if list.len() <= keep_first {
-            break;
+            return None;
         }
-        let Some(gone) = list.pop() else {
-            break;
-        };
-        dropped += 1;
-        total = total.saturating_sub(json_len(&gone));
-        if total <= budget {
-            total = json_len(page);
-        }
-    }
+        pop_counted(list, &mut dropped)
+    });
     dropped
+}
+
+/// Count each omission on the page itself so the size check sees the updated count.
+pub(crate) fn shed_counted<P: Serialize, T: Serialize>(
+    page: &mut P,
+    budget: usize,
+    list: fn(&mut P) -> (&mut Vec<T>, &mut u32),
+) {
+    shed_until_fit(page, budget, |page| {
+        let (items, more) = list(page);
+        pop_counted(items, more)
+    });
+}
+
+/// Removing the last item can also remove the list's key and brackets.
+enum Removed {
+    Item(usize),
+    Field,
+}
+
+fn removed<T: Serialize>(item: T, remaining: &[T]) -> Removed {
+    if remaining.is_empty() {
+        Removed::Field
+    } else {
+        Removed::Item(json_len(&item))
+    }
+}
+
+fn pop_counted<T: Serialize>(list: &mut Vec<T>, more: &mut u32) -> Option<Removed> {
+    let gone = list.pop()?;
+    *more = more.saturating_add(1);
+    Some(removed(gone, list))
+}
+
+/// Subtract each item and its comma. Measure the whole page again only when it might fit
+/// or a field disappeared. A count can appear or gain a digit only a bounded number of times.
+fn shed_until_fit<P: Serialize>(
+    page: &mut P,
+    budget: usize,
+    mut pop: impl FnMut(&mut P) -> Option<Removed>,
+) -> bool {
+    let mut total = json_len(page);
+    while total > budget {
+        match pop(page) {
+            None => return false,
+            Some(Removed::Field) => {}
+            Some(Removed::Item(bytes)) => {
+                total = total.saturating_sub(bytes.saturating_add(1));
+                if total > budget {
+                    continue;
+                }
+            }
+        }
+        total = json_len(page);
+    }
+    true
 }
 
 impl ProposalPage {
@@ -693,14 +751,21 @@ impl Inbox {
     /// Then its asks: at most [`MAX_INBOX_ASKS`](super::inbox::MAX_INBOX_ASKS), each fit, and
     /// past the budget still, the oldest left out and counted in `asks_more`.
     pub fn fit(&mut self) {
+        self.fit_with_budget(MAX_INBOX_BYTES)
+    }
+
+    fn fit_with_budget(&mut self, budget: usize) {
         self.summary.fit();
-        self.more += keep(&mut self.rows, super::inbox::MAX_INBOX_ROWS);
+        keep_counted(&mut self.rows, super::inbox::MAX_INBOX_ROWS, &mut self.more);
         self.rows.iter_mut().for_each(ProposalBrief::fit);
-        self.asks_more += keep(&mut self.asks, super::inbox::MAX_INBOX_ASKS);
+        keep_counted(
+            &mut self.asks,
+            super::inbox::MAX_INBOX_ASKS,
+            &mut self.asks_more,
+        );
         self.asks.iter_mut().for_each(AskRow::fit);
-        let dropped = shed(self, MAX_INBOX_BYTES, 0, |inbox| &mut inbox.rows);
-        self.more += dropped;
-        self.asks_more += shed(self, MAX_INBOX_BYTES, 0, |inbox| &mut inbox.asks);
+        shed_counted(self, budget, |i| (&mut i.rows, &mut i.more));
+        shed_counted(self, budget, |i| (&mut i.asks, &mut i.asks_more));
     }
 }
 
@@ -1536,6 +1601,318 @@ mod tests {
                 .all(|h| h.title.chars().count() == MAX_LABEL_CHARS)
         );
         assert!(json_len(&list) + 64 <= MAX_LINE);
+    }
+
+    // Two omissions at the limit, with room to spare, reaching the limit, and crossing it.
+    const TWO_DROPS: [(u32, u32); 4] = [
+        (u32::MAX, u32::MAX),
+        (u32::MAX - 3, u32::MAX - 1),
+        (u32::MAX - 2, u32::MAX),
+        (u32::MAX - 1, u32::MAX),
+    ];
+
+    fn check_cap<P: Clone, T: Clone>(
+        page: P,
+        cap: usize,
+        list: fn(&mut P) -> (&mut Vec<T>, &mut u32),
+        fit: fn(&mut P),
+    ) {
+        for (before, after) in TWO_DROPS {
+            let mut page = page.clone();
+            let (items, more) = list(&mut page);
+            items.resize(cap + 2, items[0].clone());
+            *more = before;
+            fit(&mut page);
+            let (items, more) = list(&mut page);
+            assert_eq!((items.len(), *more), (cap, after));
+        }
+    }
+
+    fn small_row() -> ProposalBrief {
+        of(json!({
+            "id": format!("prop_{ULID}"), "created_at": T, "state": {"state": "pending"},
+            "what": {"type": "action", "bridge": "test", "kind": "test.echo",
+                "revision": 3, "gist": {}}
+        }))
+    }
+
+    fn history() -> Proposal {
+        let revisions: Vec<_> = (1..=3)
+            .rev()
+            .map(|n| {
+                json!({"revision": n, "payload": {}, "payload_hash": "00".repeat(32),
+                    "by": {"by": "you"}, "at": T})
+            })
+            .collect();
+        of(json!({
+            "brief": small_row(),
+            "action": {
+                "payload": {}, "payload_hash": "00".repeat(32),
+                "packet": {"why_now": "now", "provenance": {"by": "dev"}, "prepared_at": T},
+                "context": {}, "revisions": revisions
+            }
+        }))
+    }
+
+    #[test]
+    fn omitted_revisions_at_the_cap() {
+        check_cap(
+            history(),
+            MAX_REVISIONS_SHOWN,
+            |p| {
+                let a = p.action.as_mut().unwrap();
+                (&mut a.revisions, &mut a.revisions_more)
+            },
+            |p| assert!(p.fit()),
+        );
+    }
+
+    #[test]
+    fn omitted_revisions_at_the_byte_budget() {
+        for (before, after) in TWO_DROPS {
+            let mut p = history();
+            p.action.as_mut().unwrap().revisions_more = before;
+            let mut expected = p.clone();
+            let a = expected.action.as_mut().unwrap();
+            a.revisions.truncate(1);
+            a.revisions_more = after;
+            assert!(p.fit_with_budget(json_len(&expected)));
+            assert_eq!(p, expected);
+        }
+    }
+
+    fn small_workstream() -> Workstream {
+        of(json!({
+            "head": {"id": format!("ws_{ULID}"), "title": "x", "state": "doing", "updated_at": T},
+            "decisions": [small_row()],
+            "since_looked": [{"bridge": "slack", "event": {"id": "slack:msg:C0123:1",
+                "kind": "message.channel", "occurred_at": T, "subject": "slack:msg:C0123:1"},
+                "observed_at": T, "received_at": T, "revised_at": T, "revision": 1}],
+            "waiting_on": [{"id": format!("watch_{ULID}"), "created_at": T,
+                "watch": {"subject": "slack:msg:C0123:1", "kinds": ["message.thread_reply"]}}],
+            "commitments": [{"id": format!("cmt_{ULID}"), "text": "x", "due": "2026-12-16", "created_at": T}],
+            "notes": [{"id": format!("note_{ULID}"), "text": "x", "by": {"by": "you"}, "at": T}]
+        }))
+    }
+
+    #[test]
+    fn omitted_workstreams_at_the_cap() {
+        let list = WorkstreamList {
+            workstreams: vec![small_workstream().head],
+            more: 0,
+        };
+        check_cap(
+            list,
+            MAX_WORKSTREAMS,
+            |w| (&mut w.workstreams, &mut w.more),
+            WorkstreamList::fit,
+        );
+    }
+
+    #[test]
+    fn omitted_decisions_at_the_cap() {
+        check_cap(
+            small_workstream(),
+            MAX_DECISIONS,
+            |w| (&mut w.decisions, &mut w.decisions_more),
+            |w| assert!(w.fit()),
+        );
+    }
+
+    #[test]
+    fn omitted_events_at_the_cap() {
+        check_cap(
+            small_workstream(),
+            MAX_SINCE_LOOKED,
+            |w| (&mut w.since_looked, &mut w.since_looked_more),
+            |w| assert!(w.fit()),
+        );
+    }
+
+    #[test]
+    fn omitted_watches_at_the_cap() {
+        check_cap(
+            small_workstream(),
+            MAX_WAITING_ON,
+            |w| (&mut w.waiting_on, &mut w.waiting_on_more),
+            |w| assert!(w.fit()),
+        );
+    }
+
+    #[test]
+    fn omitted_commitments_at_the_cap() {
+        check_cap(
+            small_workstream(),
+            MAX_COMMITMENTS,
+            |w| (&mut w.commitments, &mut w.commitments_more),
+            |w| assert!(w.fit()),
+        );
+    }
+
+    #[test]
+    fn omitted_notes_at_the_cap() {
+        check_cap(
+            small_workstream(),
+            MAX_NOTES,
+            |w| (&mut w.notes, &mut w.notes_more),
+            |w| assert!(w.fit()),
+        );
+    }
+
+    #[test]
+    fn omitted_events_at_the_byte_budget() {
+        for (before, after) in TWO_DROPS {
+            let mut expected = small_workstream();
+            expected.since_looked_more = after;
+            expected.timeline_more = true;
+            let mut w = expected.clone();
+            w.timeline_more = false;
+            w.timeline
+                .push(of(json!({"item": "hidden", "count": 1, "at": T})));
+            w.since_looked_more = before;
+            w.since_looked.resize(3, w.since_looked[0].clone());
+            assert!(w.fit_with_budget(json_len(&expected)));
+            assert_eq!(w, expected);
+        }
+    }
+
+    #[test]
+    fn omitted_notes_at_the_byte_budget() {
+        for (before, after) in TWO_DROPS {
+            let mut w = small_workstream();
+            let mut expected = w.clone();
+            expected.since_looked.clear();
+            expected.since_looked_more = 1;
+            expected.notes_more = after;
+            w.notes_more = before;
+            w.notes.resize(3, w.notes[0].clone());
+            assert!(w.fit_with_budget(json_len(&expected)));
+            assert_eq!(w, expected);
+        }
+    }
+
+    #[test]
+    fn omitted_events_can_empty_the_list_without_costing_a_note() {
+        let mut w = small_workstream();
+        w.since_looked_more = u32::MAX;
+        let mut expected = w.clone();
+        expected.since_looked.clear();
+        assert!(w.fit_with_budget(json_len(&expected)));
+        assert_eq!(w, expected);
+    }
+
+    #[test]
+    fn omitted_context_can_empty_the_list_without_costing_a_revision() {
+        let mut p = history();
+        let action = p.action.as_mut().unwrap();
+        action.revisions_more = u32::MAX;
+        action.context.cut = true;
+        let expected = p.clone();
+        p.action.as_mut().unwrap().context.events = small_workstream().since_looked;
+        assert!(p.fit_with_budget(json_len(&expected)));
+        assert_eq!(p, expected);
+    }
+
+    fn small_inbox() -> Inbox {
+        let mut inbox = Inbox::new(vec![small_row()], 0, Summary::default());
+        inbox.asks.push(of(
+            json!({"id": format!("ask_{ULID}"), "session": format!("ses_{ULID}"),
+            "role": "coder", "asked_at": T, "what": {"ask": "question", "question": "go?"},
+            "state": {"state": "waiting"}}),
+        ));
+        inbox
+    }
+
+    #[test]
+    fn omitted_rows_at_the_cap() {
+        check_cap(
+            small_inbox(),
+            crate::local_api::inbox::MAX_INBOX_ROWS,
+            |i| (&mut i.rows, &mut i.more),
+            Inbox::fit,
+        );
+    }
+
+    #[test]
+    fn omitted_asks_at_the_cap() {
+        check_cap(
+            small_inbox(),
+            crate::local_api::inbox::MAX_INBOX_ASKS,
+            |i| (&mut i.asks, &mut i.asks_more),
+            Inbox::fit,
+        );
+    }
+
+    #[test]
+    fn omitted_rows_at_the_byte_budget() {
+        for (before, after) in TWO_DROPS {
+            let mut expected = small_inbox();
+            expected.more = after;
+            let mut inbox = expected.clone();
+            inbox.more = before;
+            inbox.rows.resize(3, small_row());
+            inbox.fit_with_budget(json_len(&expected));
+            assert_eq!(inbox, expected);
+        }
+    }
+
+    #[test]
+    fn omitted_asks_at_the_byte_budget() {
+        for (before, after) in TWO_DROPS {
+            let mut inbox = small_inbox();
+            let mut expected = inbox.clone();
+            expected.rows.clear();
+            expected.more = 1;
+            expected.asks_more = after;
+            inbox.asks_more = before;
+            inbox.asks.resize(3, inbox.asks[0].clone());
+            inbox.fit_with_budget(json_len(&expected));
+            assert_eq!(inbox, expected);
+        }
+    }
+
+    #[test]
+    fn omitted_inbox_counts_are_included_before_shedding_asks() {
+        let mut inbox = small_inbox();
+        inbox.rows[0].why_now = Some("keep".into());
+        let mut expected = inbox.clone();
+        expected.more = 2;
+        inbox.rows.push(small_row());
+        // Two rows would fit with a byte to spare if the first omission were free.
+        let budget = json_len(&inbox) + 1;
+        inbox.rows.push(small_row());
+        inbox.fit_with_budget(budget);
+        assert_eq!(inbox, expected);
+        inbox.fit_with_budget(budget);
+        assert_eq!(inbox, expected);
+    }
+
+    #[test]
+    fn omitted_asks_include_the_new_count_in_the_budget() {
+        let mut inbox = small_inbox();
+        inbox.rows.clear();
+        let mut expected = inbox.clone();
+        expected.asks_more = 2;
+        inbox.asks.resize(2, inbox.asks[0].clone());
+        let budget = json_len(&inbox) + 1;
+        inbox.asks.push(inbox.asks[0].clone());
+        inbox.fit_with_budget(budget);
+        assert_eq!(inbox, expected);
+    }
+
+    #[test]
+    fn omitted_rows_at_both_limits_in_one_fit() {
+        use crate::local_api::inbox::MAX_INBOX_ROWS;
+        let mut expected = small_inbox();
+        expected.rows.resize(MAX_INBOX_ROWS - 1, small_row());
+        expected.more = u32::MAX;
+        let mut inbox = expected.clone();
+        inbox.rows.resize(MAX_INBOX_ROWS + 1, small_row());
+        inbox.more = u32::MAX - 1;
+        inbox.fit_with_budget(json_len(&expected));
+        assert_eq!(inbox.more, expected.more);
+        assert_eq!(inbox.rows.len(), expected.rows.len());
+        assert_eq!(inbox.asks, expected.asks);
     }
 
     // M5.

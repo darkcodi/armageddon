@@ -44,7 +44,12 @@ fn r(text: &str) -> Ref {
 }
 
 /// A workstream titled `title` linked to `refs`, made at `now` as `dev.propose` makes one.
-fn new_ws(store: &mut Store, title: &str, refs: &[&str], now: jiff::Timestamp) -> WorkstreamId {
+pub(super) fn new_ws(
+    store: &mut Store,
+    title: &str,
+    refs: &[&str],
+    now: jiff::Timestamp,
+) -> WorkstreamId {
     let id = crate::ids::workstream_id(now).unwrap();
     let conn = store.connection();
     conn.execute(

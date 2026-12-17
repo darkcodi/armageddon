@@ -231,6 +231,7 @@ fn a_headless_trigger_restarts_at_each_phase_without_reissuing_either_request() 
     let mut s = Store::open(&path).unwrap();
     populate(&mut s);
     setup(&mut s);
+    let ws = super::super::workstreams::new_ws(&mut s, "Review", &[MR], t("11:19"));
     report(&mut s, vec![event("sam", "11:22")]);
     let before = dump(&s);
     let id = commit(&mut s)[0];
@@ -273,6 +274,7 @@ fn a_headless_trigger_restarts_at_each_phase_without_reissuing_either_request() 
     assert_eq!(e.bridge, q.bridge);
     assert_eq!(e.change.as_str(), MR);
     assert_eq!(e.head.as_str(), A);
+    assert_eq!(e.trigger.workstream.as_ref().unwrap().id, ws);
     assert_eq!(e.mapping, read(&s).projects[0].id);
     assert_eq!(e.trigger.event.event.id.as_str(), "gitlab:note:sam");
     assert_eq!(e.object.call.request_id, q.id);
@@ -324,4 +326,340 @@ fn first_failure_or_expiry_survives_a_late_success_and_restart() {
         assert!(s.review_work(None, 50).unwrap().is_empty());
         assert_eq!(count(&s, "requests"), 1);
     }
+}
+
+fn update(id: &str, at: &str, sha: &str) -> Value {
+    let mut e = event(id, at);
+    e["kind"] = json!("change.updated");
+    e["fields"] = json!({"head_sha":sha});
+    e
+}
+fn complete(s: &mut Store, id: ReviewId) {
+    let q = dispatch(s, id, "object");
+    answer(s, &q, object());
+    let d = dispatch(s, id, "change.diff");
+    answer(s, &d, patch());
+    assert!(matches!(step(s, id), ReviewStep::Ready(_)));
+}
+
+#[test]
+fn the_newest_request_wins_ties_by_sequence_and_older_backfill_never_replaces_it() {
+    let mut s = connected();
+    let first = start(&mut s);
+    let old = dispatch(&mut s, first, "object");
+    report(&mut s, vec![event("sam", "11:22")]);
+    assert!(
+        s.review_request_current(first, &old.id, t("11:35"))
+            .unwrap()
+    );
+    report(&mut s, vec![event("backfill", "11:21")]);
+    assert!(commit(&mut s).is_empty());
+    assert!(
+        s.review_request_current(first, &old.id, t("11:35"))
+            .unwrap()
+    );
+    report(&mut s, vec![event("second", "11:22")]);
+    assert!(
+        !s.review_request_current(first, &old.id, t("11:35"))
+            .unwrap()
+    );
+    let second = commit(&mut s)[0];
+    assert!(second > first);
+    assert_eq!(
+        s.advance_review(second, t("11:35"), t("11:43"), 1).unwrap(),
+        ReviewStep::Busy
+    );
+    assert_eq!(answer(&mut s, &old, object()), Recorded::Stored);
+    assert_eq!(step(&mut s, first), ReviewStep::Stale);
+    assert_eq!(s.review_work(None, 10).unwrap(), [second]);
+    dispatch(&mut s, second, "object");
+}
+#[test]
+fn a_reply_or_event_change_during_capacity_cancels_the_exact_permit_permanently() {
+    for case in 0..4 {
+        let mut s = connected();
+        report(&mut s, vec![update("previous", "11:20", A)]);
+        let id = start(&mut s);
+        let q = dispatch(&mut s, id, "object");
+        let other = crate::ids::request_id(t("11:34")).unwrap();
+        assert!(!s.review_request_current(id, &other, t("11:35")).unwrap());
+        let mut e = event("sam", "11:22");
+        match case {
+            0 => {
+                e = event("reply", "11:23");
+                e["actor"]["is_me"] = json!(true);
+                e["kind"] = json!("change.commented");
+            }
+            1 => e["text"] = json!("edit"),
+            2 => e["subject"] = json!("gitlab:mr:pay/api!134"),
+            _ => e["deleted"] = json!(true),
+        }
+        report(&mut s, vec![e.clone()]);
+        assert!(!s.review_request_current(id, &q.id, t("11:35")).unwrap());
+        if case == 0 {
+            e["deleted"] = json!(true)
+        } else {
+            e = event("sam", "11:22")
+        }
+        report(&mut s, vec![e]);
+        answer(&mut s, &q, object());
+        assert_eq!(step(&mut s, id), ReviewStep::Stale);
+        assert_eq!(count(&s, "requests"), 1);
+    }
+}
+#[test]
+fn later_head_metadata_or_ambiguity_is_final_even_after_ready() {
+    for ready in [false, true] {
+        let mut s = connected();
+        report(&mut s, vec![update("known", "11:19", A)]);
+        let id = start(&mut s);
+        let q = dispatch(&mut s, id, "object");
+        answer(&mut s, &q, object());
+        let diff = dispatch(&mut s, id, "change.diff");
+        report(&mut s, vec![update("older", "11:18", B)]);
+        assert!(s.review_request_current(id, &diff.id, t("11:35")).unwrap());
+        if ready {
+            answer(&mut s, &diff, patch());
+            assert!(matches!(step(&mut s, id), ReviewStep::Ready(_)));
+        }
+        let seq = record(&s).through;
+        report(&mut s, vec![update("known", "11:19", B)]);
+        assert_eq!(record(&s).through, seq);
+        assert!(!s.review_request_current(id, &diff.id, t("11:35")).unwrap());
+        report(&mut s, vec![update("back", "11:23", A)]);
+        answer(&mut s, &diff, patch());
+        assert_eq!(step(&mut s, id), ReviewStep::Stale);
+        assert!(s.ready_reviews(None, 1).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn mapping_sender_role_declaration_and_enablement_aba_never_revive_work() {
+    for case in 0..7 {
+        let mut s = connected();
+        let id = start(&mut s);
+        let q = dispatch(&mut s, id, "object");
+        match case {
+            0 => {
+                let old = read(&s);
+                write(&mut s, &disconnect(&old));
+                add(&mut s);
+            }
+            1 => {
+                let mut h = support();
+                h["account"] = json!({"id":"other"});
+                declare(&mut s, h);
+                declare(&mut s, support());
+                add(&mut s);
+            }
+            2 => {
+                reviewer(&mut s, 0);
+                reviewer(&mut s, 2);
+            }
+            3 => {
+                declare(&mut s, declaration());
+                declare(&mut s, support());
+            }
+            4 => {
+                let mut h = support();
+                h["scopes"] = json!([]);
+                declare(&mut s, h);
+                declare(&mut s, support());
+            }
+            5 => {
+                let mut h = support();
+                h["request_kinds"] = json!([{"kind":"test.ping"}]);
+                declare(&mut s, h);
+                declare(&mut s, support());
+            }
+            _ => {
+                for enabled in [false, true] {
+                    s.set_bridge_enabled(&q.bridge, enabled, t("11:18"))
+                        .unwrap();
+                }
+            }
+        }
+        report(&mut s, vec![event("sam", "11:22")]);
+        assert!(
+            !s.review_request_current(id, &q.id, t("11:35")).unwrap(),
+            "{case}"
+        );
+        assert_eq!(step(&mut s, id), ReviewStep::Stale);
+        assert!(s.review_work(None, 50).unwrap().is_empty());
+        report(&mut s, vec![event("next", "11:25")]);
+        assert_eq!(commit(&mut s).len(), 1, "{case}");
+    }
+}
+
+#[test]
+fn even_ready_rechecks_both_reads_and_current_authority() {
+    for case in 0..4 {
+        let mut s = connected();
+        let id = start(&mut s);
+        complete(&mut s, id);
+        let statement = match case {
+            0 => "UPDATE events SET link_source=x'BB' WHERE id='gitlab:note:sam'",
+            1 => "UPDATE requests SET params='{}' WHERE kind='object'",
+            2 => "UPDATE requests SET result_valid=0,result_problem='bad' WHERE kind='change.diff'",
+            _ => "UPDATE review_intake SET mapping='obsolete'",
+        };
+        s.connection().execute_batch(statement).unwrap();
+        assert!(matches!(
+            step(&mut s, id),
+            ReviewStep::Stale | ReviewStep::Failed
+        ));
+        assert!(s.ready_reviews(None, 10).unwrap().is_empty());
+        assert_eq!(count(&s, "requests"), 2);
+    }
+}
+
+#[test]
+fn neither_the_cursor_nor_a_page_can_skip_an_omitted_trigger() {
+    let mut s = connected();
+    let first = s.intake_cursor().unwrap().unwrap();
+    let rows = (1..=501)
+        .map(|i| {
+            let mut e = event(&format!("note-{i}"), "11:20");
+            e["subject"] = json!(format!("gitlab:mr:pay/api!{i}"));
+            e
+        })
+        .collect();
+    report(&mut s, rows);
+    let mut w = record(&s);
+    assert!(s.record_triage_with_reviews(&w, rule).is_err());
+    assert_eq!(s.intake_cursor().unwrap(), Some(first));
+    assert!(s.review_work(None, 50).unwrap().is_empty());
+    w.through = first + 500;
+    let mut ids = s.record_triage_with_reviews(&w, rule).unwrap();
+    ids.extend(commit(&mut s));
+    assert_eq!(ids.len(), 501);
+    assert!(ids.windows(2).all(|pair| pair[0] < pair[1]));
+    assert!(s.review_work(None, 0).unwrap().is_empty());
+    let mut cursor = None;
+    for expected in ids.chunks(50) {
+        let page = s.review_work(cursor, u32::MAX).unwrap();
+        assert_eq!(page, expected);
+        cursor = page.last().copied();
+    }
+    assert!(s.review_work(cursor, 10).unwrap().is_empty());
+    assert_eq!(count(&s, "requests"), 0);
+}
+
+#[test]
+fn a_rollback_and_two_writers_leave_only_one_dispatch_per_phase() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("race.db");
+    let mut s = Store::open(&path).unwrap();
+    populate(&mut s);
+    setup(&mut s);
+    let id = start(&mut s);
+    let mut second = Store::open(&path).unwrap();
+    for (count_before, kind) in [(0, "object"), (1, "change.diff")] {
+        s.connection()
+            .execute_batch(
+                "CREATE TEMP TRIGGER refuse_wait BEFORE UPDATE OF waiting ON review_intake
+            BEGIN SELECT RAISE(ABORT,'not committed');END;",
+            )
+            .unwrap();
+        assert!(s.advance_review(id, t("11:34"), t("11:50"), 64).is_err());
+        assert_eq!(count(&s, "requests"), count_before);
+        assert_eq!(s.review_work(None, 1).unwrap(), [id]);
+        s.connection()
+            .execute_batch("DROP TRIGGER refuse_wait")
+            .unwrap();
+        let barrier = std::sync::Barrier::new(2);
+        let (x, y) = std::thread::scope(|threads| {
+            let other = threads.spawn(|| {
+                barrier.wait();
+                step(&mut second, id)
+            });
+            barrier.wait();
+            let mine = step(&mut s, id);
+            (mine, other.join().unwrap())
+        });
+        let (q, waiting) = match (x, y) {
+            (ReviewStep::Dispatch(q), wait) | (wait, ReviewStep::Dispatch(q)) => (q, wait),
+            _ => panic!("expected one dispatch"),
+        };
+        assert_eq!(q.kind.as_str(), kind);
+        assert_eq!(
+            waiting,
+            ReviewStep::Waiting {
+                request: q.id.clone(),
+                deadline: q.deadline
+            }
+        );
+        assert_eq!(count(&s, "requests"), count_before + 1);
+        answer(
+            &mut s,
+            &q,
+            if kind == "object" { object() } else { patch() },
+        );
+    }
+    assert!(matches!(step(&mut s, id), ReviewStep::Ready(_)));
+}
+
+#[test]
+fn only_the_exact_open_mr_and_a_bounded_matching_diff_can_be_used() {
+    for case in 0..9 {
+        let mut s = connected();
+        let mut trigger = event("sam", "11:22");
+        trigger["fields"] = json!({"head_sha":A});
+        report(&mut s, vec![trigger]);
+        let id = commit(&mut s)[0];
+        let q = dispatch(&mut s, id, "object");
+        let mut mr = object();
+        let mut diff = patch();
+        match case {
+            0 => mr["ref"] = json!("gitlab:mr:pay/api!119"),
+            1 => mr["fields"]["head_sha"] = json!(B),
+            2 => mr["fields"]["state"] = json!("closed"),
+            3 => mr["fields"] = json!({"state":"opened"}),
+            4 => mr["fields"]["head_sha"] = json!("bad"),
+            5 => mr["ignored"] = json!("x".repeat(65536)),
+            6 => diff["head_sha"] = json!(B),
+            7 => diff["files"] = json!([{}]),
+            _ => diff["ignored"] = json!("y".repeat(65536)),
+        }
+        answer(&mut s, &q, mr);
+        if case >= 6 {
+            let d = dispatch(&mut s, id, "change.diff");
+            answer(&mut s, &d, diff);
+        }
+        assert!(
+            matches!(step(&mut s, id), ReviewStep::Failed | ReviewStep::Stale),
+            "{case}"
+        );
+        assert!(s.ready_reviews(None, 1).unwrap().is_empty());
+        assert!(s.review_work(None, 1).unwrap().is_empty());
+        assert_eq!(count(&s, "requests"), if case >= 6 { 2 } else { 1 });
+    }
+}
+
+#[test]
+fn a_changed_trigger_moves_out_of_the_range_without_skipping_its_neighbors() {
+    let mut s = connected();
+    report(&mut s, vec![event("a", "11:20"), event("b", "11:22")]);
+    let mut w = record(&s);
+    let mut edit = event("b", "11:22");
+    edit["text"] = json!("edited");
+    report(&mut s, vec![edit]);
+    w.events = vec![w.through + 1];
+    assert!(
+        s.record_triage_with_reviews(&w, |_| panic!("bad range"))
+            .is_err()
+    );
+    w.events.clear();
+    let seen = std::cell::RefCell::new(Vec::new());
+    assert!(
+        s.record_triage_with_reviews(&w, |e| {
+            seen.borrow_mut().push(e.seq);
+            true
+        })
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(*seen.borrow(), [w.through - 1]);
+    assert!(commit(&mut s).is_empty());
+    assert!(s.review_work(None, 10).unwrap().is_empty());
 }

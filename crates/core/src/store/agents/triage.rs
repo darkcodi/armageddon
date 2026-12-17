@@ -296,6 +296,9 @@ impl Store {
                 format!("{} is past the newest event, {newest}", w.through),
             ));
         }
+        if select.is_some() && w.events.len() > MAX_INTAKE_BATCH as usize {
+            return Err(invalid("events", "too many model events"));
+        }
         if let Some(e) = w.events.iter().find(|e| **e <= after || **e > w.through) {
             return Err(invalid(
                 "events",
@@ -303,9 +306,6 @@ impl Store {
             ));
         }
         let picks = if let Some(select) = select {
-            if w.events.len() > MAX_INTAKE_BATCH as usize {
-                return Err(invalid("events", "too many model events"));
-            }
             select_reviews(&tx, after, w.through, select)?
         } else {
             Vec::new()

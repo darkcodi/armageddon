@@ -73,8 +73,8 @@ const PERMIT: &str = "SELECT 1 FROM review_intake r JOIN requests q ON q.request
  AND q.state='created' AND q.deadline>?3 AND q.request_id=coalesce(r.diff_id,r.object_id)
  AND q.kind=CASE WHEN r.diff_id IS NULL THEN 'object' ELSE 'change.diff' END
  AND json_extract(q.params,'$.ref')=r.subject";
-const CAPACITY: &str = "SELECT count(*) FROM (SELECT 1 FROM requests
- WHERE bridge_id=?1 AND state IN ('created','sent') LIMIT ?2)";
+const CAPACITY: &str = "SELECT 1 FROM requests INDEXED BY review_capacity
+ WHERE bridge_id=?1 AND state IN ('created','sent') LIMIT 1 OFFSET ?2";
 // Bound the stored JSON before copying either read into Rust. The
 // playbook admits at most 64 KiB per result.
 const READ: &str = "SELECT params,deadline,outcome FROM requests
@@ -207,10 +207,11 @@ impl Basis {
         max_open: u32,
     ) -> Result<ReviewStep, AgentsError> {
         let e = &self.trigger.event;
-        let n: u32 = conn
-            .prepare_cached(CAPACITY)?
-            .query_row(params![e.bridge.as_str(), max_open], |r| r.get(0))?;
-        if n >= max_open {
+        if max_open == 0
+            || conn
+                .prepare_cached(CAPACITY)?
+                .exists(params![e.bridge.as_str(), max_open - 1])?
+        {
             return Ok(ReviewStep::Busy);
         }
         if deadline <= now {
@@ -398,5 +399,47 @@ impl Store {
         }
         tx.commit()?;
         Ok(step)
+    }
+}
+
+#[test]
+fn acquisition_reads_use_index_ranges_in_order() {
+    use super::{GRANT, HEAD, STAMP, triage};
+    let s = Store::open_in_memory().unwrap();
+    let c = s.connection();
+    let queries = [
+        (PAGE, "reviews_by_stage"),
+        (CURRENT, "events_by_change"),
+        (PERMIT, "requests"),
+        (READ, "requests"),
+        (CAPACITY, "review_capacity"),
+        (GRANT, "review_projects"),
+        (HEAD, "change_heads"),
+        (STAMP, "events"),
+        (triage::ANSWERED, "review_answers"),
+        (triage::RANGE, "events_by_change"),
+        (
+            "UPDATE review_intake SET stage='work',waiting=NULL WHERE waiting=?1",
+            "review_intake",
+        ),
+    ];
+    for (sql, index) in queries {
+        let sql = sql.replace("{EVENT_COLUMNS}", events::EVENT_COLUMNS);
+        let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let bindings = vec![0; stmt.parameter_count()];
+        let lines = stmt
+            .query_map(rusqlite::params_from_iter(bindings), |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            lines
+                .iter()
+                .all(|l| !l.contains("SCAN") && !l.contains("TEMP B-TREE"))
+                && lines.iter().any(|l| l.contains(index)),
+            "{sql} {lines:?}"
+        );
     }
 }

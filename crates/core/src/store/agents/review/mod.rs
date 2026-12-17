@@ -110,7 +110,7 @@ fn head(
         .optional()?)
 }
 
-const STAMP:&str="INSERT INTO review_intake
+const STAMP: &str = "INSERT INTO review_intake
  (seq,bridge_id,subject,link_source,mapping,event_id,revision,scope,occurred_at,sha,stage)
  SELECT change_seq,bridge_id,subject,link_source,?3,id,revision,scope,occurred_at,?4,'intake'
  FROM events WHERE bridge_id=?1 AND id=?2
@@ -126,7 +126,7 @@ pub(in crate::store) fn ingested(
     event: &Event,
     new: bool,
 ) -> Result<(), StoreError> {
-    if event.deleted {
+    if event.deleted || event.subject.ref_type() != "mr" {
         return Ok(());
     }
     let subject = &event.subject;
@@ -141,7 +141,7 @@ pub(in crate::store) fn ingested(
             ns(event.occurred_at)?
         ])?;
     }
-    if !event.kind.as_str().starts_with("change.") || subject.ref_type() != "mr" {
+    if !event.kind.as_str().starts_with("change.") {
         return Ok(());
     }
     // V30 already ignored out-of-order reports. Latch a contrary head

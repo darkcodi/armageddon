@@ -310,3 +310,49 @@ fn a_sender_change_blocks_delayed_posts_and_gets_but_keeps_resolution() {
         }
     }
 }
+
+#[test]
+fn a_current_sender_can_still_resume_check_and_reach_the_deadline() {
+    let id = bridge("slack");
+    let (mut store, _, key, post) = one();
+    let resume = get_call(&store.resume(t("11:25")).unwrap());
+    assert!(!store.action_call_current(&id, &key, post, true).unwrap());
+    assert!(store.action_call_current(&id, &key, resume, false).unwrap());
+    store
+        .get_answered(
+            &key,
+            resume,
+            GetAnswer::Reply(ActionReply::Pending),
+            t("11:26"),
+        )
+        .unwrap();
+    assert!(!store.action_call_current(&id, &key, resume, false).unwrap());
+    let deadline = get_call(&store.wake(t("11:54")).unwrap());
+    assert!(
+        store
+            .action_call_current(&id, &key, deadline, false)
+            .unwrap()
+    );
+    store
+        .get_answered(
+            &key,
+            deadline,
+            GetAnswer::NoAnswer("lost".into()),
+            t("11:54"),
+        )
+        .unwrap();
+    let check = get_call(
+        &store
+            .check_action(
+                &CheckAction {
+                    bridge: id.clone(),
+                    idempotency_key: key.clone(),
+                },
+                t("11:55"),
+            )
+            .unwrap(),
+    );
+    assert!(store.action_call_current(&id, &key, check, false).unwrap());
+    store.mark_bridge_removing(&id).unwrap();
+    assert!(!store.action_call_current(&id, &key, check, false).unwrap());
+}

@@ -407,6 +407,7 @@ fn finish_compares_the_registration_and_session_and_enforces_never() {
     let slack = bridge("slack");
     for race in [
         "registration",
+        "sender",
         "hello",
         "missing kind",
         "removing",
@@ -420,11 +421,30 @@ fn finish_compares_the_registration_and_session_and_enforces_never() {
             "registration" => {
                 let mode = Mode::Url(LoopbackUrl::try_from("http://127.0.0.1:47901").unwrap());
                 store.update_bridge(&slack, "slack", &mode).unwrap();
+                assert_eq!(
+                    refused(store.prepare_recheck(&id)).code,
+                    ApiErrorCode::Conflict
+                );
+                store
+                    .set_hello(&slack, &hello("slack", world_kinds("slack")), t("11:30"))
+                    .unwrap();
                 assert_ne!(b, store.prepare_recheck(&id).unwrap());
             }
-            "hello" => {
+            "sender" => {
                 let mut h = hello("slack", world_kinds("slack"));
                 h.account = Some(serde_json::from_value(json!({"id":"U0NEW"})).unwrap());
+                store.set_hello(&slack, &h, t("11:30")).unwrap();
+                assert!(matches!(
+                    get(&store, &id).brief.state,
+                    ProposalState::Withdrawn { .. }
+                ));
+                assert_eq!(
+                    refused(store.prepare_recheck(&id)).code,
+                    ApiErrorCode::Conflict
+                );
+            }
+            "hello" => {
+                let h = hello_with("slack", world_kinds("slack"), &[("c", "Renamed")]);
                 store.set_hello(&slack, &h, t("11:30")).unwrap();
                 assert_ne!(b, store.prepare_recheck(&id).unwrap());
             }

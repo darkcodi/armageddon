@@ -112,11 +112,67 @@ fn v38_keeps_coverage_but_cannot_supply_an_incident_or_its_scan() {
     assert_eq!(before, schema(s.connection()));
 }
 
+/// Keep only the channel the saved route doesn't use.
+fn only_g88(h: &mut Value) {
+    h["scopes"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|x| x["id"] == "channel:G88");
+}
+
+/// The outage half of V39's "slack" case. V43 drops availability from the
+/// route. Its identity, scope and declaration still end the observation.
+#[test]
+fn a_slack_outage_keeps_the_observation_but_a_route_change_ends_it() {
+    for case in ["outage", "account", "scope", "send"] {
+        let mut s = ready();
+        add(&mut s);
+        let key = live(&mut s);
+        let mut h = slack();
+        match case {
+            "outage" => {
+                h["state"] = json!("error");
+                h["message"] = json!("unavailable");
+            }
+            "account" => h["account"]["id"] = json!("U2"),
+            "scope" => only_g88(&mut h),
+            _ => h["action_kinds"] = json!([]),
+        }
+        declare(&mut s, "slack", h);
+        let during = s.incident_evidence(&key, t("11:26")).unwrap().is_some();
+        declare(&mut s, "slack", slack());
+        let after = s.incident_evidence(&key, t("11:26")).unwrap().is_some();
+        let outage = case == "outage";
+        assert_eq!((during, after), (outage, outage), "{case}");
+        assert_eq!(
+            s.incident_work(None, 25).unwrap().keys.len(),
+            usize::from(outage),
+            "{case}"
+        );
+        assert_eq!(
+            stage(&s, "a"),
+            if outage { "ready" } else { "stale" },
+            "{case}"
+        );
+    }
+}
+
 fn live(s: &mut Store) -> crate::store::IncidentKey {
     start(s);
     push(s, alert("a", "11:21"));
     report(s, "one", "partial");
     assert!(commit(s).incidents);
+    s.incident_work(None, 25).unwrap().keys.remove(0)
+}
+
+/// The scan arrives after triage, so the observation waits in between.
+fn live_with(s: &mut Store, hook: &mut dyn FnMut(&mut Store, &str)) -> crate::store::IncidentKey {
+    start(s);
+    push(s, alert("a", "11:21"));
+    assert!(!commit(s).incidents);
+    assert_eq!(stage(s, "a"), "waiting");
+    hook(s, "waiting");
+    assert!(report(s, "one", "partial"));
     s.incident_work(None, 25).unwrap().keys.remove(0)
 }
 
@@ -137,7 +193,6 @@ fn duplicate_metadata_and_declarations_never_recreate_a_grant() {
         "delete",
         "edit",
         "source",
-        "slack",
         "sender",
         "disable",
         "ask",
@@ -198,12 +253,8 @@ fn duplicate_metadata_and_declarations_never_recreate_a_grant() {
                         .unwrap();
                 }
             }
-            "sender" | "source" | "slack" | "scope" => {
-                let (id, h) = if case == "slack" {
-                    ("slack", slack())
-                } else {
-                    ("splunk", source())
-                };
+            "sender" | "source" | "scope" => {
+                let (id, h) = ("splunk", source());
                 let mut changed = h.clone();
                 match case {
                     "sender" => changed["account"]["id"] = json!("replacement"),

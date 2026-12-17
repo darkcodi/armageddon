@@ -15,12 +15,20 @@ use armageddon_proto::{
 };
 
 fn searched(s: &mut Store, minutes: &[&str]) -> IncidentFinish {
-    let (c, run, r, a) = accepted(s);
+    searched_with(s, minutes, &mut |_, _| {})
+}
+fn searched_with(
+    s: &mut Store,
+    minutes: &[&str],
+    hook: &mut dyn FnMut(&mut Store, &str),
+) -> IncidentFinish {
+    let (c, run, r, a) = accepted_with(s, hook);
     let id = read(s, &c, &run, &a);
     assert!(
         s.attempt_incident_request(&c.session, &id, 1, at("11:27"), |_| true)
             .unwrap()
     );
+    hook(s, "flight");
     let mut events = Vec::new();
     for time in minutes {
         let mut row = hit(&id, time);
@@ -534,6 +542,7 @@ fn no_callback_after_source_loss_resolution_or_a_bad_charge() {
     }
 }
 mod guards;
+mod unavailable;
 
 #[test]
 fn only_the_original_utc_measurements_range_and_coverage_can_appear() {

@@ -203,7 +203,7 @@ fn partial(r: &IncidentReceipt) -> bool {
         .any(|s| s.to > r.grant.window.from() && s.status == ScanStatus::Partial)
 }
 
-fn words(r: &IncidentReceipt, p: &IncidentReport) -> String {
+fn words(r: &IncidentReceipt, p: &IncidentReport, unavailable: bool) -> String {
     let mut s = format!(
         "Splunk reported an alert at {}. Current status is unknown. Observed {} samples for {} ({}).",
         r.grant.claim.alert.at,
@@ -242,6 +242,9 @@ fn words(r: &IncidentReceipt, p: &IncidentReport) -> String {
     ) {
         s.push_str(" Scan coverage is unreliable.");
     }
+    if unavailable {
+        s.push_str(" The on-call channel was unavailable.");
+    }
     s
 }
 
@@ -257,13 +260,15 @@ pub(in crate::store) fn publish(
     tx: &Connection,
     r: &IncidentReceipt,
     p: IncidentPublication,
+    unavailable: bool,
     check: &dyn PayloadCheck,
 ) -> Result<Option<Published>, AgentsError> {
-    if !valid_report(r, &p.report) {
+    // A post for an unavailable route is an inconsistent projection.
+    if !valid_report(r, &p.report) || (unavailable && p.draft.is_some()) {
         return Ok(None);
     }
     let mut out = Published {
-        words: words(r, &p.report),
+        words: words(r, &p.report, unavailable),
         proposal: None,
         executed: Executed::default(),
     };

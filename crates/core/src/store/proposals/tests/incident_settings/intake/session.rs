@@ -233,13 +233,20 @@ fn v39_keeps_the_exact_investigation_and_its_one_owner_after_a_lost_reply() {
 }
 
 fn configured(s: &mut Store) -> (IncidentClaim, String, SessionRecord, NewAsk) {
+    configured_with(s, &mut |_, _| {})
+}
+fn configured_with(
+    s: &mut Store,
+    hook: &mut dyn FnMut(&mut Store, &str),
+) -> (IncidentClaim, String, SessionRecord, NewAsk) {
     add(s);
     let mut settings = s.agent_settings().unwrap();
     settings.investigator_ask = vec![bridge("splunk")];
     s.put_agent_settings(&PutAgentSettings { settings })
         .unwrap();
-    let k = live(s);
+    let k = live_with(s, hook);
     let c = claim(s, &k);
+    hook(s, "claimed");
     let (run, r) = launch(s, &c);
     let key = s
         .connection()

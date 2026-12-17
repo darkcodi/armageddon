@@ -26,12 +26,13 @@ pub(super) const SOURCE: &str = "SELECT b.link_source,coalesce(nullif(b.link_sou
 const SEARCH: &str =
     "SELECT id,generation,config,channel_registration,retired,registration,saved_at
  FROM incident_searches WHERE bridge_id=?1";
+// The exact route, not its availability. An outage only withholds the
+// post at finish. It never stops the search or the local report.
 pub(super) const CHANNEL: &str = "SELECT 1 FROM bridges b JOIN hellos h ON h.bridge_id=b.bridge_id
  LEFT JOIN commitment_alias a ON a.bridge_id=b.bridge_id
  JOIN scopes s ON s.bridge_id=b.bridge_id WHERE b.bridge_id=?1 AND b.enabled=1 AND b.removing=0
  AND coalesce(nullif(b.link_source,x''),a.registration)=?2
- AND json_extract(h.hello,'$.system')='slack' AND json_extract(h.hello,'$.state')='ok'
- AND json_extract(h.hello,'$.account.id')=?3 AND s.scope=?4 AND s.kind='channel'
+ AND json_extract(h.hello,'$.system')='slack' AND json_extract(h.hello,'$.account.id')=?3 AND s.scope=?4 AND s.kind='channel'
  AND EXISTS(SELECT 1 FROM json_each(h.hello,'$.action_kinds') WHERE json_extract(value,'$.kind')='message.send')";
 
 pub(super) fn current(

@@ -127,13 +127,20 @@ const PAID: &str = "SELECT 1 FROM incident_sessions i JOIN agent_ledger l ON l.r
  AND l.most=0 AND l.usd=0 AND l.session_total=0 AND l.estimated=0 AND l.failed=0
  AND l.charged_at BETWEEN max(l.at,d.received) AND ?4";
 
-fn destination(
-    conn: &Connection,
-    r: &IncidentReceipt,
-) -> Result<Option<IncidentDestination>, StoreError> {
+/// The configured route at finish. Evidence already matched its
+/// registration, account, scope and declaration in this transaction.
+enum Route {
+    Unrouted,
+    Ready(Box<IncidentDestination>),
+    /// Same route, not currently Ok. Report without a post.
+    Unavailable,
+    Changed,
+}
+
+fn destination(conn: &Connection, r: &IncidentReceipt) -> Result<Route, StoreError> {
     let m = r.grant.evidence.mapping.as_ref().ok_or_else(corrupt)?;
     let Some(c) = &m.config.channel else {
-        return Ok(None);
+        return Ok(Route::Unrouted);
     };
     let registration = m.channel_registration.ok_or_else(corrupt)?;
     // source::current checked the exact live registration and scope in this transaction.
@@ -145,7 +152,6 @@ fn destination(
     let h: Hello = serde_json::from_str(&raw).map_err(|_| corrupt())?;
     if !h.check().is_empty()
         || h.system.as_str() != "slack"
-        || h.state != BridgeState::Ok
         || h.account.as_ref().map(|a| &a.id) != Some(&c.account)
         || !h
             .action_kinds
@@ -159,14 +165,17 @@ fn destination(
         || c.to.ref_type() != "channel"
         || c.scope.as_str().strip_prefix("channel:") != Some(c.to.key())
     {
-        return Ok(None);
+        return Ok(Route::Changed);
     }
-    Ok(Some(IncidentDestination {
+    if h.state != BridgeState::Ok {
+        return Ok(Route::Unavailable);
+    }
+    Ok(Route::Ready(Box::new(IncidentDestination {
         bridge: c.bridge.clone(),
         registration,
         enabled: true,
         hello: h,
-    }))
+    })))
 }
 
 fn verified(
@@ -297,16 +306,19 @@ impl Store {
         }
         let mut published = None;
         if let Some(receipt) = verified(&tx, f, self.incident_writer, at, now)? {
-            let dest = destination(&tx, &receipt)?;
-            if receipt
-                .grant
-                .evidence
-                .mapping
-                .as_ref()
-                .is_some_and(|m| m.config.channel.is_some() == dest.is_some())
+            // A changed route never reaches the adapter. An unavailable one
+            // settles like an unrouted search and core refuses any post.
+            let route = match destination(&tx, &receipt)? {
+                Route::Unrouted => Some((None, false)),
+                Route::Ready(d) => Some((Some(*d), false)),
+                Route::Unavailable => Some((None, true)),
+                Route::Changed => None,
+            };
+            if let Some((dest, unavailable)) = route
                 && let Some(publication) = settle(&receipt, dest.as_ref())
             {
-                published = proposals::incident::publish(&tx, &receipt, publication, check)?;
+                published =
+                    proposals::incident::publish(&tx, &receipt, publication, unavailable, check)?;
             }
         }
         let mut result = IncidentFinished {

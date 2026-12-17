@@ -3,7 +3,13 @@ use crate::store::{IncidentConsent, IncidentResolution};
 use armageddon_proto::RequestId;
 
 fn accepted(s: &mut Store) -> (IncidentClaim, String, SessionRecord, NewAsk) {
-    let (c, run, r, a) = configured(s);
+    accepted_with(s, &mut |_, _| {})
+}
+fn accepted_with(
+    s: &mut Store,
+    hook: &mut dyn FnMut(&mut Store, &str),
+) -> (IncidentClaim, String, SessionRecord, NewAsk) {
+    let (c, run, r, a) = configured_with(s, hook);
     s.ask_incident(&a, &waiting(&r, &a), at("11:26")).unwrap();
     s.answer_incident_at(
         &a.id,

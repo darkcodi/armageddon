@@ -30,6 +30,8 @@ use crate::harness::{Api, E2e};
 use crate::private_mock::{PrivateMock, read_db, start};
 use crate::requests;
 
+mod scripted;
+
 const STORY: &str = include_str!("../../../../fixtures/scenarios/splunk.toml");
 const START: &str = "2026-12-15T11:00:00Z";
 const SCOPE: &str = "saved:checkout-p95";

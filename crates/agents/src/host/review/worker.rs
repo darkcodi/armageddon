@@ -20,6 +20,7 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 const WRITE: Duration = Duration::from_secs(10);
+const PUBLICATION: Duration = Duration::from_secs(60);
 const PAGE: usize = 8;
 
 pub(in crate::host) struct Workers(Arc<Semaphore>);
@@ -334,6 +335,20 @@ impl State<'_> {
             .await?
             {
                 return Ok(Failed);
+            }
+        } else {
+            // Recovery starts before ingest. Give the bridge one window to
+            // publish, without reserving budget or leasing the checkout.
+            let deadline = tokio::time::Instant::now() + PUBLICATION;
+            tokio::select! {
+                biased;
+                _ = &mut stop => return Ok(Stopped),
+                _ = tokio::time::sleep_until(deadline) => return Ok(Failed),
+                result = self.store.await_review_publication(self.claim.clone()) => {
+                    if !matches!(result, Ok(true)) || tokio::time::Instant::now() >= deadline {
+                        return Ok(Failed);
+                    }
+                }
             }
         }
         let Ok(role) = settings(self.shared) else {

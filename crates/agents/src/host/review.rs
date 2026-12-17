@@ -145,6 +145,9 @@ pub trait ReviewStore: Send + Sync {
     /// Record Creating before any copying, then Prepared before admission.
     /// Neither may replace another claim, a started run or a terminal row.
     fn prepare_review(&self, claim: ReviewClaim, snapshot: ReviewSnapshot) -> Write<'_, bool>;
+    /// Recovery only. Wait outside the writer for a fresh publication while
+    /// this exact queued claim remains current. Safe to cancel at any point.
+    fn await_review_publication(&self, claim: ReviewClaim) -> Write<'_, bool>;
     /// Re-read the original receipts and current registration after capacity.
     fn fresh_review(&self, claim: ReviewClaim) -> Write<'_, Option<ReviewJob>>;
     /// Compare Ready, model/limits, and the exact open ledger reservation.

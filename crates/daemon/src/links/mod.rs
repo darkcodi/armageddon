@@ -613,17 +613,29 @@ impl Links {
         }
     }
 
+    pub(crate) fn review_publication(&self) -> tokio::sync::watch::Receiver<()> {
+        self.review_publication.subscribe()
+    }
+
+    /// Wake recovered reviews when the writer revokes a prerequisite,
+    /// even if the bridge will never publish another hello.
+    pub(crate) fn review_binding_changed(&self) {
+        self.review_publication.send_replace(());
+    }
+
     /// Retire queued calls in the writer, before the async reset or restart.
     pub(crate) fn suspend_sender(&self, id: &BridgeId) {
         if let Some(sender) = lock(&self.bridges).get(id).and_then(|l| l.sender.as_ref()) {
             sender.retire();
         }
+        self.review_binding_changed();
     }
 
     pub(crate) fn retire_sender(&self, id: &BridgeId) {
         if let Some(link) = lock(&self.bridges).get_mut(id) {
             link.retire();
         }
+        self.review_binding_changed();
     }
 
     pub(crate) fn publish_hello(
@@ -660,6 +672,7 @@ impl Links {
         link.restart_required = None;
         self.rebuild(link);
         drop(bridges);
+        self.review_binding_changed();
         self.config.changes.bridge(id);
         self.config.changes.coverage(id);
     }

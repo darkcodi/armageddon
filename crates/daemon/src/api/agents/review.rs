@@ -48,8 +48,13 @@ pub(super) async fn apply(ctx: &Ctx, p: ApplyReviewProject) -> Result<Value, Api
         ReviewProjectChange::Disconnect { .. } => None,
     };
     let timer = ctx.timer.clone();
+    let links = ctx.registry.links().clone();
     let view = checked(ctx, p.bridge.clone(), Some(p.clone()), move |s| {
-        s.apply_review_project(&p, repository, timer.now())
+        let view = s.apply_review_project(&p, repository, timer.now())?;
+        if matches!(p.change, ReviewProjectChange::Disconnect { .. }) {
+            links.review_binding_changed();
+        }
+        Ok(view)
     })
     .await?;
     encode(view)

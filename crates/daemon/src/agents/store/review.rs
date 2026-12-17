@@ -17,6 +17,7 @@ use armageddon_proto::local_api::{
     agents::{Failure, SessionState},
     proposals::GetProposal,
 };
+use tokio::sync::watch;
 
 use crate::{
     agents::record::{from_core, to_core},
@@ -204,25 +205,64 @@ fn pending(p: store::ReviewPending) -> Result<ReviewPending, AgentsError> {
     })
 }
 
+enum Publication {
+    Waiting,
+    Current,
+    Revoked,
+}
+
 // The database owns the mapping and evidence. Only the live registry can
 // confirm the registration is still published for this daemon instance.
-fn published(s: &Store, registry: &Registry, id: &BridgeId) -> Result<bool, AgentsError> {
+fn publication(s: &Store, registry: &Registry, id: &BridgeId) -> Result<Publication, AgentsError> {
     let Some(bridge) = registry.get(id) else {
-        return Ok(false);
+        return Ok(Publication::Revoked);
     };
     let reg = &bridge.registration;
-    if !reg.enabled || reg.removing || bridge.error.is_some() || !s.bridges()?.contains(reg) {
-        return Ok(false);
+    if !reg.enabled || reg.removing || !s.bridges()?.contains(reg) {
+        return Ok(Publication::Revoked);
+    }
+    if bridge.error.is_some() {
+        return Ok(Publication::Waiting);
     }
     let Some(row) = s.hellos()?.into_iter().find(|r| &r.bridge == id) else {
-        return Ok(false);
+        return Ok(Publication::Revoked);
     };
     let Some(known) = registry.links().review_hello(reg) else {
-        return Ok(false);
+        return Ok(Publication::Waiting);
     };
-    Ok(facts_match(&known, &row)
+    if facts_match(&known, &row)
         && known.base_url == row.hello.base_url
-        && !matches!(&reg.mode, Mode::Url(url) if url.endpoint("") != known.base_url.endpoint("")))
+        && !matches!(&reg.mode, Mode::Url(url) if url.endpoint("") != known.base_url.endpoint(""))
+    {
+        Ok(Publication::Current)
+    } else {
+        Ok(Publication::Revoked)
+    }
+}
+
+fn published(s: &Store, registry: &Registry, id: &BridgeId) -> Result<bool, AgentsError> {
+    Ok(matches!(
+        publication(s, registry, id)?,
+        Publication::Current
+    ))
+}
+
+// Subscribe before the first job. A publication or revocation racing the
+// reply requires a new check, even when the earlier job reported success.
+async fn wait_for_publication<'a>(
+    mut changes: watch::Receiver<()>,
+    probe: impl Fn() -> Write<'a, Publication>,
+) -> Result<bool, StoreError> {
+    loop {
+        match probe().await? {
+            Publication::Revoked => return Ok(false),
+            Publication::Current if matches!(changes.has_changed(), Ok(false)) => return Ok(true),
+            _ => {}
+        }
+        if changes.changed().await.is_err() {
+            return Ok(false);
+        }
+    }
 }
 
 impl Writer {
@@ -281,6 +321,23 @@ impl ReviewStore for Writer {
             }
             s.prepare_review(&flatten(&claim)?, &encode(snapshot, &claim)?)
         })
+    }
+
+    fn await_review_publication(&self, claim: ReviewClaim) -> Write<'_, bool> {
+        Box::pin(wait_for_publication(
+            self.registry.links().review_publication(),
+            move || {
+                let claim = claim.clone();
+                self.write(move |s, registry, _, _| {
+                    // Drop evidence here. Admission still requires a new read
+                    // after capacity and a guarded begin on the writer.
+                    if s.fresh_review(&flatten(&claim)?)?.is_none() {
+                        return Ok(Publication::Revoked);
+                    }
+                    publication(s, registry, &claim.key.bridge)
+                })
+            },
+        ))
     }
 
     fn fresh_review(&self, claim: ReviewClaim) -> Write<'_, Option<ReviewJob>> {
@@ -434,6 +491,45 @@ fn record_for(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::cell::Cell;
+    use std::task::{Context, Poll, Waker};
+
+    #[test]
+    fn a_waiting_review_only_rechecks_on_a_wake_and_never_accepts_a_racing_revocation() {
+        for revoke in [false, true] {
+            let (tx, rx) = watch::channel(());
+            let checks = Cell::new(0);
+            let mut wait = std::pin::pin!(wait_for_publication(rx, || {
+                let n = checks.get();
+                checks.set(n + 1);
+                let result = match n {
+                    0 => Publication::Waiting,
+                    1 => {
+                        // A hello arrives while the writer returns Waiting.
+                        tx.send_replace(());
+                        Publication::Waiting
+                    }
+                    2 => {
+                        if revoke {
+                            tx.send_replace(());
+                        }
+                        Publication::Current
+                    }
+                    _ => Publication::Revoked,
+                };
+                Box::pin(async move { Ok(result) })
+            }));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            assert!(wait.as_mut().poll(&mut cx).is_pending());
+            assert_eq!(checks.get(), 1);
+            tx.send_replace(());
+            assert!(
+                matches!(wait.as_mut().poll(&mut cx), Poll::Ready(Ok(current)) if current != revoke)
+            );
+            assert_eq!(checks.get(), if revoke { 4 } else { 3 });
+        }
+    }
 
     fn claim() -> ReviewClaim {
         let key = ReviewKey {

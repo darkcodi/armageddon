@@ -119,10 +119,13 @@ pub(super) async fn call(
             let limits = crate::agents::settings::limits(&p.settings)
                 .map_err(|why| ApiError::invalid_params(Some("settings".into()), why))?;
             let running = ctx.agents.as_ref().map(|a| a.settings.clone());
+            let links = ctx.registry.links().clone();
             stored(ctx, move |s| {
                 let saved = s.put_agent_settings(&p)?;
-                if let Some(running) = running {
-                    running.publish(&saved, limits);
+                if let Some(running) = running
+                    && running.publish(&saved, limits)
+                {
+                    links.review_binding_changed();
                 }
                 Ok(saved)
             })

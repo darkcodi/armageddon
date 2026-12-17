@@ -220,11 +220,25 @@ impl ReviewStore for Writer {
         })
     }
 
+    fn await_review_publication(&self, c: ReviewClaim) -> Write<'_, bool> {
+        Box::pin(async move {
+            assert!(self.rows.lock().unwrap().pending[&c.binding.session].claim == c);
+            if self.mode() == "unpublished" {
+                self.wait().await;
+            }
+            Ok(self.mode() != "revoked")
+        })
+    }
+
     fn fresh_review(&self, c: ReviewClaim) -> Write<'_, Option<ReviewJob>> {
         Box::pin(async move {
             let mut j = self.rows.lock().unwrap().job.clone().unwrap();
             assert!(j.claim == c);
             match self.mode() {
+                "unpublished" => {
+                    self.at_gate.notify_one();
+                    return Ok(None);
+                }
                 "stale" => return Ok(None),
                 "source" => j.claim.source.push(0),
                 "read" => j.diff.call.request_id = j.object.call.request_id.clone(),
@@ -549,6 +563,129 @@ async fn done_and_every_packet_show_the_same_finding_and_nitpick_counts() {
         );
         assert!(!x.path(&id).exists());
     }
+}
+
+async fn unpublished() -> (Arc<Writer>, HostSessionId, Host, Governor) {
+    let x = Writer::new("queued");
+    let (host, _) = x.open().await;
+    let id = w(host.start_review(x.key())).await.unwrap();
+    drain(&host).await;
+    w(host.close()).await;
+    assert!(matches!(
+        x.rows.lock().unwrap().pending.get(&id).map(|p| &p.phase),
+        Some(ReviewPhase::Queued(_))
+    ));
+    *x.mode.lock().unwrap() = "unpublished";
+    let (host, g) = x.open().await;
+    w(x.at_gate.notified()).await;
+    (x, id, host, g)
+}
+
+#[tokio::test]
+async fn recovered_checkout_waits_for_publication_before_admission() {
+    let (x, id, h, g) = unpublished().await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert!(x.ledger.entries().is_empty(), "admitted before publication");
+    assert!(g.status().queue.is_empty());
+    assert!(x.finished().is_empty());
+    assert_eq!(x.calls.load(SeqCst), 0);
+    {
+        let rows = x.rows.lock().unwrap();
+        let p = &rows.pending[&id];
+        let ReviewPhase::Queued(receipt) = &p.phase else {
+            panic!()
+        };
+        let run = super::RunRef(format!("{id}/probe"));
+        drop(
+            receipt
+                .acquire(&x.repo.data, &x.repo.mapping, &p.claim.binding, run)
+                .unwrap(),
+        );
+    }
+    tokio::time::resume();
+    *x.mode.lock().unwrap() = "normal";
+    x.release.notify_one();
+    drain(&h).await;
+    assert_eq!(x.finished(), ["complete"]);
+    assert_eq!(x.calls.load(SeqCst), 1);
+    assert_eq!(x.ledger.entries().len(), 1);
+    assert!(!x.path(&id).exists());
+}
+
+#[tokio::test]
+async fn cancelled_publication_waits_never_admit_or_replay() {
+    for mode in ["stop", "close", "revoked", "disabled"] {
+        never_admit(mode).await;
+    }
+}
+
+#[tokio::test]
+async fn publication_timeout_never_admits_or_replays() {
+    never_admit("timeout").await;
+}
+
+#[tokio::test]
+async fn publication_at_the_deadline_never_admits_or_replays() {
+    never_admit("late").await;
+}
+
+async fn never_admit(mode: &'static str) {
+    let (x, id, h, _) = unpublished().await;
+    match mode {
+        "stop" => w(h.stop(&id)).await.unwrap(),
+        "close" => w(h.close()).await,
+        "timeout" | "late" => {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(60)).await;
+            if mode == "late" {
+                *x.mode.lock().unwrap() = "normal";
+                x.release.notify_one();
+            }
+            tokio::time::resume();
+        }
+        _ => {
+            if mode == "disabled" {
+                *x.role.lock().unwrap() = None;
+            }
+            *x.mode.lock().unwrap() = mode;
+            x.release.notify_one();
+        }
+    }
+    drain(&h).await;
+    let expected = if matches!(mode, "stop" | "close") {
+        "stopped"
+    } else {
+        "failed"
+    };
+    assert_eq!(x.finished(), [expected], "{mode}");
+    assert!(!x.path(&id).exists());
+    assert!(h.retry(&id).await.is_err());
+    w(h.close()).await;
+    *x.mode.lock().unwrap() = "normal";
+    *x.role.lock().unwrap() = Some(role());
+    let (next, _) = x.open().await;
+    drain(&next).await;
+    assert!(x.ledger.entries().is_empty(), "{mode}");
+    assert_eq!(x.calls.load(SeqCst), 0, "{mode}");
+    assert_eq!(x.rows.lock().unwrap().begins, 0);
+    w(next.close()).await;
+}
+
+#[tokio::test]
+async fn recovered_publication_is_rechecked_after_capacity() {
+    let (x, id, h, g) = unpublished().await;
+    let held = g.permit(Role::Reviewer, None).await.unwrap();
+    *x.mode.lock().unwrap() = "normal";
+    x.release.notify_one();
+    until(|| !g.status().queue.is_empty()).await;
+    *x.mode.lock().unwrap() = "stale";
+    drop(held);
+    drain(&h).await;
+    assert_eq!(x.finished(), ["failed"]);
+    assert_eq!(x.calls.load(SeqCst), 0);
+    assert_eq!(x.rows.lock().unwrap().begins, 0);
+    assert!(!x.path(&id).exists());
 }
 
 #[tokio::test]

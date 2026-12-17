@@ -14,9 +14,12 @@ pub(crate) struct Running {
 }
 
 impl Running {
-    pub(crate) fn publish(&self, settings: &AgentSettings, limits: Limits) {
-        self.roles.send_replace(settings.roles.clone());
+    /// Return whether queued reviews need to recheck their saved settings.
+    pub(crate) fn publish(&self, settings: &AgentSettings, limits: Limits) -> bool {
+        let before = self.roles.send_replace(settings.roles.clone());
         self.governor.set_limits(limits);
+        let reviewer = |s: &&RoleSettings| s.role == agent_role(Role::Reviewer);
+        before.iter().find(reviewer) != settings.roles.iter().find(reviewer)
     }
 }
 

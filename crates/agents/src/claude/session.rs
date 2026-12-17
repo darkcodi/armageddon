@@ -650,7 +650,12 @@ mod tests {
         let launch = LaunchSpec {
             program: "/bin/sh".into(),
             // The sleep leaves the group before the shell, its leader, exits.
-            args: vec!["-c".into(), "setsid sleep 4 & sleep 0.5; exit 0".into()],
+            args: vec![
+                "-c".into(),
+                "setsid sleep 4 & sleep 0.5; exit 0".into(),
+                "--settings".into(),
+                "{}".into(),
+            ],
             env: vec![("PATH".into(), "/usr/bin:/bin".into())],
             cwd: tmp.path().to_owned(),
         };
@@ -673,7 +678,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let launch = LaunchSpec {
             program: "/bin/sh".into(),
-            args: vec!["-c".into(), "exit 0".into()],
+            args: vec![
+                "-c".into(),
+                "exit 0".into(),
+                "--settings".into(),
+                "{}".into(),
+            ],
             env: vec![("PATH".into(), "/usr/bin:/bin".into())],
             cwd: tmp.path().to_owned(),
         };

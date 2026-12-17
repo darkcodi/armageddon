@@ -8,6 +8,8 @@ use gpui::TestAppContext;
 const GET: &str = "autonomy.get";
 const LIST: &str = "bridges.list";
 const APPLY: &str = "autonomy.apply";
+const NORMAL: &str = "Ask is the default. Auto and Countdown can send without asking again.";
+const REVIEW: &str = "The previous sender couldn’t be verified. Review each affected rule and apply the level you want to keep.";
 
 #[gpui::test]
 async fn legacy_reads_are_bracketed_and_never_offer_writes(cx: &mut TestAppContext) {
@@ -153,6 +155,34 @@ fn auto(cx: &mut VisualTestContext) {
     click(cx, "choose-Auto");
     click(cx, "apply");
     assert!(cx.debug_bounds("dialog-body").is_some());
+}
+
+#[gpui::test]
+async fn the_intro_explains_automatic_sending_before_and_after_confirming_auto(
+    cx: &mut TestAppContext,
+) {
+    let (o, cx) = open(cx, data(), |_| {}).await;
+    assert!(cx.debug_bounds(NORMAL).is_some());
+    let rules = o.rules.clone();
+    o.fake.handle(APPLY, move |r| {
+        let mut a = rules.lock().unwrap();
+        a["revision"] = json!("next");
+        a["kinds"][0]["level"] = json!("auto");
+        Some((Response::ok(r.id, &*a).ok()?, vec![]))
+    });
+    auto(cx);
+    cx.simulate_keystrokes("tab enter");
+    o.done(cx).await;
+    let writes = o.writes();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0]["change"]["level"], "auto");
+    assert_eq!(writes[0]["change"]["confirmed"], true);
+    assert_eq!(
+        o.page
+            .read_with(cx, |p, _| p.snapshot.as_ref().unwrap().rules.kinds[0].level),
+        Level::Auto
+    );
+    assert!(cx.debug_bounds(NORMAL).is_some());
 }
 
 #[gpui::test]
@@ -608,6 +638,7 @@ async fn apply_can_keep_ask_and_then_never_only_on_the_reviewed_rules(cx: &mut T
     let mut list = bridges();
     list["bridges"][0]["hello"]["scopes"][1]["label"] = json!("#team-payments");
     let (o, cx) = open(cx, upgrade(), |d| declare(d, list)).await;
+    assert!(cx.debug_bounds(REVIEW).is_some());
     assert!(cx.debug_bounds("history-level-0").is_some());
     assert!(cx.debug_bounds("history-override-1").is_some());
     assert!(cx.debug_bounds("history-override-0").is_none());
@@ -635,6 +666,7 @@ async fn apply_can_keep_ask_and_then_never_only_on_the_reviewed_rules(cx: &mut T
     o.done(cx).await;
     assert!(cx.debug_bounds("history-level-0").is_none());
     assert!(cx.debug_bounds("history-override-1").is_some());
+    assert!(cx.debug_bounds(REVIEW).is_some());
     click(cx, "level-0");
     assert!(cx.debug_bounds("apply").is_none());
     click(cx, "override-1");
@@ -645,6 +677,8 @@ async fn apply_can_keep_ask_and_then_never_only_on_the_reviewed_rules(cx: &mut T
     click(cx, "apply");
     o.done(cx).await;
     assert!(cx.debug_bounds("history-override-1").is_none());
+    assert!(cx.debug_bounds(REVIEW).is_none());
+    assert!(cx.debug_bounds(NORMAL).is_some());
     assert_eq!(
         o.writes(),
         [

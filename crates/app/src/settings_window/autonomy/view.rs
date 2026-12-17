@@ -667,9 +667,13 @@ impl Render for Page {
             let intro = if review {
                 "The previous sender couldn’t be verified. Review each affected rule and apply the level you want to keep."
             } else {
-                "Everything starts at Ask, so nothing is sent without you."
+                "Ask is the default. Auto and Countdown can send without asking again."
             };
-            body = body.child(text(13., 400, muted, intro).whitespace_normal());
+            body = body.child(
+                text(13., 400, muted, intro)
+                    .debug_selector(move || intro.into())
+                    .whitespace_normal(),
+            );
             if s.rules.kinds.is_empty() {
                 body = body.child(
                     text(

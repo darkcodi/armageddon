@@ -7,8 +7,8 @@ use gpui::{
     Pixels, Point, ShapedLine, SharedString, Styled as _, TextRun, Window, canvas, div, point, px,
 };
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
-use jiff::Timestamp;
-use jiff::tz::TimeZone;
+use jiff::tz::{AmbiguousOffset, TimeZone};
+use jiff::{Timestamp, ZonedDateTime};
 
 use crate::assets::SANS;
 use crate::identity;
@@ -28,18 +28,28 @@ pub fn figure(chart: &Chart, now: Timestamp, tz: &TimeZone, cx: &App) -> AnyElem
     let theme = cx.theme();
     let states = States::current(cx);
     let source = identity::source_display_name(chart.bridge.as_str());
-    let over = span_words(chart.from.as_jiff(), chart.to.as_jiff());
+    let over = span_words(chart.from.as_jiff(), chart.to.as_jiff(), now, tz);
+    #[cfg(test)]
+    drawn::with(|d| d.window = over.clone());
+    let range = text(
+        12.,
+        400,
+        states.foreground_subtle.0,
+        format!("{source} · {over}"),
+    )
+    .max_w_full()
+    .whitespace_normal();
+    #[cfg(test)]
+    let range = gpui::InteractiveElement::debug_selector(range, || "chart-window".into());
     let caption = h_flex()
-        .gap(px(8.))
+        .w_full()
+        .flex_wrap()
+        .gap_x(px(8.))
+        .gap_y(px(2.))
         .mb(px(8.))
-        .child(text(12., 500, theme.foreground, chart.title.clone()))
-        .child(text(
-            12.,
-            400,
-            states.foreground_subtle.0,
-            format!("{source} · {over}"),
-        ));
-    let plot = Plot::new(chart, now, tz, cx);
+        .child(text(12., 500, theme.foreground, chart.title.clone()).max_w_full())
+        .child(range);
+    let plot = Plot::new(chart, tz, cx);
     v_flex()
         .w_full()
         .mt(px(12.))
@@ -63,14 +73,54 @@ pub fn figure(chart: &Chart, now: Timestamp, tz: &TimeZone, cx: &App) -> AnyElem
         .into_any_element()
 }
 
-/// "last 2 h", "last 45 min": the span the chart covers, ending now.
-fn span_words(from: Timestamp, to: Timestamp) -> String {
-    let mins = (to.as_second() - from.as_second()) / 60;
-    if mins >= 60 && mins % 60 == 0 {
-        format!("last {} h", mins / 60)
-    } else {
-        format!("last {mins} min")
+/// The supplied window, independent of how much of it has samples.
+fn span_words(from: Timestamp, to: Timestamp, now: Timestamp, tz: &TimeZone) -> String {
+    if from >= to {
+        return "Invalid time range".into();
     }
+    let duration = to.as_nanosecond() - from.as_nanosecond();
+    const MINUTE: i128 = 60_000_000_000;
+    if to == now && duration % MINUTE == 0 {
+        let mins = duration / MINUTE;
+        return if mins % 60 == 0 {
+            format!("last {} h", mins / 60)
+        } else {
+            format!("last {mins} min")
+        };
+    }
+
+    let start = from.to_zoned_datetime(tz.clone());
+    let end = to.to_zoned_datetime(tz.clone());
+    let offsets = start.offset() != end.offset() || repeated(&start) || repeated(&end);
+    let date = |at: &ZonedDateTime| at.strftime("%-d %b %Y").to_string();
+    let left = format!("{}, {}", date(&start), time_words(&start, offsets));
+    let right = time_words(&end, offsets);
+    if start.date() == end.date() {
+        format!("{left} – {right}")
+    } else {
+        format!("{left} – {}, {right}", date(&end))
+    }
+}
+
+fn repeated(at: &ZonedDateTime) -> bool {
+    matches!(
+        at.time_zone()
+            .to_ambiguous_timestamp(at.datetime())
+            .offset(),
+        AmbiguousOffset::Fold { .. }
+    )
+}
+
+fn time_words(at: &ZonedDateTime, offset: bool) -> String {
+    let mut words = if at.second() == 0 && at.subsec_nanosecond() == 0 {
+        at.strftime("%H:%M").to_string()
+    } else {
+        at.time().to_string()
+    };
+    if offset {
+        words.push_str(&at.strftime(" UTC%:z").to_string());
+    }
+    words
 }
 
 /// Ticks for `lo..=hi`: a round step of 1, 2.5 or 5 a power of ten, three or four of them,
@@ -329,8 +379,7 @@ fn trim(v: f64) -> String {
 /// What the canvas paints, worked out before it is laid out.
 struct Plot {
     points: Vec<(f64, f64)>,
-    from: f64,
-    to: f64,
+    duration: f64,
     lo: f64,
     hi: f64,
     step: f64,
@@ -352,16 +401,21 @@ struct Colors {
 }
 
 impl Plot {
-    fn new(chart: &Chart, _now: Timestamp, tz: &TimeZone, cx: &App) -> Self {
-        let secs = |t: Timestamp| t.as_second() as f64;
-        let (from, to) = (secs(chart.from.as_jiff()), secs(chart.to.as_jiff()));
+    fn new(chart: &Chart, tz: &TimeZone, cx: &App) -> Self {
+        // Check membership before converting to plot coordinates. Subtract the origin
+        // first so even nearby instants in a fractional second remain distinct.
+        let start = chart.from.as_jiff();
+        let end = chart.to.as_jiff();
+        let secs = |t: Timestamp| (t.as_nanosecond() - start.as_nanosecond()) as f64 / 1e9;
+        let duration = secs(end);
         // A point outside the span is left out, as a mark is: it would name a time the chart
         // doesn't show, and its value would set the axis.
         let points: Vec<(f64, f64)> = chart
             .points
             .iter()
+            .filter(|p| (start..=end).contains(&p.at.as_jiff()))
             .filter_map(|p| Some((secs(p.at.as_jiff()), p.value.as_f64()?)))
-            .filter(|p| p.1.is_finite() && (from..=to).contains(&p.0))
+            .filter(|p| p.1.is_finite())
             .collect();
         let threshold = chart
             .threshold
@@ -372,17 +426,16 @@ impl Plot {
         let (lo, hi, step) = axis(points.iter().map(|p| p.1).chain(threshold), unit.as_deref());
         // Times at round quarter hours, three or so across.
         let quarter = 900.;
-        let every = (((to - from) / 3.) / quarter).ceil().max(1.) * quarter;
+        let every = ((duration / 3.) / quarter).ceil().max(1.) * quarter;
         let mut times = Vec::new();
-        let mut t = (from / every).ceil() * every;
-        while t < to {
-            if let Ok(at) = Timestamp::from_second(t as i64) {
-                times.push((
-                    t,
-                    at.to_zoned_datetime(tz.clone())
-                        .strftime("%H:%M")
-                        .to_string(),
-                ));
+        let mut t = (start.as_second() as f64 / every).ceil() * every;
+        while let Ok(at) = Timestamp::from_second(t as i64) {
+            if at >= end {
+                break;
+            }
+            if at >= start {
+                let local = at.to_zoned_datetime(tz.clone());
+                times.push((secs(at), time_words(&local, repeated(&local))));
             }
             t += every;
         }
@@ -400,17 +453,15 @@ impl Plot {
                 let mut marks: Vec<(f64, String)> = chart
                     .marks
                     .iter()
+                    .filter(|m| (start..=end).contains(&m.at.as_jiff()))
                     .map(|m| (secs(m.at.as_jiff()), m.label.clone()))
-                    // A mark at its edge would name a time the chart doesn't show.
-                    .filter(|m| (from..=to).contains(&m.0))
                     .collect();
                 // In time order: of two whose words would touch, the earlier keeps them.
                 marks.sort_by(|a, b| a.0.total_cmp(&b.0));
                 marks
             },
             points,
-            from,
-            to,
+            duration,
             lo,
             hi,
             step,
@@ -437,8 +488,9 @@ impl Plot {
         drawn::with(|d| d.canvas = Some(bounds));
         let o = bounds.origin;
         let width = f32::from(bounds.size.width);
-        let x =
-            |t: f64| along(t, self.from, self.to, 1.).map(|f| o.x + px(LEFT + (width - LEFT) * f));
+        let x = |t: f64| {
+            along(t, 0., self.duration, f64::EPSILON).map(|f| o.x + px(LEFT + (width - LEFT) * f))
+        };
         let y = |v: f64| {
             along(v, self.lo, self.hi, f64::EPSILON).map(|f| o.y + px(BOTTOM - (BOTTOM - TOP) * f))
         };
@@ -742,6 +794,7 @@ pub(super) mod drawn {
 
     #[derive(Debug, Default)]
     pub struct Drawn {
+        pub window: String,
         pub canvas: Option<Bounds<Pixels>>,
         pub points: Vec<Point<Pixels>>,
         pub labels: Vec<Label>,
@@ -1000,6 +1053,45 @@ mod tests {
         assert_eq!(grid(lo, hi, step), vec![250., 500., 750., 1000.]);
     }
 
+    #[gpui::test]
+    fn yesterday_is_not_the_last_two_hours(cx: &mut TestAppContext) {
+        let d = drawn_chart(cx, |chart| {
+            chart["from"] = json!("2026-12-14T09:24:00Z");
+            chart["to"] = json!("2026-12-14T11:24:00Z");
+        });
+        assert!(!d.window.contains("last"), "{}", d.window);
+        assert!(d.window.contains(&hm("2026-12-14T09:24:00Z")));
+        assert!(d.window.contains(&hm("2026-12-14T11:24:00Z")));
+        assert!(d.line.is_none());
+    }
+
+    #[gpui::test]
+    fn even_a_fraction_before_the_window_is_not_a_sample(cx: &mut TestAppContext) {
+        let d = drawn_chart(cx, |chart| {
+            chart["from"] = json!("2026-12-15T09:24:00.001Z");
+            chart["points"] = json!([{"at":"2026-12-15T09:24:00Z","value":12}]);
+            chart["marks"] = json!([{"at":"2026-12-15T09:24:00Z","label":"outside"}]);
+        });
+        assert!(d.line.is_none());
+        assert!(!d.labels.iter().any(|l| l.words == "outside"));
+    }
+
+    #[gpui::test]
+    fn a_subsecond_window_places_both_endpoints(cx: &mut TestAppContext) {
+        let d = drawn_chart(cx, |c| {
+            c["from"] = json!("2026-12-15T09:24:00.001Z");
+            c["to"] = json!("2026-12-15T09:24:00.002Z");
+            c["points"] = json!([
+                {"at":c["from"],"value":12}, {"at":c["to"],"value":13},
+                {"at":"2026-12-15T09:24:00.003Z","value":11}
+            ]);
+        });
+        let (first, last) = d.line.unwrap();
+        assert_eq!(first.x, the_canvas(&d).left() + px(LEFT));
+        assert_eq!(last.x, the_canvas(&d).right());
+        assert!(last.y < first.y, "the later dip is outside the window");
+    }
+
     #[test]
     fn ticks_are_round() {
         assert_eq!(ticks(417., 912.), (250., 1000., 250.));
@@ -1008,13 +1100,111 @@ mod tests {
             labels(&[750., 1000.], 0., 1000., 250., Some("ms")),
             ["750", "1 s"]
         );
+    }
+
+    fn instant(s: &str) -> Timestamp {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn last_requires_the_exact_end_and_an_exact_duration() {
+        let now = instant("2026-12-15T11:24:00Z");
+        let span = |a: &str, b: &str| span_words(instant(a), instant(b), now, &TimeZone::UTC);
+        let start = "2026-12-15T09:24:00Z";
+        let end = "2026-12-15T11:24:00Z";
+        assert_eq!(span(start, end), "last 2 h");
+        assert_eq!(span("2026-12-15T10:39:00Z", end), "last 45 min");
         assert_eq!(
-            span_words(
-                "2026-12-15T09:24:00Z".parse().unwrap(),
-                "2026-12-15T11:24:00Z".parse().unwrap()
-            ),
-            "last 2 h"
+            span("2026-12-15T09:24:00.001Z", "2026-12-15T11:24:00.001Z"),
+            "15 Dec 2026, 09:24:00.001 – 11:24:00.001"
         );
+        assert_eq!(
+            span("2026-12-15T11:23:59.123Z", end),
+            "15 Dec 2026, 11:23:59.123 – 11:24"
+        );
+        assert_eq!(
+            span(start, "2026-12-15T11:24:00.001Z"),
+            "15 Dec 2026, 09:24 – 11:24:00.001"
+        );
+        assert_eq!(
+            span(start, "2026-12-15T10:24:00Z"),
+            "15 Dec 2026, 09:24 – 10:24"
+        );
+        assert_eq!(span(end, end), "Invalid time range");
+        assert_eq!(span(end, start), "Invalid time range");
+    }
+
+    #[test]
+    fn dates_and_repeated_hours_belong_to_the_viewers_zone() {
+        let tz = TimeZone::get("America/Los_Angeles").unwrap();
+        let span = |a: &str, b: &str| {
+            span_words(instant(a), instant(b), instant("2026-12-15T11:24:00Z"), &tz)
+        };
+        assert_eq!(
+            span("2026-01-01T07:24:00Z", "2026-01-01T09:24:00Z"),
+            "31 Dec 2025, 23:24 – 1 Jan 2026, 01:24"
+        );
+        assert_eq!(
+            span("2026-03-08T09:30:00Z", "2026-03-08T10:30:00Z"),
+            "8 Mar 2026, 01:30 UTC-08:00 – 03:30 UTC-07:00"
+        );
+        assert_eq!(
+            span("2026-11-01T08:30:00Z", "2026-11-01T09:30:00Z"),
+            "1 Nov 2026, 01:30 UTC-07:00 – 01:30 UTC-08:00"
+        );
+        // Both endpoints in just the second occurrence of the same hour.
+        assert_eq!(
+            span("2026-11-01T09:10:00Z", "2026-11-01T09:40:00Z"),
+            "1 Nov 2026, 01:10 UTC-08:00 – 01:40 UTC-08:00"
+        );
+    }
+
+    #[gpui::test]
+    fn the_post_window_ends_at_now_even_when_the_last_sample_does_not(cx: &mut TestAppContext) {
+        let d = drawn_chart(cx, |_| {});
+        assert_eq!(d.window, "last 2 h");
+        let (_, last) = d.line.unwrap();
+        assert!(last.x < the_canvas(&d).right());
+    }
+
+    #[gpui::test]
+    fn repeated_ticks_show_which_hour_they_mean(cx: &mut TestAppContext) {
+        let (card, cx) = crate::inbox::card::tests::opened_with(cx, 1, |p| {
+            let c = &mut p["action"]["context"]["charts"][0];
+            c["from"] = json!("2026-11-01T07:00:00Z");
+            c["to"] = json!("2026-11-01T10:00:00Z");
+        });
+        let tz = TimeZone::get("America/Los_Angeles").unwrap();
+        let plot = card.read_with(cx, |card, cx| {
+            Plot::new(
+                &card.proposal().action.as_ref().unwrap().context.charts[0],
+                &tz,
+                cx,
+            )
+        });
+        let words: Vec<_> = plot.times.iter().map(|(_, w)| w.as_str()).collect();
+        assert_eq!(words, ["00:00", "01:00 UTC-07:00", "01:00 UTC-08:00"]);
+    }
+
+    #[gpui::test]
+    fn a_long_caption_fits_above_the_plot(cx: &mut TestAppContext) {
+        let (_, cx) = crate::inbox::card::tests::opened_with(cx, 1, |p| {
+            let c = &mut p["action"]["context"]["charts"][0];
+            c["title"] = json!("checkout p95 across all upstream services, retries and releases");
+            c["from"] = json!("2025-11-01T23:24:00.123Z");
+            c["to"] = json!("2026-12-15T09:24:00.456Z");
+        });
+        drawn::start();
+        cx.simulate_resize(gpui::size(px(420.), px(900.)));
+        cx.run_until_parked();
+        let d = drawn::take();
+        let plot = the_canvas(&d);
+        let caption = cx.debug_bounds("chart-window").unwrap();
+        assert!(
+            caption.left() >= plot.left() && caption.right() <= plot.right(),
+            "{caption:?} {plot:?}"
+        );
+        assert!(caption.bottom() + px(8.) <= plot.top());
     }
 
     // ---- Part 1: the axis's words ------------------------------------------------------------

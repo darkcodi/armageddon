@@ -308,3 +308,45 @@ async fn an_empty_review_finishes_without_a_proposal_or_send() {
     assert!(run.pending().await.is_empty());
     nothing_sent(run.stop().await);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_reader_output_ends_the_bound_session_without_publishing_or_retrying() {
+    let mut e = E2e::prepare(Arc::new(SystemTimer));
+    let project = Project::new(&e);
+    dana::boot_scripted_review(
+        &mut e,
+        &json!({"checked_review":{
+            "diff":project.diff,
+            "items":[{"kind":"issue", "text":"No file or line supplied."}]
+        }}),
+    )
+    .await;
+    let (mut app, gitlab) = acquire(&mut e, &project).await;
+    let head = e
+        .until("agents", "the automatic review refusal", async |api| {
+            let page: AgentPage =
+                serde_json::from_value(api.ok("agents.list", json!({})).await).unwrap();
+            assert!(page.next.is_none() && page.sessions.len() <= 1);
+            let head = page.sessions.into_iter().next()?;
+            assert!(head.automatic_review && head.workstream.is_some());
+            match head.state {
+                SessionState::Failed { retry: false, .. } => Some(head),
+                SessionState::Queued { .. } | SessionState::Working { .. } => None,
+                _ => panic!("unexpected state for malformed findings"),
+            }
+        })
+        .await;
+    let session: AgentSession =
+        serde_json::from_value(app.ok("agents.get", json!({"session":head.id})).await).unwrap();
+    assert_eq!(session.head, head);
+    let mut run = Run {
+        e,
+        app,
+        gitlab,
+        project,
+        session,
+    };
+    assert!(run.pending().await.is_empty());
+    assert!(run.proposed().is_empty());
+    nothing_sent(run.stop().await);
+}

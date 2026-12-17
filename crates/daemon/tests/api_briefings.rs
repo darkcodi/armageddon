@@ -102,10 +102,13 @@ async fn due_even_during_focus_then_a_new_sheet_stale_seen_and_restart() {
     let fake = Fake::start().await;
     app.ok("bridges.register", url("b1", "Test", &fake.url))
         .await;
-    assert_eq!(
-        h.push("b1", "/v1/hello", &common::hello(&fake.url)).await.0,
-        200
-    );
+    // Events only. No scan deadlines should fall during the jump to the
+    // evening sheet and add independent health notices to this assertion.
+    let mut hello = common::hello(&fake.url);
+    for scope in hello["scopes"].as_array_mut().unwrap() {
+        scope["interval_seconds"] = Value::Null;
+    }
+    assert_eq!(h.push("b1", "/v1/hello", &hello).await.0, 200);
     clock.advance(SECOND);
     let mut event = common::event(1);
     event["occurred_at"] = json!(clock.now().to_string());

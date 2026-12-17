@@ -110,7 +110,8 @@ fn inbox_and_session_cannot_answer_the_same_search_twice(cx: &mut TestAppContext
     click(cx, "deny");
     click(cx, "open-session");
     wait(cx, |cx| cx.debug_bounds("entry-1").is_some());
-    assert!(cx.debug_bounds("ask-busy").is_some());
+    // The inbox's answer is still out: the session says so once its view has drawn it.
+    wait(cx, |cx| cx.debug_bounds("ask-busy").is_some());
     click(cx, "allow-once");
     click(cx, "session-menu");
     click(cx, "agent-stop");

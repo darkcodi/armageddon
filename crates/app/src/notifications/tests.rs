@@ -804,3 +804,28 @@ async fn a_held_decided_reply_cannot_replace_a_group_review(cx: &mut TestAppCont
     };
     assert_eq!(rig.selection(cx), Some(RowId::Proposal(proposal.id)));
 }
+
+#[gpui::test]
+async fn a_toast_does_not_take_the_focus_menu_or_its_decision(cx: &mut TestAppContext) {
+    let rig = Rig::new(cx).await;
+    let before = rig.selection(cx);
+    cx.simulate_keystrokes(rig.main, "ctrl-shift-f");
+    cx.run_until_parked();
+    assert!(rig.shell.read_with(cx, |s, _| s.focus_menu_open()));
+    rig.emit(notice(0), cx);
+    let key = rig.current(cx).unwrap();
+    rig.center.update(cx, |center, cx| center.view(key, cx));
+    cx.run_until_parked();
+    assert_eq!(rig.selection(cx), before);
+    assert!(rig.shell.read_with(cx, |s, _| s.focus_menu_open()));
+    cx.simulate_keystrokes(rig.main, "escape");
+    cx.run_until_parked();
+    assert!(!rig.shell.read_with(cx, |s, _| s.focus_menu_open()));
+    assert_eq!(rig.selection(cx), before);
+    assert!(
+        rig.fake
+            .received()
+            .iter()
+            .all(|r| !r.method.starts_with("focus."))
+    );
+}

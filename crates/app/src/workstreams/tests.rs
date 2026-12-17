@@ -721,3 +721,32 @@ fn a_watch_keeps_the_chosen_person_on_the_same_subject_only(cx: &mut TestAppCont
     assert_eq!(watch["by"], golden()["since_looked"][2]["event"]["actor"]);
     assert_eq!(r.writes(), ["workstreams.watch"]);
 }
+
+#[gpui::test]
+fn a_toast_leaves_an_open_note_and_the_inbox_selection_alone(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    click(cx, "ws-menu");
+    click(cx, "ws-note");
+    cx.simulate_keystrokes("n o t e");
+    let selection = |cx: &mut VisualTestContext| {
+        r.shell
+            .read_with(cx, |s, cx| s.inbox().read(cx).notice_selection().cloned())
+    };
+    let before = selection(cx);
+    let dest = RowId::Proposal(SECOND.parse().unwrap());
+    assert_ne!(before.as_ref(), Some(&dest));
+    let opened = cx.update(|w, cx| {
+        r.shell.update(cx, |s, cx| {
+            s.notice_open(crate::notifications::Destination::Inbox(dest), w, cx)
+        })
+    });
+    cx.run_until_parked();
+    assert!(!opened);
+    assert_eq!(selection(cx), before);
+    assert!(
+        r.view(cx)
+            .read_with(cx, |v, cx| v.form.as_ref().unwrap().input.read(cx).value()
+                == "note")
+    );
+    assert!(r.writes().is_empty());
+}

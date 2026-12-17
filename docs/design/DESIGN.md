@@ -396,7 +396,7 @@ that can't be called now: "Can't test it now".
 **A URL bridge's token.** Its page's Connection has an *Access token* row, as step 2 draws it:
 masked, *Reveal* and *Copy*, and under the group "Paste it into the bridge's settings.
 Regenerate…". A command bridge's token is in its environment and never shown; *Regenerate…*
-appears for it when the token is missing or unreadable.
+appears for it when the token is missing, unreadable or refused.
 
 ### A bridge's page
 

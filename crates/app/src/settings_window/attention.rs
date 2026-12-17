@@ -53,6 +53,13 @@ enum Pending {
     Save,
 }
 
+#[derive(PartialEq)]
+struct Revealed {
+    focus: FocusHandle,
+    panel: Option<Panel>,
+    height: gpui::Pixels,
+}
+
 #[derive(Default)]
 pub(super) struct Page {
     saved: Option<Attention>,
@@ -63,8 +70,8 @@ pub(super) struct Page {
     panel: Option<Panel>,
     search: people::Search,
     scroll: ScrollHandle,
-    scopes: RefCell<Vec<FocusHandle>>,
-    revealed: Rc<RefCell<Option<(FocusHandle, Option<Panel>)>>>,
+    scopes: RefCell<HashMap<(&'static str, usize), FocusHandle>>,
+    revealed: Rc<RefCell<Option<Revealed>>>,
     online: bool,
     pending: Pending,
     conflict: bool,
@@ -78,12 +85,19 @@ fn can(cap: Capability, cx: &App) -> bool {
 
 impl Page {
     // Reveal a newly focused group (or one row in a long picker). Leave manual
-    // scrolling alone until focus moves or the keyboard opens another panel.
-    fn reveal(&self, index: usize, row: gpui::Div, cx: &mut Context<Self>) -> gpui::Div {
-        let mut scopes = self.scopes.borrow_mut();
-        let size = scopes.len().max(index + 1);
-        scopes.resize_with(size, || cx.focus_handle());
-        let scope = scopes[index].clone();
+    // scrolling alone until focus moves, a panel opens or Save changes the viewport.
+    fn reveal(
+        &self,
+        key: (&'static str, usize),
+        row: gpui::Div,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let scope = self
+            .scopes
+            .borrow_mut()
+            .entry(key)
+            .or_insert_with(|| cx.focus_handle())
+            .clone();
         let scroll = self.scroll.clone();
         let page = cx.weak_entity();
         let last = self.revealed.clone();
@@ -101,7 +115,11 @@ impl Page {
                     if bounds.size.height > area.size.height {
                         return;
                     }
-                    let key = (focus, panel);
+                    let key = Revealed {
+                        focus,
+                        panel,
+                        height: area.size.height,
+                    };
                     if last.borrow().as_ref() == Some(&key) {
                         return;
                     }
@@ -821,22 +839,19 @@ impl Render for Page {
             ));
         }
         let mut body = column().pt(px(12.)).pb(px(32.)).flex_none();
-        for (index, (title, rows)) in [
+        for (title, rows) in [
             ("Working hours", self.hours(window, cx)),
             ("Focus", self.focus_group(window, cx)),
             ("Notifications", self.notifications(cx)),
             ("Briefing", self.briefings(window, cx)),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        ] {
             body = body
                 .child(
                     text(13., 600, cx.theme().foreground, title)
                         .when(title != "Working hours", |s| s.mt(px(28.)))
                         .mb(px(8.)),
                 )
-                .child(self.reveal(index, rows, cx));
+                .child(self.reveal((title, 0), rows, cx));
         }
         root.child(
             div()

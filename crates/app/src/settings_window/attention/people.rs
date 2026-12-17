@@ -198,28 +198,32 @@ impl Page {
     pub(super) fn picker(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Div {
         let generation = self.search.generation;
         let mut body = v_flex().gap(px(8.)).px(px(16.)).pb(px(12.)).child(
-            h_flex()
-                .gap(px(8.))
-                .child(self.input(Query, window, cx))
-                .child(
-                    div().debug_selector(|| "people-search".into()).child(
-                        ui::button(
-                            "people-search",
-                            "Search",
-                            ButtonKind::Secondary,
-                            ButtonHeight::Regular,
-                            self.state(cx),
-                            cx,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.find(None, cx))),
+            self.reveal(
+                ("query", 0),
+                h_flex()
+                    .gap(px(8.))
+                    .child(self.input(Query, window, cx))
+                    .child(
+                        div().debug_selector(|| "people-search".into()).child(
+                            ui::button(
+                                "people-search",
+                                "Search",
+                                ButtonKind::Secondary,
+                                ButtonHeight::Regular,
+                                self.state(cx),
+                                cx,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.find(None, cx))),
+                        ),
                     ),
-                ),
+                cx,
+            ),
         );
         if let Some(message) = self.search.message {
             body = body.child(caption(message, cx));
         }
         for (i, hit) in self.search.hits.iter().enumerate() {
-            body = body.child(self.reveal(4 + i, self.person(i, hit, false, cx), cx));
+            body = body.child(self.reveal(("found", i), self.person(i, hit, false, cx), cx));
         }
         if let Some(next) = self.search.next.clone() {
             body = body.child(
@@ -245,7 +249,7 @@ impl Page {
             body = body.child(caption("Remove someone before adding another person.", cx));
         }
         for (i, p) in selected.iter().enumerate() {
-            body = body.child(self.reveal(9 + i, self.person(i, p, true, cx), cx));
+            body = body.child(self.reveal(("selected", i), self.person(i, p, true, cx), cx));
         }
         body
     }

@@ -361,6 +361,18 @@ async fn keyboard_reveals_the_briefing_times_in_a_short_window(cx: &mut TestAppC
     press(cx, "enter");
     assert_eq!(o.form.read_with(cx, |f, _| f.panel), Some(Panel::Pm));
     assert!(cx.debug_bounds("attention-Evening").unwrap().bottom() <= px(680.));
+    cx.simulate_keystrokes("tab tab");
+    o.edit(Evening, "18:04", cx);
+    assert!(
+        cx.debug_bounds("attention-Evening").unwrap().bottom()
+            < cx.debug_bounds("attention-save").unwrap().top()
+    );
+    save(cx);
+    assert!(o.fake.wait_for(SET, 1));
+    assert_eq!(
+        o.writes()[0]["attention"]["briefings"]["end_of_day"]["at"],
+        "18:04"
+    );
 }
 
 #[gpui::test]

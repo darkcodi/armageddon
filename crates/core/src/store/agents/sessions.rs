@@ -470,6 +470,7 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        super::assistant::check_save(&tx, r)?;
         let (mut brief, removed) = save_in(&tx, r, at)?;
         tx.commit()?;
         brief.fit();
@@ -490,10 +491,14 @@ impl Store {
         read(&self.conn, id)
     }
 
-    /// Every session not ended, for the host's restart: needing you, then working, then the
+    /// Open sessions for generic restart, excluding the separately recovered Ask panel: needing you, then working, then the
     /// rest, each newest first.
     pub fn open_agent_sessions(&self) -> Result<Vec<StoredSession>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(&sql(CURRENT))?;
+        let restart = sql(CURRENT).replace(
+            "WHERE s.ended_at IS NULL",
+            "WHERE s.ended_at IS NULL AND s.seq NOT IN (SELECT session_seq FROM assistant_panel)",
+        );
+        let mut stmt = self.conn.prepare_cached(&restart)?;
         let rows = stmt.query_map([i64::MAX], |row| Ok(stored(row)))?;
         rows.map(|r| r?).collect()
     }

@@ -83,6 +83,10 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // Even a replay key from another session cannot give the panel a proposal.
+        if crate::store::agents::assistant::is_panel(&tx, session)? {
+            return Err(invalid("session", "the Ask panel cannot propose actions"));
+        }
         let seen: Option<String> = tx
             .prepare_cached(BY_AGENT_KEY)?
             .query_row([params.key.as_str()], |row| row.get(0))

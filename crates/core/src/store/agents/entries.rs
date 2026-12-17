@@ -80,33 +80,14 @@ impl Store {
         at: Timestamp,
         what: &EntryWhat,
     ) -> Result<u64, AgentsError> {
-        let entry = json(&fit(at, what))?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let seq = known_session(&tx, session)?;
-        let (last, dropped): (i64, i64) = tx
-            .prepare_cached("SELECT entries_n, entries_dropped FROM agent_sessions WHERE seq = ?1")?
-            .query_row([seq], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        let n = last + 1;
-        tx.prepare_cached(
-            "INSERT INTO agent_entries (session_seq, n, at, entry) VALUES (?1, ?2, ?3, ?4)",
-        )?
-        .execute(params![seq, n, ns(at)?, entry])?;
-        let max = i64::try_from(MAX_ENTRIES).unwrap_or(i64::MAX);
-        let dropped = if n - dropped > max {
-            tx.prepare_cached("DELETE FROM agent_entries WHERE session_seq = ?1 AND n = ?2")?
-                .execute(params![seq, dropped + 1])?;
-            dropped + 1
-        } else {
-            dropped
-        };
-        tx.prepare_cached(
-            "UPDATE agent_sessions SET entries_n = ?2, entries_dropped = ?3 WHERE seq = ?1",
-        )?
-        .execute(params![seq, n, dropped])?;
+        super::assistant::ordinary(&tx, seq)?;
+        let n = append_in(&tx, seq, at, what)?;
         tx.commit()?;
-        Ok(from_col(n, "an entry's n")?)
+        Ok(n)
     }
 
     /// Replaces entry `n` of `session` (words as they grow, a tool row getting its outcome),
@@ -121,21 +102,10 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let seq = known_session(&tx, session)?;
-        let key = i64::try_from(n).map_err(|_| AgentsError::NotFound("entry"))?;
-        let at: i64 = tx
-            .prepare_cached("SELECT at FROM agent_entries WHERE session_seq = ?1 AND n = ?2")?
-            .query_row(params![seq, key], |row| row.get(0))
-            .optional()?
-            .ok_or(AgentsError::NotFound("entry"))?;
-        let what = fit(from_ns(at), what);
-        tx.prepare_cached("UPDATE agent_entries SET entry = ?3 WHERE session_seq = ?1 AND n = ?2")?
-            .execute(params![seq, key, json(&what)?])?;
+        super::assistant::ordinary(&tx, seq)?;
+        let entry = replace_in(&tx, seq, n, what)?;
         tx.commit()?;
-        Ok(Entry {
-            n,
-            at: from_ns(at),
-            what,
-        })
+        Ok(entry)
     }
 
     /// `agents.transcript`: entries before `before`, newest first. `not_found` for an
@@ -183,4 +153,58 @@ impl Store {
         session.next = next(&session.entries, more || shed > 0)?;
         Ok(Some(session))
     }
+}
+
+pub(super) fn append_in(
+    tx: &rusqlite::Transaction,
+    seq: i64,
+    at: Timestamp,
+    what: &EntryWhat,
+) -> Result<u64, AgentsError> {
+    let entry = json(&fit(at, what))?;
+    let (last, dropped): (i64, i64) = tx
+        .prepare_cached("SELECT entries_n, entries_dropped FROM agent_sessions WHERE seq = ?1")?
+        .query_row([seq], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let n = last
+        .checked_add(1)
+        .ok_or_else(|| super::conflict("transcript exhausted"))?;
+    tx.prepare_cached(
+        "INSERT INTO agent_entries (session_seq, n, at, entry) VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![seq, n, ns(at)?, entry])?;
+    let max = i64::try_from(MAX_ENTRIES).unwrap_or(i64::MAX);
+    let dropped = if n - dropped > max {
+        tx.prepare_cached("DELETE FROM agent_entries WHERE session_seq = ?1 AND n = ?2")?
+            .execute(params![seq, dropped + 1])?;
+        dropped + 1
+    } else {
+        dropped
+    };
+    tx.prepare_cached(
+        "UPDATE agent_sessions SET entries_n = ?2, entries_dropped = ?3 WHERE seq = ?1",
+    )?
+    .execute(params![seq, n, dropped])?;
+    Ok(from_col(n, "an entry's n")?)
+}
+
+pub(super) fn replace_in(
+    tx: &rusqlite::Transaction,
+    seq: i64,
+    n: u64,
+    what: &EntryWhat,
+) -> Result<Entry, AgentsError> {
+    let key = i64::try_from(n).map_err(|_| AgentsError::NotFound("entry"))?;
+    let at: i64 = tx
+        .prepare_cached("SELECT at FROM agent_entries WHERE session_seq = ?1 AND n = ?2")?
+        .query_row(params![seq, key], |row| row.get(0))
+        .optional()?
+        .ok_or(AgentsError::NotFound("entry"))?;
+    let what = fit(from_ns(at), what);
+    tx.prepare_cached("UPDATE agent_entries SET entry = ?3 WHERE session_seq = ?1 AND n = ?2")?
+        .execute(params![seq, key, json(&what)?])?;
+    Ok(Entry {
+        n,
+        at: from_ns(at),
+        what,
+    })
 }

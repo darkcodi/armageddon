@@ -13,6 +13,7 @@
 //! Each method is one transaction, IMMEDIATE when it writes.
 
 pub(super) mod asks;
+pub(super) mod assistant;
 mod entries;
 pub(super) mod fetched;
 mod investigate;
@@ -34,6 +35,10 @@ use super::StoreError;
 use super::time::to_ns;
 
 pub use asks::{AskChanges, AskSaved, MAX_ASK_KEY_BYTES, MAX_RULE_BYTES, NewAsk};
+pub use assistant::{
+    AssistantFinish, AssistantFinished, AssistantInput, AssistantOutcome, AssistantPending,
+    AssistantPreview, AssistantSubmit,
+};
 pub use entries::MAX_ENTRIES;
 pub use fetched::{FETCH_AGAIN, Fetched, MAX_FETCHED, MAX_FETCHED_BYTES, MAX_REF_BYTES, Missing};
 pub use ledger::{LedgerCharge, LedgerEntry, LedgerReservation, MAX_LEDGER_SESSION_BYTES};

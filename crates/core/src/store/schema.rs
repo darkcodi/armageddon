@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27,
+    V22, V23, V24, V25, V26, V27, V28,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1602,4 +1602,45 @@ ALTER TABLE events ADD COLUMN link_source BLOB DEFAULT X'';
 ALTER TABLE workstream_links ADD COLUMN source_bridge TEXT;
 ALTER TABLE workstream_links ADD COLUMN source_identity BLOB;
 ALTER TABLE workstream_links ADD COLUMN source_label TEXT;
+"#;
+
+/// V28. The panel is one explicitly designated session. Neither role nor age identifies
+/// it. Receipts survive transcript trimming. Only a pending turn needs its evidence table.
+const V28: &str = r#"
+CREATE TABLE assistant_panel (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  session_seq INTEGER NOT NULL UNIQUE REFERENCES agent_sessions(seq)
+) STRICT;
+CREATE TRIGGER assistant_panel_stays BEFORE DELETE ON assistant_panel
+BEGIN SELECT RAISE(ABORT, 'the panel is permanent'); END;
+CREATE TRIGGER assistant_panel_fixed BEFORE UPDATE ON assistant_panel
+BEGIN SELECT RAISE(ABORT, 'the panel is fixed'); END;
+
+CREATE TABLE assistant_receipts (
+  key_hash BLOB PRIMARY KEY CHECK(length(key_hash)=32),
+  digest BLOB NOT NULL CHECK(length(digest)=32),
+  question_n INTEGER NOT NULL UNIQUE CHECK(question_n>0),
+  accepted_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER assistant_receipt_fixed BEFORE UPDATE ON assistant_receipts
+BEGIN SELECT RAISE(ABORT, 'an accepted turn is immutable'); END;
+CREATE TRIGGER assistant_receipt_stays BEFORE DELETE ON assistant_receipts
+BEGIN SELECT RAISE(ABORT, 'an accepted turn is kept'); END;
+
+CREATE TABLE assistant_details (
+  session_seq INTEGER NOT NULL REFERENCES assistant_panel(session_seq),
+  n INTEGER NOT NULL,
+  detail TEXT NOT NULL CHECK(json_extract(detail,'$.n') IS n),
+  PRIMARY KEY(session_seq,n),
+  FOREIGN KEY(session_seq,n) REFERENCES agent_entries(session_seq,n) ON DELETE CASCADE
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE assistant_pending (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1) REFERENCES assistant_panel(singleton),
+  question_n INTEGER NOT NULL REFERENCES assistant_receipts(question_n),
+  mode TEXT NOT NULL CHECK(mode IN ('question','review','simple')),
+  citations TEXT NOT NULL,
+  run_seq INTEGER REFERENCES agent_runs(seq),
+  words_n INTEGER CHECK(words_n IS NULL OR (words_n=question_n+1 AND run_seq IS NOT NULL))
+) STRICT;
 "#;

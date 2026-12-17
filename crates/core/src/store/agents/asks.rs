@@ -514,6 +514,7 @@ impl Store {
             return Err(AgentsError::NotFound("session"));
         };
         let session_seq = super::known_session(&tx, &a.session)?;
+        super::assistant::ordinary(&tx, session_seq)?;
         let what = encode(&a.what, "what an ask asks")?;
         let repeat: Option<(i64, String)> = tx
             .prepare_cached(BY_KEY)?

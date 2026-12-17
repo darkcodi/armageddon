@@ -110,8 +110,10 @@ impl Store {
             "INSERT INTO agent_runs (session_seq, n, run_id, started_at) VALUES (?1, ?2, ?3, ?4)",
         )?
         .execute(params![seq, n, run_id, ns(at)?])?;
+        super::assistant::bind_run(&tx, seq, tx.last_insert_rowid())?;
+        let n = u32::try_from(n).map_err(|e| StoreError::decode("a run's n", e))?;
         tx.commit()?;
-        u32::try_from(n).map_err(|e| StoreError::decode("a run's n", e).into())
+        Ok(n)
     }
 
     /// The run of `session` under way ends, at `at` or its start if later, and its permission
@@ -133,35 +135,10 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let seq = known_session(&tx, session)?;
-        let open: Option<(i64, i64)> = tx
-            .prepare_cached(OPEN_RUN)?
-            .query_row([seq], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?;
-        let Some((run, started)) = open else {
-            return Err(conflict("no run of this session is under way"));
-        };
-        let ended = ns(at)?.max(started);
-        tx.prepare_cached("UPDATE agent_runs SET ended_at = ?2, outcome = ?3 WHERE seq = ?1")?
-            .execute(params![run, ended, outcome.as_str()])?;
-        let mut asks = AskChanges {
-            asked: Vec::new(),
-            removed: withdraw_run(&tx, run, from_ns(ended))?,
-        };
-        let brief = match next {
-            Some(record) => {
-                let (mut brief, withdrawn) = save_in(&tx, record, from_ns(ended))?;
-                asks.removed.extend(withdrawn);
-                brief.fit();
-                Some(brief)
-            }
-            None => None,
-        };
-        names_a_waiting_ask(&tx, seq)?;
+        super::assistant::ordinary(&tx, seq)?;
+        let ended = end_in(&tx, seq, outcome, at, next)?;
         tx.commit()?;
-        Ok(RunEnded {
-            session: brief,
-            asks,
-        })
+        Ok(ended)
     }
 
     /// A run by its id: its session, its `n`, and whether it is under way.
@@ -205,7 +182,7 @@ impl Store {
                    coalesce((SELECT e.at FROM agent_entries e
                              WHERE e.session_seq = agent_runs.session_seq
                              ORDER BY e.n DESC LIMIT 1), started_at))
-                 WHERE ended_at IS NULL
+                 WHERE ended_at IS NULL AND session_seq NOT IN (SELECT session_seq FROM assistant_panel)
                  RETURNING seq, ended_at",
             )?
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
@@ -222,4 +199,41 @@ impl Store {
         tx.commit()?;
         Ok(out)
     }
+}
+
+pub(super) fn end_in(
+    tx: &rusqlite::Transaction,
+    seq: i64,
+    outcome: RunOutcome,
+    at: Timestamp,
+    next: Option<&SessionRecord>,
+) -> Result<RunEnded, AgentsError> {
+    let open: Option<(i64, i64)> = tx
+        .prepare_cached(OPEN_RUN)?
+        .query_row([seq], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    let Some((run, started)) = open else {
+        return Err(conflict("no run of this session is under way"));
+    };
+    let ended = ns(at)?.max(started);
+    tx.prepare_cached("UPDATE agent_runs SET ended_at = ?2, outcome = ?3 WHERE seq = ?1")?
+        .execute(params![run, ended, outcome.as_str()])?;
+    let mut asks = AskChanges {
+        asked: Vec::new(),
+        removed: withdraw_run(tx, run, from_ns(ended))?,
+    };
+    let brief = match next {
+        Some(record) => {
+            let (mut brief, withdrawn) = save_in(tx, record, from_ns(ended))?;
+            asks.removed.extend(withdrawn);
+            brief.fit();
+            Some(brief)
+        }
+        None => None,
+    };
+    names_a_waiting_ask(tx, seq)?;
+    Ok(RunEnded {
+        session: brief,
+        asks,
+    })
 }

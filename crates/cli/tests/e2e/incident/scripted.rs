@@ -163,8 +163,46 @@ async fn the_six_minute_scan_observes_the_alert_before_any_search() {
     e.stop().await;
 }
 
+async fn failed_replacement(e: &E2e, api: &mut Api, saved: &IncidentSettings) {
+    let current = saved.saved.as_ref().unwrap();
+    let mut config = current.config.clone();
+    config.query = "private replacement".to_owned().try_into().unwrap();
+    config.channel = None;
+    let replacement = ApplyIncidentSettings {
+        bridge: saved.bridge.clone(),
+        revision: saved.revision.clone(),
+        change: IncidentChange::Set {
+            config,
+            replace: Some(current.id.clone()),
+        },
+    };
+    saved.check_change(&replacement).unwrap();
+
+    // Interrupt the real writer after it removed the old row and inserted
+    // its replacement. Only this test's database has the trigger.
+    rusqlite::Connection::open_with_flags(
+        e.data().join("armageddon.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+    )
+    .unwrap()
+    .execute_batch(
+        "CREATE TRIGGER fail_replacement AFTER INSERT ON incident_searches
+         BEGIN SELECT RAISE(ABORT,'private fixture failure'); END;",
+    )
+    .unwrap();
+    let response = api
+        .call("agents.apply_incident_settings", json!(replacement))
+        .await;
+    assert_eq!(response["error"]["code"], "internal");
+    assert!(!response.to_string().contains("private"));
+    let get = GetIncidentSettings {
+        bridge: saved.bridge.clone(),
+    };
+    assert_eq!(&read_settings(api, &get).await, saved);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_fresh_checkout_alert_uses_the_saved_investigation() {
+async fn failed_replacement_preserves_the_saved_source_and_channel_at_the_fresh_scan() {
     let at = START.parse().unwrap();
     let timer = Arc::new(ManualTimer::new(at));
     let clock = FakeClock::manual_at(at.into());
@@ -180,17 +218,21 @@ async fn the_fresh_checkout_alert_uses_the_saved_investigation() {
     )
     .await;
     let mock = start(&e, &mut api, clock.clone(), "splunk", scenario(910.0)).await;
-    let registration: [u8; 16] = read_db(&e)
+    let saved = configure(&mut api, true).await;
+    failed_replacement(&e, &mut api, &saved).await;
+    let mapping = saved.saved.as_ref().unwrap();
+    let (registration, sender): ([u8; 16], [u8; 16]) = read_db(&e)
         .query_row(
-            "SELECT link_source FROM bridges WHERE bridge_id='splunk'",
-            [],
-            |r| r.get(0),
+            "SELECT registration,channel_registration FROM incident_searches
+             WHERE bridge_id='splunk' AND id=?1 AND retired IS NULL",
+            [mapping.id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    let saved = configure(&mut api, true).await;
-    let (_, enabled, hello) = slack(&e);
+    let (actual_sender, enabled, hello) = slack(&e);
     assert!(enabled);
-    let config = &saved.saved.as_ref().unwrap().config;
+    assert_eq!(sender, actual_sender);
+    let config = &mapping.config;
     assert_eq!(
         config.channel.as_ref().unwrap().account,
         hello.account.unwrap().id
@@ -200,6 +242,10 @@ async fn the_fresh_checkout_alert_uses_the_saved_investigation() {
     assert_eq!(trigger.event.subject, config.subject);
     assert_eq!(trigger.event.scope.as_ref(), Some(&config.scope));
     assert_eq!(source(&e, &trigger), registration);
+    let get = GetIncidentSettings {
+        bridge: saved.bridge.clone(),
+    };
+    assert_eq!(read_settings(&mut api, &get).await, saved);
     for bridge in [mock, destination] {
         assert!(bridge.calls.of("POST", "/v1/requests").is_empty());
         assert!(bridge.calls.of("POST", "/v1/actions").is_empty());

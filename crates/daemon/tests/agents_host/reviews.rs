@@ -3,6 +3,7 @@ use super::*;
 use armageddon_core::clock::Clock;
 use armageddon_core::store::ReviewStep;
 use armageddond::links::LinksConfig;
+use armageddond::timer::{Sleep, Timer};
 use std::time::Duration;
 
 const MR: &str = "gitlab:mr:pay/api!118";
@@ -24,8 +25,13 @@ async fn hello(h: &Harness, fake: &Fake) {
 
 async fn setup(max: u32) -> (Harness, Fake, Arc<ManualTimer>, Record) {
     let timer = Arc::new(ManualTimer::new(jiff::Timestamp::now()));
+    let (h, fake, record) = setup_with(max, timer.clone()).await;
+    (h, fake, timer, record)
+}
+
+async fn setup_with(max: u32, timer: Arc<dyn Timer>) -> (Harness, Fake, Record) {
     let mut h = Harness::prepare(Options {
-        timer: timer.clone(),
+        timer,
         links: LinksConfig {
             max_open_requests: max,
             ..Default::default()
@@ -58,7 +64,7 @@ async fn setup(max: u32) -> (Harness, Fake, Arc<ManualTimer>, Record) {
       "change":{"op":"connect","project":"gitlab:project:pay/api","directory":dir}}),
     )
     .await;
-    (h, fake, timer, record)
+    (h, fake, record)
 }
 
 fn event(timer: &ManualTimer, n: u32) -> Value {
@@ -174,6 +180,86 @@ async fn manual(h: &Harness, timer: &ManualTimer) -> Value {
         .await
         .unwrap();
     json!(id)
+}
+
+#[tokio::test]
+async fn review_retry_keeps_the_reserved_id_deadline_and_bytes() {
+    let (h, fake, clock, record) = waiting_to_retry().await;
+    let object = reserved(&h).await;
+    assert_eq!(call(&fake, 0, "object").await, object);
+    let first: armageddon_proto::RequestCall = serde_json::from_slice(&fake.requests()[0]).unwrap();
+    assert_eq!(
+        first.deadline.as_jiff(),
+        clock.now().checked_add(Duration::from_secs(600)).unwrap()
+    );
+    clock.time.advance(Duration::from_secs(1));
+    assert_eq!(call(&fake, 1, "object").await, object);
+    let calls = fake.requests();
+    assert_eq!(calls[0], calls[1]);
+    outcome(&h, &object, object_result()).await;
+    let diff = call(&fake, 2, "change.diff").await;
+    assert_ne!(object, diff);
+    outcome(&h, &diff, diff_result()).await;
+    ready(&h).await;
+    assert_eq!(fake.requests().len(), 3);
+    quiet(h, &fake, &record).await;
+}
+
+#[tokio::test]
+async fn review_retry_rechecks_the_reservation_after_the_wait() {
+    let (h, fake, clock, record) = waiting_to_retry().await;
+    // The same caller and permit are still live, but the grant is gone.
+    reviewer(&h, 0).await;
+    reviewer(&h, 1).await;
+    clock.time.advance(Duration::from_secs(1));
+    no_open(&h).await;
+    assert_eq!(stage(&h), "stale");
+    assert_eq!(fake.requests().len(), 1);
+    quiet(h, &fake, &record).await;
+}
+
+// The fake records bytes before the client receives its 503. Wait for the
+// actual retry sleep to be armed before changing settings or moving time.
+struct RetryClock {
+    time: ManualTimer,
+    sleeping: tokio::sync::Notify,
+}
+
+impl Clock for RetryClock {
+    fn now(&self) -> jiff::Timestamp {
+        self.time.now()
+    }
+}
+
+impl Timer for RetryClock {
+    fn sleep_until(&self, at: jiff::Timestamp) -> Sleep {
+        self.time.sleep_until(at)
+    }
+
+    fn sleep(&self, period: Duration) -> Sleep {
+        let sleep = self.time.sleep(period);
+        if period == Duration::from_secs(1) {
+            self.sleeping.notify_one();
+        }
+        sleep
+    }
+}
+
+async fn waiting_to_retry() -> (Harness, Fake, Arc<RetryClock>, Record) {
+    let clock = Arc::new(RetryClock {
+        time: ManualTimer::new(jiff::Timestamp::now()),
+        sleeping: tokio::sync::Notify::new(),
+    });
+    let (h, fake, record) = setup_with(1, clock.clone()).await;
+    fake.state
+        .request_failures
+        .store(1, std::sync::atomic::Ordering::SeqCst);
+    push(&h, &[event(&clock.time, 118)]).await;
+    tokio::time::timeout(Duration::from_secs(20), clock.sleeping.notified())
+        .await
+        .unwrap();
+    assert_eq!(fake.requests().len(), 1);
+    (h, fake, clock, record)
 }
 
 #[tokio::test]

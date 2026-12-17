@@ -29,6 +29,7 @@
 //!   under the guard, the guard is dropped, and only then are the tasks aborted and awaited.
 
 mod calls;
+mod fixed;
 mod health;
 mod heard;
 mod requests;

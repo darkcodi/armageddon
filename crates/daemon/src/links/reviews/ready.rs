@@ -8,7 +8,8 @@ use armageddon_core::store::{ReviewId, ReviewStep};
 use armageddon_proto::BridgeId;
 use tokio::sync::{Notify, watch};
 
-use super::{Links, PAGE, published};
+use super::{Links, PAGE};
+use crate::links::fixed::published;
 use crate::store::StoreHandle;
 use crate::timer::Timer;
 

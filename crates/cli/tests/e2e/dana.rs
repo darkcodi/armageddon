@@ -80,20 +80,47 @@ async fn dana_scripted() {
     assert!(!settings.parent().unwrap().exists());
 }
 
+fn live_paths(get: impl Fn(&str) -> Option<OsString>) -> Option<(PathBuf, PathBuf)> {
+    if get("CI").is_some() || get("ARMAGEDDON_LIVE_DANA").as_deref()? != "1" {
+        return None;
+    }
+    let program = PathBuf::from(get("ARMAGEDDON_DANA_CLAUDE")?);
+    let config = PathBuf::from(get("ARMAGEDDON_DANA_CONFIG_DIR")?);
+    (program.is_absolute() && config.is_absolute()).then_some((program, config))
+}
+
+#[test]
+fn live_requires_all_three_explicit_inputs_outside_ci() {
+    let mut values = std::collections::HashMap::from([
+        ("ARMAGEDDON_LIVE_DANA", "1"),
+        ("ARMAGEDDON_DANA_CLAUDE", "/test/claude"),
+        ("ARMAGEDDON_DANA_CONFIG_DIR", "/test/profile"),
+    ]);
+    assert!(live_paths(|k| values.get(k).map(OsString::from)).is_some());
+    for key in values.keys() {
+        assert!(live_paths(|k| values.get(k).filter(|_| k != *key).map(OsString::from)).is_none());
+    }
+    values.insert("CI", "");
+    assert!(live_paths(|k| values.get(k).map(OsString::from)).is_none());
+    values.remove("CI");
+    for key in [
+        "ARMAGEDDON_DANA_CLAUDE",
+        "ARMAGEDDON_DANA_CONFIG_DIR",
+        "ARMAGEDDON_LIVE_DANA",
+    ] {
+        let saved = values.insert(key, "relative").unwrap();
+        assert!(live_paths(|k| values.get(k).map(OsString::from)).is_none());
+        values.insert(key, saved);
+    }
+}
+
 /// Operator only, using an independent test sign-in. No discovery, no
 /// inherited environment, no live bridge. The probe and model calls cost money.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires explicit opt-in, a dedicated Claude profile and a passing probe"]
 async fn dana_live() {
-    assert!(std::env::var_os("CI").is_none(), "never run in CI");
-    assert_eq!(std::env::var("ARMAGEDDON_LIVE_DANA").as_deref(), Ok("1"));
-    let path = |key| {
-        let p = PathBuf::from(std::env::var_os(key).expect("explicit test path required"));
-        assert!(p.is_absolute());
-        p.canonicalize().unwrap()
-    };
-    let program = path("ARMAGEDDON_DANA_CLAUDE");
-    let config = path("ARMAGEDDON_DANA_CONFIG_DIR");
+    let (program, config) = live_paths(|k| std::env::var_os(k))
+        .expect("requires opt-in and absolute test paths outside CI");
     assert!(program.is_file() && config.is_dir());
     let mut e = E2e::prepare(Arc::new(SystemTimer));
     let env = environment(&e, config);
@@ -143,8 +170,8 @@ async fn check(e: &mut E2e, program: PathBuf, env: Env, timeout: Duration) -> Va
     let (status, body) = e.push(token, "/v1/hello", &hello).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(
-        api.ok("autonomy.get", json!({})).await["kinds"][0]["level"],
-        "ask"
+        api.ok("autonomy.get", json!({})).await["kinds"],
+        json!([{"bridge":"slack","kind":"message.reply","level":"ask"}])
     );
     let event = json!({"id":MESSAGE,"kind":"message.mention","scope":"mentions","subject":THREAD,
         "occurred_at":jiff::Timestamp::now().to_string(),"mentions_me":true,

@@ -78,9 +78,6 @@ impl Links {
         let took = started.elapsed();
         drop(permit);
         self.record_health(id, client, at, &check);
-        if check.result.is_ok() {
-            self.heard(id, at);
-        }
         (at, took, check)
     }
 
@@ -108,6 +105,8 @@ impl Links {
             health.unreachable_since = Some(at);
         }
         if let Ok(answer) = &check.result {
+            // The same client must still own this observation too.
+            self.heard(id, at);
             health.last = Some(Reported {
                 at,
                 state: answer.state,

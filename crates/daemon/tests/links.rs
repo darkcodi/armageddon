@@ -1254,3 +1254,25 @@ async fn a_stored_hello_whose_schema_is_now_refused_is_not_restored() {
         .unwrap();
     d.close().await;
 }
+
+#[tokio::test]
+async fn a_health_answer_from_a_removed_client_does_not_touch_last_seen() {
+    let s = setup().await;
+    url_bridge(&s, |_| {}).await;
+    s.fake.hold(true);
+    let links = s.d.links.clone();
+    let check = tokio::spawn(async move { links.test(&id("slack")).await });
+    until("health request", || s.fake.health_calls() == 1).await;
+    let bridge = id("slack");
+    s.d.registry.remove(&bridge).await.unwrap();
+    s.d.register_url("slack", &s.fake.url).await;
+    s.fake.hold(false);
+    assert!(matches!(
+        check.await.unwrap().unwrap(),
+        TestResult::Answered { .. }
+    ));
+    assert!(s.d.registry.status(&bridge).unwrap().last_seen_at.is_none());
+    s.d.links.shutdown().await;
+    assert!(heard(&s.d).await.is_empty());
+    s.d.close().await;
+}

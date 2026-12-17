@@ -79,7 +79,7 @@ pub struct Inner {
     released: watch::Sender<bool>,
     /// How many action calls have come.
     action_count: watch::Sender<usize>,
-    /// While true, settings reads and requests wait.
+    /// While true, health, settings reads and requests wait.
     hold: watch::Sender<bool>,
 }
 
@@ -254,6 +254,7 @@ fn error(status: StatusCode, code: &str, message: &str, extra: Value) -> Respons
 async fn health(State(s): State<Arc<Inner>>, headers: HeaderMap) -> Response {
     s.saw(&headers);
     s.health_calls.fetch_add(1, Ordering::SeqCst);
+    s.wait_while_held().await;
     let accepts = s.accepts.lock().unwrap().clone();
     let given = headers.get("authorization").and_then(|v| v.to_str().ok());
     if accepts.is_some_and(|a| given != Some(a.as_str())) {

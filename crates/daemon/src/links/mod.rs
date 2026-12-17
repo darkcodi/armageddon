@@ -15,9 +15,9 @@
 //! # Locks and waits
 //!
 //! - `bridges`, `previous` and `seen` are std mutexes. No guard of them is held across an
-//!   `.await`, nor while calling the supervisor, the store or the status board, so their holders
-//!   never wait on anything but each other, and only `previous` and `seen` are taken while
-//!   `bridges` is held.
+//!   `.await`, nor while calling the supervisor, the store or the status board. Callers may
+//!   take `previous` and `seen` under `bridges`. The pending times are taken
+//!   under `seen`, never the reverse.
 //! - The registry calls Links under its own per-bridge lock; Links never calls the registry.
 //!   The supervisor is read before `bridges` is taken.
 //! - [`Links::hello_accepted`] runs on the store's writer thread. It takes `bridges` briefly
@@ -248,7 +248,7 @@ pub struct Links {
     /// heard, so a bridge's clock can't push it ahead. Kept until the bridge is removed, and in
     /// the store's `bridges.last_heard_at` (written by the [`heard`] keeper), which
     /// [`Links::restore`] reads back: a restart never shows an older time.
-    seen: Mutex<HashMap<BridgeId, Timestamp>>,
+    seen: Mutex<HashMap<BridgeId, Arc<Timestamp>>>,
     /// The times heard not yet in the store, and the task that writes them ([`heard`]).
     unkept: heard::Pending,
     keep: Arc<Notify>,
@@ -409,8 +409,9 @@ impl Links {
                 let mut seen = lock(&self.seen);
                 for (bridge, at) in heard {
                     let at = at.as_jiff();
-                    let latest = seen.get(&bridge).map_or(at, |was| (*was).max(at));
-                    seen.insert(bridge, latest);
+                    if seen.get(&bridge).is_none_or(|was| **was < at) {
+                        seen.insert(bridge, Arc::new(at));
+                    }
                 }
             }
             Err(e) => {
@@ -504,16 +505,11 @@ impl Links {
     /// or a health answer. "Last heard from" moves to it, and never back; when it moves, the
     /// keeper writes it to the store, and the caller doesn't wait for that.
     pub fn heard(&self, id: &BridgeId, at: Timestamp) {
-        let moved = {
-            let mut seen = lock(&self.seen);
-            let moved = seen.get(id).is_none_or(|was| *was < at);
-            if moved {
-                seen.insert(id.clone(), at);
-            }
-            moved
-        };
-        if moved {
-            heard::add(&self.unkept, id, at);
+        let mut seen = lock(&self.seen);
+        if seen.get(id).is_none_or(|was| **was < at) {
+            let latest = Arc::new(at);
+            heard::add(&self.unkept, id, &latest);
+            seen.insert(id.clone(), latest);
             self.keep.notify_one();
         }
     }
@@ -841,7 +837,7 @@ impl Links {
         .max();
         // Read only: each of these went through `heard`, which keeps the time; moving `seen`
         // here would let `heard` see no move, and the store never get it.
-        let last_seen_at = heard.max(lock(&self.seen).get(id).copied());
+        let last_seen_at = heard.max(lock(&self.seen).get(id).map(|at| **at));
         let mut previous = lock(&self.previous);
         let status = bridge_state::status(&facts, previous.get(id));
         previous.insert(id.clone(), status.clone());

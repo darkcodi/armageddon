@@ -5,6 +5,7 @@
 //! logs or returns it.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use armageddon_bridge::CallError;
@@ -38,7 +39,7 @@ impl Links {
             self.supervisor
                 .log_event(id, DaemonEvent::settings_secret_dropped(&dropped));
         }
-        self.saw_revision(id, settings.revision.clone());
+        self.saw_revision(id, &callable, settings.revision.clone());
         Ok(Settings {
             settings,
             schema: known.settings_schema.clone(),
@@ -69,7 +70,7 @@ impl Links {
             }) => {
                 let revision = callable.client.settings().await.ok().map(|s| s.revision);
                 if let Some(revision) = &revision {
-                    self.saw_revision(id, revision.clone());
+                    self.saw_revision(id, &callable, revision.clone());
                 }
                 let message = error.map_or_else(
                     || "the settings changed elsewhere".to_owned(),
@@ -104,10 +105,14 @@ impl Links {
         if reply.restart_required
             && let Some(since) = callable.process_since
             && let Some(link) = lock(&self.bridges).get_mut(id)
+            && link
+                .client
+                .as_ref()
+                .is_some_and(|c| Arc::ptr_eq(c, &callable.client))
         {
             link.restart_required = Some(since);
         }
-        self.saw_revision(id, reply.revision.clone());
+        self.saw_revision(id, &callable, reply.revision.clone());
         // Even when the revision didn't move: `restart_required` may have.
         self.config.changes.bridge(id);
         Ok(reply)

@@ -85,6 +85,28 @@ impl Ingest {
         Ok((caller, deadline, body_deadline))
     }
 
+    /// All non-hello work, including both outcomes jobs, requires a hello
+    /// the current daemon can use. Check inside the same writer job.
+    async fn after_hello<T, F>(
+        &self,
+        caller: &Caller,
+        deadline: Instant,
+        job: F,
+    ) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Store, &Caller) -> Result<Result<T, ApiError>, StoreError> + Send + 'static,
+    {
+        let links = self.links.clone();
+        self.store(caller, deadline, move |s, caller| {
+            if links.needs_fresh_hello(&caller.id) || !s.has_hello(&caller.id)? {
+                return Ok(Err(ApiError::hello_required()));
+            }
+            job(s, caller)
+        })
+        .await
+    }
+
     /// Runs `job` on the store thread, giving up at `deadline` with 503. A job that has
     /// started still commits: the bridge sends again and gets duplicates.
     async fn store<T, F>(&self, caller: &Caller, deadline: Instant, job: F) -> Result<T, ApiError>
@@ -263,6 +285,7 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
                 );
                 links.hello_accepted(&id, &checked, schemas, now);
             }) {
+                links.hello_unpublished(&id);
                 return Ok(Err(e));
             }
             // What waited for this hello goes now, carried in this job. A failure here doesn't
@@ -305,10 +328,7 @@ pub async fn events(State(ingest): State<Ingest>, request: Request) -> Response 
             let changes = ingest.status.changes().clone();
             let executor = ingest.executor.clone();
             let result = ingest
-                .store(&push.caller, push.deadline, move |s, _| {
-                    if !s.has_hello(&id)? {
-                        return Ok(Err(ApiError::hello_required()));
-                    }
+                .after_hello(&push.caller, push.deadline, move |s, _| {
                     // What changed for workstreams and deferrals, carried in this job as the
                     // hello's and the outcomes' are: a watch that fires here returns a deferral.
                     let receipt = s.ingest_events_with_changes(&id, &parsed.events, clock.now())?;
@@ -347,10 +367,7 @@ pub async fn scans(State(ingest): State<Ingest>, request: Request) -> Response {
             let changes = ingest.status.changes().clone();
             let executor = ingest.executor.clone();
             let result = ingest
-                .store(&push.caller, push.deadline, move |s, _| {
-                    if !s.has_hello(&id)? {
-                        return Ok(Err(ApiError::hello_required()));
-                    }
+                .after_hello(&push.caller, push.deadline, move |s, _| {
                     let mut receipt = s.ingest_scans(&id, &parsed.scans, clock.now())?;
                     // The lapses the reports opened or ended, carried in this job.
                     executor.carry(std::mem::take(&mut receipt.executed));
@@ -422,10 +439,7 @@ pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Respons
             let ids: Vec<RequestId> = requests.iter().map(|(_, o)| o.request_id.clone()).collect();
             let bridge = id.clone();
             let kinds = ingest
-                .store(&push.caller, push.deadline, move |s, _| {
-                    if !s.has_hello(&bridge)? {
-                        return Ok(Err(ApiError::hello_required()));
-                    }
+                .after_hello(&push.caller, push.deadline, move |s, _| {
                     let ids: Vec<&RequestId> = ids.iter().collect();
                     Ok(Ok(s.request_kinds(&bridge, &ids)?))
                 })
@@ -482,7 +496,7 @@ pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Respons
             let executor = ingest.executor.clone();
             let changes = ingest.status.changes().clone();
             let (recorded, pushed) = ingest
-                .store(&push.caller, push.deadline, move |s, _| {
+                .after_hello(&push.caller, push.deadline, move |s, _| {
                     let now = clock.now();
                     let mut out = Vec::with_capacity(checked.len());
                     for (index, outcome, check) in checked {
@@ -576,10 +590,7 @@ pub async fn status(State(ingest): State<Ingest>, request: Request) -> Response 
         let board = ingest.status.clone();
         let clock = ingest.clock.clone();
         let result = ingest
-            .store(&push.caller, push.deadline, move |s, caller| {
-                if !s.has_hello(&id)? {
-                    return Ok(Err(ApiError::hello_required()));
-                }
+            .after_hello(&push.caller, push.deadline, move |_, caller| {
                 let status = BridgeStatus {
                     state: parsed.state,
                     message: parsed.message,
@@ -607,10 +618,7 @@ pub async fn coverage(State(ingest): State<Ingest>, request: Request) -> Respons
             let (caller, deadline, _) = context?;
             let id = caller.id.clone();
             let result = ingest
-                .store(&caller, deadline, move |s, _| {
-                    if !s.has_hello(&id)? {
-                        return Ok(Err(ApiError::hello_required()));
-                    }
+                .after_hello(&caller, deadline, move |s, _| {
                     Ok(Ok(s.coverage_response(&id)?))
                 })
                 .await;

@@ -276,9 +276,55 @@ impl armageddon_core::clock::Clock for WriterClock {
 }
 
 #[tokio::test]
-async fn rotation_after_writer_admission_keeps_the_commit_but_not_the_old_live_hello() {
-    let (_dir, d, token) = ready(config()).await;
+async fn rotation_during_a_url_hello_retires_the_previous_account() {
+    rotation_during_commit(false).await;
+}
+
+#[tokio::test]
+async fn rotation_during_a_command_hello_retires_the_previous_account() {
+    rotation_during_commit(true).await;
+}
+
+async fn rotation_during_commit(command: bool) {
+    use armageddond::supervisor::RunState;
+    use common::api::until;
+    let dir = tempfile::tempdir().unwrap();
+    let d = start(dir.path(), Arc::default(), config()).await;
+    let fake = common::fake::Fake::start().await;
     let bridge = id("slack");
+    let running = async || {
+        if command {
+            until("bridge started", async || {
+                matches!(d.sup.status(&bridge), Some(RunState::Running { .. }))
+            })
+            .await;
+        }
+    };
+    let token = if command {
+        d.register_command("slack").await
+    } else {
+        d.register_url("slack", &fake.url).await
+    };
+    running().await;
+    let mut declaration = hello(&fake.url);
+    declaration["account"] = json!({"id":"A"});
+    declaration["limits"] = json!({"max_in_flight":4});
+    assert_eq!(d.post("/v1/hello", &token, &declaration).await.status, 200);
+    assert!(d.links.action_caller(&bridge).is_ok());
+    fake.hold(true);
+    fake.set_health(json!({"state":"error","version":"0.1.0"}));
+    let health = tokio::spawn({
+        let links = d.links.clone();
+        async move { links.test(&id("slack")).await.unwrap() }
+    });
+    let settings = tokio::spawn({
+        let links = d.links.clone();
+        async move { links.settings(&id("slack")).await.unwrap() }
+    });
+    until("both calls reached account A", async || {
+        fake.health_calls() == 1 && fake.settings_calls() == 1
+    })
+    .await;
     let (release, wait) = std::sync::mpsc::channel();
     let clock = Arc::new(WriterClock {
         calls: Default::default(),
@@ -295,24 +341,63 @@ async fn rotation_after_writer_admission_keeps_the_commit_but_not_the_old_live_h
     )
     .await
     .unwrap();
-    let held = Held::open(server.local_addr(), &token, "/v1/hello", hello(URL)).await;
+    declaration["account"] = json!({"id":"B"});
+    let held = Held::open(
+        server.local_addr(),
+        &token,
+        "/v1/hello",
+        declaration.clone(),
+    )
+    .await;
     let (status, fresh) = tokio::join!(held.finish(), async {
         tokio::time::timeout(5 * SECOND, clock.ready.notified())
             .await
             .unwrap();
-        let fresh = d.registry.regenerate(&bridge).await.unwrap().unwrap();
+        d.registry.regenerate(&bridge).await.unwrap();
+        running().await;
+        use armageddon_core::secrets::{BridgeSecrets, Secrets};
+        let item = d.secrets.get("bridge/slack").unwrap().unwrap();
+        let fresh = BridgeSecrets::from_json(&item).unwrap().token;
+        // A refusal from the new caller must survive the old writer's return.
+        assert_eq!(d.post("/v1/hello", &fresh, &json!({})).await.status, 422);
         release.send(()).unwrap();
         fresh
     });
     assert_eq!(status, 401);
-    assert!(d.store.call(|s| s.has_hello(&id("slack"))).await.unwrap());
+    let stored = d.store.call(|s| s.hellos()).await.unwrap();
+    assert_eq!(stored[0].hello.account.as_ref().unwrap().id.as_str(), "B");
+    assert!(
+        d.links.known(&bridge).is_none(),
+        "account A survived the rejected publication"
+    );
+    assert!(d.links.action_caller(&bridge).is_err());
+    fake.hold(false);
+    assert!(matches!(
+        health.await.unwrap(),
+        armageddon_proto::local_api::bridges::TestResult::Answered { .. }
+    ));
+    settings.await.unwrap();
+    assert!(d.links.settings_revision(&bridge).is_none());
     assert!(d.status.get(&bridge).is_none());
-    assert!(d.links.known(&bridge).is_none());
     assert!(matches!(
         d.registry.status(&bridge).unwrap().status,
-        BridgeStatus::Starting { .. }
+        BridgeStatus::Starting {
+            hello_refused: Some(_),
+            ..
+        }
     ));
-    d.hello(&fresh, URL).await;
+    assert_eq!(d.get("/v1/coverage", &fresh).await.code(), "hello_required");
+    assert_eq!(
+        d.post("/v1/events", &fresh, &events(4..5)).await.code(),
+        "hello_required"
+    );
+    assert_eq!(d.post("/v1/hello", &fresh, &declaration).await.status, 200);
+    assert!(d.links.action_caller(&bridge).is_ok());
+    assert!(matches!(
+        d.registry.status(&bridge).unwrap().status,
+        BridgeStatus::Ok { .. }
+    ));
+    assert_eq!(d.get("/v1/coverage", &fresh).await.status, 200);
     server.shutdown().await;
     d.close().await;
 }

@@ -141,6 +141,9 @@ struct Link {
     waiting_since: Timestamp,
     token: Option<Token>,
     known: Option<Arc<Known>>,
+    /// A hello committed but rotation retired its caller before publication.
+    /// Its stored declaration can't stand in for a fresh hello in this run.
+    unpublished: bool,
     /// Only a stored hello describes this URL bridge. Its timestamp can equal or
     /// follow the start of this run if the clock stood still or moved back.
     restored_url: bool,
@@ -177,6 +180,7 @@ impl Link {
             waiting_since: since,
             token: None,
             known: None,
+            unpublished: false,
             restored_url: false,
             client: None,
             permits: Arc::new(Semaphore::new(1)),
@@ -550,6 +554,33 @@ impl Links {
         }
     }
 
+    /// The writer committed a different declaration, but cannot publish it
+    /// with the retired caller. Forget the old account and the client built
+    /// for it. A later accepted hello cannot interleave on the same writer.
+    /// Preserve any refusal already received from the new caller.
+    pub(crate) fn hello_unpublished(&self, id: &BridgeId) {
+        self.board.forget(id);
+        let mut bridges = lock(&self.bridges);
+        let Some(link) = bridges.get_mut(id) else {
+            return;
+        };
+        link.unpublished = true;
+        link.known = None;
+        link.restored_url = false;
+        link.settings_revision = None;
+        link.restart_required = None;
+        self.rebuild(link);
+        drop(bridges);
+        self.config.changes.bridge(id);
+        self.config.changes.coverage(id);
+    }
+
+    pub(crate) fn needs_fresh_hello(&self, id: &BridgeId) -> bool {
+        lock(&self.bridges)
+            .get(id)
+            .is_some_and(|link| link.unpublished)
+    }
+
     /// A URL bridge's token was regenerated: it is waiting to connect until it says hello with
     /// the new one, whatever it said before.
     pub fn regenerated(&self, id: &BridgeId) {
@@ -584,6 +615,7 @@ impl Links {
             return;
         };
         link.restored_url = restored && link.url_mode;
+        link.unpublished = false;
         if !restored {
             link.regenerated_at = None;
         }
@@ -625,9 +657,15 @@ impl Links {
     }
 
     /// Keeps a settings revision a call saw, and tells the local API if it is new.
-    fn saw_revision(&self, id: &BridgeId, revision: Revision) {
+    fn saw_revision(&self, id: &BridgeId, caller: &Callable, revision: Revision) {
         let changed = match lock(&self.bridges).get_mut(id) {
-            Some(link) if link.settings_revision.as_ref() != Some(&revision) => {
+            Some(link)
+                if link
+                    .client
+                    .as_ref()
+                    .is_some_and(|c| Arc::ptr_eq(c, &caller.client))
+                    && link.settings_revision.as_ref() != Some(&revision) =>
+            {
                 link.settings_revision = Some(revision);
                 true
             }

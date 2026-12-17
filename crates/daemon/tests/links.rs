@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use armageddon_core::clock::Clock;
-use armageddon_core::secrets::Secrets;
 use armageddon_core::store::{RequestState, StoredRequest};
 use armageddon_core::token::Token;
 use armageddon_proto::local_api::bridges::TestResult;
@@ -578,10 +577,7 @@ async fn a_new_hello_moves_the_calls_to_its_base_url() {
     s.d.links.settings(&id("jira")).await.unwrap();
     assert_eq!((s.fake.settings_calls(), other.settings_calls()), (1, 0));
 
-    let json = s.d.secrets.get("bridge/jira").unwrap().unwrap();
-    let token = armageddon_core::secrets::BridgeSecrets::from_json(&json)
-        .unwrap()
-        .token;
+    let token = s.d.command_token("jira").await;
     s.d.hello(&token, &other.url).await;
     s.d.links.settings(&id("jira")).await.unwrap();
     assert_eq!((s.fake.settings_calls(), other.settings_calls()), (1, 1));

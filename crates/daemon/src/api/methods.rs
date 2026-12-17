@@ -563,7 +563,9 @@ pub fn registry_error(method: &'static str) -> impl Fn(RegistryError) -> ApiErro
             RegistryError::NotRevealed(_) | RegistryError::NotCommand(_) => {
                 return ApiError::invalid_params(Some("id".into()), message);
             }
-            RegistryError::Exists(_) | RegistryError::Removing(_) | RegistryError::Changed => C::Conflict,
+            RegistryError::Exists(_) | RegistryError::Removing(_) | RegistryError::Changed => {
+                C::Conflict
+            }
             RegistryError::Unknown(_) => C::NotFound,
             RegistryError::IncompleteSecrets | RegistryError::LostSecrets => {
                 let recovery = if matches!(e, RegistryError::IncompleteSecrets) {
@@ -580,7 +582,10 @@ pub fn registry_error(method: &'static str) -> impl Fn(RegistryError) -> ApiErro
                     },
                 );
             }
-            RegistryError::Disabled(_)
+            RegistryError::Store(StoreCallError::Store(
+                armageddon_core::store::StoreError::KeyringFull,
+            ))
+            | RegistryError::Disabled(_)
             | RegistryError::TokenMissing(_)
             | RegistryError::SecretMissing(_)
             | RegistryError::Keyring(_)

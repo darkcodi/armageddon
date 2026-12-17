@@ -206,6 +206,14 @@ async fn the_mode_change_is_effective_before_registry_publication() {
         }
         release.send(()).unwrap();
         blocker.await.unwrap();
+        // The first job reads the credential basis. Poll again to queue
+        // activation, leaving the in-memory mode unpublished as before.
+        d.store.call(|_| Ok(())).await.unwrap();
+        tokio::select! {
+            biased;
+            _ = &mut change => panic!("update did not wait for activation"),
+            () = std::future::ready(()) => {}
+        }
         let rows = d.store.call(|s| s.bridges()).await.unwrap();
         assert_ne!(
             rows[0].mode,
@@ -353,23 +361,28 @@ async fn rotation_during_commit(command: bool) {
         tokio::time::timeout(5 * SECOND, clock.ready.notified())
             .await
             .unwrap();
-        d.registry.regenerate(&bridge).await.unwrap();
-        running().await;
-        use armageddon_core::secrets::{BridgeSecrets, Secrets};
-        let item = d.secrets.get("bridge/slack").unwrap().unwrap();
-        let fresh = BridgeSecrets::from_json(&item).unwrap().token;
-        // A refusal from the new caller must survive the old writer's return.
-        assert_eq!(d.post("/v1/hello", &fresh, &json!({})).await.status, 422);
+        // Even rotation must now consult the same writer. It cannot cut
+        // between the committed hello and its publication.
+        let rotate = d.registry.regenerate(&bridge);
+        tokio::pin!(rotate);
+        tokio::select! {
+            biased;
+            _ = &mut rotate => panic!("rotation bypassed the writer"),
+            () = std::future::ready(()) => {}
+        }
         release.send(()).unwrap();
+        rotate.await.unwrap();
+        running().await;
+        let fresh = d.command_token("slack").await;
+        assert_eq!(d.post("/v1/hello", &fresh, &json!({})).await.status, 422);
         fresh
     });
-    assert_eq!(status, 401);
+    assert_eq!(status, 200);
     let stored = d.store.call(|s| s.hellos()).await.unwrap();
     assert_eq!(stored[0].hello.account.as_ref().unwrap().id.as_str(), "B");
-    assert!(
-        d.links.known(&bridge).is_none(),
-        "account A survived the rejected publication"
-    );
+    let published = d.links.known(&bridge).unwrap();
+    assert_eq!(published.facts.account.as_ref().unwrap().id.as_str(), "B");
+    assert_eq!(d.get("/v1/coverage", &token).await.status, 401);
     assert!(d.links.action_caller(&bridge).is_err());
     fake.hold(false);
     assert!(matches!(
@@ -386,11 +399,7 @@ async fn rotation_during_commit(command: bool) {
             ..
         }
     ));
-    assert_eq!(d.get("/v1/coverage", &fresh).await.code(), "hello_required");
-    assert_eq!(
-        d.post("/v1/events", &fresh, &events(4..5)).await.code(),
-        "hello_required"
-    );
+    assert_eq!(d.get("/v1/coverage", &fresh).await.status, 200);
     assert_eq!(d.post("/v1/hello", &fresh, &declaration).await.status, 200);
     assert!(d.links.action_caller(&bridge).is_ok());
     assert!(matches!(

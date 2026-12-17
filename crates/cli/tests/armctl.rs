@@ -159,7 +159,18 @@ fn setup() -> Setup {
         "bridges.register",
         json!({"id": "splunk", "name": "Splunk", "mode": {"mode": "url", "base_url": url}}),
     );
-    let item = secrets.get("bridge/splunk").unwrap().unwrap();
+    let db = rusqlite::Connection::open_with_flags(
+        root.path().join("data").join("armageddon.db"),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let user = armageddon_core::store::keyring_user(
+        &db,
+        &armageddon_proto::BridgeId::try_from("splunk").unwrap(),
+    )
+    .unwrap()
+    .unwrap();
+    let item = secrets.get(&user).unwrap().unwrap();
     let token = BridgeSecrets::from_json(&item).unwrap().token;
     let push = |path: &str, body: Value| {
         runtime.block_on(async {

@@ -165,7 +165,7 @@ async fn a_register_cut_by_stop_leaves_no_half_bridge_and_no_orphan_token_that_w
         if lands_while_stopped {
             gated.open();
             until("the held write to land", async || {
-                memory.get(&format!("bridge/{id}")).unwrap().is_some()
+                gated.written.lock().unwrap().is_some()
             })
             .await;
         }
@@ -185,20 +185,34 @@ async fn a_register_cut_by_stop_leaves_no_half_bridge_and_no_orphan_token_that_w
             "{list}"
         );
         if lands_while_stopped {
-            // The next start finished it as a removal: the item is gone.
-            assert_eq!(memory.get(&format!("bridge/{id}")).unwrap(), None);
+            until("startup to dispose of the uncommitted item", async || {
+                memory.users().is_empty()
+            })
+            .await;
         } else {
             gated.open();
             until("the held write to land", async || {
-                memory.get(&format!("bridge/{id}")).unwrap().is_some()
+                gated.written.lock().unwrap().is_some()
             })
             .await;
-            // An orphan: its token is no bridge's, so ingest refuses it.
-            let (status, _) = h
-                .push(id, "/v1/hello", &common::hello("http://127.0.0.1:47831"))
-                .await;
-            assert_eq!(status, 401);
-            // And registering the id again replaces it.
+            // Ingest refuses the orphan even if disposal has already completed.
+            let orphan = gated.written.lock().unwrap().take().unwrap();
+            let answer = h
+                .http
+                .post(format!("{}/v1/hello", h.base))
+                .bearer_auth(orphan.token.expose())
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(&common::hello("http://127.0.0.1:47831")).unwrap())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(answer.status(), 401);
+            until(
+                "the in-process restart to reclaim the late write",
+                async || memory.users().is_empty(),
+            )
+            .await;
+            // The next registration has a distinct active item.
             app.ok("bridges.register", url(id, id, "http://127.0.0.1:47831"))
                 .await;
             let (status, _) = h
@@ -585,10 +599,7 @@ async fn a_register_whose_write_timed_out_then_landed_is_deleted_once() {
         gated.deletes.load(Ordering::SeqCst) == 1
     })
     .await;
-    until("the id to be free", async || {
-        memory.get("bridge/wiki").unwrap().is_none()
-    })
-    .await;
+    until("the id to be free", async || memory.users().is_empty()).await;
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert_eq!(
         gated.deletes.load(Ordering::SeqCst),
@@ -631,14 +642,14 @@ async fn a_landed_write_whose_delete_is_refused_is_left_to_the_next_start() {
         again["message"].as_str().unwrap().contains("being removed"),
         "{again}"
     );
-    assert!(memory.get("bridge/wiki").unwrap().is_some());
+    assert_eq!(memory.users().len(), 1);
 
     // The next start's load finishes the removal.
     h.set_secrets(memory.clone());
     h.restart().await;
     let mut app = h.app().await;
     until("the next start to delete the item", async || {
-        memory.get("bridge/wiki").unwrap().is_none()
+        memory.users().is_empty()
     })
     .await;
     let registered = app.ok("bridges.register", params).await;

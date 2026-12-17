@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use armageddon_core::secrets::{BridgeSecrets, Secrets};
+use armageddon_core::secrets::{BridgeSecrets, Secrets, SecretsError};
 use armageddon_core::store::{KeyringBasis, KeyringStage, RetiredKeyring};
 use armageddon_proto::BridgeId;
 use tokio::runtime::Handle;
@@ -32,7 +32,10 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        LEASED.lock().unwrap_or_else(PoisonError::into_inner).remove(&self.0);
+        LEASED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.0);
     }
 }
 
@@ -44,6 +47,7 @@ pub(super) struct Pending {
     runtime: Handle,
     _lease: Lease,
     active: bool,
+    unwritten: bool,
 }
 
 impl Pending {
@@ -62,10 +66,39 @@ impl Drop for Pending {
             return;
         }
         // Startup recovers the journal if shutdown wins this race.
-        let Some(registry) = self.registry.upgrade() else { return };
+        let Some(registry) = self.registry.upgrade() else {
+            return;
+        };
         let stage = self.stage.clone();
+        let unwritten = self.unwritten;
+        let user = stage.user();
         self.runtime.spawn(async move {
-            if registry.store.call(move |s| s.abandon_keyring(&stage)).await.is_ok() {
+            let abandoned = registry
+                .store
+                .call(move |s| {
+                    if !s.abandon_keyring(&stage)? || !unwritten {
+                        return Ok(false);
+                    }
+                    // A refused write to a fresh slot has nothing to delete.
+                    // Acknowledge exactly that row without a second unlock prompt.
+                    let mut cursor = 0;
+                    loop {
+                        let page = s.retired_keyring(cursor)?;
+                        if page.is_empty() {
+                            return Ok(false);
+                        }
+                        for entry in page {
+                            cursor = entry.cursor();
+                            if entry.user() == stage.user() {
+                                return s.finish_keyring_cleanup(&entry);
+                            }
+                        }
+                    }
+                })
+                .await;
+            if matches!(abandoned, Ok(true)) {
+                registry.release_timeout(&user);
+            } else {
                 registry.cleanup.send_replace(());
             }
         });
@@ -73,44 +106,71 @@ impl Drop for Pending {
 }
 
 impl Registry {
+    fn release_timeout(&self, user: &str) {
+        self.undoing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(user);
+    }
+
     pub(super) async fn stage(
         &self,
         basis: &KeyringBasis,
         item: &BridgeSecrets,
         registering: Option<&BridgeId>,
     ) -> Result<Pending, RegistryError> {
-        let permit = WRITERS.try_acquire().map_err(|_| RegistryError::KeyringTimeout)?;
+        let permit = WRITERS
+            .try_acquire()
+            .map_err(|_| RegistryError::KeyringTimeout)?;
         let registry = self.me.clone();
         let runtime = Handle::current();
         let basis = basis.clone();
-        let pending = self.store.call(move |s| {
-            Ok(s.stage_keyring(&basis)?.and_then(|stage| {
-                let lease = Lease::take(stage.user())?;
-                Some(Pending {stage, registry, runtime, _lease: lease, active: false})
-            }))
-        }).await?.ok_or(RegistryError::Changed)?;
+        let mut pending = self
+            .store
+            .call(move |s| {
+                Ok(s.stage_keyring(&basis)?.and_then(|stage| {
+                    let lease = Lease::take(stage.user())?;
+                    Some(Pending {
+                        stage,
+                        registry,
+                        runtime,
+                        _lease: lease,
+                        active: false,
+                        unwritten: true,
+                    })
+                }))
+            })
+            .await?
+            .ok_or(RegistryError::Changed)?;
         let json = item.to_json();
         let secrets = self.secrets.clone();
+        let user = pending.stage.user();
         let mut write = spawn_keyring(secrets, move |s| {
             let _permit = permit;
-            s.set(&pending.stage.user(), &json)?;
-            Ok(pending)
+            pending.unwritten = false;
+            let result = s.set(&pending.stage.user(), &json);
+            pending.unwritten = matches!(
+                result,
+                Err(SecretsError::NoAccess(_)
+                    | SecretsError::Unavailable(_)
+                    | SecretsError::Absent(_))
+            );
+            Ok((pending, result))
         });
         match tokio::time::timeout(self.interactive_timeout, &mut write).await {
-            Ok(result) => joined(result),
+            Ok(result) => {
+                let (pending, result) = joined(result)?;
+                result?;
+                Ok(pending)
+            }
             Err(_) => {
                 // Preserve the fast duplicate-registration refusal until the
                 // original write finishes. No caller waits for its prompt.
                 if let Some(id) = registering {
-                    self.undoing(id, true);
-                    let id = id.clone();
-                    let registry = self.me.clone();
-                    tokio::spawn(async move {
-                        drop(write.await);
-                        if let Some(registry) = registry.upgrade() {
-                            registry.undoing(&id, false);
-                        }
-                    });
+                    self.undoing
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(user, id.clone());
                 }
                 Err(RegistryError::KeyringTimeout)
             }
@@ -121,11 +181,14 @@ impl Registry {
 /// One worker per Registry. Scan by cursor so a refusal on page one cannot
 /// hide the rest. Failed deletes remain in the journal for a later round.
 pub(super) async fn cleanup(registry: Weak<Registry>, mut wake: watch::Receiver<()>) {
+    let mut deferred = BTreeSet::new();
     loop {
         let mut cursor = 0;
         let mut retry = false;
         loop {
-            let Some(owner) = registry.upgrade() else { return };
+            let Some(owner) = registry.upgrade() else {
+                return;
+            };
             let page = owner.store.call(move |s| s.retired_keyring(cursor)).await;
             let secrets = owner.secrets.clone();
             let timeout = owner.keyring_timeout;
@@ -134,16 +197,22 @@ pub(super) async fn cleanup(registry: Weak<Registry>, mut wake: watch::Receiver<
                 retry = true;
                 break;
             };
-            if page.is_empty() { break }
+            if page.is_empty() {
+                break;
+            }
             for retired in page {
                 cursor = retired.cursor();
-                if !dispose(&registry, &retired, secrets.clone(), timeout).await {
+                if !deferred.contains(&cursor)
+                    && !dispose(&registry, &retired, secrets.clone(), timeout, &mut deferred).await
+                {
                     retry = true;
                 }
             }
         }
         if retry {
-            let Some(owner) = registry.upgrade() else { return };
+            let Some(owner) = registry.upgrade() else {
+                return;
+            };
             let wait = owner.keyring_retry.max(Duration::from_millis(50));
             drop(owner);
             tokio::select! {
@@ -161,17 +230,40 @@ async fn dispose(
     retired: &RetiredKeyring,
     secrets: Arc<dyn Secrets>,
     timeout: Duration,
+    deferred: &mut BTreeSet<i64>,
 ) -> bool {
-    let Some(lease) = Lease::take(retired.user()) else { return false };
-    let Ok(permit) = DELETES.try_acquire() else { return false };
+    let Some(lease) = Lease::take(retired.user()) else {
+        return false;
+    };
+    let Ok(permit) = DELETES.try_acquire() else {
+        return false;
+    };
     let delete = spawn_keyring(secrets, move |s| {
         let _permit = permit;
         s.delete(&lease.0)
     });
-    if !matches!(tokio::time::timeout(timeout, delete).await, Ok(Ok(Ok(())))) {
+    match tokio::time::timeout(timeout, delete).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(SecretsError::Unavailable(_)))) => return false,
+        // Retain the journal entry for next startup. Another activation
+        // must not reopen a dismissed or still pending unlock dialog.
+        _ => {
+            deferred.insert(retired.cursor());
+            return true;
+        }
+    }
+    let Some(registry) = owner.upgrade() else {
+        return false;
+    };
+    let entry = retired.clone();
+    if registry
+        .store
+        .call(move |s| s.finish_keyring_cleanup(&entry))
+        .await
+        .is_err()
+    {
         return false;
     }
-    let Some(registry) = owner.upgrade() else { return false };
-    let retired = retired.clone();
-    registry.store.call(move |s| s.finish_keyring_cleanup(&retired)).await.is_ok()
+    registry.release_timeout(&retired.user());
+    true
 }

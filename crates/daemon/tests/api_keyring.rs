@@ -22,7 +22,8 @@ struct Failing {
     inner: Arc<MemorySecrets>,
     read_error: Mutex<Option<SecretsError>>,
     write_error: Mutex<Option<SecretsError>>,
-    writes: AtomicUsize,
+    sets: AtomicUsize,
+    deletes: Mutex<Vec<String>>,
     hang: AtomicBool,
 }
 
@@ -39,8 +40,12 @@ impl Failing {
         *self.write_error.lock().unwrap() = error;
     }
 
-    fn writes(&self) -> usize {
-        self.writes.load(Ordering::SeqCst)
+    // Retired generations are disposed of asynchronously. Count every
+    // set, and any attempt to delete the item still selected by SQLite.
+    fn writes(&self, h: &Harness) -> usize {
+        let active = h.keyring_user("wiki");
+        self.sets.load(Ordering::SeqCst)
+            + self.deletes.lock().unwrap().iter().filter(|u| **u == active).count()
     }
 
     fn failed(&self, error: &Mutex<Option<SecretsError>>) -> Result<(), SecretsError> {
@@ -60,12 +65,12 @@ impl Secrets for Failing {
         self.inner.get(user)
     }
     fn set(&self, user: &str, secret: &str) -> Result<(), SecretsError> {
-        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.sets.fetch_add(1, Ordering::SeqCst);
         self.failed(&self.write_error)?;
         self.inner.set(user, secret)
     }
     fn delete(&self, user: &str) -> Result<(), SecretsError> {
-        self.writes.fetch_add(1, Ordering::SeqCst);
+        self.deletes.lock().unwrap().push(user.to_owned());
         self.failed(&self.write_error)?;
         self.inner.delete(user)
     }
@@ -120,11 +125,11 @@ async fn each_keyring_failure_says_what_the_keyring_did_on_register_and_regenera
         fake.fail_write(None);
         if !matches!(error, SecretsError::Unreadable(_)) {
             fake.fail_read(Some(error));
-            let before = fake.writes();
+            let before = fake.writes(&h);
             let refused = app
                 .err("bridges.regenerate_token", json!({"id":"wiki"}))
                 .await;
-            assert_eq!(fake.writes(), before);
+            assert_eq!(fake.writes(&h), before);
             assert_eq!(refused["code"], "unavailable");
             assert_eq!(keyring(&refused), said);
             assert!(refused.get("regeneration_recovery").is_none());
@@ -134,10 +139,10 @@ async fn each_keyring_failure_says_what_the_keyring_did_on_register_and_regenera
     // It hangs past the daemon's wait: no answer.
     fake.fail_read(None);
     fake.hang.store(true, Ordering::SeqCst);
-    let before = fake.writes();
+    let before = fake.writes(&h);
     let refused = app.err(REGENERATE, json!({"id": "wiki"})).await;
     assert_eq!(keyring(&refused), "no_answer", "{refused}");
-    assert_eq!(fake.writes(), before);
+    assert_eq!(fake.writes(&h), before);
     let refused = app
         .err(
             "bridges.register",
@@ -246,7 +251,6 @@ async fn a_read_waiting_or_read_again_says_what_the_keyring_did() {
     h.stop_now().await;
 }
 
-const ITEM: &str = "bridge/wiki";
 const REGENERATE: &str = "bridges.regenerate_token";
 
 #[derive(Clone, Copy, Debug)]
@@ -258,17 +262,17 @@ enum Damage {
 }
 
 impl Damage {
-    fn apply(self, fake: &Failing) {
+    fn apply(self, fake: &Failing, user: &str) {
         fake.fail_read(None);
         match self {
-            Self::Missing => fake.inner.delete(ITEM).unwrap(),
-            Self::Malformed => fake.inner.set(ITEM, "{").unwrap(),
+            Self::Missing => fake.inner.delete(user).unwrap(),
+            Self::Malformed => fake.inner.set(user, "{").unwrap(),
             Self::Unreadable => fake.fail_read(Some(SecretsError::Unreadable("not UTF-8".into()))),
             Self::Incomplete => {
                 let mut item =
-                    BridgeSecrets::from_json(&fake.inner.get(ITEM).unwrap().unwrap()).unwrap();
+                    BridgeSecrets::from_json(&fake.inner.get(user).unwrap().unwrap()).unwrap();
                 assert!(item.env.remove("SECOND").is_some());
-                fake.inner.set(ITEM, &item.to_json()).unwrap();
+                fake.inner.set(user, &item.to_json()).unwrap();
             }
         }
     }
@@ -288,7 +292,7 @@ async fn regenerate_repairs_an_unreadable_url_token_after_restart() {
         .await;
     let old = h.token("wiki");
     assert_eq!(h.push("wiki", "/v1/hello", &hello).await.0, 200);
-    Damage::Unreadable.apply(&fake);
+    Damage::Unreadable.apply(&fake, &h.keyring_user("wiki"));
     h.restart().await;
     let mut app = h.app().await;
     let wiki = json!({"id":"wiki"});
@@ -296,9 +300,9 @@ async fn regenerate_repairs_an_unreadable_url_token_after_restart() {
         app.ok("bridges.get", wiki.clone()).await["status"]["keyring"] == "unreadable"
     })
     .await;
-    let before = fake.writes();
+    let before = fake.writes(&h);
     app.ok(REGENERATE, wiki.clone()).await;
-    assert_eq!(fake.writes(), before + 1);
+    assert_eq!(fake.writes(&h), before + 1);
     fake.fail_read(None);
     assert!(old != h.token("wiki"));
     let registry = h.daemon().registry();
@@ -349,10 +353,10 @@ async fn regenerate_replaces_only_the_token_for_bridges_without_secrets() {
         for damage in [Damage::Missing, Damage::Malformed, Damage::Unreadable] {
             let pid = registry.bridge_pid(&wiki);
             let old = h.token("wiki");
-            damage.apply(&fake);
-            let before = fake.writes();
+            damage.apply(&fake, &h.keyring_user("wiki"));
+            let before = fake.writes(&h);
             app.ok(REGENERATE, json!({"id":"wiki"})).await;
-            assert_eq!(fake.writes(), before + 1);
+            assert_eq!(fake.writes(&h), before + 1);
             fake.fail_read(None);
             assert!(registry.resolve(old.expose()).is_none());
             assert_eq!(
@@ -389,7 +393,10 @@ async fn regenerate_preserves_every_required_secret_or_changes_nothing() {
     app.ok("bridges.register", params.clone()).await;
     let wiki = id("wiki");
     let registry = h.daemon().registry();
-    let item = || BridgeSecrets::from_json(&fake.inner.get(ITEM).unwrap().unwrap()).unwrap();
+    let item = || {
+        BridgeSecrets::from_json(&fake.inner.get(&h.keyring_user("wiki")).unwrap().unwrap())
+            .unwrap()
+    };
     let first = item();
     app.ok(REGENERATE, json!({"id":"wiki"})).await;
     let saved = item();
@@ -414,13 +421,15 @@ async fn regenerate_preserves_every_required_secret_or_changes_nothing() {
             Damage::Unreadable,
             Damage::Incomplete,
         ] {
-            fake.inner.set(ITEM, &saved.to_json()).unwrap();
-            damage.apply(&fake);
-            let bytes = fake.inner.get(ITEM).unwrap();
-            let before = fake.writes();
+            fake.inner
+                .set(&h.keyring_user("wiki"), &saved.to_json())
+                .unwrap();
+            damage.apply(&fake, &h.keyring_user("wiki"));
+            let bytes = fake.inner.get(&h.keyring_user("wiki")).unwrap();
+            let before = fake.writes(&h);
             let reply = app.call(REGENERATE, json!({"id":"wiki"})).await;
-            assert_eq!(fake.writes(), before, "{damage:?}, enabled={enabled}");
-            assert!(fake.inner.get(ITEM).unwrap() == bytes);
+            assert_eq!(fake.writes(&h), before, "{damage:?}, enabled={enabled}");
+            assert!(fake.inner.get(&h.keyring_user("wiki")).unwrap() == bytes);
             assert_eq!(registry.resolve(saved.token.expose()), Some(wiki.clone()));
             assert_eq!(registry.bridge_pid(&wiki), pid);
             assert!(registry.get(&wiki) == bridge);
@@ -474,12 +483,12 @@ async fn regenerate_reports_the_write_failure_after_an_unreadable_get() {
     let registry = h.daemon().registry();
     let bridge = registry.get(&wiki);
     let status = registry.status(&wiki);
-    Damage::Unreadable.apply(&fake);
+    Damage::Unreadable.apply(&fake, &h.keyring_user("wiki"));
     for (error, said) in failures() {
         fake.fail_write(Some(error));
-        let before = fake.writes();
+        let before = fake.writes(&h);
         let refused = app.err(REGENERATE, json!({"id":"wiki"})).await;
-        assert_eq!(fake.writes(), before + 1);
+        assert_eq!(fake.writes(&h), before + 1);
         assert_eq!(refused["code"], "unavailable");
         assert_eq!(keyring(&refused), said);
         assert!(refused.get("regeneration_recovery").is_none());

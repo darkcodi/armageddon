@@ -14,6 +14,8 @@ struct Gated {
     next: Mutex<Option<mpsc::Receiver<()>>>,
     entered: Notify,
     landed: Notify,
+    fail_after_set: AtomicBool,
+    deleted: Notify,
 }
 
 impl Gated {
@@ -58,11 +60,16 @@ impl Secrets for Gated {
         if hold.is_some() {
             self.landed.notify_one();
         }
+        if self.fail_after_set.swap(false, Ordering::SeqCst) {
+            return Err(SecretsError::Failed("lost reply".into()));
+        }
         Ok(())
     }
 
     fn delete(&self, user: &str) -> Result<(), SecretsError> {
-        self.memory.delete(user)
+        self.memory.delete(user)?;
+        self.deleted.notify_one();
+        Ok(())
     }
 }
 
@@ -175,4 +182,53 @@ async fn a_timed_out_update_cannot_overwrite_a_replacement_on_restart() {
         replaced && retired && read == replacement,
         "a late write displaced the replacement credential after restart"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rotation_that_wrote_then_failed_disposes_only_the_unused_slot() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(Gated::default());
+    let d = open(data.path(), secrets.clone(), 5 * SECOND).await;
+    let original = register(&d, &secrets).await;
+    let active = user(data.path(), "proof");
+    secrets.fail_after_set.store(true, Ordering::SeqCst);
+    let result = d.registry.regenerate(&id("proof")).await;
+    assert!(matches!(
+        result,
+        Err(RegistryError::Keyring(SecretsError::Failed(_)))
+    ));
+    timeout(5 * SECOND, secrets.deleted.notified())
+        .await
+        .unwrap();
+    assert!(secrets.memory.users() == [active]);
+    assert!(d.registry.resolve(original.token.expose()).is_some());
+    assert!(
+        d.registry
+            .resolve(secrets.written().token.expose())
+            .is_none()
+    );
+    d.close().await;
+    let (d, read) = secrets.reopened(data.path()).await;
+    assert!(read == original);
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dropping_a_pending_edit_never_selects_its_slot() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(Gated::default());
+    let d = open(data.path(), secrets.clone(), 5 * SECOND).await;
+    let original = register(&d, &secrets).await;
+    let release = secrets.hold_one_set();
+    tokio::select! {
+        _ = d.registry.update(change()) => panic!("the edit passed the gate"),
+        entered = timeout(5 * SECOND, secrets.entered.notified()) => entered.unwrap()
+    }
+    release.send(()).unwrap();
+    timeout(5 * SECOND, secrets.deleted.notified())
+        .await
+        .unwrap();
+    assert!(secrets.memory.users().len() == 1);
+    assert!(item(data.path(), &secrets.memory, "proof").unwrap() == original);
+    d.close().await;
 }

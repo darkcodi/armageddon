@@ -217,11 +217,22 @@ impl Harness {
         path
     }
 
+    pub fn keyring_user(&self, bridge: &str) -> String {
+        let db = rusqlite::Connection::open_with_flags(
+            self.data.join("armageddon.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        armageddon_core::store::keyring_user(&db, &super::id(bridge))
+            .unwrap()
+            .unwrap()
+    }
+
     /// A bridge's token, from its keyring item.
     pub fn token(&self, bridge: &str) -> Token {
         let json = self
             .secrets
-            .get(&format!("bridge/{bridge}"))
+            .get(&self.keyring_user(bridge))
             .unwrap()
             .unwrap();
         BridgeSecrets::from_json(&json).unwrap().token
@@ -471,6 +482,7 @@ pub fn files(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
 pub struct Gated {
     pub inner: Arc<MemorySecrets>,
     pub gate_reads: bool,
+    pub written: std::sync::Mutex<Option<BridgeSecrets>>,
     open: std::sync::Mutex<bool>,
     opened: std::sync::Condvar,
     pub waiting: std::sync::atomic::AtomicUsize,
@@ -484,6 +496,7 @@ impl Gated {
         Self {
             inner,
             gate_reads: false,
+            written: Default::default(),
             open: std::sync::Mutex::new(false),
             opened: std::sync::Condvar::new(),
             waiting: std::sync::atomic::AtomicUsize::new(0),
@@ -520,7 +533,9 @@ impl Secrets for Gated {
     }
     fn set(&self, user: &str, secret: &str) -> Result<(), armageddon_core::secrets::SecretsError> {
         self.wait();
-        self.inner.set(user, secret)
+        self.inner.set(user, secret)?;
+        *self.written.lock().unwrap() = Some(BridgeSecrets::from_json(secret).unwrap());
+        Ok(())
     }
     fn delete(&self, user: &str) -> Result<(), armageddon_core::secrets::SecretsError> {
         self.deletes

@@ -248,11 +248,18 @@ impl Daemon {
             })
             .await
             .unwrap();
-        let json = self
-            .secrets
-            .get(&format!("bridge/{bridge}"))
+        self.command_token(bridge).await
+    }
+
+    pub async fn command_token(&self, bridge: &str) -> Token {
+        let id = id(bridge);
+        let user = self
+            .store
+            .call(move |s| Ok(s.keyring_basis(&id)?.user()))
+            .await
             .unwrap()
             .unwrap();
+        let json = self.secrets.get(&user).unwrap().unwrap();
         BridgeSecrets::from_json(&json).unwrap().token
     }
 

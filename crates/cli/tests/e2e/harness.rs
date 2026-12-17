@@ -376,9 +376,20 @@ pub async fn register_url_at(api: &mut Api, id: &str, port: u16) -> String {
 impl E2e {
     /// The token the daemon keeps for `id` in this test's secrets.
     pub fn token(&self, id: &str) -> String {
+        let db = rusqlite::Connection::open_with_flags(
+            self.data().join("armageddon.db"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .unwrap();
+        let user = armageddon_core::store::keyring_user(
+            &db,
+            &armageddon_proto::BridgeId::try_from(id).unwrap(),
+        )
+        .unwrap()
+        .unwrap();
         let item = self
             .secrets
-            .get(&format!("bridge/{id}"))
+            .get(&user)
             .unwrap()
             .expect("the bridge has its secrets");
         BridgeSecrets::from_json(&item)

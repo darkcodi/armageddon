@@ -13,14 +13,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Problem;
 use crate::events::{Actor, Fields};
-use crate::ids::{BridgeId, Link, Ref};
+use crate::ids::{BridgeId, EventId, Link, Ref};
 use crate::serde_util::{is_default, or_default};
 use crate::time::Timestamp;
 
 use super::bounds::{MAX_LABEL_CHARS, too_long};
 use super::events::FoundEvent;
 use super::ids::{CommitmentId, Cursor, NoteId, WorkstreamId};
-use super::proposals::{Author, ProposalBrief, Watch, WatchFor, check_actor, done};
+use super::proposals::{Author, ProposalBrief, Watch, WatchFor, check_actor, done, too_many};
 
 /// A workstream's links shown at the top of its page.
 pub const MAX_LINKS: usize = 20;
@@ -107,10 +107,11 @@ pub struct Workstream {
     pub decisions: Vec<ProposalBrief>,
     #[serde(default, skip_serializing_if = "is_default")]
     pub decisions_more: u32,
-    /// When you last looked; `None`: never.
+    /// When you last looked, for display only. Never use this as a read cursor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub looked_at: Option<Timestamp>,
-    /// Events since then, newest first, at most [`MAX_SINCE_LOOKED`], without `raw`.
+    /// Linked events still unread, newest arrivals first, at most [`MAX_SINCE_LOOKED`],
+    /// without `raw`. Mark only the rows displayed, using [`MarkShown`].
     #[serde(
         default,
         deserialize_with = "or_default",
@@ -304,10 +305,63 @@ impl AddWatch {
     }
 }
 
-/// `workstreams.mark_looked`: *Since you last looked* starts again from now.
+/// Legacy `workstreams.mark_looked`. An id alone cannot acknowledge a page safely.
+/// Use [`MarkShown`] and never fall back to this method.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkLooked {
     pub id: WorkstreamId,
+}
+
+/// One displayed row of [`Workstream::since_looked`], copied from the same read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShownEvent {
+    pub bridge: BridgeId,
+    pub id: EventId,
+    pub revision: u32,
+}
+
+impl From<&FoundEvent> for ShownEvent {
+    fn from(row: &FoundEvent) -> Self {
+        Self {
+            bridge: row.bridge.clone(),
+            id: row.event.id.clone(),
+            revision: row.revision,
+        }
+    }
+}
+
+/// `workstreams.mark_shown` acknowledges exactly these arrivals. An unlinked event or
+/// changed revision is a conflict for the whole request. Repeating a mark is harmless.
+/// Read the page again after marking, even if its workstream head hasn't changed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MarkShown {
+    pub id: WorkstreamId,
+    pub shown: Vec<ShownEvent>,
+}
+
+impl MarkShown {
+    /// One to [`MAX_SINCE_LOOKED`] distinct events. The writer checks the links and revisions.
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        if self.shown.is_empty() {
+            problems.push(Problem::new("shown", "at least one event"));
+        }
+        too_many(&mut problems, "shown", self.shown.len(), MAX_SINCE_LOOKED);
+        if problems.is_empty() {
+            for (i, event) in self.shown.iter().enumerate() {
+                if event.revision == 0 {
+                    problems.push(Problem::new(format!("shown[{i}].revision"), "starts at 1"));
+                }
+                if self.shown[..i]
+                    .iter()
+                    .any(|e| e.bridge == event.bridge && e.id == event.id)
+                {
+                    problems.push(Problem::new(format!("shown[{i}]"), "duplicate event"));
+                }
+            }
+        }
+        done(problems)
+    }
 }
 
 /// `workstreams.set_state`: the ⋯ menu's *Mark done* and *Archive*, and a move between columns.

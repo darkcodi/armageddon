@@ -1027,6 +1027,7 @@ mod tests {
                 WorkstreamsNote,
                 WorkstreamsWatch,
                 WorkstreamsMarkLooked,
+                WorkstreamsMarkShown,
                 WorkstreamsSetState,
                 CommitmentsAdd,
                 BridgesCheckAction,

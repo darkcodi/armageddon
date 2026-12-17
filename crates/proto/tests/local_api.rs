@@ -151,6 +151,7 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::WorkstreamsNote => of::<AddNote>(value),
         Method::WorkstreamsWatch => of::<AddWatch>(value),
         Method::WorkstreamsMarkLooked => of::<MarkLooked>(value),
+        Method::WorkstreamsMarkShown => of::<MarkShown>(value),
         Method::WorkstreamsSetState => of::<SetWorkstreamState>(value),
         Method::CommitmentsAdd => of::<AddCommitment>(value),
         Method::BridgesCheckAction => of::<CheckAction>(value),
@@ -881,6 +882,7 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("workstreams.note", Operate),
         ("workstreams.watch", Operate),
         ("workstreams.mark_looked", Operate),
+        ("workstreams.mark_shown", Operate),
         ("workstreams.set_state", Operate),
         ("commitments.add", Operate),
         ("bridges.check_action", Operate),
@@ -1473,6 +1475,41 @@ fn the_approvals_send_the_hashes_shown() {
         edit.payload_hash,
         "the base revision's preconditions"
     );
+}
+
+#[test]
+fn mark_shown_names_only_displayed_rows_and_bounds_the_check() {
+    use armageddon_proto::local_api::workstreams::{
+        MAX_SINCE_LOOKED, MarkShown, ShownEvent, Workstream,
+    };
+    let page: Workstream = of(result_of("workstreams.get"));
+    let mut mark: MarkShown = of(params_in("workstreams.mark_shown"));
+    assert_eq!(mark.id, page.head.id);
+    assert_eq!(
+        mark.shown,
+        page.since_looked[..2]
+            .iter()
+            .map(ShownEvent::from)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(mark.check(), Ok(()));
+    assert!(serde_json::from_value::<MarkShown>(params_in("workstreams.mark_looked")).is_err());
+
+    mark.shown[1].id = mark.shown[0].id.clone();
+    assert_eq!(mark.check(), Ok(()), "same id on a different bridge");
+    mark.shown[1].bridge = mark.shown[0].bridge.clone();
+    mark.shown[1].revision += 1;
+    assert_eq!(mark.check().unwrap_err()[0].path, "shown[1]");
+    mark.shown.truncate(1);
+    mark.shown[0].revision = 0;
+    assert_eq!(mark.check().unwrap_err()[0].path, "shown[0].revision");
+    mark.shown
+        .resize(MAX_SINCE_LOOKED + 1, mark.shown[0].clone());
+    let problems = mark.check().unwrap_err();
+    assert_eq!(problems.len(), 1);
+    assert_eq!(problems[0].path, "shown");
+    mark.shown.clear();
+    assert_eq!(mark.check().unwrap_err()[0].path, "shown");
 }
 
 #[test]

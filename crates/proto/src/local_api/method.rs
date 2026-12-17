@@ -44,7 +44,8 @@ use super::topics::{Subscribe, Subscribed, Unsubscribe};
 use super::wire::{ApiError, Request, params_as};
 use super::workstreams::{
     AddCommitment, AddNote, AddWatch, Commitment, GetTimeline, GetWorkstream, ListWorkstreams,
-    MarkLooked, Note, SetWorkstreamState, TimelinePage, Workstream, WorkstreamHead, WorkstreamList,
+    MarkLooked, MarkShown, Note, SetWorkstreamState, TimelinePage, Workstream, WorkstreamHead,
+    WorkstreamList,
 };
 use crate::settings::SettingsPutReply;
 
@@ -224,6 +225,7 @@ methods! {
     WorkstreamsNote = "workstreams.note", Operate, AddNote => Note;
     WorkstreamsWatch = "workstreams.watch", Operate, AddWatch => super::proposals::Watch;
     WorkstreamsMarkLooked = "workstreams.mark_looked", Operate, MarkLooked => Empty;
+    WorkstreamsMarkShown = "workstreams.mark_shown", Operate, MarkShown => Empty;
     WorkstreamsSetState = "workstreams.set_state", Operate, SetWorkstreamState => WorkstreamHead;
     CommitmentsAdd = "commitments.add", Operate, AddCommitment => Commitment;
     /// Asks the bridge for an action's outcome now; never sends it again.

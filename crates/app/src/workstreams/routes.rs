@@ -27,6 +27,13 @@ impl Shell {
         .detach();
     }
 
+    // Check this before changing the destination view's selection, too.
+    pub(super) fn may_leave_stream(&self, cx: &mut Context<Self>) -> bool {
+        self.streams
+            .as_ref()
+            .is_none_or(|v| v.update(cx, |v, cx| v.may_leave(cx)))
+    }
+
     pub(super) fn route_stream(
         &mut self,
         place: Place,
@@ -34,11 +41,7 @@ impl Shell {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self
-            .streams
-            .as_ref()
-            .is_some_and(|v| !v.update(cx, |v, cx| v.may_leave(cx)))
-        {
+        if !self.may_leave_stream(cx) {
             return false;
         }
         if !matches!(place, Place::Workstreams | Place::Workstream(_)) {

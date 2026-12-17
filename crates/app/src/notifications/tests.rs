@@ -819,6 +819,21 @@ async fn a_toast_does_not_take_the_focus_menu_or_its_decision(cx: &mut TestAppCo
     assert!(rig.shell.read_with(cx, |s, _| s.focus_menu_open()));
     rig.emit(notice(0), cx);
     let key = rig.current(cx).unwrap();
+    let Notice::Asked { ask, .. } = notice(0) else {
+        panic!("ask fixture")
+    };
+    let dest = Destination::Inbox(RowId::Ask(ask.session, ask.id));
+    let opened = cx
+        .update_window(rig.main, |_, w, cx| {
+            rig.shell.update(cx, |s, cx| s.notice_open(dest, w, cx))
+        })
+        .unwrap();
+    assert!(!opened);
+    assert!(
+        VisualTestContext::from_window(rig.main, cx)
+            .debug_bounds("notice-view")
+            .is_none()
+    );
     rig.center.update(cx, |center, cx| center.view(key, cx));
     cx.run_until_parked();
     assert_eq!(rig.selection(cx), before);

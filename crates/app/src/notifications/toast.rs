@@ -39,6 +39,7 @@ pub(crate) fn overlay(window: &mut Window, cx: &mut App, left: f32) -> Option<An
     let focus = t.focus.clone();
     let button = div()
         .id(format!("notice-view-{}-{}", key.connection, key.seq))
+        .debug_selector(|| "notice-view".into())
         .track_focus(&focus)
         .relative()
         .flex()

@@ -270,6 +270,8 @@ impl Shell {
             .as_ref()
             .is_some_and(|a| a.read(cx).notice_has_session())
             || self.overlay_open
+            || self.focus_menu_open()
+            || !self.may_leave_stream(cx)
             || !self
                 .inbox
                 .update(cx, |inbox, cx| inbox.notice_select(destination, cx))
@@ -730,23 +732,24 @@ impl Render for Shell {
         } else {
             root.children(sidebar).child(content)
         };
-        root.child(self.toggle_button(window, cx))
-            .child(tools)
-            .children(self.focus_menu(window, cx))
-            .children(crate::notifications::overlay(
-                window,
-                cx,
-                if beside { SIDEBAR_WIDTH } else { 0. }
-                    + if self.place == Place::Inbox && !self.triage {
-                        if narrow {
-                            crate::inbox::list::NARROW_LIST_WIDTH
-                        } else {
-                            crate::inbox::list::LIST_WIDTH
-                        }
+        let root = root.child(self.toggle_button(window, cx)).child(tools);
+        if self.focus_menu_open() {
+            return root.children(self.focus_menu(window, cx));
+        }
+        root.children(crate::notifications::overlay(
+            window,
+            cx,
+            if beside { SIDEBAR_WIDTH } else { 0. }
+                + if self.place == Place::Inbox && !self.triage {
+                    if narrow {
+                        crate::inbox::list::NARROW_LIST_WIDTH
                     } else {
-                        0.
-                    },
-            ))
+                        crate::inbox::list::LIST_WIDTH
+                    }
+                } else {
+                    0.
+                },
+        ))
     }
 }
 

@@ -76,7 +76,10 @@ fn a_group_cannot_offer_an_action_from_a_prior_sender(cx: &mut TestAppContext) {
     *p = serde_json::from_value(data).unwrap();
     let (r, cx) = setup(m, cx);
     open(&r, cx);
-    wait_for(&r, cx, "review-error");
+    let v = r.inbox(cx);
+    until(cx, &[Watched::Inbox(v)], |cx| {
+        cx.debug_bounds("review-error").is_some() || cx.debug_bounds("approve-all").is_some()
+    });
     assert!(cx.debug_bounds("approve-all").is_none());
     no_send(&r);
 }

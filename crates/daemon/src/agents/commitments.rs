@@ -2,7 +2,10 @@
 use std::time::Duration;
 
 use armageddon_agents::playbook::commitments::MAX_MESSAGES;
-use tokio::sync::{Notify, oneshot};
+use tokio::sync::Notify;
+
+mod driver;
+pub(super) use driver::{Worker, recover};
 
 use crate::timer::Timer;
 
@@ -40,7 +43,7 @@ impl<K: Ord, B> Page<K, B> {
 // another call with the same batch. Only the store can tell what committed.
 async fn run<K: Copy + Ord, B, P, D>(
     wake: &Notify,
-    stop: oneshot::Receiver<()>,
+    stop: impl Future,
     timer: &dyn Timer,
     page: impl Fn(Option<K>, usize) -> P,
     deliver: impl Fn(B) -> D,

@@ -32,7 +32,9 @@ pub(crate) mod agents;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
-use armageddon_proto::local_api::{ActivityId, NoticeKind, ProposalId};
+use armageddon_proto::local_api::{
+    ActivityId, NoticeKind, ProposalId, WorkstreamId, workstreams::MAX_WORKSTREAMS,
+};
 use armageddon_proto::{BridgeId, ScopeId, Timestamp};
 use tokio::sync::Notify;
 
@@ -148,12 +150,14 @@ struct ActivityQueue {
 #[derive(Debug, Default)]
 pub struct Changes {
     pub(crate) reviews: Notify,
+    pub(crate) commitments: Notify,
     pub(crate) ready_reviews: Notify,
     pub(crate) answers:
         std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<crate::agents::Pending>>,
     pub(crate) intake: std::sync::OnceLock<std::sync::Weak<armageddon_agents::host::Intake>>,
     agents: Mutex<agents::Feed>,
     dirty: Mutex<Dirty>,
+    touched: Mutex<HashSet<WorkstreamId>>,
     notices: Mutex<VecDeque<Queued>>,
     activity: Mutex<ActivityQueue>,
     wake: Notify,
@@ -245,6 +249,24 @@ impl Changes {
     pub fn workstreams(&self) {
         self.dirty().workstreams = true;
         self.wake.notify_one();
+    }
+
+    // A detail can change without changing its head. Retain one extra
+    // id to indicate overflow and force a fresh snapshot in that case.
+    pub(crate) fn touch_workstreams(&self, ids: &[WorkstreamId]) {
+        let mut touched = self.touched.lock().unwrap_or_else(PoisonError::into_inner);
+        for id in ids {
+            if touched.len() > MAX_WORKSTREAMS {
+                break;
+            }
+            touched.insert(id.clone());
+        }
+        drop(touched);
+        self.workstreams();
+    }
+
+    pub(crate) fn take_touched(&self) -> HashSet<WorkstreamId> {
+        std::mem::take(&mut *self.touched.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Queues a notice, after those queued before it.

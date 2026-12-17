@@ -2,7 +2,6 @@
 //! bridges and the local API. One host per daemon, with a single intake cursor.
 
 mod assistant;
-#[cfg(test)]
 mod commitments;
 mod errors;
 pub(crate) mod handovers;
@@ -35,6 +34,7 @@ use std::time::Duration;
 use crate::executor::Executor;
 use crate::registry::Registry;
 use crate::store::StoreHandle;
+use crate::timer::Timer;
 use armageddon_agents::Inference;
 use armageddon_agents::governor::{Admit, Governor, SystemWall};
 use armageddon_agents::host::{
@@ -42,7 +42,6 @@ use armageddon_agents::host::{
     agent_role,
 };
 use armageddon_agents::permissions::{PermissionConfig, PreAllowed};
-use armageddon_core::clock::Clock;
 
 pub enum Config {
     Production,
@@ -79,6 +78,7 @@ pub(crate) struct Agents {
     pub commands: Commands,
     answers: tokio::task::JoinHandle<()>,
     reviews: crate::links::reviews::Worker,
+    commitments: Option<commitments::Worker>,
     intake: Arc<Intake>,
 }
 
@@ -90,10 +90,12 @@ impl Agents {
         store: StoreHandle,
         registry: Arc<Registry>,
         executor: Arc<Executor>,
-        clock: Arc<dyn Clock>,
+        timer: Arc<dyn Timer>,
     ) -> Result<Option<Self>, String> {
         let links = registry.links().clone();
         let enable_review = config.review_sessions();
+        let enable_commitments =
+            matches!(config, Config::Production | Config::InjectedCommitments(_));
         let make: Box<dyn FnOnce(Governor) -> Drivers + Send> = match config {
             Config::Production => {
                 let Some(program) = launch::discover() else {
@@ -142,6 +144,10 @@ impl Agents {
         .map_err(|e| e.to_string())?;
         let drivers = make(governor.clone());
         let mut core = CoreStore::with_changes(store.clone(), links.changes().clone());
+        if enable_commitments {
+            commitments::recover(&store).await?;
+            core.commitments = true;
+        }
         if enable_review {
             core.enable_review(
                 data.canonicalize()
@@ -166,10 +172,10 @@ impl Agents {
         let permissions = store.clone();
         let handovers = handovers::Handovers::recover(&store).await?;
         let tools = Arc::new(tools::Tools {
-            store,
+            store: store.clone(),
             links: links.clone(),
-            executor,
-            clock,
+            executor: executor.clone(),
+            clock: timer.clone(),
         });
         let parts = Parts {
             store: core.clone(),
@@ -212,6 +218,16 @@ impl Agents {
         ));
         let _ = links.changes().intake.set(Arc::downgrade(&intake));
         let answers = tokio::spawn(answers::deliver(host.clone(), delivery, rx));
+        let commitments = enable_commitments.then(|| {
+            commitments::Worker::start(
+                store,
+                links.changes().clone(),
+                executor,
+                timer,
+                drivers.inference.clone(),
+                cwd.clone(),
+            )
+        });
         let reviews = if enable_review {
             crate::links::reviews::Worker::start_with_host(links, Some(host.clone()))
         } else {
@@ -228,10 +244,21 @@ impl Agents {
             intake,
             answers,
             reviews,
+            commitments,
         }))
     }
 
+    pub(crate) fn stop(&self) {
+        self.commands.rechecks.stop();
+        if let Some(worker) = &self.commitments {
+            worker.stop();
+        }
+    }
+
     pub(crate) async fn close(self) {
+        if let Some(worker) = self.commitments {
+            worker.close().await;
+        }
         self.reviews.close().await;
         self.answers.abort();
         let _ = self.answers.await;

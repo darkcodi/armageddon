@@ -44,6 +44,7 @@ use crate::store::StoreHandle;
 /// Core's store, for the host and its intake.
 #[derive(Clone)]
 pub struct CoreStore {
+    pub(super) commitments: bool,
     reviews: Option<Arc<review::Writer>>,
     store: StoreHandle,
     changes: Arc<Changes>,
@@ -96,6 +97,7 @@ impl CoreStore {
             store,
             changes,
             reviews: None,
+            commitments: false,
         }
     }
 
@@ -609,10 +611,11 @@ impl IntakeStore for CoreStore {
                 events: write.events,
                 record: write.record,
             };
+            let commitments = self.commitments;
             self.write(move |s, changes| {
                 // Only the deterministic rule over the committed range can
                 // select a review. Neither model input nor its verdict can.
-                let ids = s.record_triage_with_reviews(&w, |e| {
+                let select = |e: &armageddon_core::store::IntakeEvent| {
                     use armageddon_agents::triage::{
                         Playbook, Rule, Ruled, TriageEvent, Why, rule,
                     };
@@ -626,7 +629,17 @@ impl IntakeStore for CoreStore {
                     matches!(rule(&event), Ruled::Decided(v)
                         if v.playbook == Some(Playbook::Review)
                         && matches!(v.why, Why::Rule { rule: Rule::ReviewRequested }))
-                })?;
+                };
+                let ids = if commitments {
+                    // Core includes Mine even when the triage input is empty.
+                    let queued = s.record_triage_with_work(&w, select)?;
+                    if queued.commitments {
+                        changes.commitments.notify_one();
+                    }
+                    queued.reviews
+                } else {
+                    s.record_triage_with_reviews(&w, select)?
+                };
                 if !ids.is_empty() {
                     changes.reviews.notify_one();
                 }

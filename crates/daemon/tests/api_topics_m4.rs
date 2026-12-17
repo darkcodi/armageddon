@@ -242,6 +242,48 @@ async fn each_inbox_change_is_pushed_and_a_snapshot_with_its_pushes_is_a_fresh_o
     );
 }
 
+#[tokio::test]
+async fn carried_commitment_refreshes_only_its_workstream_even_with_an_equal_head() {
+    let h = Harness::start(Options {
+        timer: Arc::new(ManualTimer::new(jiff::Timestamp::now())),
+        ..Default::default()
+    })
+    .await;
+    let mut app = h.app().await;
+    let first = app
+        .ok("workstreams.create", json!({"key":"one","title":"First"}))
+        .await;
+    app.ok("workstreams.create", json!({"key":"two","title":"Second"}))
+        .await;
+    let mut sub = Sub::new(&h, "workstreams").await;
+    assert_eq!(sub.model.items.len(), 2);
+    let id = serde_json::from_value(first["id"].clone()).unwrap();
+    let executor = h.daemon().executor().clone();
+    h.daemon()
+        .store()
+        .call(move |_| {
+            let effect = armageddon_core::effects::Executed {
+                workstreams: vec![id],
+                ..Default::default()
+            };
+            executor.carry(effect.clone());
+            executor.carry(effect);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let push = tokio::time::timeout(Duration::from_secs(3), sub.c.push())
+        .await
+        .unwrap();
+    assert_eq!(push["data"], json!({"change":"changed","workstream":first}));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), sub.c.push())
+            .await
+            .is_err()
+    );
+    h.stop_now().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn each_workstream_change_is_pushed_and_one_done_leaves_the_list() {
     let (h, mut app, fake) = setup(Options::default()).await;

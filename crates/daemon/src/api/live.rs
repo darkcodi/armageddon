@@ -9,7 +9,8 @@
 //!   `asked` notice when allowed. A workstream mark refreshes its title on asks and in the list.
 //! - **The diff.** A row new or changed is pushed `row`; a row gone, `removed`, with its brief
 //!   as it is now; the summary only when it differs. A workstream new or changed is `changed`;
-//!   one gone from the list, `removed`. The task answers a subscribe from what it holds after
+//!   one gone from the list, `removed`. A committed detail change also pushes its visible
+//!   head, even at an equal timestamp. The task answers a subscribe from what it holds after
 //!   its last read, so a snapshot and the pushes after it are the state. Pushes don't carry
 //!   `more` (what is past the bounds, counted): the snapshot does.
 //! - **Behind:** core's stale and failing scopes, then each enabled bridge the runtime finds
@@ -38,10 +39,10 @@ use armageddon_proto::local_api::activity::{
 use armageddon_proto::local_api::bridges::Bridge;
 use armageddon_proto::local_api::proposals::PAGE;
 use armageddon_proto::local_api::proposals::{GetProposal, ProposalBrief};
-use armageddon_proto::local_api::workstreams::{ListWorkstreams, WorkstreamList};
+use armageddon_proto::local_api::workstreams::{ListWorkstreams, MAX_WORKSTREAMS, WorkstreamList};
 use armageddon_proto::local_api::{
     ActivityId, Behind, Inbox, InboxChange, Lag, Notice, NoticeKind, ProposalId, Summary,
-    WorkstreamsChange,
+    WorkstreamId, WorkstreamsChange,
 };
 use jiff::tz::TimeZone;
 
@@ -51,6 +52,7 @@ use crate::changes::{ActivityQueued, Changes, agents::Asks};
 /// log alone: the task drops that topic's state, which it can no longer vouch for
 /// ([`Live::take`]).
 pub struct Read {
+    touched: HashSet<WorkstreamId>,
     pub at: jiff::Timestamp,
     schedule: Option<Schedule>,
     policy: Option<NoticeAttention>,
@@ -113,6 +115,11 @@ pub fn read(
         }
         Ok((inbox, removed))
     });
+    let touched = if workstreams {
+        changes.take_touched()
+    } else {
+        Default::default()
+    };
     let workstreams = workstreams.then(|| {
         let mut list = store.workstreams(&ListWorkstreams::default())?;
         list.fit();
@@ -152,6 +159,7 @@ pub fn read(
     });
     Read {
         at: now,
+        touched,
         schedule,
         policy,
         asks,
@@ -319,7 +327,7 @@ impl Live {
         match read.workstreams {
             Some(Ok(list)) => {
                 self.read_again(Part::Workstreams);
-                self.take_workstreams(list, &mut pushes);
+                self.take_workstreams(list, &read.touched, &mut pushes);
             }
             Some(Err(e)) => self.lose(Part::Workstreams, &e, &mut pushes.lost),
             None => {}
@@ -490,7 +498,12 @@ impl Live {
         }
     }
 
-    fn take_workstreams(&mut self, next: WorkstreamList, pushes: &mut Pushes) {
+    fn take_workstreams(
+        &mut self,
+        next: WorkstreamList,
+        touched: &HashSet<WorkstreamId>,
+        pushes: &mut Pushes,
+    ) {
         let Some(old) = self.workstreams.replace(next) else {
             return;
         };
@@ -498,7 +511,7 @@ impl Live {
             return;
         };
         // As in the Inbox, no push can update the count of older entries.
-        pushes.lost.workstreams |= old.more != next.more;
+        pushes.lost.workstreams |= touched.len() > MAX_WORKSTREAMS || old.more != next.more;
         let ids: HashSet<_> = next.workstreams.iter().map(|w| &w.id).collect();
         for gone in old.workstreams.iter().filter(|w| !ids.contains(&w.id)) {
             pushes.workstreams.push(WorkstreamsChange::Removed {
@@ -507,7 +520,7 @@ impl Live {
         }
         let old: HashMap<_, _> = old.workstreams.iter().map(|w| (&w.id, w)).collect();
         for head in next.workstreams.iter().rev() {
-            if old.get(&head.id).is_some_and(|was| *was == head) {
+            if !touched.contains(&head.id) && old.get(&head.id).is_some_and(|was| *was == head) {
                 continue;
             }
             let mut head = head.clone();
@@ -616,6 +629,7 @@ mod tests {
     fn holding() -> Live {
         let mut live = Live::default();
         let pushes = live.take(Read {
+            touched: Default::default(),
             asks: Default::default(),
             schedule: None,
             policy: None,
@@ -636,6 +650,25 @@ mod tests {
         assert_eq!(pushes.lost, Lost::default());
         assert!(live.inbox().is_some() && live.workstreams().is_some());
         live
+    }
+
+    #[test]
+    fn a_burst_of_detail_changes_past_the_list_bound_requests_one_fresh_snapshot() {
+        let changes = Changes::new();
+        let mut live = holding();
+        let list = live.workstreams().unwrap();
+        let ids: Vec<WorkstreamId> = (0..MAX_WORKSTREAMS + 10)
+            .map(|n| format!("ws_{n:026}").parse().unwrap())
+            .collect();
+        changes.touch_workstreams(&ids);
+        let touched = changes.take_touched();
+        assert_eq!(touched.len(), MAX_WORKSTREAMS + 1);
+        let mut pushes = Pushes::default();
+        live.take_workstreams(list.clone(), &touched, &mut pushes);
+        assert!(pushes.lost.workstreams);
+        let mut next = Pushes::default();
+        live.take_workstreams(list, &changes.take_touched(), &mut next);
+        assert!(!next.lost.workstreams && next.workstreams.is_empty());
     }
 
     #[test]
@@ -677,6 +710,7 @@ mod tests {
     fn activity_reads_again_only_when_its_page_does() {
         let mut live = holding();
         let drained = |activity| Read {
+            touched: Default::default(),
             asks: Default::default(),
             schedule: None,
             policy: None,
@@ -771,6 +805,7 @@ mod tests {
             },
         );
         let read = Read {
+            touched: Default::default(),
             asks: Default::default(),
             schedule: None,
             policy: None,

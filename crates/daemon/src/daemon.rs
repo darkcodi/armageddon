@@ -451,7 +451,7 @@ async fn assemble(
             store.clone(),
             registry.clone(),
             executor.clone(),
-            clock.clone(),
+            timer.clone(),
         )
         .await
         .map_err(StartError::Other)?;
@@ -669,7 +669,7 @@ impl Running {
             ..
         } = self;
         if let Some(agents) = &parts.agents {
-            agents.commands.rechecks.stop();
+            agents.stop();
         }
         api.shutdown().await;
         ingest.shutdown().await;

@@ -670,7 +670,7 @@ impl Executor {
             || !workstreams.is_empty()
             || !watches.is_empty()
         {
-            self.changes.workstreams();
+            self.changes.touch_workstreams(&workstreams);
         }
         let at = now.into();
         for change in &changed {

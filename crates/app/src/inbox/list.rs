@@ -302,6 +302,7 @@ pub struct InboxView {
     refetching: Option<(ProposalId, u32, Task<()>)>,
     /// The card shown from the cache, read again.
     checking: Option<(ProposalId, Task<()>)>,
+    recovery: super::card::Recovery,
     /// Each id's last `save_draft`, numbered, and whether the daemon kept it. A read of that id
     /// waits for it: the daemon answers a connection's calls in any order.
     saving: HashMap<ProposalId, (u64, Shared<Task<bool>>)>,
@@ -364,6 +365,7 @@ impl InboxView {
             cache: HashMap::new(),
             refetching: None,
             checking: None,
+            recovery: Default::default(),
             saving: HashMap::new(),
             saves: 0,
             failed: None,
@@ -570,7 +572,7 @@ impl InboxView {
                         && !self
                             .saving
                             .get(&p.id)
-                            .is_some_and(|(_, task)| task.peek() != Some(&true))
+                            .is_some_and(|(_, task)| task.clone().now_or_never().is_none())
                 }
                 Decision::Ask(a) => inbox.asks.contains(a),
             }
@@ -602,6 +604,12 @@ impl InboxView {
         if self.triage {
             card.update(cx, |c, cx| c.set_triage(true, cx));
         }
+        if let Some((_, previous)) = &self.card
+            && previous != &card
+        {
+            previous.update(cx, |c, _| c.end_visit());
+        }
+        card.update(cx, |c, _| c.recovery = self.recovery.clone());
         self._card_acts = Some(cx.subscribe(&card, |this, source, act: &Act, cx| {
             if this.shown_card().as_ref() != Some(&source) {
                 return;
@@ -964,15 +972,29 @@ impl InboxView {
         let call = store.update(cx, |store, _| store.call(&save));
         let id = save.id.clone();
         let kept = id.clone();
+        let original = card.clone();
         let task = cx.spawn(async move |this, cx| {
-            let saved = call.await;
-            let ok = saved.is_ok();
-            if let Ok(brief) = saved {
-                if let Some(mark) = mark {
-                    store.update(cx, |store, cx| store.answer_row(brief, mark, cx));
+            let saved = call
+                .await
+                .ok()
+                .filter(|r| r.id == kept && revision_of(r) == save.base_revision);
+            let ok = saved.is_some();
+            original.update(cx, |c, cx| c.saved(save, ok, cx));
+            this.update(cx, |this, cx| {
+                // A successful save also frees a recovery slot for other rows.
+                if ok {
+                    this.cache.retain(|(i, _), _| i != &kept);
                 }
-                this.update(cx, |this, _| this.cache.retain(|(i, _), _| i != &kept))
-                    .ok();
+                if let Some((_, card)) = &this.card
+                    && card != &original
+                {
+                    card.update(cx, |_, cx| cx.notify());
+                }
+                cx.notify();
+            })
+            .ok();
+            if let (Some(brief), Some(mark)) = (saved, mark) {
+                store.update(cx, |store, cx| store.answer_row(brief, mark, cx));
             }
             ok
         });
@@ -1895,6 +1917,9 @@ impl Render for InboxView {
             self.focus.focus(window, cx);
         }
         let shows = self.showing(cx);
+        let edit = self
+            .shown_card()
+            .and_then(|c| Some((c.entity_id(), c.read(cx).edit_target(cx)?)));
         self.age(cx);
         let narrow = crate::shell::Shell::is_narrow(window);
         self.tick(counting_down(cx), cx);
@@ -1946,9 +1971,12 @@ impl Render for InboxView {
             .on_action(cx.listener(|this, _: &NextCard, w, cx| this.navigate(1, w, cx)))
             .on_action(cx.listener(|this, _: &PreviousCard, w, cx| this.navigate(-1, w, cx)))
             .on_action(cx.listener(|this, _: &OpenCard, w, cx| this.open(w, cx)))
-            .on_action(cx.listener(|this, _: &EditCard, window, cx| {
-                if let Some(card) = this.shown_card() {
-                    card.update(cx, |card, cx| card.edit(window, cx));
+            .on_action(cx.listener(move |this, _: &EditCard, window, cx| {
+                if let Some((id, target)) = edit
+                    && let Some(card) = this.shown_card()
+                    && card.entity_id() == id
+                {
+                    card.update(cx, |card, cx| card.begin_edit(target, window, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &DeferTomorrow, _, cx| {

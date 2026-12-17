@@ -31,6 +31,28 @@ fn main() {
         };
         Some((Response::ok(r.id, &hits).ok()?, vec![]))
     });
+    if std::env::args().any(|s| s == "--read-only" || s == "--operate") {
+        let mut hello: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../fixtures/local_api/methods/hello.json"
+        ))
+        .unwrap();
+        hello["response"]["result"]["capabilities"] = if std::env::args().any(|s| s == "--operate")
+        {
+            serde_json::json!(["read", "operate"])
+        } else {
+            serde_json::json!(["read"])
+        };
+        fake.set_hello(serde_json::from_value(hello["response"].take()).unwrap());
+    }
+    if std::env::args().any(|s| s == "--refuse-save") {
+        use armageddon_proto::local_api::wire::{ApiError, ApiErrorCode};
+        fake.handle("proposals.save_draft", |r| {
+            Some((
+                Response::error(r.id, ApiError::new(ApiErrorCode::Forbidden, "fixture")),
+                Vec::new(),
+            ))
+        });
+    }
     let cards = armageddon::fixture::load(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app/cards.json"),
     )

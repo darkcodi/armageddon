@@ -128,7 +128,15 @@ pub enum Size {
     Compact,
 }
 
+#[path = "draft.rs"]
+mod draft;
+pub(super) use draft::Recovery;
+
 pub struct Card {
+    sender: Option<draft::Sender>,
+    edit_connection: Option<u64>,
+    saving_words: Option<SharedString>,
+    pub(super) recovery: Recovery,
     proposal: Proposal,
     hello: Option<HelloFacts>,
     /// The bridge's name, for "Slack" and "View in Slack".
@@ -226,6 +234,10 @@ impl Card {
         });
         check_reply_destination(&mut proposal, reply_base.as_ref());
         Self {
+            sender: bridge.map(draft::Sender::from),
+            edit_connection: None,
+            saving_words: None,
+            recovery: Recovery::default(),
             hello: bridge.and_then(|b| b.hello.clone()),
             source,
             proposal,
@@ -280,19 +292,31 @@ impl Card {
     /// A refusal goes once the state moves on. A withdrawn card offers nothing to do: an edit
     /// open on it ends with no draft kept, since it can never be sent, and so does ⋯'s menu.
     pub fn set_state(&mut self, brief: &ProposalBrief, cx: &mut Context<Self>) {
+        // The first bridge snapshot can arrive after the selected proposal.
+        // Never rebind a card once it has a sender.
+        if self.sender.is_none()
+            && !self.detached()
+            && let What::Action(a) = &self.proposal.brief.what
+            && let Some(store) = Store::global(cx)
+            && store.read(cx).has_bridges_snapshot()
+            && let Some(b) = store.read(cx).bridges().iter().find(|b| b.id == a.bridge)
+        {
+            self.sender = Some(draft::Sender::from(b));
+            self.hello = b.hello.clone();
+        }
         if brief.state != self.proposal.brief.state {
             self.refusal = None;
         }
         if matches!(brief.state, ProposalState::Withdrawn { .. }) {
             self.hello = None;
-            self.edit = None;
+            self.discard();
             self.menu = false;
             self.defer_open = false;
         }
         if matches!(brief.state, ProposalState::CountingDown { .. })
             && reply(&self.proposal).is_some()
         {
-            self.edit = None;
+            self.discard();
             self.draft = None;
             if revision_of(brief) > self.revision() {
                 // The push can beat the read. Show the countdown and its audience now,
@@ -392,7 +416,7 @@ impl Card {
     /// (I1): the revision shown with its hash; or your text (the field's, else the draft's) as
     /// `edit_and_approve` on the revision it was made from.
     pub fn approval(&self, cx: &App) -> Option<Approval> {
-        if self.outdated || self.busy || self.detached() {
+        if self.outdated || self.busy || self.detached() || self.paused(cx) {
             return None;
         }
         if !matches!(self.proposal.brief.state, ProposalState::Pending) {
@@ -424,45 +448,6 @@ impl Card {
             payload,
             payload_hash,
         }))
-    }
-
-    /// Leaving an edit unapproved: the field's text is kept as the draft, shown from now on, and
-    /// the call that saves it is given back. `None` when the text is as it was.
-    pub fn keep_draft(&mut self, cx: &mut Context<Self>) -> Option<SaveDraft> {
-        self.end_visit();
-        self.edit.as_ref()?;
-        let payload = self.edited_payload(cx)?;
-        let unchanged = self
-            .proposal
-            .action
-            .as_ref()
-            .is_some_and(|d| d.payload == payload);
-        self.edit = None;
-        cx.notify();
-        if unchanged {
-            return None;
-        }
-        let base_revision = self
-            .draft
-            .as_ref()
-            .map_or(self.revision(), |d| d.base_revision);
-        let keep_base = self.reply_base.is_none() && reply(&self.proposal).is_some();
-        if let Some(detail) = self.proposal.action.as_mut() {
-            let base = std::mem::replace(&mut detail.payload, payload.clone());
-            if keep_base {
-                self.reply_base = Some(base);
-            }
-        }
-        self.draft = Some(Draft {
-            base_revision,
-            payload: payload.clone(),
-            saved_at: Clock::current(cx).into(),
-        });
-        Some(SaveDraft {
-            id: self.proposal.brief.id.clone(),
-            base_revision,
-            payload: Some(payload),
-        })
     }
 
     /// Defer's choices, in the menu's order: for an hour, until tomorrow 9:00 (`D`), until the
@@ -592,27 +577,9 @@ impl Card {
         self.edit.is_some()
     }
 
-    /// Your text becomes a field in place, holding it as it is.
-    pub fn edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.editable() || self.edit.is_some() {
-            return;
-        }
-        let tz = TimeZone::UTC;
-        let text = preview::raw_text(&self.facts(&tz, cx)).unwrap_or_default();
-        let state = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .auto_grow(1, 20)
-                .default_value(text)
-        });
-        window.focus(&gpui::Focusable::focus_handle(state.read(cx), cx), cx);
-        self.edit = Some(state);
-        self.end_visit();
-        cx.notify();
-    }
-
     /// Cancel: the text as it was, the buttons back.
     pub fn cancel(&mut self, cx: &mut Context<Self>) {
-        self.edit = None;
+        self.discard();
         cx.notify();
     }
 
@@ -727,19 +694,47 @@ impl Card {
             .justify_end()
             .gap(px(8.))
             .mt(px(if self.size == Size::Compact { 12. } else { 16. }));
+        let target = self.edit_target(cx);
+        let edit_button = |label: &'static str, cx: &mut Context<Self>| {
+            ui::button(
+                SharedString::from(format!(
+                    "{id}-edit-{}-{}-{}-{}",
+                    cx.entity_id(),
+                    self.visit,
+                    target.map_or(0, |t| t.revision),
+                    target.map_or(0, |t| t.version)
+                )),
+                label,
+                ButtonKind::Secondary,
+                main,
+                Self::state_of(target.is_some()),
+                cx,
+            )
+            .debug_selector({
+                let id = id.clone();
+                move || format!("{id}-edit")
+            })
+            .when_some(target, |b, t| {
+                b.on_click(cx.listener(move |this, _, w, cx| this.begin_edit(t, w, cx)))
+            })
+        };
         if self.edit.is_some() {
-            return row
-                .child(
-                    ui::button(
-                        SharedString::from(format!("{id}-cancel")),
-                        "Cancel",
-                        ButtonKind::Secondary,
-                        main,
-                        ButtonState::Ready,
-                        cx,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+            let row = row.child(
+                ui::button(
+                    SharedString::from(format!("{id}-cancel")),
+                    "Cancel",
+                    ButtonKind::Secondary,
+                    main,
+                    ButtonState::Ready,
+                    cx,
                 )
+                .debug_selector(|| "cancel-edit".into())
+                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+            );
+            if self.paused(cx) {
+                return row.child(edit_button("Resume edit", cx)).into_any_element();
+            }
+            return row
                 .child(
                     ui::button(
                         SharedString::from(format!("{id}-approve")),
@@ -796,22 +791,16 @@ impl Card {
                 )
                 .into_any_element();
         }
-        let edit_ready = !self.busy && !self.outdated;
         row.child(self.more(window, cx))
             .when(self.editable(), |s| {
-                s.child(
-                    ui::button(
-                        SharedString::from(format!("{id}-edit")),
-                        "Edit",
-                        ButtonKind::Secondary,
-                        main,
-                        Self::state_of(edit_ready),
-                        cx,
-                    )
-                    .when(edit_ready, |b| {
-                        b.on_click(cx.listener(|this, _, window, cx| this.edit(window, cx)))
-                    }),
-                )
+                s.child(edit_button(
+                    if self.recovered().is_some() {
+                        "Resume edit"
+                    } else {
+                        "Edit"
+                    },
+                    cx,
+                ))
             })
             .child(
                 ui::button(
@@ -1388,13 +1377,28 @@ impl Render for Card {
         let failed = States::current(cx).failed.foreground.0;
         let starting =
             Store::global(cx).is_some_and(|s| s.read(cx).investigating == Some(cx.entity_id()));
-        let refusal = if starting {
+        let unsaved =
+            self.paused(cx) || !self.editing() && !self.busy && self.recovered().is_some();
+        let full = self.editable() && self.full();
+        let refusal = if full {
+            Some((
+                "8 edits are waiting. Save or cancel one to edit another.".to_owned(),
+                failed,
+            ))
+        } else if unsaved {
+            Some((
+                "Unsaved edit. Kept only until this window closes.".to_owned(),
+                failed,
+            ))
+        } else if starting {
             Some(("Investigating…".to_owned(), theme.muted_foreground))
         } else {
             self.refusal.clone().map(|words| (words, failed))
         };
         let refusal = refusal.map(|(words, color)| {
             h_flex()
+                .when(full, |r| r.debug_selector(|| "recovery-full".into()))
+                .when(unsaved, |r| r.debug_selector(|| "unsaved-edit".into()))
                 .w_full()
                 .justify_end()
                 .mt(px(12.))

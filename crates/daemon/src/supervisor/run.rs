@@ -27,7 +27,7 @@ const READERS_GRACE: Duration = Duration::from_secs(1);
 pub struct Run {
     pub process: Arc<Mutex<Option<super::Lifetime>>>,
     pub cfg: Arc<SupervisorConfig>,
-    pub launch: Launch,
+    pub launch: Arc<Launch>,
     pub state_dir: PathBuf,
     pub log: Arc<Mutex<super::log::Log>>,
     pub state: watch::Sender<RunState>,

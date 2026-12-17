@@ -1,6 +1,7 @@
 //! Stored agent sessions are readable without a running model. Commands go only to
 //! the daemon's host, after the connection has checked the method's capability.
 
+pub(super) mod incident;
 mod review;
 
 use armageddon_agents::host::{AskAdapter, Host, HostError, StoreError};
@@ -114,6 +115,8 @@ pub(super) async fn call(
         Params::AgentsSettingsGet(_) => stored(ctx, |s| s.agent_settings()).await,
         Params::AgentsReviewProjects(p) => review::get(ctx, p).await,
         Params::AgentsApplyReviewProject(p) => review::apply(ctx, p).await,
+        Params::AgentsIncidentSettings(p) => incident::get(ctx, p).await,
+        Params::AgentsApplyIncidentSettings(p) => incident::apply(ctx, p).await,
         Params::AgentsSettingsPut(p) => {
             p.check().map_err(invalid)?;
             let limits = crate::agents::settings::limits(&p.settings)

@@ -201,7 +201,22 @@ impl Conn {
             Ok(request) => request,
             Err(e) => {
                 let id = serde_json::from_slice::<IdOnly>(line).map_or(0, |i| i.id);
-                let error = ApiError::invalid_params(None, format!("not a request: {e}"));
+                // A bad id can itself contain private text. The envelope
+                // failed before the settings parameter checks could run.
+                #[derive(Deserialize)]
+                struct MethodOnly {
+                    method: String,
+                }
+                let message = match serde_json::from_slice::<MethodOnly>(line)
+                    .ok()
+                    .and_then(|m| Method::parse(&m.method))
+                {
+                    Some(Method::AgentsIncidentSettings | Method::AgentsApplyIncidentSettings) => {
+                        "Check the investigation request.".into()
+                    }
+                    _ => format!("not a request: {e}"),
+                };
+                let error = ApiError::invalid_params(None, message);
                 self.answer(Response::error(id, error)).await;
                 return;
             }
@@ -254,6 +269,11 @@ impl Conn {
                 return;
             }
         };
+        if !super::agents::incident::unambiguous(line, &request, &params) {
+            let error = ApiError::invalid_params(None, "Check the investigation settings.");
+            self.answer(Response::error(id, error)).await;
+            return;
+        }
         drop(request);
         match params {
             Params::Subscribe(p) => {
@@ -329,8 +349,8 @@ impl Conn {
         // Capture identity and wall time at dispatch. A later hello, disconnect,
         // or a slower earlier call must not change the morning's boundary.
         let action = (self.hello == Some(true)
-            // Reading directories needs Decide for privacy, but is passive.
-            && params.method() != Method::AgentsReviewProjects
+            // Reading private settings needs Decide but is passive.
+            && !matches!(params.method(), Method::AgentsReviewProjects | Method::AgentsIncidentSettings)
             && matches!(
                 params.method().capability(),
                 Capability::Operate | Capability::Decide

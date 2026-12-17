@@ -95,7 +95,7 @@ impl Store {
     ) -> Result<Proposal, CallError> {
         let brief = card(&self.conn, row, rules)?;
         let action = match &row.what {
-            Kind::Action { revision, .. } => Some(detail(&self.conn, &row.id, *revision)?),
+            Kind::Action { revision, .. } => Some(detail(&self.conn, row, *revision)?),
             Kind::Suggestion(_) => None,
         };
         let mut proposal = Proposal { brief, action };
@@ -342,7 +342,15 @@ fn cursor(seq: i64) -> Result<Cursor, StoreError> {
 }
 
 /// An action's current revision and what it rests on: `proposals.get`'s `action`.
-fn detail(conn: &Connection, id: &ProposalId, n: u32) -> Result<ActionDetail, StoreError> {
+fn detail(conn: &Connection, row: &super::Row, n: u32) -> Result<ActionDetail, StoreError> {
+    use armageddon_proto::local_api::wire::BridgeChange;
+
+    let id = &row.id;
+    let bridge_change = if row.orphaned {
+        Some(super::removed::bridge_change(conn, id)?.unwrap_or(BridgeChange::Removed))
+    } else {
+        None
+    };
     let current = super::revision(conn, id, n)?;
     let (packet, context): (String, String) = conn
         .prepare_cached(
@@ -401,6 +409,7 @@ fn detail(conn: &Connection, id: &ProposalId, n: u32) -> Result<ActionDetail, St
     }
     let shown = u32::try_from(revisions.len()).unwrap_or(u32::MAX);
     Ok(ActionDetail {
+        bridge_change,
         payload: current.payload,
         preconditions: current.preconditions,
         payload_hash: current.payload_hash,

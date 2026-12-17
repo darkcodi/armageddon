@@ -864,6 +864,9 @@ impl InboxView {
         };
         let (id, state, busy, approval, suggestion, setup) = {
             let c = card.read(cx);
+            if matches!(act, Act::Restore) && c.detached() {
+                return;
+            }
             let what = &c.proposal().brief.what;
             (
                 c.proposal().brief.id.clone(),
@@ -1008,7 +1011,7 @@ impl InboxView {
                         card.set_busy(false, cx);
                         match &got {
                             Ok(_) if approving => card.cancel(cx),
-                            Err(e) => card.set_refusal(Some(words::refused(e)), cx),
+                            Err(e) => card.refused(e, cx),
                             Ok(_) => {}
                         }
                     });

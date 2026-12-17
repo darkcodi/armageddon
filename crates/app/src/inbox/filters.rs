@@ -334,8 +334,8 @@ impl InboxView {
                         }
                         return;
                     }
-                    Ok(_) => "Couldn’t confirm the restore.".to_owned(),
-                    Err(e) => words::refused(&e),
+                    Ok(_) => None,
+                    Err(e) => Some(e),
                 };
                 if v.filters.active()
                     && v.selected() == Some(&id)
@@ -345,7 +345,12 @@ impl InboxView {
                     current.update(cx, |c, cx| {
                         c.set_busy(false, cx);
                         if current == card {
-                            c.set_refusal(Some(error), cx);
+                            match error {
+                                Some(e) => c.refused(&e, cx),
+                                None => {
+                                    c.set_refusal(Some("Couldn’t confirm the restore.".into()), cx)
+                                }
+                            }
                         }
                     });
                 }

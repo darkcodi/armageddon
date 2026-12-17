@@ -332,6 +332,33 @@ fn a_dismissed_card_after_replacement_cannot_request_restore(cx: &mut TestAppCon
 }
 
 #[gpui::test]
+fn a_permanent_refusal_retires_the_open_restore_control(cx: &mut TestAppContext) {
+    let (r, cx) = rig(id(1), |_| {}, |_| {}, cx);
+    filtered(&r, cx, states().remove(10), "filter-decided");
+    let card = r.card(cx);
+    r.fake.answer_with(
+        "proposals.restore",
+        Response::error(
+            0,
+            serde_json::from_value(json!({
+                "code":"conflict", "message":"diagnostic-canary", "bridge_change":"sender_changed"
+            }))
+            .unwrap(),
+        ),
+    );
+    card.update(cx, |_, cx| cx.emit(Act::Restore));
+    r.after("proposals.restore", 1, cx);
+    let line = card
+        .read_with(cx, |c, cx| c.state_words(&jiff::tz::TimeZone::UTC, cx))
+        .unwrap();
+    assert!(line.contains("sending account changed"), "{line}");
+    assert!(!line.contains("diagnostic-canary"));
+    card.update(cx, |_, cx| cx.emit(Act::Restore));
+    cx.run_until_parked();
+    assert_eq!(r.sent("proposals.restore").len(), 1);
+}
+
+#[gpui::test]
 fn hidden_restore_shows_a_conflict_and_a_retry_refreshes_the_list(cx: &mut TestAppContext) {
     let (r, cx) = rig(id(1), |_| {}, |_| {}, cx);
     let mut p = states().remove(12);
@@ -342,7 +369,7 @@ fn hidden_restore_shows_a_conflict_and_a_retry_refreshes_the_list(cx: &mut TestA
         Response::error(
             0,
             serde_json::from_value(json!({
-                "code":"conflict", "message":"diagnostic-canary", "bridge_change":"removed"
+                "code":"conflict", "message":"diagnostic-canary", "bridge_change":"removing"
             }))
             .unwrap(),
         ),
@@ -351,7 +378,7 @@ fn hidden_restore_shows_a_conflict_and_a_retry_refreshes_the_list(cx: &mut TestA
     r.after("proposals.restore", 1, cx);
     assert_eq!(
         card.read_with(cx, |c, _| c.refusal().map(str::to_owned)),
-        Some("The bridge was removed".to_owned())
+        Some("The bridge is being removed".to_owned())
     );
     assert_eq!(
         r.sent("proposals.restore")[0].params,

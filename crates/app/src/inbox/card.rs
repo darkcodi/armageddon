@@ -110,6 +110,16 @@ pub fn revision_of(brief: &ProposalBrief) -> u32 {
     }
 }
 
+// A withdrawal can arrive by push before the detail (or from a daemon
+// that predates the detail field). Never look up its sender by bridge id.
+fn detached(proposal: &Proposal) -> bool {
+    matches!(proposal.brief.state, ProposalState::Withdrawn { .. })
+        || proposal
+            .action
+            .as_ref()
+            .is_some_and(|d| d.bridge_change.is_some())
+}
+
 /// The card's size: in the Inbox's content, or small, as the states sheet draws each.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Size {
@@ -146,7 +156,7 @@ pub struct Card {
     outdated: bool,
     /// A call for this card is on its way.
     busy: bool,
-    /// The daemon's words when it refused the last action, while the card's state is the one
+    /// The app's words when the last action was refused, while the card's state is the one
     /// it was sent on.
     refusal: Option<String>,
     /// The state the last action was sent on: a refusal of it is words for that state alone.
@@ -188,8 +198,8 @@ fn check_reply_destination(proposal: &mut Proposal, base: Option<&Value>) {
 impl Card {
     pub fn new(proposal: Proposal, bridges: &[Bridge], size: Size, cx: &mut Context<Self>) -> Self {
         let bridge = match &proposal.brief.what {
-            What::Action(a) => bridges.iter().find(|b| b.id == a.bridge),
-            What::Suggestion(_) => None,
+            What::Action(a) if !detached(&proposal) => bridges.iter().find(|b| b.id == a.bridge),
+            _ => None,
         };
         let source = match &proposal.brief.what {
             What::Action(a) => a.bridge.as_str().to_owned(),
@@ -273,6 +283,7 @@ impl Card {
             self.refusal = None;
         }
         if matches!(brief.state, ProposalState::Withdrawn { .. }) {
+            self.hello = None;
             self.edit = None;
             self.menu = false;
             self.defer_open = false;
@@ -340,6 +351,37 @@ impl Card {
         self.refusal.as_deref()
     }
 
+    /// A Restore can be the first read to observe a permanent change. Keep its
+    /// cause on this card, just as a new proposals.get would. A removal still
+    /// in progress can fail, so it does not retire these controls.
+    pub fn refused(&mut self, error: &crate::api::client::CallError, cx: &mut Context<Self>) {
+        use crate::api::client::CallError;
+        use armageddon_proto::local_api::wire::BridgeChange;
+
+        if let CallError::Api(e) = error
+            && let Some(
+                reason @ (BridgeChange::Removed
+                | BridgeChange::SenderChanged
+                | BridgeChange::UpgradeReview),
+            ) = e.bridge_change()
+            && self
+                .asked
+                .as_ref()
+                .is_none_or(|state| state == &self.proposal.brief.state)
+            && let Some(detail) = self.proposal.action.as_mut()
+        {
+            self.hello = None;
+            detail.bridge_change = Some(reason.clone());
+            self.set_refusal(None, cx);
+        } else {
+            self.set_refusal(Some(super::words::refused(error)), cx);
+        }
+    }
+
+    pub(super) fn detached(&self) -> bool {
+        detached(&self.proposal)
+    }
+
     pub fn draft(&self) -> Option<&Draft> {
         self.draft.as_ref()
     }
@@ -349,7 +391,7 @@ impl Card {
     /// (I1): the revision shown with its hash; or your text (the field's, else the draft's) as
     /// `edit_and_approve` on the revision it was made from.
     pub fn approval(&self, cx: &App) -> Option<Approval> {
-        if self.outdated || self.busy {
+        if self.outdated || self.busy || self.detached() {
             return None;
         }
         if !matches!(self.proposal.brief.state, ProposalState::Pending) {
@@ -536,6 +578,7 @@ impl Card {
             tz: &tz,
         };
         matches!(self.proposal.brief.state, ProposalState::Pending)
+            && !self.detached()
             && f.payload().as_ref().and_then(preview::text_field).is_some()
             && preview::raw_text(&f).is_some()
     }
@@ -860,6 +903,7 @@ impl Card {
             || self.editing()
             || self.outdated
             || self.busy
+            || self.detached()
             || self.proposal.action.is_none()
             || !matches!(brief.what, What::Action(_))
             || !super::list::open_to_triage(&brief.state)

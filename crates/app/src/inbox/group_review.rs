@@ -178,6 +178,9 @@ impl Review {
             return Err(UNAVAILABLE.into());
         }
         let d = p.action.as_ref().ok_or(UNVERIFIED)?;
+        if d.bridge_change.is_some() {
+            return Err(CHANGED.into());
+        }
         if d.draft.is_some() {
             return Err(
                 "One of these decisions has a saved edit. Review it separately first.".into(),

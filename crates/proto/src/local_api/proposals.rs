@@ -235,6 +235,10 @@ impl Proposal {
 /// The current revision of an action, and what it rests on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionDetail {
+    /// This action no longer belongs to the registered sender. The outcome and
+    /// evidence still stand. Never attribute it to an account found by bridge id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_change: Option<super::wire::BridgeChange>,
     /// Exactly what would be sent: at most [`MAX_PAYLOAD_BYTES`].
     pub payload: Value,
     /// Fixed with the revision; see the module doc.

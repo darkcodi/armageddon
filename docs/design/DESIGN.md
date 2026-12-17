@@ -235,6 +235,9 @@ until you move on. A changed sender says `Withdrawn at 23:28 · The sending acco
 When an upgrade cannot verify the original sender, the explanation is
 `The previous sending account couldn’t be verified`. A suggestion no longer needed says
 `No longer needed at 23:28`.
+An old action no longer tied to its original sender never shows a replacement account.
+A dismissed or rejected action in this state gives the reason in place of *Restore*.
+Receipts and *Did it post?* remain available.
 When the last row leaves, the Inbox shows its empty state at once.
 
 **Defer.** A deferred card comes back to the Inbox, needing you, with its draft and never sent

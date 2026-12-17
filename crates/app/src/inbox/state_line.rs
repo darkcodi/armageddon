@@ -88,7 +88,15 @@ pub fn line(f: &Facts) -> Option<Line> {
     });
     let at = |t: &armageddon_proto::Timestamp| hm(t.as_jiff(), f.tz);
     let message = matches!(&brief.what, What::Action(a) if a.kind.as_str().starts_with("message."));
-    Some(match &brief.state {
+    let detached = f
+        .proposal
+        .action
+        .as_ref()
+        .and_then(|d| d.bridge_change.as_ref());
+    let mut line = match &brief.state {
+        ProposalState::Pending if detached.is_some() => {
+            Line::new(Mark::Icon("circle-slash", Tone::Subtle), "Unavailable", "")
+        }
         ProposalState::Pending => return None,
         ProposalState::CountingDown { approval, sends_at } => {
             let (left, gone) = countdown(approval.at.as_jiff(), sends_at.as_jiff(), f.now);
@@ -239,7 +247,23 @@ pub fn line(f: &Facts) -> Option<Line> {
                 format!(" at {}", at(when)),
             ),
         },
-    })
+    };
+    if let Some(reason) = detached
+        && matches!(
+            brief.state,
+            ProposalState::Pending
+                | ProposalState::Dismissed { .. }
+                | ProposalState::Rejected { .. }
+                | ProposalState::Hidden { .. }
+                | ProposalState::Deferred { .. }
+        )
+        && let Some(why) = withdrawn_because(&brief.what, Some(reason))
+    {
+        line.buttons.clear();
+        line.link = None;
+        line.rest = format!("{} · {why}", line.rest.trim_end_matches(" · "));
+    }
+    Some(line)
 }
 
 /// Pre-upgrade withdrawals of actions always meant removal. Never guess a
@@ -551,6 +575,43 @@ mod tests {
     }
     /// A withdrawn card says what happened, and offers nothing: an action names the bridge
     /// removed as the card names its source; a suggestion was no longer needed.
+    #[test]
+    fn a_sender_change_keeps_receipts_and_manual_outcomes_but_never_restore() {
+        let mut seen = 0;
+        for mut p in states() {
+            p.action.as_mut().unwrap().bridge_change = Some(BridgeChange::SenderChanged);
+            let line = line(&Facts {
+                proposal: &p,
+                hello: None,
+                now: "2026-12-15T11:24:00Z".parse().unwrap(),
+                tz: &TimeZone::UTC,
+            })
+            .unwrap();
+            match p.brief.state {
+                ProposalState::Sent { .. } => assert!(line.opens && !line.buttons.is_empty()),
+                ProposalState::Unknown { .. } => {
+                    assert_eq!(
+                        line.buttons
+                            .iter()
+                            .map(|b| b.0.as_str())
+                            .collect::<Vec<_>>(),
+                        ["No", "Yes"]
+                    );
+                }
+                ProposalState::Deferred { .. }
+                | ProposalState::Rejected { .. }
+                | ProposalState::Dismissed { .. }
+                | ProposalState::Hidden { .. } => {
+                    assert!(line.buttons.is_empty() && line.link.is_none());
+                    assert!(line.rest.contains("sending account changed"));
+                }
+                _ => continue,
+            }
+            seen += 1;
+        }
+        assert_eq!(seen, 6);
+    }
+
     #[test]
     fn a_withdrawn_card_says_why_and_offers_nothing() {
         let now: Timestamp = "2026-12-15T23:30:00Z".parse().unwrap();

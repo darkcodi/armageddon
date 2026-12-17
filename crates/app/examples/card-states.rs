@@ -165,11 +165,10 @@ fn main() {
                         };
                         let mut error = ApiError::new(ApiErrorCode::Conflict, "diagnostic-canary");
                         error.details.bridge_change = Some(reason);
-                        let message = armageddon::inbox::words::refused(
-                            &armageddon::api::client::CallError::Api(error),
-                        );
                         let card = cx.new(|cx| Card::new(p, &api.bridges, Size::Compact, cx));
-                        card.update(cx, |card, cx| card.set_refusal(Some(message), cx));
+                        card.update(cx, |card, cx| {
+                            card.refused(&armageddon::api::client::CallError::Api(error), cx)
+                        });
                         cards.push(("Restore refused", card));
                     }
                     (cards, Vec::new())

@@ -333,6 +333,18 @@ fn bridge_changes_and_sender_withdrawals_round_trip() {
     same::<ProposalState>(&state, "older withdrawal");
     state["bridge_change"] = json!("sender_changed");
     same::<ProposalState>(&state, "sender changed");
+    let mut proposal =
+        read(&fixtures().join("methods/proposals.get.json"))["response"]["result"].take();
+    same::<Proposal>(&proposal, "attached action");
+    for cause in [
+        "removed",
+        "sender_changed",
+        "upgrade_review",
+        "future_reason",
+    ] {
+        proposal["action"]["bridge_change"] = json!(cause);
+        same::<Proposal>(&proposal, cause);
+    }
 }
 
 #[test]

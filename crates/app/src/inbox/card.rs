@@ -123,6 +123,7 @@ pub struct Card {
     /// The bridge's name, for "Slack" and "View in Slack".
     source: String,
     size: Size,
+    triage: bool,
     view: View,
     details: bool,
     risk: bool,
@@ -225,6 +226,7 @@ impl Card {
             refusal: None,
             asked: None,
             size,
+            triage: false,
             view: View {
                 compact: size == Size::Compact,
                 ..View::default()
@@ -243,6 +245,11 @@ impl Card {
 
     pub fn proposal(&self) -> &Proposal {
         &self.proposal
+    }
+
+    pub(super) fn set_triage(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.triage = on;
+        cx.notify();
     }
 
     /// The card it replaces was the same row's: its focus is this card's, so the keys it had
@@ -483,6 +490,19 @@ impl Card {
             ..self.view
         };
         cx.notify();
+    }
+
+    pub(super) fn dismiss_menu(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.menu {
+            return false;
+        }
+        if self.defer_open {
+            self.defer_open = false;
+        } else {
+            self.menu = false;
+        }
+        cx.notify();
+        true
     }
 
     /// ⋯'s menu is open.
@@ -1339,7 +1359,28 @@ impl Render for Card {
                 .flex_none();
             #[cfg(test)]
             let heading = heading.debug_selector(move || label);
-            let column = v_flex().w_full().max_w(px(680.)).child(heading);
+            let column = v_flex()
+                .w_full()
+                .max_w(px(680.))
+                .when_some(
+                    self.proposal
+                        .brief
+                        .workstream
+                        .as_ref()
+                        .filter(|_| self.triage),
+                    |v, ws| {
+                        v.child(
+                            super::look::cut(
+                                12.,
+                                500,
+                                theme.muted_foreground,
+                                crate::agents::words::visible(&ws.title),
+                            )
+                            .mb(px(4.)),
+                        )
+                    },
+                )
+                .child(heading);
             let content = |column: gpui::Div| {
                 column
                     .child(
@@ -1384,6 +1425,9 @@ impl Render for Card {
         };
         let mut context = gpui::KeyContext::default();
         context.add(crate::keys::INBOX_CARD);
+        if self.triage {
+            context.add("triage");
+        }
         if self.edit.is_some() {
             context.add("editing");
         }

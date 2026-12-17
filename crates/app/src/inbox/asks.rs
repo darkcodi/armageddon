@@ -160,6 +160,7 @@ impl InboxView {
             .pt(px(40.))
             .pb(px(48.))
             .track_focus(&self.ask_focus)
+            .when(self.triage, |v| v.key_context(keys::INBOX_ASK))
             .child(
                 v_flex()
                     .w_full()

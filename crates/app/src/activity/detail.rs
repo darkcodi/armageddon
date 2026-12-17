@@ -50,7 +50,7 @@ fn unique<T>(mut it: impl Iterator<Item = T>) -> Option<T> {
     it.next().is_none().then_some(one)
 }
 
-pub(super) fn history(row: &ActivityItem, mut p: Proposal) -> Option<History> {
+pub(super) fn history(row: &ActivityItem, p: Proposal) -> Option<History> {
     let Happened::Action {
         proposal: brief,
         answered,
@@ -58,6 +58,21 @@ pub(super) fn history(row: &ActivityItem, mut p: Proposal) -> Option<History> {
     else {
         return None;
     };
+    reconstruct(brief, answered.as_ref(), p)
+}
+
+pub(crate) fn sent(
+    brief: &armageddon_proto::local_api::proposals::ProposalBrief,
+    p: Proposal,
+) -> Option<Proposal> {
+    reconstruct(brief, None, p).map(|h| h.proposal)
+}
+
+fn reconstruct(
+    brief: &armageddon_proto::local_api::proposals::ProposalBrief,
+    answered: Option<&Answered>,
+    mut p: Proposal,
+) -> Option<History> {
     let approval = words::approval(&brief.state)?;
     let (What::Action(a), What::Action(b)) = (&brief.what, &mut p.brief.what) else {
         return None;

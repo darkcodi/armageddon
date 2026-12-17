@@ -1,0 +1,90 @@
+//! Inbox filters and triage on an isolated socket with the app fixtures.
+#![allow(clippy::unwrap_used)]
+use armageddon::{
+    api::{
+        fake::FakeDaemon,
+        store::{Config, Store, StoreHandle},
+    },
+    assets, chrome,
+    clock::Clock,
+    keys, motion,
+    shell::Shell,
+    theme,
+};
+use armageddon_proto::local_api::wire::Response;
+use gpui::AppContext as _;
+use gpui_component::Root;
+
+fn main() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+    use armageddon_proto::local_api::proposals::ProposalState as State;
+    use serde_json::json;
+    let load = |name: &str| {
+        armageddon::fixture::load(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/app")
+                .join(name),
+        )
+        .unwrap()
+        .api
+        .proposals
+    };
+    let states = load("card-states.json");
+    let mut all = load("cards.json");
+    all.extend(states.clone());
+    fake.handle("proposals.get", move |r| {
+        let p = all.iter().find(|p| p.brief.id.as_str() == r.params["id"])?;
+        Some((Response::ok(r.id, p).ok()?, vec![]))
+    });
+    fake.handle("proposals.list", move |r| {
+        let filter = r.params["filter"].as_str()?;
+        let rows = states
+            .iter()
+            .map(|p| &p.brief)
+            .filter(|b| {
+                matches!(
+                    (filter, &b.state),
+                    ("hidden", State::Hidden { .. })
+                        | ("deferred", State::Deferred { .. })
+                        | (
+                            "decided",
+                            State::Sent { .. } | State::Rejected { .. } | State::Dismissed { .. }
+                        )
+                )
+            })
+            .collect::<Vec<_>>();
+        Some((Response::ok(r.id, &json!({"rows":rows})).ok()?, vec![]))
+    });
+    let config = Config {
+        socket: Ok(fake.path().to_owned()),
+        cache: None,
+        backoff: vec![std::time::Duration::from_secs(1)],
+        start_patience: std::time::Duration::from_secs(10),
+        binary: None,
+        starter: std::sync::Arc::new(|| Err(std::io::Error::other("fixture"))),
+    };
+    gpui_platform::application()
+        .with_assets(assets::Assets)
+        .run(move |cx| {
+            gpui_component::init(cx);
+            assets::load_fonts(cx).unwrap();
+            theme::init(cx).unwrap();
+            keys::bind(cx);
+            motion::follow(cx);
+            let at = "2026-12-15T11:24:00Z";
+            cx.set_global(Clock::Fixed(at.parse().unwrap()));
+            let store = cx.new(|cx| Store::live(config, cx));
+            cx.set_global(StoreHandle(store));
+            armageddon::app::install_live(cx);
+            let options = chrome::options("Armageddon", 1440., 900., (1024., 680.), cx);
+            cx.open_window(options, |window, cx| {
+                let shell = cx.new(|cx| Shell::new(Default::default(), cx));
+                window.focus(&shell.read(cx).first_focus(cx), cx);
+                shell.update(cx, |s, cx| s.watch_focus(window, cx));
+                cx.new(|cx| Root::new(shell, window, cx))
+            })
+            .detach();
+            cx.activate(true);
+        });
+}

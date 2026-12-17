@@ -534,3 +534,42 @@ fn the_disk_cache_never_restores_a_waiting_call(cx: &mut TestAppContext) {
             .contains("mcp__armageddon__bridge_request")
     );
 }
+
+#[gpui::test]
+fn triage_and_the_filter_menu_keep_a_typed_answer(cx: &mut TestAppContext) {
+    let q = question();
+    let (r, cx) = only(cx, vec![q.clone()], |_| {});
+    press(cx, "write-answer");
+    cx.simulate_input("one");
+    cx.simulate_keystrokes(super::more::TOGGLE);
+    cx.simulate_input(" two");
+    press(cx, "inbox-filter");
+    assert!(cx.debug_bounds("filter-hidden").is_none());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("ask-submit").is_some());
+    assert!(r.sent(QUESTION).is_empty());
+    press(cx, "ask-submit");
+    expect(
+        &r,
+        QUESTION,
+        json!({"ask":q["id"],"answer":{"answer":"words","text":"one two"}}),
+    );
+}
+
+#[gpui::test]
+fn triage_reveals_held_asks_locally_and_the_filter_still_opens_when_empty(cx: &mut TestAppContext) {
+    let q = question();
+    let (r, cx) = only(cx, vec![q.clone()], |_| {});
+    r.push(focus(1), cx);
+    cx.simulate_keystrokes(super::more::TOGGLE);
+    assert!(cx.debug_bounds("write-answer").is_none());
+    press(cx, "held");
+    assert!(cx.debug_bounds("write-answer").is_some());
+    r.push(removal(q), cx);
+    r.push(focus(0), cx);
+    assert!(cx.debug_bounds("inbox-empty").is_some());
+    press(cx, "inbox-filter");
+    press(cx, "filter-hidden");
+    until(cx, &[], |_| !r.sent("proposals.list").is_empty());
+    assert!(r.sent(QUESTION).is_empty());
+}

@@ -60,6 +60,7 @@ pub struct Shell {
     place: Place,
     /// At full width: whether the sidebar shows. It does until hidden.
     sidebar_shown: bool,
+    triage: bool,
     /// Narrow: whether the sidebar is open over the content. It isn't until asked for.
     overlay_open: bool,
     focus: FocusHandle,
@@ -96,6 +97,7 @@ impl Shell {
             snapshot: shown,
             place: Place::Inbox,
             sidebar_shown: true,
+            triage: false,
             overlay_open: false,
             focus: cx.focus_handle(),
             toggle: cx.focus_handle(),
@@ -229,7 +231,7 @@ impl Shell {
 
     /// Whether the sidebar shows now: beside the content, or over it when narrow.
     pub fn sidebar_visible(&self, window: &Window) -> bool {
-        if Self::is_narrow(window) {
+        if self.triage || Self::is_narrow(window) {
             self.overlay_open
         } else {
             self.sidebar_shown
@@ -237,6 +239,9 @@ impl Shell {
     }
 
     fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        if place != Place::Inbox && self.triage {
+            self.set_triage(false, window, cx);
+        }
         self.place = place;
         self.activity = (place == Place::Activity).then(|| cx.new(crate::activity::Activity::new));
         self.agents = (place == Place::Agents).then(|| cx.new(crate::agents::Agents::new));
@@ -279,8 +284,15 @@ impl Shell {
         cx.notify();
     }
 
+    fn set_triage(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.triage = on;
+        self.overlay_open = false;
+        self.inbox.update(cx, |v, cx| v.set_triage(on, window, cx));
+        cx.notify();
+    }
+
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
-        if Self::is_narrow(window) {
+        if self.triage || Self::is_narrow(window) {
             self.overlay_open = !self.overlay_open;
         } else {
             self.sidebar_shown = !self.sidebar_shown;
@@ -571,7 +583,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.keep_focus_drawn(window, cx);
         self.reveal_focus(window);
-        let narrow = Self::is_narrow(window);
+        let narrow = self.triage || Self::is_narrow(window);
         // Out of the layout (narrow, or hidden), the toggle sits on the content's first bar.
         let beside = !narrow && self.sidebar_shown;
         if let Some(activity) = &self.activity {
@@ -616,6 +628,11 @@ impl Render for Shell {
             .key_context(keys::SHELL)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(|s, _: &ToggleTriage, w, cx| {
+                if s.place == Place::Inbox {
+                    s.set_triage(!s.triage, w, cx);
+                }
+            }))
             .on_action(cx.listener(Self::dismiss))
             .on_action(
                 cx.listener(|this, _: &GoInbox, window, cx| this.go(Place::Inbox, window, cx)),

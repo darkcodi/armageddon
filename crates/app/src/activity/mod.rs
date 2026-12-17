@@ -2,6 +2,7 @@
 //! revision have distinct Activity IDs and can have different outcomes.
 pub(crate) mod data;
 mod detail;
+pub(crate) use detail::sent;
 #[cfg(test)]
 mod fixtures;
 mod list;

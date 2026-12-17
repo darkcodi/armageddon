@@ -40,8 +40,8 @@ use crate::inbox::state_line;
 use crate::inbox::title::{broadcast, reply, title};
 use crate::inbox::words;
 use crate::keys::{
-    self, ApproveCard, CancelCountdown, DeferMenu, DeferTomorrow, Dismiss, DismissCard, EditCard,
-    NextCard, OpenBridges, OpenCard, PreviousCard, RejectCard, ToggleDetails,
+    self, CancelCountdown, DeferMenu, DeferTomorrow, Dismiss, DismissCard, EditCard, NextCard,
+    OpenBridges, OpenCard, PreviousCard, RejectCard, ToggleDetails,
 };
 use crate::shell::BAR_HEIGHT;
 use crate::theme::States;
@@ -49,8 +49,12 @@ use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, icon, text};
 
 #[path = "asks.rs"]
 mod asks;
+#[path = "filters.rs"]
+mod filters;
 #[path = "investigate.rs"]
 mod investigate;
+#[path = "triage.rs"]
+mod triage;
 pub(crate) use investigate::OpenSession;
 
 /// The list's width beside the card; narrower in the narrow layout.
@@ -251,6 +255,10 @@ pub(super) fn open_to_triage(state: &ProposalState) -> bool {
 }
 
 pub struct InboxView {
+    filters: filters::Filters,
+    restoring: std::collections::HashSet<ProposalId>,
+    triage: bool,
+    arrows: [FocusHandle; 2],
     /// The list's: J, K and Enter go to it.
     focus: FocusHandle,
     selected: Option<RowId>,
@@ -306,6 +314,10 @@ impl InboxView {
         })
         .detach();
         let mut view = Self {
+            filters: filters::Filters::new(cx),
+            restoring: Default::default(),
+            triage: false,
+            arrows: [cx.focus_handle(), cx.focus_handle()],
             focus: cx.focus_handle(),
             selected: None,
             ask: None,
@@ -348,6 +360,14 @@ impl InboxView {
     }
 
     fn entries(&self, inbox: &InboxState) -> Vec<Entry> {
+        if self.filters.active() {
+            return self
+                .filters
+                .rows
+                .iter()
+                .map(|r| Entry::Row(RowId::Proposal(r.id.clone())))
+                .collect();
+        }
         if self.revealed.is_some() {
             visible_entries(inbox, true)
         } else {
@@ -406,6 +426,12 @@ impl InboxView {
     /// The Inbox is the window's place, or not: a countdown ticks only while it shows.
     pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
         self.shown = shown;
+        self.filters.menu = false;
+        if self.filters.active() {
+            self.follow_filter(cx);
+            cx.notify();
+            return;
+        }
         if !shown {
             self.aging = false;
             self.ager = None;
@@ -434,6 +460,9 @@ impl InboxView {
     /// What the Inbox shows: [`shows`]. An Inbox with no rows says so at once, whatever card
     /// was shown.
     pub fn showing(&self, cx: &App) -> Shows {
+        if self.filters.active() {
+            return Shows::List;
+        }
         Store::global(cx)
             .map(|s| shows(s.read(cx)))
             .unwrap_or(Shows::Loading)
@@ -452,7 +481,13 @@ impl InboxView {
 
     /// `card` is the one shown, `id`'s: its acts come here.
     fn put_card(&mut self, id: ProposalId, card: Entity<Card>, cx: &mut Context<Self>) {
+        if self.triage {
+            card.update(cx, |c, cx| c.set_triage(true, cx));
+        }
         self._card_acts = Some(cx.subscribe(&card, |this, source, act: &Act, cx| {
+            if this.shown_card().as_ref() != Some(&source) {
+                return;
+            }
             if let Act::Investigate(target) = act {
                 if source.entity_id() == target.card {
                     this.investigate(*target, cx);
@@ -489,6 +524,9 @@ impl InboxView {
 
     /// `id`'s row as the Inbox last said it: in the list, or the final brief of one gone.
     fn row_of(&self, id: &ProposalId, cx: &App) -> Option<ProposalBrief> {
+        if self.filters.active() {
+            return self.filters.rows.iter().find(|r| &r.id == id).cloned();
+        }
         Store::global(cx)?.read(cx).inbox()?.find(id).cloned()
     }
 
@@ -505,6 +543,10 @@ impl InboxView {
         let focus = inbox.summary.focus.as_ref().map(|f| f.started_at.as_jiff());
         if self.revealed != focus {
             self.revealed = None;
+        }
+        if self.filters.active() {
+            self.follow_filter(cx);
+            return;
         }
         // Starting Focus cannot take the input or its keys away mid-sentence.
         if self.shown
@@ -613,6 +655,10 @@ impl InboxView {
     /// Selects `id`'s row, and shows its card: from the cache when its revision is there, else
     /// fetched. Leaving a card you were editing keeps the edit as its draft.
     pub fn select(&mut self, id: ProposalId, cx: &mut Context<Self>) {
+        if self.filters.active() {
+            self.select_filtered(id, cx);
+            return;
+        }
         if self.selected() != Some(&id)
             && let Some((_, card)) = self.card.clone()
         {
@@ -730,6 +776,7 @@ impl InboxView {
             this.update(cx, |this, cx| {
                 let since = this.saving.get(&id).map_or(0, |(n, _)| *n);
                 if let Ok(proposal) = &got
+                    && !this.filters.active()
                     && since == asked
                 {
                     let key = (proposal.brief.id.clone(), revision_of(&proposal.brief));
@@ -798,6 +845,11 @@ impl InboxView {
                 },
             )
         };
+        if self.filters.active()
+            && (!matches!(act, Act::Restore) || !self.filters.fresh(cx) || !self.shown)
+        {
+            return;
+        }
         if busy {
             return;
         }
@@ -821,6 +873,10 @@ impl InboxView {
                 | ProposalState::Rejected { .. }
                 | ProposalState::Dismissed { .. }
         );
+        if self.filters.active() && restorable && matches!(act, Act::Restore) {
+            self.restore_filtered(id, card, cx);
+            return;
+        }
         let approving = matches!(act, Act::Approve);
         let accepting = matches!(act, Act::Accept);
         let mark = store.read(cx).inbox().map_or(0, |i| i.mark());
@@ -870,6 +926,13 @@ impl InboxView {
         let Some(store) = Store::global(cx) else {
             return;
         };
+        if !store.read(cx).inbox().is_some_and(|i| {
+            i.rows
+                .iter()
+                .any(|r| r.id == id && matches!(r.state, ProposalState::CountingDown { .. }))
+        }) {
+            return;
+        }
         let mark = store.read(cx).inbox().map_or(0, |i| i.mark());
         let answer =
             brief(store.update(cx, |s, _| s.call(&CancelCountdownCall { id: id.clone() })));
@@ -940,6 +1003,10 @@ impl InboxView {
             return;
         }
         let present = self.selected.as_ref().is_some_and(|id| order.contains(id));
+        if by > 0 && self.at + 1 == order.len() && self.filters.more() {
+            self.page(true, cx);
+            return;
+        }
         let from = self.at.min(order.len() - 1);
         let to = match (present, by) {
             (false, 1..) => from,
@@ -961,7 +1028,15 @@ impl InboxView {
     /// Esc: an edit stops, kept as the draft, the card keeping the keys; from the card, the keys
     /// go back to the list; from the list, to the shell.
     fn dismiss(&mut self, _: &Dismiss, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(bar) = &self.ask
+        if self.filters.menu {
+            self.filters.menu = false;
+            self.focus.focus(window, cx);
+            cx.notify();
+        } else if let Some(card) = self.shown_card()
+            && card.update(cx, |c, cx| c.dismiss_menu(cx))
+        {
+            window.focus(&card.focus_handle(cx), cx);
+        } else if let Some(bar) = &self.ask
             && bar.update(cx, |b, cx| b.dismiss(cx))
         {
             self.ask_focus.focus(window, cx);
@@ -1068,7 +1143,7 @@ impl InboxView {
             .pr(px(12.))
             .items_center()
             .child(
-                text(15., 600, cx.theme().foreground, "Inbox")
+                text(15., 600, cx.theme().foreground, self.filter_title())
                     .debug_selector(|| "inbox-title".into()),
             )
     }
@@ -1108,40 +1183,65 @@ impl InboxView {
         #[cfg(test)]
         let title = title.debug_selector(move || label);
         let id = brief.id.clone();
-        let countdown = match &brief.state {
-            ProposalState::CountingDown { approval, sends_at } => Some(state_line::countdown(
+        let (right, cancel) = self.countdown_controls(brief, cx).map_or_else(
+            || {
+                (
+                    text(12., 400, subtle, words::age(brief, now))
+                        .flex_none()
+                        .into_any_element(),
+                    None,
+                )
+            },
+            |(timer, button)| (timer, Some(button)),
+        );
+        self.row_box(
+            RowId::Proposal(id),
+            RowLine {
+                title,
+                right,
+                line,
+                cancel,
+            },
+            window,
+            cx,
+        )
+    }
+
+    fn countdown_controls(
+        &self,
+        brief: &ProposalBrief,
+        cx: &Context<Self>,
+    ) -> Option<(AnyElement, AnyElement)> {
+        let states = States::current(cx);
+        let (left, gone) = match &brief.state {
+            ProposalState::CountingDown { approval, sends_at } => state_line::countdown(
                 approval.at.as_jiff(),
                 sends_at.as_jiff(),
-                now,
-            )),
-            _ => None,
+                Clock::current(cx),
+            ),
+            _ => return None,
         };
-        let right = match countdown {
-            Some((left, gone)) => h_flex()
-                .flex_none()
-                .gap(px(6.))
-                .items_center()
-                .child(state_line::ring(
-                    gone,
-                    states.working.solid.0,
-                    states.border_strong.0,
-                ))
-                .child(text(
-                    12.,
-                    400,
-                    states.working.foreground.0,
-                    format!("{}:{:02}", left / 60, left % 60),
-                ))
-                .into_any_element(),
-            None => text(12., 400, subtle, words::age(brief, now))
-                .flex_none()
-                .into_any_element(),
-        };
+        let timer = h_flex()
+            .flex_none()
+            .gap(px(6.))
+            .items_center()
+            .child(state_line::ring(
+                gone,
+                states.working.solid.0,
+                states.border_strong.0,
+            ))
+            .child(text(
+                12.,
+                400,
+                states.working.foreground.0,
+                format!("{}:{:02}", left / 60, left % 60),
+            ))
+            .into_any_element();
         let can = Store::global(cx).is_some_and(|s| {
             s.read(cx)
                 .can(armageddon_proto::local_api::Method::ProposalsCancelCountdown.capability())
         });
-        let cancel = countdown.map(|_| {
+        let cancel = {
             let row = brief.id.clone();
             let button = ui::button(
                 SharedString::from(format!("{}-row-cancel", brief.id.as_str())),
@@ -1164,18 +1264,8 @@ impl InboxView {
             } else {
                 button
             }
-        });
-        self.row_box(
-            RowId::Proposal(id),
-            RowLine {
-                title,
-                right,
-                line,
-                cancel: cancel.map(IntoElement::into_any_element),
-            },
-            window,
-            cx,
-        )
+        };
+        Some((timer, cancel.into_any_element()))
     }
 
     fn row_box(
@@ -1258,17 +1348,17 @@ impl InboxView {
                 return div().into_any_element();
             };
             (
-                inbox.rows.clone(),
+                if self.filters.active() {
+                    self.filters.rows.clone()
+                } else {
+                    inbox.rows.clone()
+                },
                 self.entries(inbox),
                 store.bridges().to_vec(),
             )
         };
         let theme = cx.theme().clone();
         let subtle = States::current(cx).foreground_subtle.0;
-        let counting = rows
-            .iter()
-            .any(|r| matches!(r.state, ProposalState::CountingDown { .. }));
-        self.tick(counting, cx);
         let items: Vec<AnyElement> = entries
             .iter()
             .map(|entry| match entry {
@@ -1300,23 +1390,24 @@ impl InboxView {
             }))
             .flex_none()
             .h_full()
-            .child(self.bar(cx))
+            .child(self.filter_bar(window, cx))
+            .when(self.filters.active(), |v| {
+                v.children(self.cancellations(cx))
+            })
             .child(
                 v_flex()
                     .id("inbox-rows")
                     .debug_selector(|| "inbox-rows".into())
                     .track_focus(&self.focus)
                     .key_context(keys::INBOX_LIST)
-                    .on_action(cx.listener(|this, _: &NextCard, _, cx| this.step(1, cx)))
-                    .on_action(cx.listener(|this, _: &PreviousCard, _, cx| this.step(-1, cx)))
-                    .on_action(cx.listener(|this, _: &OpenCard, window, cx| this.open(window, cx)))
                     .track_scroll(&self.scroll)
                     .overflow_y_scroll()
                     .flex_1()
                     .min_h_0()
                     .px(px(8.))
                     .pb(px(16.))
-                    .children(items),
+                    .children(items)
+                    .children(self.filter_end(cx)),
             )
             .into_any_element()
     }
@@ -1440,9 +1531,10 @@ impl InboxView {
             .relative()
             .flex_1()
             .min_w_0()
-            .h_full()
-            .border_l_1()
-            .border_color(border)
+            .min_h_0()
+            .when(!self.triage, |v| {
+                v.h_full().border_l_1().border_color(border)
+            })
             .when_some(body, |s, body| {
                 s.child(
                     div()
@@ -1451,7 +1543,7 @@ impl InboxView {
                             |a| SharedString::from(format!("ask-scroll-{}", a.read(cx).row().id)),
                         ))
                         .absolute()
-                        .top(px(BAR_HEIGHT))
+                        .top(px(if self.triage { 0. } else { BAR_HEIGHT }))
                         .left_0()
                         .right_0()
                         .bottom_0()
@@ -1463,7 +1555,13 @@ impl InboxView {
     }
 
     /// An empty Inbox: the bar, and in the content's optical centre what it means.
-    fn empty(&self, shows: &Shows, cx: &App) -> AnyElement {
+    fn empty(
+        &self,
+        shows: &Shows,
+        narrow: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let theme = cx.theme().clone();
         let states = States::current(cx);
         let now = Clock::current(cx);
@@ -1529,7 +1627,11 @@ impl InboxView {
         v_flex()
             .size_full()
             .debug_selector(|| "inbox-empty".into())
-            .child(self.bar(cx))
+            .child(self.filter_bar(window, cx).w(px(if narrow {
+                NARROW_LIST_WIDTH
+            } else {
+                LIST_WIDTH
+            })))
             .child(
                 v_flex()
                     .flex_1()
@@ -1591,7 +1693,9 @@ impl Render for InboxView {
         let shows = self.showing(cx);
         self.age(cx);
         let narrow = crate::shell::Shell::is_narrow(window);
+        self.tick(counting_down(cx), cx);
         let content = match &shows {
+            Shows::List if self.triage => self.one_card(window, cx),
             Shows::List => h_flex()
                 .size_full()
                 .child(self.list(narrow, window, cx))
@@ -1602,22 +1706,42 @@ impl Render for InboxView {
                 .child(self.skeleton_list(narrow, cx))
                 .child(self.card_pane(true, cx))
                 .into_any_element(),
-            other => self.empty(other, cx),
+            other => self.empty(other, narrow, window, cx),
         };
         let target = self.investigation_target(cx);
         // With no rows, the content itself takes the list's focus, so the window's keys still
         // reach the shell.
         div()
             .id("inbox")
+            .relative()
             .size_full()
             .when(shows != Shows::List, |s| s.track_focus(&self.focus))
-            .on_key_down(cx.listener(move |this, key, window, cx| {
-                if let Some(target) = target {
-                    this.investigate_key(target, key, window, cx);
-                }
-            }))
+            .on_key_down(
+                cx.listener(move |this, key: &gpui::KeyDownEvent, window, cx| {
+                    if this.filters.menu {
+                        if matches!(key.keystroke.key.as_str(), "up" | "down") {
+                            this.move_option(key.keystroke.key == "down", window, cx);
+                        }
+                        return;
+                    }
+                    this.approval_key(key, window, cx);
+                    if let Some(target) = target {
+                        this.investigate_key(target, key, window, cx);
+                    }
+                }),
+            )
+            .when(self.filters.menu, |v| {
+                v.on_action(cx.listener(|v, _: &keys::FocusNext, w, cx| v.move_option(true, w, cx)))
+                    .on_action(
+                        cx.listener(|v, _: &keys::FocusPrevious, w, cx| {
+                            v.move_option(false, w, cx)
+                        }),
+                    )
+            })
             .on_action(cx.listener(Self::dismiss))
-            .on_action(cx.listener(|this, _: &ApproveCard, _, cx| this.act(Act::Approve, cx)))
+            .on_action(cx.listener(|this, _: &NextCard, w, cx| this.navigate(1, w, cx)))
+            .on_action(cx.listener(|this, _: &PreviousCard, w, cx| this.navigate(-1, w, cx)))
+            .on_action(cx.listener(|this, _: &OpenCard, w, cx| this.open(w, cx)))
             .on_action(cx.listener(|this, _: &EditCard, window, cx| {
                 if let Some(card) = this.shown_card() {
                     card.update(cx, |card, cx| card.edit(window, cx));
@@ -1643,6 +1767,7 @@ impl Render for InboxView {
                 this.act(Act::CancelCountdown, cx);
             }))
             .child(content)
+            .when(self.filters.menu, |v| v.child(self.filter_menu(narrow, cx)))
     }
 }
 

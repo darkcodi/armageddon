@@ -8,6 +8,8 @@ actions!(
     [
         /// Show or hide the sidebar.
         ToggleSidebar,
+        /// Show the Inbox card on its own.
+        ToggleTriage,
         /// Move focus between the terminal and its controls without activating either.
         FocusLiveControls,
         /// Open the Settings window.
@@ -29,8 +31,7 @@ actions!(
         NextCard,
         PreviousCard,
         OpenCard,
-        /// The card's actions (DESIGN §Keyboard): A, E, D, ⇧D, R, X, Space and C.
-        ApproveCard,
+        /// The card's bindings (DESIGN §Keyboard): E, D, ⇧D, R, X, Space and C.
         EditCard,
         DeferTomorrow,
         DeferMenu,
@@ -75,6 +76,7 @@ pub const ROWS: &str = "Rows";
 pub const ACTIVITY: &str = "ActivityList";
 /// The key context of the Inbox's list.
 pub const INBOX_LIST: &str = "InboxList";
+pub const INBOX_ASK: &str = "InboxAsk";
 /// The key context of the Inbox's card; `editing` while its text is a field.
 pub const INBOX_CARD: &str = "InboxCard";
 /// Where a card's letter keys act: on the list, and on the card unless you are typing in it.
@@ -98,6 +100,7 @@ macro_rules! secondary {
 
 pub fn bind(cx: &mut App) {
     cx.bind_keys([
+        KeyBinding::new(secondary!("\\"), ToggleTriage, Some(SHELL)),
         KeyBinding::new(secondary!("alt-s"), ToggleSidebar, Some(SHELL)),
         KeyBinding::new(secondary!(","), OpenSettings, None),
         KeyBinding::new("g i", GoInbox, Some(GO_KEYS)),
@@ -115,12 +118,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("k", PreviousCard, Some(ACTIVITY)),
         KeyBinding::new("up", PreviousCard, Some(ACTIVITY)),
         KeyBinding::new("enter", OpenCard, Some(ACTIVITY)),
-        KeyBinding::new("j", NextCard, Some(INBOX_LIST)),
-        KeyBinding::new("down", NextCard, Some(INBOX_LIST)),
-        KeyBinding::new("k", PreviousCard, Some(INBOX_LIST)),
-        KeyBinding::new("up", PreviousCard, Some(INBOX_LIST)),
         KeyBinding::new("enter", OpenCard, Some(INBOX_LIST)),
-        KeyBinding::new(secondary!("enter"), ApproveCard, Some(INBOX_CARD)),
         // The Settings window's, wherever its focus is (settings_window::actions).
         KeyBinding::new(secondary!("s"), Save, None),
         KeyBinding::new(secondary!("shift-c"), CopyAll, Some(LOG)),
@@ -131,9 +129,20 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new(secondary!("w"), CloseWindow, None),
         KeyBinding::new(secondary!("q"), Quit, None),
     ]);
+    for context in [
+        INBOX_LIST,
+        "InboxCard && triage && !editing",
+        "InboxAsk && !Input",
+    ] {
+        cx.bind_keys([
+            KeyBinding::new("j", NextCard, Some(context)),
+            KeyBinding::new("down", NextCard, Some(context)),
+            KeyBinding::new("k", PreviousCard, Some(context)),
+            KeyBinding::new("up", PreviousCard, Some(context)),
+        ]);
+    }
     for context in CARD_KEYS {
         cx.bind_keys([
-            KeyBinding::new("a", ApproveCard, Some(context)),
             KeyBinding::new("e", EditCard, Some(context)),
             KeyBinding::new("d", DeferTomorrow, Some(context)),
             KeyBinding::new("shift-d", DeferMenu, Some(context)),

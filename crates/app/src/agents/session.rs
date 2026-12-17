@@ -827,23 +827,32 @@ impl Session {
         if matches!(&e.what, EntryWhat::Ask { ask } if ask.state.needs_you()) {
             return div().into_any_element();
         }
-        let body = if let Some(route) = Route::from_session(cx.entity_id(), &page.head, Some(e), cx)
+        let finding = if let Some(route) =
+            Route::from_session(cx.entity_id(), &page.head, Some(e), cx)
             && let Destination::Finding { row, .. } = &route.destination
             && let Some(store) = Store::global(cx)
         {
             let title = crate::inbox::list::row_title(row, store.read(cx).bridges());
-            let body = transcript::entry(e, prev, Some(title), cx);
-            link(
-                div().w_full().child(body),
-                format!("finding-{}", e.n),
-                route.version(),
-                cx,
-                move |_, cx| cx.emit(route.clone()),
+            let label = crate::inbox::look::cut(13., 400, cx.theme().link, words::visible(&title));
+            Some(
+                link(
+                    h_flex()
+                        .mx(px(ui::RING_OUTSET))
+                        .min_w(px(28.))
+                        .h(px(28.))
+                        .px(px(2.))
+                        .child(label),
+                    format!("finding-{}", e.n),
+                    route.version(),
+                    cx,
+                    move |_, cx| cx.emit(route.clone()),
+                )
+                .into_any_element(),
             )
-            .into_any_element()
         } else {
-            transcript::entry(e, prev, None, cx)
+            None
         };
+        let body = transcript::entry(e, prev, finding, cx);
         if i == 0 && page.next.is_none() && e.n > 1 {
             v_flex()
                 .child(text(

@@ -134,19 +134,27 @@ fn diff(d: &Diff, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-pub fn entry(entry: &Entry, prev: Option<&Entry>, finding: Option<String>, cx: &App) -> AnyElement {
+pub fn entry(
+    entry: &Entry,
+    prev: Option<&Entry>,
+    finding: Option<AnyElement>,
+    cx: &App,
+) -> AnyElement {
     let theme = cx.theme();
     let muted = theme.muted_foreground;
     let subtle = States::current(cx).foreground_subtle.0;
     let tool = matches!(entry.what, EntryWhat::Tool { .. });
     let previous_tool = prev.is_some_and(|p| matches!(p.what, EntryWhat::Tool { .. }));
-    let gap = match (tool, previous_tool) {
+    let gap: f32 = match (tool, previous_tool) {
         (true, true) => 0.,
         (true, false) if entry.n == 1 => -4.,
         (_, _) if entry.n == 1 => 0.,
         (true, false) | (false, true) => 12.,
         _ => 16.,
     };
+    // A virtualized row clips its contents. Reserve room for the link's
+    // outline even between consecutive tool calls with no transcript gap.
+    let linked = finding.is_some();
     let body = match &entry.what {
         EntryWhat::Words { text: s } => look::rich(&paragraphs(s), 13., theme.foreground, cx),
         EntryWhat::You { text: s } => v_flex()
@@ -196,9 +204,8 @@ pub fn entry(entry: &Entry, prev: Option<&Entry>, finding: Option<String>, cx: &
                         .flex_1()
                         .min_w_0()
                         .child(text(13., 400, muted, verb).flex_none())
-                        .when_some(finding, |h, title| {
-                            h.child(text(13., 400, muted, "·"))
-                                .child(look::cut(13., 400, theme.link, visible(&title)).min_w_0())
+                        .when_some(finding, |h, link| {
+                            h.child(text(13., 400, muted, "·")).child(link)
                         })
                         .when_some(code, |h, c| h.child(look::cut(12., 400, muted, c).mono()))
                         .when_some(result, |h, r| {
@@ -232,7 +239,12 @@ pub fn entry(entry: &Entry, prev: Option<&Entry>, finding: Option<String>, cx: &
     div()
         .debug_selector(move || format!("entry-{n}"))
         .w_full()
-        .pt(px(gap))
+        .pt(px(if linked {
+            gap.max(ui::RING_OUTSET)
+        } else {
+            gap
+        }))
+        .when(linked, |row| row.pb(px(ui::RING_OUTSET)))
         .child(body)
         .into_any_element()
 }

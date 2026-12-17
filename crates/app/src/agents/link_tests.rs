@@ -125,6 +125,11 @@ fn reversed_wire_order_and_overlapping_history_use_the_proposal_id(cx: &mut Test
     });
     cx.simulate_resize(size(px(1024.), px(680.)));
     tabs(cx, 3);
+    // Consecutive tool calls normally have no gap. Neither outline
+    // should need any of its neighbour's space.
+    let first = cx.debug_bounds("finding-3").unwrap();
+    let next = cx.debug_bounds("finding-4").unwrap();
+    assert!(next.top() - first.bottom() >= px(2. * crate::ui::RING_OUTSET));
     activate(cx);
     wait(cx, |cx| cx.debug_bounds("inline-code").is_some());
     assert_eq!(selected(&r, cx).unwrap(), other["brief"]["id"]);
@@ -574,5 +579,41 @@ fn a_read_that_finishes_in_the_background_cannot_take_the_window(cx: &mut TestAp
     cx.update(|w, _| w.activate_window());
     cx.run_until_parked();
     assert!(cx.debug_bounds("finding-3").is_some());
+    only_reads(&r);
+}
+
+#[gpui::test]
+fn finding_focus_and_pointer_stay_inside_the_tool_row(cx: &mut TestAppContext) {
+    let (p, c, s) = fixtures::linked_review();
+    let (r, cx) = open(cx, p.clone(), None, |f| setup(f, &p, &c, &s));
+    tabs(cx, 2);
+    for (width, height) in [(1440., 900.), (1024., 680.)] {
+        cx.simulate_resize(size(px(width), px(height)));
+        cx.run_until_parked();
+        let words = cx.debug_bounds("entry-2").unwrap();
+        let row = cx.debug_bounds("entry-3").unwrap();
+        let hit = cx.debug_bounds("finding-3").unwrap();
+        let ring = hit.dilate(px(crate::ui::RING_OUTSET));
+        assert!(ring.top() > words.bottom(), "{words:?} {ring:?}");
+        assert!(
+            ring.left() >= row.left() && ring.right() <= row.right(),
+            "{row:?} {ring:?}"
+        );
+        assert!(ring.bottom() <= row.bottom(), "{row:?} {ring:?}");
+        assert!(hit.size.height >= px(28.) && hit.size.width >= px(28.));
+        cx.simulate_click(
+            gpui::point(hit.center().x, words.bottom() + px(2.)),
+            Default::default(),
+        );
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("finding-3").is_some());
+        assert!(
+            !r.calls("proposals.get")
+                .iter()
+                .any(|q| q["id"] == c["brief"]["id"])
+        );
+    }
+    click(cx, "finding-3");
+    wait(cx, |cx| cx.debug_bounds("inline-code").is_some());
     only_reads(&r);
 }

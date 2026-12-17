@@ -721,6 +721,12 @@ impl Executor {
             // No receiver yet is no error.
             let _ = self.changed.send(change);
         }
+        self.rearm();
+    }
+
+    /// A committed authority change can queue stale proposals even when
+    /// its store method returns no Executed. Re-read next_wake in that case.
+    pub(crate) fn rearm(&self) {
         self.pokes.fetch_add(1, Ordering::SeqCst);
         self.poke.notify_one();
     }

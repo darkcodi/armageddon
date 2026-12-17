@@ -120,8 +120,12 @@ pub(super) async fn call(
                 .map_err(|why| ApiError::invalid_params(Some("settings".into()), why))?;
             let running = ctx.agents.as_ref().map(|a| a.settings.clone());
             let links = ctx.registry.links().clone();
+            let executor = ctx.executor.clone();
             stored(ctx, move |s| {
                 let saved = s.put_agent_settings(&p)?;
+                if !saved.investigator_ask.is_empty() {
+                    executor.rearm();
+                }
                 links.changes().recheck_fixes();
                 if let Some(running) = running
                     && running.publish(&saved, limits)

@@ -182,10 +182,18 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         }
         Params::WorkstreamsSetState(p) => {
             let changes = ctx.changes.clone();
+            let executor = ctx.executor.clone();
             ok(&change(ctx, None, move |s, now| {
                 let get = GetWorkstream { id: p.id.clone() };
                 let was = s.workstream(&get)?.head.state;
                 let head = s.set_workstream_state(&p, now)?;
+                // Closing the linked stream or reopening a competing one
+                // can invalidate a pending move.
+                let closed =
+                    |state| matches!(state, WorkstreamState::Done | WorkstreamState::Archived);
+                if closed(was) != closed(head.state) {
+                    executor.rearm();
+                }
                 if (was == WorkstreamState::Archived) != (head.state == WorkstreamState::Archived) {
                     changes.activity_reset();
                 }

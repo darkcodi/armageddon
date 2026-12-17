@@ -932,11 +932,15 @@ impl Registry {
         let row = id.clone();
         let caller = self.caller(id);
         let links = self.links.clone();
+        let carrier = self.carrier.clone();
         self.store
             .call(move |s| {
                 links.fence_calls(&row);
                 s.mark_bridge_removing(&row)?;
                 links.retire_sender(&row);
+                // Re-arm on the committed removal mark, even if later
+                // cleanup stalls before forget_bridge can carry its effects.
+                carrier.carry(Default::default());
                 if let Some(caller) = caller {
                     caller.retire(Retired::Revoked);
                 }
@@ -1438,6 +1442,9 @@ impl Registry {
                 if let Some(old) = retiring {
                     owner.links.retire_sender(&old.id);
                     owner.supervisor.retire_process(&old.id);
+                    // Activation can retire an input declaration without
+                    // returning effects. Wake any queued invalidations.
+                    owner.carrier.carry(Default::default());
                 }
                 if let Some(pending) = &mut pending {
                     pending.activated();

@@ -47,7 +47,7 @@ struct Case {
     record: Record,
 }
 
-async fn hello(h: &Harness, fake: &Fake, id: &str) {
+fn declaration(fake: &Fake, id: &str) -> Value {
     let mut body = common::hello(&fake.url);
     body["limits"] = json!({"max_in_flight":1});
     body["request_kinds"] = json!([{"kind":"object"},{"kind":"test.ping"}]);
@@ -72,6 +72,11 @@ async fn hello(h: &Harness, fake: &Fake, id: &str) {
     };
     body["scopes"] =
         json!([{"id":project,"label":"Project","kind":"project","interval_seconds":300}]);
+    body
+}
+
+async fn hello(h: &Harness, fake: &Fake, id: &str) {
+    let body = declaration(fake, id);
     let (code, reply) = h.push(id, "/v1/hello", &body).await;
     assert_eq!(code, 200, "{reply}");
 }

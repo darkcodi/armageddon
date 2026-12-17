@@ -196,13 +196,19 @@ pub(in crate::store::agents) fn answerable(
     conn: &Connection,
     id: &SessionId,
     at: Timestamp,
+    now: Timestamp,
 ) -> Result<(), AgentsError> {
     let (raw, deadline): (String, i64) = conn.query_row(
         "SELECT binding,deadline FROM incident_sessions WHERE session_id=?1",
         [id.as_str()],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    if at >= from_ns(deadline) || current(conn, &decode(conn, &raw)?, at)?.is_none() {
+    if at > now || now >= from_ns(deadline) {
+        return Err(conflict("incident answer outside the search window"));
+    }
+    let claim = decode(conn, &raw)?;
+    if current(conn, &claim, at)?.is_none() || (now != at && current(conn, &claim, now)?.is_none())
+    {
         return Err(conflict("incident permission expired"));
     }
     Ok(())

@@ -646,9 +646,10 @@ impl Store {
         at: Timestamp,
         session: &SessionRecord,
     ) -> Result<AskSaved, AgentsError> {
-        self.answer_owned(id, answer, at, session, false)
+        self.answer_owned(id, answer, at, session, None)
     }
 
+    /// For an incident answer processed at the command time.
     pub fn answer_incident(
         &mut self,
         id: &AskId,
@@ -656,7 +657,20 @@ impl Store {
         at: Timestamp,
         session: &SessionRecord,
     ) -> Result<AskSaved, AgentsError> {
-        self.answer_owned(id, answer, at, session, true)
+        self.answer_incident_at(id, answer, at, session, at)
+    }
+
+    /// Record the command's original time only if the permission is still
+    /// valid when the writer handles the command at `now`.
+    pub fn answer_incident_at(
+        &mut self,
+        id: &AskId,
+        answer: &Answer,
+        at: Timestamp,
+        session: &SessionRecord,
+        now: Timestamp,
+    ) -> Result<AskSaved, AgentsError> {
+        self.answer_owned(id, answer, at, session, Some(now))
     }
 
     fn answer_owned(
@@ -665,13 +679,13 @@ impl Store {
         answer: &Answer,
         at: Timestamp,
         session: &SessionRecord,
-        incident: bool,
+        incident_now: Option<Timestamp>,
     ) -> Result<AskSaved, AgentsError> {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let ask = held(&tx, id)?.ok_or(AgentsError::NotFound("ask"))?;
-        if incident {
+        if let Some(now) = incident_now {
             if !matches!(
                 answer,
                 Answer::Permission(
@@ -683,7 +697,7 @@ impl Store {
                 return Err(conflict("an incident permits a single decision"));
             }
             permission::check(&tx, session, at, None, Some(id))?;
-            permission::answerable(&tx, &session.id, at)?;
+            permission::answerable(&tx, &session.id, at, now)?;
         } else {
             incident::ordinary(&tx, ask.session_seq)?;
         }

@@ -443,6 +443,112 @@ fn the_exact_request_alone_can_wait_and_the_deadline_and_mapping_never_move() {
 }
 
 #[test]
+fn an_incident_answer_queued_across_the_deadline_leaves_the_permission_waiting() {
+    for now in ["11:30", "11:31", "11:27"] {
+        let mut s = ready();
+        let (_, _, r, a) = configured(&mut s);
+        let w = waiting(&r, &a);
+        let original = s.ask_incident(&a, &w, at("11:26")).unwrap();
+        let yes = Answer::Permission(PermissionChoice::AllowOnce);
+        assert!(
+            s.answer_incident_at(&a.id, &yes, at("11:28"), &r, at(now))
+                .is_err(),
+            "{now}"
+        );
+        let pending = s.pending_incidents(None, 1).unwrap().pop().unwrap();
+        assert_eq!(pending.waiting.as_deref(), Some(&original.ask));
+        assert_eq!(pending.record.record.state, w.state);
+        assert_eq!(count(&s, "requests"), 0);
+    }
+}
+
+#[test]
+fn incident_evidence_must_hold_at_both_the_command_and_writer_times() {
+    for eligible_at_command in [false, true] {
+        let mut s = ready();
+        let (c, _, r, a) = configured(&mut s);
+        s.ask_incident(&a, &waiting(&r, &a), at("11:26")).unwrap();
+        if eligible_at_command {
+            // Make the observation expire while the permission still has time.
+            s.connection()
+                .execute(
+                    "UPDATE incident_intake SET expires=?1",
+                    [crate::store::time::to_ns(at("11:28")).unwrap()],
+                )
+                .unwrap();
+        } else {
+            let mut duplicate = alert("a", "11:21");
+            duplicate["observed_at"] = json!(t("11:28"));
+            results::push(&mut s, "splunk", vec![duplicate], t("11:28"));
+        }
+        for (time, expected) in [
+            ("11:27", eligible_at_command),
+            ("11:29", !eligible_at_command),
+        ] {
+            assert_eq!(
+                s.incident_evidence(&c.key, t(time)).unwrap().is_some(),
+                expected
+            );
+        }
+        let yes = Answer::Permission(PermissionChoice::AllowOnce);
+        assert!(
+            s.answer_incident_at(&a.id, &yes, at("11:27"), &r, at("11:29"))
+                .is_err()
+        );
+        assert!(s.pending_incidents(None, 1).unwrap()[0].waiting.is_some());
+    }
+}
+
+#[test]
+fn a_timely_incident_answer_records_the_command_time_after_queueing() {
+    let mut s = ready();
+    let (_, _, r, a) = configured(&mut s);
+    s.ask_incident(&a, &waiting(&r, &a), at("11:26")).unwrap();
+    let yes = Answer::Permission(PermissionChoice::AllowOnce);
+    let saved = s
+        .answer_incident_at(&a.id, &yes, at("11:27"), &r, at("11:29"))
+        .unwrap();
+    assert_eq!(
+        saved.ask.state,
+        AskState::Answered {
+            answer: yes,
+            at: at("11:27")
+        }
+    );
+    assert!(s.pending_incidents(None, 1).unwrap()[0].waiting.is_none());
+}
+
+#[test]
+fn the_host_can_expire_an_incident_permission_before_the_search_deadline() {
+    let mut s = ready();
+    let (c, run, r, a) = configured(&mut s);
+    s.ask_incident(&a, &waiting(&r, &a), at("11:26")).unwrap();
+    let expired = s.expire_incident(&a.id, at("11:27"), &r).unwrap();
+    assert_eq!(expired.ask.state, AskState::Expired { at: at("11:27") });
+    let yes = Answer::Permission(PermissionChoice::AllowOnce);
+    assert!(
+        s.answer_incident_at(&a.id, &yes, at("11:27"), &r, at("11:28"))
+            .is_err()
+    );
+    charge(&mut s, true);
+    let done = finish(&r, IncidentEnd::Expired);
+    let failed = finish(&r, IncidentEnd::Failed);
+    let out = s
+        .close_incident(
+            &c,
+            Some(&run),
+            IncidentEnd::Expired,
+            &done,
+            Some(&failed),
+            at("11:31"),
+        )
+        .unwrap();
+    assert_eq!(out.saved.unwrap().brief.state, done.state);
+    assert_eq!(out.entries.len(), 1);
+    assert_eq!(count(&s, "requests"), 0);
+}
+
+#[test]
 fn a_denial_or_expiry_is_recorded_once_with_the_original_ask_even_after_rollback() {
     for end in [IncidentEnd::Denied, IncidentEnd::Expired] {
         let mut s = ready();

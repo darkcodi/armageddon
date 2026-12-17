@@ -336,6 +336,7 @@ fn notice_new_main(
             window.remove_window();
         } else if let Some(handle) = window.window_handle().downcast::<Root>() {
             cx.global_mut::<Windows>().main = Some(handle);
+            shell.update(cx, |s, cx| s.watch_briefings(window, cx));
         }
         cx.new(|cx| Root::new(shell, window, cx))
     });

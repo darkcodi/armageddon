@@ -13,6 +13,8 @@ use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use crate::api::store::Store;
 use crate::workstreams::Workstreams;
+#[path = "briefing/mod.rs"]
+mod briefing;
 #[path = "focus.rs"]
 mod focus;
 #[path = "workstreams/routes.rs"]
@@ -70,6 +72,7 @@ pub struct Shell {
     overlay_open: bool,
     focus: FocusHandle,
     toggle: FocusHandle,
+    briefing: briefing::State,
     attention: focus::Tool,
     /// One per sidebar row, in `rows()` order.
     row_focus: Vec<FocusHandle>,
@@ -108,6 +111,7 @@ impl Shell {
             overlay_open: false,
             focus: cx.focus_handle(),
             toggle: cx.focus_handle(),
+            briefing: Default::default(),
             attention: focus::Tool::new(cx),
             row_focus: Vec::new(),
             scroll: ScrollHandle::new(),

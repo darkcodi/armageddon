@@ -122,6 +122,10 @@ impl AskBar {
         }
     }
 
+    pub(crate) fn menu_open(&self) -> bool {
+        self.menu
+    }
+
     pub(crate) fn writing(&self) -> bool {
         self.field.is_some()
     }

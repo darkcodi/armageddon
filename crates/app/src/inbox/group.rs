@@ -86,7 +86,6 @@ impl Groups {
             .as_ref()
             .is_some_and(|p| !p.busy && p.review.is_some())
     }
-    #[cfg(test)]
     pub(super) fn sending(&self) -> bool {
         self.sending.is_some()
     }

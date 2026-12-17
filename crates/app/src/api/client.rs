@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::bridges::{LOG_PAGE, LogPage};
+use armageddon_proto::local_api::briefings::DueBriefing;
 use armageddon_proto::local_api::topics::{Subscribe, Unsubscribe};
 use armageddon_proto::local_api::wire::{
     ApiError, ApiErrorCode, EncodeError, Incoming, Lagged, Push, Request, Response, encode_line,
@@ -180,6 +181,10 @@ pub struct Client {
     /// The notices hub survives lag and resubscription. An older snapshot on
     /// this connection must never make a moment deliverable twice.
     notices_through: u64,
+    // Never part of Data or the offline cache. A new snapshot is a new review
+    // even when it repeats the same seq and occurrence after lag.
+    due: Option<DueBriefing>,
+    due_epoch: u64,
     data: Data,
     pub(crate) activity: crate::activity::data::Feed,
     pub(crate) sessions: crate::agents::data::Sessions,
@@ -242,6 +247,8 @@ impl Client {
             tried: false,
             watched,
             notices_through: 0,
+            due: None,
+            due_epoch: 0,
             data: Data::default(),
             activity: Default::default(),
             sessions: Default::default(),
@@ -311,6 +318,13 @@ impl Client {
     /// When what is shown was last true; `None` while live.
     pub fn known_at(&self) -> Option<Timestamp> {
         self.known_at
+    }
+
+    pub(crate) fn due_briefing(&self) -> Option<(u64, DueBriefing)> {
+        if !self.has_snapshot(&Topic::Briefings) {
+            return None;
+        }
+        Some((self.due_epoch, self.due.clone()?))
     }
 
     /// The last seq applied of `topic`, once its snapshot came.
@@ -420,6 +434,7 @@ impl Client {
         self.conn = None;
         self.hello = None;
         self.notices_through = 0;
+        self.due = None;
         // Every waiting caller gets `Disconnected` as its sender goes.
         self.pending.clear();
         self.asked.clear();
@@ -511,6 +526,7 @@ impl Client {
         self.refused.remove(topic);
         match topic {
             Topic::Activity => self.activity = Default::default(),
+            Topic::Briefings => self.due = None,
             Topic::Agents => self.sessions.list_snapshot(None),
             Topic::Agent(_) => self.sessions.session_snapshot(None),
             _ => {}
@@ -599,13 +615,13 @@ impl Client {
     fn resubscribe(&mut self, topic: &Topic) {
         // A gap may be followed by lagged from the same subscription. Don't
         // replace a pending subscribe or interrupt a refusal's backoff.
-        if topic == &Topic::Notifications && !self.has_snapshot(topic) {
+        if matches!(topic, Topic::Notifications | Topic::Briefings) && !self.has_snapshot(topic) {
             return;
         }
         if self.watched.contains_key(topic) && self.live() {
             self.subscribe(topic.clone());
             // Decision controls must go read-only during the gap itself.
-            if matches!(topic, Topic::Inbox | Topic::Agent(_)) {
+            if matches!(topic, Topic::Inbox | Topic::Agent(_) | Topic::Briefings) {
                 self.generation += 1;
             }
         }
@@ -666,6 +682,14 @@ impl Client {
             return;
         }
         let result = response.result::<Subscribe>().and_then(|subscribed| {
+            if (topic == Topic::Briefings || subscribed.topic == Topic::Briefings)
+                && (subscribed.topic != topic || subscribed.snapshot().is_err())
+            {
+                return Err(ApiError::new(
+                    ApiErrorCode::Internal,
+                    "invalid briefings snapshot",
+                ));
+            }
             if (topic == Topic::Notifications || subscribed.topic == Topic::Notifications)
                 && (subscribed.topic != topic
                     || !subscribed.snapshot.as_array().is_some_and(Vec::is_empty))
@@ -729,7 +753,10 @@ impl Client {
                 self.notices_through = self.notices_through.max(seq);
                 seq = self.notices_through;
             }
-            Snapshot::Briefings(_) => {}
+            Snapshot::Briefings(page) => {
+                self.due = page.due;
+                self.due_epoch += 1;
+            }
         }
         if let Some(watch) = self.watched.get_mut(&topic) {
             watch.seq = Some(seq);
@@ -769,6 +796,14 @@ impl Client {
         watch.seq = Some(push.seq);
         if let PushData::Notifications(n) = data {
             notice(push.seq, *n);
+            return;
+        }
+        if let PushData::Briefings(page) = data {
+            if page.due != self.due {
+                self.due = page.due;
+                self.due_epoch += 1;
+                self.generation += 1;
+            }
             return;
         }
         if apply(&mut self.data, &mut self.sessions, &mut self.activity, data) {
@@ -1219,6 +1254,35 @@ mod tests {
         rig.client.handle(lagged(), now());
         assert_eq!(rig.client.sent(Method::Subscribe), sent);
         assert_eq!(rig.seq(&topic), None);
+    }
+
+    #[test]
+    fn briefing_gap_immediately_invalidates_the_view_even_before_the_reply() {
+        let mut rig = Rig::new();
+        rig.client.watch(Topic::Briefings);
+        assert!(rig.settled());
+        let (epoch, first) = rig.client.due_briefing().unwrap();
+        let update = Push {
+            topic: Topic::Briefings,
+            seq: 42,
+            data: json!({}),
+        };
+        let before = rig.client.generation();
+        rig.client
+            .handle(Event::Line(Incoming::Push(update)), now());
+        assert!(!rig.client.has_snapshot(&Topic::Briefings));
+        assert!(rig.client.generation() > before);
+        assert!(rig.client.due_briefing().is_none());
+        assert!(rig.settled());
+        let (next, same) = rig.client.due_briefing().unwrap();
+        assert_eq!(first, same);
+        assert!(next > epoch);
+        let pushes = rig.fake.goldens().pushes("briefings");
+        rig.fake.send(&pushes[0]).unwrap();
+        assert!(rig.pump_until(|c| c.due_briefing().is_none()));
+        rig.fake.send(&pushes[1]).unwrap();
+        assert!(rig.pump_until(|c| c.due_briefing().is_some()));
+        assert_ne!(rig.client.due_briefing().unwrap().1.kind, first.kind);
     }
 
     #[test]

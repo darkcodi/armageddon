@@ -524,6 +524,18 @@ impl InboxView {
             })
     }
 
+    pub(crate) fn can_interrupt(&self, cx: &App) -> bool {
+        self.can_leave_for_stream(cx)
+            && !self.groups.open()
+            && !self.groups.sending()
+            && self.groups.deciding.is_empty()
+            && !self.filters.menu
+            && !self
+                .shown_card()
+                .is_some_and(|c| c.read(cx).busy() || c.read(cx).menu_open())
+            && !self.ask.as_ref().is_some_and(|a| a.read(cx).menu_open())
+    }
+
     pub(crate) fn can_leave_for_stream(&self, cx: &App) -> bool {
         !self.writing_answer(cx) && !self.shown_card().is_some_and(|c| c.read(cx).editing())
     }

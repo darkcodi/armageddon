@@ -549,8 +549,7 @@ impl Card {
     }
 
     /// ⋯'s menu is open.
-    #[cfg(test)]
-    pub fn menu_open(&self) -> bool {
+    pub(crate) fn menu_open(&self) -> bool {
         self.menu
     }
 

@@ -41,6 +41,10 @@ pub(crate) struct Activity {
 }
 
 impl Activity {
+    pub(crate) fn menu_open(&self) -> bool {
+        self.menu
+    }
+
     pub(crate) fn new(cx: &mut Context<Self>) -> Self {
         let rows = ListState::new(0, ListAlignment::Top, px(160.));
         let view = cx.weak_entity();

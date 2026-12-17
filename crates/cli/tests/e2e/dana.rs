@@ -320,6 +320,11 @@ pub(super) fn scripted_incidents(e: &E2e) -> impl Fn(&E2e) -> Config + use<> {
     move |e| Config::InjectedIncidents(drivers(e, program.clone(), env.clone()))
 }
 
+pub(super) fn scripted_investigators(e: &E2e) -> impl Fn(&E2e) -> Config + use<> {
+    let (program, env) = scripted(e, &json!({}));
+    move |e| Config::InjectedInvestigators(drivers(e, program.clone(), env.clone()))
+}
+
 fn drivers(e: &E2e, program: PathBuf, env: Env) -> Box<dyn FnOnce(Governor) -> Drivers + Send> {
     let launcher = test_launcher(e.path("m"), armctl().into(), e.socket());
     Box::new(move |gov| Drivers {

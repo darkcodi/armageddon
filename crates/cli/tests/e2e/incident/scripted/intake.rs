@@ -137,7 +137,7 @@ async fn list(api: &mut Api) -> WorkstreamList {
     list
 }
 
-async fn investigation(api: &mut Api, id: &WorkstreamId, trigger: &FoundEvent) {
+pub(super) async fn investigation(api: &mut Api, id: &WorkstreamId, trigger: &FoundEvent) {
     let page: Workstream =
         serde_json::from_value(api.ok("workstreams.get", json!({"id":id})).await).unwrap();
     assert_eq!(
@@ -204,28 +204,7 @@ async fn one_confirmed_investigation_before_any_search() {
     let config = dana::scripted_incidents(&e);
     e.boot_with_agents(config(&e)).await;
     let mut api = e.api().await;
-    api.ok("first_run.done", json!({})).await;
-    let destination = start(
-        &e,
-        &mut api,
-        clock.clone(),
-        "slack",
-        Scenario::named("slack").unwrap(),
-    )
-    .await;
-    // Only the serious firing is new. Sample rows would require a separate
-    // triage decision and belong to the later search story.
-    let story = STORY
-        .replace("2026-12-15T11:24:00Z", START)
-        .replace("until = \"11:23\"", "until = \"11:00\"");
-    let mock = start(
-        &e,
-        &mut api,
-        clock.clone(),
-        "splunk",
-        Scenario::parse(&story).unwrap(),
-    )
-    .await;
+    let (mock, destination) = alert_mocks(&e, &mut api, &clock).await;
     let saved = configure(&mut api, true).await;
     assert!(list(&mut api).await.workstreams.is_empty());
     let trigger = scheduled_alert(&e, &mut api, &timer, &clock).await;

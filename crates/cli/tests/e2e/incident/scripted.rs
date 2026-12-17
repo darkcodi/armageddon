@@ -12,6 +12,7 @@ use armageddon_proto::{
 };
 
 mod intake;
+mod wait;
 
 const END: &str = "2026-12-15T11:06:00Z";
 
@@ -73,6 +74,32 @@ async fn configure(api: &mut Api, ask: bool) -> IncidentSettings {
     assert_eq!(after.ask, ask);
     assert_eq!(read_settings(api, &get).await, after);
     after
+}
+
+async fn alert_mocks(e: &E2e, api: &mut Api, clock: &FakeClock) -> (PrivateMock, PrivateMock) {
+    api.ok("first_run.done", json!({})).await;
+    let destination = start(
+        e,
+        api,
+        clock.clone(),
+        "slack",
+        Scenario::named("slack").unwrap(),
+    )
+    .await;
+    // Only the serious firing is new. Sample rows would require a separate
+    // triage decision and belong to the later search story.
+    let story = STORY
+        .replace("2026-12-15T11:24:00Z", START)
+        .replace("until = \"11:23\"", "until = \"11:00\"");
+    let mock = start(
+        e,
+        api,
+        clock.clone(),
+        "splunk",
+        Scenario::parse(&story).unwrap(),
+    )
+    .await;
+    (mock, destination)
 }
 
 async fn scheduled_alert(

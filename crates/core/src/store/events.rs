@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use armageddon_proto::{
-    BridgeId, ErrorCode, ErrorDetail, Event, EventId, EventKind, EventsResponse, PerItem,
+    BridgeId, ErrorCode, ErrorDetail, Event, EventId, EventKind, EventsResponse, PerItem, Ref,
     Rejection, ScopeId, Timestamp,
 };
 use rusqlite::{OptionalExtension, Row, Transaction, TransactionBehavior, params};
@@ -14,6 +14,18 @@ use super::time::{from_ns, to_ns};
 use super::{Store, StoreError, now_ns, scans};
 use crate::coverage::{Interval, covers};
 use crate::effects::Executed;
+
+/// A committed batch. The host needs a wake only for a new event or revision.
+#[derive(Debug)]
+pub struct EventsReceipt {
+    pub response: EventsResponse,
+    pub executed: Executed,
+    pub through: Option<i64>,
+}
+
+pub(super) const THREAD: &str = "SELECT {EVENT_COLUMNS}, length(CAST(e.event AS BLOB))
+    FROM events e WHERE e.bridge_id = ?1 AND e.subject = ?2 AND e.deleted = 0
+    ORDER BY e.occurred_at DESC, e.id DESC LIMIT ?3";
 
 /// An event as the store holds it: the latest revision, and when it came.
 #[derive(Clone, Debug, PartialEq)]
@@ -92,6 +104,17 @@ impl Store {
         items: &[PerItem<Event>],
         clock: jiff::Timestamp,
     ) -> Result<(EventsResponse, Executed), StoreError> {
+        let batch = self.ingest_events_with_changes(bridge, items, clock)?;
+        Ok((batch.response, batch.executed))
+    }
+
+    /// As [`Store::ingest_events`], with the highest change seq assigned in this transaction.
+    pub fn ingest_events_with_changes(
+        &mut self,
+        bridge: &BridgeId,
+        items: &[PerItem<Event>],
+        clock: jiff::Timestamp,
+    ) -> Result<EventsReceipt, StoreError> {
         let now = now_ns(clock)?;
         let mut out = Executed::default();
         let tx = self
@@ -121,8 +144,46 @@ impl Store {
                 }),
             }
         }
+        let through = (response.accepted != 0 || response.updated != 0)
+            .then(|| last_change(&tx))
+            .transpose()?;
         tx.commit()?;
-        Ok((response, out))
+        Ok(EventsReceipt {
+            response,
+            executed: out,
+            through,
+        })
+    }
+
+    /// The latest live events in one thread, oldest first. Keep at most the drafter's
+    /// context limit and the intake's byte budget, always the newest for a positive limit.
+    pub fn thread_events(
+        &self,
+        bridge: &BridgeId,
+        subject: &Ref,
+        limit: usize,
+    ) -> Result<Vec<StoredEvent>, StoreError> {
+        let limit = limit.min(armageddon_proto::local_api::proposals::MAX_CONTEXT_EVENTS);
+        let mut stmt = self
+            .conn
+            .prepare_cached(&THREAD.replace("{EVENT_COLUMNS}", EVENT_COLUMNS))?;
+        let mut rows = stmt.query(params![
+            bridge.as_str(),
+            subject.as_str(),
+            i64::try_from(limit).unwrap_or(i64::MAX)
+        ])?;
+        let mut events = Vec::new();
+        let mut bytes = 0usize;
+        while let Some(row) = rows.next()? {
+            bytes =
+                bytes.saturating_add(usize::try_from(row.get::<_, i64>(8)?).unwrap_or(usize::MAX));
+            if !events.is_empty() && bytes > super::MAX_INTAKE_BYTES {
+                break;
+            }
+            events.push(read_event(row)?);
+        }
+        events.reverse();
+        Ok(events)
     }
 
     /// The event `id` of `bridge`, as it stands.

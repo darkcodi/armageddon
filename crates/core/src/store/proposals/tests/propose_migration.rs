@@ -128,6 +128,7 @@ fn a_version_13_database_gains_change_seqs_in_rowid_order() {
     let mut kept = Vec::new();
     {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(super::wire_migration::UNDO_V16).unwrap();
         conn.execute_batch(super::lapse_watch::UNDO_V15).unwrap();
         conn.execute_batch(UNDO_V14).unwrap();
         let fresh = Connection::open_in_memory().unwrap();
@@ -233,6 +234,7 @@ fn a_version_13_database_marks_its_orphaned_actions() {
     }
     let kept = {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(super::wire_migration::UNDO_V16).unwrap();
         conn.execute_batch(super::lapse_watch::UNDO_V15).unwrap();
         conn.execute_batch(UNDO_V14).unwrap();
         // Jira was removed since; GitLab was removed and added back after its action.

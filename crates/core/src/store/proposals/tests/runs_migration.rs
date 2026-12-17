@@ -53,6 +53,7 @@ fn a_version_11_database_gains_the_agents_tables() {
     let mut kept = Vec::new();
     {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(super::wire_migration::UNDO_V16).unwrap();
         conn.execute_batch(super::lapse_watch::UNDO_V15).unwrap();
         conn.execute_batch(super::propose_migration::UNDO_V14)
             .unwrap();

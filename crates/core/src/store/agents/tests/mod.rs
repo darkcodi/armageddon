@@ -5,7 +5,9 @@ mod fetched;
 mod ledger;
 mod runs;
 mod sessions;
+mod settings;
 mod triage;
+mod wire;
 
 use armageddon_proto::local_api::agents::asks::{AskBrief, AskWhat};
 use armageddon_proto::local_api::agents::{SessionBrief, SessionState};

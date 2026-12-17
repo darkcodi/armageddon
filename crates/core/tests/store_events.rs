@@ -404,3 +404,102 @@ fn late_is_an_accepted_event_inside_an_earlier_complete_report() {
         .unwrap();
     assert_eq!(coverage.late, 2);
 }
+
+fn threaded(n: u32, time: &str, text: &str) -> Value {
+    let mut event = message(n, "c", time, text);
+    event["subject"] = json!("slack:msg:C0123:1");
+    event
+}
+
+#[test]
+fn wire_thread_reads_the_latest_live_revisions_of_one_bridge_and_subject() {
+    let mut store = Store::open_in_memory().unwrap();
+    let b = bridge("slack");
+    let thread = "slack:msg:C0123:1".parse().unwrap();
+    let mut deleted = threaded(5, "10:05", "deleted");
+    deleted["deleted"] = json!(true);
+    let batch = events([
+        threaded(2, "10:02", "old"),
+        threaded(3, "10:02", "third"),
+        threaded(1, "10:00", "first"),
+        threaded(2, "10:02", "edited"),
+        message(4, "c", "10:04", "other thread"),
+        deleted,
+    ]);
+    let receipt = store
+        .ingest_events_with_changes(&b, &batch, now("10:06"))
+        .unwrap();
+    assert_eq!(receipt.through, Some(6));
+    store
+        .ingest_events(
+            &bridge("other"),
+            &events([threaded(6, "10:06", "other bridge")]),
+            now("10:06"),
+        )
+        .unwrap();
+    let names = |n| {
+        store
+            .thread_events(&b, &thread, n)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.event.id.to_string(), e.revision))
+            .collect::<Vec<_>>()
+    };
+    assert!(names(0).is_empty());
+    assert_eq!(names(1), [("slack:msg:C0123:3".into(), 1)]);
+    assert_eq!(
+        names(2),
+        [
+            ("slack:msg:C0123:2".into(), 2),
+            ("slack:msg:C0123:3".into(), 1)
+        ]
+    );
+    assert_eq!(names(10).len(), 3);
+}
+
+#[test]
+fn wire_event_receipts_ignore_duplicates_and_rejections_even_after_a_change() {
+    let mut store = Store::open_in_memory().unwrap();
+    let b = bridge("slack");
+    let first = threaded(1, "10:01", "first");
+    let later = threaded(2, "10:02", "later");
+    let edit = threaded(1, "10:01", "edited");
+    let mut send = |items| {
+        store
+            .ingest_events_with_changes(&b, &events(items), now("10:10"))
+            .unwrap()
+    };
+    assert_eq!(send(vec![first, later.clone()]).through, Some(2));
+    let mut duplicate = later.clone();
+    duplicate["subject_title"] = json!("silent refresh");
+    let receipt = send(vec![edit, duplicate.clone(), json!({})]);
+    assert_eq!(receipt.response.updated, 1);
+    assert_eq!(receipt.response.duplicates, 1);
+    assert_eq!(receipt.response.rejected.len(), 1);
+    assert_eq!(receipt.through, Some(3));
+    assert_eq!(send(vec![later, json!({})]).through, None);
+    assert_eq!(send(vec![]).through, None);
+    assert_eq!(store.events_after(2, 10).unwrap()[0].seq, 3);
+}
+
+#[test]
+fn wire_thread_caps_both_count_and_serialized_bytes() {
+    let mut store = Store::open_in_memory().unwrap();
+    let b = bridge("slack");
+    let thread = "slack:msg:C0123:1".parse().unwrap();
+    let page = |text: &str| events((10..42).map(|i| threaded(i, "10:00", text)));
+    store
+        .ingest_events(&b, &page("short"), now("10:10"))
+        .unwrap();
+    let rows = store.thread_events(&b, &thread, usize::MAX).unwrap();
+    assert_eq!(rows.len(), 30);
+    assert_eq!(rows[0].event.id.as_str(), "slack:msg:C0123:12");
+    // Every control character takes six JSON bytes. The input is fixed at 32 × 64 KiB.
+    let receipt = store
+        .ingest_events_with_changes(&b, &page(&"\u{1}".repeat(65536)), now("10:11"))
+        .unwrap();
+    assert_eq!(receipt.response.updated, 32);
+    let rows = store.thread_events(&b, &thread, usize::MAX).unwrap();
+    assert_eq!(rows.len(), 21);
+    assert_eq!(rows.last().unwrap().event.id.as_str(), "slack:msg:C0123:41");
+}

@@ -17,7 +17,7 @@ use crate::store::{AgentProposed, MayPropose, SessionRecord};
 const DANA: &str = "slack:msg:C0123:1734259200.000100";
 
 /// A drafter of Dana's thread, working since `at`, in `workstream`.
-fn drafter(store: &mut Store, at: &str, workstream: Option<&str>) -> SessionRecord {
+pub(super) fn drafter(store: &mut Store, at: &str, workstream: Option<&str>) -> SessionRecord {
     let proposes = MayPropose::Reply {
         bridge: bridge("slack"),
         r#in: DANA.parse().unwrap(),

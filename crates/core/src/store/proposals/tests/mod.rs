@@ -29,6 +29,7 @@ mod stale;
 mod suggest;
 mod suggest_migration;
 mod table;
+mod wire_migration;
 mod workstreams;
 mod workstreams_migration;
 

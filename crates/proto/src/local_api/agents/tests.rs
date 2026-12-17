@@ -203,6 +203,7 @@ fn a_handover_is_bounded_and_runs_nothing_it_cannot_name() {
 
 fn settings() -> AgentSettings {
     AgentSettings {
+        investigator_ask: Vec::new(),
         revision: 4,
         roles: AgentRole::ALL
             .iter()
@@ -712,4 +713,37 @@ fn a_proposal_s_notice_reads_and_writes_as_it_always_has() {
     // Neither shape alone: a proposal's kind with an ask, or `asked` with a proposal.
     let mixed = json!({"at": T, "what": "asked", "proposal": brief});
     assert!(serde_json::from_value::<Notice>(mixed).is_err());
+}
+
+#[test]
+fn too_many_roles_stop_before_individual_checks() {
+    let mut s = settings();
+    s.roles[0].at_once = u32::MAX;
+    s.roles.push(s.roles[0].clone());
+    assert_eq!(
+        paths(PutAgentSettings { settings: s }.check()),
+        ["settings.roles"]
+    );
+}
+
+#[test]
+fn investigator_asks_are_optional_and_each_bridge_occurs_once() {
+    let mut s = settings();
+    let old = serde_json::to_value(&s).unwrap();
+    assert!(old.get("investigator_ask").is_none());
+    assert_eq!(of::<AgentSettings>(old), s);
+    s.investigator_ask.push("jira".parse().unwrap());
+    assert_eq!(of::<AgentSettings>(json!(s)), s);
+    assert!(
+        PutAgentSettings {
+            settings: s.clone()
+        }
+        .check()
+        .is_ok()
+    );
+    s.investigator_ask.push("jira".parse().unwrap());
+    assert_eq!(
+        paths(PutAgentSettings { settings: s }.check()),
+        ["settings.investigator_ask"]
+    );
 }

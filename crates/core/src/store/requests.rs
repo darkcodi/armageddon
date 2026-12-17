@@ -11,16 +11,17 @@
 
 use std::collections::HashMap;
 
+use armageddon_proto::local_api::ids::SessionId;
 use armageddon_proto::{
     BridgeId, ErrorDetail, RequestId, RequestOutcome, Timestamp, jcs, requests::RequestStatus,
     vocab::RequestKind,
 };
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::{Map, Value};
 
 use super::events::{EVENT_COLUMNS, read_event};
 use super::time::{from_ns, to_ns};
-use super::{Store, StoreError, StoredEvent, now_ns};
+use super::{AgentsError, Store, StoreError, StoredEvent, agents, now_ns};
 
 /// A request about to be sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +119,141 @@ pub enum Recorded {
 const COLUMNS: &str = "request_id, bridge_id, kind, params, deadline, state, created_at, sent_at,
      finished_at, error, outcome_status, outcome_at, events, result, result_valid, result_problem";
 
+/// Only a newly created request should be sent to the bridge.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentRequestStart {
+    Created,
+    Pending(RequestId),
+}
+
+/// What the host needs to resume one wait. Match the request id as well as the key,
+/// since another read may reuse the key after this one settled.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentAnswer {
+    pub session: SessionId,
+    pub key: String,
+    pub request: StoredRequest,
+}
+
+/// Changed public requests and first resolutions to carry to the host in this store job.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RequestChanges {
+    pub ids: Vec<RequestId>,
+    pub answers: Vec<AgentAnswer>,
+}
+
+pub(super) const PENDING: &str = "SELECT {COLUMNS} FROM requests
+    WHERE agent_session = ?1 AND agent_key = ?2 AND state IN ('created', 'sent')";
+pub(super) const LAST_CALL: &str = "SELECT {COLUMNS}, agent_ended_at, agent_error FROM requests
+    WHERE agent_session = ?1 AND agent_key = ?2 ORDER BY rowid DESC LIMIT 1";
+pub(super) const RUNNING: &str =
+    "SELECT 1 FROM agent_runs WHERE session_seq = ?1 AND ended_at IS NULL";
+pub(super) const FAILED: &str = "UPDATE requests SET state = 'failed', finished_at = ?2, error = ?3,
+    agent_ended_at = CASE WHEN agent_session IS NOT NULL THEN ?2 END,
+    agent_error = CASE WHEN agent_session IS NOT NULL THEN ?3 END
+    WHERE request_id = ?1 AND state IN ('created', 'sent') RETURNING request_id, agent_session, agent_key";
+pub(super) const EXPIRED: &str = "UPDATE requests SET state = 'expired', finished_at = ?1,
+    agent_ended_at = CASE WHEN agent_session IS NOT NULL THEN ?1 END
+    WHERE state IN ('created', 'sent') AND deadline <= ?1 RETURNING request_id, agent_session, agent_key";
+pub(super) const PRIOR: &str =
+    "SELECT bridge_id, outcome, agent_session, agent_key, state IN ('created', 'sent')
+    FROM requests WHERE request_id = ?1";
+
+pub(super) fn sql(query: &str) -> String {
+    query.replace("{COLUMNS}", COLUMNS)
+}
+
+fn insert(
+    conn: &Connection,
+    request: &NewRequest,
+    owner: Option<(&SessionId, &str)>,
+    now: jiff::Timestamp,
+) -> Result<(), StoreError> {
+    let now = now_ns(now)?;
+    let deadline = to_ns(request.deadline).ok_or(StoreError::Clock(request.deadline))?;
+    let params =
+        serde_json::to_string(&request.params).map_err(|e| StoreError::decode("params", e))?;
+    conn.execute(
+        "INSERT INTO requests (request_id, bridge_id, kind, params, deadline, state, created_at, agent_session, agent_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'created', ?6, ?7, ?8)",
+        params![
+            request.id.as_str(),
+            request.bridge.as_str(),
+            request.kind.as_str(),
+            params,
+            deadline,
+            now,
+            owner.map(|(s, _)| s.as_str()),
+            owner.map(|(_, k)| k)
+        ],
+    )?;
+    Ok(())
+}
+
+impl RequestChanges {
+    fn record(
+        &mut self,
+        tx: &Transaction<'_>,
+        id: RequestId,
+        session: Option<String>,
+        key: Option<String>,
+    ) -> Result<(), StoreError> {
+        if let Some(session) = session {
+            let session =
+                SessionId::try_from(session).map_err(|e| StoreError::decode("session", e))?;
+            let key = key.ok_or_else(|| StoreError::decode("request", "missing agent key"))?;
+            let request = lookup(tx, &id)?
+                .ok_or_else(|| StoreError::decode("request", "missing after update"))?;
+            let answer = AgentAnswer {
+                session,
+                key,
+                request,
+            };
+            agents::fetched::capture(tx, &answer)?;
+            self.answers.push(answer);
+        }
+        self.ids.push(id);
+        Ok(())
+    }
+}
+
+fn resolve(
+    conn: &mut Connection,
+    statement: &str,
+    bindings: impl rusqlite::Params,
+) -> Result<RequestChanges, StoreError> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut changes = RequestChanges::default();
+    {
+        let mut stmt = tx.prepare_cached(statement)?;
+        let mut rows = stmt.query(bindings)?;
+        while let Some(row) = rows.next()? {
+            let id = RequestId::try_from(row.get::<_, String>(0)?)
+                .map_err(|e| StoreError::decode("request id", e))?;
+            changes.record(&tx, id, row.get(1)?, row.get(2)?)?;
+        }
+    }
+    tx.commit()?;
+    Ok(changes)
+}
+
+fn lookup(conn: &Connection, id: &RequestId) -> Result<Option<StoredRequest>, StoreError> {
+    conn.prepare_cached(&format!(
+        "SELECT {COLUMNS} FROM requests WHERE request_id = ?1"
+    ))?
+    .query_row([id.as_str()], |row| Ok(read_request(row)))
+    .optional()?
+    .transpose()
+}
+
+struct Prior {
+    bridge: String,
+    canonical: Option<String>,
+    session: Option<String>,
+    key: Option<String>,
+    pending: bool,
+}
+
 impl Store {
     /// Keeps a request before it is sent, `created`.
     pub fn new_request(
@@ -125,23 +261,85 @@ impl Store {
         request: &NewRequest,
         now: jiff::Timestamp,
     ) -> Result<(), StoreError> {
-        let now = now_ns(now)?;
-        let deadline = to_ns(request.deadline).ok_or(StoreError::Clock(request.deadline))?;
-        let params =
-            serde_json::to_string(&request.params).map_err(|e| StoreError::decode("params", e))?;
-        self.conn.execute(
-            "INSERT INTO requests (request_id, bridge_id, kind, params, deadline, state, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'created', ?6)",
-            params![
-                request.id.as_str(),
-                request.bridge.as_str(),
-                request.kind.as_str(),
-                params,
-                deadline,
-                now
-            ],
-        )?;
-        Ok(())
+        insert(&self.conn, request, None, now)
+    }
+
+    /// Start a read on behalf of a running session. A retry of a pending read gets
+    /// its original id, even if the process has since ended.
+    pub fn new_agent_request(
+        &mut self,
+        request: &NewRequest,
+        session: &SessionId,
+        key: &str,
+        now: jiff::Timestamp,
+    ) -> Result<AgentRequestStart, AgentsError> {
+        if key.len() != 64
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(AgentsError::Invalid {
+                path: "key",
+                message: "expected 64 lowercase hex digits".into(),
+            });
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let seq = agents::known_session(&tx, session)?;
+        let pending = tx
+            .prepare_cached(&sql(PENDING))?
+            .query_row(params![session.as_str(), key], |row| Ok(read_request(row)))
+            .optional()?
+            .transpose()?;
+        if let Some(pending) = pending {
+            if pending.bridge != request.bridge
+                || pending.kind != request.kind
+                || pending.params != request.params
+            {
+                return Err(AgentsError::Conflict(
+                    "a different request is pending for this key".into(),
+                ));
+            }
+            return Ok(AgentRequestStart::Pending(pending.id));
+        }
+        if !tx.prepare_cached(RUNNING)?.exists([seq])? {
+            return Err(AgentsError::Conflict(
+                "no run is open for this session".into(),
+            ));
+        }
+        insert(&tx, request, Some((session, key)), now)?;
+        tx.commit()?;
+        Ok(AgentRequestStart::Created)
+    }
+
+    /// Recover the latest wait under this key. A public outcome can arrive after a
+    /// local failure or expiry. The session still receives the original resolution.
+    pub fn agent_request(
+        &self,
+        session: &SessionId,
+        key: &str,
+    ) -> Result<Option<StoredRequest>, AgentsError> {
+        let mut stmt = self.conn.prepare_cached(&sql(LAST_CALL))?;
+        let mut rows = stmt.query(params![session.as_str(), key])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        let mut request = read_request(row)?;
+        if let Some(at) = row.get::<_, Option<i64>>(16)? {
+            request.finished_at = Some(from_ns(at));
+            request.outcome = None;
+            request.error = row
+                .get::<_, Option<String>>(17)?
+                .map(|e| serde_json::from_str(&e).map_err(|e| StoreError::decode("agent error", e)))
+                .transpose()?;
+            request.state = if request.error.is_some() {
+                RequestState::Failed
+            } else {
+                RequestState::Expired
+            };
+        }
+        Ok(Some(request))
     }
 
     /// The bridge took it: `sent`, unless it has moved on already.
@@ -162,29 +360,36 @@ impl Store {
         error: &ErrorDetail,
         now: jiff::Timestamp,
     ) -> Result<(), StoreError> {
+        self.request_failed_with_changes(id, error, now).map(|_| ())
+    }
+
+    /// A delivery failure wins only while the request still waits.
+    pub fn request_failed_with_changes(
+        &mut self,
+        id: &RequestId,
+        error: &ErrorDetail,
+        now: jiff::Timestamp,
+    ) -> Result<RequestChanges, StoreError> {
         let error = serde_json::to_string(error).map_err(|e| StoreError::decode("error", e))?;
-        self.conn.execute(
-            "UPDATE requests SET state = 'failed', finished_at = ?2, error = ?3
-             WHERE request_id = ?1 AND state IN ('created', 'sent')",
+        resolve(
+            &mut self.conn,
+            FAILED,
             params![id.as_str(), now_ns(now)?, error],
-        )?;
-        Ok(())
+        )
     }
 
     /// Marks `expired` every request still `created` or `sent` whose deadline is at or before
     /// `now`, and gives their ids.
     pub fn expire_requests(&mut self, now: jiff::Timestamp) -> Result<Vec<RequestId>, StoreError> {
-        let now = now_ns(now)?;
-        let mut stmt = self.conn.prepare_cached(
-            "UPDATE requests SET state = 'expired', finished_at = ?1
-             WHERE state IN ('created', 'sent') AND deadline <= ?1
-             RETURNING request_id",
-        )?;
-        let ids = stmt
-            .query_map(params![now], |row| row.get::<_, String>(0))?
-            .map(|id| RequestId::try_from(id?).map_err(|e| StoreError::decode("request id", e)))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(ids)
+        Ok(self.expire_requests_with_changes(now)?.ids)
+    }
+
+    /// Expiries with the agent waits they ended, for the daemon's sweeper.
+    pub fn expire_requests_with_changes(
+        &mut self,
+        now: jiff::Timestamp,
+    ) -> Result<RequestChanges, StoreError> {
+        resolve(&mut self.conn, EXPIRED, [now_ns(now)?])
     }
 
     /// The earliest deadline of a request still `created` or `sent`.
@@ -214,24 +419,45 @@ impl Store {
         check: &ResultCheck,
         now: jiff::Timestamp,
     ) -> Result<Recorded, StoreError> {
+        Ok(self
+            .record_outcome_with_changes(bridge, outcome, check, now)?
+            .0)
+    }
+
+    /// Keep the public outcome and, only on the first resolution, answer the agent and
+    /// capture its checked object in the same transaction.
+    pub fn record_outcome_with_changes(
+        &mut self,
+        bridge: &BridgeId,
+        outcome: &RequestOutcome,
+        check: &ResultCheck,
+        now: jiff::Timestamp,
+    ) -> Result<(Recorded, RequestChanges), StoreError> {
+        let mut changes = RequestChanges::default();
         let now = now_ns(now)?;
         let canonical = serde_json::to_value(outcome)
             .map_err(|e| StoreError::decode("outcome", e))
             .and_then(|v| jcs::to_string(&v).map_err(|e| StoreError::decode("outcome", e)))?;
-        let tx = self.conn.transaction()?;
-        let found: Option<(String, Option<String>)> = tx
-            .query_row(
-                "SELECT bridge_id, outcome FROM requests WHERE request_id = ?1",
-                params![outcome.request_id.as_str()],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let found = tx
+            .query_row(PRIOR, params![outcome.request_id.as_str()], |row| {
+                Ok(Prior {
+                    bridge: row.get(0)?,
+                    canonical: row.get(1)?,
+                    session: row.get(2)?,
+                    key: row.get(3)?,
+                    pending: row.get(4)?,
+                })
+            })
             .optional()?;
         let recorded = match found {
             None => Recorded::Unknown,
-            Some((owner, _)) if owner != bridge.as_str() => Recorded::Unknown,
-            Some((_, Some(stored))) if stored == canonical => Recorded::Duplicate,
-            Some((_, Some(_))) => Recorded::Conflict,
-            Some((_, None)) => {
+            Some(row) if row.bridge != bridge.as_str() => Recorded::Unknown,
+            Some(row) if row.canonical.as_ref() == Some(&canonical) => Recorded::Duplicate,
+            Some(row) if row.canonical.is_some() => Recorded::Conflict,
+            Some(row) => {
                 let at = to_ns(outcome.at).ok_or(StoreError::Clock(outcome.at))?;
                 let (state, error) = match outcome.status {
                     RequestStatus::Completed => ("completed", None),
@@ -275,22 +501,17 @@ impl Store {
                         problem
                     ],
                 )?;
+                let session = if row.pending { row.session } else { None };
+                changes.record(&tx, outcome.request_id.clone(), session, row.key)?;
                 Recorded::Stored
             }
         };
         tx.commit()?;
-        Ok(recorded)
+        Ok((recorded, changes))
     }
 
     pub fn request(&self, id: &RequestId) -> Result<Option<StoredRequest>, StoreError> {
-        self.conn
-            .query_row(
-                &format!("SELECT {COLUMNS} FROM requests WHERE request_id = ?1"),
-                params![id.as_str()],
-                |row| Ok(read_request(row)),
-            )
-            .optional()?
-            .transpose()
+        lookup(&self.conn, id)
     }
 
     /// The kinds of those of `ids` that are `bridge`'s requests.

@@ -4,10 +4,12 @@
 
 use armageddon_proto::Timestamp;
 use armageddon_proto::local_api::ids::SessionId;
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use armageddon_proto::local_api::proposals::ContextObject;
+use armageddon_proto::requests::ObjectResult;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 
 use super::{AgentsError, conflict, invalid, known_session, ns};
-use crate::store::{Store, StoreError};
+use crate::store::{AgentAnswer, RequestState, Store, StoreError};
 
 /// The records a run keeps, and their objects' bytes in all: past either, the oldest go.
 pub const MAX_FETCHED: i64 = 1_000;
@@ -49,6 +51,64 @@ pub(super) const OLDEST_KEPT: &str =
 pub(super) const OLDEST_DROPPED: &str =
     "SELECT seq FROM agent_fetched WHERE run_seq = ?1 AND dropped = 1 ORDER BY seq LIMIT 1";
 
+pub(super) const LATEST_RUN: &str = "SELECT s.seq, r.seq FROM agent_sessions s
+     JOIN agent_runs r ON r.session_seq = s.seq WHERE s.id = ?1 ORDER BY r.n DESC LIMIT 1";
+
+/// Only called for an agent's first resolution, while committing the outcome. A valid
+/// wire answer can still be unusable as context. It must settle the request either way.
+pub(in crate::store) fn capture(
+    tx: &Transaction<'_>,
+    answer: &AgentAnswer,
+) -> Result<(), StoreError> {
+    let request = &answer.request;
+    if request.state != RequestState::Completed || request.kind.as_str() != "object" {
+        return Ok(());
+    }
+    let Some(fetched_at) = request.finished_at else {
+        return Ok(());
+    };
+    let Some(object) = request
+        .outcome
+        .as_ref()
+        .and_then(|o| o.result.as_ref())
+        .and_then(|v| serde_json::from_value::<ObjectResult>(v.clone()).ok())
+    else {
+        return Ok(());
+    };
+    let name = object.r#ref.as_str();
+    if name.len() > MAX_REF_BYTES
+        || request.params.get("ref").and_then(|v| v.as_str()) != Some(name)
+    {
+        return Ok(());
+    }
+    let context = ContextObject {
+        bridge: request.bridge.clone(),
+        fetched_at,
+        object,
+    };
+    let Ok(json) = serde_json::to_string(&context) else {
+        return Ok(());
+    };
+    if i64::try_from(json.len()).unwrap_or(i64::MAX) > MAX_FETCHED_BYTES {
+        return Ok(());
+    }
+    let Some((session, run)) = tx
+        .prepare_cached(LATEST_RUN)?
+        .query_row([answer.session.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?
+    else {
+        return Ok(());
+    };
+    Store::keep_fetched(
+        tx,
+        session,
+        run,
+        context.object.r#ref.as_str(),
+        &Fetched::Object(json),
+        fetched_at,
+    )
+}
+
 impl Store {
     /// Records what the run `run` (under way) fetched, as `r#ref`. Past the run's
     /// [`MAX_FETCHED`] records or [`MAX_FETCHED_BYTES`], its oldest are dropped. An object
@@ -63,12 +123,10 @@ impl Store {
         if r#ref.is_empty() || r#ref.len() > MAX_REF_BYTES {
             return Err(invalid("ref", format!("1 to {MAX_REF_BYTES} bytes")));
         }
-        let (kind, object, event, bytes) = match what {
-            Fetched::Object(json) => ("object", Some(json.as_str()), None, json.len()),
-            Fetched::Event(rowid) => ("event", None, Some(*rowid), 0),
-        };
-        let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
-        if bytes > MAX_FETCHED_BYTES {
+        if let Fetched::Object(json) = what
+            && let bytes = i64::try_from(json.len()).unwrap_or(i64::MAX)
+            && bytes > MAX_FETCHED_BYTES
+        {
             return Err(invalid(
                 "object",
                 format!("{bytes} bytes; a run keeps at most {MAX_FETCHED_BYTES}"),
@@ -89,6 +147,24 @@ impl Store {
         if !open {
             return Err(conflict("the run has ended"));
         }
+        Self::keep_fetched(&tx, session_seq, run_seq, r#ref, what, at)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn keep_fetched(
+        tx: &Transaction<'_>,
+        session_seq: i64,
+        run_seq: i64,
+        r#ref: &str,
+        what: &Fetched,
+        at: Timestamp,
+    ) -> Result<(), StoreError> {
+        let (kind, object, event, bytes) = match what {
+            Fetched::Object(json) => ("object", Some(json.as_str()), None, json.len()),
+            Fetched::Event(rowid) => ("event", None, Some(*rowid), 0),
+        };
+        let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
         tx.prepare_cached(
             "INSERT INTO agent_fetched (session_seq, run_seq, ref, kind, object, event_rowid,
                bytes, at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -143,7 +219,6 @@ impl Store {
             "UPDATE agent_runs SET kept_n = ?2, kept_bytes = ?3, dropped_n = ?4 WHERE seq = ?1",
         )?
         .execute(params![run_seq, n, total, dropped])?;
-        tx.commit()?;
         Ok(())
     }
 

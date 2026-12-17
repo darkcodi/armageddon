@@ -14,10 +14,11 @@
 
 pub(super) mod asks;
 mod entries;
-mod fetched;
+pub(super) mod fetched;
 mod ledger;
 mod runs;
 mod sessions;
+mod settings;
 pub(super) mod triage;
 
 #[cfg(test)]
@@ -106,6 +107,6 @@ fn session_seq(conn: &Connection, id: &SessionId) -> Result<Option<i64>, StoreEr
         .optional()?)
 }
 
-fn known_session(conn: &Connection, id: &SessionId) -> Result<i64, AgentsError> {
+pub(super) fn known_session(conn: &Connection, id: &SessionId) -> Result<i64, AgentsError> {
     session_seq(conn, id)?.ok_or(AgentsError::NotFound("session"))
 }

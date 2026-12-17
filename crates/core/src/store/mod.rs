@@ -37,11 +37,14 @@ pub use agents::{
     TRIAGE_KEPT_NS, TriageWrite,
 };
 pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
-pub use events::{Revision, StoredEvent};
+pub use events::{EventsReceipt, Revision, StoredEvent};
 pub use lapses::{BridgeLag, FLAP_NS};
 pub use proposals::{AgentProposed, Approved, CallError, PayloadCheck, WATCH_GRACE, WATCH_LIFE};
 pub use report::ScopeNow;
-pub use requests::{NewRequest, Recorded, RequestState, ResultCheck, StoredOutcome, StoredRequest};
+pub use requests::{
+    AgentAnswer, AgentRequestStart, NewRequest, Recorded, RequestChanges, RequestState,
+    ResultCheck, StoredOutcome, StoredRequest,
+};
 pub use scans::{Coverage, ScansReceipt, StoredHello};
 pub use search::{DEFAULT_LIMIT, MAX_LIMIT, SearchQuery};
 

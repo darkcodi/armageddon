@@ -1,0 +1,80 @@
+use super::workstreams_migration::{columns, rows, schema, tables};
+use super::*;
+use crate::store::NewRequest;
+use crate::store::schema::MIGRATIONS;
+use rusqlite::Connection;
+
+pub(super) const UNDO_V16: &str = "
+    DROP TRIGGER requests_agent_end;
+    DROP TRIGGER requests_agent_binding;
+    DROP INDEX requests_agent_calls;
+    DROP INDEX requests_agent_pending;
+    ALTER TABLE requests DROP COLUMN agent_error;
+    ALTER TABLE requests DROP COLUMN agent_ended_at;
+    ALTER TABLE requests DROP COLUMN agent_key;
+    ALTER TABLE requests DROP COLUMN agent_session;
+    DROP INDEX events_by_thread;
+    DROP TRIGGER agent_settings_on_removal;
+    DROP TABLE agent_investigator_ask;
+    DROP TABLE agent_settings;
+    PRAGMA user_version = 15;";
+
+#[test]
+fn a_v15_database_keeps_every_row_and_gives_no_request_an_agent() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v15.db");
+    let request = NewRequest {
+        id: "req_01JFAX7Z9Y8X7W6V5U4T3S2R01".parse().unwrap(),
+        bridge: bridge("slack"),
+        kind: "search".parse().unwrap(),
+        params: json!({"query":"ping"}).as_object().unwrap().clone(),
+        deadline: t("12:00").into(),
+    };
+    let before = {
+        let mut store = Store::open(&path).unwrap();
+        populate(&mut store);
+        let session = super::agent::drafter(&mut store, "11:11", None);
+        store
+            .start_run(&session.id, "run", t("11:11").into())
+            .unwrap();
+        store.new_request(&request, t("11:12")).unwrap();
+        store.request_sent(&request.id, t("11:13")).unwrap();
+        store.request(&request.id).unwrap().unwrap()
+    };
+    let mut kept = Vec::new();
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(UNDO_V16).unwrap();
+        let fresh = Connection::open_in_memory().unwrap();
+        for step in &MIGRATIONS[..15] {
+            fresh.execute_batch(step).unwrap();
+        }
+        assert_eq!(schema(&conn), schema(&fresh));
+        for table in tables(&conn) {
+            let cols = columns(&conn, &table, "main");
+            kept.push((table.clone(), cols.clone(), rows(&conn, &table, &cols)));
+        }
+    }
+    let mut store = Store::open(&path).unwrap();
+    let fresh = Store::open_in_memory().unwrap();
+    assert_eq!(schema(store.connection()), schema(fresh.connection()));
+    assert_eq!(
+        store.agent_settings().unwrap(),
+        fresh.agent_settings().unwrap()
+    );
+    for (table, cols, data) in kept {
+        assert_eq!(rows(store.connection(), &table, &cols), data, "{table}");
+    }
+    assert!(
+        !store
+            .connection()
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    assert_eq!(store.request(&request.id).unwrap().unwrap(), before);
+    let changes = store.expire_requests_with_changes(t("12:00")).unwrap();
+    assert_eq!(changes.ids, [request.id]);
+    assert!(changes.answers.is_empty());
+}

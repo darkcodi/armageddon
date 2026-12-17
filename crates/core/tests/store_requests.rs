@@ -284,3 +284,25 @@ fn a_request_s_events_are_found_by_its_id() {
     assert_eq!(kinds.len(), 1);
     assert_eq!(kinds[&r].as_str(), "object");
 }
+
+#[test]
+fn wire_public_requests_name_their_changes_without_agent_answers() {
+    let mut store = Store::open_in_memory().unwrap();
+    let r = new(&mut store, 1, "jira", "10:15");
+    let changes = store
+        .request_failed_with_changes(
+            &r,
+            &ErrorDetail::new(ErrorCode::Unavailable, "refused"),
+            now("10:01"),
+        )
+        .unwrap();
+    assert_eq!(changes.ids, std::slice::from_ref(&r));
+    assert!(changes.answers.is_empty());
+    let late = outcome(1, json!({"result":{"ref":"jira:issue:PAY-1"}}));
+    let (recorded, changes) = store
+        .record_outcome_with_changes(&bridge("jira"), &late, &ResultCheck::Valid, now("10:06"))
+        .unwrap();
+    assert_eq!(recorded, Recorded::Stored);
+    assert_eq!(changes.ids, [r]);
+    assert!(changes.answers.is_empty());
+}

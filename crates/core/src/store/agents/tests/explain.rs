@@ -165,3 +165,45 @@ fn the_current_sessions_are_read_from_their_index_alone() {
         ["SCAN agent_sessions USING COVERING INDEX agent_sessions_current"]
     );
 }
+
+#[test]
+fn wire_reads_are_indexed_and_thread_events_are_already_in_reply_order() {
+    use super::super::settings;
+    use crate::store::{events, requests};
+    let store = Store::open_in_memory().unwrap();
+    let sql = events::THREAD.replace("{EVENT_COLUMNS}", EVENT_COLUMNS);
+    let thread = plan(&store, &sql, &[&"slack", &"thread", &30]);
+    assert_eq!(thread.len(), 1, "{thread:?}");
+    assert!(
+        thread[0].starts_with("SEARCH e USING INDEX events_by_thread"),
+        "{thread:?}"
+    );
+    assert!(
+        thread[0].contains("bridge_id=? AND subject=?"),
+        "{thread:?}"
+    );
+    let pending = requests::sql(requests::PENDING);
+    let last = requests::sql(requests::LAST_CALL);
+    let queries: [(&str, Vec<&dyn rusqlite::ToSql>); 10] = [
+        (settings::GET, vec![]),
+        (settings::REGISTERED, vec![&"bridge"]),
+        (settings::PUT, vec![&0, &"json"]),
+        (requests::RUNNING, vec![&1]),
+        (&pending, vec![&"s", &"key"]),
+        (&last, vec![&"s", &"key"]),
+        (requests::PRIOR, vec![&"request"]),
+        (requests::FAILED, vec![&"id", &0, &"error"]),
+        (requests::EXPIRED, vec![&0]),
+        (fetched::LATEST_RUN, vec![&"s"]),
+    ];
+    for (query, params) in queries {
+        let steps = plan(&store, query, &params);
+        assert!(
+            !steps.is_empty() && steps.iter().all(|s| s.starts_with("SEARCH")),
+            "{query}: {steps:?}"
+        );
+    }
+    let all = plan(&store, settings::ASK, &[]);
+    assert_eq!(all.len(), 1);
+    assert!(all[0].contains("USING COVERING INDEX"), "{all:?}");
+}

@@ -3,8 +3,11 @@
 //!
 //! Money is whole micro-dollars: 380,000 is $0.38.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
+use crate::BridgeId;
 use crate::error::Problem;
 
 use crate::local_api::ids::ModelName;
@@ -29,6 +32,10 @@ pub struct AgentSettings {
     /// Each role once, in [`AgentRole::ALL`]'s order.
     pub roles: Vec<RoleSettings>,
     pub total: TotalSettings,
+    /// Ask the person before an investigator reads these bridges. Other bridges allow
+    /// all investigator reads, including searches. Sorted by bridge id on output.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub investigator_ask: Vec<BridgeId>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -69,6 +76,16 @@ impl PutAgentSettings {
     pub fn check(&self) -> Result<(), Vec<Problem>> {
         let mut problems = Vec::new();
         let s = &self.settings;
+        if s.roles.len() > AgentRole::ALL.len() {
+            return Err(vec![Problem::new("settings.roles", "each role once")]);
+        }
+        let mut seen = BTreeSet::new();
+        if s.investigator_ask.iter().any(|id| !seen.insert(id)) {
+            problems.push(Problem::new(
+                "settings.investigator_ask",
+                "each bridge once",
+            ));
+        }
         for (i, role) in s.roles.iter().enumerate() {
             let at = format!("settings.roles.{i}");
             if s.roles[..i].iter().any(|r| r.role == role.role) {

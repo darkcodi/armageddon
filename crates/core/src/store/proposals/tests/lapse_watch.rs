@@ -842,6 +842,10 @@ fn an_early_v14_wake_moves_to_the_declarations_deadline_once() {
             at("15T09:50:00"),
             declared,
         );
+        store
+            .conn
+            .execute_batch(super::wire_migration::UNDO_V16)
+            .unwrap();
         store.conn.execute_batch(UNDO_V15).unwrap();
         // V14 used 09:50 + three five-minute intervals + 1 ns.
         store
@@ -941,6 +945,7 @@ fn a_version_14_database_is_watched_since_each_registration() {
     };
     let before = {
         let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(super::wire_migration::UNDO_V16).unwrap();
         conn.execute_batch(UNDO_V15).unwrap();
         let fresh = Connection::open_in_memory().unwrap();
         for step in &MIGRATIONS[..14] {

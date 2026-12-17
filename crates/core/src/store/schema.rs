@@ -4,7 +4,7 @@
 
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
-    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15,
+    V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1129,4 +1129,46 @@ BEGIN SELECT RAISE(ABORT, 'an action''s orphaning is never undone'); END;
 const V15: &str = r#"
 ALTER TABLE bridges ADD COLUMN watched_since INTEGER NOT NULL DEFAULT 0;
 UPDATE bridges SET watched_since = created_at;
+"#;
+
+/// Version 16 (M6-core-wire). Settings start at the governor defaults. Removing even a
+/// defaulted bridge invalidates old settings forms before another bridge can reuse its id.
+/// The drafter reads one thread in ReplyRun order. Agent requests keep the host's wait key.
+/// An expiry or delivery failure ends that wait permanently, even when a late bridge outcome
+/// changes the public request (SPEC §13.3). Only those two ends need a separate snapshot.
+const V16: &str = r#"
+CREATE TABLE agent_settings (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  revision INTEGER NOT NULL CHECK (revision BETWEEN 0 AND 4294967295),
+  limits TEXT
+) STRICT;
+INSERT INTO agent_settings (singleton, revision) VALUES (1, 0);
+CREATE TABLE agent_investigator_ask (
+  bridge_id TEXT PRIMARY KEY REFERENCES bridges (bridge_id) ON DELETE CASCADE
+) STRICT;
+CREATE TRIGGER agent_settings_on_removal AFTER DELETE ON bridges
+BEGIN
+  UPDATE agent_settings SET revision = revision + 1 WHERE singleton = 1;
+END;
+
+CREATE INDEX events_by_thread ON events (bridge_id, subject, occurred_at, id) WHERE deleted = 0;
+
+ALTER TABLE requests ADD COLUMN agent_session TEXT REFERENCES agent_sessions (id);
+ALTER TABLE requests ADD COLUMN agent_key TEXT
+  CHECK ((agent_session IS NULL) = (agent_key IS NULL))
+  CHECK (length(agent_key) = 64 AND agent_key NOT GLOB '*[^0-9a-f]*');
+ALTER TABLE requests ADD COLUMN agent_ended_at INTEGER
+  CHECK (agent_ended_at IS NULL OR agent_session IS NOT NULL);
+ALTER TABLE requests ADD COLUMN agent_error TEXT
+  CHECK (agent_error IS NULL OR agent_ended_at IS NOT NULL);
+CREATE UNIQUE INDEX requests_agent_pending ON requests (agent_session, agent_key)
+  WHERE agent_session IS NOT NULL AND state IN ('created', 'sent');
+CREATE INDEX requests_agent_calls ON requests (agent_session, agent_key)
+  WHERE agent_session IS NOT NULL;
+CREATE TRIGGER requests_agent_binding BEFORE UPDATE OF agent_session, agent_key ON requests
+WHEN NEW.agent_session IS NOT OLD.agent_session OR NEW.agent_key IS NOT OLD.agent_key
+BEGIN SELECT RAISE(ABORT, 'a request keeps its session and key'); END;
+CREATE TRIGGER requests_agent_end BEFORE UPDATE OF agent_ended_at, agent_error ON requests
+WHEN OLD.agent_ended_at IS NOT NULL
+BEGIN SELECT RAISE(ABORT, 'a request keeps its first resolution'); END;
 "#;

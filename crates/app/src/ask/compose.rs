@@ -66,6 +66,37 @@ impl Panel {
 }
 
 impl Shell {
+    // Leaving a lost turn is local, even when the assistant is no longer
+    // available. Never turn the frozen words into a new sendable draft.
+    pub(super) fn ask_discard(
+        &mut self,
+        visit: u64,
+        key: &armageddon_proto::OpaqueId,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_ask(w, cx) {
+            return;
+        }
+        let Some(p) = self.ask.as_mut().filter(|p| {
+            p.open
+                && p.visit == visit
+                && !p.sending
+                && p.evidence.is_none()
+                && p.pending.as_ref().is_some_and(|q| &q.key == key)
+        }) else {
+            return;
+        };
+        p.pending = None;
+        p.error = None;
+        p.input.update(cx, |i, cx| {
+            i.set_value("", w, cx);
+            i.set_disabled(false, cx);
+        });
+        p.input.focus_handle(cx).focus(w, cx);
+        cx.notify();
+    }
+
     pub(super) fn ask_send(&mut self, retry: bool, w: &mut Window, cx: &mut Context<Self>) {
         if !self.can_ask(w, cx) {
             return;
@@ -162,6 +193,8 @@ impl Shell {
                             p.pending = None;
                             p.input.update(cx, |i, cx| i.set_disabled(false, cx));
                             p.error = Some(crate::api::words::call_error(&e));
+                        } else if retry && refused(&e) {
+                            p.error = Some("Retry refused. Original delivery is still uncertain.");
                         }
                     }
                     // Malformed success, timeouts and lost replies all keep

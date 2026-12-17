@@ -158,13 +158,14 @@ impl Shell {
             .w_full(),
         );
         let retry = p.pending.is_some() && !p.sending;
+        let pending_key = p.pending.as_ref().map(|q| q.key.clone());
         let stale = p.chip.is_some() && p.chip != self.ask_context(cx) && !retry;
         let blocked = p.blocked(cx);
         let working = p.working(cx);
         let note = blocked.or(if stale {
             Some("Selection changed. Clear the context to ask without it.")
         } else if retry {
-            Some("Delivery uncertain. Retry sends this exact question once.")
+            Some(p.error.unwrap_or("Delivery uncertain."))
         } else {
             p.error.or_else(|| {
                 p.read.current(cx).and_then(|a| match a.head.state {
@@ -211,7 +212,11 @@ impl Shell {
                     .hover(|s| s.bg(t.primary_hover))
                     .on_click(cx.listener(move |s, e: &gpui::ClickEvent, w, cx| {
                         if e.click_count() > 1
-                            || !s.ask.as_ref().is_some_and(|p| p.open && p.stamp() == stamp)
+                            || !s.ask.as_ref().is_some_and(|p| {
+                                p.open
+                                    && p.stamp() == stamp
+                                    && p.pending.as_ref().map(|q| &q.key) == pending_key.as_ref()
+                            })
                         {
                             return;
                         }
@@ -240,6 +245,43 @@ impl Shell {
                     ))
                 },
             );
+        if let Some(q) = p.pending.as_ref().filter(|_| retry) {
+            let key = q.key.clone();
+            let discard = text(13., 500, t.foreground, "Start fresh")
+                .id("ask-discard")
+                .debug_selector(|| "ask-discard".into())
+                .key_context("AskDiscard")
+                .focusable()
+                .tab_stop(true)
+                .focus_ring(cx)
+                .cursor_pointer()
+                .rounded(px(8.))
+                .px(px(10.))
+                .py(px(4.))
+                .bg(t.secondary)
+                .hover(|s| s.bg(t.secondary_hover))
+                .on_click(cx.listener(move |s, e: &gpui::ClickEvent, w, cx| {
+                    if e.click_count() <= 1 {
+                        s.ask_discard(stamp.visit, &key, w, cx)
+                    }
+                }));
+            return Some(panel
+                .child(div()
+                    .id("ask-frozen")
+                    .debug_selector(|| "ask-frozen".into())
+                    .flex_none()
+                    .max_h(px(100.))
+                    .overflow_y_scroll()
+                    .rounded(px(10.))
+                    .p(px(10.))
+                    .bg(t.background)
+                    .child(text(13., 400, t.foreground, visible(&p.input.read(cx).value()))))
+                .child(text(12., 400, muted,
+                    "Starting fresh clears this question. It won’t cancel a question already delivered.")
+                    .flex_none().py(px(8.)))
+                .child(h_flex().flex_none().justify_end().gap(px(8.)).child(discard).child(button))
+                .into_any_element());
+        }
         Some(
             panel
                 .child(

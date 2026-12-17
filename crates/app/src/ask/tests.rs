@@ -385,32 +385,29 @@ fn disconnected_first_turn_can_only_retry_the_original_question(cx: &mut TestApp
         empty(f);
         f.silence(ASK)
     });
-    r.start(cx);
-    r.type_question(cx);
-    key(cx, "enter", false);
-    wait(cx, |_| r.requests(ASK).len() == 1);
-    r.fake.hang_up();
-    wait(cx, |cx| {
-        r.panel(cx, |p, _| p.read.connection.is_none() && !p.sending)
-    });
+    lose_question(&r, cx);
     session(&r.fake, "idle");
-    r.fake.answer_with(
-        ASK,
-        Response::ok(
-            0,
-            &json!({"session":ID,"entry":entry(9,"you","What changed?")}),
-        )
-        .unwrap(),
-    );
     cx.executor().advance_clock(Duration::from_secs(2));
     wait(cx, |cx| r.panel(cx, |p, cx| p.read.current(cx).is_some()));
     key(cx, "enter", true);
     assert_eq!(r.requests(ASK).len(), 1);
+    let (visit, key) = r.panel(cx, |p, _| {
+        (p.visit, p.pending.as_ref().unwrap().key.clone())
+    });
     click(cx, "ask-submit");
-    wait(cx, |cx| r.panel(cx, |p, _| p.pending.is_none()));
+    wait(cx, |_| r.requests(ASK).len() == 2);
+    assert!(cx.debug_bounds("ask-discard").is_none());
+    // A handler captured before the retry cannot discard a receipt in flight.
+    r.shell
+        .update_in(cx, |s, w, cx| s.ask_discard(visit, &key, w, cx));
+    assert!(r.panel(cx, |p, _| p.sending && p.pending.is_some()));
     let calls = r.requests(ASK);
     assert_eq!(calls.len(), 2);
     assert_eq!(calls[0].params, calls[1].params);
+    r.send(
+        json!({"id":calls[1].id,"result":{"session":ID,"entry":entry(9,"you","What changed?")}}),
+    );
+    wait(cx, |cx| r.panel(cx, |p, _| p.pending.is_none()));
     assert!(r.panel(cx, |p, cx| p.input.read(cx).value().is_empty()));
 }
 #[gpui::test]
@@ -682,4 +679,94 @@ fn entering_agents_releases_the_slot_and_preserves_the_question(cx: &mut TestApp
         && p.read.session.is_none()
         && !p.input.read(cx).value().is_empty()));
     assert_eq!(r.requests(LOOKUP).len(), 1);
+}
+
+fn lose_question(r: &Rig, cx: &mut VisualTestContext) {
+    r.start(cx);
+    r.type_question(cx);
+    key(cx, "enter", false);
+    wait(cx, |_| r.requests(ASK).len() == 1);
+    assert!(cx.debug_bounds("ask-discard").is_none());
+    r.fake.hang_up();
+    wait(cx, |cx| {
+        r.panel(cx, |p, _| p.read.connection.is_none() && !p.sending)
+    });
+}
+
+#[gpui::test]
+fn a_refused_retry_can_be_left_after_reopening_without_resending(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        session(f, "idle");
+        f.silence(ASK)
+    });
+    lose_question(&r, cx);
+    r.fake.answer_with(
+        ASK,
+        Response::error(
+            0,
+            ApiError::new(ApiErrorCode::Conflict, "selection changed"),
+        ),
+    );
+    cx.executor().advance_clock(Duration::from_secs(2));
+    wait(cx, |cx| r.panel(cx, |p, cx| p.read.current(cx).is_some()));
+    click(cx, "ask-submit");
+    wait(cx, |cx| {
+        r.requests(ASK).len() == 2 && r.panel(cx, |p, _| !p.sending)
+    });
+    assert_eq!(r.requests(ASK)[0].params, r.requests(ASK)[1].params);
+    assert!(r.panel(cx, |p, _| p.error.is_some()));
+    key(cx, PERIOD, false);
+    key(cx, PERIOD, false);
+    wait(cx, |cx| r.panel(cx, |p, cx| p.read.current(cx).is_some()));
+    assert!(r.panel(cx, |p, cx| p.pending.is_some()
+        && p.input.read(cx).value() == "What changed?"));
+    assert_eq!(r.requests(ASK).len(), 2);
+    click(cx, "ask-discard");
+    assert!(r.panel(cx, |p, cx| p.pending.is_none()
+        && p.input.read(cx).value().is_empty()));
+    let input = r.panel(cx, |p, cx| p.input.focus_handle(cx));
+    assert!(cx.update(|w, _| input.is_focused(w)));
+    key(cx, "enter", true);
+    key(cx, "enter", false);
+    assert_eq!(r.requests(ASK).len(), 2);
+    cx.simulate_input("A fresh question");
+    assert!(r.panel(cx, |p, cx| p.input.read(cx).value() == "A fresh question"));
+    key(cx, "enter", false);
+    wait(cx, |_| r.requests(ASK).len() == 3);
+    let calls = r.requests(ASK);
+    assert_ne!(calls[0].params["key"], calls[2].params["key"]);
+    assert_eq!(calls[2].params["turn"]["text"], "A fresh question");
+}
+
+#[gpui::test]
+fn a_changed_session_allows_leaving_but_not_replaying_the_question(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        session(f, "idle");
+        f.silence(ASK)
+    });
+    cx.simulate_resize(size(px(1024.), px(680.)));
+    lose_question(&r, cx);
+    empty(&r.fake);
+    cx.executor().advance_clock(Duration::from_secs(2));
+    wait(cx, |cx| {
+        r.panel(cx, |p, _| p.read.discovered && p.read.session.is_none())
+    });
+    click(cx, "ask-submit");
+    assert_eq!(r.requests(ASK).len(), 1);
+    assert!(cx.debug_bounds("ask-discard").is_some());
+    for _ in 0..50 {
+        if cx.update(|w, _| w.context_stack().iter().any(|c| c.contains("AskDiscard"))) {
+            break;
+        }
+        key(cx, "tab", false);
+    }
+    assert!(cx.update(|w, _| w.context_stack().iter().any(|c| c.contains("AskDiscard"))));
+    key(cx, "enter", true);
+    key(cx, "space", true);
+    assert!(r.panel(cx, |p, cx| p.pending.is_some()
+        && p.input.read(cx).value() == "What changed?"));
+    key(cx, "enter", false);
+    assert!(r.panel(cx, |p, cx| p.pending.is_none()
+        && p.input.read(cx).value().is_empty()));
+    assert_eq!(r.requests(ASK).len(), 1);
 }

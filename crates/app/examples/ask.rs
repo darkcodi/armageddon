@@ -1,4 +1,5 @@
 //! A private Ask conversation. Pass --working to show the in-progress turn.
+//! With --uncertain, sending a question produces no confirmed receipt.
 #![allow(clippy::unwrap_used)]
 
 use armageddon::{
@@ -21,6 +22,13 @@ fn main() {
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
     let now = "2026-12-15T11:24:00Z".parse().unwrap();
     let working = std::env::args().any(|a| a == "--working");
+    if std::env::args().any(|a| a == "--uncertain") {
+        use armageddon_proto::local_api::wire::{ApiError, ApiErrorCode};
+        fake.answer_with(
+            "agents.ask",
+            Response::error(0, ApiError::new(ApiErrorCode::Internal, "fixture")),
+        );
+    }
     let session = "ses_01JFN00000000000ASSISTANT1";
     let topic = format!("agent:{session}");
     let entries = if working {

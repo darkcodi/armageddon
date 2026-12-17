@@ -498,6 +498,14 @@ and send their contents to the configured model.” *Disconnect* remains availab
 bridge is disabled. It asks “Stop future reviews for this project? Your local files will stay
 where they are.” Both confirmations focus *Cancel* first.
 
+**Alert investigations** on a Splunk bridge holds one saved search. Choose a watched scope
+and enter the exact `splunk:search:<app>/<name>` ref, query, metric and unit. A matching alert
+can check up to 30 minutes of observed data with 60-second samples and up to 50 results.
+Show whether Investigator asks before searching. Slack is optional and starts with no draft.
+*Review* shows the full query and any chosen channel and sender before *Save*. A draft still
+needs approval. *Remove…* works even if the source or destination is unavailable. Both
+confirmations focus *Cancel* first.
+
 **Edit connection.** *Edit…* opens the Add bridge form with *Cancel* and *Save*. The bridge
 id and mode stay fixed. A kept secret says "Kept". Type a replacement or remove the variable
 to stop passing it to the command. Changing its name requires a new value. Removing a variable

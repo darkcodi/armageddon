@@ -1805,7 +1805,7 @@ fn json_colours(text: &str, cx: &App) -> Vec<gpui_component::input::TextDecorati
 }
 
 /// A multi-line field: the mock's `.input.textarea`, 12/20 mono, at least 64 tall.
-fn area_field(
+pub(super) fn area_field(
     area: &Entity<TextareaState>,
     look: FieldLook,
     window: &Window,

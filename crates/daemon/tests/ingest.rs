@@ -1003,17 +1003,24 @@ async fn a_stalled_store_answers_503_in_time_and_the_push_still_lands() {
     d.hello(&token, URL).await;
 
     let (release, gate) = std::sync::mpsc::channel::<()>();
+    let (entered, blocked) = tokio::sync::oneshot::channel();
     let stall = tokio::spawn({
         let store = d.store.clone();
         async move {
             store
                 .call(move |_| {
+                    let _ = entered.send(());
                     let _ = gate.recv();
                     Ok(())
                 })
                 .await
         }
     });
+    // Spawning the task does not put its job ahead of the HTTP request.
+    tokio::time::timeout(5 * SECOND, blocked)
+        .await
+        .expect("store did not enter the stall")
+        .unwrap();
     let t = Instant::now();
     let answer = d.post("/v1/events", &token, &events(0..3)).await;
     let took = t.elapsed();

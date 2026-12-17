@@ -68,7 +68,8 @@ pub fn coverage_due(new_page: bool, changed: bool, since: Option<Duration>) -> D
     }
 }
 
-/// The bar's width on the page: the 680 column less a row's 16 a side.
+/// A full-width bar: the 680 column less a row's 16 a side.
+#[cfg(test)]
 pub(super) const BAR_WIDTH: f32 = super::COLUMN_WIDTH - 32.;
 
 /// The settings column: 680 wide, centred, 40 a side, as the mock's `.set`.
@@ -1706,38 +1707,56 @@ fn bar(
         .into_any_element()
 }
 
-/// The axis under the bars: local 18:00, 00:00 and 06:00 and so on, and "Now" at the end.
+/// Local hours share the bar's actual bounds. Measure the same text elements
+/// we paint so neither the width of the figures nor that of "Now" is assumed.
 fn axis(from: jiff::Timestamp, to: jiff::Timestamp, at: At, cx: &App) -> AnyElement {
+    use gpui::{AvailableSpace::MaxContent, canvas, point, size};
+
     let subtle = States::current(cx).foreground_subtle.0;
-    const MARK: f32 = 48.;
-    let marks = timeline::marks(from, to, at.tz, BAR_WIDTH)
-        .into_iter()
-        .map(|m| {
-            div()
-                .absolute()
-                .top_0()
-                .left(px(m.x - MARK / 2.))
-                .w(px(MARK))
-                .flex()
-                .justify_center()
-                .child(text(12., 400, subtle, m.words).tabular())
-        });
+    let tz = at.tz.clone();
+    let labels = canvas(
+        move |bounds, window, cx| {
+            let space = size(MaxContent, MaxContent);
+            let mut now = text(12., 400, subtle, "Now")
+                .debug_selector(|| "coverage-now".into())
+                .into_any_element();
+            let end = bounds.right() - now.layout_as_root(space, window, cx).width;
+            now.prepaint_at(point(end, bounds.top()), window, cx);
+
+            let mut labels = vec![now];
+            let mut start = bounds.left();
+            let gap = px(4.);
+            let ticks = timeline::marks(from, to, &tz, bounds.size.width.into());
+            for (i, mark) in ticks.into_iter().enumerate() {
+                let mut label = text(12., 400, subtle, mark.words)
+                    .tabular()
+                    .debug_selector(move || format!("coverage-tick-{i}"))
+                    .into_any_element();
+                let width = label.layout_as_root(space, window, cx).width;
+                let left = bounds.left() + px(mark.x) - width / 2.;
+                if left < start || left + width + gap > end {
+                    continue;
+                }
+                label.prepaint_at(point(left, bounds.top()), window, cx);
+                labels.push(label);
+                start = left + width + gap;
+            }
+            labels
+        },
+        |_, labels, window, cx| {
+            for mut label in labels {
+                label.paint(window, cx);
+            }
+        },
+    );
     div()
         .px(px(16.))
         .pb(px(10.))
         .child(
             div()
                 .debug_selector(|| "coverage-axis".into())
-                .relative()
                 .h(px(16.))
-                .children(marks)
-                .child(
-                    div()
-                        .absolute()
-                        .top_0()
-                        .right_0()
-                        .child(text(12., 400, subtle, "Now")),
-                ),
+                .child(labels.size_full()),
         )
         .into_any_element()
 }

@@ -1621,6 +1621,65 @@ mod tests {
         assert!(cx.debug_bounds("coverage-axis").is_none());
     }
 
+    fn check_axis(cx: &mut VisualTestContext, width: f32, from: &str, dense: bool) {
+        cx.simulate_resize(gpui::size(px(width), px(900.)));
+        cx.run_until_parked();
+        let bar = cx.debug_bounds("scope-bar-0").unwrap();
+        let axis = cx.debug_bounds("coverage-axis").unwrap();
+        let now = cx.debug_bounds("coverage-now").unwrap();
+        assert_eq!((axis.left(), axis.right()), (bar.left(), bar.right()));
+        assert_eq!(now.right(), bar.right());
+        let marks = crate::bridges::timeline::marks(
+            from.parse().unwrap(),
+            "2026-12-15T11:24:00Z".parse().unwrap(),
+            &jiff::tz::TimeZone::system(),
+            f32::from(bar.size.width),
+        );
+        let mut right = bar.left();
+        let mut visible = 0;
+        for (i, m) in marks.iter().enumerate() {
+            let Some(tick) = cx.debug_bounds(format!("coverage-tick-{i}").leak()) else {
+                continue;
+            };
+            assert!(
+                tick.left() >= right && tick.right() + px(4.) <= now.left(),
+                "width {width}, previous end {right:?}, tick {tick:?}, Now {now:?}"
+            );
+            assert!(
+                (tick.center().x - bar.left() - px(m.x)).abs() <= px(1.),
+                "width {width}, tick {tick:?} expected {m:?} on {bar:?}"
+            );
+            right = tick.right() + px(4.);
+            visible += 1;
+        }
+        if dense {
+            assert!(visible > 1 && visible < marks.len());
+        } else {
+            assert_eq!(visible, marks.len());
+        }
+    }
+
+    #[gpui::test]
+    fn coverage_axis_follows_the_bar_when_shrinking_and_growing(cx: &mut TestAppContext) {
+        let (_, cx) = states("inbox.json", Page::Bridge(id("splunk")), cx);
+        for width in [1440., 720., 844., 1024., 720., 1440.] {
+            check_axis(cx, width, "2026-12-14T11:24:00Z", false);
+        }
+    }
+
+    #[gpui::test]
+    fn coverage_axis_skips_crowded_hours_but_keeps_now(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("week.json");
+        let from = "2026-12-08T11:24:00Z";
+        let mut data: serde_json::Value =
+            serde_json::from_str(include_str!("../../../fixtures/app/inbox.json")).unwrap();
+        data["coverage"]["from"] = serde_json::json!(from);
+        std::fs::write(&file, serde_json::to_vec(&data).unwrap()).unwrap();
+        let (_, cx) = states_from(&file, Page::Bridge(id("slack")), cx);
+        check_axis(cx, 720., from, true);
+    }
+
     /// inbox.json with Slack's scans ending `before_now` seconds before now, its first scope's
     /// health `health`, as a fixture file in `dir`.
     fn slack_ending(

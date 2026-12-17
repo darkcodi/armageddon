@@ -113,7 +113,16 @@ fn visit(
         let name = dir.file_name();
         let name = name.to_str().ok_or(Error::Repository)?;
         let path = dir.path();
-        if !dir.file_type()?.is_dir() {
+        let kind = dir.file_type()?;
+        // Git's own transient state, never an object source: the lock a
+        // detached `maintenance run --auto` holds after commit or fetch, and
+        // a push's quarantine before its objects migrate. Never opened.
+        if (kind.is_file() && name == "maintenance.lock")
+            || (kind.is_dir() && name.starts_with("incoming-"))
+        {
+            continue;
+        }
+        if !kind.is_dir() {
             return Err(Error::Repository);
         }
         if name == "info" {
@@ -133,6 +142,11 @@ fn visit(
             let file = filename.to_str().ok_or(Error::Repository)?;
             if !entry.file_type()?.is_file() {
                 return Err(Error::Repository);
+            }
+            // A pack being written by repack, or a loose object being written,
+            // before Git renames it into place.
+            if file.starts_with(if name == "pack" { ".tmp-" } else { "tmp_obj_" }) {
+                continue;
             }
             if name == "pack" {
                 if file.ends_with(".promisor") {

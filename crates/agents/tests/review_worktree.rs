@@ -358,6 +358,69 @@ fn rejects_indirect_stores_and_special_object_entries() {
     assert_eq!(r.diagnostic(), Err(Error::Repository));
 }
 
+#[tokio::test]
+async fn git_maintenance_and_in_flight_objects_do_not_refuse_the_source() {
+    let r = Repo::new();
+    let objects = r.src.join("objects");
+    let fanout = fs::read_dir(&objects)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .find(|n| n.len() == 2)
+        .unwrap();
+    fs::create_dir_all(objects.join("pack")).unwrap();
+    fs::create_dir(objects.join("incoming-Ab12Cd")).unwrap();
+    let transient = [
+        "maintenance.lock",
+        &format!("{fanout}/tmp_obj_Ab12Cd"),
+        "incoming-Ab12Cd/pack-tmp",
+        &format!("pack/.tmp-4242-pack-{}.pack", "0".repeat(40)),
+        &format!("pack/.tmp-4242-pack-{}.idx", "0".repeat(40)),
+    ];
+    for name in transient {
+        let path = objects.join(name);
+        fs::write(&path, "half written").unwrap();
+        // Unreadable: opening or copying any of these would fail the create.
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    fs::set_permissions(
+        objects.join("incoming-Ab12Cd"),
+        fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    assert_eq!(r.diagnostic(), Ok(r.mapping.repository));
+    r.create().await.unwrap();
+    fs::set_permissions(
+        objects.join("incoming-Ab12Cd"),
+        fs::Permissions::from_mode(0o700),
+    )
+    .unwrap();
+
+    // Only a regular file or directory of exactly those shapes is skipped.
+    for (name, dir) in [
+        ("maintenance.lock", true),
+        ("stray.lock", false),
+        ("incoming-file", false),
+        ("pack/.tmp-4242-pack", true),
+    ] {
+        let path = objects.join(name);
+        let _ = fs::remove_file(&path);
+        if dir {
+            fs::create_dir(&path).unwrap();
+        } else {
+            fs::write(&path, "x").unwrap();
+        }
+        assert_eq!(r.diagnostic(), Err(Error::Repository), "{name}");
+        if dir {
+            fs::remove_dir(&path).unwrap();
+        } else {
+            fs::remove_file(&path).unwrap();
+        }
+    }
+    let link = objects.join(&fanout).join("tmp_obj_link");
+    symlink(&r.files, &link).unwrap();
+    assert_eq!(r.diagnostic(), Err(Error::Repository));
+}
+
 #[test]
 fn replacing_the_repo_or_its_objects_changes_identity() {
     let r = Repo::new();

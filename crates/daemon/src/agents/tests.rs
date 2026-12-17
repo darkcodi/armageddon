@@ -588,22 +588,28 @@ fn production_and_the_scripted_review_host_both_consume_ready_requests() {
 }
 
 #[test]
-fn only_the_private_combined_fixture_starts_linked_fix_reads() {
+fn linked_moves_share_production_and_scripted_publication_only() {
     use super::Config;
     let make = |_| panic!("unexpected driver start");
+    let review = Config::InjectedReview(Box::new(make));
+    assert!(review.review_sessions());
     for config in [
-        Config::Production,
         Config::Injected(Box::new(make)),
-        Config::InjectedReview(Box::new(make)),
         Config::InjectedCommitments(Box::new(make)),
+        review,
     ] {
         assert!(!config.fix_reads());
+        assert!(!config.publish_moves());
     }
-    let injected = Config::InjectedFixes(Box::new(make));
-    assert!(injected.fix_reads());
-    assert!(!injected.review_sessions());
-    assert!(!injected.publish_moves());
+    let reads = Config::InjectedFixes(Box::new(make));
+    assert!(reads.fix_reads());
+    assert!(!reads.publish_moves());
+    assert!(!reads.review_sessions());
+
     let moves = Config::InjectedMoves(Box::new(make));
-    assert!(moves.fix_reads() && moves.publish_moves());
     assert!(!moves.review_sessions());
+    for config in [moves, Config::Production] {
+        assert!(config.fix_reads());
+        assert!(config.publish_moves());
+    }
 }

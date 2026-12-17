@@ -63,7 +63,7 @@ impl Config {
     }
 
     fn publish_moves(&self) -> bool {
-        matches!(self, Self::InjectedMoves(_))
+        matches!(self, Self::Production | Self::InjectedMoves(_))
     }
 
     fn review_sessions(&self) -> bool {

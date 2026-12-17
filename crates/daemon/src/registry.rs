@@ -311,6 +311,44 @@ fn release(reserved: &Mutex<HashSet<BridgeId>>, id: &BridgeId) {
 
 type Map<K, V> = RwLock<Arc<HashMap<K, V>>>;
 
+/// A request keeps this mapping, never the presented secret. A stamp can be
+/// retired once and cannot be reopened, even with the same id and clock.
+#[derive(Clone)]
+pub(crate) struct Caller {
+    pub id: BridgeId,
+    retired: Arc<RwLock<Option<Retired>>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Retired {
+    Revoked,
+    Disabled,
+    Moved,
+}
+
+impl Caller {
+    fn new(id: BridgeId, enabled: bool) -> Self {
+        Self {
+            id,
+            retired: Arc::new(RwLock::new((!enabled).then_some(Retired::Disabled))),
+        }
+    }
+
+    fn retire(&self, reason: Retired) {
+        *self.retired.write().unwrap_or_else(PoisonError::into_inner) = Some(reason);
+    }
+
+    /// Only for short in-memory publication or an admission check. No store
+    /// work, registry lookups or waits while holding the stamp.
+    pub(crate) fn current<T>(&self, publish: impl FnOnce() -> T) -> Result<T, Retired> {
+        let guard = self.retired.read().unwrap_or_else(PoisonError::into_inner);
+        match *guard {
+            Some(reason) => Err(reason),
+            None => Ok(publish()),
+        }
+    }
+}
+
 pub struct Registry {
     /// Itself, for the tasks it leaves running: they don't keep a stopping daemon alive.
     me: std::sync::Weak<Registry>,
@@ -325,7 +363,7 @@ pub struct Registry {
     secrets: Arc<dyn Secrets>,
     supervisor: Arc<Supervisor>,
     links: Arc<Links>,
-    tokens: Map<Digest, BridgeId>,
+    tokens: Map<Digest, Caller>,
     bridges: RwLock<Arc<BTreeMap<BridgeId, Bridge>>>,
     locks: Mutex<HashMap<BridgeId, Arc<tokio::sync::Mutex<()>>>>,
     /// Ids of registrations under way ([`Reservation`]).
@@ -551,11 +589,28 @@ impl Registry {
             None
         };
 
+        let moved = match (&old.mode, &checked.mode) {
+            (Mode::Url(a), Mode::Url(b)) => a != b,
+            (Mode::Command(_), Mode::Command(_)) => false,
+            _ => true,
+        };
+        let caller = self.caller(&id);
         let row = id.clone();
         let (row_name, row_mode) = (name.clone(), checked.mode.clone());
         let found = self
             .store
-            .call(move |s| s.update_bridge(&row, &row_name, &row_mode))
+            .call(move |s| {
+                let changed = s.update_bridge(&row, &row_name, &row_mode)?;
+                // Retire the mode checked by an old hello before the next
+                // writer job, including the gap before the registry updates.
+                if changed
+                    && moved
+                    && let Some(caller) = caller
+                {
+                    caller.retire(Retired::Moved);
+                }
+                Ok(changed)
+            })
             .await?;
         if !found {
             return Err(RegistryError::Unknown(id));
@@ -574,11 +629,6 @@ impl Registry {
             }
             None => None,
         };
-        let moved = match (&old.mode, &checked.mode) {
-            (Mode::Url(a), Mode::Url(b)) => a != b,
-            (Mode::Command(_), Mode::Command(_)) => false,
-            _ => true,
-        };
         let was_command = old_spec.is_some();
         let enabled = old.enabled;
         self.modify(&id, |b| {
@@ -588,17 +638,21 @@ impl Registry {
                 self.links.changes().reset_health(&id);
             }
         });
-        if was_command && (!command || !enabled) {
+        let stopped = if was_command && (!command || !enabled) {
             match self.supervisor.stop(&id, StopReason::Restart).await {
-                Ok(()) | Err(SupervisorError::Unknown(_)) => {}
-                Err(e) => return Err(RegistryError::Supervisor(e)),
+                Ok(()) | Err(SupervisorError::Unknown(_)) => Ok(()),
+                Err(e) => Err(RegistryError::Supervisor(e)),
             }
-        }
+        } else {
+            Ok(())
+        };
         if moved {
             self.links
                 .reset(&id, !command, enabled, self.clock.now())
                 .await;
+            self.renew(&id, enabled);
         }
+        stopped?;
         // An enabled command bridge always has its item read (`must_read`).
         if command
             && enabled
@@ -627,10 +681,14 @@ impl Registry {
         let row = id.clone();
         let now = self.clock.now();
         let carrier = self.carrier.clone();
+        let off = (!enabled).then(|| self.caller(id)).flatten();
         // Its lapses ended (off) or kept again (on), carried in the job.
         self.store
             .call(move |s| {
                 if let Some(executed) = s.set_bridge_enabled(&row, enabled, now)? {
+                    if let Some(caller) = off {
+                        caller.retire(Retired::Disabled);
+                    }
                     carrier.carry(executed);
                 }
                 Ok(())
@@ -654,6 +712,9 @@ impl Registry {
             return Ok(());
         }
         self.links.enable(id);
+        if !bridge.registration.enabled {
+            self.renew(id, true);
+        }
         if !command && self.mapped(id) {
             return Ok(());
         }
@@ -719,7 +780,11 @@ impl Registry {
         let token = Token::generate().map_err(|e| RegistryError::Random(e.to_string()))?;
         let item = self.write_item(id, &token, env).await?;
         let written = started.elapsed();
-        self.set_token(id, Some(&item.token));
+        self.switch_token(
+            id,
+            Some(&item.token),
+            matches!(bridge.registration.mode, Mode::Url(_)),
+        );
         self.set_error(id, None);
         // Where the time goes: the lock (another call on this bridge), the keyring's read and
         // its write, and the rest.
@@ -733,10 +798,7 @@ impl Registry {
         );
 
         match &bridge.registration.mode {
-            Mode::Url(_) => {
-                self.links.regenerated(id);
-                Ok(Some(item.token))
-            }
+            Mode::Url(_) => Ok(Some(item.token)),
             Mode::Command(_) => {
                 if bridge.registration.enabled {
                     let launch = self.launch(id, &item)?;
@@ -764,8 +826,15 @@ impl Registry {
             return Err(RegistryError::Unknown(id.clone()));
         }
         let row = id.clone();
+        let caller = self.caller(id);
         self.store
-            .call(move |s| s.mark_bridge_removing(&row))
+            .call(move |s| {
+                s.mark_bridge_removing(&row)?;
+                if let Some(caller) = caller {
+                    caller.retire(Retired::Revoked);
+                }
+                Ok(())
+            })
             .await?;
         self.modify(id, |b| {
             b.registration.removing = true;
@@ -865,6 +934,10 @@ impl Registry {
 
     /// The bridge a presented token belongs to, or `None`: 401 (SPEC §4).
     pub fn resolve(&self, presented: &str) -> Option<BridgeId> {
+        self.authenticate(presented).map(|caller| caller.id)
+    }
+
+    pub(crate) fn authenticate(&self, presented: &str) -> Option<Caller> {
         let tokens = self
             .tokens
             .read()
@@ -1075,11 +1148,28 @@ impl Registry {
     }
 
     fn mapped(&self, id: &BridgeId) -> bool {
+        self.caller(id).is_some()
+    }
+
+    fn caller(&self, id: &BridgeId) -> Option<Caller> {
         self.tokens
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .values()
-            .any(|owner| owner == id)
+            .find(|owner| &owner.id == id)
+            .cloned()
+    }
+
+    /// After the old stamp was retired on the writer, start accepting
+    /// requests with the same token under a fresh stamp.
+    fn renew(&self, id: &BridgeId, enabled: bool) {
+        let mut guard = self.tokens.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(owner) = Arc::make_mut(&mut guard)
+            .values_mut()
+            .find(|owner| &owner.id == id)
+        {
+            *owner = Caller::new(id.clone(), enabled);
+        }
     }
 
     fn launch(&self, id: &BridgeId, item: &BridgeSecrets) -> Result<Launch, RegistryError> {
@@ -1258,14 +1348,37 @@ impl Registry {
     /// Maps `id` to `token` alone, or to nothing, and gives Links the token it calls the
     /// bridge with.
     fn set_token(&self, id: &BridgeId, token: Option<&Token>) {
+        self.switch_token(id, token, false);
+    }
+
+    fn switch_token(&self, id: &BridgeId, token: Option<&Token>, regenerated_url: bool) {
+        let enabled = self.get(id).is_some_and(|b| b.registration.enabled);
+        let digest = token.map(Token::digest);
         {
             let mut guard = self.tokens.write().unwrap_or_else(PoisonError::into_inner);
-            let mut next = (**guard).clone();
-            next.retain(|_, owner| owner != id);
-            if let Some(token) = token {
-                next.insert(token.digest(), id.clone());
+            // Rereading an unchanged token on restart preserves in-flight work.
+            if regenerated_url
+                || !digest
+                    .and_then(|d| guard.get(&d))
+                    .is_some_and(|owner| &owner.id == id)
+            {
+                let next = Arc::make_mut(&mut guard);
+                next.retain(|_, owner| {
+                    if &owner.id == id {
+                        owner.retire(Retired::Revoked);
+                        return false;
+                    }
+                    true
+                });
+                if regenerated_url {
+                    self.links.regenerated(id);
+                }
+                if let Some(digest) = digest
+                    && let Some(old) = next.insert(digest, Caller::new(id.clone(), enabled))
+                {
+                    old.retire(Retired::Revoked);
+                }
             }
-            *guard = Arc::new(next);
         }
         self.links.set_token(id, token.cloned());
     }

@@ -5,6 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
 mod common;
+#[path = "ingest/registration.rs"]
+mod registration;
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

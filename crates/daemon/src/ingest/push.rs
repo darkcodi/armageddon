@@ -45,7 +45,7 @@ impl From<ApiError> for Stop {
 
 /// What every push has: who sent it, its deadline, and its body.
 struct Push {
-    caller: armageddon_proto::BridgeId,
+    caller: Caller,
     deadline: Instant,
     bytes: Vec<u8>,
 }
@@ -61,6 +61,9 @@ impl Ingest {
                 error: r.error,
                 body: Some(r.inflated),
             })?;
+        caller
+            .publish(|| self.links.heard(&caller.id, self.clock.now()))
+            .map_err(|e| sized(e, read.bytes.len()))?;
         Ok(Push {
             caller,
             deadline,
@@ -68,14 +71,11 @@ impl Ingest {
         })
     }
 
-    fn context(
-        &self,
-        request: &Request,
-    ) -> Result<(armageddon_proto::BridgeId, Instant, Instant), ApiError> {
+    fn context(&self, request: &Request) -> Result<(Caller, Instant, Instant), ApiError> {
         let caller = request
             .extensions()
             .get::<Caller>()
-            .map(|c| c.0.clone())
+            .cloned()
             .ok_or_else(ApiError::unauthorized)?;
         // The handler starts as the headers are read: the layers before it don't wait.
         let arrived = Instant::now();
@@ -86,16 +86,26 @@ impl Ingest {
 
     /// Runs `job` on the store thread, giving up at `deadline` with 503. A job that has
     /// started still commits: the bridge sends again and gets duplicates.
-    async fn store<T, F>(&self, deadline: Instant, job: F) -> Result<T, ApiError>
+    async fn store<T, F>(&self, caller: &Caller, deadline: Instant, job: F) -> Result<T, ApiError>
     where
         T: Send + 'static,
-        F: FnOnce(&mut Store) -> Result<T, StoreError> + Send + 'static,
+        F: FnOnce(&mut Store, &Caller) -> Result<Result<T, ApiError>, StoreError> + Send + 'static,
     {
-        match tokio::time::timeout_at(deadline, self.store.call(job)).await {
+        // Registration changes retire the caller on this same serial writer.
+        // Rotation can also retire it off-thread. Once admitted the job can
+        // commit, but publication back into the live link still needs a check.
+        let caller = caller.clone();
+        let work = self.store.call(move |s| {
+            if let Err(e) = caller.check() {
+                return Ok(Err(e));
+            }
+            job(s, &caller)
+        });
+        match tokio::time::timeout_at(deadline, work).await {
             Err(_) => Err(ApiError::unavailable(
                 "the daemon didn't finish in time; send it again",
             )),
-            Ok(Ok(value)) => Ok(value),
+            Ok(Ok(value)) => value,
             Ok(Err(StoreCallError::Closed)) => Err(ApiError::unavailable("the daemon is stopping")),
             Ok(Err(e)) => {
                 tracing::error!(error = %e, "a push's store job failed");
@@ -137,21 +147,16 @@ fn with_size(mut response: Response, size: Option<usize>) -> Response {
     response
 }
 
-/// Gives `Ok(Err(HelloRequired))` from inside a store job.
-struct HelloRequired;
-
-fn gate<T>(result: Result<Result<T, HelloRequired>, ApiError>) -> Result<T, ApiError> {
-    result?.map_err(|HelloRequired| ApiError::hello_required())
-}
-
 /// `POST /v1/hello` (SPEC §8.1).
 pub async fn hello(State(ingest): State<Ingest>, request: Request) -> Response {
-    let caller = request.extensions().get::<Caller>().map(|c| c.0.clone());
+    let caller = request.extensions().get::<Caller>().cloned();
     let result = hello_inner(&ingest, request).await;
     if let (Err(stop), Some(caller)) = (&result, caller)
         && let Some(refusal) = refusal(&stop.error, ingest.clock.now())
     {
-        ingest.links.hello_refused(&caller, refusal);
+        if let Err(e) = caller.publish(|| ingest.links.hello_refused(&caller.id, refusal)) {
+            return with_size(e.into_response(), stop.body);
+        }
     }
     answer(result)
 }
@@ -186,7 +191,6 @@ fn refusal(error: &ApiError, at: jiff::Timestamp) -> Option<HelloRefused> {
 
 async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse, usize), Stop> {
     let push = ingest.push(request).await?;
-    ingest.links.heard(&push.caller, ingest.clock.now());
     let size = push.bytes.len();
     let stop = |error: ApiError| Stop {
         error,
@@ -199,7 +203,7 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
     };
     let mode = ingest
         .registry
-        .get(&push.caller)
+        .get(&push.caller.id)
         .map(|b| b.registration.mode)
         .ok_or_else(|| stop(ApiError::unauthorized()))?;
 
@@ -209,7 +213,7 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
     let checked = Arc::new(parsed);
     let checking = checked.clone();
     let links = ingest.links.clone();
-    let caller = push.caller.clone();
+    let caller = push.caller.id.clone();
     let checks = async move {
         let turn = links.check_turn(&caller).await;
         tokio::task::spawn_blocking(move || {
@@ -236,27 +240,31 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
     };
 
     let warnings = hello::warnings(&checked);
-    let id = push.caller.clone();
+    let id = push.caller.id.clone();
     let board = ingest.status.clone();
     let clock = ingest.clock.clone();
     let links = ingest.links.clone();
     let executor = ingest.executor.clone();
     ingest
-        .store(push.deadline, move |s| {
+        .store(&push.caller, push.deadline, move |s, caller| {
             let now = clock.now();
             // Each scope's health kept again, a scope no longer declared ending its lapse:
             // carried in this job.
             executor.carry(s.set_hello(&id, &checked, now)?);
-            board.set(
-                &id,
-                BridgeStatus {
-                    state: checked.state,
-                    message: checked.message.clone(),
-                    until: None,
-                    at: now,
-                },
-            );
-            links.hello_accepted(&id, &checked, schemas, now);
+            if let Err(e) = caller.publish(|| {
+                board.set(
+                    &id,
+                    BridgeStatus {
+                        state: checked.state,
+                        message: checked.message.clone(),
+                        until: None,
+                        at: now,
+                    },
+                );
+                links.hello_accepted(&id, &checked, schemas, now);
+            }) {
+                return Ok(Err(e));
+            }
             // What waited for this hello goes now, carried in this job. A failure here doesn't
             // refuse the hello, which is stored: the next hello, or the next start, tries again.
             match s.bridge_hello(&id, now) {
@@ -267,7 +275,7 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
                     "the executor's hello failed"
                 ),
             }
-            Ok(())
+            Ok(Ok(()))
         })
         .await
         .map_err(stop)?;
@@ -277,7 +285,7 @@ async fn hello_inner(ingest: &Ingest, request: Request) -> Result<(HelloResponse
             daemon: DaemonInfo {
                 version: env!("CARGO_PKG_VERSION").to_owned(),
             },
-            bridge_id: push.caller,
+            bridge_id: push.caller.id,
             warnings,
         },
         size,
@@ -289,18 +297,17 @@ pub async fn events(State(ingest): State<Ingest>, request: Request) -> Response 
     answer(
         async {
             let push = ingest.push(request).await?;
-            ingest.links.heard(&push.caller, ingest.clock.now());
             let size = push.bytes.len();
             let parsed: EventsPush =
                 from_slice(&push.bytes).map_err(|e| sized(ApiError::body(&e), size))?;
-            let id = push.caller;
+            let id = push.caller.id.clone();
             let clock = ingest.clock.clone();
             let changes = ingest.status.changes().clone();
             let executor = ingest.executor.clone();
             let result = ingest
-                .store(push.deadline, move |s| {
+                .store(&push.caller, push.deadline, move |s, _| {
                     if !s.has_hello(&id)? {
-                        return Ok(Err(HelloRequired));
+                        return Ok(Err(ApiError::hello_required()));
                     }
                     // What changed for workstreams and deferrals, carried in this job as the
                     // hello's and the outcomes' are: a watch that fires here returns a deferral.
@@ -321,7 +328,7 @@ pub async fn events(State(ingest): State<Ingest>, request: Request) -> Response 
                     Ok(Ok(receipt.response))
                 })
                 .await;
-            gate(result).map(|r| (r, size)).map_err(|e| sized(e, size))
+            result.map(|r| (r, size)).map_err(|e| sized(e, size))
         }
         .await,
     )
@@ -332,18 +339,17 @@ pub async fn scans(State(ingest): State<Ingest>, request: Request) -> Response {
     answer(
         async {
             let push = ingest.push(request).await?;
-            ingest.links.heard(&push.caller, ingest.clock.now());
             let size = push.bytes.len();
             let parsed: ScansPush =
                 from_slice(&push.bytes).map_err(|e| sized(ApiError::body(&e), size))?;
-            let id = push.caller.clone();
+            let id = push.caller.id.clone();
             let clock = ingest.clock.clone();
             let changes = ingest.status.changes().clone();
             let executor = ingest.executor.clone();
             let result = ingest
-                .store(push.deadline, move |s| {
+                .store(&push.caller, push.deadline, move |s, _| {
                     if !s.has_hello(&id)? {
-                        return Ok(Err(HelloRequired));
+                        return Ok(Err(ApiError::hello_required()));
                     }
                     let mut receipt = s.ingest_scans(&id, &parsed.scans, clock.now())?;
                     // The lapses the reports opened or ended, carried in this job.
@@ -366,7 +372,7 @@ pub async fn scans(State(ingest): State<Ingest>, request: Request) -> Response {
                     Ok(Ok(receipt.response))
                 })
                 .await;
-            gate(result).map(|r| (r, size)).map_err(|e| sized(e, size))
+            result.map(|r| (r, size)).map_err(|e| sized(e, size))
         }
         .await,
     )
@@ -383,11 +389,10 @@ pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Respons
     answer(
         async {
             let push = ingest.push(request).await?;
-            ingest.links.heard(&push.caller, ingest.clock.now());
             let size = push.bytes.len();
             let parsed: OutcomesPush =
                 from_slice(&push.bytes).map_err(|e| sized(ApiError::body(&e), size))?;
-            let id = push.caller;
+            let id = push.caller.id.clone();
 
             // Each valid request outcome, and each action outcome, by its index in the batch.
             let mut requests = Vec::new();
@@ -417,15 +422,15 @@ pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Respons
             let ids: Vec<RequestId> = requests.iter().map(|(_, o)| o.request_id.clone()).collect();
             let bridge = id.clone();
             let kinds = ingest
-                .store(push.deadline, move |s| {
+                .store(&push.caller, push.deadline, move |s, _| {
                     if !s.has_hello(&bridge)? {
-                        return Ok(Err(HelloRequired));
+                        return Ok(Err(ApiError::hello_required()));
                     }
                     let ids: Vec<&RequestId> = ids.iter().collect();
                     Ok(Ok(s.request_kinds(&bridge, &ids)?))
                 })
                 .await;
-            let kinds = gate(kinds).map_err(|e| sized(e, size))?;
+            let kinds = kinds.map_err(|e| sized(e, size))?;
 
             let schemas = ingest
                 .links
@@ -477,7 +482,7 @@ pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Respons
             let executor = ingest.executor.clone();
             let changes = ingest.status.changes().clone();
             let (recorded, pushed) = ingest
-                .store(push.deadline, move |s| {
+                .store(&push.caller, push.deadline, move |s, _| {
                     let now = clock.now();
                     let mut out = Vec::with_capacity(checked.len());
                     for (index, outcome, check) in checked {
@@ -500,7 +505,7 @@ pub async fn outcomes(State(ingest): State<Ingest>, request: Request) -> Respons
                         executor.carry(executed);
                         pushed.push((index, answer));
                     }
-                    Ok((out, pushed))
+                    Ok(Ok((out, pushed)))
                 })
                 .await
                 .map_err(|e| sized(e, size))?;
@@ -564,31 +569,31 @@ fn not_found(index: u32, message: &str) -> Rejection {
 pub async fn status(State(ingest): State<Ingest>, request: Request) -> Response {
     let result: Result<usize, Stop> = async {
         let push = ingest.push(request).await?;
-        ingest.links.heard(&push.caller, ingest.clock.now());
         let size = push.bytes.len();
         let parsed: StatusPush =
             from_slice(&push.bytes).map_err(|e| sized(ApiError::body(&e), size))?;
-        let id = push.caller;
+        let id = push.caller.id.clone();
         let board = ingest.status.clone();
         let clock = ingest.clock.clone();
         let result = ingest
-            .store(push.deadline, move |s| {
+            .store(&push.caller, push.deadline, move |s, caller| {
                 if !s.has_hello(&id)? {
-                    return Ok(Err(HelloRequired));
+                    return Ok(Err(ApiError::hello_required()));
                 }
-                board.set(
-                    &id,
-                    BridgeStatus {
-                        state: parsed.state,
-                        message: parsed.message,
-                        until: parsed.until,
-                        at: clock.now(),
-                    },
-                );
-                Ok(Ok(()))
+                Ok(caller.publish(|| {
+                    board.set(
+                        &id,
+                        BridgeStatus {
+                            state: parsed.state,
+                            message: parsed.message,
+                            until: parsed.until,
+                            at: clock.now(),
+                        },
+                    )
+                }))
             })
             .await;
-        gate(result).map(|()| size).map_err(|e| sized(e, size))
+        result.map(|()| size).map_err(|e| sized(e, size))
     }
     .await;
     match result {
@@ -603,16 +608,17 @@ pub async fn coverage(State(ingest): State<Ingest>, request: Request) -> Respons
     drop(request);
     answer(
         async {
-            let (id, deadline, _) = context?;
+            let (caller, deadline, _) = context?;
+            let id = caller.id.clone();
             let result = ingest
-                .store(deadline, move |s| {
+                .store(&caller, deadline, move |s, _| {
                     if !s.has_hello(&id)? {
-                        return Ok(Err(HelloRequired));
+                        return Ok(Err(ApiError::hello_required()));
                     }
                     Ok(Ok(s.coverage_response(&id)?))
                 })
                 .await;
-            Ok((gate(result)?, 0))
+            Ok((result?, 0))
         }
         .await,
     )

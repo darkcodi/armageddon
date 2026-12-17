@@ -1,0 +1,195 @@
+//! Hold a push after successful authentication, or after parsing when it waits
+//! for the bridge's schema-check turn. No test barrier in the daemon.
+use super::*;
+use armageddon_proto::local_api::BridgeStatus;
+use armageddond::registry::{Changed, NewMode};
+use armageddond::timer::ManualTimer;
+use common::api::{Harness, Options, url};
+use std::net::SocketAddr;
+
+struct Held {
+    socket: TcpStream,
+    bytes: Vec<u8>,
+}
+
+impl Held {
+    async fn open(addr: SocketAddr, token: &Token, path: &str, body: Value) -> Self {
+        let mut socket = TcpStream::connect(addr).await.unwrap();
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let headers = format!(
+            "Expect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: {}\r\n",
+            bytes.len()
+        );
+        socket
+            .write_all(request("POST", path, Some(token), &headers).as_bytes())
+            .await
+            .unwrap();
+        // Hyper sends Continue only when the authenticated handler polls the body.
+        assert_eq!(response(&mut socket, 5 * SECOND).await.unwrap().0, 100);
+        Self { socket, bytes }
+    }
+
+    async fn finish(mut self) -> u16 {
+        self.socket.write_all(&self.bytes).await.unwrap();
+        response(&mut self.socket, 5 * SECOND).await.unwrap().0
+    }
+}
+
+#[tokio::test]
+async fn replacement_at_the_same_address_and_time_never_takes_old_pushes() {
+    let time: jiff::Timestamp = "2026-12-15T12:00:00Z".parse().unwrap();
+    let timer = Arc::new(ManualTimer::new(time));
+    let h = Harness::start(Options {
+        timer: timer.clone(),
+        ..Options::default()
+    })
+    .await;
+    let mut app = h.app().await;
+    let addr = h.daemon().local_addr();
+    let reg = url("slack", "Test", URL);
+    let first = app.ok("bridges.register", reg.clone()).await;
+    assert_eq!(h.push("slack", "/v1/hello", &hello(URL)).await.0, 200);
+    let token = h.token("slack");
+    let mut previous = hello(URL);
+    previous["state"] = json!("error");
+    let mut held = Vec::new();
+    for (path, body) in [
+        ("/v1/events", events(6..7)),
+        ("/v1/status", json!({"state":"degraded"})),
+        (
+            "/v1/scans",
+            json!({"scans":[{"scan_id":"old","scope":"dms","events":0,
+            "window":{"from":"2026-12-15T09:00:00Z","to":"2026-12-15T10:00:00Z"},
+            "started_at":"2026-12-15T09:00:00Z","finished_at":"2026-12-15T10:00:00Z","status":"complete"}]}),
+        ),
+        (
+            "/v1/outcomes",
+            json!({"outcomes":[common::spec_json("12.5").remove(0)]}),
+        ),
+        ("/v1/hello", previous),
+        ("/v1/hello", json!({})),
+    ] {
+        held.push((path, Held::open(addr, &token, path, body).await));
+    }
+    app.ok("bridges.remove", json!({"id":"slack"})).await;
+    let next = app.ok("bridges.register", reg).await;
+    assert_eq!(first["registered_at"], next["registered_at"]);
+    assert_eq!(h.push("slack", "/v1/hello", &hello(URL)).await.0, 200);
+    timer.advance(SECOND);
+    let mut answers = Vec::new();
+    for (path, body) in held {
+        answers.push((path, body.finish().await));
+    }
+    let bridge = id("slack");
+    let live = h.daemon().registry().status(&bridge).unwrap();
+    let (events, scopes) = h
+        .daemon()
+        .store()
+        .call(move |s| {
+            Ok((
+                s.event(&bridge, &"slack:msg:D1:6.0".try_into().unwrap())?
+                    .is_some(),
+                s.coverage_now(&bridge, time)?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert!(!events, "old event committed, answers {answers:?}");
+    assert!(scopes.iter().all(|s| s.summary.last_report.is_none()));
+    assert!(matches!(live.status, BridgeStatus::Ok { .. }));
+    assert_eq!(live.last_seen_at, Some(time));
+    assert!(answers.iter().all(|(_, code)| *code == 401), "{answers:?}");
+    h.stop_now().await;
+}
+
+#[tokio::test]
+async fn off_on_refuses_a_held_body_but_the_normal_retry_and_duplicate_work() {
+    let (_dir, d, token) = ready(config()).await;
+    d.hello(&token, URL).await;
+    let batch = events(4..5);
+    let old = Held::open(d.server.local_addr(), &token, "/v1/events", batch.clone()).await;
+    for enabled in [false, true] {
+        d.registry.set_enabled(&id("slack"), enabled).await.unwrap();
+    }
+    assert_eq!(old.finish().await, 503);
+    assert!(stored(&d, "slack", "slack:msg:D1:4.0").await.is_none());
+    assert_eq!(
+        d.post("/v1/events", &token, &batch).await.json["accepted"],
+        1
+    );
+    assert_eq!(
+        d.post("/v1/events", &token, &batch).await.json["duplicates"],
+        1
+    );
+    d.close().await;
+}
+
+async fn wait_for_checker(permit: &tokio::sync::OwnedSemaphorePermit) {
+    // The link and our permit own the two references. A third is the
+    // checker's acquisition after parsing (for outcomes, after job one).
+    tokio::time::timeout(5 * SECOND, async {
+        while Arc::strong_count(permit.semaphore()) < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn rotation_rejects_a_parsed_hello_and_the_second_outcome_job() {
+    let (_dir, d, mut token) = ready(config()).await;
+    let bridge = id("slack");
+    d.hello(&token, URL).await;
+    for (path, body) in [
+        ("/v1/hello", hello(URL)),
+        (
+            "/v1/outcomes",
+            json!({"outcomes":[common::spec_json("12.5").remove(0)]}),
+        ),
+    ] {
+        let turn = d.links.check_turn(&bridge).await.unwrap();
+        let (answer, next) = tokio::join!(d.post(path, &token, &body), async {
+            wait_for_checker(&turn).await;
+            let fresh = d.registry.regenerate(&bridge).await.unwrap().unwrap();
+            drop(turn);
+            fresh
+        });
+        assert_eq!(answer.status, 401, "{path}");
+        assert!(matches!(
+            d.registry.status(&bridge).unwrap().status,
+            BridgeStatus::Starting {
+                hello_refused: None,
+                ..
+            }
+        ));
+        token = next;
+        d.hello(&token, URL).await;
+    }
+    d.close().await;
+}
+
+#[tokio::test]
+async fn a_parsed_hello_cannot_reinstate_the_old_endpoint() {
+    let (_dir, d, token) = ready(config()).await;
+    let bridge = id("slack");
+    let next = "http://127.0.0.1:47901";
+    let body = hello(URL);
+    let turn = d.links.check_turn(&bridge).await.unwrap();
+    let (answer, ()) = tokio::join!(d.post("/v1/hello", &token, &body), async {
+        wait_for_checker(&turn).await;
+        d.registry
+            .update(Changed {
+                id: bridge.clone(),
+                name: "Test".into(),
+                mode: NewMode::Url { url: next.into() },
+            })
+            .await
+            .unwrap();
+        drop(turn);
+    });
+    assert_eq!(answer.status, 503);
+    assert!(d.links.known(&bridge).is_none());
+    d.hello(&token, next).await;
+    d.close().await;
+}

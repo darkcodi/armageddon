@@ -3,7 +3,6 @@
 
 use std::time::Duration;
 
-use armageddon_proto::BridgeId;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, header};
 use axum::middleware::Next;
@@ -13,9 +12,24 @@ use tokio::time::Instant;
 use super::Ingest;
 use super::error::ApiError;
 
-/// The bridge a request comes from, once its token is resolved.
-#[derive(Clone, Debug)]
-pub struct Caller(pub BridgeId);
+pub(super) use crate::registry::Caller;
+use crate::registry::Retired;
+
+impl Caller {
+    pub(super) fn publish<T>(&self, f: impl FnOnce() -> T) -> Result<T, ApiError> {
+        self.current(f).map_err(|why| match why {
+            Retired::Revoked => ApiError::unauthorized(),
+            Retired::Disabled => ApiError::disabled(),
+            Retired::Moved => {
+                ApiError::unavailable("the bridge's address changed; send a new hello")
+            }
+        })
+    }
+
+    pub(super) fn check(&self) -> Result<(), ApiError> {
+        self.publish(|| ())
+    }
+}
 
 /// How many bytes the body came to after decompression, for the log line.
 #[derive(Clone, Copy, Debug)]
@@ -28,22 +42,19 @@ pub async fn authenticate(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let Some(id) = bearer(request.headers()).and_then(|token| ingest.registry.resolve(token))
+    let Some(caller) =
+        bearer(request.headers()).and_then(|token| ingest.registry.authenticate(token))
     else {
         return ApiError::unauthorized().into_response();
     };
-    match ingest.registry.get(&id) {
-        None => return ApiError::unauthorized().into_response(),
-        Some(bridge) if !bridge.registration.enabled => {
-            let mut response = ApiError::disabled().into_response();
-            response.extensions_mut().insert(Caller(id));
-            return response;
+    let mut response = match caller.check() {
+        Err(e) => e.into_response(),
+        Ok(()) => {
+            request.extensions_mut().insert(caller.clone());
+            next.run(request).await
         }
-        Some(_) => {}
-    }
-    request.extensions_mut().insert(Caller(id.clone()));
-    let mut response = next.run(request).await;
-    response.extensions_mut().insert(Caller(id));
+    };
+    response.extensions_mut().insert(caller);
     response
 }
 
@@ -72,7 +83,7 @@ pub async fn log_request(request: Request, next: Next) -> Response {
     let bridge = response
         .extensions()
         .get::<Caller>()
-        .map(|c| c.0.as_str().to_owned());
+        .map(|c| c.id.as_str().to_owned());
     let body = response.extensions().get::<BodySize>().map(|b| b.0);
     let ms = duration_ms(arrived.elapsed());
     let status = response.status().as_u16();

@@ -167,14 +167,7 @@ impl Child {
         std::fs::write(&file, story).unwrap();
         armageddon_mock::Scenario::parse(story).unwrap();
         if let Some(now) = now {
-            let world = self.state(id).join("mock");
-            std::fs::create_dir_all(&world).unwrap();
-            std::fs::write(
-                world.join("world.json"),
-                json!({"started_at": now.to_string(), "shift_seconds": 0, "played": false})
-                    .to_string(),
-            )
-            .unwrap();
+            unshifted(&self.state(id), now);
         }
         api.ok(
             "bridges.register",
@@ -183,6 +176,33 @@ impl Child {
         )
         .await;
     }
+}
+
+/// The mock's own state, `mock/world.json` in its state folder (crates/mock/src/world.rs),
+/// written before its first start: the story's times stay the clock's, unshifted, so its
+/// samples sit on the clock's minute grid as the investigator's window requires. Without it,
+/// the mock moves the story by its start time in whole seconds.
+fn unshifted(state: &Path, now: jiff::Timestamp) {
+    let world = state.join("mock");
+    std::fs::create_dir_all(&world).unwrap();
+    std::fs::write(
+        world.join("world.json"),
+        json!({"started_at": now.to_string(), "shift_seconds": 0, "played": false}).to_string(),
+    )
+    .unwrap();
+}
+
+/// What the started mock kept of [`unshifted`]'s world: a change to the mock's format fails
+/// here, by name, rather than as a window the samples miss.
+fn kept_unshifted(state: &Path) {
+    let file = state.join("mock/world.json");
+    let world: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        world["shift_seconds"],
+        json!(0),
+        "{} no longer keeps the story unshifted: {world}",
+        file.display()
+    );
 }
 
 impl Drop for Child {
@@ -398,6 +418,7 @@ async fn ready(c: &Child, api: &mut Api) {
     let mut first = next_minute(now);
     c.mock(api, "splunk", &splunk(now, first), Some(now)).await;
     hellos(c, [None, None]).await;
+    kept_unshifted(&c.state("splunk"));
     // A hello later than the cut: the story moves on a minute, once.
     let since = watched(c);
     if since > first {

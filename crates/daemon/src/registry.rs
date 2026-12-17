@@ -9,7 +9,7 @@
 //!
 //! Operations on one bridge run one at a time, under that bridge's async mutex: the one lock
 //! held across an `.await`, on purpose, so a regenerate racing a remove can't put a removed
-//! bridge's token back. Reads never take it. Every keyring call runs on a blocking thread under
+//! bridge's token back. In-memory reads never take it. Every keyring call runs on a blocking thread under
 //! a timeout: an unlock dialog nobody answers becomes the bridge's error, never a stall. A call
 //! the person starts waits [`DEFAULT_INTERACTIVE_TIMEOUT`], time to type a password; the reads
 //! at start and their retries wait [`DEFAULT_KEYRING_TIMEOUT`].
@@ -296,7 +296,7 @@ struct Checked {
 }
 
 /// An id taken by a registration under way, from its acceptance until the bridge is in the map
-/// or the registration has failed (then [`Registry::undoing`] holds it until it is undone), so
+/// or the registration has failed (a timed-out set holds it until the blocking call ends), so
 /// that a second register of it answers at once. Dropped however the registration ends, a
 /// cancel included.
 struct Reservation<'a> {
@@ -377,7 +377,9 @@ pub struct Registry {
     /// Ids of registrations under way ([`Reservation`]).
     reserved: Mutex<HashSet<BridgeId>>,
     /// Registrations that failed, being undone: a register of one of these ids is `Removing`.
-    undoing: Mutex<HashMap<String, BridgeId>>,
+    undoing: Mutex<HashSet<BridgeId>>,
+    /// A dismissed write must not trigger another prompt in this daemon.
+    denied: Mutex<HashSet<String>>,
     cleanup: tokio::sync::watch::Sender<()>,
 }
 
@@ -415,7 +417,8 @@ impl Registry {
             bridges: RwLock::new(Arc::new(BTreeMap::new())),
             locks: Mutex::new(HashMap::new()),
             reserved: Mutex::new(HashSet::new()),
-            undoing: Mutex::new(HashMap::new()),
+            undoing: Mutex::new(HashSet::new()),
+            denied: Mutex::new(HashSet::new()),
         });
         let registrations = registry
             .store
@@ -940,12 +943,10 @@ impl Registry {
         let bridges = self.snapshot();
         let id = {
             let taken = |id: &BridgeId| {
-                bridges.contains_key(id)
-                    || reserved.contains(id)
-                    || undoing.values().any(|v| v == id)
+                bridges.contains_key(id) || reserved.contains(id) || undoing.contains(id)
             };
             match wanted {
-                Some(id) if undoing.values().any(|v| v == &id) => {
+                Some(id) if undoing.contains(&id) => {
                     return Err(RegistryError::Removing(id));
                 }
                 Some(id) if taken(&id) => return Err(RegistryError::Exists(id)),

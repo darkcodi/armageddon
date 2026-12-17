@@ -614,6 +614,15 @@ async fn a_register_whose_write_timed_out_then_landed_is_deleted_once() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_landed_write_whose_delete_is_refused_is_left_to_the_next_start() {
+    readd_after_late_registration(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hung_delete_cannot_hold_the_id_or_remove_the_new_item() {
+    readd_after_late_registration(true).await;
+}
+
+async fn readd_after_late_registration(hang: bool) {
     use std::sync::atomic::Ordering;
     let mut h = Harness::prepare(Options {
         interactive_timeout: Duration::from_millis(500),
@@ -621,7 +630,12 @@ async fn a_landed_write_whose_delete_is_refused_is_left_to_the_next_start() {
     });
     let memory = h.secrets.clone();
     let gated = Arc::new(Gated::new(memory.clone()));
-    gated.refuse_deletes.store(true, Ordering::SeqCst);
+    let (release, wait) = std::sync::mpsc::channel();
+    if hang {
+        *gated.hold_delete.lock().unwrap() = Some(wait);
+    } else {
+        gated.refuse_deletes.store(true, Ordering::SeqCst);
+    }
     let _open_at_end = open_at_end(gated.clone());
     h.set_secrets(gated.clone());
     h.restart().await;
@@ -634,26 +648,36 @@ async fn a_landed_write_whose_delete_is_refused_is_left_to_the_next_start() {
         gated.deletes.load(Ordering::SeqCst) == 1
     })
     .await;
-    // Tried once: the harness's keyring_retry is 1 s.
-    tokio::time::sleep(Duration::from_secs(3)).await;
-    assert_eq!(gated.deletes.load(Ordering::SeqCst), 1);
-    let again = app.err("bridges.register", params.clone()).await;
-    assert!(
-        again["message"].as_str().unwrap().contains("being removed"),
-        "{again}"
-    );
+    let old = gated.written.lock().unwrap().take().unwrap();
     assert_eq!(memory.users().len(), 1);
-
-    // The next start's load finishes the removal.
-    h.set_secrets(memory.clone());
-    h.restart().await;
-    let mut app = h.app().await;
-    until("the next start to delete the item", async || {
-        memory.users().is_empty()
-    })
-    .await;
     let registered = app.ok("bridges.register", params).await;
     assert_eq!(registered["id"], "wiki", "{registered}");
+    let fresh = h.token("wiki");
+    assert!(fresh != old.token);
+    let registry = h.daemon().registry();
+    assert!(registry.resolve(old.token.expose()).is_none());
+    assert!(registry.resolve(fresh.expose()).is_some());
+
+    // Another activation woke cleanup. Neither it nor the retry timer (1 s)
+    // may reopen a refused or still outstanding prompt.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(gated.deletes.load(Ordering::SeqCst), 1);
+    assert_eq!(memory.users().len(), 2);
+    if hang {
+        release.send(()).unwrap();
+        until("the old delete to finish", async || {
+            memory.users().len() == 1
+        })
+        .await;
+    }
+    h.set_secrets(memory.clone());
+    h.restart().await;
+    until("the next start to reclaim only the old item", async || {
+        memory.users().len() == 1
+    })
+    .await;
+    assert!(h.token("wiki") == fresh);
+    assert!(h.daemon().registry().resolve(old.token.expose()).is_none());
     h.stop_now().await;
 }
 

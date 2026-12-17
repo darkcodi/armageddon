@@ -489,6 +489,7 @@ pub struct Gated {
     pub deletes: std::sync::atomic::AtomicUsize,
     /// Deletes are refused, as a dismissed dialog does.
     pub refuse_deletes: std::sync::atomic::AtomicBool,
+    pub hold_delete: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
 }
 
 impl Gated {
@@ -502,6 +503,7 @@ impl Gated {
             waiting: std::sync::atomic::AtomicUsize::new(0),
             deletes: std::sync::atomic::AtomicUsize::new(0),
             refuse_deletes: std::sync::atomic::AtomicBool::new(false),
+            hold_delete: Default::default(),
         }
     }
 
@@ -540,6 +542,10 @@ impl Secrets for Gated {
     fn delete(&self, user: &str) -> Result<(), armageddon_core::secrets::SecretsError> {
         self.deletes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let hold = self.hold_delete.lock().unwrap().take();
+        if let Some(wait) = hold {
+            wait.recv_timeout(15 * SECOND).unwrap();
+        }
         if self
             .refuse_deletes
             .load(std::sync::atomic::Ordering::SeqCst)

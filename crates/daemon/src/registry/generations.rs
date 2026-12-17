@@ -47,7 +47,7 @@ pub(super) struct Pending {
     runtime: Handle,
     _lease: Lease,
     active: bool,
-    unwritten: bool,
+    denied: bool,
 }
 
 impl Pending {
@@ -70,35 +70,20 @@ impl Drop for Pending {
             return;
         };
         let stage = self.stage.clone();
-        let unwritten = self.unwritten;
-        let user = stage.user();
+        if self.denied {
+            registry
+                .denied
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(stage.user());
+        }
         self.runtime.spawn(async move {
-            let abandoned = registry
+            if registry
                 .store
-                .call(move |s| {
-                    if !s.abandon_keyring(&stage)? || !unwritten {
-                        return Ok(false);
-                    }
-                    // A refused write to a fresh slot has nothing to delete.
-                    // Acknowledge exactly that row without a second unlock prompt.
-                    let mut cursor = 0;
-                    loop {
-                        let page = s.retired_keyring(cursor)?;
-                        if page.is_empty() {
-                            return Ok(false);
-                        }
-                        for entry in page {
-                            cursor = entry.cursor();
-                            if entry.user() == stage.user() {
-                                return s.finish_keyring_cleanup(&entry);
-                            }
-                        }
-                    }
-                })
-                .await;
-            if matches!(abandoned, Ok(true)) {
-                registry.release_timeout(&user);
-            } else {
+                .call(move |s| s.abandon_keyring(&stage))
+                .await
+                .is_ok()
+            {
                 registry.cleanup.send_replace(());
             }
         });
@@ -106,13 +91,6 @@ impl Drop for Pending {
 }
 
 impl Registry {
-    fn release_timeout(&self, user: &str) {
-        self.undoing
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(user);
-    }
-
     pub(super) async fn stage(
         &self,
         basis: &KeyringBasis,
@@ -136,7 +114,7 @@ impl Registry {
                         runtime,
                         _lease: lease,
                         active: false,
-                        unwritten: true,
+                        denied: false,
                     })
                 }))
             })
@@ -144,17 +122,12 @@ impl Registry {
             .ok_or(RegistryError::Changed)?;
         let json = item.to_json();
         let secrets = self.secrets.clone();
-        let user = pending.stage.user();
         let mut write = spawn_keyring(secrets, move |s| {
             let _permit = permit;
-            pending.unwritten = false;
             let result = s.set(&pending.stage.user(), &json);
-            pending.unwritten = matches!(
-                result,
-                Err(SecretsError::NoAccess(_)
-                    | SecretsError::Unavailable(_)
-                    | SecretsError::Absent(_))
-            );
+            // NoAccess includes a prompt with no result. Retain the row
+            // until deletion is confirmed, but defer that prompt to startup.
+            pending.denied = matches!(result, Err(SecretsError::NoAccess(_)));
             Ok((pending, result))
         });
         match tokio::time::timeout(self.interactive_timeout, &mut write).await {
@@ -170,7 +143,21 @@ impl Registry {
                     self.undoing
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
-                        .insert(user, id.clone());
+                        .insert(id.clone());
+                    let id = id.clone();
+                    let owner = self.me.clone();
+                    tokio::spawn(async move {
+                        let result = write.await;
+                        if let Some(registry) = owner.upgrade() {
+                            registry
+                                .undoing
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .remove(&id);
+                        }
+                        // Disposal is separate. A stuck delete cannot block this id.
+                        drop(result);
+                    });
                 }
                 Err(RegistryError::KeyringTimeout)
             }
@@ -232,6 +219,18 @@ async fn dispose(
     timeout: Duration,
     deferred: &mut BTreeSet<i64>,
 ) -> bool {
+    let Some(registry) = owner.upgrade() else {
+        return true;
+    };
+    if registry
+        .denied
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&retired.user())
+    {
+        return true;
+    }
+    drop(registry);
     let Some(lease) = Lease::take(retired.user()) else {
         return false;
     };
@@ -256,14 +255,9 @@ async fn dispose(
         return false;
     };
     let entry = retired.clone();
-    if registry
+    registry
         .store
         .call(move |s| s.finish_keyring_cleanup(&entry))
         .await
-        .is_err()
-    {
-        return false;
-    }
-    registry.release_timeout(&retired.user());
-    true
+        .is_ok()
 }

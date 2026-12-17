@@ -383,7 +383,11 @@ async fn rotation_during_commit(command: bool) {
     let published = d.links.known(&bridge).unwrap();
     assert_eq!(published.facts.account.as_ref().unwrap().id.as_str(), "B");
     assert_eq!(d.get("/v1/coverage", &token).await.status, 401);
-    assert!(d.links.action_caller(&bridge).is_err());
+    let before = d.status.get(&bridge).unwrap();
+    assert_eq!(before.at, published.at);
+    if command {
+        assert!(d.links.action_caller(&bridge).is_err());
+    }
     fake.hold(false);
     assert!(matches!(
         health.await.unwrap(),
@@ -391,7 +395,7 @@ async fn rotation_during_commit(command: bool) {
     ));
     settings.await.unwrap();
     assert!(d.links.settings_revision(&bridge).is_none());
-    assert!(d.status.get(&bridge).is_none());
+    assert_eq!(d.status.get(&bridge).as_ref(), Some(&before));
     assert!(matches!(
         d.registry.status(&bridge).unwrap().status,
         BridgeStatus::Starting {

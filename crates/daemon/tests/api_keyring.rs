@@ -45,7 +45,13 @@ impl Failing {
     fn writes(&self, h: &Harness) -> usize {
         let active = h.keyring_user("wiki");
         self.sets.load(Ordering::SeqCst)
-            + self.deletes.lock().unwrap().iter().filter(|u| **u == active).count()
+            + self
+                .deletes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|u| **u == active)
+                .count()
     }
 
     fn failed(&self, error: &Mutex<Option<SecretsError>>) -> Result<(), SecretsError> {

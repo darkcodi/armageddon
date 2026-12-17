@@ -58,7 +58,7 @@ async fn permission_in_the_inbox_and_session_is_answered_once_and_the_rule_survi
     let proposal = app.ok("proposals.get", json!({"id":p["proposal"]})).await;
     let ws = serde_json::from_value(proposal["brief"]["workstream"]["id"].clone()).unwrap();
     drop(app);
-    queue_in(&h, Role::Assistant, Some(ws)).await;
+    queue_in(&h, Role::Coder, Some(ws)).await;
     let gate = Gate::new();
     let bash = || Step::Ask {
         tool_name: "Bash".into(),

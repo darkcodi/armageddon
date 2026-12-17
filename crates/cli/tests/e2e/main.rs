@@ -12,6 +12,7 @@ mod autonomy;
 mod backoff;
 mod backstop;
 mod cards;
+mod coder;
 mod crashed;
 mod dana;
 #[cfg(target_os = "linux")]

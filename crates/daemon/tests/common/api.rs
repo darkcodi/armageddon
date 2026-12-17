@@ -282,6 +282,17 @@ impl Client {
         .await
     }
 
+    /// Review the current revision and make one change. Tests of stale or
+    /// refused choices supply their own snapshot and call the method directly.
+    pub async fn apply_autonomy(&mut self, change: Value) -> Value {
+        let seen = self.ok("autonomy.get", json!({})).await;
+        self.ok(
+            "autonomy.apply",
+            json!({"revision":seen["revision"],"change":change}),
+        )
+        .await
+    }
+
     /// Writes raw bytes.
     pub async fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         self.write.write_all(bytes).await

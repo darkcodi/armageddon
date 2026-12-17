@@ -46,7 +46,7 @@ use std::time::Duration;
 use armageddon_bridge::PreparedAction;
 use armageddon_core::effects::{Changed, Effect, Executed, GetAnswer, PostAnswer, Pushed};
 use armageddon_core::store::{BridgeLag, CallError, PayloadCheck, Store, StoreError};
-use armageddon_proto::local_api::autonomy::{Autonomy, RemoveOverride, SetAutonomy};
+use armageddon_proto::local_api::autonomy::{AppliedAutonomy, ApplyAutonomy};
 use armageddon_proto::local_api::bridges::DaemonEvent;
 use armageddon_proto::local_api::dev::{DevPropose, Proposed};
 use armageddon_proto::local_api::proposals::{
@@ -259,15 +259,12 @@ impl Executor {
             .await
     }
 
-    /// `autonomy.set`.
-    pub async fn set_autonomy(&self, params: SetAutonomy) -> Result<Autonomy, ExecutorError> {
-        self.refusable(move |s, now| s.set_autonomy(&params, now))
-            .await
-    }
-
-    /// `autonomy.remove_override`.
-    pub async fn remove_override(&self, params: RemoveOverride) -> Result<Autonomy, ExecutorError> {
-        self.refusable(move |s, now| s.remove_override(&params, now))
+    /// Apply one reviewed change and carry any countdown withdrawals in the same job.
+    pub async fn apply_autonomy(
+        &self,
+        params: ApplyAutonomy,
+    ) -> Result<AppliedAutonomy, ExecutorError> {
+        self.refusable(move |s, now| s.apply_autonomy(&params, now))
             .await
     }
 

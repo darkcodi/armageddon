@@ -5,8 +5,8 @@
 //! bridge kind is outward (`test.echo` isn't listed), so *Auto* is set only with
 //! the person's explicit confirmation (I1).
 //!
-//! During rollout the daemon still serves the legacy `autonomy.set` and
-//! `autonomy.remove_override`. Neither compares the context the person saw.
+//! The daemon refuses legacy `autonomy.set` and `autonomy.remove_override` writes
+//! as `unavailable`. Neither compares the context the person saw.
 //! Settings must use [`ApplyAutonomy`] exclusively for edits. A snapshot without a
 //! revision or an `unknown_method` response leaves it read-only. Never retry a write
 //! via a legacy method or reuse a confirmation after a refresh.

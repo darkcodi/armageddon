@@ -354,9 +354,8 @@ async fn each_notice_comes_once_and_none_for_what_was_there_at_start() {
     fresh(&h, "inbox").await;
     // Proposed at Ask, approved at Countdown: the approval starts its countdown.
     let pa = propose_with(a, params("ka", true, None, jiff::Timestamp::now())).await;
-    a.ok(
-        "autonomy.set",
-        json!({"bridge": "b1", "kind": "message.send", "level": "countdown", "seconds": 600}),
+    a.apply_autonomy(
+        json!({"op": "set", "bridge": "b1", "kind": "message.send", "level": "countdown", "seconds": 600}),
     )
     .await;
     let pc = propose_with(a, params("kc", true, None, jiff::Timestamp::now())).await;
@@ -367,9 +366,8 @@ async fn each_notice_comes_once_and_none_for_what_was_there_at_start() {
     until_state(a, &pa, "counting_down").await;
     a.ok("proposals.cancel_countdown", json!({"id": pa})).await;
     // One at Auto doesn't need you: seen sending, it isn't `arrived`.
-    a.ok(
-        "autonomy.set",
-        json!({"bridge": "b1", "kind": "message.send", "level": "auto", "confirmed": true}),
+    a.apply_autonomy(
+        json!({"op": "set", "bridge": "b1", "kind": "message.send", "level": "auto", "confirmed": true}),
     )
     .await;
     fake.answer_post(ActionAnswer::Held(Box::new(succeeded())));
@@ -450,9 +448,8 @@ async fn an_action_sent_while_the_task_is_held_gives_one_sent() {
     let a = &mut app;
     let mut sub = h.client("armctl").await;
     sub.ok("subscribe", json!({"topic": "notifications"})).await;
-    a.ok(
-        "autonomy.set",
-        json!({"bridge": "b1", "kind": "message.send", "level": "auto", "confirmed": true}),
+    a.apply_autonomy(
+        json!({"op": "set", "bridge": "b1", "kind": "message.send", "level": "auto", "confirmed": true}),
     )
     .await;
     hold.send_replace(true);
@@ -478,9 +475,8 @@ async fn a_countdown_that_sends_while_the_task_is_held_gives_countdown_started_t
     let a = &mut app;
     let mut sub = h.client("armctl").await;
     sub.ok("subscribe", json!({"topic": "notifications"})).await;
-    a.ok(
-        "autonomy.set",
-        json!({"bridge": "b1", "kind": "message.send", "level": "countdown", "seconds": 1}),
+    a.apply_autonomy(
+        json!({"op": "set", "bridge": "b1", "kind": "message.send", "level": "countdown", "seconds": 1}),
     )
     .await;
     hold.send_replace(true);
@@ -1637,9 +1633,8 @@ async fn a_subscribe_that_cant_read_activity_tells_the_others_to_start_again() {
 #[tokio::test]
 async fn focus_leaves_countdown_and_sending_reachable_and_does_not_send() {
     let (h, mut app, fake) = setup(Options::default()).await;
-    app.ok(
-        "autonomy.set",
-        json!({"bridge":"b1","kind":"message.send","level":"countdown","seconds":600}),
+    app.apply_autonomy(
+        json!({"op": "set", "bridge":"b1","kind":"message.send","level":"countdown","seconds":600}),
     )
     .await;
     app.ok("focus.start", json!({})).await;

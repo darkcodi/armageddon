@@ -23,12 +23,17 @@ async fn setup() -> (E2e, Arc<ManualTimer>, Bridge) {
 }
 
 async fn level(api: &mut Api, kind: &str, level: Value) {
-    let mut params = json!({"bridge": "slack", "kind": kind});
+    let seen = api.ok("autonomy.get", json!({})).await;
+    let mut params = json!({"op":"set", "bridge": "slack", "kind": kind});
     params
         .as_object_mut()
         .unwrap()
         .extend(level.as_object().unwrap().clone());
-    api.ok("autonomy.set", params).await;
+    api.ok(
+        "autonomy.apply",
+        json!({"revision":seen["revision"],"change":params}),
+    )
+    .await;
 }
 
 /// Moves the test clock to `at`.
@@ -113,14 +118,17 @@ async fn stop_holds_a_countdown_and_nothing_is_sent() {
 async fn auto_sends_at_once_and_only_when_confirmed() {
     let (e2e, _timer, slack) = setup().await;
     let mut api = e2e.api().await;
+    let seen = api.ok("autonomy.get", json!({})).await;
     let refused = api
         .call(
-            "autonomy.set",
-            json!({"bridge": "slack", "kind": "message.reply", "level": "auto"}),
+            "autonomy.apply",
+            json!({"revision":seen["revision"],"change":{
+                "op":"set","bridge":"slack","kind":"message.reply","level":"auto"
+            }}),
         )
         .await;
     assert_eq!(refused["error"]["code"], "invalid_params", "{refused}");
-    assert_eq!(refused["error"]["path"], "confirmed", "{refused}");
+    assert_eq!(refused["error"]["path"], "change.confirmed", "{refused}");
     let levels = api.ok("autonomy.get", json!({})).await;
     assert!(
         !levels.to_string().contains("\"auto\""),

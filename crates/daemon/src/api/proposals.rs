@@ -3,8 +3,8 @@
 //!
 //! - **Read** answers what the store holds now.
 //! - **Operate and Decide** change it in one store job each. A call core gives an `Executed`
-//!   for (an approval, `answer_unknown`, `defer`, `workstreams.watch`, `autonomy.set` and
-//!   `remove_override`, `suggestions.accept`, `bridges.check_action`, `dev.propose`) runs
+//!   for (an approval, `answer_unknown`, `defer`, `workstreams.watch`, `autonomy.apply`,
+//!   `suggestions.accept`, `bridges.check_action`, `dev.propose`) runs
 //!   through the [`Executor`](crate::executor), which carries it inside that same job (I2); the
 //!   rest mark the topics inside theirs. Either way a caller that goes away leaves nothing core
 //!   recorded undone, and the `inbox` and `workstreams` topics see the change.
@@ -55,7 +55,27 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             })
             .await?)
         }
-        Params::AutonomyGet(_) => ok(&read(ctx, |s| Ok(s.autonomy()?)).await?),
+        Params::AutonomyGet(_) => {
+            let registry = ctx.registry.clone();
+            ok(&read(ctx, move |s| {
+                // Settings reads bridges.list between two equal revisions. An
+                // update can commit before Registry publishes its new name or
+                // mode (keyring cleanup can still be in progress). Giving out
+                // the new revision then could bind it to old display facts.
+                // Both lists are ordered by bridge ID.
+                if s.bridges()?
+                    .into_iter()
+                    .ne(registry.list().into_iter().map(|b| b.registration))
+                {
+                    return Err(CallError::Refused(ApiError::new(
+                        ApiErrorCode::Unavailable,
+                        "A bridge is changing. Reload Autonomy to review it.",
+                    )));
+                }
+                Ok(s.autonomy()?)
+            })
+            .await?)
+        }
         Params::ActivityList(p) => ok(&read(ctx, move |s| s.activity(&p)).await?),
         Params::BridgesRecent(p) => ok(&read(ctx, move |s| s.recent(&p)).await?),
         // Operate.
@@ -153,14 +173,17 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             .answer_unknown(p)
             .await
             .map_err(executor_error)?),
-        Params::AutonomySet(p) => {
-            ok(&ctx.executor.set_autonomy(p).await.map_err(executor_error)?)
-        }
-        Params::AutonomyRemoveOverride(p) => ok(&ctx
+        Params::AutonomyApply(p) => ok(&ctx
             .executor
-            .remove_override(p)
+            .apply_autonomy(p)
             .await
             .map_err(executor_error)?),
+        // Legacy writes have no revision. The server cannot establish what the
+        // person saw, even if this connection made a recent read.
+        Params::AutonomySet(_) | Params::AutonomyRemoveOverride(_) => Err(ApiError::new(
+            ApiErrorCode::Unavailable,
+            "Update the app and review Autonomy again before changing it.",
+        )),
         Params::SuggestionsAccept(p) => ok(&ctx
             .executor
             .accept_suggestion(p)

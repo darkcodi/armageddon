@@ -39,10 +39,10 @@
 //! | `payload`, `payload.…`, `payload[i]…` | `dev.propose`, `save_draft`, `edit_and_approve` | the kind's payload check (`crate::payload`): a standard kind's by proto's types, a vendor kind's by its hello's `payload_schema`; `payload` alone when the daemon has no hello of the bridge it accepts |
 //! | `payload.<field>` | `dev.propose` | the kind's target field holds no ref |
 //! | `kind` | `dev.propose` | not declared in the bridge's hello, or set to Never |
-//! | `kind` | `autonomy.set`, `remove_override` | not a kind of the bridge with a level of its own |
-//! | `scope` | `autonomy.set`, `remove_override` | not one of the bridge's scopes |
-//! | `confirmed` | `autonomy.set` | Auto without the dialog's confirmation |
-//! | `seconds` | `autonomy.set` | a countdown of 0 or over 3,600 s |
+//! | `change.kind` | `autonomy.apply` | not a kind of the bridge with a level of its own |
+//! | `change.scope` | `autonomy.apply` | setting an undeclared scope |
+//! | `change.confirmed` | `autonomy.apply` | confirmation missing or inapplicable |
+//! | `change.seconds` | `autonomy.apply` | a countdown of 0 or over 3,600 s |
 //! | `base_revision` | `save_draft`, `edit_and_approve` | no revision follows it |
 //! | `id` | `approve`, `edit_and_approve`, `answer_unknown`, `save_draft`, `reject` | a suggestion: it sends nothing, and is dismissed rather than rejected |
 //! | `items[i].id` | `approve_group` | a suggestion |
@@ -101,9 +101,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
     match method {
         // Only with `--dev`.
         Method::DevPropose => dev,
-        // Keep the guarded method unavailable until the store compares the
-        // revision and applies the change in one transaction.
-        Method::AutonomyApply => false,
         Method::Hello
         | Method::BriefingsGet
         | Method::BriefingsSeen
@@ -174,6 +171,7 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::ProposalsApproveGroup
         | Method::ProposalsAnswerUnknown
         | Method::SuggestionsAccept
+        | Method::AutonomyApply
         | Method::AutonomySet
         | Method::AutonomyRemoveOverride => true,
     }
@@ -198,7 +196,6 @@ pub(super) async fn call(
     caller: Option<super::agents::Caller>,
 ) -> Result<Value, ApiError> {
     match params {
-        Params::AutonomyApply(_) => Err(not_served(Method::AutonomyApply)),
         Params::Hello(_) | Params::Subscribe(_) | Params::Unsubscribe(_) | Params::Search(_) => {
             Err(ApiError::new(
                 ApiErrorCode::Internal,
@@ -235,6 +232,7 @@ pub(super) async fn call(
         | Params::ProposalsApproveGroup(_)
         | Params::ProposalsAnswerUnknown(_)
         | Params::SuggestionsAccept(_)
+        | Params::AutonomyApply(_)
         | Params::AutonomySet(_)
         | Params::AutonomyRemoveOverride(_)) => super::proposals::call(ctx, params).await,
         params @ (Params::AgentsList(_)

@@ -59,8 +59,8 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
         .filter(|m| !serves(**m, false))
         .map(|m| m.as_str())
         .collect();
-    assert_eq!(not_served, ["dev.propose", "autonomy.apply"]);
-    assert!(!serves(Method::AutonomyApply, true));
+    assert_eq!(not_served, ["dev.propose"]);
+    assert!(serves(Method::AutonomyApply, true));
 
     let mut h = Harness::start(Options::default()).await;
     let mut app = h.app().await;

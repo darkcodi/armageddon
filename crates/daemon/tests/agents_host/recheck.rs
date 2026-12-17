@@ -203,9 +203,8 @@ async fn recheck_runs_once_at_auto_and_returns_a_fresh_pending_reply_with_the_pe
 {
     let c = stale([answer()]).await;
     let mut app = c.h.app().await;
-    app.ok(
-        "autonomy.set",
-        json!({"bridge":"b1","kind":"message.reply","level":"auto","confirmed":true}),
+    app.apply_autonomy(
+        json!({"op": "set", "bridge":"b1","kind":"message.reply","level":"auto","confirmed":true}),
     )
     .await;
     app.ok("subscribe", json!({"topic":"inbox"})).await;
@@ -367,9 +366,8 @@ async fn recheck_never_retries_invalid_output_or_failure_and_a_half_close_receiv
 async fn recheck_cannot_duplicate_a_lost_reply_and_preserves_pending_across_restart() {
     let mut c = stale([answer()]).await;
     let mut app = c.h.app().await;
-    app.ok(
-        "autonomy.set",
-        json!({"bridge":"b1","kind":"message.reply","level":"countdown","seconds":60}),
+    app.apply_autonomy(
+        json!({"op": "set", "bridge":"b1","kind":"message.reply","level":"countdown","seconds":60}),
     )
     .await;
     app.send(METHOD, c.params.clone()).await;

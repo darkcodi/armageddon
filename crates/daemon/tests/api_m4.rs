@@ -7,6 +7,8 @@
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
+#[path = "api_m4/autonomy.rs"]
+mod autonomy;
 mod common;
 
 use armageddon_proto::local_api::autonomy::Autonomy;
@@ -308,10 +310,9 @@ async fn every_m4_method_answers_as_proto_reads_it_and_refuses_as_core_does() {
     until_state(a, &p6, StateName::Sent).await;
     // A countdown, then cancelled; the override set and removed.
     let set: Autonomy = read(
-        "autonomy.set",
-        a.ok(
-            "autonomy.set",
-            json!({"bridge": "b1", "kind": "message.send", "level": "countdown", "seconds": 600}),
+        "autonomy.apply",
+        a.apply_autonomy(
+            json!({"op": "set", "bridge": "b1", "kind": "message.send", "level": "countdown", "seconds": 600}),
         )
         .await,
     );
@@ -330,16 +331,14 @@ async fn every_m4_method_answers_as_proto_reads_it_and_refuses_as_core_does() {
         a.ok("proposals.cancel_countdown", json!({"id": p7})).await,
     );
     assert_ne!(state(&cancelled), StateName::CountingDown);
-    a.ok(
-        "autonomy.set",
-        json!({"bridge": "b1", "kind": "message.send", "level": "ask", "scope": "dms"}),
+    a.apply_autonomy(
+        json!({"op": "set", "bridge": "b1", "kind": "message.send", "level": "ask", "scope": "dms"}),
     )
     .await;
     let _: Autonomy = read(
-        "autonomy.remove_override",
-        a.ok(
-            "autonomy.remove_override",
-            json!({"bridge": "b1", "kind": "message.send", "scope": "dms"}),
+        "autonomy.apply",
+        a.apply_autonomy(
+            json!({"op": "remove", "bridge": "b1", "kind": "message.send", "scope": "dms"}),
         )
         .await,
     );
@@ -452,6 +451,12 @@ async fn each_decide_method_is_forbidden_to_armctl_and_changes_nothing() {
         (
             "proposals.answer_unknown",
             json!({"id": p1, "posted": true}),
+        ),
+        (
+            "autonomy.apply",
+            json!({"revision":before["autonomy"]["revision"],"change":{
+                "op":"set","bridge":"b1","kind":"message.send","level":"auto","confirmed":true
+            }}),
         ),
         (
             "autonomy.set",

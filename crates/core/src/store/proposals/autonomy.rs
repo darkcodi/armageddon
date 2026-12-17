@@ -322,7 +322,7 @@ fn listed(hello: &Hello) -> impl Iterator<Item = &ActionKind> {
 pub(super) const REVISION: &str =
     "SELECT hex(prefix) || '-' || counter FROM autonomy_revision WHERE singleton=1";
 
-pub(super) fn revision(conn: &Connection) -> Result<AutonomyRevision, StoreError> {
+pub(in crate::store) fn revision(conn: &Connection) -> Result<AutonomyRevision, StoreError> {
     checked(
         "autonomy revision",
         conn.prepare_cached(REVISION)?

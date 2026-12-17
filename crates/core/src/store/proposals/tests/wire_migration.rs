@@ -4,9 +4,27 @@ use crate::store::NewRequest;
 use crate::store::schema::MIGRATIONS;
 use rusqlite::Connection;
 
-macro_rules! undo_v22 {
+macro_rules! undo_v23 {
     () => {
         "
+    DROP TRIGGER keyring_registered;
+    DROP TRIGGER keyring_edited;
+    DROP TRIGGER keyring_state;
+    DROP TRIGGER keyring_switched;
+    DROP TRIGGER keyring_drained;
+    DROP TABLE keyring_journal;
+    DROP TABLE keyring_sequence;
+    ALTER TABLE bridges DROP COLUMN keyring_epoch;
+    ALTER TABLE bridges DROP COLUMN keyring_generation;
+    PRAGMA user_version = 22;"
+    };
+}
+
+macro_rules! undo_v22 {
+    () => {
+        concat!(
+            undo_v23!(),
+            "
     DROP TRIGGER rotate_autonomy;
     DROP TRIGGER autonomy_registration_added;
     DROP TRIGGER autonomy_registration_removed;
@@ -23,6 +41,7 @@ macro_rules! undo_v22 {
     DROP TRIGGER autonomy_override_removed;
     DROP TABLE autonomy_revision;
     PRAGMA user_version = 21;"
+        )
     };
 }
 pub(super) const UNDO_V22: &str = undo_v22!();

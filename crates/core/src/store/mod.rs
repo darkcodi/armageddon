@@ -39,6 +39,9 @@ pub use agents::{
     TRIAGE_KEPT_NS, TriageWrite,
 };
 pub use attention::NoticeAttention;
+pub use bridges::keyring::{
+    KeyringApplied, KeyringBasis, KeyringChange, KeyringStage, RetiredKeyring, keyring_user,
+};
 pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 pub use events::{EventsReceipt, Revision, StoredEvent};
 pub use lapses::{BridgeLag, FLAP_NS};
@@ -61,6 +64,9 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 pub enum StoreError {
     #[error("database: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    /// Wait for keyring cleanup before reserving another item.
+    #[error("too many keyring items awaiting cleanup")]
+    KeyringFull,
     /// The file was written by a newer Armageddon; this build won't guess at its schema.
     #[error(
         "the database is from a newer Armageddon (schema version {found}; this build knows up to {known})"

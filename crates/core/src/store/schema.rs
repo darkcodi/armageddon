@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22,
+    V22, V23,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1463,4 +1463,53 @@ CREATE TRIGGER autonomy_override_changed AFTER UPDATE ON autonomy_overrides
 BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
 CREATE TRIGGER autonomy_override_removed AFTER DELETE ON autonomy_overrides
 BEGIN UPDATE autonomy_revision SET counter = counter + 1; END;
+"#;
+
+/// V23. Only item identities live here. A NULL generation on a registered
+/// bridge denotes its legacy item. A registration epoch also distinguishes
+/// two otherwise identical legacy rows and changes reversed during a prompt.
+const V23: &str = r#"
+ALTER TABLE bridges ADD COLUMN keyring_generation TEXT;
+ALTER TABLE bridges ADD COLUMN keyring_epoch BLOB;
+UPDATE bridges SET keyring_epoch = randomblob(16);
+
+-- Allocation and retirement each own one journal row. Keep the high water
+-- mark even after the last delete. The journal outlives its registration.
+CREATE TABLE keyring_sequence (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+  issued INTEGER NOT NULL CHECK (issued >= 0),
+  pending INTEGER NOT NULL CHECK (pending BETWEEN 0 AND 1024)
+) STRICT;
+INSERT INTO keyring_sequence VALUES (1, 0, 0);
+CREATE TABLE keyring_journal (
+  seq INTEGER PRIMARY KEY,
+  bridge_id TEXT NOT NULL,
+  generation TEXT,
+  state TEXT NOT NULL CHECK (state IN ('staged', 'lost', 'retired')),
+  CHECK (generation IS NOT NULL OR state = 'retired')
+) STRICT;
+CREATE INDEX keyring_by_state ON keyring_journal (state, seq);
+CREATE INDEX keyring_by_bridge ON keyring_journal (bridge_id, state);
+CREATE TRIGGER keyring_drained AFTER DELETE ON keyring_journal
+BEGIN UPDATE keyring_sequence SET pending = pending - 1; END;
+
+-- A concurrent registration beats all other stages for this absent id.
+-- Their writes might still be running, so don't retire them yet.
+CREATE TRIGGER keyring_registered AFTER INSERT ON bridges
+BEGIN
+  UPDATE bridges SET keyring_epoch = randomblob(16) WHERE bridge_id = NEW.bridge_id;
+  UPDATE keyring_journal SET state = 'lost' WHERE bridge_id = NEW.bridge_id AND state = 'staged';
+END;
+CREATE TRIGGER keyring_edited
+AFTER UPDATE OF name, mode, program, path, args, cwd, url ON bridges
+BEGIN UPDATE bridges SET keyring_epoch = randomblob(16) WHERE bridge_id = NEW.bridge_id; END;
+CREATE TRIGGER keyring_state AFTER UPDATE OF enabled, removing ON bridges
+WHEN OLD.enabled <> NEW.enabled OR OLD.removing <> NEW.removing
+BEGIN UPDATE bridges SET keyring_epoch = randomblob(16) WHERE bridge_id = NEW.bridge_id; END;
+CREATE TRIGGER keyring_switched AFTER UPDATE OF keyring_generation ON bridges
+WHEN OLD.keyring_generation IS NOT NEW.keyring_generation
+BEGIN
+  UPDATE bridges SET keyring_epoch = randomblob(16) WHERE bridge_id = NEW.bridge_id;
+  UPDATE autonomy_revision SET counter = counter + 1;
+END;
 "#;

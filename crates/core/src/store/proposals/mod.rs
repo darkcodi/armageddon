@@ -57,6 +57,7 @@ mod workstreams;
 
 pub use agent::AgentProposed;
 pub(crate) use agent::OPEN;
+pub(super) use autonomy::revision as autonomy_revision;
 pub(super) use countdown::upgrade_countdowns;
 pub(super) use read::IN_INBOX;
 pub use recheck::{RecheckBasis, RecheckReply};

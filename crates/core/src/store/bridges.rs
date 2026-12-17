@@ -1,6 +1,8 @@
 //! Registered bridges (SPEC §7.1): who they are and how they run. Their secrets are in the
 //! keyring, never here ([`crate::secrets`]).
 
+pub(super) mod keyring;
+
 use armageddon_proto::{BridgeId, LoopbackUrl, Timestamp};
 use rusqlite::{Connection, TransactionBehavior, params};
 
@@ -108,34 +110,92 @@ fn insert_env(tx: &Connection, id: &BridgeId, mode: &Mode) -> Result<(), StoreEr
     Ok(())
 }
 
-impl Store {
-    /// Adds a registration. Fails if the id is taken.
-    pub fn insert_bridge(&mut self, bridge: &Registration) -> Result<(), StoreError> {
-        let created_at = to_ns(bridge.created_at).ok_or(StoreError::Clock(bridge.created_at))?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (mode, program, path, args, cwd, url) = mode_columns(&bridge.mode);
-        tx.execute(
-            "INSERT INTO bridges
+fn insert(tx: &Connection, bridge: &Registration) -> Result<(), StoreError> {
+    let created_at = to_ns(bridge.created_at).ok_or(StoreError::Clock(bridge.created_at))?;
+    let (mode, program, path, args, cwd, url) = mode_columns(&bridge.mode);
+    tx.execute(
+        "INSERT INTO bridges
                (bridge_id, name, created_at, enabled, removing, mode, program, path, args, cwd,
                 url, watched_since)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?3)",
-            params![
-                bridge.id.as_str(),
-                bridge.name,
-                created_at,
-                bridge.enabled,
-                bridge.removing,
-                mode,
-                program,
-                path,
+        params![
+            bridge.id.as_str(),
+            bridge.name,
+            created_at,
+            bridge.enabled,
+            bridge.removing,
+            mode,
+            program,
+            path,
+            args,
+            cwd,
+            url
+        ],
+    )?;
+    insert_env(tx, &bridge.id, &bridge.mode)
+}
+
+fn update(tx: &Connection, id: &BridgeId, name: &str, mode: &Mode) -> Result<bool, StoreError> {
+    let (kind, program, path, args, cwd, url) = mode_columns(mode);
+    let changed = tx.execute(
+        "UPDATE bridges
+             SET name = ?2, mode = ?3, program = ?4, path = ?5, args = ?6, cwd = ?7, url = ?8
+             WHERE bridge_id = ?1",
+        params![id.as_str(), name, kind, program, path, args, cwd, url],
+    )?;
+    if changed != 1 {
+        return Ok(false);
+    }
+    tx.execute("DELETE FROM bridge_env WHERE bridge_id = ?1", [id.as_str()])?;
+    insert_env(tx, id, mode)?;
+    Ok(true)
+}
+
+const REGISTRATION: &str =
+    "SELECT bridge_id, name, created_at, enabled, removing, mode, program, path, args, cwd, url
+     FROM bridges";
+
+fn registration(conn: &Connection, row: &rusqlite::Row<'_>) -> Result<Registration, StoreError> {
+    let id: String = row.get(0)?;
+    let id = BridgeId::try_from(id).map_err(decode("bridge id"))?;
+    let mode: String = row.get(5)?;
+    let mode = match mode.as_str() {
+        "command" => {
+            let args: Option<String> = row.get(8)?;
+            let args: Vec<String> = serde_json::from_str(args.as_deref().unwrap_or("[]"))
+                .map_err(decode("arguments"))?;
+            let program: Option<String> = row.get(6)?;
+            let path: Option<String> = row.get(7)?;
+            Mode::Command(CommandSpec {
+                program: program.unwrap_or_default(),
+                path: path.unwrap_or_default(),
                 args,
-                cwd,
-                url
-            ],
-        )?;
-        insert_env(&tx, &bridge.id, &bridge.mode)?;
+                cwd: row.get(9)?,
+                env: env(conn, &id)?,
+            })
+        }
+        _ => {
+            let url: Option<String> = row.get(10)?;
+            Mode::Url(LoopbackUrl::try_from(url.unwrap_or_default()).map_err(decode("url"))?)
+        }
+    };
+    Ok(Registration {
+        id,
+        name: row.get(1)?,
+        created_at: from_ns(row.get(2)?),
+        enabled: row.get(3)?,
+        removing: row.get(4)?,
+        mode,
+    })
+}
+
+impl Store {
+    /// Adds a registration. Fails if the id is taken.
+    pub fn insert_bridge(&mut self, bridge: &Registration) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        insert(&tx, bridge)?;
         tx.commit()?;
         Ok(())
     }
@@ -151,65 +211,20 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (kind, program, path, args, cwd, url) = mode_columns(mode);
-        let changed = tx.execute(
-            "UPDATE bridges
-             SET name = ?2, mode = ?3, program = ?4, path = ?5, args = ?6, cwd = ?7, url = ?8
-             WHERE bridge_id = ?1",
-            params![id.as_str(), name, kind, program, path, args, cwd, url],
-        )?;
-        if changed != 1 {
-            return Ok(false);
-        }
-        tx.execute("DELETE FROM bridge_env WHERE bridge_id = ?1", [id.as_str()])?;
-        insert_env(&tx, id, mode)?;
+        let changed = update(&tx, id, name, mode)?;
         tx.commit()?;
-        Ok(true)
+        Ok(changed)
     }
 
     /// Every registration, by id.
     pub fn bridges(&self) -> Result<Vec<Registration>, StoreError> {
-        let mut stmt = self.conn.prepare_cached(
-            "SELECT bridge_id, name, created_at, enabled, removing, mode, program, path, args,
-                    cwd, url
-             FROM bridges ORDER BY bridge_id",
-        )?;
+        let mut stmt = self
+            .conn
+            .prepare_cached(&format!("{REGISTRATION} ORDER BY bridge_id"))?;
         let mut rows = stmt.query([])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            let id: String = row.get(0)?;
-            let id = BridgeId::try_from(id).map_err(decode("bridge id"))?;
-            let mode: String = row.get(5)?;
-            let mode = match mode.as_str() {
-                "command" => {
-                    let args: Option<String> = row.get(8)?;
-                    let args: Vec<String> = serde_json::from_str(args.as_deref().unwrap_or("[]"))
-                        .map_err(decode("arguments"))?;
-                    let program: Option<String> = row.get(6)?;
-                    let path: Option<String> = row.get(7)?;
-                    Mode::Command(CommandSpec {
-                        program: program.unwrap_or_default(),
-                        path: path.unwrap_or_default(),
-                        args,
-                        cwd: row.get(9)?,
-                        env: env(&self.conn, &id)?,
-                    })
-                }
-                _ => {
-                    let url: Option<String> = row.get(10)?;
-                    Mode::Url(
-                        LoopbackUrl::try_from(url.unwrap_or_default()).map_err(decode("url"))?,
-                    )
-                }
-            };
-            out.push(Registration {
-                id,
-                name: row.get(1)?,
-                created_at: from_ns(row.get(2)?),
-                enabled: row.get(3)?,
-                removing: row.get(4)?,
-                mode,
-            });
+            out.push(registration(&self.conn, row)?);
         }
         Ok(out)
     }

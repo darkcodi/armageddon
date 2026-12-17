@@ -1,7 +1,10 @@
 //! Where bridges' secrets live: the OS keyring in the daemon, memory in tests (plan §3.2:
 //! secrets in the keyring only).
 //!
-//! Each bridge has one item, user `bridge/<id>`, holding JSON:
+//! Each registration names one active item via [`crate::store::KeyringBasis::user`]. Older
+//! registrations use `bridge/<id>` until their first switch. A new item gets a fresh name and
+//! becomes active only when its registration commits. Never fall back to an old item.
+//! Each item holds JSON:
 //! `{"token": "armb_…", "env": {"NAME": "value", …}}`, its token and its secret variables'
 //! values. One item means one keychain prompt per bridge on macOS, and one write for a register
 //! or a regenerate, so a token never exists without its variables.
@@ -60,7 +63,7 @@ impl SecretsError {
     }
 }
 
-/// The keyring user that holds `bridge`'s secrets.
+/// The legacy keyring user, only for registrations without a generation.
 pub fn user(bridge: &BridgeId) -> String {
     format!("bridge/{bridge}")
 }

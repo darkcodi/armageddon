@@ -1950,8 +1950,12 @@ CREATE TABLE commitment_runs (
  run TEXT PRIMARY KEY REFERENCES agent_ledger(run_id),
  digest BLOB NOT NULL CHECK(length(digest)=32),settings TEXT NOT NULL,
  claimed_at INTEGER NOT NULL,members INTEGER NOT NULL CHECK(members BETWEEN 1 AND 25),
- state TEXT NOT NULL CHECK(state IN ('claimed','abandoned','finished'))
+ state TEXT NOT NULL CHECK(state IN ('claimed','abandoned'))
 ) STRICT;
+-- Once charged, the ledger itself blocks reuse of the reservation.
+CREATE TRIGGER commitment_abandoned AFTER UPDATE OF charged_at ON agent_ledger
+WHEN NEW.charged_at IS NOT NULL
+BEGIN DELETE FROM commitment_runs WHERE run=NEW.run_id AND state='abandoned'; END;
 CREATE INDEX commitment_open ON commitment_runs(run) WHERE state='claimed';
 CREATE TABLE commitment_intake (
  seq INTEGER PRIMARY KEY CHECK(seq>0),
@@ -1979,7 +1983,7 @@ END;
 CREATE TRIGGER commitment_lost_owner AFTER DELETE ON commitment_legacy
 BEGIN
  DELETE FROM commitment_intake WHERE workstream=OLD.workstream_id AND stage='published'
-  AND event IN (SELECT rowid FROM events WHERE subject=OLD.ref);
+  AND EXISTS (SELECT 1 FROM events WHERE rowid=commitment_intake.event AND subject=OLD.ref);
 END;
 CREATE TRIGGER commitment_target_changed AFTER UPDATE OF event ON events
 WHEN EXISTS(SELECT 1 FROM commitment_intake WHERE target=OLD.rowid)

@@ -247,7 +247,7 @@ impl Store {
     }
 
     /// After cancellation, failure or uncertain acknowledgment. The
-    /// governor alone settles cost. Retain the run id against reuse.
+    /// governor alone settles cost. Until then retain the run against reuse.
     pub fn abandon_commitments(&mut self, run: &str) -> Result<(), AgentsError> {
         let tx = self
             .conn
@@ -284,6 +284,11 @@ fn abandon(conn: &Connection, run: &str) -> Result<(), StoreError> {
     {
         conn.prepare_cached("DELETE FROM commitment_intake WHERE run=?1")?
             .execute([run])?;
+        conn.prepare_cached(
+            "DELETE FROM commitment_runs WHERE run=?1 AND EXISTS
+            (SELECT 1 FROM agent_ledger WHERE run_id=?1 AND charged_at IS NOT NULL)",
+        )?
+        .execute([run])?;
     }
     Ok(())
 }

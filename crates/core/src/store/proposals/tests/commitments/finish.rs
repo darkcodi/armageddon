@@ -256,3 +256,71 @@ fn receipt_before_during_or_after_inference_marks_the_exact_workstream_once() {
         assert!(list(&s, &ws)[0].to.is_none());
     }
 }
+
+#[test]
+fn nearby_actions_or_an_untrusted_recipient_never_attribute_a_promise() {
+    for mismatch in [
+        "text",
+        "passing_ref",
+        "actor",
+        "bot",
+        "subject",
+        "unconfirmed",
+    ] {
+        let mut s = world();
+        let (ws, key, call) = reply_source(
+            &mut s,
+            if mismatch == "text" {
+                "Other words"
+            } else {
+                WORDS
+            },
+        );
+        let mut e = posted();
+        if mismatch == "passing_ref" {
+            e["id"] = json!("slack:msg:different:1");
+            e["refs"] = json!([RECEIPT]);
+        }
+        if matches!(mismatch, "actor" | "bot" | "subject") {
+            let mut target = results::message(DANA, "11:20", &[], "DANA", "Taking this?");
+            target["scope"] = json!("c");
+            match mismatch {
+                "actor" => target["actor"]["id"] = json!("not-dana"),
+                "bot" => target["actor"]["is_bot"] = json!(true),
+                _ => target["subject"] = json!("slack:msg:different:2"),
+            }
+            report(&mut s, vec![target]);
+        }
+        if mismatch != "unconfirmed" {
+            results::succeed(&mut s, &key, call);
+        }
+        report(&mut s, vec![e]);
+        let c = claim(&mut s);
+        charge(&mut s, "run", false);
+        finish(&mut s, &c);
+        assert!(list(&s, &ws)[0].to.is_none(), "{mismatch}");
+        assert_eq!(count(&s, "commitment_runs"), 0);
+    }
+}
+
+#[test]
+fn abandoned_before_settlement_blocks_reuse_until_the_charge_takes_over() {
+    let mut s = ready();
+    report(&mut s, vec![sent(1)]);
+    let c = claim(&mut s);
+    s.abandon_commitments(&c.run).unwrap();
+    assert_eq!(count(&s, "commitment_runs"), 1);
+    report(&mut s, vec![sent(2)]);
+    assert!(triage(&mut s));
+    let b = batch(&page(&s).rows).unwrap();
+    assert!(
+        s.claim_commitments(&b, &c.run, &c.settings, t("11:35"), batch)
+            .is_err()
+    );
+    charge(&mut s, &c.run, true);
+    assert_eq!(count(&s, "commitment_runs"), 0);
+    assert!(
+        s.claim_commitments(&b, &c.run, &c.settings, t("11:35"), batch)
+            .is_err()
+    );
+}

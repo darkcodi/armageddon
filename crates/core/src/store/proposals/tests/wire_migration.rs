@@ -29,6 +29,7 @@ DROP TRIGGER commitment_lost_owner;
 DROP TRIGGER commitment_withdraw;
 DROP TABLE commitment_marks;
 DROP TABLE commitment_intake;
+DROP TRIGGER commitment_abandoned;
 DROP TABLE commitment_runs;
 DROP VIEW commitment_owners;
 DROP TABLE commitment_legacy;

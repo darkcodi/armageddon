@@ -68,7 +68,7 @@ fn input(conn: &Connection, seq: i64) -> Result<Option<(i64, CommitmentInput)>, 
     };
     let mut message = found(row)?;
     let e = &mut message.event;
-    if !eligible(e) || settings::summarizer(conn)?.is_none() {
+    if !eligible(e) {
         return Ok(None);
     }
     let hello: Hello = serde_json::from_str(&row.get::<_, String>(10)?)
@@ -134,6 +134,7 @@ fn input(conn: &Connection, seq: i64) -> Result<Option<(i64, CommitmentInput)>, 
 
 pub(in crate::store) fn ingested(conn: &Connection, e: &Event) -> Result<(), StoreError> {
     if !eligible(e)
+        || settings::summarizer(conn)?.is_none()
         || !conn
             .prepare_cached("SELECT 1 FROM agent_intake WHERE only=1")?
             .exists([])?
@@ -142,9 +143,13 @@ pub(in crate::store) fn ingested(conn: &Connection, e: &Event) -> Result<(), Sto
     }
     let seq = last_change(conn)?;
     if let Some((event, i)) = input(conn, seq)? {
-        conn.prepare_cached("INSERT INTO commitment_intake(seq,event,bridge_id,event_id,scope,kind,registration,workstream,stage)
-         VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'intake')")?.execute(params![seq,event,i.message.bridge.as_str(),e.id.as_str(),
-         e.scope.as_ref().map(|s|s.as_str()),e.kind.as_str(),&i.registration,i.workstream.as_str()])?;
+        conn.prepare_cached(
+            "INSERT INTO commitment_intake(seq,event,bridge_id,event_id,scope,kind,registration,workstream,stage)
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,'intake')"
+        )?.execute(params![
+            seq,event,i.message.bridge.as_str(),e.id.as_str(),e.scope.as_ref().map(|s|s.as_str()),
+            e.kind.as_str(),&i.registration,i.workstream.as_str()
+        ])?;
     }
     Ok(())
 }
@@ -153,7 +158,9 @@ pub(super) fn read(conn: &Connection, seq: i64) -> Result<Option<CommitmentInput
     let Some((event, i)) = input(conn, seq)? else {
         return Ok(None);
     };
-    let current=conn.prepare_cached("SELECT 1 FROM commitment_intake WHERE seq=?1 AND event=?2 AND registration=?3 AND workstream=?4")?
+    let current=conn.prepare_cached(
+        "SELECT 1 FROM commitment_intake WHERE seq=?1 AND event=?2 AND registration=?3 AND workstream=?4"
+    )?
         .exists(params![seq,event,&i.registration,i.workstream.as_str()])?;
     Ok(current.then_some(i))
 }
@@ -166,6 +173,14 @@ fn commitments_use_bounded_indexed_pages_members_and_recovery() {
         (source.as_str(), "events_by_change"),
         (LINK, "workstream_events_by_event"),
         (super::PAGE, "commitment_page"),
+        (super::finish::SETTLED, "sqlite_autoindex_commitment_runs"),
+        (super::finish::LIVE, "sqlite_autoindex_commitment_intake"),
+        (super::recipient::ACTION, "actions_by_receipt"),
+        (super::recipient::PROOF, "sqlite_autoindex_actions"),
+        (
+            super::recipient::POSTED,
+            "sqlite_autoindex_commitment_intake",
+        ),
         (super::MEMBER, "sqlite_autoindex_commitment_intake"),
         (super::RESERVED, "sqlite_autoindex_agent_ledger"),
         (super::OUTSTANDING, "commitment_open"),

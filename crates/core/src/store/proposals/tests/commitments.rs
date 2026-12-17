@@ -508,3 +508,48 @@ fn explicit_subject_ownership_survives_a_competing_bridge_but_never_transfers() 
     assert!(s.commitment_work(None, 25).unwrap().is_none());
 }
 mod finish;
+
+#[test]
+fn a_proven_v35_legacy_link_accepts_only_new_mail_with_its_stable_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let mut s = Store::open(&path).unwrap();
+    s.insert_bridge(&Registration {
+        id: bridge("slack"),
+        name: "slack".into(),
+        created_at: t("08:00").into(),
+        enabled: true,
+        removing: false,
+        mode: Mode::Url(LoopbackUrl::try_from("http://127.0.0.1:47900").unwrap()),
+    })
+    .unwrap();
+    slack(&mut s);
+    new_ws(&mut s, "old", &[ROOT], t("11:18"));
+    report(&mut s, vec![sent(0)]);
+    s.begin_intake().unwrap();
+    s.connection()
+        .execute_batch(wire_migration::UNDO_V36)
+        .unwrap();
+    s.connection()
+        .execute_batch("UPDATE bridges SET link_source=X''; UPDATE events SET link_source=X'';")
+        .unwrap();
+    drop(s);
+    let mut s = Store::open(&path).unwrap();
+    assert_eq!(count(&s, "commitment_legacy"), 1);
+    report(&mut s, vec![sent(0), sent(1)]);
+    assert!(triage(&mut s));
+    let p = page(&s);
+    assert_eq!(p.rows.len(), 1);
+    let alias = p.rows[0].registration;
+    drop(s);
+    let mut s = Store::open(&path).unwrap();
+    assert_eq!(page(&s).rows[0].registration, alias);
+    let old = s.bridges().unwrap().remove(0);
+    s.mark_bridge_removing(&old.id).unwrap();
+    s.forget_bridge(&old.id, t("11:19")).unwrap();
+    s.insert_bridge(&old).unwrap();
+    slack(&mut s);
+    report(&mut s, vec![sent(2)]);
+    assert!(!triage(&mut s));
+    assert!(s.commitment_work(None, 25).unwrap().is_none());
+}

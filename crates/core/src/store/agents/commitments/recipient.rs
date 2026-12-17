@@ -10,9 +10,10 @@ use armageddon_proto::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
-const ACTION: &str = "SELECT a.idempotency_key FROM actions a
+pub(super) const ACTION: &str =
+    "SELECT a.idempotency_key FROM actions a INDEXED BY actions_by_receipt
  WHERE a.bridge_id=?1 AND a.receipt_ref=?2 AND a.state='succeeded' LIMIT 2";
-const PROOF:&str="SELECT r.payload,t.rowid,t.event,
+pub(super) const PROOF: &str = "SELECT r.payload,t.rowid,t.event,
  (SELECT context FROM revisions WHERE proposal_id=p.id AND n<=a.revision AND context IS NOT NULL ORDER BY n DESC LIMIT 1)
  FROM actions a JOIN proposals p ON p.id=a.proposal_id AND p.bridge_id=a.bridge_id
  JOIN approvals u ON u.idempotency_key=a.idempotency_key AND u.withdrawn_at IS NULL
@@ -29,7 +30,7 @@ const PROOF:&str="SELECT r.payload,t.rowid,t.event,
  AND t.revision=pt.event_revision AND t.deleted=0 AND t.request_id IS NULL
  AND (d.last_change IS NULL OR t.change_seq>d.last_change OR EXISTS
  (SELECT 1 FROM attention_refreshed WHERE bridge_id=b.bridge_id AND event_id=t.id))";
-const POSTED: &str = "SELECT seq,commitment FROM commitment_intake WHERE bridge_id=?1 AND event_id=?2 AND stage='published'";
+pub(super) const POSTED: &str = "SELECT seq,commitment FROM commitment_intake WHERE bridge_id=?1 AND event_id=?2 AND stage='published'";
 
 fn recipient(conn: &Connection, i: &CommitmentInput) -> Result<Option<(i64, Actor)>, StoreError> {
     let e = &i.message.event;
@@ -77,6 +78,7 @@ fn recipient(conn: &Connection, i: &CommitmentInput) -> Result<Option<(i64, Acto
         || actor.is_me
         || actor.is_bot
         || actor.id == i.account
+        || !safe(actor.id.as_str())
         || !safe(&actor.name)
         || actor
             .display_name

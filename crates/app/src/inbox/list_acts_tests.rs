@@ -2139,3 +2139,6 @@ fn a_withdrawn_suggestion_is_no_longer_needed(cx: &mut TestAppContext) {
 
 #[path = "ask_tests.rs"]
 mod asks;
+
+#[path = "investigate_tests.rs"]
+mod investigate;

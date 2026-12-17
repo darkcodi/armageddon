@@ -137,10 +137,12 @@ impl Shell {
             &self.inbox,
             window,
             |shell, inbox, request: &crate::inbox::list::OpenSession, window, cx| {
-                if shell.place == Place::Inbox && inbox.read(cx).showing_ask(request, cx) {
+                if shell.place == Place::Inbox
+                    && let Some(session) = inbox.read(cx).session_to_open(request, cx)
+                {
                     shell.go(Place::Agents, window, cx);
                     if let Some(agents) = &shell.agents {
-                        agents.update(cx, |a, cx| a.open(request.session.clone(), window, cx));
+                        agents.update(cx, |a, cx| a.open(session, window, cx));
                     }
                 }
             },

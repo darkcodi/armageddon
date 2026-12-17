@@ -3,19 +3,7 @@
 use super::*;
 use armageddon_proto::local_api::agents::asks::AskWhat;
 
-pub(crate) struct OpenSession {
-    pub session: SessionId,
-    bar: gpui::EntityId,
-}
-
 impl InboxView {
-    pub(crate) fn showing_ask(&self, request: &OpenSession, cx: &App) -> bool {
-        self.shown
-            && self.ask.as_ref().is_some_and(|a| {
-                a.entity_id() == request.bar && a.read(cx).row().session == request.session
-            })
-    }
-
     pub(super) fn pick(&mut self, id: RowId, cx: &mut Context<Self>) {
         let Some(store) = Store::global(cx) else {
             return;
@@ -143,7 +131,7 @@ impl InboxView {
 
     pub(super) fn ask_card(&self, bar: &Entity<AskBar>, cx: &Context<Self>) -> AnyElement {
         let row = bar.read(cx).row();
-        let request = OpenSession {
+        let request = OpenSession::Ask {
             session: row.session.clone(),
             bar: bar.entity_id(),
         };
@@ -161,11 +149,8 @@ impl InboxView {
         )
         .debug_selector(|| "open-session".into())
         .on_click(cx.listener(move |this, _, _, cx| {
-            if this.showing_ask(&request, cx) {
-                cx.emit(OpenSession {
-                    session: request.session.clone(),
-                    bar: request.bar,
-                });
+            if this.session_to_open(&request, cx).is_some() {
+                cx.emit(request.clone());
             }
         }));
         h_flex()

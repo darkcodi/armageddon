@@ -62,6 +62,7 @@ icon_assets!(
         RotateCcwClock,
         RotateCw,
         Search,
+        SearchCode,
         Settings,
         ShieldCheck,
         Square,

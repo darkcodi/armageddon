@@ -149,6 +149,8 @@ enum Mode {
 }
 
 pub struct Store {
+    /// A start can outlive its card or the window that requested it.
+    pub(crate) investigating: Option<gpui::EntityId>,
     /// A decision may be visible in both Inbox and Agents before its push.
     pub(crate) answering: HashMap<armageddon_proto::local_api::AskId, gpui::EntityId>,
     client: Client,
@@ -214,6 +216,7 @@ impl Store {
             }
         };
         Self {
+            investigating: None,
             answering: HashMap::new(),
             seen: client.generation(),
             client,
@@ -272,6 +275,7 @@ impl Store {
             now,
         );
         Self {
+            investigating: None,
             answering: HashMap::new(),
             client,
             mode: Mode::Fixture,
@@ -457,6 +461,10 @@ impl Store {
     /// bridges topic's snapshot has come since the connection.
     pub fn has_bridges_snapshot(&self) -> bool {
         matches!(self.mode, Mode::Fixture) || self.client.has_snapshot(&Topic::Bridges)
+    }
+
+    pub(crate) fn has_inbox_snapshot(&self) -> bool {
+        matches!(self.mode, Mode::Fixture) || self.client.has_snapshot(&Topic::Inbox)
     }
 
     /// A proposal whole: `proposals.get`, or the fixture's.

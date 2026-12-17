@@ -30,6 +30,19 @@ fn main() {
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
     let (coder, ask) = fixtures::coder();
     let agent = fixtures::investigator();
+    if std::env::args().any(|arg| arg == "--investigate-refused") {
+        fake.answer_with(
+            "agents.investigate",
+            serde_json::from_value(
+                json!({"id":0,"error":{"code":"conflict","message":"the proposal has changed"}}),
+            )
+            .unwrap(),
+        );
+    } else if std::env::args().any(|arg| arg == "--investigate-wait") {
+        fake.silence("agents.investigate");
+    } else {
+        fake.answer_with("agents.investigate", Response::ok(0, &agent.head).unwrap());
+    }
     let earlier = fixtures::read("topics/agents.json")["response"]["result"]["snapshot"].take();
     let other = earlier["current"]
         .as_array()

@@ -49,7 +49,9 @@ use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, icon, text};
 
 #[path = "asks.rs"]
 mod asks;
-pub(crate) use asks::OpenSession;
+#[path = "investigate.rs"]
+mod investigate;
+pub(crate) use investigate::OpenSession;
 
 /// The list's width beside the card; narrower in the narrow layout.
 pub const LIST_WIDTH: f32 = 360.;
@@ -244,7 +246,7 @@ where
 }
 
 /// Whether a card's state still takes Defer, Reject and Dismiss: waiting for you, or stale.
-fn open_to_triage(state: &ProposalState) -> bool {
+pub(super) fn open_to_triage(state: &ProposalState) -> bool {
     matches!(state, ProposalState::Pending | ProposalState::Stale { .. })
 }
 
@@ -450,8 +452,14 @@ impl InboxView {
 
     /// `card` is the one shown, `id`'s: its acts come here.
     fn put_card(&mut self, id: ProposalId, card: Entity<Card>, cx: &mut Context<Self>) {
-        self._card_acts = Some(cx.subscribe(&card, |this, _, act: &Act, cx| {
-            this.act(act.clone(), cx);
+        self._card_acts = Some(cx.subscribe(&card, |this, source, act: &Act, cx| {
+            if let Act::Investigate(target) = act {
+                if source.entity_id() == target.card {
+                    this.investigate(*target, cx);
+                }
+            } else {
+                this.act(act.clone(), cx);
+            }
         }));
         self.card = Some((id, card));
     }
@@ -1596,12 +1604,18 @@ impl Render for InboxView {
                 .into_any_element(),
             other => self.empty(other, cx),
         };
+        let target = self.investigation_target(cx);
         // With no rows, the content itself takes the list's focus, so the window's keys still
         // reach the shell.
         div()
             .id("inbox")
             .size_full()
             .when(shows != Shows::List, |s| s.track_focus(&self.focus))
+            .on_key_down(cx.listener(move |this, key, window, cx| {
+                if let Some(target) = target {
+                    this.investigate_key(target, key, window, cx);
+                }
+            }))
             .on_action(cx.listener(Self::dismiss))
             .on_action(cx.listener(|this, _: &ApproveCard, _, cx| this.act(Act::Approve, cx)))
             .on_action(cx.listener(|this, _: &EditCard, window, cx| {

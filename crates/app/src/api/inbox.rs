@@ -59,6 +59,11 @@ fn waiting(row: &AskRow) -> bool {
 }
 
 impl InboxState {
+    /// A new snapshot or a push for this proposal invalidates its controls.
+    pub(crate) fn version(&self, id: &ProposalId) -> u64 {
+        self.touched.get(id).copied().unwrap_or(self.snapshot_at)
+    }
+
     pub(crate) fn epoch(&self) -> u64 {
         self.snapshot_at
     }

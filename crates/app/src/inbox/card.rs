@@ -38,11 +38,20 @@ use crate::ui::{
     self, ButtonHeight, ButtonKind, ButtonState, IconSize, StyledExt as _, icon, text,
 };
 
+/// A control belongs to one full card, one visit and one version of its row.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Investigation {
+    pub(super) card: gpui::EntityId,
+    visit: u64,
+    version: u64,
+}
+
 /// What the card asks the Inbox to send for it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
     /// Approve what the card shows: see [`Card::approval`].
     Approve,
+    Investigate(Investigation),
     Defer(Defer),
     Reject,
     Dismiss,
@@ -118,6 +127,7 @@ pub struct Card {
     details: bool,
     risk: bool,
     menu: bool,
+    visit: u64,
     /// Your text as a field, while you edit it.
     edit: Option<Entity<TextareaState>>,
     details_focus: FocusHandle,
@@ -222,6 +232,7 @@ impl Card {
             details: false,
             risk: false,
             menu: false,
+            visit: 0,
             edit: None,
             details_focus: cx.focus_handle(),
             risk_focus: cx.focus_handle(),
@@ -302,7 +313,7 @@ impl Card {
         if busy {
             self.asked = Some(self.proposal.brief.state.clone());
             self.refusal = None;
-            self.menu = false;
+            self.end_visit();
         }
         cx.notify();
     }
@@ -368,6 +379,7 @@ impl Card {
     /// Leaving an edit unapproved: the field's text is kept as the draft, shown from now on, and
     /// the call that saves it is given back. `None` when the text is as it was.
     pub fn keep_draft(&mut self, cx: &mut Context<Self>) -> Option<SaveDraft> {
+        self.end_visit();
         self.edit.as_ref()?;
         let payload = self.edited_payload(cx)?;
         let unchanged = self
@@ -531,7 +543,7 @@ impl Card {
         });
         window.focus(&gpui::Focusable::focus_handle(state.read(cx), cx), cx);
         self.edit = Some(state);
-        self.menu = false;
+        self.end_visit();
         cx.notify();
     }
 
@@ -795,9 +807,65 @@ impl Card {
         cx.notify();
     }
 
-    /// ⋯'s menu (frame `inbox-more`): the raw text or the preview; Defer › its choices; Reject;
-    /// Dismiss; Don't bring me things like this. Walk me through and Investigate further come
-    /// with Ask, Feedback… with its own field.
+    /// Even if we come back to this same cached card, an old press or
+    /// reply must no longer be able to open a session.
+    pub(super) fn end_visit(&mut self) {
+        self.visit += 1;
+        self.menu = false;
+        self.defer_open = false;
+    }
+
+    pub(super) fn start_investigation(
+        &mut self,
+        mut target: Investigation,
+        cx: &mut Context<Self>,
+    ) -> Investigation {
+        self.end_visit();
+        target.visit = self.visit;
+        self.asked = Some(self.proposal.brief.state.clone());
+        self.refusal = None;
+        cx.notify();
+        target
+    }
+
+    pub(super) fn same_visit(&self, target: Investigation) -> bool {
+        self.visit == target.visit
+    }
+
+    /// Version of the waiting row behind this full card. A cached card alone
+    /// cannot start an agent, even when its revision still looks current.
+    pub(super) fn investigation(&self, card: gpui::EntityId, cx: &App) -> Option<Investigation> {
+        let brief = &self.proposal.brief;
+        if self.size != Size::Full
+            || self.editing()
+            || self.outdated
+            || self.busy
+            || self.proposal.action.is_none()
+            || !matches!(brief.what, What::Action(_))
+            || !super::list::open_to_triage(&brief.state)
+        {
+            return None;
+        }
+        let store = Store::global(cx)?;
+        let store = store.read(cx);
+        if store.investigating.is_some()
+            || !store.can(Method::AgentsInvestigate.capability())
+            || !store.has_inbox_snapshot()
+        {
+            return None;
+        }
+        let inbox = store.inbox()?;
+        let row = inbox.rows.iter().find(|r| r.id == brief.id)?;
+        (row.needs_you && row.state == brief.state && revision_of(row) == self.revision()).then(
+            || Investigation {
+                card,
+                visit: self.visit,
+                version: inbox.version(&brief.id),
+            },
+        )
+    }
+
+    /// Walk me through comes with Ask, Feedback… with its own field.
     fn more_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let subtle = States::current(cx).foreground_subtle.0;
@@ -860,6 +928,30 @@ impl Card {
                 self.proposal.brief.state,
                 ProposalState::Pending | ProposalState::Stale { .. }
             );
+        let investigate = self.investigation(cx.entity_id(), cx);
+        if let Some(target) = investigate {
+            menu = menu.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "investigate-{}-{}-{}",
+                        target.card, target.visit, target.version
+                    )))
+                    .child(
+                        item(
+                            "investigate",
+                            Some("search-code"),
+                            "Investigate further…".to_owned(),
+                            Some("I"),
+                        )
+                        .debug_selector(|| "investigate".into())
+                        .focusable()
+                        .tab_stop(true)
+                        .bg(theme.popover)
+                        .focus_ring(cx)
+                        .on_click(act(Act::Investigate(target))),
+                    ),
+            );
+        }
         if operate && !decided {
             menu = menu
                 .child(sep())
@@ -897,7 +989,7 @@ impl Card {
             v_flex()
                 .id("defer-menu")
                 .absolute()
-                .top(px(41.))
+                .top(px(if investigate.is_some() { 69. } else { 41. }))
                 .right(px(248.))
                 .min_w(px(220.))
                 .p(px(4.))
@@ -1217,12 +1309,19 @@ impl Render for Card {
             None => self.acts(cx, window),
         };
         let failed = States::current(cx).failed.foreground.0;
-        let refusal = self.refusal.clone().map(|words| {
+        let starting =
+            Store::global(cx).is_some_and(|s| s.read(cx).investigating == Some(cx.entity_id()));
+        let refusal = if starting {
+            Some(("Investigating…".to_owned(), theme.muted_foreground))
+        } else {
+            self.refusal.clone().map(|words| (words, failed))
+        };
+        let refusal = refusal.map(|(words, color)| {
             h_flex()
                 .w_full()
                 .justify_end()
                 .mt(px(12.))
-                .child(text(13., 400, failed, words))
+                .child(text(13., 400, color, words))
         });
         let column = if compact {
             v_flex()

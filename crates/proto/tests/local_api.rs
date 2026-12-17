@@ -25,7 +25,8 @@ use armageddon_proto::local_api::wire::{LineError, encode_line_capped};
 use armageddon_proto::local_api::{
     API_VERSION, ApiError, ApiErrorCode, BridgeToken, Capability, ClientHello, ClientKind, Inbox,
     Incoming, KeyringFailure, LineSplitter, MAX_LINE, Method, Params, Proposal, ProposalBrief,
-    Push, Request, Response, ServerLine, Subscribed, encode_line, read_line, read_line_capped,
+    Push, RegenerationRecovery, Request, Response, ServerLine, Subscribed, encode_line, read_line,
+    read_line_capped,
 };
 use armageddon_proto::settings::{Secret, SettingsPut};
 use serde::Serialize;
@@ -303,6 +304,39 @@ fn a_keyring_value_unknown_or_out_of_place_reads_and_says_only_what_it_may() {
     let unknown_code = json!({"code": "melted", "message": "m", "keyring": "absent"});
     let error: ApiError = serde_json::from_value(unknown_code).unwrap();
     assert_eq!(error.keyring_failure(), None);
+}
+
+#[test]
+fn regeneration_recovery_round_trips_only_when_present() {
+    use RegenerationRecovery::{Other, ReenterSecrets, RestoreItem};
+
+    for (recovery, expected) in [
+        ("reenter_secrets", ReenterSecrets),
+        ("restore_item", RestoreItem),
+        ("newer_advice", Other("newer_advice".into())),
+    ] {
+        let wire = json!({
+            "code": "unavailable", "message": "m", "regeneration_recovery": recovery
+        });
+        same::<ApiError>(&wire, recovery);
+        let mut error: ApiError = serde_json::from_value(wire).unwrap();
+        assert_eq!(error.regeneration_recovery(), Some(&expected));
+        assert_eq!(error.keyring_failure(), None);
+        error.code = ApiErrorCode::NotFound;
+        assert_eq!(error.regeneration_recovery(), None);
+    }
+    for other in [
+        ApiError::new(ApiErrorCode::Unavailable, "m"),
+        ApiError::keyring(KeyringFailure::Unreadable, "m"),
+        ApiError::hello_required(),
+    ] {
+        assert!(
+            serde_json::to_value(other)
+                .unwrap()
+                .get("regeneration_recovery")
+                .is_none()
+        );
+    }
 }
 
 /// The errors proto itself makes are exactly the fixtures' ones.

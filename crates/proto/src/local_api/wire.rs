@@ -288,6 +288,10 @@ pub struct ErrorDetails {
     /// any other code.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keyring: Option<KeyringFailure>,
+    /// Only on `unavailable` from `bridges.regenerate_token` when a command's secret
+    /// environment values couldn't be preserved. See [`ApiError::regeneration_recovery`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regeneration_recovery: Option<RegenerationRecovery>,
     /// `conflict` on proposals: each one that isn't as the call expected, with its current
     /// revision and state. A group's approval lists every one that differs.
     #[serde(
@@ -391,6 +395,29 @@ impl ApiError {
             _ => None,
         }
     }
+
+    /// How to recover from a refused token regeneration. Ignore this under any other code.
+    pub fn regeneration_recovery(&self) -> Option<&RegenerationRecovery> {
+        match self.code {
+            ApiErrorCode::Unavailable => self.details.regeneration_recovery.as_ref(),
+            _ => None,
+        }
+    }
+}
+
+/// What a command bridge needs before its token can be regenerated. The app words
+/// these without reading the message or identifying any secret.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegenerationRecovery {
+    /// The item is readable. Re-enter missing secret values with `bridges.update`.
+    ReenterSecrets,
+    /// Restore the missing or corrupt item. Removing and adding the bridge again
+    /// deletes its settings and state.
+    RestoreItem,
+    /// Advice from a newer daemon.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// What the keyring did, for an `unavailable` it caused: the app words each, and never reads
@@ -404,7 +431,8 @@ pub enum KeyringFailure {
     /// It answered no: locked, an unlock prompt dismissed, access denied, or an item it won't
     /// take.
     Refused,
-    /// It answered, but the bridge's item isn't one: regenerating the token writes a new one.
+    /// The item couldn't be decoded. Regeneration can replace it only if the bridge
+    /// needs no secret environment values and the keyring accepts the write.
     Unreadable,
     /// It failed another way.
     Failed,
@@ -475,7 +503,8 @@ pub enum ApiErrorCode {
     /// proposal isn't at the revision or in a state the call needs (`conflicts`).
     Conflict,
     /// The bridge can't be called now (no hello yet, stopped, blocked), a call to it failed
-    /// (`failure` says how), or the keyring couldn't be used (`keyring` says what it did).
+    /// (`failure` says how), the keyring couldn't be used (`keyring` says what it did),
+    /// or regeneration couldn't preserve secrets (`regeneration_recovery` says what to do).
     Unavailable,
     /// The daemon's own fault.
     Internal,

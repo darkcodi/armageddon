@@ -88,8 +88,8 @@ pub use topics::{
 };
 pub use wire::{
     ApiError, ApiErrorCode, CallFailure, ErrorDetails, Incoming, KeyringFailure, Lagged, LineError,
-    LineSplitter, MAX_LINE, ProposalConflict, Push, Request, Response, ServerLine, encode_line,
-    read_line, read_line_capped,
+    LineSplitter, MAX_LINE, ProposalConflict, Push, RegenerationRecovery, Request, Response,
+    ServerLine, encode_line, read_line, read_line_capped,
 };
 pub use workstreams::{Workstream, WorkstreamHead, WorkstreamList, WorkstreamState};
 

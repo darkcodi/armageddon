@@ -232,6 +232,17 @@ pub enum RegistryError {
     Disabled(BridgeId),
     #[error("{0} isn't in the keyring")]
     SecretMissing(String),
+    #[error(
+        "can't regenerate the token without all the secret environment values. \
+         Re-enter the missing values with bridges.update and try again"
+    )]
+    IncompleteSecrets,
+    #[error(
+        "can't regenerate the token without the secret environment values. To recover, \
+         restore the bridge's keyring item or remove and add the bridge again with its \
+         secrets. Removal deletes its settings and state"
+    )]
+    LostSecrets,
     #[error("{0}")]
     Random(String),
     #[error(transparent)]
@@ -667,7 +678,7 @@ impl Registry {
         Ok(())
     }
 
-    /// A new token. The old one is refused from the moment this returns. A running command
+    /// A new token. The old one is refused from the moment this succeeds. A running command
     /// bridge restarts with the new one; a URL bridge gets 401 until it is given the new one,
     /// which this returns for it (`None` for a command bridge).
     pub async fn regenerate(&self, id: &BridgeId) -> Result<Option<Token>, RegistryError> {
@@ -676,15 +687,26 @@ impl Registry {
         let _guard = lock.lock().await;
         let locked = started.elapsed();
         let bridge = self.live(id)?;
-        // The secret variables are kept. A missing or unreadable item is replaced: this is how
-        // a bridge whose token was lost gets a new one.
-        // A keyring that fails is an error: writing now would drop the secret variables it
-        // couldn't read.
-        let env = match self.read_optional(id, self.interactive_timeout).await {
-            Ok(Some(item)) => item.env,
-            Ok(None) | Err(RegistryError::BadItem(_)) => BTreeMap::new(),
+        // A missing or corrupt item can be rebuilt. A refused or failed read tells us
+        // nothing about its contents. A write failure always goes back to the caller.
+        let saved = match self.read_optional(id, self.interactive_timeout).await {
+            Ok(item) => item,
+            Err(
+                RegistryError::BadItem(_) | RegistryError::Keyring(SecretsError::Unreadable(_)),
+            ) => None,
             Err(e) => return Err(e),
         };
+        // Even a stopped command will need every secret on its next start. Check before
+        // writing or changing live state. Only a readable item can be fixed by an update.
+        if let Mode::Command(spec) = &bridge.registration.mode {
+            for var in spec.env.iter().filter(|v| v.value == EnvValue::Secret) {
+                let item = saved.as_ref().ok_or(RegistryError::LostSecrets)?;
+                if !item.env.contains_key(&var.name) {
+                    return Err(RegistryError::IncompleteSecrets);
+                }
+            }
+        }
+        let env = saved.map(|item| item.env).unwrap_or_default();
         let read = started.elapsed();
         let token = Token::generate().map_err(|e| RegistryError::Random(e.to_string()))?;
         let item = self.write_item(id, &token, env).await?;

@@ -69,7 +69,8 @@ use armageddon_proto::local_api::coverage::{CoverageReport, DEFAULT_RANGE};
 use armageddon_proto::local_api::events::{FoundEvent, SearchResult};
 use armageddon_proto::local_api::status::Status;
 use armageddon_proto::local_api::{
-    API_VERSION, ApiError, ApiErrorCode, Empty, MAX_LINE, Method, NewMode, Params,
+    API_VERSION, ApiError, ApiErrorCode, Empty, ErrorDetails, MAX_LINE, Method, NewMode, Params,
+    RegenerationRecovery,
 };
 use armageddon_proto::{BridgeId, Timestamp};
 use serde::Serialize;
@@ -545,6 +546,21 @@ pub fn registry_error(method: &'static str) -> impl Fn(RegistryError) -> ApiErro
             }
             RegistryError::Exists(_) | RegistryError::Removing(_) => C::Conflict,
             RegistryError::Unknown(_) => C::NotFound,
+            RegistryError::IncompleteSecrets | RegistryError::LostSecrets => {
+                let recovery = if matches!(e, RegistryError::IncompleteSecrets) {
+                    RegenerationRecovery::ReenterSecrets
+                } else {
+                    RegenerationRecovery::RestoreItem
+                };
+                return ApiError::with(
+                    C::Unavailable,
+                    message,
+                    ErrorDetails {
+                        regeneration_recovery: Some(recovery),
+                        ..ErrorDetails::default()
+                    },
+                );
+            }
             RegistryError::Disabled(_)
             | RegistryError::TokenMissing(_)
             | RegistryError::SecretMissing(_)

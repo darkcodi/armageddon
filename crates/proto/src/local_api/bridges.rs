@@ -359,7 +359,8 @@ pub enum SpawnFailure {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlockedReason {
-    /// Its token's keyring item is gone: Regenerate.
+    /// Its token's keyring item is gone or malformed. Regeneration can replace it
+    /// unless the command needs secret environment values from that item.
     TokenMissing,
     /// The keyring couldn't be used; the status's `keyring` says how. Locked, or not answering,
     /// it goes on when the keyring does.
@@ -758,8 +759,11 @@ pub struct SetBridgeEnabled {
     pub enabled: bool,
 }
 
-/// `bridges.regenerate_token`: the old token stops working at once. A command-mode bridge
-/// restarts with the new one; a URL-mode bridge waits for the person to paste it in.
+/// On success, `bridges.regenerate_token` invalidates the old token at once. An enabled
+/// command bridge restarts with the new one. A URL bridge waits for a new hello.
+/// Even a disabled command needs all its secret environment values in the keyring.
+/// Otherwise the call leaves it unchanged and returns `unavailable` with
+/// [`regeneration_recovery`](super::ApiError::regeneration_recovery).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegenerateToken {
     pub id: BridgeId,

@@ -563,7 +563,7 @@ pub fn registry_error(method: &'static str) -> impl Fn(RegistryError) -> ApiErro
             RegistryError::NotRevealed(_) | RegistryError::NotCommand(_) => {
                 return ApiError::invalid_params(Some("id".into()), message);
             }
-            RegistryError::Exists(_) | RegistryError::Removing(_) => C::Conflict,
+            RegistryError::Exists(_) | RegistryError::Removing(_) | RegistryError::Changed => C::Conflict,
             RegistryError::Unknown(_) => C::NotFound,
             RegistryError::IncompleteSecrets | RegistryError::LostSecrets => {
                 let recovery = if matches!(e, RegistryError::IncompleteSecrets) {

@@ -18,6 +18,8 @@
 //! `mode.env[2].value`: [`RegistryError::Invalid`]) and never holds a value: a secret's least of
 //! all, since an error's words go to the app and to the log.
 
+mod generations;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
@@ -29,7 +31,7 @@ use std::time::Duration;
 use armageddon_core::bridge_run::env::is_reserved;
 use armageddon_core::clock::Clock;
 use armageddon_core::secrets::{self, BridgeSecrets, SecretValue, Secrets, SecretsError};
-use armageddon_core::store::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
+use armageddon_core::store::{CommandSpec, EnvValue, EnvVar, KeyringApplied, KeyringBasis, KeyringChange, Mode, Registration};
 use armageddon_core::token::{Digest, Token};
 use armageddon_proto::local_api::KeyringFailure;
 use armageddon_proto::local_api::bridges::{BlockedReason, StopReason};
@@ -158,6 +160,8 @@ impl fmt::Debug for NewVar {
 pub struct Bridge {
     pub registration: Registration,
     pub error: Option<BridgeError>,
+    /// Exact active keyring user. Never derive it from a reusable bridge id.
+    user: String,
 }
 
 /// What keeps a bridge from working, for the app to show.
@@ -220,6 +224,8 @@ pub enum RegistryError {
     Unknown(BridgeId),
     #[error("bridge {0} is being removed")]
     Removing(BridgeId),
+    #[error("the registration changed, review it again")]
+    Changed,
     /// A command bridge's token goes to its own process, and nowhere else.
     #[error("bridge {0} is started by the daemon; its token isn't shown")]
     NotRevealed(BridgeId),
@@ -370,6 +376,7 @@ pub struct Registry {
     reserved: Mutex<HashSet<BridgeId>>,
     /// Registrations that failed, being undone: a register of one of these ids is `Removing`.
     undoing: Mutex<HashSet<BridgeId>>,
+    cleanup: tokio::sync::watch::Sender<()>,
 }
 
 impl Registry {
@@ -387,7 +394,9 @@ impl Registry {
         supervisor: Arc<Supervisor>,
         links: Arc<Links>,
     ) -> Result<Arc<Self>, RegistryError> {
+        let (cleanup, wake) = tokio::sync::watch::channel(());
         let registry = Arc::new_cyclic(|me| Self {
+            cleanup,
             me: me.clone(),
             paths: config.paths,
             keyring_timeout: config.keyring_timeout,
@@ -406,10 +415,17 @@ impl Registry {
             reserved: Mutex::new(HashSet::new()),
             undoing: Mutex::new(HashSet::new()),
         });
-        let registrations = registry.store.call(|s| s.bridges()).await?;
+        let registrations = registry.store.call(|s| {
+            s.recover_keyring()?;
+            s.bridges()?.into_iter().map(|r| {
+                let user = s.keyring_basis(&r.id)?.user();
+                Ok((r, user))
+            }).collect::<Result<Vec<_>,_>>()
+        }).await?;
+        tokio::spawn(generations::cleanup(registry.me.clone(), wake));
         let now = registry.clock.now();
         let mut live = Vec::new();
-        for r in registrations.iter().filter(|r| !r.removing) {
+        for (r, _) in registrations.iter().filter(|(r, _)| !r.removing) {
             let url = matches!(r.mode, Mode::Url(_));
             registry.links.add(&r.id, url, r.enabled, now);
             live.push((r.id.clone(), r.mode.clone()));
@@ -417,7 +433,8 @@ impl Registry {
         registry.links.restore(live).await;
         let deadline = tokio::time::Instant::now() + registry.keyring_timeout;
         let mut reads = Vec::new();
-        for registration in registrations {
+        for (registration,user) in registrations {
+            let user = user.ok_or(RegistryError::Changed)?;
             let id = registration.id.clone();
             let removing = registration.removing;
             let waiting = BridgeError::KeyringUnavailable(
@@ -426,6 +443,7 @@ impl Registry {
             );
             registry.put(Bridge {
                 registration,
+                user: user.clone(),
                 error: (!removing).then_some(waiting),
             });
             if removing {
@@ -434,7 +452,7 @@ impl Registry {
                 }
                 continue;
             }
-            reads.push(tokio::spawn(read_at_start(Arc::downgrade(&registry), id)));
+            reads.push(tokio::spawn(read_at_start(Arc::downgrade(&registry), id, user)));
         }
         for read in reads {
             // A read that hasn't answered by the deadline is left to finish on its own.
@@ -446,11 +464,8 @@ impl Registry {
     /// Registers a bridge: a new token and the secret variables go to the keyring, the rest to
     /// the database, and an enabled command bridge starts. A refusal leaves nothing behind.
     ///
-    /// The row goes in first, marked `removing`; then the keyring item; then the mark comes off.
-    /// A registration cut short anywhere before that (the daemon stopped) is finished as a
-    /// removal at the next start, its keyring item deleted with it: after a restart it is either
-    /// whole or gone. The id is taken from the moment the call is accepted, so a second register
-    /// of it is `Exists` at once, even while the first waits on the keyring.
+    /// Reserve the id before the first await. Only activation publishes a
+    /// complete row. A timed-out set can finish only in its own unused slot.
     pub async fn register(&self, new: NewBridge) -> Result<Bridge, RegistryError> {
         let wanted = match &new.id {
             Some(id) => Some(
@@ -466,69 +481,21 @@ impl Registry {
         let lock = self.lock_for(&id);
         let _guard = lock.lock().await;
         let command = matches!(checked.mode, Mode::Command(_));
-        let mut registration = Registration {
-            id: id.clone(),
-            name,
-            created_at: self.clock.now().into(),
-            enabled: new.enabled,
-            removing: true,
-            mode: checked.mode,
+        let basis = self.basis(&id, None).await?;
+        let registration = Registration {
+            id: id.clone(), name, created_at: self.clock.now().into(),
+            enabled: new.enabled, removing: false, mode: checked.mode,
         };
         let item = BridgeSecrets {
             token: Token::generate().map_err(|e| RegistryError::Random(e.to_string()))?,
             env: checked.given,
         };
 
-        let row = registration.clone();
-        self.store.call(move |s| s.insert_bridge(&row)).await?;
-        let user = secrets::user(&id);
-        let json = item.to_json();
-        let mut write = spawn_keyring(self.secrets.clone(), move |s| s.set(&user, &json));
-        let (completed, written) =
-            match tokio::time::timeout(self.interactive_timeout, &mut write).await {
-                Ok(written) => match joined(written) {
-                    Ok(()) => {
-                        let row = id.clone();
-                        let completed = self
-                            .store
-                            .call(move |s| s.complete_registration(&row))
-                            .await
-                            .map_err(RegistryError::from);
-                        (completed, Written::Landed)
-                    }
-                    Err(e) => (Err(e), Written::Failed),
-                },
-                Err(_) => (Err(RegistryError::KeyringTimeout), Written::Pending(write)),
-            };
-        if let Err(e) = completed {
-            // The id is `Removing` from here until the undo is done; a daemon that stops first
-            // finishes it at its next start.
-            self.undoing(&id, true);
-            drop(reservation);
-            match written {
-                // A write that failed wrote nothing: no keyring call, and the id is free at once.
-                Written::Failed => {
-                    if self.undo_registration(&id, false).await.is_ok() {
-                        self.undoing(&id, false);
-                    }
-                }
-                // Undone once the write has landed or failed, so the delete can't come before it.
-                Written::Pending(write) => {
-                    drop(tokio::spawn(undo_register(
-                        self.me.clone(),
-                        id,
-                        Some(write),
-                    )));
-                }
-                Written::Landed => {
-                    drop(tokio::spawn(undo_register(self.me.clone(), id, None)));
-                }
-            }
-            return Err(e);
-        }
-        registration.removing = false;
+        let pending = self.stage(&basis, &item, Some(&id)).await?;
+        let applied = self.activate(basis, Some(pending), KeyringChange::Register(registration), None).await?;
         self.put(Bridge {
-            registration,
+            registration: applied.registration,
+            user: applied.user,
             error: None,
         });
         drop(reservation);
@@ -545,9 +512,8 @@ impl Registry {
     /// with them; one that runs another way now, or at another address, is called as if newly
     /// registered (its hello is waited for again).
     ///
-    /// The keyring item is written first with the secret values old and new, then the row, then
-    /// the item again with only the new ones: cut short anywhere, the row's variables are all in
-    /// the keyring.
+    /// Changed credentials are staged as one complete item. The new
+    /// command and the slot it reads become current in the same commit.
     pub async fn update(&self, changed: Changed) -> Result<Bridge, RegistryError> {
         let id = changed.id;
         let name = check_name(&changed.name)?;
@@ -564,80 +530,44 @@ impl Registry {
             old_spec.is_some_and(|s| s.env.iter().any(|v| v.value == EnvValue::Secret));
         let command = matches!(checked.mode, Mode::Command(_));
         let must_read = had_secrets || !checked.given.is_empty() || (command && old.enabled);
-        let item = if must_read {
+        let basis = self.basis(&id, Some(&bridge)).await?;
+        let (item, pending) = if must_read {
             let old_item = self.read_item(&id, self.interactive_timeout).await?;
-            let mut kept = BTreeMap::new();
-            for name in &checked.kept {
-                match old_item.env.get(name) {
-                    Some(value) => {
-                        kept.insert(name.clone(), value.clone());
-                    }
-                    None => {
-                        return Err(RegistryError::SecretMissing(name.clone()));
-                    }
-                }
+            let mut env = checked.given;
+            for name in checked.kept {
+                let value = old_item.env.get(&name)
+                    .ok_or_else(|| RegistryError::SecretMissing(name.clone()))?;
+                env.insert(name, value.clone());
             }
-            let mut both = old_item.env.clone();
-            both.extend(checked.given.clone());
-            let mut env = kept;
-            env.extend(checked.given);
-            if both != old_item.env {
-                self.write_item(&id, &old_item.token, both.clone()).await?;
-            }
-            Some((old_item.token, env, both))
-        } else {
-            None
-        };
+            let changed = env != old_item.env;
+            let item = BridgeSecrets { token: old_item.token, env };
+            let pending = if changed {
+                Some(self.stage(&basis, &item, None).await?)
+            } else { None };
+            (Some(item), pending)
+        } else { (None, None) };
 
         let moved = match (&old.mode, &checked.mode) {
             (Mode::Url(a), Mode::Url(b)) => a != b,
             (Mode::Command(_), Mode::Command(_)) => false,
             _ => true,
         };
-        let caller = self.caller(&id);
-        let row = id.clone();
-        let (row_name, row_mode) = (name.clone(), checked.mode.clone());
-        let found = self
-            .store
-            .call(move |s| {
-                let changed = s.update_bridge(&row, &row_name, &row_mode)?;
-                // Retire the mode checked by an old hello before the next
-                // writer job, including the gap before the registry updates.
-                if changed
-                    && moved
-                    && let Some(caller) = caller
-                {
-                    caller.retire(Retired::Moved);
-                }
-                Ok(changed)
-            })
-            .await?;
-        if !found {
-            return Err(RegistryError::Unknown(id));
-        }
-        let item = match item {
-            Some((token, env, written)) => {
-                if env != written {
-                    // Only the variables left behind stay if this fails: harmless, and gone
-                    // with the bridge.
-                    if let Err(e) = self.write_item(&id, &token, env.clone()).await {
-                        tracing::warn!(bridge = id.as_str(), error = %e,
-                            "couldn't drop the secret variables an update took out");
-                    }
-                }
-                Some(BridgeSecrets { token, env })
-            }
-            None => None,
-        };
+        let retire = if moved { self.caller(&id) } else { None };
+        let applied = self.activate(basis, pending, KeyringChange::Update {name, mode:checked.mode}, retire).await?;
         let was_command = old_spec.is_some();
         let enabled = old.enabled;
         self.modify(&id, |b| {
-            b.registration.name = name;
-            b.registration.mode = checked.mode;
+            b.registration = applied.registration;
+            b.user = applied.user;
             if moved {
                 self.links.changes().reset_health(&id);
             }
         });
+        // Supersede an outstanding startup read even for a disabled bridge.
+        if let Some(item) = &item {
+            self.set_token(&id, Some(&item.token));
+            self.set_error(&id, None);
+        }
         let stopped = if was_command && (!command || !enabled) {
             match self.supervisor.stop(&id, StopReason::Restart).await {
                 Ok(()) | Err(SupervisorError::Unknown(_)) => Ok(()),
@@ -758,6 +688,7 @@ impl Registry {
         let bridge = self.live(id)?;
         // A missing or corrupt item can be rebuilt. A refused or failed read tells us
         // nothing about its contents. A write failure always goes back to the caller.
+        let basis = self.basis(id, Some(&bridge)).await?;
         let saved = match self.read_optional(id, self.interactive_timeout).await {
             Ok(item) => item,
             Err(
@@ -778,7 +709,10 @@ impl Registry {
         let env = saved.map(|item| item.env).unwrap_or_default();
         let read = started.elapsed();
         let token = Token::generate().map_err(|e| RegistryError::Random(e.to_string()))?;
-        let item = self.write_item(id, &token, env).await?;
+        let item = BridgeSecrets {token, env};
+        let pending = self.stage(&basis, &item, None).await?;
+        let applied = self.activate(basis, Some(pending), KeyringChange::Rotate, None).await?;
+        self.modify(id, |b| b.user = applied.user);
         let written = started.elapsed();
         self.switch_token(
             id,
@@ -1066,7 +1000,7 @@ impl Registry {
     /// The rest of a removal, once the row is marked and the bridge stopped: the keyring item,
     /// the state folder, then the registration.
     async fn finish_removal(&self, id: &BridgeId, wait: Duration) -> Result<(), RegistryError> {
-        let user = secrets::user(id);
+        let user = self.get(id).ok_or_else(|| RegistryError::Unknown(id.clone()))?.user;
         self.keyring(wait, move |s| s.delete(&user)).await?;
         remove_state_dir(&self.paths.state_root(), id).map_err(RegistryError::StateDir)?;
         // Last: until every step has succeeded, the marked row is what finishes the removal.
@@ -1085,28 +1019,6 @@ impl Registry {
         Ok(())
     }
 
-    /// Removes what a registration that failed left: its row, its state folder and, if its
-    /// keyring write `landed`, its item (one delete, no retry). The row goes last, so a failure
-    /// leaves it marked `removing` for the next start.
-    async fn undo_registration(&self, id: &BridgeId, landed: bool) -> Result<(), RegistryError> {
-        if landed {
-            let user = secrets::user(id);
-            self.keyring(self.keyring_timeout, move |s| s.delete(&user))
-                .await?;
-        }
-        remove_state_dir(&self.paths.state_root(), id).map_err(RegistryError::StateDir)?;
-        let row = id.clone();
-        let now = self.clock.now();
-        let carrier = self.carrier.clone();
-        self.store
-            .call(move |s| {
-                carrier.carry(s.forget_bridge(&row, now)?);
-                Ok(())
-            })
-            .await?;
-        Ok(())
-    }
-
     /// Marks `id` as a registration being undone (`on`), or no longer.
     fn undoing(&self, id: &BridgeId, on: bool) {
         let mut undoing = self.undoing.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1119,13 +1031,13 @@ impl Registry {
 
     /// What a read at start found, applied under the bridge's mutex: only to a bridge still
     /// registered, not being removed, and not given a token since (a regenerate).
-    async fn apply_read(&self, id: &BridgeId, read: Result<Option<String>, SecretsError>) {
+    async fn apply_read(&self, id: &BridgeId, user: &str, read: Result<Option<String>, SecretsError>) {
         let lock = self.lock_for(id);
         let _guard = lock.lock().await;
         let Ok(bridge) = self.live(id) else {
             return;
         };
-        if self.mapped(id) {
+        if bridge.user != user || self.mapped(id) {
             return;
         }
         let item = match read {
@@ -1252,29 +1164,41 @@ impl Registry {
         id: &BridgeId,
         wait: Duration,
     ) -> Result<Option<BridgeSecrets>, RegistryError> {
-        let user = secrets::user(id);
+        let user = self.live(id)?.user;
         match self.keyring(wait, move |s| s.get(&user)).await? {
             Some(json) => Ok(Some(BridgeSecrets::from_json(&json)?)),
             None => Ok(None),
         }
     }
 
-    /// Writes the bridge's keyring item, for a call the person started.
-    async fn write_item(
-        &self,
-        id: &BridgeId,
-        token: &Token,
-        env: BTreeMap<String, SecretValue>,
-    ) -> Result<BridgeSecrets, RegistryError> {
-        let item = BridgeSecrets {
-            token: token.clone(),
-            env,
-        };
-        let user = secrets::user(id);
-        let json = item.to_json();
-        self.keyring(self.interactive_timeout, move |s| s.set(&user, &json))
-            .await?;
-        Ok(item)
+    /// Compare the published registration with the writer's before touching credentials.
+    async fn basis(&self, id: &BridgeId, known: Option<&Bridge>) -> Result<KeyringBasis, RegistryError> {
+        let row = id.clone();
+        let basis = self.store.call(move |s| s.keyring_basis(&row)).await?;
+        if basis.registration() != known.map(|b| &b.registration)
+            || basis.user().as_deref() != known.map(|b| b.user.as_str())
+        {
+            return Err(RegistryError::Changed);
+        }
+        Ok(basis)
+    }
+
+    async fn activate(&self, basis: KeyringBasis, mut pending: Option<generations::Pending>,
+        change: KeyringChange, retire: Option<Caller>) -> Result<KeyringApplied, RegistryError> {
+        let cleanup = self.cleanup.clone();
+        self.store.call(move |s| {
+            let applied = s.activate_keyring(&basis, pending.as_ref().map(|p| p.stage()), change)?;
+            if applied.is_some() {
+                if let Some(pending) = &mut pending {
+                    pending.activated();
+                    cleanup.send_replace(());
+                }
+                if let Some(caller) = retire {
+                    caller.retire(Retired::Moved);
+                }
+            }
+            Ok(applied)
+        }).await?.ok_or(RegistryError::Changed)
     }
 
     async fn keyring<T, F>(&self, wait: Duration, f: F) -> Result<T, RegistryError>
@@ -1388,7 +1312,7 @@ impl Registry {
 /// person unlocks it, and nothing else reads meanwhile, so no second unlock dialog appears. Only
 /// a keyring that wasn't reachable at all (no session bus yet) is tried again. It holds the
 /// registry weakly, so a daemon shutting down isn't kept alive by it.
-async fn read_at_start(registry: std::sync::Weak<Registry>, id: BridgeId) {
+async fn read_at_start(registry: std::sync::Weak<Registry>, id: BridgeId, slot:String) {
     loop {
         let Some(this) = registry.upgrade() else {
             return;
@@ -1396,7 +1320,7 @@ async fn read_at_start(registry: std::sync::Weak<Registry>, id: BridgeId) {
         let secrets = this.secrets.clone();
         let retry = this.keyring_retry;
         drop(this);
-        let user = secrets::user(&id);
+        let user = slot.clone();
         let read = tokio::task::spawn_blocking(move || secrets.get(&user))
             .await
             .unwrap_or_else(|_| Err(SecretsError::Failed("the keyring call panicked".into())));
@@ -1404,74 +1328,22 @@ async fn read_at_start(registry: std::sync::Weak<Registry>, id: BridgeId) {
             return;
         };
         if let Err(SecretsError::Unavailable(e)) = &read {
-            if this.live(&id).is_err() {
-                return;
+            {
+                let lock = this.lock_for(&id);
+                let _guard = lock.lock().await;
+                if this.live(&id).ok().is_none_or(|b| b.user != slot) || this.mapped(&id) {
+                    return;
+                }
+                this.set_error(&id, Some(BridgeError::KeyringUnavailable(
+                    KeyringFailure::Absent, e.to_string(),
+                )));
             }
-            this.set_error(
-                &id,
-                Some(BridgeError::KeyringUnavailable(
-                    KeyringFailure::Absent,
-                    e.clone(),
-                )),
-            );
             drop(this);
             tokio::time::sleep(retry).await;
             continue;
         }
-        this.apply_read(&id, read).await;
+        this.apply_read(&id, &slot, read).await;
         return;
-    }
-}
-
-/// How a registration's keyring write ended.
-enum Written {
-    Landed,
-    Failed,
-    /// Still waiting on the keyring (an unlock dialog, say).
-    Pending(tokio::task::JoinHandle<Result<(), SecretsError>>),
-}
-
-/// Undoes a registration that failed after its row went in: waits for its keyring write, if it
-/// is `pending`, then removes the row, the state folder and, if the write landed, the item. The
-/// keyring was just answered, so its delete raises no dialog; it is tried again only while the
-/// keyring can't be reached (no dialog can show then). Any other failure leaves the row marked
-/// `removing`, for the next start to finish, and the id `Removing` until then. Frees the id when
-/// done.
-async fn undo_register(
-    registry: std::sync::Weak<Registry>,
-    id: BridgeId,
-    pending: Option<tokio::task::JoinHandle<Result<(), SecretsError>>>,
-) {
-    let landed = match pending {
-        // A write whose thread ended without an answer may have landed.
-        Some(write) => !matches!(write.await, Ok(Err(_))),
-        None => true,
-    };
-    loop {
-        let Some(this) = registry.upgrade() else {
-            return;
-        };
-        let lock = this.lock_for(&id);
-        let guard = lock.lock().await;
-        match this.undo_registration(&id, landed).await {
-            Ok(()) => {
-                this.undoing(&id, false);
-                return;
-            }
-            Err(RegistryError::Keyring(SecretsError::Unavailable(e))) => {
-                tracing::warn!(bridge = id.as_str(), error = %e,
-                    "couldn't undo a registration that failed: the keyring can't be reached; trying again");
-            }
-            Err(e) => {
-                tracing::warn!(bridge = id.as_str(), error = %e,
-                    "couldn't undo a registration that failed; the next start finishes it");
-                return;
-            }
-        }
-        let retry = this.keyring_retry;
-        drop(guard);
-        drop(this);
-        tokio::time::sleep(retry).await;
     }
 }
 

@@ -450,8 +450,21 @@ fn an_uncertain_write_points_to_activity_without_diagnostics_or_replay(cx: &mut 
     assert!(!text.contains(DIAGNOSTIC));
     assert!(text.contains("Check Activity") && !text.contains("Nothing was approved"));
     r.fake.hang_up();
+    // The error arrived on a live socket. Wait for the separate disconnect
+    // before moving the test clock past the reconnect timer.
+    until(cx, &[], |cx| {
+        cx.update(|_, cx| {
+            Store::global(cx)
+                .unwrap()
+                .read(cx)
+                .client()
+                .connection()
+                .is_none()
+        })
+    });
     cx.executor().advance_clock(Duration::from_millis(250));
     wait_for(&r, cx, PAY);
+    assert!(r.fake.connections() >= 2);
     assert_eq!(r.sent(METHOD).len(), 1);
 }
 

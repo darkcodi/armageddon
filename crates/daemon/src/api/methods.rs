@@ -46,6 +46,7 @@
 //! | `base_revision` | `save_draft`, `edit_and_approve` | no revision follows it |
 //! | `id` | `approve`, `edit_and_approve`, `answer_unknown`, `save_draft`, `reject` | a suggestion: it sends nothing, and is dismissed rather than rejected |
 //! | `items[i].id` | `approve_group` | a suggestion |
+//! | `items` | `approve_workstream` | wrong number of cards or a repeated id |
 //! | `id` | `suggestions.accept` | an action: it is approved, not accepted |
 //! | `before` | `proposals.list`, `workstreams.timeline`, `activity.list`, `bridges.recent` | not a cursor this daemon gave |
 //! | `context`, `context.events[i]` | `dev.propose` | over its bounds, or an event the store hasn't |
@@ -56,7 +57,9 @@
 //! `bridges.check_action`, a bridge not registered; for `bridges.check_action`, a key that isn't
 //! an action of that bridge which reached it), `conflict` for a state or revision moved on (core's words say which; for
 //! `suggestions.accept`, any state but pending), and `unavailable` for `bridges.check_action` on
-//! a bridge that can't be called now (nothing asked, nothing recorded).
+//! a bridge that can't be called now (nothing asked, nothing recorded). For
+//! `proposals.approve_workstream` a stale review is `conflict`. A participating bridge whose
+//! current account or endpoint isn't published is `unavailable`. Neither approves any card.
 //!
 //! A refusal's `message` never holds a value: a secret's least of all. One exception: a
 //! payload's problem (`payload.…`) may quote a part of the payload its caller sent, cut as the
@@ -101,8 +104,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
     match method {
         // Only with `--dev`.
         Method::DevPropose => dev,
-        // Until membership and authority are checked atomically in the writer.
-        Method::ProposalsApproveWorkstream => false,
         Method::Hello
         | Method::BriefingsGet
         | Method::BriefingsSeen
@@ -171,6 +172,7 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::ProposalsApprove
         | Method::ProposalsEditAndApprove
         | Method::ProposalsApproveGroup
+        | Method::ProposalsApproveWorkstream
         | Method::ProposalsAnswerUnknown
         | Method::SuggestionsAccept
         | Method::AutonomyApply
@@ -198,9 +200,6 @@ pub(super) async fn call(
     caller: Option<super::agents::Caller>,
 ) -> Result<Value, ApiError> {
     match params {
-        Params::ProposalsApproveWorkstream(_) => {
-            Err(not_served(Method::ProposalsApproveWorkstream))
-        }
         Params::Hello(_) | Params::Subscribe(_) | Params::Unsubscribe(_) | Params::Search(_) => {
             Err(ApiError::new(
                 ApiErrorCode::Internal,
@@ -235,6 +234,7 @@ pub(super) async fn call(
         | Params::ProposalsApprove(_)
         | Params::ProposalsEditAndApprove(_)
         | Params::ProposalsApproveGroup(_)
+        | Params::ProposalsApproveWorkstream(_)
         | Params::ProposalsAnswerUnknown(_)
         | Params::SuggestionsAccept(_)
         | Params::AutonomyApply(_)

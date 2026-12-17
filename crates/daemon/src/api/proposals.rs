@@ -169,6 +169,15 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             .approve_group(p)
             .await
             .map_err(executor_error)?),
+        Params::ProposalsApproveWorkstream(p) => ok(&ctx
+            .executor
+            .approve_workstream(p, ctx.registry.clone())
+            .await
+            .map_err(|e| match e {
+                ExecutorError::Call(CallError::Refused(error)) => error,
+                // A decoder error can quote part of a stored registration or hello.
+                _ => ApiError::new(ApiErrorCode::Internal, "Could not approve the workstream."),
+            })?),
         Params::ProposalsAnswerUnknown(p) => ok(&ctx
             .executor
             .answer_unknown(p)

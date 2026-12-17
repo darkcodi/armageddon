@@ -781,6 +781,18 @@ impl Links {
         lock(&self.bridges).get(id).and_then(|l| l.known.clone())
     }
 
+    /// Registry publishes a change of mode before it resets the old link.
+    /// Read the mode and declaration together. A regenerated URL still shows
+    /// the previous account until its first hello with the new token.
+    pub(crate) fn approval_hello(&self, id: &BridgeId, url_mode: bool) -> Option<Arc<Known>> {
+        let bridges = lock(&self.bridges);
+        let link = bridges.get(id)?;
+        if link.url_mode != url_mode || !link.enabled || link.regenerated_at.is_some() {
+            return None;
+        }
+        link.known.clone()
+    }
+
     /// Whether a command bridge's settings wait for a restart: from a `restart_required` answer
     /// until its process next starts. Always false for a URL bridge.
     pub fn restart_required(&self, id: &BridgeId) -> bool {

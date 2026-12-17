@@ -45,7 +45,9 @@ use std::time::Duration;
 
 use armageddon_bridge::PreparedAction;
 use armageddon_core::effects::{Changed, Effect, Executed, GetAnswer, PostAnswer, Pushed};
-use armageddon_core::store::{BridgeLag, CallError, PayloadCheck, Store, StoreError};
+use armageddon_core::store::{
+    BridgeLag, CallError, Mode, PayloadCheck, Store, StoreError, StoredHello,
+};
 use armageddon_proto::local_api::autonomy::{AppliedAutonomy, ApplyAutonomy, AutonomyChange};
 use armageddon_proto::local_api::bridges::DaemonEvent;
 use armageddon_proto::local_api::dev::{DevPropose, Proposed};
@@ -53,7 +55,7 @@ use armageddon_proto::local_api::proposals::{
     AcceptSuggestion, Author, DeferProposal, GetProposal, Watch,
 };
 use armageddon_proto::local_api::proposals::{
-    AnswerUnknown, Approve, ApproveGroup, EditAndApprove, GroupApproved,
+    AnswerUnknown, Approve, ApproveGroup, ApproveWorkstream, EditAndApprove, GroupApproved,
 };
 use armageddon_proto::local_api::recent::{CheckAction, RecentItem};
 use armageddon_proto::local_api::workstreams::AddWatch;
@@ -68,8 +70,9 @@ use tokio::task::{JoinHandle, JoinSet};
 pub use wire::{get_answer, post_answer};
 
 use crate::changes::{Changes, Queued};
-use crate::links::{ActionCaller, Links};
+use crate::links::{ActionCaller, Known, Links};
 use crate::pause::{self, PausePoint};
+use crate::registry::Registry;
 use crate::store::{StoreCallError, StoreHandle};
 use crate::supervisor::Supervisor;
 use crate::timer::{RECHECK, Timer};
@@ -142,6 +145,10 @@ pub struct Executor {
     me: Weak<Executor>,
 }
 
+fn facts_match(known: &Known, row: &StoredHello) -> bool {
+    known.facts == HelloFacts::from_hello(&row.hello, row.received_at.into())
+}
+
 /// The account and labels in bridges.list must describe the declarations
 /// behind the revision. A token switch can interrupt publication of a hello
 /// after its database commit. A reset link with no published facts may still
@@ -158,12 +165,52 @@ pub(crate) fn autonomy_published(
         }
         match links.known(&row.bridge) {
             Some(known) => {
-                if known.facts != HelloFacts::from_hello(&row.hello, row.received_at.into()) {
+                if !facts_match(&known, &row) {
                     return Ok(false);
                 }
             }
             None if editing.is_some() => return Ok(false),
             None => {}
+        }
+    }
+    Ok(true)
+}
+
+/// Only the bridges behind the reviewed actions matter. Each must have a
+/// registration and a hello on both sides of publication. HelloFacts omits
+/// the endpoint, and a changed URL can leave the previous hello on disk.
+fn participants_published(
+    s: &Store,
+    registry: &Registry,
+    participants: &[BridgeId],
+) -> Result<bool, StoreError> {
+    let registrations = s.bridges()?;
+    let hellos = s.hellos()?;
+    for id in participants {
+        let Some(registration) = registrations.iter().find(|r| &r.id == id) else {
+            return Ok(false);
+        };
+        if registry
+            .get(id)
+            .is_none_or(|b| b.registration != *registration)
+        {
+            return Ok(false);
+        }
+        let Some(row) = hellos.iter().find(|h| &h.bridge == id) else {
+            return Ok(false);
+        };
+        let url_mode = matches!(registration.mode, Mode::Url(_));
+        let Some(known) = registry.links().approval_hello(id, url_mode) else {
+            return Ok(false);
+        };
+        if !facts_match(&known, row) || known.base_url != row.hello.base_url {
+            return Ok(false);
+        }
+        // As on ingest, a trailing slash doesn't change the registered endpoint.
+        if let Mode::Url(url) = &registration.mode
+            && url.endpoint("") != known.base_url.endpoint("")
+        {
+            return Ok(false);
         }
     }
     Ok(true)
@@ -266,6 +313,27 @@ impl Executor {
     ) -> Result<GroupApproved, ExecutorError> {
         self.approving(move |s, now| s.approve_group(&params, now))
             .await
+    }
+
+    /// Check publication in the writer job that commits the whole review.
+    /// Core checks the revision before this guard and repeats its checks
+    /// under the write transaction. Carry all effects even if the app left.
+    pub(crate) async fn approve_workstream(
+        &self,
+        params: ApproveWorkstream,
+        registry: Arc<Registry>,
+    ) -> Result<GroupApproved, ExecutorError> {
+        self.approving(move |s, now| {
+            let participants = s.approval_bridges(&params)?;
+            if !participants_published(s, &registry, &participants)? {
+                return Err(CallError::Refused(ApiError::new(
+                    ApiErrorCode::Unavailable,
+                    "Wait for the bridge to reconnect and review the workstream again.",
+                )));
+            }
+            s.approve_workstream(&params, now)
+        })
+        .await
     }
 
     /// `proposals.answer_unknown`.

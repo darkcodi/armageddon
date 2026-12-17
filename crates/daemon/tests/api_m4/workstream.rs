@@ -278,6 +278,25 @@ async fn a_question_that_arrives_after_review_blocks_both_sends() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_broken_declaration_refuses_both_actions_without_quoting_stored_values() {
+    let mut g = group().await;
+    // A change in health alone leaves the V22 revision current. Make its
+    // decoder fail with an unknown enum variant that would echo the value.
+    let conn = rusqlite::Connection::open(g.h.data.join("armageddon.db")).unwrap();
+    assert_eq!(
+        conn.execute(
+            "UPDATE hellos SET hello = json_set(hello, '$.state', 'private-settings-marker')
+         WHERE bridge_id = 'b2'",
+            [],
+        )
+        .unwrap(),
+        1
+    );
+    drop(conn);
+    g.refused(g.reviewed.clone(), "internal").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_reset_second_link_cannot_approve_from_the_stored_hello_alone() {
     let mut g = group().await;
     g.h.daemon()
@@ -286,6 +305,24 @@ async fn a_reset_second_link_cannot_approve_from_the_stored_hello_alone() {
         .reset(&common::id("b2"), true, true, jiff::Timestamp::now())
         .await;
     g.refused(g.reviewed.clone(), "unavailable").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_regenerated_url_must_confirm_its_account_again_before_approval() {
+    let mut g = group().await;
+    g.app
+        .ok("bridges.regenerate_token", json!({"id":"b2"}))
+        .await;
+    g.refused(g.reviewed.clone(), "unavailable").await;
+
+    let stored = g.h.daemon().store().call(second_hello).await.unwrap();
+    let hello = serde_json::to_value(stored.hello).unwrap();
+    assert_eq!(g.h.push("b2", "/v1/hello", &hello).await.0, 200);
+    for bridge in &g.bridges {
+        bridge.answer_post(succeeded());
+    }
+    g.app.ok(APPROVE, g.reviewed.clone()).await;
+    g.sent_once().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

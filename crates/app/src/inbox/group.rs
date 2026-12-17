@@ -3,7 +3,10 @@
 use super::*;
 use crate::ui::StyledExt as _;
 use armageddon_proto::local_api::{
-    WorkstreamId, autonomy::GetAutonomy, bridges::GetBridge, proposals::GroupApproved,
+    ApiErrorCode, WorkstreamId,
+    autonomy::GetAutonomy,
+    bridges::GetBridge,
+    proposals::{GroupApproved, StateName},
 };
 use futures::{StreamExt as _, TryStreamExt as _, stream};
 use gpui::AsyncApp;
@@ -91,15 +94,60 @@ impl Groups {
     }
 }
 
-fn refused(e: CallError) -> String {
-    let mut message = words::refused(&e);
-    if let CallError::Api(e) = e {
-        message = e.message;
-        for conflict in e.details.conflicts {
-            message.push_str(&format!("\n{} · {:?}", conflict.id, conflict.state));
-        }
+fn read_error(error: CallError) -> String {
+    crate::api::words::call_error(&error).into()
+}
+
+fn conflict_state(state: StateName) -> &'static str {
+    match state {
+        StateName::Pending => "Pending",
+        StateName::CountingDown => "Counting down",
+        StateName::Sending => "Sending",
+        StateName::Sent => "Sent",
+        StateName::Failed => "Failed",
+        StateName::NotSent => "Not sent",
+        StateName::Unknown => "Outcome unknown",
+        StateName::Expired => "Expired",
+        StateName::Stale => "Stale",
+        StateName::Deferred => "Deferred",
+        StateName::Hidden => "Hidden",
+        StateName::Rejected => "Rejected",
+        StateName::Dismissed => "Dismissed",
+        StateName::Accepted => "Accepted",
+        StateName::Withdrawn => "Withdrawn",
     }
-    agent_words::visible(&message)
+}
+
+const UNCERTAIN: &str = "Couldn't confirm the result. Check Activity before approving again.";
+
+fn write_error(error: CallError) -> String {
+    match &error {
+        // An unreadable success reply also arrives as Internal.
+        CallError::Timeout | CallError::Disconnected => return UNCERTAIN.into(),
+        CallError::Api(e) => match e.code {
+            ApiErrorCode::Internal | ApiErrorCode::Other(_) => return UNCERTAIN.into(),
+            ApiErrorCode::Conflict => {
+                let mut text = String::from("Nothing was approved. Review the changed decisions.");
+                for conflict in &e.details.conflicts {
+                    text.push_str(&format!(
+                        "\n{} · {}",
+                        conflict.id,
+                        conflict_state(conflict.state)
+                    ));
+                }
+                return text;
+            }
+            ApiErrorCode::Forbidden => {
+                return "Nothing was approved. You don't have permission to approve these decisions.".into();
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+    format!(
+        "Nothing was approved. {}.",
+        crate::api::words::call_error(&error)
+    )
 }
 
 // Each future issues its request only when polled. A large group can't
@@ -116,7 +164,7 @@ async fn details<T>(
             let p = store
                 .update(&mut cx.clone(), |s, _| s.get_proposal(&r.id))
                 .await
-                .map_err(refused)?;
+                .map_err(read_error)?;
             if p.brief.id != r.id {
                 return Err(CHANGED.into());
             }
@@ -131,7 +179,7 @@ async fn read(store: &Entity<Store>, m: &Members, cx: &mut AsyncApp) -> Result<R
     let auth = store
         .update(cx, |s, _| s.call(&GetAutonomy {}))
         .await
-        .map_err(refused)?;
+        .map_err(read_error)?;
     if auth.revision.is_none() {
         return Err(CHANGED.into());
     }
@@ -143,7 +191,7 @@ async fn read(store: &Entity<Store>, m: &Members, cx: &mut AsyncApp) -> Result<R
                     s.call(&GetBridge { id: b.id.clone() })
                 })
                 .await
-                .map_err(refused)?;
+                .map_err(read_error)?;
             if &Registration::read(&got)? != b {
                 return Err(CHANGED.to_owned());
             }
@@ -156,7 +204,7 @@ async fn read(store: &Entity<Store>, m: &Members, cx: &mut AsyncApp) -> Result<R
     let end = store
         .update(cx, |s, _| s.call(&GetAutonomy {}))
         .await
-        .map_err(refused)?;
+        .map_err(read_error)?;
     if end.revision != auth.revision {
         return Err(CHANGED.into());
     }
@@ -304,17 +352,8 @@ impl InboxView {
                 }
                 other => {
                     let issue = match other {
-                        Err(CallError::Api(e))
-                            if e.code == armageddon_proto::local_api::ApiErrorCode::Internal =>
-                        {
-                            format!(
-                                "{}\nCheck Activity before approving again.",
-                                refused(CallError::Api(e))
-                            )
-                        }
-                        Err(e @ CallError::Api(_)) => refused(e),
-                        _ => "Couldn't confirm the result. Check Activity before approving again."
-                            .into(),
+                        Err(error) => write_error(error),
+                        Ok(_) => UNCERTAIN.into(),
                     };
                     this.update(cx, |v, cx| {
                         if v.groups.visit == visit {

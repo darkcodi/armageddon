@@ -11,7 +11,7 @@ use armageddon::{
     shell::Shell,
     theme,
 };
-use armageddon_proto::local_api::wire::Response;
+use armageddon_proto::local_api::wire::{ApiError, ApiErrorCode, Response};
 use gpui::AppContext as _;
 use gpui_component::Root;
 
@@ -64,6 +64,24 @@ fn main() {
             many.broadcast();
         }
         many.serve(&fake);
+        if std::env::args().any(|a| a == "--unavailable") {
+            fake.answer_with(
+                "autonomy.get",
+                Response::error(
+                    0,
+                    ApiError::new(ApiErrorCode::Unavailable, "diagnostic-canary"),
+                ),
+            );
+        }
+        if std::env::args().any(|a| a == "--uncertain") {
+            fake.answer_with(
+                "proposals.approve_workstream",
+                Response::error(
+                    0,
+                    ApiError::new(ApiErrorCode::Internal, "diagnostic-canary"),
+                ),
+            );
+        }
         if std::env::args().any(|a| a == "--conflict") {
             let mut conflict: serde_json::Value = serde_json::from_str(include_str!(
                 "../../../fixtures/local_api/errors/conflict.group.json"

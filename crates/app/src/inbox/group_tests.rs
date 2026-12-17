@@ -4,6 +4,7 @@ use super::*;
 mod fixtures;
 use fixtures::Many;
 const METHOD: &str = "proposals.approve_workstream";
+const DIAGNOSTIC: &str = "diagnostic-canary";
 const PAY: &str = "review-ws_01JFW0000000000000000PAY42";
 
 fn many() -> Many {
@@ -137,17 +138,24 @@ fn keyboard_only_at_minimum_width_ignores_repeat(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn conflict_names_the_members_and_preserves_the_refusal(cx: &mut TestAppContext) {
+fn conflict_names_the_members_without_diagnostics_or_debug_states(cx: &mut TestAppContext) {
     let (r, cx) = ready(cx);
-    r.fake.answer_with(
-        METHOD,
-        serde_json::from_value(golden("errors/conflict.group.json")["response"].take()).unwrap(),
-    );
+    let mut response = golden("errors/conflict.group.json")["response"].take();
+    response["error"]["message"] = json!(DIAGNOSTIC);
+    response["error"]["conflicts"][0]["state"] = json!("counting_down");
+    response["error"]["conflicts"][1]["state"] = json!("not_sent");
+    r.fake
+        .answer_with(METHOD, serde_json::from_value(response).unwrap());
     more::click(cx, "approve-all");
     let text = issue(&r, cx);
-    assert!(
-        text.contains("none was approved") && text.contains("prop_"),
-        "{text}"
+    assert!(!text.contains(DIAGNOSTIC));
+    assert_eq!(
+        text,
+        format!(
+            "Nothing was approved. Review the changed decisions.\n{} · Counting down\n{} · Not sent",
+            id(2),
+            id(9)
+        )
     );
     assert!(r.row(1, cx).unwrap().needs_you);
     assert_eq!(r.sent(METHOD).len(), 1);
@@ -394,20 +402,54 @@ fn disabled_bridge_is_not_a_participant(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_refused_detail_read_preserves_the_words(cx: &mut TestAppContext) {
+fn a_refused_detail_read_uses_app_words_and_sends_nothing(cx: &mut TestAppContext) {
     let (r, cx) = ready(cx);
     r.fake.handle("proposals.get", |q| {
         Some((
-            Response::error(
-                q.id,
-                ApiError::new(ApiErrorCode::Unavailable, "wait for registration"),
-            ),
+            Response::error(q.id, ApiError::new(ApiErrorCode::Unavailable, DIAGNOSTIC)),
             vec![],
         ))
     });
     more::click(cx, "approve-all");
-    assert_eq!(issue(&r, cx), "wait for registration");
+    let text = issue(&r, cx);
+    assert!(!text.contains(DIAGNOSTIC));
+    assert_eq!(text, "The bridge isn't answering");
     no_send(&r);
+}
+
+#[gpui::test]
+fn a_refused_write_never_exposes_diagnostics_or_retries(cx: &mut TestAppContext) {
+    let (r, cx) = ready(cx);
+    r.fake.answer_with(
+        METHOD,
+        Response::error(0, ApiError::new(ApiErrorCode::Forbidden, DIAGNOSTIC)),
+    );
+    more::click(cx, "approve-all");
+    let text = issue(&r, cx);
+    assert!(!text.contains(DIAGNOSTIC));
+    assert_eq!(
+        text,
+        "Nothing was approved. You don't have permission to approve these decisions."
+    );
+    cx.simulate_keystrokes("a enter");
+    assert_eq!(r.sent(METHOD).len(), 1);
+}
+
+#[gpui::test]
+fn an_uncertain_write_points_to_activity_without_diagnostics_or_replay(cx: &mut TestAppContext) {
+    let (r, cx) = ready(cx);
+    r.fake.answer_with(
+        METHOD,
+        Response::error(0, ApiError::new(ApiErrorCode::Internal, DIAGNOSTIC)),
+    );
+    more::click(cx, "approve-all");
+    let text = issue(&r, cx);
+    assert!(!text.contains(DIAGNOSTIC));
+    assert!(text.contains("Check Activity") && !text.contains("Nothing was approved"));
+    r.fake.hang_up();
+    cx.executor().advance_clock(Duration::from_millis(250));
+    wait_for(&r, cx, PAY);
+    assert_eq!(r.sent(METHOD).len(), 1);
 }
 
 #[gpui::test]

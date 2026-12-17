@@ -14,6 +14,8 @@
 //! | `agents.open_live`, `agents.live_started`, `agents.hand_back` | decide | you drive it ([`live`]) |
 //! | `agents.retry` | decide | runs a failed session again |
 //! | `agents.settings_put` | decide | Settings → Agents |
+//! | `agents.review_projects`, `agents.apply_review_project` | decide | local sources for reviews ([`review`]) |
+//! | `agents.coder_projects`, `agents.apply_coder_project` | decide | projects enabled for local fixes ([`coder`]) |
 //! | `agents.incident_settings`, `agents.apply_incident_settings` | decide | a bridge’s saved investigation ([`incident`]) |
 //! | `agents.investigate` | decide | starts an investigator on a card's proposal or event |
 //! | `agents.assistant`, `agents.ask_details` | read | the assistant and metadata for its transcript |
@@ -32,6 +34,7 @@
 
 pub mod asks;
 pub mod assistant;
+pub mod coder;
 pub mod incident;
 pub mod live;
 pub mod review;

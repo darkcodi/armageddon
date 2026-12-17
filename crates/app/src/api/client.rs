@@ -1103,6 +1103,8 @@ mod tests {
                 AgentsApplyReviewProject,
                 AgentsIncidentSettings,
                 AgentsApplyIncidentSettings,
+                AgentsCoderProjects,
+                AgentsApplyCoderProject,
                 Search,
                 AttentionGet,
                 BriefingsGet,

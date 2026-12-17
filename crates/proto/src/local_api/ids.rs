@@ -108,6 +108,13 @@ checked_string! {
 }
 
 checked_string! {
+    /// One explicit selection for local Coder fixes. A new selection gets a fresh ID.
+    pub struct CoderMappingId;
+    check = |value| check_prefixed_ulid(value, "coder mapping id", "fix_");
+    schema = {"type": "string", "pattern": "^fix_[A-Za-z0-9]{26}$"};
+}
+
+checked_string! {
     /// One version of a bridge's saved investigation.
     pub struct IncidentMappingId;
     check = |value| check_prefixed_ulid(value, "incident mapping id", "inc_");

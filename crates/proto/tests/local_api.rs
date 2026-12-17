@@ -84,6 +84,7 @@ fn result_again(method: Method, value: &Value) -> Value {
         AnswerPermission, AnswerQuestion, GetWaitingAsk,
     };
     use armageddon_proto::local_api::agents::assistant::{Ask, GetAskDetails, GetAssistant};
+    use armageddon_proto::local_api::agents::coder::{ApplyCoderProject, GetCoderProjects};
     use armageddon_proto::local_api::agents::incident::{
         ApplyIncidentSettings, GetIncidentSettings,
     };
@@ -198,6 +199,8 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::AgentsApplyReviewProject => of::<ApplyReviewProject>(value),
         Method::AgentsIncidentSettings => of::<GetIncidentSettings>(value),
         Method::AgentsApplyIncidentSettings => of::<ApplyIncidentSettings>(value),
+        Method::AgentsCoderProjects => of::<GetCoderProjects>(value),
+        Method::AgentsApplyCoderProject => of::<ApplyCoderProject>(value),
         Method::Search => of::<SearchQuery>(value),
         Method::AttentionGet => of::<GetAttention>(value),
         Method::BriefingsGet => of::<GetBriefing>(value),
@@ -1095,6 +1098,8 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("agents.apply_review_project", Decide),
         ("agents.incident_settings", Decide),
         ("agents.apply_incident_settings", Decide),
+        ("agents.coder_projects", Decide),
+        ("agents.apply_coder_project", Decide),
         ("search.query", Read),
         ("attention.get", Read),
         ("briefings.get", Read),
@@ -3401,6 +3406,155 @@ fn creating_a_workstream_requires_operate_and_never_needs_decide() {
     hello.capabilities.push(Capability::Operate);
     assert!(hello.grants(required));
     assert!(!hello.grants(Capability::Decide));
+}
+
+#[test]
+fn local_fixes_require_separate_consent_for_the_exact_account_and_project() {
+    let get = "agents.coder_projects";
+    let apply = "agents.apply_coder_project";
+    let parse = |method: &str, params: Value| {
+        Params::parse(&of(json!({"id":1, "method":method, "params":params})))
+    };
+    for method in [get, apply] {
+        let params = params_in(method);
+        let parsed = parse(method, params.clone()).unwrap();
+        assert_eq!(parsed.method().capability(), Capability::Decide);
+        assert_eq!(parsed.to_value().unwrap(), params);
+        let e = parse(method, json!({"bridge":{"private-place":true}})).unwrap_err();
+        assert_eq!(e.code, ApiErrorCode::InvalidParams);
+        assert!(!json!(e).to_string().contains("private-place"));
+    }
+    let enable = params_in(apply);
+    let mut disable = enable.clone();
+    let after = result_of(apply);
+    let project = &after["projects"][0];
+    disable["revision"] = after["revision"].clone();
+    disable["change"] =
+        json!({"op":"disable_local_fixes", "project":project["project"], "id":project["id"]});
+    assert_eq!(
+        parse(apply, disable.clone()).unwrap().to_value().unwrap(),
+        disable
+    );
+    for (value, fields) in [
+        (&enable, &["op", "project", "account", "directory"][..]),
+        (&disable, &["op", "project", "id"][..]),
+    ] {
+        for field in ["bridge", "revision", "change"] {
+            let mut bad = value.clone();
+            bad.as_object_mut().unwrap().remove(field);
+            assert!(parse(apply, bad).is_err());
+        }
+        for field in fields {
+            let mut bad = value.clone();
+            bad["change"].as_object_mut().unwrap().remove(*field);
+            assert!(parse(apply, bad).is_err());
+        }
+    }
+    for (field, wrong) in [
+        ("directory", json!("relative/private-place")),
+        ("op", json!("connect")),
+        ("account", json!({"private-place":true})),
+    ] {
+        let mut bad = enable.clone();
+        bad["change"][field] = wrong;
+        let err = parse(apply, bad).unwrap_err();
+        assert_eq!(err.code, ApiErrorCode::InvalidParams);
+        assert!(!json!(err).to_string().contains("private-place"));
+    }
+    disable["change"]["id"] = result_of("agents.apply_review_project")["projects"][0]["id"].clone();
+    assert!(parse(apply, disable).is_err());
+    assert!(parse(apply, params_in("agents.apply_review_project")).is_err());
+    assert!(parse("agents.apply_review_project", enable).is_err());
+}
+
+#[test]
+fn coder_project_changes_require_matching_snapshots_and_leave_neighbors_alone() {
+    use armageddon_proto::local_api::agents::coder::{
+        ApplyCoderProject, CoderProjectChange, CoderProjects, GetCoderProjects, MAX_CODER_PROJECTS,
+    };
+    let get = "agents.coder_projects";
+    let apply = "agents.apply_coder_project";
+    let read: GetCoderProjects = of(params_in(get));
+    let enable: ApplyCoderProject = of(params_in(apply));
+    let mut before: CoderProjects = of(result_of(get));
+    let mut after: CoderProjects = of(result_of(apply));
+    read.check_result(&before).unwrap();
+    enable.check_result(&before, &after).unwrap();
+    let row = after.projects[0].clone();
+    assert!(!format!("{row:?}").contains("Team Pay"));
+    let mut other = row.clone();
+    other.project = "gitlab:project:pay/web".parse().unwrap();
+    other.id = "fix_01JFP000000000000000000002".parse().unwrap();
+    before.projects.push(other.clone());
+    after.projects.push(other.clone());
+    enable.check_result(&before, &after).unwrap();
+    let disable = ApplyCoderProject {
+        revision: after.revision.clone(),
+        change: CoderProjectChange::DisableLocalFixes {
+            project: row.project.clone(),
+            id: row.id.clone(),
+        },
+        ..enable.clone()
+    };
+    let mut removed = before.clone();
+    removed.revision = "coder_23".parse().unwrap();
+    disable.check_result(&after, &removed).unwrap();
+    let stale = ApplyCoderProject {
+        change: CoderProjectChange::DisableLocalFixes {
+            project: row.project.clone(),
+            id: other.id.clone(),
+        },
+        ..disable.clone()
+    };
+    assert!(stale.check_result(&after, &removed).is_err());
+    assert!(enable.check_result(&after, &after).is_err());
+    assert!(enable.check_result(&before, &before).is_err());
+    for field in [
+        "bridge",
+        "revision",
+        "order",
+        "project",
+        "account",
+        "directory",
+        "id",
+        "neighbor",
+        "missing",
+    ] {
+        let mut bad = after.clone();
+        match field {
+            "bridge" => bad.bridge = "other".parse().unwrap(),
+            "revision" => bad.revision = before.revision.clone(),
+            "order" => bad.projects.reverse(),
+            "project" => bad.projects[0].project = other.project.clone(),
+            "account" => bad.projects[0].account = "different".parse().unwrap(),
+            "directory" => bad.projects[0].directory = of(json!("/other")),
+            "id" => bad.projects[0].id = other.id.clone(),
+            "neighbor" => bad.projects[1].directory = of(json!("/elsewhere")),
+            _ => bad.projects.truncate(1),
+        }
+        assert!(enable.check_result(&before, &bad).is_err(), "{field}");
+    }
+    for (key, value) in [
+        ("account", "   "),
+        ("account", "invisible\u{202e}"),
+        ("project", "gitlab:mr:pay/api!11"),
+        ("project", "gitlab:project:../other"),
+    ] {
+        let mut bad = params_in(apply);
+        bad["change"][key] = json!(value);
+        assert!(of::<ApplyCoderProject>(bad).check().is_err());
+    }
+    after.projects = (0..=MAX_CODER_PROJECTS)
+        .map(|i| {
+            let mut p = row.clone();
+            p.project = format!("gitlab:project:pay/{i:04}").try_into().unwrap();
+            p.id = format!("fix_{i:026}").try_into().unwrap();
+            p
+        })
+        .collect();
+    assert!(read.check_result(&after).is_err());
+    after.projects.pop();
+    read.check_result(&after).unwrap();
 }
 
 #[test]

@@ -11,6 +11,7 @@ use super::agents::asks::{AnswerPermission, AnswerQuestion, AskRow, GetWaitingAs
 use super::agents::assistant::{
     Ask, AskDetails, AskReceipt, Assistant, GetAskDetails, GetAssistant,
 };
+use super::agents::coder::{ApplyCoderProject, CoderProjects, GetCoderProjects};
 use super::agents::incident::{ApplyIncidentSettings, GetIncidentSettings, IncidentSettings};
 use super::agents::live::{HandBack, LiveHandover, LiveStarted, OpenLive};
 use super::agents::review::{ApplyReviewProject, GetReviewProjects, ReviewProjects};
@@ -166,6 +167,8 @@ macro_rules! methods {
                         error.message = "invalid assistant parameters".into();
                     } else if matches!(method, Method::AgentsApplyReviewProject | Method::AgentsReviewProjects) {
                         error = ApiError::new(ApiErrorCode::InvalidParams, "invalid review project parameters");
+                    } else if matches!(method, Method::AgentsApplyCoderProject | Method::AgentsCoderProjects) {
+                        error = ApiError::new(ApiErrorCode::InvalidParams, "invalid coder project parameters");
                     } else if matches!(method, Method::AgentsIncidentSettings | Method::AgentsApplyIncidentSettings) {
                         error = ApiError::new(ApiErrorCode::InvalidParams, "invalid incident settings parameters");
                     }
@@ -300,6 +303,8 @@ methods! {
     // M8c. The saved query is private to the app and daemon.
     AgentsIncidentSettings = "agents.incident_settings", Decide, GetIncidentSettings => IncidentSettings;
     AgentsApplyIncidentSettings = "agents.apply_incident_settings", Decide, ApplyIncidentSettings => IncidentSettings;
+    AgentsCoderProjects = "agents.coder_projects", Decide, GetCoderProjects => CoderProjects;
+    AgentsApplyCoderProject = "agents.apply_coder_project", Decide, ApplyCoderProject => CoderProjects;
 
     // M5: attention.
     /// The palette and its full results view; local, never asking a bridge.

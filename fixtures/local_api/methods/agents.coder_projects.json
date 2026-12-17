@@ -1,0 +1,11 @@
+{
+  "request": {
+    "id": 248,
+    "method": "agents.coder_projects",
+    "params": { "bridge": "gitlab" }
+  },
+  "response": {
+    "id": 248,
+    "result": { "bridge": "gitlab", "revision": "coder_21", "projects": [] }
+  }
+}

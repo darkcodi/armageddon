@@ -5,6 +5,9 @@
 // allowance covers #[test] functions only, not the helpers beside them.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
+#[path = "registry/keyring_proof.rs"]
+mod keyring_proof;
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

@@ -1,0 +1,178 @@
+//! Only disabled registrations and private in-memory items. Observe the
+//! credential selected at restart without assuming a particular keyring user.
+
+use super::*;
+use std::sync::{Mutex, mpsc};
+use tokio::sync::Notify;
+use tokio::time::timeout;
+
+#[derive(Default)]
+struct Gated {
+    memory: MemorySecrets,
+    last_read: Mutex<Option<BridgeSecrets>>,
+    last_write: Mutex<Option<BridgeSecrets>>,
+    next: Mutex<Option<mpsc::Receiver<()>>>,
+    entered: Notify,
+    landed: Notify,
+}
+
+impl Gated {
+    fn hold_one_set(&self) -> mpsc::Sender<()> {
+        let (tx, rx) = mpsc::channel();
+        *self.next.lock().unwrap() = Some(rx);
+        tx
+    }
+
+    fn written(&self) -> BridgeSecrets {
+        self.last_write.lock().unwrap().clone().unwrap()
+    }
+
+    async fn reopened(self: &Arc<Self>, data: &Path) -> (Daemon, BridgeSecrets) {
+        self.last_read.lock().unwrap().take();
+        let d = open(data, self.clone(), 5 * SECOND).await;
+        let read = self.last_read.lock().unwrap().take().unwrap();
+        assert!(d.registry.resolve(read.token.expose()).is_some());
+        (d, read)
+    }
+}
+
+impl Secrets for Gated {
+    fn get(&self, user: &str) -> Result<Option<String>, SecretsError> {
+        let value = self.memory.get(user)?;
+        *self.last_read.lock().unwrap() = value
+            .as_deref()
+            .map(|v| BridgeSecrets::from_json(v).unwrap());
+        Ok(value)
+    }
+
+    fn set(&self, user: &str, secret: &str) -> Result<(), SecretsError> {
+        // Take the gate out before waiting. Later writes must be free to finish.
+        let hold = self.next.lock().unwrap().take();
+        if let Some(rx) = &hold {
+            self.entered.notify_one();
+            rx.recv_timeout(20 * SECOND)
+                .map_err(|_| SecretsError::Failed("test gate closed".into()))?;
+        }
+        self.memory.set(user, secret)?;
+        *self.last_write.lock().unwrap() = Some(BridgeSecrets::from_json(secret).unwrap());
+        if hold.is_some() {
+            self.landed.notify_one();
+        }
+        Ok(())
+    }
+
+    fn delete(&self, user: &str) -> Result<(), SecretsError> {
+        self.memory.delete(user)
+    }
+}
+
+fn mode() -> NewMode {
+    NewMode::Command {
+        program: "/bin/sh".into(),
+        args: Vec::new(),
+        cwd: None,
+        env: vec![NewVar {
+            name: "TEST_CREDENTIAL".into(),
+            secret: true,
+            value: Some(Token::generate().unwrap().expose().to_owned()),
+        }],
+    }
+}
+
+async fn register(d: &Daemon, secrets: &Gated) -> BridgeSecrets {
+    d.registry
+        .register(NewBridge {
+            id: Some("proof".into()),
+            name: "Original".into(),
+            enabled: false,
+            mode: mode(),
+        })
+        .await
+        .unwrap();
+    let item = secrets.written();
+    assert!(d.registry.resolve(item.token.expose()).is_some());
+    item
+}
+
+fn change() -> Changed {
+    Changed {
+        id: id("proof"),
+        name: "Edited".into(),
+        mode: mode(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_sql_update_preserves_the_same_name_secret_on_restart() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(Gated::default());
+    let d = open(data.path(), secrets.clone(), 5 * SECOND).await;
+    let original = register(&d, &secrets).await;
+    rusqlite::Connection::open(data.path().join("armageddon.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_edit BEFORE UPDATE OF name ON bridges
+             WHEN NEW.bridge_id='proof' AND NEW.name='Edited'
+             BEGIN SELECT RAISE(ABORT, 'edit rejected by fixture'); END;",
+        )
+        .unwrap();
+
+    let release = secrets.hold_one_set();
+    let (result, ()) = tokio::join!(d.registry.update(change()), async {
+        timeout(5 * SECOND, secrets.entered.notified())
+            .await
+            .unwrap();
+        release.send(()).unwrap();
+    });
+    assert!(matches!(result, Err(RegistryError::Store(_))));
+    assert!(secrets.written().env != original.env);
+    assert!(d.registry.get(&id("proof")).unwrap().registration.name == "Original");
+    d.close().await;
+
+    let (d, read) = secrets.reopened(data.path()).await;
+    assert!(d.registry.get(&id("proof")).unwrap().registration.name == "Original");
+    assert!(read.token == original.token);
+    d.close().await;
+    assert!(
+        read.env == original.env,
+        "failed SQL changed the active credential"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_timed_out_update_cannot_overwrite_a_replacement_on_restart() {
+    let data = tempfile::tempdir().unwrap();
+    let secrets = Arc::new(Gated::default());
+    let d = open(data.path(), secrets.clone(), SECOND).await;
+    let original = register(&d, &secrets).await;
+    let release = secrets.hold_one_set();
+    let (result, _) = tokio::join!(d.registry.update(change()), async {
+        timeout(5 * SECOND, secrets.entered.notified())
+            .await
+            .unwrap();
+    });
+    assert!(matches!(result, Err(RegistryError::KeyringTimeout)));
+    timeout(5 * SECOND, d.registry.remove(&id("proof")))
+        .await
+        .unwrap()
+        .unwrap();
+    let replacement = register(&d, &secrets).await;
+    assert!(replacement.token != original.token);
+    release.send(()).unwrap();
+    timeout(5 * SECOND, secrets.landed.notified())
+        .await
+        .unwrap();
+    assert!(secrets.written().token == original.token);
+    assert!(d.registry.resolve(replacement.token.expose()).is_some());
+    assert!(d.registry.resolve(original.token.expose()).is_none());
+    d.close().await;
+
+    let (d, read) = secrets.reopened(data.path()).await;
+    let replaced = d.registry.resolve(replacement.token.expose()).is_some();
+    let retired = d.registry.resolve(original.token.expose()).is_none();
+    d.close().await;
+    assert!(
+        replaced && retired && read == replacement,
+        "a late write displaced the replacement credential after restart"
+    );
+}

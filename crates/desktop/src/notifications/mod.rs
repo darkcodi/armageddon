@@ -1,4 +1,4 @@
-//! Best-effort, display-only OS banners. The app decides what to show and when.
+//! Best-effort OS banners without actions. The app decides what to show and when.
 //! Dropping the queue abandons pending work. An OS request already sent may still appear.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +27,20 @@ pub enum Error {
 struct Banner {
     title: String,
     body: String,
+    sound: Sound,
     deadline: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Sound {
+    Silent,
+    Default,
+}
+
+#[cfg(any(target_os = "macos", test))]
+struct Settings {
+    authorized: bool,
+    sound_enabled: bool,
 }
 
 impl Banner {
@@ -40,9 +53,17 @@ impl Banner {
     fn authorized(
         &self,
         closed: &AtomicBool,
-        settings: impl FnOnce(mpsc::SyncSender<bool>),
-    ) -> bool {
-        completion(self.deadline, settings) && self.current(closed)
+        settings: impl FnOnce(mpsc::SyncSender<Settings>),
+    ) -> Option<Sound> {
+        let settings = completion(self.deadline, settings)?;
+        if !settings.authorized || !self.current(closed) {
+            return None;
+        }
+        Some(if settings.sound_enabled {
+            self.sound
+        } else {
+            Sound::Silent
+        })
     }
 }
 
@@ -79,10 +100,19 @@ impl Banners {
         Ok(Self { send, closed })
     }
 
-    /// Enqueue at most 256 title and 1024 body characters, without control or
+    /// Request a silent banner. Enqueue at most 256 title and 1024 body characters, without control or
     /// formatting characters. A title must have visible text. Success means
     /// queued. There is no retry or delivery guarantee.
     pub fn try_show(&self, title: &str, body: &str) -> Result<(), Error> {
+        self.enqueue(title, body, Sound::Silent)
+    }
+
+    /// Like [`Self::try_show`], requesting the system's notification sound where allowed.
+    pub fn try_show_with_sound(&self, title: &str, body: &str) -> Result<(), Error> {
+        self.enqueue(title, body, Sound::Default)
+    }
+
+    fn enqueue(&self, title: &str, body: &str, sound: Sound) -> Result<(), Error> {
         fn valid(text: &str, limit: usize) -> bool {
             text.chars().nth(limit).is_none()
                 && !text.chars().any(armageddon_proto::text::is_escaped)
@@ -94,6 +124,7 @@ impl Banners {
             .try_send(Banner {
                 title: title.to_owned(),
                 body: body.to_owned(),
+                sound,
                 deadline: Instant::now() + LIFETIME,
             })
             .map_err(|e| match e {
@@ -111,10 +142,10 @@ impl Drop for Banners {
 
 /// The callback owns only a sender. A late reply cannot trigger another step.
 #[cfg(any(target_os = "macos", test))]
-fn completion(deadline: Instant, start: impl FnOnce(mpsc::SyncSender<bool>)) -> bool {
+fn completion<T>(deadline: Instant, start: impl FnOnce(mpsc::SyncSender<T>)) -> Option<T> {
     let (send, receive) = mpsc::sync_channel(1);
     start(send);
     receive
         .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .unwrap_or(false)
+        .ok()
 }

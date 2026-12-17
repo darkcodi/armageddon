@@ -6,10 +6,10 @@ use objc2::rc::autoreleasepool;
 use objc2_foundation::{NSBundle, NSError, NSString, NSUUID};
 use objc2_user_notifications::{
     UNAuthorizationStatus, UNMutableNotificationContent, UNNotificationRequest,
-    UNNotificationSettings, UNUserNotificationCenter,
+    UNNotificationSetting, UNNotificationSettings, UNNotificationSound, UNUserNotificationCenter,
 };
 
-use super::{APP_ID, Banner, completion};
+use super::{APP_ID, Banner, Settings, Sound, completion};
 
 pub(super) fn show(banner: &Banner, closed: &AtomicBool) {
     autoreleasepool(|_| {
@@ -22,28 +22,34 @@ pub(super) fn show(banner: &Banner, closed: &AtomicBool) {
             return;
         }
         let center = UNUserNotificationCenter::currentNotificationCenter();
-        let authorized = banner.authorized(closed, |send| {
+        let Some(sound) = banner.authorized(closed, |send| {
             let block = RcBlock::new(move |settings: NonNull<UNNotificationSettings>| {
                 #[allow(unsafe_code)]
                 // SAFETY: the center supplies non-null settings valid throughout this callback.
-                let status = unsafe { settings.as_ref() }.authorizationStatus();
-                let _ = send.try_send(status == UNAuthorizationStatus::Authorized);
+                let settings = unsafe { settings.as_ref() };
+                let _ = send.try_send(Settings {
+                    authorized: settings.authorizationStatus() == UNAuthorizationStatus::Authorized,
+                    sound_enabled: settings.soundSetting() == UNNotificationSetting::Enabled,
+                });
             });
             center.getNotificationSettingsWithCompletionHandler(&block);
-        });
-        if !authorized {
+        }) else {
             return;
-        }
+        };
 
         let content = UNMutableNotificationContent::new();
         content.setTitle(&NSString::from_str(&banner.title));
         content.setBody(&NSString::from_str(&banner.body));
+        match sound {
+            Sound::Silent => content.setSound(None),
+            Sound::Default => content.setSound(Some(&UNNotificationSound::defaultSound())),
+        }
         let request = UNNotificationRequest::requestWithIdentifier_content_trigger(
             &NSUUID::UUID().UUIDString(),
             &content,
             None,
         );
-        completion(banner.deadline, |send| {
+        let _ = completion(banner.deadline, |send| {
             let block = RcBlock::new(move |error: *mut NSError| {
                 let _ = send.try_send(error.is_null());
             });

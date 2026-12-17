@@ -5,7 +5,7 @@ use std::time::Instant;
 use futures::future::{Either, select};
 use zbus::{Connection, zvariant::Value};
 
-use super::{APP_ID, Banner};
+use super::{APP_ID, Banner, Sound};
 
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
@@ -35,6 +35,10 @@ fn deliver(
         let hints = HashMap::from([
             ("transient", Value::from(true)),
             ("desktop-entry", Value::from(APP_ID)),
+            match banner.sound {
+                Sound::Silent => ("suppress-sound", Value::from(true)),
+                Sound::Default => ("sound-name", Value::from("message-new-instant")),
+            },
         ]);
         let actions: &[&str] = &[];
         let reply = connection
@@ -126,7 +130,7 @@ mod tests {
     }
 
     #[test]
-    fn a_private_peer_receives_one_plain_banner_without_actions_or_retries() {
+    fn a_private_peer_receives_the_requested_sound_hints_without_actions_or_retries() {
         let (send, calls) = mpsc::channel();
         let (a, b) = UnixStream::pair().unwrap();
         let server = Builder::async_io_unix_stream(a)
@@ -144,9 +148,10 @@ mod tests {
         .unwrap();
         let _server = server.unwrap();
         let client = client.unwrap();
-        let send = |title: &str| {
+        let send = |title: &str, sound| {
             let banner = Banner {
                 title: title.into(),
+                sound,
                 body: "<b>&amp; \"$(cmd)\"</b>".into(),
                 deadline: Instant::now() + LIFETIME,
             };
@@ -156,23 +161,34 @@ mod tests {
                 &AtomicBool::new(false),
             )
         };
-        assert_eq!(send("refuse"), None);
+        assert_eq!(send("refuse", Sound::Default), None);
         assert_eq!(calls.try_recv().unwrap().title, "refuse");
-        assert_eq!(send("A & B"), Some(12));
-        let mut call = calls.try_recv().unwrap();
-        assert_eq!(call.app, "Armageddon");
-        assert_eq!(call.replaces, 0);
-        assert!(call.icon.is_empty());
-        assert_eq!(call.title, "A & B");
-        assert_eq!(call.body, "&lt;b&gt;&amp;amp; \"$(cmd)\"&lt;/b&gt;");
-        assert!(call.actions.is_empty());
-        assert_eq!(call.hints.len(), 2);
-        assert!(bool::try_from(call.hints.remove("transient").unwrap()).unwrap());
-        assert_eq!(
-            String::try_from(call.hints.remove("desktop-entry").unwrap()).unwrap(),
-            "dev.armageddon.Armageddon"
-        );
-        assert_eq!(call.timeout, -1);
+        for sound in [Sound::Silent, Sound::Default] {
+            assert_eq!(send("A & B", sound), Some(12));
+            let mut call = calls.try_recv().unwrap();
+            assert_eq!(call.app, "Armageddon");
+            assert_eq!(call.replaces, 0);
+            assert!(call.icon.is_empty());
+            assert_eq!(call.title, "A & B");
+            assert_eq!(call.body, "&lt;b&gt;&amp;amp; \"$(cmd)\"&lt;/b&gt;");
+            assert!(call.actions.is_empty());
+            assert_eq!(call.hints.len(), 3);
+            match sound {
+                Sound::Silent => {
+                    assert!(bool::try_from(call.hints.remove("suppress-sound").unwrap()).unwrap())
+                }
+                Sound::Default => assert_eq!(
+                    String::try_from(call.hints.remove("sound-name").unwrap()).unwrap(),
+                    "message-new-instant"
+                ),
+            }
+            assert!(bool::try_from(call.hints.remove("transient").unwrap()).unwrap());
+            assert_eq!(
+                String::try_from(call.hints.remove("desktop-entry").unwrap()).unwrap(),
+                "dev.armageddon.Armageddon"
+            );
+            assert_eq!(call.timeout, -1);
+        }
         assert!(calls.try_recv().is_err());
     }
 
@@ -181,6 +197,7 @@ mod tests {
         let mut banner = Banner {
             title: "test".into(),
             body: String::new(),
+            sound: Sound::Silent,
             deadline: Instant::now() + LIFETIME,
         };
         let closed = AtomicBool::new(false);

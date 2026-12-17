@@ -44,6 +44,7 @@ fn read(
         .suggestion_deferral(
             &GetSuggestionDeferral {
                 id: which.map(|r| r.id.clone()),
+                key: None,
             },
             now,
         )
@@ -525,7 +526,8 @@ fn deadline_mismatch_and_unknown_ids_never_touch_an_existing_approval() {
         store
             .suggestion_deferral(
                 &GetSuggestionDeferral {
-                    id: Some(missing.clone())
+                    id: Some(missing.clone()),
+                    key: None,
                 },
                 t("11:21")
             )
@@ -570,4 +572,77 @@ fn undo_at_the_deadline_is_too_late_even_without_an_observer() {
     let (undone, _) = store.undo_defer(&undo(&r), just_before).unwrap();
     assert_eq!(undone.status, DeferralStatus::Undone);
     assert_eq!(store.wake(monday()).unwrap(), Executed::default());
+}
+
+#[test]
+fn the_original_key_recovers_a_lost_reply_even_when_the_latest_looks_identical() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lost.db");
+    let mut store = Store::open(&path).unwrap();
+    suggestion(&mut store, 1);
+    let now = t("11:20");
+    let first = apply(&preview(&store), "private-lost-reply");
+    let (a, _) = store.defer_suggestions(&first, now, &UTC).unwrap();
+    let (undone, _) = store.undo_defer(&undo(&a), now).unwrap();
+    let next = apply(&preview(&store), "newer-command");
+    let (b, _) = store.defer_suggestions(&next, now, &UTC).unwrap();
+    assert_eq!(a.items, b.items);
+    assert_eq!((a.at, a.until), (b.at, b.until));
+    assert_ne!(a.id, b.id);
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    let by_key = |key: &str| GetSuggestionDeferral {
+        id: None,
+        key: Some(key.try_into().unwrap()),
+    };
+    let changes = store.connection().total_changes();
+    assert_eq!(
+        store
+            .suggestion_deferral(&by_key(first.key.as_str()), now)
+            .unwrap(),
+        Some(undone.clone())
+    );
+    assert_eq!(read(&store, Some(&a), now), Some(undone));
+    assert_eq!(
+        store
+            .suggestion_deferral(&by_key(next.key.as_str()), now)
+            .unwrap(),
+        Some(b.clone())
+    );
+    assert_eq!(read(&store, None, now), Some(b.clone()));
+    assert_eq!(
+        store
+            .suggestion_deferral(&by_key("unknown"), monday())
+            .unwrap(),
+        None
+    );
+    assert_eq!(store.connection().total_changes(), changes);
+    assert!(!json!(b).to_string().contains(next.key.as_str()));
+}
+
+#[test]
+fn invalid_receipt_selectors_are_refused_before_any_expiry_check() {
+    let mut store = blank();
+    suggestion(&mut store, 1);
+    let cmd = apply(&preview(&store), "private-selector");
+    let (r, _) = store.defer_suggestions(&cmd, t("11:20"), &UTC).unwrap();
+    let changes = store.connection().total_changes();
+    for p in [
+        GetSuggestionDeferral {
+            id: None,
+            key: Some("   ".try_into().unwrap()),
+        },
+        GetSuggestionDeferral {
+            id: Some(r.id.clone()),
+            key: Some(cmd.key.clone()),
+        },
+    ] {
+        let error = refused(store.suggestion_deferral(&p, monday()));
+        assert_eq!(error.code, ApiErrorCode::InvalidParams);
+        assert_eq!(error.details.path.as_deref(), Some("key"));
+        let message = json!(error).to_string();
+        assert!(!message.contains(cmd.key.as_str()) && !message.contains(r.id.as_str()));
+    }
+    assert_eq!(read(&store, None, t("11:21")), Some(r));
+    assert_eq!(store.connection().total_changes(), changes);
 }

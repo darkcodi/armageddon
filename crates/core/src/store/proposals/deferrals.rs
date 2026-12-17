@@ -2,8 +2,8 @@
 //! or Activity retention is needed to determine whether the group can be undone.
 
 use super::{
-    CallError, Happened, add_activity, checked, invalid, load_or_not_found, not_found, ns, read,
-    set_state,
+    CallError, Happened, add_activity, checked, invalid, invalid_all, load_or_not_found, not_found,
+    ns, read, set_state,
 };
 use crate::effects::{Effect, Executed};
 use crate::store::time::from_ns;
@@ -236,26 +236,31 @@ impl Store {
         Ok(answer)
     }
 
-    /// Exact by receipt id or latest in commit order. Use the writer for the
+    /// Exact by receipt id or command key. Only an empty selector requests
+    /// the latest receipt in commit order. Use the writer for the
     /// expiry latch. Reading the receipt never returns the proposals early.
     pub fn suggestion_deferral(
         &self,
         p: &GetSuggestionDeferral,
         now: jiff::Timestamp,
     ) -> Result<Option<SuggestionReceipt>, CallError> {
+        p.check().map_err(invalid_all)?;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let id = match &p.id {
-            Some(id) => id.clone(),
-            None => {
-                let Some(raw) = tx
-                    .prepare_cached(LATEST)?
+        let id = if let Some(id) = &p.id {
+            id.clone()
+        } else {
+            let raw = if let Some(key) = &p.key {
+                let hash = Sha256::digest(key.as_str().as_bytes());
+                tx.prepare_cached(REPLAY)?
+                    .query_row([&hash[..]], |r| r.get::<_, String>(0))
+                    .optional()?
+            } else {
+                tx.prepare_cached(LATEST)?
                     .query_row([], |r| r.get::<_, String>(0))
                     .optional()?
-                else {
-                    return Ok(None);
-                };
-                checked("deferral id", raw)?
-            }
+            };
+            let Some(raw) = raw else { return Ok(None) };
+            checked("deferral id", raw)?
         };
         let result = receipt(&tx, &id, now)?;
         tx.commit()?;

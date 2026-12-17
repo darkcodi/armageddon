@@ -59,8 +59,9 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
         .filter(|m| !serves(**m, false))
         .map(|m| m.as_str())
         .collect();
-    assert_eq!(not_served, ["dev.propose"]);
+    assert_eq!(not_served, ["dev.propose", "proposals.approve_workstream"]);
     assert!(serves(Method::AutonomyApply, true));
+    assert!(!serves(Method::ProposalsApproveWorkstream, true));
 
     let mut h = Harness::start(Options::default()).await;
     let mut app = h.app().await;
@@ -138,6 +139,9 @@ async fn dev_propose_is_served_with_dev_alone() {
     })
     .await;
     let mut app = h.app().await;
+    let method = Method::ProposalsApproveWorkstream;
+    let e = error(&mut app, 1_000, method, golden_params(method).as_ref()).await;
+    assert_eq!(e["code"], "unknown_method");
     let e = error(&mut app, 1_001, Method::DevPropose, Some(&json!({}))).await;
     assert_eq!(
         (e["code"].as_str(), e["path"].as_str()),

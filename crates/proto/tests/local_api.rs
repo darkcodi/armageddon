@@ -157,6 +157,7 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::ProposalsApprove => of::<Approve>(value),
         Method::ProposalsEditAndApprove => of::<EditAndApprove>(value),
         Method::ProposalsApproveGroup => of::<ApproveGroup>(value),
+        Method::ProposalsApproveWorkstream => of::<ApproveWorkstream>(value),
         Method::ProposalsAnswerUnknown => of::<AnswerUnknown>(value),
         Method::SuggestionsAccept => of::<AcceptSuggestion>(value),
         Method::AutonomySet => of::<SetAutonomy>(value),
@@ -852,6 +853,7 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("proposals.approve", Decide),
         ("proposals.edit_and_approve", Decide),
         ("proposals.approve_group", Decide),
+        ("proposals.approve_workstream", Decide),
         ("proposals.answer_unknown", Decide),
         ("suggestions.accept", Decide),
         ("autonomy.set", Decide),
@@ -1380,6 +1382,9 @@ fn the_approvals_send_the_hashes_shown() {
 
     let group: ApproveGroup = of(params_in("proposals.approve_group"));
     assert_eq!(group.check(), Ok(()));
+    let workstream: armageddon_proto::local_api::proposals::ApproveWorkstream =
+        of(params_in("proposals.approve_workstream"));
+    assert_eq!(group.items, workstream.items);
     let known: Vec<_> = group
         .items
         .iter()
@@ -1400,6 +1405,74 @@ fn the_approvals_send_the_hashes_shown() {
         edit.payload_hash,
         "the base revision's preconditions"
     );
+}
+
+#[test]
+fn workstream_approval_binds_the_review_and_the_authority_snapshot() {
+    use armageddon_proto::local_api::proposals::{ApproveWorkstream, GroupApproved, What};
+    let name = "proposals.approve_workstream";
+    let review: ApproveWorkstream = of(params_in(name));
+    assert_eq!(review.check(), Ok(()));
+    let request = Request::new(42, &review).unwrap();
+    assert_eq!(request.method, name);
+    assert_eq!(request.params, params_in(name));
+    assert_eq!(review.revision.as_str(), "ar_01JFW000000000000000000001");
+    let approved: GroupApproved = of(result_of(name));
+    assert_eq!(approved.rows.len(), review.items.len());
+    for item in review.items {
+        let row = approved.rows.iter().find(|row| row.id == item.id).unwrap();
+        assert_eq!(row.workstream.as_ref().unwrap().id, review.workstream);
+        let What::Action(action) = &row.what else {
+            panic!("expected a reviewed action")
+        };
+        assert_eq!(action.revision, item.revision);
+    }
+}
+
+#[test]
+fn workstream_approval_requires_the_authority_workstream_and_each_review() {
+    let name = "proposals.approve_workstream";
+    let invalid = |params, path: &str| {
+        let request = Request {
+            id: 42,
+            method: name.into(),
+            params,
+        };
+        let error = Params::parse(&request).unwrap_err();
+        assert_eq!(error.code, ApiErrorCode::InvalidParams);
+        assert_eq!(error.details.path.as_deref(), Some(path), "{error:?}");
+    };
+    for field in ["revision", "workstream", "items"] {
+        let mut p = params_in(name);
+        p.as_object_mut().unwrap().remove(field);
+        invalid(p, field);
+    }
+    for bad in [
+        Value::Null,
+        json!(""),
+        json!("a b"),
+        json!("x".repeat(129)),
+        json!(1),
+    ] {
+        let mut p = params_in(name);
+        p["revision"] = bad;
+        invalid(p, "revision");
+    }
+    let mut p = params_in(name);
+    p["workstream"] = p["items"][0]["id"].clone();
+    invalid(p, "workstream");
+    for (field, bad) in [
+        ("id", json!("wrong")),
+        ("revision", json!(-1)),
+        ("payload_hash", json!("bad")),
+    ] {
+        let path = format!("items[1].{field}");
+        let mut p = params_in(name);
+        p["items"][1][field] = bad;
+        invalid(p.clone(), &path);
+        p["items"][1].as_object_mut().unwrap().remove(field);
+        invalid(p, &path);
+    }
 }
 
 /// What the person or an agent writes in the fixtures passes the daemon's checks, and the

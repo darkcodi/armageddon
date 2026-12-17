@@ -980,6 +980,7 @@ mod tests {
                 ProposalsApprove,
                 ProposalsEditAndApprove,
                 ProposalsApproveGroup,
+                ProposalsApproveWorkstream,
                 ProposalsAnswerUnknown,
                 SuggestionsAccept,
                 AutonomySet,

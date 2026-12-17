@@ -101,6 +101,8 @@ pub const fn serves(method: Method, dev: bool) -> bool {
     match method {
         // Only with `--dev`.
         Method::DevPropose => dev,
+        // Until membership and authority are checked atomically in the writer.
+        Method::ProposalsApproveWorkstream => false,
         Method::Hello
         | Method::BriefingsGet
         | Method::BriefingsSeen
@@ -196,6 +198,9 @@ pub(super) async fn call(
     caller: Option<super::agents::Caller>,
 ) -> Result<Value, ApiError> {
     match params {
+        Params::ProposalsApproveWorkstream(_) => {
+            Err(not_served(Method::ProposalsApproveWorkstream))
+        }
         Params::Hello(_) | Params::Subscribe(_) | Params::Unsubscribe(_) | Params::Search(_) => {
             Err(ApiError::new(
                 ApiErrorCode::Internal,

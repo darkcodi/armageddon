@@ -49,6 +49,7 @@ use crate::time::Timestamp;
 use crate::vocab::{ActionKind, EventKind, PreconditionName};
 
 use super::attention::BreakThrough;
+use super::autonomy::AutonomyRevision;
 use super::bounds::{MAX_LABEL_CHARS, json_len, too_long};
 use super::events::FoundEvent;
 use super::ids::{Cursor, ProposalId, RuleId, SessionId, WatchId, WorkstreamId};
@@ -79,7 +80,7 @@ pub const MAX_PAYLOAD_BYTES: usize = MAX_CALL_BODY_BYTES - 64 * 1024;
 pub const MAX_REASON_CHARS: usize = 500;
 /// Feedback, in characters: the person's.
 pub const MAX_FEEDBACK_CHARS: usize = 2_000;
-/// The proposals one `approve_group` approves.
+/// The most proposals in one `approve_group` or `approve_workstream` call.
 pub const MAX_GROUP: usize = 50;
 /// The event kinds one watch waits for.
 pub const MAX_WATCH_KINDS: usize = 20;
@@ -1035,9 +1036,50 @@ impl ApproveGroup {
             problems.push(Problem::new("items", "at least 1 item"));
         }
         too_many(&mut problems, "items", self.items.len(), MAX_GROUP);
-        let mut seen = HashSet::new();
-        if !self.items.iter().all(|item| seen.insert(item.id.as_ref())) {
-            problems.push(Problem::new("items", "each proposal at most once"));
+        check_distinct(&self.items, &mut problems);
+        done(problems)
+    }
+}
+
+fn check_distinct(items: &[Approve], problems: &mut Vec<Problem>) {
+    let mut seen = HashSet::new();
+    if !items.iter().all(|item| seen.insert(item.id.as_ref())) {
+        problems.push(Problem::new("items", "each proposal at most once"));
+    }
+}
+
+/// Approve exactly the Inbox workstream the person reviewed, all or nothing.
+///
+/// The caller reads the displayed accounts and labels between two `autonomy.get`
+/// snapshots with the same revision. Send that revision and one [`Approve`] per
+/// reviewed action. An absent token or `unknown_method` disables this operation.
+/// Never fall back to [`ApproveGroup`] or a series of single approvals.
+///
+/// Before reserving anything, the writer checks in one transaction that the
+/// authority revision still matches, the workstream's **entire** current Inbox
+/// membership equals the supplied ids, and all are pending actions. A draft or
+/// a waiting ask prevents approval. Check each revision, payload hash, preview
+/// and current bridge declarations as for a single approval. A change since
+/// review is `conflict` and leaves the whole group untouched. On success the
+/// actions follow the pending path of [`Approve`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApproveWorkstream {
+    pub workstream: WorkstreamId,
+    pub revision: AutonomyRevision,
+    pub items: Vec<Approve>,
+}
+
+impl ApproveWorkstream {
+    /// Only the request shape. Membership and authority require the writer.
+    /// `invalid_params` at `items` unless 2 to [`MAX_GROUP`] distinct proposals.
+    pub fn check(&self) -> Result<(), Vec<Problem>> {
+        let mut problems = Vec::new();
+        if self.items.len() < 2 {
+            problems.push(Problem::new("items", "at least 2 items"));
+        }
+        too_many(&mut problems, "items", self.items.len(), MAX_GROUP);
+        if problems.is_empty() {
+            check_distinct(&self.items, &mut problems);
         }
         done(problems)
     }
@@ -1315,6 +1357,7 @@ mod tests {
         let a = "prop_01JFAX3K6Q0W8M9V2B7N4C5D1E";
         let b = "prop_01JFAX3K6Q0W8M9V2B7N4C5D1F";
         let group = |items: Vec<Approve>| ApproveGroup { items }.check();
+        assert_eq!(group(vec![approve(a)]), Ok(()));
         assert_eq!(group(vec![approve(a), approve(b)]), Ok(()));
         let empty = group(Vec::new()).unwrap_err();
         assert_eq!(paths(&empty), ["items"]);
@@ -1326,6 +1369,36 @@ mod tests {
         assert_eq!(group(ids[..MAX_GROUP].to_vec()), Ok(()));
         let over = group(ids).unwrap_err();
         assert_eq!(over[0].message, "at most 50 items");
+    }
+
+    #[test]
+    fn a_workstream_needs_two_to_fifty_distinct_proposals() {
+        let check = |items| {
+            ApproveWorkstream {
+                workstream: "ws_01JFW0000000000000000PAY42".parse().unwrap(),
+                revision: "ar_test".parse().unwrap(),
+                items,
+            }
+            .check()
+        };
+        let ids: Vec<_> = (0..MAX_GROUP)
+            .map(|i| approve(&format!("prop_01JFAX3K6Q0W8M9V2B7N4C{i:04}")))
+            .collect();
+        assert_eq!(check(ids[..2].to_vec()), Ok(()));
+        assert_eq!(check(ids.clone()), Ok(()));
+        for items in [vec![], vec![ids[0].clone()]] {
+            let errors = check(items).unwrap_err();
+            assert_eq!(paths(&errors), ["items"]);
+            assert_eq!(errors[0].message, "at least 2 items");
+        }
+        let mut repeated = ids[0].clone();
+        repeated.revision += 1;
+        let errors = check(vec![ids[0].clone(), repeated]).unwrap_err();
+        assert_eq!(paths(&errors), ["items"]);
+        assert_eq!(errors[0].message, "each proposal at most once");
+        let errors = check(vec![ids[0].clone(); MAX_GROUP + 1]).unwrap_err();
+        assert_eq!(paths(&errors), ["items"]);
+        assert_eq!(errors[0].message, "at most 50 items");
     }
 
     /// The person's texts are refused over their bounds, at their paths.

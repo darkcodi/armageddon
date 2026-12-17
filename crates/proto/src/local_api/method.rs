@@ -31,9 +31,10 @@ use super::dev::{DevPropose, Proposed};
 use super::events::{SearchEvents, SearchResult};
 use super::hello::{ClientHello, HelloResult};
 use super::proposals::{
-    AcceptSuggestion, AnswerUnknown, Approve, ApproveGroup, CancelCountdown, DeferProposal,
-    DismissProposal, EditAndApprove, GetProposal, GroupApproved, ListProposals, Proposal,
-    ProposalBrief, ProposalPage, Recheck, RejectProposal, RestoreProposal, SaveDraft, SendFeedback,
+    AcceptSuggestion, AnswerUnknown, Approve, ApproveGroup, ApproveWorkstream, CancelCountdown,
+    DeferProposal, DismissProposal, EditAndApprove, GetProposal, GroupApproved, ListProposals,
+    Proposal, ProposalBrief, ProposalPage, Recheck, RejectProposal, RestoreProposal, SaveDraft,
+    SendFeedback,
 };
 use super::recent::{CheckAction, GetRecent, RecentItem, RecentPage};
 use super::search::{SearchHits, SearchQuery};
@@ -229,6 +230,8 @@ methods! {
     ProposalsApprove = "proposals.approve", Decide, Approve => ProposalBrief;
     ProposalsEditAndApprove = "proposals.edit_and_approve", Decide, EditAndApprove => ProposalBrief;
     ProposalsApproveGroup = "proposals.approve_group", Decide, ApproveGroup => GroupApproved;
+    /// Requires the entire reviewed workstream. Never substitute `approve_group`.
+    ProposalsApproveWorkstream = "proposals.approve_workstream", Decide, ApproveWorkstream => GroupApproved;
     ProposalsAnswerUnknown = "proposals.answer_unknown", Decide, AnswerUnknown => ProposalBrief;
     /// Runs a suggestion; one of them adds a rule, which is `decide`.
     SuggestionsAccept = "suggestions.accept", Decide, AcceptSuggestion => ProposalBrief;

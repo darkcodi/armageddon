@@ -330,14 +330,19 @@ async fn a_reset_second_link_cannot_approve_from_the_stored_hello_alone() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_regenerated_url_must_confirm_its_account_again_before_approval() {
     let mut g = group().await;
+    let before_rotation = g.reviewed.clone();
     g.app
         .ok("bridges.regenerate_token", json!({"id":"b2"}))
         .await;
+    g.refused(before_rotation.clone(), "conflict").await;
+    g.reviewed["revision"] = g.app.ok("autonomy.get", json!({})).await["revision"].clone();
+    assert_ne!(g.reviewed["revision"], before_rotation["revision"]);
     g.refused(g.reviewed.clone(), "unavailable").await;
 
     let stored = g.h.daemon().store().call(second_hello).await.unwrap();
     let hello = serde_json::to_value(stored.hello).unwrap();
     assert_eq!(g.h.push("b2", "/v1/hello", &hello).await.0, 200);
+    g.refused(before_rotation, "conflict").await;
     for bridge in &g.bridges {
         bridge.answer_post(succeeded());
     }

@@ -144,7 +144,10 @@ protocol/v1/schemas/   generated from proto, committed, checked in CI
 | --- | --- | --- |
 | `read` | Inbox, Activity, workstreams, events, agent sessions, bridge settings with secrets omitted, agent settings and Attention settings | Every client |
 | `operate` | Defer, dismiss, recheck a stale reply, notes, watches, scan now, stop an agent, end focus | The app, `armctl`, the assistant |
-| `decide` | Approvals and edits, autonomy, rules, bridges and their secrets, and reading or changing local review project directories. Only the app can start an agent (Investigate, Retry), answer or message it, ask a question or request a walkthrough, open a live session, hand it back, change agent or Attention settings, start Focus, mark a briefing seen or finish first run | The app only, recognised by peer credentials once, at accept. The peer's uid must be ours, and its executable's path must be the `armageddon` beside the daemon's own (§3.7). A binary deleted since the app started fails |
+| `decide` | Approvals and edits, autonomy, rules, bridges and their secrets, reading or changing local review project directories and incident settings, and viewing search arguments in agent permissions. Only the app can start an agent (Investigate, Retry), answer or message it, ask a question or request a walkthrough, open a live session, hand it back, change agent or Attention settings, start Focus, mark a briefing seen or finish first run | The app only, recognised by peer credentials once, at accept. The peer's uid must be ours, and its executable's path must be the `armageddon` beside the daemon's own (§3.7). A binary deleted since the app started fails |
+
+Clients without `decide` see `{"withheld":true}` in place of bridge search arguments on
+permissions and tool calls. This includes notifications, briefings, session heads and transcript history.
 
 Agents reach the daemon through MCP, with their role's tools (§3.5). `armctl` has no `decide`
 verbs in v1. Processes that run as you are not a hard boundary, so the real guard is the tools:

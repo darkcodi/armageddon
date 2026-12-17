@@ -242,7 +242,7 @@ impl Agents {
             } else {
                 watch.head(image.head.clone());
                 for (entry, _) in entries.rows.into_values() {
-                    watch.hub.publish(&PushData::Agent(
+                    watch.hub.publish(PushData::Agent(
                         id.clone(),
                         SessionChange::Entry {
                             entry: Box::new(entry),
@@ -261,7 +261,7 @@ impl Agents {
 impl Watch {
     fn head(&mut self, head: SessionBrief) {
         if self.image.head != head {
-            self.hub.publish(&PushData::Agent(
+            self.hub.publish(PushData::Agent(
                 head.id.clone(),
                 SessionChange::Head {
                     session: Box::new(head.clone()),
@@ -285,12 +285,12 @@ fn diff(hub: &Hub, old: &AgentList, next: &AgentList) {
     let mut previous: HashMap<_, _> = rows(old).map(|b| (&b.id, b)).collect();
     for row in rows(next).rev() {
         if previous.remove(&row.id) != Some(row) {
-            hub.publish(&PushData::Agents(AgentsChange::Changed {
+            hub.publish(PushData::Agents(AgentsChange::Changed {
                 session: Box::new(row.clone()),
             }));
         }
     }
     for id in previous.into_keys() {
-        hub.publish(&PushData::Agents(AgentsChange::Removed { id: id.clone() }));
+        hub.publish(PushData::Agents(AgentsChange::Removed { id: id.clone() }));
     }
 }

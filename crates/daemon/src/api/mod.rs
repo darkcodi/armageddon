@@ -15,6 +15,7 @@ pub mod conn;
 pub mod live;
 pub mod methods;
 pub mod peer;
+mod permissions;
 pub mod proposals;
 mod search;
 pub mod settled;

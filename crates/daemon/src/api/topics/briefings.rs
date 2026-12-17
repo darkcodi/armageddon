@@ -89,7 +89,7 @@ impl Briefings {
                     .as_ref()
                     .is_some_and(|prev| prev.due != current.due)
                 {
-                    self.hub.publish(&PushData::Briefings(current.due.clone()));
+                    self.hub.publish(PushData::Briefings(current.due.clone()));
                 }
                 self.last = Some(current);
             }

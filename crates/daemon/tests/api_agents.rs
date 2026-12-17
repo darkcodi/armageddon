@@ -609,3 +609,203 @@ async fn focus_counts_held_asks_past_the_snapshot_limit_without_answering_any() 
     drop(store);
     h.stop_now().await;
 }
+
+#[tokio::test]
+async fn only_decide_sees_search_arguments_in_transcript_tools() {
+    use armageddon_proto::local_api::agents::transcript::ToolCall;
+
+    let params = json!({"query":"private_tool_query","scope":"saved:latency"});
+    for decide in [true, false] {
+        let (h, store) = seeded(
+            Options {
+                app: (!decide).then(|| "/nowhere/armageddon".into()),
+                ..Options::default()
+            },
+            1,
+        )
+        .await;
+        let r = store.session(session(1).id).await.unwrap().unwrap();
+        let mut client = h.client("app").await;
+        let topic = json!({"topic":format!("agent:{}", r.id)});
+        client.ok("subscribe", topic.clone()).await;
+        store
+            .append(
+                r.id.clone(),
+                r.started_at,
+                EntryWhat::Tool {
+                    call: ToolCall::Bridge {
+                        bridge: armageddon_proto::BridgeId::try_from("splunk").unwrap(),
+                        kind: armageddon_proto::StandardRequestKind::Search.into(),
+                        params: params.clone(),
+                        params_cut: false,
+                    },
+                    outcome: None,
+                    took_ms: None,
+                },
+            )
+            .await
+            .unwrap();
+        let push = client.push().await;
+        let expected = if decide {
+            params.clone()
+        } else {
+            json!({"withheld":true})
+        };
+        let row = &push["data"]["entry"];
+        assert_eq!(row["what"]["call"]["params"], expected);
+        let snapshot = client.ok("subscribe", topic).await;
+        assert_eq!(&snapshot["snapshot"]["entries"][0], row);
+        for method in ["agents.get", "agents.transcript"] {
+            let answer = client.ok(method, json!({"session":r.id})).await;
+            assert_eq!(&answer["entries"][0], row);
+        }
+        drop(store);
+        h.stop_now().await;
+    }
+}
+
+#[tokio::test]
+async fn only_decide_sees_search_arguments_in_permission_views() {
+    const QUERY: &str = "fixture_private_query";
+    for decide in [false, true] {
+        let local = |hour, minute| {
+            jiff::tz::TimeZone::system()
+                .to_ambiguous_timestamp(jiff::civil::date(2026, 12, 15).at(hour, minute, 0, 0))
+                .earlier()
+                .unwrap()
+        };
+        let timer = std::sync::Arc::new(armageddond::timer::ManualTimer::new(local(8, 30)));
+        let (h, store) = seeded(
+            Options {
+                timer: timer.clone(),
+                app: (!decide).then(|| "/nowhere/armageddon".into()),
+                ..Options::default()
+            },
+            0,
+        )
+        .await;
+        h.daemon()
+            .store()
+            .call(move |s| s.finish_first_run(local(8, 30)))
+            .await
+            .unwrap();
+        timer.set(local(10, 45));
+        let mut r = session(1);
+        r.started_at = local(10, 45).into();
+        let at = r.started_at;
+        r.state = SessionState::Queued {
+            why: Held::AtOnce,
+            since: at,
+        };
+        store.save(r.clone(), at).await.unwrap();
+        r.state = SessionState::Working { doing: None };
+        store.save(r.clone(), at).await.unwrap();
+        store
+            .start_run(r.id.clone(), RunRef("first".into()), at)
+            .await
+            .unwrap();
+        // The client name cannot stand in for the grant.
+        let mut reader = h.client("app").await;
+        reader
+            .ok("subscribe", json!({"topic":"notifications"}))
+            .await;
+        let topics = [
+            "inbox".to_owned(),
+            "agents".to_owned(),
+            format!("agent:{}", r.id),
+        ];
+        for topic in &topics {
+            reader.ok("subscribe", json!({"topic":topic})).await;
+        }
+        let (mut a, mut next) = permission(&store, &r, "search");
+        a.what = serde_json::from_value(json!({
+            "ask":"permission", "tool":{"text":"mcp__armageddon__bridge_request","chars":31},
+            "call":{"call":"bridge","bridge":"splunk","kind":"search",
+                    "params":json!({"query":QUERY,"scope":"saved:latency","limit":50}).to_string(),
+                    "why":{"text":"Check latency","chars":13}}
+        }))
+        .unwrap();
+        next.state = SessionState::NeedsYou {
+            ask: Box::new(armageddon_proto::local_api::agents::asks::AskBrief {
+                id: a.id.clone(),
+                what: a.what.clone(),
+            }),
+        };
+        let row = store.ask(a, Some(next)).await.unwrap().ask;
+        let check = |name: &str, v: &Value| {
+            let text = v.to_string();
+            assert!(
+                text.contains(row.id.as_str()),
+                "missing permission in {name}"
+            );
+            assert_eq!(text.contains(QUERY), decide, "query in {name}");
+            assert_eq!(
+                text.contains("withheld"),
+                !decide,
+                "withheld indication in {name}"
+            );
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..8 {
+            let p = reader.push().await;
+            if p.to_string().contains(row.id.as_str()) {
+                check("push", &p);
+                seen.insert(p["topic"].as_str().unwrap().to_owned());
+                if seen.len() == topics.len() + 1 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(seen.len(), topics.len() + 1);
+        for topic in &topics {
+            check(topic, &reader.ok("subscribe", json!({"topic":topic})).await);
+        }
+        for (method, p) in [
+            ("briefings.get", json!({"kind":"morning"})),
+            ("agents.waiting", json!({"session":r.id,"ask":row.id})),
+            ("agents.get", json!({"session":r.id})),
+        ] {
+            check(method, &reader.ok(method, p).await);
+        }
+        assert_eq!(
+            store.session(r.id.clone()).await.unwrap().unwrap().state,
+            SessionState::NeedsYou {
+                ask: Box::new(armageddon_proto::local_api::agents::asks::AskBrief::of(
+                    &row
+                ))
+            }
+        );
+        let mut ended = store
+            .end_run(r.id.clone(), RunOutcome::Rested, at, Some(r.clone()))
+            .await
+            .unwrap();
+        let removed = ended.removed.pop().unwrap();
+        store
+            .append(
+                r.id.clone(),
+                at,
+                EntryWhat::Ask {
+                    ask: Box::new(removed),
+                },
+            )
+            .await
+            .unwrap();
+        let mut ended_views = std::collections::BTreeSet::new();
+        for _ in 0..8 {
+            let p = reader.push().await;
+            if p.to_string().contains(row.id.as_str()) {
+                check("closed permission push", &p);
+                ended_views.insert(p["data"]["change"].as_str().unwrap().to_owned());
+                if ended_views.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert!(ended_views.contains("ask_removed") && ended_views.contains("entry"));
+        for method in ["agents.get", "agents.transcript"] {
+            check(method, &reader.ok(method, json!({"session":r.id})).await);
+        }
+        drop(store);
+        h.stop_now().await;
+    }
+}

@@ -123,6 +123,7 @@ pub enum ToolCall {
         bridge: BridgeId,
         kind: RequestKind,
         /// The params, cut to fit a row ([`gist`](crate::local_api::bounds::gist)).
+        /// Peers without `decide` receive `{"withheld":true}` for a bridge search.
         params: Value,
         #[serde(default, skip_serializing_if = "is_default")]
         params_cut: bool,

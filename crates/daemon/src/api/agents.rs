@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::sync::Arc;
 
-use super::Ctx;
+use super::{Ctx, peer::Verdict, permissions::PermissionView};
 use crate::agents::handovers::App;
 use crate::agents::investigate::Start;
 
@@ -66,6 +66,7 @@ pub(super) async fn call(
     ctx: &Ctx,
     params: Params,
     caller: Option<Caller>,
+    peer: Verdict,
 ) -> Result<Value, ApiError> {
     match params {
         Params::AgentsAssistant(_) => stored(ctx, |s| Ok(s.assistant()?)).await,
@@ -95,23 +96,23 @@ pub(super) async fn call(
                     .map_err(command_error)?,
             )
         }
-        Params::AgentsList(p) => stored(ctx, move |s| s.agents_page(&p)).await,
+        Params::AgentsList(p) => visible(ctx, peer, move |s| s.agents_page(&p)).await,
         Params::AgentsGet(p) => {
-            stored(ctx, move |s| {
+            visible(ctx, peer, move |s| {
                 s.agent_session(&p.session)?
                     .ok_or(AgentsError::NotFound("session"))
             })
             .await
         }
         Params::AgentsWaiting(p) => {
-            stored(ctx, move |s| {
+            visible(ctx, peer, move |s| {
                 s.ask_row(&p.ask)?
                     .filter(|row| row.session == p.session && row.state.needs_you())
                     .ok_or(AgentsError::NotFound("waiting ask"))
             })
             .await
         }
-        Params::AgentsTranscript(p) => stored(ctx, move |s| s.transcript(&p)).await,
+        Params::AgentsTranscript(p) => visible(ctx, peer, move |s| s.transcript(&p)).await,
         Params::AgentsSettingsGet(_) => stored(ctx, |s| s.agent_settings()).await,
         Params::AgentsReviewProjects(p) => review::get(ctx, p).await,
         Params::AgentsApplyReviewProject(p) => review::apply(ctx, p).await,
@@ -174,7 +175,7 @@ pub(super) async fn call(
                 .back(&p)
                 .await
                 .map_err(command_error)?;
-            head(ctx, p.session).await
+            head(ctx, peer, p.session).await
         }
         Params::AgentsInvestigate(p) => {
             let commands = commands(ctx)?;
@@ -184,16 +185,16 @@ pub(super) async fn call(
                 .map_err(|_| ApiError::new(Code::Internal, "couldn't prepare an investigation"))?;
             let start = read(ctx, move |s| Start::prepare(s, p.on, at, nonce, &cwd)).await?;
             let id = start.run(&commands.host).await.map_err(command_error)?;
-            head(ctx, id).await
+            head(ctx, peer, id).await
         }
         Params::AgentsStop(p) => {
             host(ctx)?.stop(&p.session).await.map_err(command_error)?;
-            head(ctx, p.session).await
+            head(ctx, peer, p.session).await
         }
         Params::AgentsRetry(p) => {
             ordinary(ctx, &p.session).await?;
             host(ctx)?.retry(&p.session).await.map_err(command_error)?;
-            head(ctx, p.session).await
+            head(ctx, peer, p.session).await
         }
         Params::AgentsMessage(p) => {
             p.check().map_err(invalid)?;
@@ -251,8 +252,16 @@ pub(super) fn commands(ctx: &Ctx) -> Result<&crate::agents::Commands, ApiError> 
         .ok_or_else(|| ApiError::new(Code::Unavailable, "the agent host isn't running"))
 }
 
-async fn head(ctx: &Ctx, id: SessionId) -> Result<Value, ApiError> {
-    stored(ctx, move |s| {
+async fn visible<T, F>(ctx: &Ctx, peer: Verdict, job: F) -> Result<Value, ApiError>
+where
+    T: Serialize + PermissionView + Send + 'static,
+    F: FnOnce(&mut Store) -> Result<T, AgentsError> + Send + 'static,
+{
+    encode(read(ctx, job).await?.for_peer(peer))
+}
+
+async fn head(ctx: &Ctx, peer: Verdict, id: SessionId) -> Result<Value, ApiError> {
+    visible(ctx, peer, move |s| {
         s.session_brief(&id)?
             .ok_or(AgentsError::NotFound("session"))
     })

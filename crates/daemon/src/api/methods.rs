@@ -220,6 +220,7 @@ pub(super) async fn call(
     ctx: &Ctx,
     params: Params,
     caller: Option<super::agents::Caller>,
+    peer: super::peer::Verdict,
 ) -> Result<Value, ApiError> {
     match params {
         Params::Hello(_) | Params::Subscribe(_) | Params::Unsubscribe(_) | Params::Search(_) => {
@@ -289,14 +290,14 @@ pub(super) async fn call(
         | Params::AgentsHandBack(_)
         | Params::AgentsRetry(_)
         | Params::AgentsSettingsPut(_)
-        | Params::AgentsInvestigate(_)) => super::agents::call(ctx, params, caller).await,
+        | Params::AgentsInvestigate(_)) => super::agents::call(ctx, params, caller, peer).await,
         params @ (Params::AttentionGet(_)
         | Params::BriefingsGet(_)
         | Params::BriefingsSeen(_)
         | Params::FocusStop(_)
         | Params::FocusStart(_)
         | Params::AttentionSet(_)
-        | Params::FirstRunDone(_)) => super::attention::call(ctx, params).await,
+        | Params::FirstRunDone(_)) => super::attention::call(ctx, params, peer).await,
         Params::Status(_) => ok(&status(ctx).await?),
         Params::BridgesList(_) => ok(&BridgeList {
             bridges: ctx.topics.bridges().await.map_err(stopping)?,

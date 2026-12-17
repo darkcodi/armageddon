@@ -160,7 +160,8 @@ pub enum Call {
     Bridge {
         bridge: BridgeId,
         kind: RequestKind,
-        /// The params as one line of JSON, whole.
+        /// The params as one line of JSON. The app receives the whole call.
+        /// For search permissions other peers receive `{"withheld":true}`.
         params: String,
         why: Cut,
     },

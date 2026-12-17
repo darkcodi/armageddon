@@ -39,6 +39,7 @@ use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use super::peer::{Peer, Verdict};
+use super::permissions::PermissionView;
 use super::topics::{Line, TOPIC_CAPACITY, Which};
 use super::{Calls, Ctx, methods};
 use crate::agents::handovers::App;
@@ -345,6 +346,7 @@ impl Conn {
         let out = self.out.clone();
         let max_line = self.limits.max_line;
         let readers = self.calls.readers.clone();
+        let peer = self.verdict;
         let caller = super::agents::Caller::prepare(self.app.as_ref(), &params, id, max_line);
         // Capture identity and wall time at dispatch. A later hello, disconnect,
         // or a slower earlier call must not change the morning's boundary.
@@ -370,15 +372,19 @@ impl Conn {
                         result = readers.query(path, id, query, max_line) => result,
                     }
                 }
-                (params, Ok(caller)) => methods::call(&ctx, params, caller).await.map(|value| {
-                    encode(
-                        &Response {
-                            id,
-                            outcome: Ok(value),
-                        },
-                        max_line,
-                    )
-                }),
+                (params, Ok(caller)) => {
+                    methods::call(&ctx, params, caller, peer)
+                        .await
+                        .map(|value| {
+                            encode(
+                                &Response {
+                                    id,
+                                    outcome: Ok(value),
+                                },
+                                max_line,
+                            )
+                        })
+                }
             };
             // Some params are checked inside the method. A valid call still
             // counts if it found a conflict or the item had already gone.
@@ -437,10 +443,16 @@ impl Conn {
                 };
                 let hub = subscription.hub;
                 let lease = subscription.lease;
-                let last = subscription.subscribed.seq;
+                let last = subscription.seq;
+                let snapshot = subscription.snapshot.for_peer(self.verdict);
+                let subscribed = match Subscribed::new(last, &snapshot) {
+                    Ok(s) => s,
+                    Err(e) => return Some(Response::error(id, internal(e.to_string()))),
+                };
                 (
-                    subscription.subscribed,
+                    subscribed,
                     Forwarder::Topic {
+                        peer: self.verdict,
                         lines: subscription.lines,
                         last,
                         seq: Box::new(move || {
@@ -510,6 +522,7 @@ impl Conn {
 /// minus the last it was sent), and the subscription ends.
 enum Forwarder {
     Topic {
+        peer: Verdict,
         lines: broadcast::Receiver<Line>,
         last: u64,
         seq: Box<dyn Fn() -> u64 + Send>,
@@ -526,6 +539,7 @@ impl Forwarder {
     async fn run(self, topic: Topic, out: Out, max_line: usize) {
         let (last, seq) = match self {
             Self::Topic {
+                peer,
                 mut lines,
                 mut last,
                 seq,
@@ -537,7 +551,7 @@ impl Forwarder {
                             continue;
                         }
                         last = line.seq;
-                        if out.send(line.bytes).await.is_err() {
+                        if out.send(line.for_peer(peer)).await.is_err() {
                             return;
                         }
                     }

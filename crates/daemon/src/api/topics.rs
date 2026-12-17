@@ -36,12 +36,14 @@ use armageddon_proto::local_api::topics::Topic;
 use armageddon_proto::local_api::wire::encode_line;
 use armageddon_proto::local_api::{
     ApiError, ApiErrorCode, Bridge, BridgeStatus, BridgesChange, CoverageChange, Notice, Push,
-    PushData, ScopeSummary, SessionId, Snapshot, Subscribed,
+    PushData, ScopeSummary, SessionId, Snapshot,
 };
 use armageddon_proto::{BridgeId, ScopeId, Timestamp};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use super::live::{self, Live, Lost};
+use super::peer::Verdict;
+use super::permissions::withhold_push;
 use super::settled::{Settled, Tell};
 use super::view;
 use crate::changes::Changes;
@@ -53,11 +55,12 @@ use crate::timer::{RECHECK, Timer};
 /// How many pushes a subscriber may be behind before it is told `lagged` (plan §3.3).
 pub const TOPIC_CAPACITY: usize = 1024;
 
-/// A push, encoded once, with its `seq`.
-#[derive(Clone, Debug)]
+/// A push and its sequence number. Only search permissions need two views.
+#[derive(Clone)]
 pub struct Line {
     pub seq: u64,
-    pub bytes: Arc<[u8]>,
+    bytes: Arc<[u8]>,
+    app: Option<Arc<[u8]>>,
     /// Not a push: the topic's set changed in a way its pushes can't say. Each subscriber is
     /// told `lagged`, and its subscription ends.
     pub reset: bool,
@@ -73,16 +76,45 @@ fn internal(message: impl Into<String>) -> ApiError {
     ApiError::new(ApiErrorCode::Internal, message)
 }
 
+impl Line {
+    pub(super) fn for_peer(self, peer: Verdict) -> Arc<[u8]> {
+        match (peer, self.app) {
+            (Verdict::App, Some(bytes)) => bytes,
+            _ => self.bytes,
+        }
+    }
+
+    fn encode(seq: u64, mut data: PushData) -> Result<Self, String> {
+        let encode = |data: &PushData| {
+            let push = Push::new(seq, data).map_err(|e| e.to_string())?;
+            encode_line(&push)
+                .map(Arc::<[u8]>::from)
+                .map_err(|e| e.to_string())
+        };
+        let mut bytes = encode(&data)?;
+        let app = if withhold_push(&mut data) {
+            Some(std::mem::replace(&mut bytes, encode(&data)?))
+        } else {
+            None
+        };
+        Ok(Self {
+            seq,
+            bytes,
+            app,
+            reset: false,
+        })
+    }
+}
+
 impl Hub {
     fn subscribe(
         self: &Arc<Self>,
         snapshot: Snapshot,
         lease: Option<Arc<agents::Lease>>,
     ) -> Result<Subscription, ApiError> {
-        let subscribed =
-            Subscribed::new(self.seq(), &snapshot).map_err(|e| internal(e.to_string()))?;
         Ok(Subscription {
-            subscribed,
+            seq: self.seq(),
+            snapshot,
             lines: self.tx.subscribe(),
             hub: self.clone(),
             lease,
@@ -103,20 +135,13 @@ impl Hub {
 
     /// Encodes and sends a push. A push too long for a line isn't sent (a bridge's view never
     /// comes near 16 MiB): the next change of the same thing is.
-    fn publish(&self, data: &PushData) {
+    fn publish(&self, data: PushData) {
         let seq = self.seq() + 1;
-        let line = Push::new(seq, data)
-            .map_err(|e| e.to_string())
-            .and_then(|push| encode_line(&push).map_err(|e| e.to_string()));
-        match line {
-            Ok(bytes) => {
+        match Line::encode(seq, data) {
+            Ok(line) => {
                 self.seq.store(seq, Ordering::SeqCst);
                 // An error means nobody subscribes: nothing to do.
-                let _ = self.tx.send(Line {
-                    seq,
-                    bytes: bytes.into(),
-                    reset: false,
-                });
+                let _ = self.tx.send(line);
             }
             Err(e) => tracing::error!(error = %e, "a push couldn't be encoded"),
         }
@@ -128,6 +153,7 @@ impl Hub {
         let _ = self.tx.send(Line {
             seq: self.seq(),
             bytes: Arc::from(Vec::new()),
+            app: None,
             reset: true,
         });
     }
@@ -144,7 +170,8 @@ pub struct Hold {
 
 /// A new subscription: its answer, and the pushes after it.
 pub struct Subscription {
-    pub subscribed: Subscribed,
+    pub seq: u64,
+    pub snapshot: Snapshot,
     pub lines: broadcast::Receiver<Line>,
     pub hub: Arc<Hub>,
     pub(super) lease: Option<Arc<agents::Lease>>,
@@ -666,7 +693,7 @@ impl Task {
     fn runtime_behind(&mut self) {
         let bridges: Vec<&Bridge> = self.bridges.values().collect();
         if let Some(change) = self.live.set_runtime(&bridges) {
-            self.inbox_hub.publish(&PushData::Inbox(change));
+            self.inbox_hub.publish(PushData::Inbox(change));
         }
     }
 
@@ -729,10 +756,10 @@ impl Task {
             }
         });
         for change in pushes.inbox {
-            self.inbox_hub.publish(&PushData::Inbox(change));
+            self.inbox_hub.publish(PushData::Inbox(change));
         }
         for change in pushes.workstreams {
-            self.workstreams_hub.publish(&PushData::Workstreams(change));
+            self.workstreams_hub.publish(PushData::Workstreams(change));
         }
         for notice in pushes.notices {
             if let Notice::Health { bridge, scope, .. } = &notice
@@ -741,11 +768,11 @@ impl Task {
                 continue;
             }
             self.notices_hub
-                .publish(&PushData::Notifications(Box::new(notice)));
+                .publish(PushData::Notifications(Box::new(notice)));
         }
         for item in pushes.activity {
             self.activity_hub
-                .publish(&PushData::Activity(Box::new(item)));
+                .publish(PushData::Activity(Box::new(item)));
         }
         self.reset(pushes.lost);
     }
@@ -773,7 +800,7 @@ impl Task {
             Some(bridge) => {
                 if self.bridges.get(&id) != Some(&bridge) {
                     self.bridges_hub
-                        .publish(&PushData::Bridges(BridgesChange::Changed {
+                        .publish(PushData::Bridges(BridgesChange::Changed {
                             bridge: Box::new(bridge.clone()),
                         }));
                     self.bridges.insert(id, bridge);
@@ -782,14 +809,12 @@ impl Task {
             None => {
                 if self.bridges.remove(&id).is_some() {
                     self.bridges_hub
-                        .publish(&PushData::Bridges(BridgesChange::Removed {
-                            id: id.clone(),
-                        }));
+                        .publish(PushData::Bridges(BridgesChange::Removed { id: id.clone() }));
                 }
                 self.stale_at.remove(&id);
                 if self.scopes.remove(&id).is_some_and(|s| !s.is_empty()) {
                     self.coverage_hub
-                        .publish(&PushData::Coverage(CoverageChange::BridgeRemoved {
+                        .publish(PushData::Coverage(CoverageChange::BridgeRemoved {
                             bridge: id,
                         }));
                 }
@@ -833,14 +858,14 @@ impl Task {
         let gone = old.keys().any(|scope| !next.contains_key(scope));
         if gone {
             self.coverage_hub
-                .publish(&PushData::Coverage(CoverageChange::BridgeRemoved {
+                .publish(PushData::Coverage(CoverageChange::BridgeRemoved {
                     bridge: id.clone(),
                 }));
         }
         for (scope, summary) in &next {
             if gone || old.get(scope) != Some(summary) {
                 self.coverage_hub
-                    .publish(&PushData::Coverage(CoverageChange::Changed {
+                    .publish(PushData::Coverage(CoverageChange::Changed {
                         scope: summary.clone(),
                     }));
             }

@@ -428,16 +428,14 @@ fn failed_and_missing_ranges_are_explicit_and_excess_uncertainty_stops_the_post(
 }
 
 #[test]
-fn across_midnight_each_timestamp_keeps_its_date_and_precision() {
+fn across_midnight_each_timestamp_keeps_its_date_to_the_second() {
     let c = Case::new();
     let now = time("2026-12-16T00:00:00.123Z");
     let i = observe(trigger(&checkout()), &[], &coverage(), now, mask).unwrap();
     let d = c.make(&i, c.series(), c.route(), c.destination()).unwrap();
     let text = d.payload.text.as_str();
     assert!(text.contains("905.25 ms at 2026-12-15 11:03 UTC"));
-    assert!(
-        text.contains("No scan data from 2026-12-15 11:15 UTC to 2026-12-16 00:00:00.123 UTC.")
-    );
+    assert!(text.contains("No scan data from 2026-12-15 11:15 UTC to 2026-12-16 00:00 UTC."));
 }
 
 #[test]
@@ -467,4 +465,29 @@ fn a_configured_percentage_uses_only_its_own_declared_scale() {
             .contains("Samples for Errors measured 1.4% at 11:02 UTC and 1.25% at 11:03 UTC.")
     );
     assert_eq!(d.context.charts[0].unit.as_deref(), Some("%"));
+}
+
+#[test]
+fn a_tail_shorter_than_the_scan_interval_is_never_worded_as_missing() {
+    let c = Case::new();
+    let scanned = |interval: u32| -> ScopeCoverage {
+        let mut c = serde_json::to_value(coverage()).unwrap();
+        c["interval_seconds"] = json!(interval);
+        c["gaps"] = json!([]);
+        serde_json::from_value(c).unwrap()
+    };
+    // Scans end at 11:15; at 11:24 the next is due only if they run more often than 9 minutes.
+    let now = time(NOW);
+    for (interval, missing) in [(600, false), (540, true), (60, true)] {
+        let i = observe(trigger(&checkout()), &[], &scanned(interval), now, mask).unwrap();
+        let d = c.make(&i, c.series(), c.route(), c.destination()).unwrap();
+        let text = d.payload.text.as_str();
+        assert_eq!(text.contains("No scan data"), missing, "{interval}: {text}");
+        if missing {
+            assert!(
+                text.contains("No scan data from 11:15 UTC to 11:24 UTC."),
+                "{text}"
+            );
+        }
+    }
 }

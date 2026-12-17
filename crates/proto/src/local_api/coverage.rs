@@ -95,6 +95,19 @@ pub struct ScopeCoverage {
 }
 
 impl ScopeCoverage {
+    /// Whether the time from `scanned_until`, where the scans end, to `now` is a gap: once the
+    /// next scan is due (a whole interval has passed, or the interval isn't known), or where a
+    /// reported gap reaches into it. Shorter, the next scan simply isn't due yet.
+    pub fn unscanned_tail(&self, scanned_until: Timestamp, now: Timestamp) -> bool {
+        let due = |interval: u32| {
+            now.as_jiff().duration_since(scanned_until.as_jiff())
+                >= jiff::SignedDuration::from_secs(interval.into())
+        };
+        scanned_until < now
+            && (self.interval_seconds.is_none_or(due)
+                || self.gaps.iter().any(|g| g.to() > scanned_until))
+    }
+
     pub fn summary(&self) -> ScopeSummary {
         ScopeSummary {
             bridge: self.bridge.clone(),
@@ -113,4 +126,70 @@ pub struct Segment {
     pub from: Timestamp,
     pub to: Timestamp,
     pub status: ScanStatus,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(text: &str) -> Timestamp {
+        Timestamp::parse(text).unwrap()
+    }
+
+    #[test]
+    fn a_tail_is_unscanned_once_the_next_scan_is_due() {
+        let c = |interval: Option<u32>, gaps: serde_json::Value| -> ScopeCoverage {
+            serde_json::from_value(serde_json::json!({
+                "bridge": "splunk", "scope": "saved:checkout-p95", "interval_seconds": interval,
+                "health": {"state": "fresh"}, "timeline": [], "gaps": gaps,
+                "events": 0, "late": 0, "failed_scans": 0
+            }))
+            .unwrap()
+        };
+        let none = serde_json::json!([]);
+        let now = t("2026-12-15T23:33:15.430118129Z");
+        for (coverage, until, unscanned) in [
+            (
+                c(Some(60), none.clone()),
+                "2026-12-15T23:33:15.137314216Z",
+                false,
+            ),
+            (
+                c(Some(60), none.clone()),
+                "2026-12-15T23:32:15.430118130Z",
+                false,
+            ),
+            (
+                c(Some(60), none.clone()),
+                "2026-12-15T23:32:15.430118129Z",
+                true,
+            ),
+            (c(Some(60), none.clone()), "2026-12-15T23:30:00Z", true),
+            (
+                c(None, none.clone()),
+                "2026-12-15T23:33:15.137314216Z",
+                true,
+            ),
+            (
+                c(None, none.clone()),
+                "2026-12-15T23:33:15.430118129Z",
+                false,
+            ),
+            (
+                c(
+                    Some(60),
+                    serde_json::json!([{"from": "2026-12-15T23:33:00Z", "to": "2026-12-15T23:33:15Z"}]),
+                ),
+                "2026-12-15T23:33:00Z",
+                true,
+            ),
+        ] {
+            assert_eq!(
+                coverage.unscanned_tail(t(until), now),
+                unscanned,
+                "{:?} {until}",
+                coverage.interval_seconds
+            );
+        }
+    }
 }

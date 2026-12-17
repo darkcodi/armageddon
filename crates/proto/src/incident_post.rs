@@ -212,9 +212,9 @@ mod tests {
             words.risk,
             concat!(
                 "Current status is unknown. Partial scan coverage from 2026-12-15 23:59 UTC to 2026-12-16 00:01 UTC. ",
-                "Scans failed from 2026-12-16 00:01 UTC to 2026-12-16 00:02:19.25 UTC. ",
-                "No scan data from 2026-12-16 00:02:19.25 UTC to 2026-12-16 00:03 UTC. ",
-                "Scan coverage has been stale since 2026-12-16 00:02:19.25 UTC. ",
+                "Scans failed from 2026-12-16 00:01 UTC to 2026-12-16 00:02:19 UTC. ",
+                "No scan data from 2026-12-16 00:02:19 UTC to 2026-12-16 00:03 UTC. ",
+                "Scan coverage has been stale since 2026-12-16 00:02:19 UTC. ",
                 "The search reached its limit of 50 results. Other results may be missing."
             )
         );

@@ -309,7 +309,7 @@ fn timeline(coverage: &ScopeCoverage, from: Timestamp, now: Timestamp) -> Result
         push(s.from, s.to, Some(s.status))?;
         cursor = s.to;
     }
-    if cursor < now {
+    if coverage.unscanned_tail(cursor, now) {
         push(cursor, now, None)?;
     }
     // A reported gap must never be displayed as scanned.

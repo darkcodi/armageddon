@@ -15,11 +15,11 @@ use crate::{
     },
 };
 use armageddon_proto::{
-    FieldValue, ScanStatus,
+    FieldValue, ScanStatus, Timestamp,
     local_api::{
         ProposalId,
         autonomy::Level,
-        coverage::ScopeHealth,
+        coverage::{ScopeCoverage, ScopeHealth},
         dev::{DevContext, DevPropose, Target},
         proposals::{AgentRole, Author, Context, Provenance},
     },
@@ -203,6 +203,12 @@ fn partial(r: &IncidentReceipt) -> bool {
         .any(|s| s.to > r.grant.window.from() && s.status == ScanStatus::Partial)
 }
 
+/// A reported gap, or no scan since the last one ended although the next was due.
+fn scan_gaps(coverage: &ScopeCoverage, from: Timestamp, now: Timestamp) -> bool {
+    let scanned_until = coverage.timeline.last().map_or(from, |s| s.to);
+    !coverage.gaps.is_empty() || coverage.unscanned_tail(scanned_until, now)
+}
+
 fn words(r: &IncidentReceipt, p: &IncidentReport, unavailable: bool) -> String {
     let mut s = format!(
         "Splunk reported an alert at {}. Current status is unknown. Observed {} samples for {} ({}).",
@@ -227,14 +233,8 @@ fn words(r: &IncidentReceipt, p: &IncidentReport, unavailable: bool) -> String {
     if partial(r) {
         s.push_str(" Partial scan coverage.");
     }
-    if !r.grant.evidence.coverage.gaps.is_empty()
-        || r.grant
-            .evidence
-            .coverage
-            .timeline
-            .last()
-            .is_none_or(|s| s.to < r.grant.now)
-    {
+    let evidence = &r.grant.evidence;
+    if scan_gaps(&evidence.coverage, evidence.coverage_from, r.grant.now) {
         s.push_str(" Scan data has gaps.");
     }
     if matches!(
@@ -343,4 +343,50 @@ pub(in crate::store) fn publish(
     go(tx, &id, &made, now, &mut out.executed).map_err(failed)?;
     out.proposal = Some(id);
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn coverage(interval: Option<u32>, until: &str, gaps: serde_json::Value) -> ScopeCoverage {
+        serde_json::from_value(serde_json::json!({
+            "bridge": "splunk", "scope": "saved:checkout-p95", "interval_seconds": interval,
+            "health": {"state": "fresh"}, "complete_until": until,
+            "timeline": [{"from": "2026-12-15T11:00:00Z", "to": until, "status": "complete"}],
+            "gaps": gaps, "events": 1, "late": 0, "failed_scans": 0
+        }))
+        .unwrap()
+    }
+
+    fn t(text: &str) -> Timestamp {
+        Timestamp::parse(text).unwrap()
+    }
+
+    #[test]
+    fn a_tail_shorter_than_the_scan_interval_is_no_gap() {
+        let from = t("2026-12-15T11:00:00Z");
+        let now = t("2026-12-15T11:31:00.430118129Z");
+        let no_gaps = serde_json::json!([]);
+        for (interval, until, gap) in [
+            // The next scan isn't due: 30 s of a 60 s interval.
+            (Some(60), "2026-12-15T11:30:30.430118129Z", false),
+            // Due: 61 s, 60 s exactly, or no known interval.
+            (Some(60), "2026-12-15T11:29:59.430118129Z", true),
+            (Some(60), "2026-12-15T11:30:00.430118129Z", true),
+            (None, "2026-12-15T11:30:30.430118129Z", true),
+            // Scanned up to now.
+            (None, "2026-12-15T11:31:00.430118129Z", false),
+        ] {
+            let c = coverage(interval, until, no_gaps.clone());
+            assert_eq!(scan_gaps(&c, from, now), gap, "{interval:?} {until}");
+        }
+        // A reported gap is always one.
+        let c = coverage(
+            Some(60),
+            "2026-12-15T11:30:30Z",
+            serde_json::json!([{"from": "2026-12-15T11:30:30Z", "to": "2026-12-15T11:31:00Z"}]),
+        );
+        assert!(scan_gaps(&c, from, now));
+    }
 }

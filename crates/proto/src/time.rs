@@ -62,10 +62,11 @@ impl Timestamp {
         self.at
     }
 
-    /// The moment as people read it in posts and reports: `2026-12-15 11:02 UTC`, with seconds
-    /// only when they aren't zero (`11:02:30 UTC`, `11:02:30.5 UTC`).
+    /// The moment as people read it in posts and reports: `2026-12-15 11:02 UTC`, with whole
+    /// seconds only when they aren't zero (`11:02:30 UTC`). A fraction is cut, never shown.
     pub fn utc_minute(&self) -> String {
-        let utc = self.to_string().replace('T', " ");
+        let whole = jiff::Timestamp::from_second(self.at.as_second()).unwrap_or(self.at);
+        let utc = whole.to_string().replace('T', " ");
         let utc = utc.trim_end_matches('Z');
         format!("{} UTC", utc.strip_suffix(":00").unwrap_or(utc))
     }
@@ -228,7 +229,9 @@ mod tests {
             ("2026-12-15T11:02:00Z", "2026-12-15 11:02 UTC"),
             ("2026-12-15T13:02:00+02:00", "2026-12-15 11:02 UTC"),
             ("2026-12-15T11:02:30Z", "2026-12-15 11:02:30 UTC"),
-            ("2026-12-15T11:02:00.5Z", "2026-12-15 11:02:00.5 UTC"),
+            ("2026-12-15T11:02:00.5Z", "2026-12-15 11:02 UTC"),
+            ("2026-12-15T11:02:30.9Z", "2026-12-15 11:02:30 UTC"),
+            ("2026-12-15T23:33:15.430118129Z", "2026-12-15 23:33:15 UTC"),
             ("2026-12-15T00:00:00Z", "2026-12-15 00:00 UTC"),
         ] {
             assert_eq!(Timestamp::parse(text).unwrap().utc_minute(), read, "{text}");

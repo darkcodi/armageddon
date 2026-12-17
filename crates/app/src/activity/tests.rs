@@ -929,7 +929,7 @@ fn push_item(p: &Proposal) -> ActivityItem {
 }
 
 #[test]
-fn a_push_says_pushed_and_a_branch_already_there() {
+fn a_push_says_pushed_and_a_branch_that_moved() {
     let pushes = crate::inbox::push::tests::pushes();
     let (sent, not_sent) = (&pushes[2], &pushes[3]);
     let at = |t: &armageddon_proto::Timestamp| t.as_jiff().strftime("%H:%M").to_string();
@@ -937,7 +937,7 @@ fn a_push_says_pushed_and_a_branch_already_there() {
     assert_eq!(settled(sent).as_deref(), Some("Pushed at 11:31"));
     assert_eq!(
         settled(not_sent).as_deref(),
-        Some("Not sent · a branch with that name already exists")
+        Some("Not sent · the branch moved")
     );
     assert_eq!(
         words::line(&push_item(sent), "2026-12-15T11:40:00Z".parse().unwrap()).title,

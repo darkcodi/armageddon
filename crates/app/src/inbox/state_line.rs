@@ -159,12 +159,12 @@ pub fn line(f: &Facts) -> Option<Line> {
                 },
                 "change_head_sha" => " the MR has new commits".to_owned(),
                 "exists" => " it isn't there any more".to_owned(),
-                armageddon_proto::vocab::REMOTE_REF_ABSENT => match found {
+                armageddon_proto::vocab::REMOTE_REF_AT => match found {
                     Some(sha) => format!(
-                        " a branch with that name already exists at {}",
+                        " the branch moved to {}",
                         crate::inbox::push::short(&crate::agents::words::visible(sha))
                     ),
-                    None => " a branch with that name already exists".to_owned(),
+                    None => " the branch is gone".to_owned(),
                 },
                 other => format!(" {other} changed"),
             };

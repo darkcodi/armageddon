@@ -71,12 +71,11 @@
     "payload_hash": "aa7631ba615bb5fafc056e82825a6dd1fa972b378b30c256b951c85989399123"
   },
   {
-    "note": "The push card, publish a new branch for pay/api!120: fixed on the branch's name, which must be absent",
+    "note": "The push card, one more commit on pay/api!120's own branch: fixed on the branch still being at its base",
     "kind": "git.push",
     "payload": {
       "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
-      "branch": "armageddon/billing-round-half-up",
-      "old": null,
+      "branch": "billing-minor-units",
       "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
       "project": "gitlab:project:pay/api",
       "change": "gitlab:mr:pay/api!120",
@@ -92,10 +91,10 @@
       "message": "Round prorated amounts half up\n\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\n"
     },
     "preconditions": {
-      "remote_ref_absent": "refs/heads/armageddon/billing-round-half-up"
+      "remote_ref_at": "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018"
     },
-    "canonical": "{\"kind\":\"git.push\",\"payload\":{\"author\":{\"email\":\"zed@acme.dev\",\"name\":\"Zed Ward\"},\"base\":\"c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018\",\"branch\":\"armageddon/billing-round-half-up\",\"change\":\"gitlab:mr:pay/api!120\",\"committer\":{\"email\":\"zed@acme.dev\",\"name\":\"Zed Ward\"},\"message\":\"Round prorated amounts half up\\n\\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\\n\",\"new\":\"e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927\",\"old\":null,\"project\":\"gitlab:project:pay/api\",\"remote\":\"ssh://git@gitlab.acme.dev/pay/api.git\"},\"preconditions\":{\"remote_ref_absent\":\"refs/heads/armageddon/billing-round-half-up\"}}",
-    "payload_hash": "064b23eec11a48e52e3f51713244954ce6fc3fcd1ed92fd5e1fe4b1f0dd6e48b"
+    "canonical": "{\"kind\":\"git.push\",\"payload\":{\"author\":{\"email\":\"zed@acme.dev\",\"name\":\"Zed Ward\"},\"base\":\"c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018\",\"branch\":\"billing-minor-units\",\"change\":\"gitlab:mr:pay/api!120\",\"committer\":{\"email\":\"zed@acme.dev\",\"name\":\"Zed Ward\"},\"message\":\"Round prorated amounts half up\\n\\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\\n\",\"new\":\"e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927\",\"project\":\"gitlab:project:pay/api\",\"remote\":\"ssh://git@gitlab.acme.dev/pay/api.git\"},\"preconditions\":{\"remote_ref_at\":\"c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018\"}}",
+    "payload_hash": "d5d0457461ca1d6bf21cbb795e2cf5ec54761e9485e1fc367260d4cba2a32ac5"
   },
   {
     "note": "The vector jcs.rs and actions.rs check too",

@@ -1677,7 +1677,7 @@ fn every_proposal_hashes_what_it_shows() {
     assert_eq!(matched, 7, "the vectors are the cards' own");
 }
 
-/// The push card names the branch it creates in its one precondition, and shows the whole
+/// The push card's one precondition is that the branch is still at its base, and it shows the whole
 /// commit it publishes: never cut, its files within their bounds.
 #[test]
 fn the_push_card_shows_all_it_publishes() {
@@ -1693,7 +1693,7 @@ fn the_push_card_shows_all_it_publishes() {
     let push: GitPush = of(action.payload.clone());
     assert_eq!(
         Value::Object(action.preconditions.as_map().clone()),
-        json!({"remote_ref_absent": format!("refs/heads/{}", push.branch.as_str())})
+        json!({"remote_ref_at": push.base.as_str()})
     );
     let diff = action.context.push.as_ref().unwrap();
     assert_eq!(diff.check(), Ok(()));

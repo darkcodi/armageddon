@@ -19,33 +19,47 @@ pub const MAX_EMAIL_BYTES: usize = 254;
 /// A remote's URL, in bytes.
 pub const MAX_REMOTE_URL_BYTES: usize = 2_048;
 
-/// `git.push`: publishes one reviewed commit as a new branch, created only.
+/// `git.push`: adds one reviewed commit to an MR's own source branch, moving it from `base` to
+/// `new`.
 ///
-/// The executor runs `git push --porcelain --no-verify --atomic
-/// --force-with-lease=refs/heads/<branch>: <remote> <new>:refs/heads/<branch>`. The lease's
-/// empty expectation makes "the branch doesn't exist" atomic at the remote, and the refspec has
-/// no `+`. Just before it pushes, the executor checks that `new`'s only parent is `base` and that
-/// its author, committer and message are these. A lost answer is settled by reading the
-/// remote's ref, never by a second push.
+/// The executor runs `git push --porcelain --atomic
+/// --force-with-lease=refs/heads/<branch>:<base> <remote> <new>:refs/heads/<branch>`. The lease
+/// makes "the branch is still at `base`" atomic at the remote, and the refspec has no `+`, so
+/// nothing is ever overwritten. Just before it pushes, the executor checks that `new`'s only
+/// parent is `base` and that its author, committer and message are these. A lost answer is
+/// settled by reading the remote's ref, never by a second push.
+///
+/// **The branch.** `branch` is the MR's own source branch, as its bridge reports the MR, checked
+/// when the push is proposed and again at dispatch. An MR from a fork gets no push.
+///
+/// **The person's own git.** It is the person's `git push`: their global config, credential
+/// helper, ssh config and agent, and their global hooks, which run (no `--no-verify`). It runs
+/// with the daemon's environment, minus every `GIT_*` variable but the transport ones
+/// (`GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT`, `GIT_ASKPASS`, `GIT_PROXY_COMMAND`,
+/// `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH`), plus `GIT_TERMINAL_PROMPT=0`, with stdin null and no tty.
+/// The daemon runs as a user service, so that environment is the session's (the systemd user
+/// manager's or launchd's), not a terminal's: with no ssh agent reachable there, the push fails
+/// with git's own words. A hook's refusal, or the executor's deadline, fails it too, never with a
+/// retry. This is `git.push`'s alone: every other git the product runs has a cleared
+/// environment with `PATH` only.
 ///
 /// Its approval binds this payload: `new` is the commit, so its tree, parent, identities, dates
-/// and message are bound with it.
+/// and message are bound with it. An unknown field is refused.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct GitPush {
     /// Where it goes, as the person entered it for the project.
     pub remote: RemoteUrl,
-    /// The new branch.
+    /// The MR's own source branch, at `base` until this push.
     pub branch: BranchName,
-    /// What the branch is at now: `null`, it must not exist. Always `null` until updating a
-    /// branch is supported.
-    pub old: Option<CommitSha>,
     /// The commit published: a full id, 40 or 64 lowercase hex digits.
     pub new: CommitSha,
     /// The project, e.g. `gitlab:project:pay/api`.
     pub project: Ref,
     /// The project's MR the commit fixes, e.g. `gitlab:mr:pay/api!120`.
     pub change: Ref,
-    /// The verified head the commit is built on: `new`'s only parent.
+    /// The MR's verified head, which the commit is built on: `new`'s only parent, and where the
+    /// branch must still be.
     pub base: CommitSha,
     pub author: Signature,
     pub committer: Signature,
@@ -67,9 +81,6 @@ impl GitPush {
     /// The values the daemon refuses, each at its path in the payload.
     pub fn check(&self) -> Result<(), Vec<Problem>> {
         let mut problems = Vec::new();
-        if self.old.is_some() {
-            problems.push(Problem::new("old", "null: a push only creates a branch"));
-        }
         for (path, sha) in [("new", &self.new), ("base", &self.base)] {
             if !full(sha) {
                 problems.push(Problem::new(path, "a full commit id in lowercase"));

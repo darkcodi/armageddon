@@ -32,7 +32,7 @@ briefings of Tuesday 15 December, and first run done.
 | `objects/payload-hashes.json` | The hash the app sends with an approval, for each card's action, the push card's and JCS's escapes: kind, payload, preconditions, the canonical body and its SHA-256 |
 | `objects/proposal-states.json` | Every `ProposalState`, each with whether it needs you (a suggestion withdrawn last) |
 | `objects/previews.json` | The Inbox's cards as `proposals.get` answers them: each action with its packet, context, revisions and hash, and the three suggestions |
-| `objects/push-preview.json` | The daemon's own `git.push` as `proposals.get` answers it: the Billing coder's fix to pay/api!120, a new branch, with the whole commit it publishes in `context.push` |
+| `objects/push-preview.json` | The daemon's own `git.push` as `proposals.get` answers it: the Billing coder's fix to pay/api!120, one more commit on its own branch `billing-minor-units`, with the whole commit it publishes in `context.push` |
 | `objects/inbox-many.json` | `inbox-many`'s Inbox: 54 decisions in eleven workstreams, two of them agents' asks |
 | `objects/agent-states.json` | Every session state, each way the governor holds one and each way one fails |
 | `objects/transcript.json` | Every transcript entry and every tool call, each with the glyph its row draws (`null` for an entry that isn't a call) |

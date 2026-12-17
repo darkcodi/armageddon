@@ -162,7 +162,7 @@ fn the_card_shows_everything_that_leaves_the_machine(cx: &mut TestAppContext) {
     let text = drawn(cx);
     for want in [
         "ssh://git@gitlab.acme.dev/pay/api.git",
-        "armageddon/billing-round-half-up",
+        "billing-minor-units",
         "Round prorated amounts half up\\u{202e}",
         "assets/invoice-logo.png",
         "scripts/release.sh",
@@ -305,13 +305,13 @@ fn each_outcome_says_what_happened_to_the_push() {
         (pushes()[SENT].clone(), Some("Pushed at 11:31 []")),
         (
             pushes()[NOT_SENT].clone(),
-            Some("Not sent: a branch with that name already exists at 9f3b2d1 [Dismiss]"),
+            Some("Not sent: the branch moved to 9f3b2d1 [Dismiss]"),
         ),
         (
             with(
-                json!({"state":"not_sent","approval":approval,"at":"2026-12-15T11:31:03Z","precondition":"remote_ref_absent","by":"daemon"}),
+                json!({"state":"not_sent","approval":approval,"at":"2026-12-15T11:31:03Z","precondition":"remote_ref_at","by":"daemon"}),
             ),
-            Some("Not sent: a branch with that name already exists [Dismiss]"),
+            Some("Not sent: the branch is gone [Dismiss]"),
         ),
         (
             with(

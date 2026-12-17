@@ -16,8 +16,7 @@
           "revision": 1,
           "gist": {
             "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
-            "branch": "armageddon/billing-round-half-up",
-            "old": null,
+            "branch": "billing-minor-units",
             "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
             "project": "gitlab:project:pay/api",
             "change": "gitlab:mr:pay/api!120",
@@ -47,8 +46,7 @@
       "action": {
         "payload": {
           "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
-          "branch": "armageddon/billing-round-half-up",
-          "old": null,
+          "branch": "billing-minor-units",
           "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
           "project": "gitlab:project:pay/api",
           "change": "gitlab:mr:pay/api!120",
@@ -64,9 +62,9 @@
           "message": "Round prorated amounts half up\n\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\n"
         },
         "preconditions": {
-          "remote_ref_absent": "refs/heads/armageddon/billing-round-half-up"
+          "remote_ref_at": "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018"
         },
-        "payload_hash": "064b23eec11a48e52e3f51713244954ce6fc3fcd1ed92fd5e1fe4b1f0dd6e48b",
+        "payload_hash": "d5d0457461ca1d6bf21cbb795e2cf5ec54761e9485e1fc367260d4cba2a32ac5",
         "packet": {
           "why_now": "Pipeline #5520 failed on test_proration and the fix is ready",
           "summary": "Prorating divided before rounding, so 1666.5 became 1666. The fix rounds half up; both proration tests pass.",
@@ -181,8 +179,7 @@
             "revision": 1,
             "payload": {
               "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
-              "branch": "armageddon/billing-round-half-up",
-              "old": null,
+              "branch": "billing-minor-units",
               "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
               "project": "gitlab:project:pay/api",
               "change": "gitlab:mr:pay/api!120",
@@ -198,9 +195,9 @@
               "message": "Round prorated amounts half up\n\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\n"
             },
             "preconditions": {
-              "remote_ref_absent": "refs/heads/armageddon/billing-round-half-up"
+              "remote_ref_at": "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018"
             },
-            "payload_hash": "064b23eec11a48e52e3f51713244954ce6fc3fcd1ed92fd5e1fe4b1f0dd6e48b",
+            "payload_hash": "d5d0457461ca1d6bf21cbb795e2cf5ec54761e9485e1fc367260d4cba2a32ac5",
             "by": {
               "by": "agent",
               "role": "coder"
@@ -225,8 +222,7 @@
           "revision": 1,
           "gist": {
             "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
-            "branch": "armageddon/billing-round-half-up",
-            "old": null,
+            "branch": "billing-minor-units",
             "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
             "project": "gitlab:project:pay/api",
             "change": "gitlab:mr:pay/api!120",
@@ -256,8 +252,7 @@
       "action": {
         "payload": {
           "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
-          "branch": "armageddon/billing-round-half-up",
-          "old": null,
+          "branch": "billing-minor-units",
           "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
           "project": "gitlab:project:pay/api",
           "change": "gitlab:mr:pay/api!120",
@@ -273,9 +268,9 @@
           "message": "Round prorated amounts half up\n\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\nAlso drops the unused legacy module and marks the release script executable.\n"
         },
         "preconditions": {
-          "remote_ref_absent": "refs/heads/armageddon/billing-round-half-up"
+          "remote_ref_at": "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018"
         },
-        "payload_hash": "c211d57f105b72adaab2d2f2828137ece8063e05398dac4d08fc63876863daf7",
+        "payload_hash": "9cc9a0ca813df5b6d8c427ad262975b17cc5ee972f8f8ef1576ee912d9bb1691",
         "packet": {
           "why_now": "Pipeline #5520 failed on test_proration and the fix is ready",
           "summary": "Prorating divided before rounding, so 1666.5 became 1666. The fix rounds half up; both proration tests pass.",
@@ -455,8 +450,7 @@
             "revision": 1,
             "payload": {
               "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
-              "branch": "armageddon/billing-round-half-up",
-              "old": null,
+              "branch": "billing-minor-units",
               "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
               "project": "gitlab:project:pay/api",
               "change": "gitlab:mr:pay/api!120",
@@ -472,9 +466,9 @@
               "message": "Round prorated amounts half up\n\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\nAlso drops the unused legacy module and marks the release script executable.\n"
             },
             "preconditions": {
-              "remote_ref_absent": "refs/heads/armageddon/billing-round-half-up"
+              "remote_ref_at": "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018"
             },
-            "payload_hash": "c211d57f105b72adaab2d2f2828137ece8063e05398dac4d08fc63876863daf7",
+            "payload_hash": "9cc9a0ca813df5b6d8c427ad262975b17cc5ee972f8f8ef1576ee912d9bb1691",
             "by": {
               "by": "agent",
               "role": "coder"
@@ -499,8 +493,7 @@
           "revision": 1,
           "gist": {
             "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
-            "branch": "armageddon/billing-round-half-up",
-            "old": null,
+            "branch": "billing-minor-units",
             "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
             "project": "gitlab:project:pay/api",
             "change": "gitlab:mr:pay/api!120",
@@ -539,8 +532,7 @@
       "action": {
         "payload": {
           "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
-          "branch": "armageddon/billing-round-half-up",
-          "old": null,
+          "branch": "billing-minor-units",
           "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
           "project": "gitlab:project:pay/api",
           "change": "gitlab:mr:pay/api!120",
@@ -556,9 +548,9 @@
           "message": "Round prorated amounts half up\n\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\n"
         },
         "preconditions": {
-          "remote_ref_absent": "refs/heads/armageddon/billing-round-half-up"
+          "remote_ref_at": "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018"
         },
-        "payload_hash": "064b23eec11a48e52e3f51713244954ce6fc3fcd1ed92fd5e1fe4b1f0dd6e48b",
+        "payload_hash": "d5d0457461ca1d6bf21cbb795e2cf5ec54761e9485e1fc367260d4cba2a32ac5",
         "packet": {
           "why_now": "Pipeline #5520 failed on test_proration and the fix is ready",
           "summary": "Prorating divided before rounding, so 1666.5 became 1666. The fix rounds half up; both proration tests pass.",
@@ -673,8 +665,7 @@
             "revision": 1,
             "payload": {
               "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
-              "branch": "armageddon/billing-round-half-up",
-              "old": null,
+              "branch": "billing-minor-units",
               "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
               "project": "gitlab:project:pay/api",
               "change": "gitlab:mr:pay/api!120",
@@ -690,9 +681,9 @@
               "message": "Round prorated amounts half up\n\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\n"
             },
             "preconditions": {
-              "remote_ref_absent": "refs/heads/armageddon/billing-round-half-up"
+              "remote_ref_at": "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018"
             },
-            "payload_hash": "064b23eec11a48e52e3f51713244954ce6fc3fcd1ed92fd5e1fe4b1f0dd6e48b",
+            "payload_hash": "d5d0457461ca1d6bf21cbb795e2cf5ec54761e9485e1fc367260d4cba2a32ac5",
             "by": {
               "by": "agent",
               "role": "coder"
@@ -717,8 +708,7 @@
           "revision": 1,
           "gist": {
             "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
-            "branch": "armageddon/billing-round-half-up",
-            "old": null,
+            "branch": "billing-minor-units",
             "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
             "project": "gitlab:project:pay/api",
             "change": "gitlab:mr:pay/api!120",
@@ -750,7 +740,7 @@
             "deadline": "2026-12-15T11:46:00Z"
           },
           "at": "2026-12-15T11:31:03Z",
-          "precondition": "remote_ref_absent",
+          "precondition": "remote_ref_at",
           "found": "9f3b2d1c0e8a7f6b5c4d3e2f1a0b9c8d7e6f5a43",
           "by": "daemon"
         },
@@ -759,8 +749,7 @@
       "action": {
         "payload": {
           "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
-          "branch": "armageddon/billing-round-half-up",
-          "old": null,
+          "branch": "billing-minor-units",
           "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
           "project": "gitlab:project:pay/api",
           "change": "gitlab:mr:pay/api!120",
@@ -776,9 +765,9 @@
           "message": "Round prorated amounts half up\n\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\n"
         },
         "preconditions": {
-          "remote_ref_absent": "refs/heads/armageddon/billing-round-half-up"
+          "remote_ref_at": "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018"
         },
-        "payload_hash": "064b23eec11a48e52e3f51713244954ce6fc3fcd1ed92fd5e1fe4b1f0dd6e48b",
+        "payload_hash": "d5d0457461ca1d6bf21cbb795e2cf5ec54761e9485e1fc367260d4cba2a32ac5",
         "packet": {
           "why_now": "Pipeline #5520 failed on test_proration and the fix is ready",
           "summary": "Prorating divided before rounding, so 1666.5 became 1666. The fix rounds half up; both proration tests pass.",
@@ -893,8 +882,7 @@
             "revision": 1,
             "payload": {
               "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
-              "branch": "armageddon/billing-round-half-up",
-              "old": null,
+              "branch": "billing-minor-units",
               "new": "e7a2c94f1d0b38e65a9f2c7d4b1e08a3f6c5d927",
               "project": "gitlab:project:pay/api",
               "change": "gitlab:mr:pay/api!120",
@@ -910,9 +898,9 @@
               "message": "Round prorated amounts half up\n\nInteger division truncated 1666.5 to 1666; test_proration expects 1667.\n"
             },
             "preconditions": {
-              "remote_ref_absent": "refs/heads/armageddon/billing-round-half-up"
+              "remote_ref_at": "c81e4f0a9b27d36e5f1c0a8b4d92e7f3a6c5b018"
             },
-            "payload_hash": "064b23eec11a48e52e3f51713244954ce6fc3fcd1ed92fd5e1fe4b1f0dd6e48b",
+            "payload_hash": "d5d0457461ca1d6bf21cbb795e2cf5ec54761e9485e1fc367260d4cba2a32ac5",
             "by": {
               "by": "agent",
               "role": "coder"

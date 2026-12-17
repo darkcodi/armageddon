@@ -255,7 +255,7 @@ impl StandardActionKind {
 /// never declared by one. Each has its payload in [`crate::local_action`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum LocalActionKind {
-    /// Publishes one reviewed commit as a new branch.
+    /// Adds one reviewed commit to an MR's own source branch.
     GitPush,
 }
 
@@ -275,7 +275,7 @@ impl LocalActionKind {
     /// The preconditions the daemon checks itself for this kind. None is sent to a bridge.
     pub const fn preconditions(self) -> &'static [&'static str] {
         match self {
-            Self::GitPush => &[REMOTE_REF_ABSENT],
+            Self::GitPush => &[REMOTE_REF_AT],
         }
     }
 
@@ -289,9 +289,10 @@ impl LocalActionKind {
     }
 }
 
-/// `git.push`'s precondition: `refs/heads/<branch>` doesn't exist at the remote. The push's
-/// lease makes it atomic there; its found value is the sha the remote has.
-pub const REMOTE_REF_ABSENT: &str = "remote_ref_absent";
+/// `git.push`'s precondition: `refs/heads/<branch>` is still at the value, `base`, at the remote.
+/// The push's lease makes it atomic there. Its found value is the sha the remote has, or `null`
+/// when the branch is gone.
+pub const REMOTE_REF_AT: &str = "remote_ref_at";
 
 impl fmt::Display for LocalActionKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

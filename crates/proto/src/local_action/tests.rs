@@ -5,8 +5,7 @@ use super::*;
 fn push() -> Value {
     json!({
         "remote": "ssh://git@gitlab.acme.dev/pay/api.git",
-        "branch": "armageddon/fix-5f1c",
-        "old": null,
+        "branch": "billing-minor-units",
         "new": "b".repeat(40),
         "project": "gitlab:project:pay/api",
         "change": "gitlab:mr:pay/api!120",
@@ -38,7 +37,7 @@ fn with(path: &str, value: Value) -> Value {
 }
 
 #[test]
-fn a_reviewed_push_is_valid_and_keeps_its_null_old() {
+fn a_reviewed_push_is_valid_and_reads_back_as_it_came() {
     assert_eq!(paths(push()), Vec::<String>::new());
     let read: GitPush = serde_json::from_value(push()).unwrap();
     assert_eq!(serde_json::to_value(&read).unwrap(), push());
@@ -52,8 +51,18 @@ fn a_reviewed_push_is_valid_and_keeps_its_null_old() {
 }
 
 #[test]
-fn only_creating_a_branch_from_a_full_distinct_commit_is_allowed() {
-    assert_eq!(paths(with("old", json!("c".repeat(40)))), ["old"]);
+fn only_a_full_distinct_commit_on_its_base_is_allowed() {
+    // A payload still naming the branch's `old` head, or anything else unknown, is refused.
+    for (field, value) in [
+        ("old", json!(null)),
+        ("old", json!("a".repeat(40))),
+        ("force", json!(true)),
+    ] {
+        let mut payload = push();
+        payload[field] = value;
+        let refused = serde_json::from_value::<GitPush>(payload).unwrap_err();
+        assert!(refused.to_string().contains(field), "{refused}");
+    }
     assert_eq!(paths(with("new", json!("b".repeat(12)))), ["new"]);
     assert_eq!(paths(with("new", json!("B".repeat(40)))), ["new"]);
     assert_eq!(paths(with("base", json!("a".repeat(41)))), ["base"]);
@@ -178,7 +187,7 @@ fn a_remote_is_ssh_or_https_without_secrets() {
 #[test]
 fn git_push_takes_ask_or_never_and_checks_its_lease_itself() {
     use crate::local_api::autonomy::Level;
-    use crate::vocab::{ActionKind, LocalActionKind, REMOTE_REF_ABSENT};
+    use crate::vocab::{ActionKind, LocalActionKind, REMOTE_REF_AT};
     let kind = ActionKind::try_from("git.push").unwrap();
     assert_eq!(kind.local(), Some(LocalActionKind::GitPush));
     assert_eq!(kind.standard(), None);
@@ -187,11 +196,11 @@ fn git_push_takes_ask_or_never_and_checks_its_lease_itself() {
     assert!(push.allows(Level::Ask) && push.allows(Level::Never));
     assert!(!push.allows(Level::Auto));
     assert!(!push.allows(Level::Countdown { seconds: 30 }));
-    assert_eq!(push.preconditions(), [REMOTE_REF_ABSENT]);
+    assert_eq!(push.preconditions(), [REMOTE_REF_AT]);
     assert!(
         crate::vocab::Precondition::ALL
             .iter()
-            .all(|p| p.as_str() != REMOTE_REF_ABSENT)
+            .all(|p| p.as_str() != REMOTE_REF_AT)
     );
 }
 

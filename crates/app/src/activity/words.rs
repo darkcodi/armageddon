@@ -56,9 +56,7 @@ pub(super) fn settled(
             None => "Failed".into(),
         },
         State::NotSent { precondition, .. } => match precondition.as_str() {
-            armageddon_proto::vocab::REMOTE_REF_ABSENT => {
-                "Not sent · a branch with that name already exists".into()
-            }
+            armageddon_proto::vocab::REMOTE_REF_AT => "Not sent · the branch moved".into(),
             "ticket_status" => "Not sent · ticket status changed".into(),
             other => format!("Not sent · {} changed", visible(other)),
         },

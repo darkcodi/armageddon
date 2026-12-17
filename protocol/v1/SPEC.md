@@ -1113,20 +1113,32 @@ Each has its schema in `schemas/action-payload/<kind>.json`.
 `text` is at most 40,000 characters. A bridge whose system allows less rejects the action with
 `invalid_payload` and says the limit.
 
-`git.push` is not a bridge action kind. Publishing a branch is a local `git push`, which the
+`git.push` is not a bridge action kind. Pushing a commit is a local `git push`, which the
 daemon's executor runs itself, as an action of its own with its own approval; a bridge never
 declares it, and the daemon refuses a hello that does (`422 invalid_hello`, at
 `action_kinds[i].kind`). Its payload is in `schemas/local-action/git.push.json`, apart from the
 bridges' payloads.
 
-A push only creates a branch: `old` is `null`, and the executor runs
-`git push --porcelain --no-verify --atomic --force-with-lease=refs/heads/<branch>: <remote> <new>:refs/heads/<branch>`.
-The lease's empty expectation is a compare-and-swap that refuses a branch that already exists,
-and the refspec has no `+`. Just before it pushes, the executor checks that `new`'s only parent
-is `base` and that the commit's author, committer and message are the payload's. A branch found
-at the remote is the failed precondition `remote_ref_absent`, with the sha found there. A lost
-answer is settled by reading the remote's ref, never by pushing again. Its autonomy is *Ask* or
-*Never*: never a countdown, never on its own.
+A push adds one commit to an MR's own source branch, `branch`, moving it from `base` to `new`.
+`branch` is the source branch as the MR's bridge reports it, checked when the push is proposed
+and again at dispatch; an MR from a fork gets no push. The executor runs
+`git push --porcelain --atomic --force-with-lease=refs/heads/<branch>:<base> <remote> <new>:refs/heads/<branch>`.
+The lease is a compare-and-swap that refuses a branch no longer at `base`, and the refspec has no
+`+`. Just before it pushes, the executor checks that `new`'s only parent is `base` and that the
+commit's author, committer and message are the payload's. A branch found elsewhere, or gone, is
+the failed precondition `remote_ref_at`, with the sha found there or `null`. A lost answer is
+settled by reading the remote's ref, never by pushing again. Its autonomy is *Ask* or *Never*:
+never a countdown, never on its own.
+
+It is the person's own `git push`: their global config, credential helper, ssh config and agent,
+and their global hooks, which run. It runs with the daemon's environment, minus every `GIT_*`
+variable but the transport ones (`GIT_SSH`, `GIT_SSH_COMMAND`, `GIT_SSH_VARIANT`,
+`GIT_ASKPASS`, `GIT_PROXY_COMMAND`, `GIT_SSL_CAINFO`, `GIT_SSL_CAPATH`), plus
+`GIT_TERMINAL_PROMPT=0`, with stdin null and no tty. The daemon runs as a user service, so that
+environment is the session's (the systemd user manager's or launchd's), not a terminal's: with no
+ssh agent reachable there, the push fails with git's own words. A hook's refusal, or the
+executor's deadline, fails it too, and it is never retried. This applies to `git.push` alone:
+every other `git` the daemon or its agents run has a cleared environment with `PATH` only.
 
 ### 15.3 Request kinds
 

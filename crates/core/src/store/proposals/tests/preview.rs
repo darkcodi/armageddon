@@ -188,6 +188,19 @@ fn preview_fields_withdraw_an_old_countdown_without_blocking_the_next_on_restart
         populate(&mut store);
         let bad = legacy(&mut store);
         let good = reply(&mut store, "good");
+        // Wake checks policy authority as well as the preview. Give
+        // both injected policy countdowns authority so only the hidden
+        // field can prevent the first send.
+        if by == Approver::Countdown {
+            set(
+                &mut store,
+                "slack",
+                "message.reply",
+                None,
+                Level::Countdown { seconds: 120 },
+            )
+            .unwrap();
+        }
         let conn = store.connection();
         for (id, seconds) in [(&bad, 60), (&good, 120)] {
             let row = super::super::load(conn, id).unwrap().unwrap();

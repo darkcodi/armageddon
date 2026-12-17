@@ -1,5 +1,13 @@
 use super::*;
 
+pub(super) enum Submit {
+    Question,
+    Walkthrough,
+    Retry,
+}
+
+pub(super) const WALK_TEXT: &str = "Walk me through";
+
 impl Panel {
     pub(super) fn working(&self, cx: &App) -> bool {
         self.read
@@ -98,6 +106,18 @@ impl Shell {
     }
 
     pub(super) fn ask_send(&mut self, retry: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.submit_turn(
+            if retry {
+                Submit::Retry
+            } else {
+                Submit::Question
+            },
+            w,
+            cx,
+        );
+    }
+
+    pub(super) fn submit_turn(&mut self, submit: Submit, w: &mut Window, cx: &mut Context<Self>) {
         if !self.can_ask(w, cx) {
             return;
         }
@@ -109,9 +129,10 @@ impl Shell {
         }) else {
             return;
         };
-        let request = match (&p.pending, retry) {
-            (Some(request), true) => request.clone(),
-            (None, false) => {
+        let retry = matches!(submit, Submit::Retry);
+        let request = match (&p.pending, submit) {
+            (Some(request), Submit::Retry) => request.clone(),
+            (None, kind @ (Submit::Question | Submit::Walkthrough)) => {
                 if p.chip.is_some() && p.chip != self.ask_context(cx) {
                     return;
                 }
@@ -126,16 +147,28 @@ impl Shell {
                 let Ok(key) = format!("{:032x}", u128::from_be_bytes(bytes)).try_into() else {
                     return;
                 };
+                let selection = p
+                    .chip
+                    .as_ref()
+                    .map_or(AskSelection::None, |c| c.selection.clone());
+                let turn = if matches!(kind, Submit::Walkthrough) {
+                    let AskSelection::Proposal { id, revision } = selection else {
+                        return;
+                    };
+                    AskTurn::Walkthrough {
+                        proposal: id,
+                        revision,
+                    }
+                } else {
+                    AskTurn::Question {
+                        text: p.input.read(cx).value().to_string(),
+                        selection,
+                    }
+                };
                 Ask {
                     key,
                     expected_session: p.read.session.clone(),
-                    turn: AskTurn::Question {
-                        text: p.input.read(cx).value().to_string(),
-                        selection: p
-                            .chip
-                            .as_ref()
-                            .map_or(AskSelection::None, |c| c.selection.clone()),
-                    },
+                    turn,
                 }
             }
             _ => return,
@@ -145,6 +178,8 @@ impl Shell {
         }
         let Some(panel) = &mut self.ask else { return };
         let connection = panel.read.connection;
+        panel.walk = None;
+        panel.route += 1;
         panel.sending = true;
         panel.pending = Some(request.clone());
         panel.error = None;
@@ -264,8 +299,10 @@ fn matches_turn(receipt: &AskReceipt, request: &Ask) -> bool {
         .expected_session
         .as_ref()
         .is_none_or(|id| id == &receipt.session)
-        && matches!((&request.turn,&receipt.entry.what),
-            (AskTurn::Question{text,..},EntryWhat::You{text:you}) if text==you)
+        && matches!(&receipt.entry.what, EntryWhat::You{text:you} if you == match &request.turn {
+            AskTurn::Question{text,..} => text.as_str(),
+            AskTurn::Walkthrough{..} => WALK_TEXT,
+        })
 }
 
 fn refused(e: &CallError) -> bool {

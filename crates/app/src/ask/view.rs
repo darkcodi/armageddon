@@ -139,6 +139,7 @@ impl Shell {
                                             && p.pending.is_none()
                                         {
                                             p.chip = None;
+                                            p.walk = None;
                                             cx.notify()
                                         }
                                     })),
@@ -184,8 +185,10 @@ impl Shell {
                     .flex_none(),
             )
         }
-        let send =
-            !working && blocked.is_none() && !stale && !p.input.read(cx).value().trim().is_empty();
+        let send = !working
+            && blocked.is_none()
+            && !stale
+            && (retry || !p.input.read(cx).value().trim().is_empty());
         let stop = working
             && !p.stopped
             && Store::global(cx).is_some_and(|s| s.read(cx).can(Capability::Operate));
@@ -247,6 +250,10 @@ impl Shell {
             );
         if let Some(q) = p.pending.as_ref().filter(|_| retry) {
             let key = q.key.clone();
+            let frozen = match &q.turn {
+                AskTurn::Question { text, .. } => text.as_str(),
+                AskTurn::Walkthrough { .. } => compose::WALK_TEXT,
+            };
             let discard = text(13., 500, t.foreground, "Start fresh")
                 .id("ask-discard")
                 .debug_selector(|| "ask-discard".into())
@@ -275,7 +282,7 @@ impl Shell {
                     .rounded(px(10.))
                     .p(px(10.))
                     .bg(t.background)
-                    .child(text(13., 400, t.foreground, visible(&p.input.read(cx).value()))))
+                    .child(text(13., 400, t.foreground, visible(frozen))))
                 .child(text(12., 400, muted,
                     "Starting fresh clears this question. It won’t cancel a question already delivered.")
                     .flex_none().py(px(8.)))
@@ -369,7 +376,9 @@ impl Shell {
                     .rounded(px(18.)),
             ),
             EntryWhat::Words { text: answer } => {
-                let mut row = row.child(text(13., 400, t.foreground, visible(answer)));
+                let mut row = row.child(self.story(n, answer, cx).unwrap_or_else(|| {
+                    text(13., 400, t.foreground, visible(answer)).into_any_element()
+                }));
                 for (j, target) in p.citations(n).iter().enumerate() {
                     let (label, detail) = self.ask_label(target, cx);
                     let target = target.clone();

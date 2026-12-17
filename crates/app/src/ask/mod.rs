@@ -20,6 +20,7 @@ mod session;
 #[cfg(test)]
 mod tests;
 mod view;
+mod walkthrough;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Chip {
@@ -38,6 +39,8 @@ pub(super) struct Panel {
     read: session::Read,
     list: ListState,
     pending: Option<Ask>,
+    walk: Option<crate::inbox::card::Investigation>,
+    follow_up: bool,
     sending: bool,
     stopped: bool,
     unsupported: Option<u64>,
@@ -60,7 +63,12 @@ impl Panel {
             {
                 s.ask_send(false, w, cx)
             }
-            InputEvent::Change => cx.notify(),
+            InputEvent::Change => {
+                if let Some(p) = &mut s.ask {
+                    p.walk = None;
+                }
+                cx.notify()
+            }
             _ => {}
         })
         .detach();
@@ -76,6 +84,8 @@ impl Panel {
             read: Default::default(),
             list,
             pending: None,
+            walk: None,
+            follow_up: false,
             sending: false,
             stopped: false,
             unsupported: None,
@@ -86,6 +96,7 @@ impl Panel {
     }
     fn release(&mut self, cx: &mut App) {
         self.visit += 1;
+        self.walk = None;
         if let Some(id) = self.read.session.take()
             && let Some(store) = Store::global(cx)
         {
@@ -99,7 +110,8 @@ impl Panel {
 }
 
 impl Shell {
-    pub(super) fn watch_ask(&self, cx: &mut Context<Self>) {
+    pub(super) fn watch_ask(&self, w: &mut Window, cx: &mut Context<Self>) {
+        self.watch_walkthrough(w, cx);
         cx.observe(&self.inbox, |s, _, cx| {
             if s.ask_open() {
                 cx.notify()
@@ -173,6 +185,9 @@ impl Shell {
             self.focus.focus(w, cx)
         }
         self.sync_ask(cx);
+        if let Some(panel) = &mut self.ask {
+            panel.read.origin = self.inbox.read(cx).walkthrough_target(cx);
+        }
         cx.notify();
     }
 

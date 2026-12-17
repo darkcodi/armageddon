@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct Read {
+    pub origin: Option<crate::inbox::card::Investigation>,
     pub connection: Option<u64>,
     pub session: Option<SessionId>,
     pub discovered: bool,
@@ -12,6 +13,7 @@ pub(super) struct Read {
     // Only entries with verified metadata need a copy. A streaming
     // replacement can arrive anywhere, including before the latest page.
     pub details: HashMap<u64, (Entry, AskDetail)>,
+    pub expanded: HashMap<u64, Option<usize>>,
     numbers: Vec<u64>,
     sequence: Option<u64>,
     epoch: u64,
@@ -123,6 +125,7 @@ impl Shell {
             p.read.sequence = None;
             p.read.asked.clear();
             p.read.details.clear();
+            p.read.expanded.clear();
             p.read.error = None;
             p.read.fetching = false;
             p.read.paging = false;
@@ -144,6 +147,7 @@ impl Shell {
                     .is_ok_and(|i| page.entries[i] == *original);
                 if !same {
                     p.read.asked.remove(n);
+                    p.read.expanded.remove(n);
                 }
                 same
             });

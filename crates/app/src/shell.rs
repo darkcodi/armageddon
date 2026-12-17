@@ -175,7 +175,7 @@ impl Shell {
             .detach();
         }
         self.watch_streams(window, cx);
-        self.watch_ask(cx);
+        self.watch_ask(window, cx);
         self.watch_attention(window, cx);
         self.watch_palette(window, cx);
         self._focus_lost = Some(cx.on_focus_lost(window, Self::focus_lost));
@@ -185,6 +185,10 @@ impl Shell {
             |shell, inbox, request: &crate::inbox::list::OpenSession, window, cx| {
                 if !shell.palette_open()
                     && shell.place == Place::Inbox
+                    && (!matches!(
+                        request,
+                        crate::inbox::list::OpenSession::Investigation { .. }
+                    ) || shell.may_open_investigation(window, cx))
                     && let Some(session) = inbox.read(cx).session_to_open(request, cx)
                 {
                     shell.go(Place::Agents, window, cx);

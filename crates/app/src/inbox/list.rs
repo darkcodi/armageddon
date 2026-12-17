@@ -59,7 +59,7 @@ pub(crate) use group::conflict_state as state_words;
 mod investigate;
 #[path = "triage.rs"]
 mod triage;
-pub(crate) use investigate::OpenSession;
+pub(crate) use investigate::{OpenSession, Walkthrough};
 
 /// The list's width beside the card; narrower in the narrow layout.
 pub const LIST_WIDTH: f32 = 360.;
@@ -656,6 +656,10 @@ impl InboxView {
                 this.sync_card(cx);
             } else if let Act::OpenWorkstream(id) = act {
                 cx.emit(OpenWorkstream(id.clone(), source.entity_id()));
+            } else if let Act::Walkthrough(target) = act {
+                if this.walkthrough_target(cx) == Some(*target) {
+                    cx.emit(Walkthrough(*target));
+                }
             } else if let Act::Investigate(target) = act {
                 if source.entity_id() == target.card {
                     this.investigate(*target, cx);

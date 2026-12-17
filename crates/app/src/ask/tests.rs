@@ -770,3 +770,6 @@ fn a_changed_session_allows_leaving_but_not_replaying_the_question(cx: &mut Test
         && p.input.read(cx).value().is_empty()));
     assert_eq!(r.requests(ASK).len(), 1);
 }
+
+#[path = "walkthrough_tests.rs"]
+mod walkthrough;

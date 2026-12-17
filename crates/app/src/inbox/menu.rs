@@ -175,7 +175,8 @@ impl Card {
         }
         let local = matches!(
             choice,
-            Choice::Raw | Choice::Act(Act::Investigate(_) | Act::OpenWorkstream(_))
+            Choice::Raw
+                | Choice::Act(Act::Walkthrough(_) | Act::Investigate(_) | Act::OpenWorkstream(_))
         );
         if !local && !target.is_some_and(|t| self.current_preference(t, cx)) {
             return;
@@ -267,6 +268,7 @@ impl Card {
         };
         let sep = || div().h(px(1.)).mx(px(8.)).my(px(4.)).bg(t.border);
         let investigate = self.investigation(cx.entity_id(), cx);
+        let walk = self.walkthrough(cx.entity_id(), cx);
         let ws = &self.proposal.brief.workstream;
         let mut menu = panel(244.);
         if !suggestion {
@@ -276,6 +278,15 @@ impl Card {
                 "Show raw"
             };
             menu = menu.child(item("show-raw", None, raw.into(), None, Choice::Raw));
+            if let Some(target) = walk {
+                menu = menu.child(item(
+                    "walkthrough",
+                    Some("footprints"),
+                    "Walk me through".into(),
+                    Some("W"),
+                    Choice::Act(Act::Walkthrough(target)),
+                ));
+            }
             if let Some(i) = investigate {
                 menu = menu.child(item(
                     "investigate",
@@ -342,7 +353,10 @@ impl Card {
             let offset = if suggestion {
                 0.
             } else {
-                37. + 28. * (u8::from(investigate.is_some()) + u8::from(ws.is_some())) as f32
+                37. + 28.
+                    * (u8::from(walk.is_some())
+                        + u8::from(investigate.is_some())
+                        + u8::from(ws.is_some())) as f32
             };
             panel(220.)
                 .mt(px(offset))

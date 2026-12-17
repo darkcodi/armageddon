@@ -1,5 +1,6 @@
 //! A private Ask conversation. Pass --working to show the in-progress turn.
 //! With --uncertain, sending a question produces no confirmed receipt.
+//! Use --walkthrough with the pay/api review selected.
 #![allow(clippy::unwrap_used)]
 
 use armageddon::{
@@ -31,7 +32,28 @@ fn main() {
     }
     let session = "ses_01JFN00000000000ASSISTANT1";
     let topic = format!("agent:{session}");
-    let entries = if working {
+    let walk = std::env::args().any(|a| a == "--walkthrough");
+    let mut steps = Vec::new();
+    let entries = if walk {
+        use armageddon_proto::local_api::agents::assistant::{StepKind, WalkthroughStep};
+        let mut answer = String::new();
+        for (kind,body) in StepKind::REVIEW.into_iter().zip([
+            "It adds a retry budget to PaymentClient::charge. Each failed call spends a token, and a background task refills 10 tokens a second.",
+            "Previously a fixed cap stopped each charge. Now a charge retries while it can get another token.",
+            "A slow charge can keep retrying when refills outpace its failures.",
+            "The retry test runs with a single thread. It never refills the budget during a charge.",
+            "A per-charge cap would bound the retries even under concurrent refills.",
+        ]) {
+            let start=answer.chars().count();
+            answer.push_str(body);
+            steps.push(WalkthroughStep{kind,start,end:answer.chars().count()});
+            answer.push('\n');
+        }
+        json!([
+            {"n":2,"at":now,"what":{"entry":"words","text":answer}},
+            {"n":1,"at":now,"what":{"entry":"you","text":"Walk me through"}}
+        ])
+    } else if working {
         json!([
         {"n":5,"at":now,"what":{"entry":"words","text":"tests/retry.rs covers the budget with one thread only. Nothing refills the budget while a charge is retrying, so the case in your comment isn’t tested"}},
         {"n":4,"at":now,"what":{"entry":"tool","call":{"tool":"events_search","query":"pay/api!118"}}},
@@ -51,7 +73,10 @@ fn main() {
         "agents.assistant",
         Response::ok(0, &json!({"session":session})).unwrap(),
     );
-    let details = if working {
+    let details = if walk {
+        json!([{"detail":"walkthrough","n":1,"proposal":"prop_01JFP000000000000000000003","revision":1},
+               {"detail":"answer","n":2,"question_n":1,"steps":steps}])
+    } else if working {
         json!([])
     } else {
         json!([{"detail":"answer","n":2,"question_n":1,"citations":[{"citation":"proposal","id":"prop_01JFP000000000000000000001","revision":1},{"citation":"workstream","id":"ws_01JFW000000000000000CHK231"}]}])

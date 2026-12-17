@@ -390,7 +390,8 @@ fn tab_and_enter_on_the_menu_open_the_returned_id_even_before_its_push(cx: &mut 
     // The start golden returns INVESTIGAT2. The agents list only has INVESTIGAT1.
     let (rig, cx) = rig(id(1), |_| {}, |f| f.silence("agents.get"), cx);
     menu(cx);
-    cx.simulate_keystrokes("tab");
+    // Walk me through comes before Investigate further.
+    cx.simulate_keystrokes("tab tab");
     let keystroke = gpui::Keystroke::parse("enter").unwrap();
     cx.simulate_event(gpui::KeyDownEvent {
         keystroke: keystroke.clone(),

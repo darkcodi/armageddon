@@ -7,6 +7,9 @@ use gpui::EntityId;
 
 use crate::inbox::card::Investigation;
 
+pub(crate) struct Walkthrough(pub Investigation);
+impl gpui::EventEmitter<Walkthrough> for InboxView {}
+
 #[derive(Clone)]
 pub(crate) enum OpenSession {
     Ask {
@@ -41,7 +44,7 @@ impl InboxView {
         }
     }
 
-    pub(super) fn investigation_target(&self, cx: &App) -> Option<Investigation> {
+    pub(crate) fn investigation_target(&self, cx: &App) -> Option<Investigation> {
         let card = self.shown_card()?;
         let c = card.read(cx);
         if !self.shown || self.selected()? != &c.proposal().brief.id {
@@ -50,8 +53,17 @@ impl InboxView {
         c.investigation(card.entity_id(), cx)
     }
 
+    pub(crate) fn walkthrough_target(&self, cx: &App) -> Option<Investigation> {
+        let card = self.shown_card()?;
+        let c = card.read(cx);
+        if !self.shown || self.selected()? != &c.proposal().brief.id {
+            return None;
+        }
+        c.walkthrough(card.entity_id(), cx)
+    }
+
     // A plain binding would also fire for key repeat. Listen after the
-    // shell's G I binding and only in the list or the unedited card.
+    // shell's G I and G W bindings and only in the list or the unedited card.
     pub(super) fn investigate_key(
         &mut self,
         target: Investigation,
@@ -59,7 +71,7 @@ impl InboxView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if key.keystroke.key == "i"
+        if matches!(key.keystroke.key.as_str(), "i" | "w")
             && key.keystroke.modifiers == gpui::Modifiers::none()
             && !key.is_held
             && !key.prefer_character_input
@@ -68,11 +80,15 @@ impl InboxView {
                     .focused(cx)
                     .is_some_and(|f| self.card_holds(&f, window, cx)))
         {
-            self.investigate(target, cx);
+            if key.keystroke.key == "i" {
+                self.investigate(target, cx);
+            } else if self.can_interrupt(cx) && self.walkthrough_target(cx) == Some(target) {
+                cx.emit(Walkthrough(target));
+            }
         }
     }
 
-    pub(super) fn investigate(&mut self, target: Investigation, cx: &mut Context<Self>) {
+    pub(crate) fn investigate(&mut self, target: Investigation, cx: &mut Context<Self>) {
         if self.investigation_target(cx) != Some(target) {
             return;
         }

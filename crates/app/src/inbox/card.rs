@@ -53,6 +53,7 @@ pub enum Act {
     ResumeRefresh,
     /// Approve what the card shows: see [`Card::approval`].
     Approve,
+    Walkthrough(Investigation),
     Investigate(Investigation),
     OpenWorkstream(armageddon_proto::local_api::WorkstreamId),
     Defer(Defer),
@@ -831,6 +832,23 @@ impl Card {
     /// Version of the waiting row behind this full card. A cached card alone
     /// cannot start an agent, even when its revision still looks current.
     pub(super) fn investigation(&self, card: gpui::EntityId, cx: &App) -> Option<Investigation> {
+        self.agent_target(card, Method::AgentsInvestigate, cx)
+    }
+
+    pub(super) fn walkthrough(&self, card: gpui::EntityId, cx: &App) -> Option<Investigation> {
+        // The assistant sees the stored revision, never a local edit.
+        if self.triage || self.draft.is_some() || self.revision() == 0 {
+            return None;
+        }
+        self.agent_target(card, Method::AgentsAsk, cx)
+    }
+
+    fn agent_target(
+        &self,
+        card: gpui::EntityId,
+        method: Method,
+        cx: &App,
+    ) -> Option<Investigation> {
         let brief = &self.proposal.brief;
         if self.size != Size::Full
             || self.editing()
@@ -846,7 +864,7 @@ impl Card {
         let store = Store::global(cx)?;
         let store = store.read(cx);
         if store.investigating.is_some()
-            || !store.can(Method::AgentsInvestigate.capability())
+            || !store.can(method.capability())
             || !store.has_inbox_snapshot()
         {
             return None;

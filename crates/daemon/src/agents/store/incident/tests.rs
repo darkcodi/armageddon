@@ -20,11 +20,11 @@ use serde_json::json;
 
 const SUBJECT: &str = "splunk:search:ops/p95";
 const SCOPE: &str = "saved:latency";
-const QUERY: &str = "  index=fixture | stats p95(duration)  ";
+pub(super) const QUERY: &str = "  index=fixture | stats p95(duration)  ";
 const REQUEST: &str = "req_01JFAX7Z9Y8X7W6V5U4T3S2R1Q";
 const SESSION: &str = "ses_00000000000000000000000001";
 
-fn t(minute: u8) -> Timestamp {
+pub(super) fn t(minute: u8) -> Timestamp {
     format!("2026-12-17T11:{minute:02}:00Z").parse().unwrap()
 }
 
@@ -53,7 +53,10 @@ fn source(s: &mut Store, system: &str, scope: &str, kind: &str) {
 }
 
 fn fixture(mapped: bool, channel: bool, ask: bool) -> (Store, IncidentKey) {
-    let mut s = Store::open_in_memory().unwrap();
+    seed(Store::open_in_memory().unwrap(), mapped, channel, ask)
+}
+
+pub(super) fn seed(mut s: Store, mapped: bool, channel: bool, ask: bool) -> (Store, IncidentKey) {
     source(&mut s, "splunk", SCOPE, "search");
     source(&mut s, "slack", "channel:C42", "channel");
     let bridge: armageddon_proto::BridgeId = "splunk".try_into().unwrap();
@@ -121,7 +124,7 @@ fn fixture(mapped: bool, channel: bool, ask: bool) -> (Store, IncidentKey) {
     (s, page.keys.remove(0))
 }
 
-fn evidence(s: &Store, k: &IncidentKey) -> IncidentEvidence {
+pub(super) fn evidence(s: &Store, k: &IncidentKey) -> IncidentEvidence {
     s.incident_evidence(k, t(25).as_jiff()).unwrap().unwrap()
 }
 
@@ -148,7 +151,7 @@ fn identity(e: &IncidentEvidence) -> (job::IncidentKey, job::Candidate) {
     )
 }
 
-fn owner(e: &IncidentEvidence) -> job::Claim {
+pub(super) fn owner(e: &IncidentEvidence) -> job::Claim {
     let (key, candidate) = identity(e);
     claim(key, candidate, e, t(25)).unwrap()
 }

@@ -19,6 +19,8 @@ use armageddon_proto::{
     text::is_escaped,
 };
 
+mod record;
+
 #[cfg(test)]
 mod tests;
 

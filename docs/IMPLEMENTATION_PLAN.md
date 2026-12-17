@@ -143,7 +143,7 @@ protocol/v1/schemas/   generated from proto, committed, checked in CI
 | Capability | Covers | Granted to |
 | --- | --- | --- |
 | `read` | Everything you can see | Every client |
-| `operate` | Defer, dismiss, notes, watches, scan now, stop an agent, end focus | The app, `armctl`, the assistant |
+| `operate` | Defer, dismiss, recheck a stale reply, notes, watches, scan now, stop an agent, end focus | The app, `armctl`, the assistant |
 | `decide` | Approve, edit and approve, autonomy, rules, bridges and their secrets; and what lets an agent act or speaks for you: starting one (Investigate, Retry), answering it, a message to it, Open live and Hand back, Settings → Agents. Only the app can change Attention settings, start focus, mark a briefing seen or finish first run | The app only, recognised by peer credentials once, at accept: the peer's uid must be ours, and its executable's path must be the `armageddon` beside the daemon's own (§3.7). A binary deleted since the app started fails |
 
 Agents reach the daemon through MCP, with their role's tools (§3.5). `armctl` has no `decide`
@@ -174,6 +174,11 @@ event ─▶ ingest: validate, dedupe, revisions, late ─▶ correlate: subject
   proposal no longer holds, nothing is sent and the card says why.
 - A retry after `failed` needs a new approval and gets a new key.
 - Approvals made by policy (countdown, auto) are recorded as such.
+- `proposals.recheck` takes just the card id. It can revise a stale, unsent thread reply
+  from a finished drafter that could propose only that reply. A broadcast cannot be
+  rechecked this way. The daemon verifies the registration, audience and current evidence
+  before drafting and again before committing. The new revision stays pending for review
+  even under Countdown or Auto. A personal draft keeps its original base revision.
 
 | Card state (DESIGN) | In the model |
 | --- | --- |
@@ -205,6 +210,11 @@ event ─▶ ingest: validate, dedupe, revisions, late ─▶ correlate: subject
   removed.
 - **Inference** goes through Claude Code too, with the flags below. That means one sign-in and
   no API key. Another implementation (the API, Ollama) can replace it behind the trait.
+- **Drafter reply recheck** is a named playbook. It makes one structured call with the
+  drafter's model and limits. It uses current thread evidence and has no tools, MCP,
+  session or user-supplied prompt. It can decline or return text and a reason. The
+  daemon builds the packet and fixes the target, audience and preconditions. The
+  original session remains the owner of the card and never resumes for this call.
 - **No auto-memory, no instruction files.** No run may read what another left, and nothing in a
   worktree is an instruction (I4). `--restricted` already turns off auto-memory and every
   instruction file. The memory settings below stay as a second lock, because without
@@ -249,13 +259,13 @@ env: CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1,
      OLO_ARMADA_*, SSH_AUTH_SOCK, and every credential-like variable, removed
 ```
 
-Each triage or summarize call:
+Triage, summarize and the drafter's reply recheck use the same invocation.
 
 ```
 claude -p --output-format json --json-schema <schema> --system-prompt <the role's prompt>
   --tools "" --restricted --disable-slash-commands --strict-mcp-config
   --no-session-persistence --settings '{"autoMemoryEnabled": false}'
-  --model haiku [--max-budget-usd <n>, only when one is set]
+  --model <the role's> [--max-budget-usd <n>, only when one is set]
 the prompt goes on stdin; the answer is the result's structured_output
 ```
 

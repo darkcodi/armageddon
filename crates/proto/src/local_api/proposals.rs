@@ -391,7 +391,7 @@ pub struct Claim {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "by", rename_all = "snake_case")]
 pub enum Provenance {
-    /// A deterministic playbook, by name.
+    /// A named playbook. A drafter reply recheck can use a single model call without a session.
     Playbook { name: Name },
     /// An agent's session: *View session*.
     Agent { role: AgentRole, session: SessionId },
@@ -1158,8 +1158,9 @@ impl SaveDraft {
     }
 }
 
-/// `proposals.recheck`: a stale proposal is looked at again. If what it rests on moved, the
-/// answer is a new revision on the new basis, pending, for you to approve.
+/// `proposals.recheck` revisits a stale reply using current thread evidence.
+/// A successful call leaves a new revision pending for approval, even under Auto.
+/// Only an unsent, non-broadcast reply from its original, finished reply-only drafter qualifies.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recheck {
     pub id: ProposalId,

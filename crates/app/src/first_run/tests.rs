@@ -24,6 +24,7 @@ struct Rig {
     _dir: tempfile::TempDir,
     store: Entity<Store>,
     setup: Entity<Setup>,
+    shell: Entity<crate::shell::Shell>,
 }
 
 fn rules() -> Value {
@@ -111,8 +112,10 @@ impl Rig {
             assert!(!active(cx));
             store
         });
+        let mut shell_view = None;
         let (_, v) = cx.add_window_view(|w, cx| {
             let shell = app::main_shell(Default::default(), w, cx);
+            shell_view = Some(shell.clone());
             Root::new(shell, w, cx)
         });
         let setup = v.update(|_, cx| {
@@ -130,6 +133,7 @@ impl Rig {
                 _dir: dir,
                 store,
                 setup,
+                shell: shell_view.unwrap(),
             },
             v,
         )
@@ -480,6 +484,74 @@ async fn offline_setup_defers_to_cancel_and_allows_manual_use(cx: &mut TestAppCo
     click(v, "setup-other");
     assert!(!v.update(|_, cx| active(cx)));
     assert!(rx.is_empty());
+}
+
+#[gpui::test]
+async fn a_due_briefing_waits_for_first_run_without_marking_it_seen(cx: &mut TestAppContext) {
+    let (rig, cx) = Rig::open(cx, false, read_only);
+    rig.expect(cx, Step::Problem).await;
+    cx.update(|w, cx| {
+        w.activate_window();
+        rig.shell.update(cx, |s, cx| s.watch_briefings(w, cx));
+    });
+    until(&rig.store, cx, |s| s.client().due_briefing().is_some()).await;
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(
+        !rig.fake
+            .received()
+            .iter()
+            .any(|r| r.method == "briefings.get")
+    );
+    click(cx, "setup-other");
+    rig.expect(cx, Step::Done).await;
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(rig.fake.wait_for("briefings.get", 1));
+    assert!(
+        !rig.fake
+            .received()
+            .iter()
+            .any(|r| r.method == "briefings.seen")
+    );
+    assert_eq!(rig.writes(), 0);
+}
+
+#[gpui::test]
+async fn a_pending_settings_open_preserves_autonomy_during_first_run(cx: &mut TestAppContext) {
+    let (rig, cx) = Rig::open(cx, true, |_| {});
+    rig.expect(cx, Step::Bridges).await;
+    let connection = rig.setup.read_with(cx, |s, _| s.connection.unwrap());
+    let before = cx.update(|_, cx| {
+        let before = cx.windows().len();
+        app::open_settings(Some(Page::Autonomy), cx);
+        app::first_bridge(connection, cx);
+        before
+    });
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        assert_eq!(app::settings_page(cx), Some(Page::Autonomy));
+        assert_eq!(cx.windows().len(), before + 1);
+    });
+    assert_eq!(rig.writes(), 0);
+}
+
+#[gpui::test]
+async fn a_delayed_new_workstream_command_cannot_interrupt_setup(cx: &mut TestAppContext) {
+    let (rig, cx) = Rig::open(cx, true, |_| {});
+    rig.expect(cx, Step::Bridges).await;
+    until(&rig.store, cx, |s| {
+        s.client()
+            .has_snapshot(&armageddon_proto::local_api::Topic::Workstreams)
+    })
+    .await;
+    cx.update(|w, _| w.activate_window());
+    cx.run_until_parked();
+    cx.update(|w, cx| rig.shell.update(cx, |s, cx| s.new_workstream(w, cx)));
+    cx.run_until_parked();
+    assert!(!cx.update(|w, cx| w.has_active_dialog(cx)));
+    assert!(cx.debug_bounds("setup-column").is_some());
+    assert_eq!(rig.writes(), 0);
 }
 
 #[gpui::test]

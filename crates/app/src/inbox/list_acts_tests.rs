@@ -2145,3 +2145,6 @@ mod investigate;
 
 #[path = "more_tests.rs"]
 mod more;
+
+#[path = "group_tests.rs"]
+mod group;

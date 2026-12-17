@@ -99,6 +99,7 @@ impl InboxView {
                 self.keep_draft(&card, cx);
             }
         }
+        self.groups.leave();
         let previous = self.filters.previous.take();
         self.filters = Filters::new(cx);
         self.filters.kind = filter;

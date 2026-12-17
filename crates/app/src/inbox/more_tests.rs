@@ -7,7 +7,7 @@ pub(super) const TOGGLE: &str = if cfg!(target_os = "macos") {
     "ctrl-\\"
 };
 
-fn click(cx: &mut VisualTestContext, name: &'static str) {
+pub(super) fn click(cx: &mut VisualTestContext, name: &'static str) {
     let b = cx
         .debug_bounds(name)
         .unwrap_or_else(|| panic!("missing {name}"));
@@ -15,7 +15,7 @@ fn click(cx: &mut VisualTestContext, name: &'static str) {
     cx.run_until_parked();
 }
 
-fn enter(cx: &mut VisualTestContext) {
+pub(super) fn enter(cx: &mut VisualTestContext) {
     let keystroke = gpui::Keystroke::parse("enter").unwrap();
     cx.simulate_event(gpui::KeyDownEvent {
         keystroke: keystroke.clone(),

@@ -7,6 +7,7 @@ impl InboxView {
     }
 
     pub(crate) fn set_triage(&mut self, on: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.groups.leave();
         self.triage = on;
         self.filters.menu = false;
         if let Some(c) = self.shown_card() {

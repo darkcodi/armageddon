@@ -80,7 +80,7 @@ pub const INBOX_ASK: &str = "InboxAsk";
 /// The key context of the Inbox's card; `editing` while its text is a field.
 pub const INBOX_CARD: &str = "InboxCard";
 /// Where a card's letter keys act: on the list, and on the card unless you are typing in it.
-const CARD_KEYS: [&str; 2] = ["InboxList", "InboxCard && !editing"];
+const CARD_KEYS: [&str; 2] = ["InboxList && !GroupHeading", "InboxCard && !editing"];
 /// The key context of a bridge's log, whose lines ⌘⇧C copies.
 pub const LOG: &str = "BridgeLog";
 
@@ -118,7 +118,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("k", PreviousCard, Some(ACTIVITY)),
         KeyBinding::new("up", PreviousCard, Some(ACTIVITY)),
         KeyBinding::new("enter", OpenCard, Some(ACTIVITY)),
-        KeyBinding::new("enter", OpenCard, Some(INBOX_LIST)),
+        KeyBinding::new("enter", OpenCard, Some("InboxList && !GroupHeading")),
         // The Settings window's, wherever its focus is (settings_window::actions).
         KeyBinding::new(secondary!("s"), Save, None),
         KeyBinding::new(secondary!("shift-c"), CopyAll, Some(LOG)),
@@ -131,6 +131,7 @@ pub fn bind(cx: &mut App) {
     ]);
     for context in [
         INBOX_LIST,
+        "GroupReview",
         "InboxCard && triage && !editing",
         "InboxAsk && !Input",
     ] {

@@ -15,6 +15,8 @@ use armageddon_proto::local_api::wire::Response;
 use gpui::AppContext as _;
 use gpui_component::Root;
 
+#[path = "../src/inbox/group_fixtures.rs"]
+mod group_fixtures;
 fn main() {
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
@@ -56,6 +58,23 @@ fn main() {
             .collect::<Vec<_>>();
         Some((Response::ok(r.id, &json!({"rows":rows})).ok()?, vec![]))
     });
+    if std::env::args().any(|a| a == "--many") {
+        let mut many = group_fixtures::Many::new(load("cards.json"));
+        if std::env::args().any(|a| a == "--broadcast") {
+            many.broadcast();
+        }
+        many.serve(&fake);
+        if std::env::args().any(|a| a == "--conflict") {
+            let mut conflict: serde_json::Value = serde_json::from_str(include_str!(
+                "../../../fixtures/local_api/errors/conflict.group.json"
+            ))
+            .unwrap();
+            fake.answer_with(
+                "proposals.approve_workstream",
+                serde_json::from_value(conflict["response"].take()).unwrap(),
+            );
+        }
+    }
     let config = Config {
         socket: Ok(fake.path().to_owned()),
         cache: None,

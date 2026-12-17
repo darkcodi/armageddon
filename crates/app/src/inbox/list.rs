@@ -51,6 +51,8 @@ use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, icon, text};
 mod asks;
 #[path = "filters.rs"]
 mod filters;
+#[path = "group.rs"]
+mod group;
 #[path = "investigate.rs"]
 mod investigate;
 #[path = "triage.rs"]
@@ -130,6 +132,7 @@ impl RowId {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
     Group(String),
+    Workstream(armageddon_proto::local_api::WorkstreamId, String, usize),
     Row(RowId),
     More(u32),
     Held(u32, jiff::Timestamp),
@@ -159,7 +162,8 @@ pub fn entries(inbox: &InboxState) -> Vec<Entry> {
 fn visible_entries(inbox: &InboxState, reveal: bool) -> Vec<Entry> {
     let focus = inbox.summary.focus.as_ref().filter(|_| !reveal);
     let mut loose = Vec::new();
-    let mut groups: Vec<(&str, &str, Vec<Entry>)> = Vec::new();
+    let mut groups: Vec<(&armageddon_proto::local_api::WorkstreamId, &str, Vec<Entry>)> =
+        Vec::new();
     let mut suggestions = Vec::new();
     let mut rows = Vec::new();
     for row in &inbox.rows {
@@ -185,17 +189,21 @@ fn visible_entries(inbox: &InboxState, reveal: bool) -> Vec<Entry> {
     rows.sort_by_key(|r| std::cmp::Reverse(r.0));
     for (_, ws, entry) in rows {
         if let Some(ws) = ws {
-            match groups.iter_mut().find(|(id, _, _)| *id == ws.id.as_str()) {
+            match groups.iter_mut().find(|(id, _, _)| *id == &ws.id) {
                 Some((_, _, rows)) => rows.push(entry),
-                None => groups.push((ws.id.as_str(), ws.title.as_str(), vec![entry])),
+                None => groups.push((&ws.id, ws.title.as_str(), vec![entry])),
             }
         } else {
             loose.push(entry);
         }
     }
     let mut out = loose;
-    for (_, title, rows) in groups {
-        out.push(Entry::Group(agent_words::visible(title)));
+    for (id, title, rows) in groups {
+        out.push(Entry::Workstream(
+            id.clone(),
+            agent_words::visible(title),
+            rows.len(),
+        ));
         out.extend(rows);
     }
     if !suggestions.is_empty() {
@@ -255,6 +263,7 @@ pub(super) fn open_to_triage(state: &ProposalState) -> bool {
 }
 
 pub struct InboxView {
+    groups: group::Groups,
     filters: filters::Filters,
     restoring: std::collections::HashSet<ProposalId>,
     triage: bool,
@@ -314,6 +323,7 @@ impl InboxView {
         })
         .detach();
         let mut view = Self {
+            groups: Default::default(),
             filters: filters::Filters::new(cx),
             restoring: Default::default(),
             triage: false,
@@ -393,6 +403,7 @@ impl InboxView {
         cx: &App,
     ) -> bool {
         self.shown
+            && !self.groups.open()
             && self.ask.as_ref().is_some_and(|a| a.entity_id() == bar)
             && Store::global(cx).is_some_and(|s| {
                 let store = s.read(cx);
@@ -425,6 +436,9 @@ impl InboxView {
 
     /// The Inbox is the window's place, or not: a countdown ticks only while it shows.
     pub fn set_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        if !shown {
+            self.groups.leave();
+        }
         self.shown = shown;
         self.filters.menu = false;
         if self.filters.active() {
@@ -534,6 +548,7 @@ impl InboxView {
     /// row gone with its final brief stays selected, its card kept; one gone with nothing to
     /// keep gives the selection to the row now in its place.
     fn follow(&mut self, cx: &mut Context<Self>) {
+        self.follow_group(cx);
         let Some(store) = Store::global(cx) else {
             return;
         };
@@ -562,6 +577,10 @@ impl InboxView {
             self.revealed = focus;
         }
         let order = self.order(inbox);
+        if self.groups.open() && order.is_empty() {
+            self.groups.leave();
+            self.focus_list = true;
+        }
         let at = self
             .selected
             .as_ref()
@@ -586,7 +605,9 @@ impl InboxView {
             }
             let index = if self.selected.is_none() { 0 } else { self.at };
             self.clear_card();
-            if let Some(next) = order.get(index.min(order.len().saturating_sub(1))) {
+            if !self.groups.open()
+                && let Some(next) = order.get(index.min(order.len().saturating_sub(1)))
+            {
                 self.pick(next.clone(), cx);
             }
         }
@@ -646,6 +667,9 @@ impl InboxView {
 
     /// The card of the selected row, once it shows.
     fn shown_card(&self) -> Option<Entity<Card>> {
+        if self.groups.open() {
+            return None;
+        }
         self.card
             .as_ref()
             .filter(|(id, _)| self.selected() == Some(id))
@@ -655,6 +679,7 @@ impl InboxView {
     /// Selects `id`'s row, and shows its card: from the cache when its revision is there, else
     /// fetched. Leaving a card you were editing keeps the edit as its draft.
     pub fn select(&mut self, id: ProposalId, cx: &mut Context<Self>) {
+        self.groups.leave();
         if self.filters.active() {
             self.select_filtered(id, cx);
             return;
@@ -850,7 +875,7 @@ impl InboxView {
         {
             return;
         }
-        if busy {
+        if busy || self.groups.pending(&id) && !matches!(act, Act::CancelCountdown) {
             return;
         }
         // A suggestion is approved by accepting it, and declined by dismissing it: A and R do
@@ -918,7 +943,7 @@ impl InboxView {
         if accepting && let Some(bridge) = setup {
             crate::app::open_bridge_settings(bridge, cx);
         }
-        Self::await_answer(Some(card), answer, approving, mark, cx);
+        self.await_answer(Some(card), answer, approving, mark, cx);
     }
 
     /// The row's Cancel: the countdown stops, whichever card shows.
@@ -941,10 +966,11 @@ impl InboxView {
             .as_ref()
             .filter(|(c, _)| c == &id)
             .map(|(_, c)| c.clone());
-        Self::await_answer(card, answer, false, mark, cx);
+        self.await_answer(card, answer, false, mark, cx);
     }
 
     fn await_answer(
+        &mut self,
         card: Option<Entity<Card>>,
         answer: Answer,
         approving: bool,
@@ -954,8 +980,21 @@ impl InboxView {
         if let Some(card) = &card {
             card.update(cx, |card, cx| card.set_busy(true, cx));
         }
-        cx.spawn(async move |_, cx| {
+        let deciding = card
+            .as_ref()
+            .map(|c| c.read(cx).proposal().brief.id.clone());
+        if let Some(id) = &deciding {
+            self.groups.deciding.insert(id.clone());
+        }
+        cx.spawn(async move |this, cx| {
             let got = answer.await;
+            if let Some(id) = deciding {
+                this.update(cx, |v, cx| {
+                    v.groups.deciding.remove(&id);
+                    cx.notify();
+                })
+                .ok();
+            }
             cx.update(|cx| {
                 if let Some(card) = &card {
                     card.update(cx, |card, cx| {
@@ -1017,6 +1056,9 @@ impl InboxView {
 
     /// Enter: the card takes the keys. (A click inside the card gives them too.)
     fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.groups.open() {
+            return;
+        }
         if self.ask.is_some() {
             window.focus(&self.ask_focus, cx);
         } else if let Some(card) = self.shown_card() {
@@ -1031,6 +1073,11 @@ impl InboxView {
         if self.filters.menu {
             self.filters.menu = false;
             self.focus.focus(window, cx);
+            cx.notify();
+        } else if self.groups.open() {
+            self.groups.leave();
+            self.focus.focus(window, cx);
+            self.follow(cx);
             cx.notify();
         } else if let Some(card) = self.shown_card()
             && card.update(cx, |c, cx| c.dismiss_menu(cx))
@@ -1281,7 +1328,11 @@ impl InboxView {
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
-        let selected = self.selected.as_ref() == Some(&id);
+        let selected = if self.groups.open() {
+            self.groups.selected(&id)
+        } else {
+            self.selected.as_ref() == Some(&id)
+        };
         let label = match &id {
             RowId::Proposal(id) => format!("row-{id}"),
             RowId::Ask(session, ask) => format!("row-{session}-{ask}"),
@@ -1357,18 +1408,12 @@ impl InboxView {
                 store.bridges().to_vec(),
             )
         };
-        let theme = cx.theme().clone();
         let subtle = States::current(cx).foreground_subtle.0;
         let items: Vec<AnyElement> = entries
             .iter()
             .map(|entry| match entry {
-                Entry::Group(title) => cut(12., 500, theme.muted_foreground, title.clone())
-                    .flex_none()
-                    .line_height(px(16.))
-                    .px(px(12.))
-                    .pt(px(16.))
-                    .pb(px(4.))
-                    .into_any_element(),
+                Entry::Group(title) => self.heading(title, None, cx),
+                Entry::Workstream(id, title, n) => self.heading(title, Some((id, *n)), cx),
                 Entry::Row(id @ RowId::Ask(..)) => self.ask_row(id, window, cx),
                 Entry::Held(n, until) => self.held(*n, *until, cx),
                 Entry::Row(RowId::Proposal(id)) => match rows.iter().find(|r| &r.id == id) {
@@ -1505,6 +1550,18 @@ impl InboxView {
 
     fn card_pane(&self, loading: bool, cx: &Context<Self>) -> AnyElement {
         let border = States::current(cx).border_subtle.0;
+        if let Some(pane) = self.group_pane(cx) {
+            return div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .border_l_1()
+                .border_color(border)
+                .child(pane)
+                .into_any_element();
+        }
         let body = if loading {
             Some(self.skeleton_card(cx))
         } else if let Some(bar) = &self.ask {
@@ -1842,20 +1899,33 @@ mod tests {
         let inbox = InboxState::snapshot(f.api.inbox.unwrap(), None);
         let row = |n| Entry::Row(RowId::Proposal(id(n).parse().unwrap()));
         let ask = &inbox.asks[0];
-        let group = |s: &str| Entry::Group(s.to_owned());
+        let group = |s: &str, n| {
+            Entry::Workstream(
+                inbox
+                    .rows
+                    .iter()
+                    .filter_map(|r| r.workstream.as_ref())
+                    .find(|w| w.title == s)
+                    .unwrap()
+                    .id
+                    .clone(),
+                s.to_owned(),
+                n,
+            )
+        };
         assert_eq!(
             entries(&inbox),
             [
                 row(5),
-                group("Checkout latency after v2.31.0"),
+                group("Checkout latency after v2.31.0", 2),
                 Entry::Row(RowId::Ask(ask.session.clone(), ask.id.clone())),
                 row(4),
-                group("PAY-42 Refund rounding"),
+                group("PAY-42 Refund rounding", 2),
                 row(1),
                 row(2),
-                group("Review: pay/api!118 retry budget"),
+                group("Review: pay/api!118 retry budget", 1),
                 row(3),
-                group("Suggestions"),
+                Entry::Group("Suggestions".into()),
                 row(6),
                 row(7),
                 row(8),

@@ -18,6 +18,7 @@ impl InboxView {
             self.select(id, cx);
             return;
         }
+        self.groups.leave();
         let Some(row) = id.ask(inbox).cloned() else {
             return;
         };

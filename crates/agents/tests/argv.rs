@@ -187,7 +187,7 @@ fn agree(what: &str, plan: &BTreeSet<String>, code: &BTreeSet<String>) {
 fn the_flags_are_the_plans() {
     let plan = std::fs::read_to_string(PLAN).unwrap();
     let session = plan_block(&plan, "Every session:");
-    let inference = plan_block(&plan, "Each triage or summarize call:");
+    let inference = plan_block(&plan, "Triage, summarize and the drafter's reply recheck");
 
     let s = spec(Role::Coder, Path::new(CWD));
     let mut code = flags_of(&session_args(&s, Start::New).unwrap());
@@ -196,7 +196,7 @@ fn the_flags_are_the_plans() {
 
     let code = flags_of(&inference_args(&request(Role::Triage), &schema()).unwrap());
     agree(
-        "Each triage or summarize call",
+        "Triage, summarize and the drafter's reply recheck",
         &flags_in(&inference),
         &code,
     );

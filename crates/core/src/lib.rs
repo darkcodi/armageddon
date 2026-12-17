@@ -9,6 +9,7 @@ pub mod clock;
 pub mod coverage;
 pub mod effects;
 pub mod ids;
+pub mod move_on_fix;
 pub mod secrets;
 pub mod store;
 pub mod token;

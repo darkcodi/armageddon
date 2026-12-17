@@ -24,6 +24,7 @@ use crate::harness::{Api, E2e};
 use crate::{dana, m4, requests};
 
 mod approval;
+mod watch;
 
 async fn event(app: &mut Api, id: &str) -> Event {
     let found: FoundEvent = serde_json::from_value(
@@ -274,8 +275,12 @@ impl Run {
     }
 
     async fn stop(&mut self) -> &m4::Bridge {
+        self.stop_after_requests(2).await
+    }
+
+    async fn stop_after_requests(&mut self, expected: usize) -> &m4::Bridge {
         self.e.stop().await;
-        assert_eq!(self.gitlab.calls.of("POST", "/v1/requests").len(), 2);
+        assert_eq!(self.gitlab.calls.of("POST", "/v1/requests").len(), expected);
         assert_eq!(
             fs::read_to_string(self.e.path("log/reader")).unwrap(),
             "start\nchecked\n"

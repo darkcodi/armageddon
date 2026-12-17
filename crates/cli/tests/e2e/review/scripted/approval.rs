@@ -4,12 +4,9 @@
 use armageddon_proto::{
     ActionRequest,
     jcs::PayloadHash,
-    local_api::{
-        activity::{ActivityPage, Happened},
-        proposals::{
-            AgentRole, Approver, Author, ConfirmedBy, Proposal, ProposalBrief, ProposalState,
-            Provenance, What,
-        },
+    local_api::proposals::{
+        AgentRole, Approver, Author, ConfirmedBy, Proposal, ProposalBrief, ProposalState,
+        Provenance, What,
     },
     review_diff::Index,
 };
@@ -165,6 +162,9 @@ async fn only_the_reviewed_edit_reaches_gitlab_and_activity() {
     edited["text"] = json!(
         "Could we cap attempts at `max_retries`?\nA concurrent refill can keep the loop running.\n"
     );
+    run.gitlab
+        .pushes
+        .next("POST", "/v1/outcomes", crate::relay::Rule::Hold);
     let approved = edit_and_approve(&mut run, &proposal, &edited).await;
     assert_eq!(approved.id, proposal.brief.id);
     let ProposalState::Sending { approval, .. } = &approved.state else {
@@ -172,6 +172,7 @@ async fn only_the_reviewed_edit_reaches_gitlab_and_activity() {
     };
     assert_eq!(approval.by, Approver::You);
     assert_eq!(approval.revision, 2);
+    let outcome = super::watch::before_final(&mut run, approval.idempotency_key.as_str()).await;
     let sent: Proposal =
         serde_json::from_value(m4::until_state(&run.e, approved.id.as_str(), "sent").await)
             .unwrap();
@@ -210,20 +211,10 @@ async fn only_the_reviewed_edit_reaches_gitlab_and_activity() {
     assert_eq!(original.payload, payload);
     assert_eq!(sent.payload_hash().unwrap().unwrap(), detail.payload_hash);
 
-    let activity: ActivityPage =
-        serde_json::from_value(run.app.ok("activity.list", json!({"limit":50})).await).unwrap();
-    assert!(activity.next.is_none());
-    let actions: Vec<_> = activity
-        .items
-        .iter()
-        .filter_map(|row| match &row.item {
-            Happened::Action { proposal, .. } => Some(proposal),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(actions, [&sent.brief]);
+    assert_eq!(outcome["receipt"], json!(receipt));
+    super::watch::after_final(&mut run, &sent.brief, &outcome, &edited).await;
 
-    let gitlab = run.stop().await;
+    let gitlab = run.stop_after_requests(3).await;
     let posts = gitlab.calls.of("POST", "/v1/actions");
     assert_eq!(posts.len(), 1);
     let post: ActionRequest = serde_json::from_value(posts[0].json()).unwrap();

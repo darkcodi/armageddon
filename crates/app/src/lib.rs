@@ -24,3 +24,4 @@ pub mod settings_window;
 pub mod shell;
 pub mod theme;
 pub mod ui;
+mod workstreams;

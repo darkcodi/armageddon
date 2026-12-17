@@ -152,7 +152,7 @@ struct RowLine {
     cancel: Option<AnyElement>,
 }
 
-fn through(row: &ProposalBrief) -> bool {
+pub(crate) fn through(row: &ProposalBrief) -> bool {
     row.breaks_through.is_some()
         || matches!(
             row.state,
@@ -231,7 +231,7 @@ fn visible_entries(inbox: &InboxState, reveal: bool) -> Vec<Entry> {
 }
 
 /// The short title before we have the full card, from the current revision's gist.
-fn row_title(brief: &ProposalBrief, bridges: &[Bridge]) -> String {
+pub(crate) fn row_title(brief: &ProposalBrief, bridges: &[Bridge]) -> String {
     let hello = match &brief.what {
         What::Action(a) => bridges
             .iter()
@@ -312,6 +312,11 @@ pub struct InboxView {
     _store: Option<Subscription>,
 }
 
+pub(crate) struct OpenWorkstream(
+    pub armageddon_proto::local_api::WorkstreamId,
+    pub gpui::EntityId,
+);
+impl gpui::EventEmitter<OpenWorkstream> for InboxView {}
 impl gpui::EventEmitter<OpenSession> for InboxView {}
 
 impl InboxView {
@@ -494,6 +499,62 @@ impl InboxView {
             .unwrap_or(Shows::Loading)
     }
 
+    pub(crate) fn matches_card(&self, open: &OpenWorkstream, cx: &App) -> bool {
+        self.shown
+            && self.shown_card().is_some_and(|c| {
+                c.entity_id() == open.1
+                    && c.read(cx)
+                        .proposal()
+                        .brief
+                        .workstream
+                        .as_ref()
+                        .is_some_and(|w| w.id == open.0)
+            })
+    }
+
+    pub(crate) fn can_leave_for_stream(&self, cx: &App) -> bool {
+        !self.writing_answer(cx) && !self.shown_card().is_some_and(|c| c.read(cx).editing())
+    }
+
+    pub(crate) fn can_open_decision(
+        &self,
+        decision: &crate::workstreams::Decision,
+        cx: &App,
+    ) -> bool {
+        use crate::workstreams::Decision;
+        let Some(store) = Store::global(cx) else {
+            return false;
+        };
+        let s = store.read(cx);
+        let Some(inbox) = s.inbox() else { return false };
+        let id = decision.id();
+        self.can_leave_for_stream(cx)
+            && s.client().has_snapshot(&Topic::Inbox)
+            && entries(inbox)
+                .iter()
+                .any(|e| matches!(e, Entry::Row(row) if row == &id))
+            && match decision {
+                Decision::Proposal(p) => {
+                    inbox.rows.contains(p)
+                        && !self
+                            .saving
+                            .get(&p.id)
+                            .is_some_and(|(_, task)| task.peek() != Some(&true))
+                }
+                Decision::Ask(a) => inbox.asks.contains(a),
+            }
+    }
+
+    pub(crate) fn open_decision(&mut self, id: RowId, cx: &mut Context<Self>) {
+        if self.filters.active() {
+            self.filters = filters::Filters::new(cx);
+            self.clear_card();
+            self.scroll = ScrollHandle::new();
+        }
+        self.pick(id, cx);
+        self.follow(cx);
+    }
+
     /// Shows `card` as `id`'s, selected (`--card N`).
     pub fn show(&mut self, id: ProposalId, card: Entity<Card>, cx: &mut Context<Self>) {
         self.fetching = None;
@@ -514,7 +575,9 @@ impl InboxView {
             if this.shown_card().as_ref() != Some(&source) {
                 return;
             }
-            if let Act::Investigate(target) = act {
+            if let Act::OpenWorkstream(id) = act {
+                cx.emit(OpenWorkstream(id.clone(), source.entity_id()));
+            } else if let Act::Investigate(target) = act {
                 if source.entity_id() == target.card {
                     this.investigate(*target, cx);
                 }

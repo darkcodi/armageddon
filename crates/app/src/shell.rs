@@ -12,6 +12,9 @@ use gpui_component::scroll::ScrollableElement as _;
 use gpui_component::{ActiveTheme as _, h_flex, v_flex};
 
 use crate::api::store::Store;
+use crate::workstreams::Workstreams;
+#[path = "workstreams/routes.rs"]
+mod routes;
 use crate::inbox::card::Card;
 use crate::inbox::list::InboxView;
 use crate::keys::{self, *};
@@ -75,6 +78,7 @@ pub struct Shell {
     inbox: Entity<InboxView>,
     agents: Option<Entity<crate::agents::Agents>>,
     activity: Option<Entity<crate::activity::Activity>>,
+    streams: Option<Entity<Workstreams>>,
     _focus_lost: Option<Subscription>,
 }
 
@@ -107,6 +111,7 @@ impl Shell {
             inbox: cx.new(InboxView::new),
             agents: None,
             activity: None,
+            streams: None,
             _focus_lost: None,
         };
         shell.row_focus = shell.rows().iter().map(|_| cx.focus_handle()).collect();
@@ -136,6 +141,7 @@ impl Shell {
     /// Watches for the focused element going away (a button that goes when pressed, a card
     /// replaced): with the Inbox showing, the keys go to its list.
     pub fn watch_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.watch_streams(window, cx);
         self._focus_lost = Some(cx.on_focus_lost(window, Self::focus_lost));
         cx.subscribe_in(
             &self.inbox,
@@ -177,6 +183,8 @@ impl Shell {
     pub fn first_focus(&self, cx: &App) -> FocusHandle {
         if self.place == Place::Inbox {
             self.inbox.read(cx).list_focus()
+        } else if let Some(view) = &self.streams {
+            view.read(cx).focus.clone()
         } else if let Some(activity) = &self.activity {
             activity.read(cx).focus.clone()
         } else {
@@ -189,13 +197,20 @@ impl Shell {
         self.activity.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn streams(&self) -> Option<Entity<Workstreams>> {
+        self.streams.clone()
+    }
+
     pub fn place(&self) -> Place {
         self.place
     }
 
     pub fn set_snapshot(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
         self.snapshot = snapshot;
-        if let Place::Workstream(ix) = self.place
+        if let Some(id) = self.streams.as_ref().and_then(|v| v.read(cx).id.as_ref()) {
+            self.place = self.place_for(id);
+        } else if let Place::Workstream(ix) = self.place
             && ix >= self.snapshot.workstreams.len()
         {
             self.place = Place::Workstreams;
@@ -261,6 +276,27 @@ impl Shell {
     }
 
     fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
+        let stream = match place {
+            Place::Workstream(i) => self
+                .snapshot
+                .workstreams
+                .get(i)
+                .and_then(|w| w.id.parse().ok()),
+            _ => None,
+        };
+        self.visit(place, stream, window, cx);
+    }
+
+    fn visit(
+        &mut self,
+        place: Place,
+        id: Option<armageddon_proto::local_api::WorkstreamId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.route_stream(place, id, window, cx) {
+            return;
+        }
         if place != Place::Inbox && self.triage {
             self.set_triage(false, window, cx);
         }
@@ -270,7 +306,12 @@ impl Shell {
         self.inbox
             .update(cx, |inbox, cx| inbox.set_shown(place == Place::Inbox, cx));
         self.overlay_open = false;
-        if matches!(place, Place::Inbox | Place::Activity) {
+        if matches!(place, Place::Inbox | Place::Activity | Place::Workstreams)
+            || self
+                .streams
+                .as_ref()
+                .is_some_and(|v| v.read(cx).id.is_some())
+        {
             // The Inbox's keys work at once: J and K, A, E…
             window.focus(&self.first_focus(cx), cx);
         } else if let Some(ix) = self.rows().iter().position(|r| *r == Row::Place(place))
@@ -488,9 +529,20 @@ impl Shell {
             .tab_index(ix as isize)
             .tab_stop(true);
         let radius = if row == Row::Settings { 8. } else { 6. };
+        let bound = match row {
+            Row::Place(Place::Workstream(i)) => Some(self.snapshot.workstreams[i].id.clone()),
+            _ => None,
+        };
         let base = ui::nav_row(("sidebar-row", ix), &focus, selected, radius, window, cx)
             .debug_selector(move || format!("sidebar-row-{ix}"))
-            .on_click(cx.listener(move |this, _, window, cx| this.choose(row, window, cx)));
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if let Row::Place(Place::Workstream(i)) = row
+                    && this.snapshot.workstreams.get(i).map(|w| &w.id) != bound.as_ref()
+                {
+                    return;
+                }
+                this.choose(row, window, cx)
+            }));
         let place = |name: &'static str, label: &'static str| {
             (
                 icon(name, 16, muted).into_any_element(),
@@ -634,6 +686,7 @@ impl Render for Shell {
             .when(self.place == Place::Inbox, |s| s.child(self.inbox.clone()))
             .children(self.agents.clone())
             .children(self.activity.clone())
+            .children(self.streams.clone())
             .child(
                 div()
                     .absolute()

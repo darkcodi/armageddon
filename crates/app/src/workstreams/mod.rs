@@ -1,0 +1,238 @@
+//! One visit owns one workstream (or the list). The sidebar's positions
+//! never identify a read, a decision or a write.
+mod forms;
+mod page;
+#[cfg(test)]
+mod tests;
+mod timeline;
+mod words;
+
+use crate::agents::words::{self as agent, visible};
+use crate::api::{client::CallError, store::Store, words::call_error};
+use crate::clock::Clock;
+use crate::inbox::{list::RowId, look, markdown};
+use crate::theme::States;
+use crate::ui::{self, ButtonHeight, ButtonKind, ButtonState, StyledExt as _, button, icon, text};
+use armageddon_proto::local_api::{
+    Capability, Cursor, Topic, WorkstreamId, agents::asks::AskRow, proposals::ProposalBrief,
+    workstreams::*,
+};
+use forms::Form;
+use gpui::{
+    App, Context, Entity, FocusHandle, ScrollHandle, SharedString, Window, div, prelude::*, px,
+};
+use gpui_component::{ActiveTheme as _, h_flex, v_flex};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Version {
+    connection: u64,
+    sequence: u64,
+}
+
+fn complete(p: &Workstream) -> bool {
+    !p.since_looked.is_empty()
+        && p.since_looked_more == 0
+        && !p.since_looked.iter().any(|e| e.event.truncated)
+}
+
+fn version(cx: &App) -> Option<Version> {
+    let store = Store::global(cx)?;
+    let c = store.read(cx).client();
+    if !c.has_snapshot(&Topic::Workstreams) {
+        return None;
+    }
+    Some(Version {
+        connection: c.connection()?,
+        sequence: c.seq(&Topic::Workstreams)?,
+    })
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) enum Decision {
+    Proposal(Box<ProposalBrief>),
+    Ask(Box<AskRow>),
+}
+impl Decision {
+    pub(crate) fn id(&self) -> RowId {
+        match self {
+            Self::Proposal(p) => RowId::Proposal(p.id.clone()),
+            Self::Ask(a) => RowId::Ask(a.session.clone(), a.id.clone()),
+        }
+    }
+}
+
+pub(crate) enum Open {
+    Stream(Option<WorkstreamId>),
+    Inbox(Decision),
+}
+
+pub(crate) struct Workstreams {
+    pub focus: FocusHandle,
+    pub id: Option<WorkstreamId>,
+    scroll: ScrollHandle,
+    all: bool,
+    heads: WorkstreamList,
+    selected: Option<WorkstreamId>,
+    page: Option<Workstream>,
+    observed: Option<Version>,
+    loaded: Option<Version>,
+    reading: bool,
+    refresh: bool,
+    read_error: Option<String>,
+    generation: u64,
+    history: timeline::History,
+    menu: bool,
+    form: Option<Form>,
+    busy: bool,
+    held: bool,
+    issue: Option<String>,
+}
+
+impl gpui::EventEmitter<Open> for Workstreams {}
+
+impl Workstreams {
+    pub fn new(id: Option<WorkstreamId>, cx: &mut Context<Self>) -> Self {
+        let mut v = Self {
+            focus: cx.focus_handle(),
+            id,
+            scroll: ScrollHandle::new(),
+            all: false,
+            heads: WorkstreamList {
+                workstreams: vec![],
+                more: 0,
+            },
+            selected: None,
+            page: None,
+            observed: None,
+            loaded: None,
+            reading: false,
+            refresh: false,
+            read_error: None,
+            generation: 0,
+            history: Default::default(),
+            menu: false,
+            form: None,
+            held: false,
+            busy: false,
+            issue: None,
+        };
+        if let Some(s) = Store::global(cx) {
+            cx.observe(&s, |v, _, cx| v.follow(cx)).detach();
+            v.follow(cx);
+        }
+        v
+    }
+    pub fn may_leave(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.form.is_some() || self.busy {
+            self.issue = Some(
+                if self.busy {
+                    "Wait for this change to finish."
+                } else {
+                    "Save or cancel this change first."
+                }
+                .into(),
+            );
+            cx.notify();
+            return false;
+        }
+        true
+    }
+    pub fn missing(&mut self, cx: &mut Context<Self>) {
+        self.issue = Some("That decision isn't available. Check the Inbox and Focus.".into());
+        self.reload(cx);
+    }
+    pub fn fresh(&self, cx: &App) -> bool {
+        self.loaded.is_some() && self.loaded == version(cx) && !self.reading
+    }
+    fn can_change(&self, cx: &App) -> bool {
+        self.fresh(cx)
+            && !self.busy
+            && self
+                .page
+                .as_ref()
+                .is_some_and(|p| p.head.state != WorkstreamState::Archived)
+            && Store::global(cx).is_some_and(|s| s.read(cx).can(Capability::Operate))
+    }
+
+    fn follow(&mut self, cx: &mut Context<Self>) {
+        let next = version(cx);
+        if next != self.observed {
+            self.observed = next;
+            self.reload(cx);
+        }
+        cx.notify();
+    }
+    fn adopt(&mut self, heads: WorkstreamList) {
+        self.heads = heads;
+        if !self
+            .heads
+            .workstreams
+            .iter()
+            .any(|h| Some(&h.id) == self.selected.as_ref())
+        {
+            self.selected = self.heads.workstreams.first().map(|h| h.id.clone());
+        }
+    }
+    // More than one push can arrive during a read. Keep a single trailing
+    // refresh and discard the answer at the older version, even after reconnect.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        self.loaded = None;
+        self.menu = false;
+        self.read_error = None;
+        self.generation += 1;
+        if self.reading {
+            self.refresh = true;
+            return;
+        }
+        let Some(stamp) = version(cx) else { return };
+        let Some(s) = Store::global(cx) else { return };
+        if self.id.is_none() && !self.all {
+            if let Some(list) = s.read(cx).client().data().workstreams.clone() {
+                self.adopt(list);
+                self.loaded = Some(stamp);
+            }
+            return;
+        }
+        self.reading = true;
+        let id = self.id.clone();
+        let call = s.update(cx, |s, _| match &id {
+            Some(id) => futures::future::Either::Left(s.call(&GetWorkstream { id: id.clone() })),
+            None => futures::future::Either::Right(s.call(&ListWorkstreams { include_done: true })),
+        });
+        cx.spawn(async move |this, cx| {
+            use futures::future::Either;
+            let result = match call {
+                Either::Left(get) => get.await.map(Either::Left),
+                Either::Right(list) => list.await.map(Either::Right),
+            };
+            this.update(cx, |v, cx| {
+                v.reading = false;
+                if std::mem::take(&mut v.refresh) || version(cx) != Some(stamp) {
+                    v.reload(cx);
+                    return;
+                }
+                match result {
+                    Ok(Either::Left(page)) if Some(&page.head.id) == id.as_ref() => {
+                        v.page = Some(page);
+                        v.loaded = Some(stamp);
+                        if let Some(filter) = v.history.filter {
+                            v.timeline(filter, false, cx);
+                        }
+                    }
+                    Ok(Either::Left(_)) => {
+                        v.read_error = Some("Couldn't verify this workstream.".into())
+                    }
+                    Ok(Either::Right(list)) => {
+                        v.adopt(list);
+                        v.loaded = Some(stamp);
+                    }
+                    Err(e) => v.read_error = Some(call_error(&e).into()),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}

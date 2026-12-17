@@ -1,0 +1,723 @@
+//! Real Shell, focus, and local API on a private socket.
+use super::*;
+use crate::{
+    api::{
+        fake::FakeDaemon,
+        store::{Config, StoreHandle},
+    },
+    keys,
+    shell::{Place, Shell},
+};
+use armageddon_proto::local_api::wire::{ApiError, ApiErrorCode, Request, Response, encode_line};
+use gpui::{AppContext as _, TestAppContext, VisualTestContext, size};
+use serde_json::{Value, json};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+const PAY: &str = "ws_01JFW0000000000000000PAY42";
+const GET: &str = "workstreams.get";
+const MARK: &str = "workstreams.mark_looked";
+const SECOND: &str = "prop_01JFP000000000000000000002";
+struct Rig {
+    shell: Entity<Shell>,
+    fake: FakeDaemon,
+    _dir: tempfile::TempDir,
+}
+fn golden() -> Value {
+    serde_json::from_str::<Value>(include_str!(
+        "../../../../fixtures/local_api/methods/workstreams.get.json"
+    ))
+    .unwrap()["response"]["result"]
+        .take()
+}
+fn click(cx: &mut VisualTestContext, name: &'static str) {
+    let b = cx
+        .debug_bounds(name)
+        .unwrap_or_else(|| panic!("missing {name}"));
+    cx.simulate_click(b.center(), Default::default());
+    cx.run_until_parked();
+}
+
+fn enter(cx: &mut VisualTestContext) {
+    let keystroke = gpui::Keystroke::parse("enter").unwrap();
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    cx.run_until_parked();
+}
+
+fn wait(cx: &mut VisualTestContext, done: impl Fn(&mut VisualTestContext) -> bool) {
+    let (tx, rx) = flume::unbounded();
+    let _watch = cx.update(|_, cx| {
+        cx.observe(&Store::global(cx).unwrap(), move |_, _| {
+            let _ = tx.send(());
+        })
+    });
+    let until = Instant::now() + Duration::from_secs(6);
+    loop {
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        assert!(Instant::now() < until, "Workstream did not settle");
+        let _ = rx.recv_timeout(Duration::from_millis(20));
+    }
+}
+
+fn rig(cx: &mut TestAppContext, setup: impl FnOnce(&FakeDaemon)) -> (Rig, &mut VisualTestContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+    let cards = crate::fixture::load(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app/cards.json"),
+    )
+    .unwrap()
+    .api
+    .proposals;
+    fake.handle("proposals.get", move |r| {
+        let p = cards
+            .iter()
+            .find(|p| p.brief.id.as_str() == r.params["id"])?;
+        Some((Response::ok(r.id, p).ok()?, vec![]))
+    });
+    setup(&fake);
+    let config = Config {
+        socket: Ok(fake.path().to_owned()),
+        cache: None,
+        backoff: vec![Duration::from_secs(1)],
+        start_patience: Duration::from_secs(10),
+        starter: Arc::new(|| Err(std::io::Error::other("fixture"))),
+        binary: None,
+    };
+    cx.executor().allow_parking();
+    cx.update(|cx| {
+        gpui_component::init(cx);
+        crate::theme::init(cx).unwrap();
+        keys::bind(cx);
+        cx.set_global(Clock::Fixed("2026-12-15T11:24:00Z".parse().unwrap()));
+        let store = cx.new(|cx| Store::live(config, cx));
+        cx.set_global(StoreHandle(store));
+    });
+    let mut root = None;
+    let (_, cx) = cx.add_window_view(|w, cx| {
+        let shell = crate::app::main_shell(Default::default(), w, cx);
+        root = Some(shell.clone());
+        gpui_component::Root::new(shell, w, cx)
+    });
+    cx.simulate_resize(size(px(1440.), px(900.)));
+    wait(cx, |cx| {
+        cx.update(|_, cx| Store::global(cx).unwrap().read(cx).inbox().is_some())
+    });
+
+    wait(cx, |cx| cx.update(|_, cx| version(cx).is_some()));
+    (
+        Rig {
+            shell: root.unwrap(),
+            fake,
+            _dir: dir,
+        },
+        cx,
+    )
+}
+impl Rig {
+    fn requests(&self, method: &str) -> Vec<Request> {
+        self.fake
+            .received()
+            .into_iter()
+            .filter(|r| r.method == method)
+            .collect()
+    }
+    fn send(&self, msg: Value) {
+        self.fake.send(&encode_line(&msg).unwrap()).unwrap();
+    }
+
+    fn view(&self, cx: &mut VisualTestContext) -> Entity<Workstreams> {
+        self.shell.read_with(cx, |s, _| s.streams().unwrap())
+    }
+    fn open(&self, cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes("g w");
+        assert!(self.requests(GET).is_empty());
+        cx.simulate_keystrokes("j j enter");
+        wait(cx, |_| !self.requests(GET).is_empty());
+        assert_eq!(self.requests(GET)[0].params, json!({"id":PAY}));
+    }
+    fn ready(&self, cx: &mut VisualTestContext) {
+        let view = self.view(cx);
+        wait(cx, |cx| {
+            view.read_with(cx, |v, cx| v.fresh(cx) && v.page.is_some() && !v.busy)
+        });
+    }
+    fn changed(&self, seq: u64) {
+        self.send(json!({"topic":"workstreams","seq":seq,"data":{"change":"changed","workstream":golden()["head"]}}));
+    }
+    fn answer(&self, method: &str, index: usize, body: Value) {
+        let request = &self.requests(method)[index];
+        self.send(json!({"id":request.id,"result":body}));
+    }
+    fn writes(&self) -> Vec<String> {
+        self.fake
+            .received()
+            .into_iter()
+            .map(|r| r.method)
+            .filter(|m| {
+                !matches!(
+                    m.as_str(),
+                    "subscribe"
+                        | "unsubscribe"
+                        | "hello"
+                        | "proposals.get"
+                        | "workstreams.list"
+                        | "workstreams.get"
+                        | "workstreams.timeline"
+                )
+            })
+            .collect()
+    }
+}
+fn page(cx: &mut TestAppContext) -> (Rig, &mut VisualTestContext) {
+    let (r, cx) = rig(cx, |_| {});
+    r.open(cx);
+    r.ready(cx);
+    (r, cx)
+}
+#[gpui::test]
+fn keyboard_opens_the_exact_decision_and_its_menu_leads_back(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    cx.simulate_resize(size(px(1024.), px(680.)));
+    let b = cx
+        .debug_bounds("ws-decision-prop_01JFP000000000000000000002")
+        .unwrap();
+    assert!(b.right() <= px(1024.) && b.bottom() <= px(680.));
+    // Menu, three links, then the two decisions.
+    cx.simulate_keystrokes("tab tab tab tab tab tab");
+    enter(cx);
+    wait(cx, |cx| {
+        r.shell.read_with(cx, |s, cx| {
+            s.place() == Place::Inbox
+                && s.inbox()
+                    .read(cx)
+                    .selected()
+                    .is_some_and(|id| id.as_str() == SECOND)
+        }) && cx
+            .debug_bounds("prop_01JFP000000000000000000002-more")
+            .is_some()
+    });
+    click(cx, "prop_01JFP000000000000000000002-more");
+    click(cx, "open-stream");
+    r.ready(cx);
+    assert_eq!(r.requests(GET)[1].params, json!({"id":PAY}));
+    assert!(r.writes().is_empty());
+}
+
+#[gpui::test]
+fn sidebar_reorder_and_archive_keep_the_page_by_id(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |_| {});
+    click(cx, "sidebar-row-6");
+    r.ready(cx);
+    assert_eq!(r.requests(GET)[0].params, json!({"id":PAY}));
+    let mut h = golden()["head"].take();
+    h["needs_you"] = json!(4);
+    r.send(json!({"topic":"workstreams","seq":881,"data":{"change":"changed","workstream":h}}));
+    wait(cx, |cx| {
+        r.shell
+            .read_with(cx, |s, _| s.place() == Place::Workstream(0))
+    });
+    let mut archived = golden();
+    archived["head"]["state"] = json!("archived");
+    r.fake.answer_with(GET, Response::ok(0, &archived).unwrap());
+    r.send(json!({"topic":"workstreams","seq":882,"data":{"change":"removed","id":PAY}}));
+    let v = r.view(cx);
+    wait(cx, |cx| {
+        v.read_with(cx, |v, _| {
+            v.page.as_ref().unwrap().head.state == WorkstreamState::Archived
+        })
+    });
+    assert!(cx.debug_bounds("ws-head").is_some());
+    assert!(cx.debug_bounds("ws-menu").is_none());
+    assert!(r.writes().is_empty());
+}
+
+#[gpui::test]
+fn a_burst_during_a_read_runs_one_more_and_rejects_the_old_result(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| f.silence(GET));
+    r.open(cx);
+    for seq in 881..885 {
+        r.changed(seq);
+    }
+    wait(cx, |cx| {
+        cx.update(|_, cx| version(cx).unwrap().sequence == 884)
+    });
+    assert_eq!(r.requests(GET).len(), 1);
+    r.answer(GET, 0, golden());
+    wait(cx, |_| r.requests(GET).len() == 2);
+    assert!(r.view(cx).read_with(cx, |v, _| v.page.is_none()));
+    r.answer(GET, 1, golden());
+    r.ready(cx);
+    assert_eq!(r.requests(GET).len(), 2);
+    assert!(r.writes().is_empty());
+}
+
+#[gpui::test]
+fn leaving_drops_a_late_page_without_triggering_another_read(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| f.silence(GET));
+    r.open(cx);
+    cx.simulate_keystrokes("g i");
+    r.answer(GET, 0, golden());
+    r.changed(881);
+    wait(cx, |cx| {
+        cx.update(|_, cx| version(cx).unwrap().sequence == 881)
+    });
+    assert!(r.shell.read_with(cx, |s, _| s.streams().is_none()
+        && s.place() == Place::Inbox));
+    assert_eq!(r.requests(GET).len(), 1);
+    assert!(r.writes().is_empty());
+}
+
+#[gpui::test]
+fn only_an_explicit_press_and_a_matching_second_read_mark_seen(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    r.fake.silence(GET);
+    click(cx, "ws-seen");
+    wait(cx, |_| r.requests(GET).len() == 2);
+    assert!(r.writes().is_empty());
+    r.answer(GET, 1, golden());
+    wait(cx, |_| r.requests(GET).len() == 3);
+    assert_eq!(r.writes(), [MARK]);
+    assert_eq!(r.requests(MARK)[0].params, json!({"id":PAY}));
+}
+
+#[gpui::test]
+fn a_new_event_before_the_second_read_prevents_mark_seen(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    let mut p = golden();
+    p["since_looked"][0]["event"]["text"] = json!("Just changed");
+    r.fake.answer_with(GET, Response::ok(0, &p).unwrap());
+    click(cx, "ws-seen");
+    r.ready(cx);
+    assert!(r.view(cx).read_with(cx, |v, _| v.issue.is_some()));
+    assert!(r.writes().is_empty());
+}
+#[gpui::test]
+fn a_clipped_section_stays_unmarked(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        let mut p = golden();
+        p["since_looked_more"] = json!(1);
+        f.answer_with(GET, Response::ok(0, &p).unwrap());
+    });
+    r.open(cx);
+    r.ready(cx);
+    assert!(cx.debug_bounds("ws-seen").is_none());
+    assert!(r.writes().is_empty());
+}
+
+#[gpui::test]
+fn an_old_filter_reply_never_replaces_the_next_page(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    let method = "workstreams.timeline";
+    r.fake.silence(method);
+    click(cx, "ws-show-all");
+    wait(cx, |_| r.requests(method).len() == 1);
+    assert_eq!(r.requests(method)[0].params, json!({"id":PAY,"limit":20}));
+    click(cx, "ws-filter-1");
+    wait(cx, |_| r.requests(method).len() == 2);
+    assert_eq!(r.requests(method)[1].params["filter"], "messages");
+    let second = golden()["timeline"][1].take();
+    r.answer(method, 1, json!({"items":[second],"next":"opaque"}));
+    r.answer(method, 0, json!({"items":[]}));
+    wait(cx, |cx| cx.debug_bounds("ws-older").is_some());
+    click(cx, "ws-older");
+    wait(cx, |_| r.requests(method).len() == 3);
+    assert_eq!(
+        r.requests(method)[2].params,
+        json!({"id":PAY,"filter":"messages","before":"opaque","limit":20})
+    );
+    r.answer(method, 2, json!({"items":[second]}));
+    let v = r.view(cx);
+    wait(cx, |cx| v.read_with(cx, |v, _| v.history.items.len() == 2));
+    assert!(r.writes().is_empty());
+}
+
+#[gpui::test]
+fn a_refused_note_keeps_the_words_and_never_leaks_the_error(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    r.fake.answer_with(
+        "workstreams.note",
+        Response::error(
+            0,
+            ApiError::new(ApiErrorCode::Forbidden, "diagnostic-canary"),
+        ),
+    );
+    click(cx, "ws-menu");
+    click(cx, "ws-note");
+    cx.simulate_keystrokes("g w g i");
+    click(cx, "ws-save");
+    r.ready(cx);
+    assert_eq!(
+        r.requests("workstreams.note")[0].params,
+        json!({"id":PAY,"text":"gwgi"})
+    );
+    assert!(r.view(cx).read_with(cx, |v, cx| {
+        v.issue
+            .as_ref()
+            .is_some_and(|s| !s.contains("diagnostic-canary"))
+            && v.form.as_ref().unwrap().input.read(cx).value() == "gwgi"
+    }));
+    assert_eq!(r.writes(), ["workstreams.note"]);
+}
+
+#[gpui::test]
+fn a_stale_decision_never_selects_a_neighbour(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |fake| {
+        let mut p = golden();
+        p["decisions"][1]["what"]["revision"] = json!(3);
+        fake.answer_with(GET, Response::ok(0, &p).unwrap());
+    });
+    r.open(cx);
+    r.ready(cx);
+    click(cx, "ws-decision-prop_01JFP000000000000000000002");
+    r.ready(cx);
+    assert!(r.view(cx).read_with(cx, |v, _| v.issue.is_some()));
+    assert!(r.writes().is_empty());
+}
+
+#[gpui::test]
+fn an_edited_card_keeps_its_text_on_sidebar_navigation(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |_| {});
+    let inbox = r.shell.read_with(cx, |s, _| s.inbox().clone());
+    inbox.update(cx, |v, cx| v.select(SECOND.parse().unwrap(), cx));
+    wait(cx, |cx| {
+        cx.debug_bounds("prop_01JFP000000000000000000002-more")
+            .is_some()
+    });
+    cx.simulate_keystrokes("e");
+    cx.simulate_input(" gw");
+    click(cx, "sidebar-row-6");
+    assert!(r.shell.read_with(cx, |s, _| s.place() == Place::Inbox));
+    assert!(inbox.read_with(cx, |v, cx| v.card().unwrap().read(cx).editing()));
+    assert!(r.requests(GET).is_empty() && r.writes().is_empty());
+}
+
+#[gpui::test]
+fn a_mismatched_workstream_has_no_actions(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |_| {});
+    cx.simulate_keystrokes("g w enter");
+    let view = r.view(cx);
+    wait(cx, |cx| view.read_with(cx, |v, _| v.read_error.is_some()));
+    assert!(view.read_with(cx, |v, _| v.page.is_none()));
+    assert!(r.writes().is_empty());
+}
+#[gpui::test]
+fn done_and_archived_are_requested_explicitly(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        let mut head = golden()["head"].take();
+        head["state"] = json!("archived");
+        f.answer_with(
+            "workstreams.list",
+            Response::ok(0, &json!({"workstreams":[head]})).unwrap(),
+        );
+    });
+    cx.simulate_keystrokes("g w");
+    assert!(r.requests("workstreams.list").is_empty());
+    click(cx, "ws-include");
+    let v = r.view(cx);
+    wait(cx, |cx| {
+        v.read_with(cx, |v, cx| v.heads.workstreams.len() == 1 && v.fresh(cx))
+    });
+    assert_eq!(
+        r.requests("workstreams.list")[0].params,
+        json!({"include_done":true})
+    );
+    assert!(r.writes().is_empty() && r.requests(GET).is_empty());
+}
+
+#[gpui::test]
+fn stale_preflight_after_a_push_never_marks_seen(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    r.fake.silence(GET);
+    click(cx, "ws-seen");
+    wait(cx, |_| r.requests(GET).len() == 2);
+    r.changed(881);
+    wait(cx, |_| r.requests(GET).len() == 3);
+    r.answer(GET, 2, golden());
+    r.answer(GET, 1, golden());
+    wait(cx, |_| r.requests(GET).len() == 4);
+    r.answer(GET, 3, golden());
+    r.ready(cx);
+    assert!(r.writes().is_empty());
+}
+
+#[gpui::test]
+fn no_operate_has_no_write_controls(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        let mut hello: Value = serde_json::from_str(include_str!(
+            "../../../../fixtures/local_api/methods/hello.json"
+        ))
+        .unwrap();
+        hello["response"]["result"]["capabilities"] = json!(["read"]);
+        f.set_hello(serde_json::from_value(hello["response"].take()).unwrap());
+    });
+    r.open(cx);
+    r.ready(cx);
+    for name in ["ws-seen", "ws-menu", "ws-note"] {
+        assert!(cx.debug_bounds(name).is_none());
+    }
+    assert!(r.writes().is_empty());
+}
+
+#[gpui::test]
+fn offline_keeps_the_page_and_does_not_replay_the_lost_write(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    r.fake.silence(MARK);
+    click(cx, "ws-seen");
+    wait(cx, |_| !r.requests(MARK).is_empty());
+    let v = r.view(cx);
+    r.fake.hang_up();
+    wait(cx, |cx| {
+        v.read_with(cx, |v, cx| !v.busy && !v.fresh(cx) && v.issue.is_some())
+    });
+    assert!(cx.debug_bounds("ws-head").is_some());
+    assert!(cx.debug_bounds("ws-seen").is_none());
+    cx.executor().advance_clock(Duration::from_secs(1));
+    r.ready(cx);
+    assert_eq!(r.writes(), [MARK]);
+    assert!(r.fake.connections() >= 2);
+}
+
+#[gpui::test]
+fn mark_done_and_archive_only_target_this_workstream(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    for (key, state) in [("ws-done", "done"), ("ws-archive", "archived")] {
+        click(cx, "ws-menu");
+        click(cx, key);
+        r.ready(cx);
+        assert_eq!(
+            r.requests("workstreams.set_state").last().unwrap().params,
+            json!({"id":PAY,"state":state})
+        );
+    }
+    assert_eq!(r.writes().len(), 2);
+}
+
+#[gpui::test]
+fn watch_uses_the_link_and_kinds_the_person_chose(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    click(cx, "ws-menu");
+    click(cx, "ws-watch");
+    cx.simulate_input("change.merged");
+    click(cx, "ws-subject-1");
+    click(cx, "ws-save");
+    r.ready(cx);
+    assert_eq!(
+        r.requests("workstreams.watch")[0].params,
+        json!({"id":PAY,"watch":{"subject":"gitlab:mr:pay/api!123","kinds":["change.merged"]}})
+    );
+    assert_eq!(r.writes().len(), 1);
+}
+
+#[gpui::test]
+fn commitment_preserves_words_and_civil_due_date(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    click(cx, "ws-menu");
+    click(cx, "ws-promise");
+    cx.simulate_input("Check **this** <i>again</i>");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_input("2026-12-23");
+    click(cx, "ws-save");
+    r.ready(cx);
+    assert_eq!(
+        r.requests("commitments.add")[0].params,
+        json!({"workstream":PAY,"text":"Check **this** <i>again</i>","due":"2026-12-23"})
+    );
+    assert_eq!(r.writes().len(), 1);
+}
+
+fn pay_ask(fake: &FakeDaemon, held: bool) {
+    let mut payload: Value = serde_json::from_str(include_str!(
+        "../../../../fixtures/local_api/topics/inbox.json"
+    ))
+    .unwrap();
+    let snapshot = &mut payload["response"]["result"]["snapshot"];
+    snapshot["asks"][0]["workstream"]["id"] = json!(PAY);
+    if held {
+        snapshot["focus"] =
+            json!({"started_at":"2026-12-15T11:23:00Z","until":"2026-12-15T15:56:00Z","held":1});
+    }
+    fake.handle("subscribe", move |r| {
+        if r.params["topic"] != "inbox" {
+            return None;
+        }
+        Some((
+            Response::ok(r.id, &payload["response"]["result"]).ok()?,
+            vec![],
+        ))
+    });
+}
+
+const ASK: &str = "ws-decision-ses_01JFN0000000000INVESTIGAT1-ask_01JFQ00000000000000SPLUNK1";
+
+#[gpui::test]
+fn the_waiting_ask_opens_without_answering_and_keeps_a_typed_explanation(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| pay_ask(f, false));
+    r.open(cx);
+    r.ready(cx);
+    click(cx, ASK);
+    wait(cx, |cx| cx.debug_bounds("allow-once").is_some());
+    click(cx, "permission-menu");
+    click(cx, "deny-explain");
+    cx.simulate_input("Leave this for later.");
+    click(cx, "sidebar-row-6");
+    assert!(cx.debug_bounds("ask-submit").is_some());
+    assert_eq!(r.requests(GET).len(), 1);
+    assert!(r.writes().is_empty());
+}
+
+#[gpui::test]
+fn focus_does_not_reveal_the_held_ask(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| pay_ask(f, true));
+    r.open(cx);
+    r.ready(cx);
+    assert!(cx.debug_bounds(ASK).is_none());
+    assert!(r.writes().is_empty());
+}
+
+#[gpui::test]
+fn refusal_at_mark_seen_recheck_cannot_advance_the_marker(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    r.fake.answer_with(
+        GET,
+        Response::error(0, ApiError::new(ApiErrorCode::Unavailable, "canary")),
+    );
+    click(cx, "ws-seen");
+    let v = r.view(cx);
+    wait(cx, |cx| v.read_with(cx, |v, _| v.read_error.is_some()));
+    assert!(cx.debug_bounds("ws-head").is_some());
+    assert!(cx.debug_bounds("ws-seen").is_none());
+    assert!(r.writes().is_empty());
+}
+
+#[test]
+fn notes_and_event_text_are_literal_and_escape_controls() {
+    use markdown::Block;
+    let blocks = words::literal("**[x](https://example.org)** <b>\u{202e} hi\u{1b}");
+    let Block::Text(pieces) = &blocks[0] else {
+        panic!("not plain text")
+    };
+    assert_eq!(pieces.len(), 1);
+    assert_eq!(pieces[0].look, Default::default());
+    assert_eq!(
+        pieces[0].text,
+        r"**[x](https://example.org)** <b>\u{202e} hi\u{1b}"
+    );
+}
+#[gpui::test]
+fn a_truncated_event_keeps_the_section_unmarked(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        let mut p = golden();
+        p["since_looked"][0]["event"]["truncated"] = json!(true);
+        f.answer_with(GET, Response::ok(0, &p).unwrap());
+    });
+    r.open(cx);
+    r.ready(cx);
+    assert!(cx.debug_bounds("ws-seen").is_none());
+    assert!(r.writes().is_empty());
+}
+
+#[gpui::test]
+fn held_key_cannot_start_a_state_change(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    cx.simulate_keystrokes("tab");
+    enter(cx);
+    cx.simulate_keystrokes("tab tab tab tab");
+    let keystroke = gpui::Keystroke::parse("enter").unwrap();
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: keystroke.clone(),
+        is_held: true,
+        prefer_character_input: false,
+    });
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    cx.run_until_parked();
+    assert!(r.writes().is_empty());
+    enter(cx);
+    r.ready(cx);
+    assert_eq!(r.writes(), ["workstreams.set_state"]);
+}
+
+#[gpui::test]
+fn an_invalid_watch_then_a_removed_link_cannot_save(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    click(cx, "ws-menu");
+    click(cx, "ws-watch");
+    cx.simulate_input("change.merged");
+    click(cx, "ws-save");
+    assert!(r.writes().is_empty());
+    click(cx, "ws-subject-1");
+    let mut p = golden();
+    p["links"].as_array_mut().unwrap().remove(1);
+    r.fake.answer_with(GET, Response::ok(0, &p).unwrap());
+    r.changed(881);
+    wait(cx, |_| r.requests(GET).len() == 2);
+    r.ready(cx);
+    click(cx, "ws-save");
+    assert!(r.writes().is_empty());
+    assert!(r.view(cx).read_with(cx, |v, _| v.form.is_some()));
+}
+
+#[test]
+fn the_timeline_dates_a_send_by_its_outcome() {
+    let p: Workstream = serde_json::from_value(golden()).unwrap();
+    let sent = &p.timeline[5];
+    assert_eq!(timeline::at(sent), "2026-12-14T18:02:01Z".parse().unwrap());
+}
+
+#[gpui::test]
+fn every_timeline_filter_starts_at_the_top(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    let method = "workstreams.timeline";
+    r.fake.answer_with(
+        method,
+        Response::ok(0, &json!({"items":[],"next":"older"})).unwrap(),
+    );
+    click(cx, "ws-show-all");
+    for (i, (key, filter)) in [
+        ("ws-filter-2", Some("as_you")),
+        ("ws-filter-3", Some("agents")),
+        ("ws-filter-4", Some("pipelines")),
+        ("ws-filter-1", Some("messages")),
+        ("ws-filter-0", None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        wait(cx, |cx| cx.debug_bounds("ws-older").is_some());
+        click(cx, key);
+        wait(cx, |_| r.requests(method).len() == i + 2);
+        let params = &r.requests(method)[i + 1].params;
+        assert_eq!(params["id"], PAY);
+        assert_eq!(params.get("filter"), filter.map(|x| json!(x)).as_ref());
+        assert!(params.get("before").is_none());
+    }
+    assert!(r.writes().is_empty());
+}
+
+#[gpui::test]
+fn a_watch_keeps_the_chosen_person_on_the_same_subject_only(cx: &mut TestAppContext) {
+    let (r, cx) = page(cx);
+    click(cx, "ws-menu");
+    click(cx, "ws-watch");
+    assert!(cx.debug_bounds("ws-person-1").is_none());
+    click(cx, "ws-subject-2");
+    click(cx, "ws-person-1");
+    click(cx, "ws-subject-1");
+    click(cx, "ws-person-1");
+    click(cx, "ws-subject-1");
+    click(cx, "ws-save");
+    r.ready(cx);
+    let watch = &r.requests("workstreams.watch")[0].params["watch"];
+    assert_eq!(watch["subject"], "gitlab:mr:pay/api!123");
+    assert_eq!(watch["by"], golden()["since_looked"][2]["event"]["actor"]);
+    assert_eq!(r.writes(), ["workstreams.watch"]);
+}

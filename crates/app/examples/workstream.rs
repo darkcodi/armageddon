@@ -1,0 +1,97 @@
+//! The isolated Workstreams frames. G W, J J Enter opens PAY-42.
+#![allow(clippy::unwrap_used)]
+use armageddon::{
+    api::{
+        fake::FakeDaemon,
+        store::{Config, Store, StoreHandle},
+    },
+    assets, chrome,
+    clock::Clock,
+    keys, motion,
+    shell::Shell,
+    theme,
+};
+use armageddon_proto::local_api::wire::Response;
+use gpui::AppContext as _;
+use gpui_component::Root;
+
+fn main() {
+    let dir = tempfile::tempdir().unwrap();
+    let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+    let cards = armageddon::fixture::load(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app/cards.json"),
+    )
+    .unwrap()
+    .api
+    .proposals;
+    fake.handle("proposals.get", move |r| {
+        let p = cards
+            .iter()
+            .find(|p| p.brief.id.as_str() == r.params["id"])?;
+        Some((Response::ok(r.id, p).ok()?, vec![]))
+    });
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../fixtures/local_api/methods/workstreams.get.json"
+    ))
+    .unwrap();
+    fake.handle("workstreams.timeline", move |r| {
+        if !r.params["before"].is_null() {
+            return None;
+        }
+        let items = fixture["response"]["result"]["timeline"]
+            .as_array()?
+            .iter()
+            .filter(|i| {
+                let kind = i["event"]["event"]["kind"].as_str().unwrap_or_default();
+                match r.params["filter"].as_str() {
+                    Some("messages") => kind.starts_with("message."),
+                    Some("pipelines") => {
+                        kind.starts_with("pipeline.") || kind.starts_with("deployment.")
+                    }
+                    Some("as_you") => {
+                        i["proposal"]["state"]["state"] == "sent"
+                            || i["event"]["event"]["actor"]["is_me"] == true
+                    }
+                    Some("agents") => false,
+                    _ => true,
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut page = serde_json::json!({"items":items});
+        if r.params["filter"].is_null() || r.params["filter"] == "messages" {
+            page["next"] = serde_json::json!("tl-PAY42-0008");
+        }
+        Some((Response::ok(r.id, &page).ok()?, vec![]))
+    });
+    let config = Config {
+        socket: Ok(fake.path().to_owned()),
+        cache: None,
+        backoff: vec![std::time::Duration::from_secs(1)],
+        start_patience: std::time::Duration::from_secs(10),
+        binary: None,
+        starter: std::sync::Arc::new(|| Err(std::io::Error::other("fixture"))),
+    };
+    gpui_platform::application()
+        .with_assets(assets::Assets)
+        .run(move |cx| {
+            gpui_component::init(cx);
+            assets::load_fonts(cx).unwrap();
+            theme::init(cx).unwrap();
+            keys::bind(cx);
+            motion::follow(cx);
+            let at = "2026-12-15T11:24:00Z";
+            cx.set_global(Clock::Fixed(at.parse().unwrap()));
+            let store = cx.new(|cx| Store::live(config, cx));
+            cx.set_global(StoreHandle(store));
+            armageddon::app::install_live(cx);
+            let options = chrome::options("Armageddon", 1440., 900., (1024., 680.), cx);
+            cx.open_window(options, |window, cx| {
+                let shell = cx.new(|cx| Shell::new(Default::default(), cx));
+                window.focus(&shell.read(cx).first_focus(cx), cx);
+                shell.update(cx, |s, cx| s.watch_focus(window, cx));
+                cx.new(|cx| Root::new(shell, window, cx))
+            })
+            .detach();
+            cx.activate(true);
+        });
+}

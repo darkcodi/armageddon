@@ -52,6 +52,7 @@ pub enum Act {
     /// Approve what the card shows: see [`Card::approval`].
     Approve,
     Investigate(Investigation),
+    OpenWorkstream(armageddon_proto::local_api::WorkstreamId),
     Defer(Defer),
     Reject,
     Dismiss,
@@ -1014,6 +1015,19 @@ impl Card {
                         .focus_ring(cx)
                         .on_click(act(Act::Investigate(target))),
                     ),
+            );
+        }
+        if let Some(ws) = &self.proposal.brief.workstream
+            && !self.editing()
+        {
+            menu = menu.child(
+                item("open-stream", None, "Open workstream".into(), None)
+                    .debug_selector(|| "open-stream".into())
+                    .focusable()
+                    .tab_stop(true)
+                    .bg(theme.popover)
+                    .focus_ring(cx)
+                    .on_click(act(Act::OpenWorkstream(ws.id.clone()))),
             );
         }
         if operate && !decided {

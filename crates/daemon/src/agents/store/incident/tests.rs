@@ -40,15 +40,17 @@ fn source(s: &mut Store, system: &str, scope: &str, kind: &str) {
         mode: Mode::Url(endpoint.parse().unwrap()),
     })
     .unwrap();
-    let hello = serde_json::from_value(json!({
+    let hello: armageddon_proto::Hello = serde_json::from_value(json!({
         "protocol":"1.0","bridge":{"name":"Private","version":"1"},
         "system":system,"state":"ok","base_url":endpoint,"account":{"id":"U12"},
         "scopes":[{"id":scope,"label":"On call","kind":kind,"interval_seconds":300}],
         "event_kinds":["alert.fired","alert.resolved","query.threshold_breached"],
-        "request_kinds":[{"kind":"search"}],
-        "action_kinds":[{"kind":"message.send","label":"Send","preconditions":[]}]
+        "request_kinds":[{"kind":"test.ping"},{"kind":"search"}],
+        "action_kinds":[{"kind":"test.echo","label":"Echo","preconditions":[]},
+            {"kind":"message.send","label":"Send","preconditions":[]}]
     }))
     .unwrap();
+    assert!(hello.check().is_empty(), "{:?}", hello.check());
     s.set_hello(&id, &hello, t(10).as_jiff()).unwrap();
 }
 

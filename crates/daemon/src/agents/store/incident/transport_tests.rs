@@ -1,6 +1,7 @@
 //! Sealed host reservations, a private V41 store and a scripted loopback bridge.
-//! A successful read ends at the frozen receipt and zero ledger charge here.
+//! Successful reads close after the frozen receipt and confirmed zero charge.
 #![allow(clippy::unwrap_used, clippy::panic)]
+mod completion;
 use super::{
     job,
     tests::{QUERY, evidence, owner, seed, t},
@@ -65,6 +66,7 @@ struct Fixture {
     links: Arc<Links>,
     server: tokio::task::JoinHandle<()>,
     calls: mpsc::Receiver<Call>,
+    carried: mpsc::Receiver<armageddon_core::effects::Executed>,
 }
 const WAIT: Duration = Duration::from_secs(5);
 impl Fixture {
@@ -77,10 +79,16 @@ impl Fixture {
             ask,
         );
         let claim = owner(&evidence(&s, &k));
-        Self::attach(dir, s, claim, max).await
+        Self::attach(dir, s, claim, max, None).await
     }
 
-    async fn attach(dir: tempfile::TempDir, s: Store, claim: job::Claim, max: u32) -> Self {
+    async fn attach(
+        dir: tempfile::TempDir,
+        s: Store,
+        claim: job::Claim,
+        max: u32,
+        capture: Option<mpsc::Sender<job::Finish>>,
+    ) -> Self {
         let k = &claim.key;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -110,6 +118,12 @@ impl Fixture {
             .unwrap()
             .hello;
         hello.base_url = url.parse().unwrap();
+        let slack = s
+            .hellos()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.bridge.as_str() == "slack")
+            .unwrap();
         let (thread, store) = StoreThread::spawn(s, 12).unwrap();
         let clock = Arc::new(ManualTimer::new(t(25).as_jiff()));
         let changes = Arc::new(Changes::new());
@@ -136,12 +150,22 @@ impl Fixture {
         links.add(&k.bridge, true, true, t(10).as_jiff());
         links.set_token(&k.bridge, Some(Token::generate().unwrap()));
         links.hello_accepted(&k.bridge, &hello, Default::default(), t(10).as_jiff());
+        if claim.mapping_revision.is_some() {
+            let mut local = slack.hello;
+            local.base_url = hello.base_url.clone();
+            links.add(&slack.bridge, true, true, t(10).as_jiff());
+            links.set_token(&slack.bridge, Some(Token::generate().unwrap()));
+            links.hello_accepted(&slack.bridge, &local, Default::default(), t(10).as_jiff());
+        }
         let mut api = CoreStore::with_changes(store.clone(), changes.clone());
+        let (tx, carried) = mpsc::channel(4);
+        api.incident_carry = Some(Arc::new(completion::Marks(tx)));
         api.investigations = Some(Arc::new(Writer {
             store: store.clone(),
             changes,
             timer: clock.clone(),
             access: Access::Scripted(links.clone()),
+            carry: api.incident_carry.clone(),
         }));
         let api = Arc::new(api);
         let wall = Arc::new(ManualWall::new(t(25).as_jiff(), jiff::tz::TimeZone::UTC));
@@ -153,9 +177,20 @@ impl Fixture {
         .await
         .unwrap();
         let role = claim.candidate.role;
+        let store: Arc<dyn HostStore> = match capture {
+            None => api.clone(),
+            Some(tx) => Arc::new(MemoryStore::default().with_incidents(Arc::new(
+                completion::Capture {
+                    writer: api.investigations.clone().unwrap(),
+                    wall: wall.clone(),
+                    clock: clock.clone(),
+                    tx,
+                },
+            ))),
+        };
         let host = Host::open_with_settings(
             Parts {
-                store: api.clone(),
+                store,
                 wall,
                 launcher: Arc::new(FakeLauncher::new(dir.path())),
                 runtime: Arc::new(GovernedRuntime::new(FakeRuntime::new([]), governor)),
@@ -181,6 +216,7 @@ impl Fixture {
             links,
             server,
             calls,
+            carried,
         }
     }
     async fn start(&self) -> HostSessionId {
@@ -252,8 +288,28 @@ async fn permission_and_preapproval_each_send_one_exact_saved_search() {
             Value::Object(call.params) == json!({"query":QUERY,"limit":50,"scope":"saved:latency"})
         );
         assert_eq!(call.deadline, t(30));
+        f.api.changes.watch_session(&id);
         post.complete();
         f.ended().await;
+        assert!(matches!(
+            f.api.session(id.clone()).await.unwrap().unwrap().state,
+            SessionState::Done { .. }
+        ));
+        use armageddon_proto::local_api::agents::transcript::EntryWhat;
+        let entries = f.api.changes.take_entries(&id).unwrap();
+        let mut rows = entries.rows.values().map(|(entry, _)| &entry.what);
+        if ask {
+            assert!(matches!(rows.next(), Some(EntryWhat::Ask { .. })));
+        }
+        assert!(
+            matches!(rows.next(), Some(EntryWhat::Words { text }) if text.contains("0 samples") && text.contains("unknown"))
+        );
+        assert!(rows.next().is_none());
+        assert!(
+            !serde_json::to_string(&entries.rows)
+                .unwrap()
+                .contains("index=fixture")
+        );
         assert_eq!(
             f.count("SELECT count(*) FROM incident_reads WHERE state='ready' AND attempts=1"),
             1
@@ -263,6 +319,12 @@ async fn permission_and_preapproval_each_send_one_exact_saved_search() {
             1
         );
         assert_eq!(f.start().await, id);
+        f.ended().await;
+        assert!(f.api.changes.take_entries(&id).is_none());
+        assert_eq!(
+            f.count("SELECT count(*) FROM agent_entries"),
+            1 + i64::from(ask)
+        );
         f.close().await;
     }
 }
@@ -388,7 +450,7 @@ async fn retries_use_identical_bytes_and_exact_ordinals_then_fail_privately() {
 async fn first_push_wins_during_http_backoff_or_after_acceptance() {
     for stage in ["http", "backoff", "accepted", "pending"] {
         let mut f = Fixture::new(false, 1).await;
-        f.start().await;
+        let id = f.start().await;
         let post = f.next().await;
         let request = post.call().request_id;
         match stage {
@@ -410,6 +472,11 @@ async fn first_push_wins_during_http_backoff_or_after_acceptance() {
         f.push(request.clone()).await;
         f.ended().await;
         f.push(request).await;
+        assert!(matches!(
+            f.api.session(id).await.unwrap().unwrap().state,
+            SessionState::Done { .. }
+        ));
+        assert_eq!(f.count("SELECT count(*) FROM agent_entries"), 1);
         assert_eq!(
             f.count("SELECT count(*) FROM incident_reads WHERE state='ready' AND attempts=1"),
             1
@@ -559,7 +626,7 @@ async fn restart_interrupts_the_original_owner_and_never_redelivers() {
         drop((held, pending));
         let mut store = Store::open(&db).unwrap();
         store.enable_incident_intake();
-        let reopened = Fixture::attach(copy, store, claim, 1).await;
+        let reopened = Fixture::attach(copy, store, claim, 1, None).await;
         assert_eq!(reopened.start().await, id);
         reopened.ended().await;
         assert_eq!(
@@ -622,7 +689,8 @@ async fn replacing_the_client_ends_the_original_backoff_immediately() {
 #[tokio::test]
 async fn the_checked_first_push_can_include_the_original_alert_and_a_metric() {
     let mut f = Fixture::new(false, 1).await;
-    f.start().await;
+    let id = f.start().await;
+    f.api.changes.watch_session(&id);
     let post = f.next().await;
     let request = post.call().request_id;
     post.answer(StatusCode::ACCEPTED, json!({"status":"accepted"}));
@@ -661,6 +729,10 @@ async fn the_checked_first_push_can_include_the_original_alert_and_a_metric() {
         .unwrap();
     f.ended().await;
     assert_eq!(f.count("SELECT count(*) FROM incident_hits"), 2);
+    let entries = f.api.changes.take_entries(&id).unwrap();
+    let text = serde_json::to_string(&entries.rows).unwrap();
+    assert!(text.contains("1 sample") && text.contains("433"));
+    assert!(!text.contains("untrusted") && !text.contains("index=fixture"));
     assert_eq!(
         f.count("SELECT count(*) FROM incident_reads WHERE state='ready'"),
         1

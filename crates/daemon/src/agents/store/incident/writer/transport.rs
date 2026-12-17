@@ -9,7 +9,7 @@ use armageddon_proto::{RequestCall, Timestamp, Window, local_api::ids::AskId};
 use std::sync::Arc;
 
 impl Access {
-    fn links(&self) -> Option<&Links> {
+    pub(super) fn links(&self) -> Option<&Arc<Links>> {
         match self {
             Self::Live(registry) => Some(registry.links()),
             #[cfg(test)]
@@ -22,7 +22,7 @@ impl Access {
 
 // Owned comparison fields for the store thread. Only the host retains
 // the sealed dispatch that can send or settle this read.
-struct Binding {
+pub(super) struct Binding {
     run: job::Run,
     ask: Option<AskId>,
     key: String,
@@ -32,7 +32,7 @@ struct Binding {
 }
 
 impl Binding {
-    fn of(d: &job::Dispatch) -> Self {
+    pub(super) fn of(d: &job::Dispatch) -> Self {
         Self {
             run: d.run().clone(),
             ask: d.ask().cloned(),
@@ -42,7 +42,7 @@ impl Binding {
             started: d.authorized().started_at(),
         }
     }
-    fn matches(&self, g: &IncidentGrant) -> bool {
+    pub(super) fn matches(&self, g: &IncidentGrant) -> bool {
         let ask = match &g.consent {
             IncidentConsent::Preallowed => None,
             IncidentConsent::You(a) => Some(&a.id),

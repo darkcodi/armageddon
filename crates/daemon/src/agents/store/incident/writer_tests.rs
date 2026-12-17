@@ -52,6 +52,7 @@ impl Fixture {
             store: api.store.clone(),
             changes: api.changes.clone(),
             timer: clock.clone(),
+            carry: None,
             access: super::writer::Access::Fixture(
                 Arc::new(move |id| id.as_str() == "splunk" || live.load(Ordering::SeqCst)),
                 |text| text.contains("fixture-private"),
@@ -317,9 +318,22 @@ async fn only_the_frozen_permission_can_be_answered_once_and_published_at_its_or
     assert_eq!(entries.rows.len(), 1);
     let entry = &entries.rows.get(&1).unwrap().0;
     assert_eq!(entry.at, a.asked_at);
-    assert!(
-        matches!(&entry.what,armageddon_proto::local_api::agents::transcript::EntryWhat::Ask{ask} if **ask==ended.ask)
-    );
+    use armageddon_proto::local_api::agents::{
+        asks::{AskWhat, Call},
+        transcript::EntryWhat,
+    };
+    // The permission owner saw the exact call. The transcript carries the
+    // same answer and timing without disclosing the search arguments.
+    let mut expected = ended.ask;
+    let AskWhat::Permission(permission) = &mut expected.what else {
+        panic!("expected a permission");
+    };
+    let Call::Bridge { params, .. } = &mut permission.call else {
+        panic!("expected a bridge request");
+    };
+    assert!(params.contains(super::tests::QUERY));
+    *params = "{}".into();
+    assert!(matches!(&entry.what, EntryWhat::Ask { ask } if **ask == expected));
     f.writer()
         .finish(finish(&b, job::Outcome::Denied))
         .await

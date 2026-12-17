@@ -183,6 +183,43 @@ pub(super) fn snapshot(
     if deadline <= at {
         return None;
     }
+    rebuild(claim, evidence, at, session, request, deadline)
+}
+
+/// Only a frozen first receipt can outlive its delivery deadline. Keep the
+/// original request and deadline in the plan, but observe coverage and
+/// the watched source at completion time, never at the old receipt time.
+fn settlement_snapshot(
+    claim: &job::Claim,
+    read: &armageddon_core::store::IncidentReceipt,
+    now: Timestamp,
+) -> Option<job::Snapshot> {
+    let g = &read.grant;
+    if g.now != now
+        || g.started_at > read.received_at
+        || read.received_at > now
+        || read.received_at >= g.call.deadline
+    {
+        return None;
+    }
+    rebuild(
+        claim,
+        &g.evidence,
+        now,
+        g.claim.session.clone(),
+        g.call.request_id.clone(),
+        g.call.deadline,
+    )
+}
+
+fn rebuild(
+    claim: &job::Claim,
+    evidence: &IncidentEvidence,
+    at: Timestamp,
+    session: HostSessionId,
+    request: RequestId,
+    deadline: Timestamp,
+) -> Option<job::Snapshot> {
     let current = current(&claim.key, evidence, at)?;
     let search =
         evidence.mapping.as_ref().map(|m| job::Search {

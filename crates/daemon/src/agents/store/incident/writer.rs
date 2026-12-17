@@ -1,5 +1,7 @@
 //! The single-writer boundary for automatic investigations. V40 owns a
 //! session, a zero-cost run and at most one permission. V41 binds the search transport.
+//! V42 settles a frozen receipt and closes the run in one transaction.
+mod completion;
 mod transport;
 use super::super::{CoreStore, new_ask, saved};
 use super::{job, record};
@@ -36,6 +38,7 @@ pub(in crate::agents::store) struct Writer {
     pub(super) changes: Arc<Changes>,
     pub(super) timer: Arc<dyn Timer>,
     pub(super) access: Access,
+    pub(super) carry: Option<Arc<dyn crate::executor::Carry>>,
 }
 #[derive(Clone)]
 pub(super) enum Access {
@@ -162,6 +165,7 @@ impl Writer {
             changes: api.changes.clone(),
             timer,
             access: Access::Live(registry),
+            carry: api.incident_carry.clone(),
         }
     }
     fn write<T: Send + 'static>(
@@ -345,6 +349,7 @@ impl job::IncidentStore for Writer {
     }
 
     fn finish(&self, f: job::Finish) -> job::Write<'_, ()> {
+        let carry = self.carry.clone();
         self.write(move |s, changes, access, now| {
             let c = receipt(s, &f.claim)?;
             let old = previous(s, &c)?;
@@ -356,6 +361,17 @@ impl job::IncidentStore for Writer {
             if expected != f.record || expected.check_incident_marker(true).is_err() {
                 return Err(invalid());
             }
+            let mut r = to_core(&expected).map_err(|_| invalid())?;
+            let failed = || {
+                let mut failed = expected.clone();
+                failed.state = SessionState::Failed {
+                    why: Failure::Error {
+                        text: "Could not complete this investigation.".into(),
+                    },
+                    retry: false,
+                };
+                to_core(&failed).map_err(|_| invalid())
+            };
             let mut end = match f.outcome {
                 job::Outcome::Observed => IncidentEnd::Observed,
                 job::Outcome::Denied => IncidentEnd::Denied,
@@ -363,21 +379,34 @@ impl job::IncidentStore for Writer {
                 job::Outcome::Stopped => IncidentEnd::Stopped,
                 job::Outcome::Interrupted => IncidentEnd::Interrupted,
                 job::Outcome::Failed => IncidentEnd::Failed,
-                job::Outcome::Searched(_) => return Err(invalid()),
+                job::Outcome::Searched(dispatch) => {
+                    let run = dispatch.run();
+                    if run.claim != f.claim
+                        || f.run.as_ref() != Some(&run.id)
+                        || !matches!(&expected.state,
+                            SessionState::Done { summary: Some(s) } if s == "Search completed.")
+                    {
+                        return Err(invalid());
+                    }
+                    let finish = store::IncidentFinish {
+                        claim: c,
+                        run: run.id.0.clone(),
+                        request: dispatch.authorized().call().request_id.clone(),
+                        key: dispatch.key().to_owned(),
+                        started_at: dispatch.authorized().started_at(),
+                        record: r,
+                        failed: failed()?,
+                    };
+                    let carry = carry.as_deref().ok_or_else(invalid)?;
+                    return completion::finish(s, changes, access, carry, now, finish, *dispatch);
+                }
             };
-            let mut r = to_core(&expected).map_err(|_| invalid())?;
             let mut fallback = None;
             if matches!(
                 end,
                 IncidentEnd::Observed | IncidentEnd::Denied | IncidentEnd::Expired
             ) {
-                expected.state = SessionState::Failed {
-                    why: Failure::Error {
-                        text: "Could not complete this investigation.".into(),
-                    },
-                    retry: false,
-                };
-                let failed = to_core(&expected).map_err(|_| invalid())?;
+                let failed = failed()?;
                 if old.ended_at.is_none() && !access.guard(s)?.current(s, &c, now)? {
                     end = IncidentEnd::Failed;
                     r = failed;

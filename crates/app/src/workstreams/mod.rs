@@ -1,5 +1,6 @@
 //! One visit owns one workstream (or the list). The sidebar's positions
 //! never identify a read, a decision or a write.
+mod board;
 pub(crate) mod create;
 mod forms;
 mod page;
@@ -102,7 +103,8 @@ impl Decision {
 
 pub(crate) enum Open {
     New,
-    Stream(Option<WorkstreamId>),
+    Index,
+    Card(WorkstreamId, u64),
     Inbox(Decision),
     Agent(u64, crate::agents::links::Target),
 }
@@ -111,9 +113,9 @@ pub(crate) struct Workstreams {
     pub focus: FocusHandle,
     pub id: Option<WorkstreamId>,
     scroll: ScrollHandle,
-    all: bool,
-    heads: WorkstreamList,
-    selected: Option<WorkstreamId>,
+    board: board::Board,
+    new_button: FocusHandle,
+    done_button: FocusHandle,
     page: Option<Workstream>,
     accounts: Option<Accounts>,
     observed: Option<Version>,
@@ -136,18 +138,20 @@ impl Workstreams {
     pub(crate) fn editing(&self) -> bool {
         self.form.is_some() || self.busy || self.menu
     }
-    pub fn new(id: Option<WorkstreamId>, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        id: Option<WorkstreamId>,
+        mut board: board::Board,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let page = board.resume(id.as_ref(), cx);
         let mut v = Self {
             focus: cx.focus_handle(),
             id,
             scroll: ScrollHandle::new(),
-            all: false,
-            heads: WorkstreamList {
-                workstreams: vec![],
-                more: 0,
-            },
-            selected: None,
-            page: None,
+            board,
+            new_button: cx.focus_handle().tab_stop(true),
+            done_button: cx.focus_handle().tab_stop(true),
+            page,
             accounts: None,
             observed: None,
             loaded: None,
@@ -164,7 +168,8 @@ impl Workstreams {
         };
         if let Some(s) = Store::global(cx) {
             cx.observe(&s, |v, _, cx| v.follow(cx)).detach();
-            v.follow(cx);
+            v.observed = version(cx);
+            v.reload(cx);
         }
         v
     }
@@ -218,17 +223,6 @@ impl Workstreams {
         }
         cx.notify();
     }
-    fn adopt(&mut self, heads: WorkstreamList) {
-        self.heads = heads;
-        if !self
-            .heads
-            .workstreams
-            .iter()
-            .any(|h| Some(&h.id) == self.selected.as_ref())
-        {
-            self.selected = self.heads.workstreams.first().map(|h| h.id.clone());
-        }
-    }
     // More than one push can arrive during a read. Keep a single trailing
     // refresh and discard the answer at the older version, even after reconnect.
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -237,17 +231,18 @@ impl Workstreams {
         self.menu = false;
         self.read_error = None;
         self.generation += 1;
+        if self.id.is_none() {
+            self.issue = None;
+            self.board.sync(cx);
+        }
         if self.reading {
             self.refresh = true;
             return;
         }
         let Some(stamp) = version(cx) else { return };
         let Some(s) = Store::global(cx) else { return };
-        if self.id.is_none() && !self.all {
-            if let Some(list) = s.read(cx).client().data().workstreams.clone() {
-                self.adopt(list);
-                self.loaded = Some(stamp);
-            }
+        if self.id.is_none() && !self.board.expanded {
+            self.loaded = Some(stamp);
             return;
         }
         self.reading = true;
@@ -286,7 +281,8 @@ impl Workstreams {
                         v.read_error = Some("Couldn't verify this workstream.".into())
                     }
                     Ok(Either::Right(list)) => {
-                        v.adopt(list);
+                        v.board.include(stamp, list, cx);
+                        v.generation += 1;
                         v.loaded = Some(stamp);
                     }
                     Err(e) => v.read_error = Some(call_error(&e).into()),

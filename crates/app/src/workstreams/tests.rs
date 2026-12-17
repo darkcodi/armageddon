@@ -20,6 +20,8 @@ const PAY: &str = "ws_01JFW0000000000000000PAY42";
 const GET: &str = "workstreams.get";
 const MARK: &str = "workstreams.mark_shown";
 
+#[path = "board_tests.rs"]
+mod board;
 #[path = "create_tests.rs"]
 mod create;
 #[path = "seen_tests.rs"]
@@ -151,7 +153,7 @@ impl Rig {
     fn open(&self, cx: &mut VisualTestContext) {
         cx.simulate_keystrokes("g w");
         assert!(self.requests(GET).is_empty());
-        cx.simulate_keystrokes("j j enter");
+        cx.simulate_keystrokes("j enter");
         wait(cx, |_| !self.requests(GET).is_empty());
         assert_eq!(self.requests(GET)[0].params, json!({"id":PAY}));
     }
@@ -446,6 +448,8 @@ fn done_and_archived_are_requested_explicitly(cx: &mut TestAppContext) {
     let (r, cx) = rig(cx, |f| {
         let mut head = golden()["head"].take();
         head["state"] = json!("archived");
+        head["id"] = json!("ws_01JFW0000000000000000ARC42");
+        head["needs_you"] = json!(0);
         f.answer_with(
             "workstreams.list",
             Response::ok(0, &json!({"workstreams":[head]})).unwrap(),
@@ -456,7 +460,13 @@ fn done_and_archived_are_requested_explicitly(cx: &mut TestAppContext) {
     click(cx, "ws-include");
     let v = r.view(cx);
     wait(cx, |cx| {
-        v.read_with(cx, |v, cx| v.heads.workstreams.len() == 1 && v.fresh(cx))
+        v.read_with(cx, |v, cx| {
+            v.board
+                .rows
+                .iter()
+                .any(|h| h.state == WorkstreamState::Archived)
+                && v.fresh(cx)
+        })
     });
     assert_eq!(
         r.requests("workstreams.list")[0].params,

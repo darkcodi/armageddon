@@ -1,6 +1,7 @@
-//! The isolated Workstreams frames. G W, J J Enter opens PAY-42.
+//! The isolated Workstreams frames. G W, J Enter opens PAY-42.
 //! G W, N opens New workstream. Its picker has PAY-57 on Jira.
 //! --partial leaves one partial body and an omitted event, --conflict simulates an edit.
+//! --board includes PAY-57 in Next, a completed workstream and an archived one.
 #![allow(clippy::unwrap_used)]
 use armageddon::{
     api::{
@@ -20,6 +21,30 @@ use gpui_component::Root;
 fn main() {
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+    let mut board = Vec::new();
+    if std::env::args().any(|a| a == "--board") {
+        use serde_json::{Value, json};
+        let mut topic: Value = serde_json::from_str(include_str!(
+            "../../../fixtures/local_api/topics/workstreams.json"
+        ))
+        .unwrap();
+        let next = topic["pushes"][0]["data"]["workstream"].take();
+        let mut snapshot = topic["response"]["result"].take();
+        snapshot["snapshot"]["workstreams"]
+            .as_array_mut()
+            .unwrap()
+            .push(next);
+        let mut all = snapshot["snapshot"].clone();
+        let cards = all["workstreams"].as_array_mut().unwrap();
+        cards.push(json!({"id":"ws_01JFW0000000000000000PAY38","title":"PAY-38 Correct taxes","state":"done","updated_at":"2026-12-14T16:10:00Z"}));
+        cards.push(json!({"id":"ws_01JFW0000000000000000PAY22","title":"PAY-22 Invoice rounding","state":"archived","updated_at":"2026-12-12T10:20:00Z"}));
+        fake.handle("subscribe", move |r| {
+            (r.params["topic"] == "workstreams")
+                .then(|| (Response::ok(r.id, &snapshot).unwrap(), vec![]))
+        });
+        board = cards.clone();
+        fake.answer_with("workstreams.list", Response::ok(0, &all).unwrap());
+    }
     fake.handle("search.query", |r| {
         let hits = if r.params["section"] == "refs" && r.params["text"] == "PAY-57" {
             serde_json::json!({"refs":[{
@@ -104,7 +129,11 @@ fn main() {
         }
         let p = reading.lock().ok()?;
         if p["head"]["id"] != r.params["id"] {
-            return None;
+            let h = board.iter().find(|h| h["id"] == r.params["id"])?;
+            return Some((
+                Response::ok(r.id, &serde_json::json!({"head":h})).ok()?,
+                vec![],
+            ));
         }
         Some((Response::ok(r.id, &*p).ok()?, vec![]))
     });

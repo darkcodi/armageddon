@@ -44,102 +44,6 @@ fn more(n: u32, cx: &App) -> Option<gpui::Div> {
 }
 
 impl Workstreams {
-    fn index(&self, cx: &Context<Self>) -> gpui::Div {
-        let t = cx.theme();
-        let mut list = v_flex().w_full().gap(px(4.));
-        for h in &self.heads.workstreams {
-            let id = h.id.clone();
-            let sel = self.selected.as_ref() == Some(&id);
-            list = list.child(
-                h_flex()
-                    .id(SharedString::from(id.to_string()))
-                    .w_full()
-                    .h(px(44.))
-                    .px(px(12.))
-                    .rounded(px(8.))
-                    .when(sel, |v| v.bg(States::current(cx).selected_row.0))
-                    .hover(|v| v.bg(t.accent))
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_ring(cx)
-                    .child(
-                        look::cut(14., 500, t.foreground, visible(&h.title))
-                            .flex_1()
-                            .min_w_0(),
-                    )
-                    .child(text(13., 400, t.muted_foreground, words::state(h)))
-                    .debug_selector({
-                        let id = id.clone();
-                        move || format!("ws-{id}")
-                    })
-                    .on_click(cx.listener(move |v, _, _, cx| {
-                        if v.heads.workstreams.iter().any(|h| h.id == id) {
-                            cx.emit(Open::Stream(Some(id.clone())));
-                        }
-                    })),
-            );
-        }
-        v_flex()
-            .w_full()
-            .gap(px(16.))
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(text(22., 600, t.foreground, "Workstreams").flex_1())
-                    .child(
-                        div().debug_selector(|| "ws-include".into()).child(
-                            button(
-                                "ws-include",
-                                if self.all {
-                                    "Active only"
-                                } else {
-                                    "Include done and archived"
-                                },
-                                ButtonKind::Plain,
-                                ButtonHeight::Regular,
-                                if version(cx).is_some() {
-                                    ButtonState::Ready
-                                } else {
-                                    ButtonState::Disabled
-                                },
-                                cx,
-                            )
-                            .on_click(cx.listener(|v, _, _, cx| {
-                                v.all = !v.all;
-                                v.reload(cx);
-                            })),
-                        ),
-                    )
-                    .when(create::can_create(cx), |row| {
-                        row.child(
-                            h_flex()
-                                .id("ws-new")
-                                .debug_selector(|| "ws-new".into())
-                                .ml(px(8.))
-                                .size(px(32.))
-                                .rounded(px(8.))
-                                .justify_center()
-                                .bg(t.secondary)
-                                .hover(|d| d.bg(t.accent))
-                                .focusable()
-                                .tab_stop(true)
-                                .focus_ring(cx)
-                                .child(icon("plus", 16, t.foreground))
-                                .on_click(cx.listener(|v, e: &gpui::ClickEvent, _, cx| {
-                                    if e.click_count() <= 1 && !v.held {
-                                        cx.emit(Open::New);
-                                    }
-                                })),
-                        )
-                    }),
-            )
-            .child(list)
-            .when(self.heads.workstreams.is_empty() && self.fresh(cx), |r| {
-                r.child(text(13., 400, t.muted_foreground, "No workstreams"))
-            })
-            .children(more(self.heads.more, cx))
-    }
-
     fn head(&self, p: &Workstream, cx: &Context<Self>) -> gpui::Div {
         let t = cx.theme();
         let h = &p.head;
@@ -583,8 +487,8 @@ impl Workstreams {
     }
 }
 
-impl Render for Workstreams {
-    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+impl Workstreams {
+    fn page_view(&self, w: &Window, cx: &Context<Self>) -> gpui::Div {
         let narrow = crate::shell::Shell::is_narrow(w);
         let mut body = v_flex()
             .w_full()
@@ -650,9 +554,18 @@ impl Render for Workstreams {
                         .child(self.facts(p, false, cx)),
                 );
             }
-        } else if self.id.is_none() {
-            body = body.child(self.index(cx));
         }
+        body
+    }
+}
+
+impl Render for Workstreams {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = if self.id.is_none() {
+            self.board_view(w, cx)
+        } else {
+            self.page_view(w, cx)
+        };
         v_flex()
             .size_full()
             .pt(px(crate::shell::BAR_HEIGHT))
@@ -669,46 +582,28 @@ impl Render for Workstreams {
                 if v.form.is_some() || v.menu {
                     v.cancel(w, cx);
                 } else if v.id.is_some() {
-                    cx.emit(Open::Stream(None));
+                    cx.emit(Open::Index);
                 } else {
                     cx.propagate();
                 }
             }))
             .on_key_down(cx.listener(|v, e: &gpui::KeyDownEvent, w, cx| {
-                if !v.focus.is_focused(w) || e.keystroke.modifiers.modified() {
+                if e.keystroke.modifiers.modified() {
                     return;
                 }
                 let key = e.keystroke.key.as_str();
-                if v.id.is_none()
-                    && let Some(i) = v
-                        .heads
-                        .workstreams
-                        .iter()
-                        .position(|h| Some(&h.id) == v.selected.as_ref())
-                {
-                    match key {
-                        "enter" if !e.is_held => cx.emit(Open::Stream(v.selected.clone())),
-                        "j" | "down" | "k" | "up" => {
-                            let next = if matches!(key, "k" | "up") {
-                                i.saturating_sub(1)
-                            } else {
-                                (i + 1).min(v.heads.workstreams.len() - 1)
-                            };
-                            v.selected = Some(v.heads.workstreams[next].id.clone());
-                            // The header and rows share one scroll container.
-                            let top = px(72. + 48. * next as f32);
-                            let mut at = v.scroll.offset();
-                            if top + at.y < px(0.) {
-                                at.y = -top;
-                            }
-                            let overlap = top + px(48.) + at.y - v.scroll.bounds().size.height;
-                            if overlap > px(0.) {
-                                at.y -= overlap;
-                            }
-                            v.scroll.set_offset(at);
-                            cx.notify();
-                        }
-                        _ => return,
+                // Keep keyboard focus on Done after toggling it. Movement
+                // returns to the cards, while Enter and Space stay local.
+                let fold = v.done_button.is_focused(w);
+                if !v.focus.is_focused(w) && (!fold || matches!(key, "enter" | "space")) {
+                    return;
+                }
+                if v.id.is_none() {
+                    if !v.board_key(key, cx) {
+                        return;
+                    }
+                    if fold {
+                        v.focus.focus(w, cx);
                     }
                 } else {
                     let mut at = v.scroll.offset();

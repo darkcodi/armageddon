@@ -14,7 +14,7 @@ fn pay(cx: &mut TestAppContext) -> (Rig, &mut VisualTestContext) {
     let (r, cx) = rig(id(1), |_| {}, |f| grants(f, json!(["read"])), cx);
     cx.simulate_resize(size(px(1024.), px(680.)));
     cx.simulate_keystrokes("g w");
-    cx.simulate_keystrokes("j j enter");
+    cx.simulate_keystrokes("j enter");
     until(cx, &[], |cx| {
         cx.debug_bounds("ws-decision-prop_01JFP000000000000000000002")
             .is_some()
@@ -294,7 +294,7 @@ fn a_failed_save_can_be_reopened_from_pay_without_replaying(cx: &mut TestAppCont
     cx.simulate_keystrokes("escape");
     r.after(SAVE, 1, cx);
     cx.simulate_keystrokes("g w");
-    cx.simulate_keystrokes("j j enter");
+    cx.simulate_keystrokes("j enter");
     let decision = "ws-decision-prop_01JFP000000000000000000002";
     until(cx, &[], |cx| cx.debug_bounds(decision).is_some());
     click(cx, decision);

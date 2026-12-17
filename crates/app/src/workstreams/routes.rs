@@ -89,7 +89,12 @@ impl Shell {
         if !self.inbox.read(cx).can_leave_for_stream(cx) {
             return false;
         }
-        let view = cx.new(|cx| Workstreams::new(id, cx));
+        let board = self
+            .streams
+            .as_ref()
+            .map(|previous| previous.update(cx, |v, _| v.leave_board_or_page(id.as_ref())))
+            .unwrap_or_default();
+        let view = cx.new(|cx| Workstreams::new(id, board, cx));
         cx.subscribe_in(&view, w, |shell, source, req: &Open, w, cx| {
             if shell.streams.as_ref() != Some(source) {
                 return;
@@ -106,13 +111,16 @@ impl Shell {
                     });
                 }
                 Open::New => shell.new_workstream(w, cx),
-                Open::Stream(id) => shell.visit(
-                    id.as_ref()
-                        .map_or(Place::Workstreams, |id| shell.place_for(id)),
-                    id.clone(),
-                    w,
-                    cx,
-                ),
+                Open::Index => shell.visit(Place::Workstreams, None, w, cx),
+                Open::Card(id, generation) => {
+                    if !shell.overlay_open
+                        && !shell.focus_menu_open()
+                        && !w.has_active_dialog(cx)
+                        && source.read(cx).shows_card(id, *generation, cx)
+                    {
+                        shell.visit(shell.place_for(id), Some(id.clone()), w, cx);
+                    }
+                }
                 Open::Inbox(d) => {
                     if !source.read(cx).fresh(cx) || !shell.inbox.read(cx).can_open_decision(d, cx)
                     {

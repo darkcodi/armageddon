@@ -306,6 +306,9 @@ pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
         card,
     });
 
+    if !fixture_run {
+        crate::notifications::install(cx);
+    }
     if opening.main {
         open_main(snapshot, cx);
     }
@@ -317,11 +320,21 @@ pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
 }
 
 fn open_main(snapshot: Snapshot, cx: &mut App) {
+    notice_new_main(snapshot, |_, _, _| true, cx);
+}
+
+fn notice_new_main(
+    snapshot: Snapshot,
+    select: impl FnOnce(&Entity<Shell>, &mut Window, &mut App) -> bool + 'static,
+    cx: &mut App,
+) {
     let options = chrome::options("Armageddon", 1440., 900., (1024., 680.), cx);
     let opened = cx.open_window(options, move |window, cx| {
         theme::follow_system(window, cx);
         let shell = main_shell(snapshot, window, cx);
-        if let Some(handle) = window.window_handle().downcast::<Root>() {
+        if !select(&shell, window, cx) {
+            window.remove_window();
+        } else if let Some(handle) = window.window_handle().downcast::<Root>() {
             cx.global_mut::<Windows>().main = Some(handle);
         }
         cx.new(|cx| Root::new(shell, window, cx))
@@ -414,6 +427,91 @@ pub fn open_bridge_settings(bridge: BridgeId, cx: &mut App) {
     }
 }
 
+/// During a change of focus an old window can still be active on
+/// the platform. Only one of the two registered handles can own a toast.
+pub(crate) fn notice_window(cx: &App) -> Option<gpui::AnyWindowHandle> {
+    let active = cx.active_window()?;
+    let Some(windows) = cx.try_global::<Windows>() else {
+        // Standalone fixture windows have no application window registry.
+        return Some(active);
+    };
+    let id = active.window_id();
+    (windows.main.is_some_and(|h| h.window_id() == id)
+        || windows
+            .settings
+            .as_ref()
+            .is_some_and(|(h, _)| h.window_id() == id))
+    .then_some(active)
+}
+
+/// Only View can raise a window. Check its own dialog as well as the
+/// source window's, including when Settings is in front of the Inbox.
+pub(crate) fn notice_open(
+    destination: crate::notifications::Destination,
+    still_current: impl FnOnce(&App) -> bool + 'static,
+    cx: &mut App,
+) -> bool {
+    use crate::notifications::Destination;
+    use gpui_component::WindowExt as _;
+    let Some(windows) = cx.try_global::<Windows>() else {
+        return false;
+    };
+    let open = open_now(cx);
+    if let Destination::Bridge(id) = destination {
+        if let Some(page) = open.settings {
+            // Don't leave a form or discard an edit to expose another page.
+            if page != Page::Bridges && page != Page::Bridge(id.clone()) {
+                return false;
+            }
+            let Some((handle, _)) = &windows.settings else {
+                return false;
+            };
+            let handle = gpui::AnyWindowHandle::from(*handle);
+            if !handle
+                .update(cx, |_, w, cx| !w.has_active_dialog(cx))
+                .unwrap_or(false)
+            {
+                return false;
+            }
+            open_bridge_settings(id, cx);
+        } else {
+            notice_new_settings(Some(Page::Bridge(id)), None, still_current, cx);
+        }
+        return true;
+    }
+    if !open.main {
+        notice_new_main(
+            windows.first.clone(),
+            move |shell, w, cx| {
+                still_current(cx) && shell.update(cx, |s, cx| s.notice_open(destination, w, cx))
+            },
+            cx,
+        );
+        return true;
+    }
+    let Some(handle) = cx.global::<Windows>().main else {
+        return false;
+    };
+    gpui::AnyWindowHandle::from(handle)
+        .update(cx, |_, window, cx| {
+            if window.has_active_dialog(cx) {
+                return false;
+            }
+            let Some(root) = window.root::<Root>().flatten() else {
+                return false;
+            };
+            let Ok(view) = root.read(cx).view().clone().downcast::<Shell>() else {
+                return false;
+            };
+            if !view.update(cx, |s, cx| s.notice_open(destination, window, cx)) {
+                return false;
+            }
+            window.activate_window();
+            true
+        })
+        .unwrap_or(false)
+}
+
 /// The app's windows, none open yet, for a test that opens Settings.
 #[cfg(test)]
 pub(crate) fn windows_for_tests(cx: &mut App) {
@@ -447,10 +545,20 @@ fn open_settings_asking(page: Option<Page>, dialog: Option<Asking>, cx: &mut App
             return;
         }
     }
+    notice_new_settings(page, dialog, |_| true, cx);
+}
+
+fn notice_new_settings(
+    page: Option<Page>,
+    dialog: Option<Asking>,
+    still_current: impl FnOnce(&App) -> bool + 'static,
+    cx: &mut App,
+) {
     let options = chrome::options("Settings", 1440., 900., (1024., 680.), cx);
     let opened = cx.open_window(options, move |window, cx| {
         theme::follow_system(window, cx);
-        let page = page.unwrap_or(Page::Bridges);
+        let current = still_current(cx);
+        let page = page.filter(|_| current).unwrap_or(Page::Bridges);
         let view = cx.new(|cx| SettingsWindow::new(page, window, cx));
         window.focus(&view.focus_handle(cx), cx);
         if let Some(dialog) = dialog {
@@ -471,7 +579,9 @@ fn open_settings_asking(page: Option<Page>, dialog: Option<Asking>, cx: &mut App
                 });
             });
         }
-        if let Some(handle) = window.window_handle().downcast::<Root>() {
+        if !current {
+            window.remove_window();
+        } else if let Some(handle) = window.window_handle().downcast::<Root>() {
             cx.global_mut::<Windows>().settings = Some((handle, view.clone()));
         }
         cx.new(|cx| Root::new(view, window, cx))

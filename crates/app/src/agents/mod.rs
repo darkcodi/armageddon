@@ -107,6 +107,10 @@ impl Agents {
         }
     }
 
+    pub(crate) fn notice_has_session(&self) -> bool {
+        self.session.is_some()
+    }
+
     pub fn back(&mut self, cx: &mut Context<Self>) -> bool {
         if let Some(session) = self.session.take() {
             if session.update(cx, |s, cx| s.dismiss(cx)) {

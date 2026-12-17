@@ -84,6 +84,64 @@ fn fresh_mark(cx: &App) -> Option<u64> {
 }
 
 impl InboxView {
+    pub(crate) fn notice_decided(
+        page: &armageddon_proto::local_api::proposals::ProposalPage,
+        id: &ProposalId,
+    ) -> bool {
+        page.rows
+            .iter()
+            .all(|r| !r.needs_you && Filters::matches(Filter::Decided, &r.state))
+            && page.rows.iter().filter(|r| r.id == *id).count() == 1
+    }
+
+    /// Install the verified selection atomically. Switching filters first
+    /// would briefly open the first row, even on a miss.
+    pub(crate) fn notice_select(
+        &mut self,
+        destination: crate::notifications::Destination,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        use crate::notifications::Destination;
+        if self.writing_answer(cx)
+            || self.filters.menu
+            || self
+                .shown_card()
+                .is_some_and(|c| c.read(cx).editing() || c.read(cx).busy())
+        {
+            return false;
+        }
+        let Some(mark) = fresh_mark(cx) else {
+            return false;
+        };
+        let mut filter = Filters::new(cx);
+        let id = match destination {
+            Destination::Bridge(_) => return false,
+            Destination::Inbox(id) => id,
+            Destination::Decided(id, page) => {
+                filter.kind = Filter::Decided;
+                filter.rows = page.rows;
+                filter.next = page.next;
+                filter.mark = Some(mark);
+                filter.requested = Some(mark);
+                filter.previous = if self.filters.active() {
+                    self.filters.previous.clone()
+                } else {
+                    self.selected.clone()
+                };
+                RowId::Proposal(id)
+            }
+        };
+        if let Some(card) = self.shown_card() {
+            self.keep_draft(&card, cx)
+        }
+        self.clear_card();
+        self.scroll = ScrollHandle::new();
+        self.filters = filter;
+        self.pick(id, cx);
+        cx.notify();
+        true
+    }
+
     fn filter(&mut self, filter: Filter, cx: &mut Context<Self>) {
         self.filters.menu = false;
         cx.notify();

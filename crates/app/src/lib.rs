@@ -17,6 +17,7 @@ pub mod keys;
 pub mod menus;
 pub mod model;
 pub mod motion;
+pub mod notifications;
 pub mod offline;
 pub mod reopen;
 pub mod settings_window;

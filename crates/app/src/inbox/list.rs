@@ -369,6 +369,11 @@ impl InboxView {
         self.focus.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn notice_selection(&self) -> Option<&RowId> {
+        self.selected.as_ref()
+    }
+
     pub fn selected(&self) -> Option<&ProposalId> {
         match &self.selected {
             Some(RowId::Proposal(id)) => Some(id),

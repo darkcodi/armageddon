@@ -238,6 +238,28 @@ impl Shell {
         }
     }
 
+    pub(crate) fn notice_open(
+        &mut self,
+        destination: crate::notifications::Destination,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // Leaving a session would drop its composer.
+        if self
+            .agents
+            .as_ref()
+            .is_some_and(|a| a.read(cx).notice_has_session())
+            || self.overlay_open
+            || !self
+                .inbox
+                .update(cx, |inbox, cx| inbox.notice_select(destination, cx))
+        {
+            return false;
+        }
+        self.go(Place::Inbox, window, cx);
+        true
+    }
+
     fn go(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
         if place != Place::Inbox && self.triage {
             self.set_triage(false, window, cx);
@@ -664,7 +686,22 @@ impl Render for Shell {
         } else {
             root.children(sidebar).child(content)
         };
-        root.child(self.toggle_button(window, cx)).children(tools)
+        root.child(self.toggle_button(window, cx))
+            .children(tools)
+            .children(crate::notifications::overlay(
+                window,
+                cx,
+                if beside { SIDEBAR_WIDTH } else { 0. }
+                    + if self.place == Place::Inbox && !self.triage {
+                        if narrow {
+                            crate::inbox::list::NARROW_LIST_WIDTH
+                        } else {
+                            crate::inbox::list::LIST_WIDTH
+                        }
+                    } else {
+                        0.
+                    },
+            ))
     }
 }
 

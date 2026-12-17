@@ -887,6 +887,7 @@ impl Render for SettingsWindow {
             .child(nav)
             .child(content)
             .children(controls)
+            .children(crate::notifications::overlay(window, cx, 0.))
     }
 }
 

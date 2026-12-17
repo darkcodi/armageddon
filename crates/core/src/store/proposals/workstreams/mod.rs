@@ -438,7 +438,7 @@ fn undefer(
     if !deferred {
         return Ok(());
     }
-    let (mut state, orphaned) = super::stale::back(conn, &row)?;
+    let (mut state, orphaned) = super::stale::back(conn, &row, now)?;
     // Removal withdraws live deferrals. A send still in flight at removal can
     // fail and be deferred afterwards. Never offer its retry on a new registration.
     if orphaned

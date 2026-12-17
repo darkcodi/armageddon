@@ -232,7 +232,7 @@ impl Store {
                 Some(false) => {}
             }
         }
-        let (state, orphaned) = super::stale::back(&tx, &row)?;
+        let (state, orphaned) = super::stale::back(&tx, &row, now)?;
         if orphaned {
             return Err(bridge_conflict(&row, BridgeChange::Removed));
         }

@@ -76,14 +76,20 @@ fn target_changed(conn: &Connection, row: &Row) -> Result<Option<ProposalState>,
 
 /// The state a card comes back to and whether the action belongs to a removed bridge.
 /// A change to the target never erases evidence of what happened on this revision.
-pub(super) fn back(conn: &Connection, row: &Row) -> Result<(ProposalState, bool), StoreError> {
+pub(super) fn back(
+    conn: &Connection,
+    row: &Row,
+    now: jiff::Timestamp,
+) -> Result<(ProposalState, bool), StoreError> {
     if let Kind::Action { revision, .. } = &row.what
         && let Some((state, orphaned)) = super::executor::last_card(conn, &row.id, *revision)?
     {
         return Ok((state, row.orphaned || orphaned));
     }
     Ok((
-        changed(conn, row)?.unwrap_or(ProposalState::Pending),
+        fix_change(conn, row, now)?
+            .or(changed(conn, row)?)
+            .unwrap_or(ProposalState::Pending),
         row.orphaned,
     ))
 }
@@ -140,5 +146,74 @@ fn mark(
         out.touched(workstream);
     }
     out.stale.push(id.clone());
+    Ok(())
+}
+
+/// A newer pipeline, conflicting workstream or lost permission can
+/// retire a move without changing the ticket. Use the original pipeline
+/// as the stale evidence while the triggering revision is available.
+fn fix_change(
+    conn: &Connection,
+    row: &Row,
+    now: jiff::Timestamp,
+) -> Result<Option<ProposalState>, StoreError> {
+    if !matches!(&row.what, Kind::Action { kind, .. } if kind.as_str()=="ticket.transition") {
+        return Ok(None);
+    }
+    let evidence: Option<String> = conn
+        .prepare_cached(
+            "SELECT coalesce(e.subject,f.change_ref) FROM fix_intake f
+             LEFT JOIN events e ON e.change_seq=f.seq
+             WHERE f.proposal=?1 AND f.stage<>'proposed'",
+        )?
+        .query_row([row.id.as_str()], |r| r.get(0))
+        .optional()?;
+    let Some(evidence) = evidence else {
+        return Ok(None);
+    };
+    Ok(Some(ProposalState::Stale {
+        since: now.into(),
+        changed: checked("linked fix", evidence)?,
+    }))
+}
+
+/// Check the durable decision even if the receipt is in a later batch.
+/// An outstanding attempt keeps its outcome. A deferred card checks
+/// the same decision on return.
+pub(super) fn mark_fix(
+    conn: &Connection,
+    row: &Row,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<bool, StoreError> {
+    let Some(state) = fix_change(conn, row, now)? else {
+        return Ok(false);
+    };
+    mark(conn, row, &state, now, out)?;
+    Ok(true)
+}
+
+pub(in crate::store) fn invalidated_fixes(
+    conn: &Connection,
+    now: jiff::Timestamp,
+    out: &mut Executed,
+) -> Result<(), StoreError> {
+    let ids = conn
+        .prepare_cached("SELECT proposal FROM fix_invalidations ORDER BY proposal LIMIT 100")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>, _>>()?;
+    for raw in ids {
+        let id: ProposalId = checked("proposal id", raw)?;
+        if let Some(row) = load(conn, &id)?
+            && matches!(
+                row.state,
+                ProposalState::Pending | ProposalState::CountingDown { .. }
+            )
+        {
+            mark_fix(conn, &row, now, out)?;
+        }
+        conn.prepare_cached("DELETE FROM fix_invalidations WHERE proposal=?1")?
+            .execute([id.as_str()])?;
+    }
     Ok(())
 }

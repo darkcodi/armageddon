@@ -92,7 +92,12 @@ impl Store {
             None,
             now,
         )?;
-        if tx.execute("UPDATE fix_intake SET stage='proposed',proposal=?2 WHERE seq=?1 AND stage='ready' AND proposal IS NULL",params![id.0,card.as_str()])?!=1 {
+        if tx.execute(
+            "UPDATE fix_intake SET stage='proposed',proposal=?2
+             WHERE seq=?1 AND stage='ready' AND proposal IS NULL",
+            params![id.0, card.as_str()],
+        )? != 1
+        {
             return Err(invalid().into());
         }
         workstreams::touch(&tx, &link.workstream, now)?;

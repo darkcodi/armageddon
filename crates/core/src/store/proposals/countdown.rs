@@ -227,6 +227,9 @@ pub(super) fn due(
             withdraw(conn, &id, &key, &gone, now, out)?;
             continue;
         }
+        if super::stale::mark_fix(conn, &row, now, out)? {
+            continue;
+        }
         let approved = revision(conn, &id, approval.revision)?;
         // A later report can reveal an additional restrictive scope
         // without changing the target revision or the rules themselves.

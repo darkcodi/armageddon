@@ -487,7 +487,8 @@ fn a_late_invalidation_keeps_both_reads_and_the_original_card() {
         )
         .unwrap();
     assert_eq!(count(&s, "fix_invalidations"), 0);
-    observe(&mut s, other("08:58", "failed"));
+    // A settings change leaves its mark for the next wake, even across restart.
+    enabled(&mut s, "gitlab", false);
     let (_dir, s) = reopen(s);
     assert_eq!(count(&s, "fix_invalidations"), 1);
     assert_eq!(

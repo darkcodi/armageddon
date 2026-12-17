@@ -44,6 +44,13 @@ impl Store {
     /// deferral's time, a live watch's expiry, a watched scope's time to go stale or the oldest
     /// triage record's end: when to call [`Store::wake`].
     pub fn next_wake(&self) -> Result<Option<Timestamp>, StoreError> {
+        if self
+            .conn
+            .prepare_cached("SELECT 1 FROM fix_invalidations LIMIT 1")?
+            .exists([])?
+        {
+            return Ok(Some(crate::store::time::from_ns(i64::MIN)));
+        }
         let action: Option<i64> = self.conn.query_row(
             "SELECT min(wake_at) FROM actions WHERE wake_at IS NOT NULL AND calling IS NULL",
             [],
@@ -62,7 +69,7 @@ impl Store {
         Ok(at.map(crate::store::time::from_ns))
     }
 
-    /// Every wake due at `now`. First each countdown whose `sends_at` has passed, the earliest
+    /// Drain retired moves before processing the next batch of timers. Each countdown whose `sends_at` has passed, the earliest
     /// first: it is reserved under its approval and sent, or `expired` past its deadline. Then
     /// each deferral whose time has come and each watch past its expiry. A deferral returns
     /// without sending. Then each scope whose time to go stale has come: its stale
@@ -74,6 +81,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut out = Executed::default();
+        super::super::invalidated_fixes(&tx, now, &mut out)?;
         countdown::due(&tx, now, &mut out)?;
         workstreams::due(&tx, now, &mut out)?;
         crate::store::lapses::due(&tx, now, &mut out)?;

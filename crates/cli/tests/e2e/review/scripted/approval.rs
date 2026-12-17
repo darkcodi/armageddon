@@ -236,3 +236,81 @@ async fn only_the_reviewed_edit_reaches_gitlab_and_activity() {
     assert_eq!(gitlab.all_executions().len(), 1);
     assert_eq!(gitlab.executions(post.idempotency_key.as_str()), 1);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_head_stales_both_live_comments_before_the_group_can_send() {
+    use crate::{dana, harness::E2e};
+    use armageddond::timer::SystemTimer;
+    use std::sync::Arc;
+
+    let mut e = E2e::prepare(Arc::new(SystemTimer));
+    let project = Project::new(&e);
+    let items = json!([
+        {"kind":"issue","position":{"path":"src/client.rs","side":"new","line":118},
+         "text":"What bounds this retry loop?","uncertainty":"I have not timed the refill."},
+        {"kind":"issue","position":{"path":"tests/retry.rs","side":"new","line":12},
+         "text":"Does this include the initial attempt?","uncertainty":"I have not run this test."}
+    ]);
+    dana::boot_scripted_review(
+        &mut e,
+        &json!({"checked_review":{
+            "diff":project.diff,"items":items
+        }}),
+    )
+    .await;
+    let mut inbox = m4::Inbox::subscribe(&e).await;
+    assert!(inbox.rows.is_empty());
+    let (app, gitlab) = super::acquire(&mut e, &project).await;
+    let session = super::completed(&e, "2 findings").await;
+    let mut run = Run {
+        e,
+        app,
+        gitlab,
+        project,
+        session,
+    };
+    let ws = run.session.head.workstream.clone().unwrap();
+    assert_eq!(run.pending().await.len(), 2);
+    // Transcript entries arrive newest first. Compare the original model
+    // order with the two distinct revision-one cards on the live topic.
+    let ids: Vec<_> = run.proposed().into_iter().rev().cloned().collect();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    let mut reviewed = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let row = inbox.row_in(id.as_str(), "pending").await;
+        let detail = m4::get(&mut run.app, id.as_str()).await;
+        assert_eq!(row, detail["brief"]);
+        assert_eq!(row["workstream"]["id"], json!(ws.id));
+        assert_eq!(row["what"]["revision"], 1);
+        let action = &detail["action"];
+        assert_eq!(action["payload"]["position"], items[i]["position"]);
+        assert_eq!(action["payload"]["text"], items[i]["text"]);
+        assert_eq!(action["preconditions"]["change_head_sha"], run.project.head);
+        reviewed.push(m4::approval(&mut run.app, id.as_str()).await);
+    }
+    let snapshot = run.app.ok("autonomy.get", json!({})).await;
+    let group = json!({"workstream":ws.id,"revision":snapshot["revision"],"items":reviewed});
+    nothing_sent(&run.gitlab);
+
+    let next = json!({"id":"gitlab:push:pay/api!118:next","kind":"change.updated",
+        "occurred_at":run.e.timer.now(),"scope":"project:pay/api","subject":MR,
+        "fields":{"head_sha":run.project.base}});
+    let (status, body) = run
+        .e
+        .push(
+            &run.gitlab.mock.token,
+            "/v1/events",
+            &json!({"events":[next]}),
+        )
+        .await;
+    assert_eq!(status, 200);
+    assert_eq!(body["accepted"], 1);
+    for id in ids {
+        let changed = inbox.row_in(id.as_str(), "stale").await;
+        assert_eq!(changed["state"]["changed"], MR);
+    }
+    let refused = run.app.call("proposals.approve_workstream", group).await;
+    assert_eq!(refused["error"]["code"], "conflict");
+    nothing_sent(run.stop().await);
+}

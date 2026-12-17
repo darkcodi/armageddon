@@ -344,13 +344,35 @@
         "state": "doing",
         "needs_you": 2,
         "priority": "high",
-        "updated_at": "2026-12-15T11:15:00Z"
+        "updated_at": "2026-12-15T11:15:00Z",
+        "line": {
+          "line": "asks",
+          "role": "investigator",
+          "of": {
+            "ask": "request",
+            "bridge": "splunk",
+            "kind": "search"
+          }
+        },
+        "agent": {
+          "role": "investigator",
+          "state": "needs_you"
+        }
       },
       {
         "id": "ws_01JFW000000000000000000BMN",
         "title": "Billing: move to minor units",
         "state": "doing",
-        "updated_at": "2026-12-15T11:18:00Z"
+        "updated_at": "2026-12-15T11:18:00Z",
+        "line": {
+          "line": "fixing",
+          "role": "coder",
+          "failed": "test_proration"
+        },
+        "agent": {
+          "role": "coder",
+          "state": "working"
+        }
       },
       {
         "id": "ws_01JFW0000000000000000PAY42",
@@ -358,23 +380,66 @@
         "state": "waiting",
         "needs_you": 2,
         "priority": "high",
-        "updated_at": "2026-12-15T11:18:00Z"
+        "updated_at": "2026-12-15T11:18:00Z",
+        "line": {
+          "line": "decision",
+          "cause": {
+            "cause": "asked",
+            "by": {
+              "id": "U0DANA",
+              "name": "dana",
+              "display_name": "Dana Kim"
+            },
+            "at": "2026-12-15T09:21:00Z"
+          }
+        }
       },
       {
         "id": "ws_01JFW0000000000000000RV118",
         "title": "Review: pay/api!118 retry budget",
         "state": "waiting",
         "needs_you": 1,
-        "updated_at": "2026-12-15T10:46:00Z"
+        "updated_at": "2026-12-15T10:46:00Z",
+        "line": {
+          "line": "decision",
+          "cause": {
+            "cause": "review_requested",
+            "by": {
+              "id": "1012",
+              "name": "sam",
+              "display_name": "Sam Patel"
+            },
+            "at": "2026-12-14T09:24:00Z"
+          }
+        }
       },
       {
         "id": "ws_01JFW000000000000000000PS7",
         "title": "OPS-7 Rotate staging certificates",
         "state": "waiting",
         "priority": "low",
-        "updated_at": "2026-12-14T17:32:00Z"
+        "updated_at": "2026-12-14T17:32:00Z",
+        "line": {
+          "line": "waiting_on",
+          "watch": {
+            "subject": "jira:issue:OPS-7",
+            "kinds": [
+              "ticket.commented"
+            ],
+            "by": {
+              "id": "557058:priya",
+              "name": "priya",
+              "display_name": "Priya Nair"
+            }
+          },
+          "since": "2026-12-14T17:32:00Z"
+        }
       }
-    ]
+    ],
+    "done": {
+      "count": 12,
+      "since": "2026-12-14T00:00:00Z"
+    }
   },
   "bridges": [
     {

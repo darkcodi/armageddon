@@ -17,11 +17,14 @@ use crate::ids::{BridgeId, EventId, Link, OpaqueId, Ref, ascii_grammar};
 use crate::macros::checked_string;
 use crate::serde_util::{is_default, or_default};
 use crate::time::Timestamp;
+use crate::vocab::RequestKind;
 
 use super::bounds::{MAX_GOAL_CHARS, MAX_LABEL_CHARS, too_long};
 use super::events::FoundEvent;
 use super::ids::{CommitmentId, Cursor, NoteId, WorkstreamId};
-use super::proposals::{Author, ProposalBrief, Watch, WatchFor, check_actor, done, too_many};
+use super::proposals::{
+    AgentRole, Author, Cause, ProposalBrief, Watch, WatchFor, check_actor, done, too_many,
+};
 
 /// A workstream's links shown at the top of its page.
 pub const MAX_LINKS: usize = 20;
@@ -35,6 +38,8 @@ pub const MAX_TIMELINE_SHOWN: usize = 10;
 pub const MAX_DECISIONS: usize = 100;
 /// The watches a workstream carries; the rest are counted.
 pub const MAX_WAITING_ON: usize = 50;
+/// A [`Line::Fixing`]'s failed job, in characters.
+pub const MAX_FAILED_CHARS: usize = 120;
 /// The commitments a workstream carries; the rest are counted.
 pub const MAX_COMMITMENTS: usize = 50;
 /// The workstreams `workstreams.list` and the `workstreams` topic carry; the rest are counted.
@@ -86,6 +91,90 @@ pub struct WorkstreamHead {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priority: Option<Priority>,
     pub updated_at: Timestamp,
+    /// The card's second line: one fact about where it is now ([`Line`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<Line>,
+    /// Its agent now, for the card's foot: "Coder working".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<AgentNow>,
+}
+
+/// A board card's second line, as facts the app words: never an agent's own text. The daemon
+/// gives the first that holds, in this order:
+///
+/// 1. [`Line::Asks`]: an agent of the workstream waits on your answer. The oldest waiting ask.
+/// 2. [`Line::Decision`]: the cause of its oldest pending or stale proposal that needs you and
+///    has one.
+/// 3. [`Line::Fixing`]: a Coder of the workstream, queued or working, fixes a failed pipeline.
+/// 4. [`Line::WaitingOn`]: its oldest live watch.
+/// 5. [`Line::Started`]: the cause of the suggestion accepted into it.
+///
+/// None holding, no line. A head is pushed again on `workstreams` whenever its line or its
+/// [`agent`](WorkstreamHead::agent) would change. A newer line reads as `Other`, drawn as none.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "line", rename_all = "snake_case")]
+pub enum Line {
+    /// "Investigator asks to run a search".
+    Asks { role: AgentRole, of: AskOf },
+    /// "Dana is waiting on your reply", "Sam asked 26 h ago".
+    Decision { cause: Cause },
+    /// "Coder is fixing test_proration": `failed` is the first of the failed pipeline event's
+    /// `failed_jobs` (SPEC §15.1), a bridge's text the app shows as such, 1 to
+    /// [`MAX_FAILED_CHARS`] characters. Never the agent's words.
+    Fixing { role: AgentRole, failed: String },
+    /// "On Priya's reply since yesterday": the watch, and when it was set.
+    WaitingOn { watch: WatchFor, since: Timestamp },
+    /// "Assigned by Dana · 20 min ago".
+    Started { cause: Cause },
+    #[serde(other)]
+    Other,
+}
+
+/// What an agent asks for, without its words, its command or its params.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "ask", rename_all = "snake_case")]
+pub enum AskOf {
+    /// A question (`ask_user`).
+    Question,
+    /// A shell command.
+    Command,
+    /// An Edit or a Write.
+    File,
+    /// A bridge request: "to run a search" is the kind.
+    Request { bridge: BridgeId, kind: RequestKind },
+    /// Any other tool.
+    Tool,
+    #[serde(other)]
+    Other,
+}
+
+/// The workstream's agent now: of its sessions not ended, the first that needs you, then one
+/// working, then the newest. Its state as the session has it; the app words it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentNow {
+    pub role: AgentRole,
+    pub state: AgentState,
+}
+
+/// An open session's state ([`SessionState`](super::agents::SessionState)), without its details.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentState {
+    Queued,
+    Working,
+    NeedsYou,
+    Idle,
+    Live,
+    #[serde(other)]
+    Other,
+}
+
+/// "12 done this week": workstreams moved to done since `since`, Monday 00:00 in the machine's
+/// zone as it is then.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoneCount {
+    pub count: u32,
+    pub since: Timestamp,
 }
 
 /// A workstream's page: `workstreams.get`'s answer.
@@ -325,6 +414,10 @@ pub struct WorkstreamList {
     /// Workstreams left out past [`MAX_WORKSTREAMS`].
     #[serde(default, skip_serializing_if = "is_default")]
     pub more: u32,
+    /// The board's foot. Pushed again as [`WorkstreamsChange::Done`](super::topics::WorkstreamsChange::Done)
+    /// when it changes, and when a week begins.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub done: Option<DoneCount>,
 }
 
 /// `workstreams.get`. `not_found` for an unknown id.
@@ -538,6 +631,47 @@ pub(crate) fn check_title(problems: &mut Vec<Problem>, path: &str, title: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an older or newer daemon sends still reads: no line or agent left out, and a newer
+    /// line, ask or agent state read as `Other`, drawn as nothing.
+    #[test]
+    fn a_head_reads_with_or_without_its_line_and_agent() {
+        let head = |extra: serde_json::Value| -> WorkstreamHead {
+            let mut v = serde_json::json!({"id": "ws_01JFAX3K6Q0W8M9V2B7N4C5D1E", "title": "t",
+                "state": "doing", "updated_at": "2026-12-15T11:24:00Z"});
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            serde_json::from_value(v).unwrap()
+        };
+        let old = head(serde_json::json!({}));
+        assert_eq!((&old.line, &old.agent), (&None, &None));
+        let back = serde_json::to_value(&old).unwrap();
+        assert!(back.get("line").is_none() && back.get("agent").is_none());
+        let newer = head(
+            serde_json::json!({"line": {"line": "deploying", "env": "prod"},
+            "agent": {"role": "coder", "state": "sleeping"}}),
+        );
+        assert_eq!(newer.line, Some(Line::Other));
+        assert_eq!(newer.agent.unwrap().state, AgentState::Other);
+        let ask = head(serde_json::json!({"line": {"line": "asks", "role": "coder",
+            "of": {"ask": "telepathy"}}}));
+        assert!(matches!(
+            ask.line,
+            Some(Line::Asks {
+                of: AskOf::Other,
+                ..
+            })
+        ));
+        for state in ["queued", "working", "needs_you", "idle", "live"] {
+            let h = head(serde_json::json!({"agent": {"role": "coder", "state": state}}));
+            assert_ne!(h.agent.unwrap().state, AgentState::Other, "{state}");
+        }
+        let list: WorkstreamList =
+            serde_json::from_value(serde_json::json!({"workstreams": []})).unwrap();
+        assert_eq!(list.done, None);
+        assert!(serde_json::to_value(&list).unwrap().get("done").is_none());
+    }
 
     fn id() -> WorkstreamId {
         WorkstreamId::try_from("ws_01JFAX3K6Q0W8M9V2B7N4C5D1E").unwrap()

@@ -259,7 +259,7 @@
               "watch": {
                 "subject": "jira:issue:OPS-7",
                 "kinds": [
-                  "ticket.transitioned"
+                  "ticket.commented"
                 ],
                 "by": {
                   "id": "557058:priya",

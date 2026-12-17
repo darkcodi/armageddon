@@ -7,7 +7,7 @@
 //! | `coverage` | every scope's [`ScopeSummary`] | [`CoverageChange`]: a scope's summary changed (stale by time alone included), or a bridge was removed |
 //! | `bridge_log:<id>` | the newest [`LOG_PAGE`](super::bridges::LOG_PAGE) lines, as a [`LogPage`] | each new [`LogLine`] |
 //! | `inbox` | the [`Inbox`]: rows, the needs-you count, counts, what is behind, what is watched | [`InboxChange`]: a row came or changed, a row left in its final state, or the summary changed |
-//! | `workstreams` | every [`WorkstreamHead`] not done or archived, as a [`WorkstreamList`] | [`WorkstreamsChange`]: a workstream changed (its decisions, state or title), or left the list |
+//! | `workstreams` | every [`WorkstreamHead`] not done or archived, as a [`WorkstreamList`] | [`WorkstreamsChange`]: a workstream changed (its decisions, state, title, line or agent), left the list, or the done count changed |
 //! | `activity` | the newest [`PAGE`](super::proposals::PAGE) items, as an [`ActivityPage`] | an [`ActivityItem`], new or whose state changed: replace the one with its id, or add it |
 //! | `notifications` | `[]`: notices are moments | a [`Notice`] per toast or system banner |
 //! | `agents` | an [`AgentList`]: the sessions not ended, and the newest ended page | [`AgentsChange`]: a session came or changed, or was removed |
@@ -42,7 +42,7 @@ use super::ids::{SessionId, WorkstreamId};
 use super::inbox::{Inbox, InboxChange, Notice};
 use super::pins::{PinList, PinsChange};
 use super::wire::{LAGGED, Push};
-use super::workstreams::{WorkstreamHead, WorkstreamList};
+use super::workstreams::{DoneCount, WorkstreamHead, WorkstreamList};
 
 /// What a client can subscribe to.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -249,12 +249,20 @@ pub enum CoverageChange {
 }
 
 /// A push's `data` on `workstreams`: `{"change": "changed", "workstream": {...}}` or
-/// `{"change": "removed", "id": "ws_…"}` (done, archived).
+/// `{"change": "removed", "id": "ws_…"}` (done, archived), or `{"change": "done", "done": {...}}`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "change", rename_all = "snake_case")]
 pub enum WorkstreamsChange {
-    Changed { workstream: WorkstreamHead },
-    Removed { id: WorkstreamId },
+    Changed {
+        workstream: WorkstreamHead,
+    },
+    Removed {
+        id: WorkstreamId,
+    },
+    /// The board's "done this week": when it changes, and when a week begins.
+    Done {
+        done: DoneCount,
+    },
 }
 
 /// A push's `data`, as its topic's type.

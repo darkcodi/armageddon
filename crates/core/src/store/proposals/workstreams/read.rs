@@ -55,6 +55,8 @@ pub(in crate::store) fn head(
                 Some(_) => return Err(StoreError::decode("priority", "unknown value")),
             },
             updated_at: at(updated_at),
+            line: None,
+            agent: None,
         })
     })
     .transpose()

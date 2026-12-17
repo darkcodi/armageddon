@@ -200,7 +200,7 @@ pub enum Suggestion {
 }
 
 /// Why a proposal is here, as facts the app words. `{"cause": "asked", ...}`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cause", rename_all = "snake_case")]
 pub enum Cause {
     /// "Dana waiting 2 h".
@@ -911,7 +911,7 @@ pub enum Defer {
 /// The next event on `subject`, of one of `kinds` (any when empty, at most
 /// [`MAX_WATCH_KINDS`]), by `by` (anyone when `None`): a reply in a thread, a pipeline's
 /// result, an approval.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WatchFor {
     pub subject: Ref,
     #[serde(

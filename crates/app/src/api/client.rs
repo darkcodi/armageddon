@@ -886,6 +886,7 @@ fn apply(
                     WorkstreamsChange::Removed { id } => {
                         list.workstreams.retain(|w| w.id != id);
                     }
+                    WorkstreamsChange::Done { done } => list.done = Some(done),
                 }
             }
         }

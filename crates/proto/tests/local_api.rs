@@ -4510,3 +4510,166 @@ fn a_suggested_rule_is_one_a_person_could_add() {
     assert_eq!((&rule.name, *hidden, *shown), (&listed.name, 2, 0));
     assert!(listed.does.hides());
 }
+
+// M9: the board's lines.
+
+/// The `board` frame at 11:24: each card's one line and its agent, the same in `workstreams.list`
+/// and the topic, each line the first that holds in the order the daemon gives, its facts the
+/// story's own; and "12 done this week", from Monday 00:00.
+#[test]
+fn the_board_frame_is_one_story_across_its_fixtures() {
+    use armageddon_proto::local_api::proposals::{Suggestion, What};
+    use armageddon_proto::local_api::topics::WorkstreamsChange;
+    use armageddon_proto::local_api::workstreams::{
+        AgentState, AskOf, Line, WorkstreamHead, WorkstreamList,
+    };
+
+    let topic = read(&fixtures().join("topics/workstreams.json"));
+    let list: WorkstreamList = of(topic["response"]["result"]["snapshot"].clone());
+    assert_eq!(of::<WorkstreamList>(result_of("workstreams.list")), list);
+    let kind = |h: &WorkstreamHead| match &h.line {
+        Some(Line::Asks { .. }) => "asks",
+        Some(Line::Decision { .. }) => "decision",
+        Some(Line::Fixing { .. }) => "fixing",
+        Some(Line::WaitingOn { .. }) => "waiting_on",
+        Some(Line::Started { .. }) => "started",
+        Some(Line::Other) | None => "none",
+    };
+    let cards: Vec<(&str, &str, Option<AgentState>)> = list
+        .workstreams
+        .iter()
+        .map(|h| (h.title.as_str(), kind(h), h.agent.as_ref().map(|a| a.state)))
+        .collect();
+    assert_eq!(
+        cards,
+        [
+            (
+                "Checkout latency after v2.31.0",
+                "asks",
+                Some(AgentState::NeedsYou)
+            ),
+            (
+                "Billing: move to minor units",
+                "fixing",
+                Some(AgentState::Working)
+            ),
+            ("PAY-42 Refund rounding", "decision", None),
+            ("Review: pay/api!118 retry budget", "decision", None),
+            ("OPS-7 Rotate staging certificates", "waiting_on", None),
+        ]
+    );
+    // OPS-7 is on Priya's reply ("On Priya's reply since yesterday"): its kinds are a reply's,
+    // and it is the briefing's own watch, since it was made.
+    let Some(Line::WaitingOn { watch, since }) = &list.workstreams[4].line else {
+        panic!("{:?}", list.workstreams[4])
+    };
+    let replies = [
+        "ticket.commented",
+        "change.commented",
+        "message.thread_reply",
+        "message.dm",
+    ];
+    assert!(
+        !watch.kinds.is_empty() && watch.kinds.iter().all(|k| replies.contains(&k.as_str())),
+        "{:?}",
+        watch.kinds
+    );
+    let briefing: Briefing = of(result_of("briefings.get"));
+    let waiting = briefing
+        .waiting_on
+        .rows
+        .iter()
+        .find(|w| w.workstream.id == list.workstreams[4].id)
+        .unwrap();
+    assert_eq!(
+        (&waiting.watch.watch, waiting.watch.created_at),
+        (watch, *since)
+    );
+    let checkout = &list.workstreams[0];
+    assert!(
+        matches!(&checkout.line, Some(Line::Asks { of: AskOf::Request { kind, .. }, .. })
+        if kind.as_str() == "search")
+    );
+
+    // A decision's line is the cause of its oldest proposal needing you; Checkout has one too,
+    // and its ask comes first.
+    let all = previews();
+    let oldest = |head: &WorkstreamHead| {
+        all.iter()
+            .map(|p| &p.brief)
+            .filter(|b| b.workstream.as_ref().map(|w| &w.id) == Some(&head.id))
+            .filter(|b| b.needs_you && b.cause.is_some())
+            .min_by_key(|b| b.created_at)
+            .and_then(|b| b.cause.clone())
+    };
+    assert!(oldest(checkout).is_some());
+    for head in &list.workstreams {
+        if let Some(Line::Decision { cause }) = &head.line {
+            assert_eq!(Some(cause), oldest(head).as_ref(), "{}", head.title);
+        }
+    }
+
+    // The failed job is a pipeline event's, never the Coder's words.
+    let mut failed_jobs = Vec::new();
+    for file in ["topics/activity.json", "objects/briefings.json"] {
+        let text = fs::read_to_string(fixtures().join(file)).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        collect_failed_jobs(&value, &mut failed_jobs);
+    }
+    let Some(Line::Fixing { failed, .. }) = &list.workstreams[1].line else {
+        panic!("{:?}", list.workstreams[1])
+    };
+    assert!(failed_jobs.contains(failed), "{failed_jobs:?}");
+
+    // "12 done this week", from Monday 00:00; OPS-7 leaving makes it 13.
+    let done = list.done.unwrap();
+    let monday = jiff::tz::Offset::UTC.to_datetime(done.since.as_jiff());
+    assert_eq!(
+        (done.count, monday.weekday(), monday.hour(), monday.minute()),
+        (12, jiff::civil::Weekday::Monday, 0, 0)
+    );
+    let pushes: Vec<WorkstreamsChange> = topic["pushes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| of(p["data"].clone()))
+        .collect();
+    assert!(
+        matches!(&pushes[2], WorkstreamsChange::Removed { id } if id.as_str().ends_with("PS7"))
+    );
+    assert!(
+        matches!(&pushes[3], WorkstreamsChange::Done { done: d } if d.count == 13 && d.since == done.since)
+    );
+    // PAY-57 arrives with how it started: the suggestion's own cause.
+    let WorkstreamsChange::Changed { workstream: pay57 } = &pushes[0] else {
+        panic!("{:?}", pushes[0])
+    };
+    let suggestion = all
+        .iter()
+        .find(|p| {
+            matches!(
+                &p.brief.what,
+                What::Suggestion(Suggestion::WorkstreamStart { .. })
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        pay57.line,
+        Some(Line::Started {
+            cause: suggestion.brief.cause.clone().unwrap()
+        })
+    );
+}
+
+fn collect_failed_jobs(value: &Value, into: &mut Vec<String>) {
+    match value {
+        Value::Object(map) => {
+            if let Some(Value::Array(jobs)) = map.get("failed_jobs") {
+                into.extend(jobs.iter().filter_map(|j| j.as_str().map(str::to_owned)));
+            }
+            map.values().for_each(|v| collect_failed_jobs(v, into));
+        }
+        Value::Array(items) => items.iter().for_each(|v| collect_failed_jobs(v, into)),
+        _ => {}
+    }
+}

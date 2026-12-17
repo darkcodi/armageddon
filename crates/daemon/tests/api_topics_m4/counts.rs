@@ -27,6 +27,7 @@ fn only_the_topic_whose_count_changed_needs_a_new_snapshot() {
         r.workstreams = Some(Ok(WorkstreamList {
             workstreams: vec![],
             more: others,
+            done: None,
         }));
         let pushes = live.take(r);
         assert!(

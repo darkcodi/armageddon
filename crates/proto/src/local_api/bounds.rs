@@ -54,9 +54,9 @@ use super::recent::{RecentCall, RecentItem, RecentPage};
 use super::search::{MAX_MATCHED, MAX_SEARCH_BYTES, MAX_SNIPPET_CHARS, SearchHits, Section};
 use super::wire::MAX_LINE;
 use super::workstreams::{
-    Linked, MAX_COMMITMENT_CHARS, MAX_COMMITMENTS, MAX_DECISIONS, MAX_LINKS, MAX_NOTE_CHARS,
-    MAX_NOTES, MAX_SINCE_LOOKED, MAX_TIMELINE_SHOWN, MAX_WAITING_ON, MAX_WORKSTREAMS, TimelineItem,
-    TimelinePage, Workstream, WorkstreamHead, WorkstreamList,
+    Line, Linked, MAX_COMMITMENT_CHARS, MAX_COMMITMENTS, MAX_DECISIONS, MAX_FAILED_CHARS,
+    MAX_LINKS, MAX_NOTE_CHARS, MAX_NOTES, MAX_SINCE_LOOKED, MAX_TIMELINE_SHOWN, MAX_WAITING_ON,
+    MAX_WORKSTREAMS, TimelineItem, TimelinePage, Workstream, WorkstreamHead, WorkstreamList,
 };
 
 /// A title, label or name, in characters: a workstream's title, a source's label, an actor's
@@ -210,6 +210,15 @@ fn cut_error(error: &mut ErrorDetail) {
 
 fn cut_receipt(receipt: &mut Receipt) {
     cut_link(&mut receipt.url);
+}
+
+fn cut_cause(cause: &mut Cause) {
+    if let Cause::Asked { by, .. }
+    | Cause::ReviewRequested { by, .. }
+    | Cause::Assigned { by, .. } = cause
+    {
+        cut_actor(by);
+    }
 }
 
 fn cut_watch(watch: &mut WatchFor) {
@@ -396,13 +405,8 @@ impl ProposalBrief {
         if let Some(place) = &mut self.place {
             cut_location(place);
         }
-        if let Some(
-            Cause::Asked { by, .. }
-            | Cause::ReviewRequested { by, .. }
-            | Cause::Assigned { by, .. },
-        ) = &mut self.cause
-        {
-            cut_actor(by);
+        if let Some(cause) = &mut self.cause {
+            cut_cause(cause);
         }
         cut_opt(&mut self.why_now, MAX_WHY_NOW_CHARS);
         if let Some(BreakThrough::DirectMessage { from }) = &mut self.breaks_through {
@@ -481,6 +485,14 @@ impl Proposal {
 impl WorkstreamHead {
     pub fn fit(&mut self) {
         cut_text(&mut self.title, MAX_LABEL_CHARS);
+        match &mut self.line {
+            Some(Line::Decision { cause } | Line::Started { cause }) => cut_cause(cause),
+            Some(Line::Fixing { failed, .. }) => {
+                cut_text(failed, MAX_FAILED_CHARS);
+            }
+            Some(Line::WaitingOn { watch, .. }) => cut_watch(watch),
+            Some(Line::Asks { .. } | Line::Other) | None => {}
+        }
     }
 }
 
@@ -1610,14 +1622,61 @@ mod tests {
         assert!(json_len(&line) + 64 <= MAX_LINE);
     }
 
+    /// A head's line, the longest of each kind, cut as a title is: its names, its failed job.
+    #[test]
+    fn a_heads_line_is_cut_to_its_bounds() {
+        let actor = json!({"id": "U1", "name": worst(5_000), "display_name": worst(5_000)});
+        let with = |line: Value| -> WorkstreamHead {
+            let mut head: WorkstreamHead = of(json!({"id": format!("ws_{ULID}"), "title": "t",
+                "state": "doing", "updated_at": T, "line": line,
+                "agent": {"role": "coder", "state": "working"}}));
+            head.fit();
+            head
+        };
+        let fixing = with(json!({"line": "fixing", "role": "coder", "failed": worst(5_000)}));
+        let Some(Line::Fixing { failed, .. }) = &fixing.line else {
+            panic!("{fixing:?}")
+        };
+        assert_eq!(failed.chars().count(), MAX_FAILED_CHARS);
+        for line in [
+            json!({"line": "decision", "cause": {"cause": "asked", "by": actor, "at": T}}),
+            json!({"line": "started", "cause": {"cause": "assigned", "by": actor, "at": T}}),
+            json!({"line": "waiting_on", "since": T,
+                "watch": {"subject": "jira:issue:OPS-7", "by": actor}}),
+        ] {
+            let head = with(line.clone());
+            let by = match &head.line {
+                Some(Line::Decision { cause } | Line::Started { cause }) => match cause {
+                    Cause::Asked { by, .. } | Cause::Assigned { by, .. } => by,
+                    other => panic!("{other:?}"),
+                },
+                Some(Line::WaitingOn { watch, .. }) => watch.by.as_ref().unwrap(),
+                other => panic!("{other:?}"),
+            };
+            let display = by.display_name.as_deref().unwrap();
+            for name in [by.name.as_str(), display] {
+                assert_eq!(name.chars().count(), MAX_LABEL_CHARS, "{line}");
+            }
+        }
+    }
+
     #[test]
     fn the_workstream_list_keeps_a_thousand_and_counts_the_rest() {
         let head: WorkstreamHead = of(json!({"id": format!("ws_{ULID}"), "title": worst(5_000),
-            "state": "next", "updated_at": T}));
+            "state": "next", "updated_at": T,
+            "line": {"line": "waiting_on", "since": T, "watch": {"subject": format!("jira:issue:{}", "K".repeat(480)),
+                "kinds": vec!["ticket.transitioned"; MAX_WATCH_KINDS],
+                "by": {"id": "U1", "name": worst(5_000), "display_name": worst(5_000)}}},
+            "agent": {"role": "investigator", "state": "needs_you"}}));
         let mut list = WorkstreamList {
             workstreams: vec![head; 1_100],
             more: 0,
+            done: None,
         };
+        list.done = Some(crate::local_api::workstreams::DoneCount {
+            count: u32::MAX,
+            since: T.parse().unwrap(),
+        });
         list.fit();
         assert_eq!((list.workstreams.len(), list.more), (MAX_WORKSTREAMS, 100));
         assert!(
@@ -1725,6 +1784,7 @@ mod tests {
         let list = WorkstreamList {
             workstreams: vec![small_workstream().head],
             more: 0,
+            done: None,
         };
         check_cap(
             list,

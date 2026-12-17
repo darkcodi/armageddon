@@ -5,6 +5,7 @@
 //! Only the tree may later be editable by a Coder. The caller must isolate
 //! the sibling administration and keep the lock until the last writer exits.
 pub mod changes;
+pub mod commit;
 mod pack;
 
 use std::{
@@ -57,6 +58,10 @@ pub enum Error {
     Limit,
     #[error("The complete local changes cannot be reviewed safely.")]
     Changes,
+    #[error("The local files differ from the reviewed changes.")]
+    Changed,
+    #[error("The commit author's name or email cannot be used exactly.")]
+    Signature,
 }
 
 impl From<review::Error> for Error {
@@ -326,7 +331,10 @@ impl Receipt {
         let tree = dir.join("tree");
         let meta = dir.join("meta");
         for entry in fs::read_dir(dir)? {
-            if !matches!(entry?.file_name().to_str(), Some("lock" | "meta" | "tree")) {
+            if !matches!(
+                entry?.file_name().to_str(),
+                Some("lock" | "meta" | "tree" | "commit")
+            ) {
                 return Err(Error::Directory);
             }
         }

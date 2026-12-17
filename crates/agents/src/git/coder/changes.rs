@@ -34,7 +34,7 @@ pub struct FileIdentity {
 }
 
 impl FileIdentity {
-    fn of(executable: bool, bytes: &[u8]) -> Self {
+    pub(super) fn of(executable: bool, bytes: &[u8]) -> Self {
         Self {
             executable,
             bytes: bytes.len() as u64,
@@ -50,7 +50,7 @@ pub enum Ending {
     None,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Line {
     pub old: Option<u32>,
     pub new: Option<u32>,
@@ -60,7 +60,7 @@ pub struct Line {
 
 /// One contiguous hunk per changed file. Empty additions, empty deletions
 /// and mode-only changes are distinguished by their two sides and status.
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 pub struct Change {
     pub path: String,
     pub status: FileStatus,
@@ -70,8 +70,8 @@ pub struct Change {
 }
 
 pub struct Changes {
-    identity: Digest32,
-    files: Vec<Change>,
+    pub(super) identity: Digest32,
+    pub(super) files: Vec<Change>,
 }
 
 impl Changes {
@@ -214,9 +214,11 @@ impl Pending {
         Ok(pending)
     }
 
-    fn finish(self, inventory: &Inventory) -> Result<Vec<Change>> {
+    fn finish(self, inventory: &Inventory) -> Result<(Vec<Change>, After)> {
         let mut left = MAX_DIFF_LINES;
-        self.edits
+        let mut after = BTreeMap::new();
+        let files = self
+            .edits
             .into_iter()
             .map(|(path, edit)| {
                 let new = inventory.files.get(&path).copied();
@@ -227,6 +229,9 @@ impl Pending {
                     _ => return Err(Error::Changes),
                 };
                 let lines = hunk(&edit.before, &edit.after, &mut left)?;
+                if new.is_some() {
+                    after.insert(path.clone(), edit.after);
+                }
                 Ok(Change {
                     path,
                     old: edit.old,
@@ -235,18 +240,91 @@ impl Pending {
                     lines,
                 })
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok((files, after))
     }
 }
 
 // The receiver may immediately drop its own Parked and try to recover the
 // checkout, even on an error. Only the caller's lock should remain by then.
-fn hand_back(worker: Parked, notify: impl FnOnce()) {
+pub(super) fn hand_back(worker: Parked, notify: impl FnOnce()) {
     drop(worker);
     notify();
 }
 
+/// Current bytes of each added or modified path.
+type After = BTreeMap<String, Vec<u8>>;
+
+/// One complete observation of the parked files, bracketed by two scans.
+/// `after` holds the current bytes of every added or modified path.
+pub(super) struct Observed {
+    pub before: Inventory,
+    pub changes: Changes,
+    pub after: After,
+}
+
 impl Receipt {
+    /// Blocking worker only, under the parked lease. The caller rechecks
+    /// `before` again after anything it does with these bytes.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn observe(
+        &self,
+        root: &Path,
+        program: &Path,
+        binding: &Binding,
+        parked: &Parked,
+        source: &Source,
+        deadline: Instant,
+        closed: impl Future<Output = ()>,
+    ) -> Result<Observed> {
+        time_left(deadline)?;
+        self.verify(root, source, binding, parked, false)?;
+        let before = Inventory::read(&parked.cwd, self.tree, deadline, |_, _| Ok(()))?;
+        let dir = path(root, &binding.setup.session);
+        let git = Git {
+            program,
+            root: &dir,
+            objects: None,
+            alternate: None,
+        };
+        let mut pending = tokio::runtime::Handle::current().block_on(async {
+            tokio::select! {
+                biased;
+                () = closed => Err(Error::Directory),
+                _ = tokio::time::sleep_until(deadline.into())=> Err(Error::Limit),
+                result = Pending::compare(&git,binding.candidate.head.as_str(),&before)=>result,
+            }
+        })?;
+        self.verify(root, source, binding, parked, false)?;
+        for name in pending.edits.keys() {
+            if !before.files.contains_key(name) {
+                before.confirm_missing(&parked.cwd, name)?;
+            }
+        }
+        before.recheck(&parked.cwd, self.tree, deadline, |name, bytes| {
+            if let Some(edit) = pending.edits.get_mut(name) {
+                if before
+                    .files
+                    .get(name)
+                    .is_none_or(|f| f.bytes != bytes.len() as u64)
+                {
+                    return Err(Error::Directory);
+                }
+                edit.after.extend_from_slice(bytes);
+            }
+            Ok(())
+        })?;
+        let (files, after) = pending.finish(&before)?;
+        let identity = identity(self, &before, &files)?;
+        self.check_dirs(&dir, &parked.lock)?;
+        time_left(deadline)?;
+        Ok(Observed {
+            before,
+            changes: Changes { identity, files },
+            after,
+        })
+    }
+
     /// The writer must have ruled out a surviving editor. Keep the same
     /// exclusive lock through cancellation until the worker finishes checking.
     pub async fn changes(
@@ -274,49 +352,17 @@ impl Receipt {
         let deadline = Instant::now() + TIME;
         let (mut tx, rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_blocking(move || {
-            let result = (|| {
-                time_left(deadline)?;
-                receipt.verify(&root, &source, &binding, &parked, false)?;
-                let before = Inventory::read(&parked.cwd, receipt.tree, deadline, |_, _| Ok(()))?;
-                let dir = path(&root, &binding.setup.session);
-                let git = Git {
-                    program: &program,
-                    root: &dir,
-                    objects: None,
-                };
-                let mut pending = tokio::runtime::Handle::current().block_on(async {
-                    tokio::select! {
-                        biased;
-                        _ = tx.closed() => Err(Error::Directory),
-                        _ = tokio::time::sleep_until(deadline.into())=> Err(Error::Limit),
-                        result = Pending::compare(&git,binding.candidate.head.as_str(),&before)=>result,
-                    }
-                })?;
-                receipt.verify(&root, &source, &binding, &parked, false)?;
-                for name in pending.edits.keys() {
-                    if !before.files.contains_key(name) {
-                        before.confirm_missing(&parked.cwd, name)?;
-                    }
-                }
-                before.recheck(&parked.cwd, receipt.tree, deadline, |name, bytes| {
-                    if let Some(edit) = pending.edits.get_mut(name) {
-                        if before
-                            .files
-                            .get(name)
-                            .is_none_or(|f| f.bytes != bytes.len() as u64)
-                        {
-                            return Err(Error::Directory);
-                        }
-                        edit.after.extend_from_slice(bytes);
-                    }
-                    Ok(())
-                })?;
-                let files = pending.finish(&before)?;
-                let identity = identity(&receipt, &before, &files)?;
-                receipt.check_dirs(&dir, &parked.lock)?;
-                time_left(deadline)?;
-                Ok(Changes { identity, files })
-            })();
+            let result = receipt
+                .observe(
+                    &root,
+                    &program,
+                    &binding,
+                    &parked,
+                    &source,
+                    deadline,
+                    tx.closed(),
+                )
+                .map(|o| o.changes);
             hand_back(parked, || {
                 let _ = tx.send(result);
             });
@@ -350,7 +396,7 @@ fn text(bytes: &[u8]) -> Result<&str> {
 
 // A single replacement with three lines of context. Common ends never
 // overlap. Count with iterators before allocating even for a million LFs.
-fn hunk(old: &[u8], new: &[u8], left: &mut usize) -> Result<Vec<Line>> {
+pub(super) fn hunk(old: &[u8], new: &[u8], left: &mut usize) -> Result<Vec<Line>> {
     let old = text(old)?;
     let new = text(new)?;
     if old == new {

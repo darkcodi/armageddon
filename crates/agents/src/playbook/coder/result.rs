@@ -4,16 +4,22 @@
 
 use std::path::Path;
 
+use armageddon_proto::text::is_escaped;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use super::plan::{Binding, Change, Prepared, Report};
 use crate::{
-    git::coder::{self, Lease, Parked, Receipt, Source, changes::Changes},
+    git::coder::{
+        self, Lease, Parked, Receipt, Source,
+        changes::Changes,
+        commit::{Commit, Preview, Signature},
+    },
     governor::RunId,
     prompt::Built,
 };
+use std::borrow::Cow;
 
 /// Fresh writer facts for the reserved Coder run. The host owns admission,
 /// settlement and the final transaction checking these facts again.
@@ -37,6 +43,8 @@ pub enum Error {
     Unavailable,
     #[error("The local changes differ from the reviewed changes.")]
     Changed,
+    #[error("Only reported and observed edits can be committed.")]
+    NoEdits,
 }
 
 impl Current<'_> {
@@ -282,5 +290,94 @@ impl Proof {
             return Err(Error::Changed);
         }
         Ok(())
+    }
+}
+
+/// The commit message: a subject from trusted facts only, then the failed
+/// jobs, the Coder's own words labelled as its report, and its checks
+/// marked as not verified. The summary was already checked against `mask`.
+pub fn message(report: &Report, mask: fn(&str) -> Cow<'_, str>) -> String {
+    let candidate = &report.binding.candidate;
+    let change = candidate
+        .change
+        .as_str()
+        .rsplit_once('!')
+        .map(|(_, iid)| iid)
+        .filter(|iid| !iid.is_empty() && iid.len() <= 12 && iid.bytes().all(|b| b.is_ascii_digit()))
+        .map_or_else(|| "the merge request".to_owned(), |iid| format!("!{iid}"));
+    let mut text = format!("Fix the failed pipeline for {change}\n\n");
+    let jobs = candidate
+        .failed_jobs
+        .iter()
+        .map(|job| mask(job))
+        .filter(|job| !job.is_empty() && job.chars().count() <= 64 && !job.chars().any(is_escaped))
+        .take(8)
+        .collect::<Vec<_>>();
+    if !jobs.is_empty() {
+        text.push_str(&format!("Failed jobs: {}\n", jobs.join(", ")));
+    }
+    text.push_str(&format!("Coder's report: {}\n", report.summary));
+    let checks = report
+        .reported_checks
+        .iter()
+        .filter_map(|c| {
+            let kind = serde_json::to_value(c.kind).ok()?;
+            let outcome = serde_json::to_value(c.outcome).ok()?;
+            Some(format!("{} {}", kind.as_str()?, outcome.as_str()?))
+        })
+        .collect::<Vec<_>>();
+    if checks.is_empty() {
+        text.push_str("No checks reported.\n");
+    } else {
+        text.push_str(&format!(
+            "Checks reported, not verified: {}.\n",
+            checks.join(", ")
+        ));
+    }
+    text
+}
+
+impl Review {
+    /// Only Assessment::Edits. Under the same parked lease, commit exactly
+    /// the reviewed files: the observation must be unchanged before and
+    /// after. None when only ignored additions remain. Never a permission
+    /// to push or open anything.
+    pub async fn commit(
+        &self,
+        current: Current<'_>,
+        parked: &Parked,
+        signature: &Signature,
+        at: i64,
+        mask: fn(&str) -> Cow<'_, str>,
+    ) -> Result<Option<(Commit, Preview)>, Error> {
+        if self.assessment() != Assessment::Edits {
+            return Err(Error::NoEdits);
+        }
+        let (Ok(report), Some(proof), Ok(changes)) = (self.claim(), self.proof(), self.observed())
+        else {
+            return Err(Error::NoEdits);
+        };
+        if current.authority()? != proof.authority || &report.binding != current.binding {
+            return Err(Error::Authority);
+        }
+        current
+            .receipt
+            .commit(
+                current.root,
+                current.git,
+                current.source,
+                current.binding,
+                parked,
+                changes.identity(),
+                signature,
+                at,
+                &message(report, mask),
+            )
+            .await
+            .map_err(|e| match e {
+                coder::Error::Binding => Error::Authority,
+                coder::Error::Changed => Error::Changed,
+                _ => Error::Unavailable,
+            })
     }
 }

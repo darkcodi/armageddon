@@ -13,6 +13,8 @@ pub(in crate::git) struct Git<'a> {
     pub(in crate::git) program: &'a Path,
     pub(in crate::git) root: &'a Path,
     pub(in crate::git) objects: Option<&'a Path>,
+    /// Read-only objects beside `objects`, such as a sealed checkout's.
+    pub(in crate::git) alternate: Option<&'a Path>,
 }
 
 impl Git<'_> {
@@ -52,6 +54,9 @@ impl Git<'_> {
             .kill_on_drop(true);
         if let Some(objects) = self.objects {
             git.env("GIT_OBJECT_DIRECTORY", objects);
+        }
+        if let Some(alternate) = self.alternate {
+            git.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate);
         }
         git
     }
@@ -255,6 +260,7 @@ pub(super) async fn populate(program: &Path, root: &Path, head: &CommitSha) -> R
         program,
         root,
         objects: None,
+        alternate: None,
     };
     extract(&git, head, None).await?;
     index(&git, head).await?;

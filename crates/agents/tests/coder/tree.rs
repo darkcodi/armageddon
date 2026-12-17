@@ -65,7 +65,7 @@ fn blob(src: &Path, text: &str) -> String {
     git(src, &["hash-object", "-w", "--stdin"], text)
 }
 
-struct Repo {
+pub(super) struct Repo {
     _temp: tempfile::TempDir,
     root: PathBuf,
     src: PathBuf,
@@ -522,3 +522,6 @@ mod result;
 
 #[path = "tree/host.rs"]
 mod host;
+
+#[path = "tree/commit.rs"]
+mod commit;

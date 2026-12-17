@@ -24,12 +24,14 @@ pub(super) async fn populate(
         program,
         root,
         objects: Some(&objects),
+        alternate: None,
     };
     let ids = checkout::extract(&from, head, Some(branch)).await?;
     let to = Git {
         program,
         root,
         objects: None,
+        alternate: None,
     };
     mkdir(&root.join("meta/objects"))?;
     mkdir(&root.join("meta/objects/pack"))?;

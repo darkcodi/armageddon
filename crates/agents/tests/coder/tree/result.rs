@@ -9,15 +9,17 @@ use armageddon_agents::{
     },
 };
 
-struct Case {
-    f: Repo,
-    receipt: Receipt,
+pub(super) struct Case {
+    pub(super) f: Repo,
+    pub(super) receipt: Receipt,
     id: RunId,
 }
 
 impl Case {
-    async fn new() -> Self {
-        let f = Repo::new();
+    pub(super) async fn new() -> Self {
+        Self::with(Repo::new()).await
+    }
+    pub(super) async fn with(f: Repo) -> Self {
         let receipt = f.create().await.unwrap();
         Self {
             f,
@@ -25,7 +27,7 @@ impl Case {
             id: RunId::random(),
         }
     }
-    fn current(&self) -> Current<'_> {
+    pub(super) fn current(&self) -> Current<'_> {
         Current {
             root: &self.f.root,
             git: Path::new(GIT),
@@ -46,7 +48,7 @@ impl Case {
             )
             .unwrap()
     }
-    fn start(&self) -> (Run, Editor) {
+    pub(super) fn start(&self) -> (Run, Editor) {
         bind(
             Repo::plan(&self.f.source.current),
             self.lease(),
@@ -54,13 +56,13 @@ impl Case {
         )
         .unwrap()
     }
-    fn parked(&self) -> Result<Parked, Error> {
+    pub(super) fn parked(&self) -> Result<Parked, Error> {
         let c = self.current();
         c.receipt.recover(c.root, c.source, c.binding)
     }
 }
 
-fn answer(editor: &Editor, state: &str) -> Vec<u8> {
+pub(super) fn answer(editor: &Editor, state: &str) -> Vec<u8> {
     serde_json::to_vec(&json!({
         "task":editor.prompt().nonce(),"change":state,"summary":"Private claim",
         "checks":[{"kind":"tests","outcome":"passed"},{"kind":"build","outcome":"failed"}]

@@ -40,7 +40,7 @@ impl From<&Metadata> for Stamp {
 }
 
 #[derive(PartialEq, Eq)]
-pub(super) struct Inventory {
+pub(in crate::git::coder) struct Inventory {
     stamps: BTreeMap<String, Stamp>,
     pub files: BTreeMap<String, FileIdentity>,
 }

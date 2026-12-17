@@ -221,7 +221,8 @@ fn v16_requires_a_strictly_older_registration_and_no_orphaned_attempt() {
 
 #[test]
 fn the_database_refuses_rebinding_approval_and_reservation() {
-    let mut store = world();
+    let mut store = Store::open_in_memory().unwrap();
+    populate(&mut store);
     let id = reply(&mut store, "before");
     let conn = store.connection();
     let approve = "INSERT INTO approvals(idempotency_key,proposal_id,revision,by,at,deadline) VALUES ('key',?1,1,'you',1,2)";

@@ -161,10 +161,92 @@ fn decl(kind: &str, preconditions: &[&str]) -> Value {
     json!({"kind": kind, "label": kind, "preconditions": preconditions})
 }
 
+/// Copy all pages onto a new connection. The caller still runs the store's
+/// normal connection setup, including the current schema version check.
+pub(super) fn copy_database(source: &Store) -> rusqlite::Connection {
+    use rusqlite::backup::{Backup, StepResult};
+
+    let mut conn = rusqlite::Connection::open_in_memory().unwrap();
+    {
+        let backup = Backup::new(source.connection(), &mut conn).unwrap();
+        assert!(matches!(backup.step(-1).unwrap(), StepResult::Done));
+    }
+    conn
+}
+
+/// Migrate the empty database once. Only the backup reads it under the lock.
+/// Every test writes and populates its own database, including fresh keys.
+fn blank() -> Store {
+    use std::sync::{LazyLock, Mutex};
+
+    static EMPTY: LazyLock<Mutex<Store>> =
+        LazyLock::new(|| Mutex::new(Store::open_in_memory().unwrap()));
+    let conn = copy_database(&EMPTY.lock().unwrap());
+    Store::init(conn).unwrap()
+}
+
+#[test]
+fn blank_copies_match_a_new_store_and_own_their_writes() {
+    use workstreams_migration::{columns, rows, schema, tables};
+
+    let fresh = Store::open_in_memory().unwrap();
+    let original = fresh.connection();
+    let a = blank();
+    let b = blank();
+    let copy = a.connection();
+    assert_eq!(schema(copy), schema(original));
+    for table in tables(original) {
+        let cols = columns(original, &table, "main");
+        assert_eq!(
+            rows(copy, &table, &cols),
+            rows(original, &table, &cols),
+            "{table}"
+        );
+    }
+    for name in [
+        "user_version",
+        "journal_mode",
+        "foreign_keys",
+        "synchronous",
+        "busy_timeout",
+    ] {
+        let pragma = |c: &rusqlite::Connection| {
+            c.pragma_query_value(None, name, |r| r.get::<_, rusqlite::types::Value>(0))
+                .unwrap()
+        };
+        assert_eq!(pragma(copy), pragma(original), "{name}");
+    }
+    let error = copy
+        .execute(
+            "INSERT INTO bridge_env VALUES ('absent',0,'NAME',0,'test')",
+            [],
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.sqlite_error().unwrap().extended_code.get(),
+        rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY
+    );
+
+    // Both copies can advance the same counter without touching each other or the template.
+    for (store, last) in [(&a, 1), (&b, 2)] {
+        store
+            .connection()
+            .execute("UPDATE event_changes SET last=?1", [last])
+            .unwrap();
+    }
+    let last = |store: &Store| {
+        store
+            .connection()
+            .query_row("SELECT last FROM event_changes", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    assert_eq!((last(&a), last(&b), last(&blank())), (1, 2, 0));
+}
+
 /// The fixtures' bridges, registered and with their hellos, and every event the cards rest on,
 /// with a message in #checkout-oncall and Sam's request for a review of pay/api!118.
 pub(super) fn world() -> Store {
-    let mut store = Store::open_in_memory().unwrap();
+    let mut store = blank();
     populate(&mut store);
     store
 }

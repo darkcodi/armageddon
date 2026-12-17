@@ -330,6 +330,47 @@ async fn a_draft_refusal_retains_the_checked_report_only() {
     }
 }
 
+/// V43. Slack down on the configured route at finish: core settles with no
+/// destination, the draft is refused for it, and the checked report stays.
+#[tokio::test]
+async fn an_unavailable_channel_at_finish_keeps_the_report_without_a_card() {
+    use armageddon_proto::hello::BridgeState;
+    let (f, finish) = captured(true, SERIES).await;
+    let id = finish.record.id.clone();
+    f.api
+        .store
+        .call(|s| {
+            let slack = "slack".try_into().unwrap();
+            let mut h = s
+                .hellos()?
+                .into_iter()
+                .find(|r| r.bridge == slack)
+                .unwrap()
+                .hello;
+            h.state = BridgeState::Error;
+            h.message = Some("unavailable".into());
+            s.set_hello(&slack, &h, t(31).as_jiff())?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    f.api.changes.take();
+    f.api.incidents().unwrap().finish(finish).await.unwrap();
+    assert!(matches!(
+        f.api.session(id.clone()).await.unwrap().unwrap().state,
+        SessionState::Done { .. }
+    ));
+    let entries = f.api.changes.take_entries(&id).unwrap();
+    assert_eq!(entries.rows.len(), 1);
+    assert!(matches!(&entries.rows.first_key_value().unwrap().1.0.what,
+        EntryWhat::Words { text } if text.ends_with("The on-call channel was unavailable.")));
+    assert!(!f.api.changes.take().proposals);
+    assert!(f.api.changes.take_notices().is_empty());
+    assert_eq!(f.count("SELECT count(*) FROM proposals"), 0);
+    assert_eq!(f.count("SELECT count(*) FROM incident_posts"), 0);
+    f.close().await;
+}
+
 #[tokio::test]
 async fn a_rolled_back_transcript_never_announces_a_card_or_a_success() {
     let (mut f, finish) = captured(true, SERIES).await;

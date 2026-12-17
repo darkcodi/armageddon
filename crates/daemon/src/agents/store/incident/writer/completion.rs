@@ -116,11 +116,13 @@ fn publication(
         hello: &target.hello,
     });
     let result = d.settle(&view, checked, dest)?;
-    // A lost binding invalidates completion. Lack of chartable samples
-    // or an unsafe draft must not erase a verified observation.
+    // Only a lost binding invalidates completion. A missing destination
+    // (the channel unavailable on the same route, which core settles
+    // without one), a lack of chartable samples or an unsafe draft must
+    // not erase a verified observation: the report stays with no card.
     let draft = match result.draft {
         Some(Ok(d)) if guard.clean(d.payload.text.as_str()) => Some(card(d)),
-        Some(Err(DraftError::Changed | DraftError::Destination)) => return None,
+        Some(Err(DraftError::Changed)) => return None,
         _ => None,
     };
     Some(IncidentPublication {

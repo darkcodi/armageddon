@@ -15,6 +15,8 @@ mod common;
 mod investigate;
 #[path = "agents_host/live.rs"]
 mod live;
+#[path = "agents_host/recheck.rs"]
+mod recheck;
 
 use armageddon_agents::McpTool;
 use armageddon_agents::fake::{FakeInference, FakeRuntime, HostAction, Script, Step};

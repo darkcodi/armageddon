@@ -20,7 +20,6 @@ use armageddon_proto::local_api::workstreams::{
 use armageddon_proto::local_api::{Empty, ProposalId};
 use common::api::{Client, Harness, Options, until, url};
 use common::fake::{ActionAnswer, Fake};
-use common::golden;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
@@ -387,12 +386,9 @@ async fn every_m4_method_answers_as_proto_reads_it_and_refuses_as_core_does() {
         .await;
     assert_eq!(code(&e), "invalid_params", "{e}");
     assert!(e["path"].as_str().unwrap().starts_with("payload"), "{e}");
-    // Not served yet: with its golden's params, so it is the method that is refused.
-    for method in ["proposals.recheck"] {
-        let params = golden::load(&format!("methods/{method}.json"))["request"]["params"].clone();
-        let e = a.err(method, params).await;
-        assert_eq!(code(&e), "unknown_method", "{method}: {e}");
-    }
+    // The app can request a recheck, but this daemon has no drafter.
+    let e = a.err("proposals.recheck", json!({"id": p8})).await;
+    assert_eq!(code(&e), "unavailable", "{e}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

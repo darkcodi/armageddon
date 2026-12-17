@@ -287,6 +287,11 @@ impl Client {
         self.write.write_all(bytes).await
     }
 
+    /// No more requests. The client can still receive outstanding answers.
+    pub async fn half_close(&mut self) {
+        self.write.shutdown().await.unwrap();
+    }
+
     /// Sends a request; returns its id.
     pub async fn send(&mut self, method: &str, params: Value) -> u64 {
         let id = self.next;

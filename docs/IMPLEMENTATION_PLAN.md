@@ -142,9 +142,9 @@ protocol/v1/schemas/   generated from proto, committed, checked in CI
 
 | Capability | Covers | Granted to |
 | --- | --- | --- |
-| `read` | Everything you can see | Every client |
+| `read` | Inbox, Activity, workstreams, events, agent sessions, bridge settings with secrets omitted, agent settings and Attention settings | Every client |
 | `operate` | Defer, dismiss, recheck a stale reply, notes, watches, scan now, stop an agent, end focus | The app, `armctl`, the assistant |
-| `decide` | Approve, edit and approve, autonomy, rules, bridges and their secrets; and what lets an agent act or speaks for you: starting one (Investigate, Retry), answering it, a message to it, an Ask question or walkthrough, Open live and Hand back, Settings → Agents. Only the app can change Attention settings, start focus, mark a briefing seen or finish first run | The app only, recognised by peer credentials once, at accept: the peer's uid must be ours, and its executable's path must be the `armageddon` beside the daemon's own (§3.7). A binary deleted since the app started fails |
+| `decide` | Approvals and edits, autonomy, rules, bridges and their secrets, and reading or changing local review project directories. Only the app can start an agent (Investigate, Retry), answer or message it, ask a question or request a walkthrough, open a live session, hand it back, change agent or Attention settings, start Focus, mark a briefing seen or finish first run | The app only, recognised by peer credentials once, at accept. The peer's uid must be ours, and its executable's path must be the `armageddon` beside the daemon's own (§3.7). A binary deleted since the app started fails |
 
 Agents reach the daemon through MCP, with their role's tools (§3.5). `armctl` has no `decide`
 verbs in v1. Processes that run as you are not a hard boundary, so the real guard is the tools:
@@ -172,6 +172,10 @@ event ─▶ ingest: validate, dedupe, revisions, late ─▶ correlate: subject
 - The deadline defaults to approval plus 15 minutes.
 - Before sending, the daemon checks what it already knows (you replied; the MR moved on). If the
   proposal no longer holds, nothing is sent and the card says why.
+- A change report with a different commit on the same bridge, sender and merge request
+  invalidates affected reviews, even across event IDs. An older report cannot replace a
+  newer one. Conflicting heads at the same source time require fresh evidence. Returning
+  to an earlier commit does not restore an invalidated approval.
 - A retry after `failed` needs a new approval and gets a new key.
 - Approvals made by policy (countdown, auto) are recorded as such.
 - The sender is the system and optional account id in the accepted hello. A change to

@@ -1,10 +1,14 @@
 //! Current stored facts and scripted selections. No model or bridge.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
+mod common;
+#[path = "commitments/inference.rs"]
+mod inference;
 use std::borrow::Cow;
 
 use armageddon_agents::playbook::commitments::{
-    Candidate, Error, Evidence, MAX_MESSAGES, Prepared, Reply, Source, prepare,
+    Candidate, Error, Evidence, MAX_MESSAGES, Prepared, Reply, Source, batch_identity,
+    checked_recipient, prepare, prepare_batches,
 };
 use armageddon_proto::{
     ActionOutcome, ActionStatus, BridgeId, EventKind, OpaqueId, ScopeId, System, TextFormat,
@@ -145,6 +149,29 @@ fn pay_42_uses_the_sent_reply_and_dana_not_the_thread_root() {
     };
     assert!(one(with(None).unwrap()).to.is_none());
     let p = with(Some(proof())).unwrap();
+    let row = Evidence {
+        reply: Some(proof()),
+        ..f.row(&message)
+    };
+    assert_eq!(
+        checked_recipient(&f.source(), &row, &TimeZone::UTC, mask),
+        target.event.actor
+    );
+    assert!(with(None).unwrap().batch().digest != p.batch().digest);
+    let mut stale = message.clone();
+    stale.event.deleted = true;
+    assert!(
+        checked_recipient(
+            &f.source(),
+            &Evidence {
+                reply: Some(proof()),
+                ..f.row(&stale)
+            },
+            &TimeZone::UTC,
+            mask
+        )
+        .is_none()
+    );
     for private in [
         "U0ZZZ",
         "private",
@@ -225,7 +252,12 @@ fn pay_42_uses_the_sent_reply_and_dana_not_the_thread_root() {
             ..proof()
         },
     ] {
-        assert!(matches!(with(Some(invalid)), Err(Error::Empty)));
+        let row = Evidence {
+            reply: Some(invalid),
+            ..f.row(&message)
+        };
+        assert!(checked_recipient(&f.source(), &row, &TimeZone::UTC, mask).is_none());
+        assert!(matches!(with(row.reply), Err(Error::Empty)));
     }
     let edit = sent(&payload.text.as_str().replace("reviewed", "merged"));
     let c = one(f.batch(&[edit]).unwrap());
@@ -531,4 +563,106 @@ fn the_model_cannot_shorten_or_reassign_the_pay_42_promise() {
     let mut items = data(&p);
     items[0]["quote"] = json!("I'll have it reviewed by Wednesday end of day.");
     assert!(matches!(choose(p, items), Err(Error::Answer)));
+}
+
+#[test]
+fn split_on_encoded_bytes_keep_neighbors_and_recheck_only_the_ordered_members() {
+    let f = Facts::new();
+    let text = format!("I'll review {} tomorrow.", "🦀".repeat(478));
+    let mut messages = burst(MAX_MESSAGES, &text);
+    messages[2].event.text = sent(&text.replace("review", "reviews")).event.text;
+    messages[14].event.text = sent("I'll review SECRET tomorrow.").event.text;
+    let expected: Vec<_> = messages
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !matches!(i, 2 | 14))
+        .map(|(_, m)| (m.event.id.clone(), m.revision))
+        .collect();
+    let rows: Vec<_> = messages.iter().map(|m| f.row(m)).collect();
+    let batches = prepare_batches(&f.source(), &rows, &TimeZone::UTC, mask).unwrap();
+    assert_eq!(batches.len(), 2);
+    assert_eq!(
+        batches
+            .iter()
+            .flat_map(|b| b.batch().members.iter().cloned())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    for p in batches {
+        assert!(p.prompt().data().unwrap().len() <= 32 * 1024);
+        let selected: Vec<_> = p
+            .batch()
+            .members
+            .iter()
+            .map(|(id, _)| f.row(messages.iter().find(|m| &m.event.id == id).unwrap()))
+            .collect();
+        let id = batch_identity(&f.source(), &selected, &TimeZone::UTC, mask).unwrap();
+        assert!(p.batch() == &id);
+        let again = prepare(&f.source(), &selected, &TimeZone::UTC, mask).unwrap();
+        assert!(again.batch() == &id);
+        assert_ne!(again.prompt().nonce(), p.prompt().nonce());
+        assert_ne!(data(&p)[0]["handle"], data(&again)[0]["handle"]);
+        let answer = data(&p);
+        assert_eq!(choose(p, answer).unwrap().len(), selected.len());
+    }
+    let mut bad = rows;
+    bad[MAX_MESSAGES - 1] = f.row(&messages[0]);
+    assert!(matches!(
+        prepare_batches(&f.source(), &bad, &TimeZone::UTC, mask),
+        Err(Error::Source)
+    ));
+}
+
+#[test]
+fn identity_binds_words_order_registration_and_calendar_even_without_a_revision_change() {
+    let f = Facts::new();
+    let mut events = burst(2, SIMPLE);
+    let id = |events: &[FoundEvent]| {
+        let rows: Vec<_> = events.iter().map(|e| f.row(e)).collect();
+        batch_identity(&f.source(), &rows, &TimeZone::UTC, mask)
+    };
+    let first = id(&events).unwrap();
+    events.reverse();
+    assert_ne!(id(&events).unwrap().digest, first.digest);
+    events.reverse();
+    let old: Vec<_> = events
+        .iter()
+        .map(|m| Evidence {
+            registration: OLD,
+            ..f.row(m)
+        })
+        .collect();
+    let other = Source {
+        registration: OLD,
+        ..f.source()
+    };
+    assert_ne!(
+        batch_identity(&other, &old, &TimeZone::UTC, mask)
+            .unwrap()
+            .digest,
+        first.digest
+    );
+    let zone = TimeZone::posix("EST5").unwrap();
+    let rows = [f.row(&events[0]), f.row(&events[1])];
+    assert_ne!(
+        batch_identity(&f.source(), &rows, &zone, mask)
+            .unwrap()
+            .digest,
+        first.digest
+    );
+    events[0].event.text = sent("I'll merge PAY-42 by Wednesday.").event.text;
+    assert_ne!(id(&events).unwrap().digest, first.digest);
+    events[0].event.text = sent("I'll review SECRET tomorrow.").event.text;
+    assert!(id(&events).is_err());
+    events[1].event.deleted = true;
+    assert!(
+        prepare_batches(
+            &f.source(),
+            &[f.row(&events[0]), f.row(&events[1])],
+            &TimeZone::UTC,
+            mask
+        )
+        .unwrap()
+        .is_empty()
+    );
 }

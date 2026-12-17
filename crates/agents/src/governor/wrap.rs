@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use super::day::{Micros, micros};
 use super::{Governor, Outcome, Permit, RunId, Waiting};
 use crate::model::{AgentEvent, Role, RuntimeCaps, SessionId};
+use crate::playbook::commitments::{CommitmentRequest, Completed, ExtractError};
 use crate::playbook::reply::{RedraftError, RedraftRequest};
 use crate::runtime::{
     AgentRuntime, BoxFuture, Generated, Inference, InferenceError, RuntimeError, SessionHandle,
@@ -41,6 +42,36 @@ impl Drop for Unused {
 }
 
 impl<I: Inference> Inference for GovernedInference<I> {
+    fn commitments(
+        &self,
+        request: CommitmentRequest,
+    ) -> BoxFuture<'_, Result<Completed, ExtractError>> {
+        Box::pin(async move {
+            let permit = self
+                .governor
+                .permit(Role::Summarize, request.budget())
+                .await
+                .map_err(|e| match e {
+                    super::Refused::Ledger(_) => ExtractError::Unavailable,
+                    _ => ExtractError::Refused,
+                })?;
+            let id = permit.id().clone();
+            let mut held = Unused(Some(permit));
+            let (admitted, prepared, running) = request.preflight(id).await?;
+            let permit = held.0.take().ok_or(ExtractError::Unavailable)?;
+            let result = self.inner.admitted_commitments(admitted).await;
+            finish_call(permit, &result)
+                .await
+                .map_err(|_| ExtractError::Settlement)?;
+            let bytes = serde_json::to_vec(&result?.value).map_err(|_| ExtractError::Answer)?;
+            let candidates = prepared.finish(&bytes).map_err(|_| ExtractError::Answer)?;
+            Ok(Completed {
+                running,
+                candidates,
+            })
+        })
+    }
+
     fn redraft_json(
         &self,
         request: RedraftRequest,
@@ -58,7 +89,7 @@ impl<I: Inference> Inference for GovernedInference<I> {
             let admitted = request.preflight().await?;
             let permit = held.0.take().ok_or(RedraftError::Unavailable)?;
             let result = self.inner.admitted_redraft(admitted).await;
-            finish_call(permit, &result).await;
+            let _ = finish_call(permit, &result).await;
             result.map_err(Into::into)
         })
     }
@@ -77,13 +108,16 @@ impl<I: Inference> Inference for GovernedInference<I> {
                 .await
                 .map_err(InferenceError::Refused)?;
             let r = self.inner.generate_json(req, schema).await;
-            finish_call(permit, &r).await;
+            let _ = finish_call(permit, &r).await;
             r
         })
     }
 }
 
-async fn finish_call(permit: Permit, r: &Result<Generated<Value>, InferenceError>) {
+async fn finish_call(
+    permit: Permit,
+    r: &Result<Generated<Value>, InferenceError>,
+) -> Result<(), super::LedgerError> {
     let outcome = match r {
         Ok(g) => Outcome::Ran { cost: g.cost_usd },
         // Nothing ran: a missing or signed-out `claude` doesn't spend the day.
@@ -91,7 +125,7 @@ async fn finish_call(permit: Permit, r: &Result<Generated<Value>, InferenceError
         Err(e) => Outcome::Failed { cost: e.cost_usd() },
     };
     // A charge that can't be written still counts in the governor.
-    let _ = permit.finish(outcome).await;
+    permit.finish(outcome).await
 }
 
 /// An [`AgentRuntime`] whose sessions each hold a permit for as long as their process

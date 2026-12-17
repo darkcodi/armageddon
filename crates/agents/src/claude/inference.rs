@@ -284,7 +284,61 @@ fn tail(bytes: &[u8]) -> String {
         .to_owned()
 }
 
+/// Before decoding into Value can erase duplicates, require a single
+/// successful envelope and typed selection. Other callers retain the
+/// ordinary inference decoder, including its exit and version behavior.
+fn commitment_result(raw: RawCall) -> Result<Generated<Value>, InferenceError> {
+    #[derive(serde::Deserialize)]
+    struct Envelope {
+        #[serde(rename = "type")]
+        kind: String,
+        subtype: String,
+        is_error: bool,
+        #[serde(default)]
+        errors: Vec<serde::de::IgnoredAny>,
+        #[serde(default)]
+        permission_denials: Vec<serde::de::IgnoredAny>,
+        startup_failure_reason: Option<serde::de::IgnoredAny>,
+        total_cost_usd: Option<f64>,
+        #[serde(rename = "structured_output")]
+        _answer: crate::playbook::commitments::Answer,
+    }
+    // A bounded selection plus the ordinary Claude result fields. Refuse
+    // before parsing anything close to the shared driver's truncation cap.
+    if raw.stdout.len() > 256 * 1024 {
+        return Err(InferenceError::NoOutput { cost_usd: None });
+    }
+    let clean = raw.code == Some(0)
+        && serde_json::from_slice::<Envelope>(&raw.stdout).is_ok_and(|v| {
+            v.kind == "result"
+                && v.subtype == "success"
+                && !v.is_error
+                && v.errors.is_empty()
+                && v.permission_denials.is_empty()
+                && v.startup_failure_reason.is_none()
+                && v.total_cost_usd.is_none_or(|usd| usd >= 0.0)
+        });
+    let generated = read_result(&raw.stdout, &[], raw.code)?;
+    if !clean {
+        return Err(InferenceError::NoOutput {
+            cost_usd: generated.cost_usd,
+        });
+    }
+    Ok(generated)
+}
+
 impl Inference for ClaudeInference {
+    fn admitted_commitments(
+        &self,
+        admitted: crate::playbook::commitments::AdmittedCommitments,
+    ) -> BoxFuture<'_, Result<Generated<Value>, InferenceError>> {
+        Box::pin(async move {
+            let (req, schema) = admitted.into_parts();
+            let launch = self.launch(&req, &schema)?;
+            commitment_result(run_launch(&launch, req.prompt.into_bytes(), req.timeout).await?)
+        })
+    }
+
     fn generate_json(
         &self,
         req: InferenceRequest,

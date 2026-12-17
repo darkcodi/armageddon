@@ -549,6 +549,14 @@ impl Inference for FakeInference {
         Box::pin(async move { r })
     }
 
+    fn admitted_commitments(
+        &self,
+        admitted: crate::playbook::commitments::AdmittedCommitments,
+    ) -> BoxFuture<'_, Answer> {
+        let (req, schema) = admitted.into_parts();
+        self.generate_json(req, schema)
+    }
+
     fn admitted_redraft(
         &self,
         admitted: crate::playbook::reply::AdmittedRedraft,

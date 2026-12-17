@@ -9,6 +9,9 @@ use serde_json::Value;
 use tokio::sync::{mpsc, oneshot};
 
 use crate::model::{AgentEvent, PermissionAnswer, RequestId, RuntimeCaps, Usage};
+use crate::playbook::commitments::{
+    AdmittedCommitments, CommitmentRequest, Completed, ExtractError,
+};
 use crate::playbook::reply::{AdmittedRedraft, RedraftError, RedraftRequest};
 use crate::spec::{InferenceRequest, SessionSpec, SpecError};
 
@@ -84,6 +87,25 @@ pub trait AgentRuntime: Send + Sync {
 /// One structured call: Claude now, others later. Object-safe; [`generate`] is the typed
 /// way in.
 pub trait Inference: Send + Sync {
+    /// Only the governor can forward a selection after its durable claim.
+    fn commitments(
+        &self,
+        _request: CommitmentRequest,
+    ) -> BoxFuture<'_, Result<Completed, ExtractError>> {
+        Box::pin(async { Err(ExtractError::Refused) })
+    }
+
+    fn admitted_commitments(
+        &self,
+        _request: AdmittedCommitments,
+    ) -> BoxFuture<'_, Result<Generated<Value>, InferenceError>> {
+        Box::pin(async {
+            Err(InferenceError::Spawn(
+                "commitment backend unavailable".into(),
+            ))
+        })
+    }
+
     /// Only a governed inference accepts a playbook's redraft request.
     fn redraft_json(
         &self,

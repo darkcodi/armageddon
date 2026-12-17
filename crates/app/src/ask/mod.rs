@@ -32,6 +32,8 @@ struct Chip {
 pub(super) struct Panel {
     local: deferrals::Local,
     open: bool,
+    // A stable home for the keyboard while the composer or Retry disappears.
+    focus: FocusHandle,
     previous: Option<FocusHandle>,
     input: Entity<InputState>,
     chip: Option<Chip>,
@@ -79,6 +81,7 @@ impl Panel {
         Self {
             local: deferrals::Local::default(),
             open: false,
+            focus: cx.focus_handle(),
             previous: None,
             input,
             chip: None,
@@ -189,7 +192,7 @@ impl Shell {
         if !panel.sending && panel.pending.is_none() {
             panel.input.focus_handle(cx).focus(w, cx)
         } else {
-            self.focus.focus(w, cx)
+            panel.focus.focus(w, cx)
         }
         self.sync_ask(cx);
         if let Some(panel) = &mut self.ask {
@@ -253,6 +256,22 @@ impl Shell {
             }
             cx.stop_propagation();
         } else if self.ask_open() && w.context_stack().iter().any(|c| c.contains("AskPanel")) {
+            // The shell's Search binding excludes text editors. Ask can hand
+            // focus back and forth with Search without giving up the draft.
+            if k.key == "k"
+                && k.modifiers == gpui::Modifiers::secondary_key(cx)
+                && self
+                    .ask
+                    .as_ref()
+                    .is_some_and(|p| p.input.focus_handle(cx).is_focused(w))
+            {
+                cx.stop_propagation();
+                w.prevent_default();
+                if !e.is_held && w.is_window_active() {
+                    self.show_palette(&ShowPalette, w, cx);
+                }
+                return;
+            }
             if let Some(p) = &mut self.ask {
                 p.held = e.is_held;
             }

@@ -140,6 +140,11 @@ const PERIOD: &str = if cfg!(target_os = "macos") {
 } else {
     "ctrl-."
 };
+const SEARCH: &str = if cfg!(target_os = "macos") {
+    "cmd-k"
+} else {
+    "ctrl-k"
+};
 const LOOKUP: &str = "agents.assistant";
 fn empty(f: &FakeDaemon) {
     f.answer_with(LOOKUP, Response::ok(0, &json!({})).unwrap());
@@ -252,6 +257,172 @@ fn keep_selection_and_draft_until_explicitly_cleared(cx: &mut TestAppContext) {
         json!({"turn":"question","text":"What changed?","selection":{"selection":"none"}})
     );
     assert!(a.get("expected_session").is_none());
+}
+
+fn check_shortcuts(r: &Rig, cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes(SEARCH);
+    assert!(cx.debug_bounds("palette").is_some());
+    cx.simulate_keystrokes("escape");
+    assert!(cx.debug_bounds("palette").is_none());
+    key(cx, PERIOD, false);
+    assert!(!r.shell.read_with(cx, |s, _| s.ask_open()));
+    key(cx, PERIOD, false);
+    assert!(r.shell.read_with(cx, |s, _| s.ask_open()));
+}
+
+#[gpui::test]
+fn clearing_search_context_keeps_the_editable_draft_and_shortcuts(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, empty);
+    cx.simulate_resize(size(px(1024.), px(680.)));
+    let inbox = r.shell.read_with(cx, |s, _| s.inbox.clone());
+    let list = inbox.read_with(cx, |i, _| i.list_focus());
+    cx.update(|w, cx| list.focus(w, cx));
+    wait(cx, |cx| {
+        r.shell.read_with(cx, |s, cx| s.ask_context(cx).is_some())
+    });
+    cx.simulate_keystrokes(SEARCH);
+    assert!(cx.debug_bounds("palette").is_some());
+    cx.simulate_input("PAY-42");
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_millis(200));
+    wait(cx, |cx| cx.debug_bounds("palette-row-0").is_some());
+    click(cx, "palette-ask");
+    assert!(cx.debug_bounds("ask-clear").is_some());
+    click(cx, "ask-clear");
+    assert!(cx.debug_bounds("ask-clear").is_none());
+    let input = r.panel(cx, |p, cx| p.input.focus_handle(cx));
+    assert!(cx.update(|w, _| input.is_focused(w)));
+    cx.simulate_keystrokes("end");
+    cx.simulate_input("?");
+    check_shortcuts(&r, cx);
+    assert!(r.panel(cx, |p, cx| p.chip.is_none()
+        && p.input.read(cx).value() == "PAY-42?"));
+    assert!(r.requests(ASK).is_empty());
+}
+
+#[gpui::test]
+fn keyboard_removal_returns_to_the_composer(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, empty);
+    r.start(cx);
+    r.type_question(cx);
+    key(cx, "shift-tab", false);
+    key(cx, "enter", false);
+    assert!(cx.debug_bounds("ask-clear").is_none());
+    let input = r.panel(cx, |p, cx| p.input.focus_handle(cx));
+    assert!(cx.update(|w, _| input.is_focused(w)));
+    key(cx, PERIOD, false);
+    assert!(!r.shell.read_with(cx, |s, _| s.ask_open()));
+    assert!(r.requests(ASK).is_empty());
+}
+
+#[gpui::test]
+fn unavailable_keeps_the_question_without_naming_a_bridge(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        empty(f);
+        f.answer_with(
+            ASK,
+            Response::error(0, ApiError::new(ApiErrorCode::Unavailable, "private")),
+        );
+    });
+    r.start(cx);
+    r.type_question(cx);
+    click(cx, "ask-clear");
+    click(cx, "ask-submit");
+    wait(cx, |cx| r.panel(cx, |p, _| p.error.is_some()));
+    assert_eq!(
+        r.panel(cx, |p, _| p.error),
+        Some("Ask is unavailable right now.")
+    );
+    assert!(r.panel(cx, |p, cx| p.pending.is_none()
+        && p.input.read(cx).value() == "What changed?"));
+    key(cx, "enter", true);
+    check_shortcuts(&r, cx);
+    let calls = r.requests(ASK);
+    assert_eq!(calls.len(), 1);
+    assert_eq!(
+        calls[0].params["turn"]["selection"],
+        json!({"selection":"none"})
+    );
+}
+
+#[gpui::test]
+fn send_retains_panel_keys_and_a_late_receipt_leaves_search_alone(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        session(f, "idle");
+        f.silence(ASK);
+    });
+    r.start(cx);
+    r.type_question(cx);
+    click(cx, "ask-submit");
+    wait(cx, |_| r.requests(ASK).len() == 1);
+    key(cx, "enter", true);
+    assert!(cx.update(|w, _| w.context_stack().iter().any(|c| c.contains("AskPanel"))));
+    cx.simulate_keystrokes(SEARCH);
+    assert!(cx.debug_bounds("palette").is_some());
+    let focus = cx.update(|w, cx| w.focused(cx).unwrap());
+    let call = &r.requests(ASK)[0];
+    r.send(json!({"id":call.id,"result":{"session":ID,"entry":entry(12,"you","What changed?")}}));
+    wait(cx, |cx| r.panel(cx, |p, _| p.pending.is_none()));
+    assert!(cx.update(|w, _| focus.is_focused(w)));
+    cx.simulate_keystrokes("escape");
+    key(cx, PERIOD, false);
+    assert!(!r.shell.read_with(cx, |s, _| s.ask_open()));
+    assert_eq!(r.requests(ASK).len(), 1);
+}
+
+#[gpui::test]
+fn late_refusal_preserves_focus_outside_the_docked_panel(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        empty(f);
+        f.silence(ASK);
+    });
+    r.start(cx);
+    r.type_question(cx);
+    key(cx, "enter", false);
+    wait(cx, |_| r.requests(ASK).len() == 1);
+    let list = r.shell.read_with(cx, |s, cx| s.inbox.read(cx).list_focus());
+    cx.update(|w, cx| list.focus(w, cx));
+    r.send(json!(Response::error(
+        r.requests(ASK)[0].id,
+        ApiError::new(ApiErrorCode::Unavailable, "private")
+    )));
+    wait(cx, |cx| r.panel(cx, |p, _| p.error.is_some()));
+    assert!(cx.update(|w, _| list.is_focused(w)));
+    assert!(r.panel(cx, |p, cx| p.input.read(cx).value() == "What changed?"));
+    assert_eq!(r.requests(ASK).len(), 1);
+}
+
+#[gpui::test]
+fn unavailable_after_loss_keeps_shortcuts_and_the_exact_frozen_turn(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        session(f, "idle");
+        f.silence(ASK);
+    });
+    lose_question(&r, cx);
+    let original = r.requests(ASK)[0].params.clone();
+    r.fake.answer_with(
+        ASK,
+        Response::error(0, ApiError::new(ApiErrorCode::Unavailable, "private")),
+    );
+    cx.executor().advance_clock(Duration::from_secs(2));
+    wait(cx, |cx| r.panel(cx, |p, cx| p.read.current(cx).is_some()));
+    check_shortcuts(&r, cx);
+    wait(cx, |cx| r.panel(cx, |p, cx| p.read.current(cx).is_some()));
+    assert_eq!(r.requests(ASK).len(), 1);
+    click(cx, "ask-submit");
+    wait(cx, |cx| r.panel(cx, |p, _| p.error.is_some() && !p.sending));
+    assert_eq!(
+        r.panel(cx, |p, _| p.error),
+        Some("Ask is unavailable right now. Delivery is still uncertain.")
+    );
+    key(cx, "enter", true);
+    check_shortcuts(&r, cx);
+    assert!(cx.debug_bounds("ask-discard").is_some());
+    assert_eq!(r.panel(cx, |p, _| json!(p.pending)), original);
+    assert!(r.panel(cx, |p, cx| p.input.read(cx).value() == "What changed?"));
+    let calls = r.requests(ASK);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].params, original);
 }
 #[gpui::test]
 fn only_an_explicit_turn_uses_the_exact_revision_and_session(cx: &mut TestAppContext) {

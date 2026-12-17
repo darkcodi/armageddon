@@ -184,6 +184,10 @@ impl Shell {
         }
         let Some(panel) = &mut self.ask else { return };
         let connection = panel.read.connection;
+        let visit = panel.visit;
+        if panel.focus.contains_focused(w, cx) {
+            panel.focus.focus(w, cx);
+        }
         panel.walk = None;
         panel.route += 1;
         panel.sending = true;
@@ -233,14 +237,25 @@ impl Shell {
                         if !retry && (unknown || refused(&e)) {
                             p.pending = None;
                             p.input.update(cx, |i, cx| i.set_disabled(false, cx));
-                            p.error = Some(crate::api::words::call_error(&e));
+                            p.error = Some(refusal(&e, false));
                         } else if retry && refused(&e) {
-                            p.error = Some("Retry refused. Original delivery is still uncertain.");
+                            p.error = Some(refusal(&e, true));
                         }
                     }
                     // Malformed success, timeouts and lost replies all keep
                     // the original request frozen. Only Retry can resend it.
                     Ok(_) => {}
+                }
+                // Restore typing only if this visit still owns the keyboard.
+                if let Some(p) = &s.ask
+                    && p.open
+                    && p.visit == visit
+                    && p.pending.is_none()
+                    && p.evidence.is_none()
+                    && w.is_window_active()
+                    && p.focus.is_focused(w)
+                {
+                    p.input.focus_handle(cx).focus(w, cx);
                 }
                 cx.notify();
             });
@@ -309,6 +324,19 @@ fn matches_turn(receipt: &AskReceipt, request: &Ask) -> bool {
             AskTurn::Question{text,..} => text.as_str(),
             AskTurn::Walkthrough{..} => WALK_TEXT,
         })
+}
+
+fn refusal(e: &CallError, retry: bool) -> &'static str {
+    match (e, retry) {
+        (CallError::Api(a), true) if a.code == ApiErrorCode::Unavailable => {
+            "Ask is unavailable right now. Delivery is still uncertain."
+        }
+        (CallError::Api(a), false) if a.code == ApiErrorCode::Unavailable => {
+            "Ask is unavailable right now."
+        }
+        (_, true) => "Retry refused. Original delivery is still uncertain.",
+        (_, false) => crate::api::words::call_error(e),
+    }
 }
 
 pub(super) fn refused(e: &CallError) -> bool {

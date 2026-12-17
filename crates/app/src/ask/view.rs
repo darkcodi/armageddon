@@ -46,6 +46,7 @@ impl Shell {
             .id("ask-panel")
             .debug_selector(|| "ask-panel".into())
             .key_context("AskPanel")
+            .track_focus(&p.focus)
             .tab_group()
             .tab_index(4)
             .tab_stop(false)
@@ -135,7 +136,7 @@ impl Shell {
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.secondary_hover))
                                     .child(icon("x", 12, muted))
-                                    .on_click(cx.listener(move |s, _, _, cx| {
+                                    .on_click(cx.listener(move |s, _, w, cx| {
                                         if let Some(p) = &mut s.ask
                                             && p.open
                                             && p.visit == stamp.visit
@@ -143,6 +144,7 @@ impl Shell {
                                         {
                                             p.chip = None;
                                             p.walk = None;
+                                            p.input.focus_handle(cx).focus(w, cx);
                                             cx.notify()
                                         }
                                     })),

@@ -1,5 +1,6 @@
 //! A private Ask conversation. Pass --working to show the in-progress turn.
 //! With --uncertain, sending a question produces no confirmed receipt.
+//! With --unavailable, the assistant refuses a question without starting a turn.
 //! Use --walkthrough with the pay/api review selected.
 #![allow(clippy::unwrap_used)]
 
@@ -12,7 +13,7 @@ use armageddon::{
     shell::Shell,
     theme,
 };
-use armageddon_proto::local_api::Response;
+use armageddon_proto::local_api::wire::{ApiError, ApiErrorCode, Response};
 use gpui::AppContext as _;
 use gpui_component::Root;
 use serde_json::json;
@@ -23,11 +24,14 @@ fn main() {
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
     let now = "2026-12-15T11:24:00Z".parse().unwrap();
     let working = std::env::args().any(|a| a == "--working");
-    if std::env::args().any(|a| a == "--uncertain") {
-        use armageddon_proto::local_api::wire::{ApiError, ApiErrorCode};
+    if let Some(code) = std::env::args().find_map(|arg| match arg.as_str() {
+        "--uncertain" => Some(ApiErrorCode::Internal),
+        "--unavailable" => Some(ApiErrorCode::Unavailable),
+        _ => None,
+    }) {
         fake.answer_with(
             "agents.ask",
-            Response::error(0, ApiError::new(ApiErrorCode::Internal, "fixture")),
+            Response::error(0, ApiError::new(code, "fixture")),
         );
     }
     let session = "ses_01JFN00000000000ASSISTANT1";

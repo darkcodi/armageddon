@@ -207,7 +207,7 @@ fn select_work(
     after: i64,
     through: i64,
     select: &dyn Fn(&IntakeEvent) -> bool,
-    messages: bool,
+    include_work: bool,
 ) -> Result<WorkQueued, AgentsError> {
     let mut stmt = tx.prepare_cached(&RANGE.replace("{EVENT_COLUMNS}", EVENT_COLUMNS))?;
     let mut rows = stmt.query(params![after, through, MAX_INTAKE_BATCH + 1])?;
@@ -224,7 +224,7 @@ fn select_work(
         {
             picks.reviews.push(id);
         }
-        if messages {
+        if include_work {
             picks.commitments |= commitments::select(tx, e.seq)?;
             picks.fixes |= crate::store::fixes::intake::select(tx, e.seq)?;
         }
@@ -274,7 +274,7 @@ impl Store {
     }
 
     /// Select from the full committed range, including own messages
-    /// dropped by triage. The callback chooses reviews only.
+    /// and passing pipelines dropped by triage. The callback chooses reviews only.
     pub fn record_triage_with_work(
         &mut self,
         w: &TriageWrite,
@@ -287,7 +287,7 @@ impl Store {
         &mut self,
         w: &TriageWrite,
         select: Option<&dyn Fn(&IntakeEvent) -> bool>,
-        messages: bool,
+        include_work: bool,
     ) -> Result<WorkQueued, AgentsError> {
         if w.record.len() > MAX_RECORD_BYTES {
             return Err(invalid(
@@ -324,7 +324,7 @@ impl Store {
             ));
         }
         let picks = if let Some(select) = select {
-            select_work(&tx, after, w.through, select, messages)?
+            select_work(&tx, after, w.through, select, include_work)?
         } else {
             WorkQueued::default()
         };

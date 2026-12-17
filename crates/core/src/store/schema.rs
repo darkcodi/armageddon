@@ -2079,8 +2079,11 @@ CREATE TABLE fix_intake (
  CHECK(waiting IS NULL OR waiting IS change_id OR waiting IS ticket_id)
 ) STRICT;
 CREATE INDEX fix_stage ON fix_intake(stage,seq);
-CREATE INDEX fix_mr ON fix_intake(gitlab,change_ref);
-CREATE INDEX fix_issue ON fix_intake(jira,ticket);
+-- Ingestion visits only still-relevant rows for this MR or ticket.
+CREATE INDEX fix_mr ON fix_intake(gitlab,change_ref)
+ WHERE stage NOT IN ('stale','failed','expired');
+CREATE INDEX fix_issue ON fix_intake(jira,ticket)
+ WHERE stage NOT IN ('stale','failed','expired');
 CREATE INDEX fix_stream ON fix_intake(workstream);
 CREATE INDEX fix_opened ON fix_intake(opening_seq);
 CREATE INDEX fix_observed ON fix_intake(ticket_seq);
@@ -2139,16 +2142,16 @@ END;
 
 -- Latch exact evidence changes, including metadata-only refreshes.
 CREATE TRIGGER fix_refresh AFTER UPDATE OF event ON events
-WHEN OLD.kind IN ('pipeline.succeeded','change.opened') OR OLD.kind GLOB 'ticket.*'
-BEGIN
- UPDATE fix_intake SET stage='stale',waiting=NULL
- WHERE (seq=OLD.change_seq OR opening_seq=OLD.change_seq OR ticket_seq=OLD.change_seq)
- AND stage NOT IN ('stale','failed','expired')
+WHEN (OLD.kind IN ('pipeline.succeeded','change.opened') OR OLD.kind GLOB 'ticket.*')
  AND (NEW.change_seq<>OLD.change_seq OR NEW.link_source IS NOT OLD.link_source
   OR NEW.subject<>OLD.subject OR NEW.scope IS NOT OLD.scope OR NEW.occurred_at<>OLD.occurred_at
   OR NEW.request_id IS NOT OLD.request_id
   OR json_extract(NEW.event,'$.refs','$.fields','$.truncated','$.actor.id','$.actor.is_me','$.actor.is_bot','$.edited_at')
-   IS NOT json_extract(OLD.event,'$.refs','$.fields','$.truncated','$.actor.id','$.actor.is_me','$.actor.is_bot','$.edited_at'));
+   IS NOT json_extract(OLD.event,'$.refs','$.fields','$.truncated','$.actor.id','$.actor.is_me','$.actor.is_bot','$.edited_at'))
+BEGIN
+ UPDATE fix_intake SET stage='stale',waiting=NULL
+ WHERE (seq=OLD.change_seq OR opening_seq=OLD.change_seq OR ticket_seq=OLD.change_seq)
+ AND stage NOT IN ('stale','failed','expired');
 END;
 
 -- At most one active explicitly selected pair. Both link insertion
@@ -2162,7 +2165,7 @@ BEGIN
    SELECT f.seq FROM workstream_links g JOIN fix_intake f ON f.gitlab=g.source_bridge AND f.change_ref=g.ref
     JOIN workstream_links j ON j.workstream_id=g.workstream_id AND j.ref=f.ticket
    WHERE g.workstream_id=NEW.workstream_id AND g.source_identity=f.gitlab_source AND j.source_bridge IS NOT NULL
-    AND (g.ref=NEW.ref OR j.ref=NEW.ref) AND f.workstream<>g.workstream_id)
+    AND f.stage NOT IN ('stale','failed','expired') AND (g.ref=NEW.ref OR j.ref=NEW.ref) AND f.workstream<>g.workstream_id)
  AND stage NOT IN ('stale','failed','expired');
 END;
 CREATE TRIGGER fix_pair_state AFTER UPDATE OF state ON workstreams
@@ -2175,7 +2178,7 @@ BEGIN
    SELECT f.seq FROM workstream_links g JOIN fix_intake f ON f.gitlab=g.source_bridge AND f.change_ref=g.ref
     JOIN workstream_links j ON j.workstream_id=g.workstream_id AND j.ref=f.ticket
    WHERE g.workstream_id=NEW.id AND g.source_identity=f.gitlab_source AND j.source_bridge IS NOT NULL
-     AND f.workstream<>g.workstream_id)
+     AND f.stage NOT IN ('stale','failed','expired') AND f.workstream<>g.workstream_id)
  AND stage NOT IN ('stale','failed','expired');
 END;
 "#;

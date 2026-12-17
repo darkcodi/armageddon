@@ -18,13 +18,13 @@ const OBSERVE: &str = "INSERT INTO fix_pipelines(gitlab,change_ref,source,at,win
  OR (excluded.at=at AND winner IS NOT NULL AND winner<>excluded.winner)";
 
 const INVALID_PIPELINE: &str = "UPDATE fix_intake SET stage='stale',waiting=NULL
- WHERE gitlab=?1 AND change_ref=?2 AND stage NOT IN ('stale','expired','failed')
+ WHERE gitlab=?1 AND change_ref=?2 AND stage NOT IN ('stale','failed','expired')
  AND seq IS NOT (SELECT winner FROM fix_pipelines WHERE gitlab=?1 AND change_ref=?2)";
 
 // The V30 head update has already ignored older observations and
 // accounted for contrary reports on the same clock tick.
-const INVALID_CHANGE:&str="UPDATE fix_intake AS f SET stage='stale',waiting=NULL
- WHERE gitlab=?1 AND change_ref=?2 AND stage NOT IN ('stale','expired','failed')
+const INVALID_CHANGE: &str = "UPDATE fix_intake AS f SET stage='stale',waiting=NULL
+ WHERE gitlab=?1 AND change_ref=?2 AND stage NOT IN ('stale','failed','expired')
  AND (NOT EXISTS(SELECT 1 FROM change_heads h WHERE h.bridge_id=f.gitlab AND h.subject=f.change_ref
        AND h.link_source=f.gitlab_source AND h.sha=f.head)
   OR EXISTS(SELECT 1 FROM events e WHERE e.bridge_id=f.gitlab AND e.subject=f.change_ref
@@ -36,13 +36,13 @@ const INVALID_CHANGE:&str="UPDATE fix_intake AS f SET stage='stale',waiting=NULL
        AND e.occurred_at>=(SELECT occurred_at FROM events WHERE change_seq=f.opening_seq)))";
 
 const INVALID_TICKET: &str = "UPDATE fix_intake SET stage='stale',waiting=NULL
- WHERE jira=?1 AND ticket=?2 AND stage NOT IN ('stale','expired','failed')
+ WHERE jira=?1 AND ticket=?2 AND stage NOT IN ('stale','failed','expired')
  AND ?3>=(SELECT occurred_at FROM events WHERE change_seq=seq)
  AND ?4<>(SELECT id FROM events WHERE change_seq=ticket_seq)";
 
 // Bind one specific current ticket observation. Ordinary comments
 // arriving later need not replace the evidence for the chosen link.
-const STAMP:&str="INSERT INTO fix_intake
+const STAMP: &str = "INSERT INTO fix_intake
  (seq,gitlab,gitlab_source,gitlab_scope,jira,jira_source,jira_scope,change_ref,ticket,head,
   opening_seq,ticket_seq,workstream,stage)
  SELECT p.change_seq,p.bridge_id,p.link_source,p.scope,t.bridge_id,t.link_source,t.scope,
@@ -122,14 +122,14 @@ fn stamp(conn: &Connection, seq: i64, link: &FixLink) -> Result<(), StoreError> 
     Ok(())
 }
 
-const BOUND:&str="SELECT 1 FROM fix_intake f
+const BOUND: &str = "SELECT 1 FROM fix_intake f
  JOIN events p ON p.change_seq=f.seq AND p.link_source=f.gitlab_source AND p.scope=f.gitlab_scope
  JOIN events o ON o.change_seq=f.opening_seq AND o.link_source=f.gitlab_source AND o.scope=f.gitlab_scope
  JOIN events t ON t.change_seq=f.ticket_seq AND t.link_source=f.jira_source AND t.scope=f.jira_scope
  JOIN bridges b ON b.bridge_id=f.jira AND b.link_source=f.jira_source
  JOIN scopes s ON s.bridge_id=b.bridge_id AND s.scope=t.scope
  JOIN hellos h ON h.bridge_id=b.bridge_id
- WHERE f.seq=?1 AND f.stage NOT IN ('stale','expired','failed')
+ WHERE f.seq=?1 AND f.stage NOT IN ('stale','failed','expired')
  AND f.gitlab=?2 AND f.change_ref=?3 AND f.head=?4 AND f.jira=?5 AND f.ticket=?6 AND f.workstream=?7
  AND t.kind IN (SELECT value FROM json_each(h.hello,'$.event_kinds'))
  AND NOT EXISTS(SELECT 1 FROM agent_investigator_ask WHERE bridge_id IN (f.gitlab,f.jira))";
@@ -140,6 +140,11 @@ pub(super) fn current(conn: &Connection, seq: i64) -> Result<bool, StoreError> {
     let Some(link) = resolve(conn, seq)? else {
         return Ok(false);
     };
+    bound(conn, seq, &link)
+}
+
+/// Reuse a link resolved inside this same transaction.
+pub(super) fn bound(conn: &Connection, seq: i64, link: &FixLink) -> Result<bool, StoreError> {
     Ok(conn.prepare_cached(BOUND)?.exists(params![
         seq,
         link.gitlab.as_str(),
@@ -163,4 +168,56 @@ pub(in crate::store) fn select(conn: &Connection, seq: i64) -> Result<bool, Stor
         .prepare_cached("UPDATE fix_intake SET stage='work' WHERE seq=?1 AND stage='intake'")?
         .execute([seq])?
         == 1)
+}
+
+#[test]
+fn fix_observations_and_exact_rechecks_do_not_scan_history() {
+    let s = crate::store::tests::blank();
+    for (sql, indexes) in [
+        (OBSERVE, &["events"] as &[&str]),
+        (INVALID_PIPELINE, &["fix_mr", "PRIMARY KEY"]),
+        (INVALID_CHANGE, &["fix_mr", "fix_openings", "review_closed"]),
+        (INVALID_TICKET, &["fix_issue"]),
+        (
+            "UPDATE fix_intake SET stage='stale',waiting=NULL WHERE
+              (seq=?1 OR opening_seq=?1 OR ticket_seq=?1) AND stage NOT IN ('stale','failed','expired')",
+            &["fix_opened","fix_observed","INTEGER PRIMARY KEY"],
+        ),
+        (STAMP, &["fix_tickets", "fix_openings"]),
+        (BOUND, &["INTEGER PRIMARY KEY"]),
+        (super::LATEST, &["PRIMARY KEY"]),
+        (super::PAIR, &["SEARCH g USING PRIMARY KEY", "SEARCH j USING PRIMARY KEY"]),
+        (super::CLOSED, &["review_closed"]),
+        (super::JIRA, &["fix_tickets"]),
+        (
+            "UPDATE fix_intake SET stage='work',waiting=NULL WHERE waiting=?1",
+            &["sqlite_autoindex_fix_intake"],
+        ),
+        (
+            "SELECT seq FROM fix_intake WHERE stage='work' AND seq>?1 ORDER BY seq LIMIT 25",
+            &["fix_stage"],
+        ),
+    ] {
+        let mut st = s
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let plan = st
+            .query_map(
+                rusqlite::params_from_iter(vec![0; st.parameter_count()]),
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            indexes.iter().all(|idx| plan.contains(idx))
+                && !plan.contains("TEMP B-TREE")
+                && !plan
+                    .lines()
+                    .any(|l| l.starts_with("SCAN ") && !l.contains("VIRTUAL TABLE")),
+            "{sql}\n{plan}"
+        );
+    }
 }

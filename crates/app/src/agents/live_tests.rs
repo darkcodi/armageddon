@@ -204,7 +204,14 @@ fn live_page() -> AgentSession {
 }
 
 fn subscriptions(f: &FakeDaemon, included: bool) {
-    let page = live_page();
+    subscriptions_with_more(f, included, u32::from(!included));
+}
+
+fn subscriptions_with_more(f: &FakeDaemon, included: bool, more: u32) {
+    publish(f, live_page(), included, more);
+}
+
+fn publish(f: &FakeDaemon, page: AgentSession, included: bool, more: u32) {
     let mut list = fixtures::read("topics/agents.json")["response"]["result"].take();
     if included {
         list["snapshot"]["current"][0] = json!(page.head);
@@ -213,8 +220,8 @@ fn subscriptions(f: &FakeDaemon, included: bool) {
             .as_array_mut()
             .unwrap()
             .remove(0);
-        list["snapshot"]["current_more"] = json!(1);
     }
+    list["snapshot"]["current_more"] = json!(more);
     let topic = format!("agent:{}", page.head.id.as_str());
     f.handle("subscribe", move |r| {
         let result = if r.params["topic"] == topic {
@@ -551,4 +558,161 @@ fn a_fresh_push_beats_a_late_reconciliation_read(cx: &mut TestAppContext) {
     assert!(panel(cx).is_some_and(|p| p.terminal.is_some()));
     click(cx, "hand-back");
     released(&rig, cx);
+}
+
+fn bounded(cx: &mut TestAppContext) -> (Rig, &mut VisualTestContext) {
+    list_for(cx, fixtures::coder().0, None, |f| {
+        prepare(f);
+        subscriptions(f, false);
+    })
+}
+
+fn refresh_list(rig: &Rig, cx: &mut VisualTestContext) {
+    let epoch = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            Store::global(cx)
+                .unwrap()
+                .read(cx)
+                .client()
+                .sessions
+                .list_epoch
+        })
+    };
+    let old = epoch(cx);
+    rig.deliver(json!({"topic":"lagged","data":{"topic":"agents","missed":1}}));
+    wait(cx, |cx| epoch(cx) > old);
+}
+
+#[gpui::test]
+fn a_lagged_snapshot_recovers_a_terminal_missing_at_startup_once(cx: &mut TestAppContext) {
+    let (rig, cx) = bounded(cx);
+    assert!(rig.calls(BACK).is_empty());
+    let mut future = live_page();
+    if let SessionState::Live { since, .. } = &mut future.head.state {
+        *since = "2027-01-01T00:00:00Z".parse().unwrap();
+    }
+    publish(&rig.fake, future, true, 0);
+    refresh_list(&rig, cx);
+    click(cx, selector(&live_page()));
+    wait(cx, |cx| cx.debug_bounds("open-live").is_some());
+    rig.expect(BACK, params());
+    wait(cx, no_returns);
+    // The reply beat the push. Both the list and detail still show Live.
+    refresh_list(&rig, cx);
+    refresh_list(&rig, cx);
+    rig.expect(BACK, params());
+    assert!(rig.calls(OPEN).is_empty());
+    assert!(rig.calls(STARTED).is_empty());
+}
+
+#[gpui::test]
+fn a_push_can_reveal_an_old_live_even_when_the_list_stays_bounded(cx: &mut TestAppContext) {
+    let (rig, cx) = list_for(cx, fixtures::coder().0, None, |f| {
+        prepare(f);
+        subscriptions_with_more(f, false, 2);
+    });
+    push_list(&rig, &live_page().head);
+    wait(cx, |cx| cx.debug_bounds(selector(&live_page())).is_some());
+    rig.expect(BACK, params());
+    wait(cx, no_returns);
+    refresh_list(&rig, cx);
+    push_list(&rig, &live_page().head);
+    wait(cx, |cx| cx.debug_bounds(selector(&live_page())).is_some());
+    refresh_list(&rig, cx);
+    rig.expect(BACK, params());
+}
+
+#[gpui::test]
+fn a_fresh_session_snapshot_also_finds_the_omitted_terminal(cx: &mut TestAppContext) {
+    let (rig, cx) = bounded(cx);
+    let id = live_page().head.id;
+    cx.update(|_, cx| {
+        Store::global(cx)
+            .unwrap()
+            .update(cx, |s, cx| s.watch(Topic::Agent(id.clone()), cx))
+    });
+    wait(cx, |cx| {
+        cx.update(|_, cx| ready(&id, Capability::Decide, cx))
+    });
+    rig.expect(BACK, params());
+    wait(cx, no_returns);
+    subscriptions(&rig.fake, true);
+    refresh_list(&rig, cx);
+    refresh_list(&rig, cx);
+    rig.expect(BACK, params());
+}
+
+#[gpui::test]
+fn already_visible_sessions_going_live_are_not_recovered(cx: &mut TestAppContext) {
+    let (rig, cx) = bounded(cx);
+    let mut coder = fixtures::coder().0.head;
+    // A row already known as non-live changes even on the same clock tick.
+    coder.state = live_page().head.state;
+    push_list(&rig, &coder);
+    refresh_list(&rig, cx);
+    assert!(rig.calls(BACK).is_empty());
+}
+
+#[gpui::test]
+fn a_complete_initial_list_ends_recovery_for_this_connection(cx: &mut TestAppContext) {
+    let (rig, cx) = list_for(cx, fixtures::investigator(), None, prepare);
+    push_list(&rig, &live_page().head);
+    subscriptions(&rig.fake, true);
+    refresh_list(&rig, cx);
+    refresh_list(&rig, cx);
+    assert!(rig.calls(BACK).is_empty());
+}
+
+#[gpui::test]
+fn a_bounded_refresh_does_not_reclaim_an_opening_or_a_running_terminal(cx: &mut TestAppContext) {
+    let (rig, cx) = open(cx, fixtures::investigator(), None, |f| {
+        prepare(f);
+        f.silence(OPEN);
+        publish(f, fixtures::investigator(), true, 2);
+    });
+    click(cx, "open-live");
+    assert!(rig.fake.wait_for(OPEN, 1));
+    subscriptions_with_more(&rig.fake, true, 2);
+    refresh_list(&rig, cx);
+    assert!(rig.calls(BACK).is_empty());
+    rig.reply(OPEN, offer(rig._dir.path()));
+    driving(&rig, cx);
+    refresh_list(&rig, cx);
+    assert!(rig.calls(BACK).is_empty());
+    click(cx, "hand-back");
+    released(&rig, cx);
+    wait(cx, no_returns);
+    refresh_list(&rig, cx);
+    refresh_list(&rig, cx);
+    rig.expect(BACK, params());
+}
+
+#[gpui::test]
+fn a_foreign_refusal_cannot_exhaust_recovery_of_an_omitted_live(cx: &mut TestAppContext) {
+    let (rig, cx) = bounded(cx);
+    // One omission, then an unknown session from another connection.
+    // Even its time and the original session's time are identical.
+    let mut other = live_page().head;
+    other.id = "ses_01JFN0000000000INVESTIGAT2".parse().unwrap();
+    let foreign = json!({"session":other.id, "live":params()["live"]});
+    rig.fake.answer_with(BACK, refusal());
+    push_list(&rig, &other);
+    wait(cx, |cx| {
+        cx.update(|_, cx| live::owner(cx).unwrap().read(cx).retry(&other.id).is_some())
+    });
+    rig.expect(BACK, foreign.clone());
+    refresh_list(&rig, cx);
+    push_list(&rig, &other);
+    refresh_list(&rig, cx);
+    rig.expect(BACK, foreign.clone());
+    rig.fake.answer_with(
+        BACK,
+        Response::ok(0, &fixtures::investigator().head).unwrap(),
+    );
+    subscriptions(&rig.fake, true);
+    refresh_list(&rig, cx);
+    refresh_list(&rig, cx);
+    assert_eq!(rig.calls(BACK), [foreign, params()]);
+    assert!(rig.calls(OPEN).is_empty());
+    assert!(rig.calls(STARTED).is_empty());
 }

@@ -5,14 +5,14 @@ use crate::api::{client::CallError, store::Store};
 use armageddon_proto::local_api::{
     ApiErrorCode, Capability, LiveId, SessionId, Topic,
     agents::{
-        AgentList, GetAgent, SessionState,
+        AgentList, GetAgent, MAX_CURRENT, SessionBrief, SessionState,
         live::{HandBack, LiveHandover, LiveStarted, OpenLive},
     },
 };
 use armageddon_term::{Appearance, Palette, Style, Terminal};
 use gpui::{App, AppContext as _, Context, Entity, Focusable as _, Global, Window, WindowId, px};
 use gpui_component::ActiveTheme as _;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 struct Owner(Entity<Live>);
 impl Global for Owner {}
@@ -101,6 +101,19 @@ impl Key {
     }
 }
 
+/// A truncated first snapshot cannot identify every terminal inherited
+/// by this socket. The count says nothing about which sessions they are.
+/// Only the daemon can confirm ownership; another app's live is refused.
+#[derive(Default)]
+struct Omitted {
+    initial: HashSet<SessionId>,
+    attempted: HashSet<Key>,
+}
+
+// Keep the visible heads and room for a page of absences. A long-lived
+// connection can see arbitrarily many foreign handovers.
+const RECENT: usize = 2 * (MAX_CURRENT + 1);
+
 struct Return {
     failed: bool,
     // A stale Working row can still be visible when an early exit hands
@@ -133,8 +146,9 @@ struct Child {
 pub(super) struct Live {
     opening: Option<(SessionId, u64)>,
     child: Option<Child>,
-    /// One recovery scan per authenticated connection, including cold start.
+    /// The connection whose first list we have seen.
     scanned: Option<u64>,
+    omitted: Option<Omitted>,
     checking: Option<u64>,
     returns: HashMap<Key, Return>,
     issue: Option<(SessionId, &'static str)>,
@@ -422,6 +436,11 @@ impl Live {
         if self.quitting || self.returns.contains_key(&key) {
             return;
         }
+        // A local hand-back can succeed before this live ID has even
+        // appeared on either topic. Never recover it from a late push.
+        if let Some(o) = &mut self.omitted {
+            o.attempted.insert(key.clone());
+        }
         let listed = store
             .read(cx)
             .client()
@@ -467,6 +486,63 @@ impl Live {
         .detach();
     }
 
+    fn recoveries(
+        &mut self,
+        first: bool,
+        list: &AgentList,
+        detail: Option<&SessionBrief>,
+    ) -> Vec<Key> {
+        if first {
+            // A later handover of a session already visible at startup
+            // belongs to its opener, never to this recovery scan.
+            self.omitted = (list.current_more > 0).then(|| Omitted {
+                initial: list
+                    .current
+                    .iter()
+                    .chain(&list.earlier)
+                    .map(|r| r.id.clone())
+                    .chain(self.child.as_ref().map(|c| c.key.session.clone()))
+                    .collect(),
+                attempted: HashSet::new(),
+            });
+        } else if self.omitted.is_none() {
+            return Vec::new();
+        }
+
+        let mut missing = Vec::new();
+        let mut consider = |row: &SessionBrief, initial: bool| {
+            let SessionState::Live { live, .. } = &row.state else {
+                return;
+            };
+            let key = Key {
+                session: row.id.clone(),
+                live: live.clone(),
+            };
+            if !initial
+                && self
+                    .omitted
+                    .as_ref()
+                    .is_none_or(|o| o.initial.contains(&row.id) || o.attempted.contains(&key))
+            {
+                return;
+            }
+            if !self.opening(&row.id) && self.child.as_ref().is_none_or(|c| c.key.session != row.id)
+            {
+                missing.push(key);
+            }
+        };
+        for row in &list.current {
+            consider(row, first);
+        }
+        if let Some(row) = detail {
+            consider(row, false);
+        }
+        if list.current_more == 0 {
+            self.omitted = None;
+        }
+        missing
+    }
+
     fn sync(&mut self, cx: &mut Context<Self>) {
         if self.quitting {
             return;
@@ -474,6 +550,7 @@ impl Live {
         let connection = socket(cx);
         if self.scanned != connection {
             self.returns.clear();
+            self.omitted = None;
             self.checking = None;
             if let Some((id, _)) = self.opening.take_if(|(_, n)| Some(*n) != connection) {
                 self.issue = Some((id, "The connection closed before the terminal opened."));
@@ -499,26 +576,51 @@ impl Live {
             return;
         };
 
-        if self.scanned == Some(connection) {
-            let before = self.returns.len();
-            self.returns.retain(|key, attempt| {
-                match key.in_list(list) {
-                    Some(true) => attempt.listed = true,
-                    Some(false) if attempt.listed => return false,
-                    _ => {}
-                }
-                match key.in_session(cx) {
-                    Some(true) => attempt.in_session = true,
-                    Some(false) if attempt.in_session => return false,
-                    _ => {}
-                }
-                true
-            });
+        let first = self.scanned != Some(connection);
+        let held = self.child.as_ref().map(|c| c.key.clone());
+        // A session subscription can expose a head missing from the
+        // bounded list. Ignore cached detail and initial agents.get.
+        let detail = client
+            .sessions
+            .open
+            .as_ref()
+            .filter(|s| client.has_snapshot(&Topic::Agent(s.head.id.clone())))
+            .map(|s| &s.head);
+        let missing = self.recoveries(first, list, detail);
+        let visible =
+            |key: &Key| key.in_list(list) == Some(true) || key.in_session(cx) == Some(true);
+        if let Some(o) = &mut self.omitted
+            && o.attempted.len() > RECENT
+        {
+            o.attempted.retain(&visible);
+        }
+        let matched = held.as_ref().and_then(|key| key.in_list(list));
+        let before = self.returns.len();
+        self.returns.retain(|key, attempt| {
+            if before > RECENT && attempt.failed && !visible(key) {
+                return false;
+            }
+            match key.in_list(list) {
+                Some(true) => attempt.listed = true,
+                Some(false) if attempt.listed => return false,
+                _ => {}
+            }
+            match key.in_session(cx) {
+                Some(true) => attempt.in_session = true,
+                Some(false) if attempt.in_session => return false,
+                _ => {}
+            }
+            true
+        });
+        for key in missing {
+            self.give_back(key, cx);
+        }
+        if !first {
             // If a fresh push resolves an ambiguous adoption first, the
             // outstanding lookup must not undo that resolution.
             if let Some(c) = &self.child
                 && c.connection != connection
-                && let Some(keep) = c.key.in_list(list)
+                && let Some(keep) = matched
             {
                 self.reconcile(connection, keep, cx);
             } else if before != self.returns.len() {
@@ -527,23 +629,6 @@ impl Live {
             return;
         }
         self.scanned = Some(connection);
-        let held = self.child.as_ref().map(|c| c.key.clone());
-        let matched = held.as_ref().and_then(|key| key.in_list(list));
-        let mut missing = Vec::new();
-        for row in list.current.iter().chain(&list.earlier) {
-            if let SessionState::Live { live, .. } = &row.state {
-                let key = Key {
-                    session: row.id.clone(),
-                    live: live.clone(),
-                };
-                if Some(&key) != held.as_ref() && !self.opening(&row.id) {
-                    missing.push(key);
-                }
-            }
-        }
-        for key in missing {
-            self.give_back(key, cx);
-        }
         cx.notify();
         let Some(key) = held else { return };
         if let Some(keep) = matched {

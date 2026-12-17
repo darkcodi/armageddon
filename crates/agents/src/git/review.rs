@@ -32,8 +32,8 @@ pub use objects::repository;
 pub(super) const TIME: Duration = Duration::from_secs(30);
 pub(super) const MAX_FILES: usize = 10_000;
 pub(super) const MAX_TREE: u64 = 128 << 20;
-const MAX_BLOB: u64 = 8 << 20;
-const MAX_DEPTH: usize = 64;
+pub(super) const MAX_BLOB: u64 = 8 << 20;
+pub(super) const MAX_DEPTH: usize = 64;
 const MAX_OBJECTS: usize = 100_000;
 pub(super) const MAX_COPY: u64 = 512 << 20;
 

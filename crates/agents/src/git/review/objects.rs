@@ -162,7 +162,7 @@ fn visit(
 // Pin both directories while copying. Enumeration supplies names only. Even
 // if a fanout directory is swapped for a symlink, open relative to the
 // checked directory descriptors, one component at a time.
-fn child(parent: &File, component: &str, dir: bool) -> Result<File> {
+pub(in crate::git) fn child(parent: &File, component: &str, dir: bool) -> Result<File> {
     if component.contains('/') || matches!(component, "" | "." | "..") {
         return Err(Error::Repository);
     }

@@ -4,6 +4,7 @@
 //!
 //! Only the tree may later be editable by a Coder. The caller must isolate
 //! the sibling administration and keep the lock until the last writer exits.
+pub mod changes;
 mod pack;
 
 use std::{
@@ -11,6 +12,7 @@ use std::{
     io::{self, Read, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Instant,
 };
 
@@ -53,6 +55,8 @@ pub enum Error {
     Commit,
     #[error("The local fix exceeds the checkout limits.")]
     Limit,
+    #[error("The complete local changes cannot be reviewed safely.")]
+    Changes,
 }
 
 impl From<review::Error> for Error {
@@ -286,7 +290,7 @@ where
 /// Exclusive access to a parked tree. Its contents are untrusted. A later
 /// diff must bound and validate all edits, including untracked files.
 pub struct Parked {
-    lock: CheckoutLock,
+    lock: Arc<CheckoutLock>,
     cwd: PathBuf,
 }
 
@@ -369,7 +373,7 @@ impl Receipt {
             return Err(Error::Directory);
         }
         Ok(Parked {
-            lock: lock(regular(&dir.join("lock"))?)?,
+            lock: Arc::new(lock(regular(&dir.join("lock"))?)?),
             cwd: dir.join("tree"),
         })
     }

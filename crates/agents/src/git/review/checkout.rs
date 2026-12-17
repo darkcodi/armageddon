@@ -75,8 +75,15 @@ impl Git<'_> {
         Ok(output)
     }
 
-    async fn files(&self, listing: &[u8], writable: bool) -> Result<BTreeSet<String>> {
-        let mut ids = BTreeSet::new();
+    /// Read raw objects by id. Neither paths nor attributes select a Git operation.
+    pub(in crate::git) async fn visit(
+        &self,
+        oid: &str,
+        mut visit: impl FnMut(&str, &str, Option<(bool, &[u8])>) -> Result<()>,
+    ) -> Result<()> {
+        let listing = self
+            .run(&["ls-tree", "-rztl", "--full-tree", oid], 8 << 20)
+            .await?;
         let mut child = self
             .command()
             .args(["cat-file", "--batch"])
@@ -87,7 +94,7 @@ impl Git<'_> {
         let mut left = MAX_TREE;
         let mut files = MAX_FILES;
         let mut dirs = MAX_FILES;
-        let listing = std::str::from_utf8(listing).map_err(|_| Error::Tree)?;
+        let listing = std::str::from_utf8(&listing).map_err(|_| Error::Tree)?;
         // ls-tree -t emits the parent first. Exclusive creation catches
         // normalized or case-folded aliases on the destination filesystem.
         for entry in listing.split_terminator('\0') {
@@ -113,14 +120,10 @@ impl Git<'_> {
             {
                 return Err(Error::Tree);
             }
-            if writable {
-                ids.insert(id.to_owned());
-            }
-            let dest = self.root.join("tree").join(path);
             match (mode, kind) {
                 ("040000", "tree") => {
                     dirs = dirs.checked_sub(1).ok_or(Error::Limit)?;
-                    mkdir(&dest).map_err(|_| Error::Tree)?;
+                    visit(path, id, None)?;
                     continue;
                 }
                 ("100644" | "100755", "blob") => (),
@@ -144,20 +147,13 @@ impl Git<'_> {
             if output.read_u8().await? != b'\n' {
                 return Err(Error::Git);
             }
-            let mut file = create_file(&dest).map_err(|_| Error::Tree)?;
-            file.write_all(&bytes)?;
-            let mode = if mode == "100755" { 0o500 } else { 0o400 };
-            file.set_permissions(Permissions::from_mode(if writable {
-                mode | 0o200
-            } else {
-                mode
-            }))?;
+            visit(path, id, Some((mode == "100755", &bytes)))?;
         }
         drop(input);
         if !child.wait().await?.success() {
             return Err(Error::Git);
         }
-        Ok(ids)
+        Ok(())
     }
 }
 
@@ -212,10 +208,23 @@ pub(in crate::git) async fn extract(
         4096,
     )
     .await?;
-    let listing = git
-        .run(&["ls-tree", "-rztl", "--full-tree", &oid], 8 << 20)
-        .await?;
-    let mut ids = git.files(&listing, branch.is_some()).await?;
+    let mut ids = BTreeSet::new();
+    git.visit(&oid, |path, id, blob| {
+        if branch.is_some() {
+            ids.insert(id.to_owned());
+        }
+        let dest = root.join("tree").join(path);
+        let Some((executable, bytes)) = blob else {
+            return mkdir(&dest).map_err(|_| Error::Tree);
+        };
+        let mut file = create_file(&dest).map_err(|_| Error::Tree)?;
+        file.write_all(bytes)?;
+        let mode = if executable { 0o500 } else { 0o400 };
+        let write = if branch.is_some() { 0o200 } else { 0 };
+        file.set_permissions(Permissions::from_mode(mode | write))?;
+        Ok(())
+    })
+    .await?;
     if branch.is_some() {
         let tree = git.run(&["rev-parse", "HEAD^{tree}"], 128).await?;
         ids.insert(

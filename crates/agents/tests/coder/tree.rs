@@ -512,3 +512,6 @@ async fn a_replaced_lock_or_tree_cannot_inherit_the_receipt() {
     );
     assert_eq!(fs::read_to_string(original.join("plain")).unwrap(), CONTENT);
 }
+
+#[path = "tree/changes.rs"]
+mod changes;

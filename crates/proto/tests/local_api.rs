@@ -866,6 +866,7 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("bridges.settings_put", Decide),
         ("coverage", Read),
         ("events.search", Read),
+        ("events.get", Read),
         ("subscribe", Read),
         ("unsubscribe", Read),
         ("workstreams.list", Read),

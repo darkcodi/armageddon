@@ -14,16 +14,20 @@ use common::api::{Client, Harness, Options, SECOND};
 use serde_json::{Value, json};
 
 fn ingest(store: &mut Store, n: u32, word: &str) {
+    put(store, "chat", n, word, false);
+}
+
+fn put(store: &mut Store, bridge: &str, n: u32, word: &str, deleted: bool) {
     let event: Event = serde_json::from_value(json!({
         "id":format!("chat:msg:{n}"),"kind":"message.channel","occurred_at":"2026-12-15T10:30:00Z",
         "scope":"general","subject":format!("chat:msg:{n}"),"text":word,
-        "actor":{"id":"U1","name":word},"raw":{"ignored":"private"}
+        "actor":{"id":"U1","name":word},"raw":{"ignored":"private"},"deleted":deleted
     }))
     .unwrap();
     let at = event.occurred_at.as_jiff();
     let (response, _) = store
         .ingest_events(
-            &BridgeId::try_from("chat").unwrap(),
+            &BridgeId::try_from(bridge).unwrap(),
             &[PerItem::Valid(event)],
             at,
         )
@@ -33,6 +37,68 @@ fn ingest(store: &mut Store, n: u32, word: &str) {
 
 async fn search(client: &mut Client, params: Value) -> SearchHits {
     serde_json::from_value(client.ok("search.query", params).await).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cited_event_requires_the_exact_bridge_id_and_live_revision() {
+    let h = Harness::start(Options::default()).await;
+    h.daemon()
+        .store()
+        .call(|store| {
+            ingest(store, 1, "Original");
+            put(store, "other", 1, "Different", false);
+            ingest(store, 2, "Neighbour");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let mut c = h.client("armctl").await;
+    let get = "events.get";
+    let at = |bridge: &str, revision: u32| json!({"bridge":bridge,"id":"chat:msg:1","revision":revision});
+    let original = c.ok(get, at("chat", 1)).await;
+    assert_eq!(original["bridge"], "chat");
+    assert_eq!(original["event"]["id"], "chat:msg:1");
+    assert_eq!(original["event"]["text"], "Original");
+    assert_eq!(original["revision"], 1);
+    assert!(original["event"].get("raw").is_none());
+    assert_eq!(
+        c.ok(get, at("other", 1)).await["event"]["text"],
+        "Different"
+    );
+    assert_eq!(c.err(get, at("missing", 1)).await["code"], "not_found");
+    let bad = c.err(get, at("chat", 0)).await;
+    assert_eq!(bad["code"], "invalid_params");
+    assert_eq!(bad["path"], "revision");
+    let absent = json!({"bridge":"chat","id":"chat:msg:9","revision":1});
+    assert_eq!(c.err(get, absent).await["code"], "not_found");
+    h.daemon()
+        .store()
+        .call(|store| {
+            ingest(store, 1, "Edited");
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let changed = c.err(get, at("chat", 1)).await;
+    assert_eq!(changed["code"], "conflict");
+    assert!(!changed.to_string().contains("Edited"));
+    let current = c.ok(get, at("chat", 2)).await;
+    assert_eq!(current["revision"], 2);
+    assert_eq!(current["event"]["text"], "Edited");
+    h.daemon()
+        .store()
+        .call(|store| {
+            put(store, "chat", 1, "Edited", true);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    for revision in [2, 3] {
+        let gone = c.err(get, at("chat", revision)).await;
+        assert_eq!(gone["code"], "not_found");
+        assert!(!gone.to_string().contains("Edited"));
+    }
+    h.stop_now().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

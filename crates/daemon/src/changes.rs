@@ -48,6 +48,8 @@ pub struct Dirty {
     pub removed: BTreeSet<BridgeId>,
     /// A proposal changed: the Inbox is read again.
     pub proposals: bool,
+    /// First run, a schedule or a sheet's seen state changed.
+    pub briefings: bool,
     /// A workstream changed: the list is read again.
     pub workstreams: bool,
     /// Activity items were queued: the task drains them.
@@ -62,6 +64,7 @@ impl Dirty {
             && self.coverage.is_empty()
             && self.removed.is_empty()
             && !self.proposals
+            && !self.briefings
             && !self.agents
             && !self.workstreams
             && !self.activity
@@ -188,6 +191,11 @@ impl Changes {
     /// A proposal changed.
     pub fn proposals(&self) {
         self.dirty().proposals = true;
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn briefings(&self) {
+        self.dirty().briefings = true;
         self.wake.notify_one();
     }
 

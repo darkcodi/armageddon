@@ -474,7 +474,7 @@ async fn stop_ends_within_its_graces_with_a_subscriber_to_a_busy_log_that_never_
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_unserved_method_and_topic_are_refused_and_an_unknown_session_is_not_found() {
+async fn an_unserved_method_is_refused_and_an_unknown_session_is_not_found() {
     let h = Harness::start(Options::default()).await;
     let mut c = Client::connect(&h.socket).await;
     c.hello("armctl").await;
@@ -492,6 +492,7 @@ async fn an_unserved_method_and_topic_are_refused_and_an_unknown_session_is_not_
         "inbox",
         "workstreams",
         "notifications",
+        "briefings",
         "activity",
         "agents",
     ] {
@@ -508,15 +509,6 @@ async fn an_unserved_method_and_topic_are_refused_and_an_unknown_session_is_not_
         )
         .await;
     assert_eq!(e["code"], "not_found");
-    {
-        let topic = "briefings";
-        let e = c.err("subscribe", json!({"topic": topic})).await;
-        assert_eq!(
-            (e["code"].as_str(), e["path"].as_str()),
-            (Some("invalid_params"), Some("topic")),
-            "{topic}: {e}"
-        );
-    }
     // The connection still serves what it has.
     c.ok("status", json!({})).await;
     h.stop_now().await;

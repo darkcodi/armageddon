@@ -103,7 +103,7 @@ pub async fn serve(
         calls,
         limits,
         out,
-        hello: false,
+        hello: None,
         subscriptions: HashMap::new(),
         in_flight: Arc::new(Semaphore::new(limits.calls.max(1))),
     };
@@ -163,7 +163,9 @@ struct Conn {
     calls: Arc<Calls>,
     limits: Limits,
     out: Out,
-    hello: bool,
+    /// Whether the latest accepted hello was from the authenticated app.
+    /// This is independent of whether the agent host is running.
+    hello: Option<bool>,
     subscriptions: HashMap<Topic, Owned>,
     in_flight: Arc<Semaphore>,
 }
@@ -201,7 +203,7 @@ impl Conn {
             self.answer(answer).await;
             return;
         }
-        if !self.hello {
+        if self.hello.is_none() {
             self.answer(Response::error(id, ApiError::hello_required()))
                 .await;
             return;
@@ -264,7 +266,7 @@ impl Conn {
             version = hello.client_version.as_str(),
             "a client said hello"
         );
-        self.hello = true;
+        self.hello = Some(self.verdict == Verdict::App && hello.client == ClientKind::App);
         if self.app.is_none()
             && self.verdict == Verdict::App
             && hello.client == ClientKind::App
@@ -305,6 +307,14 @@ impl Conn {
         let max_line = self.limits.max_line;
         let readers = self.calls.readers.clone();
         let caller = super::agents::Caller::prepare(self.app.as_ref(), &params, id, max_line);
+        // Capture identity and wall time at dispatch. A later hello, disconnect,
+        // or a slower earlier call must not change the morning's boundary.
+        let action = (self.hello == Some(true)
+            && matches!(
+                params.method().capability(),
+                Capability::Operate | Capability::Decide
+            ))
+        .then(|| ctx.timer.now());
         self.calls.spawn(async move {
             let _permit = permit;
             let method = params.method();
@@ -329,6 +339,20 @@ impl Conn {
                     )
                 }),
             };
+            // Some params are checked inside the method. A valid call still
+            // counts if it found a conflict or the item had already gone.
+            if let Some(at) = action
+                && result.as_ref().err().is_none_or(|e| {
+                    !matches!(
+                        e.code,
+                        ApiErrorCode::InvalidParams | ApiErrorCode::Forbidden
+                    )
+                })
+                && let Err(e) = ctx.store.call(move |s| s.record_app_action(at)).await
+            {
+                // Never turn an executed action into a retry.
+                tracing::error!(error=%e, "couldn't record the app action");
+            }
             let code = result.as_ref().err().map(|e| e.code.to_string());
             tracing::info!(
                 method = method.as_str(),
@@ -350,6 +374,7 @@ impl Conn {
             Topic::Bridges
             | Topic::Coverage
             | Topic::Inbox
+            | Topic::Briefings
             | Topic::Workstreams
             | Topic::Notifications
             | Topic::Agents
@@ -383,15 +408,6 @@ impl Conn {
                         }),
                     },
                 )
-            }
-            Topic::Briefings => {
-                return Some(Response::error(
-                    id,
-                    ApiError::invalid_params(
-                        Some("topic".into()),
-                        format!("this daemon doesn't serve the topic `{topic}`"),
-                    ),
-                ));
             }
             Topic::BridgeLog(bridge) => {
                 if ctx.registry.get(bridge).is_none() {

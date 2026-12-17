@@ -23,6 +23,7 @@
 //! send to a broadcast never blocks, and a topic holds at most its capacity of lines.
 
 mod agents;
+mod briefings;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::pending;
@@ -158,6 +159,7 @@ pub enum Which {
     Inbox,
     Workstreams,
     Notifications,
+    Briefings,
     Activity,
 }
 
@@ -173,7 +175,8 @@ impl Which {
             Topic::Activity => Some(Self::Activity),
             Topic::Agents => Some(Self::Agents),
             Topic::Agent(id) => Some(Self::Agent(id.clone())),
-            Topic::BridgeLog(_) | Topic::Briefings => None,
+            Topic::Briefings => Some(Self::Briefings),
+            Topic::BridgeLog(_) => None,
         }
     }
 }
@@ -232,6 +235,7 @@ impl Topics {
             scopes: BTreeMap::new(),
             stale_at: BTreeMap::new(),
             live: Live::default(),
+            briefings: briefings::Briefings::new(capacity),
             agents: agents::Agents::new(capacity),
             hold,
         };
@@ -288,6 +292,7 @@ struct Task {
     activity_hub: Arc<Hub>,
     /// The Inbox and the workstreams as last pushed.
     live: Live,
+    briefings: briefings::Briefings,
     agents: agents::Agents,
     /// Tells core each bridge's settled status, through the executor.
     executor: Arc<Executor>,
@@ -306,6 +311,7 @@ impl Task {
         }
         self.changes.proposals();
         self.changes.workstreams();
+        self.changes.briefings();
         // Keep the running-time recheck across requests. Wall time might
         // jump backwards, or the system zone change, before the next edge.
         let mut recheck = self.timer.sleep(RECHECK);
@@ -324,6 +330,7 @@ impl Task {
                 .copied()
                 .into_iter()
                 .chain(self.live.next_attention_wake())
+                .chain(self.briefings.next())
                 .min();
             let timer = self.timer.clone();
             let sleep = async move {
@@ -341,6 +348,9 @@ impl Task {
                 }
                 () = &mut recheck => {
                     recheck = self.timer.sleep(RECHECK);
+                    if self.briefings.missing() {
+                        self.changes.briefings();
+                    }
                 }
                 ask = asks.recv() => match ask {
                     Some(ask) => self.respond(vec![ask]).await,
@@ -497,6 +507,10 @@ impl Task {
                 // A topic the task holds no good read of is refused, never answered empty. The
                 // words are the daemon's own: nothing of the store's error.
                 let (hub, snapshot) = match which {
+                    Which::Briefings => {
+                        let _ = reply.send(self.briefings.subscribe());
+                        return;
+                    }
                     Which::Agents => {
                         let _ = reply.send(self.agents.subscribe());
                         return;
@@ -570,6 +584,21 @@ impl Task {
     /// workstreams.
     async fn apply(&mut self, asks: &[Ask]) {
         let dirty = self.changes.take();
+        // Check before answering a subscribe even when the request wins
+        // the race with a calendar wake. Retry a lost snapshot on demand.
+        let retry = self.briefings.missing()
+            && asks.iter().any(|ask| {
+                matches!(
+                    ask,
+                    Ask::Subscribe {
+                        which: Which::Briefings,
+                        ..
+                    }
+                )
+            });
+        self.briefings
+            .refresh(&self.store, &self.timer, dirty.briefings || retry)
+            .await;
         let (requested_inbox, requested_workstreams, page) = self.requested(asks);
         let requested_inbox = requested_inbox || self.live.attention_changed(self.timer.now());
         let plan = self

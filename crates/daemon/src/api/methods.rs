@@ -101,9 +101,10 @@ pub const fn serves(method: Method, dev: bool) -> bool {
     match method {
         // Only with `--dev`.
         Method::DevPropose => dev,
-        // Not served yet: recheck and briefings.
-        Method::ProposalsRecheck | Method::BriefingsGet | Method::BriefingsSeen => false,
+        Method::ProposalsRecheck => false,
         Method::Hello
+        | Method::BriefingsGet
+        | Method::BriefingsSeen
         | Method::AttentionGet
         | Method::FocusStop
         | Method::FocusStart
@@ -247,14 +248,14 @@ pub(super) async fn call(
         | Params::AgentsSettingsPut(_)
         | Params::AgentsInvestigate(_)) => super::agents::call(ctx, params, caller).await,
         params @ (Params::AttentionGet(_)
+        | Params::BriefingsGet(_)
+        | Params::BriefingsSeen(_)
         | Params::FocusStop(_)
         | Params::FocusStart(_)
         | Params::AttentionSet(_)
         | Params::FirstRunDone(_)) => super::attention::call(ctx, params).await,
         // What the connection refuses before parsing params.
-        params @ (Params::ProposalsRecheck(_)
-        | Params::BriefingsGet(_)
-        | Params::BriefingsSeen(_)) => Err(not_served(params.method())),
+        params @ Params::ProposalsRecheck(_) => Err(not_served(params.method())),
         Params::Status(_) => ok(&status(ctx).await?),
         Params::BridgesList(_) => ok(&BridgeList {
             bridges: ctx.topics.bridges().await.map_err(stopping)?,

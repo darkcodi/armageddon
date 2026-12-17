@@ -1385,6 +1385,33 @@ mod tests {
         assert!(cx.update(|_, cx| view.read(cx).note.is_none()));
     }
 
+    #[gpui::test]
+    fn narrow_settings_show_the_whole_missing_secret_remedy(cx: &mut TestAppContext) {
+        let (view, cx) = states("inbox.json", Page::Bridge(id("confluence")), cx);
+        cx.update(|w, cx| {
+            view.update(cx, |v, cx| {
+                let mut bridges = v.bridges.clone();
+                let b = bridges
+                    .iter_mut()
+                    .find(|b| b.id == id("confluence"))
+                    .unwrap();
+                b.enabled = true;
+                b.hello = None;
+                b.status = serde_json::from_value(serde_json::json!({
+                    "state":"blocked", "since":"2026-12-15T11:20:00Z",
+                    "reason":"keyring_unavailable", "keyring":"incomplete"
+                }))
+                .unwrap();
+                v.set_bridges(bridges, w, cx);
+            });
+        });
+        cx.simulate_resize(gpui::size(px(720.), px(600.)));
+        cx.run_until_parked();
+        let words = cx.debug_bounds("head-words").unwrap();
+        assert!(words.size.height > px(24.), "expected two lines: {words:?}");
+        assert!(words.right() <= cx.debug_bounds("head-switch").unwrap().left());
+    }
+
     /// The head line's words and "· acts as @zzz" sit as one line, no gap between them.
     #[gpui::test]
     fn the_head_line_says_who_it_acts_as_with_no_gap(cx: &mut TestAppContext) {

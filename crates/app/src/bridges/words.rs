@@ -832,19 +832,26 @@ pub fn action(bridge: &Bridge) -> Option<Action> {
     }
 }
 
+/// This state has a fixed recovery instruction in place of a status message.
+pub fn missing_secret(bridge: &Bridge) -> bool {
+    matches!(
+        bridge.status,
+        BridgeStatus::Blocked {
+            keyring: Some(KeyringFailure::Incomplete),
+            ..
+        }
+    )
+}
+
 /// Offer Restart for an enabled command unless it's being removed or a
 /// required secret is known to be missing. Restart cannot supply a value.
 pub fn can_restart(bridge: &Bridge) -> bool {
     matches!(bridge.mode, Mode::Command(_))
         && bridge.enabled
+        && !missing_secret(bridge)
         && !matches!(
             bridge.status,
-            BridgeStatus::Removing { .. }
-                | BridgeStatus::Stopped { .. }
-                | BridgeStatus::Blocked {
-                    keyring: Some(KeyringFailure::Incomplete),
-                    ..
-                }
+            BridgeStatus::Removing { .. } | BridgeStatus::Stopped { .. }
         )
 }
 

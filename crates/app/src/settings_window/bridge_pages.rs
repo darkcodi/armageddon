@@ -540,6 +540,7 @@ impl SettingsWindow {
     ) -> AnyElement {
         let mut line = words::head_line(bridge, at);
         let showing_note = self.note.as_ref().is_some_and(|(id, _)| *id == bridge.id);
+        let wrap = showing_note || words::missing_secret(bridge);
         if let Some((id, note)) = &self.note
             && *id == bridge.id
         {
@@ -578,16 +579,15 @@ impl SettingsWindow {
                             .min_w_0()
                             .children(mark)
                             .child(
-                                // The words and what follows them, as one line of text. The
-                                // words can be the bridge's own, of any length: they end with an
-                                // ellipsis, and " · acts as @zzz" stays whole after them.
+                                // Let fixed instructions wrap. Truncate arbitrary bridge
+                                // messages so that " · acts as @zzz" stays whole.
                                 h_flex()
                                     .min_w_0()
                                     .child(
                                         text(13., 400, colour, line.words)
                                             .debug_selector(|| "head-words".into())
                                             .min_w_0()
-                                            .when(!showing_note, |s| s.truncate()),
+                                            .when(!wrap, |s| s.truncate()),
                                     )
                                     .when(!line.until.is_empty(), |s| {
                                         s.child(

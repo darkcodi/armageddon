@@ -921,6 +921,7 @@ impl Executor {
         let guard = Answer::new(key, call, matches!(what, Call::Post(_)), &self.answers);
         let task = CallTask {
             store: self.store.clone(),
+            timer: self.timer.clone(),
             bridge,
             what,
             guard,
@@ -955,6 +956,7 @@ enum Call {
 /// One call, carried out once.
 struct CallTask {
     store: StoreHandle,
+    timer: Arc<dyn Timer>,
     bridge: BridgeId,
     what: Call,
     guard: Answer,
@@ -968,6 +970,7 @@ impl CallTask {
     async fn run(self) {
         let Self {
             store,
+            timer,
             bridge,
             what,
             mut guard,
@@ -1015,7 +1018,11 @@ impl CallTask {
         let post = prepared.is_some();
         let current = tokio::select! {
             () = caller.sender.retired() => return guard.unreached(changed.into()),
-            result = store.call(move |s| s.action_call_current(&target, &recorded, call, post)) => result,
+            // Capacity and the writer queue can both outlast the incident.
+            // Sample the daemon clock only once this job owns the store.
+            result = store.call(move |s| {
+                s.action_call_current_at(&target, &recorded, call, post, timer.now())
+            }) => result,
         };
         if !matches!(current, Ok(true)) {
             return guard.unreached("the action call could not be confirmed".into());

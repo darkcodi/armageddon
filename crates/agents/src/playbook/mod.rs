@@ -2,6 +2,7 @@
 //! Triage can start a drafter on a thread. The person can start an investigation from a card.
 
 pub mod ask;
+pub mod coder;
 pub mod commitments;
 pub mod incident;
 pub mod investigate;

@@ -5,9 +5,13 @@
 //! | --- | --- |
 //! | Queued | queued again, oldest first |
 //! | Working, or NeedsYou with a permission (a process was alive) | its open tool rows cut; resumed with the daemon's line ([`super::store::RESTARTED`]), shown as a `resumed` entry. Its tool calls are safe to repeat |
+//! | …the same, with a question of its run waiting beside the permission | its open tool rows cut; needing you for the question, in one write. The daemon's line goes in the turn your answer starts |
 //! | …the same, already resumed after a restart in this run | its open tool rows cut; Failed{Interrupted}, with Retry: no resume loop across crashes |
-//! | Idle with a `bridge_request` out | asked again by its key, or, when it can't be, resumed with the answer lost |
 //! | Idle, NeedsYou with a question, Live | unchanged: no process was alive. Live keeps its live id, and the app reconciles on connecting |
+//!
+//! Every `bridge_request` a session waits on is asked again by its key. One that can't be is
+//! no longer waited on, and the session is told: an Idle one runs with that line, any other
+//! holds it for its next turn.
 //!
 //! First, every run the store holds open ends, interrupted, and its permission requests are
 //! withdrawn: their process is gone. Each goes into its session's transcript, and the move
@@ -19,6 +23,7 @@ use armageddon_proto::local_api::agents::asks::AskWhat;
 use armageddon_proto::local_api::agents::transcript::{EntryWhat, ResumedWhy};
 use armageddon_proto::local_api::agents::{Failure, Held, SessionState};
 
+use super::session::{hold, withdrawn};
 use super::store::{BridgeWait, HostSessionId, SessionRecord, Turn};
 use super::transcript::cut_short;
 use super::{HostError, Shared};
@@ -59,6 +64,26 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
     let mut open = p.store.open_sessions().await?;
     open.sort_by_key(order);
     for mut rec in open {
+        // Each wait asked again; one that can't be is out, and the session told.
+        let mut lost = false;
+        for wait in std::mem::take(&mut rec.bridge_waits) {
+            if p.requests.reask(rec.clone(), wait.clone()).await == Reasked::Lost {
+                hold(&mut rec, Turn::lost());
+                lost = true;
+            } else {
+                rec.bridge_waits.push(wait);
+            }
+        }
+        // The record's question is a copy: the store's row says whether it waits.
+        if let Some(q) = &rec.question
+            && !p
+                .store
+                .ask_row(q.id.clone())
+                .await?
+                .is_some_and(|r| r.state.needs_you())
+        {
+            rec.question = None;
+        }
         let had_process = match &rec.state {
             SessionState::Working { .. } => true,
             SessionState::NeedsYou { ask } => matches!(ask.what, AskWhat::Permission(_)),
@@ -76,7 +101,19 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
             }
             rec.running_since = None;
             rec.cut_mid_turn = true;
+            // A question of the run still waits: nothing runs until you answer it, and the
+            // daemon's line goes with your answer.
+            if let Some(q) = &rec.question {
+                rec.state = SessionState::NeedsYou {
+                    ask: Box::new(q.brief()),
+                };
+                hold(&mut rec, Turn::restarted());
+                rec.resumed_after_restart = true;
+                p.store.save(rec, now).await?;
+                continue;
+            }
             if rec.resumed_after_restart {
+                withdrawn(&mut rec);
                 rec.state = SessionState::Failed {
                     why: Failure::Interrupted,
                     retry: true,
@@ -85,7 +122,10 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
                 p.store.save(rec, now).await?;
             } else {
                 rec.resumed_after_restart = true;
-                rec.queued_turn = Some(Turn::restarted());
+                rec.queued_turn = Some(match rec.queued_turn.take() {
+                    Some(held) => Turn::restarted().join(held),
+                    None => Turn::restarted(),
+                });
                 rec.state = SessionState::Queued {
                     why: Held::AtOnce,
                     since: now,
@@ -107,19 +147,17 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
         }
         match &rec.state {
             SessionState::Queued { .. } => shared.begin(rec),
-            SessionState::Idle => {
-                if let Some(wait) = rec.bridge_wait.clone()
-                    && p.requests.reask(rec.clone(), wait).await == Reasked::Lost
-                {
-                    rec.bridge_wait = None;
-                    rec.queued_turn = Some(Turn::lost());
-                    rec.state = SessionState::Queued {
-                        why: Held::AtOnce,
-                        since: now,
-                    };
-                    p.store.save(rec.clone(), now).await?;
-                    shared.begin(rec);
-                }
+            SessionState::Idle if lost => {
+                rec.state = SessionState::Queued {
+                    why: Held::AtOnce,
+                    since: now,
+                };
+                p.store.save(rec.clone(), now).await?;
+                shared.begin(rec);
+            }
+            // Held for its next turn: your answer's, or its next run's.
+            _ if lost => {
+                p.store.save(rec, now).await?;
             }
             _ => {}
         }

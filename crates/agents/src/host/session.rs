@@ -4,13 +4,23 @@
 //! command waits for it. Each wait selects on the task's commands, so Stop ends every one.
 //!
 //! A run's permission requests are its task's too ([`super::asks`]): the task keeps each in
-//! the store, with the state it moves the session to, before Claude Code hears of it.
+//! the store, with the state it moves the session to, before Claude Code hears of it. So are
+//! its questions (`ask_user`) and its `bridge_request` waits: the agent hears of each once
+//! the record has it.
+//!
+//! A question waits across its run's end and a restart, the session needing you; your answer
+//! is the run's next message, or runs it again. What else comes for the session meanwhile (a
+//! drafter's new events, a bridge's answers, the restart's line) is held in its record's
+//! turn, within [`super::store::MAX_QUEUED_TURN_BYTES`], and goes with your answer.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-use armageddon_proto::local_api::agents::asks::{Answer, AskBrief, AskRow, AskState};
+use armageddon_proto::local_api::agents::asks::{
+    Answer, AskBrief, AskRow, AskState, AskWhat, Choice as QuestionChoice, PermissionChoice,
+    Question, QuestionAnswer,
+};
 use armageddon_proto::local_api::ids::AskId;
 use armageddon_proto::time::Timestamp;
 use tokio::sync::mpsc;
@@ -21,16 +31,23 @@ use super::asks::{
 };
 use super::launch::LaunchFor;
 use super::store::{
-    AskChanges, Ends, HostSessionId, NewAsk, OpenTool, RunOutcome, SessionRecord, StoreError, Turn,
+    ANSWER_TOO_LARGE, ANSWERS_WITHDRAWN, AskChanges, BRIDGE_ANSWERED, BridgeWait, Ends,
+    HostSessionId, MAX_BRIDGE_WAITS, MAX_HELD_ANSWER_BYTES, NewAsk, ONE_QUESTION, OpenTool,
+    QUESTION_ANSWERED, QUESTION_WITHDRAWN, RunOutcome, SessionRecord, StoreError,
+    TOO_MANY_REQUESTS, Turn, TurnKind, WaitingQuestion,
 };
 use super::tools::HostRun;
 use super::transcript::{cut, cut_short, outcome, tool_call, words};
 use super::{Begin, Cmd, HostError, Reply, Shared};
 use crate::governor::day::micros;
 use crate::governor::{RunId, Ticket, Waiting};
-use crate::mcp::{RunRecord, RunRef};
+use crate::mcp::catalogue::{AskUser, BridgeRequest};
+use crate::mcp::host::ToolResult;
+use crate::mcp::result::{DATA_NOTE, PERSON_NOTE, text_with};
+use crate::mcp::{CallKey, Data, Done, DoneWords, RunRecord, RunRef, ToolError};
 use crate::model::{AgentEvent, RunResult};
 use crate::permissions::{DecideError, Ended, Expiry, Permissions, Prompt, PromptId, RunFacts};
+use crate::prompt::{Nonce, PromptError, data_json};
 use crate::roles::{DirKind, RoleSpec};
 use crate::runtime::SessionHandle;
 use crate::spec::{Budget, SessionSpec};
@@ -96,6 +113,8 @@ struct Running {
     retry_wait: Duration,
     withdrawing: Episode,
     expiring: Episode,
+    /// The run as the daemon's tools are given it.
+    served: HostRun,
 }
 
 /// How a run ended, for the task.
@@ -130,6 +149,136 @@ fn joined(waiting: Option<Turn>, next: Turn) -> Turn {
 fn give(rec: &mut SessionRecord, turn: Turn, through: i64) {
     rec.queued_turn = Some(joined(rec.queued_turn.take(), turn));
     rec.given_through = Some(rec.given_through.map_or(through, |g| g.max(through)));
+}
+
+/// Words of ours with `data` in a block, under the playbook's nonce when the session has
+/// one (the same markers its instructions name), else a fresh one.
+fn with_data(
+    rec: &SessionRecord,
+    words: &'static str,
+    note: &'static str,
+    data: &Data,
+) -> Result<String, PromptError> {
+    if let Some(n) = rec.setup.nonce {
+        match text_with(n, words, note, data) {
+            Err(PromptError::NonceInData) => {}
+            r => return r,
+        }
+    }
+    text_with(Nonce::fresh()?, words, note, data)
+}
+
+/// The question `ask_user` asks, as the store keeps it whole.
+fn question_of(a: &AskUser) -> Result<Question, ToolError> {
+    let bad = |why: &str| ToolError::Invalid(Data::from(serde_json::json!([why])));
+    let n = a.question.chars().count();
+    if n == 0 || n > armageddon_proto::local_api::agents::asks::MAX_QUESTION_CHARS {
+        return Err(bad("question: 1 to 2,000 characters"));
+    }
+    let choices = a.choices.clone().unwrap_or_default();
+    if choices.len() > armageddon_proto::local_api::agents::asks::MAX_CHOICES {
+        return Err(bad("choices: at most 6"));
+    }
+    let most = armageddon_proto::local_api::agents::asks::MAX_CHOICE_TITLE_CHARS;
+    if choices
+        .iter()
+        .any(|c| c.trim().is_empty() || c.chars().count() > most)
+    {
+        return Err(bad("choices: each 1 to 80 characters"));
+    }
+    Ok(Question {
+        question: a.question.clone(),
+        choices: choices
+            .into_iter()
+            .map(|title| QuestionChoice {
+                title,
+                detail: None,
+            })
+            .collect(),
+    })
+}
+
+/// Your answer, as the session's turn: our line, then the question it answers and your
+/// answer in a block, under the note that says they are yours.
+fn answer_turn(rec: &SessionRecord, q: &Question, a: &QuestionAnswer) -> Result<Turn, HostError> {
+    let answer = match a {
+        QuestionAnswer::Choice { index } => {
+            let c = usize::try_from(*index)
+                .ok()
+                .and_then(|i| q.choices.get(i))
+                .ok_or(HostError::Invalid("the question has no such choice"))?;
+            serde_json::json!({"choice": c.title})
+        }
+        QuestionAnswer::Words { text } => serde_json::json!(text),
+    };
+    let data = Data::from(serde_json::json!({"question": q.question, "answer": answer}));
+    let text = with_data(rec, QUESTION_ANSWERED, PERSON_NOTE, &data)
+        .map_err(|_| HostError::Invalid("the answer couldn't be written for the agent"))?;
+    Ok(Turn::of(text, TurnKind::Answer))
+}
+
+/// A bridge's answer, as the session's turn: our line, then the request and its answer in
+/// a data block (I4). Held for a later turn, an answer over [`MAX_HELD_ANSWER_BYTES`], or one
+/// the held turn has no room for, is our line alone: the wait still ends.
+fn bridge_turn(rec: &SessionRecord, wait: &BridgeWait, answer: &Data, held: bool) -> Turn {
+    let request = serde_json::json!({"bridge": wait.bridge, "kind": wait.kind});
+    let small = || {
+        let text = with_data(
+            rec,
+            ANSWER_TOO_LARGE,
+            DATA_NOTE,
+            &Data::from(serde_json::json!({"request": request})),
+        )
+        .unwrap_or_else(|_| ANSWER_TOO_LARGE.to_owned());
+        Turn::of(text, TurnKind::Bridge)
+    };
+    let size = data_json(answer.value()).map_or(usize::MAX, |j| j.len());
+    if held && size > MAX_HELD_ANSWER_BYTES {
+        return small();
+    }
+    let data = Data::from(serde_json::json!({"request": request, "answer": answer.value()}));
+    match with_data(rec, BRIDGE_ANSWERED, DATA_NOTE, &data) {
+        Ok(text) => {
+            let turn = Turn::of(text, TurnKind::Bridge);
+            if held && !rec.holds(&turn) {
+                small()
+            } else {
+                turn
+            }
+        }
+        Err(_) => small(),
+    }
+}
+
+/// A turn into the record's held turn, kept for the next run or your answer.
+pub(super) fn hold(rec: &mut SessionRecord, turn: Turn) {
+    rec.queued_turn = Some(joined(rec.queued_turn.take(), turn));
+}
+
+/// The run failed: its question, and the bridge answers it waited for, were withdrawn with
+/// the move off NeedsYou. Retry's turn, or your message, says so after its own line.
+pub(super) fn withdrawn(rec: &mut SessionRecord) {
+    let mut lines = Vec::new();
+    if rec.question.take().is_some() {
+        lines.push(QUESTION_WITHDRAWN);
+    }
+    if !rec.bridge_waits.is_empty() {
+        rec.bridge_waits.clear();
+        lines.push(ANSWERS_WITHDRAWN);
+    }
+    if !lines.is_empty() {
+        hold(rec, Turn::of(lines.join("\n\n"), TurnKind::Withdrawn));
+    }
+}
+
+/// What a Conflict says to a message while the session needs you.
+fn answer_first(rec: &SessionRecord) -> &'static str {
+    match &rec.state {
+        SessionState::NeedsYou { ask } if matches!(ask.what, AskWhat::Question(_)) => {
+            "answer its question first, or Stop"
+        }
+        _ => "answer its request first, or Stop",
+    }
 }
 
 fn held(w: Option<Waiting>) -> Held {
@@ -268,6 +417,19 @@ impl Task {
                     let _ = reply.send(Err(HostError::Ended));
                     return Some(rec);
                 }
+                let held = matches!(
+                    rec.state,
+                    SessionState::NeedsYou { .. }
+                        | SessionState::Live { .. }
+                        | SessionState::Queued { .. }
+                        | SessionState::Working { .. }
+                );
+                // Past the held turn's bound, not taken: the thread's next events bring them
+                // again, its record's `given_through` not moved.
+                if held && !rec.holds(&turn) {
+                    let _ = reply.send(Err(HostError::Full));
+                    return Some(rec);
+                }
                 give(&mut rec, turn, through);
                 match &rec.state {
                     // Kept for its next run: after your answer, or once handed back.
@@ -303,11 +465,15 @@ impl Task {
                         let _ = reply.send(Err(e.into()));
                         return None;
                     }
-                    rec.queued_turn = Some(Turn::you(text));
+                    // After a failure's line, if it left one: yours follows it.
+                    rec.queued_turn = Some(match rec.queued_turn.take() {
+                        Some(t) if t.kind == TurnKind::Withdrawn => t.join(Turn::you(text)),
+                        _ => Turn::you(text),
+                    });
                     self.run(rec, Some(reply)).await
                 }
                 SessionState::NeedsYou { .. } => {
-                    let _ = reply.send(Err(HostError::Conflict("it waits for your answer")));
+                    let _ = reply.send(Err(HostError::Conflict(answer_first(&rec))));
                     Some(rec)
                 }
                 SessionState::Live { .. } => {
@@ -319,11 +485,15 @@ impl Task {
                     Some(rec)
                 }
             },
+            Cmd::Answer(ask, Answer::Question(a), at, reply) => {
+                self.answer_at_rest(rec, &ask, a, at, reply).await
+            }
             // Its run has ended, and its permission requests with it.
-            Cmd::Answer(ask, _, _, reply) => {
+            Cmd::Answer(ask, Answer::Permission(_), _, reply) => {
                 let _ = reply.send(self.ended_ask(&ask).await);
                 Some(rec)
             }
+            Cmd::Bridge(key, data, reply) => self.bridge_at_rest(rec, &key, &data, reply).await,
             Cmd::Retry(reply) => {
                 if !matches!(rec.state, SessionState::Failed { retry: true, .. }) {
                     let _ = reply.send(Err(HostError::Conflict(
@@ -343,13 +513,17 @@ impl Task {
                 }
                 // A turn never sent is sent now; a run cut mid-turn is asked to go on;
                 // otherwise it is asked to try again.
-                if rec.queued_turn.is_none() {
-                    rec.queued_turn = Some(if rec.cut_mid_turn {
-                        Turn::go_on()
-                    } else {
-                        Turn::retry()
-                    });
-                }
+                // A failure's line, if it left one, follows.
+                let line = if rec.cut_mid_turn {
+                    Turn::go_on()
+                } else {
+                    Turn::retry()
+                };
+                rec.queued_turn = Some(match rec.queued_turn.take() {
+                    None => line,
+                    Some(t) if t.kind == TurnKind::Withdrawn => line.join(t),
+                    Some(t) => t,
+                });
                 self.run(rec, Some(reply)).await
             }
         }
@@ -361,7 +535,8 @@ impl Task {
         rec.ended_at = Some(self.now());
         rec.running_since = None;
         rec.queued_turn = None;
-        rec.bridge_wait = None;
+        rec.bridge_waits.clear();
+        rec.question = None;
         let saved = self.save(&rec).await;
         let ok = saved.is_ok();
         for r in replies {
@@ -371,6 +546,7 @@ impl Task {
     }
 
     async fn fail(&self, mut rec: SessionRecord, why: Failure, retry: bool) -> After {
+        withdrawn(&mut rec);
         rec.state = SessionState::Failed { why, retry };
         rec.ended_at = Some(self.now());
         rec.running_since = None;
@@ -463,6 +639,22 @@ impl Task {
                     Some(Cmd::Answer(ask, _, _, r)) => {
                         let _ = r.send(self.ended_ask(&ask).await);
                     }
+                    Some(Cmd::Bridge(key, data, r)) => {
+                        // Joined to the turn its run will send.
+                        if let Some(i) = rec.bridge_waits.iter().position(|w| w.key == key) {
+                            let wait = rec.bridge_waits.remove(i);
+                            let turn = bridge_turn(&rec, &wait, &data, true);
+                            hold(&mut rec, turn);
+                            let saved = self.save(&rec).await;
+                            let ok = saved.is_ok();
+                            let _ = r.send(saved);
+                            if !ok {
+                                return After::Lost;
+                            }
+                        } else {
+                            let _ = r.send(Ok(()));
+                        }
+                    }
                     Some(c) => c.reply(Err(HostError::Conflict("it's queued"))),
                     // Not reached: the map holds a sender while the task runs.
                     None => return After::Lost,
@@ -502,7 +694,10 @@ impl Task {
             drop(admitted);
             return self.fail(rec, couldnt_start(&e.to_string()), true).await;
         }
-        let serving = self.shared.tools.serve(HostRun {
+        // The run's permission requests, questions and bridge requests come to this task on
+        // `asks`, each answered once the store has it.
+        let (ask_tx, mut asks) = mpsc::unbounded_channel();
+        let served = HostRun {
             session: rec.id.clone(),
             run: serving_run.clone(),
             record: RunRecord {
@@ -513,7 +708,8 @@ impl Task {
                 proposes: rec.setup.proposes.clone(),
                 workstream: rec.setup.workstream.clone(),
             },
-        });
+        };
+        let serving = self.shared.tools.serve(served.clone(), ask_tx.clone());
         let launch = self
             .shared
             .parts
@@ -558,9 +754,6 @@ impl Task {
         if let (Some(p), Some(pid)) = (&launch.parent, handle.pid()) {
             p.set(pid);
         }
-        // The run's permission requests come to this task on `asks`, each answered once the
-        // store has it.
-        let (ask_tx, mut asks) = mpsc::unbounded_channel();
         let parts = &self.shared.parts.permissions;
         let perms = Permissions::new(
             Arc::new(RunPermissionHost {
@@ -601,6 +794,7 @@ impl Task {
             retry_wait: self.shared.parts.permissions.backoff.first,
             withdrawing: Episode::new("withdrawing a permission request"),
             expiring: Episode::new("expiring a permission request"),
+            served,
         };
         if let Err(HostError::Store(e)) = self.save(&rec).await {
             run.broken = Some(e);
@@ -637,8 +831,9 @@ impl Task {
                     }
                     Some(Cmd::Message(text, r)) => {
                         let sent = if matches!(rec.state, SessionState::NeedsYou { .. }) {
-                            // Claude Code waits on the request: it can't take a turn.
-                            Err(HostError::Conflict("answer its request first, or Stop"))
+                            // Claude Code waits on the request, or the agent on your answer:
+                            // a turn now would go before it.
+                            Err(HostError::Conflict(answer_first(&rec)))
                         } else {
                             self.message(&mut run, &handle, text).await
                         };
@@ -648,7 +843,33 @@ impl Task {
                         let sent = self.more(&mut rec, &mut run, &handle, turn, through).await;
                         let _ = r.send(sent);
                     }
-                    Some(Cmd::Answer(ask, choice, at, r)) => {
+                    Some(Cmd::Answer(ask, Answer::Question(a), at, r)) => {
+                        match self
+                            .answer_question(&mut rec, &mut run, &handle, &ask, a, at)
+                            .await
+                        {
+                            Ok(broken) => {
+                                let _ = r.send(Ok(()));
+                                if let Some(e) = broken {
+                                    self.broke(&mut run, &handle, e).await;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = r.send(Err(e));
+                            }
+                        }
+                    }
+                    Some(Cmd::Bridge(key, data, r)) => {
+                        let sent = self.bridge_in_run(&mut rec, &mut run, &handle, &key, &data).await;
+                        if let Err(HostError::Store(e)) = &sent {
+                            let e = e.clone();
+                            let _ = r.send(sent);
+                            self.broke(&mut run, &handle, e).await;
+                        } else {
+                            let _ = r.send(sent);
+                        }
+                    }
+                    Some(Cmd::Answer(ask, Answer::Permission(choice), at, r)) => {
                         match self.answer(&mut rec, &mut run, &ask, choice, at).await {
                             Ok(broken) => {
                                 let _ = r.send(Ok(()));
@@ -674,8 +895,27 @@ impl Task {
         // Nothing more is shown or kept for this run: a prompt still on its way is denied.
         asks.close();
         while let Ok(a) = asks.try_recv() {
-            if let RunAsk::Withdraw(id, _) = a {
-                self.unsent(&mut run, &id);
+            match a {
+                RunAsk::Withdraw(id, _) => {
+                    self.unsent(&mut run, &id);
+                }
+                // The run that would have asked has ended: nothing is kept.
+                RunAsk::Question(_, _, reply) | RunAsk::Bridge(_, _, reply) => {
+                    let _ = reply.send(Err(ToolError::Unavailable));
+                }
+                // Into the record its end writes.
+                RunAsk::Sent {
+                    key,
+                    made,
+                    sent,
+                    reply,
+                } => {
+                    if made && sent.is_err() {
+                        rec.bridge_waits.retain(|w| w.key != key);
+                    }
+                    let _ = reply.send(sent);
+                }
+                RunAsk::Show(..) | RunAsk::ByRule(..) | RunAsk::Expire(..) | RunAsk::Retry => {}
             }
         }
         for (request, ask, _) in std::mem::take(&mut run.asks.unsent) {
@@ -712,7 +952,8 @@ impl Task {
             rec.state = SessionState::Stopped;
             rec.ended_at = Some(self.now());
             rec.queued_turn = None;
-            rec.bridge_wait = None;
+            rec.bridge_waits.clear();
+            rec.question = None;
             let ended = self
                 .end_run_answering(&rec, RunOutcome::Stopped, run.stopping)
                 .await;
@@ -761,6 +1002,19 @@ impl Task {
                 self.fail_run(rec, why, retry).await
             }
             last => {
+                // The turn ended well: a second restart inside a later run is a new one.
+                rec.resumed_after_restart = false;
+                // A question waits on, the session needing you for it: the run's end
+                // withdraws only its permission requests.
+                if let Some(q) = &rec.question {
+                    rec.state = SessionState::NeedsYou {
+                        ask: Box::new(q.brief()),
+                    };
+                    return match self.end_run(&rec, RunOutcome::Rested).await {
+                        Ok(()) => After::Rest(rec),
+                        Err(_) => After::Lost,
+                    };
+                }
                 // A request Claude Code withdrew as its turn ended, before this task read
                 // that: the session works on, as the withdrawal would have moved it (a
                 // session that needs you never rests).
@@ -770,8 +1024,6 @@ impl Task {
                         return After::Lost;
                     }
                 }
-                // The turn ended well: a second restart inside a later run is a new one.
-                rec.resumed_after_restart = false;
                 match rec.setup.ends {
                     Ends::Done => {
                         rec.state = SessionState::Done {
@@ -794,6 +1046,7 @@ impl Task {
 
     /// A run whose process started fails: its end and the Failed state in one write.
     async fn fail_run(&mut self, mut rec: SessionRecord, why: Failure, retry: bool) -> After {
+        withdrawn(&mut rec);
         rec.state = SessionState::Failed { why, retry };
         rec.ended_at = Some(self.now());
         rec.running_since = None;
@@ -946,8 +1199,192 @@ impl Task {
                     run.retry_wait = self.shared.parts.permissions.backoff.first;
                 }
             }
+            RunAsk::Question(a, key, reply) => {
+                let (asked, entries) = self.ask_question(rec, run, &a, &key).await;
+                let _ = reply.send(asked);
+                entries?;
+            }
+            RunAsk::Bridge(a, key, reply) => self.bridge_request(rec, run, *a, key, reply).await,
+            RunAsk::Sent {
+                key,
+                made,
+                sent,
+                reply,
+            } => {
+                // The daemon couldn't make the request: the wait this call made goes.
+                if made
+                    && sent.is_err()
+                    && let Some(i) = rec.bridge_waits.iter().position(|w| w.key == key)
+                {
+                    let mut next = rec.clone();
+                    next.bridge_waits.remove(i);
+                    if let Err(e) = self.write(&next).await {
+                        let _ = reply.send(sent);
+                        return Err(e);
+                    }
+                    *rec = next;
+                }
+                let _ = reply.send(sent);
+            }
         }
         Ok(())
+    }
+
+    /// The agent's `ask_user`: kept as the session's question, needing you for it (or, when
+    /// a permission request already has it needing you, beside that), before the agent is
+    /// told it asked. One question at a time; the same call again is the first question.
+    /// Answers the tool's result, and the transcript's failure apart.
+    async fn ask_question(
+        &self,
+        rec: &mut SessionRecord,
+        run: &mut Running,
+        a: &AskUser,
+        key: &CallKey,
+    ) -> (ToolResult<Done>, Result<(), StoreError>) {
+        let question = match question_of(a) {
+            Ok(q) => q,
+            Err(e) => return (Err(e), Ok(())),
+        };
+        let store = &self.shared.parts.store;
+        let key = format!("{}:{}", run.ledger.as_str(), key.as_str());
+        let unavailable = |e: &StoreError| {
+            tracing::warn!(error = %e, "the agent's question couldn't be kept");
+            Err(ToolError::Unavailable)
+        };
+        // A copy naming an ask that has ended is no question: the store's row decides.
+        if let Some(q) = &rec.question
+            && q.key != key
+        {
+            match store.ask_row(q.id.clone()).await {
+                Ok(Some(row)) if row.state.needs_you() => {
+                    let words = Data::from(serde_json::json!([ONE_QUESTION]));
+                    return (Err(ToolError::Refused(words)), Ok(()));
+                }
+                Ok(_) => {}
+                Err(e) => return (unavailable(&e), Ok(())),
+            }
+        }
+        let id = match store.new_ask_id() {
+            Ok(id) => id,
+            Err(e) => return (unavailable(&e), Ok(())),
+        };
+        let asked_at = self.now();
+        let waiting = WaitingQuestion {
+            id: id.clone(),
+            key: key.clone(),
+            question: question.clone(),
+            asked_at,
+        };
+        let mut next = rec.clone();
+        next.question = Some(waiting.clone());
+        let named_ended = rec.question.as_ref().is_some_and(
+            |q| matches!(&rec.state, SessionState::NeedsYou { ask } if ask.id == q.id),
+        );
+        if !matches!(rec.state, SessionState::NeedsYou { .. }) || named_ended {
+            next.state = SessionState::NeedsYou {
+                ask: Box::new(waiting.brief()),
+            };
+        }
+        let saved = store
+            .ask(
+                NewAsk {
+                    id: id.clone(),
+                    session: rec.id.clone(),
+                    key,
+                    what: AskWhat::Question(question),
+                    rule: None,
+                    asked_at,
+                    by_rule: false,
+                },
+                Some(next.clone()),
+            )
+            .await;
+        let saved = match saved {
+            Ok(s) => s,
+            Err(e) => return (unavailable(&e), Ok(())),
+        };
+        // The same call again: what the first is now.
+        if saved.ask.id != id {
+            let done = match &saved.ask.state {
+                AskState::Waiting => Ok(Done {
+                    words: DoneWords::Asked,
+                    data: Data::from(serde_json::json!({"ask": saved.ask.id})),
+                }),
+                AskState::Answered {
+                    answer: Answer::Question(a),
+                    ..
+                } => Ok(Done {
+                    words: DoneWords::AnswerCame,
+                    data: Data::from(serde_json::json!({"answer": a})),
+                }),
+                _ => Err(ToolError::Refused(Data::from(serde_json::json!([
+                    "That question has ended without an answer."
+                ])))),
+            };
+            return (done, Ok(()));
+        }
+        *rec = next;
+        run.asks.question = Some(run.asks.next_order());
+        let entries = self.ended_asks(&saved.changes.removed).await;
+        (
+            Ok(Done {
+                words: DoneWords::Asked,
+                data: Data::from(serde_json::json!({"ask": id})),
+            }),
+            entries,
+        )
+    }
+
+    /// The agent's `bridge_request`: its wait kept in the record, then the daemon asked on a
+    /// task of its own, so this one never waits on it; its answer comes back as
+    /// [`RunAsk::Sent`]. The same call again asks the daemon again, which answers it as the
+    /// same request.
+    async fn bridge_request(
+        &self,
+        rec: &mut SessionRecord,
+        run: &Running,
+        a: BridgeRequest,
+        key: CallKey,
+        reply: tokio::sync::oneshot::Sender<ToolResult<Done>>,
+    ) {
+        let k = key.as_str().to_owned();
+        let made = !rec.bridge_waits.iter().any(|w| w.key == k);
+        if made {
+            if rec.bridge_waits.len() >= MAX_BRIDGE_WAITS {
+                let words = Data::from(serde_json::json!([TOO_MANY_REQUESTS]));
+                let _ = reply.send(Err(ToolError::Refused(words)));
+                return;
+            }
+            let mut next = rec.clone();
+            next.bridge_waits.push(BridgeWait {
+                key: k.clone(),
+                bridge: a.bridge.clone(),
+                kind: a.kind.clone(),
+            });
+            if let Err(e) = self.write(&next).await {
+                tracing::warn!(error = %e, "a bridge request's wait couldn't be kept");
+                let _ = reply.send(Err(ToolError::Unavailable));
+                return;
+            }
+            *rec = next;
+        }
+        let daemon = self.shared.tools.daemon();
+        let served = run.served.clone();
+        let tx = run.ask_tx.clone();
+        tokio::spawn(async move {
+            let sent = daemon.bridge_request(&served, key, a).await;
+            // The run has ended: its record keeps the wait, which the restart asks again.
+            if let Err(mpsc::error::SendError(RunAsk::Sent { sent, reply, .. })) =
+                tx.send(RunAsk::Sent {
+                    key: k,
+                    made,
+                    sent,
+                    reply,
+                })
+            {
+                let _ = reply.send(sent);
+            }
+        });
     }
 
     /// Keeps the prompt as an ask that waits, the session needing you: for it, or, when it
@@ -992,10 +1429,12 @@ impl Task {
         if let Some(n) = next {
             *rec = n;
         }
+        let order = run.asks.next_order();
         run.asks.waiting.push_back(HeldAsk {
             ask: id,
             prompt: prompt.id.clone(),
             brief,
+            order,
             withdrawing: None,
         });
         Ok(saved.changes)
@@ -1162,7 +1601,7 @@ impl Task {
         rec: &mut SessionRecord,
         run: &mut Running,
         ask: &AskId,
-        c: armageddon_proto::local_api::agents::asks::PermissionChoice,
+        c: PermissionChoice,
         at: Timestamp,
     ) -> Result<Option<StoreError>, HostError> {
         let Some(i) = run.asks.by_ask(ask) else {
@@ -1199,6 +1638,167 @@ impl Task {
         }
         Ok(self.ended_asks(&saved.changes.removed).await.err())
     }
+
+    /// Your answer to the run's question while its process runs: kept with the session's
+    /// next state (the oldest ask still waiting, or working), then the run's next message,
+    /// with what was held for it. Once the store has it, the answer stands: a transcript
+    /// that refuses its entry breaks the run, given back here.
+    async fn answer_question(
+        &self,
+        rec: &mut SessionRecord,
+        run: &mut Running,
+        handle: &SessionHandle,
+        ask: &AskId,
+        a: QuestionAnswer,
+        at: Timestamp,
+    ) -> Result<Option<StoreError>, HostError> {
+        let Some(q) = rec.question.clone().filter(|q| &q.id == ask) else {
+            return self.ended_ask(ask).await.map(|()| None);
+        };
+        let turn = answer_turn(rec, &q.question, &a)?;
+        let mut next = moved_off(rec, &run.asks, ask).unwrap_or_else(|| rec.clone());
+        let held = next.queued_turn.take();
+        let saved = self
+            .shared
+            .parts
+            .store
+            .answer_ask(ask.clone(), Answer::Question(a), at, next.clone())
+            .await?;
+        *rec = next;
+        run.asks.forget(&saved.changes.removed);
+        let turn = joined(held, turn);
+        if !run.closing && handle.send(turn.text.clone()).await.is_ok() {
+            run.turns_out += 1;
+        } else {
+            run.next = Some(joined(run.next.take(), turn));
+        }
+        Ok(self.ended_asks(&saved.changes.removed).await.err())
+    }
+
+    /// Your answer to the question a session at rest waits on: kept with the session queued
+    /// at once, its turn the answer after what was held for it, in one write; then it runs.
+    async fn answer_at_rest(
+        &mut self,
+        rec: SessionRecord,
+        ask: &AskId,
+        a: QuestionAnswer,
+        at: Timestamp,
+        reply: Reply,
+    ) -> Option<SessionRecord> {
+        let Some(q) = rec.question.clone().filter(|q| &q.id == ask) else {
+            let _ = reply.send(self.ended_ask(ask).await);
+            return Some(rec);
+        };
+        let turn = match answer_turn(&rec, &q.question, &a) {
+            Ok(t) => t,
+            Err(e) => {
+                let _ = reply.send(Err(e));
+                return Some(rec);
+            }
+        };
+        let mut next = rec.clone();
+        next.question = None;
+        hold(&mut next, turn);
+        next.state = SessionState::Queued {
+            why: Held::AtOnce,
+            since: self.now(),
+        };
+        next.ended_at = None;
+        let saved = self
+            .shared
+            .parts
+            .store
+            .answer_ask(ask.clone(), Answer::Question(a), at, next.clone())
+            .await;
+        match saved {
+            Ok(saved) => {
+                let _ = reply.send(Ok(()));
+                // The session has its state: a transcript that refuses the entry loses it.
+                if let Err(e) = self.ended_asks(&saved.changes.removed).await {
+                    tracing::warn!(error = %e, "an answered question's entry couldn't be written");
+                }
+                self.run(next, None).await
+            }
+            Err(e) => {
+                let _ = reply.send(Err(e.into()));
+                Some(rec)
+            }
+        }
+    }
+
+    /// A bridge's answer while the process runs: held for your answer while a question
+    /// waits, else the run's next message (or the next run's, once its input is closed).
+    /// The record loses the wait first.
+    async fn bridge_in_run(
+        &self,
+        rec: &mut SessionRecord,
+        run: &mut Running,
+        handle: &SessionHandle,
+        key: &str,
+        data: &Data,
+    ) -> Result<(), HostError> {
+        let Some(i) = rec.bridge_waits.iter().position(|w| w.key == key) else {
+            tracing::debug!(
+                key,
+                "a bridge answer the session doesn't wait on: nothing changes"
+            );
+            return Ok(());
+        };
+        let mut next = rec.clone();
+        let wait = next.bridge_waits.remove(i);
+        if next.question.is_some() {
+            let turn = bridge_turn(&next, &wait, data, true);
+            hold(&mut next, turn);
+            self.save(&next).await?;
+            *rec = next;
+            return Ok(());
+        }
+        let turn = bridge_turn(&next, &wait, data, false);
+        self.save(&next).await?;
+        *rec = next;
+        if !run.closing && handle.send(turn.text.clone()).await.is_ok() {
+            run.turns_out += 1;
+        } else {
+            run.next = Some(joined(run.next.take(), turn));
+        }
+        Ok(())
+    }
+
+    /// A bridge's answer to a session with no process: it runs again with the answer as its
+    /// turn, or, needing you or live, holds it for its next run.
+    async fn bridge_at_rest(
+        &mut self,
+        mut rec: SessionRecord,
+        key: &str,
+        data: &Data,
+        reply: Reply,
+    ) -> Option<SessionRecord> {
+        let Some(i) = rec.bridge_waits.iter().position(|w| w.key == key) else {
+            tracing::debug!(
+                key,
+                "a bridge answer the session doesn't wait on: nothing changes"
+            );
+            let _ = reply.send(Ok(()));
+            return Some(rec);
+        };
+        let wait = rec.bridge_waits.remove(i);
+        match rec.state {
+            SessionState::Idle | SessionState::Done { .. } => {
+                let turn = bridge_turn(&rec, &wait, data, false);
+                hold(&mut rec, turn);
+                self.run(rec, Some(reply)).await
+            }
+            _ => {
+                let turn = bridge_turn(&rec, &wait, data, true);
+                hold(&mut rec, turn);
+                let saved = self.save(&rec).await;
+                let ok = saved.is_ok();
+                let _ = reply.send(saved);
+                ok.then_some(rec)
+            }
+        }
+    }
+
     /// Your message while the process runs: its next turn, or, once its input is closed, the
     /// next run's.
     async fn message(
@@ -1226,6 +1826,17 @@ impl Task {
         turn: Turn,
         through: i64,
     ) -> Result<(), HostError> {
+        // While a question waits, held for your answer's turn: never sent before it.
+        if rec.question.is_some() {
+            if !rec.holds(&turn) {
+                return Err(HostError::Full);
+            }
+            let mut next = rec.clone();
+            give(&mut next, turn, through);
+            self.save(&next).await?;
+            *rec = next;
+            return Ok(());
+        }
         rec.given_through = Some(rec.given_through.map_or(through, |g| g.max(through)));
         self.save(rec).await?;
         if !run.closing && handle.send(turn.text.clone()).await.is_ok() {

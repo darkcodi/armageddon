@@ -25,6 +25,9 @@ use armageddon_proto::local_api::ids::{AskId, WorkstreamId};
 use tokio::sync::{mpsc, oneshot};
 
 use super::store::{HostStore, SessionRecord, StoreError};
+use crate::mcp::catalogue::{AskUser, BridgeRequest};
+use crate::mcp::host::ToolResult;
+use crate::mcp::{CallKey, Done};
 use crate::model::Role;
 use crate::permissions::{
     Choice, Ended, Expiry, Explanation, HostError as PermissionError, Outcome, PermissionHost,
@@ -69,6 +72,24 @@ pub(super) enum RunAsk {
     Expire(PromptId, oneshot::Sender<Expiry>),
     /// A store call that failed is due again.
     Retry,
+    /// The agent's `ask_user`: answered once the store keeps it as the session's question.
+    Question(Box<AskUser>, CallKey, oneshot::Sender<ToolResult<Done>>),
+    /// The agent's `bridge_request`: its wait kept, then the daemon asked, never waited on
+    /// by the task.
+    Bridge(
+        Box<BridgeRequest>,
+        CallKey,
+        oneshot::Sender<ToolResult<Done>>,
+    ),
+    /// What the daemon answered of a `bridge_request` whose wait is `key` (made by this
+    /// call, or by the same call before): the agent's answer, sent once a wait this call
+    /// made, for a request the daemon couldn't make, is out of the record.
+    Sent {
+        key: String,
+        made: bool,
+        sent: ToolResult<Done>,
+        reply: oneshot::Sender<ToolResult<Done>>,
+    },
 }
 
 /// The run's side of [`PermissionHost`]: each call goes to the session's task.
@@ -159,6 +180,8 @@ pub(super) struct Held {
     pub ask: AskId,
     pub prompt: PromptId,
     pub brief: AskBrief,
+    /// When it came in the run, among its asks: the oldest is named first.
+    pub order: u64,
     /// Claude Code withdrew it at this time, and the store hasn't taken that yet: it is
     /// tried again, and an answer meanwhile is refused as if it had.
     pub withdrawing: Option<armageddon_proto::time::Timestamp>,
@@ -172,9 +195,18 @@ pub(super) struct RunAsks {
     /// Answered in the store, with `decide` finding the request gone: the timer had taken
     /// it (its expiry then sends this), or Claude Code had withdrawn it (nothing is sent).
     pub unsent: Vec<(RequestId, AskId, Choice)>,
+    /// The run's question, when it asked one: when it came among its asks.
+    pub question: Option<u64>,
+    next: u64,
 }
 
 impl RunAsks {
+    /// The next ask's place in the run's order.
+    pub fn next_order(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
     pub fn by_prompt(&self, id: &PromptId) -> Option<usize> {
         self.waiting.iter().position(|h| &h.prompt == id)
     }
@@ -197,15 +229,30 @@ impl RunAsks {
     }
 }
 
-/// The record after `ask` stops waiting: unchanged unless the session names it; then
-/// needing you for the oldest other ask, or else working on its last open call.
+/// The record after `ask` stops waiting: unchanged unless the session names it or holds it
+/// as its question. Named, it needs you for the oldest other ask, a permission or the
+/// question, or else works on its last open call.
 pub(super) fn moved_off(rec: &SessionRecord, asks: &RunAsks, ask: &AskId) -> Option<SessionRecord> {
+    let mut next = rec.clone();
+    let was_question = next.question.as_ref().is_some_and(|q| &q.id == ask);
+    if was_question {
+        next.question = None;
+    }
     match &rec.state {
         SessionState::NeedsYou { ask: named } if &named.id == ask => {
-            let mut next = rec.clone();
-            next.state = match asks.first_but(ask) {
-                Some(h) => SessionState::NeedsYou {
-                    ask: Box::new(h.brief.clone()),
+            // By when each came in the run: one asked before it (a restart's) comes first.
+            let permission = asks.first_but(ask).map(|h| (h.order, h.brief.clone()));
+            let question = next
+                .question
+                .as_ref()
+                .map(|q| (asks.question.unwrap_or(0), q.brief()));
+            let oldest = match (permission, question) {
+                (Some(p), Some(q)) => Some(if q.0 < p.0 { q } else { p }),
+                (p, q) => p.or(q),
+            };
+            next.state = match oldest {
+                Some((_, brief)) => SessionState::NeedsYou {
+                    ask: Box::new(brief),
                 },
                 None => SessionState::Working {
                     doing: rec.open_tools.last().map(|t| Box::new(t.call.clone())),
@@ -213,7 +260,7 @@ pub(super) fn moved_off(rec: &SessionRecord, asks: &RunAsks, ask: &AskId) -> Opt
             };
             Some(next)
         }
-        _ => None,
+        _ => was_question.then_some(next),
     }
 }
 

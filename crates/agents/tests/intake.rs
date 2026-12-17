@@ -605,3 +605,82 @@ async fn an_intake_whose_records_keep_failing_waits_five_minutes_at_most() {
     let gaps: Vec<u64> = at.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
     assert_eq!(gaps, [15, 20, 30, 50, 90, 170, 310]);
 }
+
+/// A drafter needing you for its question holds what comes meanwhile, within a bound: new
+/// events past it aren't taken (its `given_through` unmoved), and the intake goes on with the
+/// other threads rather than failing on them.
+#[tokio::test(start_paused = true)]
+async fn new_events_a_drafter_waiting_for_you_cant_hold_leave_the_intake_going() {
+    use armageddon_agents::host::MAX_QUEUED_TURN_BYTES;
+    use armageddon_agents::mcp::Data;
+    use armageddon_agents::mcp::catalogue::{AskUser, BridgeRequest};
+    let (ga, gb) = (Gate::new(), Gate::new());
+    let x = world(
+        MemoryStore::default(),
+        vec![drafter(&ga), drafter(&gb)],
+        vec![asks(1), asks(2)],
+    )
+    .await;
+    x.add(ask(10, THREAD_A));
+    x.until("working", |x| x.drafters().iter().any(working))
+        .await;
+    let a = x.drafters()[0].id.clone();
+    let (run, tools) = x.run_tools(0);
+    let q = AskUser {
+        question: "Which total?".into(),
+        choices: None,
+        workstream: None,
+    };
+    let key = CallKey::of(&run, McpTool::AskUser, &serde_json::to_value(&q).unwrap()).unwrap();
+    w(tools.ask_user(&run, key, q)).await.unwrap();
+    let mut keys = Vec::new();
+    for i in 0..5 {
+        let b: BridgeRequest = serde_json::from_value(json!({
+            "bridge": "jira", "kind": "search", "params": {"n": i}, "why": "to read it"
+        }))
+        .unwrap();
+        let key = CallKey::of(
+            &run,
+            McpTool::BridgeRequest,
+            &serde_json::to_value(&b).unwrap(),
+        )
+        .unwrap();
+        w(tools.bridge_request(&run, key.clone(), b)).await.unwrap();
+        keys.push(key);
+    }
+    ga.open();
+    x.until("needing you, its run ended", |x| {
+        let r = x.store.record(&a).unwrap();
+        matches!(r.state, SessionState::NeedsYou { .. }) && r.running_since.is_none()
+    })
+    .await;
+    // Four answers held, then a fifth that leaves less room than any new events take.
+    let n = 500_000;
+    for k in &keys[..4] {
+        w(x.host
+            .bridge_answered(&a, k.as_str(), Data::from(json!("x".repeat(n)))))
+        .await
+        .unwrap();
+    }
+    let held = x.store.record(&a).unwrap().queued_turn.unwrap().text.len();
+    let overhead = (held - 3 * 2) / 4 - (n + 2);
+    let room = MAX_QUEUED_TURN_BYTES - held - 2;
+    let fifth = room - overhead - 2 - 40;
+    w(x.host
+        .bridge_answered(&a, keys[4].as_str(), Data::from(json!("x".repeat(fifth)))))
+    .await
+    .unwrap();
+    let before = x.store.record(&a).unwrap();
+    assert!(MAX_QUEUED_TURN_BYTES - before.queued_turn.as_ref().unwrap().text.len() < 64);
+    assert_eq!(before.given_through, Some(1));
+    x.add(ask(11, THREAD_A));
+    x.add(ask(12, THREAD_B));
+    x.until("thread B's drafter working", |x| {
+        x.drafters().iter().any(|r| r.id != a && working(r))
+    })
+    .await;
+    let after = x.store.record(&a).unwrap();
+    assert_eq!(after.given_through, Some(1));
+    assert_eq!(after.queued_turn, before.queued_turn);
+    gb.open();
+}

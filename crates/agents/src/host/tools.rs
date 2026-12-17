@@ -6,12 +6,18 @@
 //! - `propose_action`'s workstream: the run's, whatever the model wrote. A loose run's
 //!   proposal is filed loose.
 //!
+//! - `ask_user` and `bridge_request`: the session's task, the only writer of its record,
+//!   which keeps the question or the wait before the agent hears of it.
+//!
 //! Every other tool goes to the daemon's [`DaemonTools`] unchanged, with the run as the
 //! host knows it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use tokio::sync::{mpsc, oneshot};
+
+use super::asks::RunAsk;
 use super::store::HostSessionId;
 use crate::mcp::catalogue::{
     AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, WorkstreamGet,
@@ -31,7 +37,8 @@ pub struct HostRun {
 }
 
 /// What the daemon does for a run's tools (M6-host-wire): [`ToolHost`]'s methods, each
-/// given the run as the host knows it. Its contract is [`ToolHost`]'s.
+/// given the run as the host knows it. Its contract is [`ToolHost`]'s. `ask_user` is the
+/// host's own.
 pub trait DaemonTools: Send + Sync {
     fn events_search(&self, run: &HostRun, a: EventsSearch) -> BoxFuture<'_, ToolResult<Data>>;
     fn events_get(&self, run: &HostRun, a: EventsGet) -> BoxFuture<'_, ToolResult<Data>>;
@@ -42,6 +49,8 @@ pub trait DaemonTools: Send + Sync {
         key: CallKey,
         a: WorkstreamNote,
     ) -> BoxFuture<'_, ToolResult<Done>>;
+    /// Sends the request and answers once it is kept, never after the bridge answers: the
+    /// answer comes later, through [`super::Host::bridge_answered`] with the call's key.
     fn bridge_request(
         &self,
         run: &HostRun,
@@ -57,13 +66,12 @@ pub trait DaemonTools: Send + Sync {
         key: CallKey,
         a: ProposeAction,
     ) -> BoxFuture<'_, ToolResult<Done>>;
-    fn ask_user(&self, run: &HostRun, key: CallKey, a: AskUser) -> BoxFuture<'_, ToolResult<Done>>;
     fn dropped(&self, run: &HostRun, tool: McpTool, key: Option<CallKey>);
 }
 
 /// The host's [`ToolHost`]: one for every run, each known by its [`RunRef`] while it runs.
 pub struct HostTools {
-    runs: Mutex<HashMap<RunRef, HostRun>>,
+    runs: Mutex<HashMap<RunRef, (HostRun, mpsc::UnboundedSender<RunAsk>)>>,
     daemon: Arc<dyn DaemonTools>,
 }
 
@@ -87,14 +95,20 @@ impl HostTools {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<RunRef, HostRun>> {
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<RunRef, (HostRun, mpsc::UnboundedSender<RunAsk>)>> {
         self.runs.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Serves `run` until the answer is dropped.
-    pub(super) fn serve(self: &Arc<Self>, run: HostRun) -> Serving {
+    /// Serves `run` until the answer is dropped; its session's task reads `task`.
+    pub(super) fn serve(
+        self: &Arc<Self>,
+        run: HostRun,
+        task: mpsc::UnboundedSender<RunAsk>,
+    ) -> Serving {
         let r = run.run.clone();
-        self.lock().insert(r.clone(), run);
+        self.lock().insert(r.clone(), (run, task));
         Serving {
             tools: Arc::clone(self),
             run: r,
@@ -103,13 +117,38 @@ impl HostTools {
 
     fn get(&self, run: &RunRef) -> Result<HostRun, ToolError> {
         // The server reads `run` first, so this misses only a run that ended meanwhile.
-        self.lock().get(run).cloned().ok_or(ToolError::Unavailable)
+        self.lock()
+            .get(run)
+            .map(|r| r.0.clone())
+            .ok_or(ToolError::Unavailable)
+    }
+
+    /// Hands the call to the run's task, and answers what it answers. A run that ended
+    /// meanwhile answers `Unavailable`.
+    fn to_task(
+        &self,
+        run: &RunRef,
+        make: impl FnOnce(oneshot::Sender<ToolResult<Done>>) -> RunAsk,
+    ) -> BoxFuture<'_, ToolResult<Done>> {
+        let task = self.lock().get(run).map(|r| r.1.clone());
+        let (tx, rx) = oneshot::channel();
+        let sent = task.is_some_and(|t| t.send(make(tx)).is_ok());
+        Box::pin(async move {
+            if !sent {
+                return Err(ToolError::Unavailable);
+            }
+            rx.await.unwrap_or(Err(ToolError::Unavailable))
+        })
+    }
+    /// The daemon, for a `bridge_request` the task has kept the wait of.
+    pub(super) fn daemon(&self) -> Arc<dyn DaemonTools> {
+        Arc::clone(&self.daemon)
     }
 }
 
 impl ToolHost for HostTools {
     fn run(&self, run: &RunRef) -> BoxFuture<'_, Option<RunRecord>> {
-        let r = self.lock().get(run).map(|r| r.record.clone());
+        let r = self.lock().get(run).map(|r| r.0.record.clone());
         Box::pin(async move { r })
     }
 
@@ -144,8 +183,7 @@ impl ToolHost for HostTools {
         key: CallKey,
         a: BridgeRequest,
     ) -> BoxFuture<'_, ToolResult<Done>> {
-        let run = self.get(run);
-        Box::pin(async move { self.daemon.bridge_request(&run?, key, a).await })
+        self.to_task(run, |tx| RunAsk::Bridge(Box::new(a), key, tx))
     }
 
     fn pin_set(&self, run: &RunRef, key: CallKey, a: PinSet) -> BoxFuture<'_, ToolResult<Done>> {
@@ -173,8 +211,7 @@ impl ToolHost for HostTools {
     }
 
     fn ask_user(&self, run: &RunRef, key: CallKey, a: AskUser) -> BoxFuture<'_, ToolResult<Done>> {
-        let run = self.get(run);
-        Box::pin(async move { self.daemon.ask_user(&run?, key, a).await })
+        self.to_task(run, |tx| RunAsk::Question(Box::new(a), key, tx))
     }
 
     fn dropped(&self, run: &RunRef, tool: McpTool, key: Option<CallKey>) {

@@ -18,6 +18,7 @@ pub mod launch;
 #[cfg(any(test, feature = "fake"))]
 pub mod memory;
 mod restart;
+mod sealed;
 mod session;
 pub mod store;
 pub mod tools;
@@ -39,18 +40,23 @@ pub use store::{
     TRY_AGAIN, ThreadKey, TriageWrite, Turn, TurnKind,
 };
 pub use store::{
-    AskChanges, AskSaved, Interrupted, MAX_ASK_KEY_BYTES, MAX_RULE_BYTES, NewAsk, RunOutcome,
-    agent_role,
+    ANSWER_TOO_LARGE, ANSWERS_WITHDRAWN, AskChanges, AskSaved, BRIDGE_ANSWERED, Interrupted,
+    MAX_ASK_KEY_BYTES, MAX_BRIDGE_WAITS, MAX_HELD_ANSWER_BYTES, MAX_QUEUED_TURN_BYTES,
+    MAX_RULE_BYTES, NewAsk, ONE_QUESTION, QUESTION_ANSWERED, QUESTION_WITHDRAWN, RunOutcome,
+    TOO_MANY_REQUESTS, WaitingQuestion, agent_role,
 };
 pub use tools::{DaemonTools, HostRun, HostTools};
 
-use armageddon_proto::local_api::agents::asks::{AskState, PermissionChoice};
+use armageddon_proto::local_api::agents::asks::{
+    Answer, AskState, PermissionChoice, QuestionAnswer,
+};
 use armageddon_proto::local_api::agents::transcript::MAX_MESSAGE_CHARS;
 use armageddon_proto::local_api::agents::{Held, SessionState};
 use armageddon_proto::local_api::ids::AskId;
 use armageddon_proto::time::Timestamp;
 
 use crate::governor::{Admit, Wall};
+use crate::mcp::Data;
 use crate::permissions::{PermissionConfig, PreAllowed};
 
 /// What the host is made of: the daemon's parts.
@@ -101,6 +107,10 @@ pub enum HostError {
     /// The ask no longer waits: `state` says how it ended, and when.
     #[error("the ask no longer waits")]
     AskEnded { state: AskState },
+    /// The session's held turn is full while it waits for you: what would join it isn't
+    /// taken.
+    #[error("the session holds as much as it can until you answer")]
+    Full,
 }
 
 impl From<StoreError> for HostError {
@@ -112,6 +122,12 @@ impl From<StoreError> for HostError {
             e => Self::Store(e),
         }
     }
+}
+
+/// `store` as the host writes to it: each session record sealed first, so a record off
+/// NeedsYou names no question ([`SessionRecord::sealed`]). [`Host::open`] wraps its store so.
+pub fn sealed(store: Arc<dyn HostStore>) -> Arc<dyn HostStore> {
+    Arc::new(sealed::Sealed(store))
 }
 
 /// The agent host: a cheap handle to clone.
@@ -136,8 +152,10 @@ pub(crate) enum Cmd {
     Message(String, Reply),
     /// A drafter's thread has new events: the turn, and the last seq it gives.
     More(Turn, i64, Reply),
-    /// The person's answer to a permission request of the session, at a time.
-    Answer(AskId, PermissionChoice, Timestamp, Reply),
+    /// The person's answer to an ask of the session, at a time.
+    Answer(AskId, Answer, Timestamp, Reply),
+    /// A `bridge_request`'s answer, by its key.
+    Bridge(String, Data, Reply),
 }
 
 impl Cmd {
@@ -147,7 +165,8 @@ impl Cmd {
             | Cmd::Retry(tx)
             | Cmd::Message(_, tx)
             | Cmd::More(_, _, tx)
-            | Cmd::Answer(_, _, _, tx) => tx,
+            | Cmd::Answer(_, _, _, tx)
+            | Cmd::Bridge(_, _, tx) => tx,
         };
         let _ = tx.send(r);
     }
@@ -169,7 +188,8 @@ impl Shared {
 
 impl Host {
     /// The host, after the restart rule has run over every session left open.
-    pub async fn open(parts: Parts) -> Result<Self, HostError> {
+    pub async fn open(mut parts: Parts) -> Result<Self, HostError> {
+        parts.store = sealed(parts.store);
         let tools = Arc::new(HostTools::new(Arc::clone(&parts.tools)));
         let host = Host(Arc::new(Shared {
             parts,
@@ -215,7 +235,8 @@ impl Host {
             claude_started: false,
             cut_mid_turn: false,
             resumed_after_restart: false,
-            bridge_wait: None,
+            bridge_waits: Vec::new(),
+            question: None,
             open_tools: Vec::new(),
             given_through,
         };
@@ -268,6 +289,36 @@ impl Host {
         choice: PermissionChoice,
         at: Timestamp,
     ) -> Result<(), HostError> {
+        self.answer(ask, Answer::Permission(choice), at).await
+    }
+
+    /// `agents.answer_question`: kept in the store with the session's next state. Its run
+    /// under way takes it as its next message; a run that has ended is run again, queued at
+    /// once, with it as its turn. [`HostError::AskEnded`] once it no longer waits, and
+    /// nothing runs.
+    pub async fn answer_question(
+        &self,
+        ask: &AskId,
+        answer: QuestionAnswer,
+        at: Timestamp,
+    ) -> Result<(), HostError> {
+        self.answer(ask, Answer::Question(answer), at).await
+    }
+
+    /// A `bridge_request`'s answer, by the key its call was given: the session runs again
+    /// with it as data, or it joins the session's next turn. A key the session doesn't wait
+    /// on changes nothing.
+    pub async fn bridge_answered(
+        &self,
+        session: &HostSessionId,
+        key: &str,
+        answer: Data,
+    ) -> Result<(), HostError> {
+        let key = key.to_owned();
+        self.command(session, |r| Cmd::Bridge(key, answer, r)).await
+    }
+
+    async fn answer(&self, ask: &AskId, answer: Answer, at: Timestamp) -> Result<(), HostError> {
         let row = self
             .0
             .parts
@@ -279,7 +330,7 @@ impl Host {
             return Err(HostError::AskEnded { state: row.state });
         }
         let ask = ask.clone();
-        self.command(&row.session, |r| Cmd::Answer(ask, choice, at, r))
+        self.command(&row.session, |r| Cmd::Answer(ask, answer, at, r))
             .await
     }
 

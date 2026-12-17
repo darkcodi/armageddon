@@ -426,6 +426,12 @@ impl Task {
         match self.host.more(&current, Turn::more(text), through).await {
             Ok(()) => Ok(Given::Given),
             Err(HostError::Ended) => Ok(Given::Ended),
+            // It waits for your answer and holds all it can: not taken, its `given_through`
+            // unmoved, so the thread's next events bring these again.
+            Err(HostError::Full) => {
+                tracing::warn!(session = %current, "a drafter waiting for you holds all it can: new events wait for the thread's next");
+                Ok(Given::Given)
+            }
             Err(e) => Err(e.into()),
         }
     }

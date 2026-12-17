@@ -808,7 +808,8 @@ fn left(
         cut_mid_turn: false,
         resumed_after_restart: false,
         queued_turn: None,
-        bridge_wait: None,
+        bridge_waits: Vec::new(),
+        question: None,
         open_tools: Vec::new(),
         given_through: None,
     };
@@ -986,25 +987,30 @@ async fn a_restart_leaves_a_question_live_and_idle_sessions_as_they_were() {
     }
 }
 
+fn wait(key: &str) -> BridgeWait {
+    BridgeWait {
+        key: key.into(),
+        bridge: armageddon_proto::ids::BridgeId::try_from("jira").unwrap(),
+        kind: armageddon_proto::vocab::RequestKind::try_from("search").unwrap(),
+    }
+}
+
 #[tokio::test]
 async fn a_restart_asks_a_bridge_request_again_and_leaves_the_session_waiting() {
     let (x, id) = restarted(
         SessionState::Idle,
         |r| {
             r.running_since = None;
-            r.bridge_wait = Some(BridgeWait { key: "k1".into() });
+            r.bridge_waits = vec![wait("k1")];
         },
         Reasked::Asked,
         vec![],
     )
     .await;
-    assert_eq!(
-        x.requests.asked(),
-        vec![(id.clone(), BridgeWait { key: "k1".into() })]
-    );
+    assert_eq!(x.requests.asked(), vec![(id.clone(), wait("k1"))]);
     let r = x.store.record(&id).unwrap();
     assert_eq!(r.state, SessionState::Idle);
-    assert!(r.bridge_wait.is_some());
+    assert_eq!(r.bridge_waits, vec![wait("k1")]);
     assert!(x.starts().is_empty());
 }
 
@@ -1015,7 +1021,7 @@ async fn a_restart_tells_a_session_its_bridge_answer_was_lost() {
         |r| {
             r.running_since = None;
             r.setup.ends = Ends::Idle;
-            r.bridge_wait = Some(BridgeWait { key: "k1".into() });
+            r.bridge_waits = vec![wait("k1")];
         },
         Reasked::Lost,
         vec![turns(vec![vec![result("I'll ask again", 0.01)]])],
@@ -1023,7 +1029,7 @@ async fn a_restart_tells_a_session_its_bridge_answer_was_lost() {
     .await;
     let r = x.at_rest(&id).await;
     assert_eq!(r.state, SessionState::Idle);
-    assert_eq!(r.bridge_wait, None);
+    assert!(r.bridge_waits.is_empty());
     assert_eq!(x.starts(), vec![(r.claude, true)]);
     assert_eq!(x.sent(), vec![ANSWER_LOST]);
 }

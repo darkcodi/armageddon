@@ -27,12 +27,11 @@ use super::store::{
 use super::tools::{DaemonTools, HostRun};
 use crate::mcp::RunRef;
 use crate::mcp::catalogue::{
-    AskUser, BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, WorkstreamGet,
-    WorkstreamNote,
+    BridgeRequest, EventsGet, EventsSearch, PinSet, ProposeAction, WorkstreamGet, WorkstreamNote,
 };
 use crate::mcp::endpoint::SECRET_ENV;
 use crate::mcp::host::ToolResult;
-use crate::mcp::{CallKey, Data, Done, DoneWords};
+use crate::mcp::{CallKey, Data, Done, DoneWords, ToolError};
 use crate::model::McpTool;
 use crate::model::Role;
 use crate::runtime::BoxFuture;
@@ -626,6 +625,15 @@ impl IntakeStore for MemoryStore {
 pub struct FakeTools {
     store: MemoryStore,
     calls: Arc<Mutex<Vec<(HostRun, McpTool)>>>,
+    bridge: Arc<Mutex<FakeBridge>>,
+}
+
+/// What the next `bridge_request`s do, and the keys asked.
+#[derive(Default)]
+struct FakeBridge {
+    hold: Option<Hold>,
+    fail: usize,
+    keys: Vec<CallKey>,
 }
 
 impl FakeTools {
@@ -633,7 +641,30 @@ impl FakeTools {
         Self {
             store,
             calls: Arc::default(),
+            bridge: Arc::default(),
         }
+    }
+
+    fn bridge(&self) -> std::sync::MutexGuard<'_, FakeBridge> {
+        self.bridge.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The next `bridge_request` waits: the first notify is told once it has begun, and it
+    /// goes on once the second is.
+    pub fn hold_bridge(&self) -> Hold {
+        let hold: Hold = (Arc::default(), Arc::default());
+        self.bridge().hold = Some(hold.clone());
+        hold
+    }
+
+    /// The next `n` `bridge_request`s fail, `Unavailable`.
+    pub fn fail_bridge(&self, n: usize) {
+        self.bridge().fail = n;
+    }
+
+    /// Each `bridge_request`'s key, in order, failed ones too.
+    pub fn bridge_keys(&self) -> Vec<CallKey> {
+        self.bridge().keys.clone()
     }
 
     /// Each call, with the run as the host gave it.
@@ -697,10 +728,30 @@ impl DaemonTools for FakeTools {
     fn bridge_request(
         &self,
         run: &HostRun,
-        _: CallKey,
+        key: CallKey,
         _: BridgeRequest,
     ) -> BoxFuture<'_, ToolResult<Done>> {
-        self.done(run, McpTool::BridgeRequest, DoneWords::RequestSent)
+        self.called(run, McpTool::BridgeRequest);
+        let (hold, failed) = {
+            let mut b = self.bridge();
+            b.keys.push(key);
+            let failed = b.fail > 0;
+            b.fail = b.fail.saturating_sub(1);
+            (b.hold.take(), failed)
+        };
+        Box::pin(async move {
+            if let Some((reached, go)) = hold {
+                reached.notify_one();
+                go.notified().await;
+            }
+            if failed {
+                return Err(ToolError::Unavailable);
+            }
+            Ok(Done {
+                words: DoneWords::RequestSent,
+                data: Data::from(json!({})),
+            })
+        })
     }
 
     fn pin_set(&self, run: &HostRun, _: CallKey, _: PinSet) -> BoxFuture<'_, ToolResult<Done>> {
@@ -754,10 +805,6 @@ impl DaemonTools for FakeTools {
                 data: Data::from(json!({})),
             })
         })
-    }
-
-    fn ask_user(&self, run: &HostRun, _: CallKey, _: AskUser) -> BoxFuture<'_, ToolResult<Done>> {
-        self.done(run, McpTool::AskUser, DoneWords::Asked)
     }
 
     fn dropped(&self, run: &HostRun, tool: McpTool, _: Option<CallKey>) {
@@ -863,6 +910,8 @@ impl Launcher for FakeLauncher {
 pub struct FakeRequests {
     answer: Reasked,
     asked: Mutex<Vec<(HostSessionId, BridgeWait)>>,
+    /// Keys asked again that answer [`Reasked::Lost`], whatever `answer` is.
+    lost: Mutex<Vec<String>>,
 }
 
 impl FakeRequests {
@@ -870,7 +919,16 @@ impl FakeRequests {
         Self {
             answer,
             asked: Mutex::default(),
+            lost: Mutex::default(),
         }
+    }
+
+    /// The wait with this key can't be asked again.
+    pub fn lose(&self, key: &str) {
+        self.lost
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(key.to_owned());
     }
 
     pub fn asked(&self) -> Vec<(HostSessionId, BridgeWait)> {
@@ -886,8 +944,13 @@ impl Requests for FakeRequests {
         self.asked
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push((session.id, wait));
-        let a = self.answer;
+            .push((session.id, wait.clone()));
+        let lost = self
+            .lost
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains(&wait.key);
+        let a = if lost { Reasked::Lost } else { self.answer };
         Box::pin(async move { a })
     }
 }

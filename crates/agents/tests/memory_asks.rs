@@ -74,7 +74,8 @@ fn record(n: u32, role: Role, workstream: Option<&WorkstreamId>) -> SessionRecor
         cut_mid_turn: false,
         resumed_after_restart: false,
         queued_turn: None,
-        bridge_wait: None,
+        bridge_waits: Vec::new(),
+        question: None,
         open_tools: Vec::new(),
         given_through: None,
     }

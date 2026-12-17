@@ -203,6 +203,16 @@ impl Inner {
                 ask.id
             )));
         }
+        // The host's own rule, beside core's: the record's question is a copy of a waiting
+        // ask of its own, named only while it needs you.
+        if let Some(q) = &r.question
+            && (!matches!(r.state, SessionState::NeedsYou { .. }) || !self.waits_on(&r.id, &q.id))
+        {
+            return Err(conflict(format!(
+                "the record's question {} isn't a waiting ask of a session that needs you",
+                q.id
+            )));
+        }
         if let Some(thread) = &r.setup.thread {
             // One current drafter per thread, as core's unique index keeps it.
             if self.current(r)
@@ -227,6 +237,14 @@ impl Inner {
     /// Before a call that ended an ask commits: a session that needs you names an ask of its
     /// own that still waits.
     fn names_a_waiting_ask(&self, session: &HostSessionId) -> Result<(), StoreError> {
+        if let Some(q) = self.sessions.get(session).and_then(|s| s.question.as_ref())
+            && !self.waits_on(session, &q.id)
+        {
+            return Err(conflict(format!(
+                "the record's question {} has ended: move the session in the same call",
+                q.id
+            )));
+        }
         match self.sessions.get(session).map(|s| &s.state) {
             Some(SessionState::NeedsYou { ask }) if !self.waits_on(session, &ask.id) => {
                 Err(conflict(format!(

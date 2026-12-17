@@ -10,7 +10,9 @@ use armageddon_proto::Event;
 use armageddon_proto::hello::Account;
 use armageddon_proto::ids::{BridgeId, Ref};
 use armageddon_proto::local_api::agents::SessionState;
-use armageddon_proto::local_api::agents::asks::{Answer, AskRow, AskState, AskWhat};
+use armageddon_proto::local_api::agents::asks::{
+    Answer, AskBrief, AskRow, AskState, AskWhat, Question,
+};
 use armageddon_proto::local_api::agents::transcript::{EntryWhat, ToolCall};
 use armageddon_proto::local_api::ids::{AskId, WorkstreamId};
 use armageddon_proto::local_api::proposals::AgentRole;
@@ -20,6 +22,7 @@ use crate::mcp::{Proposes, RunRef};
 use crate::model::{Role, SessionId};
 use crate::prompt::Nonce;
 use crate::runtime::BoxFuture;
+use armageddon_proto::vocab::RequestKind;
 
 /// A session: `ses_` and a ULID, made by the store. Claude Code's own id for the
 /// conversation is [`SessionRecord::claude`].
@@ -90,6 +93,13 @@ pub enum TurnKind {
     Lost,
     /// A drafter's thread has new events: our words and a data block, never yours.
     More,
+    /// The person's answer to the session's question: our words and their answer.
+    Answer,
+    /// A `bridge_request`'s answer: our words and a data block.
+    Bridge,
+    /// The daemon's own line: what the session waited on was withdrawn as its run failed.
+    /// Retry's line, or your message, comes first.
+    Withdrawn,
 }
 
 /// Every run is sent a turn: Claude Code, started or resumed headless, runs one only for a
@@ -110,6 +120,44 @@ pub const RESTARTED: &str = "Armageddon restarted while you were working, so a c
 /// restart and couldn't be asked again.
 pub const ANSWER_LOST: &str = "The answer to your last bridge request was lost when Armageddon \
                                restarted. Ask again if you still need it.";
+
+/// The answer's turn: the person answered the session's question.
+pub const QUESTION_ANSWERED: &str = "The person answered your question.";
+
+/// A `bridge_request`'s answer, as the session's turn.
+pub const BRIDGE_ANSWERED: &str = "The answer to your bridge request came.";
+
+/// A `bridge_request` answer too large to keep while the session waits for you.
+pub const ANSWER_TOO_LARGE: &str = "The answer to your bridge request was too large to keep. \
+                                    Ask for less if you still need it.";
+
+/// A second `ask_user` while one waits.
+pub const ONE_QUESTION: &str = "You have a question waiting for the person. Ask one at a \
+                                time: end your turn, and its answer will come.";
+
+/// A `bridge_request` past [`MAX_BRIDGE_WAITS`].
+pub const TOO_MANY_REQUESTS: &str = "Eight bridge requests already wait for answers. End your \
+                                     turn, or wait for them, before asking another.";
+
+/// Retry's, or your message's, line after a run failed with a question waiting.
+pub const QUESTION_WITHDRAWN: &str = "Your question to the person was withdrawn when the run \
+                                      failed, unanswered. Ask it again if you still need the \
+                                      answer.";
+
+/// …and with `bridge_request` answers waited for.
+pub const ANSWERS_WITHDRAWN: &str = "The answers to your bridge requests won't come: the run \
+                                     failed while they were waited for. Ask again if you \
+                                     still need them.";
+
+/// The most `bridge_request`s a session waits on at once.
+pub const MAX_BRIDGE_WAITS: usize = 8;
+
+/// The most of one `bridge_request` answer kept in a held turn, as JSON, in bytes.
+pub const MAX_HELD_ANSWER_BYTES: usize = 512 * 1024;
+
+/// The most a session's held turn ([`SessionRecord::queued_turn`]) grows to, in bytes: well
+/// under the store's bound on the host's record.
+pub const MAX_QUEUED_TURN_BYTES: usize = 2 * 1024 * 1024;
 
 impl Turn {
     pub fn you(text: impl Into<String>) -> Self {
@@ -162,6 +210,35 @@ impl Turn {
             kind: TurnKind::Lost,
         }
     }
+
+    pub fn of(text: impl Into<String>, kind: TurnKind) -> Self {
+        Self {
+            text: text.into(),
+            kind,
+        }
+    }
+}
+
+/// The question a session waits on: a copy of what its ask's row holds, written with the
+/// state that names it and cleared in the write that ends it. A record names one only while
+/// NeedsYou (the store's write path makes sure: [`SessionRecord::sealed`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WaitingQuestion {
+    pub id: AskId,
+    /// Its ask's key: the same `ask_user` call again is this question.
+    pub key: String,
+    pub question: Question,
+    pub asked_at: Timestamp,
+}
+
+impl WaitingQuestion {
+    /// What a NeedsYou state names of it.
+    pub fn brief(&self) -> AskBrief {
+        AskBrief {
+            id: self.id.clone(),
+            what: AskWhat::Question(self.question.clone()),
+        }
+    }
 }
 
 /// A `bridge_request` the session asked and waits on while Idle: the daemon delivers its
@@ -170,6 +247,8 @@ impl Turn {
 pub struct BridgeWait {
     /// The request's key: asking again with it is never a second request.
     pub key: String,
+    pub bridge: BridgeId,
+    pub kind: RequestKind,
 }
 
 /// A session as the store keeps it.
@@ -199,13 +278,34 @@ pub struct SessionRecord {
     /// While Queued: the turn its run will send (written with the state, so a restart keeps
     /// it), kept until a run sends it. A run is never started without one.
     pub queued_turn: Option<Turn>,
-    pub bridge_wait: Option<BridgeWait>,
+    /// The `bridge_request`s it waits on, at most [`MAX_BRIDGE_WAITS`]: each answer runs it
+    /// again, or joins its next turn.
+    pub bridge_waits: Vec<BridgeWait>,
+    /// The question it waits on: only while NeedsYou.
+    pub question: Option<WaitingQuestion>,
     /// The tool rows still open, written with the state at each call and result: a restart
     /// closes them as cut.
     pub open_tools: Vec<OpenTool>,
     /// A drafter's: the last event seq it was given. An event at or below it is never
     /// given again, whatever a re-triage after a restart says.
     pub given_through: Option<i64>,
+}
+
+impl SessionRecord {
+    /// The record as the store takes it: a record off NeedsYou names no question, since that
+    /// move withdraws it.
+    pub fn sealed(mut self) -> Self {
+        if !matches!(self.state, SessionState::NeedsYou { .. }) {
+            self.question = None;
+        }
+        self
+    }
+
+    /// Whether `turn` may join the held turn: its bytes within [`MAX_QUEUED_TURN_BYTES`].
+    pub fn holds(&self, turn: &Turn) -> bool {
+        let held = self.queued_turn.as_ref().map_or(0, |t| t.text.len() + 2);
+        held + turn.text.len() <= MAX_QUEUED_TURN_BYTES
+    }
 }
 
 /// A tool call under way: its transcript row.

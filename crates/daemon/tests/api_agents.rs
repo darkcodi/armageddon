@@ -4,10 +4,11 @@
 
 mod common;
 
-use armageddon_core::store::{MayPropose, SessionRecord};
+use armageddon_agents::host::{Ends, SessionRecord, SessionSetup, Turn, TurnKind};
+use armageddon_agents::mcp::Proposes;
+use armageddon_proto::local_api::SessionId;
 use armageddon_proto::local_api::agents::transcript::EntryWhat;
 use armageddon_proto::local_api::agents::{Held, SessionState};
-use armageddon_proto::local_api::{AgentRole, ModelName, SessionId};
 use common::api::{Harness, Options};
 use common::golden;
 use serde_json::{Value, json};
@@ -16,13 +17,29 @@ fn session(n: u32) -> SessionRecord {
     let at = jiff::Timestamp::now().into();
     SessionRecord {
         id: SessionId::try_from(format!("ses_01JFQ{n:021}").as_str()).unwrap(),
-        role: AgentRole::Assistant,
-        workstream: None,
-        thread: None,
-        proposes: MayPropose::Any,
-        cwd: "/unused".into(),
-        claude: format!("0193f000-0000-7000-8000-{n:012}"),
-        model: ModelName::try_from("fake").unwrap(),
+        claude: armageddon_agents::SessionId::random(),
+        setup: SessionSetup {
+            role: armageddon_agents::Role::Assistant,
+            cwd: "/unused".into(),
+            model: None,
+            prompt: None,
+            budget_usd: None,
+            workstream: None,
+            first: Turn::of("start", TurnKind::First),
+            ends: Ends::Idle,
+            proposes: Proposes::Any,
+            thread: None,
+            nonce: None,
+        },
+        model: "fake".into(),
+        claude_started: false,
+        cut_mid_turn: false,
+        resumed_after_restart: false,
+        queued_turn: None,
+        bridge_waits: vec![],
+        question: None,
+        open_tools: vec![],
+        given_through: None,
         state: SessionState::Queued {
             why: Held::AtOnce,
             since: at,
@@ -32,7 +49,6 @@ fn session(n: u32) -> SessionRecord {
         ran_ms: 0,
         running_since: None,
         cost_micros: None,
-        host: "{}".into(),
     }
 }
 
@@ -49,7 +65,7 @@ async fn read_pages_and_errors_without_a_host() {
         .daemon()
         .store()
         .call(|s| {
-            let mut r = session(1);
+            let mut r = armageddond::agents::to_core(&session(1)).unwrap();
             let at = r.started_at;
             s.save_session(&r, at).unwrap();
             for n in 1..=55 {
@@ -158,40 +174,29 @@ async fn commands_require_a_host_and_only_the_app_can_answer_or_start() {
 
 #[tokio::test]
 async fn a_session_has_its_own_snapshot_and_the_list_tracks_its_state() {
-    let h = Harness::start(Options::default()).await;
+    let (h, store) = seeded(Options::default(), 0).await;
     let mut app = h.app().await;
     let list = app.ok("subscribe", json!({"topic":"agents"})).await;
     assert_eq!(list["snapshot"], json!({}));
-    let r = session(1);
+    let mut r = session(1);
     let id = r.id.clone();
     let topic = format!("agent:{id}");
-    let changes = h.daemon().registry().links().changes().clone();
-    let marks = changes.clone();
-    let mut r = h
-        .daemon()
-        .store()
-        .call(move |s| {
-            s.save_session(&r, r.started_at).unwrap();
-            marks.workstreams();
-            Ok(r)
-        })
-        .await
-        .unwrap();
+    store.save(r.clone(), r.started_at).await.unwrap();
     let pushed = app.push().await;
     assert_eq!(pushed["data"]["session"]["id"], id.as_str());
     let view = app.ok("subscribe", json!({"topic":topic})).await;
     assert_eq!(view["snapshot"]["head"], pushed["data"]["session"]);
     r.state = SessionState::Stopped;
     r.ended_at = Some(r.started_at);
-    h.daemon()
-        .store()
-        .call(move |s| {
-            s.save_session(&r, r.started_at).unwrap();
-            changes.workstreams();
-            Ok(())
-        })
-        .await
-        .unwrap();
+    // Drop the waiter immediately after enqueue. The committed job must still mark.
+    let at = r.started_at;
+    let mut save = store.save(r, at);
+    tokio::select! { biased;
+        result = &mut save => {result.unwrap();}
+        () = std::future::ready(()) => {}
+    }
+    drop(save);
+    drop(store);
     let (mut head, mut row) = (Value::Null, Value::Null);
     for _ in 0..2 {
         let push = app.push().await;
@@ -217,21 +222,15 @@ use tokio::sync::watch;
 
 async fn seeded(options: Options, count: u32) -> (Harness, CoreStore) {
     let h = Harness::start(options).await;
-    h.daemon()
-        .store()
-        .call(move |s| {
-            for n in 1..=count {
-                let r = session(n);
-                s.save_session(&r, r.started_at).unwrap();
-            }
-            Ok(())
-        })
-        .await
-        .unwrap();
     let store = CoreStore::with_changes(
         h.daemon().store().clone(),
         h.daemon().registry().links().changes().clone(),
     );
+    for n in 1..=count {
+        let r = session(n);
+        let at = r.started_at;
+        store.save(r, at).await.unwrap();
+    }
     (h, store)
 }
 
@@ -380,35 +379,47 @@ async fn a_short_permission_wait_only_pushes_its_final_row() {
     for topic in ["inbox", "notifications"] {
         app.ok("subscribe", json!({"topic":topic})).await;
     }
-    let r = session(1);
+    let mut r = store.session(session(1).id).await.unwrap().unwrap();
+    r.state = SessionState::Working { doing: None };
+    store.save(r.clone(), r.started_at).await.unwrap();
     let at = r.started_at;
     let ask = |key: &str| {
-        NewAsk {
-        id:store.new_ask_id().unwrap(),session:r.id.clone(),key:key.into(),
-        what:serde_json::from_value(json!({"ask":"permission","tool":{"text":"Bash","chars":4},"call":{"call":"bash","command":"cargo test"}})).unwrap(),
-        asked_at:at,rule:None,by_rule:false,
-    }
+        let a = NewAsk {
+            id:store.new_ask_id().unwrap(),
+            session:r.id.clone(),
+            key:key.into(),
+            what:serde_json::from_value(json!({"ask":"permission","tool":{"text":"Bash","chars":4},"call":{"call":"bash","command":"cargo test"}})).unwrap(),
+            asked_at:at,rule:None,by_rule:false,
+        };
+        let mut next = r.clone();
+        next.state = SessionState::NeedsYou {
+            ask: Box::new(armageddon_proto::local_api::agents::asks::AskBrief {
+                id: a.id.clone(),
+                what: a.what.clone(),
+            }),
+        };
+        store.ask(a, Some(next))
     };
     store
         .start_run(r.id.clone(), RunRef("first".into()), at)
         .await
         .unwrap();
     freeze(&h, &hold, &mut waiting).await;
-    store.ask(ask("one"), None).await.unwrap();
+    ask("one").await.unwrap();
     let ended = store
-        .end_run(r.id.clone(), RunOutcome::Stopped, at, None)
+        .end_run(r.id.clone(), RunOutcome::Rested, at, Some(r.clone()))
         .await
         .unwrap();
     assert_eq!(ended.removed.len(), 1);
     hold.send_replace(false);
     let gone = app.push().await;
     assert_eq!(gone["data"]["change"], "ask_removed", "{gone}");
-    assert_eq!(gone["data"]["ask"], json!(ended.removed[0]));
+    assert_eq!(gone["data"]["ask"], json!(ended.removed.first().unwrap()));
     store
         .start_run(r.id.clone(), RunRef("second".into()), at)
         .await
         .unwrap();
-    let saved = store.ask(ask("two"), None).await.unwrap();
+    let saved = ask("two").await.unwrap();
     let mut seen = (false, false);
     for _ in 0..3 {
         let p = app.push().await;
@@ -451,6 +462,36 @@ async fn overflowing_a_session_feed_is_explicit_lag_and_the_next_snapshot_is_fre
     assert_eq!(lagged["data"]["topic"], topic["topic"]);
     let view = app.ok("subscribe", topic).await;
     assert_eq!(view["snapshot"]["entries"][0]["n"], 1025);
+    drop(store);
+    h.stop_now().await;
+}
+
+#[tokio::test]
+async fn a_new_earlier_page_boundary_requires_a_new_snapshot() {
+    let (h, store) = seeded(Options::default(), 51).await;
+    let mut app = h.app().await;
+    let ended = async |n| {
+        let mut r = store.session(session(n).id).await.unwrap().unwrap();
+        let at = r.started_at;
+        r.state = SessionState::Stopped;
+        r.ended_at = Some(at);
+        store.save(r, at).await.unwrap();
+    };
+    for n in 1..=50 {
+        ended(n).await;
+    }
+    let topic = json!({"topic":"agents"});
+    let before = app.ok("subscribe", topic.clone()).await;
+    assert!(before["snapshot"]["next"].is_null());
+    ended(51).await;
+    let lag = app.push().await;
+    assert_eq!(lag["topic"], "lagged");
+    assert_eq!(lag["data"]["topic"], "agents");
+    let after = app.ok("subscribe", topic).await;
+    let earlier = app
+        .ok("agents.list", json!({"before":after["snapshot"]["next"]}))
+        .await;
+    assert_eq!(earlier["sessions"][0]["id"], session(1).id.as_str());
     drop(store);
     h.stop_now().await;
 }

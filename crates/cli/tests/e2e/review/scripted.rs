@@ -1,19 +1,29 @@
 //! Sam asks for review again after the project is connected. Only the host
 //! can acquire the object and diff in this test.
 
-use std::sync::Arc;
+use std::{fs, sync::Arc};
 
 use armageddon_agents::triage::{EventKey, Playbook, Rule, Ruled, TriageRecord, Why};
 use armageddon_core::store::RequestState;
 use armageddon_proto::events::Event;
 use armageddon_proto::local_api::events::FoundEvent;
+use armageddon_proto::local_api::{
+    ProposalBrief, ProposalId,
+    agents::{
+        AgentPage, AgentSession, SessionState,
+        transcript::{EntryWhat, OutcomeStatus, ToolCall},
+    },
+    proposals::{AgentRole, ProposalPage},
+};
 use armageddon_proto::requests::RequestCall;
 use armageddond::timer::SystemTimer;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::{MR, PROJECT, Project};
 use crate::harness::{Api, E2e};
 use crate::{dana, m4, requests};
+
+mod approval;
 
 async fn event(app: &mut Api, id: &str) -> Event {
     let found: FoundEvent = serde_json::from_value(
@@ -101,23 +111,38 @@ fn nothing_sent(gitlab: &m4::Bridge) {
     assert!(gitlab.all_executions().is_empty());
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn sams_fresh_request_acquires_the_connected_change_once() {
+struct Run {
+    e: E2e,
+    app: Api,
+    gitlab: m4::Bridge,
+    project: Project,
+    session: AgentSession,
+}
+
+async fn review(findings: impl FnOnce(&Project) -> Value, summary: &str) -> Run {
     let mut e = E2e::prepare(Arc::new(SystemTimer));
     let project = Project::new(&e);
-    dana::boot_scripted(
+    let items = findings(&project);
+    dana::boot_scripted_review(
         &mut e,
-        &json!({"checked_review":{"diff":project.diff,"items":[]}}),
+        &json!({"checked_review":{"diff":project.diff,"items":items}}),
     )
     .await;
+    let (app, gitlab) = acquire(&mut e, &project).await;
+    let session = completed(&e, summary).await;
+    nothing_sent(&gitlab);
+    Run {
+        e,
+        app,
+        gitlab,
+        project,
+        session,
+    }
+}
+
+async fn acquire(e: &mut E2e, project: &Project) -> (Api, m4::Bridge) {
     let mut app = e.api().await;
-    let gitlab = m4::bridge(
-        &mut e,
-        &mut app,
-        "gitlab",
-        project.scenario.to_str().unwrap(),
-    )
-    .await;
+    let gitlab = m4::bridge(e, &mut app, "gitlab", project.scenario.to_str().unwrap()).await;
     let before = app
         .ok("agents.review_projects", json!({"bridge":"gitlab"}))
         .await;
@@ -138,11 +163,10 @@ async fn sams_fresh_request_acquires_the_connected_change_once() {
     );
     assert!(gitlab.calls.of("POST", "/v1/requests").is_empty());
     nothing_sent(&gitlab);
-    ask_again(&e, &mut app, &gitlab).await;
+    ask_again(e, &mut app, &gitlab).await;
     nothing_sent(&gitlab);
-
     // Wait for the relay, then correlate both persisted outcomes by request id.
-    // The host is free to issue the two reads in either order.
+    // Check the pair independently of arrival order.
     for (count, what) in [
         (1, "first automatic read after Sam's request"),
         (2, "second automatic read after Sam's request"),
@@ -169,7 +193,7 @@ async fn sams_fresh_request_acquires_the_connected_change_once() {
     assert_ne!(diff.request_id, object.request_id);
     for call in [object, diff] {
         assert_eq!(json!(call.params), json!({"ref":MR}));
-        let read = requests::finished(&e, &call.request_id).await;
+        let read = requests::finished(e, &call.request_id).await;
         assert_eq!(read.bridge.as_str(), "gitlab");
         assert_eq!(read.kind, call.kind);
         assert_eq!(read.params, call.params);
@@ -182,8 +206,105 @@ async fn sams_fresh_request_acquires_the_connected_change_once() {
             assert_eq!(answer, json!(project.diff));
         }
     }
+    (app, gitlab)
+}
+
+async fn completed(e: &E2e, summary: &str) -> AgentSession {
+    let head = e
+        .until("agents", "one completed automatic review", async |app| {
+            let page: AgentPage =
+                serde_json::from_value(app.ok("agents.list", json!({})).await).unwrap();
+            assert!(page.next.is_none() && page.sessions.len() <= 1);
+            let head = page.sessions.into_iter().next()?;
+            assert!(head.automatic_review);
+            assert_eq!(head.role, AgentRole::Reviewer);
+            match &head.state {
+                SessionState::Queued { .. } | SessionState::Working { .. } => None,
+                SessionState::Done { .. } => Some(head),
+                other => panic!("unexpected automatic review state {other:?}"),
+            }
+        })
+        .await;
+    assert_eq!(
+        head.state,
+        SessionState::Done {
+            summary: Some(summary.into())
+        }
+    );
+    let session: AgentSession = serde_json::from_value(
+        e.api()
+            .await
+            .ok("agents.get", json!({"session":head.id}))
+            .await,
+    )
+    .unwrap();
+    assert_eq!(session.head, head);
+    assert!(session.next.is_none());
+    session
+}
+
+impl Run {
+    fn proposed(&self) -> Vec<&ProposalId> {
+        self.session
+            .entries
+            .iter()
+            .filter_map(|entry| match &entry.what {
+                EntryWhat::Tool {
+                    call: ToolCall::ProposeAction { proposal },
+                    outcome,
+                    ..
+                } => {
+                    assert_eq!(outcome.as_ref().unwrap().status, OutcomeStatus::Ok);
+                    Some(proposal.as_ref().unwrap())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn pending(&mut self) -> Vec<ProposalBrief> {
+        let page: ProposalPage = serde_json::from_value(
+            self.app
+                .ok("proposals.list", json!({"filter":"needs_you"}))
+                .await,
+        )
+        .unwrap();
+        assert!(page.next.is_none());
+        page.rows
+    }
+
+    async fn stop(&mut self) -> &m4::Bridge {
+        self.e.stop().await;
+        assert_eq!(self.gitlab.calls.of("POST", "/v1/requests").len(), 2);
+        assert_eq!(
+            fs::read_to_string(self.e.path("log/reader")).unwrap(),
+            "start\nchecked\n"
+        );
+        &self.gitlab
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sams_fresh_request_acquires_the_connected_change_once() {
+    let mut e = E2e::prepare(Arc::new(SystemTimer));
+    let project = Project::new(&e);
+    dana::boot_scripted(
+        &mut e,
+        &json!({"checked_review":{"diff":project.diff,"items":[]}}),
+    )
+    .await;
+    let (app, gitlab) = acquire(&mut e, &project).await;
     drop(app);
     e.stop().await;
     assert_eq!(gitlab.calls.of("POST", "/v1/requests").len(), 2);
+    assert!(!e.path("log/reader").exists());
     nothing_sent(&gitlab);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_review_finishes_without_a_proposal_or_send() {
+    let mut run = review(|_| json!([]), "0 findings").await;
+    assert!(run.proposed().is_empty());
+    assert!(run.pending().await.is_empty());
+    nothing_sent(run.stop().await);
 }

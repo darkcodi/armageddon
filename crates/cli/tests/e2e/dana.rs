@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use armageddon_agents::claude::{ClaudeInference, ClaudeRuntime};
-use armageddon_agents::governor::{GovernedInference, GovernedRuntime};
+use armageddon_agents::governor::{GovernedInference, GovernedRuntime, Governor};
 use armageddon_agents::probe::{self, ProbeConfig};
 use armageddon_proto::local_api::proposals::Proposal;
 use armageddond::agents::{Config, Drivers, test_launcher};
@@ -294,8 +294,19 @@ pub(super) async fn boot_scripted(e: &mut E2e, steps: &Value) {
 }
 
 async fn boot(e: &mut E2e, program: PathBuf, env: Env) {
+    e.boot_with_agents(Config::Injected(drivers(e, program, env)))
+        .await;
+}
+
+pub(super) async fn boot_scripted_review(e: &mut E2e, steps: &Value) {
+    let (program, env) = scripted(e, steps);
+    e.boot_with_agents(Config::Injected(drivers(e, program, env)))
+        .await;
+}
+
+fn drivers(e: &E2e, program: PathBuf, env: Env) -> Box<dyn FnOnce(Governor) -> Drivers + Send> {
     let launcher = test_launcher(e.path("m"), armctl().into(), e.socket());
-    e.boot_with_agents(Config::Injected(Box::new(move |gov| Drivers {
+    Box::new(move |gov| Drivers {
         runtime: Arc::new(GovernedRuntime::new(
             ClaudeRuntime::new(&program, env.clone()),
             gov.clone(),
@@ -305,8 +316,7 @@ async fn boot(e: &mut E2e, program: PathBuf, env: Env) {
             gov,
         )),
         launcher,
-    })))
-    .await;
+    })
 }
 
 async fn check(

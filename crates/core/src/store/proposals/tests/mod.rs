@@ -16,6 +16,7 @@ mod briefings_migration;
 mod bytes;
 mod countdowns;
 mod db;
+mod deferrals;
 mod edits;
 mod groups;
 mod inbox;

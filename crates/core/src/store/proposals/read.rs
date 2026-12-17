@@ -44,7 +44,7 @@ pub(super) fn inbox_rows() -> String {
 pub(super) const NAMED: &str =
     "SELECT 1 FROM proposals WHERE seq = ?1 AND (?2 IS NULL OR workstream_id IS ?2)";
 
-fn rules_at(
+pub(super) fn rules_at(
     conn: &Connection,
     now: jiff::Timestamp,
     zone: &TimeZone,

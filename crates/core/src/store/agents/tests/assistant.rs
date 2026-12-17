@@ -114,7 +114,7 @@ fn v27_migration_never_adopts_an_assistant_or_interrupts_the_panel_as_a_generic_
         .unwrap();
     drop(store);
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_version().unwrap(), 28);
+    assert_eq!(store.schema_version().unwrap(), Store::known_version());
     assert_eq!(store.assistant().unwrap().session, None);
     assert_eq!(
         store.agent_session_record(&old.id).unwrap().unwrap().record,
@@ -160,6 +160,44 @@ fn v27_migration_never_adopts_an_assistant_or_interrupts_the_panel_as_a_generic_
             .entry
             .n,
         2
+    );
+}
+
+#[test]
+fn v28_migration_keeps_the_panel_and_run_independent_of_suggestion_receipts() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v28.db");
+    let mut store = Store::open(&path).unwrap();
+    store
+        .connection()
+        .execute_batch(crate::store::proposals::tests::wire_migration::UNDO_V29)
+        .unwrap();
+    assert_eq!(store.schema_version().unwrap(), 28);
+    let request = ask("independent", None);
+    let (q, _) = submit(&mut store, &request);
+    start(&mut store, &q, "in-progress");
+    let words = store
+        .preview_assistant(&preview(&q, "in-progress"))
+        .unwrap();
+    let pending = store.pending_assistant().unwrap().unwrap();
+    let before = details(&store, &q);
+    drop(store);
+    let store = Store::open(&path).unwrap();
+    assert_eq!(store.schema_version().unwrap(), Store::known_version());
+    let after = store.pending_assistant().unwrap().unwrap();
+    assert_eq!(pending.session, after.session);
+    assert_eq!(pending.request_digest, after.request_digest);
+    assert_eq!(after.run.as_deref(), Some("in-progress"));
+    assert_eq!(after.words_n, Some(words.n));
+    assert_eq!(details(&store, &q), before);
+    assert_eq!(store.ask_receipt(&request).unwrap(), Some(q));
+    assert_eq!(
+        store
+            .connection()
+            .query_row("SELECT count(*) FROM suggestion_deferrals", [], |r| r
+                .get::<_, i64>(0))
+            .unwrap(),
+        0
     );
 }
 

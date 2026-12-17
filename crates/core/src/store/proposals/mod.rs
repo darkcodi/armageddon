@@ -42,6 +42,7 @@ mod approve;
 pub(super) mod ask;
 mod autonomy;
 mod countdown;
+mod deferrals;
 mod dispositions;
 mod executor;
 mod propose;

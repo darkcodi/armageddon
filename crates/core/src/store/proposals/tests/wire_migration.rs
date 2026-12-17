@@ -11,13 +11,28 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v29 {
+    () => {
+        "DROP TABLE suggestion_members;
+         DROP TABLE suggestion_deferrals;
+         DROP INDEX pending_suggestions;
+         DROP TRIGGER suggestion_decision;
+         ALTER TABLE proposals DROP COLUMN suggestion_generation;
+         PRAGMA user_version = 28;"
+    };
+}
+pub(in crate::store) const UNDO_V29: &str = undo_v29!();
+
 macro_rules! undo_v28 {
     () => {
-        "DROP TABLE assistant_pending;
+        concat!(
+            undo_v29!(),
+            "DROP TABLE assistant_pending;
          DROP TABLE assistant_details;
          DROP TABLE assistant_receipts;
          DROP TABLE assistant_panel;
          PRAGMA user_version = 27;"
+        )
     };
 }
 pub(in crate::store) const UNDO_V28: &str = undo_v28!();

@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28,
+    V22, V23, V24, V25, V26, V27, V28, V29,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1643,4 +1643,39 @@ CREATE TABLE assistant_pending (
   run_seq INTEGER REFERENCES agent_runs(seq),
   words_n INTEGER CHECK(words_n IS NULL OR (words_n=question_n+1 AND run_seq IS NOT NULL))
 ) STRICT;
+"#;
+
+/// V29. Suggestions have no action revision. Even setting the same deferral twice
+/// is two decisions, including on a clock tie. Neither Activity nor a transcript
+/// entry owns a receipt.
+const V29: &str = r#"
+ALTER TABLE proposals ADD COLUMN suggestion_generation INTEGER NOT NULL DEFAULT 0
+  CHECK(suggestion_generation>=0);
+CREATE TRIGGER suggestion_decision AFTER UPDATE OF state, state_name, deferred_until,
+  suggestion, suggestion_key ON proposals WHEN OLD.suggestion IS NOT NULL
+BEGIN
+  UPDATE proposals SET suggestion_generation=OLD.suggestion_generation+1 WHERE seq=OLD.seq;
+END;
+CREATE INDEX pending_suggestions ON proposals(state_name,seq) WHERE suggestion IS NOT NULL
+  AND state_name='pending';
+
+CREATE TABLE suggestion_deferrals (
+  seq INTEGER PRIMARY KEY,
+  id TEXT NOT NULL UNIQUE,
+  key_hash BLOB NOT NULL UNIQUE CHECK(length(key_hash)=32),
+  digest BLOB NOT NULL CHECK(length(digest)=32),
+  at INTEGER NOT NULL,
+  until INTEGER NOT NULL CHECK(until>at),
+  members INTEGER NOT NULL CHECK(members BETWEEN 1 AND 50),
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active','undone','expired'))
+) STRICT;
+CREATE TABLE suggestion_members (
+  receipt INTEGER NOT NULL REFERENCES suggestion_deferrals(seq),
+  position INTEGER NOT NULL CHECK(position BETWEEN 0 AND 49),
+  proposal_id TEXT NOT NULL REFERENCES proposals(id),
+  item TEXT NOT NULL CHECK(json_extract(item,'$.id') IS proposal_id),
+  generation INTEGER NOT NULL CHECK(generation>0),
+  PRIMARY KEY(receipt, position),
+  UNIQUE(receipt, proposal_id)
+) STRICT, WITHOUT ROWID;
 "#;

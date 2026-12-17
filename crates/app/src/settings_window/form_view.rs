@@ -2945,6 +2945,8 @@ mod tests {
         let form = view.read_with(cx, |v, _| v.forms.get(&id("slack")).cloned());
         let form = form.expect("Slack's page made its form");
         until(&form, cx, |f| matches!(f.load, Load::Unreadable(_))).await;
+        // Settle both socket replies before any test advances the virtual timeout clock.
+        until(&store, cx, |s| s.coverage(&id("slack")).is_some()).await;
         cx.run_until_parked();
         let open = Open {
             dir,
@@ -3212,11 +3214,14 @@ mod tests {
     async fn no_tick_while_unreachable(cx: &mut TestAppContext) {
         let (open, cx) = unread_slack(cx).await;
         with_status(&open, unreachable(), cx);
+        assert!(open.form.read_with(cx, |f, _| !f.tick_pending && f.retry.is_none()));
         cx.update(|window, cx| {
             open.view
                 .update(cx, |v, cx| v.show(Page::Bridge(id("slack")), window, cx))
         });
-        cx.run_until_parked();
+        // A second read in flight could hide a retry or time out and force a reconnect.
+        until(&open.form, cx, |f| !f.asking).await;
+        assert!(open.form.read_with(cx, |f, _| !f.timed_out && !f.tick_pending));
         assert_eq!(reads(&open, cx), 2, "opening the page asks again");
         wait(cx, 90);
         assert_eq!(reads(&open, cx), 2);

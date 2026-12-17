@@ -113,7 +113,7 @@ impl Config {
             cache: cache::host_file(),
             backoff: BACKOFF.to_vec(),
             start_patience: START_PATIENCE,
-            starter: Arc::new(start::start_daemon),
+            starter: Arc::new(start::start_development_daemon),
             binary: Binary::at_start(),
         }
     }
@@ -123,6 +123,8 @@ impl Config {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Starting {
     Idle,
+    /// Missing or disabled. Only an explicit confirmation may set it up.
+    Setup,
     /// Started; waiting for the daemon to answer.
     Starting,
     /// It didn't start, or didn't answer in time.
@@ -157,6 +159,11 @@ pub struct Store {
     client: Client,
     mode: Mode,
     starter: Option<Starter>,
+    service: Option<start::Service>,
+    /// A single worker owns armctl until it has been reaped.
+    worker: Option<Task<()>>,
+    cancel: Option<flume::Sender<()>>,
+    attempt: u64,
     start: Starting,
     start_patience: Duration,
     /// Wakes the connecting task before its wait is out.
@@ -204,6 +211,14 @@ impl Global for StoreHandle {}
 impl Store {
     /// The live store: starts from the cache, and connects.
     pub fn live(config: Config, cx: &mut Context<Self>) -> Self {
+        Self::with_service(config, None, cx)
+    }
+
+    pub(crate) fn with_service(
+        config: Config,
+        service: Option<start::Service>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let executor = cx.background_executor().clone();
         let mut client =
             Client::with_clock(env!("CARGO_PKG_VERSION"), Box::new(move || executor.now()));
@@ -234,6 +249,10 @@ impl Store {
             client,
             mode: Mode::Live,
             starter: Some(config.starter),
+            service,
+            worker: None,
+            cancel: None,
+            attempt: 0,
             start: Starting::Idle,
             start_patience: config.start_patience,
             wake: Some(wake),
@@ -292,6 +311,10 @@ impl Store {
             client,
             mode: Mode::Fixture,
             starter: None,
+            service: None,
+            worker: None,
+            cancel: None,
+            attempt: 0,
             start: Starting::Idle,
             start_patience: START_PATIENCE,
             wake: None,
@@ -606,40 +629,95 @@ impl Store {
         }
     }
 
-    /// The pill's Start: starts the daemon, and tries to connect at once.
+    /// The pill's Start can never authorize installation.
     pub fn start_daemon(&mut self, cx: &mut Context<Self>) {
-        if self.start == Starting::Starting {
+        if !self.client.offline()
+            || self.client.connected()
+            || self.start == Starting::Starting
+            || self.worker.is_some()
+        {
             return;
         }
-        let Some(starter) = self.starter.clone() else {
+        if self.service.is_some() {
+            self.launch(start::Operation::Start, cx);
+        } else if let Some(starter) = &self.starter {
+            if starter().is_ok() {
+                self.begin_start(cx);
+                self.wake_connector();
+            } else {
+                self.start = Starting::Failed;
+                cx.notify();
+            }
+        }
+    }
+
+    /// A confirmation is valid only for the exact offline attempt which offered it.
+    pub(crate) fn setup_offer(&self) -> Option<u64> {
+        (self.start == Starting::Setup
+            && self.service.is_some()
+            && self.worker.is_none()
+            && self.client.offline()
+            && !self.client.connected())
+        .then_some(self.attempt)
+    }
+
+    pub(crate) fn install_service(&mut self, offer: u64, cx: &mut Context<Self>) {
+        if self.setup_offer() == Some(offer) {
+            self.launch(start::Operation::Install, cx);
+        }
+    }
+
+    fn launch(&mut self, operation: start::Operation, cx: &mut Context<Self>) {
+        let Some(service) = self.service.clone() else {
             return;
         };
-        match starter() {
-            Err(e) => {
-                super::log(format_args!("couldn't start the daemon: {e}"));
-                self.start = Starting::Failed;
-            }
-            Ok(_) => {
-                self.start = Starting::Starting;
-                if let Some(wake) = &self.wake {
-                    let _ = wake.try_send(());
+        self.attempt += 1;
+        self.begin_start(cx);
+        let (stop, cancel) = flume::bounded(1);
+        let (tx, result) = flume::bounded(1);
+        self.cancel = Some(stop);
+        // A blocked helper must not occupy the UI or the socket executor.
+        let _ = std::thread::Builder::new()
+            .name("service".into())
+            .spawn(move || {
+                let _ = tx.send(service(operation, cancel));
+            });
+        self.worker = Some(cx.spawn(async move |this, cx| {
+            let outcome = result.recv_async().await.unwrap_or(start::Outcome::Failed);
+            let _ = this.update(cx, |this, cx| {
+                this.worker = None;
+                if this.cancel.take().is_some() {
+                    match outcome {
+                        start::Outcome::Waiting => this.wake_connector(),
+                        start::Outcome::Setup => this.start = Starting::Setup,
+                        start::Outcome::Failed => this.start = Starting::Failed,
+                    }
                 }
-                let patience = self.start_patience;
-                self._starting = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(patience).await;
-                    let _ = this.update(cx, |this, cx| {
-                        if this.start == Starting::Starting && !this.client.live() {
-                            super::log(format_args!(
-                                "the daemon didn't answer within {} s",
-                                patience.as_secs()
-                            ));
-                            this.start = Starting::Failed;
-                            cx.notify();
-                        }
-                    });
-                }));
-            }
+                cx.notify();
+            });
+        }));
+    }
+
+    fn wake_connector(&self) {
+        if let Some(wake) = &self.wake {
+            let _ = wake.try_send(());
         }
+    }
+
+    /// One deadline from the click through the service manager and hello.
+    fn begin_start(&mut self, cx: &mut Context<Self>) {
+        self.start = Starting::Starting;
+        let timeout = cx.background_executor().timer(self.start_patience);
+        self._starting = Some(cx.spawn(async move |this, cx| {
+            timeout.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.start == Starting::Starting && !this.client.live() {
+                    this.cancel = None;
+                    this.start = Starting::Failed;
+                    cx.notify();
+                }
+            });
+        }));
         cx.notify();
     }
 
@@ -690,7 +768,7 @@ impl Store {
                     .as_ref()
                     .is_some_and(|s| client.sessions.waiting(&s.head.id, id)))
         });
-        if live && self.start != Starting::Idle {
+        if live || self.client.updated().is_some() {
             self.start = Starting::Idle;
             self._starting = None;
         }
@@ -803,15 +881,26 @@ async fn supervise(
     cx: &mut AsyncApp,
 ) {
     let mut tries = 0usize;
+    // Only the first connection attempt can cause an automatic Start.
+    // No restarts on reconnect, denial, a slow hello or version mismatch.
+    let mut first = true;
     loop {
         let path = socket.clone();
         let connected = cx
             .background_spawn(async move { Conn::connect(&path) })
             .await;
+        let initial = std::mem::take(&mut first);
         match connected {
             Ok((conn, events)) => {
                 if this
                     .update(cx, |this, cx| {
+                        // Even an old or slow daemon owns the socket now.
+                        // Discard the offer and any outstanding manager result.
+                        this.cancel = None;
+                        if this.start == Starting::Setup {
+                            this.start = Starting::Idle;
+                            cx.notify();
+                        }
                         this.client.attach(conn);
                         this.changed(cx);
                     })
@@ -873,11 +962,20 @@ async fn supervise(
                     tries = 0;
                 }
             }
-            Err(_) => {
+            Err(error) => {
                 if this
                     .update(cx, |this, cx| {
                         this.client.unreachable();
                         this.changed(cx);
+                        if initial
+                            && this.service.is_some()
+                            && matches!(
+                                error.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+                            )
+                        {
+                            this.start_daemon(cx);
+                        }
                     })
                     .is_err()
                 {
@@ -916,11 +1014,11 @@ pub(crate) mod tests {
         "2026-12-15T11:23:00Z".parse().unwrap()
     }
 
-    fn never() -> Starter {
+    pub(super) fn never() -> Starter {
         Arc::new(|| Err(io::Error::other("no daemon here")))
     }
 
-    fn config(dir: &Path, starter: Starter) -> Config {
+    pub(super) fn config(dir: &Path, starter: Starter) -> Config {
         Config {
             socket: Ok(dir.join("api.sock")),
             cache: Some(dir.join("cache").join(cache::FILE)),
@@ -944,7 +1042,11 @@ pub(crate) mod tests {
 
     /// Waits, parked, until `done` holds of the store: what wakes it comes from the
     /// connection's threads. The test's own timeout ends a wait that never ends.
-    async fn until(store: &Entity<Store>, cx: &mut TestAppContext, done: impl Fn(&Store) -> bool) {
+    pub(crate) async fn until(
+        store: &Entity<Store>,
+        cx: &mut TestAppContext,
+        done: impl Fn(&Store) -> bool,
+    ) {
         let (tx, rx) = flume::unbounded();
         let _changes = cx.update(|cx| {
             cx.observe(store, move |_, _| {
@@ -1617,5 +1719,136 @@ pub(crate) mod tests {
                 assert_eq!(acting(id, cx), ButtonState::Ready, "{id}");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::super::{
+        fake::FakeDaemon,
+        start::{Operation, Outcome},
+    };
+    use super::tests::{config, never, until};
+    use super::*;
+    use gpui::TestAppContext;
+    use std::path::Path;
+
+    fn open(dir: &Path, service: start::Service, cx: &mut TestAppContext) -> Entity<Store> {
+        cx.executor().allow_parking();
+        cx.update(|cx| cx.new(|cx| Store::with_service(config(dir, never()), Some(service), cx)))
+    }
+
+    #[gpui::test]
+    async fn service_attempts_start_once_and_install_only_on_fresh_consent(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = flume::unbounded();
+        let service = Arc::new(move |op, _| {
+            tx.send(op).unwrap();
+            if op == Operation::Start {
+                Outcome::Setup
+            } else {
+                Outcome::Failed
+            }
+        });
+        let store = open(dir.path(), service, cx);
+        until(&store, cx, |s| s.setup_offer().is_some()).await;
+        for _ in 0..5 {
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        }
+        assert_eq!(rx.drain().collect::<Vec<_>>(), [Operation::Start]);
+        let first = store.read_with(cx, |s, _| s.setup_offer().unwrap());
+        store.update(cx, |s, cx| {
+            s.install_service(first, cx);
+            s.install_service(first, cx);
+            s.start_daemon(cx);
+        });
+        until(&store, cx, |s| s.start == Starting::Failed).await;
+        assert_eq!(rx.drain().collect::<Vec<_>>(), [Operation::Install]);
+        store.update(cx, |s, cx| s.start_daemon(cx));
+        until(&store, cx, |s| s.setup_offer().is_some()).await;
+        assert_eq!(rx.try_recv(), Ok(Operation::Start));
+        store.update(cx, |s, cx| {
+            s.install_service(first, cx);
+            assert!(s.worker.is_none(), "an old dialog still authorized setup");
+            assert_ne!(s.setup_offer(), Some(first));
+        });
+    }
+
+    #[gpui::test]
+    async fn service_one_deadline_includes_manager_and_hello(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (release, gate) = flume::bounded(1);
+        let service = Arc::new(move |_, _| {
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            Outcome::Waiting
+        });
+        let store = open(dir.path(), service, cx);
+        until(&store, cx, |s| s.worker.is_some()).await;
+        cx.executor().advance_clock(Duration::from_secs(7));
+        release.send(()).unwrap();
+        until(&store, cx, |s| s.worker.is_none()).await;
+        assert_eq!(store.read_with(cx, |s, _| s.start), Starting::Starting);
+        cx.executor().advance_clock(Duration::from_secs(3));
+        cx.run_until_parked();
+        assert_eq!(store.read_with(cx, |s, _| s.start), Starting::Failed);
+    }
+
+    #[gpui::test]
+    async fn service_late_result_cannot_undo_a_manual_connection_or_restart_it(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = flume::unbounded();
+        let (release, gate) = flume::bounded(1);
+        let service = Arc::new(move |op, cancel: flume::Receiver<()>| {
+            tx.send((op, cancel)).unwrap();
+            gate.recv_timeout(Duration::from_secs(5)).unwrap();
+            Outcome::Setup
+        });
+        let store = open(dir.path(), service, cx);
+        let (op, cancel) = rx.recv_async().await.unwrap();
+        assert_eq!(op, Operation::Start);
+        let daemon = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        until(&store, cx, |s| s.client.live()).await;
+        assert!(cancel.is_disconnected());
+        assert_eq!(store.read_with(cx, |s, _| s.start), Starting::Idle);
+        drop(daemon);
+        until(&store, cx, |s| s.client.offline()).await;
+        // A live batch must not be what clears a stale setup offer.
+        release.send(()).unwrap();
+        until(&store, cx, |s| s.worker.is_none()).await;
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert_eq!(store.read_with(cx, |s, _| s.start), Starting::Idle);
+        assert!(rx.is_empty());
+    }
+
+    #[gpui::test]
+    async fn service_never_starts_after_an_initial_connection_even_without_hello(
+        cx: &mut TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(dir.path().join("api.sock")).unwrap();
+        let (tx, rx) = flume::unbounded();
+        let store = open(
+            dir.path(),
+            Arc::new(move |op, _| {
+                tx.send(op).unwrap();
+                Outcome::Failed
+            }),
+            cx,
+        );
+        cx.run_until_parked();
+        assert!(store.read_with(cx, |s, _| s.client.connected()));
+        drop(listener);
+        until(&store, cx, |s| s.client.offline()).await;
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        assert!(store.read_with(cx, |s, _| s.worker.is_none() && s.start == Starting::Idle));
+        assert!(rx.is_empty());
     }
 }

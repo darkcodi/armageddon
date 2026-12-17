@@ -282,7 +282,7 @@ pub fn start(launch: Launch, cx: &mut App) -> Result<()> {
         if let Some(binary) = &config.binary {
             cx.set_restart_path(binary.path().to_owned());
         }
-        cx.new(|cx| Store::live(config, cx))
+        cx.new(|cx| Store::with_service(config, crate::api::start::host_service(), cx))
     };
     cx.set_global(StoreHandle(store));
     if !fixture_run {

@@ -19,6 +19,8 @@
 //! Hidden flags put it elsewhere for tests: `--service-dir`, `--manager` (a stand-in for
 //! systemctl or launchctl), `--daemon` and `--os`.
 
+mod start;
+
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
@@ -44,7 +46,13 @@ pub struct Args {
 #[derive(Debug, clap::Subcommand)]
 enum Action {
     /// Write the service's file and start it: at each login from now on.
-    Install,
+    Install {
+        /// Only create a missing file or finish setting up an identical one. Never replace or restart.
+        #[arg(long)]
+        if_missing: bool,
+    },
+    /// Start an enabled service that matches this installation, without changing it.
+    Start,
     /// Stop the service and remove its file. The data, the socket and the keyring stay.
     Uninstall,
     /// Whether it's installed and running, what it runs, and whether the socket answers.
@@ -57,6 +65,9 @@ enum Action {
 /// Where the service goes: the host's, unless a test says otherwise.
 #[derive(Debug, clap::Args)]
 struct Place {
+    /// The app holds stdin open for the duration of a guarded start.
+    #[arg(long, hide = true, global = true)]
+    from_app: bool,
     /// The folder the service's file is in.
     #[arg(long, hide = true, global = true, value_name = "FOLDER")]
     service_dir: Option<PathBuf>,
@@ -78,8 +89,21 @@ enum System {
 }
 
 pub fn run(args: Args, before: &Target) -> ExitCode {
+    if matches!(
+        args.action,
+        Action::Start | Action::Install { if_missing: true }
+    ) {
+        return start::run(
+            &args.place,
+            before.socket.clone(),
+            matches!(args.action, Action::Install { .. }),
+        );
+    }
     let done = Service::new(&args.place).and_then(|service| match args.action {
-        Action::Install => service.install(args.place.daemon),
+        Action::Install { if_missing: false } if !args.place.from_app => {
+            service.install(args.place.daemon)
+        }
+        Action::Install { .. } | Action::Start => Err("expected a guarded start".into()),
         Action::Uninstall => service.uninstall(),
         Action::Status { target } => {
             service.status(&target.or(before));

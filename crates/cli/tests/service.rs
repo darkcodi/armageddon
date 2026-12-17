@@ -75,7 +75,10 @@ printf '%s\n' "$*" >> '{calls}'
 code=$(sed -n "s|^$*=||p" '{fail}' 2>/dev/null)
 if [ -n "$code" ]; then echo "it failed" >&2; exit "$code"; fi
 case "$*" in
-  "--user show "*) cat '{state}' 2>/dev/null; exit 0 ;;
+  "print-disabled "*) if [ -f '{disabled}' ]; then cat '{disabled}'; else echo 'disabled services = {{}}'; fi; exit 0 ;;
+  "--user daemon-reload") if [ -f '{loaded}' ]; then cp '{loaded}' '{state}'; fi ;;
+  "--user enable armageddond.service") if [ -f '{enabled}' ]; then cp '{enabled}' '{state}'; fi ;;
+  "--user show "*) cat '{state}' 2>/dev/null; if grep -qs '^LoadState=not-found$' '{state}'; then exit 4; fi; exit 0 ;;
   "print "*) if [ -f '{state}' ]; then cat '{state}'; exit 0; fi
     echo 'Could not find service' >&2; exit 113 ;;
 esac
@@ -83,6 +86,9 @@ exit 0
 "#,
                 calls = place.calls_file().display(),
                 state = place.path("state").display(),
+                disabled = place.path("disabled").display(),
+                loaded = place.path("loaded").display(),
+                enabled = place.path("enabled").display(),
                 fail = place.path("fail").display(),
             );
             executable(&place.path("bin").join(name), &script);
@@ -138,8 +144,16 @@ exit 0
     }
 
     fn armctl_at(&self, daemon: &Path, args: &[&str]) -> Output {
+        self.command(daemon, args).output().unwrap()
+    }
+
+    fn command(&self, daemon: &Path, args: &[&str]) -> Command {
         let bin = self.path("bin");
-        Command::new(env!("CARGO_BIN_EXE_armctl"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_armctl"));
+        if args.contains(&"start") || args.contains(&"--if-missing") {
+            command.arg("--socket").arg(self.path("s"));
+        }
+        command
             .env_clear()
             .env("HOME", self.home())
             .env("PATH", &bin)
@@ -151,9 +165,8 @@ exit 0
             .arg("--manager")
             .arg(bin.join(self.os.manager()))
             .arg("--daemon")
-            .arg(daemon)
-            .output()
-            .unwrap()
+            .arg(daemon);
+        command
     }
 
     fn ok(&self, daemon: &str, args: &[&str]) -> String {
@@ -871,4 +884,242 @@ fn an_exit_file_from_an_earlier_failure_is_never_the_reason_for_a_later_stop() {
             format!("service  not installed ({name}): `armctl service install` sets it up")
         );
     }
+}
+
+const INSTALL: &[&str] = &["install", "--if-missing"];
+
+impl Place {
+    fn matching(&self) -> String {
+        match self.os {
+            Os::Linux => format!(
+                "LoadState=loaded\nActiveState=inactive\nUnitFileState=enabled\nFragmentPath={}\nDropInPaths=\nNeedDaemonReload=no\n",
+                self.file().display()
+            ),
+            Os::Macos => format!(
+                "path = {}\nprogram = {}\nstate = not running\n",
+                self.file().display(),
+                self.daemon("one").display()
+            ),
+        }
+    }
+
+    fn prepare(&self) {
+        if self.os == Os::Linux {
+            self.set_state(
+                "LoadState=not-found\nActiveState=inactive\nFragmentPath=\nDropInPaths=\n",
+            );
+            std::fs::write(
+                self.path("loaded"),
+                self.matching().replace("=enabled", "=disabled"),
+            )
+            .unwrap();
+            std::fs::write(self.path("enabled"), self.matching()).unwrap();
+        }
+    }
+
+    fn start_call(&self) -> String {
+        match self.os {
+            Os::Linux => format!("--user start {UNIT}"),
+            Os::Macos => format!("kickstart gui/{}/{LABEL}", uid()),
+        }
+    }
+
+    fn changes(&self) -> Vec<String> {
+        self.calls()
+            .into_iter()
+            .filter(|s| !s.starts_with("--user show ") && !s.starts_with("print"))
+            .collect()
+    }
+}
+
+#[test]
+fn guarded_app_offers_setup_only_when_missing_or_disabled() {
+    use std::process::Stdio;
+    for os in [Os::Linux, Os::Macos] {
+        let p = Place::new(os);
+        let request = || {
+            let mut child = p
+                .command(&p.daemon("one"), &["start", "--from-app"])
+                .stdin(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let _connected = child.stdin.take().unwrap();
+            child.wait().unwrap().code()
+        };
+        assert_eq!(request(), Some(3));
+        p.prepare();
+        p.ok("one", INSTALL);
+        p.set_state("unrecognized");
+        assert_eq!(request(), Some(1));
+        p.set_state(&p.matching());
+        assert_eq!(request(), Some(0));
+        if os == Os::Linux {
+            p.set_state(&p.matching().replace("=enabled", "=disabled"));
+        } else {
+            std::fs::remove_file(p.path("state")).unwrap();
+        }
+        assert_eq!(request(), Some(3));
+    }
+}
+
+#[test]
+fn guarded_start_only_starts_the_matching_enabled_service() {
+    for os in [Os::Linux, Os::Macos] {
+        let p = Place::new(os);
+        p.prepare();
+        assert!(!p.armctl("one", &["start"]).status.success());
+        assert!(!p.file().exists());
+        assert!(p.calls().is_empty());
+        p.ok("one", INSTALL);
+        let expected = match os {
+            Os::Linux => vec![
+                "--user daemon-reload".to_string(),
+                format!("--user enable {UNIT}"),
+                p.start_call(),
+            ],
+            Os::Macos => vec![format!("bootstrap gui/{} {}", uid(), p.file().display())],
+        };
+        assert_eq!(p.changes(), expected);
+        let before = mtime(&p.file());
+        p.set_state(&p.matching());
+        p.ok("one", &["start"]);
+        let mut all = expected.clone();
+        all.push(p.start_call());
+        assert_eq!(p.changes(), all);
+        let running = p
+            .matching()
+            .replace("inactive", "active")
+            .replace("not running", "running");
+        p.set_state(&running);
+        p.ok("one", &["start"]);
+        p.ok("one", INSTALL);
+        assert_eq!(p.changes(), all);
+        assert_eq!(before, mtime(&p.file()));
+    }
+}
+
+#[test]
+fn guarded_install_recovers_after_a_partial_install_only_with_new_consent() {
+    for os in [Os::Linux, Os::Macos] {
+        let p = Place::new(os);
+        p.prepare();
+        let operation = match os {
+            Os::Linux => format!("--user enable {UNIT}"),
+            Os::Macos => format!("bootstrap gui/{} {}", uid(), p.file().display()),
+        };
+        p.fail(&operation, 1);
+        assert!(!p.armctl("one", INSTALL).status.success());
+        let original = mtime(&p.file());
+        let changes = p.changes();
+        assert_eq!(changes.last(), Some(&operation));
+        assert!(!p.armctl("one", &["start"]).status.success());
+        assert_eq!(p.changes(), changes);
+        std::fs::write(p.path("fail"), "").unwrap();
+        p.ok("one", INSTALL);
+        assert_eq!(p.changes().iter().filter(|c| **c == operation).count(), 2);
+        assert_eq!(mtime(&p.file()), original);
+    }
+}
+
+#[test]
+fn guarded_service_refuses_other_files_links_and_manager_overrides() {
+    for os in [Os::Linux, Os::Macos] {
+        let p = Place::new(os);
+        p.ok("one", &["install"]);
+        let changes = p.changes();
+        let original = std::fs::read(p.file()).unwrap();
+        p.set_state(&p.matching());
+        for args in [INSTALL, &["start"]] {
+            assert!(!p.armctl("two", args).status.success());
+        }
+        for state in [
+            String::new(),
+            p.matching().replace(p.file().to_str().unwrap(), "/other"),
+            p.matching()
+                .replace("DropInPaths=", "DropInPaths=/other")
+                .replace("program = ", "program = /other"),
+            p.matching()
+                .replace("NeedDaemonReload=no", "NeedDaemonReload=yes")
+                .replace("not running", "unknown"),
+        ] {
+            p.set_state(&state);
+            for args in [INSTALL, &["start"]] {
+                assert!(!p.armctl("one", args).status.success(), "{state}");
+            }
+        }
+        p.set_state(&p.matching());
+        if os == Os::Macos {
+            std::fs::write(
+                p.path("disabled"),
+                "disabled services = {\n \"armageddon.daemon\" => disabled\n}",
+            )
+            .unwrap();
+            assert!(!p.armctl("one", &["start"]).status.success());
+            std::fs::remove_file(p.path("disabled")).unwrap();
+        }
+        assert_eq!(std::fs::read(p.file()).unwrap(), original);
+        std::fs::rename(p.file(), p.path("other")).unwrap();
+        std::os::unix::fs::symlink(p.path("other"), p.file()).unwrap();
+        assert!(!p.armctl("one", &["start"]).status.success());
+        assert!(!p.armctl("one", INSTALL).status.success());
+        assert!(p.file().is_symlink());
+        std::fs::remove_file(p.file()).unwrap();
+        std::fs::write(p.file(), "private").unwrap();
+        assert!(!p.armctl("one", INSTALL).status.success());
+        assert_eq!(std::fs::read(p.file()).unwrap(), b"private");
+        assert_eq!(p.changes(), changes);
+    }
+}
+
+#[test]
+fn guarded_service_leaves_an_answering_manual_daemon_alone() {
+    for os in [Os::Linux, Os::Macos] {
+        let p = Place::new(os);
+        let _listener = std::os::unix::net::UnixListener::bind(p.path("s")).unwrap();
+        p.ok("one", &["start"]);
+        p.ok("one", INSTALL);
+        assert!(p.calls().is_empty());
+        assert!(!p.file().exists());
+    }
+}
+
+#[test]
+fn guarded_start_cancels_a_held_manager_when_the_app_disappears() {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let p = Place::new(Os::Linux);
+    p.ok("one", &["install"]);
+    let path = p.path("bin/systemctl");
+    let mut cmd = p.command(&p.daemon("one"), &["start", "--from-app"]);
+    // A pipe inherited by the stand-in tells the test exactly when the query started.
+    let (mut read, write) = std::os::unix::net::UnixStream::pair().unwrap();
+    read.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    let fd = write.as_raw_fd();
+    #[allow(unsafe_code)]
+    // SAFETY: the socket is held until spawn completes, dup2 is async-signal-safe.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::dup2(fd, 9) < 0 || libc::fcntl(9, libc::F_SETFD, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    executable(&path, "#!/bin/sh\nprintf x >&9\nexec /bin/sleep 20\n");
+    let mut child = cmd.stdin(Stdio::piped()).spawn().unwrap();
+    drop(write);
+    read.read_exact(&mut [0]).unwrap();
+    let since = Instant::now();
+    drop(child.stdin.take());
+    assert!(!child.wait().unwrap().success());
+    assert_eq!(
+        read.read(&mut [0]).unwrap(),
+        0,
+        "manager must have exited too"
+    );
+    assert!(since.elapsed() < Duration::from_secs(3));
 }

@@ -1,52 +1,119 @@
-//! The offline pill's Start: starts the daemon.
-//!
-//! Until M2-service installs a service, Start runs `armageddond` from beside the app's own
-//! binary, detached: its own process group, no terminal, nothing inherited on stdin, stdout or
-//! stderr. It outlives the app. The app reaps it if it ends first, so no zombie is left.
-//!
-//! TODO(M2-service): once the service is installed, Start asks the service manager, and runs the
-//! binary only when no service is installed:
-//! - Linux: `systemctl --user start <unit>`, when `~/.config/systemd/user/<unit>` exists;
-//! - macOS: `launchctl kickstart gui/<uid>/<label>`, when `~/Library/LaunchAgents/<label>.plist`
-//!   exists.
-//!
-//! The unit's name and the agent's label join `armageddon_proto::local_api::paths` then, so the
-//! daemon's installer and the app read the same names.
-
+//! The app delegates service operations to the armctl beside it. A development
+//! socket never falls through to the host service. Only an explicitly selected
+//! development program can run detached.
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// The daemon's binary.
-pub const DAEMON: &str = "armageddond";
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-/// Starts the daemon for this run: [`super::dev::DAEMON`] in a debug build that sets it, else
-/// `armageddond` beside the app. A debug build pointed at a socket of its own
-/// ([`super::dev::SOCKET`]) starts nothing else, so as not to start the person's daemon.
-pub fn start_daemon() -> io::Result<u32> {
-    let program = match super::dev::var(super::dev::DAEMON) {
-        Some(program) => PathBuf::from(program),
-        None if super::dev::var(super::dev::SOCKET).is_some() => {
-            return Err(io::Error::other(format!(
-                "{} is set and {} isn't: not starting the real daemon",
-                super::dev::SOCKET,
-                super::dev::DAEMON
-            )));
-        }
-        None => beside_app()?,
-    };
-    spawn_detached(&program, &[])
+use super::dev;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Operation {
+    Start,
+    Install,
 }
 
-/// `armageddond` in the app's own folder.
-pub fn beside_app() -> io::Result<PathBuf> {
-    let exe = std::env::current_exe()?;
-    let folder = exe
-        .parent()
-        .ok_or_else(|| io::Error::other("the app's binary has no folder"))?;
-    Ok(folder.join(DAEMON))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Waiting,
+    Setup,
+    Failed,
+}
+
+/// Dropping the last sender cancels the operation, including when the Store
+/// goes away. The worker retains ownership of the child through reap.
+pub(crate) type Service = Arc<dyn Fn(Operation, flume::Receiver<()>) -> Outcome + Send + Sync>;
+
+pub(crate) fn host_service() -> Option<Service> {
+    if cfg!(test)
+        || [dev::SOCKET, dev::CACHE, dev::DAEMON]
+            .into_iter()
+            .any(|k| dev::var(k).is_some())
+    {
+        return None;
+    }
+    Some(Arc::new(|operation, cancel| {
+        let Ok(app) = std::env::current_exe() else {
+            return Outcome::Failed;
+        };
+        run(
+            &app.with_file_name("armctl"),
+            operation,
+            cancel,
+            Duration::from_secs(8),
+        )
+    }))
+}
+
+fn run(
+    program: &Path,
+    operation: Operation,
+    cancel: flume::Receiver<()>,
+    limit: Duration,
+) -> Outcome {
+    if !program.is_absolute() || cancel.is_disconnected() {
+        return Outcome::Failed;
+    }
+    let mut command = Command::new(program);
+    command.arg("service");
+    match operation {
+        Operation::Start => command.arg("start"),
+        Operation::Install => command.args(["install", "--if-missing"]),
+    };
+    let Ok(mut child) = command
+        .arg("--from-app")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Outcome::Failed;
+    };
+    let until = Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return match status.code() {
+                    Some(0) => Outcome::Waiting,
+                    Some(3) if operation == Operation::Start => Outcome::Setup,
+                    _ => Outcome::Failed,
+                };
+            }
+            Err(_) => break,
+            Ok(None) => {}
+        }
+        if Instant::now() >= until
+            || cancel.recv_timeout(Duration::from_millis(20))
+                != Err(flume::RecvTimeoutError::Timeout)
+        {
+            break;
+        }
+    }
+    // Closing stdin lets armctl stop and reap its manager. Bound even an
+    // unresponsive or older helper that doesn't implement cancellation.
+    drop(child.stdin.take());
+    let grace = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < grace {
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return Outcome::Failed;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Outcome::Failed
+}
+
+pub(super) fn start_development_daemon() -> io::Result<u32> {
+    let program = dev::var(dev::DAEMON)
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::other("no development daemon configured"))?;
+    spawn_detached(&program, &[])
 }
 
 /// Runs `program` with `args`, detached, and returns its pid. A thread waits on it, so it is
@@ -158,5 +225,57 @@ mod tests {
     #[test]
     fn a_program_that_isnt_there_is_an_error() {
         assert!(spawn_detached(Path::new("/nonexistent/armageddond"), &[]).is_err());
+    }
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn helper(dir: &Path, script: &str) -> PathBuf {
+        let path = dir.join("armctl with spaces");
+        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[test]
+    fn service_commands_are_fixed_and_setup_is_only_an_offer() {
+        assert!(host_service().is_none());
+        let dir = tempfile::tempdir().unwrap();
+        let path = helper(
+            dir.path(),
+            r#"case "$*" in
+            'service start --from-app') exit 3 ;;
+            'service install --if-missing --from-app') exit 0 ;;
+            *) exit 1 ;;
+        esac"#,
+        );
+        let (stop, cancel) = flume::bounded(1);
+        let invoke = |operation| run(&path, operation, cancel.clone(), Duration::from_secs(2));
+        assert_eq!(invoke(Operation::Start), Outcome::Setup);
+        assert_eq!(invoke(Operation::Install), Outcome::Waiting);
+        drop(stop);
+        assert_eq!(invoke(Operation::Install), Outcome::Failed);
+    }
+
+    #[test]
+    fn service_a_stuck_helper_is_ended_and_reaped() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("pid");
+        let path = helper(dir.path(), r#"echo $$ > "${0%/*}/pid"; exec /bin/sleep 30"#);
+        let (_stop, cancel) = flume::bounded(1);
+        let since = Instant::now();
+        assert_eq!(
+            run(&path, Operation::Start, cancel, Duration::from_secs(1)),
+            Outcome::Failed
+        );
+        assert!(since.elapsed() < Duration::from_secs(4));
+        let pid = std::fs::read_to_string(pid).unwrap();
+        #[cfg(target_os = "linux")]
+        assert!(!Path::new("/proc").join(pid.trim()).exists());
+        #[cfg(not(target_os = "linux"))]
+        assert!(!pid.trim().is_empty());
     }
 }

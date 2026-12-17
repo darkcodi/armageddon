@@ -9,11 +9,13 @@
 //!   was updated", and *Restart* once restarting would run a new binary
 //!   ([`crate::api::restart`]); before that, the words alone.
 
+use std::rc::Rc;
+
 use gpui::{
     AnyElement, App, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
     Styled as _, div, px,
 };
-use gpui_component::{ActiveTheme as _, h_flex};
+use gpui_component::{ActiveTheme as _, WindowExt as _, h_flex};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
@@ -36,6 +38,7 @@ pub struct Words {
 pub enum Action {
     Start(ui::ButtonState),
     StartAgain,
+    Setup,
     Restart,
 }
 
@@ -44,6 +47,7 @@ impl Action {
         match self {
             Action::Start(_) => "Start",
             Action::StartAgain => "Start again",
+            Action::Setup => "Set up…",
             Action::Restart => "Restart",
         }
     }
@@ -59,6 +63,7 @@ pub fn words(pill: Pill, now: Timestamp, tz: &TimeZone) -> Words {
         },
         Pill::Offline { known_at, start } => Words {
             says: match start {
+                Starting::Setup => "Armageddon is offline",
                 Starting::Failed => "Armageddon couldn't start",
                 Starting::Idle | Starting::Starting => "Armageddon isn't running",
             },
@@ -67,6 +72,7 @@ pub fn words(pill: Pill, now: Timestamp, tz: &TimeZone) -> Words {
                 Starting::Idle => Action::Start(ui::ButtonState::Ready),
                 Starting::Starting => Action::Start(ui::ButtonState::Busy),
                 Starting::Failed => Action::StartAgain,
+                Starting::Setup => Action::Setup,
             }),
         },
     }
@@ -135,7 +141,7 @@ pub fn pill(cx: &App, at: In) -> Option<AnyElement> {
     let button = words.action.map(|action| {
         let state = match action {
             Action::Start(state) => state,
-            Action::StartAgain | Action::Restart => ui::ButtonState::Ready,
+            Action::Setup | Action::StartAgain | Action::Restart => ui::ButtonState::Ready,
         };
         let label: SharedString = action.label().into();
         ui::button(
@@ -146,7 +152,8 @@ pub fn pill(cx: &App, at: In) -> Option<AnyElement> {
             state,
             cx,
         )
-        .on_click(move |_, _, cx| match action {
+        .on_click(move |_, window, cx| match action {
+            Action::Setup => confirm_service(&store, window, cx),
             // The binary's path is GPUI's to run (set at start, `app::start`); what is open
             // comes back with it (`reopen`).
             Action::Restart => crate::app::restart(cx),
@@ -187,6 +194,38 @@ pub fn pill(cx: &App, at: In) -> Option<AnyElement> {
             .child(pill)
             .into_any_element(),
     )
+}
+
+/// Shared by the offline pill and first run. Cancel has the initial focus.
+/// Manual users can keep their own daemon and simply let the socket reconnect.
+pub(crate) fn confirm_service(
+    store: &gpui::Entity<Store>,
+    window: &mut gpui::Window,
+    cx: &mut App,
+) {
+    let Some(offer) = store.read(cx).setup_offer() else {
+        return;
+    };
+    if window.has_active_dialog(cx) {
+        return;
+    }
+    let current = store.clone();
+    let target = store.clone();
+    crate::dialogs::confirm(crate::dialogs::Confirm {
+        title: "Install the Armageddon user service?".into(),
+        body: "It starts now and at login. Enabled bridges and automation can keep running after you close the app. To run armageddond yourself, choose Cancel. The app reconnects automatically.".into(),
+        action: "Install and start",
+        state: Rc::new(move |cx| {
+            if current.read(cx).setup_offer() == Some(offer) {
+                ui::ButtonState::Ready
+            } else {
+                ui::ButtonState::Disabled
+            }
+        }),
+        on_confirm: Rc::new(move |_, cx| {
+            target.update(cx, |store, cx| store.install_service(offer, cx));
+        }),
+    }, window, cx);
 }
 
 #[cfg(test)]
@@ -405,5 +444,76 @@ mod tests {
             ),
             "14 Dec, 23:30"
         );
+    }
+}
+
+#[cfg(test)]
+mod service_tests {
+    use super::*;
+    use crate::api::start::{Operation, Outcome};
+    use crate::api::store::{Config, StoreHandle, tests::until};
+    use crate::settings_window::{Page, SettingsWindow};
+    use gpui::{AppContext as _, TestAppContext};
+    use gpui_component::Root;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[gpui::test]
+    async fn service_install_needs_a_deliberate_choice(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = flume::unbounded();
+        cx.executor().allow_parking();
+        let store = cx.update(|cx| {
+            gpui_component::init(cx);
+            crate::theme::init(cx).unwrap();
+            crate::keys::bind(cx);
+            let config = Config {
+                socket: Ok(dir.path().join("api.sock")),
+                cache: None,
+                backoff: vec![Duration::from_secs(3600)],
+                start_patience: Duration::from_secs(10),
+                starter: Arc::new(|| panic!("unexpected fallback")),
+                binary: None,
+            };
+            let service = Arc::new(move |op, _| {
+                tx.send(op).unwrap();
+                if op == Operation::Start {
+                    Outcome::Setup
+                } else {
+                    Outcome::Waiting
+                }
+            });
+            let store = cx.new(|cx| Store::with_service(config, Some(service), cx));
+            cx.set_global(StoreHandle(store.clone()));
+            store
+        });
+        until(&store, cx, |s| s.setup_offer().is_some()).await;
+        assert_eq!(rx.try_recv(), Ok(Operation::Start));
+        let (_, view) = cx.add_window_view(|window, cx| {
+            let page = cx.new(|cx| SettingsWindow::new(Page::Bridges, window, cx));
+            Root::new(page, window, cx)
+        });
+        view.simulate_resize(gpui::size(px(1024.), px(680.)));
+        view.run_until_parked();
+        let action = view.update(|_, cx| {
+            words(
+                store.read(cx).pill().unwrap(),
+                Clock::current(cx),
+                &TimeZone::system(),
+            )
+            .action
+        });
+        assert_eq!(action, Some(Action::Setup));
+        for key in ["enter", "escape", "tab enter"] {
+            view.update(|window, cx| confirm_service(&store, window, cx));
+            view.run_until_parked();
+            assert!(view.debug_bounds("dialog-body").is_some());
+            assert!(rx.is_empty());
+            view.simulate_keystrokes(key);
+            view.run_until_parked();
+            assert!(!view.update(|window, cx| window.has_active_dialog(cx)));
+        }
+        assert_eq!(rx.recv_async().await.unwrap(), Operation::Install);
+        assert!(rx.is_empty());
     }
 }

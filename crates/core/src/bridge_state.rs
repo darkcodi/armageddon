@@ -10,7 +10,8 @@
 //!    person;
 //! 5. `starting`: a command bridge whose current process hasn't said hello yet, or a URL bridge
 //!    that never has (SPEC §7.4); or one whose latest hello was refused after one was taken;
-//! 6. `unreachable`: three health checks or more failed in a row (SPEC §9.1);
+//! 6. `unreachable`: three health checks or more failed in a row (SPEC §9.1), saying how the
+//!    latest failed: a `401` is the bridge refusing the token;
 //! 7. the bridge's own state: what it reported last, by hello or status push, unless a newer
 //!    health answer disagrees. A health answer that agrees (the same state and message) changes
 //!    nothing, so a push's `until` survives it: §9.1's health has none.
@@ -23,6 +24,7 @@
 
 use armageddon_proto::BridgeState;
 use armageddon_proto::local_api::BridgeStatus;
+use armageddon_proto::local_api::CallFailure;
 use armageddon_proto::local_api::KeyringFailure;
 use armageddon_proto::local_api::LogLine;
 use armageddon_proto::local_api::bridges::{BlockedReason, Exit, HelloRefused};
@@ -93,6 +95,9 @@ pub struct Health {
     pub unreachable_since: Option<Timestamp>,
     /// The last answer, if any.
     pub last: Option<Reported>,
+    /// How the latest failed check failed; `None` after a success. A `401` (`unauthorized`) is
+    /// the bridge refusing the token, carried into `unreachable` so it isn't "Not answering".
+    pub last_failure: Option<CallFailure>,
 }
 
 /// Three failures in a row make a bridge unreachable (SPEC §9.1).
@@ -200,6 +205,7 @@ pub fn status(facts: &Facts, previous: Option<&BridgeStatus>) -> BridgeStatus {
                 facts.health.unreachable_since.unwrap_or(facts.now),
             ),
             failures: facts.health.failures,
+            failure: facts.health.last_failure,
         };
     }
     let reported = facts.reported.as_ref().or(facts.hello.as_ref());
@@ -320,6 +326,7 @@ mod tests {
     fn unreachable(mut f: Facts) -> Facts {
         f.health.failures = 3;
         f.health.unreachable_since = Some(t(25));
+        f.health.last_failure = Some(CallFailure::Connect);
         f
     }
 
@@ -613,6 +620,22 @@ mod tests {
                 BridgeStatus::Unreachable {
                     since: pt(25),
                     failures: 3,
+                    failure: Some(CallFailure::Connect),
+                },
+            ),
+            (
+                "unreachable by a refused token says so",
+                Facts {
+                    health: Health {
+                        last_failure: Some(CallFailure::Unauthorized),
+                        ..unreachable(base()).health
+                    },
+                    ..base()
+                },
+                BridgeStatus::Unreachable {
+                    since: pt(25),
+                    failures: 3,
+                    failure: Some(CallFailure::Unauthorized),
                 },
             ),
             (
@@ -694,6 +717,7 @@ mod tests {
                 BridgeStatus::Unreachable {
                     since: pt(25),
                     failures: 3,
+                    failure: Some(CallFailure::Connect),
                 },
             ),
             // Its own: the push over the older hello; health only when newer and different.

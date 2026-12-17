@@ -13,7 +13,7 @@ use armageddon_core::secrets::Secrets;
 use armageddon_core::store::{RequestState, StoredRequest};
 use armageddon_core::token::Token;
 use armageddon_proto::local_api::bridges::TestResult;
-use armageddon_proto::local_api::{ApiErrorCode, BridgeStatus};
+use armageddon_proto::local_api::{ApiErrorCode, BridgeStatus, CallFailure};
 use armageddon_proto::requests::RequestStatus;
 use armageddon_proto::vocab::RequestKind;
 use armageddon_proto::{RequestId, Revision, ScopeId, SettingsPut};
@@ -219,6 +219,7 @@ async fn three_failed_checks_make_a_bridge_unreachable_and_one_answer_clears_it(
     let BridgeStatus::Unreachable {
         failures: 3,
         since: first,
+        ..
     } = status(&s)
     else {
         panic!("{:?}", status(&s));
@@ -240,12 +241,124 @@ async fn three_failed_checks_make_a_bridge_unreachable_and_one_answer_clears_it(
     let BridgeStatus::Unreachable {
         failures: 3,
         since: again,
+        ..
     } = status(&s)
     else {
         panic!("{:?}", status(&s));
     };
     assert_eq!(again, s.timer.now().into());
     assert!(again > first);
+    s.d.close().await;
+}
+
+/// Three health checks answered `401`: unreachable by a refused token, not "not answering";
+/// three answered `500`: the status says that instead.
+#[tokio::test(flavor = "multi_thread")]
+async fn checks_answered_401_are_a_token_refused() {
+    let s = setup().await;
+    url_bridge(&s, |_| {}).await;
+    s.fake.accept_only(Some("another token"));
+    for _ in 0..3 {
+        round(&s).await;
+    }
+    let BridgeStatus::Unreachable {
+        failures: 3,
+        failure,
+        ..
+    } = status(&s)
+    else {
+        panic!("{:?}", status(&s));
+    };
+    assert_eq!(failure, Some(CallFailure::Unauthorized));
+
+    s.fake.accept_only(None);
+    s.fake.set_healthy(false);
+    round(&s).await;
+    let BridgeStatus::Unreachable { failure, .. } = status(&s) else {
+        panic!("{:?}", status(&s));
+    };
+    assert_eq!(failure, Some(CallFailure::Status { status: 500 }));
+    s.d.close().await;
+}
+
+/// Regenerated, a URL bridge is waiting to connect at once, the clock unmoved, and stays so
+/// while it answers the new token `401`; its hello with the new token brings it back.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_url_bridge_regenerated_waits_to_connect_until_its_hello_with_the_new_token() {
+    let s = setup().await;
+    let old = url_bridge(&s, |_| {}).await;
+    round(&s).await;
+    assert!(
+        matches!(status(&s), BridgeStatus::Ok { .. }),
+        "{:?}",
+        status(&s)
+    );
+    // The bridge holds the old token until it is given the new one.
+    s.fake.accept_only(Some(old.expose()));
+
+    let at = s.timer.now();
+    let new =
+        s.d.registry
+            .regenerate(&id("slack"))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        status(&s),
+        BridgeStatus::Starting {
+            since: at.into(),
+            hello_refused: None
+        }
+    );
+    for _ in 0..3 {
+        round(&s).await;
+    }
+    assert!(
+        matches!(status(&s), BridgeStatus::Starting { .. }),
+        "{:?}",
+        status(&s)
+    );
+
+    // Given the new token, it says hello with it: connected, checked at once.
+    s.fake.accept_only(Some(new.expose()));
+    let calls = s.fake.health_calls();
+    let answer =
+        s.d.post("/v1/hello", &new, &full_hello(&s.fake.url, |_| {}))
+            .await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    until("ok at once", || {
+        matches!(status(&s), BridgeStatus::Ok { .. })
+    })
+    .await;
+    assert_eq!(s.fake.health_calls(), calls + 1);
+    s.d.close().await;
+}
+
+/// A hello taken while the checks fail: the bridge is checked at once, not at the next round.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hello_taken_while_checks_fail_is_checked_at_once() {
+    let s = setup().await;
+    let token = url_bridge(&s, |_| {}).await;
+    s.fake.set_healthy(false);
+    for _ in 0..3 {
+        round(&s).await;
+    }
+    assert!(
+        matches!(status(&s), BridgeStatus::Unreachable { .. }),
+        "{:?}",
+        status(&s)
+    );
+    s.fake.set_healthy(true);
+    let calls = s.fake.health_calls();
+    let answer =
+        s.d.post("/v1/hello", &token, &full_hello(&s.fake.url, |_| {}))
+            .await;
+    assert_eq!(answer.status, 200, "{answer:?}");
+    until("ok at once", || {
+        matches!(status(&s), BridgeStatus::Ok { .. })
+    })
+    .await;
+    assert_eq!(s.fake.health_calls(), calls + 1);
     s.d.close().await;
 }
 

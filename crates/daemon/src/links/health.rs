@@ -10,23 +10,28 @@ use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::ApiError;
 use armageddon_proto::local_api::bridges::TestResult;
 use jiff::Timestamp;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 
 use super::calls::failure;
 use super::{Counted, Links, lock};
 use crate::timer::Timer;
 
-/// A bridge's health loop: a check every `every` of running time, while it is enabled. A
-/// round whose bridge can't be called, or has no permit free, is skipped and counts nothing.
+/// A bridge's health loop: a check every `every` of running time, while it is enabled, and one
+/// at once when `now` is poked (a hello taken while checks were failing). A round whose bridge
+/// can't be called, or has no permit free, is skipped and counts nothing.
 pub(super) async fn run(
     links: Weak<Links>,
     id: BridgeId,
     timer: Arc<dyn Timer>,
     every: Duration,
+    now: Arc<Notify>,
     _counted: Counted,
 ) {
     loop {
-        timer.sleep(every).await;
+        tokio::select! {
+            () = timer.sleep(every) => {}
+            () = now.notified() => {}
+        }
         let Some(links) = links.upgrade() else {
             return;
         };
@@ -95,6 +100,7 @@ impl Links {
         }
         let health = &mut link.health;
         health.failures = check.consecutive_failures;
+        health.last_failure = check.result.as_ref().err().map(failure);
         if check.consecutive_failures < UNREACHABLE_AFTER {
             health.unreachable_since = None;
         } else if health.unreachable_since.is_none() {

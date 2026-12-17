@@ -671,8 +671,10 @@ impl Registry {
     /// bridge restarts with the new one; a URL bridge gets 401 until it is given the new one,
     /// which this returns for it (`None` for a command bridge).
     pub async fn regenerate(&self, id: &BridgeId) -> Result<Option<Token>, RegistryError> {
+        let started = std::time::Instant::now();
         let lock = self.lock_for(id);
         let _guard = lock.lock().await;
+        let locked = started.elapsed();
         let bridge = self.live(id)?;
         // The secret variables are kept. A missing or unreadable item is replaced: this is how
         // a bridge whose token was lost gets a new one.
@@ -683,13 +685,28 @@ impl Registry {
             Ok(None) | Err(RegistryError::BadItem(_)) => BTreeMap::new(),
             Err(e) => return Err(e),
         };
+        let read = started.elapsed();
         let token = Token::generate().map_err(|e| RegistryError::Random(e.to_string()))?;
         let item = self.write_item(id, &token, env).await?;
+        let written = started.elapsed();
         self.set_token(id, Some(&item.token));
         self.set_error(id, None);
+        // Where the time goes: the lock (another call on this bridge), the keyring's read and
+        // its write, and the rest.
+        let step = |d: std::time::Duration| u64::try_from(d.as_micros()).unwrap_or(u64::MAX);
+        tracing::debug!(
+            bridge = id.as_str(),
+            lock_us = step(locked),
+            read_us = step(read.saturating_sub(locked)),
+            write_us = step(written.saturating_sub(read)),
+            "the token regenerated"
+        );
 
         match &bridge.registration.mode {
-            Mode::Url(_) => Ok(Some(item.token)),
+            Mode::Url(_) => {
+                self.links.regenerated(id);
+                Ok(Some(item.token))
+            }
             Mode::Command(_) => {
                 if bridge.registration.enabled {
                     let launch = self.launch(id, &item)?;

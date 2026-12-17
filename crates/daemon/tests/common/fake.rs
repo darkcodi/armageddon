@@ -47,6 +47,9 @@ pub struct Fake {
 pub struct Inner {
     pub health_calls: AtomicUsize,
     pub healthy: AtomicBool,
+    /// Set: the only token `GET /v1/health` takes; any other is answered `401`, as a bridge
+    /// that holds another token answers.
+    pub accepts: Mutex<Option<String>>,
     /// What `GET /v1/health` answers while healthy.
     pub health_body: Mutex<Value>,
     /// What `GET /v1/settings` answers, its revision replaced by the current one.
@@ -85,6 +88,7 @@ impl Fake {
         let state = Arc::new(Inner {
             health_calls: AtomicUsize::new(0),
             healthy: AtomicBool::new(true),
+            accepts: Mutex::new(None),
             health_body: Mutex::new(json!({"state": "ok", "message": null, "version": "0.1.0"})),
             settings_body: Mutex::new(
                 json!({"values": {"channel": "C0123"}, "secrets_set": ["api_token"]}),
@@ -133,6 +137,11 @@ impl Fake {
 
     pub fn set_healthy(&self, healthy: bool) {
         self.state.healthy.store(healthy, Ordering::SeqCst);
+    }
+
+    /// Health takes only `token` from now on (any, with `None`); another is answered `401`.
+    pub fn accept_only(&self, token: Option<&str>) {
+        *self.state.accepts.lock().unwrap() = token.map(|t| format!("Bearer {t}"));
     }
 
     pub fn set_health(&self, body: Value) {
@@ -234,6 +243,16 @@ fn error(status: StatusCode, code: &str, message: &str, extra: Value) -> Respons
 async fn health(State(s): State<Arc<Inner>>, headers: HeaderMap) -> Response {
     s.saw(&headers);
     s.health_calls.fetch_add(1, Ordering::SeqCst);
+    let accepts = s.accepts.lock().unwrap().clone();
+    let given = headers.get("authorization").and_then(|v| v.to_str().ok());
+    if accepts.is_some_and(|a| given != Some(a.as_str())) {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "not my token",
+            json!({}),
+        );
+    }
     if s.healthy.load(Ordering::SeqCst) {
         let body = s.health_body.lock().unwrap().clone();
         reply(StatusCode::OK, &body)

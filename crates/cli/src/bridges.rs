@@ -5,7 +5,7 @@ use std::process::ExitCode;
 use armageddon_proto::local_api::bridges::ListBridges;
 use serde_json::Value;
 
-use crate::client::{Failure, Target, one_line, print_json};
+use crate::client::{Failure, Target, one_line, print_json, when};
 
 #[derive(Debug, clap::Args)]
 pub struct Args {
@@ -37,8 +37,8 @@ fn list(target: &Target) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Id, state, name, why when the status says (on one line of at most 100 characters), and its
-/// scopes when any are stale or broken.
+/// Id, state, name, why when the status says (on one line of at most 100 characters), its
+/// scopes when any are stale or broken, and when it was last heard from, to the second.
 fn line(b: &Value) -> String {
     let text = |v: &Value| v.as_str().unwrap_or("?").to_owned();
     let mut line = format!(
@@ -64,14 +64,24 @@ fn line(b: &Value) -> String {
             "  ({fresh} fresh, {stale} stale, {broken} broken)"
         ));
     }
+    match &b["last_seen_at"] {
+        Value::Null => line.push_str("  never heard"),
+        at => {
+            line.push_str("  last heard ");
+            line.push_str(&when(at));
+        }
+    }
     line
 }
 
 /// Why, as the status says: the bridge's own words; else the refused hello's first problem;
-/// else what the keyring did.
+/// else a token refused; else what the keyring did.
 fn why(status: &Value) -> Option<String> {
     if let Some(message) = status["message"].as_str() {
         return Some(message.to_owned());
+    }
+    if status["failure"]["kind"] == "unauthorized" {
+        return Some("it refused the token".to_owned());
     }
     if let Some(problem) = status["hello_refused"]["problems"].get(0) {
         let path = problem["path"].as_str().unwrap_or_default();
@@ -102,10 +112,13 @@ mod tests {
                            "coverage": {"fresh": 4, "stale": 0, "broken": 0, "archived": 0}});
         assert_eq!(
             super::line(&b),
-            format!("{:<20} {:<15} Slack", "slack", "needs settings")
+            format!(
+                "{:<20} {:<15} Slack  never heard",
+                "slack", "needs settings"
+            )
         );
         b["coverage"]["stale"] = json!(1);
-        assert!(super::line(&b).ends_with("(4 fresh, 1 stale, 0 broken)"));
+        assert!(super::line(&b).ends_with("(4 fresh, 1 stale, 0 broken)  never heard"));
     }
 
     #[test]
@@ -115,11 +128,19 @@ mod tests {
                            "coverage": {"fresh": 2, "stale": 0, "broken": 0, "archived": 0}});
         assert_eq!(
             super::line(&b),
-            format!("{:<20} {:<15} GitLab: Rate-limited", "gitlab", "degraded")
+            format!(
+                "{:<20} {:<15} GitLab: Rate-limited  never heard",
+                "gitlab", "degraded"
+            )
         );
         b["status"]["message"] = json!(format!("two\nlines\x1b[31m {}", "x".repeat(200)));
         let line = super::line(&b);
-        let message = line.split_once("GitLab: ").unwrap().1;
+        let message = line
+            .split_once("GitLab: ")
+            .unwrap()
+            .1
+            .strip_suffix("  never heard")
+            .unwrap();
         assert!(message.starts_with("two lines"), "{line}");
         assert!(!message.chars().any(char::is_control), "{line:?}");
         assert_eq!(message.chars().count(), 100, "{line}");
@@ -137,19 +158,22 @@ mod tests {
         assert_eq!(
             super::line(&b),
             format!(
-                "{:<20} {:<15} Jira: hello refused: scopes[1].id: dms is declared twice",
+                "{:<20} {:<15} Jira: hello refused: scopes[1].id: dms is declared twice  never heard",
                 "jira", "exited"
             )
         );
         b["status"]["hello_refused"]["problems"] =
             json!([{"path": "", "message": "not JSON at line 1"}]);
-        assert!(super::line(&b).ends_with("Jira: hello refused: not JSON at line 1"));
+        assert!(super::line(&b).ends_with("Jira: hello refused: not JSON at line 1  never heard"));
 
         b["status"] = json!({"state": "blocked", "since": "2026-12-16T10:00:00Z",
                              "reason": "keyring_unavailable", "keyring": "absent"});
         assert_eq!(
             super::line(&b),
-            format!("{:<20} {:<15} Jira: there is no keyring", "jira", "blocked")
+            format!(
+                "{:<20} {:<15} Jira: there is no keyring  never heard",
+                "jira", "blocked"
+            )
         );
         for (keyring, words) in [
             ("no_answer", "the keyring didn't answer"),
@@ -160,7 +184,7 @@ mod tests {
         ] {
             b["status"]["keyring"] = json!(keyring);
             assert!(
-                super::line(&b).ends_with(&format!("Jira: {words}")),
+                super::line(&b).ends_with(&format!("Jira: {words}  never heard")),
                 "{keyring}"
             );
         }
@@ -169,7 +193,39 @@ mod tests {
                              "reason": "token_missing"});
         assert_eq!(
             super::line(&b),
-            format!("{:<20} {:<15} Jira", "jira", "blocked")
+            format!("{:<20} {:<15} Jira  never heard", "jira", "blocked")
+        );
+    }
+
+    #[test]
+    fn a_line_ends_with_when_it_was_last_heard_from_to_the_second() {
+        let mut b = json!({"id": "hook", "name": "Hook", "status": {"state": "ok"},
+                           "coverage": {"fresh": 1, "stale": 0, "broken": 0, "archived": 0},
+                           "last_seen_at": "2026-12-16T10:33:36.418204Z"});
+        assert_eq!(
+            super::line(&b),
+            format!(
+                "{:<20} {:<15} Hook  last heard 2026-12-16T10:33:36Z",
+                "hook", "ok"
+            )
+        );
+        b["last_seen_at"] = json!(null);
+        assert!(super::line(&b).ends_with("Hook  never heard"));
+    }
+
+    #[test]
+    fn a_token_refused_says_so_after_the_name() {
+        let b = json!({"id": "hook", "name": "Hook",
+                       "status": {"state": "unreachable", "since": "2026-12-16T10:00:00Z",
+                                  "failures": 3, "failure": {"kind": "unauthorized"}},
+                       "coverage": {"fresh": 1, "stale": 0, "broken": 0, "archived": 0}});
+        assert!(
+            super::line(&b).starts_with(&format!(
+                "{:<20} {:<15} Hook: it refused the token",
+                "hook", "unreachable"
+            )),
+            "{}",
+            super::line(&b)
         );
     }
 }

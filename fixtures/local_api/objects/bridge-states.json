@@ -46,6 +46,14 @@
     "failures": 3
   },
   {
+    "state": "unreachable",
+    "since": "2026-12-15T11:05:00Z",
+    "failures": 3,
+    "failure": {
+      "kind": "unauthorized"
+    }
+  },
+  {
     "state": "exited",
     "since": "2026-12-15T10:41:02.4Z",
     "exit": {

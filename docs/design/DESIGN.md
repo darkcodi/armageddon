@@ -340,6 +340,7 @@ app's, except `{msg}`, the bridge's own message, shown as it came.
 | error | ✕ {msg}, else Not working | the same | ✕ Couldn't connect to {name} / {msg}, else It says it isn't working | Try again |
 | stopped | – Off; the row dimmed, its switch off | – Off | – | – (the switch) |
 | unreachable | ✕ Not answering | ✕ Not answering since 11:05 | ✕ Couldn't connect to {name} / It stopped answering | Try again |
+| unreachable, token refused | ✕ Token refused | ✕ Refusing Armageddon's token since 11:05 | ✕ Couldn't connect to {name} / It refused Armageddon's token | Regenerate…, through its dialog |
 | exited, a status, before hello | ✕ Stopped before it said hello | ✕ The program stopped before it said hello | ✕ Couldn't connect to {name} / The program stopped before it said hello | Try again |
 | exited, a status, after hello | ✕ Stopped with status 2 | ✕ The program stopped with status 2 | ✕ Couldn't connect to {name} / The program stopped with status 2 | Try again |
 | exited, status 78 | ✕ Not set up right | ✕ The program says it isn't set up right | ✕ Couldn't connect to {name} / The program says it isn't set up right | Restart (page), Try again (last step) |

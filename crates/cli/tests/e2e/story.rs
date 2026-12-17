@@ -66,8 +66,17 @@ async fn the_brief_s_story_as_armctl_shows_it() {
     // Plain: a line each, in the order they were added.
     let plain = armctl_out(&socket, &["bridges"]);
     let line = |id: &str, state: &str, rest: &str| format!("{id:<20} {state:<15} {rest}");
+    // Each ends with when it was last heard from, to the second: each has said hello.
+    let lines: Vec<&str> = plain
+        .lines()
+        .map(|l| {
+            let (line, heard) = l.split_once("  last heard ").expect(l);
+            assert!(heard.len() == 20 && heard.ends_with('Z'), "{l}");
+            line
+        })
+        .collect();
     assert_eq!(
-        plain.lines().collect::<Vec<_>>(),
+        lines,
         [
             line("slack", "ok", "Slack"),
             line("jira", "ok", "Jira"),

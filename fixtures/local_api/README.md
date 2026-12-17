@@ -22,7 +22,7 @@ and the OPS-7 investigator you stopped. Their asks are in the Inbox beside the p
 | `methods/` | One per method, named after it: `{"request": <line>, "response": <line>}` |
 | `errors/` | One per error code, named after it, and more of a code as `code.case.json` (a proposal's `conflict`, a group's, a session already live, an ask already answered, a packet's `invalid_params`, an `unavailable` for each `keyring` value): `{"request": <line>, "response": <line>}` |
 | `topics/` | One per topic: the `subscribe` request and response, then `"pushes"` in order; `lagged.json` holds a lagged line |
-| `objects/bridge-states.json` | Every `BridgeStatus`, each exit kind and each blocked reason |
+| `objects/bridge-states.json` | Every `BridgeStatus`, each exit kind and each blocked reason, and `unreachable` by a refused token |
 | `objects/log-lines.json` | Both bridge streams, and every daemon event and stop reason |
 | `objects/payload-hashes.json` | The hash the app sends with an approval, for each card's action and JCS's escapes: kind, payload, preconditions, the canonical body and its SHA-256 |
 | `objects/proposal-states.json` | Every `ProposalState`, each with whether it needs you (a suggestion withdrawn last) |

@@ -218,7 +218,15 @@ pub enum BridgeStatus {
     /// Disabled.
     Stopped { since: Timestamp },
     /// Its health calls failed `failures` times in a row, 3 or more (SPEC §9.1).
-    Unreachable { since: Timestamp, failures: u32 },
+    Unreachable {
+        since: Timestamp,
+        failures: u32,
+        /// How the latest of them failed: `unauthorized` is the bridge refusing the daemon's
+        /// token ("Token refused"), the rest that it isn't answering. Left out by a daemon that
+        /// doesn't say.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure: Option<CallFailure>,
+    },
     /// A command-mode bridge's process ended unasked (`since` is when).
     Exited {
         since: Timestamp,

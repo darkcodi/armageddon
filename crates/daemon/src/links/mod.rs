@@ -153,6 +153,13 @@ struct Link {
     settings_revision: Option<Revision>,
     /// The last hello refused since one was taken. Kept in memory only: a restart forgets it.
     refused: Option<HelloRefused>,
+    /// A URL bridge regenerated and waiting for its hello with the new token: since when. The
+    /// hello it said before isn't one with the token it has now. Cleared by the next hello
+    /// taken, which can only be with the new token: the old one is refused from the moment it
+    /// was replaced. Kept in memory only, as `refused` is.
+    regenerated_at: Option<Timestamp>,
+    /// Pokes the health loop to check now rather than at its next round.
+    check_now: Arc<Notify>,
     health_task: Option<JoinHandle<()>>,
     requests: JoinSet<()>,
 }
@@ -172,6 +179,8 @@ impl Link {
             restart_required: None,
             settings_revision: None,
             refused: None,
+            regenerated_at: None,
+            check_now: Arc::new(Notify::new()),
             health_task: None,
             requests: JoinSet::new(),
         }
@@ -523,8 +532,30 @@ impl Links {
     }
 
     /// A hello was accepted. Runs on the store's writer thread, inside the job that stored it.
+    /// A bridge whose health checks were failing is checked at once: the hello says it runs,
+    /// and only a check says the daemon reaches it, so its state is brought to the present now
+    /// rather than at the next round.
     pub fn hello_accepted(&self, id: &BridgeId, hello: &Hello, schemas: Schemas, at: Timestamp) {
+        if let Some(link) = lock(&self.bridges).get_mut(id) {
+            link.regenerated_at = None;
+        }
         self.set_known(id, hello, schemas, at);
+        if let Some(link) = lock(&self.bridges).get(id)
+            && link.health.failures > 0
+        {
+            link.check_now.notify_one();
+        }
+    }
+
+    /// A URL bridge's token was regenerated: it is waiting to connect until it says hello with
+    /// the new one, whatever it said before.
+    pub fn regenerated(&self, id: &BridgeId) {
+        let now = self.timer.now();
+        match lock(&self.bridges).get_mut(id) {
+            Some(link) if link.url_mode => link.regenerated_at = Some(now),
+            _ => return,
+        }
+        self.config.changes.bridge(id);
     }
 
     /// A hello was refused: the bridge's status shows why until a hello is taken.
@@ -619,6 +650,7 @@ impl Links {
             id.clone(),
             self.timer.clone(),
             self.config.health_every,
+            link.check_now.clone(),
             counted,
         )));
     }
@@ -739,12 +771,15 @@ impl Links {
         });
         let bridges = lock(&self.bridges);
         let link = bridges.get(id);
-        let hello = link.and_then(|l| l.known.as_ref()).map(|k| Reported {
+        let said = link.and_then(|l| l.known.as_ref()).map(|k| Reported {
             at: k.at,
             state: k.state,
             message: k.message.clone(),
             until: None,
         });
+        // Regenerated, a URL bridge has said no hello with its token until one is taken.
+        let regenerated_at = link.and_then(|l| l.regenerated_at);
+        let hello = said.clone().filter(|_| regenerated_at.is_none());
         let facts = Facts {
             now,
             enabled: registered.enabled,
@@ -753,13 +788,15 @@ impl Links {
             keyring: registered.keyring.clone(),
             hello_refused: link.and_then(|l| l.refused.clone()),
             process,
-            waiting_since: link.map_or(registered.registered_at, |l| l.waiting_since),
+            waiting_since: link
+                .map_or(registered.registered_at, |l| l.waiting_since)
+                .max(regenerated_at.unwrap_or(registered.registered_at)),
             reported: newest(pushed.clone(), hello.clone()),
             hello: hello.clone(),
             health: link.map(|l| l.health.clone()).unwrap_or_default(),
         };
         let heard = [
-            hello.map(|h| h.at),
+            said.map(|h| h.at),
             pushed.map(|p| p.at),
             link.and_then(|l| l.health.last.as_ref().map(|h| h.at)),
         ]

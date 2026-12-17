@@ -303,7 +303,10 @@ fn each_command_s_plain_form_is_a_line_each() {
 
     let ran = armctl(&s.socket, &["bridges"]);
     assert_eq!(ran.stdout.lines().count(), 1, "{}", ran.stdout);
-    let words: Vec<&str> = ran.stdout.split_whitespace().collect();
+    // Last: when it was last heard from, to the second.
+    let (line, heard) = ran.stdout.trim_end().split_once("  last heard ").unwrap();
+    assert!(heard.len() == 20 && heard.ends_with('Z'), "{heard}");
+    let words: Vec<&str> = line.split_whitespace().collect();
     // Its one scope is behind: the last window ended 30 minutes ago, its interval is 5.
     assert_eq!(
         words,

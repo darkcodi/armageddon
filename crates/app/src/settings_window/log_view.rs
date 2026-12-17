@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use armageddon_proto::BridgeId;
 use armageddon_proto::local_api::Topic;
-use armageddon_proto::local_api::bridges::{GetBridgeLog, LogLevel, LogLine};
+use armageddon_proto::local_api::bridges::{Event, GetBridgeLog, LogLevel, LogLine};
 use gpui::{
     AnyElement, App, AppContext as _, ClipboardItem, Context, Entity, FocusHandle, Focusable,
     HighlightStyle, InteractiveElement as _, IntoElement, ParentElement as _, Render, ScrollHandle,
@@ -65,7 +65,13 @@ impl Shown {
                     l.text.clone()
                 },
             ),
-            LogLine::Daemon(l) => ("", words::daemon_line(&l.event, at)),
+            LogLine::Daemon(l) => {
+                let level = match &l.event {
+                    Event::Known(event) => level_word(event.level()),
+                    Event::Other(_) => "",
+                };
+                (level, words::daemon_line(&l.event, at))
+            }
         };
         Shown {
             seq: line.seq(),
@@ -743,7 +749,51 @@ mod tests {
         assert!(find(&lines, "").is_empty());
     }
 
-    /// The daemon's own lines are the app's words, with no level; a cut line ends with "…".
+    #[test]
+    fn daemon_events_use_their_level_and_the_apps_words() {
+        let at = At {
+            now: "2026-12-15T11:30:00Z".parse().unwrap(),
+            tz: &TimeZone::UTC,
+        };
+        for (event, level, message) in [
+            (json!({"kind":"started"}), "info", "Started"),
+            (
+                json!({"kind":"leftover_ended","pid":42}),
+                "info",
+                "Ended the copy the last run left (pid 42)",
+            ),
+            (
+                json!({"kind":"state_dir_held","holder":73}),
+                "info",
+                "Another copy holds its folder (pid 73)",
+            ),
+            (
+                json!({"kind":"state_dir_held"}),
+                "info",
+                "Another copy holds its folder",
+            ),
+            (
+                json!({"kind":"anomaly","key":"act_01JFAX3K6Q0W8M9V2B7N4C5D1E","what":"the bridge changed its answer"}),
+                "error",
+                "The bridge changed its answer",
+            ),
+            (
+                json!({"kind":"settings_secret_dropped","fields":[]}),
+                "warn",
+                "Its settings held a secret's value. It was left out.",
+            ),
+            (json!({"kind":"future"}), "", "future"),
+        ] {
+            let line: LogLine = serde_json::from_value(
+                json!({"seq":1,"at":"2026-12-15T11:24:02Z","stream":"daemon","event":event}),
+            )
+            .unwrap();
+            let shown = Shown::new(&line, at);
+            assert_eq!((shown.level, shown.message.as_str()), (level, message));
+        }
+    }
+
+    /// The daemon's own lines are the app's words, with the event's level; a cut line ends with "…".
     /// Times have their milliseconds, in the time zone given.
     #[test]
     fn a_line_shows_its_time_level_and_words() {
@@ -762,7 +812,7 @@ mod tests {
             Shown {
                 seq: 1,
                 time: "11:24:02.300".into(),
-                level: "",
+                level: "info",
                 message: "Killed 5 s after it was asked to stop".into(),
                 rows: 0,
             }

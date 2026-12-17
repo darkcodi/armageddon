@@ -1764,6 +1764,262 @@
       "settings_revision": "r17",
       "process_started_at": "2026-12-15T08:02:04Z",
       "last_seen_at": "2026-12-15T11:23:41Z"
+    },
+    {
+      "id": "hello-refused",
+      "name": "Refused hello",
+      "mode": {
+        "mode": "command",
+        "program": "confluence-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "starting",
+        "since": "2026-12-15T10:00:00Z",
+        "hello_refused": {
+          "at": "2026-12-15T11:19:59.900Z",
+          "problems": [
+            {
+              "path": "scopes[0].id",
+              "message": "expected a string"
+            }
+          ]
+        }
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "process_started_at": "2026-12-15T10:00:00Z"
+    },
+    {
+      "id": "refused-exited",
+      "name": "Refused then exited",
+      "mode": {
+        "mode": "command",
+        "program": "confluence-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "exited",
+        "since": "2026-12-15T11:20:00Z",
+        "exit": {
+          "kind": "code",
+          "code": 2
+        },
+        "started_at": "2026-12-15T11:19:59.600Z",
+        "said_hello": false,
+        "last_lines": [],
+        "hello_refused": {
+          "at": "2026-12-15T11:19:59.900Z",
+          "problems": [
+            {
+              "path": "",
+              "message": "missing protocol version"
+            },
+            {
+              "path": "scopes[0].id",
+              "message": "expected a string"
+            }
+          ]
+        },
+        "restart_at": "2026-12-15T11:24:05Z"
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "process_started_at": "2026-12-15T11:19:59.600Z"
+    },
+    {
+      "id": "held",
+      "name": "Exit 75",
+      "mode": {
+        "mode": "command",
+        "program": "confluence-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "exited",
+        "since": "2026-12-15T11:20:00Z",
+        "exit": {
+          "kind": "code",
+          "code": 75
+        },
+        "started_at": "2026-12-15T11:19:59.600Z",
+        "said_hello": false,
+        "last_lines": [],
+        "restart_at": "2026-12-15T11:24:05Z"
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      },
+      "process_started_at": "2026-12-15T11:19:59.600Z"
+    },
+    {
+      "id": "no-keyring",
+      "name": "Absent",
+      "mode": {
+        "mode": "command",
+        "program": "confluence-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "blocked",
+        "since": "2026-12-15T10:00:00Z",
+        "reason": "keyring_unavailable",
+        "keyring": "absent"
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      }
+    },
+    {
+      "id": "unreadable",
+      "name": "Unreadable",
+      "mode": {
+        "mode": "command",
+        "program": "confluence-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "blocked",
+        "since": "2026-12-15T10:00:00Z",
+        "reason": "keyring_unavailable",
+        "keyring": "unreadable"
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      }
+    },
+    {
+      "id": "keyring-failed",
+      "name": "Failed",
+      "mode": {
+        "mode": "command",
+        "program": "confluence-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "blocked",
+        "since": "2026-12-15T10:00:00Z",
+        "reason": "keyring_unavailable",
+        "keyring": "failed"
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      }
+    },
+    {
+      "id": "keyring-other",
+      "name": "Other",
+      "mode": {
+        "mode": "command",
+        "program": "confluence-bridge",
+        "args": [],
+        "env": []
+      },
+      "enabled": true,
+      "registered_at": "2026-12-01T09:12:00Z",
+      "status": {
+        "state": "blocked",
+        "since": "2026-12-15T10:00:00Z",
+        "reason": "keyring_unavailable",
+        "keyring": "future"
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 0,
+        "broken": 0,
+        "archived": 0
+      }
+    },
+    {
+      "id": "token-refused",
+      "name": "Refused token",
+      "mode": {
+        "mode": "url",
+        "base_url": "http://127.0.0.1:47831"
+      },
+      "enabled": true,
+      "registered_at": "2026-12-03T16:40:00Z",
+      "status": {
+        "state": "unreachable",
+        "since": "2026-12-15T11:06:00Z",
+        "failures": 3,
+        "failure": {
+          "kind": "unauthorized"
+        }
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 2,
+        "broken": 0,
+        "archived": 0,
+        "behind_since": "2026-12-15T10:59:00Z"
+      },
+      "last_seen_at": "2026-12-15T11:05:00Z"
+    },
+    {
+      "id": "unreachable-500",
+      "name": "HTTP 500",
+      "mode": {
+        "mode": "url",
+        "base_url": "http://127.0.0.1:47831"
+      },
+      "enabled": true,
+      "registered_at": "2026-12-03T16:40:00Z",
+      "status": {
+        "state": "unreachable",
+        "since": "2026-12-15T11:06:00Z",
+        "failures": 3,
+        "failure": {
+          "kind": "status",
+          "status": 500
+        }
+      },
+      "coverage": {
+        "fresh": 0,
+        "stale": 2,
+        "broken": 0,
+        "archived": 0,
+        "behind_since": "2026-12-15T10:59:00Z"
+      },
+      "last_seen_at": "2026-12-15T11:05:00Z"
     }
   ]
 }

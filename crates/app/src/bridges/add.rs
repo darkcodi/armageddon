@@ -971,7 +971,16 @@ pub fn outcome_of(bridge: &Bridge) -> Outcome {
         {
             Outcome::Connected
         }
-        BridgeStatus::Error { .. }
+        BridgeStatus::Blocked {
+            reason: BlockedReason::KeyringUnavailable,
+            keyring,
+            ..
+        } if super::words::keyring_words(keyring.as_ref()).is_some() => Outcome::Failed,
+        BridgeStatus::Starting {
+            hello_refused: Some(_),
+            ..
+        }
+        | BridgeStatus::Error { .. }
         | BridgeStatus::Unreachable { .. }
         | BridgeStatus::Exited { .. }
         | BridgeStatus::Removing { .. }

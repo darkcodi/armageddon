@@ -133,6 +133,7 @@ pub struct SettingsWindow {
     /// Test's result, or why an action failed, on that bridge's head line for [`NOTE_SHOWN`].
     note: Option<(BridgeId, Line)>,
     _note_ends: Option<Task<()>>,
+    restart: Option<bridge_pages::Restart>,
     /// The bridge whose coverage was last fetched, the summaries it had then, and when.
     coverage_for: Option<BridgeId>,
     coverage_seen: Vec<ScopeSummary>,
@@ -260,6 +261,7 @@ impl SettingsWindow {
             enabling: HashMap::new(),
             note: None,
             _note_ends: None,
+            restart: None,
             coverage_for: None,
             coverage_seen: Vec::new(),
             fetched_at: None,
@@ -323,6 +325,7 @@ impl SettingsWindow {
             self.page = Page::Bridges;
         }
         self.keep_token_on_its_page();
+        self.follow_restart(cx);
         let ids: HashSet<&BridgeId> = self.bridges.iter().map(|b| &b.id).collect();
         self.switch_focus.retain(|(id, _), _| ids.contains(id));
         self.forms.retain(|id, _| ids.contains(id));
@@ -458,6 +461,7 @@ impl SettingsWindow {
             self.row_focus[ix].focus(window, cx);
         }
         if page != self.page {
+            self.restart = None;
             self.page_scroll.set_offset(gpui::point(px(0.), px(0.)));
         }
         // A form that couldn't be read asks again as its page opens (QA 1b10f83/02).
@@ -1223,7 +1227,7 @@ mod tests {
     fn the_list_has_a_row_per_bridge_and_a_click_opens_its_page(cx: &mut TestAppContext) {
         let (view, cx) = states("bridge-states.json", Page::Bridges, cx);
         let count = cx.update(|_, cx| view.read(cx).bridges.len());
-        assert_eq!(count, 21);
+        assert_eq!(count, 30);
         for ix in 0..count {
             assert!(
                 cx.debug_bounds(format!("bridge-row-{ix}").leak()).is_some(),

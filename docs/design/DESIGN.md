@@ -230,6 +230,7 @@ as needing you (amber) until answered.
 **Withdrawn.** When a bridge is removed, what it held undecided is withdrawn: the row leaves the
 Inbox, and a card open on it says `Withdrawn at 23:28 · GitLab was removed`, with no button,
 until you move on. A suggestion no longer needed says `No longer needed at 23:28`.
+When the last row leaves, the Inbox shows its empty state at once.
 
 **Defer.** A deferred card comes back to the Inbox, needing you, with its draft and never sent
 by it: a defer until a time at that time, and a defer until something happens when it happens,
@@ -308,12 +309,13 @@ workstream with pending decisions stays in Needs you until they're decided.
 
 The frames `bridges`, `bridge-overview`, `bridge-coverage` and `bridge-add-3*` word a few
 states; this table words every one. The daemon sends states and facts; every word here is the
-app's, except `{msg}`, the bridge's own message, shown as it came.
+app's, except the bridge's own message `{msg}` and the problems in a refused hello.
 
 - **Glyphs.** ✓ good (circle-check), ◌ degraded (circle-dashed, violet), ● needs (the needs
   dot), ✕ failed (circle-x), ⟳ working (spinner), – none.
-- **Which row.** The status first. A bridge whose status is ok or starting takes its line from
-  its scopes: failing, then stale, then fresh. A disabled bridge is `stopped`.
+- **Which row.** The status first. A bridge that is ok or starting without a refused hello
+  takes its line from its scopes, failing first, then stale, then fresh. A disabled bridge is
+  `stopped`. Exit 75 or 78 takes precedence over a refused hello.
 - **until.** A state with an end adds " until 11:40" (on another day, " until 14 Dec, 11:40";
   in another year, " until 3 Nov 2025, 11:40").
 - **acts as.** The head line adds " · acts as @zzz" whenever the bridge's hello named an
@@ -336,6 +338,7 @@ app's, except `{msg}`, the bridge's own message, shown as it came.
 | --- | --- | --- | --- | --- |
 | starting, command | ⟳ Starting | ⟳ Starting | ⟳ Waiting for {name} to connect… / This usually takes a few seconds | – |
 | starting, URL | ⟳ Waiting for it to connect | ⟳ Waiting for it to connect | ⟳ Waiting for {name} to connect… / It connects once it has the token | – |
+| starting, hello refused | ✕ Hello refused | ✕ Its hello was refused: {path}: {message} | ✕ Couldn't connect to {name} / Its hello was refused: {path}: {message} | Restart (page, command), Try again (last step) |
 | ok, every scope fresh | ✓ 4 scopes, all fresh (1 scope, fresh; with none, Connected) | ✓ Connected, or ✓ {msg} | ✓ {name} is connected / Version 1.4.2 · acts as @zzz | – |
 | ok, a scope stale | ◌ No complete scan for 25 min | the same | as ok | – |
 | ok, a scope failing | ✕ 1 scope keeps failing (2 scopes keep failing) | the same | as ok | – |
@@ -343,10 +346,12 @@ app's, except `{msg}`, the bridge's own message, shown as it came.
 | needs_settings | ● Needs settings | ● {msg}, else Needs settings | ● {name} is connected / Version 0.3.1 · it needs its settings | Open settings (the last step's main button) |
 | error | ✕ {msg}, else Not working | the same | ✕ Couldn't connect to {name} / {msg}, else It says it isn't working | Try again |
 | stopped | – Off; the row dimmed, its switch off | – Off | – | – (the switch) |
-| unreachable | ✕ Not answering | ✕ Not answering since 11:05 | ✕ Couldn't connect to {name} / It stopped answering | Try again |
+| unreachable | ✕ Not answering | ✕ Not answering since 11:05 · {why} | ✕ Couldn't connect to {name} / It stopped answering | Try again |
 | unreachable, token refused | ✕ Token refused | ✕ Refusing Armageddon's token since 11:05 | ✕ Couldn't connect to {name} / It refused Armageddon's token | Regenerate…, through its dialog |
+| exited, hello refused | ✕ Hello refused | ✕ Its hello was refused: {path}: {message} | as starting, hello refused | as its exit |
 | exited, a status, before hello | ✕ Stopped before it said hello | ✕ The program stopped before it said hello | ✕ Couldn't connect to {name} / The program stopped before it said hello | Try again |
 | exited, a status, after hello | ✕ Stopped with status 2 | ✕ The program stopped with status 2 | ✕ Couldn't connect to {name} / The program stopped with status 2 | Try again |
+| exited, status 75 | ✕ Another copy is running | ✕ Another copy of the program holds its folder | ✕ Couldn't connect to {name} / Another copy of the program holds its folder | – (it restarts by itself) |
 | exited, status 78 | ✕ Not set up right | ✕ The program says it isn't set up right | ✕ Couldn't connect to {name} / The program says it isn't set up right | Restart (page), Try again (last step) |
 | exited, a signal | ✕ Ended by signal 9 | ✕ The program was ended by signal 9 | ✕ Couldn't connect to {name} / The program was ended by signal 9 | Try again |
 | exited, program not found | ✕ Program not found | ✕ Armageddon couldn't find {program} | ✕ Couldn't connect to {name} / Armageddon couldn't find {program} | Back, then Continue |
@@ -355,8 +360,25 @@ app's, except `{msg}`, the bridge's own message, shown as it came.
 | exited, starting again | the line | the line · starting again at 10:41 (within a minute, · starting again) | as its exit | – (it restarts by itself) |
 | exited, waiting for you | the line | the line | as its exit | Restart (page) |
 | blocked, token missing | ✕ Token missing | ✕ Its token is gone from the keyring | ✕ Couldn't connect to {name} / Its token is gone from the keyring | Regenerate…, through its dialog |
-| blocked, keyring locked | ◌ Waiting for the keyring | ◌ Waiting for the keyring to unlock | ◌ Waiting for the keyring to unlock / It goes on by itself once the keyring opens | – |
+| blocked, no keyring (absent) | ✕ No keyring | ✕ Armageddon can't reach the keyring, so it can't read its token | ✕ Couldn't connect to {name} / Armageddon can't reach the keyring, so it can't read its token | – |
+| blocked, keyring unreadable | ✕ Token unreadable | ✕ The keyring gave back a token Armageddon can't read | ✕ Couldn't connect to {name} / The keyring gave back a token Armageddon can't read | Regenerate…, through its dialog |
+| blocked, keyring failed or unknown | ✕ Keyring failed | ✕ The keyring couldn't give its token | ✕ Couldn't connect to {name} / The keyring couldn't give its token | – |
+| blocked, keyring locked (no_answer, refused or no detail) | ◌ Waiting for the keyring | ◌ Waiting for the keyring to unlock | ◌ Waiting for the keyring to unlock / It goes on by itself once the keyring opens | – |
 | removing | ✕ Removal didn't finish | ✕ Removing it didn't finish | – | Remove, with no dialog: it was confirmed once |
+
+**A refused hello.** The head shows the first problem. Without a path, only the message
+follows “Its hello was refused”. The last step does the same for one problem. For several,
+it says “Its hello was refused” and lists them all (up to five) once in mono above the log,
+one per line. They wrap as plain text. The buttons stay in reach while the body scrolls.
+
+**Not answering.** The head adds ` · {why}` when the daemon gives a reason. The words are
+“it answered 500” (with the actual status), “nothing answers on its port”, “it didn't answer
+in time”, “the connection broke”, “its answer wasn't valid” or “its answer was too large”.
+
+**Restart.** If the new process exits or its hello is refused before it runs, the head's
+words also appear 8 px below the actions, aligned to the right, in failed red with circle-x
+14. They wrap at 13/18 and stay until the bridge runs, Restart is pressed again or the page
+is left.
 
 **The last step holds.** Once it says it couldn't connect, it stays so until a hello comes or Try again
 is pressed, even while the daemon starts the program again on its own.
@@ -374,7 +396,7 @@ that can't be called now: "Can't test it now".
 **A URL bridge's token.** Its page's Connection has an *Access token* row, as step 2 draws it:
 masked, *Reveal* and *Copy*, and under the group "Paste it into the bridge's settings.
 Regenerate…". A command bridge's token is in its environment and never shown; *Regenerate…*
-appears for it only as the `token_missing` action.
+appears for it when the token is missing or unreadable.
 
 ### A bridge's page
 
@@ -448,7 +470,10 @@ kinds left out, and a vendor kind as its id.
 
 **Show log** (command bridges, at the left of the actions) opens "{name} log": time with
 milliseconds, level and message in mono, warn and error in their state colours. The daemon's
-own lines have no level: "Started", "Stopping (restart)", "Killed 5 s after it was asked to
+own lines take a level too. An anomaly is error, with its explanation capitalised. A secret
+left out of its settings is warn. The rest are info, including "Ended the copy the last run
+left (pid N)", "Another copy holds its folder (pid N)" (without the pid if unknown),
+"Started", "Stopping (restart)", "Killed 5 s after it was asked to
 stop", "Exited with status 2 after 0.4 s", "Ended by signal 9 after 1 h 9 min", "Starting again
 at 11:40", "Couldn't start: {os_error}". A long line wraps, its time and level at its top; one
 the daemon cut short ends with "…". Search marks every

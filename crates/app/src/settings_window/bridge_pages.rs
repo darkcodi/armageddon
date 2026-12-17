@@ -34,6 +34,13 @@ use crate::ui::{
     self, ButtonHeight, ButtonKind, ButtonState, Choice, StyledExt as _, dot, glyph_box, icon, text,
 };
 
+/// Only the current page's Restart. A failure survives automatic retries until a run.
+pub(super) struct Restart {
+    id: BridgeId,
+    pressed: jiff::Timestamp,
+    reason: Option<String>,
+}
+
 /// How often a bridge's page fetches its coverage again, with no change to prompt it.
 pub const COVERAGE_EVERY: Duration = Duration::from_secs(5 * 60);
 /// The least time between two fetches that a change prompts.
@@ -610,7 +617,7 @@ impl SettingsWindow {
         }
         let mut buttons = Vec::new();
         // A URL bridge's Regenerate… is under its token row; a command bridge's token is out
-        // of sight, and Regenerate… shows only once it is gone.
+        // of sight, and Regenerate… shows if it is gone or unreadable.
         if words::action(bridge) == Some(Action::Regenerate)
             && matches!(bridge.mode, Mode::Command(_))
         {
@@ -652,8 +659,7 @@ impl SettingsWindow {
                     .on_click(cx.listener({
                         let id = bridge.id.clone();
                         move |this, _, _, cx| {
-                            let params = RestartBridge { id: id.clone() };
-                            this.act(id.clone(), "bridge-restart", params, cx);
+                            this.restart_bridge(id.clone(), cx);
                         }
                     })),
             ));
@@ -680,7 +686,7 @@ impl SettingsWindow {
                 })),
             )
         });
-        h_flex()
+        let row = h_flex()
             .mt(px(12.))
             .gap(px(8.))
             .children(log)
@@ -689,6 +695,32 @@ impl SettingsWindow {
                 buttons
                     .into_iter()
                     .map(|(id, button)| div().debug_selector(move || id.into()).child(button)),
+            );
+        let Some(reason) = self.restart.as_ref().and_then(|r| r.reason.as_ref()) else {
+            return row.into_any_element();
+        };
+        let color = words_colour(Glyph::Failed, cx);
+        v_flex()
+            .gap(px(8.))
+            .child(row)
+            .child(
+                h_flex()
+                    .justify_end()
+                    .items_start()
+                    .gap(px(6.))
+                    .debug_selector(|| "restart-failure".into())
+                    .child(
+                        div()
+                            .mt(px(2.))
+                            .flex_none()
+                            .child(icon("circle-x", 14, color)),
+                    )
+                    .child(
+                        text(13., 400, color, reason.clone())
+                            .min_w_0()
+                            .line_height(px(18.))
+                            .whitespace_normal(),
+                    ),
             )
             .into_any_element()
     }
@@ -1002,6 +1034,76 @@ impl SettingsWindow {
                     ),
             )
             .into_any_element()
+    }
+
+    fn restart_bridge(&mut self, id: BridgeId, cx: &mut Context<Self>) {
+        if self.busy.contains(&(id.clone(), "bridge-restart")) || Store::global(cx).is_none() {
+            return;
+        }
+        // Start listening at the press. The daemon may push the new process before it replies.
+        let pressed = Clock::current(cx);
+        self.restart = Some(Restart {
+            id: id.clone(),
+            pressed,
+            reason: None,
+        });
+        self.call(
+            id.clone(),
+            "bridge-restart",
+            RestartBridge { id },
+            cx,
+            move |this, id, result, cx| {
+                // Success never reinstates a watch lost on navigation or a successful run.
+                if let Err(e) = result
+                    && this
+                        .restart
+                        .as_ref()
+                        .is_some_and(|r| r.id == id && r.pressed == pressed)
+                {
+                    this.restart = None;
+                    this.show_note(id, Line::failed(call_error(&e)), cx);
+                }
+            },
+        );
+    }
+
+    pub(super) fn follow_restart(&mut self, cx: &App) {
+        let Some(restart) = &mut self.restart else {
+            return;
+        };
+        let Some(bridge) = self.bridges.iter().find(|b| b.id == restart.id) else {
+            self.restart = None;
+            return;
+        };
+        let fresh = |at: armageddon_proto::Timestamp| at.as_jiff() >= restart.pressed;
+        match &bridge.status {
+            // Starting.since can predate this process if the old one was starting too.
+            BridgeStatus::Starting {
+                hello_refused: Some(r),
+                ..
+            } if fresh(r.at) => {}
+            BridgeStatus::Exited { started_at, .. } if fresh(*started_at) => {}
+            BridgeStatus::Ok { .. }
+            | BridgeStatus::Degraded { .. }
+            | BridgeStatus::NeedsSettings { .. }
+            | BridgeStatus::Error { .. }
+                if fresh(
+                    bridge
+                        .process_started_at
+                        .unwrap_or_else(|| bridge.status.since()),
+                ) =>
+            {
+                self.restart = None;
+                return;
+            }
+            BridgeStatus::Stopped { .. } | BridgeStatus::Removing { .. } => {
+                self.restart = None;
+                return;
+            }
+            _ => return,
+        }
+        let (now, tz) = now(cx);
+        restart.reason = Some(words::head_line(bridge, At { now, tz: &tz }).words);
     }
 
     /// Calls `params` for the bridge's button `button`, which is busy until the answer. A
@@ -1754,6 +1856,136 @@ mod tests {
 
     use super::*;
     use crate::settings_window::tests::{id, states};
+
+    #[gpui::test]
+    async fn a_restart_follows_its_process_on_either_side_of_the_reply(cx: &mut TestAppContext) {
+        use crate::settings_window::tests::{click, live, rooted_live, until};
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = crate::api::fake::FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        daemon.silence("bridges.restart");
+        let store = live(dir.path(), cx);
+        until(&store, cx, |s| s.client().live() && !s.bridges().is_empty()).await;
+        let (view, cx) = rooted_live("slack", cx).await;
+        let slack = view.read_with(cx, |v, _| {
+            v.bridges
+                .iter()
+                .find(|b| b.id == id("slack"))
+                .unwrap()
+                .clone()
+        });
+        let send = |line: Value| daemon.send(format!("{line}\n").as_bytes()).unwrap();
+        let answer = |n, ok| {
+            assert!(daemon.wait_for("bridges.restart", n));
+            let requests = daemon.received();
+            let request = requests
+                .iter()
+                .filter(|r| r.method == "bridges.restart")
+                .nth(n - 1)
+                .unwrap();
+            if ok {
+                send(json!({"id":request.id,"result":{}}));
+            } else {
+                send(
+                    json!({"id":request.id, "error":{"code":"unavailable","message":"not running"}}),
+                );
+            }
+        };
+        let push = |seq, status: Value, start: &str| {
+            let mut bridge = serde_json::to_value(&slack).unwrap();
+            bridge["status"] = status;
+            bridge["process_started_at"] = json!(start);
+            send(json!({"topic":"bridges","seq":seq,"data":{"change":"changed","bridge":bridge}}));
+        };
+        let idle = |v: &SettingsWindow| !v.busy.contains(&(id("slack"), "bridge-restart"));
+        let reason = |v: &SettingsWindow| v.restart.as_ref().and_then(|r| r.reason.clone());
+        let old = "2026-12-15T11:23:00Z";
+        let new = "2026-12-15T11:24:01Z";
+        let exited = |start| {
+            json!({"state":"exited","since":"2026-12-15T11:24:02Z",
+            "started_at":start,"exit":{"kind":"code","code":78},"said_hello":false})
+        };
+        click(cx, "bridge-restart");
+        cx.update(|_, cx| cx.set_global(Clock::Fixed("2026-12-15T11:24:03Z".parse().unwrap())));
+        answer(1, true);
+        until(&view, cx, idle).await;
+        push(413, exited(old), old);
+        until(&view, cx, |v| {
+            v.bridges
+                .iter()
+                .any(|b| b.id == slack.id && matches!(b.status, BridgeStatus::Exited { .. }))
+        })
+        .await;
+        assert_eq!(view.read_with(cx, |v, _| reason(v)), None);
+        push(414, exited(new), new);
+        until(&view, cx, |v| {
+            v.bridges
+                .iter()
+                .any(|b| b.id == slack.id && b.process_started_at == Some(new.parse().unwrap()))
+        })
+        .await;
+        assert_eq!(
+            view.read_with(cx, |v, _| reason(v)).as_deref(),
+            Some("The program says it isn't set up right")
+        );
+        assert!(cx.debug_bounds("restart-failure").is_some());
+        push(415, json!({"state":"starting","since":new}), new);
+        until(&view, cx, |v| {
+            v.bridges
+                .iter()
+                .any(|b| b.id == slack.id && matches!(b.status, BridgeStatus::Starting { .. }))
+        })
+        .await;
+        assert!(cx.debug_bounds("restart-failure").is_some());
+        push(416, json!({"state":"ok","since":new}), new);
+        until(&view, cx, |v| {
+            v.bridges
+                .iter()
+                .any(|b| b.id == slack.id && matches!(b.status, BridgeStatus::Ok { .. }))
+        })
+        .await;
+        assert!(view.read_with(cx, |v, _| v.restart.is_none()));
+        assert!(cx.debug_bounds("restart-failure").is_none());
+
+        let new = "2026-12-15T11:24:04Z";
+        // A fresh refusal while the reply is in flight. Starting.since can still be old.
+        click(cx, "bridge-restart");
+        assert!(daemon.wait_for("bridges.restart", 2));
+        push(
+            417,
+            json!({"state":"starting","since":old,"hello_refused":{"at":new,
+            "problems":[{"path":"","message":"bad hello"}]}}),
+            new,
+        );
+        until(&view, cx, |v| {
+            v.bridges
+                .iter()
+                .any(|b| b.id == slack.id && matches!(b.status, BridgeStatus::Starting { .. }))
+        })
+        .await;
+        answer(2, true);
+        until(&view, cx, idle).await;
+        assert_eq!(
+            view.read_with(cx, |v, _| reason(v)).as_deref(),
+            Some("Its hello was refused: bad hello")
+        );
+        click(cx, "bridge-restart");
+        assert!(daemon.wait_for("bridges.restart", 3));
+        assert_eq!(view.read_with(cx, |v, _| reason(v)), None);
+        view.update_in(cx, |v, window, cx| {
+            v.show(Page::Bridges, window, cx);
+            v.show(Page::Bridge(id("slack")), window, cx);
+        });
+        answer(3, false);
+        until(&view, cx, idle).await;
+        assert!(view.read_with(cx, |v, _| v.restart.is_none() && v.note.is_none()));
+
+        // A refusal on the current page still gets the usual note and ends the watch.
+        click(cx, "bridge-restart");
+        answer(4, false);
+        until(&view, cx, idle).await;
+        assert!(view.read_with(cx, |v, _| v.restart.is_none() && v.note.is_some()));
+    }
 
     /// QA 660ae8e/notes: the fixture has GitLab's two projects, so its page draws Coverage as
     /// frame bridge-settings-full does.

@@ -1295,6 +1295,7 @@ impl AddDialog {
             (Some(held), _) => held.last.clone(),
             (None, Some(bridge)) => words::last_step(bridge),
             (None, None) => Last {
+                problems: Vec::new(),
                 glyph: Glyph::Working,
                 title: format!("Waiting for {} to connect…", self.add.fields().name.trim()),
                 line: match self.add.fields().kind {
@@ -1387,7 +1388,9 @@ impl AddDialog {
                 )
             })
             .when_some(
-                held.filter(|h| !h.lines.is_empty() || h.ended.is_some()),
+                held.filter(|h| {
+                    !h.last.problems.is_empty() || !h.lines.is_empty() || h.ended.is_some()
+                }),
                 |s, held| s.child(log_box(&held, cx)),
             )
     }
@@ -1538,6 +1541,12 @@ fn log_box(held: &Held, cx: &App) -> AnyElement {
         .px(px(14.))
         .py(px(10.))
         .debug_selector(|| "add-log".into())
+        .children(held.last.problems.iter().enumerate().map(|(ix, problem)| {
+            code(problem.clone(), muted)
+                .whitespace_normal()
+                .flex_none()
+                .debug_selector(move || format!("add-problem-{ix}"))
+        }))
         .children(lines)
         .children(held.ended.clone().map(|e| code(e, muted)))
         .into_any_element()
@@ -1571,7 +1580,16 @@ impl Render for AddDialog {
         let (step, of) = self.add.counted();
         let body = match self.add.step {
             Step::Form | Step::Token => self.form(window, cx).into_any_element(),
-            Step::Connect => self.connect(cx).into_any_element(),
+            Step::Connect => {
+                // Keep Back and Try again in reach even with five full-length problems.
+                let max_height = window.viewport_size().height - px(220.);
+                div()
+                    .id("add-connection")
+                    .max_h(max_height)
+                    .overflow_y_scroll()
+                    .child(self.connect(cx))
+                    .into_any_element()
+            }
         };
         let footer = self.footer(cx);
         let theme = cx.theme();
@@ -2401,6 +2419,73 @@ pub(crate) mod tests {
         assert_eq!(sent(&a.daemon, "bridges.remove").len(), 0);
         let page = cx.update(|_, cx| a.view.read(cx).page.clone());
         assert_eq!(page, Page::Bridges);
+    }
+
+    #[gpui::test]
+    async fn a_refused_hello_wraps_and_leaves_try_again_in_reach(cx: &mut TestAppContext) {
+        let (a, cx) = adding(Kind::Command, cx).await;
+        cx.simulate_resize(gpui::size(px(1024.), px(680.)));
+        fill(&a.dialog, cx, command);
+        click(cx, "add-continue");
+        until(&a.dialog, cx, |d| d.add.step == Step::Connect).await;
+        let problem = json!({"path":"p".repeat(300),"message":"m".repeat(300)});
+        let mut refusal = json!({"at":"2026-12-15T11:24:01Z","problems":[problem]});
+        let starting = |r: &Value| json!({"state":"starting","since":"2026-12-15T11:24:00Z","hello_refused":r});
+        push(
+            &a.daemon,
+            413,
+            confluence_2(command_mode(), starting(&refusal), false),
+        );
+        let received = |count| {
+            move |s: &Store| {
+                s.bridges().iter().any(|b| {
+                b.id == id("confluence-2") && matches!(&b.status,
+                    BridgeStatus::Starting { hello_refused: Some(r), .. } if r.problems.len() == count)
+            })
+            }
+        };
+        until(&a.store, cx, received(1)).await;
+        let last = flow(&a.dialog, cx, |d, _| d.held.as_ref().unwrap().last.clone());
+        assert!(last.line.starts_with("Its hello was refused: p"));
+        let line = cx.debug_bounds("add-line").unwrap();
+        assert!(
+            line.size.width <= px(380.) && line.size.height > px(100.),
+            "{line:?}"
+        );
+        assert!(cx.debug_bounds("add-try-again").unwrap().bottom() <= px(680.));
+        refusal["problems"] = json!(vec![problem; 5]);
+        push(
+            &a.daemon,
+            414,
+            confluence_2(command_mode(), starting(&refusal), false),
+        );
+        until(&a.store, cx, received(5)).await;
+        let last = flow(&a.dialog, cx, |d, _| d.held.as_ref().unwrap().last.clone());
+        assert_eq!(last.line, "Its hello was refused");
+        assert_eq!(last.problems.len(), 5);
+        let first = cx.debug_bounds("add-problem-0").unwrap();
+        let retry = cx.debug_bounds("add-try-again").unwrap();
+        assert!(
+            first.size.width <= px(WIDTH - 48.) && first.size.height > px(100.),
+            "{first:?}"
+        );
+        assert!(cx.debug_bounds("add-dialog").unwrap().top() >= px(0.));
+        assert!(retry.bottom() <= px(680.), "{retry:?}");
+        let exited = json!({"state":"exited","since":"2026-12-15T11:24:02Z","exit":{"kind":"code","code":2},
+            "started_at":"2026-12-15T11:24:00Z","said_hello":false,"hello_refused":refusal});
+        push(&a.daemon, 415, confluence_2(command_mode(), exited, false));
+        until(&a.store, cx, |s| {
+            s.bridges().iter().any(|b| {
+                b.id == id("confluence-2") && matches!(b.status, BridgeStatus::Exited { .. })
+            })
+        })
+        .await;
+        assert_eq!(
+            flow(&a.dialog, cx, |d, _| d.held.as_ref().unwrap().last.clone()),
+            last
+        );
+        click(cx, "add-try-again");
+        assert!(a.daemon.wait_for("bridges.restart", 1));
     }
 
     /// The last step holds a failure, with the end of the log; Try again restarts a command

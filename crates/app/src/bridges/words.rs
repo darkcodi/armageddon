@@ -1,10 +1,11 @@
 //! The words for bridges (DESIGN, Bridge states): every state's line, the health line, and the
-//! durations, kinds and intervals they use. The daemon sends states and facts; a bridge's own
-//! `message` is the one text shown as it came.
+//! durations, kinds and intervals they use. The daemon sends states and facts. Messages and
+//! refusal problems are shown as plain text.
 
 use armageddon_proto::Timestamp as Wire;
 use armageddon_proto::local_api::bridges::TestResult;
-use armageddon_proto::local_api::bridges::{BlockedReason, Exit, SpawnFailure};
+use armageddon_proto::local_api::bridges::{BlockedReason, Exit, HelloRefused, SpawnFailure};
+use armageddon_proto::local_api::wire::KeyringFailure;
 use armageddon_proto::local_api::{
     Bridge, BridgeStatus, CallFailure, Mode, ScopeCoverage, ScopeHealth,
 };
@@ -64,7 +65,7 @@ impl Line {
 /// What a bridge's state asks of the person on its page, beside Test, Scan now and Restart.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    /// Its token is gone: Regenerate…, through its dialog.
+    /// Its token is missing, unreadable or refused: Regenerate…, through its dialog.
     Regenerate,
     /// A removal that didn't finish: Remove, with no dialog, since it was confirmed once.
     FinishRemoving,
@@ -160,6 +161,55 @@ fn starting(bridge: &Bridge) -> Line {
     }
 }
 
+/// The program's explicit reasons for exiting (SPEC §7.2) take precedence over a refusal.
+fn refusal(status: &BridgeStatus) -> Option<&HelloRefused> {
+    match status {
+        BridgeStatus::Exited {
+            exit: Exit::Code { code: 75 | 78 } | Exit::SpawnFailed { .. },
+            ..
+        } => None,
+        BridgeStatus::Starting { hello_refused, .. }
+        | BridgeStatus::Exited { hello_refused, .. } => hello_refused.as_ref(),
+        _ => None,
+    }
+}
+
+fn problems(refused: &HelloRefused) -> impl Iterator<Item = String> + '_ {
+    refused.problems.iter().map(|p| {
+        if p.path.is_empty() {
+            p.message.clone()
+        } else {
+            format!("{}: {}", p.path, p.message)
+        }
+    })
+}
+
+fn refused_line(first: Option<String>) -> String {
+    match first {
+        Some(problem) => format!("Its hello was refused: {problem}"),
+        None => "Its hello was refused".into(),
+    }
+}
+
+/// A locked keyring or an older daemon's unspecified problem can still clear by itself.
+pub(super) fn keyring_words(
+    failure: Option<&KeyringFailure>,
+) -> Option<(&'static str, &'static str)> {
+    use KeyringFailure as K;
+    Some(match failure? {
+        K::NoAnswer | K::Refused => return None,
+        K::Absent => (
+            "No keyring",
+            "Armageddon can't reach the keyring, so it can't read its token",
+        ),
+        K::Unreadable => (
+            "Token unreadable",
+            "The keyring gave back a token Armageddon can't read",
+        ),
+        K::Failed | K::Other(_) => ("Keyring failed", "The keyring couldn't give its token"),
+    })
+}
+
 /// An exit's words: the list's short ones, and the page's whole ones.
 fn exited(bridge: &Bridge, exit: &Exit, said_hello: bool) -> (String, String) {
     let program = program(bridge);
@@ -167,6 +217,10 @@ fn exited(bridge: &Bridge, exit: &Exit, said_hello: bool) -> (String, String) {
         Exit::Signal { signal } => (
             format!("Ended by signal {signal}"),
             format!("The program was ended by signal {signal}"),
+        ),
+        Exit::Code { code: 75 } => (
+            "Another copy is running".into(),
+            "Another copy of the program holds its folder".into(),
         ),
         // EX_CONFIG: the program says its configuration is wrong.
         Exit::Code { code: 78 } => (
@@ -206,6 +260,7 @@ pub fn list_line(bridge: &Bridge, at: At) -> Line {
         return Line::new(G::None, "Off");
     }
     match &bridge.status {
+        status if refusal(status).is_some() => Line::new(G::Failed, "Hello refused"),
         BridgeStatus::Starting { .. } => {
             from_scopes(bridge, at).unwrap_or_else(|| starting(bridge))
         }
@@ -226,13 +281,22 @@ pub fn list_line(bridge: &Bridge, at: At) -> Line {
             at.until(*until),
         ),
         BridgeStatus::Stopped { .. } => Line::new(G::None, "Off"),
+        BridgeStatus::Unreachable {
+            failure: Some(CallFailure::Unauthorized),
+            ..
+        } => Line::new(G::Failed, "Token refused"),
         BridgeStatus::Unreachable { .. } => Line::new(G::Failed, "Not answering"),
         BridgeStatus::Exited {
             exit, said_hello, ..
         } => Line::new(G::Failed, exited(bridge, exit, *said_hello).0),
-        BridgeStatus::Blocked { reason, .. } => match reason {
+        BridgeStatus::Blocked {
+            reason, keyring, ..
+        } => match reason {
             BlockedReason::TokenMissing => Line::new(G::Failed, "Token missing"),
-            BlockedReason::KeyringUnavailable => Line::new(G::Degraded, "Waiting for the keyring"),
+            BlockedReason::KeyringUnavailable => match keyring_words(keyring.as_ref()) {
+                Some((short, _)) => Line::new(G::Failed, short),
+                None => Line::new(G::Degraded, "Waiting for the keyring"),
+            },
         },
         BridgeStatus::Removing { .. } => Line::new(G::Failed, "Removal didn't finish"),
     }
@@ -269,9 +333,20 @@ pub fn head_line(bridge: &Bridge, at: At) -> Line {
             Some(m) => Line::message(G::Needs, Some(m), "", at.until(*until)),
             None => Line::new(G::Needs, "Needs settings"),
         },
-        BridgeStatus::Unreachable { since, .. } => {
-            let since = bridge.last_seen_at.unwrap_or(*since);
-            Line::new(G::Failed, format!("Not answering since {}", at.when(since)))
+        BridgeStatus::Starting {
+            hello_refused: Some(r),
+            ..
+        } => Line::new(G::Failed, refused_line(problems(r).next())),
+        BridgeStatus::Unreachable { since, failure, .. } => {
+            let since = at.when(bridge.last_seen_at.unwrap_or(*since));
+            let words = match failure {
+                Some(CallFailure::Unauthorized) => {
+                    format!("Refusing Armageddon's token since {since}")
+                }
+                Some(reason) => format!("Not answering since {since} · {}", failure_words(*reason)),
+                None => format!("Not answering since {since}"),
+            };
+            Line::new(G::Failed, words)
         }
         BridgeStatus::Exited {
             exit,
@@ -279,7 +354,10 @@ pub fn head_line(bridge: &Bridge, at: At) -> Line {
             restart_at,
             ..
         } => {
-            let mut words = exited(bridge, exit, *said_hello).1;
+            let mut words = match refusal(&bridge.status) {
+                Some(r) => refused_line(problems(r).next()),
+                None => exited(bridge, exit, *said_hello).1,
+            };
             if let Some(restart_at) = restart_at {
                 if restart_at.as_jiff().duration_since(at.now) <= SignedDuration::from_secs(60) {
                     words.push_str(" · starting again");
@@ -289,13 +367,16 @@ pub fn head_line(bridge: &Bridge, at: At) -> Line {
             }
             Line::new(G::Failed, words)
         }
-        BridgeStatus::Blocked { reason, .. } => match reason {
+        BridgeStatus::Blocked {
+            reason, keyring, ..
+        } => match reason {
             BlockedReason::TokenMissing => {
                 Line::new(G::Failed, "Its token is gone from the keyring")
             }
-            BlockedReason::KeyringUnavailable => {
-                Line::new(G::Degraded, "Waiting for the keyring to unlock")
-            }
+            BlockedReason::KeyringUnavailable => match keyring_words(keyring.as_ref()) {
+                Some((_, whole)) => Line::new(G::Failed, whole),
+                None => Line::new(G::Degraded, "Waiting for the keyring to unlock"),
+            },
         },
         BridgeStatus::Removing { .. } => Line::new(G::Failed, "Removing it didn't finish"),
         _ => list_line(bridge, at),
@@ -328,6 +409,8 @@ pub struct Last {
     pub glyph: Glyph,
     pub title: String,
     pub line: String,
+    /// Multiple refusal problems go below the line. A single one fits in the line itself.
+    pub problems: Vec<String>,
 }
 
 impl Last {
@@ -336,6 +419,7 @@ impl Last {
             glyph,
             title,
             line: line.into(),
+            problems: Vec::new(),
         }
     }
 }
@@ -345,6 +429,18 @@ pub fn last_step(bridge: &Bridge) -> Last {
     use Glyph as G;
     let name = &bridge.name;
     let failed = |line: String| Last::new(G::Failed, format!("Couldn't connect to {name}"), line);
+    if let Some(r) = refusal(&bridge.status) {
+        let mut problems = problems(r).collect::<Vec<_>>();
+        let inline = if problems.len() == 1 {
+            problems.pop()
+        } else {
+            None
+        };
+        return Last {
+            problems,
+            ..failed(refused_line(inline))
+        };
+    }
     let connected = |glyph, line: String| Last::new(glyph, format!("{name} is connected"), line);
     let version = bridge
         .hello
@@ -367,17 +463,26 @@ pub fn last_step(bridge: &Bridge) -> Last {
                 .clone()
                 .unwrap_or_else(|| "It says it isn't working".into()),
         ),
+        BridgeStatus::Unreachable {
+            failure: Some(CallFailure::Unauthorized),
+            ..
+        } => failed("It refused Armageddon's token".into()),
         BridgeStatus::Unreachable { .. } => failed("It stopped answering".into()),
         BridgeStatus::Exited {
             exit, said_hello, ..
         } => failed(exited(bridge, exit, *said_hello).1),
-        BridgeStatus::Blocked { reason, .. } => match reason {
+        BridgeStatus::Blocked {
+            reason, keyring, ..
+        } => match reason {
             BlockedReason::TokenMissing => failed("Its token is gone from the keyring".into()),
-            BlockedReason::KeyringUnavailable => Last::new(
-                G::Degraded,
-                "Waiting for the keyring to unlock".into(),
-                "It goes on by itself once the keyring opens",
-            ),
+            BlockedReason::KeyringUnavailable => match keyring_words(keyring.as_ref()) {
+                Some((_, whole)) => failed(whole.into()),
+                None => Last::new(
+                    G::Degraded,
+                    "Waiting for the keyring to unlock".into(),
+                    "It goes on by itself once the keyring opens",
+                ),
+            },
         },
         BridgeStatus::Removing { .. } => failed("Removing it didn't finish".into()),
         _ => Last::new(
@@ -661,8 +766,15 @@ pub fn daemon_line(event: &armageddon_proto::local_api::bridges::Event, at: At) 
             )
         }
         E::SpawnFailed { os_error, .. } => format!("Couldn't start: {os_error}"),
-        // The daemon's words, as it gave them; the app lane words it.
-        E::Anomaly { what, .. } => what.clone(),
+        E::Anomaly { what, .. } => {
+            let mut chars = what.chars();
+            chars
+                .next()
+                .into_iter()
+                .flat_map(char::to_uppercase)
+                .chain(chars)
+                .collect()
+        }
         E::LeftoverEnded { pid } => format!("Ended the copy the last run left (pid {pid})"),
         E::StateDirHeld { holder: Some(pid) } => {
             format!("Another copy holds its folder (pid {pid})")
@@ -701,6 +813,15 @@ pub fn action(bridge: &Bridge) -> Option<Action> {
         BridgeStatus::Blocked {
             reason: BlockedReason::TokenMissing,
             ..
+        }
+        | BridgeStatus::Blocked {
+            reason: BlockedReason::KeyringUnavailable,
+            keyring: Some(KeyringFailure::Unreadable),
+            ..
+        }
+        | BridgeStatus::Unreachable {
+            failure: Some(CallFailure::Unauthorized),
+            ..
         } => Some(Action::Regenerate),
         BridgeStatus::Removing { .. } => Some(Action::FinishRemoving),
         _ => None,
@@ -718,6 +839,18 @@ pub fn can_restart(bridge: &Bridge) -> bool {
         )
 }
 
+fn failure_words(failure: CallFailure) -> String {
+    match failure {
+        CallFailure::Connect => "nothing answers on its port".into(),
+        CallFailure::Timeout => "it didn't answer in time".into(),
+        CallFailure::Network => "the connection broke".into(),
+        CallFailure::Unauthorized => "it refused the token".into(),
+        CallFailure::Status { status } => format!("it answered {status}"),
+        CallFailure::Malformed => "its answer wasn't valid".into(),
+        CallFailure::TooLarge => "its answer was too large".into(),
+    }
+}
+
 /// Test's result, for the head line (DESIGN, Bridge states: Test). A call the daemon couldn't
 /// make, or answered with an error, is "Can't test it now".
 pub fn tested<E>(result: &Result<TestResult, E>) -> Line {
@@ -729,11 +862,7 @@ pub fn tested<E>(result: &Result<TestResult, E>) -> Line {
             let why = match failure {
                 CallFailure::Connect => "couldn't reach it".to_string(),
                 CallFailure::Timeout => "no answer in time".into(),
-                CallFailure::Network => "the connection broke".into(),
-                CallFailure::Unauthorized => "it refused the token".into(),
-                CallFailure::Status { status } => format!("it answered {status}"),
-                CallFailure::Malformed => "its answer wasn't valid".into(),
-                CallFailure::TooLarge => "its answer was too large".into(),
+                other => failure_words(*other),
             };
             Line::new(Glyph::Failed, format!("Test failed: {why}"))
         }
@@ -984,6 +1113,172 @@ mod tests {
             status["restart_at"] = r.into();
         }
         bridge(status, serde_json::json!({}))
+    }
+
+    #[test]
+    fn a_refused_hello_is_said_even_after_exit_unless_the_exit_has_its_own_reason() {
+        use serde_json::json;
+        let mut status = json!({"state":"starting", "since":"2026-12-15T11:20:00Z",
+            "hello_refused":{"at":"2026-12-15T11:20:01Z",
+                "problems":[{"path":"scopes[0]", "message":"missing id"}]}});
+        for exit in [
+            None,
+            Some(json!({"kind":"code","code":2})),
+            Some(json!({"kind":"signal","signal":9})),
+        ] {
+            if let Some(exit) = exit {
+                status["state"] = json!("exited");
+                status["started_at"] = json!("2026-12-15T11:19:59Z");
+                status["said_hello"] = json!(false);
+                status["exit"] = exit;
+            }
+            let one = bridge(status.clone(), json!({}));
+            let why = "Its hello was refused: scopes[0]: missing id";
+            assert_eq!(
+                lines(&one),
+                ("Failed Hello refused".into(), format!("Failed {why}"))
+            );
+            let last = last_step(&one);
+            assert_eq!(last.glyph, Glyph::Failed);
+            assert_eq!(last.line, why);
+            assert!(last.problems.is_empty());
+            let mut several = status.clone();
+            several["hello_refused"]["problems"] = json!([
+                {"path":"", "message":"bad hello"}, {"path":"a", "message":"**plain**"}]);
+            let many = bridge(several, json!({}));
+            assert_eq!(lines(&many).1, "Failed Its hello was refused: bad hello");
+            let last = last_step(&many);
+            assert_eq!(last.line, "Its hello was refused");
+            assert_eq!(last.problems, ["bad hello", "a: **plain**"]);
+        }
+        status["restart_at"] = json!("2026-12-15T11:24:04Z");
+        assert_eq!(
+            lines(&bridge(status.clone(), json!({}))).1,
+            "Failed Its hello was refused: scopes[0]: missing id · starting again"
+        );
+        status.as_object_mut().unwrap().remove("restart_at");
+        for (code, short, whole) in [
+            (
+                75,
+                "Another copy is running",
+                "Another copy of the program holds its folder",
+            ),
+            (
+                78,
+                "Not set up right",
+                "The program says it isn't set up right",
+            ),
+        ] {
+            status["exit"] = json!({"kind":"code","code":code});
+            let b = bridge(status.clone(), json!({}));
+            assert_eq!(
+                lines(&b),
+                (format!("Failed {short}"), format!("Failed {whole}"))
+            );
+            assert_eq!(last_step(&b).line, whole);
+        }
+    }
+
+    #[test]
+    fn only_a_keyring_that_may_unlock_keeps_the_last_step_waiting() {
+        use crate::bridges::add::{Outcome, outcome_of};
+        use serde_json::json;
+        for (keyring, short, whole) in [
+            (
+                "absent",
+                "No keyring",
+                "Armageddon can't reach the keyring, so it can't read its token",
+            ),
+            (
+                "unreadable",
+                "Token unreadable",
+                "The keyring gave back a token Armageddon can't read",
+            ),
+            (
+                "failed",
+                "Keyring failed",
+                "The keyring couldn't give its token",
+            ),
+            (
+                "future",
+                "Keyring failed",
+                "The keyring couldn't give its token",
+            ),
+            ("refused", "", ""),
+            ("no_answer", "", ""),
+            ("", "", ""),
+        ] {
+            let mut status = json!({"state":"blocked","since":"2026-12-15T11:20:00Z","reason":"keyring_unavailable"});
+            if !keyring.is_empty() {
+                status["keyring"] = json!(keyring);
+            }
+            let b = bridge(status, json!({}));
+            let last = last_step(&b);
+            assert_eq!(
+                action(&b),
+                (keyring == "unreadable").then_some(Action::Regenerate)
+            );
+            if short.is_empty() {
+                assert_eq!(
+                    lines(&b),
+                    (
+                        "Degraded Waiting for the keyring".into(),
+                        "Degraded Waiting for the keyring to unlock".into()
+                    )
+                );
+                assert_eq!(last.title, "Waiting for the keyring to unlock");
+                assert_eq!(outcome_of(&b), Outcome::Waiting);
+            } else {
+                assert_eq!(
+                    lines(&b),
+                    (format!("Failed {short}"), format!("Failed {whole}"))
+                );
+                assert_eq!(last.glyph, Glyph::Failed);
+                assert_eq!(last.line, whole);
+                assert_eq!(outcome_of(&b), Outcome::Failed);
+            }
+        }
+    }
+
+    #[test]
+    fn the_head_names_the_failure_and_a_refused_token_has_its_own_row() {
+        use serde_json::json;
+        let status = |failure| {
+            bridge(
+                json!({"state":"unreachable","since":"2026-12-15T11:06:00Z","failures":3,"failure":failure}),
+                json!({"last_seen_at":"2026-12-15T11:05:00Z"}),
+            )
+        };
+        let token = status(Some(CallFailure::Unauthorized));
+        assert_eq!(
+            lines(&token),
+            (
+                "Failed Token refused".into(),
+                "Failed Refusing Armageddon's token since 11:05".into()
+            )
+        );
+        assert_eq!(last_step(&token).line, "It refused Armageddon's token");
+        assert_eq!(action(&token), Some(Action::Regenerate));
+        for (failure, why) in [
+            (CallFailure::Connect, "nothing answers on its port"),
+            (CallFailure::Timeout, "it didn't answer in time"),
+            (CallFailure::Network, "the connection broke"),
+            (CallFailure::Status { status: 500 }, "it answered 500"),
+            (CallFailure::Malformed, "its answer wasn't valid"),
+            (CallFailure::TooLarge, "its answer was too large"),
+        ] {
+            let b = status(Some(failure));
+            assert_eq!(
+                lines(&b),
+                (
+                    "Failed Not answering".into(),
+                    format!("Failed Not answering since 11:05 · {why}")
+                )
+            );
+            assert_eq!(last_step(&b).line, "It stopped answering");
+            assert_eq!(action(&b), None);
+        }
+        assert_eq!(lines(&status(None)).1, "Failed Not answering since 11:05");
     }
 
     #[test]

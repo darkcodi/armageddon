@@ -26,6 +26,9 @@ pub struct Status {
     pub scopes: ScopeCounts,
     /// The events stored.
     pub events: u64,
+    /// When first run was done (`first_run.done`); absent until then, and the app shows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_run_done_at: Option<Timestamp>,
 }
 
 /// How many bridges are in each state ([`super::bridges::BridgeStatus`]).

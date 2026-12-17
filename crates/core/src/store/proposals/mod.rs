@@ -406,6 +406,8 @@ fn brief(conn: &Connection, row: &Row) -> Result<ProposalBrief, StoreError> {
         why_now: row.why_now.clone(),
         needs_you: row.state.needs_you(),
         state: row.state.clone(),
+        // The break-through rules are M5's: none until core keeps them.
+        breaks_through: None,
     })
 }
 

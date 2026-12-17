@@ -44,6 +44,7 @@ use crate::serde_util::{is_default, or_default};
 use crate::time::Timestamp;
 use crate::vocab::{ActionKind, EventKind, PreconditionName};
 
+use super::attention::BreakThrough;
 use super::bounds::{MAX_LABEL_CHARS, json_len, too_long};
 use super::events::FoundEvent;
 use super::ids::{Cursor, ProposalId, RuleId, SessionId, WatchId, WorkstreamId};
@@ -117,6 +118,10 @@ pub struct ProposalBrief {
     /// It waits for you: amber (I6). [`ProposalState::needs_you`] says which states do.
     #[serde(default, skip_serializing_if = "is_default")]
     pub needs_you: bool,
+    /// The break-through rule it matches, if any: shown during focus, "Broke through focus".
+    /// Set whether focus is on or not ([`FocusOn`](super::attention::FocusOn)).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub breaks_through: Option<BreakThrough>,
 }
 
 /// An action, or a suggestion. `{"type": "action", ...}` or `{"type": "suggestion", ...}`.

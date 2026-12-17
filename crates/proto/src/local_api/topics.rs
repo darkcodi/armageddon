@@ -12,6 +12,7 @@
 //! | `notifications` | `[]`: notices are moments | a [`Notice`] per toast or system banner |
 //! | `agents` | an [`AgentList`]: the sessions not ended, and the newest ended page | [`AgentsChange`]: a session came or changed, or was removed |
 //! | `agent:<id>` | an [`AgentSession`]: its head and newest entries | [`SessionChange`]: its head changed, or an entry came or changed |
+//! | `briefings` | [`BriefingsDue`]: the briefing due, if one is | [`BriefingsDue`], whole: one came due, was seen, or the settings changed it |
 //!
 //! Every snapshot and push is brought within its bounds by its type's `fit` first
 //! ([`bounds`](super::bounds)). A workstream's page asks `workstreams.get` again when a push for it comes on `workstreams`, as
@@ -34,6 +35,7 @@ use crate::limits::InvalidValue;
 use super::activity::{ActivityItem, ActivityPage};
 use super::agents::{AgentList, AgentSession, AgentsChange, SessionChange};
 use super::bridges::{Bridge, LogLine, LogPage};
+use super::briefings::BriefingsDue;
 use super::coverage::ScopeSummary;
 use super::ids::{SessionId, WorkstreamId};
 use super::inbox::{Inbox, InboxChange, Notice};
@@ -54,6 +56,7 @@ pub enum Topic {
     Agents,
     /// `agent:<id>`: one session's head and transcript.
     Agent(SessionId),
+    Briefings,
 }
 
 const BRIDGE_LOG: &str = "bridge_log:";
@@ -71,6 +74,7 @@ impl fmt::Display for Topic {
             Self::Notifications => f.write_str("notifications"),
             Self::Agents => f.write_str("agents"),
             Self::Agent(id) => write!(f, "{AGENT}{id}"),
+            Self::Briefings => f.write_str("briefings"),
         }
     }
 }
@@ -87,6 +91,7 @@ impl FromStr for Topic {
             "activity" => Ok(Self::Activity),
             "notifications" => Ok(Self::Notifications),
             "agents" => Ok(Self::Agents),
+            "briefings" => Ok(Self::Briefings),
             _ => {
                 if let Some(id) = text.strip_prefix(BRIDGE_LOG) {
                     id.parse().map(Self::BridgeLog)
@@ -163,6 +168,7 @@ impl Subscribed {
             Snapshot::Agent(id, session) => {
                 (Topic::Agent(id.clone()), serde_json::to_value(session)?)
             }
+            Snapshot::Briefings(due) => (Topic::Briefings, serde_json::to_value(due)?),
         };
         Ok(Self {
             topic,
@@ -184,6 +190,7 @@ impl Subscribed {
             Topic::Notifications => Snapshot::Notifications(from_value(value)?),
             Topic::Agents => Snapshot::Agents(Box::new(from_value(value)?)),
             Topic::Agent(id) => Snapshot::Agent(id.clone(), Box::new(from_value(value)?)),
+            Topic::Briefings => Snapshot::Briefings(from_value(value)?),
         })
     }
 }
@@ -201,6 +208,7 @@ pub enum Snapshot {
     Notifications(Vec<Notice>),
     Agents(Box<AgentList>),
     Agent(SessionId, Box<AgentSession>),
+    Briefings(BriefingsDue),
 }
 
 /// A push's `data` on `bridges`: `{"change": "changed", "bridge": {...}}` or
@@ -253,6 +261,7 @@ pub enum PushData {
     Notifications(Box<Notice>),
     Agents(AgentsChange),
     Agent(SessionId, SessionChange),
+    Briefings(BriefingsDue),
 }
 
 impl Push {
@@ -274,6 +283,7 @@ impl Push {
             PushData::Agent(id, change) => {
                 (Topic::Agent(id.clone()), serde_json::to_value(change)?)
             }
+            PushData::Briefings(due) => (Topic::Briefings, serde_json::to_value(due)?),
         };
         Ok(Self {
             topic,
@@ -295,6 +305,7 @@ impl Push {
             Topic::Notifications => PushData::Notifications(Box::new(from_value(value)?)),
             Topic::Agents => PushData::Agents(from_value(value)?),
             Topic::Agent(id) => PushData::Agent(id.clone(), from_value(value)?),
+            Topic::Briefings => PushData::Briefings(from_value(value)?),
         })
     }
 }

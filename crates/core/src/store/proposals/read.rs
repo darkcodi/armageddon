@@ -152,6 +152,8 @@ impl Store {
                 },
                 behind: self.behind(now)?,
                 watching: self.watching()?,
+                // Focus is M5's: off until core keeps it.
+                focus: None,
             },
         );
         inbox.asks = asks;

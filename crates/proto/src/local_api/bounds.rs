@@ -22,6 +22,8 @@
 //! | [`Workstream`] | [`MAX_WORKSTREAM_BYTES`] | the oldest timeline items, the oldest events since you looked, the oldest notes |
 //! | [`Inbox`] | [`MAX_INBOX_BYTES`] | the oldest rows, counted in `more`; then the oldest asks, counted in `asks_more` |
 //! | An agents' list, a session: [`AgentList`](super::agents::AgentList), [`AgentSession`](super::agents::AgentSession) | [`MAX_PAGE_BYTES`] | the oldest ended sessions, then the oldest current ones (`current_more`); a session's oldest entries |
+//! | [`SearchHits`] | [`MAX_SEARCH_BYTES`] for the palette, [`MAX_PAGE_BYTES`] for a section's page | its texts are cut, each event's text to a [`snippet`] around its match; then the largest section's last hit, named in `more` |
+//! | [`Briefing`] | [`MAX_PAGE_BYTES`] | past [`MAX_BRIEFING_ROWS`] a list, then the largest list's last row, each counted in its list's `more` |
 //! | A page: [`TimelinePage`], [`ActivityPage`], [`ProposalPage`], [`RecentPage`], [`AgentPage`](super::agents::AgentPage), [`TranscriptPage`](super::agents::transcript::TranscriptPage) | [`MAX_PAGE_BYTES`] | its oldest items, never its first: the daemon makes `next` from the last item kept |
 //!
 //! What a proposal never loses is its current payload, preconditions and hash, its draft and
@@ -34,9 +36,12 @@ use crate::actions::Receipt;
 use crate::error::{ErrorDetail, Problem};
 use crate::events::{Actor, FieldValue, Fields, Location};
 use crate::ids::Link;
+use crate::text::Text;
 
 use super::activity::{ActivityItem, ActivityPage, Happened};
 use super::agents::asks::AskRow;
+use super::attention::BreakThrough;
+use super::briefings::{Briefing, Listed, MAX_BRIEFING_ROWS, NeedsYou};
 use super::events::FoundEvent;
 use super::inbox::{Inbox, InboxChange, Notice, Summary};
 use super::proposals::{
@@ -44,6 +49,7 @@ use super::proposals::{
     Proposal, ProposalBrief, ProposalPage, ProposalState, Suggestion, WatchFor, What,
 };
 use super::recent::{RecentCall, RecentItem, RecentPage};
+use super::search::{MAX_MATCHED, MAX_SEARCH_BYTES, MAX_SNIPPET_CHARS, SearchHits, Section};
 use super::wire::MAX_LINE;
 use super::workstreams::{
     Linked, MAX_COMMITMENT_CHARS, MAX_COMMITMENTS, MAX_DECISIONS, MAX_LINKS, MAX_NOTE_CHARS,
@@ -392,6 +398,9 @@ impl ProposalBrief {
             cut_actor(by);
         }
         cut_opt(&mut self.why_now, MAX_WHY_NOW_CHARS);
+        if let Some(BreakThrough::DirectMessage { from }) = &mut self.breaks_through {
+            cut_actor(from);
+        }
         match &mut self.state {
             ProposalState::Sent {
                 receipt: Some(receipt),
@@ -710,8 +719,258 @@ impl Notice {
         match self {
             Self::About { proposal, .. } => proposal.fit(),
             Self::Asked { ask, .. } => ask.fit(),
+            Self::Health { .. } => {}
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Search.
+
+/// `text` cut to [`MAX_SNIPPET_CHARS`] around the first place any of `matched` occurs
+/// (case-insensitively), with "…" at each end it cut, so a long message's match is in what is
+/// shown. With no match in it, its start. A text within the bound is kept as it is.
+pub fn snippet(text: &str, matched: &[String]) -> String {
+    let count = text.chars().count();
+    if count <= MAX_SNIPPET_CHARS {
+        return text.to_owned();
+    }
+    // One lowercase character for each, so a place in the folded text is the same character's.
+    let fold = |s: &str| -> String {
+        s.chars()
+            .map(|c| c.to_lowercase().next().unwrap_or(c))
+            .collect()
+    };
+    let folded = fold(text);
+    let first = matched
+        .iter()
+        .filter(|m| !m.is_empty())
+        .filter_map(|m| folded.find(&fold(m)))
+        .map(|byte| {
+            folded
+                .get(..byte)
+                .map_or(0, |before| before.chars().count())
+        })
+        .min()
+        .unwrap_or(0);
+    // A third of the room before the match; "…" at each end cut.
+    let lead = (MAX_SNIPPET_CHARS - 2) / 3;
+    let (start, end) = match first.saturating_sub(lead) {
+        0 => (0, MAX_SNIPPET_CHARS - 1),
+        start if start + MAX_SNIPPET_CHARS > count => (count - (MAX_SNIPPET_CHARS - 1), count),
+        start => (start, start + MAX_SNIPPET_CHARS - 2),
+    };
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(text.chars().skip(start).take(end - start));
+    if end < count {
+        out.push('…');
+    }
+    out
+}
+
+fn fit_matched(matched: &mut Vec<String>) {
+    matched.truncate(MAX_MATCHED);
+    for piece in matched {
+        cut_text(piece, MAX_LABEL_CHARS);
+    }
+}
+
+impl SearchHits {
+    /// Cuts each hit's texts to their bounds and each event's text to a [`snippet`] around
+    /// what matched, drops `raw`; then, while it is over its budget ([`MAX_SEARCH_BYTES`] for
+    /// the palette, [`MAX_PAGE_BYTES`] for a `section`'s page), leaves out the last hit of the
+    /// largest section and names that section in `more`.
+    pub fn fit(&mut self, section: Option<Section>) {
+        for hit in &mut self.workstreams {
+            cut_text(&mut hit.item.title, MAX_LABEL_CHARS);
+            fit_matched(&mut hit.matched);
+        }
+        for hit in &mut self.decisions {
+            hit.item.fit();
+            fit_matched(&mut hit.matched);
+        }
+        for hit in &mut self.events {
+            strip(&mut hit.item);
+            fit_matched(&mut hit.matched);
+            let event = &mut hit.item.event;
+            if let Some(text) = &event.text
+                && text.as_str().chars().nth(MAX_SNIPPET_CHARS).is_some()
+            {
+                let cut = snippet(text.as_str(), &hit.matched);
+                event.text = Text::try_from(cut).ok();
+            }
+            cut_opt(&mut event.title, MAX_LABEL_CHARS);
+            cut_opt(&mut event.subject_title, MAX_LABEL_CHARS);
+        }
+        for hit in &mut self.people {
+            cut_actor(&mut hit.actor);
+            fit_matched(&mut hit.matched);
+        }
+        for hit in &mut self.refs {
+            cut_opt(&mut hit.title, MAX_LABEL_CHARS);
+            cut_link(&mut hit.link);
+            if let Some(workstream) = &mut hit.workstream {
+                cut_text(&mut workstream.title, MAX_LABEL_CHARS);
+            }
+            fit_matched(&mut hit.matched);
+        }
+        let budget = match section {
+            None => MAX_SEARCH_BYTES,
+            Some(_) => MAX_PAGE_BYTES,
+        };
+        const SECTIONS: [Section; 5] = [
+            Section::Workstreams,
+            Section::Decisions,
+            Section::Events,
+            Section::People,
+            Section::Refs,
+        ];
+        shed_largest(
+            self,
+            budget,
+            SECTIONS.len(),
+            |hits, i| {
+                let (section, gone) = match SECTIONS.get(i)? {
+                    Section::Workstreams => {
+                        (Section::Workstreams, json_len(&hits.workstreams.pop()?))
+                    }
+                    Section::Decisions => (Section::Decisions, json_len(&hits.decisions.pop()?)),
+                    Section::Events => (Section::Events, json_len(&hits.events.pop()?)),
+                    Section::People => (Section::People, json_len(&hits.people.pop()?)),
+                    Section::Refs => (Section::Refs, json_len(&hits.refs.pop()?)),
+                };
+                if !hits.more.contains(&section) {
+                    hits.more.push(section);
+                    hits.more.sort();
+                }
+                Some(gone)
+            },
+            |hits| {
+                vec![
+                    json_len(&hits.workstreams),
+                    json_len(&hits.decisions),
+                    json_len(&hits.events),
+                    json_len(&hits.people),
+                    json_len(&hits.refs),
+                ]
+            },
+        );
+    }
+}
+
+/// Leaves out the last item of the largest of `lists` lists until `whole` is within `budget`.
+/// `pop(whole, i)` leaves out list `i`'s last item, counts it, and answers its size; `sizes`
+/// measures each list. Like [`shed`], it measures the whole again only when it may fit.
+fn shed_largest<W: Serialize>(
+    whole: &mut W,
+    budget: usize,
+    lists: usize,
+    pop: impl Fn(&mut W, usize) -> Option<usize>,
+    sizes: impl Fn(&W) -> Vec<usize>,
+) {
+    let mut total = json_len(whole);
+    if total <= budget {
+        return;
+    }
+    let mut each = sizes(whole);
+    while total > budget {
+        let largest = (0..lists)
+            .filter(|&i| each.get(i).is_some_and(|&size| size > 2))
+            .max_by_key(|&i| each.get(i).copied().unwrap_or(0));
+        let Some(i) = largest else {
+            break;
+        };
+        let Some(gone) = pop(whole, i) else {
+            // Nothing left in it: never chosen again.
+            if let Some(size) = each.get_mut(i) {
+                *size = 0;
+            }
+            continue;
+        };
+        // The item and its comma.
+        if let Some(size) = each.get_mut(i) {
+            *size = size.saturating_sub(gone + 1);
+        }
+        total = total.saturating_sub(gone + 1);
+        if total <= budget {
+            total = json_len(whole);
+            each = sizes(whole);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Briefings.
+
+impl Briefing {
+    /// At most [`MAX_BRIEFING_ROWS`] rows a list, each fit; then, while it is over
+    /// [`MAX_PAGE_BYTES`], the last row of the largest list left out. Each list counts what it
+    /// left out in its `more`, so its figure stays true.
+    pub fn fit(&mut self) {
+        self.needs_you.more += keep(&mut self.needs_you.rows, MAX_BRIEFING_ROWS);
+        for row in &mut self.needs_you.rows {
+            match row {
+                NeedsYou::Proposal { proposal } => proposal.fit(),
+                NeedsYou::Ask { ask } => ask.fit(),
+            }
+        }
+        self.changed.more += keep(&mut self.changed.rows, MAX_BRIEFING_ROWS);
+        for row in &mut self.changed.rows {
+            cut_text(&mut row.workstream.title, MAX_LABEL_CHARS);
+            strip(&mut row.event);
+        }
+        self.promises.more += keep(&mut self.promises.rows, MAX_BRIEFING_ROWS);
+        for row in &mut self.promises.rows {
+            if let Some(workstream) = &mut row.workstream {
+                cut_text(&mut workstream.title, MAX_LABEL_CHARS);
+            }
+            cut_text(&mut row.commitment.text, MAX_COMMITMENT_CHARS);
+            if let Some(to) = &mut row.commitment.to {
+                cut_actor(to);
+            }
+        }
+        self.waiting_on.more += keep(&mut self.waiting_on.rows, MAX_BRIEFING_ROWS);
+        for row in &mut self.waiting_on.rows {
+            cut_text(&mut row.workstream.title, MAX_LABEL_CHARS);
+            cut_watch(&mut row.watch.watch);
+        }
+        self.gaps.more += keep(&mut self.gaps.rows, MAX_BRIEFING_ROWS);
+        self.done.more += keep(&mut self.done.rows, MAX_BRIEFING_ROWS);
+        self.done.rows.iter_mut().for_each(ProposalBrief::fit);
+        shed_largest(
+            self,
+            MAX_PAGE_BYTES,
+            6,
+            |b, i| match i {
+                0 => drop_last(&mut b.needs_you),
+                1 => drop_last(&mut b.changed),
+                2 => drop_last(&mut b.promises),
+                3 => drop_last(&mut b.waiting_on),
+                4 => drop_last(&mut b.gaps),
+                _ => drop_last(&mut b.done),
+            },
+            |b| {
+                vec![
+                    json_len(&b.needs_you.rows),
+                    json_len(&b.changed.rows),
+                    json_len(&b.promises.rows),
+                    json_len(&b.waiting_on.rows),
+                    json_len(&b.gaps.rows),
+                    json_len(&b.done.rows),
+                ]
+            },
+        );
+    }
+}
+
+/// Leaves out a list's last row and counts it; answers its size, `None` when it has none.
+fn drop_last<T: Serialize>(list: &mut Listed<T>) -> Option<usize> {
+    let gone = list.rows.pop()?;
+    list.more = list.more.saturating_add(1);
+    Some(json_len(&gone))
 }
 
 #[cfg(test)]
@@ -721,7 +980,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::local_api::briefings::BriefingsDue;
     use crate::local_api::proposals::MAX_PAYLOAD_BYTES;
+    use crate::local_api::search::RefHit;
     use crate::local_api::topics::{Snapshot, Subscribed};
 
     /// A character JSON writes as six bytes (`\u0001`): the most a character of a plain text
@@ -1270,5 +1531,357 @@ mod tests {
                 .all(|h| h.title.chars().count() == MAX_LABEL_CHARS)
         );
         assert!(json_len(&list) + 64 <= MAX_LINE);
+    }
+
+    // M5.
+
+    #[test]
+    fn a_text_within_the_snippet_is_kept_whole() {
+        let text = "é".repeat(MAX_SNIPPET_CHARS);
+        assert_eq!(snippet(&text, &["zz".into()]), text);
+    }
+
+    #[test]
+    fn a_snippet_is_cut_around_its_first_match_whatever_its_case() {
+        let pieces = |text: &str| ["nothing".to_owned(), "pay-42".to_owned(), text.to_owned()];
+        let text = format!(
+            "{}PAY-42{}PAY-42{}",
+            "a".repeat(1_000),
+            "b".repeat(50),
+            "c".repeat(1_000)
+        );
+        let cut = snippet(&text, &pieces("ccc"));
+        assert_eq!(cut.chars().count(), MAX_SNIPPET_CHARS);
+        let lead = (MAX_SNIPPET_CHARS - 2) / 3;
+        assert_eq!(
+            cut,
+            format!(
+                "…{}PAY-42{}PAY-42{}…",
+                "a".repeat(lead),
+                "b".repeat(50),
+                "c".repeat(MAX_SNIPPET_CHARS - 2 - lead - 62)
+            )
+        );
+        // At the start: no "…" before it.
+        let text = format!("Pay-42{}", "b".repeat(1_000));
+        let cut = snippet(&text, &pieces("zz"));
+        assert_eq!(cut, format!("Pay-42{}…", "b".repeat(MAX_SNIPPET_CHARS - 7)));
+        // Near the start, within the lead: from the start.
+        let text = format!("{}PAY-42{}", "a".repeat(lead), "b".repeat(1_000));
+        assert!(snippet(&text, &pieces("zz")).starts_with('a'));
+        let text = format!("{}PAY-42{}", "a".repeat(lead + 1), "b".repeat(1_000));
+        assert_eq!(
+            snippet(&text, &pieces("zz")),
+            format!(
+                "…{}…",
+                text.chars()
+                    .skip(1)
+                    .take(MAX_SNIPPET_CHARS - 2)
+                    .collect::<String>()
+            )
+        );
+        // At the end: the last characters, no "…" after them.
+        let text = format!("{}PAY-42", "é".repeat(1_000));
+        let cut = snippet(&text, &pieces("zz"));
+        assert_eq!(cut, format!("…{}PAY-42", "é".repeat(MAX_SNIPPET_CHARS - 7)));
+        // No match: its start.
+        let text = "ö".repeat(1_000);
+        assert_eq!(
+            snippet(&text, &[]),
+            format!("{}…", "ö".repeat(MAX_SNIPPET_CHARS - 1))
+        );
+        assert_eq!(snippet(&text, &["".into()]), snippet(&text, &[]));
+        // An empty piece matches nowhere: the cut is around the piece that does.
+        let text = format!("{}PAY-42{}", "a".repeat(1_000), "b".repeat(1_000));
+        assert_eq!(
+            snippet(&text, &["".into(), "pay-42".into()]),
+            snippet(&text, &["pay-42".into()])
+        );
+        assert!(snippet(&text, &["".into(), "pay-42".into()]).contains("PAY-42"));
+    }
+
+    #[test]
+    fn a_snippet_counts_characters_whose_lowercase_is_longer() {
+        // 'İ' is two bytes, its lowercase three: the match is still found where it is.
+        let text = format!("{}PAY-42{}", "İ".repeat(500), "b".repeat(500));
+        let cut = snippet(&text, &["pay-42".into()]);
+        let lead = (MAX_SNIPPET_CHARS - 2) / 3;
+        assert!(
+            cut.starts_with(&format!("…{}PAY-42", "İ".repeat(lead))),
+            "{cut}"
+        );
+    }
+
+    fn found_event(text: &str) -> Value {
+        json!({"bridge": "slack", "event": {"id": "slack:msg:C0123:1", "kind": "message.channel",
+            "occurred_at": T, "subject": "slack:msg:C0123:1", "text": text, "title": worst(5_000), "subject_title": worst(5_000),
+            "raw": {"blob": "r".repeat(1_000)}},
+            "observed_at": T, "received_at": T, "revised_at": T, "revision": 1})
+    }
+
+    #[test]
+    fn a_search_hit_is_cut_to_its_bounds_and_its_event_to_a_snippet() {
+        let long = format!("{}PAY-42{}", "a".repeat(30_000), "b".repeat(30_000));
+        let matched: Vec<String> = (0..MAX_MATCHED + 1).map(|_| worst(5_000)).collect();
+        let mut hits: SearchHits = of(json!({
+            "workstreams": [{"item": {"id": format!("ws_{ULID}"), "title": worst(5_000),
+                "state": "next", "updated_at": T}, "matched": matched}],
+            "decisions": [{"item": largest_brief(), "matched": ["PAY-42"]}],
+            "events": [{"item": found_event(&long), "matched": ["PAY-42"]}],
+            "people": [{"bridge": "slack", "actor": actor(), "last_seen": T, "matched": []}],
+            "refs": [{"ref": long_ref(4), "bridge": "jira", "title": worst(5_000),
+                "link": format!("https://e/{}", "a".repeat(MAX_LINK_BYTES)),
+                "workstream": {"id": format!("ws_{ULID}"), "title": worst(5_000)},
+                "matched": []}],
+        }));
+        hits.fit(None);
+        let hit = &hits.workstreams[0];
+        assert_eq!(hit.matched.len(), MAX_MATCHED);
+        assert!(
+            hit.matched
+                .iter()
+                .all(|m| m.chars().count() == MAX_LABEL_CHARS)
+        );
+        assert_eq!(hit.item.title.chars().count(), MAX_LABEL_CHARS);
+        let mut brief = largest_brief();
+        brief.fit();
+        assert_eq!(hits.decisions[0].item, brief);
+        let event = &hits.events[0].item.event;
+        assert_eq!(event.raw, None);
+        let text = event
+            .text
+            .as_ref()
+            .map(|t| t.as_str().to_owned())
+            .unwrap_or_default();
+        assert_eq!(text, snippet(&long, &["PAY-42".into()]));
+        assert!(text.contains("PAY-42"));
+        assert_eq!(
+            event.title.as_ref().map(|t| t.chars().count()),
+            Some(MAX_LABEL_CHARS)
+        );
+        assert_eq!(
+            event.subject_title.as_ref().map(|t| t.chars().count()),
+            Some(MAX_LABEL_CHARS)
+        );
+        assert_eq!(hits.people[0].actor.name.chars().count(), MAX_LABEL_CHARS);
+        let r = &hits.refs[0];
+        assert_eq!(
+            r.title.as_ref().map(|t| t.chars().count()),
+            Some(MAX_LABEL_CHARS)
+        );
+        assert_eq!(r.link, None);
+        assert_eq!(
+            r.workstream.as_ref().map(|w| w.title.chars().count()),
+            Some(MAX_LABEL_CHARS)
+        );
+        assert!(hits.more.is_empty());
+        // Fit again, it is as it was.
+        let before = hits.clone();
+        hits.fit(None);
+        assert_eq!(hits, before);
+    }
+
+    #[test]
+    fn the_palette_sheds_its_largest_sections_last_hits_and_says_so() {
+        let hit = |n| json!({"item": event(n, 100), "matched": ["x"]});
+        let events: Vec<Value> = (0..20).map(hit).collect();
+        let briefs = vec![json!({"item": largest_brief(), "matched": []}); 5];
+        let mut hits: SearchHits = of(json!({"events": events, "decisions": briefs}));
+        let section_page = hits.clone();
+        hits.fit(None);
+        assert!(json_len(&hits) <= MAX_SEARCH_BYTES, "{}", json_len(&hits));
+        assert!(hits.events.len() < 20);
+        assert_eq!(hits.decisions.len(), 5, "the smaller section is kept whole");
+        assert_eq!(hits.more, [Section::Events]);
+        // The first hits are kept, in their order.
+        assert!(
+            hits.events
+                .iter()
+                .enumerate()
+                .all(|(n, h)| h.item.event.id.as_str() == format!("slack:msg:C0123:{n}"))
+        );
+        // One hit over: one shed. Within: none.
+        let mut one: SearchHits = of(json!({"events": [hit(0)]}));
+        one.fit(None);
+        let size = json_len(&one);
+        assert!(size < MAX_SEARCH_BYTES);
+        // A section's page has the page's budget.
+        let mut page = section_page;
+        page.fit(Some(Section::Events));
+        assert_eq!((page.events.len(), page.more.len()), (20, 0));
+        assert!(json_len(&page) <= MAX_PAGE_BYTES);
+    }
+
+    /// One event's hit, its fields padded so the answer is exactly `bytes`.
+    fn padded(bytes: usize) -> SearchHits {
+        let with = |strings: &[String]| -> SearchHits {
+            // At most 100 strings a list.
+            let fields: Map<String, Value> = strings
+                .chunks(100)
+                .enumerate()
+                .map(|(k, chunk)| (format!("k{k}"), json!(chunk)))
+                .collect();
+            let item = json!({"bridge": "slack", "event": {"id": "slack:msg:C0123:1",
+                "kind": "message.channel", "occurred_at": T, "subject": "slack:msg:C0123:1",
+                "fields": fields},
+                "observed_at": T, "received_at": T, "revised_at": T, "revision": 1});
+            of(json!({"events": [{"item": item, "matched": []}]}))
+        };
+        let full = "x".repeat(4_000);
+        let mut n = bytes / full.len();
+        let mut strings = loop {
+            let mut strings = vec![full.clone(); n];
+            strings.push(String::new());
+            if json_len(&with(&strings)) <= bytes {
+                break strings;
+            }
+            n -= 1;
+        };
+        let short = bytes - json_len(&with(&strings));
+        assert!(short <= 4_096, "{short}");
+        strings.pop();
+        strings.push("x".repeat(short));
+        let hits = with(&strings);
+        assert_eq!(json_len(&hits), bytes);
+        hits
+    }
+
+    #[test]
+    fn the_palette_at_its_budget_is_left_whole_and_a_byte_over_sheds() {
+        let mut hits = padded(MAX_SEARCH_BYTES);
+        let at = hits.clone();
+        hits.fit(None);
+        assert_eq!(hits, at);
+        let mut over = padded(MAX_SEARCH_BYTES + 1);
+        over.fit(None);
+        assert_eq!(over.events.len(), 0);
+        assert_eq!(over.more, [Section::Events]);
+    }
+
+    /// Naming a section in `more` costs bytes the estimate doesn't count: when the estimate
+    /// says it fits, the answer is measured again, and sheds on while it doesn't.
+    #[test]
+    fn the_palette_measures_again_when_its_estimate_says_it_fits() {
+        let titled = |chars: usize| -> RefHit {
+            of(
+                json!({"ref": "jira:issue:A-1", "bridge": "jira", "title": "t".repeat(chars),
+                "matched": []}),
+            )
+        };
+        let last = titled(MAX_LABEL_CHARS);
+        let shed = json_len(&last) + 1;
+        let more = r#","more":["refs"]"#.len();
+        // Leaving `last` out leaves 5 bytes, fewer than `more` costs.
+        let target = MAX_SEARCH_BYTES + shed - 5;
+        let mut refs = vec![titled(MAX_LABEL_CHARS)];
+        let with = |refs: &[RefHit]| -> SearchHits {
+            let mut all = refs.to_vec();
+            all.push(last.clone());
+            SearchHits {
+                refs: all,
+                ..SearchHits::default()
+            }
+        };
+        // Refs of 100 characters, each the same size, up to the target or one past it.
+        let each = json_len(&titled(100)) + 1;
+        let room = target - json_len(&with(&refs));
+        refs.extend(vec![titled(100); room.div_ceil(each)]);
+        let over = json_len(&with(&refs)) - target;
+        assert!(over < MAX_LABEL_CHARS, "{over}");
+        refs[0] = titled(MAX_LABEL_CHARS - over);
+        let mut hits = with(&refs);
+        assert_eq!(json_len(&hits), target);
+        assert!(target - shed + more > MAX_SEARCH_BYTES);
+        hits.fit(None);
+        assert!(json_len(&hits) <= MAX_SEARCH_BYTES, "{}", json_len(&hits));
+        assert_eq!(hits.refs.len(), refs.len() - 1, "two shed");
+        assert_eq!(hits.more, [Section::Refs]);
+    }
+
+    fn morning(rows: usize, event_kib: usize) -> Briefing {
+        let gap = json!({"bridge": "splunk", "from": T, "to": T});
+        let changed: Vec<Value> = (0..rows)
+            .map(|n| {
+                json!({"workstream": {"id": format!("ws_{ULID}"), "title": worst(5_000)},
+                "event": event(n, event_kib), "agent": "coder"})
+            })
+            .collect();
+        of(json!({
+            "kind": "morning", "at": T, "since": T,
+            "needs_you": {"rows": vec![json!({"type": "proposal",
+                "proposal": largest_brief()}); rows]},
+            "changed": {"rows": changed},
+            "promises": {"rows": vec![json!({"commitment": {"id": format!("cmt_{ULID}"),
+                "to": actor(), "text": worst(5_000), "due": "2026-12-16", "created_at": T}});
+                rows]},
+            "waiting_on": {"rows": vec![json!({"workstream": {"id": format!("ws_{ULID}"),
+                "title": worst(5_000)}, "watch": {"id": format!("watch_{ULID}"),
+                "watch": {"subject": long_ref(5), "kinds": vec!["a.b"; 40], "by": actor()},
+                "created_at": T}}); rows]},
+            "gaps": {"rows": vec![gap; rows]},
+            "done": {"rows": vec![largest_brief(); rows]},
+        }))
+    }
+
+    #[test]
+    fn a_briefing_keeps_a_hundred_rows_a_list_and_counts_the_rest() {
+        let mut at = morning(MAX_BRIEFING_ROWS, 0);
+        at.fit();
+        assert_eq!(at.gaps.rows.len(), MAX_BRIEFING_ROWS);
+        assert_eq!(at.gaps.more, 0);
+        let mut over = morning(MAX_BRIEFING_ROWS + 1, 0);
+        over.fit();
+        for (rows, more) in [
+            (over.needs_you.rows.len(), over.needs_you.more),
+            (over.changed.rows.len(), over.changed.more),
+            (over.promises.rows.len(), over.promises.more),
+            (over.waiting_on.rows.len(), over.waiting_on.more),
+            (over.gaps.rows.len(), over.gaps.more),
+            (over.done.rows.len(), over.done.more),
+        ] {
+            assert_eq!((rows, more), (MAX_BRIEFING_ROWS, 1));
+        }
+        // Each row cut to its bounds.
+        let promise = &over.promises.rows[0].commitment;
+        assert_eq!(promise.text.chars().count(), MAX_COMMITMENT_CHARS);
+        let watch = &over.waiting_on.rows[0].watch.watch;
+        assert_eq!(watch.kinds.len(), MAX_WATCH_KINDS);
+        assert_eq!(
+            over.waiting_on.rows[0].workstream.title.chars().count(),
+            MAX_LABEL_CHARS
+        );
+        assert_eq!(over.changed.rows[0].event.event.raw, None);
+        let before = over.clone();
+        over.fit();
+        assert_eq!(over, before);
+    }
+
+    #[test]
+    fn a_briefing_over_its_bytes_sheds_its_largest_lists_last_rows() {
+        let mut briefing = morning(MAX_BRIEFING_ROWS, 200);
+        let before = briefing.changed.total() + briefing.done.total();
+        briefing.fit();
+        assert!(
+            json_len(&briefing) <= MAX_PAGE_BYTES,
+            "{}",
+            json_len(&briefing)
+        );
+        assert!(briefing.changed.more > 0);
+        assert_eq!(briefing.changed.total() + briefing.done.total(), before);
+        let line =
+            Subscribed::new(u64::MAX, &Snapshot::Briefings(BriefingsDue::default())).unwrap();
+        assert!(json_len(&line) < MAX_LINE);
+    }
+
+    #[test]
+    fn a_direct_messages_sender_is_cut_with_its_row() {
+        let mut brief = largest_brief();
+        brief.breaks_through = Some(of(json!({"rule": "direct_message", "from": actor()})));
+        brief.fit();
+        let Some(BreakThrough::DirectMessage { from }) = &brief.breaks_through else {
+            panic!("{:?}", brief.breaks_through);
+        };
+        assert_eq!(from.name.chars().count(), MAX_LABEL_CHARS);
+        assert!(json_len(&brief) <= MAX_BRIEF_BYTES);
     }
 }

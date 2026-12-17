@@ -12,10 +12,15 @@ use armageddon_proto::Revision;
 use armageddon_proto::local_api::agents::SessionState;
 use armageddon_proto::local_api::agents::asks::AskRow;
 use armageddon_proto::local_api::agents::transcript::Entry;
+use armageddon_proto::local_api::attention::{
+    Attention, BreakThrough, FocusOn, SetAttention, Show, StartFocus,
+};
 use armageddon_proto::local_api::bridges::{
     BridgeStatus, DaemonEvent, Event, LogLine, NewCommand, NewEnvVar, NewMode, PutSettings,
 };
+use armageddon_proto::local_api::briefings::{Briefing, BriefingKind, BriefingsDue, NeedsYou};
 use armageddon_proto::local_api::method::Call;
+use armageddon_proto::local_api::search::{SearchHits, SearchQuery};
 use armageddon_proto::local_api::wire::{LineError, encode_line_capped};
 use armageddon_proto::local_api::{
     API_VERSION, ApiError, ApiErrorCode, BridgeToken, Capability, ClientHello, ClientKind, Inbox,
@@ -81,13 +86,16 @@ fn result_again(method: Method, value: &Value) -> Value {
     use armageddon_proto::local_api::agents::{
         GetAgent, Investigate, ListAgents, RetryAgent, StopAgent,
     };
+    use armageddon_proto::local_api::attention::*;
     use armageddon_proto::local_api::autonomy::{GetAutonomy, RemoveOverride, SetAutonomy};
     use armageddon_proto::local_api::bridges::*;
+    use armageddon_proto::local_api::briefings::{GetBriefing, SeenBriefing};
     use armageddon_proto::local_api::coverage::GetCoverage;
     use armageddon_proto::local_api::dev::DevPropose;
     use armageddon_proto::local_api::events::SearchEvents;
     use armageddon_proto::local_api::proposals::*;
     use armageddon_proto::local_api::recent::{CheckAction, GetRecent};
+    use armageddon_proto::local_api::search::SearchQuery;
     use armageddon_proto::local_api::status::GetStatus;
     use armageddon_proto::local_api::topics::{Subscribe, Unsubscribe};
     use armageddon_proto::local_api::workstreams::*;
@@ -162,6 +170,14 @@ fn result_again(method: Method, value: &Value) -> Value {
         Method::AgentsRetry => of::<RetryAgent>(value),
         Method::AgentsSettingsPut => of::<PutAgentSettings>(value),
         Method::AgentsInvestigate => of::<Investigate>(value),
+        Method::Search => of::<SearchQuery>(value),
+        Method::AttentionGet => of::<GetAttention>(value),
+        Method::BriefingsGet => of::<GetBriefing>(value),
+        Method::FocusStop => of::<StopFocus>(value),
+        Method::FocusStart => of::<StartFocus>(value),
+        Method::AttentionSet => of::<SetAttention>(value),
+        Method::BriefingsSeen => of::<SeenBriefing>(value),
+        Method::FirstRunDone => of::<FinishFirstRun>(value),
     }
 }
 
@@ -738,6 +754,7 @@ fn unknown_fields_are_ignored_everywhere() {
     each_with_unknown::<armageddon_proto::local_api::activity::ActivityItem>(
         "objects/source-lapses.json",
     );
+    each_with_unknown::<armageddon_proto::local_api::Briefing>("objects/briefings.json");
 }
 
 /// Plan §3.3's table: read for what you can see; operate for scan now, test, restart and
@@ -813,6 +830,14 @@ fn every_method_needs_the_capability_of_plan_3_3() {
         ("agents.retry", Decide),
         ("agents.settings_put", Decide),
         ("agents.investigate", Decide),
+        ("search.query", Read),
+        ("attention.get", Read),
+        ("briefings.get", Read),
+        ("focus.stop", Operate),
+        ("focus.start", Decide),
+        ("attention.set", Decide),
+        ("briefings.seen", Decide),
+        ("first_run.done", Decide),
     ];
     assert_eq!(table.len(), Method::ALL.len());
     for (name, capability) in table {
@@ -1377,6 +1402,18 @@ fn the_params_pass_their_checks() {
         Ok(())
     );
     assert_eq!(of::<SetAutonomy>(params_in("autonomy.set")).check(), Ok(()));
+    assert_eq!(
+        of::<SetAttention>(params_in("attention.set")).check(),
+        Ok(())
+    );
+    assert_eq!(of::<StartFocus>(params_in("focus.start")).check(), Ok(()));
+    assert_eq!(of::<SearchQuery>(params_in("search.query")).check(), Ok(()));
+    let stale = read(&fixtures().join("errors/conflict.attention.json"));
+    assert_eq!(
+        of::<SetAttention>(stale["request"]["params"].clone()).check(),
+        Ok(()),
+        "a conflict, never invalid params"
+    );
 
     let fixture = read(&fixtures().join("errors/invalid_params.packet.json"));
     let problems = of::<DevPropose>(fixture["request"]["params"].clone())
@@ -1467,6 +1504,20 @@ fn every_answer_in_the_fixtures_is_within_its_bounds() {
         let before = inbox.clone();
         inbox.fit();
         assert_eq!(inbox, before);
+    }
+
+    let mut hits: SearchHits = of(result_of("search.query"));
+    let before = hits.clone();
+    hits.fit(None);
+    assert_eq!(hits, before);
+    let briefings: Vec<Briefing> = of(read(&fixtures().join("objects/briefings.json")));
+    for mut briefing in briefings
+        .into_iter()
+        .chain([of(result_of("briefings.get"))])
+    {
+        let before = briefing.clone();
+        briefing.fit();
+        assert_eq!(briefing, before);
     }
 }
 
@@ -2326,8 +2377,8 @@ fn the_inbox_pushes_its_count_whenever_it_changes() {
     }
     assert_eq!(owed, None, "a summary follows a change of the count");
     // Dana's reply goes out (7), the Splunk search is answered (6), the rounding question
-    // comes (7).
-    assert_eq!(counts, [8, 7, 6, 7]);
+    // comes (7); focus begins, and holds what needs you without counting it less (7).
+    assert_eq!(counts, [8, 7, 6, 7, 7]);
 }
 
 /// Every ask anywhere ends at or after it was asked, and an ask's entry is at its `asked_at`.
@@ -2380,4 +2431,292 @@ fn the_agents_times_hold_together() {
         .map(|p| p["data"]["at"].as_str().unwrap().parse().unwrap())
         .collect();
     assert!(times.windows(2).all(|w| w[0] <= w[1]), "{times:?}");
+}
+
+/// The seconds from `from` to `to`.
+fn secs(from: armageddon_proto::Timestamp, to: armageddon_proto::Timestamp) -> i64 {
+    to.as_jiff().as_second() - from.as_jiff().as_second()
+}
+
+/// The M5 frames, from the fixtures: the palette's "pay-42", the Inbox in focus with one shown
+/// and six held until 15:56, Settings → Attention, and the 08:45 and 17:30 briefings.
+#[test]
+fn the_m5_fixtures_tell_the_frames_story() {
+    use armageddon_proto::local_api::topics::PushData;
+    use armageddon_proto::local_api::{InboxChange, Notice, StateName};
+
+    // palette: each section in its order, and every hit's `matched` is in what it shows.
+    let hits: SearchHits = of(result_of("search.query"));
+    assert_eq!(params_in("search.query"), json!({"text": "pay-42"}));
+    let titles: Vec<_> = hits
+        .workstreams
+        .iter()
+        .map(|h| h.item.title.as_str())
+        .collect();
+    assert_eq!(titles, ["PAY-42 Refund rounding"]);
+    let kinds: Vec<_> = hits
+        .decisions
+        .iter()
+        .map(|h| match &h.item.what {
+            armageddon_proto::local_api::What::Action(a) => a.kind.to_string(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(kinds, ["message.reply", "ticket.transition"]);
+    assert!(hits.decisions.iter().all(|h| h.item.needs_you));
+    let events: Vec<_> = hits
+        .events
+        .iter()
+        .map(|h| h.item.event.occurred_at)
+        .collect();
+    assert!(events.is_sorted_by(|a, b| a >= b), "newest first");
+    assert_eq!(hits.events.len(), 3);
+    assert_eq!(hits.refs[0].r#ref.to_string(), "jira:issue:PAY-42");
+    assert!(
+        hits.refs[0].workstream.is_some(),
+        "Watch PAY-42 has a workstream"
+    );
+    assert!(hits.more.is_empty() && hits.people.is_empty());
+    let shown = serde_json::to_value(&hits).unwrap();
+    for section in ["workstreams", "decisions", "events", "refs"] {
+        for hit in shown[section].as_array().unwrap() {
+            let item = hit.get("item").unwrap_or(hit).to_string().to_lowercase();
+            for piece in hit["matched"].as_array().unwrap() {
+                let piece = piece.as_str().unwrap();
+                assert!(item.contains(&piece.to_lowercase()), "{section}: {piece}");
+                assert_eq!(piece, "PAY-42", "as the source writes it");
+            }
+        }
+    }
+
+    // settings-attention: the defaults, but for whose DMs break through.
+    let attention: Attention = of(result_of("attention.get"));
+    let mut defaults = Attention {
+        revision: attention.revision,
+        ..Attention::default()
+    };
+    defaults.focus.people.people = attention.focus.people.people.clone();
+    assert_eq!(attention, defaults);
+    let people: Vec<_> = attention
+        .focus
+        .people
+        .people
+        .iter()
+        .map(|p| p.actor.display_name.clone().unwrap_or_default())
+        .collect();
+    assert_eq!(people, ["Dana Kim", "Priya Nair"]);
+    let set: Attention = of(result_of("attention.set"));
+    assert_eq!(set.revision, attention.revision + 1);
+    assert!(set.focus.promises_due);
+
+    // focus: from 13:56 for its 2 h; the post in #checkout-oncall breaks through on Splunk's
+    // high alert, and every other row or ask that needs you is held, still counted.
+    let started: FocusOn = of(result_of("focus.start"));
+    assert_eq!(
+        secs(started.started_at, started.until),
+        i64::from(attention.focus.minutes) * 60
+    );
+    let topic = read(&fixtures().join("topics/inbox.json"));
+    let mut inbox: Inbox = of(topic["response"]["result"]["snapshot"].clone());
+    let mut focus = None;
+    for push in topic["pushes"].as_array().unwrap() {
+        let push: armageddon_proto::local_api::Push = of(push.clone());
+        let PushData::Inbox(change) = push.decode().unwrap() else {
+            panic!()
+        };
+        match change {
+            InboxChange::Row { row } => match inbox.rows.iter_mut().find(|r| r.id == row.id) {
+                Some(known) => *known = *row,
+                None => inbox.rows.push(*row),
+            },
+            InboxChange::Removed { row } => inbox.rows.retain(|r| r.id != row.id),
+            InboxChange::Summary { summary } => {
+                focus = summary.focus.clone();
+                inbox.summary = summary;
+            }
+            InboxChange::Ask { ask } => match inbox.asks.iter_mut().find(|a| a.id == ask.id) {
+                Some(known) => *known = *ask,
+                None => inbox.asks.push(*ask),
+            },
+            InboxChange::AskRemoved { ask } => inbox.asks.retain(|a| a.id != ask.id),
+        }
+    }
+    assert_eq!(focus.as_ref(), Some(&started));
+    assert_eq!(started.until.to_string(), "2026-12-15T15:56:00Z");
+    let never_held =
+        |r: &ProposalBrief| matches!(r.state.name(), StateName::CountingDown | StateName::Sending);
+    let through: Vec<_> = inbox
+        .rows
+        .iter()
+        .filter(|r| r.breaks_through.is_some() || never_held(r))
+        .collect();
+    assert_eq!(through.len(), 1);
+    assert_eq!(
+        through[0].breaks_through,
+        Some(BreakThrough::Alert {
+            severity: armageddon_proto::events::Severity::High
+        })
+    );
+    let held = inbox
+        .rows
+        .iter()
+        .filter(|r| r.breaks_through.is_none() && !never_held(r))
+        .count()
+        + inbox.asks.len();
+    assert_eq!(held, 6);
+    assert_eq!(started.held as usize, held);
+    assert_eq!(inbox.summary.needs_you, 7, "held rows still need you");
+    assert!(
+        inbox.rows.iter().all(|r| r.needs_you),
+        "only what needs you is left"
+    );
+
+    // notifications: each shown as Attention says for its kind.
+    let topic = read(&fixtures().join("topics/notifications.json"));
+    let mut health = 0;
+    for push in topic["pushes"].as_array().unwrap() {
+        let notice: Notice = of(push["data"].clone());
+        let wanted = match &notice {
+            Notice::About { .. } => attention.notifications.actions,
+            Notice::Asked { .. } => attention.notifications.asks,
+            Notice::Health { .. } => {
+                health += 1;
+                attention.notifications.bridge_health
+            }
+        };
+        assert_eq!(notice.show(), wanted, "{push}");
+    }
+    assert_eq!(health, 1);
+
+    // briefing: Tuesday 08:45, since 18:10 yesterday; 3 need you, 31 new events, Splunk's
+    // gap; the promise to Dana, what Priya owes.
+    let briefings: Vec<Briefing> = of(read(&fixtures().join("objects/briefings.json")));
+    let [morning, end_of_day] = &briefings[..] else {
+        panic!("{}", briefings.len())
+    };
+    assert_eq!(morning, &of::<Briefing>(result_of("briefings.get")));
+    assert_eq!(morning.kind, BriefingKind::Morning);
+    assert_eq!(morning.at.to_string(), "2026-12-15T08:45:00Z");
+    assert_eq!(morning.since.to_string(), "2026-12-14T18:10:00Z");
+    assert_eq!(morning.needs_you.total(), 3);
+    assert!(morning.needs_you.rows.iter().all(|row| match row {
+        NeedsYou::Proposal { proposal } => proposal.needs_you,
+        NeedsYou::Ask { ask } => ask.needs_you,
+    }));
+    assert_eq!(morning.new_events, 31);
+    assert_eq!(morning.changed.total(), 2);
+    let gap = &morning.gaps.rows[0];
+    assert_eq!(gap.bridge.to_string(), "splunk");
+    assert_eq!(secs(gap.from, gap.to), 40 * 60);
+    assert!(morning.since <= gap.from && gap.to <= morning.at);
+    let promise = &morning.promises.rows[0].commitment;
+    assert_eq!(promise.text, "!123 merged");
+    assert_eq!(
+        promise.due.map(|d| d.to_string()).as_deref(),
+        Some("2026-12-16")
+    );
+    assert!(morning.done.is_empty());
+
+    // briefing-eod: 17:30, since the morning's 08:45; done oldest first, each sent; two
+    // waited on, the longest first; the promise due tomorrow.
+    assert_eq!(end_of_day.kind, BriefingKind::EndOfDay);
+    assert_eq!(end_of_day.since, morning.at);
+    assert!(
+        end_of_day
+            .done
+            .rows
+            .iter()
+            .all(|b| b.state.name() == StateName::Sent && !b.needs_you)
+    );
+    let sent_at: Vec<_> = end_of_day
+        .done
+        .rows
+        .iter()
+        .map(|b| match &b.state {
+            armageddon_proto::local_api::ProposalState::Sent { at, .. } => *at,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert!(sent_at.is_sorted(), "oldest first");
+    assert!(
+        sent_at
+            .iter()
+            .all(|at| end_of_day.since <= *at && *at <= end_of_day.at)
+    );
+    let waited: Vec<_> = end_of_day
+        .waiting_on
+        .rows
+        .iter()
+        .map(|w| w.watch.created_at)
+        .collect();
+    assert!(waited.is_sorted(), "the longest waiting first");
+    assert_eq!(end_of_day.waiting_on.total(), 2);
+    assert_eq!(end_of_day.promises.total(), 1);
+    assert!(end_of_day.needs_you.is_empty() && end_of_day.gaps.is_empty());
+
+    // briefings: the morning's due, seen, then the end of day's.
+    let topic = read(&fixtures().join("topics/briefings.json"));
+    let due: BriefingsDue = of(topic["response"]["result"]["snapshot"].clone());
+    let at = |due: &BriefingsDue| due.due.as_ref().map(|d| (d.kind, d.at));
+    assert_eq!(at(&due), Some((BriefingKind::Morning, morning.at)));
+    let seen = params_in("briefings.seen");
+    assert_eq!(
+        seen,
+        json!({"kind": "morning", "at": "2026-12-15T08:45:00Z"})
+    );
+    let pushes: Vec<BriefingsDue> = topic["pushes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| of(p["data"].clone()))
+        .collect();
+    assert_eq!(
+        pushes.iter().map(at).collect::<Vec<_>>(),
+        [None, Some((BriefingKind::EndOfDay, end_of_day.at))]
+    );
+
+    // first-run: not kept until the daemon serves `first_run.done` (the README's differences).
+    assert!(result_of("status").get("first_run_done_at").is_none());
+}
+
+/// M5's fields are additive: what an M4 or M6 daemon sends reads with them at their defaults,
+/// and so as today's Inbox, and what M5 sends at its defaults is what M4 sent.
+#[test]
+fn m5s_fields_are_additive() {
+    use armageddon_proto::local_api::Notice;
+    use armageddon_proto::local_api::status::Status;
+
+    fn strip(value: &mut Value, keys: &[&str]) {
+        match value {
+            Value::Object(map) => {
+                for key in keys {
+                    map.remove(*key);
+                }
+                map.values_mut().for_each(|v| strip(v, keys));
+            }
+            Value::Array(items) => items.iter_mut().for_each(|v| strip(v, keys)),
+            _ => {}
+        }
+    }
+    let topic = read(&fixtures().join("topics/inbox.json"));
+    let mut old = topic["response"]["result"]["snapshot"].clone();
+    strip(&mut old, &["focus", "breaks_through"]);
+    let inbox: Inbox = of(old.clone());
+    assert_eq!(inbox.summary.focus, None);
+    assert!(inbox.rows.iter().all(|r| r.breaks_through.is_none()));
+    assert_eq!(serde_json::to_value(&inbox).unwrap(), old);
+
+    let topic = read(&fixtures().join("topics/notifications.json"));
+    for push in topic["pushes"].as_array().unwrap() {
+        let mut old = push["data"].clone();
+        strip(&mut old, &["show"]);
+        let notice: Notice = of(old.clone());
+        assert_eq!(notice.show(), Show::Banner);
+        assert_eq!(serde_json::to_value(&notice).unwrap(), old);
+    }
+    let mut old = result_of("status");
+    strip(&mut old, &["first_run_done_at"]);
+    let status: Status = of(old.clone());
+    assert_eq!(status.first_run_done_at, None);
+    assert_eq!(serde_json::to_value(&status).unwrap(), old);
 }

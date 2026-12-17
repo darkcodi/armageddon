@@ -615,7 +615,9 @@ pub struct OperationsFields {
     pub query: Option<FieldString>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// SPEC §15.1's `severity`, most severe first. On the wire as its word: `critical`, `high`…
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Severity {
     Critical,
     High,

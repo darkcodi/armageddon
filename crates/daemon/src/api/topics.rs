@@ -146,7 +146,7 @@ impl Which {
             Topic::Workstreams => Some(Self::Workstreams),
             Topic::Notifications => Some(Self::Notifications),
             Topic::Activity => Some(Self::Activity),
-            Topic::BridgeLog(_) | Topic::Agents | Topic::Agent(_) => None,
+            Topic::BridgeLog(_) | Topic::Agents | Topic::Agent(_) | Topic::Briefings => None,
         }
     }
 }

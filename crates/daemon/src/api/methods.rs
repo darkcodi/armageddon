@@ -97,7 +97,7 @@ pub const fn serves(method: Method, dev: bool) -> bool {
     match method {
         // Only with `--dev`.
         Method::DevPropose => dev,
-        // Not served yet: M4's recheck, and M6's agents.
+        // Not served yet: M4's recheck, M6's agents and M5's attention.
         Method::ProposalsRecheck
         | Method::AgentsList
         | Method::AgentsGet
@@ -112,7 +112,15 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::AgentsHandBack
         | Method::AgentsRetry
         | Method::AgentsSettingsPut
-        | Method::AgentsInvestigate => false,
+        | Method::AgentsInvestigate
+        | Method::Search
+        | Method::AttentionGet
+        | Method::BriefingsGet
+        | Method::FocusStop
+        | Method::FocusStart
+        | Method::AttentionSet
+        | Method::BriefingsSeen
+        | Method::FirstRunDone => false,
         Method::Hello
         | Method::Status
         | Method::BridgesList
@@ -229,7 +237,15 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         | Params::AgentsHandBack(_)
         | Params::AgentsRetry(_)
         | Params::AgentsSettingsPut(_)
-        | Params::AgentsInvestigate(_)) => Err(not_served(params.method())),
+        | Params::AgentsInvestigate(_)
+        | Params::Search(_)
+        | Params::AttentionGet(_)
+        | Params::BriefingsGet(_)
+        | Params::FocusStop(_)
+        | Params::FocusStart(_)
+        | Params::AttentionSet(_)
+        | Params::BriefingsSeen(_)
+        | Params::FirstRunDone(_)) => Err(not_served(params.method())),
         Params::Status(_) => ok(&status(ctx).await?),
         Params::BridgesList(_) => ok(&BridgeList {
             bridges: ctx.topics.bridges().await.map_err(stopping)?,
@@ -415,6 +431,8 @@ async fn status(ctx: &Ctx) -> Result<Status, ApiError> {
         bridges: view::bridge_counts(&bridges),
         scopes: view::scope_counts(&scopes),
         events,
+        // First run is M5's: not kept until the daemon serves `first_run.done`.
+        first_run_done_at: None,
     })
 }
 

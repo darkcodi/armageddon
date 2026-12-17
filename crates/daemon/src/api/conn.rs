@@ -330,9 +330,9 @@ impl Conn {
                     },
                 )
             }
-            // The agents' topics are served with M6's. Each is named, so a topic added to
-            // proto stops the build here.
-            Topic::Agents | Topic::Agent(_) => {
+            // The agents' topics are served with M6's, briefings with M5's. Each is named, so a
+            // topic added to proto stops the build here.
+            Topic::Agents | Topic::Agent(_) | Topic::Briefings => {
                 return Some(Response::error(
                     id,
                     ApiError::invalid_params(

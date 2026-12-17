@@ -37,9 +37,11 @@
 
 pub mod activity;
 pub mod agents;
+pub mod attention;
 pub mod autonomy;
 pub mod bounds;
 pub mod bridges;
+pub mod briefings;
 pub mod coverage;
 pub mod dev;
 pub mod events;
@@ -50,6 +52,7 @@ pub mod method;
 pub mod paths;
 pub mod proposals;
 pub mod recent;
+pub mod search;
 pub mod status;
 pub mod topics;
 pub mod wire;
@@ -59,19 +62,21 @@ pub use activity::{ActivityItem, Happened, Lag};
 pub use agents::{
     AgentList, AgentSession, AgentsChange, SessionBrief, SessionChange, SessionState,
 };
+pub use attention::{Attention, BreakThrough, ClockTime, FocusOn, Show};
 pub use autonomy::{Autonomy, Level};
 pub use bounds::gist;
 pub use bridges::{
     ActionKindFacts, Bridge, BridgeLine, BridgeStatus, BridgeToken, DaemonEvent, DaemonLine, Event,
     HelloFacts, HelloRefused, LogLevel, LogLine, Mode, NewMode, RequestKindFacts,
 };
+pub use briefings::{Briefing, BriefingKind, BriefingsDue};
 pub use coverage::{ScopeCoverage, ScopeHealth, ScopeSummary, Segment};
 pub use hello::{ClientHello, ClientKind, DecideRefused, HelloResult};
 pub use ids::{
     ActivityId, AskId, CommitmentId, Cursor, LiveId, ModelName, NoteId, ProposalId, RuleId,
     SessionId, WatchId, WorkstreamId,
 };
-pub use inbox::{AskedKind, Behind, Inbox, InboxChange, Notice, NoticeKind, Summary};
+pub use inbox::{AskedKind, Behind, HealthKind, Inbox, InboxChange, Notice, NoticeKind, Summary};
 pub use method::{Call, Capability, Empty, Method, Params};
 pub use proposals::{
     ActionBrief, ActionDetail, AgentRole, Approval, Approver, Cause, Context, Packet, Proposal,

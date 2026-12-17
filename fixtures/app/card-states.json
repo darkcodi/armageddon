@@ -68,7 +68,11 @@
         "state": {
           "state": "pending"
         },
-        "needs_you": true
+        "needs_you": true,
+        "breaks_through": {
+          "rule": "alert",
+          "severity": "high"
+        }
       },
       {
         "id": "prop_01JFP000000000000000000001",

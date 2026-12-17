@@ -1,0 +1,11 @@
+{
+  "request": {
+    "id": 223,
+    "method": "focus.stop",
+    "params": {}
+  },
+  "response": {
+    "id": 223,
+    "result": {}
+  }
+}

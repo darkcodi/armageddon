@@ -656,11 +656,12 @@ impl Client {
                 self.data.inbox = Some(InboxState::snapshot(*inbox, self.data.inbox.as_ref()));
             }
             Snapshot::Workstreams(list) => self.data.workstreams = Some(list),
-            // M4's other topics and M6's: the app doesn't watch them yet.
+            // M4's other topics, M6's and M5's: the app doesn't watch them yet.
             Snapshot::Activity(_)
             | Snapshot::Notifications(_)
             | Snapshot::Agents(_)
-            | Snapshot::Agent(..) => {}
+            | Snapshot::Agent(..)
+            | Snapshot::Briefings(_) => {}
         }
         if let Some(watch) = self.watched.get_mut(&topic) {
             watch.seq = Some(subscribed.seq);
@@ -756,11 +757,12 @@ fn apply(data: &mut Data, change: PushData) {
                 }
             }
         }
-        // M4's other topics and M6's: the app doesn't watch them yet.
+        // M4's other topics, M6's and M5's: the app doesn't watch them yet.
         PushData::Activity(_)
         | PushData::Notifications(_)
         | PushData::Agents(_)
-        | PushData::Agent(..) => {}
+        | PushData::Agent(..)
+        | PushData::Briefings(_) => {}
     }
 }
 
@@ -957,7 +959,15 @@ mod tests {
                 AgentsHandBack,
                 AgentsRetry,
                 AgentsSettingsPut,
-                AgentsInvestigate
+                AgentsInvestigate,
+                Search,
+                AttentionGet,
+                BriefingsGet,
+                FocusStop,
+                FocusStart,
+                AttentionSet,
+                BriefingsSeen,
+                FirstRunDone
             );
             let name = file.display();
             assert_eq!(result, golden["response"]["result"], "{name}: the result");

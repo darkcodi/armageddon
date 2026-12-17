@@ -15,6 +15,7 @@ use crate::time::Timestamp;
 
 use super::activity::Lag;
 use super::agents::asks::AskRow;
+use super::attention::{FocusOn, Show};
 use super::proposals::ProposalBrief;
 
 /// The most rows the snapshot carries; past it, the oldest are counted in [`Inbox::more`].
@@ -84,6 +85,9 @@ pub struct Summary {
     )]
     pub behind: Vec<Behind>,
     pub watching: Watching,
+    /// Focus, while it is on: "6 held until 15:56". Absent, it is off, and every row shows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focus: Option<FocusOn>,
 }
 
 /// The filter menu: "Deferred 2", "Hidden by rules 3", "Decided 14".
@@ -139,9 +143,11 @@ pub enum InboxChange {
     AskRemoved { ask: Box<AskRow> },
 }
 
-/// A push on `notifications`: a toast while the app is in front, a system banner otherwise. The
-/// app decides whether to show it. `{"at": ..., "what": "sent", "proposal": {...}}` or
-/// `{"at": ..., "what": "asked", "ask": {...}}`: `what` tells them apart.
+/// A push on `notifications`: one notice, shown as its `show` says. The daemon decides that
+/// from Attention's notifications per kind, working hours and focus, and pushes nothing for
+/// what focus holds or what quiet hours keep quiet; the app follows it.
+/// `{"at": ..., "what": "sent", "proposal": {...}}`, `{"at": ..., "what": "asked", "ask":
+/// {...}}` or `{"at": ..., "what": "behind", "bridge": ...}`: `what` tells them apart.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Notice {
@@ -150,39 +156,87 @@ pub enum Notice {
         what: NoticeKind,
         /// The proposal as it is now: "Reply posted in #team-payments" is worded from it.
         proposal: Box<ProposalBrief>,
+        #[serde(default, skip_serializing_if = "is_default")]
+        show: Show,
     },
     /// "Allow a Splunk search? · Investigator is paused until you answer".
     Asked {
         at: Timestamp,
         what: AskedKind,
         ask: Box<AskRow>,
+        #[serde(default, skip_serializing_if = "is_default")]
+        show: Show,
+    },
+    /// A bridge fell behind, or recovered: "Splunk is behind", "Splunk caught up".
+    Health {
+        at: Timestamp,
+        what: HealthKind,
+        bridge: BridgeId,
+        /// The scope; `None` for the bridge as a whole.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<ScopeId>,
+        /// How it is behind; for `recovered`, how it was.
+        lag: Lag,
+        #[serde(default, skip_serializing_if = "is_default")]
+        show: Show,
     },
 }
 
 impl Notice {
-    /// A notice about a proposal.
+    /// A notice about a proposal, shown as a banner.
     pub fn about(what: NoticeKind, at: Timestamp, proposal: ProposalBrief) -> Self {
         Self::About {
             at,
             what,
             proposal: Box::new(proposal),
+            show: Show::Banner,
         }
     }
 
-    /// A notice that an agent asks something of you.
+    /// A notice that an agent asks something of you, shown as a banner.
     pub fn asked(at: Timestamp, ask: AskRow) -> Self {
         Self::Asked {
             at,
             what: AskedKind::Asked,
             ask: Box::new(ask),
+            show: Show::Banner,
         }
     }
 
     pub fn at(&self) -> Timestamp {
         match self {
-            Self::About { at, .. } | Self::Asked { at, .. } => *at,
+            Self::About { at, .. } | Self::Asked { at, .. } | Self::Health { at, .. } => *at,
         }
     }
+
+    /// How it is shown.
+    pub fn show(&self) -> Show {
+        match self {
+            Self::About { show, .. } | Self::Asked { show, .. } | Self::Health { show, .. } => {
+                *show
+            }
+        }
+    }
+
+    /// The same notice, shown as `to`.
+    pub fn shown(mut self, to: Show) -> Self {
+        match &mut self {
+            Self::About { show, .. } | Self::Asked { show, .. } | Self::Health { show, .. } => {
+                *show = to;
+            }
+        }
+        self
+    }
+}
+
+/// A bridge health notice's `what`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthKind {
+    /// It is behind now (DESIGN, Source health).
+    Behind,
+    /// It caught up.
+    Recovered,
 }
 
 /// An ask's notice's `what`: always `asked`.

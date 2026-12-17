@@ -14,12 +14,16 @@ use super::agents::transcript::{Entry, GetTranscript, SendMessage, TranscriptPag
 use super::agents::{
     AgentPage, AgentSession, GetAgent, Investigate, ListAgents, RetryAgent, SessionBrief, StopAgent,
 };
+use super::attention::{
+    Attention, FinishFirstRun, FocusOn, GetAttention, SetAttention, StartFocus, StopFocus,
+};
 use super::autonomy::{Autonomy, GetAutonomy, RemoveOverride, SetAutonomy};
 use super::bridges::{
     Bridge, BridgeList, GetBridge, GetBridgeLog, GetSettings, ListBridges, LogPage, PutSettings,
     RegenerateToken, RegisterBridge, RemoveBridge, RestartBridge, RevealToken, ScanNow,
     ScanStarted, SetBridgeEnabled, Settings, TestBridge, TestResult, TokenReveal, UpdateBridge,
 };
+use super::briefings::{Briefing, GetBriefing, SeenBriefing};
 use super::coverage::{CoverageReport, GetCoverage};
 use super::dev::{DevPropose, Proposed};
 use super::events::{SearchEvents, SearchResult};
@@ -30,6 +34,7 @@ use super::proposals::{
     ProposalBrief, ProposalPage, Recheck, RejectProposal, RestoreProposal, SaveDraft, SendFeedback,
 };
 use super::recent::{CheckAction, GetRecent, RecentItem, RecentPage};
+use super::search::{SearchHits, SearchQuery};
 use super::status::{GetStatus, Status};
 use super::topics::{Subscribe, Subscribed, Unsubscribe};
 use super::wire::{ApiError, Request, params_as};
@@ -48,13 +53,15 @@ pub enum Capability {
     Read,
     /// What sends nothing and changes no rule: scan now, test, restart, enable; defer, reject,
     /// dismiss, restore, feedback, cancel a countdown, drafts, notes, watches, commitments;
-    /// stop an agent, which only lessens what it does. The app, `armctl`, the assistant.
+    /// stop an agent, which only lessens what it does; end focus, which only shows more. The
+    /// app, `armctl`, the assistant.
     Operate,
     /// What sends, or sets what may send: approve, edit and approve, answer *Did it post?*,
     /// autonomy, rules (a suggestion accepted), bridges and their secrets. And what lets an
     /// agent act or speaks for you: answer its permission request or question, a message to
-    /// it, Open live, live started and Hand back, Retry, Investigate, Settings → Agents. The
-    /// app only.
+    /// it, Open live, live started and Hand back, Retry, Investigate, Settings → Agents. And
+    /// what changes what reaches you, so no agent can silence or hide it: Settings →
+    /// Attention, focus on, a briefing seen, first run done. The app only.
     Decide,
 }
 
@@ -242,6 +249,18 @@ methods! {
     AgentsRetry = "agents.retry", Decide, RetryAgent => SessionBrief;
     AgentsSettingsPut = "agents.settings_put", Decide, PutAgentSettings => AgentSettings;
     AgentsInvestigate = "agents.investigate", Decide, Investigate => SessionBrief;
+
+    // M5: attention.
+    /// The palette and its full results view; local, never asking a bridge.
+    Search = "search.query", Read, SearchQuery => SearchHits;
+    AttentionGet = "attention.get", Read, GetAttention => Attention;
+    BriefingsGet = "briefings.get", Read, GetBriefing => Briefing;
+    /// Only shows more, as cancelling a countdown does.
+    FocusStop = "focus.stop", Operate, StopFocus => Empty;
+    FocusStart = "focus.start", Decide, StartFocus => FocusOn;
+    AttentionSet = "attention.set", Decide, SetAttention => Attention;
+    BriefingsSeen = "briefings.seen", Decide, SeenBriefing => Empty;
+    FirstRunDone = "first_run.done", Decide, FinishFirstRun => Empty;
 }
 
 impl fmt::Display for Method {

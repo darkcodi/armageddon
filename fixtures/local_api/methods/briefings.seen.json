@@ -1,0 +1,14 @@
+{
+  "request": {
+    "id": 225,
+    "method": "briefings.seen",
+    "params": {
+      "kind": "morning",
+      "at": "2026-12-15T08:45:00Z"
+    }
+  },
+  "response": {
+    "id": 225,
+    "result": {}
+  }
+}

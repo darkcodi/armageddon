@@ -56,7 +56,8 @@
             "state": "waiting"
           },
           "needs_you": true
-        }
+        },
+        "show": "banner_and_sound"
       }
     },
     {
@@ -100,7 +101,8 @@
             },
             "sends_at": "2026-12-15T11:24:18Z"
           }
-        }
+        },
+        "show": "in_app"
       }
     },
     {
@@ -148,7 +150,8 @@
             },
             "confirmed": "bridge"
           }
-        }
+        },
+        "show": "in_app"
       }
     },
     {
@@ -211,7 +214,19 @@
             },
             "confirmed": "bridge"
           }
-        }
+        },
+        "show": "in_app"
+      }
+    },
+    {
+      "topic": "notifications",
+      "seq": 66,
+      "data": {
+        "at": "2026-12-15T11:40:00Z",
+        "what": "recovered",
+        "bridge": "gitlab",
+        "lag": "degraded",
+        "show": "in_app"
       }
     }
   ]

@@ -295,6 +295,7 @@ impl Store {
             super::briefings::close_watches(&tx, id, None, super::now_ns(now)?)?;
             super::lapses::close_bridge(&tx, id, now, &mut out)?;
         }
+        super::agents::commitments::marks(&tx, now, &mut out)?;
         tx.commit()?;
         Ok(Some(out))
     }
@@ -345,6 +346,7 @@ impl Store {
                 [id.as_str()],
             )?;
         }
+        super::agents::commitments::marks(&tx, now, &mut out)?;
         tx.commit()?;
         Ok(out)
     }

@@ -1959,11 +1959,39 @@ CREATE TABLE commitment_intake (
  bridge_id TEXT NOT NULL,event_id TEXT NOT NULL,scope TEXT NOT NULL,kind TEXT NOT NULL,
  registration BLOB NOT NULL CHECK(length(registration)=16),
  workstream TEXT NOT NULL REFERENCES workstreams(id),
- stage TEXT NOT NULL CHECK(stage IN ('intake','work','claimed')),
+ stage TEXT NOT NULL CHECK(stage IN ('intake','work','claimed','published')),
+ commitment TEXT UNIQUE REFERENCES commitments(id),
+ target INTEGER REFERENCES events(rowid),
  run TEXT REFERENCES commitment_runs(run),n INTEGER CHECK(n BETWEEN 0 AND 24),
+ CHECK((stage='published')=(commitment IS NOT NULL)),
  CHECK((stage='claimed')=(run IS NOT NULL) AND (run IS NULL)=(n IS NULL)),
  UNIQUE(bridge_id,event_id),UNIQUE(run,n)
 ) STRICT;
+CREATE INDEX commitment_target ON commitment_intake(target) WHERE target IS NOT NULL;
+-- A source owns only the row it published. Report affected workstreams
+-- even when the display clock and the public head both stay unchanged.
+CREATE TABLE commitment_marks(workstream TEXT PRIMARY KEY) STRICT;
+CREATE TRIGGER commitment_withdraw AFTER DELETE ON commitment_intake WHEN OLD.commitment IS NOT NULL
+BEGIN
+ INSERT INTO commitment_marks VALUES(OLD.workstream) ON CONFLICT DO NOTHING;
+ DELETE FROM commitments WHERE id=OLD.commitment;
+END;
+CREATE TRIGGER commitment_lost_owner AFTER DELETE ON commitment_legacy
+BEGIN
+ DELETE FROM commitment_intake WHERE workstream=OLD.workstream_id AND stage='published'
+  AND event IN (SELECT rowid FROM events WHERE subject=OLD.ref);
+END;
+CREATE TRIGGER commitment_target_changed AFTER UPDATE OF event ON events
+WHEN EXISTS(SELECT 1 FROM commitment_intake WHERE target=OLD.rowid)
+ AND (NEW.change_seq<>OLD.change_seq OR NEW.subject<>OLD.subject OR NEW.scope IS NOT OLD.scope
+ OR NEW.occurred_at<>OLD.occurred_at OR NEW.request_id IS NOT OLD.request_id
+ OR NEW.link_source IS NOT OLD.link_source
+ OR json_extract(NEW.event,'$.actor','$.truncated') IS NOT json_extract(OLD.event,'$.actor','$.truncated'))
+BEGIN
+ INSERT INTO commitment_marks SELECT workstream FROM commitment_intake WHERE target=OLD.rowid ON CONFLICT DO NOTHING;
+ UPDATE commitments SET to_actor=NULL WHERE id IN (SELECT commitment FROM commitment_intake WHERE target=OLD.rowid);
+ UPDATE commitment_intake SET target=NULL WHERE target=OLD.rowid;
+END;
 CREATE INDEX commitment_page ON commitment_intake(stage,seq);
 CREATE INDEX commitment_scope ON commitment_intake(bridge_id,scope);
 CREATE INDEX commitment_stream ON commitment_intake(workstream);

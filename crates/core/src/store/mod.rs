@@ -33,8 +33,8 @@ use armageddon_proto::Timestamp;
 use rusqlite::{Connection, TransactionBehavior};
 
 pub use agents::commitments::{
-    CommitmentBatch, CommitmentClaim, CommitmentInput, CommitmentPage, MAX_COMMITMENT_BATCH,
-    WorkQueued,
+    CommitmentBatch, CommitmentClaim, CommitmentInput, CommitmentPage, CommitmentPick,
+    MAX_COMMITMENT_BATCH, WorkQueued,
 };
 pub use agents::review::session::finish::{ReviewBatch, ReviewCard, ReviewFinished, ReviewResult};
 pub use agents::review::session::{

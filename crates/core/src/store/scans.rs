@@ -209,6 +209,7 @@ impl Store {
         }
         super::briefings::open_watches(&tx, bridge)?;
         lapses::sync_bridge(&tx, bridge, at, &mut out)?;
+        super::agents::commitments::marks(&tx, at, &mut out)?;
         tx.commit()?;
         Ok(out)
     }

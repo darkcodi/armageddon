@@ -153,6 +153,7 @@ impl Store {
                 }),
             }
         }
+        super::agents::commitments::marks(&tx, clock, &mut out)?;
         let through = (response.accepted != 0 || response.updated != 0)
             .then(|| last_change(&tx))
             .transpose()?;

@@ -1,6 +1,11 @@
 //! Private sent-message intake. Only the first observation can enter
 //! triage. Permission, membership and model admission are separate gates.
-//! No inference, recipient lookup or publication occurs in this module.
+//! A settled run can publish only a verified subset of that claim.
+mod finish;
+mod recipient;
+pub use finish::CommitmentPick;
+pub(in crate::store) use finish::marks;
+pub(in crate::store) use recipient::settled;
 mod source;
 
 use super::{AgentsError, conflict, invalid, ns, review::ReviewId, settings};

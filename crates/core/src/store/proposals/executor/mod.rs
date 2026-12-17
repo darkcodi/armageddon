@@ -853,6 +853,13 @@ fn finish(
             .and_then(|(_, o)| o.receipt.as_ref()?.r#ref.as_ref())
     {
         super::results::settled(conn, &a.bridge, &a.key, receipt.as_str(), out)?;
+        crate::store::agents::commitments::settled(
+            conn,
+            &a.bridge,
+            receipt.as_str(),
+            now.as_jiff(),
+            out,
+        )?;
     }
     match a.state {
         ActionState::Succeeded => {

@@ -213,6 +213,7 @@ fn link_sources<'a>(
                 .execute(params![r.as_str(), workstream.as_str(), at])?;
         }
     }
+    crate::store::agents::commitments::marks(conn, now, out)?;
     touch(conn, workstream, now)
 }
 

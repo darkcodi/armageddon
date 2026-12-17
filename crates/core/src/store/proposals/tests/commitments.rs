@@ -507,3 +507,4 @@ fn explicit_subject_ownership_survives_a_competing_bridge_but_never_transfers() 
     assert!(!triage(&mut s));
     assert!(s.commitment_work(None, 25).unwrap().is_none());
 }
+mod finish;

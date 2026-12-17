@@ -149,7 +149,7 @@ impl Store {
             ));
         }
         if summarizer(&tx)?.is_none() {
-            tx.execute("DELETE FROM commitment_intake", [])?;
+            tx.execute("DELETE FROM commitment_intake WHERE stage<>'published'", [])?;
         }
         if !reviewing(&tx)? {
             tx.execute("UPDATE review_intake SET stage='stale',waiting=NULL WHERE stage IN ('intake','work','waiting','ready')",[])?;

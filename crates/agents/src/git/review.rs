@@ -251,6 +251,52 @@ fn owner(path: &Path) -> Result<(u64, u64)> {
     Ok((m.dev(), m.ino()))
 }
 
+/// Durable proof of an unfinished private directory. Written before any
+/// Git data enters it. No directory supplied by the event or the database.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CheckoutOwner {
+    session: SessionId,
+    owner: (u64, u64),
+    generation: [u8; 32],
+}
+
+impl CheckoutOwner {
+    pub(crate) fn remove(&self, data: &Path, session: &SessionId) -> Result<()> {
+        if &self.session != session {
+            return Err(Error::Mapping);
+        }
+        let dir = path(data, session);
+        private(&data.join("worktrees"))?;
+        if owner(&dir)? != self.owner {
+            return Err(Error::Directory);
+        }
+        let lock = regular(&dir.join("lock"))?;
+        lock.try_lock().map_err(|_| Error::Busy)?;
+        let mut lock = CheckoutLock(lock);
+        let mut token = [0; 32];
+        lock.0.read_exact(&mut token)?;
+        if token != self.generation
+            || lock.0.metadata()?.len() != 32
+            || lock.0.metadata()?.ino() != dir.join("lock").symlink_metadata()?.ino()
+            || owner(&dir)? != self.owner
+        {
+            return Err(Error::Directory);
+        }
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+}
+
+/// A crash between verified deletion and its acknowledgement is harmless.
+pub(crate) fn absent(data: &Path, session: &SessionId) -> Result<bool> {
+    private(&data.join("worktrees"))?;
+    match path(data, session).symlink_metadata() {
+        Ok(_) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(e) => Err(e.into()),
+    }
+}
+
 struct Staging {
     dir: PathBuf,
     owner: (u64, u64),
@@ -273,6 +319,20 @@ pub async fn create(
     current: Mapping,
     binding: Binding,
 ) -> Result<Receipt> {
+    create_tracked(data, git, current, binding, |_| async { true }).await
+}
+
+pub(crate) async fn create_tracked<F, Fut>(
+    data: &Path,
+    git: &Path,
+    current: Mapping,
+    binding: Binding,
+    checkpoint: F,
+) -> Result<Receipt>
+where
+    F: FnOnce(CheckoutOwner) -> Fut + Send + 'static,
+    Fut: Future<Output = bool> + Send,
+{
     let data = data.to_owned();
     let git = git.to_owned();
     let deadline = Instant::now() + TIME;
@@ -305,7 +365,25 @@ pub async fn create(
             };
             let mut generation = [0u8; 32];
             getrandom::fill(&mut generation).map_err(|_| Error::Directory)?;
-            create_file(&stage.dir.join("lock"))?.write_all(&generation)?;
+            let mut file = create_file(&stage.dir.join("lock"))?;
+            file.try_lock().map_err(|_| Error::Busy)?;
+            file.write_all(&generation)?;
+            let _creating = CheckoutLock(file);
+            let proof = CheckoutOwner {
+                session: binding.session.clone(),
+                owner: stage.owner,
+                generation,
+            };
+            let ready = tokio::runtime::Handle::current().block_on(async {
+                tokio::select! {
+                    _ = reply.closed() => false,
+                    _ = tokio::time::sleep_until(deadline.into()) => false,
+                    ready = checkpoint(proof) => ready,
+                }
+            });
+            if !ready {
+                return Err(Error::Mapping);
+            }
             let control = stage.dir.join("meta");
             mkdir(&control)?;
             objects::copy(source, &binding.repository, &control, deadline, || {

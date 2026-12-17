@@ -106,6 +106,8 @@ mod stored_text {
 pub enum TurnKind {
     /// Reserved for the panel marker and private queued packet. Never sent directly.
     Panel,
+    /// Dedicated automatic review, never an ordinary session turn.
+    Review,
     /// The first turn a playbook wrote.
     First,
     /// Your message.
@@ -489,6 +491,10 @@ pub struct Interrupted {
 /// The daemon's store, for the host. Each call is one write or one read; none waits on
 /// anything but the store.
 pub trait HostStore: Send + Sync {
+    fn reviews(&self) -> Option<&dyn super::review::ReviewStore> {
+        None
+    }
+
     fn submit_assistant(
         &self,
         _request: Ask,

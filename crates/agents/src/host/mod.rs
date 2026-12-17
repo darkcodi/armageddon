@@ -23,6 +23,7 @@ mod live;
 #[cfg(any(test, feature = "fake"))]
 pub mod memory;
 mod restart;
+pub mod review;
 mod sealed;
 mod session;
 pub mod store;

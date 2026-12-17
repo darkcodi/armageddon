@@ -27,6 +27,10 @@ fn sealed(r: Option<SessionRecord>) -> Option<SessionRecord> {
 }
 
 impl HostStore for Sealed {
+    fn reviews(&self) -> Option<&dyn super::review::ReviewStore> {
+        self.0.reviews()
+    }
+
     fn submit_assistant(
         &self,
         request: Ask,

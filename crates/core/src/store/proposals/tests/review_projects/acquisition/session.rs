@@ -858,3 +858,25 @@ fn v33_ready_and_queued_reviews_recheck_both_observations_before_launch() {
         }
     }
 }
+
+#[test]
+fn v39_upgrade_preserves_the_original_review_marker_and_workstream() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v39.db");
+    let mut s = Store::open(&path).unwrap();
+    populate(&mut s);
+    setup(&mut s);
+    let id = start(&mut s);
+    complete(&mut s, id);
+    let (j, _) = claim(&mut s, id, 1);
+    let before = s.agent_session(&j.claim.session).unwrap().unwrap();
+    s.connection()
+        .execute_batch(wire_migration::UNDO_V40)
+        .unwrap();
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    let after = s.agent_session(&j.claim.session).unwrap().unwrap();
+    assert_eq!(before, after);
+    assert!(after.head.automatic_review && !after.head.automatic_incident);
+    assert!(s.pending_incidents(None, 1).unwrap().is_empty());
+}

@@ -71,9 +71,20 @@ pub struct IncidentStarted {
 
 const MAX_RECORD: usize = 64 * 1024;
 const BINDING: &str = "SELECT binding FROM incident_sessions WHERE generation=?1";
+const READY: &str = "SELECT 1 FROM incident_intake WHERE seq=?1 AND bridge_id=?2
+ AND subject=?3 AND stage='ready' AND owner_digest IS NULL";
+const QUEUED: &str = "SELECT 1 FROM incident_sessions WHERE session_id=?1 AND binding=?2
+ AND run IS NULL AND terminal IS NULL";
+const USED: &str = "SELECT 1 FROM requests WHERE request_id=?1
+ UNION ALL SELECT 1 FROM incident_sessions WHERE request=?1";
+const BEGIN: &str = "UPDATE incident_sessions SET run=?2,ledger=?3,as_of=?4,
+ request=?5,deadline=?6,search_key=?7,window_from=?8,window_to=?9 WHERE session_id=?1";
 const LIVE: &str = "SELECT 1 FROM incident_sessions i JOIN agent_runs r ON r.run_id=i.run
  JOIN agent_sessions s ON s.id=i.session_id AND s.seq=r.session_seq
- WHERE i.session_id=?1 AND i.terminal IS NULL AND r.ended_at IS NULL AND r.n=1";
+ JOIN agent_ledger l ON l.run_id=i.ledger AND l.session=s.claude
+ WHERE i.session_id=?1 AND i.terminal IS NULL AND r.ended_at IS NULL AND r.n=1
+ AND i.run=(s.id||'/'||i.ledger) AND s.running_since=r.started_at
+ AND l.role='investigator' AND l.most=0";
 const RESERVED: &str =
     "SELECT 1 FROM agent_ledger WHERE run_id=?1 AND session=?2 AND role='investigator'
  AND most=0 AND charged_at IS NULL AND at BETWEEN ?3 AND ?4
@@ -85,9 +96,11 @@ pub(in crate::store) fn bound(conn: &Connection, id: &SessionId) -> Result<bool,
         .exists([id.as_str()])?)
 }
 pub(in crate::store) fn ordinary(conn: &Connection, seq: i64) -> Result<(), AgentsError> {
-    if conn.prepare_cached("SELECT 1 FROM agent_sessions s JOIN incident_sessions i ON i.session_id=s.id WHERE s.seq=?1")?.exists([seq])?{
- return Err(conflict("reserved incident session"));
- }
+    let sql = "SELECT 1 FROM agent_sessions s JOIN incident_sessions i ON i.session_id=s.id
+             WHERE s.seq=?1";
+    if conn.prepare_cached(sql)?.exists([seq])? {
+        return Err(conflict("reserved incident session"));
+    }
     Ok(())
 }
 
@@ -256,9 +269,15 @@ impl Store {
             }
             return Ok(IncidentClaimed::Existing(old.session));
         }
-        if !self.incident_intake_enabled || !tx.prepare_cached("SELECT 1 FROM incident_intake WHERE seq=?1 AND bridge_id=?2 AND subject=?3 AND stage='ready' AND owner_digest IS NULL")?.exists(params![seq,key.bridge.as_str(),key.subject.as_str()])?{
- return Err(conflict("incident is not ready"))
- }
+        if !self.incident_intake_enabled
+            || !tx.prepare_cached(READY)?.exists(params![
+                seq,
+                key.bridge.as_str(),
+                key.subject.as_str()
+            ])?
+        {
+            return Err(conflict("incident is not ready"));
+        }
         let Some(e) = evidence::read(&tx, key, now)? else {
             tx.execute(
                 "UPDATE incident_intake SET stage='stale' WHERE seq=?1",
@@ -359,28 +378,54 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if !tx.prepare_cached("SELECT 1 FROM incident_sessions WHERE session_id=?1 AND binding=?2 AND run IS NULL AND terminal IS NULL")?.exists(params![id,encode(c)?])?
- || !tx.prepare_cached(RESERVED)?.exists(params![ledger,c.claude,ns(c.at)?,ns(at)?])?{return Ok(None)}
+        if !tx.prepare_cached(QUEUED)?.exists(params![id, encode(c)?])?
+            || !tx.prepare_cached(RESERVED)?.exists(params![
+                ledger,
+                c.claude,
+                ns(c.at)?,
+                ns(at)?
+            ])?
+        {
+            return Ok(None);
+        }
         if !owner(&tx, c)? {
             return Err(corrupt().into());
         }
         let Some(e) = current(&tx, c, now)? else {
             return Ok(None);
         };
-        let key=match (&e.mapping,plan){
- (None,None)=>None,
- (Some(m),Some(p)) if p.deadline>now && !tx.prepare_cached("SELECT 1 FROM requests WHERE request_id=?1 UNION ALL SELECT 1 FROM incident_sessions WHERE request=?1")?.exists([p.request.as_str()])?=>{
- let Some(key)=permission::search_key(c,&e,m,p)? else{return Ok(None)};Some(key)
- }
- _=>return Ok(None)
- };
+        let key = match (&e.mapping, plan) {
+            (None, None) => None,
+            (Some(m), Some(p))
+                if p.deadline > now
+                    && !tx.prepare_cached(USED)?.exists([p.request.as_str()])? =>
+            {
+                let Some(key) = permission::search_key(c, &e, m, p)? else {
+                    return Ok(None);
+                };
+                Some(key)
+            }
+            _ => return Ok(None),
+        };
         let seq = known_session(&tx, &c.session)?;
         tx.execute(
             "INSERT INTO agent_runs(session_seq,n,run_id,started_at) VALUES(?1,1,?2,?3)",
             params![seq, run, ns(at)?],
         )?;
-        tx.execute("UPDATE incident_sessions SET run=?2,ledger=?3,as_of=?4,request=?5,deadline=?6,search_key=?7,window_from=?8,window_to=?9 WHERE session_id=?1",
- params![id,run,ledger,ns(now)?,plan.map(|p|p.request.as_str()),plan.map(|p|ns(p.deadline)).transpose()?,key.as_ref().map(|k|&k.0),key.as_ref().map(|k|ns(k.1.from())).transpose()?,key.as_ref().map(|k|ns(k.1.to())).transpose()?])?;
+        tx.execute(
+            BEGIN,
+            params![
+                id,
+                run,
+                ledger,
+                ns(now)?,
+                plan.map(|p| p.request.as_str()),
+                plan.map(|p| ns(p.deadline)).transpose()?,
+                key.as_ref().map(|k| &k.0),
+                key.as_ref().map(|k| ns(k.1.from())).transpose()?,
+                key.as_ref().map(|k| ns(k.1.to())).transpose()?
+            ],
+        )?;
         let (mut brief, _) = sessions::save_in(&tx, r, at)?;
         brief.fit();
         tx.commit()?;

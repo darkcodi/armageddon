@@ -33,12 +33,14 @@ pub struct IncidentClosed {
     pub entries: Vec<Entry>,
 }
 
-const PENDING: &str = "SELECT session_id,binding,run FROM incident_sessions WHERE terminal IS NULL AND session_id>?1 ORDER BY session_id LIMIT ?2";
-const ASK:&str="SELECT a.seq,a.id IS i.ask AND r.run_id=i.run AND a.rule IS NULL AND a.kind='permission'
+const PENDING: &str = "SELECT session_id,binding,run FROM incident_sessions
+ WHERE terminal IS NULL AND session_id>?1 ORDER BY session_id LIMIT ?2";
+const ASK: &str = "SELECT a.seq,a.id IS i.ask AND r.run_id=i.run AND a.rule IS NULL
+ AND a.kind='permission' AND a.ask_key=i.search_key AND a.asked_at=i.as_of
  AND (a.answered_by IS NULL OR a.answered_by='you') FROM agent_asks a
  JOIN agent_sessions s ON s.seq=a.session_seq JOIN incident_sessions i ON i.session_id=s.id
  JOIN agent_runs r ON r.seq=a.run_seq AND r.session_seq=a.session_seq WHERE a.session_seq=?1 LIMIT 2";
-const SETTLED:&str="SELECT 1 FROM incident_sessions i JOIN agent_ledger l ON l.run_id=i.ledger
+const SETTLED: &str = "SELECT 1 FROM incident_sessions i JOIN agent_ledger l ON l.run_id=i.ledger
  WHERE i.session_id=?1 AND l.session=?2 AND l.role='investigator' AND l.most=0
  AND l.usd=0 AND l.session_total=0 AND l.estimated=0 AND l.failed=?3 AND l.charged_at>=l.at AND l.charged_at<=?4";
 
@@ -198,7 +200,14 @@ impl Store {
         if !owner(&tx, c)? {
             return Err(reject());
         }
-        let terminal:Option<[u8;32]>=tx.query_row("SELECT terminal FROM incident_sessions WHERE session_id=?1 AND binding=?2 AND run IS ?3",params![c.session.as_str(),encode(c)?,run],|r|r.get(0)).optional()?.ok_or_else(reject)?;
+        let sql = "SELECT terminal FROM incident_sessions
+ WHERE session_id=?1 AND binding=?2 AND run IS ?3";
+        let terminal: Option<[u8; 32]> = tx
+            .query_row(sql, params![c.session.as_str(), encode(c)?, run], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .ok_or_else(reject)?;
         let digest: [u8; 32] = Sha256::digest(
             serde_json::to_vec(&(end, at, r.ran_ms, &r.host)).map_err(|_| corrupt())?,
         )
@@ -293,5 +302,38 @@ impl Store {
             saved: Some(saved),
             entries,
         })
+    }
+}
+
+#[test]
+fn incident_sessions_use_only_bounded_key_and_recovery_indexes() {
+    let s = crate::store::tests::blank();
+    for (sql, index) in [
+        (PENDING, "incident_pending"),
+        (ASK, "agent_asks"),
+        (LIVE, "agent_runs"),
+        (OWNER, "PRIMARY KEY"),
+        (SETTLED, "agent_ledger"),
+        (RESERVED, "incident_ledger"),
+        (QUEUED, "incident_sessions"),
+        (USED, "requests"),
+    ] {
+        let mut stmt = s
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let plan = stmt
+            .query_map(
+                rusqlite::params_from_iter(vec![0; stmt.parameter_count()]),
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains(index) && !plan.contains("SCAN ") && !plan.contains("TEMP B-TREE"),
+            "{sql}\n{plan}"
+        );
     }
 }

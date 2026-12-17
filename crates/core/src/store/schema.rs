@@ -2446,7 +2446,7 @@ CREATE INDEX incident_ledger ON agent_ledger(session) WHERE session IS NOT NULL;
 CREATE TABLE incident_sessions (
  generation INTEGER PRIMARY KEY REFERENCES incident_intake(seq),
  session_id TEXT NOT NULL UNIQUE REFERENCES agent_sessions(id),
- binding TEXT NOT NULL,
+ binding TEXT NOT NULL CHECK(json_valid(binding)),
  run TEXT UNIQUE REFERENCES agent_runs(run_id),
  ledger TEXT UNIQUE REFERENCES agent_ledger(run_id),
  as_of INTEGER,
@@ -2464,4 +2464,20 @@ CREATE TABLE incident_sessions (
  CHECK (ask IS NULL OR request IS NOT NULL)
 ) STRICT;
 CREATE INDEX incident_pending ON incident_sessions(session_id) WHERE terminal IS NULL;
+CREATE TRIGGER incident_native_reserved BEFORE INSERT ON agent_sessions
+WHEN EXISTS(SELECT 1 FROM agent_sessions s JOIN incident_sessions i ON s.id=i.session_id
+            WHERE s.claude=NEW.claude)
+BEGIN SELECT RAISE(ABORT,'reserved incident identity'); END;
+CREATE TRIGGER incident_owner_fixed BEFORE UPDATE OF owner_digest ON incident_intake
+WHEN OLD.owner_digest IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'fixed incident owner'); END;
+CREATE TRIGGER incident_binding_fixed BEFORE UPDATE OF generation,session_id,binding ON incident_sessions
+BEGIN SELECT RAISE(ABORT,'fixed incident binding'); END;
+CREATE TRIGGER incident_plan_fixed BEFORE UPDATE OF run,ledger,as_of,request,deadline,
+ search_key,window_from,window_to ON incident_sessions WHEN OLD.run IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'fixed incident plan'); END;
+CREATE TRIGGER incident_ask_fixed BEFORE UPDATE OF ask ON incident_sessions WHEN OLD.ask IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'fixed incident permission'); END;
+CREATE TRIGGER incident_closed_once BEFORE UPDATE ON incident_sessions WHEN OLD.terminal IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'closed incident session'); END;
 "#;

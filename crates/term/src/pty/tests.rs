@@ -397,7 +397,7 @@ fn after_the_program_has_exited_close_and_drop_signal_nothing() {
 #[test]
 fn a_member_that_ignores_sighup_is_ended_after_the_program_exits() {
     let s = sh(
-        "(trap '' HUP; exec sleep 30) & echo ready; read x; exit 3",
+        "(trap '' HUP; echo ready; exec sleep 30) & read x; exit 3",
         40,
         5,
     );
@@ -538,13 +538,19 @@ fn the_group_signal_refuses_our_own_group_and_everyone() {
 
 // --- The session, not only the program's group (M6-term-session) ---
 
-/// A job that ignores SIGHUP, in a group of its own.
-const HUP_PROOF_JOB: &str = "(trap '' HUP; exec sleep 300) & echo job=$!;";
+/// Bash knows the job's id immediately. Only the job knows when it ignores
+/// SIGHUP. Split both markers so the interactive shell's echo matches neither.
+const HUP_PROOF_JOB: &str = r#"(trap '' HUP; echo ar""med; exec sleep 300) & echo jo""b=$!;"#;
+
+fn armed_job(s: &Session) -> u32 {
+    wait_for(s, "armed");
+    number(s, "job=")
+}
 
 #[test]
 fn a_job_of_its_own_is_ended_after_the_program_exits() {
     let s = bash(&format!("{HUP_PROOF_JOB} read x; exit 3"));
-    let job = number(&s, "job=");
+    let job = armed_job(&s);
     let sid = s.pid().unwrap();
     assert_ne!(job, sid);
     s.write(b"x\r".to_vec());
@@ -563,11 +569,11 @@ fn a_job_of_its_own_is_ended_after_the_program_exits() {
 
 #[test]
 fn an_interactive_bashs_job_is_ended_after_it_exits() {
-    // QA's own: `bash --norc -i`, typed. `jo""b=` keeps the needle off the echoed line.
+    // QA's own: `bash --norc -i`, typed.
     let s = run(&["--norc", "-i"], &[("PS1", "$ ")]);
     wait_for(&s, "$");
-    s.write(b"(trap '' HUP; exec sleep 300) & echo jo\"\"b=$!\r".to_vec());
-    let job = number(&s, "job=");
+    s.write(format!("{HUP_PROOF_JOB}\r").into_bytes());
+    let job = armed_job(&s);
     let sid = s.pid().unwrap();
     s.write(b"exit\r".to_vec());
     events_to_exit(&s);
@@ -585,7 +591,7 @@ fn an_interactive_bashs_job_is_ended_after_it_exits() {
 #[test]
 fn close_ends_the_program_and_its_jobs() {
     let mut s = bash(&format!("{HUP_PROOF_JOB} read x; exit 3"));
-    let job = number(&s, "job=");
+    let job = armed_job(&s);
     let sid = s.pid().unwrap();
     let started = Instant::now();
     s.close();
@@ -641,7 +647,7 @@ fn nothing_outside_the_session_is_signalled() {
     // The program exits, then a close: every path that ends a session.
     let a = bash(&format!("{HUP_PROOF_JOB} read x; exit 3"));
     let mut b = bash(&format!("{HUP_PROOF_JOB} read x; exit 3"));
-    let (job_a, job_b) = (number(&a, "job="), number(&b, "job="));
+    let (job_a, job_b) = (armed_job(&a), armed_job(&b));
     let (sid_a, sid_b) = (a.pid().unwrap(), b.pid().unwrap());
     a.write(b"x\r".to_vec());
     events_to_exit(&a);

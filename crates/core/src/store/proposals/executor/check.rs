@@ -4,12 +4,12 @@
 //!
 //! - `not_replied_since`: your own message (`actor.is_me`) in the target's thread after it;
 //! - `ticket_status`: the ticket's latest status, stated after the basis was read, is another;
-//! - `change_head_sha`: the change's latest head, stated after the basis was read, is another;
+//! - `change_head_sha`: the revision encountered a different or ambiguous head;
 //! - `exists`: the target is stored deleted.
 
-use armageddon_proto::local_api::Context;
 use armageddon_proto::local_api::bounds::MAX_LABEL_CHARS;
-use armageddon_proto::{ActionKind, Precondition, Ref, Timestamp};
+use armageddon_proto::local_api::{Context, ProposalId};
+use armageddon_proto::{ActionKind, BridgeId, FieldValue, Precondition, Ref, Timestamp};
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{Action, Finding, checked};
@@ -34,7 +34,7 @@ pub(super) fn before_sending(conn: &Connection, a: &Action) -> Result<Option<Fin
         return Ok(Some(found));
     }
     if let Some(Ok(status)) = pre.ticket_status() {
-        let basis = read_at(conn, a, &target)?;
+        let basis = read_at(conn, &a.proposal, a.revision, &a.bridge, &target, None)?;
         if let Some((at, now)) = latest(conn, a, &target, basis, STATUS)?
             && now != status.as_str()
         {
@@ -45,17 +45,11 @@ pub(super) fn before_sending(conn: &Connection, a: &Action) -> Result<Option<Fin
             )));
         }
     }
-    if let Some(Ok(head)) = pre.change_head_sha() {
-        let basis = read_at(conn, a, &target)?;
-        if let Some((at, now)) = latest(conn, a, &target, basis, HEAD)?
-            && now != head.as_str()
-        {
-            return Ok(Some(finding(
-                Precondition::ChangeHeadSha,
-                Some(now),
-                Some(at),
-            )));
-        }
+    if let Some(Ok(_)) = pre.change_head_sha()
+        && let Some((at, found)) =
+            super::super::stale::head::finding(conn, &a.proposal, a.revision)?
+    {
+        return Ok(Some(finding(Precondition::ChangeHeadSha, found, Some(at))));
     }
     if let Some(Ok(true)) = pre.exists() {
         let deleted: Option<i64> = conn
@@ -124,7 +118,6 @@ fn replied(
 
 const STATUS: &str =
     "COALESCE(json_extract(event, '$.fields.to_status'), json_extract(event, '$.fields.status'))";
-const HEAD: &str = "json_extract(event, '$.fields.head_sha')";
 
 /// The latest value `field` states about `target` after `basis`, with when.
 fn latest(
@@ -150,15 +143,24 @@ fn latest(
 }
 
 /// When the revision's basis was read: its context's object of `target` on this bridge, else
-/// the diff, else when the revision with that context was made.
-fn read_at(conn: &Connection, a: &Action, target: &Ref) -> Result<Timestamp, StoreError> {
+/// the diff, else when the revision with that context was made. For
+/// change_head_sha use the evidence that supplied the SHA (basis.rs).
+/// A later object without a head does not refresh the diff.
+pub(in crate::store::proposals) fn read_at(
+    conn: &Connection,
+    id: &ProposalId,
+    n: u32,
+    bridge: &BridgeId,
+    target: &Ref,
+    head: Option<&str>,
+) -> Result<Timestamp, StoreError> {
     let (context, made): (String, i64) = conn
         .prepare_cached(
             "SELECT context, created_at FROM revisions
              WHERE proposal_id = ?1 AND n <= ?2 AND context IS NOT NULL
              ORDER BY n DESC LIMIT 1",
         )?
-        .query_row(params![a.proposal.as_str(), a.revision], |row| {
+        .query_row(params![id.as_str(), n], |row| {
             Ok((row.get(0)?, row.get(1)?))
         })?;
     let context: Context =
@@ -166,12 +168,18 @@ fn read_at(conn: &Connection, a: &Action, target: &Ref) -> Result<Timestamp, Sto
     let object = context
         .objects
         .iter()
-        .find(|o| o.bridge == a.bridge && o.object.r#ref.as_str() == target.as_str())
+        .find(|o| &o.bridge == bridge && o.object.r#ref.as_str() == target.as_str())
+        .filter(|o| {
+            head.is_none_or(|sha| {
+                matches!(o.object.fields.get("head_sha"),
+            Some(FieldValue::String(value)) if value.as_str()==sha)
+            })
+        })
         .map(|o| o.fetched_at);
     let diff = context
         .diff
         .as_ref()
-        .filter(|d| d.bridge == a.bridge)
+        .filter(|d| &d.bridge == bridge && head.is_none_or(|sha| d.diff.head_sha.as_str() == sha))
         .map(|d| d.fetched_at);
     Ok(object.or(diff).unwrap_or_else(|| from_ns(made)))
 }

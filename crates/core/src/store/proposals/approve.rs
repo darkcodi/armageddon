@@ -55,7 +55,7 @@ fn approvable(
         return Ok(Err(Refusal::Conflict));
     }
     let stored = super::revision(conn, &row.id, *n)?;
-    if stored.payload_hash != *hash {
+    if stored.payload_hash != *hash || super::stale::head::stale(conn, row)?.is_some() {
         return Ok(Err(Refusal::Conflict));
     }
     // An older daemon may have accepted fields the card doesn't show.
@@ -285,6 +285,9 @@ impl Store {
         if let Some(refused) = unavailable(&tx, &row)? {
             return Err(refused);
         }
+        if super::stale::head::stale(&tx, &row)?.is_some() {
+            return Err(conflict(vec![row.conflict()]));
+        }
         let Kind::Action {
             bridge,
             kind,
@@ -301,6 +304,12 @@ impl Store {
             .check(bridge, kind, &params.payload)
             .map_err(invalid_all)?;
         let base = revision(&tx, &row.id, *n)?;
+        if base.preconditions.change_head_sha().is_some()
+            && crate::basis::target(kind, &base.payload)
+                != crate::basis::target(kind, &params.payload)
+        {
+            return Err(conflict(vec![row.conflict()]));
+        }
         let hash = PayloadHash::of(kind.as_str(), &params.payload, base.preconditions.as_map())
             .map_err(|e| invalid("payload", e.to_string()))?;
         let payload =
@@ -347,6 +356,9 @@ impl Store {
                 crate::basis::target(kind, &params.payload).map(|r| r.as_str().to_owned())
             ])?;
         *n = next;
+        if base.preconditions.change_head_sha().is_some() {
+            super::stale::head::bind(&tx, &row.id, next)?;
+        }
         let mut out = Executed::default();
         approve_row(&tx, &row, now, &mut out)?;
         let brief = answer(&tx, &row.id)?;

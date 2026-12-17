@@ -201,7 +201,7 @@ impl Store {
                 Some(params.key.as_str()),
                 at,
             )?;
-            go(&tx, &id, made.level, now, &mut out)?;
+            go(&tx, &id, &made, now, &mut out)?;
             tx.commit()?;
             return Ok((
                 AgentProposed {
@@ -261,7 +261,7 @@ impl Store {
             state => state.name() == StateName::Pending,
         };
         if goes {
-            go(&tx, &id, made.level, now, &mut out)?;
+            go(&tx, &id, &made, now, &mut out)?;
         }
         tx.commit()?;
         Ok((

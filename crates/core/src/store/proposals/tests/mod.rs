@@ -19,6 +19,7 @@ mod db;
 mod deferrals;
 mod edits;
 mod groups;
+mod head;
 mod inbox;
 mod invariants;
 mod lapse_watch;

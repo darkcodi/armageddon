@@ -32,6 +32,7 @@
 
 mod answers;
 mod check;
+pub(super) use check::read_at;
 mod outcomes;
 mod send;
 #[cfg(test)]

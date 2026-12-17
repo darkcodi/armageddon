@@ -5,6 +5,9 @@
 //! or reacted to, the ticket, the change. Only its own bridge says what its target is (SPEC
 //! §6.2). A new message in the thread is not a change to it; an edit or a delete is.
 //!
+//! An MR head can also advance under a different event ID, or on
+//! a duplicate. See [`head`] for the subject and sender check.
+//!
 //! Each proposal revision remembers the target event revision it saw. Its history entry in
 //! `event_revisions` appears on the very first replacement, including a tombstone. That entry's
 //! `replaced_at` is the time to show, even if the clock stood still or went backwards.
@@ -17,8 +20,9 @@
 //!   ([`back`]).
 //!
 //! Approving and `edit_and_approve` refuse a stale card (`APPROVABLE`); `proposals.recheck`
-//! redrafts it (M6). No Activity item: nothing was decided.
+//! redrafts only eligible replies (M6). Staling writes no Activity item.
 
+pub(super) mod head;
 mod upgrade;
 pub(in crate::store) use upgrade::upgrade_targets;
 
@@ -46,6 +50,13 @@ pub(super) const CHANGED: &str = "SELECT t.target, v.replaced_at FROM proposals 
 
 /// The stale state of `row`, if its target changed after its current revision was made.
 pub(super) fn changed(conn: &Connection, row: &Row) -> Result<Option<ProposalState>, StoreError> {
+    if let Some(state) = head::stale(conn, row)? {
+        return Ok(Some(state));
+    }
+    target_changed(conn, row)
+}
+
+fn target_changed(conn: &Connection, row: &Row) -> Result<Option<ProposalState>, StoreError> {
     if !matches!(row.what, Kind::Action { .. }) {
         return Ok(None);
     }
@@ -87,6 +98,7 @@ pub(super) fn ingested(
     now: jiff::Timestamp,
     out: &mut Executed,
 ) -> Result<(), StoreError> {
+    head::ingested(conn, bridge, event, now, out)?;
     if arrived != Arrived::Updated {
         return Ok(());
     }
@@ -101,7 +113,7 @@ pub(super) fn ingested(
         let Some(row) = load(conn, &id)? else {
             continue;
         };
-        let Some(stale) = changed(conn, &row)? else {
+        let Some(stale) = target_changed(conn, &row)? else {
             continue;
         };
         mark(conn, &row, &stale, now, out)?;

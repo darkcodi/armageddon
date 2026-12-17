@@ -126,7 +126,7 @@ impl Store {
             made.target
         ])?;
         add_revision(&tx, &id, 1, &made, &params.packet, author, None, at)?;
-        go(&tx, &id, made.level, now, &mut out)?;
+        go(&tx, &id, &made, now, &mut out)?;
         tx.commit()?;
         Ok((
             Proposed {
@@ -148,6 +148,7 @@ pub(super) struct Made {
     pub about: Option<Actor>,
     pub place: Option<Location>,
     pub level: Level,
+    tracks_head: bool,
     pub target: Option<String>,
 }
 
@@ -213,6 +214,7 @@ pub(super) fn make(
     )
     .map_err(|e| invalid("payload", e.to_string()))?;
     let payload = jcs::to_string(&params.payload).map_err(|e| invalid("payload", e.to_string()))?;
+    let tracks_head = preconditions.change_head_sha().is_some();
     let preconditions = jcs::to_string(&Value::Object(preconditions.as_map().clone()))
         .map_err(|e| invalid("context", e.to_string()))?;
     let (about, place) = party(tx, &params.bridge, &params.kind, &params.payload, &context)?;
@@ -229,6 +231,7 @@ pub(super) fn make(
         about,
         place,
         level: decided.level,
+        tracks_head,
         target: basis::target(&params.kind, &params.payload).map(|r| r.as_str().to_owned()),
     })
 }
@@ -264,6 +267,9 @@ pub(super) fn add_revision(
         at,
         agent_key
     ])?;
+    if made.tracks_head {
+        super::stale::head::bind(tx, id, n)?;
+    }
     crate::store::attention::sources(tx, id, &made.context)
 }
 
@@ -272,11 +278,14 @@ pub(super) fn add_revision(
 pub(super) fn go(
     tx: &Connection,
     id: &ProposalId,
-    level: Level,
+    made: &Made,
     now: jiff::Timestamp,
     out: &mut Executed,
 ) -> Result<(), CallError> {
-    match level {
+    if made.tracks_head && super::stale::head::mark_if_needed(tx, id, now, out)? {
+        return Ok(());
+    }
+    match made.level {
         Level::Ask | Level::Never => {}
         Level::Countdown { seconds } => {
             let row = load_or_not_found(tx, id)?;

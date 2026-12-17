@@ -5,7 +5,7 @@
 /// Every step, in order. `MIGRATIONS.len()` is the version this build writes.
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
-    V22, V23, V24, V25, V26, V27, V28, V29,
+    V22, V23, V24, V25, V26, V27, V28, V29, V30,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -1678,4 +1678,33 @@ CREATE TABLE suggestion_members (
   PRIMARY KEY(receipt, position),
   UNIQUE(receipt, proposal_id)
 ) STRICT, WITHOUT ROWID;
+"#;
+
+/// V30. The newest source time of a head report on this registration.
+/// A null SHA is a tie between different heads. Keep the first contrary
+/// evidence on each affected revision even when the head later returns.
+const V30: &str = r#"
+CREATE TABLE change_heads (
+  bridge_id   TEXT NOT NULL REFERENCES bridges(bridge_id) ON DELETE CASCADE,
+  subject     TEXT NOT NULL,
+  link_source BLOB NOT NULL,
+  occurred_at INTEGER NOT NULL,
+  sha         TEXT,
+  seen_at     INTEGER NOT NULL,
+  last_other_at INTEGER,
+  PRIMARY KEY (bridge_id, subject)
+) STRICT;
+CREATE TABLE proposal_heads (
+  proposal_id TEXT NOT NULL,
+  n           INTEGER NOT NULL,
+  sha         TEXT NOT NULL,
+  fetched_at  INTEGER NOT NULL,
+  changed_at  INTEGER,
+  found       TEXT,
+  stale_at    INTEGER,
+  PRIMARY KEY (proposal_id,n),
+  FOREIGN KEY (proposal_id,n) REFERENCES revisions(proposal_id,n)
+) STRICT;
+CREATE INDEX proposals_on_change ON proposals(bridge_id,target)
+  WHERE kind IN ('change.comment','change.approve') AND orphaned=0;
 "#;

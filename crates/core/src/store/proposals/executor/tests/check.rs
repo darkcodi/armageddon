@@ -197,8 +197,49 @@ fn a_change_with_a_new_head_stops_its_comment() {
     };
     let new = "b52d0f3a1c7e4d2f8b6a9c0e1d3f5a7b9c2e4f60";
     let mut store = world();
+    // Evidence already known at proposal time must block even reservation.
     ingest(&mut store, "gitlab", pushed("2026-12-15T11:00:00Z", new));
-    let (id, out) = approve_card(&mut store, 2);
+    let id = store
+        .propose(
+            &dev(&previews()[2], "behind"),
+            &Author::Dev,
+            &Accept,
+            t("11:18"),
+        )
+        .unwrap()
+        .0
+        .proposal;
+    assert!(matches!(card(&store, &id), ProposalState::Stale { .. }));
+    assert!(
+        store
+            .approve(&approve_params(&store, &id), t("11:24"))
+            .is_err()
+    );
+
+    // Between reservation and dispatch: suppress this Post and keep
+    // the original daemon finding on the next send check.
+    let mut store = world();
+    let (id, first) = approve_card(&mut store, 2);
+    let [
+        Effect::Post {
+            key, call, bridge, ..
+        },
+    ] = first.effects.as_slice()
+    else {
+        panic!()
+    };
+    assert!(store.action_call_current(bridge, key, *call, true).unwrap());
+    ingest(&mut store, "gitlab", pushed("2026-12-15T11:00:00Z", new));
+    assert!(!store.action_call_current(bridge, key, *call, true).unwrap());
+    store
+        .post_answered(
+            key,
+            *call,
+            PostAnswer::NotDelivered("before dispatch".into()),
+            at("11:24", 1),
+        )
+        .unwrap();
+    let out = store.bridge_hello(bridge, at("11:24", 2)).unwrap();
     let (precondition, found) = not_sent(&store, &id, &out);
     assert_eq!(precondition, "change_head_sha");
     assert_eq!(found.as_deref(), Some(new));

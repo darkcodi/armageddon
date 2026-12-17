@@ -175,6 +175,8 @@ fn run_steps(conn: &mut Connection, check: bool, known: i64) -> Result<(), Store
             proposals::upgrade_countdowns(&tx)?;
         } else if done == 25 && (1..24).contains(&found) {
             proposals::review_legacy_approvals(&tx)?;
+        } else if done == 30 {
+            proposals::upgrade_heads(&tx)?;
         }
         tx.pragma_update(None, "user_version", done)?;
     }

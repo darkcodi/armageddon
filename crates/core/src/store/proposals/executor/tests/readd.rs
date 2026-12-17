@@ -219,7 +219,13 @@ fn only_the_current_calls_exact_permit_can_dispatch() {
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert_eq!(plans.len(), 3);
+    assert_eq!(plans.len(), 4);
+    assert!(
+        plans
+            .iter()
+            .any(|p| p.contains("proposal_heads") && p.contains("n=?")),
+        "{plans:?}"
+    );
     assert!(
         plans.iter().all(|plan| plan.starts_with("SEARCH ")),
         "{plans:?}"

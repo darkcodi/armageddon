@@ -6,7 +6,7 @@
 use armageddon_proto::local_api::{Context, ProposalId, ProposalState};
 use rusqlite::{Connection, params};
 
-use super::{Executed, StoreError, changed, checked, load, mark};
+use super::{Executed, StoreError, checked, load, mark, target_changed};
 use crate::store::time::to_ns;
 
 /// Only a target with replacements needs its context decoded. A manual
@@ -99,7 +99,7 @@ pub(in crate::store) fn upgrade_targets(conn: &Connection) -> Result<(), StoreEr
         let Some(row) = load(conn, &id)? else {
             continue;
         };
-        let Some(stale @ ProposalState::Stale { since, .. }) = changed(conn, &row)? else {
+        let Some(stale @ ProposalState::Stale { since, .. }) = target_changed(conn, &row)? else {
             return Err(StoreError::decode("target revision", "missing replacement"));
         };
         mark(conn, &row, &stale, since.into(), &mut Executed::default())?;

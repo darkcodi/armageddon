@@ -239,9 +239,16 @@ impl Pending {
     }
 }
 
+// The receiver may immediately drop its own Parked and try to recover the
+// checkout, even on an error. Only the caller's lock should remain by then.
+fn hand_back(worker: Parked, notify: impl FnOnce()) {
+    drop(worker);
+    notify();
+}
+
 impl Receipt {
     /// The writer must have ruled out a surviving editor. Keep the same
-    /// exclusive lock through cancellation until the blocking worker exits.
+    /// exclusive lock through cancellation until the worker finishes checking.
     pub async fn changes(
         &self,
         root: &Path,
@@ -310,7 +317,9 @@ impl Receipt {
                 time_left(deadline)?;
                 Ok(Changes { identity, files })
             })();
-            let _ = tx.send(result);
+            hand_back(parked, || {
+                let _ = tx.send(result);
+            });
         });
         tokio::time::timeout_at(deadline.into(), rx)
             .await
@@ -390,6 +399,26 @@ fn hunk(old: &[u8], new: &[u8], left: &mut usize) -> Result<Vec<Line>> {
         push(line, prior, Some(i))?;
     }
     Ok(lines)
+}
+
+#[test]
+fn capture_releases_only_the_worker_lock_before_notification() -> Result<()> {
+    use std::{fs::File, sync::Arc};
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join("lock");
+    let owner = Arc::new(super::lock(File::create(&file)?)?);
+    let worker = Parked {
+        lock: owner.clone(),
+        cwd: dir.path().into(),
+    };
+    let next = File::open(file)?;
+    // Run the receiver's first actions synchronously inside the notification.
+    hand_back(worker, || {
+        assert!(next.try_lock().is_err());
+        drop(owner);
+        assert!(next.try_lock().is_ok(), "worker still owns the checkout");
+    });
+    Ok(())
 }
 
 #[test]

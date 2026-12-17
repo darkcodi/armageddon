@@ -56,6 +56,11 @@ pub(super) struct Recent {
 }
 
 impl Recent {
+    #[cfg(test)]
+    pub(super) fn settled(&self) -> bool {
+        !self.busy && (self.loaded || self.note.is_some())
+    }
+
     fn reset(&mut self, owner: Option<Owner>) {
         *self = Self {
             epoch: self.epoch.wrapping_add(1),

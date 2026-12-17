@@ -3060,8 +3060,14 @@ mod tests {
         let form = view.read_with(cx, |v, _| v.forms.get(&id("slack")).cloned());
         let form = form.expect("Slack's page made its form");
         until(&form, cx, |f| matches!(f.load, Load::Unreadable(_))).await;
-        // Settle both socket replies before any test advances the virtual timeout clock.
+        // Settle all page reads before advancing the virtual timeout clock.
         until(&store, cx, |s| s.coverage(&id("slack")).is_some()).await;
+        until(&view, cx, |v| v.recent.settled()).await;
+        // These tests advance minutes in one step. The independent page
+        // refresh would send a real socket read for Recent at 30 s, then
+        // expire it at 40 s without letting the peer run. Keep the form's
+        // retry and the client's timeouts running on their original clocks.
+        view.update(cx, |v, _| v._ticking = gpui::Task::ready(()));
         cx.run_until_parked();
         let open = Open {
             dir,
@@ -3248,6 +3254,8 @@ mod tests {
                 .advance_clock(std::time::Duration::from_millis(250));
             until(&open.store, cx, |s| s.client().live()).await;
         }
+        until(&open.view, cx, |v| v.recent.settled()).await;
+        cx.run_until_parked();
     }
 
     /// QA e420403/01: a hung daemon gets one read, however long it hangs. Once it answers
@@ -3316,6 +3324,7 @@ mod tests {
         wait(cx, 20);
         assert!(open.form.read_with(cx, |f, _| f.timed_out));
         resume(&open, cx).await;
+        open.daemon.silence("bridges.recent");
         wait(cx, 9);
         assert_eq!(reads(&open, cx), 2, "the tick due at 30 s is gone");
         wait(cx, 21);
@@ -3344,6 +3353,7 @@ mod tests {
                 .read_with(cx, |f, _| !f.timed_out && !f.tick_pending)
         );
         assert_eq!(reads(&open, cx), 2, "opening the page asks again");
+        open.daemon.silence("bridges.recent");
         wait(cx, 90);
         assert_eq!(
             open.store.read_with(cx, |s, _| s

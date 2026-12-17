@@ -58,10 +58,7 @@ async fn open(
 }
 impl Open {
     async fn done(&self, cx: &mut VisualTestContext) {
-        until(&self.view, cx, |v| {
-            !v.recent.busy && (v.recent.loaded || v.recent.note.is_some())
-        })
-        .await;
+        until(&self.view, cx, |v| v.recent.settled()).await;
         cx.run_until_parked();
     }
     fn calls(&self, method: &str) -> Vec<Value> {

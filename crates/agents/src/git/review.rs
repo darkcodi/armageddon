@@ -343,7 +343,7 @@ pub async fn create(
 /// Keep until this run's last reader has exited. Dropping releases only its
 /// lock. The next run must prove both identities and the contents again.
 pub struct Lease {
-    _lock: File,
+    _lock: CheckoutLock,
     cwd: PathBuf,
     pub run: RunRef,
 }
@@ -354,8 +354,34 @@ impl Lease {
     }
 }
 
+// A concurrent fork can hold another descriptor for the same open file
+// until exec. Explicitly unlock on all exits, including failed seal checks.
+struct CheckoutLock(File);
+
+impl Drop for CheckoutLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_descriptor_inherited_until_exec_cannot_extend_the_lease() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("lock");
+    let file = File::create(&path)?;
+    file.try_lock()?;
+    let inherited = file.try_clone()?;
+    let next = File::open(&path)?;
+    assert!(next.try_lock().is_err());
+    drop(CheckoutLock(file));
+    next.try_lock()?;
+    drop(inherited);
+    Ok(())
+}
+
 impl Receipt {
-    fn lock(&self, data: &Path) -> Result<(PathBuf, File)> {
+    fn lock(&self, data: &Path) -> Result<(PathBuf, CheckoutLock)> {
         let dir = path(data, &self.binding.session);
         private(&data.join("worktrees"))?;
         if owner(&dir)? != self.owner {
@@ -363,7 +389,8 @@ impl Receipt {
         }
         let lock = regular(&dir.join("lock"))?;
         lock.try_lock().map_err(|_| Error::Busy)?;
-        if lock.metadata()?.ino() != dir.join("lock").symlink_metadata()?.ino()
+        let lock = CheckoutLock(lock);
+        if lock.0.metadata()?.ino() != dir.join("lock").symlink_metadata()?.ino()
             || owner(&dir)? != self.owner
             || Seal::of(&dir, &self.binding, Instant::now() + TIME)? != self.seal
         {

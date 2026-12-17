@@ -529,6 +529,28 @@ fn typing_an_answer_keeps_the_review_closed(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn focus_explains_when_the_group_can_be_reviewed_again(cx: &mut TestAppContext) {
+    let mut m = many();
+    let mut summary = m.mixed_focus();
+    let (r, cx) = setup(m, cx);
+    open(&r, cx);
+    wait_for(&r, cx, "approve-all");
+    r.push(json!({"change":"summary","summary":summary}), cx);
+    let message = "Focus is holding decisions in this group. Review the group when Focus ends.";
+    assert_eq!(issue(&r, cx), message);
+    more::click(cx, "held");
+    assert_eq!(issue(&r, cx), message);
+    assert!(cx.debug_bounds(PAY).is_none());
+    assert_eq!(r.sent("autonomy.get").len(), 2);
+    summary.as_object_mut().unwrap().remove("focus");
+    r.push(json!({"change":"summary","summary":summary}), cx);
+    assert!(!issue(&r, cx).contains("Focus"));
+    open(&r, cx);
+    wait_for(&r, cx, "approve-all");
+    no_send(&r);
+}
+
+#[gpui::test]
 fn a_held_member_cannot_join_even_after_revealing_the_rows(cx: &mut TestAppContext) {
     let (r, cx) = ready(cx);
     let mut summary = serde_json::to_value(cards().api.inbox.unwrap().summary).unwrap();

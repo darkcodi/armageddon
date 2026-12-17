@@ -48,6 +48,27 @@ impl Many {
         }
     }
 
+    /// Two members of PAY-42 break through Focus. The third stays held.
+    pub fn mixed_focus(&mut self) -> Value {
+        let flag = self.inbox["rows"][0]["breaks_through"].clone();
+        for row in &mut self.inbox["rows"].as_array_mut().unwrap()[1..=2] {
+            row["breaks_through"] = flag.clone();
+            let p = self
+                .details
+                .iter_mut()
+                .find(|p| p.brief.id.as_str() == row["id"])
+                .unwrap();
+            p.brief.breaks_through = Some(serde_json::from_value(flag.clone()).unwrap());
+        }
+        let mut summary = self.inbox.clone();
+        summary.as_object_mut().unwrap().remove("rows");
+        summary.as_object_mut().unwrap().remove("asks");
+        summary["focus"] = serde_json::json!({
+            "started_at":"2026-12-15T11:24:00Z", "until":"2026-12-15T13:24:00Z", "held":51
+        });
+        summary
+    }
+
     pub fn broadcast(&mut self) {
         use armageddon_proto::local_api::{bounds::gist, proposals::What};
         let p = self

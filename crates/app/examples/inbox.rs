@@ -63,7 +63,25 @@ fn main() {
         if std::env::args().any(|a| a == "--broadcast") {
             many.broadcast();
         }
-        many.serve(&fake);
+        if std::env::args().any(|a| a == "--focus") {
+            use armageddon_proto::local_api::wire::encode_line;
+            let summary = many.mixed_focus();
+            let auth = many.auth.clone();
+            many.serve(&fake);
+            // Start Focus after the last read in the first group review.
+            let reads = std::sync::atomic::AtomicUsize::new(0);
+            fake.handle("autonomy.get", move |r| {
+                let mut pushes = vec![];
+                if reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+                    let push = json!({"topic":"inbox","seq":5121,
+                        "data":{"change":"summary","summary":summary}});
+                    pushes.push(encode_line(&push).ok()?);
+                }
+                Some((Response::ok(r.id, &auth).ok()?, pushes))
+            });
+        } else {
+            many.serve(&fake);
+        }
         if std::env::args().any(|a| a == "--unavailable") {
             fake.answer_with(
                 "autonomy.get",

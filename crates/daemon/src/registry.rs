@@ -20,7 +20,7 @@
 
 mod generations;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fmt;
 use std::io;
@@ -608,10 +608,15 @@ impl Registry {
             Mode::Url(_) => None,
         };
         let checked = self.check_mode(changed.mode, old_spec)?;
-        let had_secrets =
-            old_spec.is_some_and(|s| s.env.iter().any(|v| v.value == EnvValue::Secret));
+        let declared: BTreeSet<_> = old_spec
+            .into_iter()
+            .flat_map(|s| &s.env)
+            .filter(|v| v.value == EnvValue::Secret)
+            .map(|v| &v.name)
+            .collect();
         let command = matches!(checked.mode, Mode::Command(_));
-        let must_read = had_secrets || !checked.given.is_empty() || (command && old.enabled);
+        let must_read =
+            !declared.is_empty() || !checked.given.is_empty() || (command && old.enabled);
         let (item, pending) = if must_read {
             // A failed edit must not change the running bridge's status.
             let old_item = if review.is_some() {
@@ -644,7 +649,10 @@ impl Registry {
                 };
                 env.insert(name, value.clone());
             }
-            let changed = env != old_item.env;
+            // Activation requires a stage when declarations change, even if
+            // the removed value was already missing from the keyring. After
+            // resolving kept values, env has exactly the new secret names.
+            let changed = env != old_item.env || declared.into_iter().ne(env.keys());
             let item = BridgeSecrets {
                 token: old_item.token,
                 env,

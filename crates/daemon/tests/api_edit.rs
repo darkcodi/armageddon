@@ -508,3 +508,90 @@ async fn editing_cannot_adopt_a_different_token_or_guess_a_missing_value() {
     assert!(h.token("wiki") == token && selected(&h).env["SOURCE"].expose() == NEW);
     h.stop_now().await;
 }
+
+#[tokio::test]
+async fn removing_the_last_missing_secret_stages_the_same_token() {
+    let (h, mut app, v) = setup().await;
+    app.ok("bridges.register", original()).await;
+    let old = h.keyring_user("wiki");
+    let mut item = selected(&h);
+    item.env.clear();
+    h.secrets.set(&old, &item.to_json()).unwrap();
+
+    let writes = v.counts().1;
+    let change = review(&mut app, cmd("Fixed", json!([]))).await;
+    edited(&mut app, change).await;
+    assert_eq!(v.counts().1, writes + 1);
+    assert!(h.keyring_user("wiki") != old);
+    let fixed = selected(&h);
+    assert!(fixed.token == item.token && fixed.env.is_empty());
+    assert!(connection(&mut app).await["process_started_at"].is_string());
+    h.stop_now().await;
+}
+
+#[tokio::test]
+async fn removing_one_missing_secret_is_retryable_and_keeps_the_others_across_restart() {
+    let (mut h, mut app, v) = setup().await;
+    let vars = json!([
+        {"name":"SOURCE","secret":true,"value":OLD},
+        {"name":"EXTRA","secret":true,"value":NEW},
+        {"name":"ANOTHER","secret":true,"value":PRIVATE}
+    ]);
+    app.ok("bridges.register", cmd("Original", vars)).await;
+    let old = h.keyring_user("wiki");
+    let mut item = selected(&h);
+    item.env.remove("SOURCE").unwrap();
+    h.secrets.set(&old, &item.to_json()).unwrap();
+    drop(app);
+    h.restart().await;
+    let mut app = h.app().await;
+    let keep = json!([{"name":"EXTRA","secret":true},{"name":"ANOTHER","secret":true}]);
+    let change = review(&mut app, cmd("Fixed", keep.clone())).await;
+    let writes = v.counts().1;
+    v.fail_set.store(true, SeqCst);
+    let error = refused(&mut app, change.clone(), "unavailable").await;
+    assert_eq!(error["keyring"], "failed");
+    assert_eq!(v.counts().1, writes + 1);
+    assert!(h.keyring_user("wiki") == old);
+    assert_eq!(revision(&mut app).await, change["revision"]);
+    let before = connection(&mut app).await;
+    assert_eq!(before["name"], "Original");
+    assert_eq!(before["mode"]["env"].as_array().unwrap().len(), 3);
+    assert!(before.get("process_started_at").is_none());
+
+    v.fail_set.store(false, SeqCst);
+    edited(&mut app, change).await;
+    let user = h.keyring_user("wiki");
+    assert!(user != old);
+    assert_eq!(v.counts().1, writes + 2);
+    let fixed = selected(&h);
+    assert!(fixed.token == item.token && fixed.env == item.env);
+    assert!(connection(&mut app).await["process_started_at"].is_string());
+
+    // The declaration set now matches. Reordering it requires no credential write.
+    let mut reordered = keep;
+    reordered.as_array_mut().unwrap().reverse();
+    let same = review(&mut app, cmd("Fixed", reordered)).await;
+    edited(&mut app, same).await;
+    assert_eq!(v.counts().1, writes + 2);
+    drop(app);
+    h.restart().await;
+    let mut app = h.app().await;
+    until("repaired command running", async || {
+        connection(&mut app).await["process_started_at"].is_string()
+    })
+    .await;
+    let after = connection(&mut app).await;
+    assert_eq!(after["name"], "Fixed");
+    assert_eq!(
+        after["mode"]["env"],
+        json!([
+            {"name":"ANOTHER","secret":true,"value":null},
+            {"name":"EXTRA","secret":true,"value":null}
+        ])
+    );
+    assert!(h.keyring_user("wiki") == user);
+    let restored = selected(&h);
+    assert!(restored.token == item.token && restored.env == item.env);
+    h.stop_now().await;
+}

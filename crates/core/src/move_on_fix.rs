@@ -28,6 +28,20 @@ pub struct Draft {
     pub objects: Vec<ContextObject>,
 }
 
+/// Require the checked Jira action and both ticket preconditions even before
+/// starting the first read. Recheck when building the draft.
+pub(crate) fn destination(hello: &Hello) -> Option<&Account> {
+    let account = readable(hello, "jira")?;
+    let action = hello
+        .action_kinds
+        .iter()
+        .find(|k| k.kind.as_str() == "ticket.transition")?;
+    ["exists", "ticket_status"]
+        .iter()
+        .all(|name| action.preconditions.iter().any(|p| p.as_str() == *name))
+        .then_some(account)
+}
+
 fn readable<'a>(hello: &'a Hello, system: &str) -> Option<&'a Account> {
     if hello.system.as_str() != system
         || !matches!(hello.state, BridgeState::Ok | BridgeState::Degraded)
@@ -206,18 +220,11 @@ impl<'a> Fix<'a> {
         ticket: &ContextObject,
         at: Timestamp,
     ) -> Option<Draft> {
-        let account = readable(jira, "jira")?;
-        let action = jira
-            .action_kinds
-            .iter()
-            .find(|k| k.kind.as_str() == "ticket.transition")?;
+        let account = destination(jira)?;
         let fields = ticket.object.fields.ticket().ok()?;
         if !self.current(change)
             || ticket.bridge == change.bridge
             || &ticket.object.r#ref != self.ticket
-            || !["exists", "ticket_status"]
-                .iter()
-                .all(|name| action.preconditions.iter().any(|p| p.as_str() == *name))
             || fields.status?.as_str() != "In Progress"
             || !own(account, fields.assignee?.as_str())
         {

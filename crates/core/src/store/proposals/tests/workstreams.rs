@@ -27,6 +27,7 @@ use crate::effects::{Effect, Ended, Executed};
 use crate::store::WATCH_LIFE;
 
 mod create;
+mod fixes;
 mod shown;
 
 fn ts(hm: &str) -> Timestamp {

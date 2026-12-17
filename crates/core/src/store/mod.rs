@@ -15,6 +15,7 @@ mod attention;
 mod bridges;
 mod briefings;
 mod events;
+mod fixes;
 mod lapses;
 mod proposals;
 mod report;
@@ -52,6 +53,7 @@ pub use bridges::keyring::{
 };
 pub use bridges::{CommandSpec, EnvValue, EnvVar, Mode, Registration};
 pub use events::{EventsReceipt, Revision, StoredEvent};
+pub use fixes::FixLink;
 pub use lapses::{BridgeLag, FLAP_NS};
 pub use proposals::{
     AgentProposed, Approved, AskContext, CallError, MAX_ASK_CONTEXT_BYTES, PayloadCheck,

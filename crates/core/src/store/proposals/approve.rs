@@ -58,6 +58,7 @@ fn approvable(
     let stored = super::revision(conn, &row.id, *n)?;
     if stored.payload_hash != *hash
         || super::stale::head::stale(conn, row)?.is_some()
+        || super::push::cause(conn, &row.id)?.is_some()
         || (kind.as_str() == "ticket.transition" && super::fixes::retired(conn, &row.id)?)
     {
         return Ok(Err(Refusal::Conflict));
@@ -168,13 +169,19 @@ pub(super) fn send_approved(
             approved_at: Some(approval.at),
         }),
     };
-    let value = serde_json::to_value(&request).map_err(|e| StoreError::decode("action", e))?;
-    // The payload and preconditions were stored in JCS, so they have a canonical form.
-    let body = jcs::to_string(&value).map_err(|e| StoreError::decode("action", e))?;
+    let local = kind.local().is_some();
+    // The payload and preconditions were stored in JCS, so they have a canonical form. A local
+    // action runs its payload alone: nothing of it goes to the bridge.
+    let body = if local {
+        jcs::to_string(&request.payload).map_err(|e| StoreError::decode("action", e))?
+    } else {
+        let value = serde_json::to_value(&request).map_err(|e| StoreError::decode("action", e))?;
+        jcs::to_string(&value).map_err(|e| StoreError::decode("action", e))?
+    };
     conn.prepare_cached(
         "INSERT INTO actions
-           (idempotency_key, proposal_id, revision, bridge_id, body, state, reserved_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, 'reserved', ?6)",
+           (idempotency_key, proposal_id, revision, bridge_id, body, state, reserved_at, local)
+         VALUES (?1, ?2, ?3, ?4, ?5, 'reserved', ?6, ?7)",
     )?
     .execute(params![
         key.as_str(),
@@ -182,7 +189,8 @@ pub(super) fn send_approved(
         n,
         bridge.as_str(),
         body.as_bytes(),
-        ns(Timestamp::from(now))?
+        ns(Timestamp::from(now))?,
+        local
     ])?;
 
     let state = ProposalState::Sending {
@@ -217,6 +225,10 @@ fn approve_row(
     };
     if kind.as_str() == "message.send" && guard::changed(conn, &row.id, now)?.is_some() {
         return Err(conflict(vec![row.conflict()]));
+    }
+    // A local kind waits for each approval: never a countdown, whatever its level says.
+    if kind.local().is_some() {
+        return reserve(conn, row, Approver::You, now, out);
     }
     if let ProposalState::CountingDown { approval, .. } = &row.state {
         countdown::withdraw(
@@ -291,6 +303,9 @@ impl Store {
         let mut row = load_or_not_found(&tx, &params.id)?;
         if let Some(refused) = unavailable(&tx, &row)? {
             return Err(refused);
+        }
+        if local(&row) {
+            return Err(invalid_all(vec![alone("id")]));
         }
         if super::stale::head::stale(&tx, &row)?.is_some() || super::fixes::retired(&tx, &row.id)? {
             return Err(conflict(vec![row.conflict()]));
@@ -412,6 +427,10 @@ impl Store {
         let mut conflicts = Vec::new();
         let mut fields = Vec::new();
         for (i, (item, row)) in params.items.iter().zip(&rows).enumerate() {
+            if local(row) {
+                fields.push(alone(&format!("items[{i}].id")));
+                continue;
+            }
             match approvable(&tx, row, item.revision, &item.payload_hash)? {
                 Ok(_) => {}
                 Err(Refusal::Suggestion) => suggestions.push(Problem::new(
@@ -436,6 +455,15 @@ impl Store {
         }
         approve_rows(tx, &rows, now)
     }
+}
+
+/// Whether `row` is a local kind's: approved on its own, never in a group or with an edit.
+pub(super) fn local(row: &Row) -> bool {
+    matches!(&row.what, Kind::Action { kind, .. } if kind.local().is_some())
+}
+
+pub(super) fn alone(path: &str) -> Problem {
+    Problem::new(path, "git.push is approved on its own, exactly as proposed")
 }
 
 /// Both group calls finish here, only after validating the entire list.

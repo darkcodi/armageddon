@@ -11,9 +11,40 @@ pub(super) fn through_v24(path: &std::path::Path) {
     crate::store::migrate(&mut conn, 24).unwrap();
 }
 
+macro_rules! undo_v45 {
+    () => {
+        "DROP TRIGGER autonomy_coder_removed;
+DROP TRIGGER autonomy_coder_added;
+DROP TRIGGER push_problem;
+DROP TRIGGER push_disabled;
+DROP TABLE push_invalidations;
+DROP TRIGGER local_calls_stay;
+DROP TRIGGER local_push_kept_local;
+DROP TRIGGER local_push_is_local;
+DROP TRIGGER local_answered_once;
+DROP TRIGGER local_pushed_once;
+DROP INDEX local_wakes;
+DROP TABLE local_calls;
+DROP TRIGGER pushes_stay;
+DROP TRIGGER pushes_fixed;
+DROP TRIGGER pushes_of_git_push;
+DROP INDEX pushes_by_coder;
+DROP INDEX pushes_by_session;
+DROP INDEX pushes_by_change;
+DROP TABLE pushes;
+DROP TRIGGER actions_local_fixed;
+DROP TRIGGER actions_local;
+ALTER TABLE actions DROP COLUMN local;
+PRAGMA user_version = 44;"
+    };
+}
+pub(super) const UNDO_V45: &str = undo_v45!();
+
 macro_rules! undo_v44 {
     () => {
-        "DROP TRIGGER coder_unwatched;
+        concat!(
+            undo_v45!(),
+            "DROP TRIGGER coder_unwatched;
 DROP TRIGGER coder_redeclared;
 DROP TRIGGER coder_declared;
 DROP TRIGGER coder_events;
@@ -26,6 +57,7 @@ DROP TABLE coder_projects;
 DROP TRIGGER rotate_coder;
 DROP TABLE coder_epoch;
 PRAGMA user_version = 43;"
+        )
     };
 }
 pub(super) const UNDO_V44: &str = undo_v44!();

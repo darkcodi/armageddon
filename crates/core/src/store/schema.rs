@@ -6,7 +6,7 @@
 pub const MIGRATIONS: &[&str] = &[
     V1, V2, V3, V4, V5, V6, V7, V8, V9, V10, V11, V12, V13, V14, V15, V16, V17, V18, V19, V20, V21,
     V22, V23, V24, V25, V26, V27, V28, V29, V30, V31, V32, V33, V34, V35, V36, V37, V38, V39, V40,
-    V41, V42, V43, V44,
+    V41, V42, V43, V44, V45,
 ];
 
 /// The versions whose step rebuilds a table others refer to, by SQLite's twelve steps
@@ -2694,4 +2694,109 @@ BEGIN
  UPDATE coder_projects SET problem='missing_scope'
  WHERE bridge_id=OLD.bridge_id AND scope=OLD.scope AND problem IS NULL;
 END;
+"#;
+
+/// V45. A Coder fix is published by two approvals. `git.push` is an ordinary
+/// proposal and action of the coder project's bridge, never sent to it: the
+/// executor runs its local calls from `local_calls`. A Push is started once per
+/// approval. Only a read of the remote's ref settles a lost answer.
+/// A push adds one commit to its merge request's source branch, under a lease
+/// at its parent: a moved head stales it as it stales a review card.
+const V45: &str = r#"
+ALTER TABLE actions ADD COLUMN local INTEGER NOT NULL DEFAULT 0 CHECK(local IN (0,1));
+CREATE TRIGGER actions_local BEFORE INSERT ON actions
+WHEN NEW.local IS NOT ((SELECT kind FROM proposals WHERE id=NEW.proposal_id)='git.push')
+BEGIN SELECT RAISE(ABORT,'only git.push is a local action'); END;
+CREATE TRIGGER actions_local_fixed BEFORE UPDATE OF local ON actions
+BEGIN SELECT RAISE(ABORT,'a reserved action is never changed'); END;
+
+CREATE TABLE pushes (
+ proposal_id TEXT PRIMARY KEY REFERENCES proposals(id),
+ bridge_id TEXT NOT NULL,
+ coder_id TEXT NOT NULL,
+ session TEXT NOT NULL,
+ project TEXT NOT NULL,
+ change TEXT NOT NULL,
+ pipeline TEXT NOT NULL,
+ base TEXT NOT NULL,
+ new TEXT NOT NULL,
+ branch TEXT NOT NULL,
+ remote TEXT NOT NULL,
+ evidence_at INTEGER NOT NULL,
+ created_at INTEGER NOT NULL,
+ stale_at INTEGER,
+ stale_why TEXT CHECK(stale_why IN
+  ('pipeline','closed','merged','disabled','problem','checkout')),
+ CHECK((stale_at IS NULL)=(stale_why IS NULL))
+) STRICT;
+CREATE INDEX pushes_by_change ON pushes(bridge_id,change) WHERE stale_at IS NULL;
+CREATE INDEX pushes_by_session ON pushes(session);
+CREATE INDEX pushes_by_coder ON pushes(coder_id) WHERE stale_at IS NULL;
+CREATE TRIGGER pushes_of_git_push BEFORE INSERT ON pushes
+WHEN NOT EXISTS(SELECT 1 FROM proposals WHERE id=NEW.proposal_id
+ AND kind='git.push' AND bridge_id=NEW.bridge_id)
+BEGIN SELECT RAISE(ABORT,'a push is its own git.push proposal'); END;
+-- Only the first cause is kept.
+CREATE TRIGGER pushes_fixed BEFORE UPDATE ON pushes
+WHEN OLD.stale_at IS NOT NULL OR NEW.stale_at IS NULL
+ OR NEW.proposal_id IS NOT OLD.proposal_id OR NEW.bridge_id IS NOT OLD.bridge_id
+ OR NEW.coder_id IS NOT OLD.coder_id
+ OR NEW.session IS NOT OLD.session OR NEW.project IS NOT OLD.project
+ OR NEW.change IS NOT OLD.change OR NEW.pipeline IS NOT OLD.pipeline
+ OR NEW.base IS NOT OLD.base OR NEW.new IS NOT OLD.new OR NEW.branch IS NOT OLD.branch
+ OR NEW.remote IS NOT OLD.remote OR NEW.evidence_at IS NOT OLD.evidence_at
+ OR NEW.created_at IS NOT OLD.created_at
+BEGIN SELECT RAISE(ABORT,'a push is what it was drafted as'); END;
+CREATE TRIGGER pushes_stay BEFORE DELETE ON pushes
+BEGIN SELECT RAISE(ABORT,'a push is kept'); END;
+
+CREATE TABLE local_calls (
+ idempotency_key TEXT PRIMARY KEY REFERENCES actions(idempotency_key),
+ n INTEGER NOT NULL DEFAULT 0 CHECK(n>=0),
+ calling TEXT CHECK(calling IN ('push','remote_ref')),
+ wake_at INTEGER,
+ misses INTEGER NOT NULL DEFAULT 0,
+ reads INTEGER NOT NULL DEFAULT 0,
+ pushed_at INTEGER,
+ answer TEXT CHECK(answer IN ('pushed','stale_lease','refused','lost','not_run')),
+ found TEXT,
+ text TEXT,
+ CHECK(calling IS NOT 'push' OR pushed_at IS NOT NULL)
+) STRICT;
+CREATE INDEX local_wakes ON local_calls(wake_at) WHERE wake_at IS NOT NULL AND calling IS NULL;
+-- One Push per approval, ever, and one answer to it.
+CREATE TRIGGER local_pushed_once BEFORE UPDATE OF pushed_at ON local_calls
+WHEN OLD.pushed_at IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'an approval is pushed once'); END;
+CREATE TRIGGER local_answered_once BEFORE UPDATE OF answer ON local_calls
+WHEN OLD.answer IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'a push is answered once'); END;
+CREATE TRIGGER local_push_is_local BEFORE INSERT ON local_calls
+WHEN NEW.pushed_at IS NOT NULL
+ AND NOT EXISTS(SELECT 1 FROM actions WHERE idempotency_key=NEW.idempotency_key AND local=1)
+BEGIN SELECT RAISE(ABORT,'only git.push pushes'); END;
+CREATE TRIGGER local_push_kept_local BEFORE UPDATE OF pushed_at ON local_calls
+WHEN NOT EXISTS(SELECT 1 FROM actions WHERE idempotency_key=NEW.idempotency_key AND local=1)
+BEGIN SELECT RAISE(ABORT,'only git.push pushes'); END;
+CREATE TRIGGER local_calls_stay BEFORE DELETE ON local_calls
+BEGIN SELECT RAISE(ABORT,'a local call is kept'); END;
+
+-- The consent behind a push went: its card needs an update.
+CREATE TABLE push_invalidations (
+ proposal TEXT PRIMARY KEY REFERENCES proposals(id),
+ why TEXT NOT NULL CHECK(why IN ('disabled','problem'))
+) STRICT, WITHOUT ROWID;
+CREATE TRIGGER push_disabled AFTER DELETE ON coder_projects
+BEGIN INSERT OR IGNORE INTO push_invalidations
+ SELECT proposal_id,'disabled' FROM pushes WHERE coder_id=OLD.id AND stale_at IS NULL; END;
+CREATE TRIGGER push_problem AFTER UPDATE OF problem ON coder_projects
+WHEN NEW.problem IS NOT NULL
+BEGIN INSERT OR IGNORE INTO push_invalidations
+ SELECT proposal_id,'problem' FROM pushes WHERE coder_id=NEW.id AND stale_at IS NULL; END;
+
+-- git.push is listed in Settings → Autonomy while its bridge has a coder project.
+CREATE TRIGGER autonomy_coder_added AFTER INSERT ON coder_projects
+BEGIN UPDATE autonomy_revision SET counter=counter+1; END;
+CREATE TRIGGER autonomy_coder_removed AFTER DELETE ON coder_projects
+BEGIN UPDATE autonomy_revision SET counter=counter+1; END;
 "#;

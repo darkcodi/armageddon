@@ -125,6 +125,32 @@ pub(in crate::store::proposals) fn bind(
     Ok(())
 }
 
+/// A git.push rests on its merge request's head being `sha`, its commit's parent, as read at
+/// `fetched` with the rest of its evidence: bound and checked as a review card's head.
+pub(in crate::store::proposals) fn bind_at(
+    conn: &Connection,
+    id: &ProposalId,
+    n: u32,
+    sha: &str,
+    fetched: Timestamp,
+) -> Result<(), StoreError> {
+    conn.prepare_cached(
+        "INSERT INTO proposal_heads(proposal_id,n,sha,fetched_at) VALUES (?1,?2,?3,?4)",
+    )?
+    .execute(params![id.as_str(), n, sha, ns(fetched)?])?;
+    invalidate(conn, id.as_str(), n)?;
+    Ok(())
+}
+
+/// Checks revision `n` of `id` against its merge request's latest head: `true` if it went stale.
+pub(in crate::store::proposals) fn invalidate(
+    conn: &Connection,
+    id: &str,
+    n: u32,
+) -> Result<bool, StoreError> {
+    Ok(conn.prepare_cached(INVALIDATE)?.execute(params![id, n])? != 0)
+}
+
 pub(in crate::store::proposals) fn finding(
     conn: &Connection,
     id: &ProposalId,

@@ -94,12 +94,13 @@ fn v30_upgrade_starts_empty_and_only_settings_get_the_directory_after_reopen() {
     populate(&mut s);
     declare(&mut s, declaration());
     reply(&mut s, "unrelated");
+    // Read before the downgrade: today's read needs today's tables (V44's coder_projects).
+    let revision = current(&s);
     s.connection()
         .execute_batch(wire_migration::UNDO_V31)
         .unwrap();
     assert_eq!(s.schema_version().unwrap(), 30);
     let old = dump(&s);
-    let revision = current(&s);
     drop(s);
     let mut s = Store::open(&path).unwrap();
     assert_eq!(s.schema_version().unwrap(), Store::known_version());

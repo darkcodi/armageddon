@@ -33,6 +33,7 @@
 mod answers;
 mod check;
 pub(super) use check::read_at;
+mod local;
 mod outcomes;
 mod send;
 #[cfg(test)]
@@ -255,6 +256,8 @@ struct Action {
     orphaned: bool,
     revision: u32,
     approval: Approval,
+    /// `git.push`: the executor's own, never a bridge's ([`local`]).
+    local: bool,
     state: ActionState,
     call: u32,
     calling: Option<Calling>,
@@ -281,7 +284,7 @@ const ACTION_COLUMNS: &str = "a.idempotency_key, a.proposal_id, a.bridge_id, a.r
      a.call, a.calling, a.wake_at, a.wake_for, a.misses, a.heard_at, a.outcome, a.outcomes, \
      a.unknown_by, a.settled_at, a.finding, a.answered, a.answered_at, a.asks, a.last_ask_at, \
      p.by, p.at, p.deadline, a.acked_at, a.orphaned_at IS NOT NULL OR NOT EXISTS \
-     (SELECT 1 FROM bridges b WHERE b.bridge_id = a.bridge_id AND b.removing = 0)";
+     (SELECT 1 FROM bridges b WHERE b.bridge_id = a.bridge_id AND b.removing = 0), a.local";
 
 fn checked<T>(what: &'static str, text: &str) -> Result<T, StoreError>
 where
@@ -363,6 +366,7 @@ fn read_action(row: &rusqlite::Row<'_>) -> Result<Action, StoreError> {
         last_ask_at: row.get::<_, Option<i64>>(19)?.map(from_ns),
         acked_at: row.get::<_, Option<i64>>(23)?.map(from_ns),
         orphaned: row.get(24)?,
+        local: row.get(25)?,
     })
 }
 
@@ -735,6 +739,21 @@ fn card(conn: &Connection, a: &Action) -> Result<ProposalState, StoreError> {
             approval,
             step: SendStep::Accepted,
         },
+        ActionState::Succeeded if a.local => ProposalState::Sent {
+            approval,
+            at: settled()?,
+            receipt: None,
+            confirmed: ConfirmedBy::Remote,
+        },
+        ActionState::Failed if a.local => ProposalState::Failed {
+            approval,
+            at: settled()?,
+            error: Some(armageddon_proto::ErrorDetail::new(
+                ErrorCode::UpstreamError,
+                local::failed_text(conn, a)?,
+            )),
+            confirmed: ConfirmedBy::Remote,
+        },
         ActionState::Succeeded => {
             let o = outcome()?;
             ProposalState::Sent {
@@ -920,7 +939,11 @@ pub(super) fn start(
     let mut a =
         load(conn, key)?.ok_or_else(|| StoreError::decode("action", "reserved and gone"))?;
     let now = Timestamp::from(now);
-    send::send(conn, &mut a, Why::Send, now, out)?;
+    if a.local {
+        local::start(conn, &mut a, now, out)?;
+    } else {
+        send::send(conn, &mut a, Why::Send, now, out)?;
+    }
     finish(conn, &a, now, out)
 }
 

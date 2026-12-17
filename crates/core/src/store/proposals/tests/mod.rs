@@ -31,6 +31,7 @@ mod migration;
 mod preview;
 mod propose;
 mod propose_migration;
+mod push;
 mod recent_action;
 mod recheck;
 mod removal_migration;

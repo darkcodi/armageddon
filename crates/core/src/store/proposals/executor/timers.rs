@@ -100,6 +100,7 @@ impl Store {
             .conn
             .prepare_cached("SELECT 1 FROM fix_invalidations LIMIT 1")?
             .exists([])?
+            || crate::store::proposals::push_invalidations(&self.conn)?
         {
             return Ok(Some(crate::store::time::from_ns(i64::MIN)));
         }
@@ -110,6 +111,7 @@ impl Store {
         )?;
         let at = [
             action,
+            super::local::next(&self.conn)?,
             countdown::next(&self.conn)?,
             workstreams::next(&self.conn)?,
             crate::store::lapses::next(&self.conn)?,
@@ -151,6 +153,7 @@ impl Store {
             crate::store::agents::incident::expire(&tx, now)?;
         }
         super::super::invalidated_fixes(&tx, now, &mut out)?;
+        super::super::push::invalidated(&tx, now, &mut out)?;
         countdown::due(&tx, now, &mut out)?;
         workstreams::due(&tx, now, &mut out)?;
         crate::store::lapses::due(&tx, now, &mut out)?;
@@ -181,6 +184,7 @@ impl Store {
             }
             finish(&tx, &a, now, &mut out)?;
         }
+        super::local::wake(&tx, now, &mut out)?;
         tx.commit()?;
         Ok(out)
     }
@@ -199,10 +203,13 @@ impl Store {
              WHERE calling IS NOT NULL AND state NOT IN ('reserved', 'sent', 'accepted')",
             [],
         )?;
+        // First: it leaves no local action reserved or sent for the bridges' loop below.
+        super::local::resume(&tx, now, &mut out)?;
         let open = keys(
             &tx,
             "SELECT idempotency_key FROM actions
-             WHERE state IN ('reserved', 'sent', 'accepted') ORDER BY reserved_at, idempotency_key",
+             WHERE state IN ('reserved', 'sent', 'accepted')
+             ORDER BY reserved_at, idempotency_key",
             [],
         )?;
         for key in open {
@@ -279,7 +286,9 @@ impl Store {
                 params.idempotency_key, params.bridge
             )));
         };
-        if a.calling.is_none() {
+        if a.local {
+            super::local::check(&tx, &a, &mut out)?;
+        } else if a.calling.is_none() {
             ask(&tx, &mut a, Calling::Check, Why::Retry, now, &mut out)?;
             finish(&tx, &a, now, &mut out)?;
         }

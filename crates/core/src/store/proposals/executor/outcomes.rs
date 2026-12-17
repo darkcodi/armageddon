@@ -204,7 +204,8 @@ impl Store {
         let Some(mut a) = load(&tx, &outcome.idempotency_key)? else {
             return Ok((Pushed::NotFound, out));
         };
-        if a.bridge != *bridge {
+        // A local action never reached a bridge: none can answer for it.
+        if a.bridge != *bridge || a.local {
             return Ok((Pushed::NotFound, out));
         }
         let pushed = record(&tx, &mut a, outcome, now, &mut out)?;

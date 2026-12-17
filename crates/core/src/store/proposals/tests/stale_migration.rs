@@ -141,18 +141,19 @@ fn v19_keeps_proven_bases_and_outcomes_and_requires_review_when_unsure() {
     assert_eq!(count(&store, "countdowns"), 1);
 
     store.connection().execute_batch(UNDO_V20).unwrap();
+    // The columns V19 had: a later migration's new column (V45's `actions.local`) isn't history.
+    let tables = [
+        "revisions",
+        "actions",
+        "drafts",
+        "activity",
+        "event_revisions",
+    ]
+    .map(|table| (table, columns(store.connection(), table, "main")));
     let snapshot = |store: &Store| {
-        [
-            "revisions",
-            "actions",
-            "drafts",
-            "activity",
-            "event_revisions",
-        ]
-        .map(|table| {
-            let c = store.connection();
-            rows(c, table, &columns(c, table, "main"))
-        })
+        tables
+            .clone()
+            .map(|(table, columns)| rows(store.connection(), table, &columns))
     };
     let history = snapshot(&store);
     drop(store);

@@ -105,6 +105,7 @@ pub(super) fn ingested(
     out: &mut Executed,
 ) -> Result<(), StoreError> {
     head::ingested(conn, bridge, event, now, out)?;
+    super::push::ingested(conn, bridge, event, now, out)?;
     if arrived != Arrived::Updated {
         return Ok(());
     }
@@ -127,7 +128,7 @@ pub(super) fn ingested(
     Ok(())
 }
 
-fn mark(
+pub(super) fn mark(
     conn: &Connection,
     row: &Row,
     stale: &ProposalState,
@@ -167,6 +168,9 @@ fn playbook_change(
                 }
             }),
         );
+    }
+    if let Some(state) = super::push::stale(conn, row, now)? {
+        return Ok(Some(state));
     }
     if !matches!(&row.what, Kind::Action { kind, .. } if kind.as_str()=="ticket.transition") {
         return Ok(None);

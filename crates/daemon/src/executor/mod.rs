@@ -48,7 +48,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use armageddon_bridge::PreparedAction;
-use armageddon_core::effects::{Changed, Effect, Executed, GetAnswer, PostAnswer, Pushed};
+use armageddon_core::effects::{
+    Changed, Effect, Executed, GetAnswer, NotRun, PostAnswer, PushAnswer, Pushed, RefAnswer,
+};
 use armageddon_core::store::{
     BridgeLag, CallError, Mode, PayloadCheck, Store, StoreError, StoredHello,
 };
@@ -696,6 +698,8 @@ impl Executor {
                     call,
                 } => self.call(bridge, key, call, Call::Post(body)),
                 Effect::Get { bridge, key, call } => self.call(bridge, key, call, Call::Get),
+                Effect::Push { key, call, .. } => self.unserved(key, call, true),
+                Effect::RemoteRef { key, call, .. } => self.unserved(key, call, false),
                 // Nothing to arm here: the poke below has the waker read `next_wake()` again,
                 // which `at` (an action's or a countdown's) is among.
                 Effect::WakeAt { at } => {
@@ -905,6 +909,40 @@ impl Executor {
     }
 
     /// Starts one call. Once stopped, none starts: core's call stays open for `resume`.
+    /// Until M8d-push-exec serves the executor's local calls, none runs: each is answered at
+    /// once, a Push as never run and a read as unanswered, so nothing waits on it.
+    fn unserved(&self, key: IdempotencyKey, call: u32, push: bool) {
+        tracing::error!(
+            key = key.as_str(),
+            call,
+            "a local git call isn't served yet: answered without running"
+        );
+        let store = self.store.clone();
+        let timer = self.timer.clone();
+        let carrier = self.me.clone();
+        self.runtime.spawn(async move {
+            let recorded = store
+                .call(move |s| {
+                    let now = timer.now();
+                    if push {
+                        s.push_answered(&key, call, PushAnswer::NotRun(NotRun::NotCurrent), now)
+                    } else {
+                        let why = RefAnswer::NoAnswer("not served".to_owned());
+                        s.remote_ref_answered(&key, call, why, now)
+                    }
+                })
+                .await;
+            match recorded {
+                Ok(executed) => {
+                    if let Some(me) = carrier.upgrade() {
+                        me.carry(executed);
+                    }
+                }
+                Err(e) => tracing::error!(error = %e, "a local call's answer wasn't recorded"),
+            }
+        });
+    }
+
     fn call(&self, bridge: BridgeId, key: IdempotencyKey, call: u32, what: Call) {
         // Still in the store job that chose the call: the registration can't have
         // been replaced yet. Look it up before locking the set of tasks.
@@ -1464,6 +1502,9 @@ impl ApprovedRows for GroupApproved {
         self.rows.iter().collect()
     }
 }
+
+#[cfg(test)]
+mod local_tests;
 
 #[cfg(test)]
 mod tests {

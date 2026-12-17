@@ -27,7 +27,9 @@
 //! answer the bridge for that item.
 
 use armageddon_proto::local_api::{ActivityId, ProposalId, StateName, WatchId, WorkstreamId};
-use armageddon_proto::{ActionReply, BridgeId, ErrorDetail, EventId, IdempotencyKey, Timestamp};
+use armageddon_proto::{
+    ActionReply, BridgeId, CommitSha, ErrorDetail, EventId, IdempotencyKey, Timestamp,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Effect {
@@ -45,6 +47,26 @@ pub enum Effect {
     Get {
         bridge: BridgeId,
         key: IdempotencyKey,
+        call: u32,
+    },
+    /// `git.push` (SPEC §15.2): run locally in `session`'s checkout with exactly `body`, the
+    /// payload's JCS bytes stored at approval. Never sent to a bridge, and started once per
+    /// approval. Just before git starts, ask
+    /// [`Store::push_call_current`](crate::store::Store::push_call_current); answer with
+    /// [`Store::push_answered`](crate::store::Store::push_answered) and this `call`, exactly once,
+    /// even when the task dies: then with [`PushAnswer::Lost`].
+    Push {
+        key: IdempotencyKey,
+        session: String,
+        body: Vec<u8>,
+        call: u32,
+    },
+    /// Read `refs/heads/<branch>` at `remote` (`git ls-remote`), read only. Answer with
+    /// [`Store::remote_ref_answered`](crate::store::Store::remote_ref_answered) and this `call`.
+    RemoteRef {
+        key: IdempotencyKey,
+        remote: String,
+        branch: String,
         call: u32,
     },
     /// Call [`Store::wake`](crate::store::Store::wake) at `at`, or at once if it has passed.
@@ -173,4 +195,44 @@ pub enum Pushed {
         path: String,
         message: String,
     },
+}
+
+/// How a [`Effect::Push`] ended. `git push --porcelain` exiting 0 with the branch's line is
+/// `Pushed`; the branch not at `base` when read at dispatch, or the lease at `base` refusing
+/// it, is `StaleLease`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PushAnswer {
+    /// Exit 0; the remote's branch is now at `at`.
+    Pushed { at: CommitSha },
+    /// The branch at the remote isn't at `base`: at `found`, or gone. Nothing was pushed.
+    StaleLease { found: Option<CommitSha> },
+    /// The remote refused it (a pre-receive hook, a protected branch, the credentials): its
+    /// words, cleaned and cut as they are read.
+    Refused(String),
+    /// A kill, a timeout or a network cut after git started: it may have landed.
+    Lost(String),
+    /// git never started.
+    NotRun(NotRun),
+}
+
+/// Why git never started for a [`Effect::Push`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotRun {
+    /// [`Store::push_call_current`](crate::store::Store::push_call_current) said no.
+    NotCurrent,
+    /// The commit's parent, author, committer or message wasn't the payload's.
+    Commit,
+    /// The checkout was gone or unreadable.
+    Checkout,
+}
+
+/// How an [`Effect::RemoteRef`] ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefAnswer {
+    /// The branch is at this commit.
+    At(CommitSha),
+    /// The remote has no such branch.
+    Absent,
+    /// No answer to go by.
+    NoAnswer(String),
 }

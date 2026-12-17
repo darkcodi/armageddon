@@ -46,7 +46,7 @@ use armageddon_proto::local_api::autonomy::{
     KindLevel, Level, Override, RemoveOverride, SetAutonomy,
 };
 use armageddon_proto::local_api::{ApiError, ApiErrorCode};
-use armageddon_proto::{ActionKind, BridgeId, Hello, ScopeId, StandardActionKind};
+use armageddon_proto::{ActionKind, BridgeId, Hello, LocalActionKind, ScopeId, StandardActionKind};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::Value;
 
@@ -343,6 +343,19 @@ fn listed(hello: &Hello) -> impl Iterator<Item = &ActionKind> {
         .filter(|k| k.standard() != Some(StandardActionKind::TestEcho))
 }
 
+/// The daemon's own kinds `bridge` has a level for: `git.push` while it has a coder project.
+/// No hello declares them (SPEC §15.2).
+fn local_kinds(conn: &Connection, bridge: &BridgeId) -> Result<Vec<ActionKind>, StoreError> {
+    let coder = conn
+        .prepare_cached("SELECT 1 FROM coder_projects WHERE bridge_id = ?1 LIMIT 1")?
+        .exists([bridge.as_str()])?;
+    Ok(if coder {
+        vec![LocalActionKind::GitPush.into()]
+    } else {
+        Vec::new()
+    })
+}
+
 pub(super) const REVISION: &str =
     "SELECT hex(prefix) || '-' || counter FROM autonomy_revision WHERE singleton=1";
 
@@ -427,7 +440,11 @@ fn read(conn: &Connection) -> Result<AppliedAutonomy, StoreError> {
         let hello: Hello =
             serde_json::from_str(&hello).map_err(|e| StoreError::decode("hello", e))?;
         let mut overrides = Vec::new();
-        for kind in listed(&hello) {
+        let kinds: Vec<ActionKind> = listed(&hello)
+            .cloned()
+            .chain(local_kinds(conn, &bridge)?)
+            .collect();
+        for kind in &kinds {
             autonomy.kinds.push(KindLevel {
                 bridge: bridge.clone(),
                 kind: kind.clone(),
@@ -563,7 +580,7 @@ fn write(
     let prefix = if guarded { "change." } else { "" };
     if guarded || matches!(change, AutonomyChange::Set { .. }) {
         let hello = hello(conn, bridge)?.ok_or_else(|| not_found(format!("no bridge {bridge}")))?;
-        if !listed(&hello).any(|k| k == kind) {
+        if !listed(&hello).any(|k| k == kind) && !local_kinds(conn, bridge)?.contains(kind) {
             return Err(invalid_all(vec![Problem::new(
                 format!("{prefix}kind"),
                 format!("{bridge} declares no {kind} with a level of its own"),

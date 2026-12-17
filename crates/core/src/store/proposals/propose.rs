@@ -152,6 +152,29 @@ pub(super) struct Made {
     pub target: Option<String>,
 }
 
+impl Made {
+    /// A local kind's revision (SPEC §15.2): its preconditions the daemon's own, at *Ask*.
+    pub(super) fn local(
+        payload: String,
+        preconditions: String,
+        hash: PayloadHash,
+        context: Context,
+        target: String,
+    ) -> Self {
+        Self {
+            payload,
+            preconditions,
+            hash,
+            context,
+            about: None,
+            place: None,
+            level: Level::Ask,
+            tracks_head: false,
+            target: Some(target),
+        }
+    }
+}
+
 /// Checks `params` against the store and fixes what the revision rests on:
 /// - the bridge registered and not being removed (`not_found`), its stored hello declaring the
 ///   kind (`invalid_params` at `kind`);

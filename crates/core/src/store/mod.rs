@@ -72,7 +72,7 @@ pub use events::{EventsReceipt, Revision, StoredEvent};
 pub use fixes::{FixId, FixLink, FixStep};
 pub use lapses::{BridgeLag, FLAP_NS};
 pub use proposals::{
-    AgentProposed, Approved, AskContext, CallError, MAX_ASK_CONTEXT_BYTES, PayloadCheck,
+    AgentProposed, Approved, AskContext, CallError, MAX_ASK_CONTEXT_BYTES, PayloadCheck, PushDraft,
     RecheckBasis, RecheckReply, WATCH_GRACE, WATCH_LIFE,
 };
 pub use report::ScopeNow;

@@ -382,6 +382,9 @@ impl World {
                 }
                 Effect::Get { .. } => self.flight.push(effect),
                 Effect::WakeAt { .. } => {}
+                Effect::Push { .. } | Effect::RemoteRef { .. } => {
+                    panic!("a bridge action makes no local call: {effect:?}")
+                }
                 Effect::Anomaly { what, .. }
                     if self.raced
                         && (what.contains("and then that it holds it")

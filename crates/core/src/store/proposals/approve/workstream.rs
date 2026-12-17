@@ -125,6 +125,9 @@ fn member(
     let Kind::Action { bridge, kind, .. } = &row.what else {
         return Ok(Err(Refusal::Suggestion));
     };
+    if super::local(row) {
+        return Ok(Err(Refusal::Preview(super::alone("id"))));
+    }
     if row.workstream.as_ref() != Some(&group.workstream)
         || row.state != ProposalState::Pending
         || conn.prepare_cached(DRAFT)?.exists([item.id.as_str()])?

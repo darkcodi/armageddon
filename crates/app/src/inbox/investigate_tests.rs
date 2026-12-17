@@ -321,8 +321,16 @@ fn a_countdown_a_suggestion_and_a_loading_card_cannot_launch(cx: &mut TestAppCon
     click_row(8, cx);
     shows(&rig, 8, cx);
     cx.simulate_keystrokes("i");
+    // A held handler returns None, so suppress the fixture fallback too.
+    rig.fake.silence("proposals.get");
     rig.hold.store(true, Ordering::SeqCst);
+    let reads = rig.sent("proposals.get").len();
     click_row(1, cx);
+    // Wait past the read on the same socket before testing the loading state.
+    assert!(rig.fake.wait_for("proposals.get", reads + 1));
+    rig.push_row(rig.row(8, cx).unwrap(), cx);
+    assert_eq!(selected(&rig, cx), Some(id(1)));
+    assert!(rig.inbox(cx).read_with(cx, |i, _| i.shown_card().is_none()));
     cx.simulate_keystrokes("i");
     assert!(cx.update(|_, cx| Store::global(cx).unwrap().read(cx).investigating.is_none()));
     assert!(rig.sent(START).is_empty());

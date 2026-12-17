@@ -63,7 +63,6 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
         "proposals.recheck",
         "dev.propose",
         // M5's, until the daemon serves attention.
-        "search.query",
         "attention.get",
         "attention.set",
         "briefings.get",
@@ -76,7 +75,7 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
     sorted.sort_unstable();
     expected.sort_unstable();
     assert_eq!(sorted, expected);
-    assert_eq!(expected.len(), 10);
+    assert_eq!(expected.len(), 9);
 
     let mut h = Harness::start(Options::default()).await;
     let mut app = h.app().await;

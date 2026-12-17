@@ -15,6 +15,7 @@ pub mod live;
 pub mod methods;
 pub mod peer;
 pub mod proposals;
+mod search;
 pub mod settled;
 pub mod topics;
 pub mod view;
@@ -80,6 +81,7 @@ pub struct ApiConfig {
 #[derive(Default)]
 pub struct Calls {
     set: Mutex<CallSet>,
+    readers: search::Readers,
 }
 
 #[derive(Default)]

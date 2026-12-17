@@ -29,6 +29,17 @@ impl SearchReader {
         Ok(Self { conn })
     }
 
+    /// Interrupt a scan or sort when the caller has gone. The predicate
+    /// runs on this reader's thread every 1,000 SQLite VM instructions.
+    /// It must be quick and must not call back into this connection.
+    pub fn cancel_when(
+        &mut self,
+        cancelled: impl FnMut() -> bool + Send + 'static,
+    ) -> Result<(), StoreError> {
+        self.conn.progress_handler(1_000, Some(cancelled))?;
+        Ok(())
+    }
+
     pub fn search_query(&self, query: &Query) -> Result<SearchHits, CallError> {
         search(&self.conn, query)
     }

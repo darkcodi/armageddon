@@ -1,5 +1,5 @@
 //! The methods (plan §3.3), each answered from the registry, Links, the supervisor, the store or
-//! the topics task. `hello`, `subscribe` and `unsubscribe` belong to the connection
+//! the topics task. `hello`, `subscribe`, `unsubscribe` and `search.query` belong to the connection
 //! (`super::conn`).
 //!
 //! **The order of refusals.** After `hello`, a request is refused for its method, then for its
@@ -28,6 +28,7 @@
 //! | `mode.base_url` | `register`, `update` | not a loopback URL (the params' own check) |
 //! | `scopes[i]` | `bridges.scan_now` | not one of the bridge's scopes |
 //! | `from` | `coverage` | not before `to` |
+//! | `text`, `to`, `before` | `search.query` | no words or overlong, invalid interval, or a cursor outside this section and query |
 //!
 //! M4's (`super::proposals`), from core's and proto's checks:
 //!
@@ -98,9 +99,8 @@ pub const fn serves(method: Method, dev: bool) -> bool {
     match method {
         // Only with `--dev`.
         Method::DevPropose => dev,
-        // Not served yet: recheck, search and attention.
+        // Not served yet: recheck and attention.
         Method::ProposalsRecheck
-        | Method::Search
         | Method::AttentionGet
         | Method::BriefingsGet
         | Method::FocusStop
@@ -141,6 +141,7 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::BridgesSettingsPut
         | Method::Coverage
         | Method::EventsSearch
+        | Method::Search
         | Method::Subscribe
         | Method::Unsubscribe
         | Method::WorkstreamsList
@@ -189,10 +190,12 @@ pub fn not_served(method: Method) -> ApiError {
 /// Answers one call.
 pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
     match params {
-        Params::Hello(_) | Params::Subscribe(_) | Params::Unsubscribe(_) => Err(ApiError::new(
-            ApiErrorCode::Internal,
-            "answered by the connection",
-        )),
+        Params::Hello(_) | Params::Subscribe(_) | Params::Unsubscribe(_) | Params::Search(_) => {
+            Err(ApiError::new(
+                ApiErrorCode::Internal,
+                "answered by the connection",
+            ))
+        }
         // M4's methods (`super::proposals`), those not served yet included. Each is named, so
         // a method added to proto stops the build here.
         params @ (Params::WorkstreamsList(_)
@@ -241,7 +244,6 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         | Params::AgentsInvestigate(_)) => super::agents::call(ctx, params).await,
         // What the connection refuses before parsing params.
         params @ (Params::ProposalsRecheck(_)
-        | Params::Search(_)
         | Params::AttentionGet(_)
         | Params::BriefingsGet(_)
         | Params::FocusStop(_)

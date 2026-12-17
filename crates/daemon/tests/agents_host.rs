@@ -13,6 +13,8 @@ mod api;
 mod common;
 #[path = "agents_host/investigate.rs"]
 mod investigate;
+#[path = "agents_host/live.rs"]
+mod live;
 
 use armageddon_agents::McpTool;
 use armageddon_agents::fake::{FakeInference, FakeRuntime, HostAction, Script, Step};
@@ -322,6 +324,14 @@ async fn resume(
 }
 
 async fn start_injected(h: &mut Harness, scripts: Vec<Script>) -> (Arc<FakeLauncher>, Record) {
+    start_with_limit(h, scripts, armageddon_proto::local_api::MAX_LINE).await
+}
+
+async fn start_with_limit(
+    h: &mut Harness,
+    scripts: Vec<Script>,
+    max_line: usize,
+) -> (Arc<FakeLauncher>, Record) {
     h.stop().await;
     let launcher = Arc::new(FakeLauncher::new(h.root.path()));
     let launch = launcher.clone();
@@ -329,6 +339,7 @@ async fn start_injected(h: &mut Harness, scripts: Vec<Script>) -> (Arc<FakeLaunc
     let record = runtime.record();
     let mut config = h.config();
     config.tuning.dev = false;
+    config.tuning.limits.max_line = max_line;
     config.tuning.agents = Some(Config::Injected(Box::new(move |gov| Drivers {
         runtime: Arc::new(GovernedRuntime::new(runtime, gov)),
         inference: Arc::new(FakeInference::new([])),

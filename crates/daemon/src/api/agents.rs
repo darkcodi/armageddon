@@ -5,15 +5,64 @@ use armageddon_agents::host::{Host, HostError, StoreError};
 use armageddon_agents::prompt::Nonce;
 use armageddon_core::store::{AgentsError, Store};
 use armageddon_proto::error::Problem;
+use armageddon_proto::local_api::Response;
 use armageddon_proto::local_api::agents::asks::{AskState, QuestionAnswer};
+use armageddon_proto::local_api::agents::live::HandBack;
+use armageddon_proto::local_api::wire::encode_line_capped;
 use armageddon_proto::local_api::{ApiError, ApiErrorCode as Code, AskId, Params, SessionId};
 use serde::Serialize;
 use serde_json::Value;
+use std::sync::Arc;
 
 use super::Ctx;
+use crate::agents::handovers::App;
 use crate::agents::investigate::Start;
 
-pub(super) async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
+pub(super) struct Caller {
+    app: Arc<App>,
+    id: u64,
+    max_line: usize,
+}
+
+impl Caller {
+    pub(super) fn prepare(
+        app: Option<&Arc<App>>,
+        params: &Params,
+        id: u64,
+        max_line: usize,
+    ) -> Result<Option<Self>, ApiError> {
+        let Some(app) = app else { return Ok(None) };
+        match params {
+            Params::AgentsLiveStarted(p) => {
+                p.check().map_err(invalid)?;
+                app.starting(p).map_err(command_error)?;
+            }
+            Params::AgentsOpenLive(_) | Params::AgentsHandBack(_) => {}
+            _ => return Ok(None),
+        }
+        Ok(Some(Self {
+            app: app.clone(),
+            id,
+            max_line,
+        }))
+    }
+}
+
+fn terminal(ctx: &Ctx, caller: Option<Caller>) -> Result<Caller, ApiError> {
+    commands(ctx)?;
+    caller.ok_or_else(|| {
+        ApiError::new(
+            Code::Unavailable,
+            "a live terminal needs an authenticated app connection",
+        )
+    })
+}
+
+pub(super) async fn call(
+    ctx: &Ctx,
+    params: Params,
+    caller: Option<Caller>,
+) -> Result<Value, ApiError> {
     match params {
         Params::AgentsList(p) => stored(ctx, move |s| s.agents_page(&p)).await,
         Params::AgentsGet(p) => {
@@ -47,11 +96,41 @@ pub(super) async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
             })
             .await
         }
-        Params::AgentsOpenLive(_) | Params::AgentsLiveStarted(_) | Params::AgentsHandBack(_) => {
+        Params::AgentsOpenLive(p) => {
+            let caller = terminal(ctx, caller)?;
+            let offer = caller.app.open(&p.session).await.map_err(command_error)?;
+            // The normal writer substitutes an error for a line over the cap.
+            // No terminal can be launched from that answer, even on a healthy socket.
+            if let Ok(response) = Response::ok(caller.id, &offer)
+                && encode_line_capped(&response, caller.max_line).is_ok()
+            {
+                return response.outcome;
+            }
+            caller.app.discard(HandBack {
+                session: p.session,
+                live: offer.live,
+            });
             Err(ApiError::new(
-                Code::Unavailable,
-                "live handover isn't available yet",
+                Code::Internal,
+                "couldn't send the live handover",
             ))
+        }
+        Params::AgentsLiveStarted(p) => {
+            let caller = terminal(ctx, caller)?;
+            caller
+                .app
+                .started(&ctx.store, p)
+                .await
+                .map_err(command_error)?;
+            encode(armageddon_proto::local_api::Empty {})
+        }
+        Params::AgentsHandBack(p) => {
+            terminal(ctx, caller)?
+                .app
+                .back(&p)
+                .await
+                .map_err(command_error)?;
+            head(ctx, p.session).await
         }
         Params::AgentsInvestigate(p) => {
             let commands = commands(ctx)?;

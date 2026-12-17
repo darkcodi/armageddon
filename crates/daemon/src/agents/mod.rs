@@ -2,6 +2,7 @@
 //! bridges and the local API. One host per daemon, with a single intake cursor.
 
 mod errors;
+pub(crate) mod handovers;
 pub(crate) mod investigate;
 mod ledger;
 mod record;
@@ -52,6 +53,7 @@ pub struct Drivers {
 #[derive(Clone)]
 pub(crate) struct Commands {
     pub host: Host,
+    pub handovers: handovers::Handovers,
     pub cwd: PathBuf,
     pub settings: settings::Running,
 }
@@ -134,6 +136,7 @@ impl Agents {
             .map_err(|_| "Agents already started")?;
         let delivery = store.clone();
         let permissions = store.clone();
+        let handovers = handovers::Handovers::recover(&store).await?;
         let tools = Arc::new(tools::Tools {
             store,
             links: links.clone(),
@@ -184,6 +187,7 @@ impl Agents {
         Ok(Some(Self {
             commands: Commands {
                 host,
+                handovers,
                 cwd,
                 settings: settings::Running { governor, roles },
             },

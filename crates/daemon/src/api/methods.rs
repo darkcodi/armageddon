@@ -188,7 +188,11 @@ pub fn not_served(method: Method) -> ApiError {
 }
 
 /// Answers one call.
-pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
+pub(super) async fn call(
+    ctx: &Ctx,
+    params: Params,
+    caller: Option<super::agents::Caller>,
+) -> Result<Value, ApiError> {
     match params {
         Params::Hello(_) | Params::Subscribe(_) | Params::Unsubscribe(_) | Params::Search(_) => {
             Err(ApiError::new(
@@ -241,7 +245,7 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         | Params::AgentsHandBack(_)
         | Params::AgentsRetry(_)
         | Params::AgentsSettingsPut(_)
-        | Params::AgentsInvestigate(_)) => super::agents::call(ctx, params).await,
+        | Params::AgentsInvestigate(_)) => super::agents::call(ctx, params, caller).await,
         params @ (Params::AttentionGet(_)
         | Params::FocusStop(_)
         | Params::FocusStart(_)

@@ -341,7 +341,7 @@ async fn accept(
         }
         connections.spawn(conn::serve(
             stream,
-            peer.verdict,
+            peer,
             ctx.clone(),
             calls.clone(),
             config.limits,

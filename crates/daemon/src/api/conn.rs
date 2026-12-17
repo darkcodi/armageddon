@@ -38,9 +38,10 @@ use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{Semaphore, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 
-use super::peer::Verdict;
+use super::peer::{Peer, Verdict};
 use super::topics::{Line, TOPIC_CAPACITY, Which};
 use super::{Calls, Ctx, methods};
+use crate::agents::handovers::App;
 
 /// How many lines may wait for the writer.
 const OUT_QUEUE: usize = 32;
@@ -82,7 +83,7 @@ type Out = mpsc::Sender<Arc<[u8]>>;
 
 pub async fn serve(
     stream: UnixStream,
-    verdict: Verdict,
+    peer: Peer,
     ctx: Arc<Ctx>,
     calls: Arc<Calls>,
     limits: Limits,
@@ -94,7 +95,10 @@ pub async fn serve(
     // or with this connection.
     let mut writer = Owned(tokio::spawn(write_lines(write, lines)));
     let mut conn = Conn {
-        verdict,
+        verdict: peer.verdict,
+        pid: peer.pid,
+        app: None,
+        stop: stop.clone(),
         ctx,
         calls,
         limits,
@@ -103,11 +107,13 @@ pub async fn serve(
         subscriptions: HashMap::new(),
         in_flight: Arc::new(Semaphore::new(limits.calls.max(1))),
     };
+    let failed = conn.out.clone();
     let mut reader = LineReader::new(read, limits.max_line);
     loop {
         let read = tokio::select! {
             biased;
             _ = stop.wait_for(|s| *s) => break,
+            _ = failed.closed() => break,
             read = reader.next() => read,
         };
         match read {
@@ -123,6 +129,7 @@ pub async fn serve(
         let stopped = tokio::select! {
             biased;
             _ = stop.wait_for(|s| *s) => true,
+            _ = failed.closed() => true,
             () = conn.line(&line) => false,
         };
         // Wiped.
@@ -134,11 +141,23 @@ pub async fn serve(
     drop(reader);
     // Its forwarders end, and its own sender goes; the writer sends what its calls answer, then
     // ends. At stop, the server ends this after the calls' grace.
+    drop(failed);
+    let app = conn.app.take();
     drop(conn);
-    let _ = (&mut writer.0).await;
+    // A half-close still receives its answers. A peer that stops reading
+    // altogether must not hold the terminal indefinitely.
+    if app.is_some() {
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), &mut writer.0).await;
+    } else {
+        let _ = (&mut writer.0).await;
+    }
+    drop(app);
 }
 
 struct Conn {
+    pid: i32,
+    stop: watch::Receiver<bool>,
+    app: Option<Arc<App>>,
     verdict: Verdict,
     ctx: Arc<Ctx>,
     calls: Arc<Calls>,
@@ -246,6 +265,20 @@ impl Conn {
             "a client said hello"
         );
         self.hello = true;
+        if self.app.is_none()
+            && self.verdict == Verdict::App
+            && hello.client == ClientKind::App
+            && let Ok(pid) = u32::try_from(self.pid)
+            && pid >= 2
+            && let Some(commands) = &self.ctx.agents
+        {
+            self.app = Some(commands.handovers.connect(
+                pid,
+                commands.host.clone(),
+                &self.calls,
+                self.stop.clone(),
+            ));
+        }
         let decide_refused = match (hello.client, self.verdict) {
             (ClientKind::App, Verdict::BinaryChanged) => Some(DecideRefused::BinaryChanged),
             (ClientKind::App, Verdict::NotTheApp) => Some(DecideRefused::NotTheApp),
@@ -271,12 +304,14 @@ impl Conn {
         let out = self.out.clone();
         let max_line = self.limits.max_line;
         let readers = self.calls.readers.clone();
+        let caller = super::agents::Caller::prepare(self.app.as_ref(), &params, id, max_line);
         self.calls.spawn(async move {
             let _permit = permit;
             let method = params.method();
             let started = Instant::now();
-            let result = match params {
-                Params::Search(query) => {
+            let result = match (params, caller) {
+                (_, Err(e)) => Err(e),
+                (Params::Search(query), Ok(_)) => {
                     let path = ctx.info.data_dir.join("armageddon.db");
                     tokio::select! {
                         biased;
@@ -284,7 +319,7 @@ impl Conn {
                         result = readers.query(path, id, query, max_line) => result,
                     }
                 }
-                params => methods::call(&ctx, params).await.map(|value| {
+                (params, Ok(caller)) => methods::call(&ctx, params, caller).await.map(|value| {
                     encode(
                         &Response {
                             id,

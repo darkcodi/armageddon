@@ -62,20 +62,15 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
     let mut expected = vec![
         "proposals.recheck",
         "dev.propose",
-        // M5's, until the daemon serves attention.
-        "attention.get",
-        "attention.set",
+        // M5's, until the daemon serves briefings.
         "briefings.get",
         "briefings.seen",
-        "focus.start",
-        "focus.stop",
-        "first_run.done",
     ];
     let mut sorted = not_served.clone();
     sorted.sort_unstable();
     expected.sort_unstable();
     assert_eq!(sorted, expected);
-    assert_eq!(expected.len(), 9);
+    assert_eq!(expected.len(), 4);
 
     let mut h = Harness::start(Options::default()).await;
     let mut app = h.app().await;

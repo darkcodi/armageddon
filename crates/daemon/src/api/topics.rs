@@ -5,12 +5,12 @@
 //! Every fact a bridge's status or coverage is made of marks it in [`Changes`]. The task takes
 //! the marks, recomputes what they touch, and pushes what changed. A status is recomputed on
 //! every fact, not only when asked, so ok → unreachable → ok gets a fresh `since` each time. A
-//! scope that goes stale by time alone is woken for: the task sleeps until the earliest
-//! `stale_at`.
+//! scope going stale, Focus ending or a calendar boundary can wake the task.
 //!
 //! The proposals and the workstreams are marked the same way, inside the store job that changed
-//! them; a coverage change and midnight (`decided_today`) mark the proposals too, and a change
-//! of a bridge's status can change the summary's `behind`.
+//! them. The Inbox is also read again for coverage, changes to Attention or event evidence,
+//! and at the calendar deadlines (including midnight for `decided_today`). A change of a
+//! bridge's status can change the summary's `behind`.
 //!
 //! A subscribe, and every read of the bridges, is a message to the task. It first takes what is
 //! marked, then answers from what it keeps, so a snapshot's `seq` is atomic with the pushes: the
@@ -46,7 +46,7 @@ use crate::changes::Changes;
 use crate::executor::Executor;
 use crate::registry::Registry;
 use crate::store::StoreHandle;
-use crate::timer::Timer;
+use crate::timer::{RECHECK, Timer};
 
 /// How many pushes a subscriber may be behind before it is told `lagged` (plan §3.3).
 pub const TOPIC_CAPACITY: usize = 1024;
@@ -306,6 +306,9 @@ impl Task {
         }
         self.changes.proposals();
         self.changes.workstreams();
+        // Keep the running-time recheck across requests. Wall time might
+        // jump backwards, or the system zone change, before the next edge.
+        let mut recheck = self.timer.sleep(RECHECK);
         loop {
             if *stop.borrow_and_update() {
                 return;
@@ -320,7 +323,7 @@ impl Task {
                 .min()
                 .copied()
                 .into_iter()
-                .chain(self.live.next_midnight().map(Timestamp::from))
+                .chain(self.live.next_attention_wake())
                 .min();
             let timer = self.timer.clone();
             let sleep = async move {
@@ -336,6 +339,9 @@ impl Task {
                         return;
                     }
                 }
+                () = &mut recheck => {
+                    recheck = self.timer.sleep(RECHECK);
+                }
                 ask = asks.recv() => match ask {
                     Some(ask) => self.respond(vec![ask]).await,
                     None => return,
@@ -347,9 +353,7 @@ impl Task {
                     for (bridge, _) in self.stale_at.iter().filter(|(_, at)| **at <= now) {
                         self.changes.coverage(bridge);
                     }
-                    if self.live.next_midnight().is_some_and(|at| Timestamp::from(at) <= now) {
-                        self.changes.proposals();
-                    }
+                    // apply checks the stored calendar deadline on every wake.
                 }
             }
         }
@@ -567,6 +571,7 @@ impl Task {
     async fn apply(&mut self, asks: &[Ask]) {
         let dirty = self.changes.take();
         let (requested_inbox, requested_workstreams, page) = self.requested(asks);
+        let requested_inbox = requested_inbox || self.live.attention_changed(self.timer.now());
         let plan = self
             .agents
             .plan(asks, dirty.agents || dirty.workstreams, &self.changes);

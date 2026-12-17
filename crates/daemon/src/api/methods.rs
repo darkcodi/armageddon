@@ -29,6 +29,8 @@
 //! | `scopes[i]` | `bridges.scan_now` | not one of the bridge's scopes |
 //! | `from` | `coverage` | not before `to` |
 //! | `text`, `to`, `before` | `search.query` | no words or overlong, invalid interval, or a cursor outside this section and query |
+//! | `attention.…` | `attention.set` | invalid settings, as checked by proto |
+//! | `minutes` | `focus.start` | outside 1 to 720 minutes |
 //!
 //! M4's (`super::proposals`), from core's and proto's checks:
 //!
@@ -99,16 +101,14 @@ pub const fn serves(method: Method, dev: bool) -> bool {
     match method {
         // Only with `--dev`.
         Method::DevPropose => dev,
-        // Not served yet: recheck and attention.
-        Method::ProposalsRecheck
+        // Not served yet: recheck and briefings.
+        Method::ProposalsRecheck | Method::BriefingsGet | Method::BriefingsSeen => false,
+        Method::Hello
         | Method::AttentionGet
-        | Method::BriefingsGet
         | Method::FocusStop
         | Method::FocusStart
         | Method::AttentionSet
-        | Method::BriefingsSeen
-        | Method::FirstRunDone => false,
-        Method::Hello
+        | Method::FirstRunDone
         | Method::AgentsList
         | Method::AgentsGet
         | Method::AgentsWaiting
@@ -242,15 +242,15 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         | Params::AgentsRetry(_)
         | Params::AgentsSettingsPut(_)
         | Params::AgentsInvestigate(_)) => super::agents::call(ctx, params).await,
-        // What the connection refuses before parsing params.
-        params @ (Params::ProposalsRecheck(_)
-        | Params::AttentionGet(_)
-        | Params::BriefingsGet(_)
+        params @ (Params::AttentionGet(_)
         | Params::FocusStop(_)
         | Params::FocusStart(_)
         | Params::AttentionSet(_)
-        | Params::BriefingsSeen(_)
-        | Params::FirstRunDone(_)) => Err(not_served(params.method())),
+        | Params::FirstRunDone(_)) => super::attention::call(ctx, params).await,
+        // What the connection refuses before parsing params.
+        params @ (Params::ProposalsRecheck(_)
+        | Params::BriefingsGet(_)
+        | Params::BriefingsSeen(_)) => Err(not_served(params.method())),
         Params::Status(_) => ok(&status(ctx).await?),
         Params::BridgesList(_) => ok(&BridgeList {
             bridges: ctx.topics.bridges().await.map_err(stopping)?,
@@ -421,9 +421,9 @@ fn fitting<'a, T: Serialize + 'a>(items: impl Iterator<Item = &'a T>) -> usize {
 async fn status(ctx: &Ctx) -> Result<Status, ApiError> {
     let bridges = ctx.topics.bridges().await.map_err(stopping)?;
     let scopes = ctx.topics.scopes().await.map_err(stopping)?;
-    let events = ctx
+    let (events, first_run_done_at) = ctx
         .store
-        .call(|s| s.event_count())
+        .call(|s| Ok((s.event_count()?, s.first_run_done_at()?)))
         .await
         .map_err(store_error)?;
     Ok(Status {
@@ -436,8 +436,7 @@ async fn status(ctx: &Ctx) -> Result<Status, ApiError> {
         bridges: view::bridge_counts(&bridges),
         scopes: view::scope_counts(&scopes),
         events,
-        // First run is M5's: not kept until the daemon serves `first_run.done`.
-        first_run_done_at: None,
+        first_run_done_at,
     })
 }
 

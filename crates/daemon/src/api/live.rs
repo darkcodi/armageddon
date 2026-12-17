@@ -1,12 +1,12 @@
 //! The `inbox`, `workstreams`, `notifications` and `activity` topics (plan §3.3): what the
 //! topics task holds of them, how it reads the store, and what it pushes.
 //!
-//! - **One read.** A mark of the proposals (the carry's, or a call's own job), a coverage
-//!   change and midnight lead to one store job. It reads the Inbox (core's, fitted), the
+//! - **One read.** A proposal mark, a coverage change or an Attention deadline leads to
+//!   one store job. It reads the Inbox (core's, fitted), the
 //!   brief of each row that left it, and the notices the carry queued, together, so the queued
 //!   notices are exactly those of the state read. The same job takes the final rows of asks
 //!   that ended, even during a short wait between reads. A new ask still waiting gets one
-//!   `asked` notice. A workstream mark refreshes its title on asks and in the list.
+//!   `asked` notice when allowed. A workstream mark refreshes its title on asks and in the list.
 //! - **The diff.** A row new or changed is pushed `row`; a row gone, `removed`, with its brief
 //!   as it is now; the summary only when it differs. A workstream new or changed is `changed`;
 //!   one gone from the list, `removed`. The task answers a subscribe from what it holds after
@@ -19,7 +19,8 @@
 //! - **Notices,** in the order they happened: the carry's (sent, failed, unknown, countdown
 //!   started), and `arrived` for each row new to the Inbox that needs you, made at or after the
 //!   read before. None for the first read: what is there at start isn't news. A notice's brief
-//!   is the proposal as the read finds it.
+//!   is the proposal as the read finds it. Apply Focus, quiet hours and the person's
+//!   notification settings at this read. Never replay suppressed notices.
 //! - **Activity** is held by nobody: every read drains what was queued (the proposals marked,
 //!   and the items core named apart) and reads their items again, as they now stand: each once,
 //!   oldest first, to push. A subscribe reads the newest page in that
@@ -29,7 +30,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use armageddon_core::store::{CallError, Store, StoreError};
+use armageddon_core::store::{CallError, NoticeAttention, Store, StoreError};
 use armageddon_proto::Timestamp;
 use armageddon_proto::local_api::activity::{
     ActivityFilter, ActivityItem, ActivityPage, ListActivity,
@@ -42,6 +43,7 @@ use armageddon_proto::local_api::{
     ActivityId, Behind, Inbox, InboxChange, Lag, Notice, NoticeKind, ProposalId, Summary,
     WorkstreamsChange,
 };
+use jiff::tz::TimeZone;
 
 use crate::changes::{ActivityQueued, Changes, agents::Asks};
 
@@ -50,6 +52,8 @@ use crate::changes::{ActivityQueued, Changes, agents::Asks};
 /// ([`Live::take`]).
 pub struct Read {
     pub at: jiff::Timestamp,
+    schedule: Option<Schedule>,
+    policy: Option<NoticeAttention>,
     asks: Asks,
     /// `None`: the proposals weren't marked. With the rows shown before that the Inbox no
     /// longer has, as they are now.
@@ -80,18 +84,28 @@ pub fn read(
     workstreams: bool,
     page: bool,
 ) -> Read {
+    let zone = TimeZone::system();
+    let mut schedule = None;
+    let mut policy = None;
     let asks = if inbox {
         changes.take_asks()
     } else {
         Asks::default()
     };
     let inbox = inbox.then(|| {
-        let (midnight, _) = day(now);
-        let inbox = store.inbox(now, midnight)?;
+        // Core observes and permanently retires an elapsed interval here,
+        // including at startup and after a clock rollback past its start.
+        let inbox = store.inbox_in(now, &zone)?;
+        schedule = Some(Schedule {
+            next: store.next_attention_wake(now, &zone)?,
+            zone: zone.clone(),
+        });
+        policy = Some(store.attention_for(None, now, &zone)?);
         let rows: HashSet<&ProposalId> = inbox.rows.iter().map(|r| &r.id).collect();
         let mut removed = Vec::new();
         for id in shown.iter().filter(|id| !rows.contains(id)) {
-            if let Some(brief) = brief(store, id)? {
+            if let Some(mut brief) = brief(store, id)? {
+                brief.breaks_through = store.attention_for(Some(id), now, &zone)?.breaks_through;
                 removed.push(brief);
             }
         }
@@ -104,7 +118,16 @@ pub fn read(
     });
     let mut notices = Vec::new();
     for queued in changes.take_notices() {
-        match brief(store, &queued.proposal) {
+        // The proposal might no longer be in the Inbox. Resolve its
+        // current reason in this job too, before applying the same policy.
+        let row = brief(store, &queued.proposal).and_then(|row| {
+            let Some(mut row) = row else { return Ok(None) };
+            let mut facts = store.attention_for(Some(&row.id), now, &zone)?;
+            row.breaks_through = facts.breaks_through.take();
+            policy.get_or_insert(facts);
+            Ok(Some(row))
+        });
+        match row {
             Ok(Some(proposal)) => notices.push(Notice::about(queued.what, queued.at, proposal)),
             Ok(None) => {}
             Err(e) => tracing::error!(
@@ -127,6 +150,8 @@ pub fn read(
     });
     Read {
         at: now,
+        schedule,
+        policy,
         asks,
         inbox,
         workstreams,
@@ -198,9 +223,15 @@ pub struct Lost {
     pub activity: bool,
 }
 
+struct Schedule {
+    next: Option<Timestamp>,
+    zone: TimeZone,
+}
+
 /// The `inbox` and `workstreams` topics as last pushed.
 #[derive(Default)]
 pub struct Live {
+    schedule: Option<Schedule>,
     /// `None` before the first read of the proposals.
     inbox: Option<Inbox>,
     /// Core's summary as last read: the Inbox's, before the runtime's bridges are added.
@@ -218,6 +249,20 @@ pub struct Live {
 }
 
 impl Live {
+    pub(super) fn next_attention_wake(&self) -> Option<Timestamp> {
+        self.schedule.as_ref()?.next
+    }
+
+    /// Check before answering a subscriber too. A due timer can race a
+    /// request, and moving the clock backwards need not wake a wall timer.
+    pub(super) fn attention_changed(&self, now: jiff::Timestamp) -> bool {
+        self.schedule.as_ref().is_some_and(|s| {
+            self.since.is_some_and(|at| now < at)
+                || s.next.is_some_and(|at| now >= at.as_jiff())
+                || s.zone != TimeZone::system()
+        })
+    }
+
     /// The rows shown now.
     pub fn shown(&self) -> Vec<ProposalId> {
         self.inbox
@@ -262,6 +307,7 @@ impl Live {
         }
         match read.inbox {
             Some(Ok((inbox, removed))) => {
+                self.schedule = read.schedule;
                 self.read_again(Part::Inbox);
                 self.take_inbox(inbox, removed, read.asks, read.at, &mut pushes);
             }
@@ -276,6 +322,11 @@ impl Live {
             Some(Err(e)) => self.lose(Part::Workstreams, &e, &mut pushes.lost),
             None => {}
         }
+        pushes.notices = pushes
+            .notices
+            .into_iter()
+            .filter_map(|notice| super::attention::show(notice, read.policy.as_ref()?))
+            .collect();
         pushes.notices.sort_by_key(Notice::at);
         for notice in &mut pushes.notices {
             notice.fit();
@@ -321,6 +372,7 @@ impl Live {
         let (failing, held) = match part {
             Part::Inbox => {
                 self.inbox = None;
+                self.schedule = None;
                 (&mut self.failing.inbox, &mut lost.inbox)
             }
             Part::Workstreams => {
@@ -559,6 +611,8 @@ mod tests {
         let mut live = Live::default();
         let pushes = live.take(Read {
             asks: Default::default(),
+            schedule: None,
+            policy: None,
             at: jiff::Timestamp::now(),
             inbox: Some(Ok((
                 snapshot(include_str!(
@@ -618,6 +672,8 @@ mod tests {
         let mut live = holding();
         let drained = |activity| Read {
             asks: Default::default(),
+            schedule: None,
+            policy: None,
             at: jiff::Timestamp::now(),
             inbox: None,
             workstreams: None,
@@ -710,6 +766,8 @@ mod tests {
         );
         let read = Read {
             asks: Default::default(),
+            schedule: None,
+            policy: None,
             at,
             inbox: Some(Ok((inbox, Vec::new()))),
             workstreams: None,

@@ -451,6 +451,9 @@ async fn armctl_can_read_the_ask_named_on_the_head_even_when_the_inbox_sheds_it(
 async fn a_short_permission_wait_only_pushes_its_final_row() {
     let (h, store, hold, mut waiting) = held().await;
     let mut app = h.app().await;
+    let mut form = app.ok("attention.get", json!({})).await;
+    form["outside_hours"] = json!("as_usual");
+    app.ok("attention.set", json!({"attention":form})).await;
     for topic in ["inbox", "notifications"] {
         app.ok("subscribe", json!({"topic":topic})).await;
     }
@@ -498,6 +501,7 @@ async fn a_short_permission_wait_only_pushes_its_final_row() {
         let p = app.push().await;
         if p["topic"] == "notifications" {
             assert_eq!(p["data"]["what"], "asked");
+            assert_eq!(p["data"]["show"], "banner_and_sound");
             seen.0 = true;
         } else if p["data"]["change"] == "ask" {
             seen.1 = true;
@@ -565,6 +569,43 @@ async fn a_new_earlier_page_boundary_requires_a_new_snapshot() {
         .ok("agents.list", json!({"before":after["snapshot"]["next"]}))
         .await;
     assert_eq!(earlier["sessions"][0]["id"], session(1).id.as_str());
+    drop(store);
+    h.stop_now().await;
+}
+
+#[tokio::test]
+async fn focus_counts_held_asks_past_the_snapshot_limit_without_answering_any() {
+    let (h, store) = seeded(Options::default(), 1).await;
+    let mut app = h.app().await;
+    let mut form = app.ok("attention.get", json!({})).await;
+    form["outside_hours"] = json!("as_usual");
+    app.ok("attention.set", json!({"attention":form})).await;
+    app.ok("focus.start", json!({})).await;
+    let topic = json!({"topic":"notifications"});
+    let seq = app.ok("subscribe", topic.clone()).await["seq"].clone();
+    let mut r = store.session(session(1).id).await.unwrap().unwrap();
+    let at = r.started_at;
+    r.state = SessionState::Working { doing: None };
+    store.save(r.clone(), at).await.unwrap();
+    store
+        .start_run(r.id.clone(), RunRef("first".into()), at)
+        .await
+        .unwrap();
+    for n in 0..101 {
+        let (a, next) = permission(&store, &r, &n.to_string());
+        store.ask(a, (n == 0).then_some(next)).await.unwrap();
+    }
+    let sub = app.ok("subscribe", json!({"topic":"inbox"})).await;
+    let inbox = &sub["snapshot"];
+    assert_eq!(inbox["asks_more"], 1);
+    assert_eq!(inbox["needs_you"], 101);
+    assert_eq!(inbox["focus"]["held"], 101);
+    assert_eq!(app.ok("focus.start", json!({})).await["held"], 101);
+    app.ok("focus.stop", json!({})).await;
+    assert_eq!(app.ok("subscribe", topic).await["seq"], seq);
+    let next = app.ok("subscribe", json!({"topic":"inbox"})).await;
+    assert_eq!(next["snapshot"]["asks"], inbox["asks"]);
+    assert_eq!(next["snapshot"]["needs_you"], 101);
     drop(store);
     h.stop_now().await;
 }

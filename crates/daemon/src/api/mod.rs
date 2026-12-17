@@ -10,6 +10,7 @@
 //!   flight get [`ApiConfig::call_grace`] to finish before they are aborted.
 
 mod agents;
+mod attention;
 pub mod conn;
 pub mod live;
 pub mod methods;

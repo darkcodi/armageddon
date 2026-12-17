@@ -306,6 +306,12 @@ pub async fn events(State(ingest): State<Ingest>, request: Request) -> Response 
                     // hello's and the outcomes' are: a watch that fires here returns a deferral.
                     let receipt = s.ingest_events_with_changes(&id, &parsed.events, clock.now())?;
                     executor.carry(receipt.executed);
+                    // Even a duplicate refreshes the actor and severity
+                    // (SPEC §10.2). Both can change a break-through reason
+                    // without a new revision or an agent intake wake.
+                    if receipt.through.is_some() || receipt.response.duplicates != 0 {
+                        changes.proposals();
+                    }
                     if let Some(seq) = receipt.through
                         && let Some(intake) =
                             changes.intake.get().and_then(std::sync::Weak::upgrade)

@@ -445,6 +445,56 @@ pub(crate) fn notice_window(cx: &App) -> Option<gpui::AnyWindowHandle> {
     .then_some(active)
 }
 
+/// A notice or briefing can reveal a bridge without abandoning another
+/// Settings page. None means a conflict now. For a new window the caller
+/// can wait for the destination to be checked again and actually opened.
+pub(crate) fn guarded_bridge_settings(
+    id: BridgeId,
+    still_current: impl FnOnce(&App) -> bool + 'static,
+    cx: &mut App,
+) -> Option<Task<bool>> {
+    use gpui_component::WindowExt as _;
+    let windows = cx.try_global::<Windows>()?;
+    let target = Page::Bridge(id);
+    if let Some(page) = open_now(cx).settings {
+        if page != Page::Bridges && page != target {
+            return None;
+        }
+        let (handle, view) = windows.settings.clone()?;
+        return handle
+            .update(cx, |_, window, cx| {
+                if window.has_active_dialog(cx) {
+                    return None;
+                }
+                if page != target {
+                    view.update(cx, |view, cx| view.show(target, window, cx));
+                }
+                window.activate_window();
+                Some(Task::ready(true))
+            })
+            .ok()
+            .flatten();
+    }
+    let opened = notice_new_settings(
+        Some(target),
+        None,
+        move |cx| open_now(cx).settings.is_none() && still_current(cx),
+        cx,
+    );
+    Some(cx.spawn(async move |cx| match opened.await {
+        Ok(handle) => cx.update(|cx| {
+            cx.global::<Windows>()
+                .settings
+                .as_ref()
+                .is_some_and(|(current, _)| current.window_id() == handle.window_id())
+        }),
+        Err(e) => {
+            eprintln!("armageddon: couldn't open Settings: {e:#}");
+            false
+        }
+    }))
+}
+
 /// Only View can raise a window. Check its own dialog as well as the
 /// source window's, including when Settings is in front of the Inbox.
 pub(crate) fn notice_open(
@@ -454,32 +504,15 @@ pub(crate) fn notice_open(
 ) -> bool {
     use crate::notifications::Destination;
     use gpui_component::WindowExt as _;
+    if let Destination::Bridge(id) = destination {
+        return guarded_bridge_settings(id, still_current, cx)
+            .map(Task::detach)
+            .is_some();
+    }
     let Some(windows) = cx.try_global::<Windows>() else {
         return false;
     };
     let open = open_now(cx);
-    if let Destination::Bridge(id) = destination {
-        if let Some(page) = open.settings {
-            // Don't leave a form or discard an edit to expose another page.
-            if page != Page::Bridges && page != Page::Bridge(id.clone()) {
-                return false;
-            }
-            let Some((handle, _)) = &windows.settings else {
-                return false;
-            };
-            let handle = gpui::AnyWindowHandle::from(*handle);
-            if !handle
-                .update(cx, |_, w, cx| !w.has_active_dialog(cx))
-                .unwrap_or(false)
-            {
-                return false;
-            }
-            open_bridge_settings(id, cx);
-        } else {
-            notice_new_settings(Some(Page::Bridge(id)), None, still_current, cx);
-        }
-        return true;
-    }
     if !open.main {
         notice_new_main(
             windows.first.clone(),
@@ -513,9 +546,9 @@ pub(crate) fn notice_open(
         .unwrap_or(false)
 }
 
-/// The app's windows, none open yet, for a test that opens Settings.
-#[cfg(test)]
-pub(crate) fn windows_for_tests(cx: &mut App) {
+/// Empty window registry for tests and the private briefing fixture.
+#[doc(hidden)]
+pub fn windows_for_tests(cx: &mut App) {
     cx.set_global(Windows {
         main: None,
         settings: None,
@@ -546,7 +579,8 @@ fn open_settings_asking(page: Option<Page>, dialog: Option<Asking>, cx: &mut App
             return;
         }
     }
-    notice_new_settings(page, dialog, |_| true, cx);
+    let opened = notice_new_settings(page, dialog, |_| true, cx);
+    report(opened, "Settings", false, cx);
 }
 
 fn notice_new_settings(
@@ -554,9 +588,9 @@ fn notice_new_settings(
     dialog: Option<Asking>,
     still_current: impl FnOnce(&App) -> bool + 'static,
     cx: &mut App,
-) {
+) -> Task<Result<WindowHandle<Root>>> {
     let options = chrome::options("Settings", 1440., 900., (1024., 680.), cx);
-    let opened = cx.open_window(options, move |window, cx| {
+    cx.open_window(options, move |window, cx| {
         theme::follow_system(window, cx);
         let current = still_current(cx);
         let page = page.filter(|_| current).unwrap_or(Page::Bridges);
@@ -586,8 +620,7 @@ fn notice_new_settings(
             cx.global_mut::<Windows>().settings = Some((handle, view.clone()));
         }
         cx.new(|cx| Root::new(view, window, cx))
-    });
-    report(opened, "Settings", false, cx);
+    })
 }
 
 /// Says why a window didn't open, and ends the app if it can't go on without it.

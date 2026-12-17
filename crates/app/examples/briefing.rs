@@ -1,4 +1,5 @@
-//! Morning and evening sheets on a private socket. Run with --evening for the latter.
+//! Morning and evening sheets on a private socket. Run with --evening for the latter
+//! or --conflict to leave a review open in Settings before following a gap.
 #![allow(clippy::unwrap_used)]
 
 use armageddon::{
@@ -123,6 +124,13 @@ fn main() {
             let store = cx.new(|cx| Store::live(config, cx));
             cx.set_global(armageddon::clock::Clock::Fixed(now));
             cx.set_global(StoreHandle(store));
+            armageddon::app::windows_for_tests(cx);
+            if std::env::args().any(|a| a == "--conflict") {
+                armageddon::app::open_settings(
+                    Some(armageddon::settings_window::Page::Autonomy),
+                    cx,
+                );
+            }
             let options = chrome::options("Armageddon", 1440., 900., (1024., 680.), cx);
             cx.open_window(options, |window, cx| {
                 let shell = cx.new(|cx| Shell::new(Default::default(), cx));

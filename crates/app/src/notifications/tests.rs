@@ -100,6 +100,9 @@ impl Rig {
         cx.executor().allow_parking();
         let dir = tempfile::tempdir().unwrap();
         let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+        // The example snapshot has a morning sheet due. Hold it while
+        // testing View in the Inbox, including custom group snapshots.
+        fake.silence("briefings.get");
         setup(&fake);
         let sink = Rc::new(Recorder::default());
         let (store, center) = cx.update(|cx| {
@@ -327,6 +330,40 @@ async fn view_belongs_to_one_waiting_ask_and_one_window(cx: &mut TestAppContext)
             .received()
             .iter()
             .any(|r| r.method.contains("answer") || r.method.contains("approve"))
+    );
+}
+
+#[gpui::test]
+async fn a_notice_leaves_the_due_briefing_in_front(cx: &mut TestAppContext) {
+    let rig = Rig::with_fake(cx, |f| f.speak("briefings.get")).await;
+    rig.until(cx, |s| s.client().has_snapshot(&Topic::Briefings))
+        .await;
+    assert!(rig.fake.wait_for("briefings.get", 1));
+    // Observe a later push on the same socket before checking the modal.
+    rig.fake
+        .send(&rig.fake.goldens().pushes("bridges")[0])
+        .unwrap();
+    rig.until(cx, |s| s.client().seq(&Topic::Bridges) == Some(413))
+        .await;
+    let focus = cx
+        .update_window(rig.main, |_, w, cx| {
+            assert!(w.has_active_dialog(cx));
+            w.focused(cx).unwrap()
+        })
+        .unwrap();
+    rig.emit(notice(4), cx);
+    assert!(
+        cx.update_window(rig.main, |_, w, cx| {
+            focus.is_focused(w) && w.has_active_dialog(cx) && overlay(w, cx, 0.).is_none()
+        })
+        .unwrap()
+    );
+    assert_eq!(cx.update(|cx| app::settings_page(cx)), None);
+    assert!(
+        !rig.fake
+            .received()
+            .iter()
+            .any(|r| r.method == "briefings.seen")
     );
 }
 

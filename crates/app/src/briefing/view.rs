@@ -710,6 +710,7 @@ impl Shell {
             coverage,
             expanded: false,
             error: None,
+            opening_bridge: false,
             sending: false,
             attempted: false,
         });

@@ -489,6 +489,7 @@ fn the_gap_leads_to_its_registered_bridge_only(cx: &mut TestAppContext) {
     r.open(cx);
     click(cx, "briefing-row-4-0");
     assert!(cx.update(|_,cx|matches!(crate::app::settings_page(cx),Some(crate::settings_window::Page::Bridge(id)) if id.as_str()=="splunk")));
+    assert!(!r.opened(cx));
     assert!(r.requests(SEEN).is_empty());
 }
 
@@ -530,5 +531,126 @@ fn a_gap_does_not_take_settings_out_of_an_autonomy_review(cx: &mut TestAppContex
         Some(Page::Autonomy)
     );
     assert!(r.opened(cx));
+    assert!(r.shell.read_with(cx, |s, _| {
+        s.briefing
+            .sheet
+            .as_ref()
+            .unwrap()
+            .error
+            .unwrap()
+            .contains("Settings")
+    }));
+    assert!(r.requests(SEEN).is_empty());
+}
+
+#[gpui::test]
+fn a_gap_waits_for_the_settings_dialog_to_close(cx: &mut TestAppContext) {
+    use crate::settings_window::{Page, SettingsWindow};
+    let (r, cx) = rig(cx, |_| {});
+    cx.update(|_, cx| {
+        crate::app::windows_for_tests(cx);
+        crate::app::open_settings(Some(Page::Bridges), cx);
+    });
+    wait(cx, |cx| {
+        cx.update(|_, cx| crate::app::settings_page(cx) == Some(Page::Bridges))
+    });
+    let settings = cx.update(|w, cx| {
+        let handle = cx
+            .windows()
+            .into_iter()
+            .find(|h| h.window_id() != w.window_handle().window_id())
+            .unwrap();
+        handle
+            .update(cx, |_, w, cx| {
+                let root = w.root::<gpui_component::Root>().flatten().unwrap();
+                let view = root
+                    .read(cx)
+                    .view()
+                    .clone()
+                    .downcast::<SettingsWindow>()
+                    .ok()
+                    .unwrap();
+                view.update(cx, |s, cx| s.open_add(w, cx));
+            })
+            .unwrap();
+        w.activate_window();
+        handle
+    });
+    r.open(cx);
+    click(cx, "briefing-row-4-0");
+    assert!(r.opened(cx));
+    cx.update(|w, cx| {
+        assert_eq!(crate::app::settings_page(cx), Some(Page::Bridges));
+        settings
+            .update(cx, |_, w, cx| {
+                assert!(w.has_active_dialog(cx));
+                w.close_dialog(cx);
+            })
+            .unwrap();
+        w.activate_window();
+    });
+    cx.run_until_parked();
+    click(cx, "briefing-row-4-0");
+    assert_eq!(
+        cx.update(|_, cx| crate::app::settings_page(cx)),
+        Some(Page::Bridge("splunk".try_into().unwrap()))
+    );
+    assert!(!r.opened(cx));
+    assert!(r.requests(SEEN).is_empty());
+}
+
+#[gpui::test]
+fn a_gap_cannot_open_a_replacement_with_the_same_id(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |_| {});
+    cx.update(|_, cx| crate::app::windows_for_tests(cx));
+    r.open(cx);
+    let mut b = cx.update(|_, cx| {
+        Store::global(cx)
+            .unwrap()
+            .read(cx)
+            .bridges()
+            .iter()
+            .find(|b| b.id.as_str() == "splunk")
+            .unwrap()
+            .clone()
+    });
+    b.registered_at = "2026-12-15T11:23:00Z".parse().unwrap();
+    r.send(json!({"topic":"bridges","seq":413,"data":{"change":"changed","bridge":b}}));
+    wait(cx, |cx| {
+        cx.update(|_, cx| {
+            Store::global(cx)
+                .unwrap()
+                .read(cx)
+                .client()
+                .seq(&Topic::Bridges)
+                == Some(413)
+        })
+    });
+    click(cx, "briefing-row-4-0");
+    assert!(cx.update(|_, cx| crate::app::settings_page(cx).is_none()));
+    assert!(r.shell.read_with(cx, |s, _| {
+        s.briefing.sheet.as_ref().unwrap().error.is_some()
+    }));
+    assert!(r.requests(SEEN).is_empty());
+}
+
+#[gpui::test]
+fn a_dismissed_sheet_cannot_finish_opening_a_bridge(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |_| {});
+    cx.update(|_, cx| crate::app::windows_for_tests(cx));
+    r.open(cx);
+    cx.update(|w, cx| {
+        r.shell.update(cx, |s, cx| {
+            let action = Action::Bridge(
+                "splunk".try_into().unwrap(),
+                "2026-12-03T16:40:00Z".parse().unwrap(),
+            );
+            s.act(s.briefing.serial, action, w, cx);
+            assert!(s.briefing.sheet.as_ref().unwrap().opening_bridge);
+            s.dismiss_briefing(w, cx);
+        })
+    });
+    cx.run_until_parked();
+    assert!(cx.update(|_, cx| crate::app::settings_page(cx).is_none()));
     assert!(r.requests(SEEN).is_empty());
 }

@@ -58,8 +58,16 @@ struct Sheet {
     coverage: Option<u64>,
     expanded: bool,
     error: Option<&'static str>,
+    opening_bridge: bool,
     sending: bool,
     attempted: bool,
+}
+
+fn registered(store: &Store, id: &BridgeId, at: Timestamp) -> bool {
+    let mut matches = store.bridges().iter().filter(|b| b.id == *id);
+    store.has_bridges_snapshot()
+        && matches.next().is_some_and(|b| b.registered_at == at)
+        && matches.next().is_none()
 }
 
 #[derive(Clone)]
@@ -204,6 +212,7 @@ impl Shell {
                     }
                     sheet.page = page;
                     sheet.error = None;
+                    sheet.opening_bridge = false;
                     sheet.coverage = coverage;
                     s.briefing.serial += 1;
                     w.refresh();
@@ -239,7 +248,7 @@ impl Shell {
             self.dismiss_briefing(w, cx);
             return;
         }
-        if sheet.sending || Some(&sheet.review) != review(cx).as_ref() {
+        if sheet.sending || sheet.opening_bridge || Some(&sheet.review) != review(cx).as_ref() {
             return;
         }
         let Some(store) = Store::global(cx) else {
@@ -309,20 +318,47 @@ impl Shell {
                 self.dismiss_briefing(w, cx);
                 self.visit(self.place_for(&id), Some(id), w, cx);
             }
-            Action::Bridge(id, registered) => {
-                let s = store.read(cx);
-                if !s.has_bridges_snapshot()
-                    || !s
-                        .bridges()
-                        .iter()
-                        .any(|b| b.id == id && b.registered_at == registered)
-                {
+            Action::Bridge(id, at) => {
+                if !registered(store.read(cx), &id, at) {
                     sheet.error = Some("This bridge is no longer available.");
                     w.refresh();
                     return;
                 }
-                self.dismiss_briefing(w, cx);
-                crate::app::open_bridge_settings(id, cx);
+                let source = sheet.review.clone();
+                let owner = cx.weak_entity();
+                let Some(opened) = crate::app::guarded_bridge_settings(
+                    id.clone(),
+                    move |cx| {
+                        review(cx).as_ref() == Some(&source)
+                            && registered(store.read(cx), &id, at)
+                            && owner
+                                .upgrade()
+                                .is_some_and(|s| s.read(cx).briefing.serial == serial)
+                    },
+                    cx,
+                ) else {
+                    sheet.error = Some("Finish what’s open in Settings, then try again.");
+                    w.refresh();
+                    return;
+                };
+                sheet.opening_bridge = true;
+                cx.spawn_in(w, async move |this, cx| {
+                    let shown = opened.await;
+                    this.update_in(cx, |s, w, cx| {
+                        if s.briefing.serial != serial {
+                            return;
+                        }
+                        if shown {
+                            s.dismiss_briefing(w, cx);
+                        } else if let Some(sheet) = s.briefing.sheet.as_mut() {
+                            sheet.opening_bridge = false;
+                            sheet.error = Some("Couldn’t open this bridge in Settings.");
+                            w.refresh();
+                        }
+                    })
+                    .ok();
+                })
+                .detach();
             }
         }
     }

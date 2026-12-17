@@ -11,6 +11,7 @@ use armageddon_proto::local_api::{
 };
 use serde_json::Value;
 
+mod on_call;
 mod peer;
 
 fn triage() -> Value {
@@ -102,11 +103,13 @@ fn frozen(
         u32::from(permission.is_some())
     );
     assert_eq!(count("SELECT count(*) FROM agent_rules"), 0);
-    assert_eq!(count("SELECT count(*) FROM actions"), 0);
-    assert_eq!(
-        count("SELECT count(*) FROM proposals WHERE kind IS NOT NULL"),
-        0
-    );
+    if saved.saved.as_ref().unwrap().config.channel.is_none() {
+        assert_eq!(count("SELECT count(*) FROM actions"), 0);
+        assert_eq!(
+            count("SELECT count(*) FROM proposals WHERE kind IS NOT NULL"),
+            0
+        );
+    }
     let id = result.call.request_id.as_str();
     let ns = |at: Timestamp| i64::try_from(at.as_jiff().as_nanosecond()).unwrap();
     let (session, stream, outcome): (String, String, String) = db
@@ -231,40 +234,88 @@ async fn completed(
     view
 }
 
-async fn story(ask: bool) {
-    let at = START.parse().unwrap();
-    let timer = Arc::new(ManualTimer::new(at));
-    let clock = FakeClock::manual_at(at.into());
-    let mut e = E2e::prepare(timer.clone());
-    let config = dana::scripted_investigators(&e, &triage());
-    e.boot_with_agents(config(&e)).await;
-    let mut api = e.api().await;
-    api.ok("first_run.done", json!({})).await;
-    let slack = start(
-        &e,
-        &mut api,
-        clock.clone(),
-        "slack",
-        Scenario::named("slack").unwrap(),
-    )
-    .await;
-    let mock = start(&e, &mut api, clock.clone(), "splunk", scenario(910.0)).await;
-    let saved = configure_route(&mut api, ask, false).await;
-    assert!(saved.saved.as_ref().unwrap().config.channel.is_none());
-    let trigger = scheduled_alert(&e, &mut api, &timer, &clock).await;
-    let permission = if ask {
-        Some(allow(&e, &mut api, &saved, &trigger, &mock).await)
-    } else {
-        None
-    };
-    let result = receive(&e, &mut api, &mock).await;
-    let binding = frozen(&e, &saved, &trigger, permission.as_ref(), &result);
-    assert!(slack.calls.of("POST", "/v1/requests").is_empty());
-    for bridge in [&mock, &slack] {
-        assert!(bridge.calls.of("POST", "/v1/actions").is_empty());
+struct Fixture {
+    timer: Arc<ManualTimer>,
+    clock: FakeClock,
+    splunk: PrivateMock,
+    slack: PrivateMock,
+    saved: IncidentSettings,
+    trigger: FoundEvent,
+    permission: Option<AskRow>,
+    result: Search,
+}
+
+impl Fixture {
+    async fn start(
+        ask: bool,
+        on_call: bool,
+    ) -> (Self, E2e, impl Fn(&E2e) -> armageddond::agents::Config) {
+        let at = START.parse().unwrap();
+        let timer = Arc::new(ManualTimer::new(at));
+        let clock = FakeClock::manual_at(at.into());
+        let mut e = E2e::prepare(timer.clone());
+        let config = dana::scripted_investigators(&e, &triage());
+        e.boot_with_agents(config(&e)).await;
+        let mut api = e.api().await;
+        api.ok("first_run.done", json!({})).await;
+        let slack = start(
+            &e,
+            &mut api,
+            clock.clone(),
+            "slack",
+            Scenario::named("slack").unwrap(),
+        )
+        .await;
+        let mock = start(&e, &mut api, clock.clone(), "splunk", scenario(910.0)).await;
+        let saved = configure_route(&mut api, ask, on_call).await;
+        assert_eq!(
+            saved.saved.as_ref().unwrap().config.channel.is_some(),
+            on_call
+        );
+        let trigger = scheduled_alert(&e, &mut api, &timer, &clock).await;
+        let permission = if ask {
+            Some(allow(&e, &mut api, &saved, &trigger, &mock).await)
+        } else {
+            None
+        };
+        let result = receive(&e, &mut api, &mock).await;
+        assert!(slack.calls.of("POST", "/v1/requests").is_empty());
+        for bridge in [&mock, &slack] {
+            assert!(bridge.calls.of("POST", "/v1/actions").is_empty());
+        }
+
+        (
+            Self {
+                timer,
+                clock,
+                splunk: mock,
+                slack,
+                saved,
+                trigger,
+                permission,
+                result,
+            },
+            e,
+            config,
+        )
     }
+
+    fn binding(&self, e: &E2e) -> (String, String) {
+        frozen(
+            e,
+            &self.saved,
+            &self.trigger,
+            self.permission.as_ref(),
+            &self.result,
+        )
+    }
+}
+
+async fn story(ask: bool) {
+    let (f, mut e, config) = Fixture::start(ask, false).await;
+    let binding = f.binding(&e);
     // Redeliver the real bridge's accepted final, with its original id.
-    let outcomes = mock.pushes.of("POST", "/v1/outcomes");
+    let outcomes = f.splunk.pushes.of("POST", "/v1/outcomes");
     let [batch] = outcomes.as_slice() else {
         panic!("one delivery")
     };
@@ -274,27 +325,20 @@ async fn story(ask: bool) {
     assert_eq!(status, 200);
     assert_eq!(reply["accepted"], 1);
     assert_eq!(reply["rejected"], json!([]));
-    assert_eq!(
-        frozen(&e, &saved, &trigger, permission.as_ref(), &result),
-        binding
-    );
-    let before = completed(&e, &binding, permission.as_ref(), &result).await;
+    assert_eq!(f.binding(&e), binding);
+    let before = completed(&e, &binding, f.permission.as_ref(), &f.result).await;
     peer::verify(&e, &binding.0, None).await;
-    drop(api);
     e.stop().await;
     e.boot_with_agents(config(&e)).await;
     assert_eq!(
-        completed(&e, &binding, permission.as_ref(), &result).await,
+        completed(&e, &binding, f.permission.as_ref(), &f.result).await,
         before
     );
-    assert_eq!(
-        frozen(&e, &saved, &trigger, permission.as_ref(), &result),
-        binding
-    );
+    assert_eq!(f.binding(&e), binding);
     e.stop().await;
-    assert!(slack.calls.of("POST", "/v1/requests").is_empty());
-    assert_eq!(mock.calls.of("POST", "/v1/requests").len(), 1);
-    for m in [slack, mock] {
+    assert!(f.slack.calls.of("POST", "/v1/requests").is_empty());
+    assert_eq!(f.splunk.calls.of("POST", "/v1/requests").len(), 1);
+    for m in [f.slack, f.splunk] {
         assert!(m.calls.of("POST", "/v1/actions").is_empty());
         m.bridge.stop(Duration::from_secs(5)).await;
     }

@@ -1,7 +1,5 @@
-//! Playbooks (plan §3.4): what runs for an event, decided by code, never by a model.
-//!
-//! Triage labels an event; a playbook turns the label into a run: its role, its prompt, and
-//! the one action the run may propose ([`crate::mcp::Proposes`]), which the daemon keeps in the
-//! run's record so the MCP server can hold the run to it.
+//! Playbooks (plan §3.4). Code selects the role, prompt and proposal policy of a run.
+//! Triage can start a drafter on a thread. The person can start an investigation from a card.
 
+pub mod investigate;
 pub mod reply;

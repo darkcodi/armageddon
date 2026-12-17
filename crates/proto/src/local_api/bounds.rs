@@ -742,19 +742,19 @@ pub fn snippet(text: &str, matched: &[String]) -> String {
             .collect()
     };
     let folded = fold(text);
-    let first = matched
+    // When pieces start together, keep the longest one.
+    let (byte, width) = matched
         .iter()
         .filter(|m| !m.is_empty())
-        .filter_map(|m| folded.find(&fold(m)))
-        .map(|byte| {
-            folded
-                .get(..byte)
-                .map_or(0, |before| before.chars().count())
-        })
-        .min()
-        .unwrap_or(0);
-    // A third of the room before the match; "…" at each end cut.
-    let lead = (MAX_SNIPPET_CHARS - 2) / 3;
+        .filter_map(|m| folded.find(&fold(m)).map(|byte| (byte, m.chars().count())))
+        .min_by_key(|&(byte, width)| (byte, std::cmp::Reverse(width)))
+        .unwrap_or_default();
+    let first = folded
+        .get(..byte)
+        .map_or(0, |before| before.chars().count());
+    // Reserve both ellipses and up to a third of the room before the match.
+    let room = MAX_SNIPPET_CHARS - 2;
+    let lead = (room / 3).min(room.saturating_sub(width));
     let (start, end) = match first.saturating_sub(lead) {
         0 => (0, MAX_SNIPPET_CHARS - 1),
         start if start + MAX_SNIPPET_CHARS > count => (count - (MAX_SNIPPET_CHARS - 1), count),
@@ -908,21 +908,21 @@ fn shed_largest<W: Serialize>(
 impl Briefing {
     /// At most [`MAX_BRIEFING_ROWS`] rows a list, each fit; then, while it is over
     /// [`MAX_PAGE_BYTES`], the last row of the largest list left out. Each list counts what it
-    /// left out in its `more`, so its figure stays true.
+    /// left out in its `more`, up to [`u32::MAX`].
     pub fn fit(&mut self) {
-        self.needs_you.more += keep(&mut self.needs_you.rows, MAX_BRIEFING_ROWS);
+        limit_rows(&mut self.needs_you);
         for row in &mut self.needs_you.rows {
             match row {
                 NeedsYou::Proposal { proposal } => proposal.fit(),
                 NeedsYou::Ask { ask } => ask.fit(),
             }
         }
-        self.changed.more += keep(&mut self.changed.rows, MAX_BRIEFING_ROWS);
+        limit_rows(&mut self.changed);
         for row in &mut self.changed.rows {
             cut_text(&mut row.workstream.title, MAX_LABEL_CHARS);
             strip(&mut row.event);
         }
-        self.promises.more += keep(&mut self.promises.rows, MAX_BRIEFING_ROWS);
+        limit_rows(&mut self.promises);
         for row in &mut self.promises.rows {
             if let Some(workstream) = &mut row.workstream {
                 cut_text(&mut workstream.title, MAX_LABEL_CHARS);
@@ -932,13 +932,13 @@ impl Briefing {
                 cut_actor(to);
             }
         }
-        self.waiting_on.more += keep(&mut self.waiting_on.rows, MAX_BRIEFING_ROWS);
+        limit_rows(&mut self.waiting_on);
         for row in &mut self.waiting_on.rows {
             cut_text(&mut row.workstream.title, MAX_LABEL_CHARS);
             cut_watch(&mut row.watch.watch);
         }
-        self.gaps.more += keep(&mut self.gaps.rows, MAX_BRIEFING_ROWS);
-        self.done.more += keep(&mut self.done.rows, MAX_BRIEFING_ROWS);
+        limit_rows(&mut self.gaps);
+        limit_rows(&mut self.done);
         self.done.rows.iter_mut().for_each(ProposalBrief::fit);
         shed_largest(
             self,
@@ -964,6 +964,11 @@ impl Briefing {
             },
         );
     }
+}
+
+fn limit_rows<T>(list: &mut Listed<T>) {
+    let dropped = keep(&mut list.rows, MAX_BRIEFING_ROWS);
+    list.more = list.more.saturating_add(dropped);
 }
 
 /// Leaves out a list's last row and counts it; answers its size, `None` when it has none.
@@ -1601,6 +1606,18 @@ mod tests {
     }
 
     #[test]
+    fn a_snippet_keeps_the_whole_first_match_at_the_label_limit() {
+        let piece = "é".repeat(MAX_LABEL_CHARS);
+        let text = format!("{}{piece}{}", "a".repeat(400), "b".repeat(400));
+        for matched in [vec![piece.clone()], vec!["é".into(), piece.clone()]] {
+            let cut = snippet(&text, &matched);
+            assert_eq!(cut.chars().count(), MAX_SNIPPET_CHARS);
+            assert!(cut.starts_with('…') && cut.ends_with('…'));
+            assert!(cut.contains(&piece));
+        }
+    }
+
+    #[test]
     fn a_snippet_counts_characters_whose_lowercase_is_longer() {
         // 'İ' is two bytes, its lowercase three: the match is still found where it is.
         let text = format!("{}PAY-42{}", "İ".repeat(500), "b".repeat(500));
@@ -1854,6 +1871,26 @@ mod tests {
         let before = over.clone();
         over.fit();
         assert_eq!(over, before);
+    }
+
+    #[test]
+    fn a_briefing_saturates_the_count_of_rows_left_out() {
+        let mut b = morning(MAX_BRIEFING_ROWS + 2, 0);
+        b.gaps.rows.pop();
+        b.gaps.more = u32::MAX;
+        b.needs_you.more = u32::MAX - 1;
+        b.changed.more = u32::MAX;
+        b.promises.more = u32::MAX - 1;
+        b.waiting_on.more = u32::MAX;
+        b.done.more = u32::MAX - 3;
+        b.fit();
+        assert_eq!(b.gaps.rows.len(), MAX_BRIEFING_ROWS);
+        assert_eq!(b.gaps.more, u32::MAX);
+        assert_eq!(b.needs_you.more, u32::MAX);
+        assert_eq!(b.changed.more, u32::MAX);
+        assert_eq!(b.promises.more, u32::MAX);
+        assert_eq!(b.waiting_on.more, u32::MAX);
+        assert_eq!(b.done.more, u32::MAX - 1);
     }
 
     #[test]

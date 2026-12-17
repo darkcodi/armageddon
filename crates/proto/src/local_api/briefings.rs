@@ -4,7 +4,8 @@
 //! **When one is due.** On a working day ([`WorkingHours::days`]) alone, from its time until
 //! the next briefing's time or midnight, whichever comes first, if its switch is on and it
 //! hasn't been seen. The app shows it the first time it is open while one is due. Saturday has
-//! none, and Monday's morning covers the weekend.
+//! none, and Monday's morning covers the weekend. If a daylight saving jump moves both
+//! enabled briefings to the same instant, only the end of day is due that day.
 //!
 //! **Since.**
 //! - The morning's: the person's last `operate` or `decide` call from the app before the day
@@ -83,6 +84,7 @@ pub struct Listed<T> {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub rows: Vec<T>,
+    /// The number left out, capped at [`u32::MAX`].
     #[serde(default, skip_serializing_if = "is_default")]
     pub more: u32,
 }

@@ -31,6 +31,8 @@ pub const DEFAULT_FOCUS_MINUTES: u32 = 120;
 pub const MAX_FOCUS_MINUTES: u32 = 720;
 /// The most people whose direct messages break through.
 pub const MAX_PEOPLE: usize = 50;
+// SPEC §15.1 defines five severity levels.
+const MAX_SEVERITIES: usize = 5;
 
 // ---------------------------------------------------------------------------------------------
 // The clock.
@@ -299,6 +301,8 @@ pub struct NotificationSettings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BriefingSettings {
     pub morning: BriefingTime,
+    /// The end of day must follow the morning briefing, or the start of working hours
+    /// when the morning briefing is off. A disabled briefing's time imposes no constraint.
     pub end_of_day: BriefingTime,
 }
 
@@ -376,37 +380,52 @@ impl SetAttention {
                 "at least one day",
             ));
         }
-        for (i, day) in hours.days.iter().enumerate() {
-            if hours.days[..i].contains(day) {
-                problems.push(Problem::new(
-                    format!("attention.working_hours.days.{i}"),
-                    "each day once",
-                ));
-            }
-        }
+        check_unique(
+            &mut problems,
+            "attention.working_hours.days",
+            &hours.days,
+            Weekday::ALL.len(),
+            "each day once",
+        );
         if hours.to <= hours.from {
             problems.push(Problem::new(
                 "attention.working_hours.to",
                 "after from: hours don't span midnight",
             ));
         }
-        focus_minutes(&mut problems, "attention.focus.minutes", a.focus.minutes);
-        let severities = &a.focus.alerts.severities;
-        for (i, severity) in severities.iter().enumerate() {
-            if severities[..i].contains(severity) {
-                problems.push(Problem::new(
-                    format!("attention.focus.alerts.severities.{i}"),
-                    "each severity once",
-                ));
-            }
+        let BriefingSettings {
+            morning,
+            end_of_day,
+        } = &a.briefings;
+        let (since, requirement) = if morning.on {
+            (morning.at, "after the morning briefing")
+        } else {
+            (hours.from, "after the start of working hours")
+        };
+        if end_of_day.on && end_of_day.at <= since {
+            problems.push(Problem::new(
+                "attention.briefings.end_of_day.at",
+                requirement,
+            ));
         }
-        let people = &a.focus.people.people;
-        too_many(
+        focus_minutes(&mut problems, "attention.focus.minutes", a.focus.minutes);
+        check_unique(
             &mut problems,
-            "attention.focus.people.people",
-            people.len(),
-            MAX_PEOPLE,
+            "attention.focus.alerts.severities",
+            &a.focus.alerts.severities,
+            MAX_SEVERITIES,
+            "each severity once",
         );
+        let people = &a.focus.people.people;
+        if people.len() > MAX_PEOPLE {
+            too_many(
+                &mut problems,
+                "attention.focus.people.people",
+                people.len(),
+                MAX_PEOPLE,
+            );
+            return done(problems);
+        }
         for (i, person) in people.iter().enumerate() {
             let at = format!("attention.focus.people.people.{i}");
             if people[..i]
@@ -418,6 +437,24 @@ impl SetAttention {
             check_actor(&mut problems, &format!("{at}.actor"), &person.actor);
         }
         done(problems)
+    }
+}
+
+fn check_unique<T: Eq>(
+    problems: &mut Vec<Problem>,
+    path: &str,
+    items: &[T],
+    most: usize,
+    message: &str,
+) {
+    if items.len() > most {
+        too_many(problems, path, items.len(), most);
+        return;
+    }
+    for (i, item) in items.iter().enumerate() {
+        if items[..i].contains(item) {
+            problems.push(Problem::new(format!("{path}.{i}"), message));
+        }
     }
 }
 
@@ -579,6 +616,63 @@ mod tests {
                 a.working_hours.to = at(23, 59);
             }),
             [] as [&str; 0]
+        );
+    }
+
+    #[test]
+    fn the_end_of_day_briefing_follows_the_start_of_its_period() {
+        let check = |morning, end_of_day, hour, minute| {
+            set(|a| {
+                a.briefings.morning.on = morning;
+                a.briefings.end_of_day.on = end_of_day;
+                a.briefings.end_of_day.at = ClockTime::new(hour, minute).unwrap();
+            })
+        };
+        let path = ["attention.briefings.end_of_day.at"];
+        // Morning at 08:45, working hours from 09:00.
+        assert_eq!(check(true, true, 8, 44), path);
+        assert_eq!(check(true, true, 8, 45), path);
+        assert!(check(true, true, 8, 46).is_empty());
+        assert_eq!(check(false, true, 8, 59), path);
+        assert_eq!(check(false, true, 9, 0), path);
+        assert!(check(false, true, 9, 1).is_empty());
+        assert!(check(true, false, 0, 0).is_empty());
+        assert!(check(false, false, 0, 0).is_empty());
+        assert!(
+            set(|a| {
+                a.briefings.morning.on = false;
+                a.briefings.morning.at = ClockTime::new(23, 59).unwrap();
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn oversized_attention_lists_report_only_the_list_paths() {
+        assert_eq!(
+            set(|a| {
+                a.working_hours.days = vec![Weekday::Tuesday; 8];
+                a.focus.alerts.severities = vec![Severity::High; 6];
+                a.focus.people.people =
+                    vec![person("slack", "U1", "n".repeat(MAX_LABEL_CHARS + 1)); MAX_PEOPLE + 1];
+            }),
+            [
+                "attention.working_hours.days",
+                "attention.focus.alerts.severities",
+                "attention.focus.people.people",
+            ]
+        );
+        assert!(
+            set(|a| {
+                a.focus.alerts.severities = vec![
+                    Severity::Critical,
+                    Severity::High,
+                    Severity::Medium,
+                    Severity::Low,
+                    Severity::Info,
+                ];
+            })
+            .is_empty()
         );
     }
 

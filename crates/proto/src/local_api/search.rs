@@ -175,7 +175,10 @@ pub struct SearchHits {
     /// The sections with more hits than given: the limit, or the bounds, stopped them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub more: Vec<Section>,
-    /// With a section: the next page.
+    /// For a section page with more results, the daemon builds this cursor from the last
+    /// hit retained by [`SearchHits::fit`]. The next page starts immediately after that hit
+    /// so it includes any hits left out to meet the byte limit. Allow room for the cursor
+    /// in the page budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<Cursor>,
 }

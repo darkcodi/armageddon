@@ -3208,3 +3208,15 @@ fn only_explicit_refs_can_search_one_long_exact_web_link() {
         assert!(!format!("{:?}", q.check().unwrap_err()).contains("private"));
     }
 }
+
+#[test]
+fn creating_a_workstream_requires_operate_and_never_needs_decide() {
+    use armageddon_proto::local_api::HelloResult;
+    let mut hello: HelloResult = of(result_of("hello"));
+    let required = Method::WorkstreamsCreate.capability();
+    hello.capabilities = vec![Capability::Read];
+    assert!(!hello.grants(required));
+    hello.capabilities.push(Capability::Operate);
+    assert!(hello.grants(required));
+    assert!(!hello.grants(Capability::Decide));
+}

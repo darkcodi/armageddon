@@ -165,7 +165,10 @@ pub struct Workstream {
     pub timeline_more: bool,
 }
 
-/// A thing a workstream is about, as last seen.
+/// A thing a workstream is about, as last seen. Explicit selections retain
+/// the selected bridge and label when that source is gone. URL and fields
+/// are available only from the same live source. Older unqualified links
+/// continue to show the last undeleted subject across bridges.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Linked {
     #[serde(rename = "ref")]
@@ -290,6 +293,14 @@ impl CreateWorkstream {
         too_many(&mut problems, "links", self.links.len(), MAX_LINKS);
         if self.links.len() <= MAX_LINKS {
             for (i, link) in self.links.iter().enumerate() {
+                if let Some(url) = link.r#ref.as_str().strip_prefix("url:")
+                    && super::search::picker_url(url).is_none()
+                {
+                    problems.push(Problem::new(
+                        format!("links[{i}].ref"),
+                        "expected a web URL without credentials",
+                    ));
+                }
                 if self.links[..i].iter().any(|l| l.r#ref == link.r#ref) {
                     problems.push(Problem::new(format!("links[{i}].ref"), "duplicate ref"));
                 }

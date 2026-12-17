@@ -89,41 +89,49 @@ pub struct SearchQuery {
     pub limit: Option<u32>,
 }
 
+/// A single literal web URL eligible for local matching. No user info,
+/// ambiguous slashes, whitespace or hidden characters. Never dereferenced.
+pub fn picker_url(text: &str) -> Option<&str> {
+    if text.len() > MAX_LINK_BYTES
+        || text.contains('\\')
+        || text.chars().any(crate::text::is_escaped)
+    {
+        return None;
+    }
+    Link::try_from(text).ok()?.web()?;
+    let authority = text.split_once("://")?.1.split(['/', '?', '#']).next()?;
+    if authority.contains('@') {
+        return None;
+    }
+    let host = if authority.ends_with(']') {
+        authority
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if !port.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        port.parse::<u16>().ok()?;
+        host
+    } else {
+        authority
+    };
+    if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        ip.parse::<std::net::Ipv6Addr>().ok()?;
+    } else if host.is_empty() || host.contains(['[', ']', ':', '%']) {
+        return None;
+    }
+    Some(text)
+}
+
 impl SearchQuery {
     /// The links picker can paste one absolute HTTP(S) URL up to [`MAX_LINK_BYTES`].
     /// Match it literally against current local subjects. Return each matching
     /// bridge and ref separately. Never follow the link or choose among matches.
     pub fn exact_url(&self) -> Option<&str> {
-        let text = self.text.as_str();
-        if self.section != Some(Section::Refs)
-            || text.len() > MAX_LINK_BYTES
-            || text.contains('\\')
-            || text.chars().any(crate::text::is_escaped)
-        {
-            return None;
-        }
-        Link::try_from(text).ok()?.web()?;
-        let authority = text.split_once("://")?.1.split(['/', '?', '#']).next()?;
-        if authority.contains('@') {
-            return None;
-        }
-        let host = if authority.ends_with(']') {
-            authority
-        } else if let Some((host, port)) = authority.rsplit_once(':') {
-            if !port.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            port.parse::<u16>().ok()?;
-            host
+        if self.section == Some(Section::Refs) {
+            picker_url(&self.text)
         } else {
-            authority
-        };
-        if let Some(ip) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            ip.parse::<std::net::Ipv6Addr>().ok()?;
-        } else if host.is_empty() || host.contains(['[', ']', ':', '%']) {
-            return None;
+            None
         }
-        Some(text)
     }
 
     /// Hits per section in the palette (1 to [`MAX_SECTION_LIMIT`], [`SECTION_LIMIT`] when
@@ -197,7 +205,7 @@ pub struct RefHit {
     #[serde(rename = "ref")]
     pub r#ref: Ref,
     pub bridge: BridgeId,
-    /// Present for a selectable live subject. A mention or retained object alone
+    /// Present in explicit Refs searches for a selectable live subject. A mention or retained object alone
     /// cannot establish the owner of a workstream link.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_revision: Option<LinkRevision>,

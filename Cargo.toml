@@ -34,6 +34,7 @@ alacritty_terminal = { version = "=0.26.0", default-features = false }
 apple-native-keyring-store = { version = "=1.0.3", features = ["keychain"] }
 # Linux: the desktop's settings portal, at the version and features GPUI reads it with.
 ashpd = { version = "=0.13.13", default-features = false, features = ["async-io", "settings"] }
+async-io = "=2.6.0"
 # The daemon's HTTP for bridges, the bridge SDK's server (armageddon-bridge, feature `sdk`), and
 # the fake bridge in the bridge client's tests.
 axum = { version = "=0.8.9", default-features = false, features = ["http1", "tokio"] }
@@ -72,6 +73,7 @@ libc = "=0.2.191"
 objc2 = "=0.6.5"
 objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "NSAccessibility", "NSApplication", "NSResponder", "NSWorkspace"] }
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "block2", "NSNotification", "NSOperation", "NSRunLoop", "NSString"] }
+objc2-user-notifications = { version = "=0.3.2", default-features = false, features = ["std", "block2", "bitflags", "UNNotificationContent", "UNNotificationRequest", "UNNotificationSettings", "UNNotificationTrigger", "UNUserNotificationCenter"] }
 # Dev-only: xtask reads back the Info.plist it writes, with a reader that isn't its own.
 plist = { version = "=1.10.3", default-features = false }
 polling = "=3.12.0"

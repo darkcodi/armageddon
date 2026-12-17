@@ -1,9 +1,9 @@
-//! What the app reads from the desktop beside GPUI, which doesn't: whether to reduce motion
-//! ([`reduce_motion`]), and on macOS the standard About panel ([`about`]).
+//! Desktop integration beside GPUI. See [`reduce_motion`], [`notifications`] and [`about`].
 //!
 //! No GPUI here, so CI's macOS clippy step, which can't build the app off a Mac, checks the
 //! macOS half too.
 
+pub mod notifications;
 pub mod reduce_motion;
 
 /// macOS: the standard About panel, with the bundle's icon, name and version. Does nothing off

@@ -57,7 +57,7 @@ impl Page {
                 let Some((t, level)) = self.selected(cx) else {
                     return;
                 };
-                if !s.declared(&t) || s.level(&t) == Some(level) {
+                if !s.can_apply(&t, level) {
                     return;
                 }
                 if level == Level::Auto {
@@ -67,7 +67,7 @@ impl Page {
                 }
             }
             Act::Remove(t) => {
-                if s.level(&t).is_some() {
+                if s.listing(&t).is_some() && s.level(&t).is_some() {
                     self.confirm(t, true, window, cx);
                 }
             }
@@ -148,7 +148,7 @@ impl Page {
         &self,
         s: &Snapshot,
         t: Target,
-        level: Level,
+        (level, previous): (Level, Option<Level>),
         i: usize,
         editable: bool,
         cx: &mut Context<Self>,
@@ -168,7 +168,8 @@ impl Page {
         } else {
             n.subtitle
         };
-        let summary = v_flex()
+        let id = format!("{}-{i}", if scoped { "override" } else { "level" });
+        let mut summary = v_flex()
             .flex_1()
             .min_w_0()
             .gap(px(2.))
@@ -183,9 +184,30 @@ impl Page {
                             .truncate(),
                     ),
             );
-        let mut row = group_row(i == 0, cx).min_h(px(58.)).child(summary);
         let shown = level_name(level);
-        if active && editable {
+        if let Some(old) = previous {
+            let history = format!("Previously {} · Now {shown}", level_name(old));
+            let selector = format!("history-{id}");
+            summary = summary.child(
+                text(12., 500, fg, history)
+                    .debug_selector(move || selector)
+                    .whitespace_normal(),
+            );
+        }
+        let mut row = group_row(i == 0, cx).min_h(px(58.)).child(summary);
+        if active && editable && previous.is_some() {
+            row = row.child(
+                self.control(
+                    id,
+                    text(13., 500, theme.link, "Review…")
+                        .flex_none()
+                        .p(px(6.))
+                        .rounded(px(6.)),
+                    Act::Edit(t.clone()),
+                    cx,
+                ),
+            );
+        } else if active && editable {
             let glyph = || icon("chevron-down", 12, muted).absolute().left(px(1.));
             let arrows = div()
                 .relative()
@@ -208,16 +230,11 @@ impl Page {
                 .when(warning, |r| r.border_1().border_color(danger.opacity(0.45)))
                 .child(text(13., 400, fg, shown))
                 .child(arrows);
-            row = row.child(self.control(
-                format!("{}-{i}", if scoped { "override" } else { "level" }),
-                chip,
-                Act::Edit(t.clone()),
-                cx,
-            ));
-        } else {
+            row = row.child(self.control(id, chip, Act::Edit(t.clone()), cx));
+        } else if previous.is_none() {
             row = row.child(text(13., 400, muted, shown).flex_none());
         }
-        if scoped && editable {
+        if scoped && editable && s.listing(&t).is_some() {
             row = row.child(
                 self.control(
                     format!("remove-{i}"),
@@ -379,7 +396,7 @@ impl Page {
                         .whitespace_normal(),
                     );
                 }
-                let ready = selected.is_some_and(|(_, level)| s.level(t) != Some(level));
+                let ready = selected.is_some_and(|(_, level)| s.can_apply(t, level));
                 let label = if *choice == Level::Auto {
                     "Review…"
                 } else {
@@ -645,15 +662,14 @@ impl Render for Page {
         }
         let editable = self.editable(cx);
         if let Some(s) = &self.snapshot {
-            body = body.child(
-                text(
-                    13.,
-                    400,
-                    muted,
-                    "Everything starts at Ask, so nothing is sent without you.",
-                )
-                .whitespace_normal(),
-            );
+            let review = s.rules.kinds.iter().any(|r| r.previous_level.is_some())
+                || s.rules.overrides.iter().any(|r| r.previous_level.is_some());
+            let intro = if review {
+                "The previous sender couldn’t be verified. Review each affected rule and apply the level you want to keep."
+            } else {
+                "Everything starts at Ask, so nothing is sent without you."
+            };
+            body = body.child(text(13., 400, muted, intro).whitespace_normal());
             if s.rules.kinds.is_empty() {
                 body = body.child(
                     text(
@@ -666,10 +682,16 @@ impl Render for Page {
                 );
             } else {
                 let mut kinds = group(cx);
-                let mut overrides = group(cx);
                 for (i, r) in s.rules.kinds.iter().enumerate() {
                     let t = Target::base(r);
-                    kinds = kinds.child(self.row(s, t.clone(), r.level, i, editable, cx));
+                    kinds = kinds.child(self.row(
+                        s,
+                        t.clone(),
+                        (r.level, r.previous_level),
+                        i,
+                        editable,
+                        cx,
+                    ));
                     if let Some(e @ Editor::Level(target, _)) = &self.editor
                         && *target == t
                     {
@@ -686,9 +708,19 @@ impl Render for Page {
                             .mt(px(8.))
                             .px(px(16.)),
                     );
+            }
+            if !s.rules.overrides.is_empty() || editable {
+                let mut overrides = group(cx);
                 for (i, r) in s.rules.overrides.iter().enumerate() {
                     let t = Target::scoped(r);
-                    overrides = overrides.child(self.row(s, t.clone(), r.level, i, editable, cx));
+                    overrides = overrides.child(self.row(
+                        s,
+                        t.clone(),
+                        (r.level, r.previous_level),
+                        i,
+                        editable,
+                        cx,
+                    ));
                     if let Some(e @ Editor::Level(target, _)) = &self.editor
                         && *target == t
                     {

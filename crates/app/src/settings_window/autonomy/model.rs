@@ -122,43 +122,63 @@ impl Snapshot {
             .find(|b| b.id == t.bridge && !matches!(b.status, BridgeStatus::Removing { .. }))
     }
 
-    pub fn base(&self, t: &Target) -> Option<Level> {
+    fn kind(&self, t: &Target) -> Option<&KindLevel> {
         self.rules
             .kinds
             .iter()
             .find(|r| r.bridge == t.bridge && r.kind == t.kind)
-            .map(|r| r.level)
     }
 
-    pub fn level(&self, t: &Target) -> Option<Level> {
+    pub fn base(&self, t: &Target) -> Option<Level> {
+        self.kind(t).map(|r| r.level)
+    }
+
+    fn levels(&self, t: &Target) -> Option<(Level, Option<Level>)> {
         match &t.scope {
-            None => self.base(t),
+            None => self.kind(t).map(|r| (r.level, r.previous_level)),
             Some(id) => self
                 .rules
                 .overrides
                 .iter()
                 .find(|r| r.bridge == t.bridge && r.kind == t.kind && &r.scope == id)
-                .map(|r| r.level),
+                .map(|r| (r.level, r.previous_level)),
         }
     }
 
-    pub fn declared(&self, t: &Target) -> bool {
-        let Some(h) = self.bridge(t).and_then(|b| b.hello.as_ref()) else {
-            return false;
-        };
-        self.base(t).is_some()
+    pub fn level(&self, t: &Target) -> Option<Level> {
+        self.levels(t).map(|(level, _)| level)
+    }
+
+    pub fn previous(&self, t: &Target) -> Option<Level> {
+        self.levels(t).and_then(|(_, previous)| previous)
+    }
+
+    pub fn can_apply(&self, t: &Target, level: Level) -> bool {
+        // Keeping a capped level is itself a decision, once per affected rule.
+        self.declared(t) && self.levels(t) != Some((level, None))
+    }
+
+    // Removing an expired scope still requires the current kind and its base level.
+    pub fn listing(&self, t: &Target) -> Option<&armageddon_proto::local_api::bridges::HelloFacts> {
+        let h = self.bridge(t)?.hello.as_ref()?;
+        (self.kind(t).is_some()
             && h.action_kinds.iter().any(|k| k.kind == t.kind)
-            && t.kind.standard() != Some(StandardActionKind::TestEcho)
-            && t.scope
+            && t.kind.standard() != Some(StandardActionKind::TestEcho))
+        .then_some(h)
+    }
+
+    pub fn declared(&self, t: &Target) -> bool {
+        self.listing(t).is_some_and(|h| {
+            t.scope
                 .as_ref()
                 .is_none_or(|id| t.supports_scopes() && h.scopes.iter().any(|s| &s.id == id))
+        })
     }
 
     pub fn unused<'a>(&'a self, t: &'a Target) -> impl Iterator<Item = Target> + 'a {
-        self.bridge(t)
-            .and_then(|b| b.hello.as_ref())
+        self.listing(t)
             .into_iter()
-            .filter(|_| t.scope.is_none() && t.supports_scopes() && self.declared(t))
+            .filter(|_| t.scope.is_none() && t.supports_scopes())
             .flat_map(|h| &h.scopes)
             .map(|s| Target {
                 scope: Some(s.id.clone()),
@@ -259,20 +279,25 @@ pub(super) fn applied(reply: &AppliedAutonomy, change: &AutonomyChange) -> bool 
             scope: None,
             level,
             ..
-        } => reply
-            .kinds
-            .iter()
-            .any(|r| &r.bridge == bridge && &r.kind == kind && r.level == *level),
+        } => reply.kinds.iter().any(|r| {
+            &r.bridge == bridge
+                && &r.kind == kind
+                && r.level == *level
+                && r.previous_level.is_none()
+        }),
         AutonomyChange::Set {
             bridge,
             kind,
             scope: Some(id),
             level,
             ..
-        } => reply
-            .overrides
-            .iter()
-            .any(|r| &r.bridge == bridge && &r.kind == kind && &r.scope == id && r.level == *level),
+        } => reply.overrides.iter().any(|r| {
+            &r.bridge == bridge
+                && &r.kind == kind
+                && &r.scope == id
+                && r.level == *level
+                && r.previous_level.is_none()
+        }),
         AutonomyChange::Remove {
             bridge,
             kind,

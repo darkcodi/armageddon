@@ -25,6 +25,13 @@ fn main() {
     .unwrap();
     let mut rules = rules["response"]["result"].take();
     rules["revision"] = json!("sample");
+    if std::env::args().any(|arg| arg == "--upgrade") {
+        rules["kinds"][0]["previous_level"] = json!({"level":"auto"});
+        let rule = &mut rules["overrides"][0];
+        rule["level"] = json!("never");
+        rule.as_object_mut().unwrap().remove("seconds");
+        rule["previous_level"] = json!({"level":"countdown","seconds":137});
+    }
     fake.answer_with("autonomy.get", Response::ok(0, &rules).unwrap());
     let mut list: Value = serde_json::from_str(include_str!(
         "../../../fixtures/local_api/methods/bridges.list.json"

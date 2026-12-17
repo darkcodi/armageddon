@@ -591,3 +591,178 @@ async fn a_scoped_auto_names_only_the_selected_scope(cx: &mut TestAppContext) {
         ]
     );
 }
+
+fn upgrade() -> Value {
+    let mut a = data();
+    a["kinds"][0]["previous_level"] = json!({"level":"auto"});
+    a["overrides"] = json!([
+        {"bridge":"slack","kind":"message.reply","scope":"channel:C0456","level":"never"},
+        {"bridge":"slack","kind":"message.reply","scope":"channel:C0123","level":"never",
+        "previous_level":{"level":"countdown","seconds":137}}
+    ]);
+    a
+}
+
+#[gpui::test]
+async fn apply_can_keep_ask_and_then_never_only_on_the_reviewed_rules(cx: &mut TestAppContext) {
+    let mut list = bridges();
+    list["bridges"][0]["hello"]["scopes"][1]["label"] = json!("#team-payments");
+    let (o, cx) = open(cx, upgrade(), |d| declare(d, list)).await;
+    assert!(cx.debug_bounds("history-level-0").is_some());
+    assert!(cx.debug_bounds("history-override-1").is_some());
+    assert!(cx.debug_bounds("history-override-0").is_none());
+    click(cx, "override-0");
+    assert!(cx.debug_bounds("apply").is_none());
+    click(cx, "level-0");
+    assert!(o.page.read_with(cx, |p, _| matches!(
+        p.editor,
+        Some(Editor::Level(_, Level::Ask))
+    )));
+    assert!(o.writes().is_empty());
+    let rules = o.rules.clone();
+    o.fake.handle(APPLY, move |r| {
+        let mut a = rules.lock().unwrap();
+        let (name, i, revision) = if r.params["change"]["scope"].is_null() {
+            ("kinds", 0, "next")
+        } else {
+            ("overrides", 1, "last")
+        };
+        a[name][i].as_object_mut()?.remove("previous_level");
+        a["revision"] = json!(revision);
+        Some((Response::ok(r.id, &*a).ok()?, vec![]))
+    });
+    click(cx, "apply");
+    o.done(cx).await;
+    assert!(cx.debug_bounds("history-level-0").is_none());
+    assert!(cx.debug_bounds("history-override-1").is_some());
+    click(cx, "level-0");
+    assert!(cx.debug_bounds("apply").is_none());
+    click(cx, "override-1");
+    assert!(o.page.read_with(cx, |p, _| matches!(
+        p.editor,
+        Some(Editor::Level(_, Level::Never))
+    )));
+    click(cx, "apply");
+    o.done(cx).await;
+    assert!(cx.debug_bounds("history-override-1").is_none());
+    assert_eq!(
+        o.writes(),
+        [
+            json!({"revision":"old","change":{"op":"set","bridge":"slack","kind":"message.reply","level":"ask"}}),
+            json!({"revision":"next","change":{"op":"set","bridge":"slack","kind":"message.reply","scope":"channel:C0123","level":"never"}})
+        ]
+    );
+}
+
+#[gpui::test]
+async fn previous_countdown_needs_an_explicit_choice_and_keeps_exact_seconds(
+    cx: &mut TestAppContext,
+) {
+    let (o, cx) = open(cx, upgrade(), |_| {}).await;
+    click(cx, "override-1");
+    assert!(cx.debug_bounds("seconds").is_none());
+    click(cx, "choose-Countdown");
+    assert!(o.writes().is_empty());
+    click(cx, "apply");
+    o.done(cx).await;
+    assert_eq!(
+        o.writes(),
+        [
+            json!({"revision":"old","change":{"op":"set","bridge":"slack","kind":"message.reply","scope":"channel:C0123","level":"countdown","seconds":137}})
+        ]
+    );
+    assert!(o.page.read_with(cx, |p, _| p.error == Some(CHANGED)));
+    click(cx, "reload");
+    o.done(cx).await;
+    assert_eq!(o.writes().len(), 1);
+}
+
+#[gpui::test]
+async fn previous_auto_requires_fresh_consent_and_never_repeats(cx: &mut TestAppContext) {
+    let (o, cx) = open(cx, upgrade(), |_| {}).await;
+    auto(cx);
+    key(cx, "enter", false);
+    assert!(!has_dialog(cx));
+    assert!(o.writes().is_empty());
+    click(cx, "apply");
+    cx.simulate_keystrokes("tab");
+    key(cx, "enter", false);
+    key(cx, "enter", true);
+    o.done(cx).await;
+    key(cx, "enter", true);
+    assert_eq!(
+        o.writes(),
+        [
+            json!({"revision":"old","change":{"op":"set","bridge":"slack","kind":"message.reply","level":"auto","confirmed":true}})
+        ]
+    );
+}
+
+#[gpui::test]
+async fn changed_history_or_scope_label_invalidates_a_review(cx: &mut TestAppContext) {
+    let (o, cx) = open(cx, upgrade(), |_| {}).await;
+    auto(cx);
+    o.rules.lock().unwrap()["kinds"][0]["previous_level"] =
+        json!({"level":"countdown","seconds":12});
+    click(cx, "dialog-action");
+    o.done(cx).await;
+    assert!(o.writes().is_empty());
+    click(cx, "reload");
+    o.done(cx).await;
+    click(cx, "override-1");
+    let mut list = bridges();
+    list["bridges"][0]["hello"]["scopes"][0]["label"] = json!("Changed");
+    o.fake.answer_with(LIST, Response::ok(0, &list).unwrap());
+    click(cx, "apply");
+    o.done(cx).await;
+    assert!(o.writes().is_empty());
+    assert!(o.page.read_with(cx, |p, _| p.error == Some(CHANGED)));
+}
+
+#[gpui::test]
+async fn clearing_history_for_another_scope_is_not_success(cx: &mut TestAppContext) {
+    let mut initial = upgrade();
+    initial["overrides"][0]["previous_level"] = json!({"level":"auto"});
+    let (o, cx) = open(cx, initial, |_| {}).await;
+    let mut result = upgrade();
+    result["revision"] = json!("rotated");
+    o.fake.answer_with(APPLY, Response::ok(0, &result).unwrap());
+    click(cx, "override-1");
+    click(cx, "apply");
+    o.done(cx).await;
+    assert!(o.page.read_with(cx, |p, _| p.error == Some(UNKNOWN)));
+    assert_eq!(o.writes().len(), 1);
+}
+
+#[gpui::test]
+async fn missing_sources_leave_history_visible_without_a_grant(cx: &mut TestAppContext) {
+    let mut a = upgrade();
+    a["kinds"] = json!([]);
+    a["overrides"][1]["scope"] = json!("expired");
+    let (o, cx) = open(cx, a, |_| {}).await;
+    assert!(cx.debug_bounds("history-override-1").is_some());
+    assert!(cx.debug_bounds("override-1").is_none());
+    assert!(cx.debug_bounds("remove-1").is_none());
+    assert!(o.writes().is_empty());
+}
+
+#[gpui::test]
+async fn an_expired_scope_can_only_be_removed_and_history_does_not_authorize_auto(
+    cx: &mut TestAppContext,
+) {
+    let mut a = upgrade();
+    a["overrides"][1]["scope"] = json!("expired");
+    let (o, cx) = open(cx, a, |_| {}).await;
+    assert!(cx.debug_bounds("history-override-1").is_some());
+    assert!(cx.debug_bounds("override-1").is_none());
+    click(cx, "remove-1");
+    assert!(o.writes().is_empty());
+    click(cx, "dialog-action");
+    o.done(cx).await;
+    assert_eq!(
+        o.writes(),
+        [
+            json!({"revision":"old","change":{"op":"remove","bridge":"slack","kind":"message.reply","scope":"expired"}})
+        ]
+    );
+}

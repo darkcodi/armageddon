@@ -282,10 +282,10 @@ impl Page {
             return;
         }
         let level = s.level(&t).unwrap_or(Level::Ask);
-        let seconds = if let Level::Countdown { seconds } = level {
-            seconds
-        } else {
-            30
+        // The old timer is visible only if the person chooses Countdown.
+        let seconds = match (level, s.previous(&t)) {
+            (Level::Countdown { seconds }, _) | (_, Some(Level::Countdown { seconds })) => seconds,
+            _ => 30,
         };
         let input = cx.new(|cx| {
             let mut i = InputState::new(window, cx);

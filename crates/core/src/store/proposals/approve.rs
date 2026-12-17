@@ -65,7 +65,7 @@ fn approvable(
 }
 
 /// `Some` refusal when `row`'s bridge is being removed: nothing of it can be sent any more. The
-/// bridge's own name, which the person reads.
+/// bridge's name stays in the diagnostic. The app reads the reason.
 fn removing(conn: &Connection, row: &Row) -> Result<Option<CallError>, StoreError> {
     let Kind::Action { bridge, .. } = &row.what else {
         return Ok(None);
@@ -75,10 +75,13 @@ fn removing(conn: &Connection, row: &Row) -> Result<Option<CallError>, StoreErro
         .query_row([bridge.as_str()], |r| r.get(0))
         .optional()?;
     Ok(name.map(|name| {
-        CallError::Refused(ApiError::new(
+        let mut error = ApiError::new(
             ApiErrorCode::Unavailable,
             format!("{name} is being removed"),
-        ))
+        );
+        error.details.bridge_change =
+            Some(armageddon_proto::local_api::wire::BridgeChange::Removing);
+        CallError::Refused(error)
     }))
 }
 

@@ -231,7 +231,10 @@ as needing you (amber) until answered.
 
 **Withdrawn.** When a bridge is removed, what it held undecided is withdrawn: the row leaves the
 Inbox, and a card open on it says `Withdrawn at 23:28 · GitLab was removed`, with no button,
-until you move on. A suggestion no longer needed says `No longer needed at 23:28`.
+until you move on. A changed sender says `Withdrawn at 23:28 · The sending account changed`.
+When an upgrade cannot verify the original sender, the explanation is
+`The previous sending account couldn’t be verified`. A suggestion no longer needed says
+`No longer needed at 23:28`.
 When the last row leaves, the Inbox shows its empty state at once.
 
 **Defer.** A deferred card comes back to the Inbox, needing you, with its draft and never sent

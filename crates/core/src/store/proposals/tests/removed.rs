@@ -252,7 +252,10 @@ fn a_removed_bridges_waiting_proposals_are_withdrawn_and_what_may_have_gone_stay
     let now = t("11:40");
     let out = store.forget_bridge(&bridge("slack"), now).unwrap();
 
-    let gone = ProposalState::Withdrawn { at: now.into() };
+    let gone = ProposalState::Withdrawn {
+        bridge_change: None,
+        at: now.into(),
+    };
     for id in zoo.withdrawn.iter().chain(&zoo.countdowns) {
         assert_eq!(state(&store, id), gone, "{id}");
     }
@@ -356,7 +359,10 @@ fn proposals_of_a_bridge_whose_row_is_gone_are_withdrawn_at_start() {
     assert!(count(&store, "target_scopes WHERE bridge_id='slack'") > 0);
     let out = store.withdraw_orphans(now).unwrap();
     assert_eq!(count(&store, "target_scopes WHERE bridge_id='slack'"), 0);
-    let gone = ProposalState::Withdrawn { at: now.into() };
+    let gone = ProposalState::Withdrawn {
+        bridge_change: None,
+        at: now.into(),
+    };
     for id in zoo.withdrawn.iter().chain(&zoo.countdowns) {
         assert_eq!(state(&store, id), gone, "{id}");
     }
@@ -412,7 +418,10 @@ fn approving_on_a_bridge_being_removed_is_refused_and_writes_nothing() {
     for error in refusals {
         assert_eq!(error.code, ApiErrorCode::Unavailable, "{error:?}");
         assert_eq!(error.message, "slack is being removed");
-        assert_eq!(serde_json::to_value(error).unwrap()["bridge_change"], "removing");
+        assert_eq!(
+            serde_json::to_value(error).unwrap()["bridge_change"],
+            "removing"
+        );
     }
     assert_eq!(dump(&store), before);
     assert_eq!(state(&store, &one), ProposalState::Pending);
@@ -447,7 +456,10 @@ fn removed_conflict(store: &mut Store, id: &ProposalId, state: StateName) {
         error.message,
         "This proposal belonged to a removed bridge and can’t be restored."
     );
-    assert_eq!(serde_json::to_value(&error).unwrap()["bridge_change"], "removed");
+    assert_eq!(
+        serde_json::to_value(&error).unwrap()["bridge_change"],
+        "removed"
+    );
     assert_eq!(
         error.details.conflicts,
         [ProposalConflict {

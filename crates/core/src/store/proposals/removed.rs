@@ -110,6 +110,7 @@ fn withdraw(
         return Ok(());
     }
     let withdrawn = ProposalState::Withdrawn {
+        bridge_change: None,
         at: Timestamp::from(now),
     };
     match &row.state {

@@ -327,7 +327,8 @@ fn hidden_restore_shows_a_conflict_and_a_retry_refreshes_the_list(cx: &mut TestA
             0,
             serde_json::from_value(json!({
                 "code":"conflict", "message":"diagnostic-canary", "bridge_change":"removed"
-            })).unwrap(),
+            }))
+            .unwrap(),
         ),
     );
     card.update(cx, |_, cx| cx.emit(Act::Restore));

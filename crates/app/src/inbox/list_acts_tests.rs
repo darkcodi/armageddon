@@ -1669,7 +1669,10 @@ fn a_on_a_setup_suggestion_opens_its_bridge_even_refused(cx: &mut TestAppContext
     let refusal = rig
         .card(cx)
         .read_with(cx, |c, _| c.refusal().map(str::to_owned));
-    assert_eq!(refusal.as_deref(), Some("This decision changed. Review it again."));
+    assert_eq!(
+        refusal.as_deref(),
+        Some("This decision changed. Review it again.")
+    );
 }
 
 /// Neither A nor an Accept already emitted by the button can reopen Settings after setup ends.
@@ -1835,7 +1838,10 @@ fn an_unreadable_inbox_offline_reads_as_offline(cx: &mut TestAppContext) {
     until(cx, &[], |cx| {
         matches!(showing(&rig, cx), Shows::Unreadable(_))
     });
-    assert_eq!(showing(&rig, cx), Shows::Unreadable("You don’t have permission to read the Inbox".into()));
+    assert_eq!(
+        showing(&rig, cx),
+        Shows::Unreadable("You don’t have permission to read the Inbox".into())
+    );
     rig.fake.hang_up();
     until(cx, &[], |cx| showing(&rig, cx) == Shows::Offline);
     refuse.store(false, Ordering::SeqCst);
@@ -1861,6 +1867,7 @@ fn withdraw_last_reply(behind: bool, cx: &mut TestAppContext) {
     let gets = rig.sent("proposals.get").len();
     let mut row = rig.row(1, cx).unwrap();
     row.state = ProposalState::Withdrawn {
+        bridge_change: None,
         at: "2026-12-15T23:28:00Z".parse().unwrap(),
     };
     row.needs_you = false;
@@ -1965,6 +1972,7 @@ fn closing_the_window_keeps_a_pending_edit(cx: &mut TestAppContext) {
 fn withdraw(rig: &Rig, n: u8, cx: &mut VisualTestContext) {
     let mut row = rig.row(n, cx).unwrap();
     row.state = ProposalState::Withdrawn {
+        bridge_change: None,
         at: "2026-12-15T23:28:00Z".parse().unwrap(),
     };
     row.needs_you = false;
@@ -2049,7 +2057,8 @@ fn a_refusal_goes_once_the_card_is_withdrawn(cx: &mut TestAppContext) {
             fake.handle("proposals.approve", |request| {
                 let no = serde_json::from_value(json!({
                     "code":"unavailable", "message":"diagnostic-canary", "bridge_change":"removing"
-                })).unwrap();
+                }))
+                .unwrap();
                 Some((Response::error(request.id, no), Vec::new()))
             });
         },

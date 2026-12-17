@@ -2,6 +2,7 @@
 //! places frame `sheet-card-states` has them, so the two can be laid over each other:
 //! `cargo run -p armageddon --example card-states` (with `TZ=UTC`, as the frame's times are).
 //! Rejected and dismissed, which the frame hasn't, are in a row under its height.
+//! Pass `--bridge-changes` to compare withdrawal and refusal copy for the same action.
 
 use std::path::Path;
 
@@ -9,6 +10,7 @@ use armageddon::inbox::card::{Card, Size};
 use armageddon::theme::States;
 use armageddon::ui::{StyledExt as _, text};
 use armageddon::{app, chrome, clock::Clock, fixture};
+use armageddon_proto::local_api::{ApiError, ApiErrorCode, ProposalState, wire::BridgeChange};
 use gpui::{
     App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render, Styled as _,
     Window, div, px,
@@ -141,11 +143,44 @@ fn main() {
                         })
                         .collect::<Vec<_>>()
                 };
-                let cards = make(&SPECS);
-                let below = make(&BELOW);
-                if let Some((_, editing)) = cards.get(1) {
-                    editing.update(cx, |card, cx| card.edit(window, cx));
-                }
+                let (cards, below) = if std::env::args().any(|a| a == "--bridge-changes") {
+                    let mut cards = Vec::new();
+                    for (label, reason) in [
+                        ("Removed", BridgeChange::Removed),
+                        ("Account changed", BridgeChange::SenderChanged),
+                        ("After upgrade", BridgeChange::UpgradeReview),
+                    ] {
+                        let Some(mut p) = api.proposals.first().cloned() else {
+                            break;
+                        };
+                        p.brief.state = ProposalState::Withdrawn {
+                            at: fixture.now.into(),
+                            bridge_change: Some(reason.clone()),
+                        };
+                        p.brief.needs_you = false;
+                        let card = cx.new(|cx| Card::new(p, &api.bridges, Size::Compact, cx));
+                        cards.push((label, card));
+                        let Some(p) = api.proposals.get(10).cloned() else {
+                            break;
+                        };
+                        let mut error = ApiError::new(ApiErrorCode::Conflict, "diagnostic-canary");
+                        error.details.bridge_change = Some(reason);
+                        let message = armageddon::inbox::words::refused(
+                            &armageddon::api::client::CallError::Api(error),
+                        );
+                        let card = cx.new(|cx| Card::new(p, &api.bridges, Size::Compact, cx));
+                        card.update(cx, |card, cx| card.set_refusal(Some(message), cx));
+                        cards.push(("Restore refused", card));
+                    }
+                    (cards, Vec::new())
+                } else {
+                    let cards = make(&SPECS);
+                    let below = make(&BELOW);
+                    if let Some((_, editing)) = cards.get(1) {
+                        editing.update(cx, |card, cx| card.edit(window, cx));
+                    }
+                    (cards, below)
+                };
                 let sheet = cx.new(|_| Sheet { cards, below });
                 cx.new(|cx| Root::new(sheet, window, cx))
             })

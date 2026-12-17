@@ -273,7 +273,10 @@ fn competing_clicks_and_late_reordered_success_keep_the_newer_push(cx: &mut Test
     let req = r.sent(METHOD)[0].id;
     cx.simulate_keystrokes("escape a");
     let mut row = r.row(1, cx).unwrap();
-    row.state = ProposalState::Withdrawn { at: row.created_at };
+    row.state = ProposalState::Withdrawn {
+        bridge_change: None,
+        at: row.created_at,
+    };
     row.needs_you = false;
     r.push(json!({"change":"removed","row":row}), cx);
     let mut reply = many().method["response"]["result"].take();

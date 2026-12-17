@@ -206,25 +206,28 @@ fn lower_first(s: &str) -> String {
         .unwrap_or_default()
 }
 
-/// `s` with its first letter capital: the daemon's words ("the Inbox couldn't be read") as a
-/// line of their own.
-pub fn capital(s: &str) -> String {
-    let mut chars = s.chars();
-    chars
-        .next()
-        .map(|c| c.to_uppercase().chain(chars).collect())
-        .unwrap_or_default()
-}
-
-/// What a card says when its action didn't go: the daemon's own words, else why nothing was
-/// sent.
+/// The daemon's diagnostic may contain internal details. Only use typed facts.
 pub fn refused(error: &crate::api::client::CallError) -> String {
     use crate::api::client::CallError;
+    use armageddon_proto::local_api::{ApiErrorCode, wire::BridgeChange};
     match error {
-        CallError::Api(e) => capital(&e.message),
+        CallError::Api(e) => match e.bridge_change() {
+            Some(BridgeChange::Removed) => "The bridge was removed",
+            Some(BridgeChange::Removing) => "The bridge is being removed",
+            Some(BridgeChange::SenderChanged) => {
+                "The sending account changed. This decision can’t be restored."
+            }
+            Some(BridgeChange::UpgradeReview) => {
+                "Review the sending account in Settings after this upgrade."
+            }
+            _ if e.code == ApiErrorCode::Conflict => "This decision changed. Review it again.",
+            _ if e.code == ApiErrorCode::Forbidden => "You don’t have permission to do that",
+            _ => crate::api::words::code(&e.code),
+        }
+        .to_owned(),
         CallError::Offline | CallError::Disconnected => "Armageddon isn't answering".to_owned(),
         CallError::NotAllowed => "Armageddon doesn't allow this here".to_owned(),
-        other => capital(&other.to_string()),
+        other => crate::api::words::call_error(other).to_owned(),
     }
 }
 
@@ -534,11 +537,33 @@ mod tests {
     }
 
     #[test]
-    fn the_daemons_words_start_with_a_capital() {
-        assert_eq!(
-            capital("the Inbox couldn't be read"),
-            "The Inbox couldn't be read"
-        );
-        assert_eq!(capital(""), "");
+    fn proposal_refusals_use_only_reasons_valid_for_the_code() {
+        use crate::api::client::CallError;
+        use armageddon_proto::local_api::{ApiError, ApiErrorCode, wire::BridgeChange};
+        for (change, text) in [
+            (BridgeChange::Removed, "The bridge was removed"),
+            (BridgeChange::Removing, "The bridge is being removed"),
+            (
+                BridgeChange::SenderChanged,
+                "The sending account changed. This decision can’t be restored.",
+            ),
+            (
+                BridgeChange::UpgradeReview,
+                "Review the sending account in Settings after this upgrade.",
+            ),
+            (
+                BridgeChange::Other("diagnostic-canary".into()),
+                "This decision changed. Review it again.",
+            ),
+        ] {
+            let mut error = ApiError::new(ApiErrorCode::Conflict, "diagnostic-canary");
+            error.details.bridge_change = Some(change);
+            assert_eq!(refused(&CallError::Api(error.clone())), text);
+            error.code = ApiErrorCode::Forbidden;
+            assert_eq!(
+                refused(&CallError::Api(error)),
+                "You don’t have permission to do that"
+            );
+        }
     }
 }

@@ -74,7 +74,7 @@ pub enum Shows {
     Loading,
     /// Nothing known, and the daemon isn't answering.
     Offline,
-    /// The daemon refused the topic: its words.
+    /// The app's explanation of a refused subscription.
     Unreadable(String),
     /// Nothing waits, and every source is fresh.
     Quiet,
@@ -90,7 +90,13 @@ pub enum Shows {
 pub fn shows(store: &Store) -> Shows {
     let offline = matches!(store.pill(), Some(Pill::Offline { .. }));
     if !offline && let Some(refused) = store.inbox_refused() {
-        return Shows::Unreadable(words::capital(&refused.message));
+        let message = match refused.code {
+            armageddon_proto::local_api::ApiErrorCode::Forbidden => {
+                "You don’t have permission to read the Inbox"
+            }
+            _ => crate::api::words::code(&refused.code),
+        };
+        return Shows::Unreadable(message.into());
     }
     match store.inbox() {
         Some(inbox)

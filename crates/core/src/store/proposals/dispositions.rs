@@ -5,6 +5,7 @@ use armageddon_proto::Timestamp;
 use armageddon_proto::local_api::proposals::{
     Defer, DeferProposal, DismissProposal, RejectProposal, RestoreProposal, SaveDraft, SendFeedback,
 };
+use armageddon_proto::local_api::wire::BridgeChange;
 use armageddon_proto::local_api::{
     ApiError, ApiErrorCode, ProposalBrief, ProposalId, ProposalState, StateName,
 };
@@ -47,11 +48,22 @@ const RESTORABLE: [StateName; 4] = [
     StateName::Dismissed,
 ];
 
-const REMOVED: &str = "This proposal belonged to a removed bridge and can’t be restored.";
-const REMOVING: &str = "This proposal can’t be restored while its bridge is being removed.";
-
-fn bridge_conflict(row: &Row, message: &str) -> CallError {
+fn bridge_conflict(row: &Row, why: BridgeChange) -> CallError {
+    let message = match why {
+        BridgeChange::Removing => {
+            "This proposal can’t be restored while its bridge is being removed."
+        }
+        BridgeChange::Removed => {
+            "This proposal belonged to a removed bridge and can’t be restored."
+        }
+        BridgeChange::SenderChanged => {
+            "This bridge changed senders. This proposal can’t be restored."
+        }
+        BridgeChange::UpgradeReview => "This proposal needs review after an upgrade.",
+        BridgeChange::Other(_) => "This proposal can’t be restored.",
+    };
     let mut error = ApiError::new(ApiErrorCode::Conflict, message);
+    error.details.bridge_change = Some(why);
     error.details.conflicts.push(row.conflict());
     CallError::Refused(error)
 }
@@ -203,7 +215,7 @@ impl Store {
         // Removal can already have withdrawn the card. The original registration
         // is gone even if another bridge now has the same id.
         if row.orphaned {
-            return Err(bridge_conflict(&row, REMOVED));
+            return Err(bridge_conflict(&row, BridgeChange::Removed));
         }
         if !RESTORABLE.contains(&row.state.name()) {
             return Err(conflict(vec![row.conflict()]));
@@ -214,14 +226,14 @@ impl Store {
                 .query_row([bridge.as_str()], |r| r.get(0))
                 .optional()?
             {
-                None => return Err(bridge_conflict(&row, REMOVED)),
-                Some(true) => return Err(bridge_conflict(&row, REMOVING)),
+                None => return Err(bridge_conflict(&row, BridgeChange::Removed)),
+                Some(true) => return Err(bridge_conflict(&row, BridgeChange::Removing)),
                 Some(false) => {}
             }
         }
         let (state, orphaned) = super::stale::back(&tx, &row)?;
         if orphaned {
-            return Err(bridge_conflict(&row, REMOVED));
+            return Err(bridge_conflict(&row, BridgeChange::Removed));
         }
         set_state(&tx, &row.id, &state, now)?;
         let brief = answer(&tx, &row.id)?;

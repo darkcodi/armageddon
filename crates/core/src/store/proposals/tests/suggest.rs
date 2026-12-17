@@ -366,6 +366,7 @@ fn a_ticket_linked_another_way_withdraws_its_suggestion() {
     assert_eq!(
         state_of(&store, &id),
         ProposalState::Withdrawn {
+            bridge_change: None,
             at: Timestamp::from(t("11:10"))
         }
     );
@@ -495,6 +496,7 @@ fn a_bridge_that_needs_settings_is_suggested_until_it_doesnt() {
     assert_eq!(
         state_of(&store, &again),
         ProposalState::Withdrawn {
+            bridge_change: None,
             at: Timestamp::from(t("11:06"))
         }
     );

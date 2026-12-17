@@ -285,7 +285,10 @@ fn state(name: StateName, approval: Option<&Approval>) -> ProposalState {
             at: at("11:21"),
             workstream: None,
         },
-        StateName::Withdrawn => ProposalState::Withdrawn { at: at("11:21") },
+        StateName::Withdrawn => ProposalState::Withdrawn {
+            bridge_change: None,
+            at: at("11:21"),
+        },
     }
 }
 

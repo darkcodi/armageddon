@@ -220,7 +220,10 @@ pub(super) fn due(
                 .prepare_cached("SELECT 1 FROM bridges WHERE bridge_id = ?1 AND removing = 0")?
                 .exists([bridge.as_str()])?
         {
-            let gone = ProposalState::Withdrawn { at: now.into() };
+            let gone = ProposalState::Withdrawn {
+                bridge_change: None,
+                at: now.into(),
+            };
             withdraw(conn, &id, &key, &gone, now, out)?;
             continue;
         }

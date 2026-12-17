@@ -4,6 +4,7 @@
 use std::rc::Rc;
 
 use armageddon_proto::local_api::proposals::{Defer, ProposalState, What};
+use armageddon_proto::local_api::wire::BridgeChange;
 use gpui::{
     AnyElement, App, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
     PathBuilder, Pixels, Point, SharedString, Styled as _, StyledText, TextRun, Window, canvas,
@@ -223,7 +224,10 @@ pub fn line(f: &Facts) -> Option<Line> {
             format!(" at {}", at(when)),
         ),
         // Its row has left the Inbox; a card open on it says so, and offers nothing to do.
-        ProposalState::Withdrawn { at: when } => match withdrawn_because(&brief.what) {
+        ProposalState::Withdrawn {
+            at: when,
+            bridge_change,
+        } => match withdrawn_because(&brief.what, bridge_change.as_ref()) {
             Some(why) => Line::new(
                 Mark::Icon("circle-slash", Tone::Subtle),
                 "Withdrawn",
@@ -238,19 +242,22 @@ pub fn line(f: &Facts) -> Option<Line> {
     })
 }
 
-/// Why a proposal was withdrawn, in words; `None` for a suggestion, whose facts went away
-/// ("No longer needed"). An action is withdrawn only when its bridge is removed, as proto's
-/// [`ProposalState::Withdrawn`] says, so its words may say that: "GitLab was removed", named as
-/// the card names its source, since `bridges.list` no longer has it. Should `Withdrawn` gain
-/// another cause, only this changes.
-fn withdrawn_because(what: &What) -> Option<String> {
-    match what {
-        What::Action(a) => Some(format!(
+/// Pre-upgrade withdrawals of actions always meant removal. Never guess a
+/// sender from the current bridge, which could be a different registration.
+fn withdrawn_because(what: &What, reason: Option<&BridgeChange>) -> Option<String> {
+    let What::Action(a) = what else { return None };
+    Some(match reason {
+        None | Some(BridgeChange::Removed) => format!(
             "{} was removed",
             identity::source_display_name(a.bridge.as_str())
-        )),
-        What::Suggestion(_) => None,
-    }
+        ),
+        Some(BridgeChange::SenderChanged) => "The sending account changed".into(),
+        Some(BridgeChange::UpgradeReview) => {
+            "The previous sending account couldn’t be verified".into()
+        }
+        Some(BridgeChange::Removing) => "The bridge is being removed".into(),
+        Some(BridgeChange::Other(_)) => "This action is no longer available".into(),
+    })
 }
 
 fn hm(t: Timestamp, tz: &TimeZone) -> String {
@@ -547,10 +554,10 @@ mod tests {
     #[test]
     fn a_withdrawn_card_says_why_and_offers_nothing() {
         let now: Timestamp = "2026-12-15T23:30:00Z".parse().unwrap();
-        let withdrawn = |mut p: Proposal, changed: bool| {
+        let withdrawn = |mut p: Proposal, why: Option<&str>| {
             let mut state = serde_json::json!({"state":"withdrawn","at":"2026-12-15T23:28:00Z"});
-            if changed {
-                state["sender_changed"] = serde_json::json!(true);
+            if let Some(why) = why {
+                state["bridge_change"] = serde_json::json!(why);
             }
             p.brief.state = serde_json::from_value(state).unwrap();
             let f = Facts {
@@ -572,8 +579,22 @@ mod tests {
             panic!("an action first");
         };
         a.bridge = serde_json::from_value(serde_json::json!("gitlab")).unwrap();
-        assert_eq!(withdrawn(action.clone(), true), "Withdrawn at 23:28 · The sending account changed");
-        assert_eq!(withdrawn(action, false), "Withdrawn at 23:28 · GitLab was removed");
+        assert_eq!(
+            withdrawn(action.clone(), Some("sender_changed")),
+            "Withdrawn at 23:28 · The sending account changed"
+        );
+        assert_eq!(
+            withdrawn(action.clone(), Some("upgrade_review")),
+            "Withdrawn at 23:28 · The previous sending account couldn’t be verified"
+        );
+        assert_eq!(
+            withdrawn(action.clone(), Some("new_reason")),
+            "Withdrawn at 23:28 · This action is no longer available"
+        );
+        assert_eq!(
+            withdrawn(action, None),
+            "Withdrawn at 23:28 · GitLab was removed"
+        );
         let file: serde_json::Value = serde_json::from_str(
             &std::fs::read_to_string(concat!(
                 env!("CARGO_MANIFEST_DIR"),
@@ -584,7 +605,7 @@ mod tests {
         .unwrap();
         let suggestion: Proposal = serde_json::from_value(file["proposals"][11].clone()).unwrap();
         assert!(matches!(suggestion.brief.what, What::Suggestion(_)));
-        assert_eq!(withdrawn(suggestion, false), "No longer needed at 23:28");
+        assert_eq!(withdrawn(suggestion, None), "No longer needed at 23:28");
     }
 
     /// Each line's buttons, all of them pressable: none waits for a method the local API

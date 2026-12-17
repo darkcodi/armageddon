@@ -410,7 +410,10 @@ fn undefer(
             ProposalState::Sent { .. } | ProposalState::Unknown { .. }
         )
     {
-        state = ProposalState::Withdrawn { at: now.into() };
+        state = ProposalState::Withdrawn {
+            bridge_change: None,
+            at: now.into(),
+        };
     }
     set_state(conn, id, &state, now)?;
     if let Some(workstream) = &row.workstream {

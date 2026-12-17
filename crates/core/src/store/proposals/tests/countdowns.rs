@@ -650,6 +650,7 @@ fn removing_a_bridge_withdraws_its_countdowns() {
         assert_eq!(
             get(&store, id).brief.state,
             ProposalState::Withdrawn {
+                bridge_change: None,
                 at: t("11:19").into()
             }
         );

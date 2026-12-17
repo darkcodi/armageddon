@@ -325,7 +325,7 @@ impl Card {
         cx.notify();
     }
 
-    /// The daemon refused: its words show above the buttons until the next action, or until
+    /// The app explains a refusal above the buttons until the next action, or until
     /// the state moves on. A refusal that comes back after the state has moved on isn't shown.
     pub fn set_refusal(&mut self, words: Option<String>, cx: &mut Context<Self>) {
         let moved_on = self

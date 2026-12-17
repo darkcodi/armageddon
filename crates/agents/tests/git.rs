@@ -107,3 +107,24 @@ fn uses_only_the_pinned_repository_and_disables_its_monitor() {
     assert!(tracked_changes(&nested, &r.dir).is_err());
     assert!(!r.marker.exists());
 }
+
+#[test]
+fn identical_replacement_is_clean_and_staged_and_unstaged_edits_are_dirty() {
+    let r = Repo::new();
+    r.plant(&r.tree);
+    let tracked = r.tree.join("tracked");
+    let replacement = r.tree.join("replacement");
+    fs::write(&replacement, "old").unwrap();
+    fs::rename(&replacement, &tracked).unwrap();
+    assert!(!tracked_changes(&r.tree, &r.dir).unwrap());
+
+    fs::write(&tracked, "new contents").unwrap();
+    assert!(tracked_changes(&r.tree, &r.dir).unwrap());
+    // Stage with the same monitor disabled so only the helper is under test.
+    git(&r.tree, &["-c", "core.fsmonitor=false", "add", "tracked"]);
+    assert!(tracked_changes(&r.tree, &r.dir).unwrap());
+    // A staged change still exists if the worktree matches HEAD again.
+    fs::write(&tracked, "old").unwrap();
+    assert!(tracked_changes(&r.tree, &r.dir).unwrap());
+    assert!(!r.marker.exists());
+}

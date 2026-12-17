@@ -9,25 +9,31 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-/// Whether the tracked files differ from HEAD. Untracked files and submodules
+/// Staged or unstaged changes to tracked files. Untracked files and submodules
 /// are deliberately excluded. Run on a blocking worker after parking the coder.
 pub fn tracked_changes(worktree: &Path, git_dir: &Path) -> io::Result<bool> {
-    let status = command(worktree, git_dir)?
-        .args([
-            "diff-index",
-            "--quiet",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--ignore-submodules=all",
-            "HEAD",
-            "--",
-        ])
-        .status()?;
-    match status.code() {
-        Some(0) => Ok(false),
-        Some(1) => Ok(true),
-        _ => Err(io::Error::other("git could not check tracked changes")),
+    // Compare the index to HEAD, then the worktree to the index. A single
+    // comparison to HEAD misses staged edits undone only in the worktree.
+    // Unlike diff-index, diff checks contents when only stat data changed.
+    for args in [&["--cached", "HEAD"][..], &[]] {
+        let status = command(worktree, git_dir)?
+            .args([
+                "diff",
+                "--quiet",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--ignore-submodules=all",
+            ])
+            .args(args)
+            .arg("--")
+            .status()?;
+        match status.code() {
+            Some(0) => (),
+            Some(1) => return Ok(true),
+            _ => return Err(io::Error::other("git could not check tracked changes")),
+        }
     }
+    Ok(false)
 }
 
 fn command(worktree: &Path, git_dir: &Path) -> io::Result<Command> {

@@ -435,3 +435,44 @@ async fn a_late_success_cannot_settle_a_reopened_page(cx: &mut TestAppContext) {
     );
     assert_eq!(o.calls(CHECK).len(), 1);
 }
+
+#[gpui::test]
+async fn full_dates_stay_on_one_line_on_both_pages(cx: &mut TestAppContext) {
+    let mut first = data();
+    for item in first["items"].as_array_mut().unwrap() {
+        item["at"] = json!("2025-12-15T12:00:00Z");
+    }
+    let mut older = first["items"].as_array_mut().unwrap().pop().unwrap();
+    older["at"] = json!("2025-12-14T12:00:00Z");
+    first["next"] = json!("older");
+    let (o, cx) = open(cx, |d| {
+        d.answer_with(READ, Response::ok(0, &first).unwrap())
+    })
+    .await;
+    let check_date = |cx: &mut VisualTestContext| {
+        for (width, height) in [(1440., 900.), (720., 600.)] {
+            cx.simulate_resize(size(px(width), px(height)));
+            cx.run_until_parked();
+            let date = cx.debug_bounds("recent-time-0").unwrap();
+            assert_eq!(
+                date.size.height,
+                px(crate::ui::line_height(12.)),
+                "{date:?}"
+            );
+            assert!(
+                date.size.width >= px(80.) && date.right() <= px(width),
+                "{date:?}"
+            );
+            if let Some(button) = cx.debug_bounds("recent-Check") {
+                assert!(date.right() < button.left() || button.bottom() < date.top());
+            }
+        }
+    };
+    check_date(cx);
+    o.fake
+        .answer_with(READ, Response::ok(0, &json!({"items":[older]})).unwrap());
+    click(cx, "recent-Older");
+    o.done(cx).await;
+    assert!(cx.debug_bounds("recent-Newest").is_some());
+    check_date(cx);
+}

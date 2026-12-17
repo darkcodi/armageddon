@@ -191,7 +191,13 @@ impl SettingsWindow {
                 .min_w_0()
                 .truncate(),
         );
-        let time = text(12., 400, subtle, when(row, at)).tabular().flex_none();
+        let time = text(12., 400, subtle, when(row, at))
+            .whitespace_nowrap()
+            .min_w(px(88.))
+            .text_right()
+            .tabular()
+            .flex_none()
+            .debug_selector(move || format!("recent-time-{i}"));
         let mut end = h_flex().flex_none().justify_end().w(px(56.));
         if can_check
             && row
@@ -235,7 +241,7 @@ impl SettingsWindow {
             line.child(what.flex_1())
                 .child(who.w(px(88.)))
                 .child(state.w(px(120.)))
-                .child(time.w(px(74.)).text_right())
+                .child(time)
                 .child(end)
                 .into_any_element()
         }

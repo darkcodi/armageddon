@@ -120,6 +120,7 @@ impl Shell {
         );
         if p.read.epoch != epoch {
             p.read.epoch = epoch;
+            p.read.sequence = None;
             p.read.asked.clear();
             p.read.details.clear();
             p.read.error = None;

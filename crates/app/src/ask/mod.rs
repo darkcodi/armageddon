@@ -133,18 +133,27 @@ impl Shell {
         }
     }
     fn toggle_ask(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_ask(w, cx) {
+        if !w.is_window_active()
+            || self.palette_open()
+            || self.focus_menu_open()
+            || focus::modal(w, cx)
+        {
             return;
         }
         if self.ask_open() {
+            // A docked panel can stay open while the person starts an edit
+            // elsewhere. Closing from the toolbar must leave that focus alone.
+            let restore = w.context_stack().iter().any(|c| c.contains("AskPanel"));
             let previous = self.ask.as_mut().and_then(|p| p.previous.take());
             self.hide_ask(cx);
-            previous
-                .unwrap_or_else(|| self.first_focus(cx))
-                .focus(w, cx);
+            if restore {
+                previous
+                    .unwrap_or_else(|| self.first_focus(cx))
+                    .focus(w, cx);
+            }
             return;
         }
-        if !keys::new_workstream_allowed(w) {
+        if !self.can_offer_workstream(cx) || !keys::new_workstream_allowed(w) {
             return;
         }
         let chip = self.ask_context(cx);

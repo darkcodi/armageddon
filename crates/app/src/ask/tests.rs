@@ -585,3 +585,101 @@ fn duplicate_details_fail_closed_and_older_lookups_are_inert(cx: &mut TestAppCon
     assert!(r.panel(cx, |p, cx| p.blocked(cx).is_some()
         && p.read.details.is_empty()));
 }
+
+#[gpui::test]
+fn a_gap_disarms_submission_until_a_new_assistant_snapshot(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| session(f, "idle"));
+    r.start(cx);
+    r.type_question(cx);
+    // Handlers take priority over silence. Hold the replacement snapshot.
+    r.fake.handle("subscribe", |_| None);
+    r.fake.silence("subscribe");
+    r.send(json!({"topic":TOPIC,"seq":12,"data":{"change":"entry","entry":entry(12,"words","Missed")}}));
+    wait(cx, |cx| r.panel(cx, |p, cx| p.read.current(cx).is_none()));
+    key(cx, "enter", false);
+    click(cx, "ask-submit");
+    assert!(r.requests(ASK).is_empty());
+    assert_eq!(
+        r.panel(cx, |p, cx| p.input.read(cx).value().to_string()),
+        "What changed?"
+    );
+}
+
+#[gpui::test]
+fn narrow_overlay_does_not_resize_inbox_and_restores_focus(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, empty);
+    cx.simulate_resize(size(px(1024.), px(680.)));
+    cx.run_until_parked();
+    let old = cx.update(|w, cx| w.focused(cx));
+    let before = cx.debug_bounds("inbox-title").unwrap();
+    key(cx, PERIOD, false);
+    assert_eq!(cx.debug_bounds("inbox-title").unwrap(), before);
+    let panel = cx.debug_bounds("ask-panel").unwrap();
+    assert_eq!(panel.size.width, px(360.));
+    assert!(panel.contains(&cx.debug_bounds("ask-submit").unwrap().center()));
+    key(cx, "escape", false);
+    assert!(old.is_some() && cx.update(|w, cx| w.focused(cx) == old));
+    cx.deactivate_window();
+    key(cx, PERIOD, false);
+    assert!(!r.shell.read_with(cx, |s, _| s.ask_open()));
+}
+#[gpui::test]
+fn a_proposal_link_checks_the_revision_and_never_approves(cx: &mut TestAppContext) {
+    let id = "prop_01JFP000000000000000000001";
+    let (r, cx) = rig(cx, |f| {
+        session(f, "idle");
+        citation(f, json!({"citation":"proposal","id":id,"revision":2}))
+    });
+    r.source(cx);
+    wait(cx, |cx| r.panel(cx, |p, _| p.error.is_some()));
+    assert!(r.shell.read_with(cx, |s, _| s.ask_open()));
+    click(cx, "ask-toggle");
+    citation(&r.fake, json!({"citation":"proposal","id":id,"revision":1}));
+    r.source(cx);
+    wait(cx, |cx| {
+        r.shell.read_with(cx, |s, cx| {
+            !s.ask_open()
+                && s.inbox
+                    .read(cx)
+                    .selected()
+                    .is_some_and(|row| row.as_str() == id)
+        })
+    });
+    assert!(r.requests("proposals.approve").is_empty() && r.requests(ASK).is_empty());
+}
+#[gpui::test]
+fn the_first_receipt_subscribes_and_never_submits_a_second_time(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        session(f, "idle");
+        empty(f);
+        f.answer_with(
+            ASK,
+            Response::ok(0, &json!({"session":ID,"entry":entry(9,"you","Question")})).unwrap(),
+        );
+    });
+    r.start(cx);
+    cx.simulate_input("Question");
+    key(cx, "enter", false);
+    wait(cx, |cx| {
+        r.panel(cx, |p, cx| {
+            p.read.current(cx).is_some() && p.pending.is_none()
+        })
+    });
+    key(cx, "enter", true);
+    assert_eq!(r.requests(ASK).len(), 1);
+    assert!(r.panel(cx, |p, cx| p.input.read(cx).value().is_empty()));
+    assert_eq!(r.requests(LOOKUP).len(), 1);
+}
+#[gpui::test]
+fn entering_agents_releases_the_slot_and_preserves_the_question(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| session(f, "idle"));
+    r.start(cx);
+    r.type_question(cx);
+    r.shell.update_in(cx, |s, w, cx| s.go(Place::Agents, w, cx));
+    cx.run_until_parked();
+    key(cx, PERIOD, false);
+    assert!(r.panel(cx, |p, cx| !p.open
+        && p.read.session.is_none()
+        && !p.input.read(cx).value().is_empty()));
+    assert_eq!(r.requests(LOOKUP).len(), 1);
+}

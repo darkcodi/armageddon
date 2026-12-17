@@ -330,7 +330,7 @@ impl Shell {
             .gap(px(4.))
             .child(tool)
             .child(self.search_button(w, cx))
-            .child(self.ask_button(cx))
+            .when(!self.triage, |bar| bar.child(self.ask_button(cx)))
             .when(chrome::draws_controls(w), |row| {
                 row.child(chrome::window_controls(w, cx))
             })

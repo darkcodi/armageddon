@@ -396,6 +396,9 @@ impl Shell {
     }
 
     fn set_triage(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if on {
+            self.hide_ask(cx);
+        }
         self.triage = on;
         self.overlay_open = false;
         self.inbox.update(cx, |v, cx| v.set_triage(on, window, cx));

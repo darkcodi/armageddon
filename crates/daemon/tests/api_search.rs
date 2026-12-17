@@ -145,3 +145,37 @@ async fn a_socket_search_bypasses_the_writer_queue_and_sees_each_commit() {
     }
     h.stop_now().await;
 }
+
+/// A client can finish sending and still read every complete call's answer.
+#[tokio::test]
+async fn a_write_half_close_keeps_both_search_answers() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let h = Harness::start(Options::default()).await;
+    let mut socket = UnixStream::connect(&h.socket).await.unwrap();
+    let requests=br#"{"id":1,"method":"hello","params":{"client":"armctl","client_version":"test","api_version":1}}
+{"id":2,"method":"events.search","params":{"text":"refund"}}
+{"id":3,"method":"search.query","params":{"text":"refund"}}
+"#;
+    socket.write_all(requests).await.unwrap();
+    socket.shutdown().await.unwrap();
+    let mut lines = BufReader::new(socket).lines();
+    let mut ids = Vec::new();
+    tokio::time::timeout(5 * SECOND, async {
+        for _ in 0..3 {
+            let Some(line) = lines.next_line().await.unwrap() else {
+                break;
+            };
+            let reply: Value = serde_json::from_str(&line).unwrap();
+            assert!(reply.get("result").is_some(), "{reply}");
+            ids.push(reply["id"].as_u64().unwrap());
+        }
+        assert!(lines.next_line().await.unwrap().is_none());
+    })
+    .await
+    .unwrap();
+    h.stop_now().await;
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 2, 3]);
+}

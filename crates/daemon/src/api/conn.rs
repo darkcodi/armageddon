@@ -15,8 +15,8 @@
 //! - **Capabilities** were granted at accept, from the peer check: a method without its own is
 //!   `forbidden`, naming it.
 //! - **Calls run concurrently,** each a task, at most `calls` in flight; past that the reader
-//!   waits. A registration a person started runs to its end even if the client goes.
-//!   A read-only palette scan can be cancelled on disconnect. Answers go by id.
+//!   waits. EOF can mean the client has only finished writing. Complete calls still
+//!   answer by id. A failed writer can cancel a read-only palette scan.
 //! - **`subscribe` and `unsubscribe`** run in order, in the reader. Subscribing again replaces
 //!   the subscription, with a fresh snapshot.
 
@@ -90,7 +90,6 @@ pub async fn serve(
 ) {
     let (read, write) = stream.into_split();
     let (out, lines) = mpsc::channel(OUT_QUEUE);
-    let (connected, disconnected) = watch::channel(());
     // The writer ends once every sender is gone (the reader's, its forwarders' and its calls'),
     // or with this connection.
     let mut writer = Owned(tokio::spawn(write_lines(write, lines)));
@@ -100,7 +99,6 @@ pub async fn serve(
         calls,
         limits,
         out,
-        disconnected,
         hello: false,
         subscriptions: HashMap::new(),
         in_flight: Arc::new(Semaphore::new(limits.calls.max(1))),
@@ -134,9 +132,6 @@ pub async fn serve(
         }
     }
     drop(reader);
-    // On peer EOF cancel searches. During shutdown keep the connection
-    // alive for the usual call grace and flush, until the writer ends.
-    let _grace = (*stop.borrow()).then_some(connected);
     // Its forwarders end, and its own sender goes; the writer sends what its calls answer, then
     // ends. At stop, the server ends this after the calls' grace.
     drop(conn);
@@ -149,7 +144,6 @@ struct Conn {
     calls: Arc<Calls>,
     limits: Limits,
     out: Out,
-    disconnected: watch::Receiver<()>,
     hello: bool,
     subscriptions: HashMap<Topic, Owned>,
     in_flight: Arc<Semaphore>,
@@ -277,7 +271,6 @@ impl Conn {
         let out = self.out.clone();
         let max_line = self.limits.max_line;
         let readers = self.calls.readers.clone();
-        let mut disconnected = self.disconnected.clone();
         self.calls.spawn(async move {
             let _permit = permit;
             let method = params.method();
@@ -287,7 +280,6 @@ impl Conn {
                     let path = ctx.info.data_dir.join("armageddon.db");
                     tokio::select! {
                         biased;
-                        _ = disconnected.changed() => return,
                         _ = out.closed() => return,
                         result = readers.query(path, id, query, max_line) => result,
                     }

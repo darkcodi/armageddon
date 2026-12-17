@@ -1,4 +1,5 @@
 //! The isolated Workstreams frames. G W, J J Enter opens PAY-42.
+//! --partial leaves one partial body and an omitted event, --conflict simulates an edit.
 #![allow(clippy::unwrap_used)]
 use armageddon::{
     api::{
@@ -34,6 +35,46 @@ fn main() {
         "../../../fixtures/local_api/methods/workstreams.get.json"
     ))
     .unwrap();
+    let mut page = fixture["response"]["result"].clone();
+    if std::env::args().any(|a| a == "--partial") {
+        page["since_looked"][0]["event"]["truncated"] = serde_json::json!(true);
+        page["since_looked"][0]["event"]["text"] = serde_json::json!("@zzz can you look");
+        page["since_looked_more"] = serde_json::json!(1);
+    }
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(page));
+    let reading = shared.clone();
+    fake.handle("workstreams.get", move |r| {
+        let p = reading.lock().ok()?;
+        if p["head"]["id"] != r.params["id"] {
+            return None;
+        }
+        Some((Response::ok(r.id, &*p).ok()?, vec![]))
+    });
+    let omitted = fixture["response"]["result"]["timeline"][6]["event"].clone();
+    let conflict = std::env::args().any(|a| a == "--conflict");
+    fake.handle("workstreams.mark_shown", move |r| {
+        use armageddon_proto::local_api::wire::{ApiError, ApiErrorCode};
+        let mut p = shared.lock().ok()?;
+        if conflict || p["head"]["id"] != r.params["id"] {
+            return Some((
+                Response::error(r.id, ApiError::new(ApiErrorCode::Conflict, "fixture")),
+                vec![],
+            ));
+        }
+        let shown = r.params["shown"].as_array()?;
+        p["since_looked"].as_array_mut()?.retain(|e| {
+            !shown.iter().any(|s| {
+                s["bridge"] == e["bridge"]
+                    && s["id"] == e["event"]["id"]
+                    && s["revision"] == e["revision"]
+            })
+        });
+        if p["since_looked_more"] == 1 {
+            p["since_looked"].as_array_mut()?.push(omitted.clone());
+            p["since_looked_more"] = serde_json::json!(0);
+        }
+        Some((Response::ok(r.id, &serde_json::json!({})).ok()?, vec![]))
+    });
     fake.handle("workstreams.timeline", move |r| {
         if !r.params["before"].is_null() {
             return None;

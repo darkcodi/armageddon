@@ -1,7 +1,10 @@
 //! A form belongs to one page. Only the final press sends, and the daemon
 //! never receives a replay on reconnect.
 use super::*;
-use armageddon_proto::{Actor, Ref, local_api::proposals::WatchFor};
+use armageddon_proto::{
+    Actor, Ref,
+    local_api::{ApiErrorCode, proposals::WatchFor},
+};
 use futures::{FutureExt as _, future::LocalBoxFuture};
 use gpui_component::input::InputState;
 
@@ -25,7 +28,7 @@ enum Change {
     Note(AddNote),
     Watch(AddWatch),
     Promise(AddCommitment),
-    Seen(MarkLooked),
+    Seen(MarkShown),
 }
 
 impl Change {
@@ -132,10 +135,15 @@ impl Form {
     }
 }
 
-fn write_issue(error: &CallError) -> &'static str {
-    use armageddon_proto::local_api::ApiErrorCode;
+fn write_issue(error: &CallError, marking: bool) -> &'static str {
     const UNKNOWN: &str = "Couldn't confirm this change. Check the workstream before trying again.";
     match error {
+        CallError::Api(e) if marking && e.code == ApiErrorCode::Conflict => {
+            "Events changed. Review them before marking seen."
+        }
+        CallError::Api(e) if marking && e.code == ApiErrorCode::UnknownMethod => {
+            "Update the daemon to mark events seen."
+        }
         CallError::Disconnected | CallError::Timeout => UNKNOWN,
         CallError::Api(e) if matches!(e.code, ApiErrorCode::Internal | ApiErrorCode::Other(_)) => {
             UNKNOWN
@@ -153,6 +161,7 @@ impl Workstreams {
         self.menu = false;
         self.issue = None;
         cx.notify();
+        let marking = matches!(change, Change::Seen(_));
         let call = store.update(cx, |s, _| change.send(s));
         cx.spawn(async move |this, cx| {
             let got = call.await;
@@ -163,7 +172,7 @@ impl Workstreams {
                         v.form = None;
                         v.issue = None;
                     }
-                    Err(e) => v.issue = Some(write_issue(&e).into()),
+                    Err(e) => v.issue = Some(write_issue(&e, marking).into()),
                 }
                 v.reload(cx);
             })
@@ -172,48 +181,36 @@ impl Workstreams {
         .detach();
     }
 
-    // MarkLooked has no upper bound parameter. Recheck the complete displayed
-    // section immediately before the write; the server advances through now.
-    pub(super) fn mark_seen(&mut self, cx: &mut Context<Self>) {
-        let Some(store) = Store::global(cx) else {
-            return;
-        };
-        let Some(p) = self.page.as_ref() else { return };
-        if !complete(p) {
-            return;
+    // This section is independent of the paged timeline. Never add an
+    // arrival fetched after the press, or mark an event with a partial body.
+    pub(super) fn displayed(&self, cx: &App) -> Option<MarkShown> {
+        let p = self.page.as_ref()?;
+        if !self.can_change(cx)
+            || self.form.is_some()
+            || self.accounts.is_none()
+            || !same_accounts(p, self.accounts.as_ref(), cx)
+        {
+            return None;
         }
-        let id = p.head.id.clone();
-        let generation = self.generation;
-        self.busy = true;
-        self.issue = None;
-        cx.notify();
-        let call = store.update(cx, |s, _| s.call(&GetWorkstream { id: id.clone() }));
-        cx.spawn(async move |this, cx| {
-            let got = call.await;
-            this.update(cx, |v, cx| {
-                v.busy = false;
-                match got {
-                    Ok(check)
-                        if v.can_change(cx)
-                            && v.generation == generation
-                            && v.page.as_ref().is_some_and(|shown| {
-                                check.head == shown.head
-                                    && check.looked_at == shown.looked_at
-                                    && complete(&check)
-                                    && check.since_looked == shown.since_looked
-                            }) =>
-                    {
-                        v.write(Change::Seen(MarkLooked { id }), cx);
-                        return;
-                    }
-                    Err(e) => v.issue = Some(call_error(&e).into()),
-                    _ => v.issue = Some("Changes arrived. Review them before marking seen.".into()),
-                }
-                v.reload(cx);
-            })
-            .ok();
-        })
-        .detach();
+        let mut request = MarkShown {
+            id: p.head.id.clone(),
+            shown: p.since_looked.iter().map(ShownEvent::from).collect(),
+        };
+        // Reject duplicate identities even if one copy claims to be partial.
+        request.check().ok()?;
+        request.shown = request
+            .shown
+            .into_iter()
+            .zip(&p.since_looked)
+            .filter_map(|(row, e)| (!e.event.truncated).then_some(row))
+            .collect();
+        (!request.shown.is_empty()).then_some(request)
+    }
+
+    pub(super) fn mark_seen(&mut self, shown: &MarkShown, serial: u64, cx: &mut Context<Self>) {
+        if serial == self.history.serial && self.displayed(cx).as_ref() == Some(shown) {
+            self.write(Change::Seen(shown.clone()), cx);
+        }
     }
 
     pub(super) fn cancel(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -255,7 +252,7 @@ impl Workstreams {
     pub(super) fn action(
         &self,
         id: &'static str,
-        name: &'static str,
+        name: impl Into<SharedString>,
         kind: ButtonKind,
         cx: &Context<Self>,
         f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,

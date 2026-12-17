@@ -31,7 +31,7 @@ pub(super) struct History {
     pub filter: Option<TimelineFilter>,
     pub(super) items: Vec<TimelineItem>,
     next: Option<Cursor>,
-    serial: u64,
+    pub(super) serial: u64,
     loading: bool,
     issue: Option<&'static str>,
 }

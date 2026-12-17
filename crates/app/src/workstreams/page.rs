@@ -435,13 +435,19 @@ impl Workstreams {
                 t.foreground,
                 "Since you last looked",
             ));
-            if self.can_change(cx) && complete(p) {
-                top = top.child(self.action(
-                    "ws-seen",
-                    "Mark seen through current server time",
-                    ButtonKind::Plain,
-                    cx,
-                    |v, _, cx| v.mark_seen(cx),
+            if let Some(shown) = self.displayed(cx) {
+                let n = shown.shown.len();
+                let label = match (n, n == p.since_looked.len()) {
+                    (1, true) => "Mark this seen".to_string(),
+                    (_, true) => format!("Mark these {n} seen"),
+                    (1, false) => "Mark 1 complete event seen".to_string(),
+                    (_, false) => format!("Mark {n} complete events seen"),
+                };
+                let serial = self.history.serial;
+                top = top.child(div().id(format!("seen-{}-{serial}", cx.entity_id())).child(
+                    self.action("ws-seen", label, ButtonKind::Plain, cx, move |v, _, cx| {
+                        v.mark_seen(&shown, serial, cx)
+                    }),
                 ));
             }
             col = col.child(

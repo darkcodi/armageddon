@@ -18,7 +18,10 @@ use std::{
 
 const PAY: &str = "ws_01JFW0000000000000000PAY42";
 const GET: &str = "workstreams.get";
-const MARK: &str = "workstreams.mark_looked";
+const MARK: &str = "workstreams.mark_shown";
+
+#[path = "seen_tests.rs"]
+mod seen;
 const SECOND: &str = "prop_01JFP000000000000000000002";
 struct Rig {
     shell: Entity<Shell>,
@@ -278,43 +281,6 @@ fn leaving_drops_a_late_page_without_triggering_another_read(cx: &mut TestAppCon
 }
 
 #[gpui::test]
-fn only_an_explicit_press_and_a_matching_second_read_mark_seen(cx: &mut TestAppContext) {
-    let (r, cx) = page(cx);
-    r.fake.silence(GET);
-    click(cx, "ws-seen");
-    wait(cx, |_| r.requests(GET).len() == 2);
-    assert!(r.writes().is_empty());
-    r.answer(GET, 1, golden());
-    wait(cx, |_| r.requests(GET).len() == 3);
-    assert_eq!(r.writes(), [MARK]);
-    assert_eq!(r.requests(MARK)[0].params, json!({"id":PAY}));
-}
-
-#[gpui::test]
-fn a_new_event_before_the_second_read_prevents_mark_seen(cx: &mut TestAppContext) {
-    let (r, cx) = page(cx);
-    let mut p = golden();
-    p["since_looked"][0]["event"]["text"] = json!("Just changed");
-    r.fake.answer_with(GET, Response::ok(0, &p).unwrap());
-    click(cx, "ws-seen");
-    r.ready(cx);
-    assert!(r.view(cx).read_with(cx, |v, _| v.issue.is_some()));
-    assert!(r.writes().is_empty());
-}
-#[gpui::test]
-fn a_clipped_section_stays_unmarked(cx: &mut TestAppContext) {
-    let (r, cx) = rig(cx, |f| {
-        let mut p = golden();
-        p["since_looked_more"] = json!(1);
-        f.answer_with(GET, Response::ok(0, &p).unwrap());
-    });
-    r.open(cx);
-    r.ready(cx);
-    assert!(cx.debug_bounds("ws-seen").is_none());
-    assert!(r.writes().is_empty());
-}
-
-#[gpui::test]
 fn an_old_filter_reply_never_replaces_the_next_page(cx: &mut TestAppContext) {
     let (r, cx) = page(cx);
     let method = "workstreams.timeline";
@@ -432,22 +398,6 @@ fn done_and_archived_are_requested_explicitly(cx: &mut TestAppContext) {
         json!({"include_done":true})
     );
     assert!(r.writes().is_empty() && r.requests(GET).is_empty());
-}
-
-#[gpui::test]
-fn stale_preflight_after_a_push_never_marks_seen(cx: &mut TestAppContext) {
-    let (r, cx) = page(cx);
-    r.fake.silence(GET);
-    click(cx, "ws-seen");
-    wait(cx, |_| r.requests(GET).len() == 2);
-    r.changed(881);
-    wait(cx, |_| r.requests(GET).len() == 3);
-    r.answer(GET, 2, golden());
-    r.answer(GET, 1, golden());
-    wait(cx, |_| r.requests(GET).len() == 4);
-    r.answer(GET, 3, golden());
-    r.ready(cx);
-    assert!(r.writes().is_empty());
 }
 
 #[gpui::test]
@@ -584,21 +534,6 @@ fn focus_does_not_reveal_the_held_ask(cx: &mut TestAppContext) {
     assert!(r.writes().is_empty());
 }
 
-#[gpui::test]
-fn refusal_at_mark_seen_recheck_cannot_advance_the_marker(cx: &mut TestAppContext) {
-    let (r, cx) = page(cx);
-    r.fake.answer_with(
-        GET,
-        Response::error(0, ApiError::new(ApiErrorCode::Unavailable, "canary")),
-    );
-    click(cx, "ws-seen");
-    let v = r.view(cx);
-    wait(cx, |cx| v.read_with(cx, |v, _| v.read_error.is_some()));
-    assert!(cx.debug_bounds("ws-head").is_some());
-    assert!(cx.debug_bounds("ws-seen").is_none());
-    assert!(r.writes().is_empty());
-}
-
 #[test]
 fn notes_and_event_text_are_literal_and_escape_controls() {
     use markdown::Block;
@@ -613,19 +548,6 @@ fn notes_and_event_text_are_literal_and_escape_controls() {
         r"**[x](https://example.org)** <b>\u{202e} hi\u{1b}"
     );
 }
-#[gpui::test]
-fn a_truncated_event_keeps_the_section_unmarked(cx: &mut TestAppContext) {
-    let (r, cx) = rig(cx, |f| {
-        let mut p = golden();
-        p["since_looked"][0]["event"]["truncated"] = json!(true);
-        f.answer_with(GET, Response::ok(0, &p).unwrap());
-    });
-    r.open(cx);
-    r.ready(cx);
-    assert!(cx.debug_bounds("ws-seen").is_none());
-    assert!(r.writes().is_empty());
-}
-
 #[gpui::test]
 fn held_key_cannot_start_a_state_change(cx: &mut TestAppContext) {
     let (r, cx) = page(cx);

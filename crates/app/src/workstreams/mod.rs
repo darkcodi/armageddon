@@ -17,6 +17,7 @@ use armageddon_proto::local_api::{
     Capability, Cursor, Topic, WorkstreamId, agents::asks::AskRow, proposals::ProposalBrief,
     workstreams::*,
 };
+use armageddon_proto::{BridgeId, OpaqueId, Timestamp};
 use forms::Form;
 use gpui::{
     App, Context, Entity, FocusHandle, ScrollHandle, SharedString, Window, div, prelude::*, px,
@@ -29,10 +30,46 @@ struct Version {
     sequence: u64,
 }
 
-fn complete(p: &Workstream) -> bool {
-    !p.since_looked.is_empty()
-        && p.since_looked_more == 0
-        && !p.since_looked.iter().any(|e| e.event.truncated)
+// Ignore heartbeats and unrelated bridges. A changed registration or account
+// for an unread row invalidates the page that supplied the mark button.
+type Accounts = std::collections::HashMap<BridgeId, (Timestamp, Option<OpaqueId>)>;
+
+fn account(b: &armageddon_proto::local_api::Bridge) -> (Timestamp, Option<&OpaqueId>) {
+    let id = b
+        .hello
+        .as_ref()
+        .and_then(|h| h.account.as_ref())
+        .map(|a| &a.id);
+    (b.registered_at, id)
+}
+
+fn accounts(cx: &App) -> Option<Accounts> {
+    let store = Store::global(cx)?;
+    let s = store.read(cx);
+    s.has_bridges_snapshot().then(|| {
+        s.bridges()
+            .iter()
+            .map(|b| {
+                let (at, id) = account(b);
+                (b.id.clone(), (at, id.cloned()))
+            })
+            .collect()
+    })
+}
+
+fn same_accounts(page: &Workstream, before: Option<&Accounts>, cx: &App) -> bool {
+    let Some(store) = Store::global(cx) else {
+        return false;
+    };
+    let s = store.read(cx);
+    if !s.has_bridges_snapshot() {
+        return before.is_none();
+    }
+    let Some(old) = before else { return false };
+    page.since_looked.iter().all(|row| {
+        let current = s.bridges().iter().find(|b| b.id == row.bridge).map(account);
+        current == old.get(&row.bridge).map(|(at, id)| (*at, id.as_ref()))
+    })
 }
 
 fn version(cx: &App) -> Option<Version> {
@@ -74,6 +111,7 @@ pub(crate) struct Workstreams {
     heads: WorkstreamList,
     selected: Option<WorkstreamId>,
     page: Option<Workstream>,
+    accounts: Option<Accounts>,
     observed: Option<Version>,
     loaded: Option<Version>,
     reading: bool,
@@ -103,6 +141,7 @@ impl Workstreams {
             },
             selected: None,
             page: None,
+            accounts: None,
             observed: None,
             loaded: None,
             reading: false,
@@ -156,7 +195,13 @@ impl Workstreams {
 
     fn follow(&mut self, cx: &mut Context<Self>) {
         let next = version(cx);
-        if next != self.observed {
+        if next != self.observed
+            || self.loaded.is_some()
+                && self
+                    .page
+                    .as_ref()
+                    .is_some_and(|p| !same_accounts(p, self.accounts.as_ref(), cx))
+        {
             self.observed = next;
             self.reload(cx);
         }
@@ -196,6 +241,7 @@ impl Workstreams {
         }
         self.reading = true;
         let id = self.id.clone();
+        let sources = accounts(cx);
         let call = s.update(cx, |s, _| match &id {
             Some(id) => futures::future::Either::Left(s.call(&GetWorkstream { id: id.clone() })),
             None => futures::future::Either::Right(s.call(&ListWorkstreams { include_done: true })),
@@ -214,6 +260,11 @@ impl Workstreams {
                 }
                 match result {
                     Ok(Either::Left(page)) if Some(&page.head.id) == id.as_ref() => {
+                        if !same_accounts(&page, sources.as_ref(), cx) {
+                            v.reload(cx);
+                            return;
+                        }
+                        v.accounts = sources;
                         v.page = Some(page);
                         v.loaded = Some(stamp);
                         if let Some(filter) = v.history.filter {

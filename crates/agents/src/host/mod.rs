@@ -372,8 +372,9 @@ impl Host {
             .await
     }
 
-    /// `agents.answer_permission`: kept in the store with the session's next state, then
-    /// sent to Claude Code. [`HostError::AskEnded`] once it no longer waits, and nothing is
+    /// `agents.answer_permission`: kept with the session's next state before
+    /// the waiting driver proceeds. An incident can authorize only its saved
+    /// search. [`HostError::AskEnded`] once it no longer waits, and nothing is
     /// sent.
     pub async fn answer_permission(
         &self,

@@ -166,6 +166,7 @@ impl Inner {
         r: &SessionRecord,
         at: Timestamp,
     ) -> Result<Vec<AskRow>, StoreError> {
+        r.check_incident_marker(self.incidents.contains(&r.id))?;
         if r.ended_at.is_some() != r.state.ended() {
             return Err(invalid("ended_at", "set exactly when the state has ended"));
         }

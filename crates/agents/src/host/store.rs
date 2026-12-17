@@ -558,7 +558,10 @@ pub trait HostStore: Send + Sync {
         &self,
         id: HostSessionId,
     ) -> BoxFuture<'_, Result<Option<SessionRecord>, StoreError>>;
-    /// Writes the whole record: a new session's first write makes it. A NeedsYou state names
+    /// Writes an ordinary record. A generic save must never create or
+    /// replace an incident binding. Check the marker on permission writes
+    /// against the exact open incident run in that transaction.
+    /// A new session's first write makes it. A NeedsYou state names
     /// a waiting ask of its own session; moving off NeedsYou withdraws every waiting ask of
     /// it, at `at`. Answers the asks it withdrew.
     fn save(

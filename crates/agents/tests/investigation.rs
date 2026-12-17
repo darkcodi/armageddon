@@ -356,3 +356,50 @@ async fn the_first_turn_and_follow_up_use_the_same_investigator() {
     assert_eq!(starts, [false, true]);
     assert!(w.answered().is_empty());
 }
+
+#[tokio::test]
+async fn a_stored_ordinary_investigator_can_still_resume_after_restart() {
+    use armageddon_agents::host::{SessionRecord, Turn};
+    let w = world::world(vec![world::turns(vec![vec![world::result("One alert.")]])]).await;
+    let mut run = from_event(&event("Investigate")).unwrap();
+    run.cwd = w.dir.path().into();
+    run.workstream = Some(world::ws());
+    let id = common::w(w.host.start(run)).await.unwrap();
+    let old = w.at_rest(&id).await;
+    w.host.close().await;
+    let json = serde_json::to_value(&old).unwrap();
+    assert!(json.get("automatic_incident").is_none());
+    let record: SessionRecord = serde_json::from_value(json).unwrap();
+    assert!(!record.is_incident());
+    record.check_incident_marker(false).unwrap();
+    assert!(record.check_incident_marker(true).is_err());
+    let store = w.store.copy();
+    store.inner().seed(record);
+    let next = world::world_in(
+        vec![world::turns(vec![vec![world::result("One retry.")]])],
+        store,
+        world::HOUR,
+        w.dir.clone(),
+    )
+    .await;
+    assert!(
+        common::w(
+            next.host
+                .more(&id, Turn::of("marker", TurnKind::Incident), 1)
+        )
+        .await
+        .is_err()
+    );
+    common::w(next.host.message(&id, "How many retries?"))
+        .await
+        .unwrap();
+    let current = next.at_rest(&id).await;
+    assert_eq!(current.state, SessionState::Idle);
+    assert_eq!(current.claude, old.claude);
+    assert_eq!(next.sent(), ["How many retries?"]);
+    assert!(
+        next.actions()
+            .iter()
+            .any(|action| matches!(action, HostAction::Started { resumed: true, .. }))
+    );
+}

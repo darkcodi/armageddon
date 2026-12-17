@@ -23,6 +23,9 @@ async fn a_marker_and_a_durable_owner_must_agree_even_after_completion() {
     w.ended(&host).await;
     let mut record = w.memory.session(id.clone()).await.unwrap().unwrap();
     let unbound = MemoryStore::default();
+    let initial = w.rows.lock().unwrap().claim.as_ref().unwrap().record();
+    assert!(unbound.save(initial, w.now()).await.is_err());
+    assert!(unbound.sessions().is_empty());
     unbound.seed(record.clone());
     assert!(unbound.session(id.clone()).await.is_err());
     for kind in [TurnKind::First, TurnKind::Review, TurnKind::Panel] {
@@ -181,4 +184,54 @@ async fn only_stop_or_the_exact_permission_can_reach_the_active_incident() {
         .unwrap();
     assert!(matches!(w.ended(&host).await, SessionState::Done { .. }));
     assert_eq!(w.rows.lock().unwrap().dispatches, 1);
+}
+
+#[tokio::test]
+async fn a_bound_record_cannot_acquire_a_model_turn_or_generic_state() {
+    let w = Writer::new("bare");
+    let (host, id) = w.ready().await;
+    w.ended(&host).await;
+    let good = w.memory.session(id.clone()).await.unwrap().unwrap();
+    assert!(good.is_incident());
+    for fault in [
+        "role",
+        "workstream",
+        "input",
+        "process",
+        "queued",
+        "live",
+        "retry",
+        "idle",
+    ] {
+        let mut record = good.clone();
+        match fault {
+            "role" => record.setup.role = Role::Reviewer,
+            "workstream" => record.setup.workstream = None,
+            "input" => record.setup.first.text = "Private input".into(),
+            "process" => record.claude_started = true,
+            "queued" => record.queued_turn = Some(Turn::more("Private input")),
+            "live" => {
+                record.state = SessionState::Live {
+                    since: w.now(),
+                    live: "live_00000000000000000000000001".try_into().unwrap(),
+                };
+                record.ended_at = None;
+            }
+            "retry" => {
+                record.state = SessionState::Failed {
+                    why: Failure::Interrupted,
+                    retry: true,
+                }
+            }
+            _ => {
+                record.state = SessionState::Idle;
+                record.ended_at = None;
+            }
+        }
+        let e = record.check_incident_marker(true).unwrap_err();
+        assert!(!e.to_string().contains("Private input"));
+        w.memory.seed(record);
+        assert!(w.memory.session(id.clone()).await.is_err(), "{fault}");
+    }
+    assert_eq!(w.launches.load(SeqCst), 0);
 }

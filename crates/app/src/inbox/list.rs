@@ -621,6 +621,24 @@ impl InboxView {
         self.follow(cx);
     }
 
+    /// The read that verified the packet also supplied this card and
+    /// any saved draft. Retire an older read even for the same revision.
+    pub(crate) fn open_finding(&mut self, p: Proposal, cx: &mut Context<Self>) {
+        let id = p.brief.id.clone();
+        self.filters = filters::Filters::new(cx);
+        self.clear_card();
+        self.scroll = ScrollHandle::new();
+        self.cache
+            .insert((id.clone(), revision_of(&p.brief)), p.clone());
+        let card = self.new_card(p, cx);
+        self.show(id, card, cx);
+        if let Some(store) = Store::global(cx)
+            && let Some(inbox) = store.read(cx).inbox()
+        {
+            self.scroll.scroll_to_item(self.item_of(inbox, self.at));
+        }
+    }
+
     /// Shows `card` as `id`'s, selected (`--card N`).
     pub fn show(&mut self, id: ProposalId, card: Entity<Card>, cx: &mut Context<Self>) {
         self.fetching = None;
@@ -654,6 +672,15 @@ impl InboxView {
             }
             if let Act::ResumeRefresh = act {
                 this.sync_card(cx);
+            } else if let Act::ViewSession(stamp) = act {
+                if let Some((current, link)) = source.read(cx).session_link(source.entity_id(), cx)
+                    && current == *stamp
+                {
+                    cx.emit(OpenSession::Provenance {
+                        stamp: current,
+                        link,
+                    });
+                }
             } else if let Act::OpenWorkstream(id) = act {
                 cx.emit(OpenWorkstream(id.clone(), source.entity_id()));
             } else if let Act::Walkthrough(target) = act {
@@ -1872,6 +1899,7 @@ impl InboxView {
                         .right_0()
                         .bottom_0()
                         .overflow_y_scroll()
+                        .when_some(self.shown_card(), |s, c| s.track_scroll(&c.read(cx).scroll))
                         .child(body),
                 )
             })

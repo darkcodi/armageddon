@@ -134,7 +134,7 @@ fn diff(d: &Diff, cx: &App) -> AnyElement {
         .into_any_element()
 }
 
-pub fn entry(entry: &Entry, prev: Option<&Entry>, cx: &App) -> AnyElement {
+pub fn entry(entry: &Entry, prev: Option<&Entry>, finding: Option<String>, cx: &App) -> AnyElement {
     let theme = cx.theme();
     let muted = theme.muted_foreground;
     let subtle = States::current(cx).foreground_subtle.0;
@@ -196,6 +196,10 @@ pub fn entry(entry: &Entry, prev: Option<&Entry>, cx: &App) -> AnyElement {
                         .flex_1()
                         .min_w_0()
                         .child(text(13., 400, muted, verb).flex_none())
+                        .when_some(finding, |h, title| {
+                            h.child(text(13., 400, muted, "·"))
+                                .child(look::cut(13., 400, theme.link, visible(&title)).min_w_0())
+                        })
                         .when_some(code, |h, c| h.child(look::cut(12., 400, muted, c).mono()))
                         .when_some(result, |h, r| {
                             h.child(text(13., 400, muted, "·")).child(

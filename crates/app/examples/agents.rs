@@ -1,5 +1,6 @@
 //! Agents frame harness. Run on a private screen. G A shows the list, the
 //! investigator opens the permission and the coder opens the question.
+//! Use `--review-links` for the completed session, finding and workstream.
 //! Use `--review-working`, `--review-done`, `--review-failed` or `--historical` for !118.
 //! Use `--question` for the question frame's later clock. For the Inbox use
 //! `--inbox-question`, `--held` or `--offline` and J to open a waiting ask.
@@ -53,6 +54,15 @@ fn main() {
         .cloned()
         .collect::<Vec<_>>();
     let review = std::env::args().find_map(|arg| match arg.as_str() {
+        "--review-links" => {
+            let (page, card, stream) = fixtures::linked_review();
+            fake.answer_with("workstreams.get", Response::ok(0, &stream).unwrap());
+            fake.handle("proposals.get", move |r| {
+                (r.params["id"] == card["brief"]["id"])
+                    .then(|| (Response::ok(r.id, &card).unwrap(), vec![]))
+            });
+            Some(page)
+        }
         "--review-working" => Some(fixtures::reviewer(fixtures::Review::Working, true)),
         "--review-done" => Some(fixtures::reviewer(fixtures::Review::Done, true)),
         "--review-failed" => Some(fixtures::reviewer(fixtures::Review::Failed, true)),

@@ -103,3 +103,22 @@ pub fn review_list(page: &AgentSession) -> Value {
     }
     topic
 }
+
+/// A completed automatic review, the exact pending finding and its stream.
+pub fn linked_review() -> (AgentSession, Value, Value) {
+    let mut page = reviewer(Review::Done, true);
+    let card = read("../app/cards.json")["proposals"][6].take();
+    page.entries.insert(
+        0,
+        serde_json::from_value(json!({
+            "n":3, "at":"2026-12-15T11:20:00Z",
+            "what":{"entry":"tool","call":{"tool":"propose_action","proposal":card["brief"]["id"]},
+                "outcome":{"status":"ok"}}
+        }))
+        .unwrap(),
+    );
+    let ws = &card["brief"]["workstream"];
+    let stream = json!({"head":{"id":ws["id"],"title":ws["title"],"state":"waiting","needs_you":1,
+        "priority":"high","updated_at":"2026-12-15T11:20:00Z"},"decisions":[card["brief"]]});
+    (page, card, stream)
+}

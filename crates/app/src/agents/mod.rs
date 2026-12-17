@@ -3,6 +3,7 @@ pub(crate) mod ask;
 pub(crate) mod data;
 #[cfg(test)]
 mod fixtures;
+pub(crate) mod links;
 mod list;
 pub(crate) mod live;
 mod live_view;
@@ -139,7 +140,23 @@ impl Agents {
     }
 
     pub(crate) fn open(&mut self, id: SessionId, window: &mut Window, cx: &mut Context<Self>) {
-        let session = cx.new(|cx| Session::new(id, window, cx));
+        self.show_session(id, None, window, cx);
+    }
+
+    pub(crate) fn show_session(
+        &mut self,
+        id: SessionId,
+        page: Option<armageddon_proto::local_api::agents::AgentSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = cx.new(|cx| Session::new(id, page, window, cx));
+        cx.subscribe(&session, |this, source, route: &links::Route, cx| {
+            if this.session.as_ref() == Some(&source) && this.current_route(route, cx) {
+                cx.emit(route.clone());
+            }
+        })
+        .detach();
         cx.subscribe(&session, |this, _, _: &session::Later, cx| {
             this.session = None;
             cx.notify();

@@ -1,7 +1,7 @@
 //! The same reviewer, with and without a single automatic assignment.
 use super::*;
 
-fn publish(f: &FakeDaemon, row: &AgentSession, page: AgentSession) {
+pub(super) fn publish(f: &FakeDaemon, row: &AgentSession, page: AgentSession) {
     let list = fixtures::review_list(row);
     let topic = format!("agent:{}", page.head.id.as_str());
     f.handle("subscribe", move |r| {
@@ -63,7 +63,7 @@ fn automatic_review_opens_by_key_and_operate_stops_exactly_that_reader(cx: &mut 
     rig.expect("agents.get", json!({"session":p.head.id}));
     cx.simulate_resize(size(px(1024.), px(680.)));
     inspect_only(cx);
-    tabs(cx, 1);
+    tabs(cx, 2);
     activate(cx);
     assert!(cx.debug_bounds("agent-stop").is_some());
     tabs(cx, 1);
@@ -133,7 +133,7 @@ fn historical_reviewer_can_retry_from_the_session(cx: &mut TestAppContext) {
 fn historical_reviewer_can_open_live(cx: &mut TestAppContext) {
     let page = fixtures::reviewer(fixtures::Review::Done, false);
     let (rig, cx) = open(cx, page.clone(), None, |_| {});
-    tabs(cx, 1);
+    tabs(cx, 2);
     activate(cx);
     rig.expect("agents.open_live", json!({"session":page.head.id}));
 }

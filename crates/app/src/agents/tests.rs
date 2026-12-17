@@ -139,6 +139,7 @@ fn only_backticks_style_words_and_invisible_controls_are_spelled_out() {
 }
 
 struct Rig {
+    shell: Entity<crate::shell::Shell>,
     fake: FakeDaemon,
     _dir: tempfile::TempDir,
 }
@@ -221,17 +222,27 @@ fn list_for(
         cx.set_global(StoreHandle(store));
         live::install(cx);
     });
+    let mut view = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
         let shell = crate::app::main_shell(Default::default(), window, cx);
+        view = Some(shell.clone());
         gpui_component::Root::new(shell, window, cx)
     });
+    cx.update(|w, _| w.activate_window());
     cx.simulate_resize(size(px(1440.), px(900.)));
     wait(cx, |cx| {
         cx.update(|_, cx| Store::global(cx).unwrap().read(cx).inbox().is_some())
     });
     cx.simulate_keystrokes("g a");
     wait(cx, |cx| cx.debug_bounds(selector).is_some());
-    (Rig { fake, _dir: dir }, cx)
+    (
+        Rig {
+            fake,
+            shell: view.unwrap(),
+            _dir: dir,
+        },
+        cx,
+    )
 }
 
 fn open(
@@ -710,7 +721,7 @@ fn keyboard_choice(cx: &mut TestAppContext, index: usize) {
     );
     wait(cx, |cx| cx.debug_bounds("choice-1").is_some());
     rig.expect("agents.get", json!({"session":s.head.id}));
-    tabs(cx, 3 + index);
+    tabs(cx, 4 + index);
     activate(cx);
     assert!(cx.debug_bounds("ask-busy").is_some());
     rig.expect(
@@ -747,7 +758,7 @@ fn tab_to_retry_never_opens_the_row(cx: &mut TestAppContext) {
 fn a_key_held_across_replacement_does_not_answer_the_next_question(cx: &mut TestAppContext) {
     let (mut page, mut row) = fixtures::coder();
     let (rig, cx) = question(cx);
-    tabs(cx, 3);
+    tabs(cx, 4);
     enter(cx, true);
     row.id = whole().id;
     page.head.state = SessionState::NeedsYou {
@@ -776,7 +787,7 @@ fn tab_skips_read_only_answers_and_reaches_later(cx: &mut TestAppContext) {
         f.set_hello(serde_json::from_value(hello).unwrap());
     });
     wait(cx, |cx| cx.debug_bounds("choice-1").is_some());
-    tabs(cx, 2);
+    tabs(cx, 3);
     activate(cx);
     assert!(cx.debug_bounds("later").is_none());
     assert!(rig.calls("agents.answer_question").is_empty());
@@ -827,3 +838,6 @@ fn palette_does_not_leave_an_agents_message(cx: &mut TestAppContext) {
 
 #[path = "review_tests.rs"]
 mod review;
+
+#[path = "link_tests.rs"]
+mod links;

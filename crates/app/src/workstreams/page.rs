@@ -1,6 +1,30 @@
 use super::*;
+use crate::agents::links::{Target, link};
 use crate::inbox::words::{age, span};
-use armageddon_proto::local_api::agents::asks::{AskState, AskWhat};
+use armageddon_proto::local_api::{
+    agents::{
+        AgentList, SessionBrief, SessionState,
+        asks::{AskState, AskWhat},
+    },
+    proposals::AgentRole,
+};
+
+// Only the loaded part of history is available. Keep the existing
+// current rows and one recent completed review for this stream.
+fn sessions<'a>(
+    list: &'a AgentList,
+    id: &'a WorkstreamId,
+) -> impl Iterator<Item = &'a SessionBrief> {
+    let here = move |s: &&SessionBrief| s.workstream.as_ref().is_some_and(|ws| &ws.id == id);
+    list.current
+        .iter()
+        .filter(here)
+        .chain(list.earlier.iter().filter(here).find(|s| {
+            s.automatic_review
+                && s.role == AgentRole::Reviewer
+                && matches!(s.state, SessionState::Done { .. })
+        }))
+}
 
 fn section(name: impl Into<SharedString>, cx: &App) -> gpui::Div {
     v_flex()
@@ -225,7 +249,26 @@ impl Workstreams {
         head.child(links)
     }
 
-    fn facts(&self, p: &Workstream, narrow: bool, cx: &App) -> gpui::Div {
+    pub(crate) fn shows_agent(&self, generation: u64, target: &Target, cx: &App) -> bool {
+        self.generation == generation
+            && !self.editing()
+            && self.current_head(cx).is_some_and(|h| {
+                Store::global(cx).is_some_and(|s| {
+                    s.read(cx)
+                        .client()
+                        .sessions
+                        .list
+                        .as_ref()
+                        .is_some_and(|list| {
+                            sessions(list, &h.id).any(|a| {
+                                a.id == target.id && Target::head(a, cx).as_ref() == Some(target)
+                            })
+                        })
+                })
+            })
+    }
+
+    fn facts(&self, p: &Workstream, narrow: bool, cx: &Context<Self>) -> gpui::Div {
         let t = cx.theme();
         let mut facts = if narrow {
             h_flex()
@@ -308,19 +351,32 @@ impl Workstreams {
         {
             let mut agents = block("Agents");
             let mut any = false;
-            for session in &list.current {
-                if session
-                    .workstream
-                    .as_ref()
-                    .is_some_and(|w| w.id == p.head.id)
+            for session in sessions(list, &p.head.id) {
+                let body = row(
+                    "circle",
+                    agent::role(session.role),
+                    agent::status(&session.state).word.to_owned(),
+                );
+                let generation = self.generation;
+                agents = if self.fresh(cx)
+                    && !self.editing()
+                    && let Some(target) = Target::head(session, cx)
                 {
-                    agents = agents.child(row(
-                        "circle",
-                        agent::role(session.role),
-                        agent::status(&session.state).word.to_owned(),
-                    ));
-                    any = true;
-                }
+                    agents.child(link(
+                        body,
+                        format!("ws-agent-{}", target.id),
+                        generation,
+                        cx,
+                        move |v, cx| {
+                            if !v.held && v.shows_agent(generation, &target, cx) {
+                                cx.emit(Open::Agent(generation, target.clone()));
+                            }
+                        },
+                    ))
+                } else {
+                    agents.child(body)
+                };
+                any = true;
             }
             if any {
                 facts = facts.child(agents);

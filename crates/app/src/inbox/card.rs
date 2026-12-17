@@ -54,6 +54,7 @@ pub enum Act {
     ResumeRefresh,
     /// Approve what the card shows: see [`Card::approval`].
     Approve,
+    ViewSession(Investigation),
     Walkthrough(Investigation),
     Investigate(Investigation),
     OpenWorkstream(armageddon_proto::local_api::WorkstreamId),
@@ -159,6 +160,9 @@ pub struct Card {
     edit: Option<Entity<TextareaState>>,
     details_focus: FocusHandle,
     risk_focus: FocusHandle,
+    session_focus: FocusHandle,
+    session_focused: bool,
+    pub(super) scroll: gpui::ScrollHandle,
     more_focus: FocusHandle,
     /// The card's own: Enter on its row gives it the keys.
     focus: FocusHandle,
@@ -276,6 +280,9 @@ impl Card {
             edit: None,
             details_focus: cx.focus_handle(),
             risk_focus: cx.focus_handle(),
+            session_focus: cx.focus_handle().tab_stop(true),
+            session_focused: false,
+            scroll: gpui::ScrollHandle::new(),
             more_focus: cx.focus_handle().tab_stop(true),
             focus: cx.focus_handle(),
         }
@@ -902,6 +909,32 @@ impl Card {
         self.agent_target(card, Method::AgentsAsk, cx)
     }
 
+    pub(super) fn session_link(
+        &self,
+        card: gpui::EntityId,
+        cx: &App,
+    ) -> Option<(Investigation, crate::agents::links::Target)> {
+        if !self.details
+            || self.needs_review()
+            || !matches!(self.proposal.brief.state, ProposalState::Pending)
+        {
+            return None;
+        }
+        let stamp = self.agent_target(card, Method::ProposalsGet, cx)?;
+        let store = Store::global(cx)?;
+        let inbox = store.read(cx).inbox()?;
+        let brief = &self.proposal.brief;
+        if !inbox.rows.contains(brief)
+            || (inbox.summary.focus.is_some() && !super::list::through(brief))
+        {
+            return None;
+        }
+        Some((
+            stamp,
+            crate::agents::links::Target::packet(&self.proposal, cx)?,
+        ))
+    }
+
     fn agent_target(
         &self,
         card: gpui::EntityId,
@@ -1089,7 +1122,7 @@ impl Card {
             }
             det = det.child(risk);
         }
-        let (who, session) = details::origin(packet, f.now, f.tz);
+        let who = details::origin(packet, f.now, f.tz);
         det = det.child(
             h_flex()
                 .gap(px(6.))
@@ -1097,9 +1130,22 @@ impl Card {
                 .line_height(px(16.))
                 .text_color(muted)
                 .child(who)
-                .when(session, |s| {
-                    s.child("·")
-                        .child(div().text_color(theme.link).child("View session"))
+                .when_some(self.session_link(cx.entity_id(), cx), |s, (stamp, link)| {
+                    s.child("·").child(
+                        crate::agents::links::link(
+                            div().text_color(theme.link).child("View session"),
+                            "view-session".into(),
+                            stamp.version,
+                            cx,
+                            move |c, cx| {
+                                if c.session_link(cx.entity_id(), cx) == Some((stamp, link.clone()))
+                                {
+                                    cx.emit(Act::ViewSession(stamp));
+                                }
+                            },
+                        )
+                        .track_focus(&self.session_focus),
+                    )
                 }),
         );
         column = column.child(det);
@@ -1115,6 +1161,12 @@ impl gpui::Focusable for Card {
 
 impl Render for Card {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // The provenance is the last line in Details, often below the fold.
+        let focused = self.details && self.session_focus.is_focused(window);
+        if focused && !self.session_focused {
+            self.scroll.scroll_to_bottom();
+        }
+        self.session_focused = focused;
         let tz = TimeZone::system();
         let theme = cx.theme().clone();
         let states = States::current(cx);

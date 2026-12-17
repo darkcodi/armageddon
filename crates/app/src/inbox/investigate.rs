@@ -12,6 +12,10 @@ impl gpui::EventEmitter<Walkthrough> for InboxView {}
 
 #[derive(Clone)]
 pub(crate) enum OpenSession {
+    Provenance {
+        stamp: Investigation,
+        link: crate::agents::links::Target,
+    },
     Ask {
         session: SessionId,
         bar: EntityId,
@@ -33,6 +37,12 @@ impl InboxView {
             return None;
         }
         match request {
+            OpenSession::Provenance { stamp, link } => {
+                let c = self.shown_card()?;
+                (c.read(cx).session_link(c.entity_id(), cx).as_ref()
+                    == Some(&(*stamp, link.clone())))
+                .then(|| link.id.clone())
+            }
             OpenSession::Ask { session, bar } => {
                 let a = self.ask.as_ref()?;
                 (a.entity_id() == *bar && a.read(cx).row().session == *session)

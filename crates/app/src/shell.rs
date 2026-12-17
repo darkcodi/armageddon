@@ -75,6 +75,7 @@ pub struct Shell {
     triage: bool,
     /// Narrow: whether the sidebar is open over the content. It isn't until asked for.
     overlay_open: bool,
+    link_read: Option<gpui::Task<()>>,
     focus: FocusHandle,
     toggle: FocusHandle,
     briefing: briefing::State,
@@ -119,6 +120,7 @@ impl Shell {
             sidebar_shown: true,
             triage: false,
             overlay_open: false,
+            link_read: None,
             focus: cx.focus_handle(),
             toggle: cx.focus_handle(),
             briefing: Default::default(),
@@ -183,6 +185,14 @@ impl Shell {
             &self.inbox,
             window,
             |shell, inbox, request: &crate::inbox::list::OpenSession, window, cx| {
+                if let crate::inbox::list::OpenSession::Provenance { link, .. } = request {
+                    let req = request.clone();
+                    shell.follow_agent(link, window, cx, move |shell, cx| {
+                        shell.place == Place::Inbox
+                            && shell.inbox.read(cx).session_to_open(&req, cx).is_some()
+                    });
+                    return;
+                }
                 if !shell.palette_open()
                     && shell.place == Place::Inbox
                     && (!matches!(
@@ -354,7 +364,8 @@ impl Shell {
         self.hide_ask(cx);
         self.place = place;
         self.activity = (place == Place::Activity).then(|| cx.new(crate::activity::Activity::new));
-        self.agents = (place == Place::Agents).then(|| cx.new(crate::agents::Agents::new));
+        self.link_read = None;
+        self.agents = (place == Place::Agents).then(|| self.agent_view(window, cx));
         self.inbox
             .update(cx, |inbox, cx| inbox.set_shown(place == Place::Inbox, cx));
         self.overlay_open = false;

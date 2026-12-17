@@ -16,8 +16,8 @@ pub fn hint(packet: &Packet) -> Option<String> {
     }
 }
 
-/// Who prepared it, and when: "Drafted by Drafter 6 min ago". Whether *View session* follows.
-pub fn origin(packet: &Packet, now: Timestamp, tz: &TimeZone) -> (String, bool) {
+/// Who prepared it, and when: "Drafted by Drafter 6 min ago".
+pub fn origin(packet: &Packet, now: Timestamp, tz: &TimeZone) -> String {
     let when = ago(packet.prepared_at.as_jiff(), now, tz);
     match &packet.provenance {
         Provenance::Agent { role, .. } => {
@@ -30,13 +30,12 @@ pub fn origin(packet: &Packet, now: Timestamp, tz: &TimeZone) -> (String, bool) 
                 AgentRole::Assistant => ("Prepared", "Assistant"),
                 AgentRole::Coder => ("Written", "Coder"),
             };
-            (format!("{verb} by {name} {when}"), true)
+            format!("{verb} by {name} {when}")
         }
-        Provenance::Playbook { name } => (
-            format!("Prepared by the playbook {} {when}", name.as_str()),
-            false,
-        ),
-        Provenance::Dev => (format!("Proposed with dev.propose {when}"), false),
+        Provenance::Playbook { name } => {
+            format!("Prepared by the playbook {} {when}", name.as_str())
+        }
+        Provenance::Dev => format!("Proposed with dev.propose {when}"),
     }
 }
 
@@ -78,7 +77,7 @@ mod tests {
         let now: Timestamp = "2026-12-15T11:24:00Z".parse().unwrap();
         assert_eq!(
             origin(&p, now, &TimeZone::UTC),
-            ("Found by Reviewer 4 min ago".to_owned(), true)
+            "Found by Reviewer 4 min ago"
         );
         assert_eq!(summary(&p, Some("Other words")), Some("One real issue."));
         assert_eq!(

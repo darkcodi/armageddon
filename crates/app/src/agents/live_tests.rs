@@ -95,11 +95,12 @@ fn released(rig: &Rig, cx: &mut VisualTestContext) {
 #[gpui::test]
 fn one_pid_and_the_terminal_keeps_typing_until_the_button_is_pressed(cx: &mut TestAppContext) {
     let (rig, cx) = screen(cx, |_| {});
-    tabs(cx, 1);
+    tabs(cx, 2);
     assert!(cx.debug_bounds("live-focus-tip").is_some());
     activate(cx);
     driving(&rig, cx);
     rig.expect(OPEN, json!({"session":params()["session"]}));
+    assert!(cx.debug_bounds("session-workstream").is_none());
     let term = panel(cx).unwrap().terminal.unwrap();
     assert!(cx.update(|w, cx| term.focus_handle(cx).is_focused(w)));
     cx.simulate_keystrokes("g i g a tab escape ctrl-w");

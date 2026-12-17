@@ -1,6 +1,8 @@
 use super::{
     ask::AskBar,
-    error, live, ready, state, transcript,
+    error,
+    links::{Destination, Route, link},
+    live, ready, state, transcript,
     words::{self, Tone},
 };
 use crate::{
@@ -16,6 +18,7 @@ use armageddon_proto::local_api::{
         transcript::{EntryWhat, GetTranscript, SendMessage},
     },
 };
+use futures::future::Either;
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FollowMode, IntoElement, ListAlignment,
     ListState, Render, Window, div, list, prelude::*, px,
@@ -87,7 +90,12 @@ pub fn current(row: &AskRow, cx: &App) -> bool {
 }
 
 impl Session {
-    pub fn new(id: SessionId, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        id: SessionId,
+        page: Option<AgentSession>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let message = cx.new(|cx| InputState::new(window, cx).placeholder("Message"));
         cx.subscribe_in(&message, window, |this, _, event: &InputEvent, w, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
@@ -120,11 +128,14 @@ impl Session {
                 }
             })
             .detach();
-            let answer = store.update(cx, |s, _| {
-                s.call(&GetAgent {
-                    session: id.clone(),
-                })
-            });
+            let answer = match page {
+                Some(page) => Either::Left(std::future::ready(Ok(page))),
+                None => Either::Right(store.update(cx, |s, _| {
+                    s.call(&GetAgent {
+                        session: id.clone(),
+                    })
+                })),
+            };
             cx.spawn(async move |this, cx| {
                 let got = answer.await;
                 let _ = this.update(cx, |this, cx| {
@@ -188,6 +199,18 @@ impl Session {
 
     pub fn workstream<'a>(&self, cx: &'a App) -> Option<&'a str> {
         Some(get(&self.id, cx)?.head.workstream.as_ref()?.id.as_str())
+    }
+
+    pub(super) fn can_follow(&self, cx: &App) -> bool {
+        !self.menu
+            && !self.busy
+            && !self.in_terminal
+            && self.message.read(cx).value().is_empty()
+            && !self
+                .waiting
+                .as_ref()
+                .and_then(|w| w.bar.as_ref())
+                .is_some_and(|b| b.read(cx).writing() || b.read(cx).menu_open())
     }
 
     pub fn dismiss(&mut self, cx: &mut Context<Self>) -> bool {
@@ -556,16 +579,28 @@ impl Session {
                     .w_full()
                     .min_w_0()
                     .when_some(head.workstream.as_ref(), |l, ws| {
-                        l.child(
-                            crate::inbox::look::cut(
-                                13.,
-                                400,
-                                theme.foreground,
-                                words::visible(&ws.title),
-                            )
-                            .max_w_full(),
+                        let body = crate::inbox::look::cut(
+                            13.,
+                            400,
+                            theme.foreground,
+                            words::visible(&ws.title),
                         )
-                        .child(text(13., 400, muted, "·"))
+                        .max_w_full();
+                        let title = if !paused
+                            && let Some(route) = Route::from_session(cx.entity_id(), head, None, cx)
+                        {
+                            link(
+                                body,
+                                "session-workstream".into(),
+                                route.version(),
+                                cx,
+                                move |_, cx| cx.emit(route.clone()),
+                            )
+                            .into_any_element()
+                        } else {
+                            body.into_any_element()
+                        };
+                        l.child(title).child(text(13., 400, muted, "·"))
                     })
                     .child(
                         crate::inbox::look::cut(13., 400, muted, words::model(head.model.as_str()))
@@ -792,7 +827,23 @@ impl Session {
         if matches!(&e.what, EntryWhat::Ask { ask } if ask.state.needs_you()) {
             return div().into_any_element();
         }
-        let body = transcript::entry(e, prev, cx);
+        let body = if let Some(route) = Route::from_session(cx.entity_id(), &page.head, Some(e), cx)
+            && let Destination::Finding { row, .. } = &route.destination
+            && let Some(store) = Store::global(cx)
+        {
+            let title = crate::inbox::list::row_title(row, store.read(cx).bridges());
+            let body = transcript::entry(e, prev, Some(title), cx);
+            link(
+                div().w_full().child(body),
+                format!("finding-{}", e.n),
+                route.version(),
+                cx,
+                move |_, cx| cx.emit(route.clone()),
+            )
+            .into_any_element()
+        } else {
+            transcript::entry(e, prev, None, cx)
+        };
         if i == 0 && page.next.is_none() && e.n > 1 {
             v_flex()
                 .child(text(

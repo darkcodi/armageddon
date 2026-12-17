@@ -104,6 +104,7 @@ pub(crate) enum Open {
     New,
     Stream(Option<WorkstreamId>),
     Inbox(Decision),
+    Agent(u64, crate::agents::links::Target),
 }
 
 pub(crate) struct Workstreams {

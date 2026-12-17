@@ -77,6 +77,11 @@ pub struct KindLevel {
     pub kind: ActionKind,
     #[serde(flatten)]
     pub level: Level,
+    /// An earlier grant awaiting review after upgrade. Only `level` is in
+    /// effect. Explicitly setting this rule (even to its current level)
+    /// or removing it clears this reminder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_level: Option<Level>,
 }
 
 /// A kind of a bridge in one scope, at its own level.
@@ -87,6 +92,11 @@ pub struct Override {
     pub scope: ScopeId,
     #[serde(flatten)]
     pub level: Level,
+    /// An earlier grant awaiting review after upgrade. Only `level` is in
+    /// effect. Explicitly setting this rule (even to its current level)
+    /// or removing it clears this reminder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_level: Option<Level>,
 }
 
 /// `autonomy.get`.
@@ -261,5 +271,34 @@ impl ApplyAutonomy {
             )));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn previous_levels_round_trip_separately_from_effective_levels() {
+        let mut data = json!({
+            "revision":"r1",
+            "kinds":[{"bridge":"slack","kind":"message.reply","level":"ask"}],
+            "overrides":[{"bridge":"slack","kind":"message.reply","scope":"c","level":"never"}]
+        });
+        let old: Autonomy = serde_json::from_value(data.clone()).unwrap();
+        assert_eq!(json!(old), data);
+        data["kinds"][0]["previous_level"] = json!({"level":"auto"});
+        data["overrides"][0]["previous_level"] = json!({"level":"countdown","seconds":30});
+        let applied: AppliedAutonomy = serde_json::from_value(data.clone()).unwrap();
+        assert_eq!(json!(applied), data);
+        let current: Autonomy = applied.into();
+        assert_eq!(json!(current), data);
+        let k = &current.kinds[0];
+        let o = &current.overrides[0];
+        assert_eq!((k.level, k.previous_level), (Level::Ask, Some(Level::Auto)));
+        assert_eq!(o.level, Level::Never);
+        assert_eq!(o.previous_level, Some(Level::Countdown { seconds: 30 }));
+        assert!(!current.removal_may_enable_auto(&k.bridge, &k.kind, &o.scope));
     }
 }

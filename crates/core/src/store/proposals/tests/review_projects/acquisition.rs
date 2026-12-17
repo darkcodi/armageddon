@@ -171,3 +171,157 @@ fn v31_migration_preserves_projects_without_adopting_previous_triggers() {
     report(&mut s, vec![event("fresh", "11:21")]);
     assert_eq!(commit(&mut s).len(), 1);
 }
+
+use crate::store::{Recorded, RequestState, ResultCheck, ReviewStep};
+use armageddon_proto::{ErrorCode, ErrorDetail, RequestOutcome};
+
+const A: &str = "a41c9e2f0b6d4c1e9a7f3b5d2c8e6a4f1b0d9c7e";
+const B: &str = "b52d0f3a1c7e4d2f8b6a9c0e1d3f5a7b9c2e4f60";
+
+fn start(s: &mut Store) -> ReviewId {
+    report(s, vec![event("sam", "11:22")]);
+    let ids = commit(s);
+    assert_eq!(ids.len(), 1);
+    assert_eq!(s.review_work(None, 50).unwrap(), ids);
+    ids[0]
+}
+fn step(s: &mut Store, id: ReviewId) -> ReviewStep {
+    s.advance_review(id, t("11:34"), t("11:50"), 64).unwrap()
+}
+fn dispatch(s: &mut Store, id: ReviewId, kind: &str) -> NewRequest {
+    let ReviewStep::Dispatch(q) = step(s, id) else {
+        panic!("expected {kind} dispatch")
+    };
+    assert_eq!(q.kind.as_str(), kind);
+    assert_eq!(q.bridge, bridge("gitlab"));
+    assert_eq!(json!(q.params), json!({"ref":MR}));
+    let row = s.request(&q.id).unwrap().unwrap();
+    assert_eq!(row.state, RequestState::Created);
+    assert_eq!(row.params, q.params);
+    assert!(s.review_request_current(id, &q.id, t("11:35")).unwrap());
+    assert!(!s.review_request_current(id, &q.id, t("11:50")).unwrap());
+    assert!(s.review_work(None, 50).unwrap().is_empty());
+    assert_eq!(
+        step(s, id),
+        ReviewStep::Waiting {
+            request: q.id.clone(),
+            deadline: q.deadline
+        }
+    );
+    q
+}
+fn answer(s: &mut Store, q: &NewRequest, result: Value) -> Recorded {
+    let o: RequestOutcome = serde_json::from_value(json!({
+        "request_id":q.id,"status":"completed","at":"2026-12-15T11:35:00Z",
+        "result":result}))
+    .unwrap();
+    s.record_outcome(&q.bridge, &o, &ResultCheck::Valid, t("11:35"))
+        .unwrap()
+}
+fn object() -> Value {
+    json!({"ref":MR,"fields":{"state":"opened","head_sha":A}})
+}
+fn patch() -> Value {
+    json!({"base_sha":B,"head_sha":A,"files":[]})
+}
+#[test]
+fn a_headless_trigger_restarts_at_each_phase_without_reissuing_either_request() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("review.db");
+    let mut s = Store::open(&path).unwrap();
+    populate(&mut s);
+    setup(&mut s);
+    report(&mut s, vec![event("sam", "11:22")]);
+    let before = dump(&s);
+    let id = commit(&mut s)[0];
+    assert_eq!(
+        id.sequence(),
+        s.intake_cursor().unwrap().unwrap().unsigned_abs()
+    );
+    assert_eq!(
+        s.advance_review(id, t("11:33"), t("11:50"), 0).unwrap(),
+        ReviewStep::Busy
+    );
+    assert_eq!(count(&s, "requests"), 0);
+    let q = dispatch(&mut s, id, "object");
+    drop(s);
+    let mut s = Store::open(&path).unwrap();
+    assert_eq!(
+        step(&mut s, id),
+        ReviewStep::Waiting {
+            request: q.id.clone(),
+            deadline: q.deadline
+        }
+    );
+    s.request_sent(&q.id, t("11:34")).unwrap();
+    assert!(!s.review_request_current(id, &q.id, t("11:35")).unwrap());
+    assert_eq!(answer(&mut s, &q, object()), Recorded::Stored);
+    assert_eq!(answer(&mut s, &q, object()), Recorded::Duplicate);
+    drop(s);
+    let mut s = Store::open(&path).unwrap();
+    assert_eq!(s.review_work(None, 1).unwrap(), [id]);
+    let diff = dispatch(&mut s, id, "change.diff");
+    assert_ne!(q.id, diff.id);
+    assert!(!s.review_request_current(id, &q.id, t("11:35")).unwrap());
+    assert_eq!(answer(&mut s, &diff, patch()), Recorded::Stored);
+    drop(s);
+    let mut s = Store::open(&path).unwrap();
+    let ReviewStep::Ready(e) = step(&mut s, id) else {
+        panic!("expected paired evidence")
+    };
+    assert_eq!(e.id, id);
+    assert_eq!(e.bridge, q.bridge);
+    assert_eq!(e.change.as_str(), MR);
+    assert_eq!(e.head.as_str(), A);
+    assert_eq!(e.mapping, read(&s).projects[0].id);
+    assert_eq!(e.trigger.event.event.id.as_str(), "gitlab:note:sam");
+    assert_eq!(e.object.call.request_id, q.id);
+    assert_eq!(e.object.outcome.request_id, q.id);
+    assert_eq!(e.diff.call.request_id, diff.id);
+    assert_eq!(e.diff.outcome.request_id, diff.id);
+    drop(s);
+    let mut s = Store::open(&path).unwrap();
+    assert_eq!(s.ready_reviews(None, 50).unwrap(), [id]);
+    assert!(s.review_work(None, 50).unwrap().is_empty());
+    assert_eq!(step(&mut s, id), ReviewStep::Ready(e));
+    assert_eq!(count(&s, "requests"), 2);
+    assert_eq!(count(&s, "agent_sessions"), 0);
+    assert_eq!(before, dump(&s));
+}
+#[test]
+fn first_failure_or_expiry_survives_a_late_success_and_restart() {
+    for expired in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("late.db");
+        let mut s = Store::open(&path).unwrap();
+        populate(&mut s);
+        setup(&mut s);
+        let id = start(&mut s);
+        let q = dispatch(&mut s, id, "object");
+        let expected = if expired {
+            assert_eq!(
+                s.expire_requests(t("11:50")).unwrap(),
+                std::slice::from_ref(&q.id)
+            );
+            ReviewStep::Expired
+        } else {
+            s.request_failed(
+                &q.id,
+                &ErrorDetail::new(ErrorCode::Unavailable, "failed"),
+                t("11:35"),
+            )
+            .unwrap();
+            ReviewStep::Failed
+        };
+        assert_eq!(answer(&mut s, &q, object()), Recorded::Stored);
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(
+            s.request(&q.id).unwrap().unwrap().state,
+            RequestState::Completed
+        );
+        assert_eq!(step(&mut s, id), expected);
+        assert!(s.review_work(None, 50).unwrap().is_empty());
+        assert_eq!(count(&s, "requests"), 1);
+    }
+}

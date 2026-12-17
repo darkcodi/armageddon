@@ -205,3 +205,13 @@ pub(super) fn select(conn: &Connection, e: &IntakeEvent) -> Result<Option<Review
         .execute(params![e.seq, mapping.as_str(), ws])?;
     Ok((n == 1).then_some(ReviewId(e.seq)))
 }
+
+mod acquire;
+pub use acquire::{ReviewEvidence, ReviewRead, ReviewStep};
+
+impl ReviewId {
+    /// Positive, opaque change sequence. A host must also match bridge and MR.
+    pub fn sequence(self) -> u64 {
+        self.0.unsigned_abs()
+    }
+}

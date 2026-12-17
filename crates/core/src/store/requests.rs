@@ -163,7 +163,7 @@ pub(super) fn sql(query: &str) -> String {
     query.replace("{COLUMNS}", COLUMNS)
 }
 
-fn insert(
+pub(super) fn insert(
     conn: &Connection,
     request: &NewRequest,
     owner: Option<(&SessionId, &str)>,

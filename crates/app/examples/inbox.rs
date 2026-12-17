@@ -1,6 +1,8 @@
 //! Inbox filters and triage on an isolated socket with the app fixtures.
 //! --incident-post, --incident-percent or --incident-midnight shows a checked
 //! search. Add --mismatch and press F8 to change the revision under review.
+//! --push pending|rich|sent|not-sent puts that git.push card from
+//! `fixtures/app/push.json` first in the Inbox.
 #![allow(clippy::unwrap_used)]
 use armageddon::{
     api::{
@@ -48,6 +50,37 @@ fn main() {
     if let Some(case) = incident {
         case.prepare(&mut all[1]);
         incident_fixture::serve(&fake, &all[1]);
+    }
+    if let Some(i) = std::env::args().skip_while(|a| a != "--push").nth(1) {
+        let big = i == "big";
+        // big is the rich push with a diff at the daemon's bound.
+        let i = ["pending", "rich", "sent", "not-sent", "big"]
+            .iter()
+            .position(|v| *v == i)
+            .map(|n| if big { 1 } else { n })
+            .unwrap();
+        let pushes: serde_json::Value =
+            serde_json::from_str(include_str!("../../../fixtures/app/push.json")).unwrap();
+        let mut push = pushes["proposals"][i].clone();
+        if big {
+            push["action"]["context"]["push"] = big_diff();
+        }
+        let topic: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../fixtures/local_api/topics/inbox.json"
+        ))
+        .unwrap();
+        let mut snapshot = topic["response"]["result"].clone();
+        snapshot["snapshot"]["rows"]
+            .as_array_mut()
+            .unwrap()
+            .insert(0, push["brief"].clone());
+        fake.handle("subscribe", move |r| {
+            if r.params["topic"] != "inbox" {
+                return None;
+            }
+            Some((Response::ok(r.id, &snapshot).ok()?, vec![]))
+        });
+        all.push(serde_json::from_value(push).unwrap());
     }
     all.extend(states.clone());
     // --mismatch: F8 pushes revision 2 for PAY-42. The first read
@@ -217,4 +250,38 @@ fn push_mismatch(fake: &FakeDaemon, p: serde_json::Value) {
         Some((Response::ok(r.id, &reply).ok()?, vec![]))
     });
     fake.send(&encode_line(&push).unwrap()).unwrap();
+}
+
+/// --push big: 64 files of changed lines, just under the daemon's bound for a push's diff.
+fn big_diff() -> serde_json::Value {
+    use armageddon_proto::local_api::proposals::{MAX_PUSH_DIFF_BYTES, PushDiff};
+    let file = |f: usize, n: u32| {
+        let lines: Vec<_> = (1..=n)
+            .map(|l| {
+                let text = format!(
+                    "    let total_{l} = ledger.entries({f}, {l}).map(|e| e.amount).sum::<i64>();"
+                );
+                if l % 3 == 0 {
+                    serde_json::json!({"new": l, "text": text})
+                } else {
+                    serde_json::json!({"old": l, "new": l, "text": text})
+                }
+            })
+            .collect();
+        serde_json::json!({"path": format!("src/ledger/part_{f:02}.rs"), "status": "modified",
+            "old_mode": "regular", "new_mode": "regular", "hunks": [{"lines": lines}]})
+    };
+    let mut n = 1;
+    let mut best = None;
+    loop {
+        let diff = serde_json::json!({"files": (0..64).map(|f| file(f, n)).collect::<Vec<_>>()});
+        let typed: PushDiff = serde_json::from_value(diff.clone()).unwrap();
+        if serde_json::to_vec(&typed).unwrap().len() > MAX_PUSH_DIFF_BYTES {
+            break;
+        }
+        assert!(typed.check().is_ok());
+        best = Some(diff);
+        n += 1;
+    }
+    best.unwrap()
 }

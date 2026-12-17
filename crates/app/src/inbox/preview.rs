@@ -289,6 +289,11 @@ pub(super) fn with_review(
         let raw = gpui::InteractiveElement::debug_selector(raw, || "raw".to_owned());
         return panel.child(raw).into_any_element();
     }
+    if crate::inbox::push::is_push(f.proposal) {
+        return panel
+            .child(crate::inbox::push::draw(f.proposal, cx))
+            .into_any_element();
+    }
     let Some(payload) = f.payload() else {
         return panel.child(fields(f, cx)).into_any_element();
     };

@@ -800,3 +800,42 @@ async fn an_expired_scope_can_only_be_removed_and_history_does_not_authorize_aut
         ]
     );
 }
+
+/// git.push, the daemon's own action, is listed for a bridge with a local fix project. It stands
+/// with its bridge though no hello declares it, and offers only Ask and Never.
+#[gpui::test]
+async fn a_push_row_offers_only_ask_and_never(cx: &mut TestAppContext) {
+    let mut rules = data();
+    rules["kinds"] = json!([{"bridge":"gitlab","kind":"git.push","level":"ask"}]);
+    rules["overrides"] = json!([]);
+    let (o, cx) = open(cx, rules, |_| {}).await;
+    let names = o.page.read_with(cx, |p, _| {
+        let s = p.snapshot.as_ref().unwrap();
+        let t = Target::base(&s.rules.kinds[0]);
+        assert!(s.declared(&t));
+        assert!(!s.can_apply(&t, Level::Auto));
+        assert!(!s.can_apply(&t, Level::Countdown { seconds: 30 }));
+        assert!(s.can_apply(&t, Level::Never));
+        s.names(&t)
+    });
+    assert_eq!(names.title, "Push a fix");
+    assert_eq!(names.subtitle, "GitLab");
+    click(cx, "level-0");
+    for (choice, shown) in [
+        ("choose-Ask", true),
+        ("choose-Never", true),
+        ("choose-Countdown", false),
+        ("choose-Auto", false),
+    ] {
+        assert_eq!(cx.debug_bounds(choice).is_some(), shown, "{choice}");
+    }
+    click(cx, "choose-Never");
+    click(cx, "apply");
+    o.done(cx).await;
+    assert_eq!(
+        o.writes(),
+        [
+            json!({"revision":"old","change":{"op":"set","bridge":"gitlab","kind":"git.push","level":"never"}})
+        ]
+    );
+}

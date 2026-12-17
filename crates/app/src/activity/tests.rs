@@ -921,3 +921,63 @@ fn transition_uses_only_the_approved_revisions_guard() {
         "guard no longer matches the hash"
     );
 }
+
+fn push_item(p: &Proposal) -> ActivityItem {
+    let mut item = json!(page().items[3]);
+    item["item"] = json!({"type":"action","proposal":p.brief});
+    serde_json::from_value(item).unwrap()
+}
+
+#[test]
+fn a_push_says_pushed_and_a_branch_already_there() {
+    let pushes = crate::inbox::push::tests::pushes();
+    let (sent, not_sent) = (&pushes[2], &pushes[3]);
+    let at = |t: &armageddon_proto::Timestamp| t.as_jiff().strftime("%H:%M").to_string();
+    let settled = |p: &Proposal| words::settled(&p.brief.what, &p.brief.state, at);
+    assert_eq!(settled(sent).as_deref(), Some("Pushed at 11:31"));
+    assert_eq!(
+        settled(not_sent).as_deref(),
+        Some("Not sent · a branch with that name already exists")
+    );
+    assert_eq!(
+        words::line(&push_item(sent), "2026-12-15T11:40:00Z".parse().unwrap()).title,
+        "Branch pushed"
+    );
+    // The remote's confirmation, and one this build doesn't know, read as the bridge's.
+    for (confirmed, want) in [
+        ("remote", "Sent at 10:41"),
+        ("mirror", "Sent at 10:41"),
+        ("you", "Sent at 10:41 · confirmed by you"),
+    ] {
+        let mut p = json!(posted());
+        p["brief"]["state"]["confirmed"] = json!(confirmed);
+        let p: Proposal = serde_json::from_value(p).unwrap();
+        assert_eq!(settled(&p).as_deref(), Some(want), "{confirmed}");
+    }
+    let mut p = json!(sent);
+    p["brief"]["state"] = json!({"state":"failed","approval":p["brief"]["state"]["approval"],
+        "at":"2026-12-15T11:31:03Z","confirmed":"you"});
+    let p: Proposal = serde_json::from_value(p).unwrap();
+    assert_eq!(
+        settled(&p).as_deref(),
+        Some("Not pushed · confirmed by you")
+    );
+}
+
+/// The diff is read from the commit the current revision names, so history keeps it only for
+/// that revision.
+#[test]
+fn history_keeps_a_push_diff_only_for_the_revision_approved() {
+    let sent = crate::inbox::push::tests::pushes()[2].clone();
+    let h = detail::history(&push_item(&sent), sent.clone()).unwrap();
+    assert!(h.proposal.action.unwrap().context.push.is_some());
+    let mut later = json!(sent);
+    later["brief"]["what"]["revision"] = json!(2);
+    let r = later["action"]["revisions"][0].clone();
+    let mut r2 = r.clone();
+    r2["revision"] = json!(2);
+    later["action"]["revisions"] = json!([r2, r]);
+    let later: Proposal = serde_json::from_value(later).unwrap();
+    let h = detail::history(&push_item(&sent), later).unwrap();
+    assert!(h.proposal.action.unwrap().context.push.is_none());
+}

@@ -37,6 +37,7 @@ pub(super) fn words(notice: &Notice) -> Words {
                         "Reply posted"
                     }
                     What::Action(a) if a.kind.as_str() == "message.react" => "Reaction added",
+                    What::Action(a) if a.kind.as_str() == "git.push" => "Branch pushed",
                     _ => "Action sent",
                 };
                 (title, "View it in Decided".into(), true)
@@ -47,6 +48,13 @@ pub(super) fn words(notice: &Notice) -> Words {
                 "Review it in your Inbox".into(),
                 false,
             ),
+            NoticeKind::Unknown if matches!(&proposal.what, What::Action(a) if a.kind.as_str() == "git.push") => {
+                (
+                    "Did it push?",
+                    "Check the outcome in your Inbox".into(),
+                    false,
+                )
+            }
             NoticeKind::Unknown => (
                 "Did it post?",
                 "Check the outcome in your Inbox".into(),

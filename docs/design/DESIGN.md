@@ -217,6 +217,9 @@ required head or line cannot be verified from the supplied context, explain why 
 withhold approval until a fresh review. Countdown cancellation and unknown outcomes
 remain available.
 
+A push shows exactly what leaves the machine: where it goes, the commit's author, committer and
+message, and every changed line. It has no Edit, no countdown and no group approval.
+
 **Approve.** Approves exactly what is on screen. If the kind is set to *Countdown*, the card
 shows `Sends in 0:24 unless you cancel` with a ring; otherwise it sends at once, shows
 *Sending…*, then *Sent* with a link, and moves to Decided. A toast confirms it.

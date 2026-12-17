@@ -345,6 +345,10 @@ impl Page {
                     ("Auto", Level::Auto),
                     ("Never", Level::Never),
                 ] {
+                    // git.push is Ask or Never: no other level is offered for it.
+                    if t.kind.local().is_some_and(|k| !k.allows(level)) {
+                        continue;
+                    }
                     let selected = std::mem::discriminant(&level) == std::mem::discriminant(choice);
                     options = options.child(self.option(
                         format!("choose-{name}"),

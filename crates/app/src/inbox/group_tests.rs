@@ -625,3 +625,19 @@ fn inline_group_sends_the_exact_three_hashes(cx: &mut TestAppContext) {
     until(cx, &[], |_| !r.sent(METHOD).is_empty());
     assert_eq!(r.sent(METHOD)[0].params, expected);
 }
+
+/// A push waits for its own card: a workstream holding one has no group to review.
+#[gpui::test]
+fn a_push_is_never_approved_in_a_group(cx: &mut TestAppContext) {
+    let mut m = many();
+    m.inbox["rows"][3]["what"]["kind"] = json!("git.push");
+    let (r, cx) = setup(m, cx);
+    let ws: armageddon_proto::local_api::WorkstreamId =
+        "ws_01JFW0000000000000000PAY42".parse().unwrap();
+    let read = cx.update(|_, cx| {
+        crate::inbox::list::group::refusal(Store::global(cx).unwrap().read(cx), &ws)
+    });
+    assert_eq!(read.as_deref(), Some(crate::inbox::list::group::PUSH_ALONE));
+    assert!(cx.debug_bounds(PAY).is_none());
+    no_send(&r);
+}

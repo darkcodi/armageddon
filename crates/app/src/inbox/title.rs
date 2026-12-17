@@ -62,6 +62,9 @@ pub fn title(proposal: &Proposal, hello: Option<&HelloFacts>) -> String {
     if broadcast(proposal) {
         return "Reply in thread and channel".to_owned();
     }
+    if super::push::is_push(proposal) {
+        return super::push::title(proposal);
+    }
     let brief = &proposal.brief;
     let action = match &brief.what {
         What::Action(action) => action,

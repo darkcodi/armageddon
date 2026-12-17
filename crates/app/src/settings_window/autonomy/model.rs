@@ -155,7 +155,9 @@ impl Snapshot {
 
     pub fn can_apply(&self, t: &Target, level: Level) -> bool {
         // Keeping a capped level is itself a decision, once per affected rule.
-        self.declared(t) && self.levels(t) != Some((level, None))
+        self.declared(t)
+            && t.kind.local().is_none_or(|k| k.allows(level))
+            && self.levels(t) != Some((level, None))
     }
 
     // Removing an expired scope still requires the current kind and its base level.
@@ -168,6 +170,11 @@ impl Snapshot {
     }
 
     pub fn declared(&self, t: &Target) -> bool {
+        // The daemon's own kinds (git.push) are no bridge's to declare: the daemon lists one for
+        // a bridge it serves, and it stands while that bridge does. They have no scopes.
+        if t.kind.local().is_some() {
+            return t.scope.is_none() && self.bridge(t).is_some() && self.kind(t).is_some();
+        }
         self.listing(t).is_some_and(|h| {
             t.scope
                 .as_ref()
@@ -204,9 +211,15 @@ impl Snapshot {
             .map(|b| visible(&b.name))
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| t.bridge.to_string());
-        let label = hello
-            .and_then(|h| h.action_kinds.iter().find(|k| k.kind == t.kind))
-            .map(|k| visible(&k.label))
+        let local = t.kind.local().map(|k| match k {
+            armageddon_proto::vocab::LocalActionKind::GitPush => "Push a fix".to_owned(),
+        });
+        let label = local
+            .or_else(|| {
+                hello
+                    .and_then(|h| h.action_kinds.iter().find(|k| k.kind == t.kind))
+                    .map(|k| visible(&k.label))
+            })
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| t.kind.to_string());
         let scope = t.scope.as_ref().map(|id| {

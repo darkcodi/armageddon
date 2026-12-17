@@ -122,6 +122,11 @@ fn reconstruct(
         Author::Playbook { name } => format!("Drafted by {}", visible(name.as_str())),
         Author::Dev => "Developer proposal".into(),
     });
+    // A push's diff is read from the commit its current revision names: it is the approved
+    // commit's only when that revision is the one approved.
+    if b.revision != approval.revision {
+        d.context.push = None;
+    }
     b.revision = approval.revision;
     b.gist = serde_json::Value::Null;
     p.brief.state = brief.state.clone();
@@ -322,14 +327,15 @@ impl Activity {
                 if let Some(approval) = words::approval(&proposal.state) {
                     origin = words::approved(approval.by).to_owned();
                 }
+                if let Some(words) =
+                    words::settled(&proposal.what, &proposal.state, |t| when(t.as_jiff()))
+                {
+                    state = words;
+                }
                 match &proposal.state {
-                    State::Sent { at, confirmed, .. } => {
+                    State::Sent { at, .. } => {
                         glyph = "circle-check";
                         color = States::current(cx).good.foreground.0;
-                        state = format!("Sent at {}", when(at.as_jiff()));
-                        if *confirmed == ConfirmedBy::You {
-                            state.push_str(" · confirmed by you");
-                        }
                         if let Some(answer) = answered
                             && !answer.by.is_me
                             && answer.at >= *at
@@ -341,26 +347,9 @@ impl Activity {
                             ));
                         }
                     }
-                    State::Failed {
-                        error, confirmed, ..
-                    } => {
+                    State::Failed { .. } => {
                         glyph = "circle-x";
                         color = States::current(cx).failed.foreground.0;
-                        state = if *confirmed == ConfirmedBy::You {
-                            "Not posted · confirmed by you".into()
-                        } else if let Some(e) = error {
-                            format!("Failed · {}", visible(&e.message))
-                        } else {
-                            "Failed".into()
-                        };
-                    }
-                    State::NotSent { precondition, .. }
-                        if precondition.as_str() == "ticket_status" =>
-                    {
-                        state = "Not sent · ticket status changed".into()
-                    }
-                    State::NotSent { precondition, .. } => {
-                        state = format!("Not sent · {} changed", visible(precondition.as_str()))
                     }
                     _ => {}
                 }

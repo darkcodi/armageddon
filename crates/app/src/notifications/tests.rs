@@ -900,3 +900,16 @@ async fn toast_during_overlay(
             .all(|r| !r.method.starts_with("focus."))
     );
 }
+
+#[test]
+fn a_push_is_pushed_or_asks_did_it_push() {
+    let push = crate::inbox::push::tests::pushes()[2].brief.clone();
+    for (what, want) in [("sent", "Branch pushed"), ("unknown", "Did it push?")] {
+        let mut n = data(3);
+        n["what"] = json!(what);
+        n["proposal"] = json!(push);
+        let words = words::words(&serde_json::from_value(n).unwrap());
+        assert_eq!(words.title, want);
+        assert!(!words.body.contains("armageddon/"));
+    }
+}

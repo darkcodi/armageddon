@@ -88,6 +88,7 @@ pub fn line(f: &Facts) -> Option<Line> {
     });
     let at = |t: &armageddon_proto::Timestamp| hm(t.as_jiff(), f.tz);
     let message = matches!(&brief.what, What::Action(a) if a.kind.as_str().starts_with("message."));
+    let push = crate::inbox::push::is_push(f.proposal);
     let detached = f
         .proposal
         .action
@@ -107,6 +108,7 @@ pub fn line(f: &Facts) -> Option<Line> {
             )
             .button("Cancel")
         }
+        ProposalState::Sending { .. } if push => Line::new(Mark::Spinner, "", "Pushing…"),
         ProposalState::Sending { .. } => {
             Line::new(Mark::Spinner, "", format!("Sending to {source}…"))
         }
@@ -115,7 +117,7 @@ pub fn line(f: &Facts) -> Option<Line> {
         } => {
             let mut line = Line::new(
                 Mark::Icon("circle-check", Tone::Good),
-                "Sent",
+                if push { "Pushed" } else { "Sent" },
                 format!(" at {}", at(when)),
             );
             if receipt.as_ref().is_some_and(|r| r.url.is_some()) {
@@ -126,7 +128,13 @@ pub fn line(f: &Facts) -> Option<Line> {
             line
         }
         ProposalState::Failed { error, .. } => {
-            let bold = if message { "Not posted:" } else { "Not done:" };
+            let bold = if message {
+                "Not posted:"
+            } else if push {
+                "Not pushed:"
+            } else {
+                "Not done:"
+            };
             let why = match error {
                 Some(e) => format!(" {}", e.message),
                 None => " you said it didn't go through".to_owned(),
@@ -151,6 +159,13 @@ pub fn line(f: &Facts) -> Option<Line> {
                 },
                 "change_head_sha" => " the MR has new commits".to_owned(),
                 "exists" => " it isn't there any more".to_owned(),
+                armageddon_proto::vocab::REMOTE_REF_ABSENT => match found {
+                    Some(sha) => format!(
+                        " a branch with that name already exists at {}",
+                        crate::inbox::push::short(&crate::agents::words::visible(sha))
+                    ),
+                    None => " a branch with that name already exists".to_owned(),
+                },
                 other => format!(" {other} changed"),
             };
             Line::new(
@@ -159,6 +174,15 @@ pub fn line(f: &Facts) -> Option<Line> {
                 reason,
             )
             .button("Dismiss")
+        }
+        ProposalState::Unknown { .. } if push => {
+            let mut line = Line::new(
+                Mark::Dot(Tone::NeedsYou),
+                "Did it push?",
+                " The branch couldn't be read back · ",
+            );
+            line.link = Some(format!("Check in {source}"));
+            line.button("No").button("Yes")
         }
         ProposalState::Unknown { .. } => {
             let mut line = Line::new(

@@ -493,6 +493,10 @@ impl Card {
         if !matches!(self.proposal.brief.state, ProposalState::Pending) {
             return None;
         }
+        // A push is approved only as the card shows it whole.
+        if super::push::is_push(&self.proposal) && !super::push::whole(&self.proposal) {
+            return None;
+        }
         let What::Action(brief) = &self.proposal.brief.what else {
             return None;
         };
@@ -586,7 +590,7 @@ impl Card {
         state_line::line(&self.facts(tz, cx)).map(|l| format!("{}{}", l.bold, l.rest))
     }
 
-    fn facts<'a>(&'a self, tz: &'a TimeZone, cx: &App) -> Facts<'a> {
+    pub(super) fn facts<'a>(&'a self, tz: &'a TimeZone, cx: &App) -> Facts<'a> {
         Facts {
             proposal: &self.proposal,
             hello: self.hello.as_ref(),
@@ -682,10 +686,18 @@ impl Card {
             .into_any_element()
     }
 
-    fn meta(&self, f: &Facts, cx: &App) -> Vec<String> {
+    pub(super) fn meta(&self, f: &Facts, cx: &App) -> Vec<String> {
         match &self.proposal.brief.what {
             What::Suggestion(_) => {
                 vec!["Suggestion".to_owned(), "stays on this machine".to_owned()]
+            }
+            What::Action(_) if super::push::is_push(&self.proposal) => {
+                // The push never goes as the bridge's account: no "as @handle".
+                let project = f.detail().and_then(|d| d.payload["project"].as_str());
+                let project = project.and_then(|p| armageddon_proto::Ref::try_from(p).ok());
+                let mut parts = vec![identity::source_display_name(&self.source)];
+                parts.extend(project.map(|r| crate::agents::words::visible(r.key())));
+                parts
             }
             What::Action(_) => {
                 let _ = cx;

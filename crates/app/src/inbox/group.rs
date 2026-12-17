@@ -14,6 +14,15 @@ use std::rc::Rc;
 
 #[path = "group_review.rs"]
 mod review;
+
+/// Why `workstream` has no group to review, as the review reads it from the store.
+#[cfg(test)]
+pub(super) fn refusal(store: &Store, workstream: &WorkstreamId) -> Option<String> {
+    review::Members::read(store, workstream).err()
+}
+
+#[cfg(test)]
+pub(super) use review::PUSH_ALONE;
 use review::{CHANGED, Members, Registration, Review};
 
 #[derive(Default)]

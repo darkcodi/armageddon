@@ -14,6 +14,7 @@ Each file is a moment of the frames' story as the app reads it with no daemon:
 | `bridges-empty.json` | No bridges yet |
 | `cards.json` | The Inbox's cards: `--card N` draws the Nth proposal as the card, with `--details`, `--edit`, `--raw` (⋯ › Show raw) or `--unfold`; `cargo run -p armageddon --example previews` draws the previews sheet |
 | `card-states.json` | A card in each state: `cargo run -p armageddon --example card-states` |
+| `push.json` | git.push cards, at 11:32: the local API's `push-preview.json` (pending), a rich diff (every kind of file, a committer who isn't the author, Left out), Pushed and Not sent: `cargo run -p armageddon --example inbox -- --push pending\|rich\|sent\|not-sent` |
 
 `cards.json` holds the local API's proposals (`fixtures/local_api/objects/previews.json`, a test
 checks they are the same) and the cards the previews sheet adds: a comment on PAY-42, PAY-57's

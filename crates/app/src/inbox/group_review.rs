@@ -18,6 +18,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 
 pub(super) const CHANGED: &str = "This workstream changed. Open it again to review all decisions.";
+pub(in crate::inbox::list) const PUSH_ALONE: &str = "Review the push on its own first.";
 const UNVERIFIED: &str = "Couldn't verify every action. Review these decisions individually.";
 const UNAVAILABLE: &str = "A bridge or its account is unavailable. Check Bridges and try again.";
 
@@ -101,6 +102,10 @@ impl Members {
             let What::Action(a) = &row.what else {
                 return Err("Review suggestions separately first.".into());
             };
+            // The daemon's own actions are never approved in a group: a push waits for its card.
+            if a.kind.local().is_some() {
+                return Err(PUSH_ALONE.into());
+            }
             if !row.needs_you
                 || row.state != ProposalState::Pending
                 || a.revision == 0

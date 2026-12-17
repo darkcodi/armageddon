@@ -7,7 +7,7 @@ use crate::{
 };
 use armageddon_proto::local_api::{
     activity::{ActivityItem, Happened, Lag},
-    proposals::{Approval, Approver, ProposalState as State, What},
+    proposals::{Approval, Approver, ConfirmedBy, ProposalState as State, What},
 };
 
 pub(super) fn approval(state: &State) -> Option<&Approval> {
@@ -21,6 +21,49 @@ pub(super) fn approval(state: &State) -> Option<&Approval> {
         | State::CountingDown { approval, .. } => Some(approval),
         _ => None,
     }
+}
+
+/// How an approved action ended, in the detail's words: a bridge's or the remote's confirmation,
+/// or one this build doesn't know, adds nothing; yours says so.
+pub(super) fn settled(
+    what: &What,
+    state: &State,
+    at: impl Fn(&armageddon_proto::Timestamp) -> String,
+) -> Option<String> {
+    let push = matches!(what, What::Action(a)
+        if a.kind.local() == Some(armageddon_proto::vocab::LocalActionKind::GitPush));
+    let yours = |c: &ConfirmedBy| *c == ConfirmedBy::You;
+    Some(match state {
+        State::Sent {
+            at: when,
+            confirmed,
+            ..
+        } => {
+            let sent = if push { "Pushed" } else { "Sent" };
+            let by = if yours(confirmed) {
+                " · confirmed by you"
+            } else {
+                ""
+            };
+            format!("{sent} at {}{by}", at(when))
+        }
+        State::Failed {
+            error, confirmed, ..
+        } => match error {
+            _ if yours(confirmed) && push => "Not pushed · confirmed by you".into(),
+            _ if yours(confirmed) => "Not posted · confirmed by you".into(),
+            Some(e) => format!("Failed · {}", visible(&e.message)),
+            None => "Failed".into(),
+        },
+        State::NotSent { precondition, .. } => match precondition.as_str() {
+            armageddon_proto::vocab::REMOTE_REF_ABSENT => {
+                "Not sent · a branch with that name already exists".into()
+            }
+            "ticket_status" => "Not sent · ticket status changed".into(),
+            other => format!("Not sent · {} changed", visible(other)),
+        },
+        _ => return None,
+    })
 }
 
 pub(super) fn approved(by: Approver) -> &'static str {
@@ -72,6 +115,7 @@ pub(super) fn line(row: &ActivityItem, now: jiff::Timestamp) -> Line {
                         "ticket.transition" => "Ticket move",
                         "ticket.assign" => "Assignment",
                         "change.approve" => "Approval",
+                        "git.push" => "Push",
                         _ => "Action",
                     },
                     source_display_name(a.bridge.as_str()),
@@ -79,7 +123,9 @@ pub(super) fn line(row: &ActivityItem, now: jiff::Timestamp) -> Line {
                 _ => ("Action", String::new()),
             };
             let sent = matches!(state, State::Sent { .. });
-            let title = if sent && matches!(subject, "Reply" | "Message" | "Comment") {
+            let title = if sent && subject == "Push" {
+                "Branch pushed".to_owned()
+            } else if sent && matches!(subject, "Reply" | "Message" | "Comment") {
                 format!("{subject} posted")
             } else {
                 format!("{subject} · {}", status(state))

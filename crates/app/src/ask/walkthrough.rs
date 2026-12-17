@@ -246,7 +246,8 @@ impl Shell {
 
 impl Panel {
     fn free(&self, cx: &App) -> bool {
-        self.pending.is_none()
+        !self.local.blocks_turn()
+            && self.pending.is_none()
             && !self.sending
             && self.evidence.is_none()
             && self.input.read(cx).value().is_empty()

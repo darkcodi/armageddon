@@ -617,3 +617,24 @@ fn a_late_apply_after_close_is_verified_by_id_without_losing_new_words(cx: &mut 
     assert!(cx.debug_bounds("defer-undo").is_none());
     no_side_effects(&r);
 }
+
+#[gpui::test]
+fn a_walkthrough_cannot_restore_cleared_context_during_a_deferral(cx: &mut TestAppContext) {
+    let (r, cx) = rig(cx, |f| {
+        local(f);
+        f.silence(APPLY);
+    });
+    super::walkthrough::review(&r, cx);
+    apply(cx);
+    wait(cx, |_| r.requests(APPLY).len() == 1);
+    click(cx, "ask-clear");
+    assert!(r.panel(cx, |p, _| p.chip.is_none()));
+    super::walkthrough::review(&r, cx);
+    key(cx, "w", false);
+    assert!(r.panel(cx, |p, _| p.chip.is_none() && p.walk.is_none()));
+    assert!(r.requests(ASK).is_empty());
+    r.send(json!({"id":r.requests(APPLY)[0].id,"result":receipt("active")}));
+    wait(cx, |cx| cx.debug_bounds("defer-undo").is_some());
+    assert!(r.panel(cx, |p, _| p.chip.is_none()));
+    no_side_effects(&r);
+}

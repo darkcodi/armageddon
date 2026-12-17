@@ -3,7 +3,7 @@ use super::*;
 const REVIEW: &str = "prop_01JFP000000000000000000003";
 const INVESTIGATE: &str = "agents.investigate";
 
-fn review(r: &Rig, cx: &mut VisualTestContext) {
+pub(super) fn review(r: &Rig, cx: &mut VisualTestContext) {
     let inbox = r.shell.read_with(cx, |s, _| s.inbox.clone());
     inbox.update(cx, |i, cx| i.select(REVIEW.parse().unwrap(), cx));
     let focus = inbox.read_with(cx, |i, _| i.list_focus());

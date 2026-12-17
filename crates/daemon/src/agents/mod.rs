@@ -38,8 +38,8 @@ use crate::timer::Timer;
 use armageddon_agents::Inference;
 use armageddon_agents::governor::{Admit, Governor, SystemWall, Wall};
 use armageddon_agents::host::{
-    DrafterConfig, Host, Intake, IntakeParts, IntakeStore, Launcher, Parts, PermissionParts,
-    agent_role,
+    DrafterConfig, Host, HostStore, Intake, IntakeParts, IntakeStore, Launcher, Parts,
+    PermissionParts, agent_role,
 };
 use armageddon_agents::permissions::{PermissionConfig, PreAllowed};
 
@@ -118,6 +118,7 @@ pub(crate) struct Agents {
     pub commands: Commands,
     answers: tokio::task::JoinHandle<()>,
     reviews: crate::links::reviews::Worker,
+    incidents: Option<crate::links::incidents::Worker>,
     fixes: Option<crate::links::fixes::Worker>,
     commitments: Option<commitments::Worker>,
     intake: Arc<Intake>,
@@ -275,6 +276,8 @@ impl Agents {
         let host = Host::open_with_settings(parts, source)
             .await
             .map_err(|e| e.to_string())?;
+        let incidents = (enable_incidents && core.incidents().is_some())
+            .then(|| crate::links::incidents::Worker::start(links.clone(), host.clone()));
         let intake = Arc::new(Intake::start(
             host.clone(),
             IntakeParts {
@@ -318,6 +321,7 @@ impl Agents {
             intake,
             answers,
             reviews,
+            incidents,
             fixes,
             commitments,
         }))
@@ -325,6 +329,9 @@ impl Agents {
 
     pub(crate) fn stop(&self) {
         self.commands.rechecks.stop();
+        if let Some(worker) = &self.incidents {
+            worker.stop();
+        }
         if let Some(worker) = &self.fixes {
             worker.stop();
         }
@@ -334,6 +341,9 @@ impl Agents {
     }
 
     pub(crate) async fn close(self) {
+        if let Some(worker) = self.incidents {
+            worker.close().await;
+        }
         if let Some(worker) = self.fixes {
             worker.close().await;
         }

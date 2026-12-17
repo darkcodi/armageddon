@@ -1510,3 +1510,180 @@ fn an_unreadable_inbox_offline_reads_as_offline(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_secs(1));
     until(cx, &[], |cx| showing(&rig, cx) == Shows::Quiet);
 }
+
+/// The topic takes `n`'s row out of the Inbox, withdrawn at 23:28 (its bridge removed), and
+/// waits until the card shown has it.
+fn withdraw(rig: &Rig, n: u8, cx: &mut VisualTestContext) {
+    let mut row = rig.row(n, cx).unwrap();
+    row.state = ProposalState::Withdrawn {
+        at: "2026-12-15T23:28:00Z".parse().unwrap(),
+    };
+    row.needs_you = false;
+    rig.push(json!({"change": "removed", "row": row}), cx);
+    let card = rig.card(cx);
+    until(cx, &[Watched::Card(card.clone())], |cx| {
+        cx.update(|_, cx| {
+            matches!(
+                card.read(cx).proposal().brief.state,
+                ProposalState::Withdrawn { .. }
+            )
+        })
+    });
+    cx.run_until_parked();
+}
+
+fn state_words(rig: &Rig, cx: &mut VisualTestContext) -> Option<String> {
+    let card = rig.card(cx);
+    cx.update(|_, cx| card.read(cx).state_words(&jiff::tz::TimeZone::UTC, cx))
+}
+
+/// A card withdrawn while it shows says what happened, draws no Approve, and its keys act on
+/// nothing; J goes on as usual (QA 618d953/01).
+#[gpui::test]
+fn a_card_withdrawn_while_open_says_so_and_offers_nothing(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(id(3), |_| {}, |_| {}, cx);
+    for part in ["approve", "more"] {
+        assert!(
+            cx.debug_bounds(format!("{}-{part}", id(3)).leak())
+                .is_some(),
+            "{part} before"
+        );
+    }
+    // ⋯'s Defer, open as it is withdrawn, closes with it.
+    cx.simulate_keystrokes("shift-d");
+    cx.run_until_parked();
+    assert!(rig.card(cx).read_with(cx, |c, _| c.menu_open()));
+    withdraw(&rig, 3, cx);
+    assert!(rig.card(cx).read_with(cx, |c, _| !c.menu_open()));
+    assert_eq!(
+        state_words(&rig, cx).as_deref(),
+        Some("Withdrawn at 23:28 · GitLab was removed")
+    );
+    assert!(
+        cx.debug_bounds(format!("{}-approve", id(3)).leak())
+            .is_none(),
+        "no Approve"
+    );
+    assert!(
+        cx.debug_bounds(format!("{}-more", id(3)).leak()).is_none(),
+        "no ⋯"
+    );
+    let before = rig.fake.received().len();
+    for keys in ["a", "e", "d", "shift-d", "r", "x"] {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+    }
+    let card = rig.card(cx);
+    assert!(card.read_with(cx, |c, _| !c.editing() && !c.menu_open()));
+    let sent: Vec<String> = rig.fake.received()[before..]
+        .iter()
+        .map(|r| r.method.clone())
+        .collect();
+    assert!(
+        sent.iter().all(|m| !m.starts_with("proposals.")),
+        "{sent:?}"
+    );
+    cx.simulate_keystrokes("j");
+    cx.run_until_parked();
+    let inbox = rig.inbox(cx);
+    assert!(inbox.read_with(cx, |i, _| i.selected().is_some_and(|s| *s != id(3))));
+}
+
+/// A refusal goes once the state moves on: "Slack is being removed", then Slack's removal
+/// withdraws the card, which says so instead.
+#[gpui::test]
+fn a_refusal_goes_once_the_card_is_withdrawn(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(
+        id(1),
+        |_| {},
+        |fake| {
+            fake.handle("proposals.approve", |request| {
+                let no = ApiError::new(ApiErrorCode::Conflict, "Slack is being removed");
+                Some((Response::error(request.id, no), Vec::new()))
+            });
+        },
+        cx,
+    );
+    cx.simulate_keystrokes("a");
+    rig.after("proposals.approve", 1, cx);
+    assert_eq!(
+        rig.card(cx)
+            .read_with(cx, |c, _| c.refusal().map(str::to_owned)),
+        Some("Slack is being removed".to_owned())
+    );
+    withdraw(&rig, 1, cx);
+    assert_eq!(
+        rig.card(cx)
+            .read_with(cx, |c, _| c.refusal().map(str::to_owned)),
+        None
+    );
+    assert_eq!(
+        state_words(&rig, cx).as_deref(),
+        Some("Withdrawn at 23:28 · Slack was removed")
+    );
+}
+
+/// A refusal that comes back after the state moved on is words for a state no longer shown:
+/// it isn't drawn.
+#[gpui::test]
+fn a_refusal_after_the_withdrawal_is_not_shown(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(id(1), |_| {}, |fake| fake.silence("proposals.approve"), cx);
+    let card = rig.card(cx);
+    cx.simulate_keystrokes("a");
+    assert!(rig.fake.wait_for("proposals.approve", 1));
+    cx.run_until_parked();
+    assert!(
+        card.read_with(cx, |c, _| c.busy()),
+        "the approve is on its way"
+    );
+    withdraw(&rig, 1, cx);
+    assert_eq!(rig.card(cx), card, "the same card");
+    let request = rig.sent("proposals.approve")[0].id;
+    let no = ApiError::new(ApiErrorCode::Conflict, "Slack is being removed");
+    rig.fake
+        .send(&encode_line(&Response::error(request, no)).unwrap())
+        .unwrap();
+    until(cx, &[Watched::Card(card.clone())], |cx| {
+        cx.update(|_, cx| !card.read(cx).busy())
+    });
+    assert_eq!(
+        card.read_with(cx, |c, _| c.refusal().map(str::to_owned)),
+        None
+    );
+    assert_eq!(
+        state_words(&rig, cx).as_deref(),
+        Some("Withdrawn at 23:28 · Slack was removed")
+    );
+}
+
+/// An edit open when the card is withdrawn ends, and no draft is saved: it could never be sent.
+#[gpui::test]
+fn an_edit_ends_with_no_draft_when_the_card_is_withdrawn(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(id(1), |_| {}, |_| {}, cx);
+    cx.simulate_keystrokes("e");
+    cx.run_until_parked();
+    cx.simulate_input(" more");
+    cx.run_until_parked();
+    assert!(rig.card(cx).read_with(cx, |c, _| c.editing()));
+    withdraw(&rig, 1, cx);
+    assert!(rig.card(cx).read_with(cx, |c, _| !c.editing()));
+    cx.simulate_keystrokes("escape");
+    cx.simulate_keystrokes("j");
+    cx.run_until_parked();
+    assert!(rig.sent("proposals.save_draft").is_empty());
+}
+
+/// A suggestion whose facts went away says it is no longer needed.
+#[gpui::test]
+fn a_withdrawn_suggestion_is_no_longer_needed(cx: &mut TestAppContext) {
+    let (rig, cx) = rig(id(6), |_| {}, |_| {}, cx);
+    withdraw(&rig, 6, cx);
+    assert_eq!(
+        state_words(&rig, cx).as_deref(),
+        Some("No longer needed at 23:28")
+    );
+    assert!(
+        cx.debug_bounds(format!("{}-accept", id(6)).leak())
+            .is_none()
+    );
+}

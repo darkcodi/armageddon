@@ -222,9 +222,35 @@ pub fn line(f: &Facts) -> Option<Line> {
             "Accepted",
             format!(" at {}", at(when)),
         ),
-        // A suggestion whose facts went away: the Inbox and its filters never show it.
-        ProposalState::Withdrawn { .. } => return None,
+        // Its row has left the Inbox; a card open on it says so, and offers nothing to do.
+        ProposalState::Withdrawn { at: when } => match withdrawn_because(&brief.what) {
+            Some(why) => Line::new(
+                Mark::Icon("circle-slash", Tone::Subtle),
+                "Withdrawn",
+                format!(" at {} · {why}", at(when)),
+            ),
+            None => Line::new(
+                Mark::Icon("circle-slash", Tone::Subtle),
+                "No longer needed",
+                format!(" at {}", at(when)),
+            ),
+        },
     })
+}
+
+/// Why a proposal was withdrawn, in words; `None` for a suggestion, whose facts went away
+/// ("No longer needed"). An action is withdrawn only when its bridge is removed, as proto's
+/// [`ProposalState::Withdrawn`] says, so its words may say that: "GitLab was removed", named as
+/// the card names its source, since `bridges.list` no longer has it. Should `Withdrawn` gain
+/// another cause, only this changes.
+fn withdrawn_because(what: &What) -> Option<String> {
+    match what {
+        What::Action(a) => Some(format!(
+            "{} was removed",
+            identity::source_display_name(a.bridge.as_str())
+        )),
+        What::Suggestion(_) => None,
+    }
 }
 
 fn hm(t: Timestamp, tz: &TimeZone) -> String {
@@ -516,6 +542,48 @@ mod tests {
             );
         }
     }
+    /// A withdrawn card says what happened, and offers nothing: an action names the bridge
+    /// removed as the card names its source; a suggestion was no longer needed.
+    #[test]
+    fn a_withdrawn_card_says_why_and_offers_nothing() {
+        let now: Timestamp = "2026-12-15T23:30:00Z".parse().unwrap();
+        let withdrawn = |mut p: Proposal| {
+            p.brief.state = ProposalState::Withdrawn {
+                at: "2026-12-15T23:28:00Z".parse().unwrap(),
+            };
+            let f = Facts {
+                proposal: &p,
+                hello: None,
+                now,
+                tz: &TimeZone::UTC,
+            };
+            let l = line(&f).unwrap();
+            assert!(
+                l.buttons.is_empty() && !l.opens && l.link.is_none(),
+                "{l:?}"
+            );
+            assert_eq!(l.mark, Mark::Icon("circle-slash", Tone::Subtle));
+            format!("{}{}", l.bold, l.rest)
+        };
+        let mut action = states()[0].clone();
+        let What::Action(a) = &mut action.brief.what else {
+            panic!("an action first");
+        };
+        a.bridge = serde_json::from_value(serde_json::json!("gitlab")).unwrap();
+        assert_eq!(withdrawn(action), "Withdrawn at 23:28 · GitLab was removed");
+        let file: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../fixtures/app/cards.json"
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let suggestion: Proposal = serde_json::from_value(file["proposals"][11].clone()).unwrap();
+        assert!(matches!(suggestion.brief.what, What::Suggestion(_)));
+        assert_eq!(withdrawn(suggestion), "No longer needed at 23:28");
+    }
+
     /// Each line's buttons, all of them pressable: none waits for a method the local API
     /// hasn't (Try again, Prepare again, Re-check).
     #[test]

@@ -133,8 +133,11 @@ pub struct Card {
     outdated: bool,
     /// A call for this card is on its way.
     busy: bool,
-    /// The daemon's words when it refused the last action.
+    /// The daemon's words when it refused the last action, while the card's state is the one
+    /// it was sent on.
     refusal: Option<String>,
+    /// The state the last action was sent on: a refusal of it is words for that state alone.
+    asked: Option<ProposalState>,
 }
 
 impl gpui::EventEmitter<Act> for Card {}
@@ -168,6 +171,7 @@ impl Card {
             outdated: false,
             busy: false,
             refusal: None,
+            asked: None,
             size,
             view: View {
                 compact: size == Size::Compact,
@@ -201,7 +205,17 @@ impl Card {
 
     /// The row's state, from the Inbox's pushes: the card's body stays the revision shown. A
     /// newer revision marks it outdated until the Inbox shows that one.
+    /// A refusal goes once the state moves on. A withdrawn card offers nothing to do: an edit
+    /// open on it ends with no draft kept, since it can never be sent, and so does ⋯'s menu.
     pub fn set_state(&mut self, brief: &ProposalBrief, cx: &mut Context<Self>) {
+        if brief.state != self.proposal.brief.state {
+            self.refusal = None;
+        }
+        if matches!(brief.state, ProposalState::Withdrawn { .. }) {
+            self.edit = None;
+            self.menu = false;
+            self.defer_open = false;
+        }
         self.proposal.brief.state = brief.state.clone();
         self.proposal.brief.needs_you = brief.needs_you;
         if revision_of(brief) > self.revision() {
@@ -222,15 +236,21 @@ impl Card {
     pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.busy = busy;
         if busy {
+            self.asked = Some(self.proposal.brief.state.clone());
             self.refusal = None;
             self.menu = false;
         }
         cx.notify();
     }
 
-    /// The daemon refused: its words show above the buttons until the next action.
+    /// The daemon refused: its words show above the buttons until the next action, or until
+    /// the state moves on. A refusal that comes back after the state has moved on isn't shown.
     pub fn set_refusal(&mut self, words: Option<String>, cx: &mut Context<Self>) {
-        self.refusal = words;
+        let moved_on = self
+            .asked
+            .as_ref()
+            .is_some_and(|asked| *asked != self.proposal.brief.state);
+        self.refusal = words.filter(|_| !moved_on);
         cx.notify();
     }
 
@@ -383,6 +403,18 @@ impl Card {
             ..self.view
         };
         cx.notify();
+    }
+
+    /// ⋯'s menu is open.
+    #[cfg(test)]
+    pub fn menu_open(&self) -> bool {
+        self.menu
+    }
+
+    /// What the card's state line says, in `tz`: `None` while its buttons show.
+    #[cfg(test)]
+    pub fn state_words(&self, tz: &TimeZone, cx: &App) -> Option<String> {
+        state_line::line(&self.facts(tz, cx)).map(|l| format!("{}{}", l.bold, l.rest))
     }
 
     fn facts<'a>(&'a self, tz: &'a TimeZone, cx: &App) -> Facts<'a> {
@@ -631,6 +663,10 @@ impl Card {
                     Self::state_of(approve_ready),
                     cx,
                 )
+                .debug_selector({
+                    let id = id.clone();
+                    move || format!("{id}-approve")
+                })
                 .when(approve_ready, |b| {
                     b.on_click(cx.listener(|_, _, _, cx| cx.emit(Act::Approve)))
                 }),
@@ -659,6 +695,7 @@ impl Card {
         let menu = self.menu.then(|| self.more_menu(cx));
         div()
             .relative()
+            .debug_selector(move || format!("{id}-more"))
             .child(more)
             .children(menu)
             .into_any_element()
@@ -666,6 +703,9 @@ impl Card {
 
     /// Opens ⋯ with Defer's choices showing (⇧D).
     pub fn open_defer(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.proposal.brief.state, ProposalState::Withdrawn { .. }) {
+            return;
+        }
         self.menu = true;
         self.defer_open = true;
         cx.notify();

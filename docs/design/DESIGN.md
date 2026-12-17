@@ -150,7 +150,7 @@ colour. Custom icons in [`mock/src/icons/`](mock/src/icons/) follow the same gri
 | Tools | `moon` (Focus) · `search` · `message-circle` (Ask) · `minus` `square` `x` (Linux window controls) |
 | Inbox | `list-filter` · `ellipsis` · `chevron-right` (Details) · `arrow-up-right` (open in source) · `check` / `circle-dashed` (checked / not checked) |
 | ⋯ menu | `footprints` (Walk me through) · `search-code` (Investigate) · `clock` (Defer) · `x` (Reject) · `archive` (Dismiss) · `eye-off` (Don't bring me this) · `message-square` (Feedback) |
-| Card states | ring and spinner (drawn) · `circle-check` · `circle-x` · `circle-slash` (not sent) · `circle-dashed` (stale) · `timer-off` (expired) · `clock` (deferred) · `eye-off` (hidden) |
+| Card states | ring and spinner (drawn) · `circle-check` · `circle-x` · `circle-slash` (not sent, withdrawn) · `circle-dashed` (stale) · `timer-off` (expired) · `clock` (deferred) · `eye-off` (hidden) |
 | Previews | `hash` (channel) · `arrow-right` (transition, assign) · `git-commit-horizontal` · `user` (unassigned) |
 | Agents | `square-terminal` · `search` `git-compare` `file-text` (tool rows) · `circle-pause` (paused) · `keyboard` (you're driving) |
 | Ask | `arrow-up` (send) · `square` (stop) · `x` (drop the context) · `git-pull-request` (context chip) |
@@ -226,6 +226,10 @@ row says so: `Details · 1 claim not checked`.
 
 **Unknown outcome.** The card asks *Did it post?* with *Check in Slack* and No / Yes. It counts
 as needing you (amber) until answered.
+
+**Withdrawn.** When a bridge is removed, what it held undecided is withdrawn: the row leaves the
+Inbox, and a card open on it says `Withdrawn at 23:28 · GitLab was removed`, with no button,
+until you move on. A suggestion no longer needed says `No longer needed at 23:28`.
 
 **Defer.** A deferred card comes back to the Inbox, needing you, with its draft and never sent
 by it: a defer until a time at that time, and a defer until something happens when it happens,

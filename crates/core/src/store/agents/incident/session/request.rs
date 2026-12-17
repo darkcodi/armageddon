@@ -152,7 +152,8 @@ fn grant(
 
 const DELIVERY: &str =
     "SELECT d.started FROM incident_reads d JOIN requests q ON q.request_id=d.request
- WHERE d.session_id=?1 AND d.request=?2 AND d.writer=?3 AND d.state='pending'
+ JOIN incident_sessions i ON i.session_id=d.session_id
+ WHERE d.session_id=?1 AND d.request=?2 AND i.writer=?3 AND d.state='pending'
  AND q.state='created' AND q.deadline>?4";
 
 fn matches_queue(conn: &Connection, g: &IncidentGrant) -> Result<bool, StoreError> {
@@ -203,6 +204,12 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !tx
+            .prepare_cached("SELECT 1 FROM incident_sessions WHERE session_id=?1 AND writer=?2")?
+            .exists(params![claim.session.as_str(), self.incident_writer])?
+        {
+            return Ok(None);
+        }
         let Some(g) = grant(&tx, &claim.session, now, now)? else {
             return Ok(None);
         };
@@ -224,10 +231,6 @@ impl Store {
         let Some(dispatch) = authorize(&g) else {
             return Ok(None);
         };
-        let writer = match self.incident_writer {
-            Some(w) => w,
-            None => tx.query_row("SELECT randomblob(16)", [], |r| r.get(0))?,
-        };
         let req = NewRequest {
             id: g.call.request_id,
             bridge: claim.key.bridge.clone(),
@@ -237,11 +240,10 @@ impl Store {
         };
         requests::insert(&tx, &req, None, now.as_jiff())?;
         tx.execute(
-            "INSERT INTO incident_reads(request,session_id,writer,started) VALUES(?1,?2,?3,?4)",
-            params![req.id.as_str(), claim.session.as_str(), writer, ns(now)?],
+            "INSERT INTO incident_reads(request,session_id,started) VALUES(?1,?2,?3)",
+            params![req.id.as_str(), claim.session.as_str(), ns(now)?],
         )?;
         tx.commit()?;
-        self.incident_writer = Some(writer);
         Ok(Some(dispatch))
     }
 
@@ -259,13 +261,18 @@ impl Store {
 
     /// Call exactly once immediately before each POST, including retries.
     /// SPEC §17.2 permits the first call and three retries of the same id.
+    /// Ordinals are one-based. Never advance after a lost acknowledgement.
     pub fn attempt_incident_request(
         &mut self,
         session: &SessionId,
         request: &RequestId,
+        ordinal: u32,
         now: Timestamp,
         current: impl FnOnce(&IncidentGrant) -> bool,
     ) -> Result<bool, AgentsError> {
+        if !(1..=4).contains(&ordinal) {
+            return Ok(false);
+        }
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -273,8 +280,8 @@ impl Store {
             return Ok(false);
         }
         let allowed = tx.execute(
-            "UPDATE incident_reads SET attempts=attempts+1 WHERE request=?1 AND attempts<4",
-            [request.as_str()],
+            "UPDATE incident_reads SET attempts=?2 WHERE request=?1 AND attempts=?2-1",
+            params![request.as_str(), ordinal],
         )? == 1;
         tx.commit()?;
         Ok(allowed)

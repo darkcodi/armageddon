@@ -23,7 +23,7 @@ pub(in crate::store::agents::incident) fn echo(
 
 const MEMBER: &str = "SELECT {EVENT_COLUMNS},d.started,i.deadline,d.attempts,
  e.link_source=b.link_source AND coalesce(nullif(b.link_source,x''),a.registration)=t.registration
- AND t.stage='ready' AND e.scope=t.scope AND e.subject=t.subject AND e.request_id=d.request
+ AND t.stage='ready' AND e.scope=t.scope AND e.subject=t.subject AND e.request_id=d.request, e.rowid
  FROM incident_reads d JOIN incident_sessions i ON i.session_id=d.session_id
  JOIN incident_intake t ON t.seq=i.generation AND t.bridge_id=?2
  JOIN events e ON e.bridge_id=t.bridge_id AND e.id=?3
@@ -89,8 +89,15 @@ pub(in crate::store) fn capture(
     {
         return end(conn, id, "failed");
     }
-    conn.prepare_cached("INSERT INTO incident_hits(request,event_id,body) VALUES(?1,?2,?3)")?
-        .execute(params![id.as_str(), event.as_str(), body])?;
+    conn.prepare_cached(
+        "INSERT INTO incident_hits(request,event_id,body,pending_row) VALUES(?1,?2,?3,?4)",
+    )?
+    .execute(params![
+        id.as_str(),
+        event.as_str(),
+        body,
+        row.get::<_, i64>(12)?
+    ])?;
     Ok(())
 }
 
@@ -186,4 +193,29 @@ pub(in crate::store) fn settle(conn: &Connection, id: &RequestId) -> Result<(), 
     }
     conn.execute("UPDATE incident_reads SET state='ready',received=?2,outcome=?3 WHERE request=?1 AND state='pending'",params![id.as_str(),received,raw])?;
     Ok(())
+}
+
+#[test]
+fn incident_reservations_hits_and_settlements_use_bounded_indexes() {
+    let s = Store::open_in_memory().unwrap();
+    for sql in [PLAN, READ, DELIVERY, FIRST, HITS, TOTAL, MEMBER, ECHO] {
+        let sql = sql.replace("{EVENT_COLUMNS}", EVENT_COLUMNS);
+        let mut stmt = s
+            .connection()
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let plan = stmt
+            .query_map(
+                rusqlite::params_from_iter(vec![0; stmt.parameter_count()]),
+                |r| r.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains("SEARCH ") && !plan.contains("SCAN ") && !plan.contains("TEMP B-TREE"),
+            "{sql}\n{plan}"
+        );
+    }
 }

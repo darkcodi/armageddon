@@ -14,6 +14,9 @@ pub(super) fn through_v24(path: &std::path::Path) {
 macro_rules! undo_v41 {
     () => {
         "DROP TRIGGER incident_edited;
+DROP TRIGGER incident_corrected;
+DROP TRIGGER incident_writer_fixed;
+ALTER TABLE incident_sessions DROP COLUMN writer;
 DROP TRIGGER incident_read_closed;
 DROP TABLE incident_hits;
 DROP TABLE incident_reads;

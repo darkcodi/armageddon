@@ -79,7 +79,7 @@ const QUEUED: &str = "SELECT 1 FROM incident_sessions WHERE session_id=?1 AND bi
 const USED: &str = "SELECT 1 FROM requests WHERE request_id=?1
  UNION ALL SELECT 1 FROM incident_sessions WHERE request=?1";
 const BEGIN: &str = "UPDATE incident_sessions SET run=?2,ledger=?3,as_of=?4,
- request=?5,deadline=?6,search_key=?7,window_from=?8,window_to=?9 WHERE session_id=?1";
+ request=?5,deadline=?6,search_key=?7,window_from=?8,window_to=?9,writer=?10 WHERE session_id=?1";
 const LIVE: &str = "SELECT 1 FROM incident_sessions i JOIN agent_runs r ON r.run_id=i.run
  JOIN agent_sessions s ON s.id=i.session_id AND s.seq=r.session_seq
  JOIN agent_ledger l ON l.run_id=i.ledger AND l.session=s.claude
@@ -413,6 +413,11 @@ impl Store {
             "INSERT INTO agent_runs(session_seq,n,run_id,started_at) VALUES(?1,1,?2,?3)",
             params![seq, run, ns(at)?],
         )?;
+        // An admission from a previous process can only be interrupted.
+        let writer = match self.incident_writer {
+            Some(w) => w,
+            None => tx.query_row("SELECT randomblob(16)", [], |r| r.get(0))?,
+        };
         tx.execute(
             BEGIN,
             params![
@@ -424,12 +429,14 @@ impl Store {
                 plan.map(|p| ns(p.deadline)).transpose()?,
                 key.as_ref().map(|k| &k.0),
                 key.as_ref().map(|k| ns(k.1.from())).transpose()?,
-                key.as_ref().map(|k| ns(k.1.to())).transpose()?
+                key.as_ref().map(|k| ns(k.1.to())).transpose()?,
+                writer
             ],
         )?;
         let (mut brief, _) = sessions::save_in(&tx, r, at)?;
         brief.fit();
         tx.commit()?;
+        self.incident_writer = Some(writer);
         Ok(Some(IncidentStarted {
             evidence: e,
             saved: Saved {

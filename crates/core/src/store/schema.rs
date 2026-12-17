@@ -2486,10 +2486,13 @@ BEGIN SELECT RAISE(ABORT,'closed incident session'); END;
 /// V41. One dispatch belongs to one live writer. Private receipt state is
 /// independent of the public queue, which continues accepting late finals.
 const V41: &str = r#"
+ALTER TABLE incident_sessions ADD COLUMN writer BLOB CHECK(length(writer)=16);
+CREATE TRIGGER incident_writer_fixed BEFORE UPDATE OF writer ON incident_sessions
+WHEN OLD.run IS NOT NULL
+BEGIN SELECT RAISE(ABORT,'fixed incident writer'); END;
 CREATE TABLE incident_reads (
  request TEXT PRIMARY KEY REFERENCES requests(request_id),
  session_id TEXT NOT NULL UNIQUE REFERENCES incident_sessions(session_id),
- writer BLOB NOT NULL CHECK(length(writer)=16),
  started INTEGER NOT NULL,
  attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 4),
  state TEXT NOT NULL DEFAULT 'pending' CHECK(state IN ('pending','ready','stale','failed','expired')),
@@ -2498,12 +2501,26 @@ CREATE TABLE incident_reads (
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE incident_hits (
  request TEXT NOT NULL REFERENCES incident_reads(request),
- event_id TEXT NOT NULL, body TEXT NOT NULL CHECK(json_valid(body)),
+ event_id TEXT NOT NULL, body TEXT NOT NULL CHECK(json_valid(body)), pending_row INTEGER,
  PRIMARY KEY(request,event_id)
 ) STRICT, WITHOUT ROWID;
+-- Only unresolved deliveries need to see corrections. Expiry and
+-- failure discard them. A successful receipt keeps its original samples.
+CREATE INDEX incident_pending_hit ON incident_hits(pending_row) WHERE pending_row IS NOT NULL;
+CREATE TRIGGER incident_frozen AFTER UPDATE OF state ON incident_reads WHEN NEW.state='ready'
+BEGIN UPDATE incident_hits SET pending_row=NULL WHERE request=NEW.request; END;
+CREATE TRIGGER incident_corrected AFTER UPDATE OF event ON events
+WHEN EXISTS(SELECT 1 FROM incident_hits WHERE pending_row=OLD.rowid)
+ AND (OLD.link_source IS NOT NEW.link_source OR OLD.change_seq<>NEW.change_seq OR
+  json_remove(OLD.event,'$.observed_at','$.scan_id','$.raw','$.request_id') IS NOT
+  json_remove(NEW.event,'$.observed_at','$.scan_id','$.raw','$.request_id'))
+BEGIN
+ UPDATE incident_reads SET state='stale' WHERE request IN
+  (SELECT request FROM incident_hits WHERE pending_row=OLD.rowid) AND state='pending';
+END;
 CREATE TRIGGER incident_read_fixed BEFORE UPDATE ON incident_reads
 WHEN OLD.state<>'pending' OR OLD.request<>NEW.request OR OLD.session_id<>NEW.session_id
- OR OLD.writer<>NEW.writer OR OLD.started<>NEW.started OR OLD.attempts>NEW.attempts
+ OR OLD.started<>NEW.started OR OLD.attempts>NEW.attempts
 BEGIN SELECT RAISE(ABORT,'fixed incident read'); END;
 CREATE TRIGGER incident_read_closed AFTER UPDATE OF terminal ON incident_sessions
 WHEN NEW.terminal IS NOT NULL

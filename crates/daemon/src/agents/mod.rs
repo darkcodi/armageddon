@@ -227,6 +227,9 @@ impl Agents {
                 executor.clone(),
             );
         }
+        if investigate {
+            core.enable_investigations(registry.clone(), timer.clone());
+        }
         let core = Arc::new(core);
         // The listener is bound but no bridge push can commit yet. The first
         // start skips an existing archive. Every later start keeps its cursor.

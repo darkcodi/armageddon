@@ -72,10 +72,6 @@ impl From<CoreError> for Refused {
 }
 
 impl CoreStore {
-    #[allow(
-        dead_code,
-        reason = "startup installs the writer in the integration change"
-    )]
     pub(super) fn enable_investigations(
         &mut self,
         registry: Arc<crate::registry::Registry>,

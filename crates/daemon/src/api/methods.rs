@@ -98,8 +98,17 @@ pub const fn serves(method: Method, dev: bool) -> bool {
     match method {
         // Only with `--dev`.
         Method::DevPropose => dev,
-        // Not served yet: M4's recheck, M6's agents and M5's attention.
+        // Not served yet: recheck, search and attention.
         Method::ProposalsRecheck
+        | Method::Search
+        | Method::AttentionGet
+        | Method::BriefingsGet
+        | Method::FocusStop
+        | Method::FocusStart
+        | Method::AttentionSet
+        | Method::BriefingsSeen
+        | Method::FirstRunDone => false,
+        Method::Hello
         | Method::AgentsList
         | Method::AgentsGet
         | Method::AgentsTranscript
@@ -114,15 +123,6 @@ pub const fn serves(method: Method, dev: bool) -> bool {
         | Method::AgentsRetry
         | Method::AgentsSettingsPut
         | Method::AgentsInvestigate
-        | Method::Search
-        | Method::AttentionGet
-        | Method::BriefingsGet
-        | Method::FocusStop
-        | Method::FocusStart
-        | Method::AttentionSet
-        | Method::BriefingsSeen
-        | Method::FirstRunDone => false,
-        Method::Hello
         | Method::Status
         | Method::BridgesList
         | Method::BridgesGet
@@ -223,9 +223,7 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         | Params::SuggestionsAccept(_)
         | Params::AutonomySet(_)
         | Params::AutonomyRemoveOverride(_)) => super::proposals::call(ctx, params).await,
-        // What [`serves`] refuses first: M4's recheck and M6's methods, until served.
-        params @ (Params::ProposalsRecheck(_)
-        | Params::AgentsList(_)
+        params @ (Params::AgentsList(_)
         | Params::AgentsGet(_)
         | Params::AgentsTranscript(_)
         | Params::AgentsSettingsGet(_)
@@ -238,7 +236,9 @@ pub async fn call(ctx: &Ctx, params: Params) -> Result<Value, ApiError> {
         | Params::AgentsHandBack(_)
         | Params::AgentsRetry(_)
         | Params::AgentsSettingsPut(_)
-        | Params::AgentsInvestigate(_)
+        | Params::AgentsInvestigate(_)) => super::agents::call(ctx, params).await,
+        // What the connection refuses before parsing params.
+        params @ (Params::ProposalsRecheck(_)
         | Params::Search(_)
         | Params::AttentionGet(_)
         | Params::BriefingsGet(_)

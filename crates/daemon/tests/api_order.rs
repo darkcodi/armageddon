@@ -72,17 +72,11 @@ async fn a_method_not_served_is_unknown_whatever_its_params_and_whoever_asks() {
         "focus.stop",
         "first_run.done",
     ];
-    expected.extend(
-        Method::ALL
-            .iter()
-            .map(|m| m.as_str())
-            .filter(|m| m.starts_with("agents.")),
-    );
     let mut sorted = not_served.clone();
     sorted.sort_unstable();
     expected.sort_unstable();
     assert_eq!(sorted, expected);
-    assert_eq!(expected.len(), 24);
+    assert_eq!(expected.len(), 10);
 
     let mut h = Harness::start(Options::default()).await;
     let mut app = h.app().await;

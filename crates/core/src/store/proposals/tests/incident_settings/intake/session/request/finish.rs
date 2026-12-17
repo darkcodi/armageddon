@@ -250,6 +250,25 @@ fn the_frozen_receipt_finishes_once_with_one_card_and_no_search_parameters() {
 }
 
 #[test]
+fn the_report_writes_its_times_as_people_read_them() {
+    let mut s = ready();
+    let f = searched(&mut s, &["11:20", "11:22"]);
+    charge(&mut s, false);
+    let r = s
+        .finish_incident(&f, &Accept, at("11:31"), projected)
+        .unwrap();
+    let EntryWhat::Words { text } = &r.entries[1].what else {
+        panic!("{:?}", r.entries)
+    };
+    assert!(
+        text.starts_with("Splunk reported an alert at 2026-12-15 11:21 UTC. "),
+        "{text}"
+    );
+    assert!(text.contains(" at 2026-12-15 11:22 UTC."), "{text}");
+    assert!(!text.contains(":00Z"), "{text}");
+}
+
+#[test]
 fn sparse_results_are_honest_local_observations() {
     for rows in [&[][..], &["11:21"], &["11:20", "11:22"]] {
         let mut s = ready();

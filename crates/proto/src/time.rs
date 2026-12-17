@@ -61,6 +61,14 @@ impl Timestamp {
     pub fn as_jiff(&self) -> jiff::Timestamp {
         self.at
     }
+
+    /// The moment as people read it in posts and reports: `2026-12-15 11:02 UTC`, with seconds
+    /// only when they aren't zero (`11:02:30 UTC`, `11:02:30.5 UTC`).
+    pub fn utc_minute(&self) -> String {
+        let utc = self.to_string().replace('T', " ");
+        let utc = utc.trim_end_matches('Z');
+        format!("{} UTC", utc.strip_suffix(":00").unwrap_or(utc))
+    }
 }
 
 impl From<jiff::Timestamp> for Timestamp {
@@ -213,6 +221,19 @@ impl JsonSchema for Timestamp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn people_read_a_moment_to_the_minute_in_utc() {
+        for (text, read) in [
+            ("2026-12-15T11:02:00Z", "2026-12-15 11:02 UTC"),
+            ("2026-12-15T13:02:00+02:00", "2026-12-15 11:02 UTC"),
+            ("2026-12-15T11:02:30Z", "2026-12-15 11:02:30 UTC"),
+            ("2026-12-15T11:02:00.5Z", "2026-12-15 11:02:00.5 UTC"),
+            ("2026-12-15T00:00:00Z", "2026-12-15 00:00 UTC"),
+        ] {
+            assert_eq!(Timestamp::parse(text).unwrap().utc_minute(), read, "{text}");
+        }
+    }
 
     #[test]
     fn spec_forms_read_strictly_and_write_back_the_same() {

@@ -206,7 +206,7 @@ fn partial(r: &IncidentReceipt) -> bool {
 fn words(r: &IncidentReceipt, p: &IncidentReport, unavailable: bool) -> String {
     let mut s = format!(
         "Splunk reported an alert at {}. Current status is unknown. Observed {} samples for {} ({}).",
-        r.grant.claim.alert.at,
+        r.grant.claim.alert.at.utc_minute(),
         p.samples.len(),
         p.metric,
         p.unit
@@ -214,7 +214,8 @@ fn words(r: &IncidentReceipt, p: &IncidentReport, unavailable: bool) -> String {
     if let Some(IncidentSample { point, .. }) = p.samples.last() {
         s.push_str(&format!(
             " Latest sample was {} at {}.",
-            point.value, point.at
+            point.value,
+            point.at.utc_minute()
         ));
     }
     if p.chart.is_none() {

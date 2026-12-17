@@ -30,12 +30,6 @@ pub struct Words {
     pub text: String,
 }
 
-fn when(at: Timestamp) -> String {
-    let utc = at.to_string().replace('T', " ");
-    let utc = utc.trim_end_matches('Z');
-    format!("{} UTC", utc.strip_suffix(":00").unwrap_or(utc))
-}
-
 fn decimal(n: &Number) -> String {
     let s = n.to_string();
     s.strip_suffix(".0").unwrap_or(&s).to_owned()
@@ -49,11 +43,15 @@ impl Observation<'_> {
         let mut next = self.chart.from;
         let mut observed = false;
         let mut pieces = Vec::new();
-        let mut add = |status: &str, from, to| {
+        let mut add = |status: &str, from: Timestamp, to: Timestamp| {
             if pieces.len() == 3 {
                 return None;
             }
-            pieces.push(format!("{status} from {} to {}.", when(from), when(to)));
+            pieces.push(format!(
+                "{status} from {} to {}.",
+                from.utc_minute(),
+                to.utc_minute()
+            ));
             Some(())
         };
         for scan in scans {
@@ -91,7 +89,7 @@ impl Observation<'_> {
             ScopeHealth::Fresh => {}
             ScopeHealth::Stale { since } => pieces.push(format!(
                 "Scan coverage has been stale since {}.",
-                when(since)
+                since.utc_minute()
             )),
         }
         if let Some(limit) = self.reached {
@@ -118,21 +116,21 @@ impl Observation<'_> {
         if let Some(threshold) = self.threshold {
             facts.push_str(&format!(", threshold {}", decimal(threshold)));
         }
-        let why_now = format!("Splunk reported an alert at {}", when(self.at));
+        let why_now = format!("Splunk reported an alert at {}", self.at.utc_minute());
         let unknown = "Current status is unknown.";
         let risk = format!("{unknown} {coverage}").trim_end().to_owned();
         let range = format!(
             "{} samples from {} to {}",
             chart.points.len(),
-            when(first.at),
-            when(last.at)
+            first.at.utc_minute(),
+            last.at.utc_minute()
         );
         let mut details = format!(
             "measured {}{suffix} at {} and {}{suffix} at {}. {coverage}",
             decimal(&first.value),
-            when(first.at),
+            first.at.utc_minute(),
             decimal(&last.value),
-            when(last.at)
+            last.at.utc_minute()
         );
         let day = |at: Timestamp| at.as_jiff().as_second().div_euclid(86_400);
         if day(chart.from) == day(self.as_of) {

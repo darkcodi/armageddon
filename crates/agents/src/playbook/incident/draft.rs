@@ -163,12 +163,6 @@ fn check_channel(
     Ok(())
 }
 
-fn when(at: Timestamp) -> String {
-    let utc = at.to_string().replace('T', " ");
-    let utc = utc.trim_end_matches('Z');
-    format!("{} UTC", utc.strip_suffix(":00").unwrap_or(utc))
-}
-
 // Keep exactly the number supplied. Refuse exponent notation, signs, and
 // values too large or precise to show reliably on the preview's f64 axis.
 fn decimal(value: &Number, mask: Mask) -> Result<String, DraftError> {
@@ -212,7 +206,11 @@ fn qualifications(report: &Report<'_>, limit: u32) -> Result<String, DraftError>
         if words.len() >= 3 {
             return Err(DraftError::Coverage);
         }
-        words.push(format!("{status} from {} to {}.", when(from), when(to)));
+        words.push(format!(
+            "{status} from {} to {}.",
+            from.utc_minute(),
+            to.utc_minute()
+        ));
     }
     if !observed || i.health() == ScopeHealth::Broken {
         return Err(DraftError::Coverage);
@@ -220,7 +218,7 @@ fn qualifications(report: &Report<'_>, limit: u32) -> Result<String, DraftError>
     if let ScopeHealth::Stale { since } = i.health() {
         words.push(format!(
             "Scan coverage has been stale since {}.",
-            when(since)
+            since.utc_minute()
         ));
     }
     if report.at_limit {
@@ -294,7 +292,7 @@ pub fn draft(
     let unknown = "Current status is unknown.";
     let risk = format!("{unknown} {coverage}").trim_end().to_owned();
     let chart = report.chart.ok_or(DraftError::Series)?;
-    let why_now = format!("Splunk reported an alert at {}", when(alert.at));
+    let why_now = format!("Splunk reported an alert at {}", alert.at.utc_minute());
     let suffix = match series.unit {
         Unit::Milliseconds => " ms",
         Unit::Percent => "%",
@@ -302,9 +300,9 @@ pub fn draft(
     let measurements = format!(
         "measured {}{suffix} at {} and {}{suffix} at {}.",
         decimal(&first.point.value, mask)?,
-        when(first.point.at),
+        first.point.at.utc_minute(),
         decimal(&last.point.value, mask)?,
-        when(last.point.at)
+        last.point.at.utc_minute()
     );
     // The first sentence supplies the UTC date. Keep dates on every
     // timestamp across midnight and in the stand-alone packet notes.
@@ -322,8 +320,8 @@ pub fn draft(
     let range = format!(
         "{} samples from {} to {}",
         report.samples.len(),
-        when(first.point.at),
-        when(last.point.at)
+        first.point.at.utc_minute(),
+        last.point.at.utc_minute()
     );
     if text.len() > 800
         || ![

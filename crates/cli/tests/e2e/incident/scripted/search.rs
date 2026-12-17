@@ -177,9 +177,9 @@ fn frozen(
 // V42 reports the count, unit and latest point. The full series remains
 // in the frozen receipt and, with a destination, in review context only.
 const REPORT: &str = concat!(
-    "Splunk reported an alert at 2026-12-15T11:02:00Z. Current status is unknown. ",
+    "Splunk reported an alert at 2026-12-15 11:02 UTC. Current status is unknown. ",
     "Observed 2 samples for Checkout p95 (ms). Latest sample was 701.5 at ",
-    "2026-12-15T11:03:00Z. Partial scan coverage."
+    "2026-12-15 11:03 UTC. Partial scan coverage."
 );
 
 async fn completed(

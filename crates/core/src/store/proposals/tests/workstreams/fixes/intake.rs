@@ -21,10 +21,15 @@ fn triage(s: &mut Store) -> bool {
     };
     s.record_triage_with_work(&write, |_| false).unwrap().fixes
 }
+fn start(s: &mut Store) -> i64 {
+    s.enable_fix_intake();
+    s.begin_intake().unwrap()
+}
+
 fn ready() -> (Store, i64) {
     let mut s = prepare();
     choose(&mut s, "one");
-    s.begin_intake().unwrap();
+    start(&mut s);
     let seq = report(&mut s);
     assert_eq!(stage(&s, seq), "intake");
     assert!(triage(&mut s));
@@ -73,7 +78,7 @@ fn v36_keeps_tied_observations_but_never_adopts_a_prior_success() {
     for tied in [false, true] {
         let mut s = prepare();
         choose(&mut s, "one");
-        s.begin_intake().unwrap();
+        start(&mut s);
         let seq = report(&mut s);
         if tied {
             observe(&mut s, other("08:58", "failed"));
@@ -82,6 +87,7 @@ fn v36_keeps_tied_observations_but_never_adopts_a_prior_success() {
             .execute_batch(crate::store::proposals::tests::wire_migration::UNDO_V37)
             .unwrap();
         let (_dir, mut s) = reopen(s);
+        start(&mut s);
         assert_eq!(s.linked_fix(seq).unwrap().is_some(), !tied);
         report(&mut s);
         assert!(!triage(&mut s));
@@ -122,6 +128,7 @@ fn each_first_observation_needs_active_intake_history_free_and_both_grants() {
         "request",
     ] {
         let mut s = prepare();
+        s.enable_fix_intake();
         if case != "inactive" {
             s.begin_intake().unwrap();
         }
@@ -148,7 +155,7 @@ fn each_first_observation_needs_active_intake_history_free_and_both_grants() {
         assert_eq!(count(&s, "fix_intake"), 0, "{case}");
         match case {
             "inactive" => {
-                s.begin_intake().unwrap();
+                start(&mut s);
             }
             "link" => {
                 choose(&mut s, "one");
@@ -171,7 +178,7 @@ fn each_first_observation_needs_active_intake_history_free_and_both_grants() {
 fn intake_and_triage_rollback_together_and_neither_replay_nor_an_opinion_can_grant_work() {
     let mut s = prepare();
     choose(&mut s, "one");
-    let before = s.begin_intake().unwrap();
+    let before = start(&mut s);
     let mut mine = pipeline();
     mine["actor"] = json!({"id":"U0ZZZ","name":"zzz","is_me":true});
     let seq = observe(&mut s, mine);
@@ -198,7 +205,7 @@ fn intake_and_triage_rollback_together_and_neither_replay_nor_an_opinion_can_gra
     assert_eq!(count(&s, "requests"), 0);
     let mut s = prepare();
     choose(&mut s, "one");
-    s.begin_intake().unwrap();
+    start(&mut s);
     let seq = report(&mut s);
     s.record_triage_with_reviews(
         &TriageWrite {
@@ -545,7 +552,7 @@ fn the_second_pair_becoming_active_or_a_permission_loss_before_commit_is_final()
             t("08:45"),
         )
         .unwrap();
-        s.begin_intake().unwrap();
+        start(&mut s);
         let seq = report(&mut s);
         assert_eq!(stage(&s, seq), "intake");
         if permission {
@@ -567,4 +574,92 @@ fn the_second_pair_becoming_active_or_a_permission_loss_before_commit_is_final()
         assert!(!triage(&mut s));
         assert_eq!(stage(&s, seq), "stale");
     }
+}
+
+#[test]
+fn an_agents_off_restart_never_stamps_a_pipeline_for_a_later_worker() {
+    let mut s = prepare();
+    choose(&mut s, "one");
+    let (dir, mut s) = reopen(s);
+    let path = dir.path().join("moves.db");
+    let cursor = start(&mut s);
+    drop(s);
+
+    // The cursor survives while the process that started it has gone.
+    let mut off = Store::open(&path).unwrap();
+    let seq = report(&mut off);
+    assert!(off.linked_fix(seq).unwrap().is_some());
+    let stamps = count(&off, "fix_intake");
+    drop(off);
+
+    let mut later = Store::open(&path).unwrap();
+    assert_eq!(start(&mut later), cursor);
+    report(&mut later);
+    assert_eq!((stamps, triage(&mut later)), (0, false));
+    assert_eq!(count(&later, "fix_intake"), 0);
+
+    // A different fresh report after activation is still eligible.
+    later.enable_fix_intake();
+    let fresh = observe(&mut later, other("09:00", "success"));
+    assert!(triage(&mut later));
+    assert_eq!(stage(&later, fresh), "work");
+}
+
+#[test]
+fn commitments_only_triage_cannot_queue_a_move() {
+    let mut s = prepare();
+    choose(&mut s, "one");
+    s.begin_intake().unwrap();
+    let seq = report(&mut s);
+    assert!(s.linked_fix(seq).unwrap().is_some());
+    assert_eq!((count(&s, "fix_intake"), triage(&mut s)), (0, false));
+    assert_eq!(s.intake_cursor().unwrap(), Some(seq));
+}
+
+#[test]
+fn restarting_without_the_worker_preserves_queued_work_and_observes_new_evidence() {
+    let (s, seq) = ready();
+    let (dir, mut off) = reopen(s);
+    let path = dir.path().join("moves.db");
+    assert_eq!(stage(&off, seq), "work");
+    report(&mut off);
+    assert_eq!(stage(&off, seq), "work");
+    let mut worker = Store::open(&path).unwrap();
+    start(&mut worker);
+    assert_eq!(stage(&worker, seq), "work");
+
+    // Enabling the second handle does not grant the first one authority.
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    observe(
+        &mut off,
+        json!({"id":"gitlab:note:new","subject":CHANGE,
+        "kind":"change.updated","scope":"project:pay/api","occurred_at":ts("08:59"),
+        "fields":{"head_sha":sha}}),
+    );
+    assert_eq!(stage(&worker, seq), "stale");
+    let mut p = other("09:00", "success");
+    p["fields"]["sha"] = json!(sha);
+    let incoming = observe(&mut off, p);
+    assert!(worker.linked_fix(incoming).unwrap().is_some());
+    assert!(!triage(&mut worker));
+    assert_eq!(count(&worker, "fix_intake"), 1);
+}
+
+#[test]
+fn an_off_worker_still_vetoes_a_tied_pipeline_and_never_promotes_uncommitted_work() {
+    let (s, seq) = ready();
+    let (_dir, mut off) = reopen(s);
+    observe(&mut off, other("08:58", "failed"));
+    assert_eq!(stage(&off, seq), "stale");
+    assert!(off.linked_fix(seq).unwrap().is_none());
+
+    let mut s = prepare();
+    choose(&mut s, "one");
+    start(&mut s);
+    let seq = report(&mut s);
+    assert_eq!(stage(&s, seq), "intake");
+    let (_dir, mut off) = reopen(s);
+    off.begin_intake().unwrap();
+    assert!(!triage(&mut off));
+    assert_eq!(stage(&off, seq), "stale");
 }

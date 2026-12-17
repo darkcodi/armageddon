@@ -108,6 +108,7 @@ impl StoreError {
 
 pub struct Store {
     conn: Connection,
+    fix_intake_enabled: bool,
 }
 
 impl Store {
@@ -129,7 +130,10 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         migrate(&mut conn, Self::known_version())?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            fix_intake_enabled: false,
+        })
     }
 
     /// The schema version of the open database.

@@ -137,7 +137,7 @@ impl Store {
                     &tx,
                     bridge,
                     event,
-                    matches!(outcome, Outcome::Accepted),
+                    self.fix_intake_enabled && matches!(outcome, Outcome::Accepted),
                 )?;
                 super::agents::review::ingested(
                     &tx,

@@ -1,9 +1,18 @@
 //! First observation and cursor commit are separate gates. A later grant
 //! never adopts a pipeline that arrived without both eligible links.
 use super::{FixLink, resolve};
-use crate::store::{StoreError, events, time::to_ns};
+use crate::store::{Store, StoreError, events, time::to_ns};
 use armageddon_proto::{BridgeId, Event};
 use rusqlite::{Connection, params};
+
+impl Store {
+    /// Enable new move-on-fix candidates for this store only. Call before
+    /// `begin_intake` when the worker is present. Repeated calls do nothing.
+    /// The shared triage cursor survives a restart even without this worker.
+    pub fn enable_fix_intake(&mut self) {
+        self.fix_intake_enabled = true;
+    }
+}
 
 // Store only the latest observation, even before the first triage. An
 // identical report is neutral. A second observation at the same source
@@ -62,7 +71,7 @@ pub(in crate::store) fn ingested(
     conn: &Connection,
     bridge: &BridgeId,
     event: &Event,
-    new: bool,
+    can_stamp: bool,
 ) -> Result<(), StoreError> {
     if event.deleted {
         return Ok(());
@@ -94,7 +103,7 @@ pub(in crate::store) fn ingested(
                     .execute(params![bridge.as_str(), mr.as_str()])?;
             }
         }
-        if new
+        if can_stamp
             && kind == "pipeline.succeeded"
             && event.edited_at.is_none()
             && conn

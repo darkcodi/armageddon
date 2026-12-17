@@ -67,17 +67,15 @@ pub(super) async fn run(shared: &Arc<Shared>) -> Result<(), HostError> {
             .await?;
     }
     let mut open = p.store.open_sessions().await?;
+    for rec in &open {
+        rec.check_incident_marker(false)?;
+    }
     open.sort_by_key(order);
     for mut rec in open {
         if shared.panel.owns(&rec.id) != rec.is_panel() {
             return Err(super::StoreError::Failed("Inconsistent Ask session".into()).into());
         }
-        if rec.is_panel()
-            || matches!(
-                rec.setup.first.kind,
-                super::TurnKind::Review | super::TurnKind::Incident
-            )
-        {
+        if rec.is_panel() || rec.setup.first.kind == super::TurnKind::Review {
             continue;
         }
 

@@ -13,7 +13,7 @@ pub use asks::{RuleRow, RunRow};
 pub use watched::{Base, Watched};
 
 use super::store::Current;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -58,6 +58,7 @@ pub enum Write {
 #[derive(Clone, Default)]
 struct Inner {
     panel: assistant::State,
+    incidents: BTreeSet<HostSessionId>,
     sessions: BTreeMap<HostSessionId, SessionRecord>,
     entries: BTreeMap<HostSessionId, Vec<Entry>>,
     next: u64,
@@ -139,6 +140,15 @@ impl MemoryStore {
     /// Puts a session in as a daemon that stopped left it.
     pub fn seed(&self, record: SessionRecord) {
         self.lock().sessions.insert(record.id.clone(), record);
+    }
+
+    /// Model the separate durable binding. Replacing host JSON with seed()
+    /// cannot acquire or remove ownership.
+    pub fn seed_incident(&self, claim: &super::incident::Claim) {
+        let mut g = self.lock();
+        let r = claim.record();
+        g.incidents.insert(r.id.clone());
+        g.sessions.insert(r.id.clone(), r);
     }
 
     /// A store of its own holding what this one holds now: what a daemon that died here
@@ -415,8 +425,16 @@ impl HostStore for MemoryStore {
         &self,
         id: HostSessionId,
     ) -> BoxFuture<'_, Result<Option<SessionRecord>, StoreError>> {
-        let r = self.record(&id);
-        Box::pin(async move { Ok(r) })
+        let g = self.lock();
+        let r = g
+            .sessions
+            .get(&id)
+            .map(|r| {
+                r.check_incident_marker(g.incidents.contains(&id))?;
+                Ok(r.clone())
+            })
+            .transpose();
+        Box::pin(async move { r })
     }
 
     fn save(
@@ -530,7 +548,14 @@ impl HostStore for MemoryStore {
     }
 
     fn interrupt_runs(&self) -> BoxFuture<'_, Result<Interrupted, StoreError>> {
-        self.held("interrupt_runs", |g| Ok(g.interrupt_runs()))
+        self.held("interrupt_runs", |g| {
+            for r in g.sessions.values().filter(|r| !r.state.ended()) {
+                if g.incidents.contains(&r.id) || r.is_incident() {
+                    return Err(StoreError::Conflict("Unrecovered incident session".into()));
+                }
+            }
+            Ok(g.interrupt_runs())
+        })
     }
 
     fn new_ask_id(&self) -> Result<AskId, StoreError> {

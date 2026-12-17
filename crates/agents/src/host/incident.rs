@@ -20,7 +20,7 @@ use armageddon_proto::{
         WorkstreamId,
         agents::{
             Held, SessionState,
-            asks::AskRow,
+            asks::{AskRow, AskWhat, Call},
             settings::{AgentSettings, RoleSettings},
         },
         ids::AskId,
@@ -136,6 +136,9 @@ pub struct Pending {
     pub claim: Claim,
     pub run: Option<RunRef>,
     pub record: SessionRecord,
+    /// The sole waiting ask from this session's run, read independently
+    /// of the host record. Refuse duplicate waits or an unrelated run.
+    pub waiting: Option<Box<AskRow>>,
 }
 
 pub type Write<'a, T> = BoxFuture<'a, Result<T, StoreError>>;
@@ -166,26 +169,70 @@ pub trait IncidentStore: Send + Sync {
     fn pending(&self, after: Option<HostSessionId>, limit: usize) -> Write<'_, Vec<Pending>>;
 }
 
+fn setup(workstream: WorkstreamId) -> SessionSetup {
+    SessionSetup {
+        role: Role::Investigator,
+        cwd: "incident".into(),
+        model: None,
+        prompt: None,
+        budget_usd: None,
+        workstream: Some(workstream),
+        first: Turn::of("", TurnKind::Incident),
+        ends: Ends::Done,
+        // Legacy storage encoding only. No MCP run is registered.
+        proposes: crate::mcp::Proposes::Any,
+        thread: None,
+        nonce: None,
+    }
+}
+
+/// Even a bound record cannot carry a generic turn, process or tool.
+pub(super) fn valid_record(r: &SessionRecord) -> bool {
+    let Some(workstream) = &r.setup.workstream else {
+        return false;
+    };
+    let valid_state = match (&r.state, r.running_since) {
+        (
+            SessionState::Queued { .. }
+            | SessionState::Done { .. }
+            | SessionState::Stopped
+            | SessionState::Failed { retry: false, .. },
+            None,
+        )
+        | (SessionState::Working { doing: None }, Some(_)) => true,
+        (SessionState::NeedsYou { ask }, Some(_)) => {
+            let AskWhat::Permission(p) = &ask.what else {
+                return false;
+            };
+            p.always_allow.is_none()
+                && !p.tool.is_cut()
+                && p.tool.text == crate::McpTool::BridgeRequest.rule()
+                && matches!(&p.call, Call::Bridge { kind, .. }
+                    if kind.standard() == Some(armageddon_proto::StandardRequestKind::Search))
+        }
+        _ => false,
+    };
+    valid_state
+        && r.setup == setup(workstream.clone())
+        && r.ended_at.is_some() == r.state.ended()
+        && r.cost_micros.unwrap_or(0) == 0
+        && !r.claude_started
+        && !r.cut_mid_turn
+        && !r.resumed_after_restart
+        && r.queued_turn.is_none()
+        && r.bridge_waits.is_empty()
+        && r.question.is_none()
+        && r.open_tools.is_empty()
+        && r.given_through.is_none()
+}
+
 impl Claim {
     pub fn record(&self) -> SessionRecord {
         let c = &self.candidate;
         SessionRecord {
             id: c.session.clone(),
             claude: c.claude.clone(),
-            setup: SessionSetup {
-                role: Role::Investigator,
-                cwd: "incident".into(),
-                model: None,
-                prompt: None,
-                budget_usd: None,
-                workstream: Some(self.workstream.clone()),
-                first: Turn::of("", TurnKind::Incident),
-                ends: Ends::Done,
-                // Legacy storage encoding only. No MCP run is registered.
-                proposes: crate::mcp::Proposes::Any,
-                thread: None,
-                nonce: None,
-            },
+            setup: setup(self.workstream.clone()),
             model: c.role.model.as_str().into(),
             state: SessionState::Queued {
                 why: Held::AtOnce,

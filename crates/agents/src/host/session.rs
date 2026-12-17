@@ -501,7 +501,7 @@ impl Task {
             };
             // The first receipt may have committed before the actor
             // got its id. Never let a generic command mutate that record.
-            if rec.setup.first.kind == TurnKind::Incident {
+            if rec.check_incident_marker(false).is_err() {
                 cmd.reply(Err(HostError::Conflict(
                     "this investigation cannot be resumed",
                 )));

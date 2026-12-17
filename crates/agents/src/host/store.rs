@@ -358,6 +358,26 @@ impl SessionRecord {
         self.setup.first.kind == TurnKind::Panel
     }
 
+    /// The private marker only. The writer determines ownership separately.
+    pub fn is_incident(&self) -> bool {
+        self.setup.first.kind == TurnKind::Incident
+    }
+
+    /// Compare the decoded host record with the durable incident binding
+    /// for this id from the same transaction, including on ended sessions.
+    pub fn check_incident_marker(&self, bound: bool) -> Result<(), StoreError> {
+        if self.is_incident() != bound
+            || self
+                .queued_turn
+                .as_ref()
+                .is_some_and(|t| t.kind == TurnKind::Incident)
+            || (bound && !super::incident::valid_record(self))
+        {
+            return Err(StoreError::Conflict("Inconsistent incident session".into()));
+        }
+        Ok(())
+    }
+
     /// The record as the store takes it: a record off NeedsYou names no question, since that
     /// move withdraws it.
     pub fn sealed(mut self) -> Self {
@@ -532,6 +552,8 @@ pub trait HostStore: Send + Sync {
 
     /// A new session's id (`ses_` and a ULID): the daemon makes its ids.
     fn new_id(&self) -> Result<HostSessionId, StoreError>;
+    /// Verify [SessionRecord::check_incident_marker] against ownership in
+    /// the same read. A missing marker must never turn a job into a chat.
     fn session(
         &self,
         id: HostSessionId,
@@ -558,7 +580,8 @@ pub trait HostStore: Send + Sync {
         n: u64,
         what: EntryWhat,
     ) -> BoxFuture<'_, Result<(), StoreError>>;
-    /// Every session that hasn't ended, for the restart.
+    /// Open sessions for generic restart. Reject any remaining incident
+    /// binding or marker after dedicated recovery.
     fn open_sessions(&self) -> BoxFuture<'_, Result<Vec<SessionRecord>, StoreError>>;
     /// The thread's current drafter:
     /// - a session with this thread that hasn't ended (Done, Failed and Stopped have);
@@ -591,7 +614,8 @@ pub trait HostStore: Send + Sync {
         at: Timestamp,
         next: Option<SessionRecord>,
     ) -> BoxFuture<'_, Result<AskChanges, StoreError>>;
-    /// At the daemon's start: every run under way ends, interrupted, and its waiting
+    /// After dedicated recovery, fail before writing if any incident is
+    /// outstanding. Every ordinary run under way ends, interrupted, and its waiting
     /// permission requests are withdrawn. The one call that may leave a session needing you
     /// for an ended ask: the restart rule moves it next.
     fn interrupt_runs(&self) -> BoxFuture<'_, Result<Interrupted, StoreError>>;

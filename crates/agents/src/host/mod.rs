@@ -365,6 +365,9 @@ impl Host {
         turn: Turn,
         given_through: i64,
     ) -> Result<(), HostError> {
+        if turn.kind == TurnKind::Incident {
+            return Err(HostError::Conflict("use the incident playbook"));
+        }
         self.command(id, |r| Cmd::More(turn, given_through, r))
             .await
     }

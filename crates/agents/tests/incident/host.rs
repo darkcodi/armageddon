@@ -282,7 +282,7 @@ impl IncidentStore for Writer {
                 if let Some(old) = &r.claim {
                     return Ok(Claimed::Existing(old.candidate.session.clone()));
                 }
-                self.memory.seed(claim.record());
+                self.memory.seed_incident(&claim);
                 r.claim = Some(claim.clone());
             }
             if self.mode == "caller" {
@@ -548,6 +548,12 @@ impl IncidentStore for Writer {
                 record,
                 claim: c,
                 run,
+                waiting: self
+                    .memory
+                    .asks()
+                    .into_iter()
+                    .find(|a| a.needs_you)
+                    .map(Box::new),
             }])
         })
     }
@@ -992,3 +998,6 @@ async fn missing_store_or_role_never_falls_back_to_a_model() {
         assert_eq!(w.launches.load(SeqCst), 0);
     }
 }
+
+#[path = "host/session.rs"]
+mod session;

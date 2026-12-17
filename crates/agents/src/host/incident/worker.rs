@@ -7,7 +7,7 @@ use crate::{
 };
 use armageddon_proto::local_api::agents::{
     Failure,
-    asks::{Answer, AskBrief, AskState, AskWhat, PermissionChoice},
+    asks::{Answer, AskBrief, AskState, PermissionChoice},
     settings::MAX_ROLE_AT_ONCE,
 };
 use std::{
@@ -145,6 +145,12 @@ async fn drive(
     let writer = shared.parts.store.incidents().ok_or_else(unavailable)?;
     let claim = match write(writer.claim(key.clone(), candidate.clone())).await? {
         Claimed::Existing(id) => {
+            let existing = write(shared.parts.store.session(id.clone()))
+                .await?
+                .ok_or_else(unavailable)?;
+            if existing.id != id || existing.check_incident_marker(true).is_err() {
+                return Err(unavailable());
+            }
             let _ = reply.send(Ok(id));
             return Ok(());
         }
@@ -156,6 +162,7 @@ async fn drive(
         record: claim.record(),
         claim,
         run: None,
+        waiting: None,
     };
     let admission = shared
         .parts
@@ -399,6 +406,7 @@ async fn finish(
         claim,
         run,
         mut record,
+        waiting: _,
     } = job;
     let now = shared.parts.wall.now();
     if let Some(since) = record.running_since.take() {
@@ -441,6 +449,29 @@ async fn finish(
 // The only possible records before finish are the untouched queued claim,
 // the working run and its permission wait. Reject mixed phases before writing.
 fn recoverable(p: &Pending) -> bool {
+    if p.record.check_incident_marker(true).is_err() {
+        return false;
+    }
+    match (&p.record.state, p.waiting.as_deref()) {
+        (SessionState::NeedsYou { ask }, Some(row)) => {
+            if row.id != ask.id
+                || row.what != ask.what
+                || !row.needs_you
+                || row.state != AskState::Waiting
+                || row.session != p.record.id
+                || row.role != p.claim.candidate.role.role
+                || row.workstream.as_ref().map(|w| &w.id) != Some(&p.claim.workstream)
+                || p.record.running_since.is_none_or(|at| row.asked_at < at)
+                || p.claim.mapping_revision.is_none()
+                || !matches!(&row.what, AskWhat::Permission(prompt)
+                    if matches!(&prompt.call, Call::Bridge { bridge, .. } if bridge == &p.claim.key.bridge))
+            {
+                return false;
+            }
+        }
+        (SessionState::NeedsYou { .. }, None) | (_, Some(_)) => return false,
+        (_, None) => {}
+    }
     let mut expected = p.claim.record();
     if let Some(run) = &p.run {
         let Some((id, ledger)) = run.0.split_once('/') else {
@@ -453,12 +484,6 @@ fn recoverable(p: &Pending) -> bool {
                 .is_none_or(|at| at < expected.started_at)
         {
             return false;
-        }
-        match &p.record.state {
-            SessionState::Working { doing: None } => {}
-            SessionState::NeedsYou { ask } if matches!(&ask.what, AskWhat::Permission(p) if p.always_allow.is_none()) =>
-                {}
-            _ => return false,
         }
         expected.state = p.record.state.clone();
         expected.running_since = p.record.running_since;

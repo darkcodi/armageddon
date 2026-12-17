@@ -7,6 +7,7 @@
 //! while the session needs you. The store's thread runs one job at a time, so nothing comes
 //! between the check and the write.
 
+mod incident;
 mod review;
 
 use armageddon_agents::host::store::Current;

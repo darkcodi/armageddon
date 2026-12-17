@@ -34,12 +34,17 @@ use armageddon_proto::{BridgeId, Timestamp};
 /// How far behind a bridge's runtime status puts it, and since when: the one mapping for core's
 /// lapses and the Inbox summary.
 ///
-/// - degraded, and blocked on the keyring: Degraded;
-/// - error, unreachable, exited, blocked otherwise (its token missing), and removing (a stuck
+/// - degraded, and waiting for the keyring: Degraded;
+/// - error, unreachable, exited, missing token or command secret, and removing (a stuck
 ///   removal needs the person): Failed;
 /// - needs_settings, starting, ok and stopped: not behind.
 pub const fn lag(status: &BridgeStatus) -> Option<(BridgeLag, Timestamp)> {
     match status {
+        BridgeStatus::Blocked {
+            since,
+            keyring: Some(armageddon_proto::local_api::KeyringFailure::Incomplete),
+            ..
+        } => Some((BridgeLag::Failed, *since)),
         BridgeStatus::Degraded { since, .. }
         | BridgeStatus::Blocked {
             since,

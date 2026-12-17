@@ -127,6 +127,10 @@ impl Bridge {
         let behind = bridge.coverage.stale + bridge.coverage.broken > 0;
         let health = match bridge.status {
             S::NeedsSettings { .. } => BridgeHealth::NeedsSettings,
+            S::Blocked {
+                keyring: Some(armageddon_proto::local_api::KeyringFailure::Incomplete),
+                ..
+            } => BridgeHealth::Failed,
             // It goes on by itself once the keyring opens: behind, as its line says.
             S::Blocked {
                 reason: armageddon_proto::local_api::bridges::BlockedReason::KeyringUnavailable,

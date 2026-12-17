@@ -460,6 +460,9 @@ pub enum KeyringFailure {
     /// The item couldn't be decoded. Regeneration can replace it only if the bridge
     /// needs no secret environment values and the keyring accepts the write.
     Unreadable,
+    /// A command variable marked secret has no value in the readable item.
+    /// Edit the connection to replace or remove the variable.
+    Incomplete,
     /// It failed another way.
     Failed,
     Other(String),
@@ -472,18 +475,20 @@ impl KeyringFailure {
             Self::NoAnswer => "no_answer",
             Self::Refused => "refused",
             Self::Unreadable => "unreadable",
+            Self::Incomplete => "incomplete",
             Self::Failed => "failed",
             Self::Other(value) => value,
         }
     }
 
     /// Every value but `Other`.
-    pub const KNOWN: [Self; 5] = [
+    pub const KNOWN: [Self; 6] = [
         Self::Absent,
         Self::NoAnswer,
         Self::Refused,
         Self::Unreadable,
         Self::Failed,
+        Self::Incomplete,
     ];
 }
 

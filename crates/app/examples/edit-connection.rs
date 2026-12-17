@@ -20,12 +20,17 @@ fn main() {
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
     let now = "2026-12-15T11:24:00Z";
-    let bridge = json!({"id":"confluence","name":"Confluence","enabled":false,"coverage":{"fresh":0,"stale":0,"broken":0,"archived":0},
+    let mut bridge = json!({"id":"confluence","name":"Confluence","enabled":false,"coverage":{"fresh":0,"stale":0,"broken":0,"archived":0},
         "registered_at":"2026-12-01T00:00:00Z",
         "status":{"state":"stopped","since":"2026-12-15T09:00:00Z"},
         "mode":{"mode":"command","program":"~/bin/confluence-bridge","args":["--site","acme.atlassian.net"],
             "env":[{"name":"CONFLUENCE_USER","value":"zed@example.invalid"},{"name":"CONFLUENCE_TOKEN","secret":true}]}
     });
+    if std::env::args().any(|arg| arg == "--incomplete") {
+        bridge["enabled"] = json!(true);
+        bridge["status"] = json!({"state":"blocked","since":now,
+            "reason":"keyring_unavailable","keyring":"incomplete"});
+    }
     fake.answer_with(
         "autonomy.get",
         Response::ok(0, &json!({"revision":"example","kinds":[],"overrides":[]})).unwrap(),

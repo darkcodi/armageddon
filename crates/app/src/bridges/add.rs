@@ -153,6 +153,7 @@ impl Field {
             KeyringFailure::NoAnswer => "The keyring didn't answer: unlock it, then Continue",
             KeyringFailure::Refused => "The keyring refused to keep the bridge's token",
             KeyringFailure::Unreadable => "The keyring gave back a token Armageddon can't read",
+            KeyringFailure::Incomplete => "Enter the missing secret or remove the variable",
             KeyringFailure::Failed | KeyringFailure::Other(_) => {
                 "The keyring couldn't keep the bridge's token"
             }

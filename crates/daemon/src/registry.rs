@@ -983,6 +983,10 @@ impl Registry {
             Some(BridgeError::TokenMissing | BridgeError::BadItem) => {
                 (Some(BlockedReason::TokenMissing), None)
             }
+            Some(BridgeError::SecretMissing(_)) => (
+                Some(BlockedReason::KeyringUnavailable),
+                Some(KeyringFailure::Incomplete),
+            ),
             Some(BridgeError::KeyringUnavailable(failure, _)) => (
                 Some(BlockedReason::KeyringUnavailable),
                 Some(failure.clone()),

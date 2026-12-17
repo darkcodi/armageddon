@@ -206,6 +206,10 @@ pub(super) fn keyring_words(
             "Token unreadable",
             "The keyring gave back a token Armageddon can't read",
         ),
+        K::Incomplete => (
+            "Secret missing",
+            "Secret missing. Edit the connection to replace or remove it.",
+        ),
         K::Failed | K::Other(_) => ("Keyring failed", "The keyring couldn't give its token"),
     })
 }
@@ -828,14 +832,19 @@ pub fn action(bridge: &Bridge) -> Option<Action> {
     }
 }
 
-/// Whether Restart is offered: a command bridge that is on and not being removed. An exit that
-/// waits for the person (78, a failed spawn) needs it; any other running state may.
+/// Offer Restart for an enabled command unless it's being removed or a
+/// required secret is known to be missing. Restart cannot supply a value.
 pub fn can_restart(bridge: &Bridge) -> bool {
     matches!(bridge.mode, Mode::Command(_))
         && bridge.enabled
         && !matches!(
             bridge.status,
-            BridgeStatus::Removing { .. } | BridgeStatus::Stopped { .. }
+            BridgeStatus::Removing { .. }
+                | BridgeStatus::Stopped { .. }
+                | BridgeStatus::Blocked {
+                    keyring: Some(KeyringFailure::Incomplete),
+                    ..
+                }
         )
 }
 

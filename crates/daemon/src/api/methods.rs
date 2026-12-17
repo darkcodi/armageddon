@@ -570,10 +570,7 @@ fn edit_error(error: RegistryError) -> ApiError {
                 "The connection changed. Reload it before editing.",
             )
         }
-        RegistryError::SecretMissing(_) => ApiError::new(
-            C::Unavailable,
-            "Re-enter missing secret values before saving.",
-        ),
+        RegistryError::SecretMissing(_) => incomplete_command(),
         RegistryError::TokenMissing(_) => ApiError::new(
             C::Unavailable,
             "Restore the missing keyring item before saving.",
@@ -589,6 +586,13 @@ fn edit_error(error: RegistryError) -> ApiError {
             "The connection edit could not be confirmed. Reload the bridge.",
         ),
     }
+}
+
+fn incomplete_command() -> ApiError {
+    ApiError::keyring(
+        armageddon_proto::local_api::KeyringFailure::Incomplete,
+        "A secret is missing. Edit the connection to replace or remove it.",
+    )
 }
 
 /// A registry error on the wire, for `method`: its code, and for a refusal the field's path; for
@@ -618,6 +622,7 @@ pub fn registry_error(method: &'static str) -> impl Fn(RegistryError) -> ApiErro
                 C::Conflict
             }
             RegistryError::Unknown(_) => C::NotFound,
+            RegistryError::SecretMissing(_) => return incomplete_command(),
             RegistryError::IncompleteSecrets | RegistryError::LostSecrets => {
                 let recovery = if matches!(e, RegistryError::IncompleteSecrets) {
                     RegenerationRecovery::ReenterSecrets
@@ -638,7 +643,6 @@ pub fn registry_error(method: &'static str) -> impl Fn(RegistryError) -> ApiErro
             ))
             | RegistryError::Disabled(_)
             | RegistryError::TokenMissing(_)
-            | RegistryError::SecretMissing(_)
             | RegistryError::Keyring(_)
             | RegistryError::KeyringTimeout
             | RegistryError::BadItem(_) => C::Unavailable,

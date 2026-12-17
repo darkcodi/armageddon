@@ -368,6 +368,7 @@ app's, except the bridge's own message `{msg}` and the problems in a refused hel
 | exited, starting again | the line | the line · starting again at 10:41 (within a minute, · starting again) | as its exit | – (it restarts by itself) |
 | exited, waiting for you | the line | the line | as its exit | Restart (page) |
 | blocked, token missing | ✕ Token missing | ✕ Its token is gone from the keyring | ✕ Couldn't connect to {name} / Its token is gone from the keyring | Regenerate…, through its dialog |
+| blocked, missing command secret | ✕ Secret missing | ✕ Secret missing. Edit the connection to replace or remove it. | ✕ Couldn't connect to {name} / Secret missing. Edit the connection to replace or remove it. | Edit… under Connection |
 | blocked, no keyring (absent) | ✕ No keyring | ✕ Armageddon can't reach the keyring, so it can't read its token | ✕ Couldn't connect to {name} / Armageddon can't reach the keyring, so it can't read its token | – |
 | blocked, keyring unreadable | ✕ Token unreadable | ✕ The keyring gave back a token Armageddon can't read | ✕ Couldn't connect to {name} / The keyring gave back a token Armageddon can't read | Regenerate…, through its dialog |
 | blocked, keyring failed or unknown | ✕ Keyring failed | ✕ The keyring couldn't give its token | ✕ Couldn't connect to {name} / The keyring couldn't give its token | – |

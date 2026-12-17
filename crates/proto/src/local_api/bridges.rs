@@ -255,6 +255,7 @@ pub enum BridgeStatus {
         reason: BlockedReason,
         /// `keyring_unavailable`: what the keyring did, as an error's `keyring` says it.
         /// `absent` has nothing to unlock; `refused` and `no_answer` wait for an unlock.
+        /// `incomplete` requires replacing or removing a missing command secret.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         keyring: Option<KeyringFailure>,
     },

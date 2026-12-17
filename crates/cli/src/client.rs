@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+use armageddon_proto::local_api::bridges::{BridgeList, ListBridges};
 use armageddon_proto::local_api::wire::{Incoming, ServerLine, encode_line, read_line};
 use armageddon_proto::local_api::{ApiError, Call, ClientHello, ClientKind, Request};
 use serde_json::Value;
@@ -119,6 +120,39 @@ impl Client {
         Ok((raw, typed))
     }
 
+    /// Only the bridges command tolerates a newer daemon's unknown health
+    /// failure. Validate the whole list, including every known failure, on
+    /// a copy. The original remains available for display and --json.
+    pub fn bridges(&mut self) -> Result<Value, Failure> {
+        let raw = self.call_raw(&ListBridges {})?;
+        let mut checked = raw.clone();
+        if let Some(rows) = checked.get_mut("bridges").and_then(Value::as_array_mut) {
+            for row in rows {
+                let Some(status) = row.get_mut("status") else {
+                    continue;
+                };
+                if status["state"] == "unreachable"
+                    && let Some(kind) = status["failure"]["kind"].as_str()
+                    && !matches!(
+                        kind,
+                        "connect"
+                            | "timeout"
+                            | "network"
+                            | "unauthorized"
+                            | "status"
+                            | "malformed"
+                            | "too_large"
+                    )
+                {
+                    status["failure"] = Value::Null;
+                }
+            }
+        }
+        serde_json::from_value::<BridgeList>(checked)
+            .map_err(|e| self.lost(format!("an answer armctl can't read: {e}")))?;
+        Ok(raw)
+    }
+
     fn call_raw<C: Call>(&mut self, params: &C) -> Result<Value, Failure> {
         let id = self.next;
         self.next += 1;
@@ -193,6 +227,47 @@ pub fn one_line(text: &str, width: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bridges_preserves_unknown_failures_on_the_wire_and_checks_everything_else() {
+        use serde_json::json;
+        let read = |result: &Value| {
+            let (socket, mut daemon) = UnixStream::pair().unwrap();
+            daemon
+                .write_all(&encode_line(&json!({"id":1,"result":result})).unwrap())
+                .unwrap();
+            daemon.shutdown(std::net::Shutdown::Write).unwrap();
+            Client {
+                socket: "test.sock".into(),
+                reader: BufReader::new(socket.try_clone().unwrap()),
+                writer: socket,
+                next: 1,
+                line: Vec::new(),
+            }
+            .bridges()
+        };
+        let at = "2026-12-16T10:00:00Z";
+        let mut reply = json!({"bridges":[{
+            "id":"hook","name":"Hook","enabled":true,"registered_at":at,
+            "mode":{"mode":"url","base_url":"http://127.0.0.1:47900"},
+            "coverage":{"fresh":0,"stale":0,"broken":0,"archived":0},
+            "status":{"state":"unreachable","since":at,"failures":3,
+                      "failure":{"kind":"future","extra":42}}
+        }]});
+        assert_eq!(read(&reply).unwrap(), reply);
+        let mut invalid = reply.clone();
+        invalid["bridges"][0]["enabled"] = json!("yes");
+        assert!(read(&invalid).is_err());
+        for bad in [
+            json!({"kind":"status"}),
+            json!({"kind":"status","status":70000}),
+            json!({"kind":7}),
+            json!({}),
+        ] {
+            reply["bridges"][0]["status"]["failure"] = bad;
+            assert!(read(&reply).is_err());
+        }
+    }
 
     #[test]
     fn a_time_is_printed_to_the_second() {

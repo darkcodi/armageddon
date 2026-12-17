@@ -133,3 +133,68 @@ async fn last_heard_from_is_the_latest_of_anything_the_bridge_said() {
     assert_eq!(time(&b["last_seen_at"]), Some(later), "{b}");
     e2e.stop().await;
 }
+
+/// Three manual health checks reach the same counter as periodic checks.
+/// Keep the clock still so the only HTTP calls are the ones we request.
+#[tokio::test(flavor = "multi_thread")]
+async fn armctl_bridges_explains_a_500_and_a_refused_connection() {
+    use crate::harness::armctl_out;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpSocket};
+
+    let timer = Arc::new(ManualTimer::new(Timestamp::now()));
+    let mut e2e = E2e::start_on(timer).await;
+    let mut api = e2e.api().await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Reserve the second port without listening. No other test can take it.
+    let unused = TcpSocket::new_v4().unwrap();
+    unused.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    for (id, addr) in [
+        ("broken", listener.local_addr().unwrap()),
+        ("silent", unused.local_addr().unwrap()),
+    ] {
+        let played = Played {
+            url: format!("http://{addr}"),
+            calls: Default::default(),
+        };
+        e2e.played(&mut api, id, &played).await;
+    }
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = BufReader::new((&mut socket).take(16 * 1024));
+            let mut line = String::new();
+            request.read_line(&mut line).await.unwrap();
+            assert!(line.starts_with("GET /v1/health "));
+            while line != "\r\n" {
+                line.clear();
+                assert_ne!(request.read_line(&mut line).await.unwrap(), 0);
+            }
+            socket.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        }
+    });
+    for (id, failure) in [
+        ("broken", json!({"kind":"status","status":500})),
+        ("silent", json!({"kind":"connect"})),
+    ] {
+        for _ in 0..3 {
+            api.ok("bridges.test", json!({"id":id})).await;
+        }
+        let bridge = api.ok("bridges.get", json!({"id":id})).await;
+        assert_eq!(bridge["status"]["state"], "unreachable");
+        assert_eq!(bridge["status"]["failure"], failure);
+    }
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .unwrap()
+        .unwrap();
+    let output = armctl_out(&e2e.socket(), &["bridges"]);
+    for (id, why) in [
+        ("broken", "Broken: it answered 500"),
+        ("silent", "Silent: nothing answers on its port"),
+    ] {
+        let line = output.lines().find(|l| l.starts_with(id)).unwrap();
+        assert!(line.contains("unreachable") && line.contains(why), "{line}");
+    }
+    e2e.stop().await;
+}

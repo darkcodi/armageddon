@@ -2,7 +2,7 @@
 
 use std::process::ExitCode;
 
-use armageddon_proto::local_api::bridges::ListBridges;
+use armageddon_proto::local_api::CallFailure;
 use serde_json::Value;
 
 use crate::client::{Failure, Target, one_line, print_json, when};
@@ -22,7 +22,7 @@ pub fn run(args: Args, before: &Target) -> ExitCode {
 }
 
 fn list(target: &Target) -> Result<(), Failure> {
-    let (raw, _) = target.connect()?.call(&ListBridges {})?;
+    let raw = target.connect()?.bridges()?;
     if target.json {
         print_json(&raw);
         return Ok(());
@@ -74,14 +74,17 @@ fn line(b: &Value) -> String {
     line
 }
 
-/// Why, as the status says: the bridge's own words; else the refused hello's first problem;
-/// else a token refused; else what the keyring did.
+/// The bridge's message, the failed check, a refused hello or the keyring.
+/// A future failure tag is arbitrary text. Never copy it to the terminal.
 fn why(status: &Value) -> Option<String> {
     if let Some(message) = status["message"].as_str() {
         return Some(message.to_owned());
     }
-    if status["failure"]["kind"] == "unauthorized" {
-        return Some("it refused the token".to_owned());
+    if !status["failure"].is_null() {
+        return Some(
+            serde_json::from_value::<CallFailure>(status["failure"].clone())
+                .map_or_else(|_| "health check failed".to_owned(), CallFailure::words),
+        );
     }
     if let Some(problem) = status["hello_refused"]["problems"].get(0) {
         let path = problem["path"].as_str().unwrap_or_default();
@@ -214,18 +217,28 @@ mod tests {
     }
 
     #[test]
-    fn a_token_refused_says_so_after_the_name() {
-        let b = json!({"id": "hook", "name": "Hook",
+    fn an_unreachable_bridge_says_why_after_the_name() {
+        let mut b = json!({"id": "hook", "name": "Hook",
                        "status": {"state": "unreachable", "since": "2026-12-16T10:00:00Z",
-                                  "failures": 3, "failure": {"kind": "unauthorized"}},
+                                  "failures": 3},
                        "coverage": {"fresh": 1, "stale": 0, "broken": 0, "archived": 0}});
-        assert!(
-            super::line(&b).starts_with(&format!(
-                "{:<20} {:<15} Hook: it refused the token",
-                "hook", "unreachable"
-            )),
-            "{}",
-            super::line(&b)
-        );
+        let prefix = format!("{:<20} {:<15} Hook", "hook", "unreachable");
+        assert_eq!(super::line(&b), format!("{prefix}  never heard"));
+        for (failure, words) in [
+            (json!({"kind":"unauthorized"}), "it refused the token"),
+            (json!({"kind":"status","status":503}), "it answered 503"),
+            (json!({"kind":"connect"}), "nothing answers on its port"),
+            (json!({"kind":"timeout"}), "it didn't answer in time"),
+            (json!({"kind":"network"}), "the connection broke"),
+            (json!({"kind":"malformed"}), "its answer wasn't valid"),
+            (json!({"kind":"too_large"}), "its answer was too large"),
+            (
+                json!({"kind":"future\n\x1b[31m\u{202e}armb_private"}),
+                "health check failed",
+            ),
+        ] {
+            b["status"]["failure"] = failure;
+            assert_eq!(super::line(&b), format!("{prefix}: {words}  never heard"));
+        }
     }
 }

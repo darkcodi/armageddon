@@ -594,6 +594,22 @@ pub enum CallFailure {
     TooLarge,
 }
 
+impl CallFailure {
+    /// Why a bridge is not answering, in the app and on an armctl line
+    /// (DESIGN, Bridge states).
+    pub fn words(self) -> String {
+        match self {
+            Self::Connect => "nothing answers on its port".into(),
+            Self::Timeout => "it didn't answer in time".into(),
+            Self::Network => "the connection broke".into(),
+            Self::Unauthorized => "it refused the token".into(),
+            Self::Status { status } => format!("it answered {status}"),
+            Self::Malformed => "its answer wasn't valid".into(),
+            Self::TooLarge => "its answer was too large".into(),
+        }
+    }
+}
+
 /// Why a line couldn't be read.
 #[derive(Debug, thiserror::Error)]
 pub enum LineError {

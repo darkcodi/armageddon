@@ -343,7 +343,7 @@ pub fn head_line(bridge: &Bridge, at: At) -> Line {
                 Some(CallFailure::Unauthorized) => {
                     format!("Refusing Armageddon's token since {since}")
                 }
-                Some(reason) => format!("Not answering since {since} · {}", failure_words(*reason)),
+                Some(reason) => format!("Not answering since {since} · {}", reason.words()),
                 None => format!("Not answering since {since}"),
             };
             Line::new(G::Failed, words)
@@ -839,18 +839,6 @@ pub fn can_restart(bridge: &Bridge) -> bool {
         )
 }
 
-fn failure_words(failure: CallFailure) -> String {
-    match failure {
-        CallFailure::Connect => "nothing answers on its port".into(),
-        CallFailure::Timeout => "it didn't answer in time".into(),
-        CallFailure::Network => "the connection broke".into(),
-        CallFailure::Unauthorized => "it refused the token".into(),
-        CallFailure::Status { status } => format!("it answered {status}"),
-        CallFailure::Malformed => "its answer wasn't valid".into(),
-        CallFailure::TooLarge => "its answer was too large".into(),
-    }
-}
-
 /// Test's result, for the head line (DESIGN, Bridge states: Test). A call the daemon couldn't
 /// make, or answered with an error, is "Can't test it now".
 pub fn tested<E>(result: &Result<TestResult, E>) -> Line {
@@ -862,7 +850,7 @@ pub fn tested<E>(result: &Result<TestResult, E>) -> Line {
             let why = match failure {
                 CallFailure::Connect => "couldn't reach it".to_string(),
                 CallFailure::Timeout => "no answer in time".into(),
-                other => failure_words(*other),
+                other => other.words(),
             };
             Line::new(Glyph::Failed, format!("Test failed: {why}"))
         }

@@ -626,7 +626,12 @@ fn delays(log: &[LogLine]) -> Vec<i64> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn restarts_back_off_to_the_cap() {
-    let f = fixture(quick());
+    // Keep the production reset interval outside the ten-second observation window.
+    // A slow exit should not turn this into the separate long-run reset test.
+    let f = fixture(Timing {
+        backoff: Backoff::new(ms(20), ms(160), Duration::from_secs(600)),
+        ..quick()
+    });
     f.sup.start(sh("slack", "exit 1")).unwrap();
     let log = log_until(&f.sup, "slack", |l| delays(l).len() >= 6).await;
     f.sup

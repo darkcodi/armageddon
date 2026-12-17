@@ -50,6 +50,12 @@ enum Step {
     Emit(Value),
     /// Exercise the actual armctl relay as a direct child (Dana e2e).
     Propose(Value),
+    /// A search goes over the same relay, but only after an explicit grant.
+    Search {
+        id: String,
+        input: Value,
+        expect: Decision,
+    },
     /// A line on stdout as it is.
     Raw(String),
     /// A line on stderr.
@@ -65,6 +71,13 @@ enum Step {
     Exit(u8),
     /// Sleeps until killed.
     Hang,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Decision {
+    Allow,
+    Deny,
 }
 
 fn main() -> ExitCode {
@@ -377,12 +390,53 @@ impl Fake {
         }
     }
 
+    fn relay(&mut self) -> Res<&mut Relay> {
+        if self.relay.is_none() {
+            self.relay = Some(connect(&self.log)?);
+        }
+        self.relay.as_mut().ok_or_else(|| "missing relay".into())
+    }
+
+    fn search(&mut self, id: &str, input: &Value, expect: &Decision) -> Res<()> {
+        if input["kind"] != "search" {
+            return Err("expected search input".into());
+        }
+        self.relay()?;
+        self.emit(&json!({
+            "type":"control_request", "request_id":id,
+            "request":{"subtype":"can_use_tool","tool_use_id":id,
+                "tool_name":"mcp__armageddon__bridge_request","input":input}
+        }))?;
+        let reply = self
+            .wait_for("control_response")?
+            .ok_or("no permission answer")?;
+        let envelope = &reply["response"];
+        if envelope["subtype"] != "success" || envelope["request_id"] != id {
+            return Err("unexpected permission response".into());
+        }
+        let answer = &envelope["response"];
+        match (expect, answer["behavior"].as_str()) {
+            (Decision::Deny, Some("deny")) => Ok(()),
+            (Decision::Allow, Some("allow")) if answer["updatedInput"] == *input => {
+                self.relay()?.exchange(json!({
+                    "jsonrpc":"2.0","id":id,"method":"tools/call",
+                    "params":{"name":"bridge_request","arguments":input}
+                }))
+            }
+            _ => Err("unexpected search decision or input".into()),
+        }
+    }
+
     /// Plays steps; `Some(code)` when the process is to exit.
     fn steps(&mut self, steps: &[Step]) -> Res<Option<u8>> {
         for step in steps {
             match step {
                 Step::Emit(v) => self.emit(v)?,
-                Step::Propose(v) => self.relay = Some(propose(&self.log, v)?),
+                Step::Propose(v) => self.relay()?.exchange(json!({
+                    "jsonrpc":"2.0","id":2,"method":"tools/call",
+                    "params":{"name":"propose_action","arguments":v}
+                }))?,
+                Step::Search { id, input, expect } => self.search(id, input, expect)?,
                 Step::Raw(s) => self.raw(s)?,
                 Step::Stderr(s) => eprintln!("{s}"),
                 Step::StderrBytes(n) => {
@@ -429,16 +483,19 @@ impl Fake {
 
 // Keep the MCP connection until Claude's own stdin closes. A relay exiting
 // while Claude is running is a tools-lost failure in the real host.
-struct Relay(std::process::Child);
+struct Relay {
+    child: std::process::Child,
+    out: BufReader<std::process::ChildStdout>,
+}
 
 impl Drop for Relay {
     fn drop(&mut self) {
-        drop(self.0.stdin.take());
-        let _ = self.0.wait();
+        drop(self.child.stdin.take());
+        let _ = self.child.wait();
     }
 }
 
-fn propose(log: &Path, arguments: &Value) -> Res<Relay> {
+fn connect(log: &Path) -> Res<Relay> {
     use std::os::unix::fs::PermissionsExt;
     use std::process::{Command, Stdio};
     let args: Vec<_> = std::env::args().collect();
@@ -476,35 +533,20 @@ fn propose(log: &Path, arguments: &Value) -> Res<Relay> {
     {
         return Err("unexpected launch".into());
     }
-    let mut relay = Relay(
-        Command::new(command)
-            .args(relay_args)
-            .env_clear()
-            .env("ARMAGEDDON_MCP_SECRET", secret)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()?,
-    );
-    #[cfg(target_os = "linux")]
-    let relay_pid = relay.0.id();
-    let mut out = BufReader::new(relay.0.stdout.take().ok_or("no relay output")?);
-    let input = relay.0.stdin.as_mut().ok_or("no relay input")?;
-    let mut exchange = |request: Value| -> Res<()> {
-        writeln!(input, "{request}")?;
-        if let Some(id) = request.get("id") {
-            let mut line = String::new();
-            out.read_line(&mut line)?;
-            let answer: Value = serde_json::from_str(&line)?;
-            if answer["id"] != *id
-                || answer["result"].is_null()
-                || answer["result"]["isError"] == true
-            {
-                return Err("relay refused request".into());
-            }
-        }
-        Ok(())
+    let mut child = Command::new(command)
+        .args(relay_args)
+        .env_clear()
+        .env("ARMAGEDDON_MCP_SECRET", secret)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    let mut relay = Relay {
+        out: BufReader::new(child.stdout.take().ok_or("no relay output")?),
+        child,
     };
-    exchange(
+    #[cfg(target_os = "linux")]
+    let relay_pid = relay.child.id();
+    relay.exchange(
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
     )?;
     #[cfg(target_os = "linux")]
@@ -521,9 +563,26 @@ fn propose(log: &Path, arguments: &Value) -> Res<Relay> {
     if mcp.try_exists()? || !settings.is_file() || fs::read_to_string(settings)?.contains(secret) {
         return Err("incorrect config lifetime".into());
     }
-    exchange(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
-    exchange(json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
-        "params":{"name":"propose_action","arguments":arguments}}))?;
+    relay.exchange(json!({"jsonrpc":"2.0","method":"notifications/initialized"}))?;
     fs::write(log.join("checked"), settings.as_os_str().as_encoded_bytes())?;
     Ok(relay)
+}
+
+impl Relay {
+    fn exchange(&mut self, request: Value) -> Res<()> {
+        let input = self.child.stdin.as_mut().ok_or("no relay input")?;
+        writeln!(input, "{request}")?;
+        if let Some(id) = request.get("id") {
+            let mut line = String::new();
+            self.out.read_line(&mut line)?;
+            let answer: Value = serde_json::from_str(&line)?;
+            if answer["id"] != *id
+                || answer["result"].is_null()
+                || answer["result"]["isError"] == true
+            {
+                return Err("relay refused request".into());
+            }
+        }
+        Ok(())
+    }
 }

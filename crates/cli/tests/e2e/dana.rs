@@ -19,12 +19,20 @@ use crate::harness::{Api, E2e, Played, armctl};
 use crate::m4::{get, key_of};
 use crate::relay::Relay;
 
+mod permission;
+
 const MESSAGE: &str = "slack:msg:C0123:1734259200.000100";
 const THREAD: &str = "slack:msg:C0123:1734259000.000050";
 const TEXT: &str = "@zzz can you look at PAY-42 before the release?";
 const RECEIPT: &str = "slack:msg:C0123:1734260714.000300";
 
 type Env = Vec<(OsString, OsString)>;
+
+fn mention() -> Value {
+    json!({"id":MESSAGE,"kind":"message.mention","scope":"mentions","subject":THREAD,
+        "occurred_at":jiff::Timestamp::now().to_string(),"mentions_me":true,
+        "text":TEXT,"actor":{"id":"dana","name":"Dana"}})
+}
 
 fn environment(e: &E2e, config: PathBuf) -> Env {
     let home = e.path("home");
@@ -42,16 +50,29 @@ fn environment(e: &E2e, config: PathBuf) -> Env {
     ]
 }
 
+fn scripted(e: &E2e, steps: &Value) -> (PathBuf, Env) {
+    let script = e.path("script.json");
+    fs::write(&script, steps.to_string()).unwrap();
+    let config = e.path("config");
+    fs::create_dir(&config).unwrap();
+    let mut env = environment(e, config);
+    env.push(("FAKE_CLAUDE_SCRIPT".into(), script.into()));
+    env.push(("FAKE_CLAUDE_LOG".into(), e.path("log").into()));
+    (PathBuf::from(env!("CARGO_BIN_EXE_armctl-fake-claude")), env)
+}
+
+fn recorded_bridge() -> (Played, Relay) {
+    let mut bridge = Played::start();
+    let port = reqwest::Url::parse(&bridge.url).unwrap().port().unwrap();
+    let calls = Relay::start(port);
+    bridge.url = format!("http://127.0.0.1:{}", calls.port);
+    (bridge, calls)
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn dana_scripted() {
     let mut e = E2e::prepare(Arc::new(SystemTimer));
-    let script = e.path("script.json");
     let log = e.path("log");
-    let config = e.path("config");
-    fs::create_dir(&config).unwrap();
-    let mut env = environment(&e, config);
-    env.push(("FAKE_CLAUDE_SCRIPT".into(), script.clone().into()));
-    env.push(("FAKE_CLAUDE_LOG".into(), log.clone().into()));
     let draft = json!({"bridge":"slack","kind":"message.reply",
         "payload":{"in":MESSAGE,"text":"I'll take a look."},"why_now":"Dana asked.",
         "sources":[{"bridge":"slack","id":MESSAGE}]});
@@ -66,12 +87,8 @@ async fn dana_scripted() {
         "turns":[[{"propose":draft},{"emit":{"type":"result","subtype":"success",
             "is_error":false,"total_cost_usd":0.001,"session_id":"$SESSION","result":"Drafted."}}]]
     });
-    fs::write(script, script_json.to_string()).unwrap();
-    let program = PathBuf::from(env!("CARGO_BIN_EXE_armctl-fake-claude"));
-    let mut bridge = Played::start();
-    let port = reqwest::Url::parse(&bridge.url).unwrap().port().unwrap();
-    let calls = Relay::start(port);
-    bridge.url = format!("http://127.0.0.1:{}", calls.port);
+    let (program, env) = scripted(&e, &script_json);
+    let (bridge, calls) = recorded_bridge();
     let reply = check(&mut e, &bridge, program, env, Duration::from_secs(45)).await;
     assert_eq!(reply["action"]["payload"], draft["payload"]);
     assert!(
@@ -270,13 +287,7 @@ async fn dana_live() {
     .await;
 }
 
-async fn check(
-    e: &mut E2e,
-    bridge: &Played,
-    program: PathBuf,
-    env: Env,
-    timeout: Duration,
-) -> Value {
+async fn boot(e: &mut E2e, program: PathBuf, env: Env) {
     let launcher = test_launcher(e.path("m"), armctl().into(), e.socket());
     e.boot_with_agents(Config::Injected(Box::new(move |gov| Drivers {
         runtime: Arc::new(GovernedRuntime::new(
@@ -290,6 +301,16 @@ async fn check(
         launcher,
     })))
     .await;
+}
+
+async fn check(
+    e: &mut E2e,
+    bridge: &Played,
+    program: PathBuf,
+    env: Env,
+    timeout: Duration,
+) -> Value {
+    boot(e, program, env).await;
     let mut api = e.api().await;
     api.ok(
         "bridges.register",
@@ -310,13 +331,10 @@ async fn check(
         api.ok("autonomy.get", json!({})).await["kinds"],
         json!([{"bridge":"slack","kind":"message.reply","level":"ask"}])
     );
-    let event = json!({"id":MESSAGE,"kind":"message.mention","scope":"mentions","subject":THREAD,
-        "occurred_at":jiff::Timestamp::now().to_string(),"mentions_me":true,
-        "text":TEXT,"actor":{"id":"dana","name":"Dana"}});
     let mut inbox = e.api().await;
     inbox.ok("subscribe", json!({"topic":"inbox"})).await;
     let (status, body) = e
-        .push(token, "/v1/events", &json!({"events":[event]}))
+        .push(token, "/v1/events", &json!({"events":[mention()]}))
         .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["accepted"], 1);
@@ -385,13 +403,17 @@ fn action_posts(bridge: &Played) -> usize {
         .count()
 }
 
-fn nothing_sent(e: &E2e, bridge: &Played) {
-    assert_eq!(action_posts(bridge), 0);
-    let db = rusqlite::Connection::open_with_flags(
+fn read_db(e: &E2e) -> rusqlite::Connection {
+    rusqlite::Connection::open_with_flags(
         e.data().join("armageddon.db"),
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
-    .unwrap();
+    .unwrap()
+}
+
+fn nothing_sent(e: &E2e, bridge: &Played) {
+    assert_eq!(action_posts(bridge), 0);
+    let db = read_db(e);
     for table in ["approvals", "actions", "action_calls"] {
         let count: i64 = db
             .query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))

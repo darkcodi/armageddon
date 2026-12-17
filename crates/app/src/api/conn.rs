@@ -182,7 +182,7 @@ fn write_loop(mut stream: UnixStream, lines: flume::Receiver<Vec<u8>>) {
 
 #[cfg(test)]
 mod tests {
-    use std::io::{BufRead as _, BufReader as StdBufReader};
+    use std::io::{BufRead as _, BufReader as StdBufReader, Write};
     use std::time::Instant;
 
     use super::*;
@@ -286,22 +286,20 @@ mod tests {
         drop(feeder.join().unwrap());
     }
 
-    #[test]
-    fn a_slow_app_fills_the_socket_not_the_memory() {
-        let (_conn, events, mut daemon) = pair(8);
-        daemon
-            .set_write_timeout(Some(Duration::from_millis(500)))
-            .unwrap();
-        let push =
-            b"{\"topic\":\"bridges\",\"seq\":1,\"data\":{\"change\":\"removed\",\"id\":\"a\"}}\n";
-        // The app reads nothing: the daemon's writes stop once the queue, the reader's buffer
-        // and the socket are full, long before 64 MiB.
+    /// Writes `line` until the other end stops taking it (the send timeout runs out) or 64 MiB
+    /// went in, and says how much did.
+    ///
+    /// A socket call with a timeout fails with EINTR when a signal handler runs, whatever
+    /// SA_RESTART says (signal(7)), and a test binary has handlers once any test spawns a child
+    /// through tokio: an interrupted write is tried again.
+    fn until_full(daemon: &mut impl Write, line: &[u8]) -> usize {
         let cap = 64 * 1024 * 1024;
         let started = Instant::now();
         let mut written = 0usize;
         while written < cap && started.elapsed() < Duration::from_secs(20) {
-            match daemon.write(push) {
+            match daemon.write(line) {
                 Ok(n) => written += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                 Err(e) => {
                     assert!(
                         matches!(
@@ -314,6 +312,42 @@ mod tests {
                 }
             }
         }
+        written
+    }
+
+    /// A signal in the middle of filling the socket doesn't end the fill, or the test.
+    #[test]
+    fn an_interrupted_write_is_tried_again() {
+        struct Signalled(Vec<io::Result<usize>>);
+        impl Write for Signalled {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                self.0.remove(0)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut daemon = Signalled(vec![
+            Ok(10),
+            Err(io::ErrorKind::Interrupted.into()),
+            Ok(10),
+            Err(io::ErrorKind::WouldBlock.into()),
+        ]);
+        assert_eq!(until_full(&mut daemon, b"0123456789"), 20);
+        assert!(daemon.0.is_empty());
+    }
+
+    #[test]
+    fn a_slow_app_fills_the_socket_not_the_memory() {
+        let (_conn, events, mut daemon) = pair(8);
+        daemon
+            .set_write_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let push =
+            b"{\"topic\":\"bridges\",\"seq\":1,\"data\":{\"change\":\"removed\",\"id\":\"a\"}}\n";
+        // The app reads nothing: the daemon's writes stop once the queue, the reader's buffer
+        // and the socket are full, long before 64 MiB.
+        let written = until_full(&mut daemon, push);
         assert!(written < 8 * 1024 * 1024, "{written} bytes went in");
         assert_eq!(events.len(), 8, "the queue holds its capacity and no more");
         // And it flows again once the app reads.

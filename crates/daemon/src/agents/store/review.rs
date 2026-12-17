@@ -339,7 +339,6 @@ impl ReviewStore for Writer {
                         executor.carry(result.executed);
                         if !result.proposals.is_empty() {
                             changes.proposals();
-                            changes.workstreams();
                         }
                         for id in result.proposals {
                             // A new countdown arms a wake, without a state

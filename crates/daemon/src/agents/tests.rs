@@ -575,3 +575,14 @@ async fn a_marker_without_a_review_binding_cannot_be_recovered() {
     drop((handle, store));
     thread.join();
 }
+
+#[test]
+fn production_and_the_scripted_review_host_both_consume_ready_requests() {
+    use super::Config;
+
+    assert!(Config::Production.review_sessions());
+    assert!(
+        Config::InjectedReview(Box::new(|_| panic!("unexpected driver start"))).review_sessions()
+    );
+    assert!(!Config::Injected(Box::new(|_| panic!("unexpected driver start"))).review_sessions());
+}

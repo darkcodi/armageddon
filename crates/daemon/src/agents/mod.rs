@@ -50,6 +50,12 @@ pub enum Config {
     InjectedReview(Box<dyn FnOnce(Governor) -> Drivers + Send>),
 }
 
+impl Config {
+    fn review_sessions(&self) -> bool {
+        matches!(self, Self::Production | Self::InjectedReview(_))
+    }
+}
+
 pub struct Drivers {
     pub runtime: Arc<dyn Admit>,
     pub inference: Arc<dyn Inference>,
@@ -83,7 +89,7 @@ impl Agents {
         clock: Arc<dyn Clock>,
     ) -> Result<Option<Self>, String> {
         let links = registry.links().clone();
-        let enable_review = matches!(config, Config::InjectedReview(_));
+        let enable_review = config.review_sessions();
         let make: Box<dyn FnOnce(Governor) -> Drivers + Send> = match config {
             Config::Production => {
                 let Some(program) = launch::discover() else {

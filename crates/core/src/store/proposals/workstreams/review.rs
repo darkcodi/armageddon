@@ -74,6 +74,7 @@ const HUMAN: &str = "SELECT e.link_source,e.change_seq,e.id FROM events e
  JOIN bridges b ON b.bridge_id=e.bridge_id AND b.link_source=e.link_source
  JOIN hellos h ON h.bridge_id=b.bridge_id
  WHERE e.rowid=?1 AND e.deleted=0 AND e.kind='change.commented' AND b.removing=0
+ AND e.bridge_id=?2 AND e.subject=?3 AND e.occurred_at>=?4
  AND NOT EXISTS(SELECT 1 FROM awaiting_hello WHERE bridge_id=b.bridge_id)
  AND json_extract(e.event,'$.actor.id') IS NOT NULL
  AND json_extract(e.event,'$.actor.id') IS NOT json_extract(h.hello,'$.account.id')
@@ -81,10 +82,21 @@ const HUMAN: &str = "SELECT e.link_source,e.change_seq,e.id FROM events e
  AND coalesce(json_extract(e.event,'$.actor.is_bot'),0)=0
  AND NOT EXISTS(SELECT 1 FROM action_results WHERE event=e.rowid)";
 
-fn human(conn: &Connection, rowid: i64) -> Result<Option<(Vec<u8>, i64, String)>, StoreError> {
+// A bridge can refresh the subject, actor and source timestamp without
+// changing the event revision. Re-read those even on a matching sequence.
+fn human(
+    conn: &Connection,
+    rowid: i64,
+    bridge: &BridgeId,
+    subject: &Ref,
+    since: i64,
+) -> Result<Option<(Vec<u8>, i64, String)>, StoreError> {
     Ok(conn
         .prepare_cached(HUMAN)?
-        .query_row([rowid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .query_row(
+            params![rowid, bridge.as_str(), subject.as_str(), since],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
         .optional()?)
 }
 
@@ -108,7 +120,7 @@ pub(super) fn arrived(
     if event.kind.as_str() != "change.commented" {
         return Ok(());
     }
-    let Some((source, seq, id)) = human(conn, rowid)? else {
+    let Some((source, seq, id)) = human(conn, rowid, bridge, &event.subject, i64::MIN)? else {
         return Ok(());
     };
     let occurred = super::super::ns(event.occurred_at)?;
@@ -197,7 +209,7 @@ pub(in crate::store::proposals) fn succeeded(
         at, expiry, bridge.as_str(), source, posted, key.as_str()
     ])?;
     if let Some(rowid) = candidate
-        && let Some((current, change, event)) = human(conn, rowid)?
+        && let Some((current, change, event)) = human(conn, rowid, &bridge, &watch.subject, posted)?
         && current == source
         && Some(change) == seq
         && receipt.as_ref() != Some(&event)

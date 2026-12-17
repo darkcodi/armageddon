@@ -12,7 +12,7 @@
 //!   that matches it by the same exact refs, and ends at [`WATCH_LIFE`] with none. Only an event
 //!   the store didn't have when the watch was made fires it, one the person hadn't seen, however
 //!   late its bridge brings it; history brought later (a scan's backfill) doesn't: see
-//!   [`matches`].
+//!   [`matches`]. Review watches require the original bridge registration and change (see [`review`]).
 //! - **A deferral comes back.** Until a time: at that time. Until something happens: when its
 //!   watch fires, or after [`WATCH_LIFE`]. It keeps the latest revision, its outcome and any
 //!   draft. Its return never approves, sends or adds an Activity item.
@@ -760,8 +760,11 @@ impl Store {
             params.state,
             WorkstreamState::Done | WorkstreamState::Archived
         ) {
-            tx.prepare_cached("UPDATE watches SET ended='withdrawn',ended_at=?2 WHERE workstream_id=?1 AND ended IS NULL AND review_bridge IS NOT NULL")?
-              .execute(params![params.id.as_str(),now_ns(now)?])?;
+            tx.prepare_cached(
+                "UPDATE watches SET ended='withdrawn',ended_at=?2
+                 WHERE workstream_id=?1 AND ended IS NULL AND review_bridge IS NOT NULL",
+            )?
+            .execute(params![params.id.as_str(), now_ns(now)?])?;
         }
         let mut head =
             read::head(&tx, &params.id)?.ok_or_else(|| StoreError::decode("workstream", "gone"))?;

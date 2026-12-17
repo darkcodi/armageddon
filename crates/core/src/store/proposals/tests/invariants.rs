@@ -5,15 +5,14 @@
 use std::collections::HashSet;
 
 use armageddon_proto::local_api::proposals::{
-    ApproveGroup, ConfirmedBy, Defer, DeferProposal, DismissProposal, RejectProposal,
-    RestoreProposal, SaveDraft,
+    ApproveGroup, Defer, DeferProposal, DismissProposal, RejectProposal, RestoreProposal, SaveDraft,
 };
 use armageddon_proto::local_api::{ProposalState, StateName};
-use armageddon_proto::{ActionRequest, IdempotencyKey, jcs};
+use armageddon_proto::{ActionRequest, ActionStatus, ErrorCode, ErrorDetail, IdempotencyKey, jcs};
 use proptest::prelude::*;
 
 use super::*;
-use crate::effects::Effect;
+use crate::effects::{Effect, Pushed};
 
 #[derive(Clone, Debug)]
 enum Op {
@@ -49,11 +48,11 @@ enum Op {
     Restore {
         p: usize,
     },
-    /// The executor's outcome, standing in: a send in flight fails.
+    /// The bridge reports a failure.
     Fail {
         p: usize,
     },
-    /// The executor's deadline, standing in: a send in flight expires.
+    /// The bridge rejected a send past its deadline.
     Expire {
         p: usize,
     },
@@ -234,20 +233,29 @@ impl Run {
             }
             Op::Fail { p } | Op::Expire { p } => {
                 let Some(id) = self.pick(*p) else { return };
-                if let ProposalState::Sending { approval, .. } = get(&self.store, &id).brief.state {
-                    let state = match op {
-                        Op::Fail { .. } => ProposalState::Failed {
-                            approval,
-                            at: now.into(),
-                            error: None,
-                            confirmed: ConfirmedBy::Bridge,
-                        },
-                        _ => ProposalState::Expired {
-                            approval,
-                            at: now.into(),
-                        },
+                let brief = get(&self.store, &id).brief;
+                if let ProposalState::Sending { approval, .. } = brief.state {
+                    let What::Action(action) = brief.what else {
+                        panic!()
                     };
-                    force(&mut self.store, &id, &state, now);
+                    // Restore reads the action itself. Keep it and its card in sync
+                    // by settling the actual reservation through the executor.
+                    let key = &approval.idempotency_key;
+                    let outcome = match op {
+                        Op::Fail { .. } => super::results::outcome(key, ActionStatus::Failed, now),
+                        _ => {
+                            let mut expired =
+                                super::results::outcome(key, ActionStatus::Rejected, now);
+                            expired.error = Some(ErrorDetail::new(ErrorCode::Expired, "deadline"));
+                            expired
+                        }
+                    };
+                    let (pushed, out) = self
+                        .store
+                        .outcome_pushed(&action.bridge, outcome, now)
+                        .unwrap();
+                    assert_eq!(pushed, Pushed::Recorded);
+                    assert!(out.effects.is_empty());
                 }
                 return;
             }
@@ -356,6 +364,10 @@ impl Run {
                 .unwrap();
             assert_eq!(revision, approval.revision, "{:?}", state.name());
             assert_ne!(state.name(), StateName::Pending);
+            assert_eq!(
+                self.store.action_state(&approval.idempotency_key).unwrap(),
+                Some(state)
+            );
         }
     }
 }

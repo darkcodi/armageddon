@@ -579,3 +579,6 @@ fn changed_facts_or_a_different_call_cannot_reuse_the_authorized_search() {
         ));
     }
 }
+
+#[path = "incident/draft.rs"]
+mod draft;

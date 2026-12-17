@@ -1,6 +1,12 @@
 //! Offline Splunk evidence. An alert is an observation at a time. Its
 //! narrative, scan coverage and separately searched samples stay distinct.
-//! Nothing here selects a destination, authorizes a read or drafts a post.
+//! A local draft requires a configured route. Nothing authorizes a read or send.
+
+mod draft;
+pub use draft::{
+    Channel, ConfiguredRoute, Destination, DraftBasis, DraftError, IncidentDraft, SavedSearch,
+    SavedSeries, Unit, draft,
+};
 
 use std::{borrow::Cow, collections::HashSet};
 

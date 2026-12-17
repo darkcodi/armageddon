@@ -1272,9 +1272,27 @@ BEGIN
     ON CONFLICT (bridge_id) DO UPDATE SET last_change = excluded.last_change;
 END;
 
+-- V17 retained events even when their registration was gone. Fence off all
+-- such sequences, including for contexts created after a future re-add.
+-- For a present registration we only know the clock. A revision strictly
+-- before registration might have been refreshed later without a new seq.
+INSERT INTO attention_detached (bridge_id, last_change)
+SELECT e.bridge_id, max(e.change_seq) FROM events e
+LEFT JOIN bridges b ON b.bridge_id = e.bridge_id AND b.removing = 0
+WHERE b.bridge_id IS NULL OR e.revised_at < b.created_at
+GROUP BY e.bridge_id;
+
+-- Clock order need not match sequence order. Preserve current events below
+-- the barrier as well as genuine duplicates reported by this registration.
+INSERT INTO attention_refreshed (bridge_id, event_id)
+SELECT e.bridge_id, e.id FROM attention_detached d
+JOIN bridges b ON b.bridge_id = d.bridge_id AND b.removing = 0
+JOIN events e ON e.bridge_id = d.bridge_id AND e.change_seq <= d.last_change
+WHERE max(e.received_at, e.revised_at, e.seen_at) >= b.created_at;
+
 -- As in proposals.get, a manual edit inherits the last revision with context.
--- V17 has no cross-bridge removal history. Exclude evidence predating the
--- registration still on file. Future removals use the cascade and change seq.
+-- Apply the same source test as a new packet, and never reattach a packet
+-- that predates this registration. Future removals use the cascade and seq.
 INSERT INTO attention_sources (proposal_id, position, bridge_id, event_id)
 SELECT p.id, j.key, b.bridge_id, e.id FROM proposals p
 JOIN revisions r ON r.proposal_id = p.id AND r.n =
@@ -1283,5 +1301,8 @@ JOIN revisions r ON r.proposal_id = p.id AND r.n =
 JOIN json_each(r.context, '$.events') j
 JOIN bridges b ON b.bridge_id = json_extract(j.value, '$.bridge') AND b.removing = 0
 JOIN events e ON e.bridge_id = b.bridge_id AND e.id = json_extract(j.value, '$.event.id')
-WHERE p.orphaned = 0 AND r.created_at >= b.created_at AND e.revised_at >= b.created_at;
+LEFT JOIN attention_detached d ON d.bridge_id = e.bridge_id
+LEFT JOIN attention_refreshed f ON f.bridge_id = e.bridge_id AND f.event_id = e.id
+WHERE p.orphaned = 0 AND r.created_at >= b.created_at
+  AND (e.change_seq > coalesce(d.last_change, 0) OR f.event_id IS NOT NULL);
 "#;

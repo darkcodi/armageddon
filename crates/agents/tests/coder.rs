@@ -535,3 +535,6 @@ fn jobs_are_one_bounded_set_and_reads_have_a_byte_limit() {
         assert_eq!(s.select().err(), Some(Error::Limit));
     }
 }
+
+#[path = "coder/plan.rs"]
+mod plan;

@@ -3,6 +3,8 @@
 //! Agreement at an observed head cannot establish that this is the latest
 //! pipeline, authorize a run or establish authority over a repository.
 
+pub mod plan;
+
 use armageddon_proto::{
     BranchName, BridgeId, CommitSha, EventId, FieldString, FieldValue, Fields, OpaqueId, Ref,
     RequestCall, RequestId, RequestOutcome, ScopeId, StandardEventKind, StandardRequestKind,

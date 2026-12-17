@@ -25,8 +25,10 @@ mod heard;
 mod incident;
 mod killed;
 mod m4;
+mod move_on_fix;
 #[cfg(target_os = "linux")]
 mod orphans;
+mod private_mock;
 mod relay;
 mod reply;
 mod requests;

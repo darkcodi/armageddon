@@ -12,10 +12,9 @@ use armageddon_agents::playbook::incident::{
     Change, Channel, CheckedSearch, ConfiguredRoute, Destination, DraftError, Error, Incident,
     IncidentDraft, Report, SavedSearch, SavedSeries, SeriesSpec, Trigger, Unit, draft, observe,
 };
-use armageddon_bridge::sdk::{Env, Log, Running, Sdk, Token};
 use armageddon_bridge::testing::FakeClock;
 use armageddon_core::store::RequestState;
-use armageddon_mock::{Mock, Scenario};
+use armageddon_mock::Scenario;
 use armageddon_proto::{
     Hello, RequestCall, RequestOutcome, ScanStatus, Timestamp, Window,
     local_api::{
@@ -27,8 +26,9 @@ use armageddon_proto::{
 use armageddond::timer::ManualTimer;
 use serde_json::json;
 
-use crate::harness::{Api, E2e, free_port, history_played, register_url_at};
-use crate::{relay::Relay, requests};
+use crate::harness::{Api, E2e};
+use crate::private_mock::{PrivateMock, read_db, start};
+use crate::requests;
 
 const STORY: &str = include_str!("../../../../fixtures/scenarios/splunk.toml");
 const START: &str = "2026-12-15T11:00:00Z";
@@ -66,49 +66,6 @@ fields = {{ metric = "Checkout p95", unit = "ms", span_seconds = 60, value = {va
     scenario
 }
 
-struct PrivateMock {
-    bridge: Running,
-    calls: Relay,
-    pushes: Relay,
-}
-
-async fn start(e: &E2e, app: &mut Api, clock: FakeClock, id: &str, story: Scenario) -> PrivateMock {
-    let port = free_port();
-    let calls = Relay::start(port);
-    let token = register_url_at(app, id, calls.port).await;
-    let pushes = Relay::start(e.running().local_addr().port());
-    pushes.rewrite(
-        &format!("http://127.0.0.1:{port}"),
-        &format!("http://127.0.0.1:{}", calls.port),
-    );
-    let env = Env {
-        daemon: format!("http://127.0.0.1:{}", pushes.port)
-            .as_str()
-            .try_into()
-            .unwrap(),
-        bridge_id: id.try_into().unwrap(),
-        token: Token::new(&token).unwrap(),
-        state_dir: e.path(id),
-        port,
-    };
-    std::fs::create_dir_all(&env.state_dir).unwrap();
-    let bridge = Sdk::new(Mock::new(story), env)
-        .clock(clock)
-        .log(Log::to(|_, _| {}))
-        .start()
-        .await
-        .unwrap();
-    e.until("coverage", "the initial mock history", async |api| {
-        history_played(api, id).await.then_some(())
-    })
-    .await;
-    PrivateMock {
-        bridge,
-        calls,
-        pushes,
-    }
-}
-
 async fn event(api: &mut Api, id: &str) -> FoundEvent {
     serde_json::from_value(
         api.ok(
@@ -126,14 +83,6 @@ struct Search {
     started: Timestamp,
     received: Timestamp,
     hits: Vec<FoundEvent>,
-}
-
-fn read_db(e: &E2e) -> rusqlite::Connection {
-    rusqlite::Connection::open_with_flags(
-        e.data().join("armageddon.db"),
-        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-    )
-    .unwrap()
 }
 
 // Read the registration actually stamped on this delivery. Neither the

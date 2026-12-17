@@ -4,7 +4,9 @@
 
 use armageddon_proto::Actor;
 use armageddon_proto::local_api::bridges::HelloFacts;
-use armageddon_proto::local_api::proposals::{Proposal, Suggestion, What};
+use armageddon_proto::local_api::proposals::{
+    ActionDetail, Proposal, ProposalBrief, Suggestion, What,
+};
 use armageddon_proto::payloads::{Assignee, StandardPayload};
 
 use crate::identity;
@@ -25,6 +27,33 @@ pub(super) fn reply(proposal: &Proposal) -> Option<&serde_json::Value> {
 
 pub(super) fn broadcast(proposal: &Proposal) -> bool {
     reply(proposal).is_some_and(|p| p["broadcast"] == true)
+}
+
+/// A post may carry a saved edit. Only the payload being reviewed names
+/// its destination. The brief's place can still name the previous channel.
+pub(super) fn channel<'a>(
+    brief: &'a ProposalBrief,
+    detail: Option<&'a ActionDetail>,
+) -> Option<&'a str> {
+    let What::Action(a) = &brief.what else {
+        return None;
+    };
+    if a.kind.as_str() != "message.send" {
+        return None;
+    }
+    let to = detail.map_or(&a.gist, |d| &d.payload)["to"].as_str()?;
+    let was_channel = brief
+        .place
+        .as_ref()
+        .and_then(|p| p.r#ref.as_ref())
+        .is_some_and(|r| r.system() == "slack" && r.ref_type() == "channel");
+    (was_channel || to.starts_with("slack:channel:")).then_some(to)
+}
+
+pub(super) fn channel_label<'a>(brief: &'a ProposalBrief, to: &str) -> Option<&'a str> {
+    let place = brief.place.as_ref()?;
+    (place.r#ref.as_ref()?.as_str() == to && !place.label.trim().is_empty() && place.label != to)
+        .then_some(place.label.as_str())
 }
 
 /// `proposal`'s title. `hello` is its bridge's, for the label of a kind the app doesn't know and
@@ -51,7 +80,16 @@ pub fn title(proposal: &Proposal, hello: Option<&HelloFacts>) -> String {
         .and_then(|kind| StandardPayload::parse(kind, payload).ok());
     match parsed {
         Some(StandardPayload::MessageReply(_)) => join("Reply", "to", to_whom.as_deref()),
-        Some(StandardPayload::MessageSend(_)) => join("Post", "in", place),
+        Some(StandardPayload::MessageSend(_)) => {
+            let Some(to) = channel(brief, proposal.action.as_ref()) else {
+                return join("Post", "in", place);
+            };
+            if proposal.action.is_none() && action.gist_cut && to.ends_with('…') {
+                return "Post".into();
+            }
+            let label = channel_label(brief, to).unwrap_or(to);
+            join("Post", "in", Some(label))
+        }
         Some(StandardPayload::MessageReact(react)) => join(
             &format!("React {}", reactions::glyph(&react.emoji)),
             "to",
@@ -169,7 +207,8 @@ mod tests {
             brief["about"] = about;
         }
         if let Some(label) = place {
-            brief["place"] = json!({"label": label, "ref": "slack:channel:C0123"});
+            let target = payload["to"].as_str().unwrap_or("slack:channel:C0123");
+            brief["place"] = json!({"label": label, "ref": target});
         }
         serde_json::from_value(json!({ "brief": brief })).unwrap()
     }
@@ -196,6 +235,34 @@ mod tests {
             a.name = Some(account.to_owned());
         }
         hello
+    }
+
+    #[test]
+    fn a_post_redirected_to_a_user_cannot_keep_a_channel_name() {
+        let mut p = proposal(
+            "message.send",
+            json!({"to":"slack:channel:C0456","text":"x"}),
+            None,
+            Some("#checkout-oncall"),
+        );
+        if let What::Action(action) = &mut p.brief.what {
+            action.gist["to"] = json!("slack:user:U0DANA");
+        }
+        assert_eq!(title(&p, None), "Post in slack:user:U0DANA");
+    }
+
+    #[test]
+    fn a_shortened_channel_ref_cannot_verify_the_place() {
+        let mut p = proposal(
+            "message.send",
+            json!({"to":"slack:channel:C012…","text":"x"}),
+            None,
+            Some("#unverified"),
+        );
+        if let What::Action(action) = &mut p.brief.what {
+            action.gist_cut = true;
+        }
+        assert_eq!(title(&p, None), "Post");
     }
 
     #[test]

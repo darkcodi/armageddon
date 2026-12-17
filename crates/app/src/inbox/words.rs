@@ -104,6 +104,7 @@ pub(super) fn row_line(
     use armageddon_proto::{events::Severity, local_api::BreakThrough};
     let mut parts: Vec<String> = Vec::new();
     if let Some(place) = &brief.place
+        && super::title::channel(brief, None).is_none()
         && !title.contains(place.label.as_str())
     {
         parts.push(place.label.clone());
@@ -322,6 +323,23 @@ mod tests {
 
     fn bridges() -> Vec<Bridge> {
         serde_json::from_value(golden("app/inbox.json")["bridges"].clone()).unwrap()
+    }
+
+    #[test]
+    fn a_mismatched_channel_name_stays_out_of_both_row_lines() {
+        let mut row: ProposalBrief = serde_json::from_value(
+            golden("local_api/topics/inbox.json")["response"]["result"]["snapshot"]["rows"][1]
+                .take(),
+        )
+        .unwrap();
+        row.place.as_mut().unwrap().r#ref = Some("slack:channel:C0457".parse().unwrap());
+        let bridges = bridges();
+        let title = crate::inbox::list::row_title(&row, &bridges);
+        assert_eq!(title, "Post in slack:channel:C0456");
+        assert_eq!(
+            quiet_line(&row, &title, &bridges, now(), &TimeZone::UTC),
+            "Alert firing for 22 min"
+        );
     }
 
     /// Every row of the frame `inbox`, from the local API's rows and the card's own titles.

@@ -29,8 +29,17 @@ pub fn figure(chart: &Chart, now: Timestamp, tz: &TimeZone, cx: &App) -> AnyElem
     let states = States::current(cx);
     let source = identity::source_display_name(chart.bridge.as_str());
     let over = span_words(chart.from.as_jiff(), chart.to.as_jiff(), now, tz);
+    // A threshold already names its unit. A bare series such as a checked
+    // search needs it even after the user edits the accompanying message.
+    let title = match (chart.unit.as_deref(), &chart.threshold) {
+        (Some(unit @ ("ms" | "%")), None) => format!("{} ({unit})", chart.title),
+        _ => chart.title.clone(),
+    };
     #[cfg(test)]
-    drawn::with(|d| d.window = over.clone());
+    drawn::with(|d| {
+        d.window = over.clone();
+        d.title = title.clone();
+    });
     let range = text(
         12.,
         400,
@@ -47,7 +56,7 @@ pub fn figure(chart: &Chart, now: Timestamp, tz: &TimeZone, cx: &App) -> AnyElem
         .gap_x(px(8.))
         .gap_y(px(2.))
         .mb(px(8.))
-        .child(text(12., 500, theme.foreground, chart.title.clone()).max_w_full())
+        .child(text(12., 500, theme.foreground, title).max_w_full())
         .child(range);
     let plot = Plot::new(chart, tz, cx);
     v_flex()
@@ -794,6 +803,7 @@ pub(super) mod drawn {
 
     #[derive(Debug, Default)]
     pub struct Drawn {
+        pub title: String,
         pub window: String,
         pub canvas: Option<Bounds<Pixels>>,
         pub points: Vec<Point<Pixels>>,
@@ -843,6 +853,38 @@ mod tests {
         let d = drawn::take();
         assert!(d.canvas.is_some(), "the chart is drawn");
         d
+    }
+
+    #[test]
+    fn incident_charts_show_the_unit_without_a_threshold() {
+        for (metric, unit, values) in [
+            ("Checkout p95", "ms", [910., 905.25]),
+            ("Errors", "%", [1.4, 1.25]),
+        ] {
+            let d = drawn_chart(&mut TestAppContext::single(), |c| {
+                *c = json!({"bridge":"splunk","title":metric,"unit":unit,
+                    "from":"2026-12-15T10:55:00Z","to":"2026-12-15T11:15:00Z",
+                    "points":[{"at":"2026-12-15T11:02:00Z","value":values[0]},
+                              {"at":"2026-12-15T11:03:00Z","value":values[1]}]});
+            });
+            inside(&d, true);
+            assert_eq!(d.title, format!("{metric} ({unit})"));
+            let ticks = if unit == "%" {
+                vec!["1", "1.5"]
+            } else {
+                vec!["905", "907.5", "910"]
+            };
+            assert_eq!(y_words(&d), ticks);
+            let (first, last) = d.line.unwrap();
+            let c = the_canvas(&d);
+            let left = c.left() + px(LEFT);
+            let width = c.right() - left;
+            assert!((first.x - (left + width * 0.35)).abs() < px(1.));
+            assert!((last.x - (left + width * 0.4)).abs() < px(1.));
+            assert!(first.y < last.y);
+        }
+        let original = drawn_chart(&mut TestAppContext::single(), |_| {});
+        assert_eq!(original.title, "checkout p95");
     }
 
     fn the_canvas(d: &drawn::Drawn) -> Bounds<Pixels> {

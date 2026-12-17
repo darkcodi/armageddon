@@ -20,7 +20,7 @@ fn at_revision(n: u8, revision: u32) -> Proposal {
 }
 
 // Even a client retrying immediately can only receive three successful answers.
-fn bounded(r: &Rig, reply: Proposal) -> Arc<AtomicUsize> {
+pub(super) fn bounded(r: &Rig, reply: Proposal) -> Arc<AtomicUsize> {
     let reads = Arc::new(AtomicUsize::new(0));
     let calls = reads.clone();
     r.fake.handle(GET, move |req| {
@@ -37,7 +37,7 @@ fn bounded(r: &Rig, reply: Proposal) -> Arc<AtomicUsize> {
     reads
 }
 
-fn idle(r: &Rig, cx: &mut VisualTestContext) {
+pub(super) fn idle(r: &Rig, cx: &mut VisualTestContext) {
     let v = r.inbox(cx);
     until(cx, &[Watched::Inbox(v.clone())], |cx| {
         v.read_with(cx, |v, _| v.fetching.is_none())

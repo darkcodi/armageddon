@@ -2169,3 +2169,6 @@ mod refresh;
 
 #[path = "inline_tests.rs"]
 mod inline;
+
+#[path = "incident_tests.rs"]
+mod incident;

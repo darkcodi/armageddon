@@ -1,4 +1,6 @@
 //! Inbox filters and triage on an isolated socket with the app fixtures.
+//! --incident-post, --incident-percent or --incident-midnight shows a checked
+//! search. Add --mismatch and press F8 to change the revision under review.
 #![allow(clippy::unwrap_used)]
 use armageddon::{
     api::{
@@ -17,6 +19,8 @@ use gpui_component::Root;
 
 #[path = "../src/inbox/group_fixtures.rs"]
 mod group_fixtures;
+#[path = "../src/inbox/incident_fixture.rs"]
+mod incident_fixture;
 fn main() {
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
@@ -34,15 +38,30 @@ fn main() {
     };
     let states = load("card-states.json");
     let mut all = load("cards.json");
+    use incident_fixture::Case;
+    let incident = std::env::args().find_map(|arg| match arg.as_str() {
+        "--incident-post" => Some(Case::Latency),
+        "--incident-percent" => Some(Case::Percent),
+        "--incident-midnight" => Some(Case::Midnight),
+        _ => None,
+    });
+    if let Some(case) = incident {
+        case.prepare(&mut all[1]);
+        incident_fixture::serve(&fake, &all[1]);
+    }
     all.extend(states.clone());
     // --mismatch: F8 pushes revision 2 for PAY-42. The first read
     // is ahead of it and a deliberate reselect gets the right version.
     let mismatch = std::env::args().any(|a| a == "--mismatch").then(|| {
-        let mut p = json!(
-            all.iter()
-                .find(|p| p.brief.id.as_str() == "prop_01JFP000000000000000000002")
-                .unwrap()
-        );
+        let mut p = if incident.is_some() {
+            json!(all[1])
+        } else {
+            json!(
+                all.iter()
+                    .find(|p| p.brief.id.as_str() == "prop_01JFP000000000000000000002")
+                    .unwrap()
+            )
+        };
         p["brief"]["what"]["revision"] = json!(2);
         p
     });
@@ -161,7 +180,7 @@ fn main() {
             theme::init(cx).unwrap();
             keys::bind(cx);
             motion::follow(cx);
-            let at = "2026-12-15T11:24:00Z";
+            let at = incident.map_or("2026-12-15T11:24:00Z", Case::now);
             cx.set_global(Clock::Fixed(at.parse().unwrap()));
             let store = cx.new(|cx| Store::live(config, cx));
             cx.set_global(StoreHandle(store));

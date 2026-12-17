@@ -33,7 +33,7 @@ use crate::inbox::inline;
 use crate::inbox::look::preview_box;
 use crate::inbox::preview::{self, Facts, Hooks, View};
 use crate::inbox::state_line;
-use crate::inbox::title::{broadcast, first_name, reply, title};
+use crate::inbox::title::{broadcast, channel, channel_label, first_name, reply, title};
 use crate::theme::States;
 use crate::ui::{
     self, ButtonHeight, ButtonKind, ButtonState, IconSize, StyledExt as _, icon, text,
@@ -705,6 +705,13 @@ impl Card {
                             .map_or(target, |l| l.label.as_str());
                         parts.push(crate::agents::words::visible(label));
                     }
+                } else if let Some(to) = channel(&self.proposal.brief, f.detail()) {
+                    // A chart-backed post shows the exact destination alongside
+                    // the sender unless it already had to go in the title.
+                    if let Some(label) = channel_label(&self.proposal.brief, to) {
+                        let chart = f.detail().is_some_and(|d| !d.context.charts.is_empty());
+                        parts.push(if chart { to } else { label }.to_owned());
+                    }
                 } else if let Some(place) = &self.proposal.brief.place {
                     parts.push(place.label.clone());
                 } else if let Some(target) = self.reply_target() {
@@ -1199,9 +1206,15 @@ impl Render for Card {
             } else {
                 preview::evidence(&f, cx)
             };
+            // Coverage qualifications at the end of a checked report are part of
+            // the outgoing text. Keep them in the keyboard review before approval.
+            let mut view = self.view;
+            if !evidence.is_empty() && channel(&self.proposal.brief, f.detail()).is_some() {
+                view.unfolded = true;
+            }
             v_flex()
                 .w_full()
-                .child(preview::with_review(&f, self.view, hooks, &self.inline, cx))
+                .child(preview::with_review(&f, view, hooks, &self.inline, cx))
                 .children(evidence)
                 .into_any_element()
         };
@@ -1747,6 +1760,65 @@ pub(super) mod tests {
         card.update(cx, |c, cx| c.cancel(cx));
         redrawn(cx);
         assert!(cx.debug_bounds("raw").is_some());
+    }
+
+    #[gpui::test]
+    fn incident_names_the_exact_channel_beside_the_sender(cx: &mut TestAppContext) {
+        let (card, cx) = opened(cx, 1);
+        card.read_with(cx, |c, cx| {
+            assert_eq!(title(c.proposal(), None), "Post in #checkout-oncall");
+            assert_eq!(
+                c.meta(&c.facts(&TimeZone::UTC, cx), cx),
+                ["Slack", "slack:channel:C0456", "as @zzz"]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_plain_reply_names_the_person_and_thread_place(cx: &mut TestAppContext) {
+        let (card, cx) = opened(cx, 0);
+        card.read_with(cx, |c, cx| {
+            assert_eq!(title(c.proposal(), None), "Reply to Dana");
+            assert_eq!(
+                c.meta(&c.facts(&TimeZone::UTC, cx), cx),
+                ["Slack", "#team-payments", "as @zzz"]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_plain_dm_keeps_its_own_place(cx: &mut TestAppContext) {
+        let (card, cx) = opened_with(cx, 1, |v| {
+            v["brief"]["place"] = serde_json::json!({"label":"@dana","ref":"slack:channel:D0DANA"});
+            v["action"]["context"] = serde_json::json!({});
+            v["action"]["payload"] =
+                serde_json::json!({"to":"slack:channel:D0DANA","text":"Hello"});
+        });
+        card.read_with(cx, |c, cx| {
+            assert_eq!(title(c.proposal(), None), "Post in @dana");
+            assert_eq!(
+                c.meta(&c.facts(&TimeZone::UTC, cx), cx),
+                ["Slack", "@dana", "as @zzz"]
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn incident_draft_never_borrows_another_channels_label(cx: &mut TestAppContext) {
+        let (card, cx) = opened_with(cx, 1, |v| {
+            v["action"]["draft"] = serde_json::json!({
+                "base_revision":1,"saved_at":"2026-12-15T11:22:00Z",
+                "payload":{"to":"slack:channel:G755","text":"different channel"}
+            });
+        });
+        card.read_with(cx, |c, cx| {
+            assert_eq!(title(c.proposal(), None), "Post in slack:channel:G755");
+            assert!(
+                !c.meta(&c.facts(&TimeZone::UTC, cx), cx)
+                    .join(" ")
+                    .contains("checkout-oncall")
+            );
+        });
     }
 
     #[gpui::test]

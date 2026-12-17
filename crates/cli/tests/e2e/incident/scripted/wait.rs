@@ -296,9 +296,9 @@ async fn story(case: Case) {
                 .await;
             assert_eq!(reply, json!(row));
         } else {
-            let step = Duration::from_secs(300);
-            clock.advance(step);
-            timer.advance(step);
+            // Expire the daemon's wait without scheduling another mock
+            // scan that could replace the original observation metadata.
+            timer.advance(Duration::from_secs(300));
             row.state = AskState::Expired {
                 at: "2026-12-15T11:11:00Z".parse().unwrap(),
             };

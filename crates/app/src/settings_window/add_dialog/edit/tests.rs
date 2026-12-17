@@ -61,7 +61,10 @@ async fn setup(
     until(&store, cx, |s| s.has_bridges_snapshot()).await;
     let (view, cx) = rooted(Page::Bridge(id("acme")), cx);
     cx.simulate_resize(size(px(1440.), px(1200.)));
-    cx.run_until_parked();
+    // The page's own reads (coverage, recent, review projects, investigation) are answered
+    // over the fake's socket, and each can add a part above Connection: until they are in,
+    // Edit… can move between a click's press and release.
+    answered(cx);
     (
         Open {
             _dir: dir,
@@ -72,6 +75,23 @@ async fn setup(
         },
         cx,
     )
+}
+
+/// Waits until no call the app made waits for its answer, and what the answers changed is drawn.
+fn answered(cx: &mut VisualTestContext) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        cx.run_until_parked();
+        let waiting = cx.update(|_, cx| Store::global(cx).unwrap().read(cx).client().waiting());
+        if waiting == 0 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{waiting} calls unanswered"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 fn enter(o: &Open, cx: &mut VisualTestContext) -> Entity<AddDialog> {

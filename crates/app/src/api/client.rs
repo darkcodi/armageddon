@@ -558,6 +558,15 @@ impl Client {
         self.sent.iter().filter(|m| **m == method).count()
     }
 
+    /// How many calls still wait for their answer.
+    #[cfg(test)]
+    pub fn waiting(&self) -> usize {
+        self.pending
+            .values()
+            .filter(|p| matches!(p, Pending::Call(_)))
+            .count()
+    }
+
     /// Calls a method. The answer comes on the receiver; see [`answer`].
     pub fn call<C: Call>(&mut self, params: &C) -> Result<Answer, CallError> {
         if !self.live() {

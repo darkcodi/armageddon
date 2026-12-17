@@ -4,8 +4,37 @@ use super::*;
 use crate::inbox::list::OpenWorkstream;
 use crate::workstreams::Open;
 use armageddon_proto::local_api::WorkstreamId;
+use gpui_component::WindowExt as _;
 
 impl Shell {
+    fn can_create(&self, w: &Window, cx: &App) -> bool {
+        w.is_window_active()
+            && !self.triage
+            && !self.overlay_open
+            && !self.focus_menu_open()
+            && self.agents.is_none()
+            && !self
+                .activity
+                .as_ref()
+                .is_some_and(|a| a.read(cx).menu_open())
+            && !self.streams.as_ref().is_some_and(|v| v.read(cx).editing())
+            && self.inbox.read(cx).can_interrupt(cx)
+            && Store::global(cx).is_some_and(|s| s.read(cx).answering.is_empty())
+    }
+
+    /// The index, N and the palette (after it closes) use the same entry.
+    pub(crate) fn new_workstream(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.can_create(w, cx) && !w.has_active_dialog(cx) {
+            crate::workstreams::create::open(cx.weak_entity(), w, cx);
+        }
+    }
+
+    pub(crate) fn created(&mut self, id: WorkstreamId, w: &mut Window, cx: &mut Context<Self>) {
+        if self.can_create(w, cx) && !w.has_active_dialog(cx) {
+            self.visit(self.place_for(&id), Some(id), w, cx);
+        }
+    }
+
     pub(super) fn place_for(&self, id: &WorkstreamId) -> Place {
         self.snapshot
             .workstreams
@@ -57,6 +86,7 @@ impl Shell {
                 return;
             }
             match req {
+                Open::New => shell.new_workstream(w, cx),
                 Open::Stream(id) => shell.visit(
                     id.as_ref()
                         .map_or(Place::Workstreams, |id| shell.place_for(id)),

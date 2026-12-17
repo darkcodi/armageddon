@@ -1,4 +1,5 @@
 //! The isolated Workstreams frames. G W, J J Enter opens PAY-42.
+//! G W, N opens New workstream. Its picker has PAY-57 on Jira.
 //! --partial leaves one partial body and an omitted event, --conflict simulates an edit.
 #![allow(clippy::unwrap_used)]
 use armageddon::{
@@ -19,6 +20,17 @@ use gpui_component::Root;
 fn main() {
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
+    fake.handle("search.query", |r| {
+        let hits = if r.params["section"] == "refs" && r.params["text"] == "PAY-57" {
+            serde_json::json!({"refs":[{
+                "bridge":"jira","ref":"jira:issue:PAY-57",
+                "link_revision":"reviewed-PAY-57","matched":["PAY-57"]
+            }]})
+        } else {
+            serde_json::json!({})
+        };
+        Some((Response::ok(r.id, &hits).ok()?, vec![]))
+    });
     let cards = armageddon::fixture::load(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/app/cards.json"),
     )
@@ -42,8 +54,32 @@ fn main() {
         page["since_looked_more"] = serde_json::json!(1);
     }
     let shared = std::sync::Arc::new(std::sync::Mutex::new(page));
+    let created = std::sync::Arc::new(std::sync::Mutex::new(serde_json::Value::Null));
+    let writing = created.clone();
+    fake.handle("workstreams.create", move |r| {
+        let mut head = serde_json::from_str::<serde_json::Value>(include_str!(
+            "../../../fixtures/local_api/methods/workstreams.create.json"
+        ))
+        .ok()?["response"]["result"]
+            .take();
+        head["title"] = r.params["title"].clone();
+        head["priority"] = r.params["priority"].clone();
+        let links = r.params["links"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|l| serde_json::json!({"bridge":l["bridge"],"ref":l["ref"],"label":l["ref"]}))
+            .collect::<Vec<_>>();
+        *writing.lock().ok()? =
+            serde_json::json!({"head":head,"goal":r.params["goal"],"links":links});
+        Some((Response::ok(r.id, &head).ok()?, vec![]))
+    });
     let reading = shared.clone();
     fake.handle("workstreams.get", move |r| {
+        let new = created.lock().ok()?;
+        if new["head"]["id"] == r.params["id"] {
+            return Some((Response::ok(r.id, &*new).ok()?, vec![]));
+        }
         let p = reading.lock().ok()?;
         if p["head"]["id"] != r.params["id"] {
             return None;

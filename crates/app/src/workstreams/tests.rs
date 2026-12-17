@@ -20,6 +20,8 @@ const PAY: &str = "ws_01JFW0000000000000000PAY42";
 const GET: &str = "workstreams.get";
 const MARK: &str = "workstreams.mark_shown";
 
+#[path = "create_tests.rs"]
+mod create;
 #[path = "seen_tests.rs"]
 mod seen;
 const SECOND: &str = "prop_01JFP000000000000000000002";

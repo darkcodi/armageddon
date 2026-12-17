@@ -329,6 +329,7 @@ dependencies = [
  "armageddon-term",
  "flume",
  "futures",
+ "getrandom 0.4.4",
  "gpui",
  "gpui-component",
  "gpui-kit-assets",

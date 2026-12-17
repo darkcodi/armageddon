@@ -708,6 +708,18 @@ impl Render for Shell {
             .key_context(keys::SHELL)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::show_palette))
+            // A plain binding also fires on repeat. Inputs and terminals
+            // keep their character events and the dialog owns its keys.
+            .on_key_down(cx.listener(|s, e: &gpui::KeyDownEvent, w, cx| {
+                if e.keystroke.key == "n"
+                    && e.keystroke.modifiers == gpui::Modifiers::none()
+                    && !e.is_held
+                    && !e.prefer_character_input
+                    && keys::new_workstream_allowed(w)
+                {
+                    s.new_workstream(w, cx);
+                }
+            }))
             .on_action(cx.listener(Self::show_focus))
             .on_action(cx.listener(Self::toggle_sidebar))
             .on_action(cx.listener(|s, _: &ToggleTriage, w, cx| {

@@ -1,5 +1,6 @@
 //! One visit owns one workstream (or the list). The sidebar's positions
 //! never identify a read, a decision or a write.
+pub(crate) mod create;
 mod forms;
 mod page;
 #[cfg(test)]
@@ -100,6 +101,7 @@ impl Decision {
 }
 
 pub(crate) enum Open {
+    New,
     Stream(Option<WorkstreamId>),
     Inbox(Decision),
 }
@@ -130,6 +132,9 @@ pub(crate) struct Workstreams {
 impl gpui::EventEmitter<Open> for Workstreams {}
 
 impl Workstreams {
+    pub(crate) fn editing(&self) -> bool {
+        self.form.is_some() || self.busy || self.menu
+    }
     pub fn new(id: Option<WorkstreamId>, cx: &mut Context<Self>) -> Self {
         let mut v = Self {
             focus: cx.focus_handle(),

@@ -69,6 +69,17 @@ actions!(
 
 /// The key context of the main window.
 pub const SHELL: &str = "Shell";
+
+/// N uses the raw key event so holding it can never reopen the dialog.
+/// Use the same exclusions as a letter binding on the Shell.
+pub(crate) fn new_workstream_allowed(w: &gpui::Window) -> bool {
+    !w.context_stack().iter().any(|c| {
+        c.contains("Input")
+            || c.contains("LivePanel")
+            || c.contains("Palette")
+            || c.contains("FocusMenu")
+    })
+}
 /// GPUI checks !Input along the whole focus path. Even the first g must go straight
 /// to a focused field, without waiting for a possible second key.
 const GO_KEYS: &str = "Shell && !Input && !FocusMenu";
@@ -208,6 +219,37 @@ mod tests {
         Render, TestAppContext, Window, div,
     };
     use gpui_component::command::{Command, CommandState};
+
+    #[gpui::test]
+    fn n_is_text_in_the_palette_and_terminal(cx: &mut TestAppContext) {
+        struct Fields(Vec<(&'static str, FocusHandle)>);
+        impl Render for Fields {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().key_context(SHELL).children(
+                    self.0
+                        .iter()
+                        .map(|(name, f)| div().key_context(*name).track_focus(f)),
+                )
+            }
+        }
+        let (fields, cx) = cx.add_window_view(|_, cx| {
+            Fields(
+                ["Palette", "LivePanel", "Input", "FocusMenu", "InboxList"]
+                    .into_iter()
+                    .map(|name| (name, cx.focus_handle()))
+                    .collect(),
+            )
+        });
+        for (name, f) in fields.read_with(cx, |v, _| v.0.clone()) {
+            cx.update(|w, cx| f.focus(w, cx));
+            cx.run_until_parked();
+            assert_eq!(
+                cx.update(|w, _| new_workstream_allowed(w)),
+                name == "InboxList",
+                "{name}"
+            );
+        }
+    }
 
     struct Search {
         focus: FocusHandle,

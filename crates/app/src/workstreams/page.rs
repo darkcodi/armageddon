@@ -61,7 +61,7 @@ impl Workstreams {
             .child(
                 h_flex()
                     .justify_between()
-                    .child(text(22., 600, t.foreground, "Workstreams"))
+                    .child(text(22., 600, t.foreground, "Workstreams").flex_1())
                     .child(
                         div().debug_selector(|| "ws-include".into()).child(
                             button(
@@ -85,7 +85,29 @@ impl Workstreams {
                                 v.reload(cx);
                             })),
                         ),
-                    ),
+                    )
+                    .when(create::can_create(cx), |row| {
+                        row.child(
+                            h_flex()
+                                .id("ws-new")
+                                .debug_selector(|| "ws-new".into())
+                                .ml(px(8.))
+                                .size(px(32.))
+                                .rounded(px(8.))
+                                .justify_center()
+                                .bg(t.secondary)
+                                .hover(|d| d.bg(t.accent))
+                                .focusable()
+                                .tab_stop(true)
+                                .focus_ring(cx)
+                                .child(icon("plus", 16, t.foreground))
+                                .on_click(cx.listener(|v, e: &gpui::ClickEvent, _, cx| {
+                                    if e.click_count() <= 1 && !v.held {
+                                        cx.emit(Open::New);
+                                    }
+                                })),
+                        )
+                    }),
             )
             .child(list)
             .when(self.heads.workstreams.is_empty() && self.fresh(cx), |r| {

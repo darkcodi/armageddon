@@ -174,7 +174,7 @@ impl Store {
         let Some(id) = open else {
             let id = insert_card(
                 &tx,
-                seq,
+                Some(seq),
                 workstream.as_ref(),
                 params,
                 &packet,
@@ -269,7 +269,7 @@ fn revision_of(conn: &rusqlite::Connection, id: &ProposalId) -> Result<u32, Call
 #[allow(clippy::too_many_arguments)]
 pub(super) fn insert_card(
     tx: &rusqlite::Connection,
-    seq: i64,
+    seq: Option<i64>,
     workstream: Option<&WorkstreamId>,
     params: &DevPropose,
     packet: &armageddon_proto::local_api::proposals::Packet,

@@ -17,7 +17,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Map, Value};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct FixId(i64);
+pub struct FixId(pub(in crate::store) i64);
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FixStep {
@@ -131,7 +131,7 @@ impl Target<'_> {
 // A non-existent or invalid first receipt can never select the Jira read.
 enum Evidence<'a> {
     Read(Target<'a>),
-    Complete,
+    Complete(Box<crate::move_on_fix::Draft>),
     Failed,
     Stale,
 }
@@ -186,7 +186,7 @@ impl Candidate {
             return Ok(Evidence::Failed);
         };
         Ok(match fix.draft(&mr, &obs.jira, &issue, from_ns(now)) {
-            Some(_) => Evidence::Complete,
+            Some(draft) => Evidence::Complete(Box::new(draft)),
             None => Evidence::Stale,
         })
     }
@@ -256,7 +256,7 @@ impl Step<'_> {
         };
         let target = match row.evidence(self.conn, &obs, self.now)? {
             Evidence::Read(target) => target,
-            Evidence::Complete => return Ok(FixStep::Ready),
+            Evidence::Complete(_) => return Ok(FixStep::Ready),
             Evidence::Stale => return Ok(FixStep::Stale),
             Evidence::Failed => return Ok(FixStep::Failed),
         };
@@ -413,6 +413,24 @@ impl Store {
     }
 }
 
+/// Reconstruct the packet inside the publication transaction. No evidence
+/// supplied by the dispatcher, and no destination lookup by display name.
+pub(in crate::store) fn ready(
+    conn: &Connection,
+    id: FixId,
+    now: i64,
+) -> Result<Option<(super::FixLink, crate::move_on_fix::Draft)>, StoreError> {
+    let Some(row) = load(conn, id)?.filter(|r| r.stage == "ready") else {
+        return Ok(None);
+    };
+    let Some(obs) = (Step { conn, id, now }).observations()? else {
+        return Ok(None);
+    };
+    let Evidence::Complete(draft) = row.evidence(conn, &obs, now)? else {
+        return Ok(None);
+    };
+    Ok(Some((obs.link, *draft)))
+}
 #[cfg(test)]
 mod tests {
     use super::*;

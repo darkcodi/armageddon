@@ -236,7 +236,7 @@ pub(in crate::store) fn publish(
         ids.push(
             insert_card(
                 tx,
-                seq,
+                Some(seq),
                 Some(ws),
                 params,
                 &params.packet,

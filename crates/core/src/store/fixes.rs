@@ -4,6 +4,7 @@
 
 pub(super) mod intake;
 mod queue;
+pub(super) use queue::ready;
 pub use queue::{FixId, FixStep};
 
 use super::{Store, StoreError, events, proposals};

@@ -505,3 +505,17 @@ async fn the_config_file_goes_at_the_deadline() {
     assert!(!config.exists());
     assert!(!config.parent().unwrap().exists());
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_pid_at_the_bind_deadline_before_the_first_poll_is_also_late() {
+    let d = dir();
+    let e = quick(Endpoint::bind(d.path()).unwrap());
+    let path = e.path().to_owned();
+    tokio::time::advance(Duration::from_millis(600)).await;
+    e.parent().set(our_parent());
+    let now = tokio::time::Instant::now();
+    let end = tokio::time::timeout(WAIT, e.accept()).await.unwrap();
+    assert_eq!(end.err(), Some(End::NeverConnected));
+    assert_eq!(now.elapsed(), Duration::ZERO);
+    assert!(!path.exists());
+}

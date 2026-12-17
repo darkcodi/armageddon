@@ -282,10 +282,15 @@ impl Endpoint {
         let Some(listener) = self.listener.take() else {
             return Err(End::NeverConnected);
         };
+        let bind_deadline = self.bound_at + self.deadline;
         let mut given = *self.parent.borrow();
         let mut attempts: JoinSet<Option<UnixStream>> = JoinSet::new();
         let won = loop {
-            let deadline = given.map_or(self.bound_at, |(_, at)| at) + self.deadline;
+            let deadline = match given {
+                None => bind_deadline,
+                Some((_, at)) if at < bind_deadline => at + self.deadline,
+                Some(_) => break None,
+            };
             tokio::select! {
                 () = tokio::time::sleep_until(deadline) => {
                     // Registration can only extend the bind timer. Check its timestamp
@@ -294,9 +299,7 @@ impl Endpoint {
                         break None;
                     }
                     given = *self.parent.borrow();
-                    if given.is_none_or(|(_, at)| {
-                        at >= deadline || at + self.deadline <= Instant::now()
-                    }) {
+                    if given.is_none_or(|(_, at)| at + self.deadline <= Instant::now()) {
                         break None;
                     }
                 }

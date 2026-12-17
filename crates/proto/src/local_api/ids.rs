@@ -19,6 +19,13 @@ checked_string! {
 }
 
 checked_string! {
+    /// One explicit, reversible suggestion deferral.
+    pub struct DeferralId;
+    check = |value| check_prefixed_ulid(value, "deferral id", "def_");
+    schema = {"type": "string", "pattern": "^def_[A-Za-z0-9]{26}$"};
+}
+
+checked_string! {
     /// A note on a workstream: `note_` and a ULID.
     pub struct NoteId;
     check = |value| check_prefixed_ulid(value, "note id", "note_");

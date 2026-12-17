@@ -55,7 +55,9 @@ use super::events::FoundEvent;
 use super::ids::{Cursor, ProposalId, RuleId, SessionId, WatchId, WorkstreamId};
 use super::workstreams::{WorkstreamState, WorkstreamTitle};
 
+mod deferrals;
 mod preview;
+pub use deferrals::*;
 pub use preview::check_preview_fields;
 
 /// A packet's `why_now`, in characters: the agents' own bound for it. At least one.

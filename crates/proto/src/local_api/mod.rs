@@ -73,8 +73,8 @@ pub use briefings::{Briefing, BriefingKind, BriefingsDue};
 pub use coverage::{ScopeCoverage, ScopeHealth, ScopeSummary, Segment};
 pub use hello::{ClientHello, ClientKind, DecideRefused, HelloResult};
 pub use ids::{
-    ActivityId, AskId, CommitmentId, Cursor, LiveId, ModelName, NoteId, ProposalId, RuleId,
-    SessionId, WatchId, WorkstreamId,
+    ActivityId, AskId, CommitmentId, Cursor, DeferralId, LiveId, ModelName, NoteId, ProposalId,
+    RuleId, SessionId, WatchId, WorkstreamId,
 };
 pub use inbox::{AskedKind, Behind, HealthKind, Inbox, InboxChange, Notice, NoticeKind, Summary};
 pub use method::{Call, Capability, Empty, Method, Params};

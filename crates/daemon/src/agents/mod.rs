@@ -50,6 +50,8 @@ pub enum Config {
     Injected(Box<dyn FnOnce(Governor) -> Drivers + Send>),
     /// Private scripted tests that also exercise automatic review sessions.
     InjectedReview(Box<dyn FnOnce(Governor) -> Drivers + Send>),
+    /// Private scripted tests of commitment extraction from sent messages.
+    InjectedCommitments(Box<dyn FnOnce(Governor) -> Drivers + Send>),
 }
 
 impl Config {
@@ -103,7 +105,9 @@ impl Agents {
                 let socket = socket.to_owned();
                 Box::new(move |g| launch::drivers(program, &socket, g))
             }
-            Config::Injected(make) | Config::InjectedReview(make) => make,
+            Config::Injected(make)
+            | Config::InjectedReview(make)
+            | Config::InjectedCommitments(make) => make,
         };
         let cwd = data.join("agents");
         std::fs::create_dir_all(&cwd).map_err(|e| format!("agents folder: {e}"))?;

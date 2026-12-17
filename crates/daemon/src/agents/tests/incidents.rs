@@ -20,11 +20,11 @@ fn notified(changes: &Changes) -> bool {
 }
 
 #[test]
-fn scripted_intake_cannot_grant_an_investigation_session() {
+fn production_investigates_and_scripted_intake_alone_cannot_grant_a_session() {
     use crate::agents::Config;
     let unused = |_| panic!("the configuration check must not start drivers");
     for (config, observe, investigate) in [
-        (Config::Production, false, false),
+        (Config::Production, true, true),
         (Config::Injected(Box::new(unused)), false, false),
         (Config::InjectedIncidents(Box::new(unused)), true, false),
         (Config::InjectedInvestigators(Box::new(unused)), true, true),
@@ -32,6 +32,29 @@ fn scripted_intake_cannot_grant_an_investigation_session() {
         assert_eq!(config.incident_intake(), observe);
         assert_eq!(config.incident_sessions(), investigate);
     }
+    // Investigating changes none of Production's other switches.
+    let production = Config::Production;
+    assert!(production.commitments() && production.fix_reads() && production.publish_moves());
+    assert!(production.review_sessions());
+}
+
+/// Production's wall is the daemon's real timer: the system's clock and zone, and a wait
+/// that ends once its time has come, as the system wall's did.
+#[tokio::test]
+async fn production_investigations_read_the_system_clock_and_zone() {
+    let wall = super::super::agent_wall(Arc::new(crate::timer::SystemTimer), true);
+    let before = jiff::Timestamp::now();
+    let now = wall.now();
+    assert!(before <= now && now <= jiff::Timestamp::now());
+    assert_eq!(wall.tz(), jiff::tz::TimeZone::system());
+    tokio::time::timeout(std::time::Duration::from_secs(5), wall.sleep_until(now))
+        .await
+        .unwrap();
+    let soon = jiff::Timestamp::now() + jiff::SignedDuration::from_millis(50);
+    tokio::time::timeout(std::time::Duration::from_secs(5), wall.sleep_until(soon))
+        .await
+        .unwrap();
+    assert!(jiff::Timestamp::now() >= soon);
 }
 
 #[test]

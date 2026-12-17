@@ -81,7 +81,7 @@ pub enum Config {
     InjectedFixes(Box<dyn FnOnce(Governor) -> Drivers + Send>),
     /// Private combined intake including guarded ticket proposals.
     InjectedMoves(Box<dyn FnOnce(Governor) -> Drivers + Send>),
-    /// Only private tests opt into creating incident workstreams at triage.
+    /// Private tests of incident workstreams at triage, with no investigation session.
     InjectedIncidents(Box<dyn FnOnce(Governor) -> Drivers + Send>),
     /// Private investigations with a scripted host and the daemon clock.
     InjectedInvestigators(Box<dyn FnOnce(Governor) -> Drivers + Send>),
@@ -92,8 +92,16 @@ impl Config {
         self.incident_sessions() || matches!(self, Self::InjectedIncidents(_))
     }
 
+    /// A fresh serious Splunk alert on a watched scope starts an investigation, while the
+    /// Investigator role may run. Settings, the bridge and its saved search turn it off.
     fn incident_sessions(&self) -> bool {
-        matches!(self, Self::InjectedInvestigators(_))
+        matches!(self, Self::Production | Self::InjectedInvestigators(_))
+    }
+
+    fn commitments(&self) -> bool {
+        self.incident_intake()
+            || self.fix_reads()
+            || matches!(self, Self::Production | Self::InjectedCommitments(_))
     }
 
     fn fix_reads(&self) -> bool {
@@ -150,9 +158,7 @@ impl Agents {
         let publish_moves = config.publish_moves();
         let enable_incidents = config.incident_intake();
         let investigate = config.incident_sessions();
-        let enable_commitments = enable_incidents
-            || enable_fixes
-            || matches!(config, Config::Production | Config::InjectedCommitments(_));
+        let enable_commitments = config.commitments();
         let make: Box<dyn FnOnce(Governor) -> Drivers + Send> = match config {
             Config::Production => {
                 let Some(program) = launch::discover() else {

@@ -30,6 +30,7 @@ use crate::harness::{Api, E2e};
 use crate::private_mock::{PrivateMock, read_db, start};
 use crate::requests;
 
+mod production;
 mod scripted;
 
 const STORY: &str = include_str!("../../../../fixtures/scenarios/splunk.toml");

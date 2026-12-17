@@ -4,6 +4,7 @@
 //! it.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader};
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
@@ -25,6 +26,9 @@ const ROOT: &str = "ARMAGEDDON_E2E_ROOT";
 const PORT: &str = "ARMAGEDDON_E2E_PORT";
 /// What it prints once it serves.
 const READY: &str = "e2e daemon ready";
+/// Set to `production` only by [`Process::start_with`]: the child runs agents exactly as
+/// production does, discovering `claude` on its own PATH.
+const AGENTS: &str = "ARMAGEDDON_E2E_AGENTS";
 
 /// Secrets in a JSON file, 0600: what a daemon in another process keeps across a kill.
 pub struct FileSecrets {
@@ -111,7 +115,11 @@ pub(crate) fn daemon_process() {
             }),
             timer: Arc::new(SystemTimer),
             app_path: Some(std::env::current_exe().unwrap()),
-            tuning: Tuning::default(),
+            tuning: Tuning {
+                agents: (std::env::var_os(AGENTS).as_deref() == Some("production".as_ref()))
+                    .then_some(armageddond::agents::Config::Production),
+                ..Tuning::default()
+            },
         };
         let _running = Daemon::start(config).await.unwrap();
         println!("{READY}");
@@ -127,6 +135,19 @@ pub(crate) struct Process {
 
 impl Process {
     pub(crate) fn start(root: &Path) -> Self {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        Self::spawn(root, &[("PATH".into(), path)])
+    }
+
+    /// The daemon with agents on as in production, in `env` alone: its own PATH (where it
+    /// finds `claude`), HOME, TMPDIR and XDG_RUNTIME_DIR, never the test's or the person's.
+    pub(crate) fn start_with(root: &Path, env: &[(OsString, OsString)]) -> Self {
+        let mut env = env.to_vec();
+        env.push((AGENTS.into(), "production".into()));
+        Self::spawn(root, &env)
+    }
+
+    fn spawn(root: &Path, env: &[(OsString, OsString)]) -> Self {
         let port = free_port();
         let mut child = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -136,7 +157,7 @@ impl Process {
                 "--nocapture",
             ])
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .env(ROOT, root)
             .env(PORT, port.to_string())
             .stdin(Stdio::null())

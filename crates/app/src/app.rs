@@ -568,12 +568,30 @@ pub(crate) fn settings_page(cx: &App) -> Option<Page> {
 
 /// Enter the real first step without leaving an open Settings form.
 pub(crate) fn add_bridge(cx: &mut App) -> bool {
+    use armageddon_proto::local_api::Capability;
     use gpui_component::WindowExt as _;
     if !cx.has_global::<Windows>() {
         return false;
     }
+    let Some(store) = Store::global(cx).filter(|s| s.read(cx).can(Capability::Decide)) else {
+        return false;
+    };
+    let Some(connection) = store.read(cx).client().connection() else {
+        return false;
+    };
     if open_now(cx).settings.is_none() {
-        notice_new_settings(Some(Page::Bridges), Some(Asking::AddBridge), |_| true, cx);
+        let opened = notice_new_settings(
+            Some(Page::Bridges),
+            Some(Asking::AddBridge),
+            move |cx| {
+                open_now(cx).settings.is_none()
+                    && Store::global(cx).as_ref() == Some(&store)
+                    && store.read(cx).client().connection() == Some(connection)
+                    && store.read(cx).can(Capability::Decide)
+            },
+            cx,
+        );
+        report(opened, "Settings", false, cx);
         return true;
     }
     let Some((handle, view)) = cx.global::<Windows>().settings.clone() else {
@@ -622,7 +640,7 @@ fn notice_new_settings(
         let page = page.filter(|_| current).unwrap_or(Page::Bridges);
         let view = cx.new(|cx| SettingsWindow::new(page, window, cx));
         window.focus(&view.focus_handle(cx), cx);
-        if let Some(dialog) = dialog {
+        if current && let Some(dialog) = dialog {
             // Once the Root, whose layer the dialog is drawn on, is there.
             let asking = view.clone();
             window.defer(cx, move |window, cx| {

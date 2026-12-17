@@ -80,6 +80,7 @@ fn main() {
             let store = cx.new(|cx| Store::live(config, cx));
             cx.set_global(StoreHandle(store));
             armageddon::app::install_live(cx);
+            armageddon::app::windows_for_tests(cx);
             let options = chrome::options("Armageddon", 1440., 900., (1024., 680.), cx);
             cx.open_window(options, |window, cx| {
                 let shell = cx.new(|cx| Shell::new(Default::default(), cx));

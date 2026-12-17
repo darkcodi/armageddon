@@ -78,7 +78,7 @@ pub struct PermissionParts {
     /// How long a prompt waits for the person, and the clock it is asked by.
     pub config: PermissionConfig,
     /// The investigator's requests the person allows without asking: read at each request.
-    pub pre_allowed: Arc<dyn Fn() -> PreAllowed + Send + Sync>,
+    pub pre_allowed: Arc<dyn Fn() -> crate::runtime::BoxFuture<'static, PreAllowed> + Send + Sync>,
     /// How a run's store write that fails (a withdrawal, the run's end) is tried again.
     pub backoff: Backoff,
 }

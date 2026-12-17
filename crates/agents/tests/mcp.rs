@@ -436,8 +436,7 @@ async fn bad_arguments_get_an_error_result_that_names_where() {
     let host = FakeHost::new(Role::Assistant);
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
-    let mut long_choices =
-        json!({"question": "Which?", "choices": ["a", "b", "c", "d", "e", "f", "g"]});
+    let mut long_choices = json!({"question": "Which?", "choices": [{"title":"a"},{"title":"b"},{"title":"c"},{"title":"d"},{"title":"e"},{"title":"f"},{"title":"g"}]});
     let cases: Vec<(&str, Value, &str)> = vec![
         ("events_search", json!({}), "query"),
         ("events_search", json!({"query": ""}), "query"),
@@ -479,7 +478,7 @@ async fn bad_arguments_get_an_error_result_that_names_where() {
         ("ask_user", long_choices.take(), "choices"),
         (
             "ask_user",
-            json!({"question": "Which?", "choices": ["c".repeat(81)]}),
+            json!({"question": "Which?", "choices": [{"title":"c".repeat(81)}]}),
             "choices[0]",
         ),
     ];
@@ -855,7 +854,7 @@ async fn ask_user_repeated_after_its_answer_gives_the_answer() {
     let host = FakeHost::new(Role::Assistant);
     let mut c = Client::start(&host, Bounds::default());
     c.init().await;
-    let q = json!({"question": "Ship?", "choices": ["Yes", "No"]});
+    let q = json!({"question": "Ship?", "choices": [{"title":"Yes","detail":"Ship now"},{"title":"No"}]});
     let first = block(&result_text(&c.call(1, "ask_user", q.clone()).await).0).1;
     let id = u32::try_from(first["question"].as_u64().unwrap()).unwrap();
     host.answer_question(id, "Yes");
@@ -1254,4 +1253,28 @@ fn a_replys_keys_are_message_replys() {
     let v = serde_json::to_value(&full).unwrap();
     let keys: BTreeSet<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(keys, REPLY_KEYS.into_iter().collect());
+}
+
+#[test]
+fn proposal_objects_are_distinct_bounded_refs_and_question_choices_have_details() {
+    let mut args = packet_args();
+    for wrong in [
+        json!(["invented"]),
+        json!([{"ref":"jira:issue:1","text":"wrong"}]),
+        json!(["jira:issue:1", "jira:issue:1"]),
+        json!(["j:i:1", "j:i:2", "j:i:3", "j:i:4", "j:i:5", "j:i:6"]),
+    ] {
+        args["objects"] = wrong;
+        assert!(problem(&args).unwrap().contains("objects"));
+    }
+    args["objects"] = json!(["jira:issue:1"]);
+    assert_eq!(problem(&args), None);
+    for (title, detail) in [
+        (" ".to_owned(), String::new()),
+        ("x".repeat(81), String::new()),
+        ("x".to_owned(), "y".repeat(201)),
+    ] {
+        let arg = json!({"question":"Which?", "choices":[{"title":title,"detail":detail}]});
+        assert!(catalogue::parse::<catalogue::AskUser>(&arg).is_err());
+    }
 }

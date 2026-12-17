@@ -96,7 +96,7 @@ pub(super) enum RunAsk {
 pub(super) struct RunPermissionHost {
     pub tx: mpsc::UnboundedSender<RunAsk>,
     pub store: Arc<dyn HostStore>,
-    pub pre_allowed: Arc<dyn Fn() -> PreAllowed + Send + Sync>,
+    pub pre_allowed: Arc<dyn Fn() -> crate::runtime::BoxFuture<'static, PreAllowed> + Send + Sync>,
 }
 
 impl PermissionHost for RunPermissionHost {
@@ -170,8 +170,7 @@ impl PermissionHost for RunPermissionHost {
     }
 
     fn pre_allowed(&self) -> BoxFuture<'_, PreAllowed> {
-        let pre = (self.pre_allowed)();
-        Box::pin(async move { pre })
+        (self.pre_allowed)()
     }
 }
 

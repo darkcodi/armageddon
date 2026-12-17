@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use armageddon_agents::McpTool;
+use armageddon_agents::host::agent_role;
 use armageddon_agents::host::{BridgeWait, DaemonTools, HostRun, Reasked, Requests, SessionRecord};
 use armageddon_agents::mcp::catalogue::{
     BridgeRequest, Check, EventsGet, EventsSearch, PinSet, ProposeAction, WorkstreamGet,
@@ -14,10 +15,14 @@ use armageddon_agents::mcp::{CallKey, Data, Done, DoneWords, Proposes, ToolError
 use armageddon_agents::playbook::reply::REPLY_KINDS;
 use armageddon_agents::runtime::BoxFuture;
 use armageddon_core::clock::Clock;
-use armageddon_core::store::{CallError, Store};
+use armageddon_core::store::{
+    CallError, FETCH_AGAIN, Fetched, Missing, SearchQuery, Store, StoredEvent,
+};
 use armageddon_proto::ids::OpaqueId;
 use armageddon_proto::local_api::dev::{DevContext, DevPropose, Target};
+use armageddon_proto::local_api::proposals::{Author, ContextObject};
 use armageddon_proto::local_api::proposals::{GetProposal, Provenance, Source};
+use armageddon_proto::local_api::workstreams::{AddNote, GetWorkstream};
 use armageddon_proto::local_api::{NoticeKind, StateName};
 use serde_json::{Value, json};
 
@@ -95,6 +100,20 @@ impl Tools {
         })
     }
 
+    fn fetched(&self, s: &mut Store, run: &str, row: &StoredEvent) -> ToolResult<()> {
+        let n = s
+            .event_rowid(&row.bridge, &row.event.id)
+            .map_err(unavailable)?
+            .ok_or(ToolError::Unavailable)?;
+        s.record_fetched(
+            run,
+            row.event.id.as_str(),
+            &Fetched::Event(n),
+            self.clock.now().into(),
+        )
+        .map_err(unavailable)
+    }
+
     fn propose(
         &self,
         s: &mut Store,
@@ -152,6 +171,20 @@ impl Tools {
         if target.is_some_and(|id| !context.events.contains(id)) {
             return Err(invalid("Include the message being answered in sources."));
         }
+        for name in &a.objects {
+            let json = match s.fetched(&rec.id, name.as_str()).map_err(unavailable)? {
+                Ok(Fetched::Object(json)) => json,
+                Err(Missing::Dropped) => return Err(invalid(FETCH_AGAIN)),
+                Err(Missing::Never) | Ok(Fetched::Event(_)) => {
+                    return Err(invalid("This session has not fetched that object."));
+                }
+            };
+            let object: ContextObject = serde_json::from_str(&json).map_err(unavailable)?;
+            if object.bridge != a.bridge || &object.object.r#ref != name {
+                return Err(refused("This object does not match the ref and bridge."));
+            }
+            context.objects.push(object);
+        }
         let params = DevPropose {
             key: OpaqueId::try_from(key.as_str()).map_err(unavailable)?,
             workstream: Target::None,
@@ -201,26 +234,93 @@ impl DaemonTools for Tools {
         key: CallKey,
         a: ProposeAction,
     ) -> BoxFuture<'_, ToolResult<Done>> {
+        let owner = run.clone();
         self.job(run, McpTool::ProposeAction, move |this, s, rec| {
-            this.propose(s, rec, key, a)
+            owner.once(key.clone(), || this.propose(s, rec, key, a))
         })
     }
-    fn events_search(&self, _: &HostRun, _: EventsSearch) -> BoxFuture<'_, ToolResult<Data>> {
-        Box::pin(async { Err(ToolError::Unavailable) })
+
+    fn events_search(&self, run: &HostRun, a: EventsSearch) -> BoxFuture<'_, ToolResult<Data>> {
+        let id = run.run.0.clone();
+        self.job(run,McpTool::EventsSearch,move |this,s,_| {
+            a.check().map_err(invalid)?;
+            let query = SearchQuery {
+                bridge:a.bridge,kind:a.kind,from:a.from,to:a.to,
+                limit:usize::try_from(a.limit.unwrap_or(20)).map_err(unavailable)?,
+                ..SearchQuery::new(a.query)
+            };
+            let (found,more) = s.search_page(&query).map_err(unavailable)?;
+            let mut events = Vec::new();
+            for row in found {
+                this.fetched(s,&id,&row)?;
+                let e = row.event;
+                let excerpt = e.text.as_ref().map(|t| t.as_str().chars().take(300).collect::<String>());
+                events.push(json!({"ref":{"bridge":row.bridge,"id":e.id},"kind":e.kind,
+                    "occurred_at":e.occurred_at,"subject":e.subject,"title":e.title,"author":e.actor,"url":e.url,"excerpt":excerpt}));
+            }
+            data(&json!({"events":events,"more":more}))
+        })
     }
-    fn events_get(&self, _: &HostRun, _: EventsGet) -> BoxFuture<'_, ToolResult<Data>> {
-        Box::pin(async { Err(ToolError::Unavailable) })
+
+    fn events_get(&self, run: &HostRun, a: EventsGet) -> BoxFuture<'_, ToolResult<Data>> {
+        let id = run.run.0.clone();
+        self.job(run, McpTool::EventsGet, move |this, s, _| {
+            a.check().map_err(invalid)?;
+            let mut events = Vec::new();
+            let mut missing = Vec::new();
+            for name in a.events {
+                match s.event(&name.bridge, &name.id).map_err(unavailable)? {
+                    Some(mut row) if !row.event.deleted => {
+                        this.fetched(s, &id, &row)?;
+                        row.event.raw = None;
+                        let mut event = serde_json::to_value(row.event).map_err(unavailable)?;
+                        event["bridge"] = json!(name.bridge);
+                        events.push(event);
+                    }
+                    _ => missing.push(name),
+                }
+            }
+            data(&json!({"events":events,"missing":missing}))
+        })
     }
-    fn workstream_get(&self, _: &HostRun, _: WorkstreamGet) -> BoxFuture<'_, ToolResult<Data>> {
-        Box::pin(async { Err(ToolError::Unavailable) })
+
+    fn workstream_get(&self, run: &HostRun, a: WorkstreamGet) -> BoxFuture<'_, ToolResult<Data>> {
+        self.job(run,McpTool::WorkstreamGet,move |_,s,_| {
+            a.check().map_err(invalid)?;
+            let id = a.workstream.parse().map_err(|_|invalid("Invalid workstream id."))?;
+            let w=s.workstream(&GetWorkstream{id}).map_err(call_error)?;
+            data(&json!({"workstream":{"id":w.head.id,"title":w.head.title,"status":w.head.state,
+                "subjects":w.links,"events":w.since_looked,"notes":w.notes,"pins":[],"proposals":w.decisions}}))
+        })
     }
+
     fn workstream_note(
         &self,
-        _: &HostRun,
-        _: CallKey,
-        _: WorkstreamNote,
+        run: &HostRun,
+        key: CallKey,
+        a: WorkstreamNote,
     ) -> BoxFuture<'_, ToolResult<Done>> {
-        Box::pin(async { Err(ToolError::Unavailable) })
+        let owner = run.clone();
+        self.job(run, McpTool::WorkstreamNote, move |this, s, rec| {
+            a.check().map_err(invalid)?;
+            let id = a
+                .workstream
+                .parse()
+                .map_err(|_| invalid("Invalid workstream id."))?;
+            owner.once(key, || {
+                let by = Author::Agent {
+                    role: agent_role(rec.setup.role),
+                };
+                let note = s
+                    .add_note_as(&AddNote { id, text: a.text }, by, this.clock.now())
+                    .map_err(call_error)?;
+                this.links.changes().workstreams();
+                Ok(Done {
+                    words: DoneWords::NoteAdded,
+                    data: data(&json!({"note":note.id}))?,
+                })
+            })
+        })
     }
     fn bridge_request(
         &self,

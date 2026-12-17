@@ -94,6 +94,7 @@ impl Agents {
         // The listener is bound but no bridge push can commit yet. The first
         // start skips an existing archive. Every later start keeps its cursor.
         core.begin_intake().await.map_err(|e| e.to_string())?;
+        let permissions = store.clone();
         let tools = Arc::new(tools::Tools {
             store,
             links: links.clone(),
@@ -109,7 +110,18 @@ impl Agents {
             tools,
             permissions: PermissionParts {
                 config: PermissionConfig::new(Duration::from_secs(20 * 60)),
-                pre_allowed: Arc::new(PreAllowed::none),
+                pre_allowed: Arc::new(move || {
+                    let store = permissions.clone();
+                    Box::pin(async move {
+                        match store.call(|s| Ok(s.agent_settings())).await {
+                            Ok(Ok(settings)) => PreAllowed::except(settings.investigator_ask),
+                            _ => {
+                                tracing::error!("Cannot read agent settings. No investigator reads pre-approved.");
+                                PreAllowed::none()
+                            }
+                        }
+                    })
+                }),
                 backoff: Default::default(),
             },
         })

@@ -82,7 +82,7 @@ pub async fn world(store: MemoryStore, scripts: Vec<Script>, answers: Vec<Value>
         tools: Arc::new(tools.clone()),
         permissions: PermissionParts {
             config: PermissionConfig::new(std::time::Duration::from_secs(3600)),
-            pre_allowed: Arc::new(PreAllowed::none),
+            pre_allowed: Arc::new(|| Box::pin(async { PreAllowed::none() })),
             backoff: Backoff {
                 first: Duration::from_millis(20),
                 most: Duration::from_millis(100),

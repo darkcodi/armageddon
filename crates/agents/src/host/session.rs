@@ -184,29 +184,17 @@ fn with_data(
 
 /// The question `ask_user` asks, as the store keeps it whole.
 fn question_of(a: &AskUser) -> Result<Question, ToolError> {
-    let bad = |why: &str| ToolError::Invalid(Data::from(serde_json::json!([why])));
-    let n = a.question.chars().count();
-    if n == 0 || n > armageddon_proto::local_api::agents::asks::MAX_QUESTION_CHARS {
-        return Err(bad("question: 1 to 2,000 characters"));
-    }
+    use crate::mcp::catalogue::Check;
+    a.check()
+        .map_err(|why| ToolError::Invalid(Data::from(serde_json::json!([why]))))?;
     let choices = a.choices.clone().unwrap_or_default();
-    if choices.len() > armageddon_proto::local_api::agents::asks::MAX_CHOICES {
-        return Err(bad("choices: at most 6"));
-    }
-    let most = armageddon_proto::local_api::agents::asks::MAX_CHOICE_TITLE_CHARS;
-    if choices
-        .iter()
-        .any(|c| c.trim().is_empty() || c.chars().count() > most)
-    {
-        return Err(bad("choices: each 1 to 80 characters"));
-    }
     Ok(Question {
         question: a.question.clone(),
         choices: choices
             .into_iter()
-            .map(|title| QuestionChoice {
-                title,
-                detail: None,
+            .map(|choice| QuestionChoice {
+                title: choice.title,
+                detail: choice.detail,
             })
             .collect(),
     })
@@ -774,6 +762,7 @@ impl Task {
         // `asks`, each answered once the store has it.
         let (ask_tx, mut asks) = mpsc::unbounded_channel();
         let served = HostRun {
+            effects: Default::default(),
             session: rec.id.clone(),
             run: serving_run.clone(),
             record: RunRecord {

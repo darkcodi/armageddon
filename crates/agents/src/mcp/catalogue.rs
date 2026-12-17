@@ -4,10 +4,10 @@
 //! No description says a proposal is sent or done (I1): a test reads them all.
 
 use armageddon_proto::Timestamp;
-use armageddon_proto::ids::{BridgeId, EventId};
+use armageddon_proto::ids::{BridgeId, EventId, Ref};
 use armageddon_proto::local_api::proposals::{
-    Claim, MAX_ALTERNATIVES, MAX_CLAIMS, MAX_PACKET_TEXT_CHARS, MAX_SOURCES, MAX_WHY_NOW_CHARS,
-    Packet, Provenance,
+    Claim, MAX_ALTERNATIVES, MAX_CLAIMS, MAX_CONTEXT_OBJECTS, MAX_PACKET_TEXT_CHARS, MAX_SOURCES,
+    MAX_WHY_NOW_CHARS, Packet, Provenance,
 };
 use armageddon_proto::vocab::{ActionKind, EventKind, RequestKind};
 use schemars::JsonSchema;
@@ -157,6 +157,10 @@ pub struct ProposeAction {
     /// The events this proposal is based on.
     #[schemars(length(min = 1, max = MAX_SOURCES))]
     pub sources: Vec<EventRef>,
+    /// Refs of objects fetched by this session from this bridge. Supply no object content.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[schemars(length(max = MAX_CONTEXT_OBJECTS))]
+    pub objects: Vec<Ref>,
     /// What the action does, when the payload alone doesn't say it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = MAX_PACKET_TEXT_CHARS))]
@@ -179,6 +183,17 @@ pub struct ProposeAction {
     pub workstream: Option<String>,
 }
 
+/// A choice on the question card.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    #[schemars(length(min = 1, max = 80))]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(max = 200))]
+    pub detail: Option<String>,
+}
+
 /// Asks the person a question.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -189,7 +204,7 @@ pub struct AskUser {
     /// Answers to choose from: up to 6, each up to 80 characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(max = 6))]
-    pub choices: Option<Vec<String>>,
+    pub choices: Option<Vec<Choice>>,
     /// The workstream it is about.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 1, max = 128))]
@@ -299,6 +314,12 @@ impl Check for ProposeAction {
     fn check(&self) -> Result<(), String> {
         object("payload", &self.payload)?;
         count("sources", self.sources.len(), 1, MAX_SOURCES)?;
+        count("objects", self.objects.len(), 0, MAX_CONTEXT_OBJECTS)?;
+        for (i, name) in self.objects.iter().enumerate() {
+            if self.objects[..i].contains(name) {
+                return Err(format!("objects[{i}]: duplicate ref"));
+            }
+        }
         // The packet's bounds, in proto's words, so a call that passes makes a proposal the
         // store takes.
         let packet = self.packet(
@@ -338,7 +359,11 @@ impl Check for AskUser {
         if let Some(c) = &self.choices {
             count("choices", c.len(), 0, 6)?;
             for (i, s) in c.iter().enumerate() {
-                chars(&format!("choices[{i}]"), s, 1, 80)?;
+                chars(&format!("choices[{i}].title"), s.title.trim(), 1, 80)?;
+                chars(&format!("choices[{i}].title"), &s.title, 1, 80)?;
+                if let Some(detail) = &s.detail {
+                    chars(&format!("choices[{i}].detail"), detail, 0, 200)?;
+                }
             }
         }
         if let Some(w) = &self.workstream {

@@ -199,7 +199,7 @@ pub async fn world_at(
         tools: Arc::new(tools.clone()),
         permissions: PermissionParts {
             config,
-            pre_allowed: Arc::new(PreAllowed::none),
+            pre_allowed: Arc::new(|| Box::pin(async { PreAllowed::none() })),
             backoff,
         },
     }))
@@ -417,8 +417,15 @@ impl World {
         let (run, tools) = self.run_tools(n);
         let a = AskUser {
             question: question.into(),
-            choices: (!choices.is_empty())
-                .then(|| choices.iter().map(|c| (*c).to_owned()).collect()),
+            choices: (!choices.is_empty()).then(|| {
+                choices
+                    .iter()
+                    .map(|c| armageddon_agents::mcp::catalogue::Choice {
+                        title: (*c).to_owned(),
+                        detail: None,
+                    })
+                    .collect()
+            }),
             workstream: None,
         };
         let key = CallKey::of(&run, McpTool::AskUser, &serde_json::to_value(&a).unwrap()).unwrap();

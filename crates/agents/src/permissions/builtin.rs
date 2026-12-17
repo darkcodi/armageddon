@@ -21,6 +21,7 @@ pub const UNREADABLE_BRIDGE: &str = "bridge_request's input doesn't match its sc
 /// loads them with the run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreAllowed {
+    except: Option<BTreeSet<BridgeId>>,
     everywhere: BTreeSet<RequestKind>,
     on: BTreeSet<(BridgeId, RequestKind)>,
 }
@@ -34,6 +35,7 @@ impl PreAllowed {
     /// These kinds, on every bridge.
     pub fn kinds(kinds: impl IntoIterator<Item = RequestKind>) -> Self {
         Self {
+            except: None,
             everywhere: kinds.into_iter().collect(),
             on: BTreeSet::new(),
         }
@@ -45,8 +47,21 @@ impl PreAllowed {
         self
     }
 
+    /// Settings → Agents: an investigator may read any bridge except
+    /// those the person chose to be asked about.
+    pub fn except(ask: Vec<BridgeId>) -> Self {
+        Self {
+            except: Some(ask.into_iter().collect()),
+            ..Self::none()
+        }
+    }
+
     pub fn allows(&self, bridge: &BridgeId, kind: &RequestKind) -> bool {
-        self.everywhere.contains(kind) || self.on.contains(&(bridge.clone(), kind.clone()))
+        self.except
+            .as_ref()
+            .is_some_and(|ask| !ask.contains(bridge))
+            || self.everywhere.contains(kind)
+            || self.on.contains(&(bridge.clone(), kind.clone()))
     }
 }
 

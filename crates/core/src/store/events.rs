@@ -186,6 +186,15 @@ impl Store {
         Ok(events)
     }
 
+    /// The indexed event identity kept by an agent that read this event.
+    pub fn event_rowid(&self, bridge: &BridgeId, id: &EventId) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT rowid FROM events WHERE bridge_id = ?1 AND id = ?2")?
+            .query_row(params![bridge.as_str(), id.as_str()], |row| row.get(0))
+            .optional()?)
+    }
+
     /// The event `id` of `bridge`, as it stands.
     pub fn event(
         &self,

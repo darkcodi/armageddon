@@ -78,7 +78,7 @@ async fn world_with(
         tools: Arc::new(FakeTools::new(store.clone())),
         permissions: PermissionParts {
             config: PermissionConfig::new(Duration::from_secs(3600)),
-            pre_allowed: Arc::new(PreAllowed::none),
+            pre_allowed: Arc::new(|| Box::pin(async { PreAllowed::none() })),
             backoff: Backoff {
                 first: Duration::from_millis(20),
                 most: Duration::from_millis(100),

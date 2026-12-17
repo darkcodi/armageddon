@@ -29,11 +29,34 @@ use crate::model::McpTool;
 use crate::runtime::BoxFuture;
 
 /// A run under way: its session, its id, and the daemon's record of it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct HostRun {
+    pub(super) effects: Arc<Mutex<HashMap<CallKey, Done>>>,
     pub session: HostSessionId,
     pub run: RunRef,
     pub record: RunRecord,
+}
+
+/// Maximum successful note and proposal calls remembered by a single run.
+pub const MAX_EFFECTS: usize = 256;
+
+impl HostRun {
+    /// Called inside the daemon's serial writer job. The small replies (ids and
+    /// revisions) live with this run. Never evict while a repeat is possible.
+    pub fn once(&self, key: CallKey, write: impl FnOnce() -> ToolResult<Done>) -> ToolResult<Done> {
+        let mut effects = self.effects.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(done) = effects.get(&key) {
+            return Ok(done.clone());
+        }
+        if effects.len() >= MAX_EFFECTS {
+            return Err(ToolError::Refused(Data::from(serde_json::json!(
+                "Too many writes in one run."
+            ))));
+        }
+        let done = write()?;
+        effects.insert(key, done.clone());
+        Ok(done)
+    }
 }
 
 /// What the daemon does for a run's tools (M6-host-wire): [`ToolHost`]'s methods, each

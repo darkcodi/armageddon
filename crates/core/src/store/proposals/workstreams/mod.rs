@@ -568,6 +568,16 @@ pub(super) fn next(conn: &Connection) -> Result<Option<i64>, StoreError> {
 impl Store {
     /// `workstreams.note`: your note, newest first on the page. `not_found` for an unknown id.
     pub fn add_note(&mut self, params: &AddNote, now: jiff::Timestamp) -> Result<Note, CallError> {
+        self.add_note_as(params, Author::You, now)
+    }
+
+    /// The author is determined by the caller's authenticated run.
+    pub fn add_note_as(
+        &mut self,
+        params: &AddNote,
+        by: Author,
+        now: jiff::Timestamp,
+    ) -> Result<Note, CallError> {
         params.check().map_err(invalid_all)?;
         let tx = self
             .conn
@@ -576,7 +586,7 @@ impl Store {
         let note = Note {
             id: crate::ids::note_id(now)?,
             text: params.text.clone(),
-            by: Author::You,
+            by,
             at: Timestamp::from(now),
         };
         tx.prepare_cached(

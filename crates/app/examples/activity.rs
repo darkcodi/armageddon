@@ -1,4 +1,5 @@
 //! Isolated Activity frames. G V, J J J selects the posted reply.
+//! With --move, --unguarded or --not-sent, G V opens the PAY-42 attempt.
 #![allow(clippy::unwrap_used)]
 #[path = "../src/activity/fixtures.rs"]
 mod fixtures;
@@ -20,15 +21,24 @@ use gpui_component::Root;
 fn main() {
     let dir = tempfile::tempdir().unwrap();
     let fake = FakeDaemon::serve(&dir.path().join("api.sock")).unwrap();
-    let p = fixtures::posted();
+    let (initial, p) = match std::env::args().nth(1).as_deref() {
+        Some("--move") => fixtures::transition(true, true),
+        Some("--unguarded") => fixtures::transition(false, true),
+        Some("--not-sent") => fixtures::transition(true, false),
+        _ => (fixtures::page(), fixtures::posted()),
+    };
+    let snapshot = serde_json::json!({"topic":"activity","seq":3300,"snapshot":initial});
+    fake.handle("subscribe", move |r| {
+        (r.params["topic"] == "activity").then(|| (Response::ok(r.id, &snapshot).unwrap(), vec![]))
+    });
     fake.handle("proposals.get", move |r| {
         if r.params["id"] != p.brief.id.as_str() {
             return None;
         }
         Some((Response::ok(r.id, &p).ok()?, vec![]))
     });
-    fake.handle("activity.list", |r| {
-        let mut page = fixtures::page();
+    fake.handle("activity.list", move |r| {
+        let mut page = initial.clone();
         page.next = None;
         page.items.retain(|row| {
             use armageddon_proto::local_api::activity::Happened;

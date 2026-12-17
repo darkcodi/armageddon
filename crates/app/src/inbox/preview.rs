@@ -134,6 +134,8 @@ pub struct View {
     pub raw: bool,
     /// A long message shown whole.
     pub unfolded: bool,
+    /// Activity has reconstructed and verified the approved revision.
+    pub historical: bool,
     /// The previews sheet's excerpt of a diff: two lines before the commented one, one after.
     pub excerpt: bool,
     /// The previews sheet's head naming the channel a message goes to, which a card's meta
@@ -320,17 +322,29 @@ pub(super) fn with_review(
             .child(mine())
             .into_any_element(),
         StandardPayload::TicketTransition(t) => {
-            let from = f.object(&t.ticket).and_then(|o| field_str(o, "status"));
+            let from = transition_from(f, &t.ticket, view.historical);
+            let status = |name: &str| {
+                let pill = lozenge(name, cx);
+                #[cfg(test)]
+                let pill = gpui::InteractiveElement::debug_selector(pill, {
+                    let id = format!("transition-{name}");
+                    move || id.clone()
+                });
+                pill
+            };
             v_flex()
                 .w_full()
                 .when(!compact, |s| {
+                    let row = h_flex().gap(px(12.)).mb(px(16.));
+                    #[cfg(test)]
+                    let row =
+                        gpui::InteractiveElement::debug_selector(row, || "transition-row".into());
                     s.child(ticket_head(f, &t.ticket, false, true, cx)).child(
-                        h_flex()
-                            .gap(px(12.))
-                            .mb(px(16.))
-                            .children(from.map(|s| lozenge(&s, cx)))
-                            .child(icon("arrow-right", 16, subtle(cx)))
-                            .child(lozenge(t.to_status.as_str(), cx)),
+                        row.when_some(from, |row, prior| {
+                            row.child(status(&prior))
+                                .child(icon("arrow-right", 16, subtle(cx)))
+                        })
+                        .child(status(t.to_status.as_str())),
                     )
                 })
                 .when(t.comment.is_some(), |s| s.child(mine()))
@@ -543,6 +557,25 @@ fn bare_title(o: &ObjectResult) -> Option<String> {
         .or_else(|| short.as_deref().and_then(|s| title.strip_prefix(s)))
         .map_or(title, str::trim_start);
     Some(rest.to_owned())
+}
+
+/// In Activity the guard describes the attempted move, even when it failed.
+/// Neither a later ticket snapshot nor the outcome says what was approved.
+fn transition_from(f: &Facts, ticket: &Ref, historical: bool) -> Option<String> {
+    let status = if historical {
+        f.detail()?
+            .preconditions
+            .ticket_status()?
+            .ok()?
+            .as_str()
+            .to_owned()
+    } else {
+        let FieldValue::String(s) = f.object(ticket)?.fields.get("status")? else {
+            return None;
+        };
+        s.as_str().to_owned()
+    };
+    (!status.trim().is_empty()).then_some(status)
 }
 
 /// `.ticket`: Jira's mark, the key, the title, and its status when asked; a rule under it when
@@ -878,6 +911,40 @@ mod tests {
             hello,
             now: Timestamp::UNIX_EPOCH,
             tz,
+        }
+    }
+
+    #[test]
+    fn transition_requires_the_right_source_for_each_view() {
+        let ticket = "jira:issue:PAY-42".parse().unwrap();
+        let tz = TimeZone::UTC;
+        let prior =
+            |p: &Proposal, historical| transition_from(&facts(p, None, &tz), &ticket, historical);
+        let p = card(4, |v| {
+            v["action"]["context"]["objects"][0]["object"]["fields"]["status"] = json!("Done")
+        });
+        assert_eq!(prior(&p, false).as_deref(), Some("Done"));
+        assert_eq!(prior(&p, true).as_deref(), Some("In Progress"));
+
+        for change in ["absent", "bridge", "ticket", "blank", "number"] {
+            let p = card(4, |v| {
+                let objects = &mut v["action"]["context"]["objects"];
+                match change {
+                    "absent" => *objects = json!([]),
+                    "bridge" => objects[0]["bridge"] = json!("other"),
+                    "ticket" => objects[0]["object"]["ref"] = json!("jira:issue:PAY-57"),
+                    "blank" => objects[0]["object"]["fields"]["status"] = json!("   "),
+                    _ => objects[0]["object"]["fields"]["status"] = json!(3),
+                }
+            });
+            assert_eq!(prior(&p, false), None, "{change}");
+            assert_eq!(prior(&p, true).as_deref(), Some("In Progress"));
+        }
+        for invalid in [Value::Null, json!(3), json!("  "), json!("line\nbreak")] {
+            let p = card(4, |v| {
+                v["action"]["preconditions"]["ticket_status"] = invalid
+            });
+            assert_eq!(prior(&p, true), None);
         }
     }
 

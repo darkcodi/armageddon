@@ -57,3 +57,38 @@ pub fn posted() -> Proposal {
     }
     proposal
 }
+
+/// The PAY-42 move approved at 11:20. The packet's object now says Done.
+pub fn transition(guarded: bool, sent: bool) -> (ActivityPage, Proposal) {
+    let mut cards: Value =
+        serde_json::from_str(include_str!("../../../../fixtures/app/cards.json")).unwrap();
+    let mut p = cards["proposals"][4].take();
+    let at = "2026-12-15T11:20:00Z";
+    let approval = json!({"by":"you","at":at,"revision":1,
+        "idempotency_key":"act_01JFK000000000000000000042","deadline":"2026-12-15T11:35:00Z"});
+    p["brief"]["state"] = if sent {
+        json!({"state":"sent","at":at,"approval":approval,"confirmed":"bridge",
+            "receipt":{"ref":"jira:issue:PAY-42"}})
+    } else {
+        json!({"state":"not_sent","at":at,"approval":approval,"by":"bridge",
+            "precondition":"ticket_status","found":"Blocked"})
+    };
+    p["brief"]["needs_you"] = json!(false);
+    let object = &mut p["action"]["context"]["objects"][0];
+    object["fetched_at"] = json!("2026-12-15T11:22:00Z");
+    object["object"]["fields"]["status"] = json!("Done");
+    if !guarded {
+        let d = &mut p["action"];
+        let hash =
+            PayloadHash::of("ticket.transition", &d["payload"], &Default::default()).unwrap();
+        d["preconditions"] = json!({});
+        d["payload_hash"] = json!(hash);
+        d["revisions"][0]["preconditions"] = json!({});
+        d["revisions"][0]["payload_hash"] = json!(hash);
+    }
+    let row = json!({"id":"actv_01JFA000000000000000000042","at":at,
+        "workstream":p["brief"]["workstream"],"item":{"type":"action","proposal":p["brief"]}});
+    let mut page = page();
+    page.items.insert(0, serde_json::from_value(row).unwrap());
+    (page, serde_json::from_value(p).unwrap())
+}

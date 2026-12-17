@@ -813,3 +813,111 @@ fn a_missing_detail_says_so_and_the_list_is_still_usable(cx: &mut TestAppContext
         r.view.read_with(cx, |a, _| matches!(a.detail, Some(Ok(_))))
     });
 }
+
+fn move_pay(cx: &mut TestAppContext, guarded: bool, sent: bool) -> (Rig, &mut VisualTestContext) {
+    let (page, p) = fixtures::transition(guarded, sent);
+    let (r, cx) = rig(cx, |fake| {
+        snapshot(fake, page);
+        fake.handle("proposals.get", move |r| {
+            (r.params["id"] == p.brief.id.as_str())
+                .then(|| (Response::ok(r.id, &p).unwrap(), vec![]))
+        });
+    });
+    cx.simulate_resize(size(px(1024.), px(680.)));
+    wait(cx, |cx| {
+        r.view.read_with(cx, |a, _| matches!(a.detail, Some(Ok(_))))
+    });
+    cx.simulate_keystrokes("enter");
+    assert!(cx.update(|w, cx| r.view.read(cx).detail_focus.is_focused(w)));
+    (r, cx)
+}
+
+#[gpui::test]
+fn transition_shows_the_approved_guard_at_minimum_width(cx: &mut TestAppContext) {
+    let (r, cx) = move_pay(cx, true, true);
+    let to = cx.debug_bounds("transition-In Review").unwrap();
+    let from = cx
+        .debug_bounds("transition-In Progress")
+        .expect("missing approved prior status");
+    assert!(from.right() + px(16.) <= to.left() && to.right() <= px(1024.));
+    assert!(cx.debug_bounds("transition-Done").is_none());
+    cx.simulate_keystrokes("a e d r x escape");
+    let reads = r.requests("proposals.get");
+    assert_eq!(
+        reads
+            .iter()
+            .filter(|r| r.params["id"] == "prop_01JFP000000000000000000002")
+            .count(),
+        1
+    );
+    assert!(r.fake.received().iter().all(|req| matches!(
+        req.method.as_str(),
+        "hello" | "subscribe" | "unsubscribe" | "proposals.get" | "activity.list"
+    )));
+}
+
+#[gpui::test]
+fn transition_without_a_guard_has_no_leading_arrow(cx: &mut TestAppContext) {
+    let (_r, cx) = move_pay(cx, false, true);
+    let to = cx.debug_bounds("transition-In Review").unwrap();
+    let row = cx.debug_bounds("transition-row").unwrap();
+    assert_eq!(to.left(), row.left(), "orphan arrow before the only status");
+    assert!(cx.debug_bounds("transition-Done").is_none());
+}
+
+#[gpui::test]
+fn transition_not_sent_keeps_the_attempt_separate_from_the_outcome(cx: &mut TestAppContext) {
+    let (_r, cx) = move_pay(cx, true, false);
+    let result = cx
+        .debug_bounds("activity-result-Not sent · ticket status changed")
+        .unwrap();
+    let from = cx.debug_bounds("transition-In Progress").unwrap();
+    let to = cx.debug_bounds("transition-In Review").unwrap();
+    assert!(from.right() < to.left() && to.bottom() < result.top());
+    assert!(cx.debug_bounds("transition-Blocked").is_none());
+    assert!(cx.debug_bounds("transition-Done").is_none());
+    assert!(cx.debug_bounds("activity-link").is_none());
+}
+
+#[test]
+fn transition_uses_only_the_approved_revisions_guard() {
+    let (page, mut p) = fixtures::transition(true, false);
+    let row = &page.items[0];
+    if let What::Action(a) = &mut p.brief.what {
+        a.revision = 2;
+    }
+    let d = p.action.as_mut().unwrap();
+    d.preconditions = serde_json::from_value(json!({"ticket_status":"Reopened"})).unwrap();
+    d.payload["to_status"] = json!("Done");
+    d.payload_hash = armageddon_proto::PayloadHash::of(
+        "ticket.transition",
+        &d.payload,
+        d.preconditions.as_map(),
+    )
+    .unwrap();
+    let mut newer = d.revisions[0].clone();
+    newer.revision = 2;
+    newer.payload = d.payload.clone();
+    newer.preconditions = d.preconditions.clone();
+    newer.payload_hash = d.payload_hash;
+    d.revisions.insert(0, newer);
+    let h = detail::history(row, p.clone()).unwrap();
+    let approved = h.proposal.action.unwrap();
+    assert_eq!(approved.payload["to_status"], "In Review");
+    assert_eq!(
+        approved
+            .preconditions
+            .ticket_status()
+            .unwrap()
+            .unwrap()
+            .as_str(),
+        "In Progress"
+    );
+    assert!(approved.context.objects.is_empty());
+    let d = p.action.as_mut().unwrap();
+    d.revisions[1].preconditions = d.preconditions.clone();
+    assert!(
+        detail::history(row, p).is_none(),
+        "guard no longer matches the hash"
+    );
+}

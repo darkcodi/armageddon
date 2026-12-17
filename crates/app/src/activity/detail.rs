@@ -243,6 +243,7 @@ fn body(history: &History, now: jiff::Timestamp, cx: &App) -> AnyElement {
     };
     let view = preview::View {
         unfolded: true,
+        historical: true,
         ..Default::default()
     };
     if let State::Sent { at, .. } = &history.proposal.brief.state
@@ -353,6 +354,11 @@ impl Activity {
                             "Failed".into()
                         };
                     }
+                    State::NotSent { precondition, .. }
+                        if precondition.as_str() == "ticket_status" =>
+                    {
+                        state = "Not sent · ticket status changed".into()
+                    }
                     State::NotSent { precondition, .. } => {
                         state = format!("Not sent · {} changed", visible(precondition.as_str()))
                     }
@@ -420,12 +426,17 @@ impl Activity {
         }
         let id = row.id.clone();
         let revision = self.serial;
+        #[cfg(test)]
+        let result = state.clone();
+        let outcome = text(13., 400, t.foreground, state).min_w_0().flex_1();
+        #[cfg(test)]
+        let outcome = outcome.debug_selector(move || format!("activity-result-{result}"));
         let mut status = h_flex()
             .w_full()
             .gap(px(8.))
             .mt(px(16.))
             .child(ui::icon(glyph, 16, color))
-            .child(text(13., 400, t.foreground, state).min_w_0().flex_1());
+            .child(outcome);
         if let Some(url) = link(row).map(str::to_owned) {
             status = status.child(
                 ui::button(

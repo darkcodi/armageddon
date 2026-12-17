@@ -336,10 +336,15 @@ fn late_finals_and_manual_answers_survive_but_no_legacy_key_can_call() {
     let mut s = Store::open(&path).unwrap();
     quiet(s.wake(t("12:00")).unwrap());
     retired(&s, &unknown);
-    assert_eq!(
-        refused(s.restore(&RestoreProposal { id: unknown }, t("12:00"))).code,
-        ApiErrorCode::Conflict
-    );
+    let refusal = refused(s.restore(
+        &RestoreProposal {
+            id: unknown.clone(),
+        },
+        t("12:00"),
+    ));
+    assert_eq!(refusal.code, ApiErrorCode::Conflict);
+    assert_eq!(refusal.bridge_change(), Some(&BridgeChange::UpgradeReview));
+    assert_eq!(refusal.details.conflicts[0].id, unknown);
     assert_eq!(count(&s, "actions"), 4);
     assert_eq!(count(&s, "action_calls"), calls);
     assert_eq!(count(&s, "approvals"), 4);

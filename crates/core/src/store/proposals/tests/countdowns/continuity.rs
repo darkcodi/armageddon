@@ -407,6 +407,10 @@ fn restore_explains_the_original_sender_even_after_reopen_and_switch_back() {
     assert_eq!(err.code, ApiErrorCode::Conflict);
     assert!(err.message.contains("changed senders"));
     assert_eq!(
+        err.bridge_change(),
+        Some(&armageddon_proto::local_api::wire::BridgeChange::SenderChanged)
+    );
+    assert_eq!(
         err.details.conflicts,
         [ProposalConflict {
             id,
@@ -481,10 +485,9 @@ fn edits_and_rotation_hold_the_first_sender_across_restart() {
     waiting_for_hello(&store);
     let before = dump(&store);
     let now = t("11:19");
-    assert_eq!(
-        refused(store.approve(&item, now)).code,
-        ApiErrorCode::Unavailable
-    );
+    let unavailable = refused(store.approve(&item, now));
+    assert_eq!(unavailable.code, ApiErrorCode::Unavailable);
+    assert_eq!(unavailable.bridge_change(), None);
     assert_eq!(
         refused(store.approve_group(&group, now)).code,
         ApiErrorCode::Unavailable
